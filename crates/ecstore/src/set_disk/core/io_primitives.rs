@@ -4123,7 +4123,7 @@ impl MultipartLogicalGuards {
 
 struct PublishingMultipartRecoveryContext {
     disks: Vec<Option<DiskStore>>,
-    distribution: Vec<usize>,
+    fallback_geometry: Option<crate::disk::multipart_source::SourceGeometry>,
     source: String,
     target: (String, String),
     namespace_commit_guard: Option<Arc<crate::runtime::instance::NamespaceCommitGuard>>,
@@ -4157,14 +4157,16 @@ impl PublishingMultipartCapabilities {
         logical_guards: Option<Arc<MultipartLogicalGuards>>,
         namespace_commit_guard: Option<Arc<crate::runtime::instance::NamespaceCommitGuard>>,
     ) -> Self {
-        let distribution = disks
-            .iter()
-            .zip(file_infos)
-            .find_map(|(disk, info)| {
-                (disk.is_some() && info.has_valid_erasure_geometry() && info.erasure.distribution.len() == disks.len())
-                    .then(|| info.erasure.distribution.clone())
+        let fallback_geometry = disks.iter().zip(file_infos).find_map(|(disk, info)| {
+            (disk.is_some() && info.has_valid_erasure_geometry() && info.erasure.distribution.len() == disks.len()).then(|| {
+                crate::disk::multipart_source::SourceGeometry {
+                    data_blocks: info.erasure.data_blocks,
+                    parity_blocks: info.erasure.parity_blocks,
+                    block_size: info.erasure.block_size,
+                    distribution: info.erasure.distribution.clone(),
+                }
             })
-            .unwrap_or_default();
+        });
         Self {
             publications: (0..disks.len()).map(|_| None).collect(),
             authority,
@@ -4172,7 +4174,7 @@ impl PublishingMultipartCapabilities {
             logical_guards,
             recovery_context: Some(PublishingMultipartRecoveryContext {
                 disks: disks.to_vec(),
-                distribution,
+                fallback_geometry,
                 source: source.to_owned(),
                 target: (target.0.to_owned(), target.1.to_owned()),
                 namespace_commit_guard,
@@ -4197,13 +4199,14 @@ impl PublishingMultipartCapabilities {
             return None;
         }
         let context = self.recovery_context.take()?;
+        let fallback_geometry = context.fallback_geometry?;
         let mut capabilities = std::mem::take(&mut self.publications);
-        if context.distribution.len() != context.disks.len() || capabilities.len() != context.disks.len() {
+        if fallback_geometry.distribution.len() != context.disks.len() || capabilities.len() != context.disks.len() {
             return None;
         }
         let mut physical_disks = vec![None; context.disks.len()];
         let mut physical_capabilities = (0..context.disks.len()).map(|_| None).collect::<Vec<_>>();
-        for (physical, logical) in context.distribution.iter().copied().enumerate() {
+        for (physical, logical) in fallback_geometry.distribution.iter().copied().enumerate() {
             let logical = logical.checked_sub(1).filter(|slot| *slot < context.disks.len())?;
             physical_disks[physical] = context.disks[logical].clone();
             physical_capabilities[physical] = capabilities[logical].take();
@@ -4224,9 +4227,8 @@ impl PublishingMultipartCapabilities {
                 let _namespace_owner = namespace_owner.clone();
                 let _ = super::multipart_source::recover_source(
                     &physical_disks,
-                    &target.0,
-                    &target.1,
-                    &source,
+                    &fallback_geometry,
+                    (&target.0, &target.1, &source),
                     Some(physical_capabilities),
                     &authority,
                     namespace_owner,

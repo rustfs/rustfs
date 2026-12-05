@@ -1539,6 +1539,12 @@ where
             }
         }
 
+        if !features.lifecycle {
+            match metadata.get_hourly_lifecycle_config(&bucket.name).await {
+                Ok(config) => features.lifecycle = config.has_active_rules(""),
+                Err(_) => features.inspection_failed = true,
+            }
+        }
         if !features.replication {
             match metadata.get_replication_config(&bucket.name).await {
                 Ok((replication, _)) => {

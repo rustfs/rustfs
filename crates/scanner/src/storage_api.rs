@@ -77,6 +77,9 @@ pub(crate) use rustfs_ecstore::api::bucket::lifecycle::lifecycle::object_opts_fr
 pub(crate) use rustfs_ecstore::api::bucket::metadata::is_vector_pagination_session;
 #[cfg(test)]
 pub(crate) use rustfs_ecstore::api::bucket::metadata_sys::init_bucket_metadata_sys as ecstore_init_bucket_metadata_sys;
+pub(crate) use rustfs_ecstore::api::bucket::metadata_sys::read_hourly_lifecycle_config;
+#[cfg(test)]
+pub(crate) use rustfs_ecstore::api::bucket::metadata_sys::replace_hourly_lifecycle_config;
 pub(crate) use rustfs_ecstore::api::bucket::metadata_sys::{
     BucketMetadataMutationGuard as EcstoreBucketMetadataMutationGuard, BucketMetadataSys as EcstoreBucketMetadataSys,
     ScannerBucketIncarnationReadGuard as EcstoreScannerBucketIncarnationReadGuard,

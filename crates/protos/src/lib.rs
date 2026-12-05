@@ -278,6 +278,7 @@ pub const RESTORE_COPYBACK_CAPABILITY_PROBE_PREFIX: &[u8] = b"rustfs-restore-cop
 pub const CROSS_POOL_FENCE_CAPABILITY_PROBE_PREFIX: &[u8] = b"rustfs-cross-pool-fence-capability-v1\0";
 pub const MRF_LIFECYCLE_READER_CAPABILITY_PROBE_PREFIX: &[u8] = b"rustfs-mrf-lifecycle-reader-capability-v1\0";
 pub const ILM_RECOVERY_EXPORT_CAPABILITY_PROBE_PREFIX: &[u8] = b"rustfs-ilm-recovery-export-capability-v1\0";
+pub const HOURLY_LIFECYCLE_CAPABILITY_PROBE_PREFIX: &[u8] = b"rustfs-hourly-lifecycle-capability-v1\0";
 pub const TRANSITION_TRANSACTION_COMPACTION_CAPABILITY_PROBE_PREFIX: &[u8] =
     b"rustfs-transition-transaction-compaction-capability-v1\0";
 pub const TIER_MUTATION_RPC_MAX_PREPARE_PAYLOAD_SIZE: usize = 64 * 1024;
@@ -346,6 +347,18 @@ pub fn ilm_recovery_export_capability_probe(nonce: &[u8; 16]) -> Vec<u8> {
 pub fn is_ilm_recovery_export_capability_probe(command: &[u8]) -> bool {
     command.len() == ILM_RECOVERY_EXPORT_CAPABILITY_PROBE_PREFIX.len() + 16
         && command.starts_with(ILM_RECOVERY_EXPORT_CAPABILITY_PROBE_PREFIX)
+}
+
+pub fn hourly_lifecycle_capability_probe(nonce: &[u8; 16]) -> Vec<u8> {
+    let mut probe = Vec::with_capacity(HOURLY_LIFECYCLE_CAPABILITY_PROBE_PREFIX.len() + nonce.len());
+    probe.extend_from_slice(HOURLY_LIFECYCLE_CAPABILITY_PROBE_PREFIX);
+    probe.extend_from_slice(nonce);
+    probe
+}
+
+pub fn is_hourly_lifecycle_capability_probe(command: &[u8]) -> bool {
+    command.len() == HOURLY_LIFECYCLE_CAPABILITY_PROBE_PREFIX.len() + 16
+        && command.starts_with(HOURLY_LIFECYCLE_CAPABILITY_PROBE_PREFIX)
 }
 
 pub fn transition_transaction_compaction_capability_probe(nonce: &[u8; 16]) -> Vec<u8> {
@@ -3224,6 +3237,19 @@ mod heal_control_tests {
         let mut extra = probe;
         extra.push(0);
         assert!(!is_ilm_recovery_export_capability_probe(&extra));
+    }
+
+    #[test]
+    fn hourly_lifecycle_capability_probe_requires_exact_prefix_and_nonce() {
+        let probe = super::hourly_lifecycle_capability_probe(&[7; 16]);
+        assert!(super::is_hourly_lifecycle_capability_probe(&probe));
+        for length in 0..probe.len() {
+            assert!(!super::is_hourly_lifecycle_capability_probe(&probe[..length]));
+        }
+        assert!(!super::is_hourly_lifecycle_capability_probe(&heal_control_capability_probe(&[7; 16])));
+        let mut extra = probe;
+        extra.push(0);
+        assert!(!super::is_hourly_lifecycle_capability_probe(&extra));
     }
 
     #[test]

@@ -141,10 +141,13 @@ impl FolderScanner {
                 }
                 FolderScanSource::Existing => {
                     // Lifecycle evaluation must still visit matching prefixes between usage samples.
-                    let has_lifecycle_work = listing.active_life_cycle.as_ref().is_some_and(|config| {
+                    let standard = listing.active_life_cycle.as_ref();
+                    let hourly = self.old_cache.info.hourly_lifecycle.as_ref();
+                    let has_lifecycle_work = (standard.is_some() || hourly.is_some()) && {
                         let (_, prefix) = path2_bucket_object_with_base_path(&self.root, &folder_item.name);
-                        config.has_active_rules(&prefix)
-                    });
+                        standard.is_some_and(|config| config.has_active_rules(&prefix))
+                            || hourly.is_some_and(|config| config.has_active_rules(&prefix))
+                    };
                     if !has_lifecycle_work
                         && self.new_cache.info.size_reconciliation.is_empty()
                         && let Some(reuse) = self.sampled_namespace_reuse(&h, into.compacted, listing.forward_sweep)

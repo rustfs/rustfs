@@ -228,19 +228,23 @@ pub mod bucket {
     }
 
     pub mod metadata_sys {
+        pub use rustfs_lifecycle::{HourlyLifecycleConfiguration, HourlyLifecycleUpdate};
+
         pub use crate::bucket::metadata_sys::{
             BUCKET_CONFIG_PUBLISH_HOOK, BucketConfigPublishHook, BucketMetadataMutationGuard, BucketMetadataSys,
-            ObjectLockConfigState, ScannerBucketIncarnationReadGuard, acquire_bucket_metadata_transaction_lock,
-            acquire_bucket_metadata_transaction_lock_for_incarnation, acquire_scanner_bucket_incarnation_fence,
-            acquire_scanner_bucket_incarnation_read_fence, capture_bucket_metadata_incarnation, delete, delete_if_incarnation,
-            delete_if_incarnation_at, delete_under_transaction_lock, find_object_lock_config_state, get, get_accelerate_config,
-            get_bucket_policy, get_bucket_policy_raw, get_bucket_targets_config, get_config_from_disk, get_cors_config,
-            get_durability_config, get_etag_config, get_global_bucket_metadata_sys, get_lifecycle_config, get_logging_config,
-            get_notification_config, get_object_lock_config, get_object_lock_config_state, get_on_demand_migration_config,
-            get_on_demand_migration_config_in, get_public_access_block_config, get_quota_config, get_replication_config,
-            get_request_payment_config, get_s3_tagging_config, get_sse_config, get_tagging_config, get_versioning_config,
-            get_website_config, init_bucket_metadata_sys, list_bucket_targets, reload_bucket_metadata, remove_bucket_metadata,
-            remove_bucket_metadata_if_absent, set_bucket_metadata, update, update_bucket_targets_under_transaction_lock,
+            MAX_HOURLY_LIFECYCLE_CONFIG_BYTES, ObjectLockConfigState, ScannerBucketIncarnationReadGuard,
+            acquire_bucket_metadata_transaction_lock, acquire_bucket_metadata_transaction_lock_for_incarnation,
+            acquire_scanner_bucket_incarnation_fence, acquire_scanner_bucket_incarnation_read_fence,
+            capture_bucket_metadata_incarnation, delete, delete_if_incarnation, delete_if_incarnation_at,
+            delete_under_transaction_lock, find_object_lock_config_state, get, get_accelerate_config, get_bucket_policy,
+            get_bucket_policy_raw, get_bucket_targets_config, get_config_from_disk, get_cors_config, get_durability_config,
+            get_etag_config, get_global_bucket_metadata_sys, get_hourly_lifecycle_config, get_lifecycle_config,
+            get_logging_config, get_notification_config, get_object_lock_config, get_object_lock_config_state,
+            get_on_demand_migration_config, get_on_demand_migration_config_in, get_public_access_block_config, get_quota_config,
+            get_replication_config, get_request_payment_config, get_s3_tagging_config, get_sse_config, get_tagging_config,
+            get_versioning_config, get_website_config, init_bucket_metadata_sys, list_bucket_targets,
+            read_hourly_lifecycle_config, reload_bucket_metadata, remove_bucket_metadata, remove_bucket_metadata_if_absent,
+            replace_hourly_lifecycle_config, set_bucket_metadata, update, update_bucket_targets_under_transaction_lock,
             update_config_with, update_if_incarnation, update_if_incarnation_at, update_quota_if_incarnation,
             update_quota_if_incarnation_at, update_s3_tagging_config, update_under_transaction_lock,
             update_under_transaction_lock_at,
@@ -490,10 +494,12 @@ pub mod disk {
         MultipartIndexRpcRequest,
     };
     pub use crate::disk::multipart_source::{
-        MULTIPART_SOURCE_PROTOCOL_VERSION, MultipartAbortCertificate, MultipartAbortProof, MultipartAbortProofKind,
-        MultipartAbortRound, MultipartSourceOperation, MultipartSourcePhase, MultipartSourceRequest, MultipartSourceResponse,
-        MultipartSourceSnapshot, PublicationIdentity, SourceGeneration, SourceGeometry, SourceLineage, capture_source_condition,
-        require_source_condition, strip_native_controls,
+        MULTIPART_SOURCE_ABORT_V2_PROTOCOL_VERSION, MULTIPART_SOURCE_PROTOCOL_VERSION, MultipartAbortCertificate,
+        MultipartAbortProof, MultipartAbortProofKind, MultipartAbortRound, MultipartAbortV2Certificate, MultipartAbortV2Proof,
+        MultipartAbortV2ProofKind, MultipartSourceOperation, MultipartSourcePhase, MultipartSourceRequest,
+        MultipartSourceResponse, MultipartSourceSnapshot, MultipartSourceV2Inspection, MultipartSourceV2Operation,
+        MultipartSourceV2Request, MultipartSourceV2Response, PublicationIdentity, SourceGeneration, SourceGeometry,
+        SourceLineage, capture_source_condition, require_source_condition, strip_native_controls,
     };
     #[cfg(all(feature = "test-util", unix))]
     pub use crate::disk::os::set_local_dir_fsync_failure;

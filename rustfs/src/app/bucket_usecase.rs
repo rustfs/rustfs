@@ -269,6 +269,26 @@ async fn notify_bucket_metadata_reload(
     notify_bucket_metadata_reload_with_context(bucket, operation, request_context, scanner_maintenance_change, None).await;
 }
 
+pub(crate) async fn publish_hourly_lifecycle_update(
+    bucket: String,
+    store: Arc<ECStore>,
+    context: Arc<AppContext>,
+    request_context: Option<request_context::RequestContext>,
+    config: &metadata_sys::HourlyLifecycleConfiguration,
+) {
+    notify_bucket_metadata_reload_with_context(
+        bucket.clone(),
+        "put hourly lifecycle",
+        request_context.clone(),
+        true,
+        Some(context),
+    )
+    .await;
+    if config.has_active_rules("") {
+        lifecycle::spawn_expiry_scan(store, bucket, request_context);
+    }
+}
+
 pub(crate) async fn notify_table_bucket_metadata_reload(
     bucket: String,
     operation: &'static str,
