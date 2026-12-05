@@ -227,6 +227,21 @@ def select_from_changed_files(
             "changed_files_count": len(changed_files) if changed_files is not None else None,
         }
 
+    if event_name == "pull_request" and ci_mode == "draft":
+        return {
+            "schema_version": 1,
+            "applicable": False,
+            "reason": "na_draft_pull_request",
+            "event_name": event_name,
+            "mode": mode,
+            "max_total_time": max_total_time,
+            "targets": [],
+            "run_mutants": False,
+            "base_sha": base_sha,
+            "head_sha": head_sha,
+            "changed_files_count": len(changed_files) if changed_files is not None else None,
+        }
+
     if event_name in ("merge_group", "schedule", "workflow_dispatch", "push"):
         return {
             "schema_version": 1,
@@ -471,6 +486,21 @@ class SelectTargetsTests(unittest.TestCase):
             selection["targets"],
             ["bucket_validation", "fuzz_iam_policy_eval", "policy_ingress"],
         )
+
+    def test_draft_pull_request_short_circuits_selected_targets(self) -> None:
+        registered = list(ALL_TARGETS)
+        selection = select_from_changed_files(
+            event_name="pull_request",
+            mode="smoke",
+            max_total_time=60,
+            registered=registered,
+            changed_files=["rustfs/src/vector/access_core.rs"],
+            ci_mode="draft",
+        )
+        self.assertFalse(selection["applicable"])
+        self.assertEqual(selection["reason"], "na_draft_pull_request")
+        self.assertEqual(selection["targets"], [])
+        self.assertFalse(selection["run_mutants"])
 
 
 def main(argv: list[str]) -> int:
