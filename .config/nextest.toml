@@ -88,8 +88,10 @@ filter = """
 )) | (package(rustfs-iam) & (
     test(=store::object::tests::service_account_conditional_delete_preserves_replacement_account_and_policy)
     | test(=store::object::tests::service_account_owner_delete_mismatch_emits_no_notification_and_admin_cleans_corrupt_record)
-)) | (package(rustfs-heal) & binary(=heal_b5_versioned_regression_test)
-    & test(=serial_tests::test_heal_delete_marker_latest_enumerated_and_healed))
+)) | (package(rustfs-heal) & binary(=heal_b5_versioned_regression_test) & (
+    test(=serial_tests::test_enumeration_includes_all_versions_and_delete_marker_real_fixture)
+    | test(=serial_tests::test_heal_delete_marker_latest_enumerated_and_healed)
+))
 """
 setup = 'ecstore-base-stack'
 
@@ -468,8 +470,10 @@ filter = """
 )) | (package(rustfs-iam) & (
     test(=store::object::tests::service_account_conditional_delete_preserves_replacement_account_and_policy)
     | test(=store::object::tests::service_account_owner_delete_mismatch_emits_no_notification_and_admin_cleans_corrupt_record)
-)) | (package(rustfs-heal) & binary(=heal_b5_versioned_regression_test)
-    & test(=serial_tests::test_heal_delete_marker_latest_enumerated_and_healed))
+)) | (package(rustfs-heal) & binary(=heal_b5_versioned_regression_test) & (
+    test(=serial_tests::test_enumeration_includes_all_versions_and_delete_marker_real_fixture)
+    | test(=serial_tests::test_heal_delete_marker_latest_enumerated_and_healed)
+))
 """
 setup = 'ecstore-base-stack'
 
