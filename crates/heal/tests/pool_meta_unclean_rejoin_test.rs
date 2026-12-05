@@ -12,16 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use rustfs_ecstore::api::disk::{
-    DiskAPI, DiskOption, DiskStore, Endpoint, PoolMetaNativeInspection, PoolMetaNativeObject, PoolMetaNativeRecoveryRequest,
-    PoolMetaNativeRecoveryResponse, RUSTFS_META_BUCKET, new_disk,
-};
-use rustfs_ecstore::api::rebalance::{RebalStatus, RebalanceInfo, RebalanceMeta, RebalanceStats};
-use rustfs_ecstore::api::storage::POOL_META_NAME;
 use rustfs_filemeta::{FileInfo, FileInfoOpts, get_file_info};
 use std::path::{Path, PathBuf};
 use tokio::fs;
 use uuid::Uuid;
+
+mod storage_api;
+use storage_api::integration::{
+    DiskAPI, DiskOption, DiskStore, Endpoint, RebalStatus, RebalanceInfo, RebalanceMeta, RebalanceStats, new_disk,
+};
+use storage_api::pool_metadata::{
+    POOL_META_NAME, PoolMetaNativeInspection, PoolMetaNativeObject, PoolMetaNativeRecoveryRequest,
+    PoolMetaNativeRecoveryResponse, RUSTFS_META_BUCKET,
+};
 
 const XL_META_BACKUP: &str = "xl.meta.bkp";
 const TARGET: usize = 5;
