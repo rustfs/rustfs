@@ -488,6 +488,7 @@ pub struct HealTask {
     pub retry_attempts: u32,
     /// Endpoints of the disks being rebuilt (see `HealRequest::heal_endpoints`).
     pub heal_endpoints: Vec<String>,
+    pub(crate) unclean_pool_metadata_disks: Vec<(String, Uuid)>,
     /// Durable resume anchor injected by the manager for an existing automatic
     /// replacement generation.
     replacement_resume_endpoint: Option<String>,
@@ -571,6 +572,7 @@ impl HealTask {
             source: request.source,
             retry_attempts: request.retry_attempts,
             heal_endpoints: request.heal_endpoints,
+            unclean_pool_metadata_disks: Vec::new(),
             replacement_resume_endpoint: None,
             replacement_resume_disk: Arc::new(RwLock::new(None)),
             replacement_execution: Arc::new(RwLock::new(None)),
