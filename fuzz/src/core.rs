@@ -21,6 +21,7 @@ use arbitrary::{Arbitrary, Unstructured};
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue, Method, Request, Uri};
 use quick_xml::events::Event as XmlEvent;
+use rustfs_ecstore::api::bucket as ecstore_bucket;
 use rustfs_ecstore::fuzz_exports::{
     BitrotReader, BitrotWriter, bitrot_verify,
     cors_tagging::{parse_cors, parse_tagging},
@@ -244,6 +245,56 @@ pub fn fuzz_filemeta_decode(data: &[u8]) {
         let decoded = FileMeta::load(&encoded).expect("structured FileMeta must reload");
         assert_eq!(decoded.versions.len(), fm.versions.len());
         assert_sorts_before_total_order(&decoded);
+    }
+}
+
+/// Exercise the persisted metadata mutation behind configuration-only deletes.
+pub fn fuzz_bucket_config_clear(data: &[u8]) {
+    use ecstore_bucket::metadata::{BUCKET_LOGGING_CONFIG, BUCKET_NOTIFICATION_CONFIG, BucketMetadata};
+    use time::{Duration, OffsetDateTime};
+
+    let Some((&selector, payload)) = data.split_first() else {
+        return;
+    };
+    let payload = &payload[..payload.len().min(4096)];
+    let (notification, logging) = payload.split_at(payload.len() / 2);
+    let written = OffsetDateTime::UNIX_EPOCH + Duration::seconds(2);
+    let cleared = written + Duration::seconds(1);
+    let mut metadata = BucketMetadata::new("config-clear-fixture");
+    metadata.created = written - Duration::seconds(1);
+    metadata.bucket_incarnation_id = uuid::Uuid::from_u128(1);
+    metadata
+        .update_config_at(BUCKET_NOTIFICATION_CONFIG, notification.to_vec(), written)
+        .unwrap();
+    metadata
+        .update_config_at(BUCKET_LOGGING_CONFIG, logging.to_vec(), written)
+        .unwrap();
+
+    let clear_notification = selector & 1 == 0;
+    let config = if clear_notification {
+        BUCKET_NOTIFICATION_CONFIG
+    } else {
+        BUCKET_LOGGING_CONFIG
+    };
+    metadata.update_config_at(config, Vec::new(), cleared).unwrap();
+    let mut bytes = Vec::new();
+    metadata.encode_to(&mut bytes).unwrap();
+    let mut restored = BucketMetadata::default();
+    restored.decode_from(&mut bytes.as_slice()).unwrap();
+
+    assert_eq!(restored.name, metadata.name);
+    assert_eq!(restored.created, metadata.created);
+    assert_eq!(restored.bucket_incarnation_id, metadata.bucket_incarnation_id);
+    if clear_notification {
+        assert!(restored.notification_config_xml.is_empty());
+        assert_eq!(restored.notification_config_updated_at, cleared);
+        assert_eq!(restored.logging_config_xml, logging);
+        assert_eq!(restored.logging_config_updated_at, written);
+    } else {
+        assert!(restored.logging_config_xml.is_empty());
+        assert_eq!(restored.logging_config_updated_at, cleared);
+        assert_eq!(restored.notification_config_xml, notification);
+        assert_eq!(restored.notification_config_updated_at, written);
     }
 }
 

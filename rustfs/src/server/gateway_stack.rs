@@ -58,7 +58,9 @@ pub(crate) static CONFIG_HANDLER_CALLS: std::sync::atomic::AtomicUsize = std::sy
 
 use crate::app::dto_values::owner;
 use crate::runtime_sources::ServerContextSlot;
-use crate::server::gateway_handlers::{GatewayBackend, OPERATIONS, OperationTable, metadata_listing, register};
+use crate::server::gateway_handlers::{
+    GatewayBackend, OPERATIONS, OperationTable, bucket_config_delete, metadata_listing, register,
+};
 use crate::server::ssec_transport::{carries_ssec_headers, is_secure_transport, report_plaintext_ssec, require_tls};
 use crate::shared_types::{NativeTlsTransport, RemoteAddr};
 use crate::storage_api::server::http::request_context::RequestContext;
@@ -151,6 +153,8 @@ pub(crate) enum GatewayAssemblyError {
     AdminDialect(Vec<rustfs_gateway_core::dialect::DialectError>),
     #[error("the metadata listing dialect refused its assembly: {0:?}")]
     MetadataListingDialect(Vec<rustfs_gateway_core::dialect::DialectError>),
+    #[error("the bucket configuration delete dialect refused its assembly: {0:?}")]
+    BucketConfigurationDeleteDialect(Vec<rustfs_gateway_core::dialect::DialectError>),
     #[error("RUSTFS_KEYSTONE_ENABLE configuration is invalid: {0}")]
     KeystoneConfig(rustfs_keystone::KeystoneError),
     #[error("RUSTFS_KEYSTONE_ENABLE requires an initialized Keystone provider before the gateway stack is assembled")]
@@ -249,11 +253,15 @@ impl GatewayStack {
         authorizer: impl Authorizer,
     ) -> Result<Self, GatewayAssemblyError> {
         let listings = metadata_listing::dialect().map_err(GatewayAssemblyError::MetadataListingDialect)?;
+        let config_deletes = bucket_config_delete::dialect().map_err(GatewayAssemblyError::BucketConfigurationDeleteDialect)?;
         let builder = Self::configured_builder(&assembly, iam, root, authorizer, std::convert::identity)?
             .answer_nul_torrent_keys_as_missing()
-            .dialect(&listings);
+            .dialect(&listings)
+            .dialect(&config_deletes);
         let backend = Arc::new(GatewayBackend::new(Arc::clone(&assembly.server_ctx)));
-        let builder = metadata_listing::register(register(OPERATIONS, builder, &backend), &assembly.server_ctx);
+        let builder = register(OPERATIONS, builder, &backend);
+        let builder = bucket_config_delete::register(builder, &backend);
+        let builder = metadata_listing::register(builder, &assembly.server_ctx);
         let service = builder.build().map_err(GatewayAssemblyError::Service)?;
         Ok(Self {
             service,
