@@ -2384,6 +2384,11 @@ impl DefaultObjectUsecase {
         validate_new_object_key(&key, "PUT")?;
         validate_table_catalog_object_mutation(&bucket, &key).await?;
         let extract_quota_check = self.check_bucket_quota(&bucket, QuotaOperation::PutObject, 0).await?;
+        // A zero-byte lookup does not enforce the legacy snapshot limit itself.
+        // Durable overwrites still require the authoritative net-delta check.
+        if let Some(quota_check) = extract_quota_check.as_ref() {
+            ensure_extract_member_within_quota(quota_check, 0, 0)?;
+        }
         match get_concurrency_manager()
             .admit_put_object(size)
             .await
@@ -2678,26 +2683,6 @@ impl DefaultObjectUsecase {
                     })
             );
             extract_try!(validate_extract_expanded_pax_metadata_total(total_expanded_pax_metadata,));
-            if let Some(quota_check) = extract_quota_check.as_ref() {
-                let member_quota_growth = extract_entry_quota_growth(
-                    if is_dir { ExtractEntryKind::Directory } else { entry_kind },
-                    entry_size,
-                );
-                let next_legacy_quota_growth = extract_try!(legacy_quota_growth.checked_add(member_quota_growth).ok_or_else(
-                    || {
-                        S3Error::with_message(
-                            S3ErrorCode::InvalidArgument,
-                            "Archive quota growth overflowed while processing entries",
-                        )
-                    }
-                ));
-                extract_try!(ensure_extract_member_within_quota(
-                    quota_check,
-                    member_quota_growth,
-                    next_legacy_quota_growth,
-                ));
-                legacy_quota_growth = next_legacy_quota_growth;
-            }
             // POST authorization reads the form projection, so PAX overrides
             // must describe the same stored member in both authorization views.
             for (name, value) in &pax_authorization.headers {
@@ -2754,6 +2739,26 @@ impl DefaultObjectUsecase {
                 authorized_extract_member_mod_time(&mut auth_req, iam_requirements.replication, archive_entry_mod_time,).await
             ) {
                 opts.mod_time = Some(mod_time);
+            }
+            if let Some(quota_check) = extract_quota_check.as_ref() {
+                let member_quota_growth = extract_entry_quota_growth(
+                    if is_dir { ExtractEntryKind::Directory } else { entry_kind },
+                    entry_size,
+                );
+                let next_legacy_quota_growth = extract_try!(legacy_quota_growth.checked_add(member_quota_growth).ok_or_else(
+                    || {
+                        S3Error::with_message(
+                            S3ErrorCode::InvalidArgument,
+                            "Archive quota growth overflowed while processing entries",
+                        )
+                    }
+                ));
+                extract_try!(ensure_extract_member_within_quota(
+                    quota_check,
+                    member_quota_growth,
+                    next_legacy_quota_growth,
+                ));
+                legacy_quota_growth = next_legacy_quota_growth;
             }
             let table_data_plane_publication_guards = retained_table_data_plane_publication_guards(&auth_req);
             drop(auth_req);

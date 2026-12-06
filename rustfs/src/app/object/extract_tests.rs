@@ -2778,6 +2778,20 @@ fn extract_member_quota_rejects_oversize_members_for_durable_and_legacy_quotas()
     assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
     assert!(ensure_extract_member_within_quota(&legacy, 1, 1).is_ok());
 
+    let legacy_over_quota = QuotaCheckResult {
+        current_usage: Some(6),
+        remaining: Some(0),
+        ..legacy
+    };
+    let error = ensure_extract_member_within_quota(&legacy_over_quota, 0, 0)
+        .expect_err("an over-quota legacy bucket must reject the archive before reading it");
+    assert_eq!(error.code(), &S3ErrorCode::InvalidRequest);
+    let durable_over_quota = QuotaCheckResult {
+        uses_durable_reservations: true,
+        ..legacy_over_quota
+    };
+    assert!(ensure_extract_member_within_quota(&durable_over_quota, 0, 0).is_ok());
+
     let maxed = QuotaCheckResult {
         current_usage: Some(u64::MAX),
         quota_limit: Some(u64::MAX),
