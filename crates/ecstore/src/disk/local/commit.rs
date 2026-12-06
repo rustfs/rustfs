@@ -1026,7 +1026,7 @@ impl LocalDisk {
                 }
                 let has_old_data_dir = xlmeta.find_unshared_data_dir_for_version(Some(version_id));
                 let rollback_data_dir = has_old_data_dir.or_else(|| {
-                    if old_destination_file.is_some() && xlmeta.find_version(Some(version_id)).is_ok() {
+                    if old_destination_file.is_some() && xlmeta.has_decodable_version(Some(version_id)) {
                         Some(inline_metadata_rollback_dir(version_id, &xlmeta))
                     } else {
                         None
@@ -1540,7 +1540,7 @@ impl LocalDisk {
                     );
                     let has_old_data_dir = xlmeta.find_unshared_data_dir_for_version(Some(version_id));
                     let rollback_data_dir = has_old_data_dir.or_else(|| {
-                        if !destination_was_absent && xlmeta.find_version(Some(version_id)).is_ok() {
+                        if !destination_was_absent && xlmeta.has_decodable_version(Some(version_id)) {
                             Some(inline_metadata_rollback_dir(version_id, &xlmeta))
                         } else {
                             None
@@ -1868,7 +1868,7 @@ impl LocalDisk {
                 condition.has_parent().then_some(condition.attempt_id)
             } else {
                 has_old_data_dir.or_else(|| {
-                    if has_dst_buf.is_some() && xlmeta.find_version(Some(version_id)).is_ok() {
+                    if has_dst_buf.is_some() && xlmeta.has_decodable_version(Some(version_id)) {
                         Some(inline_metadata_rollback_dir(version_id, &xlmeta))
                     } else {
                         None
@@ -2451,7 +2451,7 @@ impl LocalDisk {
                     None
                 } else {
                     old_data_dir.or_else(|| {
-                        if has_dst_buf.is_some() && xlmeta.find_version(Some(version_id)).is_ok() {
+                        if has_dst_buf.is_some() && xlmeta.has_decodable_version(Some(version_id)) {
                             Some(inline_metadata_rollback_dir(version_id, &xlmeta))
                         } else {
                             None

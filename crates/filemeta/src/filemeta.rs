@@ -364,15 +364,25 @@ impl FileMeta {
 
     // Find version
     pub fn find_version(&self, vid: Option<Uuid>) -> Result<(usize, FileMetaVersion)> {
-        let vid = vid.unwrap_or_default();
-        for (i, fver) in self.versions.iter().enumerate() {
-            if fver.header.version_id == Some(vid) {
-                let version = self.get_idx(i)?;
-                return Ok((i, version));
-            }
-        }
+        let index = self.find_version_index(vid).ok_or(Error::FileVersionNotFound)?;
+        Ok((index, self.get_idx(index)?))
+    }
 
-        Err(Error::FileVersionNotFound)
+    /// Checks whether the first matching version body can be decoded.
+    pub fn has_decodable_version(&self, vid: Option<Uuid>) -> bool {
+        self.find_version_index(vid).is_some_and(|index| {
+            let version = &self.versions[index];
+            (version.header.version_type == VersionType::Object
+                && FileMetaVersion::inspect_v2_object_slice(&version.meta).is_ok())
+                || version.parse_version_meta().is_ok()
+        })
+    }
+
+    fn find_version_index(&self, vid: Option<Uuid>) -> Option<usize> {
+        let vid = vid.unwrap_or_default();
+        self.versions
+            .iter()
+            .position(|version| version.header.version_id == Some(vid))
     }
 
     pub fn update_object_version(&mut self, fi: FileInfo) -> Result<()> {
@@ -2131,6 +2141,28 @@ mod test {
             &transitioned.marshal_msg().expect("marshal free + live object")
         ));
         assert!(FileMeta::bytes_count_toward_listing_limit(b"corrupt-xl-meta"));
+    }
+
+    #[test]
+    fn has_decodable_version_requires_a_readable_matching_body() {
+        let time = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("valid test timestamp");
+        let mut meta = FileMeta::new();
+        let id = Uuid::from_u128(1);
+        let marker = Uuid::from_u128(2);
+        meta.add_version_filemata(version_for_ordering(VersionType::Object, id, time, 1))
+            .expect("add live version");
+        meta.add_version_filemata(version_for_ordering(VersionType::Delete, marker, time, 2))
+            .expect("add delete marker");
+
+        assert!(meta.has_decodable_version(Some(id)));
+        assert!(meta.has_decodable_version(Some(marker)));
+        assert!(!meta.has_decodable_version(Some(Uuid::from_u128(3))));
+        assert!(!meta.has_decodable_version(None));
+
+        let (index, _) = meta.find_version(Some(id)).expect("find original live version");
+        meta.versions[index].meta = vec![0xc1];
+        assert!(!meta.has_decodable_version(Some(id)));
+        assert!(meta.has_decodable_version(Some(marker)));
     }
 
     #[test]
