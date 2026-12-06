@@ -117,6 +117,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         | ops::get_v4_heal_mrf_cluster_responsibilities::NAME
         | ops::get_v4_heal_mrf_cluster_responsibilities_by_node_id_by_id::NAME
         | ops::post_v4_heal_mrf_cluster_responsibilities_actions::NAME => (AdminAction::HealAdminAction, ResourceShape::Service),
+        ops::get_v3_version_check::NAME => (AdminAction::ServerInfoAdminAction, ResourceShape::Service),
         ops::get_v3_pools_maintenance_status::NAME => match request.action {
             "admin:ServerInfo" => (AdminAction::ServerInfoAdminAction, ResourceShape::Service),
             "admin:Decommission" => (AdminAction::DecommissionAdminAction, ResourceShape::Service),
@@ -219,6 +220,11 @@ mod tests {
     fn service_caller_and_unknown_permissions_stay_fail_closed() {
         for (operation, auth, expected) in [
             (
+                ops::get_v3_version_check::NAME,
+                ops::get_v3_version_check::AUTH,
+                AdminAction::ServerInfoAdminAction,
+            ),
+            (
                 ops::get_v4_heal_mrf_cluster::NAME,
                 ops::get_v4_heal_mrf_cluster::AUTH,
                 AdminAction::HealAdminAction,
@@ -292,7 +298,7 @@ mod tests {
                     bucket: None,
                 }
             );
-            req.action = "admin:ServerInfo";
+            req.action = "admin:ListUsers";
             assert_eq!(permission(&req).unwrap_err().code(), &S3ErrorCode::AccessDenied);
             req.action = auth.action;
             req.subject = Some(&Subject::Caller);

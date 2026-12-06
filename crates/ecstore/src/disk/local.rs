@@ -228,7 +228,7 @@ pub(crate) fn metadata_less_part_file(entry: &str) -> bool {
 
 /// Native multipart sidecars travel with their part during delete recovery.
 /// Callers must additionally require a regular file inside a bound data dir.
-fn delete_recovery_part_file(entry: &str) -> bool {
+pub(crate) fn delete_recovery_part_file(entry: &str) -> bool {
     entry == multipart_source_state::RETIREMENT_ANCHOR
         || metadata_less_part_file(entry)
         || entry.strip_suffix(".meta").is_some_and(metadata_less_part_file)
@@ -8484,7 +8484,7 @@ pub struct LocalDisk {
     publication_root: os::PublicationRoot,
     publication_history: Option<os::NativePublicationRegistration>,
     delete_reserve: Arc<delete_reserve::DeleteReserve>,
-    multipart_proof_authority: OnceLock<crate::disk::multipart_source::ProofVerificationContext>,
+    multipart_proof_authority: parking_lot::RwLock<Option<crate::disk::multipart_source::ProofVerificationContext>>,
     missing_abort_fences: Arc<multipart_source_state::MissingAbortFenceSet>,
     pub(crate) usage_watch_binding: Arc<super::usage_watch::DiskUsageWatchBinding>,
     multipart_index: Arc<multipart_index::IndexOwner>,
@@ -8942,8 +8942,8 @@ impl LocalDisk {
         &self,
     ) -> crate::disk::multipart_source::ProofVerificationContext {
         self.multipart_proof_authority
-            .get()
-            .cloned()
+            .read()
+            .clone()
             .unwrap_or(crate::disk::multipart_source::ProofVerificationContext::RpcOnly)
     }
 
@@ -8961,7 +8961,7 @@ impl LocalDisk {
         &self,
         authority: &crate::disk::multipart_source::ProofVerificationContext,
     ) -> Result<()> {
-        if let Some(stored) = self.multipart_proof_authority.get() {
+        if let Some(stored) = self.multipart_proof_authority.read().as_ref() {
             return if stored.same_authority(authority) {
                 Ok(())
             } else {
@@ -8969,10 +8969,24 @@ impl LocalDisk {
             };
         }
         authority.validate_endpoint(&self.current_endpoint())?;
-        let stored = self.multipart_proof_authority.get_or_init(|| authority.clone());
-        if !stored.same_authority(authority) {
-            return Err(DiskError::ConditionalDeleteConflict);
+        let mut guard = self.multipart_proof_authority.write();
+        if let Some(stored) = guard.as_ref() {
+            return if stored.same_authority(authority) {
+                Ok(())
+            } else {
+                Err(DiskError::ConditionalDeleteConflict)
+            };
         }
+        *guard = Some(authority.clone());
+        Ok(())
+    }
+
+    pub(crate) fn replace_multipart_proof_authority(
+        &self,
+        authority: &crate::disk::multipart_source::ProofVerificationContext,
+    ) -> Result<()> {
+        authority.validate_endpoint(&self.current_endpoint())?;
+        *self.multipart_proof_authority.write() = Some(authority.clone());
         Ok(())
     }
 
@@ -9286,7 +9300,7 @@ impl LocalDisk {
             root: root.clone(),
             publication_root,
             publication_history,
-            multipart_proof_authority: OnceLock::new(),
+            multipart_proof_authority: parking_lot::RwLock::new(None),
             missing_abort_fences: Arc::new(multipart_source_state::MissingAbortFenceSet::default()),
             usage_watch_binding: Arc::new(super::usage_watch::DiskUsageWatchBinding::default()),
             io_root: io_root.clone(),

@@ -309,9 +309,21 @@ pub async fn init_bucket_metadata_sys(api: Arc<ECStore>, buckets: Vec<String>) {
 
     let sys = Arc::new(RwLock::new(sys));
 
-    instance_ctx.init_bucket_metadata_sys_with_store_cell(sys.clone(), store_cell);
+    instance_ctx.init_bucket_metadata_sys_with_store_cell(sys, store_cell);
 
     if is_dist_erasure {
+        ensure_refresh_buckets_metadata_loop_started(&instance_ctx);
+    }
+}
+
+/// Start the distributed bucket-metadata refresh loop for `instance_ctx` if it
+/// has not already been spawned. Used both at `DistErasure` boot and when a
+/// single-node deployment transitions to `DistErasure` via live hot-reload.
+pub(crate) fn ensure_refresh_buckets_metadata_loop_started(instance_ctx: &crate::runtime::instance::InstanceContext) {
+    let Some(sys) = instance_ctx.bucket_metadata_sys() else {
+        return;
+    };
+    if instance_ctx.claim_bucket_metadata_refresh_loop() {
         start_refresh_buckets_metadata_loop(sys);
     }
 }
