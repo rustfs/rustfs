@@ -693,7 +693,7 @@ impl SetDisks {
         let mut new_disk = vec![None; disks.len()];
 
         for (i, &t) in mod_times.iter().enumerate() {
-            if file_info_is_valid_for_metadata(&parts_metadata[i]) && mod_time == t {
+            if mod_time == t && file_info_is_valid_for_metadata(&parts_metadata[i]) {
                 new_disk[i].clone_from(&disks[i]);
             }
         }
@@ -852,12 +852,13 @@ impl SetDisks {
         let (online_disks, mod_time, etag) = Self::list_online_disks(disks, parts_metadata, errs, read_quorum);
         let (fi, copies) = Self::find_file_info_in_quorum_counted(parts_metadata, &mod_time, &etag, read_quorum)?;
         if !fi.deleted && !fi.is_remote() && fi.size > 0 && copies < fi.erasure.data_blocks {
-            // The shortcut counts byte-identical copies only; count every copy
-            // of the content identity before refusing the version.
+            // The shortcut counts byte-identical copies only. Check whether
+            // the content identity has enough copies to decode.
             let identity = Self::file_info_quorum_hash(&fi);
             let copies = parts_metadata
                 .iter()
                 .filter(|meta| file_info_is_valid_for_metadata(meta) && Self::file_info_quorum_hash(meta) == identity)
+                .take(fi.erasure.data_blocks)
                 .count();
             if copies < fi.erasure.data_blocks {
                 return Err(DiskError::ErasureReadQuorum);
