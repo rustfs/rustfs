@@ -560,6 +560,7 @@ struct StoreState {
     /// / `x-minio-source-etag` replication headers are ignored and every
     /// stored object reports the ETag computed from the bytes it received.
     ignore_source_etags: bool,
+    drop_replica_source_version_marker: bool,
     /// Models Wasabi (rustfs/backlog#2340): a version-addressed DELETE of a
     /// version id the target never had answers 404 `NoSuchVersion` instead of
     /// the idempotent 204 RustFS/MinIO give.
@@ -1075,6 +1076,10 @@ impl FakeS3Target {
     /// unencrypted objects. The default adopts the source ETag (RustFS/MinIO).
     pub fn ignore_source_etags(&self, enabled: bool) {
         lock(&self.backend.store).ignore_source_etags = enabled;
+    }
+
+    pub fn drop_replica_source_version_marker(&self) {
+        lock(&self.backend.store).drop_replica_source_version_marker = true;
     }
 
     pub fn assign_own_multipart_version_ids(&self, enabled: bool) {
