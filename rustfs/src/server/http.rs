@@ -338,6 +338,8 @@ impl RpcSignatureVerified {
 #[derive(Clone)]
 struct RpcRequestPathService<S> {
     inner: S,
+    #[cfg(test)]
+    test_topology_fingerprint: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -432,7 +434,19 @@ fn grpc_telemetry_status(headers: &HeaderMap) -> Option<TelemetryTraceStatus> {
 
 impl<S> RpcRequestPathService<S> {
     fn new(inner: S) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            #[cfg(test)]
+            test_topology_fingerprint: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_test_topology_fingerprint(inner: S, topology_fingerprint: impl Into<String>) -> Self {
+        Self {
+            inner,
+            test_topology_fingerprint: Some(topology_fingerprint.into()),
+        }
     }
 }
 
@@ -482,6 +496,8 @@ where
         req.extensions_mut().insert(signature_verified.clone());
         let msgpack_manifest_capability_requested = storage::tonic_msgpack_manifest_capability_requested(req.headers());
         let challenge = tonic_boot_epoch_challenge(req.headers()).ok().flatten();
+        #[cfg(test)]
+        let test_topology_fingerprint = self.test_topology_fingerprint.clone();
         let future = self.inner.call(req);
         Box::pin(async move {
             let mut response = storage::with_remote_background_io(resource_context, async move {
@@ -502,7 +518,22 @@ where
                     .verified_audience()
                     .or_else(|| storage::try_current_local_node_name().and_then(|node| normalize_tonic_rpc_audience(&node).ok()))
                     .and_then(|audience| {
-                        storage::tonic_boot_epoch_response_headers_with_msgpack_capability(
+                        #[cfg(test)]
+                        if let Some(topology_fingerprint) = test_topology_fingerprint.as_deref() {
+                            return storage::tonic_boot_epoch_response_headers_with_capabilities(
+                                &audience,
+                                challenge,
+                                msgpack_manifest_capability_requested,
+                                Some(storage::CapabilityBitsetAdvertisement {
+                                    bitset_version: storage::RPC_CAPABILITY_BITSET_VERSION_V1,
+                                    supported_reader_bits: storage::FleetCapabilityRuntime::local_supported_reader_bits(),
+                                    active_writer_bits: storage::fleet_capability_runtime().load(),
+                                    topology_fingerprint,
+                                }),
+                            )
+                            .ok();
+                        }
+                        storage::tonic_boot_epoch_response_headers_with_local_fleet_capabilities(
                             &audience,
                             challenge,
                             msgpack_manifest_capability_requested,
@@ -10037,6 +10068,8 @@ mod tests {
                 "x-rustfs-rpc-replay-cache-capability-proof",
                 "x-rustfs-rpc-msgpack-manifest-capability",
                 "x-rustfs-rpc-msgpack-manifest-capability-proof",
+                storage::RPC_CAPABILITY_BITSET_HEADER,
+                storage::RPC_CAPABILITY_BITSET_PROOF_HEADER,
             ] {
                 assert!(
                     !response.headers().contains_key(name),
@@ -10044,6 +10077,72 @@ mod tests {
                 );
             }
         }
+
+        // Verify that a configured fleet topology emits a verifiable capability bitset proof
+        // only after request HMAC verification and leaves active_writer_bits at 0 in PR 1.
+        let topology_fingerprint = "rpc-http-test-topology-sha256";
+        let capability_node = InterceptedService::new(NodeServiceServer::new(make_server()), check_auth);
+        let mut capability_service =
+            RpcRequestPathService::with_test_topology_fingerprint(Routes::new(capability_node).prepare(), topology_fingerprint);
+        let signed_ping = storage::gen_tonic_signature_headers(audience, "node_service.NodeService", "Ping", None)
+            .expect("signed ping headers");
+        let cap_challenge = uuid::Uuid::new_v4();
+        let mut verified_req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri(format!("http://{audience}{ping}"))
+            .header("content-type", "application/grpc")
+            .header("x-rustfs-rpc-boot-epoch-challenge", cap_challenge.to_string())
+            .body(Empty::<Bytes>::new())
+            .expect("verified capability request");
+        verified_req.headers_mut().extend(signed_ping);
+        let verified_resp = capability_service
+            .call(verified_req)
+            .await
+            .expect("verified capability response");
+        let observed = storage::verify_tonic_peer_capability_bitset_response(
+            audience,
+            cap_challenge,
+            topology_fingerprint,
+            verified_resp.headers(),
+        )
+        .expect("verified RPC response must carry a valid capability bitset proof");
+        assert_eq!(
+            observed,
+            storage::PeerCapabilityBitsetObservation::Supported(storage::AuthenticatedPeerCapabilityBitset {
+                boot_epoch: current_epoch,
+                bitset_version: storage::RPC_CAPABILITY_BITSET_VERSION_V1,
+                supported_reader_bits: storage::FleetCapabilityRuntime::local_supported_reader_bits(),
+                active_writer_bits: storage::CapabilityBits::EMPTY,
+            })
+        );
+        assert!(
+            storage::verify_tonic_peer_capability_bitset_response(
+                audience,
+                cap_challenge,
+                "mismatched-topology-sha256",
+                verified_resp.headers(),
+            )
+            .is_err(),
+            "capability bitset proof must reject mismatched topology fingerprint"
+        );
+
+        let unverified_req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri(format!("http://{audience}{ping}"))
+            .header("content-type", "application/grpc")
+            .header("x-rustfs-rpc-boot-epoch-challenge", uuid::Uuid::new_v4().to_string())
+            .body(Empty::<Bytes>::new())
+            .expect("unverified capability request");
+        let unverified_resp = capability_service
+            .call(unverified_req)
+            .await
+            .expect("unverified capability response");
+        assert!(!unverified_resp.headers().contains_key(storage::RPC_CAPABILITY_BITSET_HEADER));
+        assert!(
+            !unverified_resp
+                .headers()
+                .contains_key(storage::RPC_CAPABILITY_BITSET_PROOF_HEADER)
+        );
 
         // Verify that a post-HMAC ResourceExhausted rejection from background admission still
         // raises `RpcSignatureVerified` so the peer does not falsely revoke capabilities.
