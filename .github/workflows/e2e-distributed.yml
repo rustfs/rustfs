@@ -65,7 +65,8 @@ jobs:
               python3 - "$result" "$fixture" <<'PY_CHECK'
           import sys
           import xml.etree.ElementTree as ET
-          cases = list(ET.parse(sys.argv[1]).iter('testcase'))
+          cases = [case for case in ET.parse(sys.argv[1]).iter('testcase')
+                   if not case.get('classname', '').startswith('@setup-script:')]
           assert len(cases) == 1 and cases[0].get('name') == sys.argv[2]
           PY_CHECK
             done
