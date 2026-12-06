@@ -375,7 +375,9 @@ fn is_recoverable_io_error(error: &std::io::Error) -> bool {
     }
     // A peer restart can cancel an RPC after a partial repair. Replay it within
     // the existing heal retry budget; task cancellation remains terminal.
-    if DiskError::io_error_is_rpc_cancelled(error) {
+    if DiskError::io_error_is_rpc_cancelled(error) || DiskError::io_error_is_replay_capability_changed(error) {
+        // A cancelled RPC, or the local replay-capability interlock after a peer
+        // restart, did not apply a mutation. Replay it inside the existing budget.
         return true;
     }
     let status = error.get_ref().and_then(|source| {
@@ -732,6 +734,29 @@ mod tests {
             }
         }
         assert!(!Error::Io(std::io::Error::other("h2 protocol error: http2 error")).is_recoverable_heal());
+    }
+
+    #[test]
+    fn replay_capability_change_is_retryable_and_other_auth_failures_are_not() {
+        let changed = tonic::Status::unauthenticated("RPC peer replay capability changed");
+        for error in [
+            Error::Disk(DiskError::from(changed.clone())),
+            Error::Storage(EcstoreError::from(DiskError::from(changed.clone()))),
+            Error::Io(std::io::Error::from(DiskError::from(changed))),
+        ] {
+            assert!(
+                error.is_recoverable_heal(),
+                "a revoked replay capability must be retried after the peer restarts: {error:?}"
+            );
+        }
+        let rejected = tonic::Status::unauthenticated("application rejected the credential");
+        for error in [
+            Error::Disk(DiskError::from(rejected.clone())),
+            Error::Storage(EcstoreError::from(DiskError::from(rejected.clone()))),
+            Error::Io(std::io::Error::from(DiskError::from(rejected))),
+        ] {
+            assert!(!error.is_recoverable_heal(), "application auth failures stay terminal: {error:?}");
+        }
     }
 
     #[tokio::test]

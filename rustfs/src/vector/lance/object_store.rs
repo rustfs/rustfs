@@ -239,15 +239,27 @@ impl ManagedObjectStore {
         bind_data_identity(&self.data_references, Path::from(reference.key.as_str()), metadata)
     }
 
+    pub(super) fn bind_cached_data_reference(
+        &self,
+        key: &str,
+        metadata: TableCatalogObjectMetadata,
+    ) -> Result<(), LanceManifestError> {
+        self.access.check(key, ManagedObjectOperation::Head)?;
+        bind_data_identity(&self.data_references, Path::from(key), metadata)
+    }
+
+    pub(super) fn bound_data_metadata(&self, key: &CatalogObjectKey) -> Result<TableCatalogObjectMetadata, LanceManifestError> {
+        self.data_reference(&Path::from(key.as_str()))?
+            .ok_or(LanceManifestError::ReferenceMismatch {
+                reason: "object reference is unbound",
+            })
+    }
+
     pub(super) fn bound_data_identity(
         &self,
         key: &CatalogObjectKey,
     ) -> Result<crate::table_catalog::CatalogManagedObjectIdentity, LanceManifestError> {
-        let metadata = self
-            .data_reference(&Path::from(key.as_str()))?
-            .ok_or(LanceManifestError::ReferenceMismatch {
-                reason: "object reference is unbound",
-            })?;
+        let metadata = self.bound_data_metadata(key)?;
         let revision = require_revision(metadata.body_revision)?;
         Ok(crate::table_catalog::CatalogManagedObjectIdentity::try_new(
             key.clone(),
@@ -300,16 +312,31 @@ impl ManagedObjectStore {
         expected: TableCatalogObjectMetadata,
     ) -> object_store_lance::Result<GetResult> {
         let key = CatalogObjectKey::try_new(location.to_string()).map_err(|source| object_error(source.into()))?;
-        self.access
-            .check(key.as_str(), ManagedObjectOperation::Head)
-            .map_err(|source| object_error(source.into()))?;
-        let actual = self.head_owned(&key).await.map_err(object_error)?;
-        if actual.body_revision != expected.body_revision || actual.size != expected.size || actual.etag != expected.etag {
-            return Err(object_error(LanceManifestError::ReferenceMismatch {
-                reason: "Dataset object differs from its bound identity",
-            }));
-        }
-        let revision = require_revision(expected.body_revision).map_err(object_error)?;
+        let range = options
+            .range
+            .as_ref()
+            .map_or(Ok(0..expected.size), |range| range.as_range(expected.size));
+        let has_body = range.as_ref().is_ok_and(|range| !range.is_empty());
+        let conditional = options.if_match.is_some()
+            || options.if_none_match.is_some()
+            || options.if_modified_since.is_some()
+            || options.if_unmodified_since.is_some();
+        // Empty and conditional responses can finish before a revision-bound range read checks the object.
+        let actual = if options.head || !has_body || conditional || expected.etag.is_none() {
+            self.access
+                .check(key.as_str(), ManagedObjectOperation::Head)
+                .map_err(|source| object_error(source.into()))?;
+            let actual = self.head_owned(&key).await.map_err(object_error)?;
+            if actual.body_revision != expected.body_revision || actual.size != expected.size || actual.etag != expected.etag {
+                return Err(object_error(LanceManifestError::ReferenceMismatch {
+                    reason: "Dataset object differs from its bound identity",
+                }));
+            }
+            actual
+        } else {
+            expected
+        };
+        let revision = require_revision(actual.body_revision).map_err(object_error)?;
         let meta = object_meta(location, &actual).map_err(object_error)?;
         options.check_preconditions(&meta)?;
         if options
@@ -322,21 +349,15 @@ impl ManagedObjectStore {
                 source: "Dataset body revision differs".into(),
             });
         }
-        let range = options
-            .range
-            .as_ref()
-            .map(|range| range.as_range(meta.size))
-            .transpose()
-            .map_err(|source| object_store_lance::Error::Generic {
-                store: "RustFS managed Lance objects",
-                source: Box::new(source),
-            })?
-            .unwrap_or(0..meta.size);
+        let range = range.map_err(|source| object_store_lance::Error::Generic {
+            store: "RustFS managed Lance objects",
+            source: Box::new(source),
+        })?;
         let stream_end = if options.head { range.start } else { range.end };
         let objects = self.objects.clone();
         let access = self.access.clone();
         let permits = self.read_permits.clone();
-        let expected_etag = expected.etag;
+        let expected_etag = actual.etag;
         let control = self.control.get().cloned();
         let io_owner = match &control {
             Some(control) => Some(Arc::new(control.acquire_io().await.map_err(|error| object_error(error.into()))?)),
@@ -408,6 +429,16 @@ impl ManagedObjectStore {
     pub(super) fn bind_reference(&self, reference: &CatalogMetadataRef) -> Result<(), LanceManifestError> {
         self.access
             .check(reference.object_key().as_str(), ManagedObjectOperation::Get)?;
+        if !reference
+            .object_key()
+            .as_str()
+            .strip_prefix(self.access.allowed_prefix())
+            .is_some_and(|relative| relative.starts_with("_versions/"))
+        {
+            return Err(LanceManifestError::ReferenceMismatch {
+                reason: "manifest reference is outside the Dataset versions directory",
+            });
+        }
         require_revision(reference.body_revision().map(|revision| revision.as_uuid()))?;
         self.check_length(reference.content_length())?;
         let path = Path::from(reference.object_key().as_str());
@@ -906,7 +937,11 @@ impl ObjectStore for ManagedObjectStore {
         if let Some(reference) = self.data_reference(location).map_err(object_error)? {
             let result = self.get_data(location, options, reference).await?;
             let length = result.range.end - result.range.start;
-            let Some(control) = self.control.get().filter(|_| length > DATA_READ_CHUNK_BYTES) else {
+            let Some(control) = self
+                .control
+                .get()
+                .filter(|_| operation != ManagedObjectOperation::Head && length > DATA_READ_CHUNK_BYTES)
+            else {
                 return Ok(result);
             };
             let reservation = control.reserve_memory(length).map_err(|error| object_error(error.into()))?;
@@ -1012,6 +1047,7 @@ impl ObjectStore for ManagedObjectStore {
 #[derive(Debug)]
 pub(super) struct ManagedStoreProvider {
     pub store: Arc<ManagedObjectStore>,
+    pub encryption_descriptor_sha256: String,
 }
 
 #[async_trait]
@@ -1039,10 +1075,11 @@ impl ObjectStoreProvider for ManagedStoreProvider {
             return Err(lance_core::Error::invalid_input("URL differs from the bound Vector bucket"));
         }
         Ok(format!(
-            "rustfs-vector${}${}${}",
+            "rustfs-vector${}${}${}${}",
             access.bucket().storage_bucket_id().as_str(),
             access.bucket().incarnation().as_uuid(),
-            access.table_id().as_str()
+            access.table_id().as_str(),
+            self.encryption_descriptor_sha256
         ))
     }
 }
@@ -1083,26 +1120,64 @@ fn owned_join_error(source: tokio::task::JoinError) -> LanceManifestError {
     }
 }
 
+fn data_metadata_reference(
+    key: CatalogObjectKey,
+    size: u64,
+    revision: uuid::Uuid,
+    etag: Option<String>,
+) -> Result<CatalogMetadataRef, LanceManifestError> {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(b"rustfs.vector.data-metadata-identity.v1\0");
+    digest.update(key.as_str().as_bytes());
+    digest.update([0]);
+    digest.update(size.to_be_bytes());
+    digest.update(revision.as_bytes());
+    if let Some(etag) = &etag {
+        digest.update([1]);
+        digest.update(etag.as_bytes());
+    } else {
+        digest.update([0]);
+    }
+    Ok(CatalogMetadataRef::try_from_identity(
+        key,
+        size,
+        crate::table_catalog::CatalogContentSha256::from_bytes(digest.finalize().into()),
+        crate::table_catalog::CatalogBodyRevision::try_new(revision)?,
+        etag,
+    )?)
+}
+
 impl ManagedObjectStore {
-    pub(super) async fn exact_data_reference(&self, key: &CatalogObjectKey) -> Result<CatalogMetadataRef, LanceManifestError> {
+    /// Data-file evidence binds physical object metadata. Manifest references carry a digest of the bytes.
+    pub(super) fn gc_data_reference(&self, key: &CatalogObjectKey) -> Result<CatalogMetadataRef, LanceManifestError> {
+        let metadata = self.bound_data_metadata(key)?;
+        let revision = require_revision(metadata.body_revision)?;
+        data_metadata_reference(key.clone(), metadata.size, revision, metadata.etag)
+    }
+
+    /// The SDK fault receipt records the digest of the uploaded bytes before publication.
+    #[cfg(test)]
+    pub(super) async fn sdk_receipt_data_reference(
+        &self,
+        key: &CatalogObjectKey,
+    ) -> Result<CatalogMetadataRef, LanceManifestError> {
         use futures::TryStreamExt;
         use sha2::{Digest, Sha256};
-        let metadata = self
-            .data_reference(&Path::from(key.as_str()))?
-            .ok_or(LanceManifestError::ReferenceMismatch {
-                reason: "reference closure contains an unbound object",
-            })?;
-        let mut stream = self
+
+        self.access.check(key.as_str(), ManagedObjectOperation::Get)?;
+        let metadata = self.bound_data_metadata(key)?;
+        let mut chunks = self
             .get_data(&Path::from(key.as_str()), GetOptions::default(), metadata.clone())
             .await?
             .into_stream();
         let mut digest = Sha256::new();
-        let mut length = 0u64;
-        while let Some(bytes) = stream.try_next().await? {
+        let mut length = 0_u64;
+        while let Some(bytes) = chunks.try_next().await? {
             length = length
                 .checked_add(bytes.len() as u64)
                 .ok_or(LanceManifestError::ReferenceMismatch {
-                    reason: "reference byte count overflowed",
+                    reason: "SDK receipt byte count overflowed",
                 })?;
             digest.update(&bytes);
         }

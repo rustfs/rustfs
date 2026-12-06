@@ -556,6 +556,19 @@ pub(crate) async fn setup_local_scanner_store(pool_count: usize, drives_per_set:
     (temp_dir, store)
 }
 
+// The RPC entry point resolves a process-wide store. Serial worker tests share the resolver,
+// but each test owns its store and can drop the entire disk fixture.
+fn select_test_rpc_store(store: &Arc<ECStore>) {
+    static CURRENT: StdMutex<std::sync::Weak<ECStore>> = StdMutex::new(std::sync::Weak::new());
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| {
+        assert!(crate::storage_api::owner::ecstore_set_object_store_resolver(Arc::new(|| {
+            CURRENT.lock().unwrap().upgrade()
+        })));
+    });
+    *CURRENT.lock().unwrap() = Arc::downgrade(store);
+}
+
 #[tokio::test]
 async fn epoch_fenced_cache_save_uses_background_admission_on_every_disk() {
     #[derive(Clone)]
@@ -2011,6 +2024,7 @@ async fn scanner_item_object_lock_uses_cached_config() {
             .expect("temp dir metadata should be readable")
             .file_type(),
         lifecycle: None,
+        hourly_lifecycle: None,
         object_lock: Some(cached.clone()),
         replication: None,
         heal_scope: None,
@@ -5341,6 +5355,7 @@ async fn get_size_treats_missing_metadata_as_skip_file() {
         object_name: STORAGE_FORMAT_FILE.to_string(),
         file_type,
         lifecycle: None,
+        hourly_lifecycle: None,
         object_lock: None,
         replication: None,
         heal_scope: None,
@@ -5422,6 +5437,7 @@ async fn get_size_marks_corrupt_metadata_for_heal() {
         object_name: STORAGE_FORMAT_FILE.to_string(),
         file_type,
         lifecycle: None,
+        hourly_lifecycle: None,
         object_lock: None,
         replication: None,
         heal_scope: None,
@@ -5517,6 +5533,7 @@ async fn get_size_counts_delete_markers_separately_from_versions() {
         object_name: STORAGE_FORMAT_FILE.to_string(),
         file_type,
         lifecycle: None,
+        hourly_lifecycle: None,
         object_lock: None,
         replication: None,
         heal_scope: None,
@@ -6159,11 +6176,11 @@ fn namespace_scanner_walkers_multiply_local_disks_and_share_their_admission() {
     }
 }
 
-async fn run_full_cycle(store: &Arc<ECStore>, cycle: u64) -> ScannerCycleStatus {
+async fn run_full_cycle(store: &Arc<ECStore>, cycle: u64) -> (ScannerCycleResult, Option<DataUsageInfo>) {
     let ctx = CancellationToken::new();
     let budget = ScannerCycleBudget::new(&ctx, ScannerCycleBudgetConfig::default());
-    let (updates, _receiver) = mpsc::channel(8);
-    tokio::time::timeout(
+    let (updates, mut receiver) = mpsc::channel(8);
+    let result = tokio::time::timeout(
         Duration::from_secs(60),
         nsscanner_with_storage_status_scoped(
             store.as_ref(),
@@ -6190,8 +6207,12 @@ async fn run_full_cycle(store: &Arc<ECStore>, cycle: u64) -> ScannerCycleStatus 
     )
     .await
     .expect("cycle should finish within the test deadline")
-    .expect("cycle should succeed")
-    .status
+    .expect("cycle should succeed");
+    let mut snapshot = None;
+    while let Ok(update) = receiver.try_recv() {
+        snapshot = Some(update);
+    }
+    (result, snapshot)
 }
 
 #[tokio::test]
@@ -6219,7 +6240,7 @@ async fn walkers_per_disk_lets_one_disk_walk_two_buckets_concurrently() {
         let probe = install_coordinator_bucket_scan_probe(hold);
         let status = temp_env::async_with_vars([(ENV_SCANNER_WALKERS_PER_DISK, Some(factor))], async {
             crate::runtime_config::refresh_scanner_runtime_config_for_tests();
-            run_full_cycle(&store, cycle).await
+            run_full_cycle(&store, cycle).await.0.status
         })
         .await;
         crate::runtime_config::refresh_scanner_runtime_config_for_tests();

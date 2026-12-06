@@ -13,10 +13,13 @@ concurrency:
 jobs:
   catalog-fault:
     name: Native Catalog fault tests
-    # The library test worker includes Lance and the RustFS test dependencies;
-    # its workspace test artifacts exceed the hosted runner disk budget.
-    runs-on: sm-standard-4
-    timeout-minutes: 180
+    # GitHub-hosted VM: D07 owned_linux_block_devices.rs requires loop devices
+    # and mount namespaces (`unshare --mount`, `losetup`, `mount`), which ARC
+    # container pods (`sm-standard-4`) reject. Reclaiming preinstalled SDK space
+    # keeps the Lance/RustFS worker build within the VM disk budget, and 240m
+    # covers the 212m serial nextest slow-timeout envelope across 900s scenarios.
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
       NO_PROXY: 127.0.0.1,localhost,::1
@@ -24,6 +27,11 @@ jobs:
       HTTPS_PROXY: ""
       ALL_PROXY: ""
     steps:
+      - name: Reclaim hosted runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
       - name: Checkout repository
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
@@ -33,11 +41,13 @@ jobs:
         uses: ./.github/actions/setup
         with:
           rust-version: stable
-          cache-shared-key: ci-catalog-worker-selfhosted
+          cache-shared-key: ci-catalog-worker-hosted
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
           install-build-packaging-tools: 'false'
 
       - name: Validate worker provenance
+        env:
+          CATALOG_TEST_HOSTED_SUDO: '1'
         run: python3 scripts/test_e2e_catalog_worker.py
 
       - name: Build identified native worker
@@ -58,8 +68,17 @@ jobs:
         run: |
           env -u MAKEFLAGS -u MFLAGS -u GNUMAKEFLAGS -u MAKEFILES -u MAKEOVERRIDES -u BASH_ENV -u ENV make -j4 -f - <<'MAKE'
           .PHONY: catalog-fault
-          catalog-fault: ; rm -f target/nextest/e2e-distributed/junit.xml && cargo nextest list --locked -p e2e_test --features catalog-fault-worker --profile e2e-distributed -E 'test(distributed::catalog_fault_acceptance_test::)' --message-format json > target/catalog-fault-listing.json && python3 scripts/check_test_wiring.py --check-catalog-fault target/catalog-fault-listing.json && python3 scripts/e2e_catalog_worker.py run -- cargo nextest run --locked -p e2e_test --features catalog-fault-worker --profile e2e-distributed -E 'test(distributed::catalog_fault_acceptance_test::)' --test-threads 1 --retries 0 --no-tests fail && python3 scripts/check_test_wiring.py --check-catalog-fault target/catalog-fault-listing.json target/nextest/e2e-distributed/junit.xml
+          catalog-fault: ; rm -f target/nextest/e2e-distributed/junit.xml && cargo nextest list --locked -p e2e_test --features catalog-fault-worker --profile e2e-distributed -E 'test(distributed::catalog_fault_acceptance_test::)' --message-format json > target/catalog-fault-listing.json && python3 scripts/check_test_wiring.py --check-catalog-fault target/catalog-fault-listing.json && CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="python3 $(CURDIR)/scripts/e2e_catalog_worker.py ci-case --" python3 scripts/e2e_catalog_worker.py run -- cargo nextest run --locked -p e2e_test --features catalog-fault-worker --profile e2e-distributed -E 'test(distributed::catalog_fault_acceptance_test::)' --test-threads 1 --retries 0 --no-tests fail && python3 scripts/check_test_wiring.py --check-catalog-fault target/catalog-fault-listing.json target/nextest/e2e-distributed/junit.xml
           MAKE
+
+      - name: Return private device evidence to the runner
+        if: always()
+        env:
+          DEVICE_EVIDENCE: ${{ runner.temp }}/rustfs-catalog-fault/devices
+        run: |
+          if [[ -d "$DEVICE_EVIDENCE" ]]; then
+            sudo -n chown -Rh -- "$(id -u):$(id -g)" "$DEVICE_EVIDENCE"
+          fi
 
       - name: Upload Catalog fault evidence
         if: always()

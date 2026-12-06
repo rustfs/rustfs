@@ -247,7 +247,7 @@ async fn assert_coordinator_partial_progress(resume_mixed_plan: bool, fail_cycle
         ScannerCycleScheduling {
             requires_full_scan: true,
             service_cohort: None,
-            scope_fallback: None,
+            scope_retry: None,
         },
     )
     .await;
@@ -319,7 +319,7 @@ async fn assert_coordinator_partial_progress(resume_mixed_plan: bool, fail_cycle
                 ScannerCycleScheduling {
                     requires_full_scan: true,
                     service_cohort: None,
-                    scope_fallback: None,
+                    scope_retry: None,
                 },
             ),
         )
@@ -357,7 +357,7 @@ async fn assert_coordinator_partial_progress(resume_mixed_plan: bool, fail_cycle
             ScannerCycleScheduling {
                 requires_full_scan: true,
                 service_cohort: None,
-                scope_fallback: None,
+                scope_retry: None,
             },
         )
         .await;
@@ -433,7 +433,7 @@ async fn assert_coordinator_partial_progress(resume_mixed_plan: bool, fail_cycle
             ScannerCycleScheduling {
                 requires_full_scan: true,
                 service_cohort: None,
-                scope_fallback: None,
+                scope_retry: None,
             },
         )
         .with_subscriber(subscriber)
@@ -538,7 +538,7 @@ async fn assert_coordinator_partial_progress(resume_mixed_plan: bool, fail_cycle
             ScannerCycleScheduling {
                 requires_full_scan: true,
                 service_cohort: None,
-                scope_fallback: None,
+                scope_retry: None,
             },
         )
         .await;

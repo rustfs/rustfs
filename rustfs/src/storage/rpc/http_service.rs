@@ -314,55 +314,6 @@ macro_rules! log_internode_rpc_response_failure {
     }};
 }
 
-macro_rules! log_internode_put_file_stage_failure {
-    ($stage:expr, $query:expr, $err:expr) => {{
-        let err_ref: &(dyn std::error::Error + 'static) = $err;
-        let status = classify_put_file_stage_status($stage, err_ref);
-        if status == StatusCode::BAD_REQUEST {
-            tracing::debug!(
-                event = EVENT_RPC_REQUEST_FAILED,
-                component = LOG_COMPONENT_INTERNODE_RPC,
-                subsystem = LOG_SUBSYSTEM_FILE_TRANSFER,
-                operation = INTERNODE_OPERATION_PUT_FILE_STREAM,
-                result = "aborted_by_sender",
-                status_code = status.as_u16(),
-                rpc_path = PUT_FILE_STREAM_PATH,
-                method = %Method::PUT,
-                reason = "put_file_body_aborted",
-                stage = $stage,
-                disk = %$query.disk,
-                volume = %$query.volume,
-                path = %$query.path,
-                append = $query.append,
-                size = $query.size,
-                error = %err_ref,
-                "internode put_file stream aborted by sender"
-            );
-        } else {
-            error!(
-                event = EVENT_RPC_REQUEST_FAILED,
-                component = LOG_COMPONENT_INTERNODE_RPC,
-                subsystem = LOG_SUBSYSTEM_FILE_TRANSFER,
-                operation = INTERNODE_OPERATION_PUT_FILE_STREAM,
-                result = "failed",
-                status_code = status.as_u16(),
-                rpc_path = PUT_FILE_STREAM_PATH,
-                method = %Method::PUT,
-                reason = "put_file_stage_failed",
-                stage = $stage,
-                disk = %$query.disk,
-                volume = %$query.volume,
-                path = %$query.path,
-                append = $query.append,
-                size = $query.size,
-                error = %err_ref,
-                "internode rpc request failed"
-            );
-        }
-        status
-    }};
-}
-
 /// Answers the internode rpc paths itself and hands every other request to
 /// `inner`. Its own responses are built as [`Body`] and converted into the
 /// wrapped service's response body type, so both leave as one type.
@@ -2105,13 +2056,7 @@ where
         #[cfg(feature = "internode-transport")]
         let size_mismatch = size_mismatch || append_size.is_some_and(|size| size != copied);
         if size_mismatch {
-            return Err((
-                "verify_size",
-                Box::new(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    format!("body size mismatch: expected {} bytes, received {copied}", query.size),
-                )) as BoxError,
-            ));
+            return Err(("verify_size", Box::new(incomplete_put_file_body(query.size, copied)) as BoxError));
         }
         file.shutdown().await.map_err(|err| ("shutdown", Box::new(err) as BoxError))?;
         drop(file);
@@ -2135,14 +2080,17 @@ where
                         cleanup.downcast_ref::<DiskError>(),
                         Some(DiskError::FileNotFound | DiskError::VolumeNotFound)
                     ) {
-                        let _ = log_internode_put_file_stage_failure!("cleanup_staging", query, cleanup.as_ref());
+                        log_put_file_failure(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            PUT_FILE_AUTH_STREAM_PATH,
+                            "cleanup_staging",
+                            query,
+                            cleanup.as_ref(),
+                        );
                     }
                     return Err((stage, primary));
                 }
-                return Err((
-                    stage,
-                    Box::new(io::Error::other(format!("{primary}; staging cleanup failed: {cleanup}"))) as BoxError,
-                ));
+                return Err((stage, Box::new(PutFileStagingCleanupError { primary, cleanup }) as BoxError));
             }
             Err((stage, primary))
         }
@@ -2247,9 +2195,7 @@ async fn handle_put_file(req: Request<Incoming>, require_auth: bool) -> Response
         let copied = match write_authenticated_put_file(&disk, req.into_body().into_data_stream(), &query, nonce, &url).await {
             Ok(copied) => copied,
             Err((stage, e)) => {
-                let message = put_file_stage_error_message(stage, &query, e.as_ref());
-                let status = log_internode_put_file_stage_failure!(stage, query, e.as_ref());
-                return response_with_status(status, message);
+                return put_file_failure_response(&path, stage, &query, e.as_ref());
             }
         };
         record_put_file_metrics(copied);
@@ -2263,18 +2209,14 @@ async fn handle_put_file(req: Request<Incoming>, require_auth: bool) -> Response
         match disk.append_file(&query.volume, &query.path).await {
             Ok(file) => file,
             Err(e) => {
-                let message = put_file_stage_error_message("append", &query, &e);
-                let status = log_internode_put_file_stage_failure!("append", query, &e);
-                return response_with_status(status, message);
+                return put_file_failure_response(&path, "append", &query, &e);
             }
         }
     } else {
         match disk.create_file("", &query.volume, &query.path, query.size).await {
             Ok(file) => file,
             Err(e) => {
-                let message = put_file_stage_error_message("create", &query, &e);
-                let status = log_internode_put_file_stage_failure!("create", query, &e);
-                return response_with_status(status, message);
+                return put_file_failure_response(&path, "create", &query, &e);
             }
         }
     };
@@ -2284,28 +2226,19 @@ async fn handle_put_file(req: Request<Incoming>, require_auth: bool) -> Response
         {
             Ok(copied) => copied,
             Err(e) => {
-                let message = put_file_stage_error_message("write_body", &query, &e);
-                let status = log_internode_put_file_stage_failure!("write_body", query, &e);
-                return response_with_status(status, message);
+                return put_file_failure_response(&path, "write_body", &query, &e);
             }
         };
 
     record_put_file_metrics(copied);
 
     if put_body_size_mismatch(&query, copied) {
-        let err = std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            format!("body size mismatch: expected {} bytes, received {copied}", query.size),
-        );
-        let message = put_file_stage_error_message("verify_size", &query, &err);
-        let status = log_internode_put_file_stage_failure!("verify_size", query, &err);
-        return response_with_status(status, message);
+        let err = incomplete_put_file_body(query.size, copied);
+        return put_file_failure_response(&path, "verify_size", &query, &err);
     }
 
     if let Err(e) = file.flush().await {
-        let message = put_file_stage_error_message("flush", &query, &e);
-        let status = log_internode_put_file_stage_failure!("flush", query, &e);
-        return response_with_status(status, message);
+        return put_file_failure_response(&path, "flush", &query, &e);
     }
 
     empty_ok()
@@ -2324,6 +2257,42 @@ fn record_put_file_metrics(copied: u64) {
     );
 }
 
+#[derive(thiserror::Error, Debug)]
+enum PutFileBodyError {
+    #[error("{0}")]
+    Receive(#[source] BoxError),
+    #[error("body size mismatch: expected {expected} bytes, received {received}")]
+    Short { expected: i64, received: u64 },
+    #[error("put_file auth trailer is incomplete")]
+    IncompleteAuthTrailer,
+}
+
+#[derive(Debug)]
+struct PutFileStagingCleanupError {
+    primary: BoxError,
+    cleanup: BoxError,
+}
+
+impl std::fmt::Display for PutFileStagingCleanupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}; staging cleanup failed: {}", self.primary, self.cleanup)
+    }
+}
+
+impl std::error::Error for PutFileStagingCleanupError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.primary.as_ref())
+    }
+}
+
+fn incomplete_put_file_body(expected: i64, received: u64) -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, PutFileBodyError::Short { expected, received })
+}
+
+fn put_file_body_receive_error(error: impl Into<BoxError>) -> io::Error {
+    io::Error::other(PutFileBodyError::Receive(error.into()))
+}
+
 async fn write_body_chunks_to_writer<S, E, W>(body: S, writer: &mut W) -> io::Result<u64>
 where
     S: futures::TryStream<Ok = Bytes, Error = E> + Unpin,
@@ -2334,7 +2303,7 @@ where
     let mut copied = 0_u64;
     let mut pending = BytesMut::with_capacity(DEFAULT_READ_BUFFER_SIZE);
 
-    while let Some(bytes) = body.try_next().await.map_err(io::Error::other)? {
+    while let Some(bytes) = body.try_next().await.map_err(put_file_body_receive_error)? {
         copied = copied.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
         pending.extend_from_slice(&bytes);
 
@@ -2379,7 +2348,7 @@ where
     let mut trailer = Vec::with_capacity(PUT_FILE_AUTH_TRAILER_LEN);
     let mut hasher = Sha256::new();
 
-    while let Some(bytes) = body.try_next().await.map_err(io::Error::other)? {
+    while let Some(bytes) = body.try_next().await.map_err(put_file_body_receive_error)? {
         if let Some(remaining) = remaining.as_mut() {
             let chunk_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
             let data_len = usize::try_from((*remaining).min(chunk_len))
@@ -2440,13 +2409,10 @@ where
     }
 
     if remaining.is_some_and(|remaining| remaining != 0) {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            format!("body size mismatch: expected {} bytes, received {copied}", query.size),
-        ));
+        return Err(incomplete_put_file_body(query.size, copied));
     }
     if trailer.len() != PUT_FILE_AUTH_TRAILER_LEN {
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "put_file auth trailer is incomplete"));
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, PutFileBodyError::IncompleteAuthTrailer));
     }
 
     let expected = verify_put_file_auth_trailer(url, &Method::PUT, nonce, &trailer)?;
@@ -2530,12 +2496,14 @@ fn put_body_size_mismatch(query: &PutFileQuery, copied: u64) -> bool {
     !query.append && query.size > 0 && copied != u64::try_from(query.size).unwrap_or(u64::MAX)
 }
 
-fn classify_put_file_stage_status(stage: &str, err: &(dyn std::error::Error + 'static)) -> StatusCode {
-    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
-    while let Some(cause) = current {
-        if let Some(disk_err) = cause.downcast_ref::<DiskError>()
-            && matches!(
-                disk_err,
+fn classify_put_file_stage_status(err: &(dyn std::error::Error + 'static)) -> StatusCode {
+    crate::error::error_chain_find(err, |cause| {
+        if cause.is::<PutFileBodyError>() {
+            return Some(StatusCode::BAD_REQUEST);
+        }
+        if matches!(
+            cause.downcast_ref::<DiskError>(),
+            Some(
                 DiskError::Timeout
                     | DiskError::FaultyDisk
                     | DiskError::FaultyRemoteDisk
@@ -2544,33 +2512,74 @@ fn classify_put_file_stage_status(stage: &str, err: &(dyn std::error::Error + 's
                     | DiskError::TooManyOpenFiles
                     | DiskError::DiskOngoingReq
             )
-        {
-            return StatusCode::SERVICE_UNAVAILABLE;
+        ) {
+            return Some(StatusCode::SERVICE_UNAVAILABLE);
         }
-        if matches!(stage, "write_body" | "verify_size") {
-            if let Some(io_err) = cause.downcast_ref::<io::Error>()
-                && matches!(
-                    io_err.kind(),
-                    io::ErrorKind::UnexpectedEof
-                        | io::ErrorKind::ConnectionReset
-                        | io::ErrorKind::BrokenPipe
-                        | io::ErrorKind::ConnectionAborted
-                )
-            {
-                return StatusCode::BAD_REQUEST;
-            }
-            if let Some(hyper_err) = cause.downcast_ref::<hyper::Error>()
-                && (hyper_err.is_body_write_aborted()
-                    || hyper_err.is_incomplete_message()
-                    || hyper_err.is_closed()
-                    || hyper_err.is_canceled())
-            {
-                return StatusCode::BAD_REQUEST;
-            }
-        }
-        current = cause.source();
+        cause
+            .downcast_ref::<io::Error>()
+            .is_some_and(|err| matches!(err.kind(), io::ErrorKind::TimedOut | io::ErrorKind::StorageFull))
+            .then_some(StatusCode::SERVICE_UNAVAILABLE)
+    })
+    .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+fn log_put_file_failure(
+    status: StatusCode,
+    path: &str,
+    stage: &str,
+    query: &PutFileQuery,
+    err: &(dyn std::error::Error + 'static),
+) {
+    macro_rules! log_failure {
+        ($level:expr, $result:literal, $reason:literal, $message:literal) => {
+            tracing::event!(
+                $level,
+                event = EVENT_RPC_REQUEST_FAILED,
+                component = LOG_COMPONENT_INTERNODE_RPC,
+                subsystem = LOG_SUBSYSTEM_FILE_TRANSFER,
+                operation = INTERNODE_OPERATION_PUT_FILE_STREAM,
+                result = $result,
+                status_code = status.as_u16(),
+                rpc_path = path,
+                method = %Method::PUT,
+                reason = $reason,
+                stage,
+                disk = %query.disk,
+                volume = %query.volume,
+                path = %query.path,
+                append = query.append,
+                size = query.size,
+                error = %err,
+                $message
+            )
+        };
     }
-    StatusCode::INTERNAL_SERVER_ERROR
+    match status {
+        StatusCode::BAD_REQUEST => log_failure!(
+            tracing::Level::DEBUG,
+            "aborted_by_sender",
+            "put_file_body_aborted",
+            "internode put_file stream aborted by sender"
+        ),
+        StatusCode::SERVICE_UNAVAILABLE => log_failure!(
+            tracing::Level::WARN,
+            "unavailable",
+            "put_file_stage_failed",
+            "internode storage unavailable"
+        ),
+        _ => log_failure!(tracing::Level::ERROR, "failed", "put_file_stage_failed", "internode rpc request failed"),
+    }
+}
+
+fn put_file_failure_response(
+    path: &str,
+    stage: &str,
+    query: &PutFileQuery,
+    err: &(dyn std::error::Error + 'static),
+) -> Response<Body> {
+    let status = classify_put_file_stage_status(err);
+    log_put_file_failure(status, path, stage, query, err);
+    response_with_status(status, put_file_stage_error_message(stage, query, err))
 }
 
 fn put_file_stage_error_message(stage: &str, query: &PutFileQuery, err: &dyn std::fmt::Display) -> String {
@@ -3099,6 +3108,31 @@ mod tests {
         assert_eq!(labels.get("backend").map(String::as_str), Some(INTERNODE_TRANSPORT_BACKEND_TCP_HTTP));
         assert_eq!(labels.get("failure_reason").map(String::as_str), Some("missing_v1_signature"));
         assert!(labels.get("server").is_some_and(|value| !value.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn put_file_failure_http_status_distinguishes_peer_body_and_disk_errors() {
+        let query = PutFileQuery::default();
+        let input = futures_util::stream::iter([Err::<Bytes, _>(io::Error::from(io::ErrorKind::BrokenPipe))]);
+        let peer_error = write_put_file_body_chunks_to_writer(input, &mut tokio::io::sink(), &query, None, "")
+            .await
+            .expect_err("peer ended the request body");
+        let response = super::put_file_failure_response(PUT_FILE_STREAM_PATH, "write_body", &query, &peer_error);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let input = futures_util::stream::iter([Ok::<_, io::Error>(Bytes::from_static(b"shard"))]);
+        let (mut writer, closed_disk) = tokio::io::duplex(8);
+        drop(closed_disk);
+        let disk_error = write_put_file_body_chunks_to_writer(input, &mut writer, &query, None, "")
+            .await
+            .expect_err("the disk writer failed");
+        assert_eq!(disk_error.kind(), io::ErrorKind::BrokenPipe);
+        let response = super::put_file_failure_response(PUT_FILE_STREAM_PATH, "write_body", &query, &disk_error);
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let unavailable_disk = io::Error::other(DiskError::DiskOngoingReq);
+        let response = super::put_file_failure_response(PUT_FILE_AUTH_STREAM_PATH, "write_body", &query, &unavailable_disk);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[test]
@@ -5004,5 +5038,40 @@ mod tests {
         assert!(super::parse_stream_response_auth(Some(STREAM_RESPONSE_AUTH_V1), None, false).is_err());
         assert!(super::parse_stream_response_auth(Some(STREAM_RESPONSE_AUTH_V1), Some(uuid::Uuid::nil()), false).is_err());
         assert!(super::parse_stream_response_auth(Some("framed-v99"), Some(read_nonce), false).is_err());
+    }
+
+    #[test]
+    fn put_file_staging_cleanup_error_preserves_primary_status_classification() {
+        let faulty = super::PutFileStagingCleanupError {
+            primary: Box::new(DiskError::FaultyDisk) as super::BoxError,
+            cleanup: Box::new(DiskError::FileNotFound) as super::BoxError,
+        };
+        assert_eq!(super::classify_put_file_stage_status(&faulty), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(faulty.to_string().contains("staging cleanup failed:"));
+        assert!(std::error::Error::source(&faulty).is_some());
+
+        let timeout = super::PutFileStagingCleanupError {
+            primary: Box::new(DiskError::Timeout) as super::BoxError,
+            cleanup: Box::new(std::io::Error::other("cleanup failed")) as super::BoxError,
+        };
+        assert_eq!(super::classify_put_file_stage_status(&timeout), StatusCode::SERVICE_UNAVAILABLE);
+
+        let short_body = super::PutFileStagingCleanupError {
+            primary: Box::new(super::incomplete_put_file_body(128, 32)) as super::BoxError,
+            cleanup: Box::new(DiskError::FileNotFound) as super::BoxError,
+        };
+        assert_eq!(super::classify_put_file_stage_status(&short_body), StatusCode::BAD_REQUEST);
+
+        let incomplete_trailer = super::PutFileStagingCleanupError {
+            primary: Box::new(super::PutFileBodyError::IncompleteAuthTrailer) as super::BoxError,
+            cleanup: Box::new(DiskError::FileNotFound) as super::BoxError,
+        };
+        assert_eq!(super::classify_put_file_stage_status(&incomplete_trailer), StatusCode::BAD_REQUEST);
+
+        let internal = super::PutFileStagingCleanupError {
+            primary: Box::new(std::io::Error::other("unexpected primary failure")) as super::BoxError,
+            cleanup: Box::new(DiskError::FileNotFound) as super::BoxError,
+        };
+        assert_eq!(super::classify_put_file_stage_status(&internal), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

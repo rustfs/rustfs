@@ -1071,6 +1071,42 @@ async fn test_namespace_lock_distributed_reclaims_expired_same_resource_after_fa
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn four_ingress_nodes_contending_for_one_hot_write_key() {
+    let clients = (0..4)
+        .map(|_| Arc::new(LocalClient::with_manager(Arc::new(GlobalLockManager::new()))) as Arc<dyn LockClient>)
+        .collect::<Vec<_>>();
+    let coordinators = (0..4)
+        .map(|_| Arc::new(NamespaceLock::Distributed(DistributedLock::new("hot-key".to_owned(), clients.clone(), 3))))
+        .collect::<Vec<_>>();
+    let ready = Arc::new(tokio::sync::Barrier::new(32));
+    let active = Arc::new(AtomicUsize::new(0));
+    let mut writers = tokio::task::JoinSet::new();
+    for i in 0..32 {
+        let coordinator = coordinators[i % coordinators.len()].clone();
+        let ready = ready.clone();
+        let active = active.clone();
+        writers.spawn(async move {
+            ready.wait().await;
+            let guard = coordinator
+                .get_write_lock(ObjectKey::new("bucket", "same-key"), &format!("writer-{i}"), Duration::from_secs(5))
+                .await?;
+            assert_eq!(active.fetch_add(1, Ordering::SeqCst), 0);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert_eq!(active.fetch_sub(1, Ordering::SeqCst), 1);
+            drop(guard);
+            Ok::<(), crate::LockError>(())
+        });
+    }
+    let mut completed = 0;
+    while let Some(result) = writers.join_next().await {
+        if result.expect("writer task").is_ok() {
+            completed += 1;
+        }
+    }
+    assert_eq!(completed, 32);
+}
+
 #[tokio::test]
 async fn four_node_failed_release_converges_without_replica_repair() {
     let managers = (0..4).map(|_| Arc::new(GlobalLockManager::new())).collect::<Vec<_>>();
@@ -1342,7 +1378,7 @@ async fn test_namespace_lock_distributed_write_lock_fails_with_two_nodes_one_off
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_namespace_lock_distributed_remote_rpc_failures_retry_before_final_quorum_failure() {
     let manager = Arc::new(GlobalLockManager::new());
     let client_ok: Arc<dyn LockClient> = Arc::new(LocalClient::with_manager(manager));

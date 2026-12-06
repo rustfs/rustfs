@@ -335,6 +335,16 @@ impl ECStore {
                 if matches!(self.is_bucket_incarnation_retired(bucket, expected).await, Ok(true)) {
                     return Err(StorageError::BucketNotFound(bucket.to_owned()));
                 }
+                if matches!(
+                    self.get_bucket_info_from_sets(
+                        bucket,
+                        &crate::storage_api_contracts::bucket::BucketOptions::default(),
+                    )
+                    .await,
+                    Err(ref info_err) if crate::error::is_err_strict_volume_not_found(info_err)
+                ) {
+                    return Err(StorageError::BucketNotFound(bucket.to_owned()));
+                }
                 return Err(err);
             }
         };
@@ -414,7 +424,22 @@ impl ECStore {
         }
         let expected = match expected {
             Some(expected) => expected,
-            None => self.bucket_incarnation_id_from_disk(bucket).await?,
+            None => match self.bucket_incarnation_id_from_disk(bucket).await {
+                Ok(expected) => expected,
+                Err(err) => {
+                    if matches!(
+                        self.get_bucket_info_from_sets(
+                            bucket,
+                            &crate::storage_api_contracts::bucket::BucketOptions::default(),
+                        )
+                        .await,
+                        Err(ref info_err) if crate::error::is_err_strict_volume_not_found(info_err)
+                    ) {
+                        return Err(StorageError::BucketNotFound(bucket.to_owned()));
+                    }
+                    return Err(err);
+                }
+            },
         };
         let object = object.map(encode_dir_object);
         let prefix = prefix.map(str::to_owned);
@@ -895,6 +920,24 @@ impl ECStore {
             Ok(())
         })
         .await
+    }
+
+    /// Return online formatted drive counts for every live `(pool_idx, set_idx)` in the cluster.
+    pub async fn online_drive_counts_by_set(&self) -> Vec<((u32, u32), usize)> {
+        let mut counts = Vec::new();
+        for pool in &self.pools {
+            let Ok(pool_idx) = u32::try_from(pool.pool_idx) else {
+                continue;
+            };
+            for set in &pool.disk_set {
+                let Ok(set_idx) = u32::try_from(set.set_index) else {
+                    continue;
+                };
+                let (disks, _) = set.get_online_disks_with_healing(false).await;
+                counts.push(((pool_idx, set_idx), disks.len()));
+            }
+        }
+        counts
     }
 
     /// Return every live erasure set selected by an object-heal scope.
@@ -2669,6 +2712,7 @@ mod tests {
             pool_meta_save_gate: crate::core::pools::PoolMetaSaveGate::default(),
             ctx: crate::runtime::instance::bootstrap_ctx(),
             bucket_fence_registry: std::sync::Arc::default(),
+            bucket_validation: Default::default(),
         }
     }
 
@@ -3308,6 +3352,52 @@ mod tests {
                 "missing required configuration must not be recreated with defaults"
             );
         }
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn mrf_unversioned_absence_can_share_multipool_read_admission() {
+        let (_temp_dir, store, shutdown) = multi_pool_heal_store().await;
+        let bucket = format!("mrf-absence-{}", Uuid::new_v4().simple());
+        let object = "target.bin";
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket in both pools");
+        let target = store.pools[1].get_disks(0);
+        let fixed_set = store.pools[0].get_disks(0);
+        let read_lock = fixed_set
+            .new_ns_lock(&bucket, object)
+            .await
+            .expect("open the fixed namespace")
+            .get_read_lock(get_lock_acquire_timeout())
+            .await
+            .expect("hold a concurrent reader");
+        let absent = tokio::time::timeout(
+            Duration::from_secs(10),
+            target.probe_mrf_unversioned_absence(&bucket, object, Some(&store)),
+        )
+        .await
+        .expect("the absence probe must coexist with a reader")
+        .expect("read the empty target set");
+        assert!(absent);
+        drop(read_lock);
+        target
+            .put_object(
+                &bucket,
+                object,
+                &mut PutObjReader::from_vec(b"live object".to_vec()),
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("write a live object in the target set");
+        assert!(
+            !target
+                .probe_mrf_unversioned_absence(&bucket, object, Some(&store))
+                .await
+                .expect("probe the live target")
+        );
         shutdown.cancel();
     }
 
@@ -4086,6 +4176,7 @@ mod tests {
             pool_meta_save_gate: crate::core::pools::PoolMetaSaveGate::new(state),
             ctx: Arc::clone(&source.ctx),
             bucket_fence_registry: Arc::default(),
+            bucket_validation: Default::default(),
         })
     }
 
@@ -5390,6 +5481,7 @@ mod tests {
             pool_meta_save_gate: crate::core::pools::PoolMetaSaveGate::default(),
             ctx: crate::runtime::instance::bootstrap_ctx(),
             bucket_fence_registry: std::sync::Arc::default(),
+            bucket_validation: Default::default(),
         };
 
         let err = store

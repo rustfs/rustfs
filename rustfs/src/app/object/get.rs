@@ -4417,6 +4417,7 @@ impl DefaultObjectUsecase {
         manager: &ConcurrencyManager,
         bucket: &str,
         key: &str,
+        version_requested: bool,
         info: ObjectInfo,
         event_info: Option<ObjectInfo>,
         final_stream: DynReader,
@@ -4583,10 +4584,14 @@ impl DefaultObjectUsecase {
         let output_struct_start = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
         let parts_count = Self::get_object_parts_count(part_number, &info);
         let response_etag = crate::storage::sse::read_response_etag(bucket, key, &info.user_defined, info.etag.as_deref()).await;
+        let replication_check = replication_request_authorized(envelope)
+            && get_header(envelope.headers(), SUFFIX_SOURCE_REPLICATION_CHECK).as_deref() == Some("true");
+        let tag_count = readable_object_tag_count(envelope, &info.user_tags, version_requested, replication_check).await?;
         let output = GetObjectOutputFacts {
             body: Some(body),
             etag: response_etag.as_deref().map(ResponseEtag::from_stored),
             dto: gateway_dto::GetObjectOutput {
+                tag_count,
                 content_length: Some(http_content_length),
                 last_modified: last_modified.map(timestamp),
                 content_type: content_type.map(|value| value.to_string()),
@@ -5144,6 +5149,7 @@ impl DefaultObjectUsecase {
                 manager,
                 &bucket,
                 &key,
+                input.version_id.is_some(),
                 info,
                 event_info,
                 final_stream,
@@ -8151,6 +8157,7 @@ mod tests {
     }
 
     async fn run_conditional_generation_change(conditional: bool) {
+        use crate::app::storage_api::object_usecase::WriteCompletion;
         use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
 
         let (store, context) = real_cold_fill_test_context().await;
@@ -8211,18 +8218,29 @@ mod tests {
         .await
         .expect("real GET must join the reserved cold-fill session");
 
-        let changed_info = put_real_cold_fill_object(&store, &bucket, object, &changed_body).await;
+        // The conditional case removes the new shards from every fixture disk.
+        // A quorum acknowledgement can arrive before the final disk publishes them.
+        let opts = ObjectOptions {
+            write_completion: if conditional {
+                WriteCompletion::TailDrained
+            } else {
+                WriteCompletion::Quorum
+            },
+            ..Default::default()
+        };
+        let changed_info = store
+            .put_object(&bucket, object, &mut PutObjReader::from_vec(changed_body.clone()), &opts)
+            .await
+            .expect("write replacement cold-fill test object");
         assert_ne!(initial_info.etag, changed_info.etag);
         if conditional {
+            let data_dir = changed_info.data_dir.expect("replacement data directory").to_string();
             let (paths, _) = crate::app::gating_test_env::shared_gating_ecstore_and_disk_paths().await;
-            for path in paths {
-                tokio::fs::remove_dir_all(
-                    path.join(&bucket)
-                        .join(object)
-                        .join(changed_info.data_dir.expect("replacement data directory").to_string()),
-                )
-                .await
-                .expect("remove replacement shards before fallback");
+            for disk in paths {
+                let shard_dir = disk.join(&bucket).join(object).join(&data_dir);
+                tokio::fs::remove_dir_all(&shard_dir)
+                    .await
+                    .unwrap_or_else(|err| panic!("remove replacement shards before fallback at {}: {err}", shard_dir.display()));
             }
         }
         producer.relinquish_or_finish(ColdFillError::Storage(StorageError::Timeout));
@@ -12623,6 +12641,7 @@ mod tests {
                     get_concurrency_manager(),
                     "test-bucket",
                     "path/raw",
+                    false,
                     info.clone(),
                     Some(info),
                     wrap_reader(tokio::io::empty()),

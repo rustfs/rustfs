@@ -40,6 +40,7 @@ use rustfs_utils::http::{
     target_delete_marker_versions,
 };
 use sha2::{Digest as _, Sha256};
+use smallvec::SmallVec;
 
 const MSGPACK_EXT8: u8 = 0xc7;
 const MSGPACK_EXT16: u8 = 0xc8;
@@ -50,6 +51,7 @@ const MSGPACK_TIME_EXT_LEGACY: i8 = 5;
 const MSGPACK_TIME_EXT_OFFICIAL: i8 = -1;
 const MSGPACK_TIME_LEN: u8 = 12;
 const MAX_TRANSITION_VERSION_LEN: usize = 1024;
+const INLINE_METADATA_SORT_ENTRIES: usize = 8;
 
 /// Sentinel signature returned when a version has no computable body (invalid /
 /// missing inner object). Mirrors MinIO's `signatureErr` so such versions never
@@ -2811,9 +2813,10 @@ impl MetaObject {
             rmp::encode::write_nil(wr)?;
         } else {
             rmp::encode::write_map_len(wr, self.meta_sys.len() as u32)?;
-            let mut sorted_meta_sys: Vec<(&String, &Vec<u8>)> = self.meta_sys.iter().collect();
+            let mut sorted_meta_sys: SmallVec<[_; INLINE_METADATA_SORT_ENTRIES]> = SmallVec::with_capacity(self.meta_sys.len());
+            sorted_meta_sys.extend(self.meta_sys.iter());
             sorted_meta_sys.sort_unstable_by_key(|(a, _)| *a);
-            for (k, v) in sorted_meta_sys {
+            for &(k, v) in &sorted_meta_sys {
                 rmp::encode::write_str(wr, k)?;
                 rmp::encode::write_bin(wr, v)?;
             }
@@ -2825,9 +2828,10 @@ impl MetaObject {
             rmp::encode::write_nil(wr)?;
         } else {
             rmp::encode::write_map_len(wr, self.meta_user.len() as u32)?;
-            let mut sorted_meta_user: Vec<(&String, &String)> = self.meta_user.iter().collect();
+            let mut sorted_meta_user: SmallVec<[_; INLINE_METADATA_SORT_ENTRIES]> = SmallVec::with_capacity(self.meta_user.len());
+            sorted_meta_user.extend(self.meta_user.iter());
             sorted_meta_user.sort_unstable_by_key(|(a, _)| *a);
-            for (k, v) in sorted_meta_user {
+            for &(k, v) in &sorted_meta_user {
                 rmp::encode::write_str(wr, k)?;
                 rmp::encode::write_str(wr, v)?;
             }
@@ -4574,6 +4578,32 @@ pub fn read_xl_meta_no_data_sync<R: std::io::Read>(reader: &mut R, size: usize) 
 mod tests {
     use super::*;
     use serde::Serialize;
+
+    #[test]
+    fn object_metadata_sort_is_stable_for_inline_and_heap_scratch() {
+        let object_for = |keys: Vec<usize>| MetaObject {
+            meta_sys: keys
+                .iter()
+                .map(|key| (format!("x-rustfs-internal-fixture-{key:02}"), key.to_string().into_bytes()))
+                .collect(),
+            meta_user: keys
+                .into_iter()
+                .map(|key| (format!("x-amz-meta-fixture-{key:02}"), key.to_string()))
+                .collect(),
+            ..Default::default()
+        };
+        for len in [0, 1, INLINE_METADATA_SORT_ENTRIES, INLINE_METADATA_SORT_ENTRIES + 1, 24] {
+            let forward = object_for((0..len).collect());
+            let reverse = object_for((0..len).rev().collect());
+            let encoded = forward.marshal_msg().expect("encode object metadata");
+            assert_eq!(encoded, reverse.marshal_msg().expect("encode in reverse insertion order"));
+
+            let mut decoded = MetaObject::default();
+            assert_eq!(decoded.unmarshal_msg(&encoded).expect("decode object metadata"), encoded.len() as u64);
+            assert_eq!(decoded.meta_sys, forward.meta_sys);
+            assert_eq!(decoded.meta_user, forward.meta_user);
+        }
+    }
 
     #[test]
     fn delete_marker_conversion_preserves_only_durable_internal_metadata() {

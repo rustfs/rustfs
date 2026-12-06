@@ -36,6 +36,11 @@ const EXTRACT_ARCHIVE_PHYSICAL_ENTRY_MULTIPLIER: u64 = 4;
 // Sparse maps are metadata, so bound them independently of object byte quotas.
 const EXTRACT_ARCHIVE_MAX_SPARSE_ENTRIES: u64 = 4_096;
 const EXTRACT_ARCHIVE_MAX_SPARSE_CONTINUATION_BLOCKS: u64 = 256;
+// Drain bounded remaining archive bytes on early non-transport errors so the
+// gateway's verified request body can settle cleanly instead of turning an
+// InvalidArgument rejection into IncompleteBody.
+const EXTRACT_EARLY_ERROR_DRAIN_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const EXTRACT_EARLY_ERROR_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn ensure_legacy_archive_size_within_quota(result: &QuotaCheckResult, total_unpacked_size: u64) -> S3Result<()> {
     if result.uses_durable_reservations {
@@ -135,6 +140,101 @@ fn extract_archive_incomplete_body(remaining: u64) -> std::io::Error {
         return std::io::Error::new(std::io::ErrorKind::InvalidData, "archive remaining body length exceeds i64");
     };
     std::io::Error::new(std::io::ErrorKind::UnexpectedEof, rustfs_rio::IncompleteBody { remaining })
+}
+
+/// Retains ownership of the raw upload chunk stream so early archive validation
+/// failures can drop the decoder stack, recover the remaining transport stream,
+/// and drain it to EOF within a bounded budget.
+struct RecoverableUploadChunks {
+    inner: Option<super::request_body::UploadChunks>,
+    slot: Arc<Mutex<Option<super::request_body::UploadChunks>>>,
+}
+
+impl RecoverableUploadChunks {
+    fn wrap(
+        inner: super::request_body::UploadChunks,
+    ) -> (super::request_body::UploadChunks, Arc<Mutex<Option<super::request_body::UploadChunks>>>) {
+        let slot = Arc::new(Mutex::new(None));
+        let wrapper = Self {
+            inner: Some(inner),
+            slot: Arc::clone(&slot),
+        };
+        (Box::new(wrapper), slot)
+    }
+}
+
+impl Stream for RecoverableUploadChunks {
+    type Item = Result<Bytes, rustfs_s3_types::StdError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let Some(inner) = self.inner.as_mut() else {
+            return Poll::Ready(None);
+        };
+        let poll = Pin::new(inner).poll_next(cx);
+        if matches!(poll, Poll::Ready(None)) {
+            self.inner = None;
+        }
+        poll
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.as_ref().map_or((0, Some(0)), Stream::size_hint)
+    }
+}
+
+impl Drop for RecoverableUploadChunks {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take()
+            && let Ok(mut guard) = self.slot.lock()
+        {
+            *guard = Some(inner);
+        }
+    }
+}
+
+fn is_extract_body_or_digest_error(err: &S3Error) -> bool {
+    matches!(
+        err.code(),
+        S3ErrorCode::IncompleteBody | S3ErrorCode::RequestTimeout | S3ErrorCode::BadDigest
+    ) || err.code().as_str() == "XAmzContentSHA256Mismatch"
+}
+
+fn should_drain_extract_body_on_early_error(err: &S3Error, expected_archive_length: u64) -> bool {
+    expected_archive_length <= EXTRACT_EARLY_ERROR_DRAIN_MAX_BYTES && !is_extract_body_or_digest_error(err)
+}
+
+async fn drain_extract_upload_chunks(mut chunks: super::request_body::UploadChunks) {
+    let _ = tokio::time::timeout(EXTRACT_EARLY_ERROR_DRAIN_TIMEOUT, async move {
+        let mut drained = 0u64;
+        while let Some(chunk) = chunks.next().await {
+            match chunk {
+                Ok(bytes) => {
+                    drained = drained.saturating_add(bytes.len() as u64);
+                    if drained > EXTRACT_EARLY_ERROR_DRAIN_MAX_BYTES {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    })
+    .await;
+}
+
+/// Resolves the authoritative archive payload size using the same aws-chunked
+/// precedence as regular PutObject uploads (`put::resolve_put_object_authoritative_size`).
+fn resolve_extract_authoritative_size(headers: &HeaderMap, content_length: Option<i64>) -> S3Result<i64> {
+    let decoded_content_length = decoded_content_length_from_headers(headers)?;
+    let aws_chunked = request_uses_aws_chunked(headers) || request_body_is_aws_chunked_framed(headers);
+    let size = match (aws_chunked, decoded_content_length, content_length) {
+        (true, Some(decoded), _) => Some(decoded),
+        (true, None, raw) if !request_body_is_aws_chunked_framed(headers) => raw,
+        (true, None, _) => None,
+        (false, decoded, raw) => raw.or(decoded),
+    };
+
+    size.filter(|&size| size >= 0)
+        .ok_or_else(|| with_archive_error_message(s3_error!(UnexpectedContent)))
 }
 
 /// Settle the transport checksum and trailers before giving the final frame to the TAR parser.
@@ -855,7 +955,7 @@ where
     let foreground_permit = match manager.admit_snowball_foreground_write(member.actual_size).await {
         Ok(ForegroundWriteAdmission::Disabled) => None,
         Ok(ForegroundWriteAdmission::Admitted(permit)) => Some(permit),
-        Ok(ForegroundWriteAdmission::Rejected) => {
+        Ok(ForegroundWriteAdmission::Rejected(_)) => {
             return ExtractCommitOutcome {
                 archive_seq,
                 event: None,
@@ -1537,8 +1637,10 @@ fn validate_extract_expanded_pax_metadata_total(total: u64) -> S3Result<()> {
 }
 
 impl ExtractPaxOverrides {
-    fn overlay_record(&mut self, key: &str, value: &str) -> S3Result<()> {
+    fn overlay_record(&mut self, key: &str, value: impl AsRef<[u8]>) -> S3Result<()> {
+        let value = value.as_ref();
         if key == "minio.versionId" {
+            let value = std::str::from_utf8(value).map_err(map_extract_pax_text_error)?;
             if value.is_empty() {
                 self.version_id = None;
             } else {
@@ -1550,6 +1652,7 @@ impl ExtractPaxOverrides {
         let Some(meta_key) = key.strip_prefix("minio.metadata.") else {
             return Ok(());
         };
+        let value = std::str::from_utf8(value).map_err(map_extract_pax_text_error)?;
         if meta_key.is_empty() {
             return Ok(());
         }
@@ -1634,8 +1737,7 @@ where
     for ext in extensions {
         let ext = ext.map_err(map_extract_archive_error)?;
         let key = ext.key().map_err(map_extract_pax_text_error)?;
-        let value = ext.value().map_err(map_extract_pax_text_error)?;
-        overrides.overlay_record(key, value)?;
+        overrides.overlay_record(key, ext.value_bytes())?;
     }
     Ok(())
 }
@@ -2176,7 +2278,7 @@ impl DefaultObjectUsecase {
             (sse_customer_algorithm, sse_customer_key, sse_customer_key_md5, original_sse)
         };
         let bucket_sse_config = load_bucket_default_sse_config(&bucket).await?;
-        let (mut effective_sse, mut effective_kms_key_id) = resolve_bucket_default_sse(
+        let (effective_sse, effective_kms_key_id) = resolve_bucket_default_sse(
             bucket_sse_config.as_ref().map(|(config, _timestamp)| config),
             original_sse,
             ssekms_key_id,
@@ -2228,22 +2330,7 @@ impl DefaultObjectUsecase {
         };
         let body = super::request_body::demand_native_upload(body, progress_control.clone());
 
-        let size = match content_length {
-            Some(c) => c,
-            None => {
-                if let Some(val) = envelope.headers().get(AMZ_DECODED_CONTENT_LENGTH) {
-                    match atoi::atoi::<i64>(val.as_bytes()) {
-                        Some(x) => x,
-                        None => return Err(with_archive_error_message(s3_error!(UnexpectedContent))),
-                    }
-                } else {
-                    return Err(with_archive_error_message(s3_error!(UnexpectedContent)));
-                }
-            }
-        };
-        if size < 0 {
-            return Err(with_archive_error_message(s3_error!(UnexpectedContent)));
-        }
+        let size = resolve_extract_authoritative_size(envelope.headers(), content_length)?;
         validate_new_object_key(&key, "PUT")?;
         validate_table_catalog_object_mutation(&bucket, &key).await?;
         let _ = self
@@ -2265,7 +2352,7 @@ impl DefaultObjectUsecase {
                 // its own logical size against the same foreground PUT policy.
                 drop(permit);
             }
-            ForegroundWriteAdmission::Rejected => {
+            ForegroundWriteAdmission::Rejected(_) => {
                 counter!("rustfs.put_object.foreground_admission.total", "result" => "rejected").increment(1);
                 return Err(S3Error::with_message(
                     S3ErrorCode::SlowDown,
@@ -2280,8 +2367,18 @@ impl DefaultObjectUsecase {
         // Buffer sizes range from 32KB to 4MB depending on file size and configured workload profile.
         let buffer_size = get_buffer_size_opt_in(size);
         let expected_archive_length = u64::try_from(size).map_err(|_| S3Error::new(S3ErrorCode::UnexpectedContent))?;
-        let chunks = Box::pin(archive_transport_chunks(body, expected_archive_length));
-        let body = tokio::io::BufReader::with_capacity(buffer_size, StreamReader::new(chunks));
+        let mut checksums = PutObjectChecksums {
+            crc32: input.checksum_crc32,
+            crc32c: input.checksum_crc32c,
+            sha1: input.checksum_sha1,
+            sha256: input.checksum_sha256,
+            crc64nvme: input.checksum_crc64nvme,
+        };
+        let checksum_algorithm = input.checksum_algorithm;
+        let (recoverable_body, recovered_chunks) = RecoverableUploadChunks::wrap(body);
+        let extract_result: S3Result<PutObjectWriteOutput> = async {
+            let chunks = Box::pin(archive_transport_chunks(recoverable_body, expected_archive_length));
+            let body = tokio::io::BufReader::with_capacity(buffer_size, StreamReader::new(chunks));
 
         let md5hex = if let Some(base64_md5) = content_md5 {
             let md5 = base64_simd::STANDARD
@@ -2661,8 +2758,6 @@ impl DefaultObjectUsecase {
                 }))
                 .await
             ) {
-                effective_sse = Some(material.server_side_encryption.clone());
-                effective_kms_key_id = material.response_kms_key_id();
                 write_plan = write_plan.with_encryption(material.write_encryption(None));
                 let encryption_metadata = extract_try!(encryption_material_to_metadata(&material));
                 metadata.extend(encryption_metadata.clone());
@@ -2846,13 +2941,6 @@ impl DefaultObjectUsecase {
         }
         extract_try!(flush_extract_batch(&mut batch, &mut batch_state, &commit_context, extract_options.ignore_errors,).await);
 
-        let mut checksums = PutObjectChecksums {
-            crc32: input.checksum_crc32,
-            crc32c: input.checksum_crc32c,
-            sha1: input.checksum_sha1,
-            sha256: input.checksum_sha256,
-            crc64nvme: input.checksum_crc64nvme,
-        };
         warn!(
             "put object extract checksum_crc32={:?}, checksum_crc32c={:?}, checksum_sha1={:?}, checksum_sha256={:?}, checksum_crc64nvme={:?}",
             checksums.crc32, checksums.crc32c, checksums.sha1, checksums.sha256, checksums.crc64nvme,
@@ -2883,16 +2971,30 @@ impl DefaultObjectUsecase {
         // Keep decoder admission through body-complete validation, then release
         // it before response checksum and completion bookkeeping.
         drop(decoder);
-        apply_trailing_checksums_native(input.checksum_algorithm.as_deref(), &trailing_headers, &mut checksums);
+        apply_trailing_checksums_native(checksum_algorithm.as_deref(), &trailing_headers, &mut checksums);
 
-        let output = PutObjectWriteOutput {
-            e_tag: archive_etag,
-            checksum_crc32: checksums.crc32,
-            checksum_crc32c: checksums.crc32c,
-            checksum_sha1: checksums.sha1,
-            checksum_sha256: checksums.sha256,
-            checksum_crc64nvme: checksums.crc64nvme,
-            ..Default::default()
+            let output = PutObjectWriteOutput {
+                e_tag: archive_etag,
+                checksum_crc32: checksums.crc32,
+                checksum_crc32c: checksums.crc32c,
+                checksum_sha1: checksums.sha1,
+                checksum_sha256: checksums.sha256,
+                checksum_crc64nvme: checksums.crc64nvme,
+                ..Default::default()
+            };
+            Ok(output)
+        }
+        .await;
+        let output = match extract_result {
+            Ok(output) => output,
+            Err(err) => {
+                if should_drain_extract_body_on_early_error(&err, expected_archive_length)
+                    && let Some(raw_chunks) = recovered_chunks.lock().ok().and_then(|mut guard| guard.take())
+                {
+                    drain_extract_upload_chunks(raw_chunks).await;
+                }
+                return Err(err);
+            }
         };
         let result = Ok(output);
         let _ = helper.complete_owned(&result, http::StatusCode::OK, &HeaderMap::new());
@@ -4967,7 +5069,7 @@ mod tests {
             exact_headers
                 .overlay_record(
                     &format!("minio.metadata.{header_name}"),
-                    &"v".repeat(EXTRACT_MAX_EFFECTIVE_PAX_HEADER_BYTES - header_name.len() + 1),
+                    "v".repeat(EXTRACT_MAX_EFFECTIVE_PAX_HEADER_BYTES - header_name.len() + 1),
                 )
                 .is_err()
         );
@@ -4983,7 +5085,7 @@ mod tests {
             exact_user_metadata
                 .overlay_record(
                     &format!("minio.metadata.{user_name}"),
-                    &"u".repeat(EXTRACT_MAX_EFFECTIVE_PAX_USER_METADATA_BYTES - user_name.len() + 1),
+                    "u".repeat(EXTRACT_MAX_EFFECTIVE_PAX_USER_METADATA_BYTES - user_name.len() + 1),
                 )
                 .is_err()
         );
@@ -5502,6 +5604,42 @@ mod tests {
             .expect_err("dependency must reject the extension before buffering its payload");
 
         assert_eq!(err.to_string(), "archive extension entry size limit exceeded");
+    }
+
+    #[tokio::test]
+    async fn pax_binary_xattr_leaves_object_metadata_intact() {
+        let mut record = pax_record("SCHILY.xattr.com.apple.provenance", &[0, 0xff, 0x80]);
+        record.extend(pax_record("minio.metadata.x-amz-meta-owner", b"archive-owner"));
+        let mut entry = entry_with_local_pax(&record, EntryType::Regular).await;
+        let mut overrides = ExtractPaxOverrides::default();
+
+        super::overlay_extract_pax_extensions(&mut entry, &mut overrides)
+            .await
+            .expect("unrelated binary file attributes should be ignored");
+
+        assert_eq!(overrides.headers.len(), 1);
+        assert_eq!(overrides.headers["x-amz-meta-owner"], "archive-owner");
+    }
+
+    #[tokio::test]
+    async fn pax_binary_object_metadata_still_requires_utf8() {
+        for key in [
+            "minio.metadata.x-amz-meta-owner",
+            "minio.versionId",
+            "minio.metadata.x-amz-meta-snowball-auto-extract",
+            "minio.metadata.",
+        ] {
+            let mut entry = entry_with_local_pax(&pax_record(key, &[0xff]), EntryType::Regular).await;
+            let mut overrides = ExtractPaxOverrides::default();
+
+            let err = super::overlay_extract_pax_extensions(&mut entry, &mut overrides)
+                .await
+                .expect_err("object metadata and version IDs must be text");
+
+            assert_eq!(err.code().as_str(), "InvalidArgument");
+            assert!(overrides.headers.is_empty());
+            assert!(overrides.version_id.is_none());
+        }
     }
 
     #[tokio::test]
@@ -6175,5 +6313,57 @@ mod tests {
             .await
             .expect_err("positive control without body stops at IncompleteBody");
         assert_eq!(err.code(), &S3ErrorCode::IncompleteBody);
+    }
+
+    #[tokio::test]
+    async fn recoverable_upload_chunks_drains_remaining_frames_on_early_invalid_argument() {
+        let frames: Vec<Result<Bytes, StdError>> = vec![
+            Ok(Bytes::from_static(b"head")),
+            Ok(Bytes::from_static(b"tail-1")),
+            Ok(Bytes::from_static(b"tail-2")),
+        ];
+        let raw: super::request_body::UploadChunks = Box::new(futures::stream::iter(frames));
+        let (mut wrapped, recovered) = RecoverableUploadChunks::wrap(raw);
+        assert_eq!(wrapped.next().await.expect("first frame").expect("ok frame"), Bytes::from_static(b"head"));
+        drop(wrapped);
+
+        let err = s3_error!(InvalidArgument, "key too long");
+        assert!(should_drain_extract_body_on_early_error(&err, 1024));
+        assert!(!should_drain_extract_body_on_early_error(&err, EXTRACT_EARLY_ERROR_DRAIN_MAX_BYTES + 1));
+        assert!(!should_drain_extract_body_on_early_error(&s3_error!(IncompleteBody), 1024));
+        assert!(!should_drain_extract_body_on_early_error(&s3_error!(RequestTimeout), 1024));
+        assert!(!should_drain_extract_body_on_early_error(&s3_error!(BadDigest), 1024));
+        assert!(!should_drain_extract_body_on_early_error(
+            &S3Error::new(S3ErrorCode::Custom("XAmzContentSHA256Mismatch".into())),
+            1024,
+        ));
+
+        let mut remaining = recovered
+            .lock()
+            .expect("slot lock")
+            .take()
+            .expect("raw chunks recovered on drop");
+        let mut collected = Vec::new();
+        while let Some(chunk) = remaining.next().await {
+            collected.extend_from_slice(&chunk.expect("drained chunk"));
+        }
+        assert_eq!(collected, b"tail-1tail-2");
+    }
+
+    #[test]
+    fn resolve_extract_authoritative_size_prefers_decoded_length_for_aws_chunked() {
+        let mut headers = HeaderMap::new();
+        headers.insert(http::header::CONTENT_ENCODING, HeaderValue::from_static("aws-chunked"));
+        headers.insert(AMZ_DECODED_CONTENT_LENGTH, HeaderValue::from_static("1024"));
+        assert_eq!(resolve_extract_authoritative_size(&headers, Some(1200)).unwrap(), 1024);
+
+        let mut streaming_missing_decoded = HeaderMap::new();
+        streaming_missing_decoded.insert(AMZ_CONTENT_SHA256, HeaderValue::from_static("STREAMING-AWS4-HMAC-SHA256-PAYLOAD"));
+        assert_eq!(
+            resolve_extract_authoritative_size(&streaming_missing_decoded, Some(1200))
+                .expect_err("streaming framed upload without decoded length must fail")
+                .code(),
+            &S3ErrorCode::UnexpectedContent
+        );
     }
 }

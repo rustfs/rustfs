@@ -528,11 +528,33 @@ pub(crate) async fn read_config_no_lock_preserve_empty_with_metadata<S>(api: Arc
 where
     S: EcstoreObjectIO,
 {
+    read_config_no_lock_preserve_empty_with_metadata_inner(api, file, false).await
+}
+
+pub(crate) async fn read_config_no_lock_preserve_empty_with_metadata_no_repair<S>(
+    api: Arc<S>,
+    file: &str,
+) -> Result<(Vec<u8>, ObjectInfo)>
+where
+    S: EcstoreObjectIO,
+{
+    read_config_no_lock_preserve_empty_with_metadata_inner(api, file, true).await
+}
+
+async fn read_config_no_lock_preserve_empty_with_metadata_inner<S>(
+    api: Arc<S>,
+    file: &str,
+    suppress_read_repair: bool,
+) -> Result<(Vec<u8>, ObjectInfo)>
+where
+    S: EcstoreObjectIO,
+{
     read_config_with_metadata_inner(
         api,
         file,
         &ObjectOptions {
             no_lock: true,
+            suppress_read_repair,
             ..Default::default()
         },
         true,
@@ -2954,10 +2976,11 @@ mod tests {
         SERVER_CONFIG_LOCK, ServerConfigSnapshot, apply_dynamic_config_for_sub_sys_with, build_scalar_config_object,
         config_task_join_error, configs_semantically_equal, decode_server_config_blob, encode_server_config_blob,
         heal_config_descriptor, is_standard_object_server_config, lookup_configs, map_system_metadata_write_error,
-        new_and_save_server_config, read_config, read_config_no_lock_preserve_empty_with_metadata, read_config_preserve_empty,
-        read_config_with_metadata, read_config_without_migrate, read_server_config_snapshot, save_config_with_opts_inner,
-        save_server_config, save_server_config_snapshot, save_server_config_snapshot_with_generation,
-        server_config_transaction_lock_path, storage_class_kvs_mut,
+        new_and_save_server_config, read_config, read_config_no_lock_preserve_empty_with_metadata,
+        read_config_no_lock_preserve_empty_with_metadata_no_repair, read_config_preserve_empty, read_config_with_metadata,
+        read_config_without_migrate, read_server_config_snapshot, save_config_with_opts_inner, save_server_config,
+        save_server_config_snapshot, save_server_config_snapshot_with_generation, server_config_transaction_lock_path,
+        storage_class_kvs_mut,
     };
     use crate::config::{audit, heal, notify, oidc, scanner};
     use crate::disk::{RUSTFS_META_BUCKET, endpoint::Endpoint};
@@ -3021,7 +3044,7 @@ mod tests {
             r#"{"version":"1","s3vectors_maintenance":null}"#,
             r#"{"version":"1","s3vectors_maintenance":{"enable":true}}"#,
             r#"{"version":"1","s3vectors_maintenance":{"enable":"ON"}}"#,
-            r#"{"version":"1","s3vectors_maintenance":{"enable":"on","execution_account":""}}"#,
+            r#"{"version":"1","s3vectors_maintenance":{"enable":"on","execution_account":"sys:vector-maintenance"}}"#,
             r#"{"version":"1","s3vectors_maintenance":{"enable":"off","comment":"ignored"}}"#,
             r#"{"version":"1","s3vectors_maintenance":{"other":{"enable":"off"}}}"#,
             r#"{"version":"1","s3vectors_maintenance":{"enable":"off","enable":"on","execution_account":"worker"}}"#,
@@ -3056,6 +3079,16 @@ mod tests {
             .expect("maintenance defaults must be registered");
         assert_eq!(defaults.get("enable"), "off");
         assert_eq!(defaults.get("execution_account"), "");
+        for input in [
+            r#"{"version":"1"}"#,
+            r#"{"s3vectors_maintenance":{}}"#,
+            r#"{"s3vectors_maintenance":{"execution_account":"worker"}}"#,
+            r#"{"s3vectors_maintenance":{"enable":"off"}}"#,
+        ] {
+            let config = decode_server_config_blob(input.as_bytes()).expect("decode maintenance configuration");
+            let kvs = config.get_value("s3vectors_maintenance", "_").expect("maintenance target");
+            assert_eq!(kvs.get(ENABLE_KEY), "off", "unexpected maintenance opt-in for {input}");
+        }
     }
 
     #[tokio::test]
@@ -5511,6 +5544,8 @@ mod tests {
         heal_replacement: Option<Vec<u8>>,
         heal_calls: AtomicUsize,
         write_calls: AtomicUsize,
+        last_get_no_lock: AtomicBool,
+        last_get_suppress_read_repair: AtomicBool,
         last_put_no_lock: AtomicBool,
         last_put_preconditions: Mutex<Option<HTTPPreconditions>>,
         revision: AtomicUsize,
@@ -5526,6 +5561,8 @@ mod tests {
                 heal_replacement,
                 heal_calls: AtomicUsize::new(0),
                 write_calls: AtomicUsize::new(0),
+                last_get_no_lock: AtomicBool::new(false),
+                last_get_suppress_read_repair: AtomicBool::new(false),
                 last_put_no_lock: AtomicBool::new(false),
                 last_put_preconditions: Mutex::new(None),
                 revision: AtomicUsize::new(1),
@@ -5581,8 +5618,11 @@ mod tests {
             _object: &str,
             _range: Option<HTTPRangeSpec>,
             _h: HeaderMap,
-            _opts: &ObjectOptions,
+            opts: &ObjectOptions,
         ) -> Result<GetObjectReader> {
+            self.last_get_no_lock.store(opts.no_lock, Ordering::SeqCst);
+            self.last_get_suppress_read_repair
+                .store(opts.suppress_read_repair, Ordering::SeqCst);
             let data = match &*self.state.lock().expect("state lock poisoned") {
                 RecoveryReadState::Missing => return Err(Error::ConfigNotFound),
                 RecoveryReadState::Blob(data) => data.clone(),
@@ -5914,6 +5954,31 @@ mod tests {
         assert!(data.is_empty());
     }
 
+    #[tokio::test]
+    async fn read_config_no_lock_preserve_empty_with_metadata_no_repair_sets_suppress_read_repair() {
+        let store = Arc::new(RecoveryMockStore::new(RecoveryReadState::Blob(Vec::new()), None));
+
+        let (data, _) = read_config_no_lock_preserve_empty_with_metadata(store.clone(), "pool.bin")
+            .await
+            .expect("no-lock read must preserve empty payload");
+        assert!(data.is_empty());
+        assert!(store.last_get_no_lock.load(Ordering::SeqCst));
+        assert!(
+            !store.last_get_suppress_read_repair.load(Ordering::SeqCst),
+            "existing no-lock helper must keep read-repair behavior unchanged"
+        );
+
+        let (data, _) = read_config_no_lock_preserve_empty_with_metadata_no_repair(store.clone(), "pool.bin")
+            .await
+            .expect("no-repair no-lock read must preserve empty payload");
+        assert!(data.is_empty());
+        assert!(store.last_get_no_lock.load(Ordering::SeqCst));
+        assert!(
+            store.last_get_suppress_read_repair.load(Ordering::SeqCst),
+            "no-repair probe helper must suppress read-repair"
+        );
+    }
+
     #[async_trait::async_trait]
     impl StorageAdminApi for RecoveryMockStore {
         type BackendInfo = rustfs_madmin::BackendInfo;
@@ -6199,13 +6264,19 @@ mod tests {
             Value::String("on".into())
         );
 
-        // Resetting back to defaults on an existing seed that already contains s3vectors_maintenance
-        // must overwrite the existing entry back to "off".
-        let reset_blob = encode_server_config_blob(&default_cfg, Some(&enabled_blob)).expect("encode reset config");
-        let reset_parsed: serde_json::Map<String, Value> = serde_json::from_slice(&reset_blob).expect("parse reset config");
+        let reset_blob = encode_server_config_blob(&default_cfg, Some(&enabled_blob)).expect("reset configured maintenance");
+        let reset: Value = serde_json::from_slice(&reset_blob).expect("parse reset config");
         assert_eq!(
-            reset_parsed[rustfs_config::S3VECTORS_MAINTENANCE_SUB_SYS]["enable"],
-            Value::String("off".into())
+            reset[rustfs_config::S3VECTORS_MAINTENANCE_SUB_SYS],
+            serde_json::json!({"enable": "off", "execution_account": ""})
+        );
+        let decoded = decode_server_config_blob(&reset_blob).expect("decode disabled vector maintenance");
+        assert_eq!(
+            decoded
+                .get_value(rustfs_config::S3VECTORS_MAINTENANCE_SUB_SYS, DEFAULT_DELIMITER)
+                .expect("explicit maintenance configuration")
+                .get(ENABLE_KEY),
+            "off"
         );
     }
 }

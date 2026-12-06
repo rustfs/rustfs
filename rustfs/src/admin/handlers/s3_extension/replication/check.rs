@@ -271,8 +271,7 @@ fn validate_replication_check_config_targets(
         }
     }
 
-    let role = config.role.trim();
-    if !role.is_empty() {
+    if let Some(role) = crate::admin::storage_api::bucket::replication::effective_role_target_arn(config) {
         if !configured_arns.contains(role) {
             return Err(S3Error::with_message(
                 S3ErrorCode::InvalidRequest,

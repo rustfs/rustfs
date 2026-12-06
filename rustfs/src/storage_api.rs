@@ -79,6 +79,7 @@ pub(crate) mod config_test {
 }
 
 pub(crate) mod error {
+    pub(crate) use crate::storage::storage_api::concurrency_consumer::ForegroundWriteRejectionReason;
     #[cfg(test)]
     pub(crate) use crate::storage::storage_api::ecstore_disk::error::Error as DiskError;
     #[cfg(test)]
@@ -207,10 +208,6 @@ pub(crate) mod server {
             crate::storage::storage_api::try_current_local_node_name()
         }
 
-        pub(crate) fn get_global_endpoints_opt() -> Option<crate::storage::storage_api::EndpointServerPools> {
-            crate::storage::storage_api::get_global_endpoints_opt()
-        }
-
         #[cfg(test)]
         pub(crate) use crate::storage::storage_api::{
             Endpoint, EndpointServerPools, Endpoints, PeerRestClient, PoolEndpoints, ScannerScopedDirtyUsageAckEntry,
@@ -309,6 +306,10 @@ pub(crate) mod server {
         }
 
         pub(crate) use crate::storage::storage_api::ecstore_disk::DiskStore;
+        pub(crate) use crate::storage::storage_api::ecstore_notification::{
+            acquire_cross_pool_fence_fleet_proof, acquire_or_probe_cross_pool_fence_fleet_proof,
+            trigger_fleet_capability_probe_refresh,
+        };
         pub(crate) use crate::storage::storage_api::{
             Endpoint, EndpointServerPools, PeerRestClient, get_global_notification_sys, is_dist_erasure,
         };
@@ -608,11 +609,13 @@ pub(crate) mod table {
 
 pub(crate) mod pool_reload {
     pub(crate) use crate::storage::storage_api::ecstore_config::com::{read_config, save_config};
+    pub(crate) use crate::storage::storage_api::ecstore_config::storageclass;
     pub(crate) use crate::storage::storage_api::ecstore_layout::{EndpointServerPools, SetupType};
     pub(crate) use crate::storage::storage_api::ecstore_notification::{
         NotificationSys, has_decommission_target_fence_fleet_proof, trigger_fleet_capability_probe_refresh,
     };
     pub(crate) use crate::storage::storage_api::ecstore_rpc::PeerRestClient;
+    pub(crate) use crate::storage::storage_api::ecstore_runtime::current_ctx;
     pub(crate) use crate::storage::storage_api::ecstore_storage::{
         CandidateDiskFormatState, CandidateDiskProbeReport, ECStore, PoolGeometrySummary, TopologyDiff, TopologyReloadMode,
         TopologyTransitionKind, analyze_topology_transition, summarize_endpoint_pools,

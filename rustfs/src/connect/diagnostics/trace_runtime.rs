@@ -2844,6 +2844,8 @@ mod tests {
     #[serial]
     async fn local_runtime_profile_uses_server_workers_and_offline_signature() {
         use std::io::Read as _;
+
+        prepare_profile_test_provenance().await;
         let state = tempfile::tempdir().unwrap();
         std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let (request, key) = runtime_request(state.path());
@@ -2865,11 +2867,10 @@ mod tests {
                 });
         });
         wait.await.unwrap();
-        let export = super::request_local_runtime_profile(state.path(), request.clone(), &CancellationToken::new())
-            .await
-            .unwrap();
+        let export = super::request_local_runtime_profile(state.path(), request.clone(), &CancellationToken::new()).await;
         stop.cancel();
         server.join().unwrap();
+        let export = export.expect("thread profile should succeed after fixture preparation");
         let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&export.archive_bytes)).unwrap();
         let result: serde_json::Value = serde_json::from_reader(zip.by_name("result.json").unwrap()).unwrap();
         assert_eq!(tokio::runtime::Handle::current().metrics().num_workers(), 1);

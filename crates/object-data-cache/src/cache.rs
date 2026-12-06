@@ -170,6 +170,16 @@ impl ObjectDataCache {
         self.effective_size_ceiling()
     }
 
+    /// Conservative upper bound on concurrent cached entries derived from weighted
+    /// byte capacity and the 64-byte minimum per-entry overhead (`0` when disabled).
+    pub fn max_entries(&self) -> u64 {
+        if self.config.is_disabled() || self.max_capacity == 0 {
+            0
+        } else {
+            (self.max_capacity / 64).max(1)
+        }
+    }
+
     /// Effective size above which a body is planned `SkipTooLarge`:
     /// `max_entry_bytes` clamped by the fill ceiling when one is set.
     fn effective_size_ceiling(&self) -> u64 {

@@ -142,6 +142,7 @@ fn material_to_write_encryption(material: &EncryptionMaterial) -> SwiftWriteEncr
         EncryptionKeyKind::Object => SwiftWriteEncryption::singlepart_object_key(material.key_bytes),
         EncryptionKeyKind::Direct => SwiftWriteEncryption::singlepart(material.key_bytes, material.base_nonce),
     }
+    .for_sse_type(material.sse_type)
 }
 
 /// Map an [`SseError`] into a sanitized [`SwiftError`].

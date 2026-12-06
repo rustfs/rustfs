@@ -121,6 +121,10 @@ use bytesize::ByteSize;
 use futures::future::join_all;
 use http::HeaderMap;
 use md5::{Digest as Md5Digest, Md5};
+use rustfs_common::mrf_channel::{
+    MrfDurableAdmissionError, MrfDurableAdmissionReceipt, MrfScope, enqueue_partial_write_intent_with_incarnation,
+    mrf_delivery_enabled,
+};
 use rustfs_config::MI_B;
 use rustfs_filemeta::metadata_keys;
 use rustfs_filemeta::{
@@ -132,8 +136,9 @@ use rustfs_heal_contracts::heal_channel::{
     send_heal_request_with_admission,
 };
 use rustfs_io_metrics::{
-    record_object_lock_diag_acquire_duration, record_object_lock_diag_enabled, record_object_lock_diag_hold_duration,
-    record_object_lock_diag_slow_acquire, record_object_lock_diag_slow_hold,
+    record_commit_lock_hold, record_commit_lock_local_queue_canceled, record_commit_lock_local_queue_rejected,
+    record_commit_lock_wait, record_object_lock_diag_acquire_duration, record_object_lock_diag_enabled,
+    record_object_lock_diag_hold_duration, record_object_lock_diag_slow_acquire, record_object_lock_diag_slow_hold,
 };
 use rustfs_lock::LockClient;
 #[cfg(test)]
@@ -382,9 +387,225 @@ pub(in crate::set_disk) fn file_info_is_valid_for_metadata(file_info: &FileInfo)
     file_info.has_valid_metadata_shape()
 }
 
+#[inline(always)]
+pub(in crate::set_disk) fn is_commit_lock_metric_op(op: &'static str) -> bool {
+    matches!(op, "put_object_commit" | "delete_object" | "complete_multipart_upload_commit")
+}
+
+/// Environment variable controlling whether `SetDisks` serializes concurrent
+/// same-node exclusive object write-lock attempts through a bounded, cancellable
+/// per-object wait queue before fanning out distributed quorum votes.
+pub const ENV_COMMIT_LOCK_LOCAL_QUEUE_ENABLE: &str = "RUSTFS_COMMIT_LOCK_LOCAL_QUEUE_ENABLE";
+pub const DEFAULT_COMMIT_LOCK_LOCAL_QUEUE_ENABLE: bool = true;
+
+/// Maximum pending local waiters allowed per normalized object key (excluding
+/// the 1 active local holder) before new arrivals fail cleanly with timeout.
+pub const ENV_COMMIT_LOCK_LOCAL_QUEUE_MAX_WAITERS: &str = "RUSTFS_COMMIT_LOCK_LOCAL_QUEUE_MAX_WAITERS";
+pub const DEFAULT_COMMIT_LOCK_LOCAL_QUEUE_MAX_WAITERS: usize = 512;
+
+const COMMIT_LOCK_WAIT_QUEUE_SHARDS: usize = 64;
+
+fn is_commit_lock_local_queue_enabled() -> bool {
+    #[cfg(test)]
+    {
+        rustfs_utils::get_env_bool(ENV_COMMIT_LOCK_LOCAL_QUEUE_ENABLE, DEFAULT_COMMIT_LOCK_LOCAL_QUEUE_ENABLE)
+    }
+    #[cfg(not(test))]
+    {
+        static CACHED: OnceLock<bool> = OnceLock::new();
+        *CACHED.get_or_init(|| {
+            rustfs_utils::get_env_bool(ENV_COMMIT_LOCK_LOCAL_QUEUE_ENABLE, DEFAULT_COMMIT_LOCK_LOCAL_QUEUE_ENABLE)
+        })
+    }
+}
+
+fn get_commit_lock_local_queue_max_waiters() -> usize {
+    #[cfg(test)]
+    {
+        rustfs_utils::get_env_usize(ENV_COMMIT_LOCK_LOCAL_QUEUE_MAX_WAITERS, DEFAULT_COMMIT_LOCK_LOCAL_QUEUE_MAX_WAITERS)
+    }
+    #[cfg(not(test))]
+    {
+        static CACHED: OnceLock<usize> = OnceLock::new();
+        *CACHED.get_or_init(|| {
+            rustfs_utils::get_env_usize(ENV_COMMIT_LOCK_LOCAL_QUEUE_MAX_WAITERS, DEFAULT_COMMIT_LOCK_LOCAL_QUEUE_MAX_WAITERS)
+        })
+    }
+}
+
+#[derive(Debug)]
+struct CommitWaitEntry {
+    semaphore: Arc<tokio::sync::Semaphore>,
+    /// Mutated exclusively while holding the owning shard's `parking_lot::Mutex`.
+    in_flight: std::sync::atomic::AtomicUsize,
+}
+
+type CommitWaitShard = parking_lot::Mutex<HashMap<ObjectKey, Arc<CommitWaitEntry>>>;
+
+#[derive(Debug)]
+pub(crate) struct CommitLockWaitQueue {
+    shards: Box<[CommitWaitShard]>,
+    hash_builder: std::collections::hash_map::RandomState,
+}
+
+impl Default for CommitLockWaitQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CommitLockWaitQueue {
+    pub(crate) fn new() -> Self {
+        let shards = (0..COMMIT_LOCK_WAIT_QUEUE_SHARDS)
+            .map(|_| parking_lot::Mutex::new(HashMap::new()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            shards,
+            hash_builder: std::collections::hash_map::RandomState::new(),
+        }
+    }
+
+    #[inline]
+    fn shard_index(&self, key: &ObjectKey) -> usize {
+        (self.hash_builder.hash_one(key) as usize) & (COMMIT_LOCK_WAIT_QUEUE_SHARDS - 1)
+    }
+
+    fn release_in_flight(&self, shard_idx: usize, key: &ObjectKey, entry: &Arc<CommitWaitEntry>) {
+        let mut shard = self.shards[shard_idx].lock();
+        let prev = entry.in_flight.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev >= 1, "CommitWaitEntry in_flight underflow");
+        if prev == 1 && shard.get(key).is_some_and(|current| Arc::ptr_eq(current, entry)) {
+            shard.remove(key);
+        }
+    }
+
+    async fn acquire(
+        self: &Arc<Self>,
+        key: ObjectKey,
+        op: &'static str,
+        acquire_timeout: Duration,
+        deadline: tokio::time::Instant,
+    ) -> std::result::Result<(LocalCommitQueueGuard, bool, Duration), rustfs_lock::error::LockError> {
+        let max_in_flight = get_commit_lock_local_queue_max_waiters().saturating_add(1);
+        let shard_idx = self.shard_index(&key);
+        let (entry, local_contended) = {
+            let mut shard = self.shards[shard_idx].lock();
+            if let Some(existing) = shard.get(&key) {
+                let current = existing.in_flight.load(Ordering::Acquire);
+                if current >= max_in_flight {
+                    record_commit_lock_local_queue_rejected(op);
+                    return Err(rustfs_lock::error::LockError::timeout(key.to_string(), acquire_timeout));
+                }
+                existing.in_flight.store(current + 1, Ordering::Release);
+                (Arc::clone(existing), current > 0)
+            } else {
+                let entry = Arc::new(CommitWaitEntry {
+                    semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+                    in_flight: std::sync::atomic::AtomicUsize::new(1),
+                });
+                shard.insert(key.clone(), Arc::clone(&entry));
+                (entry, false)
+            }
+        };
+
+        let wait_start = Instant::now();
+        let mut slot_guard = CommitWaitSlotGuard {
+            queue: Arc::clone(self),
+            shard_idx,
+            key: key.clone(),
+            entry: Arc::clone(&entry),
+            op,
+            armed: true,
+            timed_out: false,
+        };
+
+        let semaphore = Arc::clone(&entry.semaphore);
+        match tokio::time::timeout_at(deadline, semaphore.acquire_owned()).await {
+            Ok(Ok(permit)) => {
+                slot_guard.armed = false;
+                drop(slot_guard);
+                let local_wait = wait_start.elapsed();
+                Ok((
+                    LocalCommitQueueGuard {
+                        queue: Arc::clone(self),
+                        shard_idx,
+                        key,
+                        entry,
+                        permit: Some(permit),
+                    },
+                    local_contended,
+                    local_wait,
+                ))
+            }
+            Ok(Err(_closed)) => {
+                slot_guard.timed_out = true;
+                drop(slot_guard);
+                Err(rustfs_lock::error::LockError::internal(
+                    "local commit wait queue semaphore closed unexpectedly",
+                ))
+            }
+            Err(_elapsed) => {
+                slot_guard.timed_out = true;
+                drop(slot_guard);
+                Err(rustfs_lock::error::LockError::timeout(key.to_string(), acquire_timeout))
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_key_count(&self) -> usize {
+        self.shards.iter().map(|shard| shard.lock().len()).sum()
+    }
+}
+
+struct CommitWaitSlotGuard {
+    queue: Arc<CommitLockWaitQueue>,
+    shard_idx: usize,
+    key: ObjectKey,
+    entry: Arc<CommitWaitEntry>,
+    op: &'static str,
+    armed: bool,
+    timed_out: bool,
+}
+
+impl Drop for CommitWaitSlotGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if !self.timed_out {
+            record_commit_lock_local_queue_canceled(self.op);
+        }
+        self.queue.release_in_flight(self.shard_idx, &self.key, &self.entry);
+    }
+}
+
+pub(crate) struct LocalCommitQueueGuard {
+    queue: Arc<CommitLockWaitQueue>,
+    shard_idx: usize,
+    key: ObjectKey,
+    entry: Arc<CommitWaitEntry>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl Drop for LocalCommitQueueGuard {
+    fn drop(&mut self) {
+        self.queue.release_in_flight(self.shard_idx, &self.key, &self.entry);
+        drop(self.permit.take());
+    }
+}
+
 struct ObjectLockDiagGuard {
+    /// Declared before `local_queue_guard` so Rust's field-drop order initiates
+    /// distributed lock release (`DistributedLockGuard::drop`) before waking the
+    /// next local queued writer on the same key.
     guard: NamespaceLockGuard,
+    local_queue_guard: Option<LocalCommitQueueGuard>,
     enabled: bool,
+    commit_metrics_tracked: bool,
+    contended: bool,
+    vote_rpcs_dispatched: u32,
     op: &'static str,
     bucket: Option<String>,
     object: Option<String>,
@@ -392,6 +613,33 @@ struct ObjectLockDiagGuard {
     mode: &'static str,
     acquired_at: Instant,
     _attempt: ObjectLockAttempt,
+    _local_writer_gate: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+type PutCommitKeyGateKey = (String, String, String);
+type PutCommitKeyGateMap = HashMap<PutCommitKeyGateKey, std::sync::Weak<tokio::sync::Mutex<()>>>;
+
+static LOCAL_PUT_COMMIT_KEY_GATES: std::sync::LazyLock<std::sync::Mutex<PutCommitKeyGateMap>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn local_put_commit_key_gate(namespace: &str, bucket: &str, object: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let key = (
+        namespace.to_string(),
+        bucket.to_string(),
+        rustfs_utils::path::object_name_disk_identity(object).into_owned(),
+    );
+    let mut gates = LOCAL_PUT_COMMIT_KEY_GATES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = gates.get(&key).and_then(std::sync::Weak::upgrade) {
+        return existing;
+    }
+    if gates.len() > 4096 {
+        gates.retain(|_, weak| weak.strong_count() > 0);
+    }
+    let created = Arc::new(tokio::sync::Mutex::new(()));
+    gates.insert(key, Arc::downgrade(&created));
+    created
 }
 
 impl ObjectLockDiagGuard {
@@ -404,9 +652,14 @@ impl ObjectLockDiagGuard {
         owner: Option<String>,
         mode: &'static str,
     ) -> Self {
+        let stats = guard.acquire_stats();
         Self {
             guard,
+            local_queue_guard: None,
             enabled,
+            commit_metrics_tracked: mode == "write" && is_commit_lock_metric_op(op),
+            contended: stats.contended,
+            vote_rpcs_dispatched: stats.vote_rpcs_dispatched,
             op,
             bucket,
             object,
@@ -414,11 +667,35 @@ impl ObjectLockDiagGuard {
             mode,
             acquired_at: Instant::now(),
             _attempt: ObjectLockAttempt::default(),
+            _local_writer_gate: None,
         }
+    }
+
+    fn with_local_queue_guard(mut self, local_queue_guard: Option<LocalCommitQueueGuard>) -> Self {
+        self.local_queue_guard = local_queue_guard;
+        self
+    }
+
+    fn with_local_contention(mut self, local_contended: bool) -> Self {
+        self.contended |= local_contended;
+        self
     }
 
     fn with_attempt(mut self, attempt: ObjectLockAttempt) -> Self {
         self._attempt = attempt;
+        self
+    }
+
+    pub(in crate::set_disk) fn contended(&self) -> bool {
+        self.contended
+    }
+
+    pub(in crate::set_disk) fn vote_rpcs_dispatched(&self) -> u32 {
+        self.vote_rpcs_dispatched
+    }
+
+    fn with_local_writer_gate(mut self, gate: Option<tokio::sync::OwnedMutexGuard<()>>) -> Self {
+        self._local_writer_gate = gate;
         self
     }
 
@@ -432,11 +709,18 @@ impl ObjectLockDiagGuard {
 
 impl Drop for ObjectLockDiagGuard {
     fn drop(&mut self) {
-        if !self.enabled || self.guard.is_released() {
+        if self.guard.is_released() {
             return;
         }
 
         let hold = self.acquired_at.elapsed();
+        if self.commit_metrics_tracked {
+            record_commit_lock_hold(self.op, self.contended, hold);
+        }
+        if !self.enabled {
+            return;
+        }
+
         if self.op == "put_object_commit" && self.mode == "write" && rustfs_io_metrics::put_stage_metrics_enabled() {
             rustfs_io_metrics::record_put_object_stage_duration(
                 rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_NAMESPACE_LOCK_HELD,
@@ -949,6 +1233,8 @@ pub(crate) use ops::heal::ReadRepairPauseScope;
 pub(crate) use ops::hermetic_set_disks_isolated;
 #[cfg(test)]
 pub(crate) use ops::multipart::NewMultipartUploadCommitObservation;
+#[cfg(feature = "fuzzing")]
+pub use ops::multipart::multipart_object_checksum_record;
 #[cfg(any(test, feature = "test-util"))]
 pub use ops::multipart::{MultipartCommitBarrier, MultipartCommitPause};
 #[cfg(feature = "test-util")]
@@ -4806,6 +5092,9 @@ pub struct SetDisks {
     pub lockers: Vec<Arc<dyn LockClient>>,
     shared_lockers: Arc<[Arc<dyn LockClient>]>,
     local_lock_manager: Arc<rustfs_lock::GlobalLockManager>,
+    /// Per-object bounded, cancellable local commit wait queue preventing
+    /// first-round multi-voter distributed lock stampedes from same-node writers.
+    commit_lock_wait_queue: Arc<CommitLockWaitQueue>,
     /// Per-instance runtime context (Phase 5, backlog#939).
     ///
     /// The leaf of the object-graph ctx plumbing (ECStore → Sets → SetDisks).
@@ -5334,37 +5623,40 @@ impl SetDisks {
         }
     }
 
-    pub(in crate::set_disk) async fn persist_partial_write(
+    fn enqueue_partial_write(
         &self,
         bucket: &str,
         object: &str,
         version_id: Option<&str>,
         source_bucket_incarnation_id: Option<Uuid>,
-    ) -> bool {
-        use rustfs_common::mrf_channel::{
-            MrfDurableAdmissionError, MrfScope, mrf_delivery_enabled, persist_partial_write_intent_with_incarnation,
-        };
-
+    ) -> std::result::Result<MrfDurableAdmissionReceipt, MrfDurableAdmissionError> {
         if !mrf_delivery_enabled() {
-            return false;
+            return Err(MrfDurableAdmissionError::Disabled);
         }
-        let identity = (|| {
-            let version = version_id
-                .filter(|value| !value.is_empty())
-                .map(Uuid::parse_str)
-                .transpose()
-                .map_err(|_| MrfDurableAdmissionError::InvalidIdentity)?;
-            let scope = MrfScope {
-                pool_index: u32::try_from(self.pool_index).map_err(|_| MrfDurableAdmissionError::InvalidIdentity)?,
-                set_index: u32::try_from(self.set_index).map_err(|_| MrfDurableAdmissionError::InvalidIdentity)?,
-            };
-            Ok::<_, MrfDurableAdmissionError>((version, scope))
-        })();
-        let result = match identity {
-            Ok((version, scope)) => {
-                persist_partial_write_intent_with_incarnation(bucket, object, version, scope, source_bucket_incarnation_id).await
-            }
-            Err(err) => Err(err),
+        let version = version_id
+            .filter(|value| !value.is_empty())
+            .map(Uuid::parse_str)
+            .transpose()
+            .map_err(|_| MrfDurableAdmissionError::InvalidIdentity)?;
+        let scope = MrfScope {
+            pool_index: u32::try_from(self.pool_index).map_err(|_| MrfDurableAdmissionError::InvalidIdentity)?,
+            set_index: u32::try_from(self.set_index).map_err(|_| MrfDurableAdmissionError::InvalidIdentity)?,
+        };
+        enqueue_partial_write_intent_with_incarnation(bucket, object, version, scope, source_bucket_incarnation_id)
+    }
+
+    async fn await_partial_write_admission(
+        admission: std::result::Result<MrfDurableAdmissionReceipt, MrfDurableAdmissionError>,
+        bucket: &str,
+        object: &str,
+        version_id: Option<&str>,
+        (pool_index, set_index): (usize, usize),
+        tmp_dir: Option<Uuid>,
+    ) -> bool {
+        let result = match admission {
+            Ok(receipt) => receipt.wait().await,
+            Err(MrfDurableAdmissionError::Disabled) => return false,
+            Err(error) => Err(error),
         };
         match result {
             Ok(()) => {
@@ -5376,8 +5668,9 @@ impl SetDisks {
                     bucket,
                     object,
                     version_id,
-                    pool_index = self.pool_index,
-                    set_index = self.set_index,
+                    pool_index,
+                    set_index,
+                    tmp_dir = tmp_dir.map(tracing::field::display),
                     "Partial write repair responsibility persisted"
                 );
                 true
@@ -5388,7 +5681,7 @@ impl SetDisks {
                     component = LOG_COMPONENT_ECSTORE,
                     subsystem = LOG_SUBSYSTEM_SET_DISK,
                     state = "mrf_durable_admission_failed",
-                    bucket, object, version_id, pool_index = self.pool_index, set_index = self.set_index,
+                    bucket, object, version_id, pool_index, set_index, tmp_dir = tmp_dir.map(tracing::field::display),
                     error = %error,
                     "Partial write repair responsibility could not be persisted"
                 );
@@ -5397,62 +5690,117 @@ impl SetDisks {
         }
     }
 
-    pub(in crate::set_disk) async fn submit_rename_tail_heal(
+    pub(in crate::set_disk) async fn persist_partial_write(
+        &self,
+        bucket: &str,
+        object: &str,
+        version_id: Option<&str>,
+        source_bucket_incarnation_id: Option<Uuid>,
+    ) -> bool {
+        Self::await_partial_write_admission(
+            self.enqueue_partial_write(bucket, object, version_id, source_bucket_incarnation_id),
+            bucket,
+            object,
+            version_id,
+            (self.pool_index, self.set_index),
+            None,
+        )
+        .await
+    }
+
+    // Enqueue under the write fence. The caller can then release its guards
+    // and await the receipt without allowing a later overwrite to enqueue first.
+    pub(in crate::set_disk) fn enqueue_rename_tail_repair(
         &self,
         mut request: rustfs_heal_contracts::heal_channel::HealChannelRequest,
         completion: crate::object_api::WriteCompletion,
-    ) -> Result<()> {
-        // System metadata repair remains with the writer's deployment and
-        // transaction fence; a user-bucket MRF authority cannot authorize it.
-        if crate::bucket::utils::is_meta_bucketname(&request.bucket) {
-            return if completion == crate::object_api::WriteCompletion::TailDrainedWithOwnerRepair {
-                Err(Error::other(SystemMetadataRepairRequired))
-            } else {
-                Ok(())
-            };
-        }
-        if let Some(object) = request.object_prefix.as_deref()
-            && self
-                .persist_partial_write(
+        tmp_dir: Uuid,
+    ) -> impl std::future::Future<Output = Result<()>> + use<> {
+        let system_metadata = crate::bucket::utils::is_meta_bucketname(&request.bucket);
+        let scope = (self.pool_index, self.set_index);
+        let admission = request.object_prefix.as_deref().filter(|_| !system_metadata).map(|object| {
+            self.enqueue_partial_write(
+                &request.bucket,
+                object,
+                request.object_version_id.as_deref(),
+                request.expected_bucket_incarnation_id,
+            )
+        });
+        #[cfg(test)]
+        let capture = self
+            .rename_tail_heal_capture
+            .lock()
+            .expect("rename tail heal capture mutex should not poison")
+            .clone();
+
+        async move {
+            // System metadata repair remains with the writer's deployment and
+            // transaction fence; a user-bucket MRF authority cannot authorize it.
+            if system_metadata {
+                return if completion == crate::object_api::WriteCompletion::TailDrainedWithOwnerRepair {
+                    Err(Error::other(SystemMetadataRepairRequired))
+                } else {
+                    Ok(())
+                };
+            }
+
+            let object = request.object_prefix.as_deref();
+            if let (Some(object), Some(admission)) = (object, admission)
+                && Self::await_partial_write_admission(
+                    admission,
                     &request.bucket,
                     object,
                     request.object_version_id.as_deref(),
-                    request.expected_bucket_incarnation_id,
+                    scope,
+                    Some(tmp_dir),
                 )
                 .await
-        {
-            return Ok(());
-        }
-        if request.expected_bucket_incarnation_id.is_none() {
-            return Ok(());
-        }
-        #[cfg(feature = "e2e-test-hooks")]
-        if let Some(object) = request.object_prefix.as_deref()
-            && skip_e2e_mrf_fallback(&request.bucket, object).await
-        {
-            return Ok(());
-        }
-        request.source = rustfs_heal_contracts::heal_channel::HealRequestSource::Mrf;
-        #[cfg(test)]
-        {
-            let capture = self
-                .rename_tail_heal_capture
-                .lock()
-                .expect("rename tail heal capture mutex should not poison")
-                .clone();
+            {
+                return Ok(());
+            }
+            if request.expected_bucket_incarnation_id.is_none() {
+                return Ok(());
+            }
+            #[cfg(feature = "e2e-test-hooks")]
+            if let Some(object) = object
+                && skip_e2e_mrf_fallback(&request.bucket, object).await
+            {
+                return Ok(());
+            }
+            request.source = rustfs_heal_contracts::heal_channel::HealRequestSource::Mrf;
+            #[cfg(test)]
             if let Some(capture) = capture {
                 let _ = capture.send(request);
                 return Ok(());
             }
-        }
+            #[cfg(feature = "e2e-test-hooks")]
+            if rename_tail_heal_suppressed_for_e2e(&request.bucket, object) {
+                return Ok(());
+            }
 
-        #[cfg(feature = "e2e-test-hooks")]
-        if rename_tail_heal_suppressed_for_e2e(&request.bucket, request.object_prefix.as_deref()) {
-            return Ok(());
+            let bucket = request.bucket.clone();
+            let object = object.map(str::to_owned);
+            let admission = rustfs_heal_contracts::heal_channel::send_best_effort_heal_request(request).await;
+            let error = match admission {
+                Ok(admission) if admission.is_admitted() => return Ok(()),
+                Ok(admission) => format!("{} ({})", admission.result_label(), admission.reason_label()),
+                Err(error) => error.to_string(),
+            };
+            warn!(
+                event = EVENT_SET_DISK_HEAL,
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_SET_DISK,
+                state = "mrf_fallback_admission_failed",
+                bucket,
+                object,
+                pool_index = scope.0,
+                set_index = scope.1,
+                tmp_dir = %tmp_dir,
+                error = %error,
+                "Best-effort partial-write repair admission did not complete"
+            );
+            Ok(())
         }
-
-        let _ = rustfs_heal_contracts::heal_channel::send_heal_request(request).await;
-        Ok(())
     }
 
     #[cfg(test)]
@@ -5562,7 +5910,13 @@ impl SetDisks {
         let diag_enabled = is_object_lock_diag_enabled();
         let ns_lock = self.new_ns_lock(bucket, object).await?;
         let acquire_start = Instant::now();
-        let timeout = get_lock_acquire_timeout();
+        let mut timeout = get_lock_acquire_timeout();
+        if op == "get_object_info"
+            && self.ctx.is_dist_erasure().await
+            && rustfs_utils::get_env_opt_str(rustfs_config::ENV_OBJECT_LOCK_ACQUIRE_TIMEOUT).is_none()
+        {
+            timeout = timeout.max(Duration::from_secs(8));
+        }
         let mut attempt = ObjectLockAttempt::start(op, bucket, object, None, &ns_lock, "read", timeout);
         let result = ns_lock.get_read_lock(timeout).await;
         if let Err(error) = &result {
@@ -5584,30 +5938,73 @@ impl SetDisks {
         .with_attempt(attempt))
     }
 
-    async fn acquire_write_lock_diag(&self, op: &'static str, bucket: &str, object: &str) -> Result<ObjectLockDiagGuard> {
-        crate::hp_guard!("SetDisks::acquire_write_lock");
-        let diag_enabled = is_object_lock_diag_enabled();
-        let ns_lock = self.new_ns_lock(bucket, object).await?;
-        let acquire_start = Instant::now();
-        let acquire_timeout = get_put_object_commit_lock_acquire_timeout(op);
-        let mut attempt = ObjectLockAttempt::start(op, bucket, object, None, &ns_lock, "write", acquire_timeout);
-        let result = ns_lock.get_write_lock(acquire_timeout).await;
-        if let Err(error) = &result {
+    pub(crate) async fn acquire_write_lock_with_local_queue(
+        &self,
+        op: &'static str,
+        ns_lock: &NamespaceLockWrapper,
+        acquire_timeout: Duration,
+    ) -> std::result::Result<(NamespaceLockGuard, Option<LocalCommitQueueGuard>, bool, Duration), rustfs_lock::error::LockError>
+    {
+        if !is_commit_lock_local_queue_enabled() || !ns_lock.is_multi_voter_distributed() {
+            let guard = ns_lock.get_write_lock(acquire_timeout).await?;
+            return Ok((guard, None, false, Duration::ZERO));
+        }
+
+        // Preserve the caller's original request deadline across both the local
+        // per-object initiator wait queue and the subsequent distributed quorum attempt.
+        let deadline = tokio::time::Instant::now() + acquire_timeout;
+        let (local_guard, local_contended, local_wait) = self
+            .commit_lock_wait_queue
+            .acquire(ns_lock.resource().clone(), op, acquire_timeout, deadline)
+            .await?;
+
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            drop(local_guard);
+            return Err(rustfs_lock::error::LockError::timeout(ns_lock.resource().to_string(), acquire_timeout));
+        }
+
+        match ns_lock.get_write_lock_with_contended_hint(remaining, local_contended).await {
+            Ok(guard) => Ok((guard, Some(local_guard), local_contended, local_wait)),
+            Err(err) => {
+                drop(local_guard);
+                Err(err)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_write_lock_diag(
+        &self,
+        op: &'static str,
+        bucket: &str,
+        object: &str,
+        ns_lock: &NamespaceLockWrapper,
+        diag_enabled: bool,
+        acquire_start: Instant,
+        mut attempt: ObjectLockAttempt,
+        result: std::result::Result<
+            (NamespaceLockGuard, Option<LocalCommitQueueGuard>, bool, Duration),
+            rustfs_lock::error::LockError,
+        >,
+    ) -> Result<ObjectLockDiagGuard> {
+        let (guard_result, local_guard, local_contended, local_wait) = match result {
+            Ok((guard, local_guard, local_contended, local_wait)) => (Ok(guard), local_guard, local_contended, local_wait),
+            Err(error) => (Err(error), None, false, Duration::ZERO),
+        };
+        if let Err(error) = &guard_result {
             record_lock_acquire_failure(op, bucket, object, "write", error);
         }
-        attempt.observe(&result);
-        let guard = resolve_put_object_commit_lock_acquire_result(self, op, bucket, object, result)?;
+        attempt.observe(&guard_result);
+        let guard = resolve_put_object_commit_lock_acquire_result(self, op, bucket, object, guard_result)?;
+        let acquire_elapsed = acquire_start.elapsed();
+        let contended = guard.acquire_stats().contended || local_contended;
+        if is_commit_lock_metric_op(op) {
+            record_commit_lock_wait(op, contended, acquire_elapsed, local_wait);
+        }
         Self::record_put_object_commit_namespace_lock_wait(op, acquire_start);
         let owner = diag_enabled.then(|| ns_lock.owner().to_string());
-        self.log_object_lock_acquire_if_slow(
-            op,
-            bucket,
-            object,
-            "write",
-            owner.as_deref(),
-            acquire_start.elapsed(),
-            diag_enabled,
-        );
+        self.log_object_lock_acquire_if_slow(op, bucket, object, "write", owner.as_deref(), acquire_elapsed, diag_enabled);
         Ok(ObjectLockDiagGuard::new(
             guard,
             diag_enabled,
@@ -5617,7 +6014,110 @@ impl SetDisks {
             owner,
             "write",
         )
+        .with_local_queue_guard(local_guard)
+        .with_local_contention(local_contended)
         .with_attempt(attempt))
+    }
+
+    async fn acquire_dist_put_commit_write_lock(
+        &self,
+        ns_lock: &NamespaceLockWrapper,
+        bucket: &str,
+        object: &str,
+        acquire_start: Instant,
+        acquire_timeout: Duration,
+    ) -> std::result::Result<NamespaceLockGuard, rustfs_lock::error::LockError> {
+        use std::hash::{Hash, Hasher};
+
+        const SPLIT_VOTE_BUDGETS_MS: [u64; 3] = [120, 240, 480];
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        ns_lock.owner().hash(&mut hasher);
+        let owner_jitter_ms = (hasher.finish() % 4).saturating_mul(8);
+
+        let mut round = 0usize;
+        loop {
+            let remaining = acquire_timeout.saturating_sub(acquire_start.elapsed());
+            if remaining.is_zero() {
+                return Err(rustfs_lock::LockError::timeout(format!("{bucket}/{object}"), acquire_timeout));
+            }
+            let round_budget = SPLIT_VOTE_BUDGETS_MS
+                .get(round)
+                .map(|&ms| Duration::from_millis(ms).min(remaining))
+                .unwrap_or(remaining);
+
+            match ns_lock.get_write_lock(round_budget).await {
+                Ok(guard) => return Ok(guard),
+                Err(err @ (rustfs_lock::LockError::Timeout { .. } | rustfs_lock::LockError::AlreadyLocked { .. })) => {
+                    let after_elapsed = acquire_start.elapsed();
+                    if after_elapsed >= acquire_timeout {
+                        return Err(err);
+                    }
+                    let left = acquire_timeout.saturating_sub(after_elapsed);
+                    let rand_jitter_ms = (u64::from(rand::random::<u8>()) % 13).saturating_add(4);
+                    let backoff = Duration::from_millis(owner_jitter_ms.saturating_add(rand_jitter_ms)).min(left / 4);
+                    if !backoff.is_zero() {
+                        tokio::time::sleep(backoff).await;
+                    }
+                    round = round.saturating_add(1);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    async fn object_write_namespace_lock(&self, op: &str, bucket: &str, object: &str) -> Result<NamespaceLockWrapper> {
+        let mut lock = self.new_ns_lock(bucket, object).await?;
+        if op == "put_object_commit" {
+            lock.order_object_writes();
+        }
+        Ok(lock)
+    }
+
+    async fn acquire_write_lock_diag(&self, op: &'static str, bucket: &str, object: &str) -> Result<ObjectLockDiagGuard> {
+        crate::hp_guard!("SetDisks::acquire_write_lock");
+        let diag_enabled = is_object_lock_diag_enabled();
+        let ns_lock = self.object_write_namespace_lock(op, bucket, object).await?;
+        let acquire_start = Instant::now();
+        let mut acquire_timeout = get_put_object_commit_lock_acquire_timeout(op);
+        let dist_erasure = self.ctx.is_dist_erasure().await;
+        if op == "put_object_commit"
+            && dist_erasure
+            && !put_object_commit_lock_timeout_override_enabled(op)
+            && rustfs_utils::get_env_opt_str(rustfs_config::ENV_OBJECT_LOCK_ACQUIRE_TIMEOUT).is_none()
+        {
+            acquire_timeout = acquire_timeout.max(Duration::from_secs(8));
+        }
+        let use_bounded_queue = is_commit_lock_local_queue_enabled() && ns_lock.is_multi_voter_distributed();
+        let local_writer_gate = if op == "put_object_commit" && dist_erasure && !use_bounded_queue {
+            let gate = local_put_commit_key_gate(&self.set_lock_namespace, bucket, object);
+            match tokio::time::timeout(acquire_timeout, gate.lock_owned()).await {
+                Ok(guard) => Some(guard),
+                Err(_) => {
+                    let err = rustfs_lock::LockError::timeout(format!("{bucket}/{object}"), acquire_timeout);
+                    record_lock_acquire_failure(op, bucket, object, "write", &err);
+                    record_put_object_commit_lock_admission(op, put_object_commit_lock_acquire_error_outcome(op, &err));
+                    return Err(map_put_object_commit_lock_acquire_error(self, op, bucket, object, err));
+                }
+            }
+        } else {
+            None
+        };
+        let remaining_timeout = acquire_timeout.saturating_sub(acquire_start.elapsed());
+        let attempt = ObjectLockAttempt::start(op, bucket, object, None, &ns_lock, "write", remaining_timeout);
+        let result = if use_bounded_queue {
+            self.acquire_write_lock_with_local_queue(op, &ns_lock, remaining_timeout)
+                .await
+        } else {
+            let result = if op == "put_object_commit" && dist_erasure && !put_object_commit_lock_timeout_override_enabled(op) {
+                self.acquire_dist_put_commit_write_lock(&ns_lock, bucket, object, acquire_start, acquire_timeout)
+                    .await
+            } else {
+                ns_lock.get_write_lock(remaining_timeout).await
+            };
+            result.map(|guard| (guard, None, false, Duration::ZERO))
+        };
+        self.finish_write_lock_diag(op, bucket, object, &ns_lock, diag_enabled, acquire_start, attempt, result)
+            .map(|guard| guard.with_local_writer_gate(local_writer_gate))
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -5630,11 +6130,11 @@ impl SetDisks {
     ) -> Result<ObjectLockDiagGuard> {
         crate::hp_guard!("SetDisks::acquire_write_lock");
         let diag_enabled = is_object_lock_diag_enabled();
-        let ns_lock = self.new_ns_lock(bucket, object).await?;
+        let ns_lock = self.object_write_namespace_lock(op, bucket, object).await?;
         let acquire_start = Instant::now();
         let acquire_timeout = get_put_object_commit_lock_acquire_timeout(op);
-        let mut attempt = ObjectLockAttempt::start(op, bucket, object, None, &ns_lock, "write", acquire_timeout);
-        let acquire = ns_lock.get_write_lock(acquire_timeout);
+        let attempt = ObjectLockAttempt::start(op, bucket, object, None, &ns_lock, "write", acquire_timeout);
+        let acquire = self.acquire_write_lock_with_local_queue(op, &ns_lock, acquire_timeout);
         tokio::pin!(acquire);
         let mut on_pending = Some(on_pending);
         let result = futures::future::poll_fn(|cx| match std::future::Future::poll(acquire.as_mut(), cx) {
@@ -5647,32 +6147,7 @@ impl SetDisks {
             std::task::Poll::Ready(result) => std::task::Poll::Ready(result),
         })
         .await;
-        if let Err(error) = &result {
-            record_lock_acquire_failure(op, bucket, object, "write", error);
-        }
-        attempt.observe(&result);
-        let guard = resolve_put_object_commit_lock_acquire_result(self, op, bucket, object, result)?;
-        Self::record_put_object_commit_namespace_lock_wait(op, acquire_start);
-        let owner = diag_enabled.then(|| ns_lock.owner().to_string());
-        self.log_object_lock_acquire_if_slow(
-            op,
-            bucket,
-            object,
-            "write",
-            owner.as_deref(),
-            acquire_start.elapsed(),
-            diag_enabled,
-        );
-        Ok(ObjectLockDiagGuard::new(
-            guard,
-            diag_enabled,
-            op,
-            diag_enabled.then(|| bucket.to_string()),
-            diag_enabled.then(|| object.to_string()),
-            owner,
-            "write",
-        )
-        .with_attempt(attempt))
+        self.finish_write_lock_diag(op, bucket, object, &ns_lock, diag_enabled, acquire_start, attempt, result)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5785,6 +6260,7 @@ impl SetDisks {
             // namespace (Phase 5 Slice 3). Single-instance: ctx aliases the
             // process lock-manager singleton, so this is unchanged.
             local_lock_manager: ctx.lock_manager(),
+            commit_lock_wait_queue: Arc::new(CommitLockWaitQueue::new()),
             ctx,
             capacity_scope_cache: Arc::new(std::sync::RwLock::new(CapacityScopeCache::default())),
             capacity_dirty_generation: Arc::new(AtomicU64::new(u64::MAX)),
@@ -5802,6 +6278,19 @@ impl SetDisks {
     #[allow(dead_code)] // Read by tests; consumed by later slices.
     pub(crate) fn instance_ctx(&self) -> &Arc<InstanceContext> {
         &self.ctx
+    }
+
+    pub(crate) fn set_shared_commit_lock_wait_queue(&mut self, queue: Arc<CommitLockWaitQueue>) {
+        self.commit_lock_wait_queue = queue;
+    }
+
+    pub(crate) fn cohort_disk_ids(&self) -> crate::error::Result<&[Uuid]> {
+        self.format
+            .erasure
+            .sets
+            .get(self.set_index)
+            .map(Vec::as_slice)
+            .ok_or(crate::error::Error::CorruptedBackend)
     }
 
     pub(crate) fn multipart_proof_verification_context(&self) -> crate::disk::multipart_source::ProofVerificationContext {
@@ -8185,9 +8674,307 @@ async fn disks_with_all_parts(
         }
     }
 
+    if scan_mode == HealScanMode::Deep
+        && !latest_meta.deleted
+        && !latest_meta.is_remote()
+        && latest_meta.data.is_none()
+        && latest_meta.size > 0
+        && latest_meta.erasure.parity_blocks > 0
+        && latest_meta.parts.iter().any(|part| part.integrity.is_none())
+    {
+        verify_deep_unsealed_erasure_parts(parts_metadata, online_disks, latest_meta, bucket, object, &mut data_errs_by_part)
+            .await?;
+    }
+
     populate_data_errs_by_disk(&mut data_errs_by_disk, &data_errs_by_part);
 
     Ok((data_errs_by_disk, data_errs_by_part))
+}
+
+fn parse_plain_part_md5_hex(etag: &str) -> Option<[u8; 16]> {
+    let trimmed = etag.trim().trim_matches('"');
+    if trimmed.len() != 32 || trimmed.contains('-') {
+        return None;
+    }
+    let decoded = hex_simd::decode_to_vec(trimmed.as_bytes()).ok()?;
+    decoded.try_into().ok()
+}
+
+async fn verify_deep_unsealed_erasure_parts(
+    parts_metadata: &[FileInfo],
+    online_disks: &[Option<DiskStore>],
+    latest_meta: &FileInfo,
+    bucket: &str,
+    object: &str,
+    data_errs_by_part: &mut HashMap<usize, Vec<usize>>,
+) -> std::result::Result<(), DiskError> {
+    let erasure = coding::Erasure::try_new_with_options(
+        latest_meta.erasure.data_blocks,
+        latest_meta.erasure.parity_blocks,
+        latest_meta.erasure.block_size,
+        latest_meta.uses_legacy_checksum,
+    )
+    .map_err(DiskError::from)?;
+    let total_shards = erasure.total_shard_count();
+    if latest_meta.erasure.distribution.len() != online_disks.len() || total_shards != online_disks.len() {
+        return Ok(());
+    }
+
+    let frame_size = crate::object_api::persisted_ec_read_quantum(
+        &latest_meta.metadata,
+        erasure.block_size,
+        erasure.data_shards,
+        erasure.shard_size(),
+    )
+    .map_err(|_| DiskError::FileCorrupt)?
+    .unwrap_or_else(|| erasure.shard_size());
+    let read_timeout = crate::disk::disk_store::get_object_disk_read_timeout();
+    let plain_untransformed =
+        !latest_meta.is_compressed() && !latest_meta.metadata.keys().any(|key| is_object_encryption_marker(key));
+
+    for (part_index, part) in latest_meta.parts.iter().enumerate() {
+        if part.integrity.is_some() || part.size == 0 {
+            continue;
+        }
+        let Some(part_status) = data_errs_by_part.get_mut(&part_index) else {
+            continue;
+        };
+        if part_status.len() < total_shards {
+            continue;
+        }
+
+        let shard_file_len = usize::try_from(erasure.shard_file_size(part.size as i64)).map_err(|_| DiskError::FileCorrupt)?;
+        if shard_file_len == 0 {
+            continue;
+        }
+
+        let mut coding_to_disk: Vec<Option<usize>> = vec![None; total_shards];
+        for (disk_idx, &dist_entry) in latest_meta.erasure.distribution.iter().enumerate() {
+            if let Some(coding_idx) = dist_entry.checked_sub(1)
+                && coding_idx < total_shards
+            {
+                coding_to_disk[coding_idx] = Some(disk_idx);
+            }
+        }
+
+        let healthy_initial = coding_to_disk
+            .iter()
+            .filter(|slot| {
+                slot.is_some_and(|disk_idx| part_status[disk_idx] == CHECK_PART_SUCCESS && online_disks[disk_idx].is_some())
+            })
+            .count();
+        if healthy_initial < erasure.data_shards {
+            continue;
+        }
+
+        let mut readers: Vec<Option<InlineBitrotReader>> = (0..total_shards).map(|_| None).collect();
+        for (coding_idx, disk_idx_opt) in coding_to_disk.iter().copied().enumerate() {
+            let Some(disk_idx) = disk_idx_opt else {
+                continue;
+            };
+            if part_status[disk_idx] != CHECK_PART_SUCCESS || online_disks[disk_idx].is_none() {
+                continue;
+            }
+            let file = &parts_metadata[disk_idx];
+            let checksum_algo = part_checksum_algorithm(file, part.number);
+            let data_dir = file.data_dir.or(latest_meta.data_dir).unwrap_or_default();
+            let path = format!("{object}/{data_dir}/part.{}", part.number);
+            let open_res = crate::io_support::bitrot::create_bitrot_reader_from_bytes_with_frame_size_and_stage_metrics(
+                file.data.clone(),
+                online_disks[disk_idx].as_ref(),
+                bucket,
+                &path,
+                0,
+                shard_file_len,
+                erasure.shard_size(),
+                frame_size,
+                checksum_algo,
+                false,
+                false,
+                None,
+            )
+            .await;
+            match open_res {
+                Ok(Some(reader)) => {
+                    readers[coding_idx] = Some(reader);
+                }
+                Ok(None) => {
+                    part_status[disk_idx] = CHECK_PART_FILE_CORRUPT;
+                }
+                Err(err) => {
+                    if !matches!(err, DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::FileCorrupt) {
+                        return Err(err);
+                    }
+                    part_status[disk_idx] = conv_part_err_to_int(&Some(err));
+                }
+            }
+        }
+
+        let expected_md5 = plain_untransformed.then(|| parse_plain_part_md5_hex(&part.etag)).flatten();
+        let mut md5_hasher = expected_md5.map(|_| Md5::new());
+        let mut saw_exact_quorum = false;
+        let mut remaining_shard = shard_file_len;
+        let mut remaining_logical = part.size;
+        let mut unrecoverable_corruption = false;
+
+        while remaining_shard > 0 {
+            let want = remaining_shard.min(erasure.shard_size());
+            let read_results = futures::future::join_all(readers.iter_mut().map(|reader_opt| async move {
+                let Some(reader) = reader_opt.as_mut() else {
+                    return Ok(None);
+                };
+                let mut buf = vec![0u8; want];
+                let read_res = if read_timeout.is_zero() {
+                    reader.read(&mut buf).await
+                } else {
+                    match tokio::time::timeout(read_timeout, reader.read(&mut buf)).await {
+                        Ok(res) => res,
+                        Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "deep heal shard read timed out")),
+                    }
+                };
+                match read_res {
+                    Ok(n) if n == want => Ok(Some(buf)),
+                    Ok(_) => Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "short shard in deep heal")),
+                    Err(err) => Err(err),
+                }
+            }))
+            .await;
+
+            let mut stripe_shards: Vec<Option<Vec<u8>>> = vec![None; total_shards];
+            for (coding_idx, res) in read_results.into_iter().enumerate() {
+                match res {
+                    Ok(Some(buf)) => {
+                        stripe_shards[coding_idx] = Some(buf);
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        readers[coding_idx] = None;
+                        if let Some(disk_idx) = coding_to_disk[coding_idx] {
+                            part_status[disk_idx] = CHECK_PART_FILE_CORRUPT;
+                        }
+                    }
+                }
+            }
+
+            let present_count = stripe_shards.iter().filter(|slot| slot.is_some()).count();
+            if present_count < erasure.data_shards {
+                break;
+            }
+
+            if present_count > erasure.data_shards {
+                match erasure.verify_and_localize_corrupt_shard_buffers(&mut stripe_shards, want) {
+                    Ok(bad_coding_indices) => {
+                        for bad_coding_idx in bad_coding_indices {
+                            readers[bad_coding_idx] = None;
+                            if let Some(disk_idx) = coding_to_disk[bad_coding_idx] {
+                                part_status[disk_idx] = CHECK_PART_FILE_CORRUPT;
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        // Single-stripe s = k + 1 MD5 tie-breaker when m - 1 drives are offline and 1 shard is swapped.
+                        let mut resolved_via_md5 = None;
+                        if present_count == erasure.data_shards + 1
+                            && shard_file_len == want
+                            && let Some(expected_digest) = expected_md5
+                        {
+                            let present_indices: Vec<usize> = stripe_shards
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(idx, slot)| slot.is_some().then_some(idx))
+                                .collect();
+                            for &drop_idx in &present_indices {
+                                let mut candidate = stripe_shards.clone();
+                                candidate[drop_idx] = None;
+                                if erasure.decode_data(&mut candidate).is_ok() {
+                                    let mut hasher = Md5::new();
+                                    let mut left = part.size;
+                                    for shard in candidate.iter().take(erasure.data_shards).flatten() {
+                                        let take = shard.len().min(left);
+                                        hasher.update(&shard[..take]);
+                                        left -= take;
+                                        if left == 0 {
+                                            break;
+                                        }
+                                    }
+                                    let digest: [u8; 16] = hasher.finalize().into();
+                                    if digest == expected_digest {
+                                        if resolved_via_md5.is_some() {
+                                            resolved_via_md5 = None;
+                                            break;
+                                        }
+                                        resolved_via_md5 = Some(drop_idx);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(bad_coding_idx) = resolved_via_md5 {
+                            readers[bad_coding_idx] = None;
+                            stripe_shards[bad_coding_idx] = None;
+                            if let Some(disk_idx) = coding_to_disk[bad_coding_idx] {
+                                part_status[disk_idx] = CHECK_PART_FILE_CORRUPT;
+                            }
+                        } else {
+                            unrecoverable_corruption = true;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                saw_exact_quorum = true;
+            }
+
+            if let Some(hasher) = md5_hasher.as_mut() {
+                if stripe_shards.iter().take(erasure.data_shards).any(Option::is_none)
+                    && erasure.decode_data(&mut stripe_shards).is_err()
+                {
+                    unrecoverable_corruption = true;
+                    break;
+                }
+                let stripe_logical = erasure.block_size.min(remaining_logical);
+                let mut left = stripe_logical;
+                for shard in stripe_shards.iter().take(erasure.data_shards) {
+                    if left == 0 {
+                        break;
+                    }
+                    let Some(shard) = shard.as_ref() else {
+                        unrecoverable_corruption = true;
+                        break;
+                    };
+                    let take = shard.len().min(left);
+                    hasher.update(&shard[..take]);
+                    left -= take;
+                }
+                if unrecoverable_corruption {
+                    break;
+                }
+            }
+
+            remaining_shard -= want;
+            remaining_logical = remaining_logical.saturating_sub(erasure.block_size);
+        }
+
+        if !unrecoverable_corruption
+            && remaining_shard == 0
+            && saw_exact_quorum
+            && let (Some(hasher), Some(expected_digest)) = (md5_hasher, expected_md5)
+        {
+            let actual_digest: [u8; 16] = hasher.finalize().into();
+            if actual_digest != expected_digest {
+                unrecoverable_corruption = true;
+            }
+        }
+
+        if unrecoverable_corruption {
+            for disk_idx in coding_to_disk.into_iter().flatten() {
+                if part_status[disk_idx] == CHECK_PART_SUCCESS {
+                    part_status[disk_idx] = CHECK_PART_FILE_CORRUPT;
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn populate_data_errs_by_disk(
@@ -12738,7 +13525,7 @@ mod tests {
         targets[2] = None;
         targets[3] = None;
         let err = set
-            .update_object_meta(bucket, object, update, &targets)
+            .update_object_meta(bucket, object, &update, &targets)
             .await
             .expect_err("two of four disks cannot reach write quorum");
 
@@ -18418,3 +19205,6 @@ mod tests {
         assert_eq!(adaptive_duplex_buffer_size(2 * 1024 * 1024), 1024 * 1024);
     }
 }
+
+#[cfg(test)]
+mod hot_key_commit_tests;

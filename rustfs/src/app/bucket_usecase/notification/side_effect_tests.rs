@@ -328,7 +328,6 @@ fn check_notification_write_order() {
                 assert_eq!(
                     *calls.lock().unwrap(),
                     [
-                        Observation::Rules(Callback::Validate, region.clone(), Vec::new(), NEW_XML.to_vec()),
                         Observation::Reload(Callback::ReloadStarted, "put bucket notification", false),
                         Observation::Reload(Callback::ReloadCompleted, "put bucket notification", false),
                     ]

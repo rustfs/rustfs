@@ -129,23 +129,14 @@ const EVENT_LIFECYCLE_EXPIRED_DETECTED: &str = "lifecycle_expired_detected";
 const EVENT_LIFECYCLE_NOT_ENQUEUED: &str = "lifecycle_not_enqueued";
 const EVENT_LIFECYCLE_DELETE_DISPATCHED: &str = "lifecycle_delete_dispatched";
 const EVENT_LIFECYCLE_DELETE_COMPLETED: &str = "lifecycle_delete_completed";
-#[allow(
-    dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-)]
+#[allow(dead_code, reason = "event name used by the tier audit callback (backlog#1823)")]
 const EVENT_LIFECYCLE_TIER_AUDIT: &str = "lifecycle_tier_audit";
 const EVENT_LIFECYCLE_TIER_OPERATION_FAILED: &str = "lifecycle_tier_operation_failed";
 const EVENT_LIFECYCLE_DELETE_FAILED: &str = "lifecycle_delete_failed";
 
-#[allow(
-    dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-)]
+#[allow(dead_code, reason = "deferred callback for recording tier actions (backlog#1823)")]
 pub type TimeFn = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync + 'static>;
-#[allow(
-    dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-)]
+#[allow(dead_code, reason = "callback for tracing lifecycle actions (backlog#1823)")]
 pub type TraceFn =
     Arc<dyn Fn(String, HashMap<String, String>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync + 'static>;
 pub type ExpiryOpType = Box<dyn ExpiryOp + Send + Sync + 'static>;
@@ -168,20 +159,11 @@ tokio::task_local! {
 }
 
 pub const AMZ_OBJECT_TAGGING: &str = "X-Amz-Tagging";
-#[allow(
-    dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-)]
+#[allow(dead_code, reason = "tag count header for lifecycle operations (backlog#1823)")]
 pub const AMZ_TAG_COUNT: &str = "x-amz-tagging-count";
-#[allow(
-    dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-)]
+#[allow(dead_code, reason = "tagging directive header for lifecycle operations (backlog#1823)")]
 pub const AMZ_TAG_DIRECTIVE: &str = "X-Amz-Tagging-Directive";
-#[allow(
-    dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-)]
+#[allow(dead_code, reason = "KMS encryption identifier for lifecycle operations (backlog#1823)")]
 pub const AMZ_ENCRYPTION_KMS: &str = "aws:kms";
 
 pub const ERR_INVALID_STORAGECLASS: &str = "invalid tier.";
@@ -322,10 +304,7 @@ impl LifecycleSys {
         }
     }
 
-    #[allow(
-        dead_code,
-        reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-    )]
+    #[allow(dead_code, reason = "optional lifecycle trace callback (backlog#1823)")]
     pub fn trace(oi: &ObjectInfo) -> TraceFn {
         let bucket = oi.bucket.clone();
         let name = oi.name.clone();
@@ -1001,7 +980,7 @@ async fn delete_free_version_remote_object(
 
 #[allow(
     dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
+    reason = "free-version deletion helper with a completion callback (backlog#1823)"
 )]
 async fn delete_free_version_remote_object_then<T, F, Fut>(
     oi: &ObjectInfo,
@@ -1378,6 +1357,11 @@ impl ExpiryState {
                             .await
                         };
                         if deleted {
+                            runtime_sources::notify_scanner_dirty_usage_mutation(
+                                &v.obj_info.bucket,
+                                &v.obj_info.name,
+                                runtime_sources::ScannerDirtyUsageMutationSource::TierExpiration,
+                            );
                             trace.emit(EVENT_LIFECYCLE_DELETE_COMPLETED, "delete_completed", None);
                         } else {
                             record_scanner_lifecycle_expiry_delete_failed(&v.src, 1);
@@ -1401,6 +1385,15 @@ impl ExpiryState {
                             v.bucket_incarnation_id,
                         )
                         .await;
+                        if v.versions.len() > failed {
+                            for ver in &v.versions {
+                                runtime_sources::notify_scanner_dirty_usage_mutation(
+                                    &v.bucket,
+                                    &ver.object_name,
+                                    runtime_sources::ScannerDirtyUsageMutationSource::TierExpiration,
+                                );
+                            }
+                        }
                         if failed == 0 {
                             trace.emit(EVENT_LIFECYCLE_DELETE_COMPLETED, "delete_completed", None);
                         } else {
@@ -2247,6 +2240,11 @@ impl TransitionState {
                                 ts.num_objects = 1;
                             }
                             transition_state.add_lastday_stats(&task.event.storage_class, ts);
+                            runtime_sources::notify_scanner_dirty_usage_mutation(
+                                &task.obj_info.bucket,
+                                &task.obj_info.name,
+                                runtime_sources::ScannerDirtyUsageMutationSource::TierExpiration,
+                            );
 
                             emit_transition_complete_event(obj_info_for_event, incarnation_id);
                         }
@@ -3532,10 +3530,7 @@ fn stale_upload_default_due(initiated: OffsetDateTime, default_expiry: StdDurati
     initiated + time::Duration::seconds(default_expiry.as_secs() as i64)
 }
 
-#[allow(
-    dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-)]
+#[allow(dead_code, reason = "stale upload size lookup with default options (backlog#1823)")]
 async fn stale_upload_current_size(set: &Arc<SetDisks>, metadata: &HashMap<String, String>, upload_dir: &str) -> Option<usize> {
     stale_upload_current_size_with_opts(set, metadata, upload_dir, false).await
 }
@@ -4084,10 +4079,7 @@ pub async fn validate_transition_tier(lc: &PersistedLifecycleConfiguration) -> R
     Ok(())
 }
 
-#[allow(
-    dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-)]
+#[allow(dead_code, reason = "cleanup flag for successful remote deletes (backlog#1823)")]
 fn mark_delete_opts_skip_decommissioned_on_remote_success(opts: &mut ObjectOptions, remote_delete_succeeded: bool) {
     if remote_delete_succeeded {
         opts.skip_decommissioned = true;
@@ -4116,7 +4108,7 @@ pub async fn enqueue_transition_immediate(oi: &ObjectInfo, src: LcEventSrc, noti
 pub(crate) async fn enqueue_immediate_expiry(api: Arc<ECStore>, oi: &ObjectInfo, src: LcEventSrc, opts: &ObjectOptions) {
     // Without a lifecycle document there is nothing to expire; skip the
     // metadata-transaction lock and incarnation read that only validate it.
-    if !metadata_boundary::cached_metadata_may_have_lifecycle(&api, &oi.bucket).await {
+    if !metadata_boundary::cached_metadata_may_have_lifecycle(&api, &oi.bucket, oi.mod_time).await {
         return;
     }
     let configs = match metadata_boundary::get_expiry_configs_for_options(&api, &oi.bucket, opts).await {
@@ -4139,9 +4131,10 @@ pub(crate) async fn enqueue_immediate_expiry(api: Arc<ECStore>, oi: &ObjectInfo,
     if configs.table_bucket_enabled {
         return;
     }
-    let Some(lifecycle) = configs.lifecycle else {
+    if configs.lifecycle.is_none() && configs.hourly.is_none() {
         return;
-    };
+    }
+    let lifecycle = configs.lifecycle.unwrap_or_default();
 
     let object_infos = match api
         .get_object_versions_for_lifecycle(&oi.bucket, &oi.name, opts, configs.bucket_incarnation_id)
@@ -4169,11 +4162,18 @@ pub(crate) async fn enqueue_immediate_expiry(api: Arc<ECStore>, oi: &ObjectInfo,
 
     let object_opts = object_infos
         .iter()
-        .map(lifecycle::object_opts_from_object_info)
+        .map(|object| {
+            let mut opts = lifecycle::object_opts_from_object_info(object);
+            if configs.hourly.is_some() {
+                opts.hourly_logical_size = object.get_actual_size().ok();
+            }
+            opts
+        })
         .collect::<Vec<ObjectOpts>>();
     let lock_config = configs.object_lock;
     let evaluator_lock_config = lock_config.clone();
     let events = match Evaluator::new(lifecycle)
+        .with_hourly(configs.hourly)
         .with_lock_retention(evaluator_lock_config)
         .eval(&object_opts)
         .await
@@ -4710,6 +4710,7 @@ async fn apply_existing_object_expiry(
 }
 
 struct ExistingObjectExpiryContext<'a> {
+    hourly: Option<Arc<rustfs_lifecycle::HourlyLifecycleConfiguration>>,
     api: Arc<ECStore>,
     bucket: &'a str,
     lc: Arc<PersistedLifecycleConfiguration>,
@@ -4730,10 +4731,17 @@ async fn enqueue_expiry_for_existing_object_group(
 
     let object_opts = object_infos
         .iter()
-        .map(lifecycle::object_opts_from_object_info)
+        .map(|object| {
+            let mut opts = lifecycle::object_opts_from_object_info(object);
+            if context.hourly.is_some() {
+                opts.hourly_logical_size = object.get_actual_size().ok();
+            }
+            opts
+        })
         .collect::<Vec<ObjectOpts>>();
     let evaluator_lock_config = context.lock_config.clone();
     let events = match Evaluator::new(context.lc.clone())
+        .with_hourly(context.hourly.clone())
         .with_lock_retention(evaluator_lock_config)
         .eval(&object_opts)
         .await
@@ -4855,15 +4863,17 @@ pub async fn enqueue_expiry_for_existing_objects(api: Arc<ECStore>, bucket: &str
     if configs.table_bucket_enabled {
         return Ok(());
     }
-    let Some(lc) = configs.lifecycle else {
+    if configs.lifecycle.is_none() && configs.hourly.is_none() {
         return Ok(());
-    };
+    }
+    let lc = configs.lifecycle.unwrap_or_default();
     let lock_config = configs.object_lock;
     let mut marker = None;
     let mut version_marker = None;
     let src = LcEventSrc::Scanner;
     let defer_date_expiry_once = should_defer_date_expiry_for_recent_config_update(&lc, OffsetDateTime::now_utc());
     let expiry_context = ExistingObjectExpiryContext {
+        hourly: configs.hourly,
         api: api.clone(),
         bucket,
         lc: lc.clone(),
@@ -5132,6 +5142,13 @@ async fn expire_transitioned_object_with_lock_lost_signal(
                 .ok_or_else(|| std::io::Error::other("lifecycle expiration is missing its policy snapshot"))?,
         );
     }
+    if lc_event
+        .expiry_policy
+        .as_ref()
+        .is_some_and(|policy| policy.hourly_revision().is_some())
+    {
+        opts.hourly_expiry_target = Some(Arc::new(oi.into()));
+    }
     opts.add_namespace_lock_guard(&publication_guard);
     if let Some(signal) = lock_lost_signal {
         opts.add_namespace_lock_lost_signal(signal);
@@ -5213,10 +5230,7 @@ async fn expire_transitioned_object_with_lock_lost_signal(
     Ok(dobj)
 }
 
-#[allow(
-    dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-)]
+#[allow(dead_code, reason = "remote object naming helper for transitions (backlog#1823)")]
 pub fn gen_transition_objname(bucket: &str) -> Result<String, Error> {
     let us = Uuid::new_v4().to_string();
     let mut hasher = Sha256::new();
@@ -5268,10 +5282,7 @@ async fn transition_object(
     (notification_bucket_incarnation, result)
 }
 
-#[allow(
-    dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-)]
+#[allow(dead_code, reason = "optional audit callback for tier operations (backlog#1823)")]
 pub fn audit_tier_actions(_tier: &str, bytes: i64) -> TimeFn {
     let tier = _tier.to_string();
     Arc::new(move || {
@@ -5292,7 +5303,7 @@ pub fn audit_tier_actions(_tier: &str, bytes: i64) -> TimeFn {
 
 #[allow(
     dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
+    reason = "reader for objects that have transitioned to a remote tier (backlog#1823)"
 )]
 pub async fn get_transitioned_object_reader(
     bucket: &str,
@@ -5870,7 +5881,7 @@ fn lifecycle_action_blocked_by_replication(action: IlmAction, oi: &ObjectInfo) -
     replication_sink::lifecycle_action_waits_for_replication(action) && lifecycle_replication_blocks_action(oi)
 }
 
-fn lifecycle_replication_blocks_action(oi: &ObjectInfo) -> bool {
+pub(crate) fn lifecycle_replication_blocks_action(oi: &ObjectInfo) -> bool {
     replication_sink::replication_status_blocks_lifecycle(&oi.replication_status) || oi.version_purge_status.is_pending()
 }
 
@@ -6062,6 +6073,13 @@ async fn apply_expiry_on_non_transitioned_objects_with_lock_lost_signal(
         expected_bucket_incarnation_id: Some(bucket_incarnation_id),
         ..Default::default()
     };
+    if lc_event
+        .expiry_policy
+        .as_ref()
+        .is_some_and(|policy| policy.hourly_revision().is_some())
+    {
+        opts.hourly_expiry_target = Some(Arc::new(oi.into()));
+    }
     opts.add_namespace_lock_guard(&publication_guard);
     if let Some(signal) = lock_lost_signal {
         opts.add_namespace_lock_lost_signal(signal);
@@ -6312,10 +6330,7 @@ async fn lifecycle_delete_config_snapshot(api: &ECStore, oi: &ObjectInfo) -> Res
     ReplicationObjectBridge::delete_request_config(api, &oi.bucket).await
 }
 
-#[allow(
-    dead_code,
-    reason = "MinIO-parity tier/lifecycle entry point that this port never wired (backlog#1823)"
-)]
+#[allow(dead_code, reason = "lifecycle action dispatcher (backlog#1823)")]
 pub async fn apply_lifecycle_action(event: &lifecycle::Event, src: &LcEventSrc, oi: &ObjectInfo) -> bool {
     let mut success = false;
     match event.action {
@@ -13933,7 +13948,7 @@ mod tests {
         let sys = metadata_sys::bucket_metadata_sys_of(&ecstore.ctx).expect("metadata system");
         let sys = sys.read().await.clone();
         assert!(
-            !super::metadata_boundary::cached_metadata_may_have_lifecycle(&ecstore, &bucket).await,
+            !super::metadata_boundary::cached_metadata_may_have_lifecycle(&ecstore, &bucket, None).await,
             "a cached bucket without lifecycle skips the lookup"
         );
 
@@ -13944,13 +13959,13 @@ mod tests {
         assert!(pending.needs_bucket_creation_commit(), "fixture is creation-pending");
         sys.set(bucket.clone(), Arc::new(pending)).await;
         assert!(
-            super::metadata_boundary::cached_metadata_may_have_lifecycle(&ecstore, &bucket).await,
+            super::metadata_boundary::cached_metadata_may_have_lifecycle(&ecstore, &bucket, None).await,
             "a creation-pending bucket keeps the migration path"
         );
 
         assert!(sys.remove(&bucket).await, "cached entry removed");
         assert!(
-            super::metadata_boundary::cached_metadata_may_have_lifecycle(&ecstore, &bucket).await,
+            super::metadata_boundary::cached_metadata_may_have_lifecycle(&ecstore, &bucket, None).await,
             "an uncached bucket keeps the authoritative path"
         );
     }
@@ -14795,6 +14810,183 @@ mod tests {
         let _ = STALE_MULTIPART_TEST_ENV.set((disk_paths.clone(), ecstore.clone()));
 
         (disk_paths, ecstore)
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn hourly_expiry_respects_overwrite_and_policy_changes() {
+        use rustfs_lifecycle::{HourlyLifecycleRule, HourlyLifecycleStatus, HourlyLifecycleUpdate};
+
+        let (_, store) = setup_test_env().await;
+        let bucket = format!("hourly-{}", Uuid::new_v4().simple());
+        create_test_bucket(&store, &bucket).await;
+        let incarnation = store
+            .bucket_incarnation_id_from_disk(&bucket)
+            .await
+            .expect("bucket incarnation");
+        let old_opts = ObjectOptions {
+            mod_time: Some(OffsetDateTime::now_utc() - time::Duration::hours(3)),
+            ..Default::default()
+        };
+        for key in ["overwritten", "withdrawn", "expired", "fresh"] {
+            let opts = if key == "fresh" {
+                ObjectOptions::default()
+            } else {
+                old_opts.clone()
+            };
+            store
+                .put_object(&bucket, key, &mut PutObjReader::from_vec(vec![1; 32]), &opts)
+                .await
+                .expect("seed object");
+        }
+        let update = |hours| HourlyLifecycleUpdate {
+            version: 1,
+            rules: vec![HourlyLifecycleRule {
+                id: "cache".into(),
+                status: HourlyLifecycleStatus::Enabled,
+                hours,
+                filter: Default::default(),
+            }],
+        };
+        let config = metadata_sys::replace_hourly_lifecycle_config(
+            &store,
+            &bucket,
+            incarnation,
+            incarnation,
+            store.topology_generation(),
+            update(1),
+        )
+        .await
+        .expect("install hourly rules");
+        assert!(
+            !super::metadata_boundary::cached_metadata_may_have_lifecycle(&store, &bucket, Some(OffsetDateTime::now_utc())).await,
+            "fresh writes cannot yet meet an hourly rule"
+        );
+        assert!(super::metadata_boundary::cached_metadata_may_have_lifecycle(&store, &bucket, old_opts.mod_time).await);
+        let evaluator = Evaluator::new(Arc::default()).with_hourly(Some(Arc::new(config.clone())));
+        for key in ["overwritten", "withdrawn"] {
+            let info = store
+                .get_object_info(&bucket, key, &ObjectOptions::default())
+                .await
+                .expect("current object");
+            let mut obj = lifecycle::object_opts_from_object_info(&info);
+            obj.num_versions = 1;
+            let events = evaluator.eval(&[obj]).await.expect("evaluate current object");
+            let event = &events[0];
+            assert_eq!(event.action, IlmAction::DeleteAction);
+            if key == "overwritten" {
+                store
+                    .put_object(&bucket, key, &mut PutObjReader::from_vec(vec![1; 32]), &ObjectOptions::default())
+                    .await
+                    .expect("overwrite with identical content");
+            } else {
+                metadata_sys::replace_hourly_lifecycle_config(
+                    &store,
+                    &bucket,
+                    incarnation,
+                    config.revision,
+                    store.topology_generation(),
+                    update(2),
+                )
+                .await
+                .expect("change policy after assessment");
+            }
+            assert!(
+                !super::apply_expiry_on_non_transitioned_objects(store.clone(), &info, event, &LcEventSrc::Scanner, incarnation)
+                    .await
+            );
+            store
+                .get_object_info(&bucket, key, &ObjectOptions::default())
+                .await
+                .expect("stale deletion cannot remove object");
+        }
+        super::enqueue_expiry_for_existing_objects(store.clone(), &bucket)
+            .await
+            .expect("evaluate existing bucket without standard rules");
+        for key in ["fresh", "overwritten"] {
+            store
+                .get_object_info(&bucket, key, &ObjectOptions::default())
+                .await
+                .expect("fresh object survives");
+        }
+        for key in ["expired", "withdrawn"] {
+            let error = store
+                .get_object_info(&bucket, key, &ObjectOptions::default())
+                .await
+                .expect_err("old object is removed under current two-hour rule");
+            assert!(super::is_lifecycle_expiry_already_gone(&error), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn hourly_expiry_preserves_history_in_versioned_buckets() {
+        use rustfs_lifecycle::{HourlyLifecycleRule, HourlyLifecycleStatus, HourlyLifecycleUpdate};
+
+        let (_, store) = setup_test_env().await;
+        let bucket = format!("hourly-versioned-{}", Uuid::new_v4().simple());
+        create_test_bucket(&store, &bucket).await;
+        metadata_sys::update_in(
+            &store.ctx,
+            &bucket,
+            BUCKET_VERSIONING_CONFIG,
+            b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec(),
+        )
+        .await
+        .expect("enable versioning");
+        let version = store
+            .put_object(
+                &bucket,
+                "cache",
+                &mut PutObjReader::from_vec(vec![1; 32]),
+                &ObjectOptions {
+                    versioned: true,
+                    mod_time: Some(OffsetDateTime::now_utc() - time::Duration::hours(2)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("seed old version")
+            .version_id
+            .expect("stored version ID");
+        let incarnation = store
+            .bucket_incarnation_id_from_disk(&bucket)
+            .await
+            .expect("bucket incarnation");
+        metadata_sys::replace_hourly_lifecycle_config(
+            &store,
+            &bucket,
+            incarnation,
+            incarnation,
+            store.topology_generation(),
+            HourlyLifecycleUpdate {
+                version: 1,
+                rules: vec![HourlyLifecycleRule {
+                    id: "cache".into(),
+                    hours: 1,
+                    status: HourlyLifecycleStatus::Enabled,
+                    filter: Default::default(),
+                }],
+            },
+        )
+        .await
+        .expect("install hourly expiration");
+        super::enqueue_expiry_for_existing_objects(store.clone(), &bucket)
+            .await
+            .expect("sweep versions");
+        let versions = store
+            .clone()
+            .list_object_versions(&bucket, "cache", None, None, None, 10)
+            .await
+            .expect("read object history")
+            .objects;
+        assert_eq!(versions.len(), 2);
+        assert!(versions.iter().any(|v| v.delete_marker && v.is_latest));
+        assert!(
+            versions
+                .iter()
+                .any(|v| !v.delete_marker && !v.is_latest && v.version_id == Some(version))
+        );
     }
 
     #[tokio::test]
@@ -16818,7 +17010,10 @@ mod tests {
             .unwrap();
             assert_eq!((info.erasure.data_blocks, info.erasure.parity_blocks), (2, 2));
             for path in physical_paths.iter().skip(copies) {
-                fs::remove_dir_all(path).await.expect("remove selected metadata copies");
+                // Keep the roots present so these slots do not prove quorum retirement.
+                fs::remove_file(path.join(STORAGE_FORMAT_FILE))
+                    .await
+                    .expect("remove selected metadata copies while retaining their upload roots");
             }
             if copies == 2 {
                 ecstore
@@ -16862,7 +17057,7 @@ mod tests {
                 "each observed recheck failure must increment the metric exactly once"
             );
             assert!(!log_output.contains("op=\"upload_part\""), "unexpected upload-part warning: {log_output}");
-            for path in physical_paths.iter().take(copies) {
+            for path in &physical_paths {
                 fs::remove_dir_all(path).await.unwrap();
             }
         }

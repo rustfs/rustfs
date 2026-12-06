@@ -1,7 +1,8 @@
 use super::*;
 use crate::disk::{
     DELETE_RECOVERY_PROTOCOL_VERSION, DeleteRecoveryAction, DeleteRecoveryCursor, DeleteRecoveryDigest, DeleteRecoveryInspection,
-    DeleteRecoveryJournal, DeleteRecoveryPage, DeleteRecoveryState, DeleteTransactionId,
+    DeleteRecoveryJournal, DeleteRecoveryPage, DeleteRecoveryState, DeleteTransactionId, has_object_lock_metadata,
+    is_unprotected_null_object,
 };
 use sha2::{Digest, Sha256};
 
@@ -629,14 +630,6 @@ fn live_write_backup_matches(current: &FileMeta, backup: &FileMeta, transaction:
     Ok(true)
 }
 
-fn has_object_lock_metadata(info: &FileInfo) -> bool {
-    info.metadata.keys().any(|key| {
-        let key = key.to_ascii_lowercase();
-        key.starts_with("x-amz-object-lock-")
-            || rustfs_utils::http::metadata_compat::internal_key_strip_suffix_prefix(&key, "objectlock-").is_some()
-    })
-}
-
 /// An overwrite interrupted after publishing its metadata leaves the previous
 /// generation's backup behind a live successor. Every backed-up version is
 /// still live here, and each one that differs was replaced in place by a
@@ -646,21 +639,30 @@ fn has_object_lock_metadata(info: &FileInfo) -> bool {
 /// an uncommitted write, so the set must establish it on every drive before
 /// the backup may be discarded.
 fn superseded_write_backup_matches(current: &FileMeta, backup: &FileMeta, transaction: Uuid) -> Result<bool> {
-    if backup.versions.is_empty() || current.get_data_dirs()?.into_iter().flatten().any(|id| id == transaction) {
+    if backup.versions.is_empty() {
         return Ok(false);
     }
     let mut live = HashMap::with_capacity(current.versions.len());
+    let mut successor_mod_time = None;
     for version in &current.versions {
         let mut info = version.into_fileinfo("", "", true)?;
         let id = info.version_id.unwrap_or_default();
-        let successor_mod_time = (version.header.version_type == rustfs_filemeta::VersionType::Object && !info.deleted)
-            .then_some(info.mod_time)
-            .flatten();
+        if version.header.version_type == rustfs_filemeta::VersionType::Object {
+            if info.data_dir == Some(transaction) {
+                return Ok(false);
+            }
+            if is_unprotected_null_object(&info) {
+                successor_mod_time = info.mod_time;
+            }
+        }
         rustfs_utils::http::metadata_compat::remove_str(&mut info.metadata, rustfs_utils::http::metadata_compat::SUFFIX_HEALING);
-        if live.insert(id, (generation(info)?, successor_mod_time)).is_some() {
+        if live.insert(id, generation(info)?).is_some() {
             return Err(DiskError::FileCorrupt);
         }
     }
+    let Some(successor_mod_time) = successor_mod_time else {
+        return Ok(false);
+    };
     let mut seen = HashSet::with_capacity(backup.versions.len());
     let mut replaced = false;
     for version in &backup.versions {
@@ -669,22 +671,19 @@ fn superseded_write_backup_matches(current: &FileMeta, backup: &FileMeta, transa
         if !seen.insert(id) {
             return Err(DiskError::FileCorrupt);
         }
-        let Some((live_generation, successor_mod_time)) = live.get(&id) else {
+        let Some(live_generation) = live.get(&id) else {
             return Ok(false);
         };
         // Tiered and locked versions keep owners that an overwrite does not
         // obviously transfer; leave those to operator inspection.
-        let replaceable = id.is_nil()
-            && version.header.version_type == rustfs_filemeta::VersionType::Object
-            && !info.deleted
-            && !info.is_remote()
-            && !has_object_lock_metadata(&info);
+        let replaceable =
+            version.header.version_type == rustfs_filemeta::VersionType::Object && is_unprotected_null_object(&info);
         let mod_time = info.mod_time;
         rustfs_utils::http::metadata_compat::remove_str(&mut info.metadata, rustfs_utils::http::metadata_compat::SUFFIX_HEALING);
         if *live_generation == generation(info)? {
             continue;
         }
-        if !replaceable || !matches!((mod_time, successor_mod_time), (Some(old), Some(new)) if *new > old) {
+        if !replaceable || mod_time.is_none_or(|old| successor_mod_time <= old) {
             return Ok(false);
         }
         replaced = true;
@@ -1598,7 +1597,7 @@ fn link_from_dir_fd(
 }
 
 #[cfg(unix)]
-fn rename_into_dir_fd(
+pub(super) fn rename_into_dir_fd(
     src_path: &Path,
     dst_dir_fd: Option<&std::fs::File>,
     dst_name: &str,
@@ -1611,7 +1610,7 @@ fn rename_into_dir_fd(
 }
 
 #[cfg(not(unix))]
-fn rename_into_dir_fd(
+pub(super) fn rename_into_dir_fd(
     src_path: &Path,
     _dst_dir_fd: Option<&std::fs::File>,
     _dst_name: &str,
@@ -1632,7 +1631,7 @@ fn child_regular_file_exists_in_dir(dir_fd: Option<&std::fs::File>, child_name: 
 }
 
 #[cfg(unix)]
-fn unlink_child_file(dir_fd: Option<&std::fs::File>, child_name: &str, fallback_path: &Path) -> std::io::Result<()> {
+pub(super) fn unlink_child_file(dir_fd: Option<&std::fs::File>, child_name: &str, fallback_path: &Path) -> std::io::Result<()> {
     if let Some(d_fd) = dir_fd {
         return rustix::fs::unlinkat(d_fd, child_name, rustix::fs::AtFlags::empty()).map_err(std::io::Error::from);
     }
@@ -1640,7 +1639,7 @@ fn unlink_child_file(dir_fd: Option<&std::fs::File>, child_name: &str, fallback_
 }
 
 #[cfg(not(unix))]
-fn unlink_child_file(_dir_fd: Option<&std::fs::File>, _child_name: &str, fallback_path: &Path) -> std::io::Result<()> {
+pub(super) fn unlink_child_file(_dir_fd: Option<&std::fs::File>, _child_name: &str, fallback_path: &Path) -> std::io::Result<()> {
     std::fs::remove_file(fallback_path)
 }
 
@@ -2693,7 +2692,7 @@ impl LocalDisk {
                     finished: false,
                 };
                 write_delete_rollback_file(
-                    self.io_root(),
+                    &self.publication_root,
                     volume,
                     &root,
                     transaction,
@@ -2722,7 +2721,7 @@ impl LocalDisk {
                     finished: false,
                 };
                 write_delete_rollback_file(
-                    self.io_root(),
+                    &self.publication_root,
                     volume,
                     &root,
                     transaction,
@@ -2739,6 +2738,22 @@ impl LocalDisk {
             }
             let root = self.io_get_object_path(volume, object)?;
             let bytes = self.read_all(volume, &format!("{object}/{STORAGE_FORMAT_FILE}")).await?;
+            if authority.uses_superseded_null_adoption(&observed.current_versions) {
+                let local_meta = FileMeta::load(&bytes)?;
+                let has_protected_null = local_meta
+                    .versions
+                    .iter()
+                    .filter(|version| version.header.version_id.is_none_or(|id| id.is_nil()))
+                    .any(|version| {
+                        version
+                            .into_fileinfo(volume, object, true)
+                            .map(|info| !super::super::is_unprotected_null_object(&info))
+                            .unwrap_or(true)
+                    });
+                if has_protected_null {
+                    return Err(DiskError::OutdatedXLMeta);
+                }
+            }
             let _ = self
                 .prepare_delete_recovery(
                     volume,
@@ -2762,7 +2777,7 @@ impl LocalDisk {
                 finished: false,
             };
             write_delete_rollback_file(
-                self.io_root(),
+                &self.publication_root,
                 volume,
                 &root,
                 transaction,
@@ -2960,7 +2975,7 @@ impl LocalDisk {
                 };
                 let inspect_after = (!cfg!(feature = "e2e-test-hooks")).then_some(object);
                 let inspected = write_delete_rollback_files(
-                    self.io_root(),
+                    &self.publication_root,
                     volume,
                     &root,
                     transaction,
@@ -3091,7 +3106,7 @@ impl LocalDisk {
                     &[STORAGE_FORMAT_FILE_BACKUP, DELETE_MARKER_ROLLBACK_FILE]
                 };
                 if let Some(inspected) = write_delete_rollback_files(
-                    self.io_root(),
+                    &self.publication_root,
                     volume,
                     &root,
                     transaction,
@@ -3120,7 +3135,7 @@ impl LocalDisk {
                 ] {
                     let path = rollback.join(name);
                     let lease = os::acquire_namespace_mutation_lease_with_owner(&path, owner.clone()).await;
-                    file_leases.push((path, lease));
+                    file_leases.push((name, path, lease));
                 }
                 let receipt_path = rollback.join(DELETE_QUORUM_COMMITTED_FILE);
                 let receipt_lease = os::acquire_namespace_mutation_lease_with_owner(&receipt_path, owner.clone()).await;
@@ -3140,22 +3155,34 @@ impl LocalDisk {
                 let publication_root = self.publication_root.clone();
                 let scope = recovery_operation_scope();
                 return os::run_blocking_namespace_operation_with_sync(receipt_lease, sync, move || {
-                    let _publication_root = publication_root;
-                    for (path, _) in &file_leases {
+                    #[cfg(target_os = "linux")]
+                    let rollback_fd = Some(publication_root.open_directory(&rollback_buf)?);
+                    #[cfg(not(target_os = "linux"))]
+                    let (_publication_root, rollback_fd) = (publication_root, None);
+                    for (name, path, _) in &file_leases {
                         #[cfg(all(any(test, feature = "test-util"), not(windows)))]
                         os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, path);
-                        match std::fs::remove_file(path) {
+                        match unlink_child_file(rollback_fd.as_ref(), name, path) {
                             Ok(()) => {}
                             Err(err) if err.kind() == ErrorKind::NotFound => {}
                             Err(err) => return Err(err),
                         }
                     }
                     if sync {
-                        os::fsync_dir_std(&rollback_buf)?;
+                        os::fsync_directory_handle_std(&rollback_buf, rollback_fd.as_ref())?;
                     }
                     #[cfg(all(any(test, feature = "test-util"), not(windows)))]
                     os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, &receipt_path);
-                    std::fs::remove_file(&receipt_path)?;
+                    // The receipt remains authoritative until proof removal is
+                    // durable and the pinned directory still owns this path.
+                    #[cfg(target_os = "linux")]
+                    if let Some(fd) = &rollback_fd
+                        && !os::same_inode(fd, &publication_root.open_directory(&rollback_buf)?)?
+                    {
+                        return Err(DiskError::OutdatedXLMeta.into());
+                    }
+                    unlink_child_file(rollback_fd.as_ref(), DELETE_QUORUM_COMMITTED_FILE, &receipt_path)?;
+                    drop(rollback_fd);
                     for (dir_path, _) in &prune_dirs {
                         #[cfg(all(any(test, feature = "test-util"), not(windows)))]
                         os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, dir_path);
@@ -4757,6 +4784,12 @@ mod tests {
             vec!["a//b", "a/b"],
             vec!["a/./b", "a/b"],
             vec!["a/../b", "b"],
+            #[cfg(target_os = "macos")]
+            vec!["object", "OBJECT"],
+            #[cfg(target_os = "macos")]
+            vec!["prefix", "Prefix/child"],
+            #[cfg(target_os = "macos")]
+            vec!["café", "cafe\u{301}"],
         ] {
             let groups: Vec<_> = names
                 .into_iter()
@@ -4778,7 +4811,7 @@ mod tests {
                 ..Default::default()
             })
             .collect();
-        let expected = if cfg!(target_os = "linux") {
+        let expected = if cfg!(any(target_os = "linux", target_os = "macos")) {
             super::super::DELETE_VERSION_PREPARE_CONCURRENCY
         } else {
             1
@@ -4803,7 +4836,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn delete_recovery_batch_prepares_independent_keys_while_one_metadata_lease_is_held() {
         let (temp, disk, info, _) = fixture().await;
@@ -4820,7 +4853,8 @@ mod tests {
         fs::write(corrupt_root.join(STORAGE_FORMAT_FILE), b"invalid xl.meta")
             .await
             .expect("corrupt source");
-        let held = os::acquire_metadata_mutation_lease(&temp.path().join("recovery/object"), None).await;
+        let object_path = disk.get_object_path("recovery", "object").expect("object mutation path");
+        let held = os::acquire_metadata_mutation_lease(&object_path, None).await;
         let groups = ["object", "corrupt", "healthy"]
             .into_iter()
             .map(|name| super::super::FileInfoVersions {
@@ -5247,6 +5281,10 @@ mod tests {
             "marker-successor",
             "versioned",
             "locked",
+            "locked-successor",
+            "tiered-successor",
+            "restored-tiered-successor",
+            "referenced-data-dir",
             "missing-version",
             "delete-evidence",
         ] {
@@ -5294,6 +5332,24 @@ mod tests {
                         ..Default::default()
                     };
                 }
+                "locked-successor" => {
+                    successor
+                        .metadata
+                        .insert("X-Minio-Internal-ObjectLock-LegalHold-Timestamp".into(), "2026-01-01T00:00:00Z".into());
+                }
+                "tiered-successor" | "restored-tiered-successor" => {
+                    successor.transition_status = rustfs_filemeta::TRANSITION_COMPLETE.to_owned();
+                    successor.transition_tier = "WARM".to_owned();
+                    successor.transitioned_objname = "remote/successor".to_owned();
+                    if shape == "restored-tiered-successor" {
+                        successor.metadata.insert(
+                            rustfs_filemeta::metadata_keys::RESTORE.to_owned(),
+                            "ongoing-request=\"false\", expiry-date=\"Fri, 01 Jan 9999 00:00:00 GMT\"".to_owned(),
+                        );
+                        assert!(!successor.is_remote(), "the restored copy must be readable locally");
+                    }
+                }
+                "referenced-data-dir" => successor.data_dir = Some(transaction),
                 _ => {}
             }
             let current_bytes = test_meta(successor);
@@ -8167,6 +8223,168 @@ mod tests {
             .await
             .expect("unchanged proof");
         assert_eq!(full.inspection.fingerprint, unchanged.fingerprint);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn delete_recovery_receipt_publication_uses_unnamed_file_for_first_receipt() {
+        for existing in [false, true] {
+            let (temp, disk, _, _) = fixture().await;
+            let probe = tempfile::tempdir_in(temp.path()).expect("probe the disk filesystem");
+            let probe_fd = open_dir_fd(probe.path()).expect("open probe");
+            let supports_unnamed =
+                try_publish_unnamed_delete_receipt(&probe_fd, b"first", true).expect("probe unnamed publication");
+            eprintln!("unnamed receipt publication supported: {supports_unnamed}");
+            if supports_unnamed {
+                assert!(
+                    !try_publish_unnamed_delete_receipt(&probe_fd, b"second", true).expect("no replacement on link"),
+                    "an existing name belongs to the atomic replacement path"
+                );
+                assert_eq!(
+                    std::fs::read(probe.path().join(DELETE_QUORUM_COMMITTED_FILE)).expect("probe bytes"),
+                    b"first"
+                );
+            }
+            drop(probe);
+
+            let transaction = Uuid::new_v4();
+            let prepared = apply(&disk, transaction).await;
+            let receipt = disk
+                .io_get_object_path("recovery", &format!("object/{transaction}/{DELETE_QUORUM_COMMITTED_FILE}"))
+                .expect("receipt path");
+            if existing {
+                std::fs::write(&receipt, []).expect("legacy empty commit receipt");
+            }
+            let observed = disk
+                .inspect_delete_transaction("recovery", "object", transaction)
+                .await
+                .expect("inspect stage 1");
+            let staging = disk.io_root().join(RUSTFS_META_TMP_BUCKET);
+            let parked_staging = temp.path().join(format!("parked-{transaction}"));
+            if staging.exists() {
+                std::fs::rename(&staging, parked_staging).expect("park the shared staging root");
+            }
+            let result = disk
+                .settle_delete_transaction(
+                    "recovery",
+                    "object",
+                    transaction,
+                    observed.fingerprint,
+                    DeleteRecoveryAction::PublishCommit,
+                )
+                .await
+                .expect("publish wrapped receipt");
+            assert_eq!(result.state, DeleteRecoveryState::QuorumCommitted);
+            let published: CommitReceipt =
+                serde_json::from_slice(&std::fs::read(&receipt).expect("read receipt")).expect("wrapped receipt");
+            assert_eq!(&published.journal, prepared.journal.as_ref().expect("prepared journal"));
+            assert!(!published.finished);
+            assert_eq!(
+                staging.exists(),
+                existing || !supports_unnamed,
+                "only the replacement or unsupported path needs staging"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn delete_recovery_finalize_preserves_receipt_when_transaction_directory_is_replaced() {
+        let _strict = durability_mode_override::set(DurabilityMode::Strict);
+        let (_temp, disk, _, _) = fixture().await;
+        let transaction = Uuid::new_v4();
+        let prepared = apply(&disk, transaction).await;
+        let committed = disk
+            .settle_delete_transaction(
+                "recovery",
+                "object",
+                transaction,
+                prepared.fingerprint,
+                DeleteRecoveryAction::PublishCommit,
+            )
+            .await
+            .expect("publish receipt");
+        let finished = disk
+            .settle_delete_transaction(
+                "recovery",
+                "object",
+                transaction,
+                committed.fingerprint,
+                DeleteRecoveryAction::FinishCommit,
+            )
+            .await
+            .expect("finish transaction");
+        assert_eq!(finished.state, DeleteRecoveryState::CommitFinished);
+        let rollback = disk
+            .io_get_object_path("recovery", "object")
+            .expect("object path")
+            .join(transaction.to_string());
+        let moved = rollback.with_extension("moved");
+        let original = rollback.clone();
+        let detached = moved.clone();
+        let _hook = os::prepared_publication_test_hooks::install_at(
+            os::prepared_publication_test_hooks::Stage::Remove,
+            &rollback.join(STORAGE_FORMAT_FILE_BACKUP),
+            move || {
+                std::fs::rename(&original, &detached).expect("move finished transaction");
+                std::fs::create_dir(&original).expect("create replacement directory");
+                std::fs::write(original.join(PREPARED), b"replacement proof").expect("replacement evidence");
+                std::fs::write(original.join(DELETE_QUORUM_COMMITTED_FILE), b"replacement receipt").expect("replacement receipt");
+            },
+        );
+        let error = disk
+            .settle_delete_transaction(
+                "recovery",
+                "object",
+                transaction,
+                finished.fingerprint,
+                DeleteRecoveryAction::FinalizeCommit,
+            )
+            .await
+            .expect_err("cleanup must stop before removing a detached receipt");
+        assert_eq!(error, DiskError::OutdatedXLMeta);
+        assert_eq!(
+            std::fs::read(rollback.join(PREPARED)).expect("replacement proof remains"),
+            b"replacement proof"
+        );
+        assert_eq!(
+            std::fs::read(rollback.join(DELETE_QUORUM_COMMITTED_FILE)).expect("replacement receipt remains"),
+            b"replacement receipt"
+        );
+        let durable: CommitReceipt =
+            serde_json::from_slice(&std::fs::read(moved.join(DELETE_QUORUM_COMMITTED_FILE)).expect("original receipt remains"))
+                .expect("wrapped durable receipt");
+        assert!(durable.finished);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn delete_recovery_receipt_publication_rejects_replaced_transaction_directory() {
+        let (_temp, disk, _, _) = fixture().await;
+        let transaction = Uuid::new_v4();
+        let prepared = apply(&disk, transaction).await;
+        let rollback = disk
+            .io_get_object_path("recovery", "object")
+            .expect("object root")
+            .join(transaction.to_string());
+        let moved = rollback.with_extension("moved");
+        let receipt = rollback.join(DELETE_QUORUM_COMMITTED_FILE);
+        let original = rollback.clone();
+        set_owned_file_before_open(&receipt, move || {
+            std::fs::rename(&original, &moved).expect("move original transaction directory");
+            std::fs::create_dir(&original).expect("create replacement directory");
+        });
+        let result = disk
+            .settle_delete_transaction(
+                "recovery",
+                "object",
+                transaction,
+                prepared.fingerprint,
+                DeleteRecoveryAction::PublishCommit,
+            )
+            .await;
+        assert_eq!(result.expect_err("a detached transaction must not vote"), DiskError::OutdatedXLMeta);
+        assert!(!receipt.exists(), "publication must never write into the replacement directory");
     }
 
     #[tokio::test]

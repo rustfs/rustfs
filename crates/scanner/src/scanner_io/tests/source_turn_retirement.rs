@@ -286,6 +286,210 @@ async fn missing_directories_and_unreadable_retirement_proof_remain_unconfirmed(
     assert_missing_directories_and_unreadable_retirement_proof_remain_unconfirmed().await;
 }
 
+#[tokio::test]
+#[serial]
+async fn intermediate_source_turn_continuation_skips_carried_set_snapshot_publish() {
+    let (directory, store) = setup_local_scanner_store(1, 4).await;
+    clear_dirty_usage_buckets_for_tests();
+    let short_bucket = "turn-short";
+    let long_bucket = "turn-long";
+    for bucket in [short_bucket, long_bucket] {
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create fixture bucket");
+    }
+    store
+        .put_object(
+            short_bucket,
+            "p0/object",
+            &mut ScannerPutObjReader::from_vec(vec![7; 11]),
+            &ScannerObjectOptions::default(),
+        )
+        .await
+        .expect("short bucket object");
+    for index in 0..6 {
+        store
+            .put_object(
+                long_bucket,
+                &format!("p{index:02}/object"),
+                &mut ScannerPutObjReader::from_vec(vec![7; 16]),
+                &ScannerObjectOptions::default(),
+            )
+            .await
+            .expect("long bucket object");
+    }
+    wait_for_namespace_commit_tails(&store).await;
+
+    let set = store.pools[0].disk_set[0].clone();
+    let buckets = vec![bucket_info(short_bucket), bucket_info(long_bucket)];
+    let first = run_turn(&set, &buckets, None, ScannerBucketFailureState::default())
+        .await
+        .expect("cycle 1 source turn")
+        .expect("cycle 1 certified set snapshot");
+    assert!(first.info.snapshot_complete);
+    assert_eq!(first.info.next_cycle, CYCLE);
+
+    let owner = CancellationToken::new();
+    let parent_budget = ScannerCycleBudget::new_with_progress_tracking(
+        &owner,
+        ScannerCycleBudgetConfig {
+            bucket_quantum: Some(crate::scanner_budget::ScannerBucketQuantum {
+                max_objects: Some(2),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    parent_budget.use_production_drain_grace_for_tests();
+    let epoch = scanner_publication_epoch(set.clone())
+        .await
+        .expect("fixture publication epoch");
+    let next_cycle = CYCLE + 1;
+    let tier_generation = crate::runtime_tier_registry_for_cycle(next_cycle, EPOCH).await.generation;
+    let failures = ScannerBucketFailureState::default();
+    let dirty_buckets = Arc::new(HashMap::from([(long_bucket.to_string(), 1_u64)]));
+
+    let (source_budget, source_token) = parent_budget.for_source(&owner);
+    let (updates, mut receiver) = mpsc::channel(2);
+    let receipt = set
+        .clone()
+        .nsscanner_cache_turn(
+            source_token,
+            source_budget,
+            ScannerSourceTurnRequest {
+                scan_plan: ScannerBucketScanPlan {
+                    owner_ctx: owner.clone(),
+                    usage_watch_store: None,
+                    service_cohort: None,
+                    buckets: buckets.clone(),
+                    all_buckets: Arc::new(buckets.clone()),
+                    scope: ScannerBucketScanScope::default(),
+                    digest: DataUsageScanPlanDigest([31; 32]),
+                    bucket_coverage_digest: DataUsageScanPlanDigest([32; 32]),
+                    checkpoint_coverage_digest: DataUsageScanPlanDigest([33; 32]),
+                    completed_checkpoint_cycle_floor: None,
+                    requires_full_scan: true,
+                    execution_digest: DataUsageScanPlanDigest([34; 32]),
+                    leader_epoch: EPOCH,
+                    tier_registry_generation: tier_generation,
+                    publication_epoch: Some(epoch),
+                    dirty_usage_buckets: Arc::clone(&dirty_buckets),
+                    bucket_failures: failures.clone(),
+                    bucket_completions: None,
+                    pending_maintenance_work: Arc::new(AtomicBool::new(false)),
+                    cache_cycle_floor: Arc::new(AtomicU64::new(next_cycle)),
+                    cold_zero_walk_reuse_observed: Arc::new(AtomicBool::new(false)),
+                    segment_invalidation_proof: None,
+                },
+                continuation: None,
+            },
+            updates,
+            next_cycle,
+            HealScanMode::Normal,
+        )
+        .await
+        .expect("intermediate source turn must succeed");
+
+    let mut continuation = receipt
+        .continuation
+        .expect("quantum-limited turn with remaining buckets must yield a continuation");
+    assert!(
+        receiver.try_recv().is_err(),
+        "intermediate continuation turn must not publish a set snapshot"
+    );
+    assert!(
+        failures.partial_carried.lock().await.is_empty(),
+        "intermediate continuation turn must not carry partial bucket values"
+    );
+    assert!(
+        continuation.cache.info.scan_bucket_service.is_some(),
+        "intermediate continuation must carry the settled service ledger in memory"
+    );
+    let mut persisted_between_turns = DataUsageCache::default();
+    persisted_between_turns
+        .load(set.clone(), DATA_USAGE_CACHE_NAME)
+        .await
+        .expect("load set cache after intermediate turn");
+    assert_eq!(
+        persisted_between_turns.info.next_cycle, CYCLE,
+        "intermediate continuation turn must not overwrite the on-disk set cache"
+    );
+
+    let mut final_cache = None;
+    for _ in 0..8 {
+        let (source_budget, source_token) = parent_budget.for_source(&owner);
+        let (updates, mut receiver) = mpsc::channel(2);
+        let receipt = set
+            .clone()
+            .nsscanner_cache_turn(
+                source_token,
+                source_budget,
+                ScannerSourceTurnRequest {
+                    scan_plan: ScannerBucketScanPlan {
+                        owner_ctx: owner.clone(),
+                        usage_watch_store: None,
+                        service_cohort: None,
+                        buckets: buckets.clone(),
+                        all_buckets: Arc::new(buckets.clone()),
+                        scope: ScannerBucketScanScope::default(),
+                        digest: DataUsageScanPlanDigest([31; 32]),
+                        bucket_coverage_digest: DataUsageScanPlanDigest([32; 32]),
+                        checkpoint_coverage_digest: DataUsageScanPlanDigest([33; 32]),
+                        completed_checkpoint_cycle_floor: None,
+                        requires_full_scan: true,
+                        execution_digest: DataUsageScanPlanDigest([34; 32]),
+                        leader_epoch: EPOCH,
+                        tier_registry_generation: tier_generation,
+                        publication_epoch: Some(epoch),
+                        dirty_usage_buckets: Arc::clone(&dirty_buckets),
+                        bucket_failures: failures.clone(),
+                        bucket_completions: None,
+                        pending_maintenance_work: Arc::new(AtomicBool::new(false)),
+                        cache_cycle_floor: Arc::new(AtomicU64::new(next_cycle)),
+                        cold_zero_walk_reuse_observed: Arc::new(AtomicBool::new(false)),
+                        segment_invalidation_proof: None,
+                    },
+                    continuation: Some(continuation),
+                },
+                updates,
+                next_cycle,
+                HealScanMode::Normal,
+            )
+            .await
+            .expect("continued source turn must succeed");
+        match receipt.continuation {
+            Some(next) => {
+                assert!(receiver.try_recv().is_err());
+                continuation = next;
+            }
+            None => {
+                final_cache = receiver.recv().await;
+                assert!(receiver.recv().await.is_none());
+                break;
+            }
+        }
+    }
+
+    let final_cache = final_cache.expect("final turn must publish the completed set snapshot");
+    assert!(final_cache.info.snapshot_complete);
+    assert_eq!(final_cache.info.next_cycle, next_cycle);
+    assert_eq!(final_cache.find(short_bucket).expect("short bucket").objects, 1);
+    assert_eq!(final_cache.find(long_bucket).expect("long bucket").objects, 6);
+    assert!(failures.partial_carried.lock().await.is_empty());
+
+    let mut persisted_final = DataUsageCache::default();
+    persisted_final
+        .load(set, DATA_USAGE_CACHE_NAME)
+        .await
+        .expect("load final set cache");
+    assert!(persisted_final.info.snapshot_complete);
+    assert_eq!(persisted_final.info.next_cycle, next_cycle);
+
+    clear_dirty_usage_buckets_for_tests();
+    close_fixture(directory, store).await;
+}
+
 pub(crate) async fn assert_source_turn_retirement_contract() -> serde_json::Value {
     assert_retired_source_turn_discards_only_deleted_generation_and_retains_pending_work().await;
     assert_recreated_source_turn_rescans_successor_without_old_value_or_identity().await;

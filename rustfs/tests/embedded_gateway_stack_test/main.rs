@@ -26,6 +26,7 @@ mod bucket_access;
 mod bucket_configs;
 mod bucket_core;
 mod bucket_replication_lifecycle;
+mod hourly_lifecycle;
 mod listing_multipart;
 mod object_attributes;
 mod object_commit;

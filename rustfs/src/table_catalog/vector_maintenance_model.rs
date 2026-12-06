@@ -17,11 +17,20 @@ use crate::storage_api::table::managed::ManagedTableId;
 use serde::de::{Error as _, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
+pub(crate) const VECTOR_MAINTENANCE_SYSTEM_GENERATION: [u8; 16] = *b"rustfs-sys-vmnt1";
 pub(crate) const VECTOR_MAINTENANCE_JOB_MAX_BYTES: usize = 65_536;
-pub(crate) const VECTOR_MAINTENANCE_RECORD_MAX_BYTES: usize = 4_194_304;
+pub(crate) const VECTOR_MAINTENANCE_RECORD_MAX_BYTES: usize = 16_777_216;
+pub(crate) const VECTOR_MAINTENANCE_HISTORY_MAX_BYTES: usize = 128 * 1024 * 1024;
 pub(crate) const VECTOR_RETIREMENT_PROGRESS_MAX_BYTES: usize = 262_144;
 pub(crate) const VECTOR_RETIREMENT_MAX_TARGETS: usize = 256;
-pub(crate) const VECTOR_RETIREMENT_MAX_REFERENCES: usize = 4096;
+pub(crate) const VECTOR_RETIREMENT_MAX_REFERENCES: usize = 65_536;
+/// The three evidence lists share room for two full lists, such as committed history and unresolved
+/// candidates. The encoded record must also fit within the maintenance record byte limit.
+const VECTOR_RETIREMENT_EVIDENCE_MAX_TOTAL_REFERENCES: usize = 131_072;
+pub(crate) const VECTOR_MAX_RETIREMENT_AUTHORIZATIONS: u32 = 65_536;
+pub(crate) const VECTOR_ACTIVE_HISTORY_MIN_RETAINED_VERSIONS: u32 = 16;
+pub(crate) const VECTOR_ACTIVE_HISTORY_MIN_AGE_SECONDS: u64 = 3600;
+pub(crate) const VECTOR_EXPIRED_FAILED_COMMIT_RETENTION_SECONDS: i64 = 3600;
 /// Query sessions expire within fifteen minutes; retain their immutable objects for an hour.
 pub(crate) const VECTOR_QUERY_RESULTS_RETENTION_SECONDS: i64 = 3600;
 
@@ -502,6 +511,15 @@ pub(crate) enum VectorHistoryRetentionV1 {
     Last { count: u32, min_age_seconds: u64 },
 }
 
+impl VectorHistoryRetentionV1 {
+    pub(crate) const fn default_active_sliding_window() -> Self {
+        Self::Last {
+            count: VECTOR_ACTIVE_HISTORY_MIN_RETAINED_VERSIONS,
+            min_age_seconds: VECTOR_ACTIVE_HISTORY_MIN_AGE_SECONDS,
+        }
+    }
+}
+
 maintenance_record! { VectorRetirementEvidenceV1 {
     version: u16,
     resource: VectorMaintenanceResourceV1,
@@ -649,8 +667,7 @@ fn reference(value: &CatalogMetadataRefRecordV1) -> TableCatalogStoreResult<()> 
     }
     hash(&value.content_sha256)
 }
-fn references(values: &[CatalogMetadataRefRecordV1], max: usize) -> TableCatalogStoreResult<()> {
-    ensure(values.len() <= max, "maintenance reference count exceeds limit")?;
+fn references(values: &[CatalogMetadataRefRecordV1]) -> TableCatalogStoreResult<()> {
     let mut seen = BTreeSet::new();
     for value in values {
         reference(value)?;
@@ -713,6 +730,15 @@ impl VectorMaintenanceRecord for VectorMaintenanceExecutionIdentityV1 {
     }
 }
 impl VectorMaintenanceExecutionIdentityV1 {
+    pub(crate) fn matches_configured_account(&self, account: &str) -> bool {
+        if account.is_empty() {
+            self.account == rustfs_config::S3VECTORS_MAINTENANCE_SYSTEM_ACCOUNT
+                && self.user_generation == VECTOR_MAINTENANCE_SYSTEM_GENERATION
+        } else {
+            self.account == account
+        }
+    }
+
     pub(crate) fn try_new(account: String, user_generation: [u8; 16]) -> TableCatalogStoreResult<Self> {
         let value = Self {
             account,
@@ -769,7 +795,9 @@ impl VectorMaintenancePolicyV1 {
 impl VectorMaintenanceRecord for VectorMaintenanceBindingV1 {
     fn validate(&self) -> TableCatalogStoreResult<()> {
         ensure(
-            self.version == 1 && self.retirement_count <= 4096 && (self.retirement_count == 0) == self.retirement_tip.is_none(),
+            self.version == 1
+                && self.retirement_count <= VECTOR_MAX_RETIREMENT_AUTHORIZATIONS
+                && (self.retirement_count == 0) == self.retirement_tip.is_none(),
             "invalid maintenance binding",
         )?;
         if let Some(value) = &self.retirement_tip {
@@ -1170,7 +1198,7 @@ impl VectorMaintenanceRecord for VectorMaintenanceResultV1 {
             "maintenance result exceeds limit",
         )?;
         for values in [&self.commit_refs, &self.retirement_refs, &self.output_refs] {
-            references(values, 256)?;
+            references(values)?;
         }
         for stage in &self.stages {
             stage.validate()?;
@@ -1308,16 +1336,14 @@ impl VectorMaintenanceRecord for VectorRetirementEvidenceV1 {
         if let Some(value) = &self.delete_intent_ref {
             reference(value)?;
         }
-        ensure(
-            self.history_refs.len() + self.protected_refs.len() + self.unresolved_refs.len() <= VECTOR_RETIREMENT_MAX_REFERENCES,
-            "retirement evidence exceeds reference limit",
-        )?;
+        Self::validate_reference_counts(self.history_refs.len(), self.protected_refs.len(), self.unresolved_refs.len())?;
         for values in [&self.history_refs, &self.protected_refs, &self.unresolved_refs] {
-            references(values, VECTOR_RETIREMENT_MAX_REFERENCES)?;
+            references(values)?;
         }
         if let VectorHistoryRetentionV1::Last { count, min_age_seconds } = self.retention {
+            let max_count = u32::try_from(VECTOR_RETIREMENT_MAX_REFERENCES).unwrap_or(u32::MAX);
             ensure(
-                (1..=4096).contains(&count) && (900..=31536000).contains(&min_age_seconds),
+                (1..=max_count).contains(&count) && (900..=31536000).contains(&min_age_seconds),
                 "invalid Vector history retention",
             )?;
         }
@@ -1693,6 +1719,19 @@ impl VectorRetirementTargetV1 {
     }
 }
 impl VectorRetirementEvidenceV1 {
+    pub(crate) fn validate_reference_counts(history: usize, protected: usize, unresolved: usize) -> TableCatalogStoreResult<()> {
+        ensure(
+            history.saturating_add(protected).saturating_add(unresolved) <= VECTOR_RETIREMENT_EVIDENCE_MAX_TOTAL_REFERENCES,
+            "retirement evidence exceeds reference limit",
+        )?;
+        ensure(
+            [history, protected, unresolved]
+                .into_iter()
+                .all(|count| count <= VECTOR_RETIREMENT_MAX_REFERENCES),
+            "maintenance reference count exceeds limit",
+        )
+    }
+
     pub(crate) fn try_new(
         resource: VectorMaintenanceResourceV1,
         base_head: VectorMaintenanceHeadV1,

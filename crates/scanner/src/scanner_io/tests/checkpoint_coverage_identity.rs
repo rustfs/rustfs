@@ -672,10 +672,7 @@ async fn remote_checkpoint_resumes_across_restart_and_maintenance_identity_chang
         budget: serde_json::Value,
     }
     let (_temp_dir, store) = setup_local_scanner_store(1, 1).await;
-    let resolved = Arc::downgrade(&store);
-    assert!(crate::storage_api::owner::ecstore_set_object_store_resolver(Arc::new(
-        move || resolved.upgrade()
-    )));
+    select_test_rpc_store(&store);
     rustfs_credentials::set_global_rpc_secret("remote-checkpoint-test-secret".to_string()).expect("test RPC secret");
     let set = store.pools[0].disk_set[0].clone();
     let disk = scanner_set_disk_inventory(&set).await.pop().expect("local worker disk");

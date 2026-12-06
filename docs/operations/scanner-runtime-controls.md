@@ -925,6 +925,8 @@ Use `GET /rustfs/admin/v3/accountinfo?view=snapshot` for stable completed counte
 
 `GET /rustfs/admin/v3/datausageinfo?view=snapshot` returns the same persisted view with `snapshot_view`, `initial_scan_progress`, and `unmeasured_buckets`. A small bucket certified on every expected source can be published in `buckets/.usage.buckets.json` while a larger bucket is still scanning. The scanner writes its completed-incarnation marker to the primary first, so loss of the separate file cannot reopen initial progress. First-scan eligibility requires an intact primary with explicit first-scan metadata and verified bucket identity. Backup, reset, recovery, or unreadable history can leave the bucket pending. The display data cannot authorize quota admission, whole-cycle convergence, or dirty-usage acknowledgement.
 
+When a bucket changes during every scan, `datausageinfo?view=snapshot` keeps any certified value in `buckets_usage`. For a bucket awaiting its first certificate, the optional `observed_buckets` map reports `objects`, logical `size` in bytes and `completed_at` from the oldest contributing source. Each source must have finished its traversal for the current bucket incarnation. Clients should prefer this estimate to initial progress and keep it separate from the namespace totals. The bucket remains in `unmeasured_buckets` until it has certified usage.
+
 `metrics.scan_progress_prepare_timeouts`, `metrics.scan_progress_writes`, and `metrics.scan_progress_write_failures` report progress companion publication. Companion failure leaves a committed checkpoint available for subsequent recovery.
 
 ## Reading Scanner Work Observations

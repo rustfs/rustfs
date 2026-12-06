@@ -531,21 +531,42 @@ fn delete_marker_response_version_id(
     delete_response_version_id(version_id, synthetic_version_id)
 }
 
+type Embedded503Metric = (&'static str, &'static str);
+
+fn emit_delete_objects_embedded_503_metrics(entries: impl IntoIterator<Item = Option<Embedded503Metric>>) {
+    for (code_label, subcause) in entries.into_iter().flatten() {
+        rustfs_io_metrics::s3_http_metrics::record_s3_http_embedded_503(code_label, subcause);
+    }
+}
+
+#[cfg(test)]
 fn project_delete_objects_pre_stat_error(
     object: ObjectToDelete,
     synthetic_version_id: bool,
     error: ApiError,
 ) -> S3Result<DeleteBatchError> {
+    project_delete_objects_pre_stat_error_with_503(object, synthetic_version_id, error).map(|(err, _)| err)
+}
+
+fn project_delete_objects_pre_stat_error_with_503(
+    object: ObjectToDelete,
+    synthetic_version_id: bool,
+    error: ApiError,
+) -> S3Result<(DeleteBatchError, Option<Embedded503Metric>)> {
     // Bucket loss invalidates the shared request, not just one object.
     if error.code == rustfs_s3_types::S3ErrorCode::NoSuchBucket {
         return Err(error.into());
     }
-    Ok(DeleteBatchError {
-        code: Some(error.code.as_str().to_string()),
-        key: Some(object.object_name),
-        message: Some(error.message),
-        version_id: delete_response_version_id(object.version_id, synthetic_version_id),
-    })
+    let embedded_503 = crate::error::classify_api_error_503(&error);
+    Ok((
+        DeleteBatchError {
+            code: Some(error.code.as_str().to_string()),
+            key: Some(object.object_name),
+            message: Some(error.message),
+            version_id: delete_response_version_id(object.version_id, synthetic_version_id),
+        },
+        embedded_503,
+    ))
 }
 
 /// Version identity for a `DeleteObjects` `<Deleted>` entry (and its
@@ -569,22 +590,46 @@ fn delete_entry_response_version_id(
     })
 }
 
+enum ReducedDeleteObject {
+    Deleted,
+    Failed {
+        error: DeleteBatchError,
+        embedded_503: Option<Embedded503Metric>,
+    },
+}
+
+#[cfg(test)]
 fn reduce_delete_objects_result<'a>(
     object: &ObjectToDelete,
     deleted: &'a StorageDeletedObject,
     error: Option<&EcstoreError>,
     synthetic_version_id: bool,
 ) -> Result<&'a StorageDeletedObject, DeleteBatchError> {
+    match reduce_delete_objects_result_with_503(object, error, synthetic_version_id) {
+        ReducedDeleteObject::Deleted => Ok(deleted),
+        ReducedDeleteObject::Failed { error, .. } => Err(error),
+    }
+}
+
+fn reduce_delete_objects_result_with_503(
+    object: &ObjectToDelete,
+    error: Option<&EcstoreError>,
+    synthetic_version_id: bool,
+) -> ReducedDeleteObject {
     match delete_objects_reported_storage_error(object, error) {
-        None => Ok(deleted),
+        None => ReducedDeleteObject::Deleted,
         Some(error) => {
             let api_error = ApiError::from(error.clone());
-            Err(DeleteBatchError {
-                code: Some(api_error.code.as_str().to_string()),
-                key: Some(object.object_name.clone()),
-                message: Some(api_error.message),
-                version_id: delete_response_version_id(object.version_id, synthetic_version_id),
-            })
+            let embedded_503 = crate::error::classify_api_error_503(&api_error);
+            ReducedDeleteObject::Failed {
+                error: DeleteBatchError {
+                    code: Some(api_error.code.as_str().to_string()),
+                    key: Some(object.object_name.clone()),
+                    message: Some(api_error.message),
+                    version_id: delete_response_version_id(object.version_id, synthetic_version_id),
+                },
+                embedded_503,
+            }
         }
     }
 }
@@ -680,6 +725,7 @@ impl DefaultObjectUsecase {
         struct DeleteResult {
             delete_object: Option<StorageDeletedObject>,
             error: Option<DeleteBatchError>,
+            embedded_503: Option<Embedded503Metric>,
             emit_side_effects: bool,
             synthetic_version_id: bool,
             version_suspended: bool,
@@ -957,11 +1003,13 @@ impl DefaultObjectUsecase {
         let mut object_versioning = Vec::with_capacity(pre_stat_deletes.len());
         for admitted in pre_stat_deletes {
             if let Some(error) = admitted.error {
-                delete_results[admitted.idx].error = Some(project_delete_objects_pre_stat_error(
+                let (batch_error, embedded_503) = project_delete_objects_pre_stat_error_with_503(
                     admitted.object,
                     delete_results[admitted.idx].synthetic_version_id,
                     error,
-                )?);
+                )?;
+                delete_results[admitted.idx].error = Some(batch_error);
+                delete_results[admitted.idx].embedded_503 = embedded_503;
                 continue;
             }
             object_to_delete_idx.push(admitted.idx);
@@ -1038,13 +1086,12 @@ impl DefaultObjectUsecase {
         for (i, (dobj, err)) in dobjs.into_iter().zip(errs.iter()).enumerate() {
             let didx = object_to_delete_idx[i];
 
-            match reduce_delete_objects_result(
+            match reduce_delete_objects_result_with_503(
                 &object_to_delete[i],
-                &dobj,
                 err.as_ref(),
                 delete_results[didx].synthetic_version_id,
             ) {
-                Ok(_) => {
+                ReducedDeleteObject::Deleted => {
                     let (versioned, version_suspended) = object_versioning[i];
                     let committed_delete_marker = dobj.delete_marker;
                     let action_identity = delete_objects_action_identity(&dobj, delete_results[didx].requested_version_id);
@@ -1071,8 +1118,9 @@ impl DefaultObjectUsecase {
                     );
                     apply_delete_memory_update(&bucket, update).await;
                 }
-                Err(error) => {
+                ReducedDeleteObject::Failed { error, embedded_503 } => {
                     delete_results[didx].error = Some(error);
+                    delete_results[didx].embedded_503 = embedded_503;
                 }
             }
         }
@@ -1105,6 +1153,7 @@ impl DefaultObjectUsecase {
             }
         }
 
+        let embedded_503_metrics = delete_results.iter().map(|result| result.embedded_503).collect::<Vec<_>>();
         let errors = delete_results
             .iter()
             .enumerate()
@@ -1224,6 +1273,7 @@ impl DefaultObjectUsecase {
             }
         });
 
+        emit_delete_objects_embedded_503_metrics(embedded_503_metrics);
         let result = Ok(output);
         let _ = helper.complete_owned(&result, StatusCode::OK, &HeaderMap::new());
         if deleted_any {
@@ -3462,6 +3512,180 @@ mod tests {
             .expect_err("a failed existence condition is not an idempotent successful delete");
         assert_eq!(error.key.as_deref(), Some("missing-key"));
         assert_eq!(error.code.as_deref(), Some("NoSuchKey"));
+    }
+
+    #[test]
+    fn delete_objects_embedded_service_unavailable_records_s3_503_metrics() {
+        use metrics::with_local_recorder;
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+        use rustfs_io_metrics::s3_http_metrics::{S3HttpRequestGuard, observe_s3_http_operation};
+        use rustfs_lock::LockError;
+        use rustfs_s3_ops::S3Operation;
+
+        let collect_counts = |recorder: &DebuggingRecorder| {
+            let mut counts = BTreeMap::new();
+            for (key, _, _, value) in recorder.snapshotter().snapshot().into_vec() {
+                if key.key().name() != "rustfs_s3_503_responses_total" {
+                    continue;
+                }
+                let labels: BTreeMap<_, _> = key.key().labels().map(|label| (label.key(), label.value())).collect();
+                let DebugValue::Counter(total) = value else {
+                    panic!("rustfs_s3_503_responses_total must be a counter");
+                };
+                counts.insert((labels["op"].to_owned(), labels["code"].to_owned(), labels["subcause"].to_owned()), total);
+            }
+            counts
+        };
+
+        // 1. Committed multi-object HTTP 200 response emits exact typed subcauses,
+        // including namespace_lock_unavailable and namespace_lock_timeout.
+        let recorder = DebuggingRecorder::new();
+        with_local_recorder(&recorder, || {
+            let mut guard = S3HttpRequestGuard::new("POST");
+            guard.in_scope(|| {
+                observe_s3_http_operation(S3Operation::DeleteObjects);
+                let object = ObjectToDelete {
+                    object_name: "hot-key".to_string(),
+                    ..Default::default()
+                };
+                let mut pending_metrics = Vec::new();
+
+                let lock_quorum_err = StorageError::NamespaceLockQuorumUnavailable {
+                    mode: "delete_objects_commit",
+                    bucket: "bucket".to_owned(),
+                    object: "hot-key".to_owned(),
+                    required: 3,
+                    achieved: 1,
+                };
+                let ReducedDeleteObject::Failed {
+                    error: err,
+                    embedded_503: metric,
+                } = reduce_delete_objects_result_with_503(&object, Some(&lock_quorum_err), false)
+                else {
+                    panic!("lock quorum error should produce embedded error");
+                };
+                assert_eq!(err.code.as_deref(), Some("ServiceUnavailable"));
+                pending_metrics.push(metric);
+
+                let lock_timeout_err = StorageError::Lock(LockError::Timeout {
+                    resource: "bucket/hot-key".to_owned(),
+                    timeout: std::time::Duration::from_secs(5),
+                });
+                let ReducedDeleteObject::Failed {
+                    error: err,
+                    embedded_503: metric,
+                } = reduce_delete_objects_result_with_503(&object, Some(&lock_timeout_err), false)
+                else {
+                    panic!("lock timeout error should produce embedded error");
+                };
+                assert_eq!(err.code.as_deref(), Some("ServiceUnavailable"));
+                pending_metrics.push(metric);
+
+                let ReducedDeleteObject::Failed {
+                    error: err,
+                    embedded_503: metric,
+                } = reduce_delete_objects_result_with_503(&object, Some(&StorageError::ErasureWriteQuorum), false)
+                else {
+                    panic!("write quorum error should produce embedded error");
+                };
+                assert_eq!(err.code.as_deref(), Some("ServiceUnavailable"));
+                pending_metrics.push(metric);
+
+                // Non-503 embedded error must produce None and never increment the 503 counter.
+                let ReducedDeleteObject::Failed {
+                    embedded_503: metric, ..
+                } = reduce_delete_objects_result_with_503(&object, Some(&StorageError::PreconditionFailed), false)
+                else {
+                    panic!("precondition error should produce embedded error");
+                };
+                assert!(metric.is_none());
+                pending_metrics.push(metric);
+
+                // Pre-stat 503 error must remain buffered until final emission.
+                let pre_stat_err = ApiError::from(StorageError::ErasureReadQuorum);
+                let (batch_err, metric) = project_delete_objects_pre_stat_error_with_503(object, false, pre_stat_err)
+                    .expect("pre-stat 503 becomes embedded DeleteBatchError");
+                assert_eq!(batch_err.code.as_deref(), Some("ServiceUnavailable"));
+                pending_metrics.push(metric);
+
+                // Nothing should be emitted before the HTTP 200 multi-object response is finalized.
+                assert!(collect_counts(&recorder).is_empty());
+
+                emit_delete_objects_embedded_503_metrics(pending_metrics);
+            });
+            guard.response(200);
+        });
+
+        let counts = collect_counts(&recorder);
+        assert_eq!(
+            counts.get(&(
+                "s3:DeleteObjects".to_owned(),
+                "ServiceUnavailable".to_owned(),
+                "namespace_lock_unavailable".to_owned()
+            )),
+            Some(&1)
+        );
+        assert_eq!(
+            counts.get(&(
+                "s3:DeleteObjects".to_owned(),
+                "ServiceUnavailable".to_owned(),
+                "namespace_lock_timeout".to_owned()
+            )),
+            Some(&1)
+        );
+        assert_eq!(
+            counts.get(&(
+                "s3:DeleteObjects".to_owned(),
+                "ServiceUnavailable".to_owned(),
+                "storage_write_quorum".to_owned()
+            )),
+            Some(&1)
+        );
+        assert_eq!(
+            counts.get(&(
+                "s3:DeleteObjects".to_owned(),
+                "ServiceUnavailable".to_owned(),
+                "storage_read_quorum".to_owned()
+            )),
+            Some(&1)
+        );
+        assert_eq!(
+            counts.values().sum::<u64>(),
+            4,
+            "expected exactly four embedded 503 attributions, got {counts:?}"
+        );
+
+        // 2. If a later NoSuchBucket aborts the pre-stat loop, earlier pre-stat 503 entries
+        // are discarded and must not emit counters.
+        let aborted_recorder = DebuggingRecorder::new();
+        with_local_recorder(&aborted_recorder, || {
+            let mut guard = S3HttpRequestGuard::new("POST");
+            guard.in_scope(|| {
+                observe_s3_http_operation(S3Operation::DeleteObjects);
+                let first = ObjectToDelete {
+                    object_name: "k1".to_string(),
+                    ..Default::default()
+                };
+                let second = ObjectToDelete {
+                    object_name: "k2".to_string(),
+                    ..Default::default()
+                };
+                let pre_stat_results = [
+                    (first, ApiError::from(StorageError::ErasureReadQuorum)),
+                    (second, ApiError::from(StorageError::BucketNotFound("bucket".to_owned()))),
+                ];
+                let aborted: S3Result<Vec<Option<Embedded503Metric>>> = pre_stat_results
+                    .into_iter()
+                    .map(|(obj, err)| project_delete_objects_pre_stat_error_with_503(obj, false, err).map(|(_, metric)| metric))
+                    .collect();
+                assert!(aborted.is_err(), "NoSuchBucket must abort the shared DeleteObjects request");
+            });
+            guard.response(404);
+        });
+        assert!(
+            collect_counts(&aborted_recorder).is_empty(),
+            "discarded pre-stat 503 entries must not emit counters when NoSuchBucket aborts the batch"
+        );
     }
 
     #[test]

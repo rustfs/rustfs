@@ -14,9 +14,10 @@
 
 use super::{
     Bytes, DATA_MOVEMENT_MULTIPART_PREFIX, DiskError, DiskStore, FileInfo, HashMap, HashSet, OBJECT_OP_IGNORED_ERRS, ObjProps,
-    OffsetDateTime, SetDisks, Sha256, TRANSITION_COMPLETE, Uuid, debug, disk, error, file_info_is_valid_for_metadata, hex,
-    reduce_read_quorum_errs, warn,
+    OffsetDateTime, SLASH_SEPARATOR, SetDisks, Sha256, TRANSITION_COMPLETE, Uuid, debug, disk, error,
+    file_info_is_valid_for_metadata, hex, reduce_read_quorum_errs, warn,
 };
+use crate::disk::DiskAPI;
 #[cfg(test)]
 use crate::disk::DiskOption;
 #[cfg(test)]
@@ -26,6 +27,21 @@ use crate::disk::new_disk;
 use rustfs_filemeta::metadata_keys;
 use rustfs_utils::http;
 use sha2::Digest;
+
+const MAX_INCOMPLETE_OVERWRITE_ROLLBACK_STEPS: usize = 4;
+
+pub(super) struct IncompleteOverwriteSlotRollback {
+    pub(super) slot_index: usize,
+    pub(super) rollback_dir: Uuid,
+    pub(super) undo_file_info: FileInfo,
+}
+
+pub(super) struct IncompleteOverwriteResolution {
+    pub(super) online_disks: Vec<Option<DiskStore>>,
+    pub(super) fi: FileInfo,
+    pub(super) parts_metadata: Vec<FileInfo>,
+    pub(super) rollbacks: Vec<IncompleteOverwriteSlotRollback>,
+}
 
 #[derive(Clone, Copy)]
 struct FileInfoIdentityGroup {
@@ -561,7 +577,17 @@ impl SetDisks {
                 );
                 return Err(DiskError::FileCorrupt);
             }
-            error!("object_quorum_from_meta: parity_blocks < 0, errs={:?}", errs);
+            let expected_data_quorum = parts_metadata.len().saturating_sub(default_parity_count);
+            if healthy_replies < expected_data_quorum {
+                debug!(
+                    healthy_replies,
+                    expected_data_quorum,
+                    ?errs,
+                    "object_quorum_from_meta: sub-quorum metadata replies (parity_blocks < 0)"
+                );
+            } else {
+                warn!(healthy_replies, expected_data_quorum, ?errs, "object_quorum_from_meta: parity_blocks < 0");
+            }
             return Err(DiskError::ErasureReadQuorum);
         }
 
@@ -788,6 +814,329 @@ impl SetDisks {
         quorum: usize,
     ) -> disk::error::Result<FileInfo> {
         Self::find_file_info_in_quorum(metas, &mod_time, &etag, quorum)
+    }
+
+    pub(super) fn is_null_version_request(version_id: &str) -> bool {
+        version_id.is_empty() || Uuid::parse_str(version_id).is_ok_and(|id| id.is_nil())
+    }
+
+    fn is_clean_metadata_absence_error(err: &DiskError) -> bool {
+        matches!(err, DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::VolumeNotFound)
+    }
+
+    /// Quick complete-set check before inspecting per-disk `xl.meta.bkp` files:
+    /// requires a non-system null-version target, every set member online and
+    /// answering either with valid metadata or clean absence (never offline,
+    /// timeout, or corrupt), at least one live metadata copy, and every live
+    /// identity at the newest modification time strictly below its write quorum
+    /// even when conservatively counting all absent drives toward that
+    /// generation (so freshly replaced drives that could have held a committed
+    /// quorum copy still fail closed).
+    pub(super) fn may_have_incomplete_null_overwrite(
+        &self,
+        bucket: &str,
+        version_id: &str,
+        disks: &[Option<DiskStore>],
+        parts_metadata: &[FileInfo],
+        errs: &[Option<DiskError>],
+    ) -> bool {
+        if crate::bucket::utils::is_meta_bucketname(bucket)
+            || !Self::is_null_version_request(version_id)
+            || disks.len() != self.set_drive_count
+            || disks.is_empty()
+            || parts_metadata.len() != disks.len()
+            || errs.len() != disks.len()
+            || disks.iter().any(Option::is_none)
+        {
+            return false;
+        }
+        let mut has_live_metadata = false;
+        for (fi, err) in parts_metadata.iter().zip(errs.iter()) {
+            match err {
+                None => {
+                    if !file_info_is_valid_for_metadata(fi) {
+                        return false;
+                    }
+                    has_live_metadata = true;
+                }
+                Some(err) if Self::is_clean_metadata_absence_error(err) => {}
+                Some(_) => return false,
+            }
+        }
+        if !has_live_metadata {
+            return false;
+        }
+        Self::newest_live_generation_below_write_quorum(parts_metadata, errs, self.default_write_quorum()).is_some()
+    }
+
+    fn newest_live_generation_below_write_quorum(
+        parts_metadata: &[FileInfo],
+        errs: &[Option<DiskError>],
+        default_write_quorum: usize,
+    ) -> Option<OffsetDateTime> {
+        let absent_count = errs.iter().filter(|err| err.is_some()).count();
+        let latest_mod_time = parts_metadata
+            .iter()
+            .zip(errs.iter())
+            .filter(|(fi, err)| err.is_none() && file_info_is_valid_for_metadata(fi))
+            .filter_map(|(fi, _)| fi.mod_time)
+            .max()?;
+
+        let mut counts: HashMap<FileInfoQuorumKey, (usize, usize)> = HashMap::new();
+        for (fi, err) in parts_metadata.iter().zip(errs.iter()) {
+            if err.is_some() || !file_info_is_valid_for_metadata(fi) || fi.mod_time != Some(latest_mod_time) {
+                continue;
+            }
+            let mut write_quorum = fi.write_quorum(default_write_quorum);
+            if default_write_quorum < parts_metadata.len() && (fi.is_canonical_delete_marker() || fi.size == 0) {
+                write_quorum = write_quorum.min(parts_metadata.len() / 2 + 1);
+            }
+            let entry = counts.entry(Self::file_info_quorum_key(fi)).or_insert((0, write_quorum));
+            entry.0 += 1;
+            if entry.0.saturating_add(absent_count) >= entry.1 {
+                return None;
+            }
+        }
+
+        (!counts.is_empty()).then_some(latest_mod_time)
+    }
+
+    /// Resolve a split null-version set left behind when an unversioned
+    /// overwrite failed below write quorum and `undo_write` was indeterminate
+    /// or failed on a subset of drives. With every drive in the set answering,
+    /// any newest live generation below write quorum never committed; restoring
+    /// those drives' preserved `<rollback_dir>/xl.meta.bkp` recovers the prior
+    /// committed version when the combined set reaches valid read quorum.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn discover_incomplete_overwrite_rollbacks(
+        &self,
+        disks: &[Option<DiskStore>],
+        bucket: &str,
+        object: &str,
+        version_id: &str,
+        parts_metadata: &[FileInfo],
+        errs: &[Option<DiskError>],
+        read_data: bool,
+        include_part_checksums: bool,
+    ) -> Option<IncompleteOverwriteResolution> {
+        if !self.may_have_incomplete_null_overwrite(bucket, version_id, disks, parts_metadata, errs) {
+            return None;
+        }
+
+        let disk_object = rustfs_utils::path::encode_dir_object(object);
+        let mut candidate_metadata = parts_metadata.to_vec();
+        let candidate_errs = errs.to_vec();
+        for (meta, err) in candidate_metadata.iter_mut().zip(candidate_errs.iter()) {
+            if err.is_some() {
+                *meta = FileInfo::default();
+            }
+        }
+        let mut rolled_back_slots = vec![false; disks.len()];
+        let mut rollbacks = Vec::new();
+        let default_write_quorum = self.default_write_quorum();
+
+        for _ in 0..MAX_INCOMPLETE_OVERWRITE_ROLLBACK_STEPS {
+            let Some(latest_mod_time) =
+                Self::newest_live_generation_below_write_quorum(&candidate_metadata, &candidate_errs, default_write_quorum)
+            else {
+                break;
+            };
+
+            let target_slots = (0..disks.len())
+                .filter(|&slot| {
+                    !rolled_back_slots[slot]
+                        && candidate_errs[slot].is_none()
+                        && file_info_is_valid_for_metadata(&candidate_metadata[slot])
+                        && candidate_metadata[slot].mod_time == Some(latest_mod_time)
+                })
+                .collect::<Vec<_>>();
+            if target_slots.is_empty() {
+                break;
+            }
+
+            let mut step_rolled_back = false;
+            for slot_index in target_slots {
+                let disk = disks.get(slot_index).and_then(Option::as_ref)?;
+                let live_fi = &candidate_metadata[slot_index];
+                let loaded = Self::load_overwrite_rollback_backup_on_disk(
+                    disk,
+                    bucket,
+                    object,
+                    &disk_object,
+                    live_fi,
+                    read_data,
+                    include_part_checksums,
+                )
+                .await?;
+                let Some((rollback_dir, bkp_fi)) = loaded else {
+                    continue;
+                };
+                let mut undo_file_info = live_fi.clone();
+                if undo_file_info.data_dir == bkp_fi.data_dir {
+                    undo_file_info.data_dir = None;
+                }
+                candidate_metadata[slot_index] = bkp_fi;
+                rolled_back_slots[slot_index] = true;
+                rollbacks.push(IncompleteOverwriteSlotRollback {
+                    slot_index,
+                    rollback_dir,
+                    undo_file_info,
+                });
+                step_rolled_back = true;
+            }
+
+            if !step_rolled_back {
+                break;
+            }
+
+            if let Ok((read_quorum, _)) =
+                Self::object_quorum_from_meta(&candidate_metadata, &candidate_errs, self.default_parity_count)
+                && let Ok(read_quorum) = usize::try_from(read_quorum)
+                && reduce_read_quorum_errs(&candidate_errs, OBJECT_OP_IGNORED_ERRS, read_quorum).is_none()
+                && let Ok((online_disks, fi)) =
+                    Self::select_valid_fileinfo(disks, &candidate_metadata, &candidate_errs, read_quorum)
+            {
+                return Some(IncompleteOverwriteResolution {
+                    online_disks,
+                    fi,
+                    parts_metadata: candidate_metadata,
+                    rollbacks,
+                });
+            }
+        }
+
+        None
+    }
+
+    async fn load_overwrite_rollback_backup_on_disk(
+        disk: &DiskStore,
+        bucket: &str,
+        object: &str,
+        disk_object: &str,
+        live_fi: &FileInfo,
+        read_data: bool,
+        include_part_checksums: bool,
+    ) -> Option<Option<(Uuid, FileInfo)>> {
+        let entries = match disk.list_dir("", bucket, disk_object, -1).await {
+            Ok(entries) => entries,
+            Err(
+                DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::PathNotFound | DiskError::VolumeNotFound,
+            ) => return Some(None),
+            Err(_) => return None,
+        };
+
+        let live_key = Self::file_info_quorum_key(live_fi);
+        let mut best: Option<(Uuid, FileInfo)> = None;
+
+        for entry in entries {
+            if !entry.ends_with(SLASH_SEPARATOR) {
+                continue;
+            }
+            let Ok(candidate_dir) = Uuid::parse_str(entry.trim_end_matches(SLASH_SEPARATOR)) else {
+                continue;
+            };
+            let sub_path = format!("{disk_object}{SLASH_SEPARATOR}{candidate_dir}");
+            let sub_entries = match disk.list_dir("", bucket, &sub_path, -1).await {
+                Ok(sub_entries) => sub_entries,
+                Err(
+                    DiskError::FileNotFound
+                    | DiskError::FileVersionNotFound
+                    | DiskError::PathNotFound
+                    | DiskError::VolumeNotFound,
+                ) => continue,
+                Err(_) => return None,
+            };
+
+            if !sub_entries.iter().any(|name| name == crate::disk::STORAGE_FORMAT_FILE_BACKUP) {
+                continue;
+            }
+            if sub_entries.iter().any(|name| {
+                let trimmed = name.trim_end_matches(SLASH_SEPARATOR);
+                matches!(
+                    trimmed,
+                    "delete-prepared"
+                        | "delete-target"
+                        | "delete-commit-finished"
+                        | crate::disk::local::DELETE_QUORUM_COMMITTED_FILE
+                        | "xl.meta.delete-marker.rollback"
+                )
+            }) {
+                continue;
+            }
+
+            let bkp_path = format!("{sub_path}{SLASH_SEPARATOR}{}", crate::disk::STORAGE_FORMAT_FILE_BACKUP);
+            let bkp_bytes = match disk.read_all(bucket, &bkp_path).await {
+                Ok(bytes) => bytes,
+                Err(
+                    DiskError::FileNotFound
+                    | DiskError::FileVersionNotFound
+                    | DiskError::PathNotFound
+                    | DiskError::VolumeNotFound,
+                ) => continue,
+                Err(_) => return None,
+            };
+
+            let Ok(bkp_meta) = rustfs_filemeta::FileMeta::load(&bkp_bytes) else {
+                continue;
+            };
+            let expected_dir = bkp_meta
+                .find_unshared_data_dir_for_version(Some(Uuid::nil()))
+                .unwrap_or_else(|| crate::disk::local::inline_metadata_rollback_dir(Uuid::nil(), &bkp_meta));
+            if expected_dir != candidate_dir {
+                continue;
+            }
+
+            let Ok(mut bkp_fi) = rustfs_filemeta::get_file_info(
+                &bkp_bytes,
+                bucket,
+                object,
+                "",
+                rustfs_filemeta::FileInfoOpts {
+                    data: read_data,
+                    include_free_versions: false,
+                    include_part_checksums,
+                },
+            ) else {
+                continue;
+            };
+            if bkp_fi.validate_for_metadata_read().is_err() {
+                continue;
+            }
+            if read_data
+                && (bkp_fi.data.as_ref().is_some_and(|d| !d.is_empty()) || bkp_fi.size == 0)
+                && !bkp_fi.inline_data()
+                && (bkp_fi.size == 0 || bkp_fi.version_id.is_none_or(|v| v.is_nil()))
+            {
+                bkp_fi.set_inline_data();
+            }
+            if !file_info_is_valid_for_metadata(&bkp_fi)
+                || bkp_fi.mod_time > live_fi.mod_time
+                || Self::file_info_quorum_key(&bkp_fi) == live_key
+            {
+                continue;
+            }
+            if !bkp_fi.deleted && !bkp_fi.is_remote() && !bkp_fi.inline_data() && bkp_fi.size > 0 {
+                match disk.check_parts(bucket, object, &bkp_fi).await {
+                    Ok(resp)
+                        if !resp.results.is_empty() && resp.results.iter().all(|res| *res == crate::disk::CHECK_PART_SUCCESS) => {
+                    }
+                    Ok(_)
+                    | Err(
+                        DiskError::FileNotFound
+                        | DiskError::FileVersionNotFound
+                        | DiskError::PathNotFound
+                        | DiskError::VolumeNotFound,
+                    ) => continue,
+                    Err(_) => return None,
+                }
+            }
+
+            if best.as_ref().is_none_or(|(_, prev)| bkp_fi.mod_time > prev.mod_time) {
+                best = Some((candidate_dir, bkp_fi));
+            }
+        }
+
+        Some(best)
     }
 
     pub(crate) fn hydrate_selected_fileinfo_part_checksums(fi: &mut FileInfo) -> disk::error::Result<()> {
@@ -2102,5 +2451,292 @@ mod tests {
 
         let err = SetDisks::object_quorum_from_meta(&metas, &errs, 2).expect_err("one healthy reply is below quorum");
         assert_eq!(err, DiskError::ErasureReadQuorum);
+    }
+
+    fn ec_fileinfo_with_layout(
+        layout: (usize, usize),
+        mod_time: OffsetDateTime,
+        data_dir: Uuid,
+        erasure_index: usize,
+        etag: &str,
+    ) -> FileInfo {
+        let (data_blocks, parity_blocks) = layout;
+        let mut fi = FileInfo::new("mp-1", data_blocks, parity_blocks);
+        fi.volume = "jepsen".to_string();
+        fi.name = "mp-1".to_string();
+        fi.version_id = Some(Uuid::nil());
+        fi.size = 4096;
+        fi.mod_time = Some(mod_time);
+        fi.data_dir = Some(data_dir);
+        fi.metadata.insert("etag".to_string(), etag.to_string());
+        fi.add_object_part(1, etag.to_string(), 4096, Some(mod_time), 4096, None, None);
+        fi.erasure.index = erasure_index;
+        fi
+    }
+
+    #[tokio::test]
+    async fn may_have_incomplete_null_overwrite_allows_clean_absence_when_strictly_below_write_quorum() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let disks = shuffle_test_disks(&tempdir, 16).await;
+        let set = SetDisks::new(
+            "metadata-incomplete-overwrite-test".to_string(),
+            std::sync::Arc::new(tokio::sync::RwLock::new(disks.clone())),
+            16,
+            4,
+            0,
+            0,
+            Vec::new(),
+            crate::layout::format::FormatV3::new(1, 1),
+            Vec::new(),
+        )
+        .await;
+
+        let t1 = OffsetDateTime::from_unix_timestamp(1_705_312_300).expect("t1");
+        let t2 = OffsetDateTime::from_unix_timestamp(1_705_312_400).expect("t2");
+        let v1_dir = Uuid::new_v4();
+        let v2_dir = Uuid::new_v4();
+
+        // 11 drives hold V1, 4 drives hold partial V2, 1 drive cleanly answers absence (4 + 1 = 5 < write_quorum = 12).
+        let mut metas = Vec::with_capacity(16);
+        for slot in 0..16 {
+            if slot < 11 {
+                metas.push(ec_fileinfo_with_layout((12, 4), t1, v1_dir, slot + 1, "etag-v1"));
+            } else if slot < 15 {
+                metas.push(ec_fileinfo_with_layout((12, 4), t2, v2_dir, slot + 1, "etag-v2"));
+            } else {
+                metas.push(FileInfo::default());
+            }
+        }
+
+        for clean_absence in [
+            DiskError::FileNotFound,
+            DiskError::FileVersionNotFound,
+            DiskError::VolumeNotFound,
+        ] {
+            let mut errs = vec![None; 16];
+            errs[15] = Some(clean_absence.clone());
+            assert!(
+                set.may_have_incomplete_null_overwrite("jepsen", "", &disks, &metas, &errs),
+                "clean absence {clean_absence:?} with 4 V2 + 1 absent < 12 must allow rollback"
+            );
+        }
+
+        for non_absence in [
+            DiskError::DiskNotFound,
+            DiskError::Timeout,
+            DiskError::FileCorrupt,
+            DiskError::Unexpected,
+        ] {
+            let mut errs = vec![None; 16];
+            errs[15] = Some(non_absence.clone());
+            assert!(
+                !set.may_have_incomplete_null_overwrite("jepsen", "", &disks, &metas, &errs),
+                "non-absence error {non_absence:?} must fail closed"
+            );
+        }
+
+        // Invalid FileInfo on a supposedly error-free slot must fail closed.
+        assert!(
+            !set.may_have_incomplete_null_overwrite("jepsen", "", &disks, &metas, &vec![None; 16]),
+            "invalid default FileInfo with err=None must fail closed"
+        );
+
+        // Genuinely nonexistent object (all 16 FileNotFound) must not trigger rollback.
+        let all_missing_metas = vec![FileInfo::default(); 16];
+        let all_missing_errs = vec![Some(DiskError::FileNotFound); 16];
+        assert!(
+            !set.may_have_incomplete_null_overwrite("jepsen", "", &disks, &all_missing_metas, &all_missing_errs),
+            "all-absent object must return false"
+        );
+
+        // Linearizability guard: 4 V1 + 8 V2 + 4 FileNotFound => 8 + 4 = 12 >= write_quorum(12) must fail closed.
+        let mut ambiguous_metas = Vec::with_capacity(16);
+        let mut ambiguous_errs = vec![None; 16];
+        for (slot, err_slot) in ambiguous_errs.iter_mut().enumerate() {
+            if slot < 4 {
+                ambiguous_metas.push(ec_fileinfo_with_layout((12, 4), t1, v1_dir, slot + 1, "etag-v1"));
+            } else if slot < 12 {
+                ambiguous_metas.push(ec_fileinfo_with_layout((12, 4), t2, v2_dir, slot + 1, "etag-v2"));
+            } else {
+                ambiguous_metas.push(FileInfo::default());
+                *err_slot = Some(DiskError::FileNotFound);
+            }
+        }
+        assert!(
+            !set.may_have_incomplete_null_overwrite("jepsen", "", &disks, &ambiguous_metas, &ambiguous_errs),
+            "8 V2 + 4 absent reaches write_quorum(12) and must fail closed"
+        );
+
+        // Replacement-drive linearizability guard on 6-drive EC:3 (write_quorum = 4):
+        // 2 V1 + 2 V2 + 2 FileNotFound => 2 + 2 = 4 >= 4 must fail closed, while 3 V1 + 2 V2 + 1 FileNotFound => 3 < 4 allows rollback.
+        let disks6 = disks[..6].to_vec();
+        let set6 = SetDisks::new(
+            "metadata-incomplete-overwrite-ec3-test".to_string(),
+            std::sync::Arc::new(tokio::sync::RwLock::new(disks6.clone())),
+            6,
+            3,
+            0,
+            0,
+            Vec::new(),
+            crate::layout::format::FormatV3::new(1, 1),
+            Vec::new(),
+        )
+        .await;
+        let ec3_metas = vec![
+            ec_fileinfo_with_layout((3, 3), t1, v1_dir, 1, "etag-v1"),
+            ec_fileinfo_with_layout((3, 3), t1, v1_dir, 2, "etag-v1"),
+            ec_fileinfo_with_layout((3, 3), t2, v2_dir, 3, "etag-v2"),
+            ec_fileinfo_with_layout((3, 3), t2, v2_dir, 4, "etag-v2"),
+            FileInfo::default(),
+            FileInfo::default(),
+        ];
+        let ec3_errs_two_missing = vec![
+            None,
+            None,
+            None,
+            None,
+            Some(DiskError::FileNotFound),
+            Some(DiskError::FileNotFound),
+        ];
+        assert!(
+            !set6.may_have_incomplete_null_overwrite("jepsen", "", &disks6, &ec3_metas, &ec3_errs_two_missing),
+            "2 V2 + 2 replaced drives reaches write_quorum(4) and must fail closed"
+        );
+
+        let mut ec3_metas_one_missing = ec3_metas;
+        ec3_metas_one_missing[4] = ec_fileinfo_with_layout((3, 3), t1, v1_dir, 5, "etag-v1");
+        let ec3_errs_one_missing = vec![None, None, None, None, None, Some(DiskError::FileNotFound)];
+        assert!(
+            set6.may_have_incomplete_null_overwrite("jepsen", "", &disks6, &ec3_metas_one_missing, &ec3_errs_one_missing),
+            "3 V1 + 2 V2 + 1 absent proves V2 <= 3 < write_quorum(4)"
+        );
+    }
+
+    #[tokio::test]
+    async fn discover_incomplete_overwrite_rollbacks_recovers_split_with_clean_absence() {
+        let bucket = "jepsen";
+        let object = "mp-1";
+        let mut tempdirs = Vec::with_capacity(6);
+        let mut disks = Vec::with_capacity(6);
+        for _ in 0..6 {
+            let dir = tempfile::tempdir().expect("disk tempdir");
+            let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf8 tempdir")).expect("endpoint should parse");
+            let disk = new_disk(
+                &endpoint,
+                &DiskOption {
+                    cleanup: false,
+                    health_check: false,
+                },
+            )
+            .await
+            .expect("disk should initialize");
+            disk.make_volume(bucket).await.expect("bucket volume");
+            tempdirs.push(dir);
+            disks.push(Some(disk));
+        }
+
+        let set = SetDisks::new(
+            "metadata-discover-absence-test".to_string(),
+            std::sync::Arc::new(tokio::sync::RwLock::new(disks.clone())),
+            6,
+            2,
+            0,
+            0,
+            Vec::new(),
+            crate::layout::format::FormatV3::new(1, 1),
+            Vec::new(),
+        )
+        .await;
+
+        let t1 = OffsetDateTime::from_unix_timestamp(1_705_312_300).expect("t1");
+        let t2 = OffsetDateTime::from_unix_timestamp(1_705_312_400).expect("t2");
+        let v1_dir = Uuid::new_v4();
+        let v2_dir = Uuid::new_v4();
+
+        // 6-drive EC:2 (read_quorum = 4, write_quorum = 4):
+        // Slots 0..3 hold V1; slots 3..5 hold uncommitted V2 with `<v1_dir>/xl.meta.bkp`; slot 5 is FileNotFound.
+        let mut parts_metadata = Vec::with_capacity(6);
+        let mut errs = vec![None; 6];
+        for slot in 0..6 {
+            let v1 = ec_fileinfo_with_layout((4, 2), t1, v1_dir, slot + 1, "etag-v1");
+            let shard_len = usize::try_from(v1.erasure.shard_file_size(v1.size)).expect("shard len");
+            let mut v1_meta = rustfs_filemeta::FileMeta::new();
+            v1_meta.add_version(v1).expect("v1 filemeta");
+            let v1_bytes = v1_meta.marshal_msg().expect("marshal v1");
+
+            if slot < 3 {
+                let obj_dir = tempdirs[slot].path().join(bucket).join(object);
+                std::fs::create_dir_all(obj_dir.join(v1_dir.to_string())).expect("v1 dir");
+                std::fs::write(obj_dir.join(crate::disk::STORAGE_FORMAT_FILE), &v1_bytes).expect("write v1 xl.meta");
+                std::fs::write(obj_dir.join(v1_dir.to_string()).join("part.1"), vec![0x11; shard_len]).expect("write v1 part");
+                parts_metadata.push(
+                    rustfs_filemeta::get_file_info(
+                        &v1_bytes,
+                        bucket,
+                        object,
+                        "",
+                        rustfs_filemeta::FileInfoOpts {
+                            data: false,
+                            include_free_versions: false,
+                            include_part_checksums: false,
+                        },
+                    )
+                    .expect("decode v1"),
+                );
+            } else if slot < 5 {
+                let v2 = ec_fileinfo_with_layout((4, 2), t2, v2_dir, slot + 1, "etag-v2");
+                let mut v2_meta = rustfs_filemeta::FileMeta::new();
+                v2_meta.add_version(v2).expect("v2 filemeta");
+                let v2_bytes = v2_meta.marshal_msg().expect("marshal v2");
+                let obj_dir = tempdirs[slot].path().join(bucket).join(object);
+                std::fs::create_dir_all(obj_dir.join(v1_dir.to_string())).expect("v1 backup dir");
+                std::fs::create_dir_all(obj_dir.join(v2_dir.to_string())).expect("v2 dir");
+                std::fs::write(obj_dir.join(crate::disk::STORAGE_FORMAT_FILE), &v2_bytes).expect("write v2 xl.meta");
+                std::fs::write(obj_dir.join(v2_dir.to_string()).join("part.1"), vec![0x22; shard_len]).expect("write v2 part");
+                std::fs::write(obj_dir.join(v1_dir.to_string()).join("part.1"), vec![0x11; shard_len]).expect("preserve v1 part");
+                std::fs::write(obj_dir.join(v1_dir.to_string()).join(crate::disk::STORAGE_FORMAT_FILE_BACKUP), &v1_bytes)
+                    .expect("write v1 xl.meta.bkp");
+                parts_metadata.push(
+                    rustfs_filemeta::get_file_info(
+                        &v2_bytes,
+                        bucket,
+                        object,
+                        "",
+                        rustfs_filemeta::FileInfoOpts {
+                            data: false,
+                            include_free_versions: false,
+                            include_part_checksums: false,
+                        },
+                    )
+                    .expect("decode v2"),
+                );
+            } else {
+                parts_metadata.push(FileInfo::default());
+                errs[slot] = Some(DiskError::FileNotFound);
+            }
+        }
+
+        let resolution = set
+            .discover_incomplete_overwrite_rollbacks(&disks, bucket, object, "", &parts_metadata, &errs, false, false)
+            .await
+            .expect("split with 1 clean FileNotFound and 2 uncommitted V2 must recover V1");
+        assert_eq!(resolution.fi.mod_time, Some(t1));
+        assert_eq!(resolution.fi.data_dir, Some(v1_dir));
+        assert_eq!(resolution.online_disks.iter().filter(|d| d.is_some()).count(), 5);
+        assert_eq!(resolution.rollbacks.len(), 2);
+        assert_eq!(resolution.rollbacks[0].slot_index, 3);
+        assert_eq!(resolution.rollbacks[0].rollback_dir, v1_dir);
+        assert_eq!(resolution.rollbacks[1].slot_index, 4);
+        assert_eq!(resolution.rollbacks[1].rollback_dir, v1_dir);
+
+        // Replacing the clean absence with an offline disk error must fail closed.
+        let mut offline_errs = errs;
+        offline_errs[5] = Some(DiskError::DiskNotFound);
+        assert!(
+            set.discover_incomplete_overwrite_rollbacks(&disks, bucket, object, "", &parts_metadata, &offline_errs, false, false)
+                .await
+                .is_none(),
+            "offline disk error must prevent incomplete overwrite rollback"
+        );
     }
 }

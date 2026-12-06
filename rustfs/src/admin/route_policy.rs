@@ -709,6 +709,7 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         RouteRiskLevel::Sensitive,
     ),
     admin(HttpMethod::Put, "/rustfs/admin/v3/module-switches", CONFIG_UPDATE, RouteRiskLevel::High),
+    admin(HttpMethod::Get, "/rustfs/admin/v3/version-check", SERVER_INFO, RouteRiskLevel::Sensitive),
     admin(
         HttpMethod::Get,
         "/rustfs/admin/v4/cluster/snapshot",
@@ -1922,6 +1923,16 @@ pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
         DeferredRoutePolicyReason::MultipleActions,
     ),
     deferred(HttpMethod::Get, "/rustfs/admin/v3/accountinfo", DeferredRoutePolicyReason::S3Action),
+    deferred(
+        HttpMethod::Get,
+        "/rustfs/admin/v4/buckets/{bucket}/lifecycle/hourly",
+        DeferredRoutePolicyReason::S3Action,
+    ),
+    deferred(
+        HttpMethod::Put,
+        "/rustfs/admin/v4/buckets/{bucket}/lifecycle/hourly",
+        DeferredRoutePolicyReason::S3Action,
+    ),
     deferred(
         HttpMethod::Post,
         "/rustfs/admin/v4/account/permissions",

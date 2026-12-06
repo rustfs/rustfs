@@ -614,13 +614,14 @@ impl FileMeta {
         }
 
         let version_key = data_key_for_version(fi.version_id);
-        let mut next_data = self.data.clone();
-
-        if let Some(ref data) = fi.data {
-            next_data.replace(&version_key, data.to_vec())?;
-        } else {
-            let _ = next_data.remove_key(&version_key)?;
-        }
+        let next_data = match fi.data.as_ref() {
+            Some(data) => self.data.with_replaced(&version_key, data)?,
+            None => {
+                let mut next_data = self.data.clone();
+                let _ = next_data.remove_key(&version_key)?;
+                next_data
+            }
+        };
 
         let version = FileMetaVersion::from(fi);
 

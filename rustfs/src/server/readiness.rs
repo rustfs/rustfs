@@ -18,7 +18,11 @@ use crate::server::{has_path_prefix, is_table_catalog_path};
 use crate::storage_api::cluster::control_plane::ClusterControlPlane;
 use crate::storage_api::error::StorageError;
 use crate::storage_api::server::readiness::contract::admin::{DiskSetSelector, StorageAdminApi};
-use crate::storage_api::server::readiness::{DiskStore, Endpoint, EndpointServerPools, disk_endpoint_snapshot, is_dist_erasure};
+use crate::storage_api::server::readiness::{
+    DiskStore, Endpoint, EndpointServerPools, acquire_cross_pool_fence_fleet_proof,
+    acquire_or_probe_cross_pool_fence_fleet_proof, disk_endpoint_snapshot, is_dist_erasure,
+    trigger_fleet_capability_probe_refresh,
+};
 #[cfg(test)]
 use crate::storage_api::server::readiness::{Endpoints, PoolEndpoints};
 use crate::storage_api::startup::shutdown::mark_get_metadata_read_version_coalescing_service_ready;
@@ -58,6 +62,12 @@ pub(crate) use peer_readmission::observe_peer_drive_admission;
 pub const STARTUP_RUNTIME_READINESS_MAX_WAIT: Duration =
     Duration::from_secs(rustfs_config::DEFAULT_STARTUP_READINESS_MAX_WAIT_SECS);
 pub const STARTUP_RUNTIME_READINESS_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// Short bounded fail-open warm-up window for the cross-pool fence fleet proof
+/// right before publishing `FullReady`, so immediate post-readiness durable
+/// quota mutations observe a warm proof cache without ever blocking startup on
+/// a degraded cluster.
+const STARTUP_CROSS_POOL_FENCE_PROOF_WARMUP_MAX_WAIT: Duration = Duration::from_secs(2);
+const STARTUP_CROSS_POOL_FENCE_PROOF_WARMUP_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Resolve the effective startup runtime-readiness wait.
 ///
@@ -81,7 +91,6 @@ const LOG_COMPONENT_SERVER: &str = "server";
 const LOG_SUBSYSTEM_READINESS: &str = "readiness";
 const METRIC_RUNTIME_READINESS_READY: &str = "rustfs_runtime_readiness_ready";
 const METRIC_RUNTIME_READINESS_DEGRADED_TOTAL: &str = "rustfs_runtime_readiness_degraded_total";
-const METRIC_CLUSTER_HEALTH_READY: &str = "rustfs_cluster_health_ready";
 const METRIC_CLUSTER_HEALTH_DURATION_SECONDS: &str = "rustfs_cluster_health_duration_seconds";
 
 pub use crate::shared_types::{
@@ -167,6 +176,7 @@ type BoxBody = http_body_util::combinators::UnsyncBoxBody<Bytes, BoxError>;
 /// Header exposing which startup dependency the readiness gate is waiting
 /// on, so operators can diagnose a 503 without shell access (rustfs#4304).
 const READINESS_PENDING_HEADER: &str = "x-rustfs-readiness-pending";
+pub(super) const READINESS_503_SUBCAUSE: &str = "readiness_pending";
 
 /// Maps the current startup stage to the dependency the gate is waiting on.
 fn readiness_pending_dependency(stage: rustfs_common::SystemStage) -> &'static str {
@@ -179,7 +189,6 @@ fn readiness_pending_dependency(stage: rustfs_common::SystemStage) -> &'static s
 
 fn service_not_ready_response(stage: rustfs_common::SystemStage) -> Response<BoxBody> {
     let pending = readiness_pending_dependency(stage);
-    rustfs_io_metrics::s3_http_metrics::record_s3_http_503_response("ServiceUnavailable", "readiness_pending");
     let body: BoxBody = Full::new(Bytes::from(format!("Service not ready: waiting for {pending}")))
         .map_err(|never| match never {})
         .boxed_unsync();
@@ -198,10 +207,9 @@ fn service_not_ready_response(stage: rustfs_common::SystemStage) -> Response<Box
     response
         .headers_mut()
         .insert(READINESS_PENDING_HEADER, HeaderValue::from_static(pending));
-    response.headers_mut().insert(
-        http::HeaderName::from_static("x-rustfs-503-subcause"),
-        HeaderValue::from_static("readiness_pending"),
-    );
+    response
+        .headers_mut()
+        .insert(super::layer::S3_503_SUBCAUSE_HEADER, HeaderValue::from_static(READINESS_503_SUBCAUSE));
     response
 }
 
@@ -223,18 +231,25 @@ where
     }
 
     fn call(&mut self, req: HttpRequest<ReqBody>) -> Self::Future {
-        let mut inner = self.inner.clone();
+        let clone = self.inner.clone();
+        let mut inner = std::mem::replace(&mut self.inner, clone);
         let readiness = self.readiness.clone();
         Box::pin(async move {
-            let path = req.uri().path();
-            debug!("ReadinessGateService: Received request for path: {}", path);
             // Control services must reach the authenticated gRPC router while
             // their storage owners are still initializing.
             let grpc_request = crate::server::hybrid::is_grpc_request(&req);
-            if !grpc_request && readiness_gate_blocks_path(path, &readiness) {
-                return Ok(service_not_ready_response(readiness.current_stage()));
+            let probe_path = {
+                let path = req.uri().path();
+                debug!("ReadinessGateService: Received request for path: {}", path);
+                is_probe_path(path)
+            };
+            if !grpc_request && readiness_gate_blocks_path(req.uri().path(), &readiness) {
+                readiness.wait_until_ready_or_disarmed().await;
+                if readiness_gate_blocks_path(req.uri().path(), &readiness) {
+                    return Ok(service_not_ready_response(readiness.current_stage()));
+                }
             }
-            if !grpc_request && !is_probe_path(path) && readiness.is_ready() {
+            if !grpc_request && !probe_path && readiness.is_ready() {
                 mark_get_metadata_read_version_coalescing_service_ready();
             }
             let resp = inner.call(req).await?;
@@ -252,27 +267,61 @@ pub async fn publish_ready_when_runtime_ready(
     state_manager: Option<&ServiceStateManager>,
 ) -> Result<(), std::io::Error> {
     let max_wait = startup_runtime_readiness_max_wait();
-    let startup_deadline = tokio::time::Instant::now() + max_wait;
-    let mut local_readiness = None;
-    wait_for_runtime_readiness_with(
+    publish_ready_when_runtime_ready_with(
+        readiness,
+        state_manager,
         max_wait,
         STARTUP_RUNTIME_READINESS_POLL_INTERVAL,
         // Publish service readiness at the same per-set read and shared-lock
         // boundary reported by the node probe. Mutation paths independently
         // require write quorum and a writable pool-metadata state.
         || async { collect_node_readiness_report().await.readiness },
-        |dependency_readiness| local_readiness = Some(dependency_readiness),
+        |startup_deadline| async move {
+            // This node's own view is ready. Hold the startup FullReady transition until
+            // the peers count this node's drives online too (rustfs#8669). The gate
+            // shares the startup budget and always ends in publication.
+            let readmission = peer_readmission::wait_for_startup_peer_readmission(startup_deadline).await;
+            peer_readmission::log_readmission_outcome(&readmission);
+        },
+        warm_cross_pool_fence_fleet_proof,
     )
-    .await?;
+    .await
+}
 
-    // This node's own view is ready. Hold the startup FullReady transition until
-    // the peers count this node's drives online too (rustfs#8669). The gate
-    // shares the startup budget and always ends in publication.
-    let readmission = peer_readmission::wait_for_startup_peer_readmission(startup_deadline).await;
-    peer_readmission::log_readmission_outcome(&readmission);
+async fn publish_ready_when_runtime_ready_with<F, Fut, PeerFn, PeerFut, WarmFn, WarmFut>(
+    readiness: &GlobalReadiness,
+    state_manager: Option<&ServiceStateManager>,
+    max_wait: Duration,
+    poll_interval: Duration,
+    load_readiness: F,
+    wait_peer_readmission: PeerFn,
+    warm_fleet_proof: WarmFn,
+) -> Result<(), std::io::Error>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = DependencyReadiness>,
+    PeerFn: FnOnce(tokio::time::Instant) -> PeerFut,
+    PeerFut: Future<Output = ()>,
+    WarmFn: FnOnce(tokio::time::Instant) -> WarmFut,
+    WarmFut: Future<Output = bool>,
+{
+    let startup_deadline = tokio::time::Instant::now() + max_wait;
+    let mut local_readiness = None;
+    if let Err(err) = wait_for_runtime_readiness_with(max_wait, poll_interval, load_readiness, |dependency_readiness| {
+        local_readiness = Some(dependency_readiness);
+    })
+    .await
+    {
+        readiness.disarm_startup_hold();
+        return Err(err);
+    }
+
+    wait_peer_readmission(startup_deadline).await;
+    let cross_pool_fence_fleet_proof_warmed = warm_fleet_proof(startup_deadline).await;
 
     let dependency_readiness = local_readiness.unwrap_or_default();
     readiness.mark_stage(rustfs_common::SystemStage::FullReady);
+    readiness.disarm_startup_hold();
     mark_get_metadata_read_version_coalescing_service_ready();
     if let Some(state_manager) = state_manager {
         state_manager.update(ServiceState::Ready);
@@ -283,9 +332,71 @@ pub async fn publish_ready_when_runtime_ready(
         iam_ready = dependency_readiness.iam_ready,
         lock_quorum_ready = dependency_readiness.lock_quorum_ready,
         peer_health_ready = dependency_readiness.peer_health_ready,
+        cross_pool_fence_fleet_proof_warmed,
         "Runtime node readiness reached; publishing ready state"
     );
     Ok(())
+}
+
+async fn warm_cross_pool_fence_fleet_proof(startup_deadline: tokio::time::Instant) -> bool {
+    let warmed = warm_cross_pool_fence_fleet_proof_with(
+        startup_deadline,
+        STARTUP_CROSS_POOL_FENCE_PROOF_WARMUP_MAX_WAIT,
+        STARTUP_CROSS_POOL_FENCE_PROOF_WARMUP_POLL_INTERVAL,
+        || acquire_cross_pool_fence_fleet_proof().is_some(),
+        trigger_fleet_capability_probe_refresh,
+        || async { acquire_or_probe_cross_pool_fence_fleet_proof().await.is_some() },
+    )
+    .await;
+    if !warmed {
+        debug!(
+            event = EVENT_STARTUP_RUNTIME_READINESS,
+            component = LOG_COMPONENT_SERVER,
+            subsystem = LOG_SUBSYSTEM_READINESS,
+            state = "cross_pool_fence_fleet_proof_warmup_skipped_fail_open",
+            "Cross-pool fence fleet capability proof was not confirmed within startup warm-up budget; publishing ready state"
+        );
+    }
+    warmed
+}
+
+async fn warm_cross_pool_fence_fleet_proof_with<CheckFn, WakeFn, ProbeFn, ProbeFut>(
+    startup_deadline: tokio::time::Instant,
+    max_wait: Duration,
+    poll_interval: Duration,
+    mut has_proof: CheckFn,
+    mut wake_probe: WakeFn,
+    mut probe_proof: ProbeFn,
+) -> bool
+where
+    CheckFn: FnMut() -> bool,
+    WakeFn: FnMut(),
+    ProbeFn: FnMut() -> ProbeFut,
+    ProbeFut: Future<Output = bool>,
+{
+    if has_proof() {
+        return true;
+    }
+    let now = tokio::time::Instant::now();
+    let wait_budget = startup_deadline.saturating_duration_since(now).min(max_wait);
+    if wait_budget.is_zero() {
+        return false;
+    }
+    wake_probe();
+    let warmup_deadline = now + wait_budget;
+    tokio::time::timeout_at(warmup_deadline, async {
+        loop {
+            if has_proof() || probe_proof().await {
+                return true;
+            }
+            if tokio::time::Instant::now() >= warmup_deadline {
+                return false;
+            }
+            tokio::time::sleep(poll_interval).await;
+        }
+    })
+    .await
+    .unwrap_or(false)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -327,7 +438,7 @@ struct LockQuorumCacheEntry {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct LockQuorumObservation {
     status: LockQuorumStatus,
-    online_hosts: HashSet<String>,
+    online_hosts: Arc<HashSet<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -483,7 +594,7 @@ async fn update_storage_readiness_cache(status: StorageWriteReadinessStatus) {
     });
 }
 
-async fn load_cached_lock_quorum_status() -> Option<LockQuorumObservation> {
+async fn load_cached_lock_quorum_status<T>(read: impl FnOnce(&LockQuorumObservation) -> T) -> Option<T> {
     let ttl = health_readiness_cache_ttl();
     if ttl.is_zero() {
         return None;
@@ -492,7 +603,7 @@ async fn load_cached_lock_quorum_status() -> Option<LockQuorumObservation> {
     let cache = lock_quorum_status_cache().lock().await;
     let entry = cache.as_ref()?;
     if entry.captured_at.elapsed() <= ttl {
-        return Some(entry.observation.clone());
+        return Some(read(&entry.observation));
     }
 
     None
@@ -862,7 +973,7 @@ pub async fn collect_cluster_read_health_report() -> DependencyReadinessReport {
 }
 
 pub async fn collect_node_readiness_report() -> DependencyReadinessReport {
-    let lock_observation = collect_lock_quorum_observation().await;
+    let lock_observation = collect_lock_quorum_observation(Clone::clone).await;
     let mut storage = StorageWriteReadinessStatus::default();
     let mut details = StorageReadinessDetails::default();
     let mut storage_check_timed_out = false;
@@ -1049,12 +1160,6 @@ where
         ClusterHealthProbeKind::Write => "write",
         ClusterHealthProbeKind::Read => "read",
     };
-    let ready = report.degraded_reasons.is_empty()
-        && report.readiness.storage_ready
-        && report.readiness.iam_ready
-        && report.readiness.lock_quorum_ready
-        && report.readiness.peer_health_ready;
-    gauge!(METRIC_CLUSTER_HEALTH_READY, "probe" => probe).set(if ready { 1.0 } else { 0.0 });
     let wait_duration = collection_started.unwrap_or_else(tokio::time::Instant::now) - started_at;
     histogram!(METRIC_CLUSTER_HEALTH_DURATION_SECONDS, "probe" => probe, "phase" => "wait").record(wait_duration.as_secs_f64());
     if let Some(collection_started) = collection_started {
@@ -1090,17 +1195,33 @@ pub(crate) async fn snapshot_dependency_readiness_report() -> DependencyReadines
 }
 
 async fn collect_lock_quorum_status() -> LockQuorumStatus {
-    collect_lock_quorum_observation().await.status
+    collect_lock_quorum_observation(|observation| observation.status).await
 }
 
-async fn collect_lock_quorum_observation() -> LockQuorumObservation {
-    if let Some(cached) = load_cached_lock_quorum_status().await {
+async fn collect_lock_quorum_observation<T>(read: impl Fn(&LockQuorumObservation) -> T) -> T {
+    if let Some(cached) = load_cached_lock_quorum_status(&read).await {
         cached
     } else {
         let computed = collect_lock_quorum_observation_uncached().await;
-        update_lock_quorum_status_cache(computed.clone()).await;
-        computed
+        let result = read(&computed);
+        update_lock_quorum_status_cache(computed).await;
+        result
     }
+}
+
+async fn lock_host_is_online_for_readmission(host: &str) -> bool {
+    if load_cached_lock_quorum_status(|cached| cached.online_hosts.contains(host)).await == Some(true) {
+        return true;
+    }
+    if !is_dist_erasure().await {
+        return false;
+    }
+    // A returning host can recover before the cached negative result expires.
+    // A single host observation cannot refresh the aggregate quorum snapshot.
+    let Some(client) = runtime_sources::current_lock_clients_handle().and_then(|mut clients| clients.remove(host)) else {
+        return false;
+    };
+    client.is_online().await
 }
 
 async fn collect_storage_write_readiness_uncached() -> StorageWriteReadinessStatus {
@@ -1207,7 +1328,7 @@ async fn collect_lock_quorum_observation_uncached() -> LockQuorumObservation {
                 required_quorum: 1,
                 required_read_quorum: 1,
             },
-            online_hosts: HashSet::new(),
+            online_hosts: Arc::default(),
         };
     }
 
@@ -1218,11 +1339,11 @@ async fn collect_lock_quorum_observation_uncached() -> LockQuorumObservation {
         return LockQuorumObservation::default();
     };
 
-    let online_hosts = futures::future::join_all(lock_clients.iter().map(|(host, client)| {
-        let host = host.clone();
-        let client = client.clone();
-        async move { (host, client.is_online().await) }
-    }))
+    let online_hosts = futures::future::join_all(
+        lock_clients
+            .into_iter()
+            .map(|(host, client)| async move { (host, client.is_online().await) }),
+    )
     .await
     .into_iter()
     .filter_map(|(host, online)| online.then_some(host))
@@ -1230,7 +1351,7 @@ async fn collect_lock_quorum_observation_uncached() -> LockQuorumObservation {
 
     LockQuorumObservation {
         status: aggregate_lock_quorum_status(&pool_endpoints, &online_hosts),
-        online_hosts,
+        online_hosts: Arc::new(online_hosts),
     }
 }
 
@@ -1652,11 +1773,8 @@ mod tests {
         let gate = async {
             let outcome = wait_for_peer_readmission_with(&plan, deadline, Duration::from_secs(1), UNREACHABLE_PEER_GRACE, || {
                 futures::stream::once(async {
-                    let mut online_hosts = HashSet::from(["node-0:9000".to_string(), "node-1:9000".to_string()]);
-                    if survivor_reaches_restarted.load(Ordering::SeqCst) {
-                        online_hosts.insert("node-2:9000".to_string());
-                    }
-                    let drives = host_drive_observations(&survivor, &plan.local_host, &online_hosts)
+                    let host_online = survivor_reaches_restarted.load(Ordering::SeqCst);
+                    let drives = host_drive_observations(&survivor, &plan.local_host, host_online)
                         .await
                         .expect("survivor inventory");
                     assert_eq!(drives.len(), 1, "the survivor reports only the restarted host's drives");
@@ -2173,17 +2291,6 @@ mod tests {
             .then_some(value)
         });
         assert!(matches!(timeout_count, Some(DebugValue::Counter(1))));
-        for (probe, expected) in [("write", 0.0), ("read", 1.0)] {
-            let ready = entries.iter().find_map(|(key, _, _, value)| {
-                (key.key().name() == METRIC_CLUSTER_HEALTH_READY
-                    && key
-                        .key()
-                        .labels()
-                        .any(|label| label.key() == "probe" && label.value() == probe))
-                .then_some(value)
-            });
-            assert!(matches!(ready, Some(DebugValue::Gauge(value)) if value.into_inner() == expected));
-        }
         reset_cluster_health_report_caches().await;
     }
 
@@ -2544,12 +2651,10 @@ mod tests {
 
     #[tokio::test]
     async fn service_not_ready_response_preserves_observable_contract() {
-        let recorder = DebuggingRecorder::new();
-        let snapshotter = recorder.snapshotter();
-        let response =
-            metrics::with_local_recorder(&recorder, || service_not_ready_response(rustfs_common::SystemStage::Booting));
+        let response = service_not_ready_response(rustfs_common::SystemStage::Booting);
 
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[super::super::layer::S3_503_SUBCAUSE_HEADER], READINESS_503_SUBCAUSE);
         assert_eq!(
             response
                 .headers()
@@ -2577,33 +2682,6 @@ mod tests {
                 .get(READINESS_PENDING_HEADER)
                 .and_then(|value| value.to_str().ok()),
             Some("storage_quorum")
-        );
-        assert_eq!(
-            response
-                .headers()
-                .get("x-rustfs-503-subcause")
-                .and_then(|value| value.to_str().ok()),
-            Some("readiness_pending")
-        );
-        let counted = snapshotter
-            .snapshot()
-            .into_vec()
-            .into_iter()
-            .find_map(|(composite, _, _, value)| {
-                (composite.key().name() == "rustfs_s3_503_responses_total"
-                    && composite
-                        .key()
-                        .labels()
-                        .any(|label| label.key() == "code" && label.value() == "ServiceUnavailable")
-                    && composite
-                        .key()
-                        .labels()
-                        .any(|label| label.key() == "subcause" && label.value() == "readiness_pending"))
-                .then_some(value)
-            });
-        assert!(
-            matches!(counted, Some(DebugValue::Counter(1))),
-            "service_not_ready_response must increment rustfs_s3_503_responses_total once"
         );
         let body = match response.into_body().collect().await {
             Ok(body) => body.to_bytes(),
@@ -3395,11 +3473,223 @@ mod tests {
                     required_quorum: 2,
                     required_read_quorum: 2,
                 },
-                online_hosts: HashSet::from(["node-a:9000".to_owned(), "node-b:9000".to_owned()]),
+                online_hosts: Arc::new(HashSet::from(["node-a:9000".to_owned(), "node-b:9000".to_owned()])),
             };
             update_lock_quorum_status_cache(observation.clone()).await;
-            assert_eq!(load_cached_lock_quorum_status().await, Some(observation));
+            assert!(lock_host_is_online_for_readmission("node-a:9000").await);
+            assert_eq!(collect_lock_quorum_status().await, observation.status);
+            let cached = collect_lock_quorum_observation(Clone::clone).await;
+            assert_eq!(cached, observation);
+            assert!(Arc::ptr_eq(&cached.online_hosts, &observation.online_hosts));
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn armed_startup_hold_waits_for_full_ready_and_returns_503_on_expiry() {
+        let readiness = Arc::new(GlobalReadiness::new());
+        readiness.arm_startup_hold(Duration::from_secs(5));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = Arc::clone(&calls);
+        let inner = tower::service_fn(move |_: HttpRequest<Full<Bytes>>| {
+            observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from_static(b"ok")))) }
+        });
+        let mut service = ReadinessGateLayer::new(Arc::clone(&readiness)).layer(inner);
+        let call_fut = service.call(
+            HttpRequest::builder()
+                .method(http::Method::GET)
+                .uri("/bucket/object")
+                .body(Full::new(Bytes::new()))
+                .expect("S3 GET request"),
+        );
+        let response_task = tokio::spawn(call_fut);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(!response_task.is_finished(), "armed gate must hold non-probe S3 GET");
+        readiness.mark_stage(rustfs_common::SystemStage::FullReady);
+        readiness.disarm_startup_hold();
+        let response = response_task
+            .await
+            .expect("request task join")
+            .expect("inner service response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let expiring = Arc::new(GlobalReadiness::new());
+        expiring.arm_startup_hold(Duration::from_millis(30));
+        let expired_inner = tower::service_fn(|_: HttpRequest<Full<Bytes>>| async {
+            Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::new())))
+        });
+        let mut expiring_service = ReadinessGateLayer::new(expiring).layer(expired_inner);
+        let expired_response = expiring_service
+            .call(
+                HttpRequest::builder()
+                    .method(http::Method::GET)
+                    .uri("/bucket/object")
+                    .body(Full::new(Bytes::new()))
+                    .expect("S3 GET request"),
+            )
+            .await
+            .expect("readiness gate response");
+        assert_eq!(expired_response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn publish_ready_waits_boundedly_for_cross_pool_fence_fleet_proof() {
+        use std::sync::atomic::AtomicBool;
+
+        let ready_deps = DependencyReadiness {
+            storage_ready: true,
+            iam_ready: true,
+            lock_quorum_ready: true,
+            peer_health_ready: true,
+        };
+
+        // Case 1: Proof arrives within the bounded warm-up window -> wakes probe,
+        // waits until proof lands, then publishes FullReady promptly.
+        let readiness = Arc::new(GlobalReadiness::new());
+        let state_manager = Arc::new(ServiceStateManager::new());
+        let proof_ready = Arc::new(AtomicBool::new(false));
+        let wake_calls = Arc::new(AtomicUsize::new(0));
+        let started = tokio::time::Instant::now();
+        let publish_task = tokio::spawn({
+            let readiness = Arc::clone(&readiness);
+            let state_manager = Arc::clone(&state_manager);
+            let proof_ready = Arc::clone(&proof_ready);
+            let wake_calls = Arc::clone(&wake_calls);
+            async move {
+                publish_ready_when_runtime_ready_with(
+                    readiness.as_ref(),
+                    Some(state_manager.as_ref()),
+                    Duration::from_secs(30),
+                    STARTUP_RUNTIME_READINESS_POLL_INTERVAL,
+                    move || future::ready(ready_deps),
+                    |_| future::ready(()),
+                    move |startup_deadline| {
+                        let proof_ready = Arc::clone(&proof_ready);
+                        let wake_calls = Arc::clone(&wake_calls);
+                        async move {
+                            warm_cross_pool_fence_fleet_proof_with(
+                                startup_deadline,
+                                STARTUP_CROSS_POOL_FENCE_PROOF_WARMUP_MAX_WAIT,
+                                STARTUP_CROSS_POOL_FENCE_PROOF_WARMUP_POLL_INTERVAL,
+                                {
+                                    let proof_ready = Arc::clone(&proof_ready);
+                                    move || proof_ready.load(Ordering::SeqCst)
+                                },
+                                {
+                                    let wake_calls = Arc::clone(&wake_calls);
+                                    move || {
+                                        wake_calls.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                },
+                                {
+                                    let proof_ready = Arc::clone(&proof_ready);
+                                    move || future::ready(proof_ready.load(Ordering::SeqCst))
+                                },
+                            )
+                            .await
+                        }
+                    },
+                )
+                .await
+            }
+        });
+
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(wake_calls.load(Ordering::SeqCst), 1, "warm-up must wake the fleet probe");
+        assert!(!readiness.is_ready(), "readiness must wait for proof inside the bounded window");
+
+        tokio::time::advance(Duration::from_millis(200)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!readiness.is_ready(), "readiness must still wait before the 2s cap expires");
+        assert!(!publish_task.is_finished());
+
+        proof_ready.store(true, Ordering::SeqCst);
+        publish_task
+            .await
+            .expect("publish task join")
+            .expect("readiness publishes once proof arrives");
+        assert!(readiness.is_ready());
+        assert!(matches!(readiness.current_stage(), rustfs_common::SystemStage::FullReady));
+        assert_eq!(state_manager.current_state(), ServiceState::Ready);
+        assert!(
+            started.elapsed() < STARTUP_CROSS_POOL_FENCE_PROOF_WARMUP_MAX_WAIT,
+            "readiness must publish as soon as proof arrives, waited {:?}",
+            started.elapsed()
+        );
+
+        // Case 2: Proof never arrives (even if the on-demand probe hangs) ->
+        // warm-up caps at 2s and fails open to FullReady without blocking startup.
+        let fail_open_readiness = GlobalReadiness::new();
+        let fail_open_state = ServiceStateManager::new();
+        let fail_open_wakes = Arc::new(AtomicUsize::new(0));
+        let fail_open_started = tokio::time::Instant::now();
+        publish_ready_when_runtime_ready_with(
+            &fail_open_readiness,
+            Some(&fail_open_state),
+            Duration::from_secs(30),
+            STARTUP_RUNTIME_READINESS_POLL_INTERVAL,
+            move || future::ready(ready_deps),
+            |_| future::ready(()),
+            {
+                let fail_open_wakes = Arc::clone(&fail_open_wakes);
+                move |startup_deadline| async move {
+                    warm_cross_pool_fence_fleet_proof_with(
+                        startup_deadline,
+                        STARTUP_CROSS_POOL_FENCE_PROOF_WARMUP_MAX_WAIT,
+                        STARTUP_CROSS_POOL_FENCE_PROOF_WARMUP_POLL_INTERVAL,
+                        || false,
+                        move || {
+                            fail_open_wakes.fetch_add(1, Ordering::SeqCst);
+                        },
+                        future::pending::<bool>,
+                    )
+                    .await
+                }
+            },
+        )
+        .await
+        .expect("degraded cluster must fail open to FullReady when warm-up cap expires");
+        assert_eq!(fail_open_wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(fail_open_started.elapsed(), STARTUP_CROSS_POOL_FENCE_PROOF_WARMUP_MAX_WAIT);
+        assert!(fail_open_readiness.is_ready());
+        assert!(matches!(fail_open_readiness.current_stage(), rustfs_common::SystemStage::FullReady));
+        assert_eq!(fail_open_state.current_state(), ServiceState::Ready);
+
+        // Case 3: Remaining startup budget shorter than 2s -> warm-up respects
+        // remaining startup_deadline and still fails open to FullReady.
+        let short_budget_readiness = GlobalReadiness::new();
+        let short_budget_state = ServiceStateManager::new();
+        let short_budget_started = tokio::time::Instant::now();
+        publish_ready_when_runtime_ready_with(
+            &short_budget_readiness,
+            Some(&short_budget_state),
+            Duration::from_millis(500),
+            STARTUP_RUNTIME_READINESS_POLL_INTERVAL,
+            move || future::ready(ready_deps),
+            |_| future::ready(()),
+            |startup_deadline| async move {
+                warm_cross_pool_fence_fleet_proof_with(
+                    startup_deadline,
+                    STARTUP_CROSS_POOL_FENCE_PROOF_WARMUP_MAX_WAIT,
+                    STARTUP_CROSS_POOL_FENCE_PROOF_WARMUP_POLL_INTERVAL,
+                    || false,
+                    || {},
+                    future::pending::<bool>,
+                )
+                .await
+            },
+        )
+        .await
+        .expect("remaining startup budget must cap warm-up and still publish FullReady");
+        assert_eq!(short_budget_started.elapsed(), Duration::from_millis(500));
+        assert!(short_budget_readiness.is_ready());
+        assert!(matches!(short_budget_readiness.current_stage(), rustfs_common::SystemStage::FullReady));
+        assert_eq!(short_budget_state.current_state(), ServiceState::Ready);
     }
 }

@@ -263,10 +263,15 @@ pub fn heal_object_select_prob() -> u32 {
 }
 
 fn deep_verify_cooldown() -> Duration {
-    Duration::from_secs(rustfs_utils::get_env_u64(
-        ENV_SCANNER_DEEP_VERIFY_COOLDOWN_SECS,
-        DEFAULT_SCANNER_DEEP_VERIFY_COOLDOWN_SECS,
-    ))
+    let default_secs = if rustfs_utils::get_env_opt_str(rustfs_config::ENV_SCANNER_BITROT_CYCLE_SECS)
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        == Some(0)
+    {
+        0
+    } else {
+        DEFAULT_SCANNER_DEEP_VERIFY_COOLDOWN_SECS
+    };
+    Duration::from_secs(rustfs_utils::get_env_u64(ENV_SCANNER_DEEP_VERIFY_COOLDOWN_SECS, default_secs))
 }
 
 fn object_is_within_deep_verify_cooldown(mod_time: Option<OffsetDateTime>, now: OffsetDateTime, cooldown: Duration) -> bool {
@@ -372,6 +377,23 @@ fn record_scanner_replication_admission(metrics: &Metrics, roi: &ReplicationHeal
     }
 }
 
+fn record_scanner_site_replication_admission(
+    metrics: &Metrics,
+    roi: &ReplicationHealObject,
+    admission: ReplicationQueueAdmission,
+) {
+    let work = scanner_replication_work_update(admission);
+    metrics.record_scanner_source_work(ScannerWorkSource::SiteReplication, work);
+    if !roi.is_empty_identity() {
+        let kind = if roi.is_existing_object_repair() {
+            ScannerReplicationRepairKind::SiteActiveResync
+        } else {
+            ScannerReplicationRepairKind::SitePassiveRequeue
+        };
+        metrics.record_scanner_replication_repair_work(kind, work);
+    }
+}
+
 fn scanner_heal_source(scan_mode: HealScanMode) -> ScannerWorkSource {
     match scan_mode {
         HealScanMode::Deep => ScannerWorkSource::Bitrot,
@@ -379,19 +401,52 @@ fn scanner_heal_source(scan_mode: HealScanMode) -> ScannerWorkSource {
     }
 }
 
+fn is_heal_channel_shutdown_error(err: &ScannerError) -> bool {
+    let message = err.to_string();
+    message.contains("Heal channel is stopping")
+        || message.contains("Heal manager is stopping")
+        || message.contains("heal manager workers are stopping or terminally closed")
+        || message.contains("channel closed")
+}
+
+#[cfg(test)]
 fn record_scanner_heal_admission(metrics: &Metrics, scan_mode: HealScanMode, admission: Result<HealAdmissionResult, ()>) -> bool {
+    record_scanner_heal_admission_with_shutdown(metrics, scan_mode, admission, false)
+}
+
+fn record_scanner_heal_admission_with_shutdown(
+    metrics: &Metrics,
+    scan_mode: HealScanMode,
+    admission: Result<HealAdmissionResult, ()>,
+    cancelled_or_stopping: bool,
+) -> bool {
     let (work, admitted) = match admission {
         Ok(HealAdmissionResult::Accepted) => (ScannerSourceWorkUpdate::queued(1), true),
-        Ok(HealAdmissionResult::Merged) => (
+        // Duplicate work, overlapping/already-running tasks, and remembered terminal outcomes intentionally skip this request.
+        Ok(
+            result @ (HealAdmissionResult::Merged
+            | HealAdmissionResult::Dropped(
+                HealAdmissionDropReason::PolicyDropped
+                | HealAdmissionDropReason::AlreadyRunning
+                | HealAdmissionDropReason::OverlappingPaths,
+            )),
+        ) => (
             ScannerSourceWorkUpdate {
                 skipped: 1,
                 ..Default::default()
             },
-            true,
+            result.is_admitted(),
+        ),
+        Ok(HealAdmissionResult::Full | HealAdmissionResult::Dropped(_)) | Err(_) if cancelled_or_stopping => (
+            ScannerSourceWorkUpdate {
+                skipped: 1,
+                ..Default::default()
+            },
+            false,
         ),
         Ok(HealAdmissionResult::Full | HealAdmissionResult::Dropped(_)) | Err(_) => (ScannerSourceWorkUpdate::missed(1), false),
     };
-    metrics.record_scanner_source_work(scanner_heal_source(scan_mode), work);
+    metrics.record_scanner_source_work(scanner_heal_source(scan_mode), ScannerSourceWorkUpdate { checked: 1, ..work });
     admitted
 }
 
@@ -1846,10 +1901,19 @@ impl FolderScanner {
         let candidate_type = pending_scanner_heal_candidate_type(kind);
         let priority = request.priority;
         let scan_mode = request.scan_mode.unwrap_or(self.scan_mode);
+        let metric_source = scanner_heal_source(request.scan_mode.unwrap_or(HealScanMode::Unknown));
+        global_metrics().record_scanner_source_checked(metric_source, 1);
         let result =
             match send_scanner_heal_request(candidate_type, request, None, scanner_disk_heal_scope(&self.local_disk)).await {
                 Ok(result) => result,
                 Err(err) => {
+                    global_metrics().record_scanner_source_work(
+                        metric_source,
+                        ScannerSourceWorkUpdate {
+                            skipped: 1,
+                            ..Default::default()
+                        },
+                    );
                     self.update_pending_scanner_heal_after_admission(
                         kind,
                         &bucket,
@@ -1874,6 +1938,16 @@ impl FolderScanner {
                     return Ok(HealAdmissionResult::Full);
                 }
             };
+        let work = match result {
+            HealAdmissionResult::Accepted => ScannerSourceWorkUpdate::queued(1),
+            HealAdmissionResult::Merged | HealAdmissionResult::Full | HealAdmissionResult::Dropped(_) => {
+                ScannerSourceWorkUpdate {
+                    skipped: 1,
+                    ..Default::default()
+                }
+            }
+        };
+        global_metrics().record_scanner_source_work(metric_source, work);
         self.update_pending_scanner_heal_after_admission(
             kind,
             &bucket,
@@ -2122,17 +2196,20 @@ impl FolderScanner {
         );
         let (_, prefix) = path2_bucket_object_with_base_path(&self.root, &folder.name);
 
-        let active_life_cycle = if self
+        let active_hourly = self
+            .old_cache
+            .info
+            .hourly_lifecycle
+            .as_ref()
+            .filter(|config| config.has_active_rules(&prefix))
+            .cloned();
+        let active_life_cycle = self
             .old_cache
             .info
             .lifecycle
             .as_ref()
-            .is_some_and(|v| v.has_active_rules(&prefix))
-        {
-            self.old_cache.info.lifecycle.clone()
-        } else {
-            None
-        };
+            .filter(|config| config.has_active_rules(&prefix))
+            .cloned();
 
         let active_replication = if self
             .old_cache
@@ -2622,10 +2699,13 @@ impl FolderScanner {
 
             let work_started = tokio::time::Instant::now();
 
-            let heal_enabled = this_hash.mod_alt(
-                self.old_cache.info.next_cycle as u32 / folder.object_heal_prob_div,
-                self.heal_object_select / folder.object_heal_prob_div,
-            ) && self.try_should_heal().await?;
+            let heal_bitrot = self.scan_mode == HealScanMode::Deep;
+            let selected_for_heal = heal_bitrot
+                || this_hash.mod_alt(
+                    self.old_cache.info.next_cycle as u32 / folder.object_heal_prob_div,
+                    self.heal_object_select / folder.object_heal_prob_div,
+                );
+            let heal_enabled = selected_for_heal && self.try_should_heal().await?;
 
             let mut item = ScannerItem {
                 path: file_path,
@@ -2633,11 +2713,12 @@ impl FolderScanner {
                 prefix: rustfs_utils::path::dir(&prefix),
                 object_name: file_name,
                 lifecycle: active_life_cycle.clone(),
+                hourly_lifecycle: active_hourly.clone(),
                 object_lock: active_object_lock.clone(),
                 replication: active_replication.clone(),
                 heal_scope: None,
                 heal_enabled,
-                heal_bitrot: self.scan_mode == HealScanMode::Deep,
+                heal_bitrot,
                 debug: self.data_usage_scanner_debug,
                 file_type: entry_type,
                 notification_bucket_incarnation: self.notification_bucket_incarnation,
@@ -2834,7 +2915,9 @@ impl FolderScanner {
                 self.coverage_gap |= self.old_cache.info.scan_progress.is_some();
             }
             self.apply_size_reconciliation(&sz);
-            into.objects += 1;
+            if !sz.all_versions_queued_for_delete {
+                into.objects += 1;
+            }
             object_count += 1;
             self.budget.record_object_scanned();
             self.checkpoint_objects = self.checkpoint_objects.saturating_add(1);

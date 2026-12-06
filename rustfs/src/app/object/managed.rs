@@ -11,8 +11,16 @@ use crate::app::storage_api::managed::{
     self, BucketIdentityError, BucketIncarnationFenceGuard, BucketKind, ManagedObjectAccess, ManagedObjectOperation,
 };
 use crate::app::storage_api::multipart_usecase::contract::multipart::CompletePart;
-use crate::app::storage_api::object_usecase::sse::authorize_sse_kms_multipart_write;
+use crate::app::storage_api::object_usecase::sse::{authorize_sse_kms_multipart_write, sse_decryption};
+use crate::storage::storage_api::ecstore_object::{
+    EncryptionResolutionError, EncryptionResolutionErrorKind, ObjectEncryptionResolver, ReadEncryptionMaterial,
+    ReadEncryptionMode, ReadEncryptionRequest,
+};
+use std::collections::VecDeque;
 use std::ops::Range;
+use zeroize::Zeroizing;
+
+const MANAGED_OBJECT_READ_CACHE_CAPACITY: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ManagedEncryption {
@@ -21,11 +29,98 @@ pub(crate) enum ManagedEncryption {
     AwsKms { key_id: String },
 }
 
+struct CachedDekMaterial {
+    key_bytes: Zeroizing<[u8; 32]>,
+    mode: ReadEncryptionMode,
+}
+
+struct CachedManagedReadEncryptionResolver {
+    bucket: String,
+    key: String,
+    expected_raw_metadata: Arc<HashMap<String, String>>,
+    principal: SseKmsPrincipal,
+    material: Option<CachedDekMaterial>,
+}
+
+#[async_trait::async_trait]
+impl ObjectEncryptionResolver for CachedManagedReadEncryptionResolver {
+    async fn resolve_read_material(
+        &self,
+        request: ReadEncryptionRequest<'_>,
+    ) -> Result<Option<ReadEncryptionMaterial>, EncryptionResolutionError> {
+        if request.bucket != self.bucket || request.object != self.key || !request.headers.is_empty() {
+            return Err(EncryptionResolutionError::new(
+                EncryptionResolutionErrorKind::InvalidMetadata,
+                "cached read resolver resource mismatch",
+            ));
+        }
+        if request.metadata != self.expected_raw_metadata.as_ref() {
+            // Relocation can update object metadata while preserving the logical body revision.
+            return crate::app::storage_api::object_usecase::sse::managed_read_encryption_resolver(
+                self.bucket.clone(),
+                self.key.clone(),
+                self.principal.clone(),
+            )
+            .resolve_read_material(request)
+            .await;
+        }
+        Ok(self.material.as_ref().map(|material| ReadEncryptionMaterial {
+            key_bytes: *material.key_bytes,
+            mode: material.mode,
+        }))
+    }
+}
+
+#[derive(Clone)]
+struct CachedManagedObjectRead {
+    info: ObjectInfo,
+    principal_account: String,
+    resolver: Option<Arc<dyn ObjectEncryptionResolver>>,
+}
+
+#[derive(Default)]
+struct ManagedObjectReadCache {
+    order: VecDeque<(String, Uuid)>,
+    entries: HashMap<(String, Uuid), CachedManagedObjectRead>,
+}
+
+impl ManagedObjectReadCache {
+    fn get(&mut self, key: &str, revision: Uuid, principal_account: &str) -> Option<CachedManagedObjectRead> {
+        let lookup = (key.to_owned(), revision);
+        let entry = self.entries.get(&lookup)?;
+        if entry.principal_account != principal_account {
+            return None;
+        }
+        let cloned = entry.clone();
+        if let Some(pos) = self.order.iter().position(|existing| existing == &lookup) {
+            self.order.remove(pos);
+            self.order.push_back(lookup);
+        }
+        Some(cloned)
+    }
+
+    fn insert(&mut self, key: String, revision: Uuid, value: CachedManagedObjectRead) {
+        let entry_key = (key, revision);
+        if self.entries.contains_key(&entry_key) {
+            if let Some(pos) = self.order.iter().position(|existing| existing == &entry_key) {
+                self.order.remove(pos);
+            }
+        } else if self.entries.len() >= MANAGED_OBJECT_READ_CACHE_CAPACITY
+            && let Some(evicted) = self.order.pop_front()
+        {
+            self.entries.remove(&evicted);
+        }
+        self.order.push_back(entry_key.clone());
+        self.entries.insert(entry_key, value);
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct ManagedObjectContext {
     pub(super) access: ManagedObjectAccess,
     pub(super) identity: ManagedObjectIdentity,
     encryption: ManagedEncryption,
+    read_cache: Arc<parking_lot::Mutex<ManagedObjectReadCache>>,
 }
 
 #[derive(Clone)]
@@ -103,6 +198,7 @@ impl ManagedObjectContext {
                 principal: Box::new(principal),
             },
             encryption,
+            read_cache: Arc::new(parking_lot::Mutex::new(ManagedObjectReadCache::default())),
         })
     }
 
@@ -145,6 +241,7 @@ impl ManagedObjectContext {
             access,
             encryption,
             identity: ManagedObjectIdentity::Maintenance { context },
+            read_cache: Arc::new(parking_lot::Mutex::new(ManagedObjectReadCache::default())),
         })
     }
 
@@ -909,9 +1006,82 @@ impl DefaultObjectUsecase {
             ..Default::default()
         };
         guard.attach_to_object_options(&mut opts);
-        // Authorize the stored key before the reader can unwrap any encryption material.
-        let info = store.get_object_info(bucket, key, &opts).await.map_err(ApiError::from)?;
-        context.validate_object(&info, key, expected_body_revision, principal).await?;
+
+        let cached_read = expected_body_revision
+            .filter(|revision| !revision.is_nil())
+            .and_then(|revision| context.read_cache.lock().get(key, revision, principal.account()));
+
+        let info = if let Some(cached) = cached_read {
+            opts.read_encryption_resolver = cached.resolver;
+            cached.info
+        } else {
+            // Authorize the stored key before the reader can unwrap any encryption material.
+            let info = store.get_object_info(bucket, key, &opts).await.map_err(ApiError::from)?;
+            context.validate_object(&info, key, expected_body_revision, principal).await?;
+            let revision = info.logical_body_revision().ok_or(ManagedObjectError::MissingBodyRevision)?;
+            let resolver = if context.encryption != ManagedEncryption::Unencrypted && !principal.is_managed_maintenance() {
+                let normalized = rustfs_sse::normalize_encryption_metadata_case(&info.user_defined)
+                    .map_err(|_| ManagedObjectError::EncryptionMismatch)?
+                    .into_owned();
+                let material = sse_decryption(DecryptionRequest {
+                    bucket,
+                    key,
+                    metadata: &normalized,
+                    sse_customer_key: None,
+                    sse_customer_key_md5: None,
+                    principal: Some(principal),
+                })
+                .await
+                .map_err(|error| {
+                    let kind = match &error.code {
+                        rustfs_s3_types::S3ErrorCode::InvalidArgument | rustfs_s3_types::S3ErrorCode::InvalidRequest => {
+                            EncryptionResolutionErrorKind::InvalidRequest
+                        }
+                        rustfs_s3_types::S3ErrorCode::ServiceUnavailable => EncryptionResolutionErrorKind::ServiceUnavailable,
+                        rustfs_s3_types::S3ErrorCode::Custom(code) if &**code == crate::error::KMS_KEY_NOT_FOUND_ERROR_CODE => {
+                            EncryptionResolutionErrorKind::KeyNotFound
+                        }
+                        rustfs_s3_types::S3ErrorCode::AccessDenied => EncryptionResolutionErrorKind::AccessDenied,
+                        rustfs_s3_types::S3ErrorCode::NotImplemented => EncryptionResolutionErrorKind::NotImplemented,
+                        _ => EncryptionResolutionErrorKind::DecryptionFailed,
+                    };
+                    let resolution = EncryptionResolutionError::new(kind, error.message);
+                    ManagedObjectError::Api(map_get_object_reader_error(StorageError::Io(std::io::Error::other(resolution))))
+                })?
+                .ok_or(ManagedObjectError::EncryptionMismatch)?;
+                let mode = match material.key_kind {
+                    rustfs_sse::EncryptionKeyKind::Direct => ReadEncryptionMode::Direct {
+                        base_nonce: material.base_nonce,
+                    },
+                    rustfs_sse::EncryptionKeyKind::Object => ReadEncryptionMode::Object,
+                };
+                let resolver: Arc<dyn ObjectEncryptionResolver> = Arc::new(CachedManagedReadEncryptionResolver {
+                    bucket: bucket.to_owned(),
+                    key: key.to_owned(),
+                    expected_raw_metadata: info.user_defined.clone(),
+                    principal: principal.clone(),
+                    material: Some(CachedDekMaterial {
+                        key_bytes: Zeroizing::new(material.key_bytes),
+                        mode,
+                    }),
+                });
+                opts.read_encryption_resolver = Some(Arc::clone(&resolver));
+                Some(resolver)
+            } else {
+                None
+            };
+            context.read_cache.lock().insert(
+                key.to_owned(),
+                revision,
+                CachedManagedObjectRead {
+                    info: info.clone(),
+                    principal_account: principal.account().to_owned(),
+                    resolver,
+                },
+            );
+            info
+        };
+
         let size =
             u64::try_from(info.get_actual_size().map_err(ApiError::from)?).map_err(|_| ManagedObjectError::SizeLimitExceeded)?;
         let (rs, selected_size) = managed_range(range, size)?;
@@ -1702,7 +1872,7 @@ pub(super) mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn managed_index_encryption_override_and_object_mismatch_are_checked() {
-        let (usecase, plain, _, _reset) = managed_fixture_with_encryption(ManagedEncryption::Unencrypted).await;
+        let (usecase, plain, store, _reset) = managed_fixture_with_encryption(ManagedEncryption::Unencrypted).await;
         let plaintext_key = format!("{}plaintext.bin", plain.access.allowed_prefix());
         let plaintext = usecase
             .managed_create_object(&plain, &plaintext_key, 5, futures::stream::iter([Ok(Bytes::from_static(b"plain"))]))
@@ -1739,6 +1909,27 @@ pub(super) mod tests {
             .managed_get_object(&encrypted, &encrypted_key, info.data_dir, None, 3)
             .await
             .expect("AES256 candidate");
+        assert_eq!(bytes, Bytes::from_static(b"aes"));
+        let revision = info.logical_body_revision().expect("logical revision");
+        let mut metadata = HashMap::new();
+        rustfs_utils::http::insert_str(&mut metadata, "logical-body-revision-v1", revision.to_string());
+        let updated = store
+            .put_object_metadata(
+                encrypted.access.bucket().storage_bucket_id().as_str(),
+                &encrypted_key,
+                &ObjectOptions {
+                    eval_metadata: Some(metadata),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("persist the logical revision on the encrypted object");
+        assert_ne!(info.user_defined, updated.user_defined);
+        assert_eq!(updated.logical_body_revision(), Some(revision));
+        let (_, bytes) = usecase
+            .managed_get_object(&encrypted, &encrypted_key, Some(revision), None, 3)
+            .await
+            .expect("read the same encrypted body after relocation metadata changes");
         assert_eq!(bytes, Bytes::from_static(b"aes"));
         let (encrypted_usecase, encrypted_bucket, _, _encrypted_reset) = managed_fixture().await;
         let invalid = ManagedObjectContext::from_authorized_request(
@@ -3144,6 +3335,55 @@ pub(super) mod tests {
             assert!(managed_range(Some(range), 7).is_err());
         }
         assert_eq!(managed_range(None, 0).expect("empty object").1, 0);
+    }
+
+    #[test]
+    fn cached_dek_bytes_require_zeroization_on_drop() {
+        fn requires_zeroize_on_drop(_: &impl zeroize::ZeroizeOnDrop) {}
+
+        let material = CachedDekMaterial {
+            key_bytes: [0x5a; 32].into(),
+            mode: ReadEncryptionMode::Object,
+        };
+        requires_zeroize_on_drop(&material.key_bytes);
+    }
+
+    #[test]
+    fn managed_read_cache_is_bounded_and_isolated_by_principal_and_revision() {
+        let mut cache = ManagedObjectReadCache::default();
+        let rev_zero = Uuid::from_u128(1);
+        for index in 0..=MANAGED_OBJECT_READ_CACHE_CAPACITY {
+            let revision = if index == 0 {
+                rev_zero
+            } else {
+                Uuid::from_u128((index + 1) as u128)
+            };
+            cache.insert(
+                format!("key-{index}"),
+                revision,
+                CachedManagedObjectRead {
+                    info: ObjectInfo {
+                        name: format!("key-{index}"),
+                        data_dir: Some(revision),
+                        ..Default::default()
+                    },
+                    principal_account: "alice".to_owned(),
+                    resolver: None,
+                },
+            );
+        }
+        assert_eq!(cache.entries.len(), MANAGED_OBJECT_READ_CACHE_CAPACITY);
+        assert!(cache.get("key-0", rev_zero, "alice").is_none(), "oldest entry evicted");
+        let kept_rev = Uuid::from_u128(2);
+        assert!(cache.get("key-1", kept_rev, "alice").is_some());
+        assert!(
+            cache.get("key-1", kept_rev, "bob").is_none(),
+            "different principal cannot hit cached entry"
+        );
+        assert!(
+            cache.get("key-1", Uuid::from_u128(999), "alice").is_none(),
+            "different body revision cannot hit cached entry"
+        );
     }
 
     #[tokio::test]

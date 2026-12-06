@@ -208,6 +208,8 @@ server-side multipart `UploadPartCopy` requests share one per-process permit
 pool that bounds concurrent body ingest and storage writes. Small direct PUTs
 stay on the legacy path.
 
+`RUSTFS_OBJECT_RETENTION_MAX_IN_FLIGHT` limits concurrent S3 `PutObjectRetention` updates per server independently of the PUT and multipart pool. The default is `0` (disabled). Set a value from `1` to `65535` to enable it. A saturated limit returns `503 SlowDown` with `Retry-After: 1` before acquiring the object's write lock. An admitted local metadata write retains its slot until the blocking work finishes, even if the caller disconnects.
+
 - `RUSTFS_PUT_LARGE_FOREGROUND_ADMISSION_ENABLE`
   - enables the default-on pool; `false` keeps only the soft request counter.
   - default is `true`.
@@ -220,15 +222,21 @@ stay on the legacy path.
   - smallest direct `PutObject` that takes a permit; unknown-size requests always do.
   - default is `33554432` (32 MiB).
 - `RUSTFS_PUT_LARGE_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS`
-  - how long a direct `PutObject` waits for a permit before returning S3 `SlowDown`.
-  - default is `250`.
+  - how long a direct `PutObject` waits in the bounded large-PUT queue for a permit before returning S3 `SlowDown`.
+  - default is `5000` (5 s), sized to bridge one full 32-slot transfer wave while remaining 6x below mainstream SDK socket write timeouts.
+- `RUSTFS_PUT_LARGE_FOREGROUND_ADMISSION_MAX_PENDING`
+  - maximum large/unknown-size direct `PutObject` requests waiting for a foreground write permit at once; requests beyond it return `SlowDown` (`foreground_write_large_put_queue_full`) without waiting.
+  - default is `0`, which derives 4 times the large-write slot count (128 at stock settings).
 - `RUSTFS_PUT_MULTIPART_FOREGROUND_ADMISSION_MIN_SIZE_BYTES`
   - smallest `UploadPart` that takes a permit; `0` gates every part.
   - default is `0`.
 - `RUSTFS_PUT_MULTIPART_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS`
-  - how long an `UploadPart` or `UploadPartCopy` waits in the bounded queue for a permit before returning S3 `SlowDown`; `0` rejects immediately when the pool is full.
-  - default is `10000`. Parts wait before body ingest or source-object reads, so SDK-default clients that send every part of an upload concurrently drain through the pool instead of failing on a full pool.
-  - RustFS does not read the request body while a part is queued, so the client's socket write stalls for the whole wait and whatever timeout the client or an intermediary has configured competes with this value. `UploadPartCopy` waits before taking bucket lifecycle locks or opening source readers, and uses the unknown-size weight because the authoritative copy length is available only after source metadata and range validation. Keep the wait with margin below the shortest client/proxy timeout in use (botocore applies its 60 s `connect_timeout` to the body write; the AWS SDK for Java v2 has a 30 s socket write timeout; reverse proxies add their own body timeouts); a wait that outlives the client timeout surfaces as a dropped connection instead of `SlowDown`.
+  - how long an `UploadPart` waits in the bounded queue for a permit before returning S3 `SlowDown`; `0` rejects immediately when the pool is full.
+  - default is `10000`. Parts wait before body ingest, so SDK-default clients that send every part of an upload concurrently drain through the pool instead of failing on a full pool.
+  - RustFS does not read the request body while a part is queued, so the client's socket write stalls for the whole wait and whatever timeout the client or an intermediary has configured competes with this value. Keep the wait with margin below the shortest client/proxy timeout in use (botocore applies its 60 s `connect_timeout` to the body write; the AWS SDK for Java v2 has a 30 s socket write timeout; reverse proxies add their own body timeouts); a wait that outlives the client timeout surfaces as a dropped connection instead of `SlowDown`.
+- `RUSTFS_PUT_MULTIPART_COPY_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS`
+  - how long a server-side `UploadPartCopy` waits in the bounded multipart queue when reserving its permit budget *before* taking bucket lifecycle fences or source namespace read locks; `0` restores immediate fail-fast Copy admission.
+  - default is `5000` (5 s) when neither this variable nor `RUSTFS_PUT_MULTIPART_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS` is explicitly set; when unset, an explicit `RUSTFS_PUT_MULTIPART_FOREGROUND_ADMISSION_WAIT_TIMEOUT_MS` value is inherited. `UploadPartCopy` reserves exact range units when `CopySourceRange` names a closed/suffix byte bound or 1 unit (`<= 8 MiB`) otherwise, then revalidates source version, range, and preconditions inside the locks.
 - `RUSTFS_PUT_MULTIPART_FOREGROUND_ADMISSION_MAX_PENDING`
   - maximum `UploadPart` and `UploadPartCopy` requests waiting for a permit at once; parts beyond it return `SlowDown` without waiting.
   - default is `0`, which derives 16 times the large-write slot count, or the explicit request-count limit (512 at stock settings). Automatic subdivision does not enlarge this queue.

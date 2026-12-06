@@ -242,6 +242,13 @@ impl ScannerIODisk for Disk {
 
         // Persisted usage caches are not an authority for lifecycle policy.
         // Clear their old snapshot when configuration is absent, disabled, or unreadable.
+        cache.info.hourly_lifecycle = crate::storage_api::ecstore_with_background_disk_io(
+            ctx.clone(),
+            crate::storage_api::read_hourly_lifecycle_config(&cache.info.name),
+        )
+        .await
+        .ok()
+        .filter(|config| config.has_active_rules(""));
         cache.info.lifecycle = lifecycle_config.has_active_rules("").then(|| Arc::new(lifecycle_config));
 
         let (replication_config, _) =
@@ -275,6 +282,7 @@ impl ScannerIODisk for Disk {
         // separately rejects scopes in erasure mode.
         let prefix_scan_scope = (scan_mode == HealScanMode::Normal
             && cache.info.lifecycle.is_none()
+            && cache.info.hourly_lifecycle.is_none()
             && cache.info.replication.is_none()
             && cache.info.object_lock.is_none())
         .then_some(prefix_scan_scope)

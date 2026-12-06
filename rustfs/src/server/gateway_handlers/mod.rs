@@ -55,7 +55,6 @@ pub(crate) mod test_support;
 
 pub(super) use self::access::verified_signature;
 pub(crate) use self::error::handler_error;
-pub(in crate::server) use self::error::scope_503_subcause;
 use crate::app::{Answered, RequestEnvelope};
 use crate::runtime_sources::{AppContext, ServerContextSlot};
 use rustfs_gateway::{Handler, HandlerError, HandlerResult, OperationCodec, Req, Resp, ServiceBuilder};

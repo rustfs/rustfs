@@ -14,7 +14,10 @@
 
 use super::*;
 use crate::storage_api::scan::{BucketOperations, DeleteBucketOptions, MakeBucketOptions};
-use crate::storage_api::scanner_io::{BUCKET_LIFECYCLE_CONFIG, BUCKET_REPLICATION_CONFIG, BucketInfo, update_bucket_metadata};
+use crate::storage_api::scanner_io::{BUCKET_LIFECYCLE_CONFIG, BUCKET_REPLICATION_CONFIG, BucketInfo};
+
+const LIFECYCLE_POLICY: &[u8] = br#"<LifecycleConfiguration><Rule><ID>expire</ID><Status>Enabled</Status><Filter><Prefix></Prefix></Filter><Expiration><Days>1</Days></Expiration></Rule></LifecycleConfiguration>"#;
+const REPLICATION_POLICY: &[u8] = br#"<ReplicationConfiguration><Role>arn:aws:iam::123456789012:role/replication-role</Role><Rule><ID>replicate</ID><Status>Enabled</Status><Prefix></Prefix><Destination><Bucket>arn:aws:s3:::destination-bucket</Bucket></Destination></Rule></ReplicationConfiguration>"#;
 
 pub(super) fn startup_config(entries: &[(&str, &str)]) -> rustfs_config::server_config::Config {
     init_ecstore_config_for_scanner_tests();
@@ -221,12 +224,12 @@ async fn startup_discovers_replication_after_lifecycle_in_another_bucket() {
             .await
             .expect("maintenance fixture bucket");
     }
-    let lifecycle = br#"<LifecycleConfiguration><Rule><ID>expire</ID><Status>Enabled</Status><Filter><Prefix></Prefix></Filter><Expiration><Days>1</Days></Expiration></Rule></LifecycleConfiguration>"#;
-    update_bucket_metadata("a-lifecycle", BUCKET_LIFECYCLE_CONFIG, lifecycle.to_vec())
+    store
+        .update_bucket_metadata_config("a-lifecycle", BUCKET_LIFECYCLE_CONFIG, LIFECYCLE_POLICY.to_vec())
         .await
         .expect("lifecycle policy");
-    let replication = br#"<ReplicationConfiguration><Role>arn:aws:iam::123456789012:role/replication-role</Role><Rule><ID>replicate</ID><Status>Enabled</Status><Prefix></Prefix><Destination><Bucket>arn:aws:s3:::destination-bucket</Bucket></Destination></Rule></ReplicationConfiguration>"#;
-    update_bucket_metadata("z-replication", BUCKET_REPLICATION_CONFIG, replication.to_vec())
+    store
+        .update_bucket_metadata_config("z-replication", BUCKET_REPLICATION_CONFIG, REPLICATION_POLICY.to_vec())
         .await
         .expect("replication policy");
     let features = detect_scanner_maintenance_features(&store).await;
@@ -259,12 +262,12 @@ async fn startup_replication_discovery_does_not_inspect_irrelevant_lifecycle_tai
             .await
             .expect("maintenance fixture bucket");
     }
-    let replication = br#"<ReplicationConfiguration><Role>arn:aws:iam::123456789012:role/replication-role</Role><Rule><ID>replicate</ID><Status>Enabled</Status><Prefix></Prefix><Destination><Bucket>arn:aws:s3:::destination-bucket</Bucket></Destination></Rule></ReplicationConfiguration>"#;
-    update_bucket_metadata("a-replication", BUCKET_REPLICATION_CONFIG, replication.to_vec())
+    store
+        .update_bucket_metadata_config("a-replication", BUCKET_REPLICATION_CONFIG, REPLICATION_POLICY.to_vec())
         .await
         .expect("replication policy");
-    let lifecycle = br#"<LifecycleConfiguration><Rule><ID>expire</ID><Status>Enabled</Status><Filter><Prefix></Prefix></Filter><Expiration><Days>1</Days></Expiration></Rule></LifecycleConfiguration>"#;
-    update_bucket_metadata("z-lifecycle", BUCKET_LIFECYCLE_CONFIG, lifecycle.to_vec())
+    store
+        .update_bucket_metadata_config("z-lifecycle", BUCKET_LIFECYCLE_CONFIG, LIFECYCLE_POLICY.to_vec())
         .await
         .expect("lifecycle policy");
     let features = detect_scanner_maintenance_features(&store).await;
@@ -274,6 +277,39 @@ async fn startup_replication_discovery_does_not_inspect_irrelevant_lifecycle_tai
         "replication already resolves scheduling; the later lifecycle bucket should remain uninspected"
     );
     assert!(!features.inspection_failed);
+}
+
+#[tokio::test]
+#[serial]
+async fn startup_reads_maintenance_policies_from_the_store_being_scanned() {
+    let (_first_dir, first) = setup_scanner_cycle_store().await;
+    let (_second_dir, second) = setup_scanner_cycle_store().await;
+    let bucket = "scanner-owned-policy";
+    for store in [&first, &second] {
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("fixture bucket");
+    }
+    first
+        .update_bucket_metadata_config(bucket, BUCKET_LIFECYCLE_CONFIG, LIFECYCLE_POLICY.to_vec())
+        .await
+        .expect("first store lifecycle");
+    second
+        .update_bucket_metadata_config(bucket, BUCKET_REPLICATION_CONFIG, REPLICATION_POLICY.to_vec())
+        .await
+        .expect("second store replication");
+
+    let first_features = detect_scanner_maintenance_features(&first).await;
+    let second_features = detect_scanner_maintenance_features(&second).await;
+    assert_eq!(
+        (first_features.lifecycle, first_features.replication, first_features.inspection_failed),
+        (true, false, false)
+    );
+    assert_eq!(
+        (second_features.lifecycle, second_features.replication, second_features.inspection_failed),
+        (false, true, false)
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -315,4 +351,119 @@ async fn startup_equivalent_policies_preserve_the_sampled_deadline() {
         );
     }
     crate::runtime_config::refresh_scanner_runtime_config_for_tests();
+}
+
+#[tokio::test]
+#[serial]
+async fn scanner_leader_rebinds_immediately_on_topology_hot_reload() {
+    temp_env::async_with_vars([(ENV_SCANNER_CYCLE, Some("3600")), (ENV_SCANNER_START_DELAY_SECS, Some("0"))], async {
+        crate::runtime_config::refresh_scanner_runtime_config_for_tests();
+        crate::scanner_io::clear_dirty_usage_buckets_for_tests();
+
+        let (_first_dir, first) = setup_scanner_cycle_store().await;
+        let (_second_dir, second) = setup_scanner_cycle_store().await;
+        first
+            .make_bucket("gen0-bucket", &MakeBucketOptions::default())
+            .await
+            .expect("gen0 bucket");
+        second
+            .make_bucket("gen1-bucket", &MakeBucketOptions::default())
+            .await
+            .expect("gen1 bucket");
+
+        let active = Arc::new(std::sync::RwLock::new((first.clone(), 0_u64)));
+        let provider_active = Arc::clone(&active);
+        let ctx = CancellationToken::new();
+        let handle = init_data_scanner_task_with_store_provider(
+            ctx.clone(),
+            move || provider_active.read().expect("active scanner store lock").clone(),
+            ScannerRuntimeGuard::new(),
+        )
+        .await;
+
+        // Wait until the scanner leader runs its initial cycle on Gen-0 and enters the 3600s wait
+        // while holding `leader.lock` on `first`.
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if let Ok((Some(_), _)) = read_config_with_revision(first.clone(), DATA_USAGE_BLOOM_NAME_PATH.as_str()).await {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("scanner must complete initial cycle on Gen-0 store");
+
+        // Confirm `second` has not been scanned yet.
+        assert!(
+            read_config_with_revision(second.clone(), DATA_USAGE_BLOOM_NAME_PATH.as_str())
+                .await
+                .expect("read second cycle state")
+                .0
+                .is_none(),
+            "Gen-1 store should not be scanned before topology reload"
+        );
+
+        // Simulate live topology hot-reload: switch the provider to Gen-1 and advance Gen-0's
+        // topology generation watch channel.
+        second.sync_topology_generation_at_least(1);
+        *active.write().expect("active scanner store write lock") = (second.clone(), 1);
+        first.sync_topology_generation_at_least(1);
+
+        // The leader scanner must immediately exit the 3600s sleep on Gen-0, drop `leader.lock`
+        // on `first`, and run a cycle on `second` within seconds (not 3600s).
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if let Ok((Some(_), _)) = read_config_with_revision(second.clone(), DATA_USAGE_BLOOM_NAME_PATH.as_str()).await {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("scanner must rebind immediately to Gen-1 store on topology reload");
+
+        // Verify `first`'s leader lock was released cleanly upon exiting the retired Gen-0 iteration.
+        let gen0_lock = first
+            .new_ns_lock(RUSTFS_META_BUCKET, "leader.lock")
+            .await
+            .expect("gen0 leader lock handle");
+        let _gen0_guard = gen0_lock
+            .get_write_lock_quiet(Duration::from_millis(500))
+            .await
+            .expect("retired Gen-0 leader.lock must be released after topology reload");
+
+        ctx.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+    })
+    .await;
+    crate::runtime_config::refresh_scanner_runtime_config_for_tests();
+}
+
+#[tokio::test]
+#[serial]
+async fn runtime_wake_returns_immediately_when_topology_generation_advances() {
+    let (tx, rx) = tokio::sync::watch::channel(0_u64);
+    let ctx = CancellationToken::new();
+    let runtime_generation = scanner_runtime_config_generation();
+    let maintenance_generation = scanner_maintenance_generation();
+    let wait = tokio::spawn(async move {
+        wait_for_scanner_runtime_wake_with_topology(
+            &ctx,
+            Instant::now() + Duration::from_secs(3600),
+            runtime_generation,
+            maintenance_generation,
+            Some((0, rx)),
+        )
+        .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    tx.send(1).expect("advance topology watch");
+
+    let reason = tokio::time::timeout(Duration::from_secs(2), wait)
+        .await
+        .expect("runtime wake must not sleep for 3600s after topology reload")
+        .expect("wait task");
+    assert_eq!(reason, ScannerCycleWakeReason::Timer);
 }

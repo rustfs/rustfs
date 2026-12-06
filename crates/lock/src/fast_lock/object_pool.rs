@@ -95,7 +95,7 @@ impl ObjectLockState {
         // Reset atomic state
         self.atomic_state = crate::fast_lock::state::AtomicLockState::new();
 
-        self.publication = std::sync::OnceLock::new();
+        self.admission = std::sync::OnceLock::new();
 
         // Clear owners
         *self.current_owner.write() = None;
@@ -104,8 +104,9 @@ impl ObjectLockState {
         // Reset priority
         *self.priority.write() = crate::fast_lock::types::LockPriority::Normal;
 
-        // Note: We don't reset notifications as they should be handled by drop/recreation
-        // The optimized_notify will be reset automatically on next use
+        // Reset per-lock notifications so stale permits cannot leak across recycled entries
+        self.read_notify = tokio::sync::Notify::new();
+        self.write_notify = tokio::sync::Notify::new();
         self.optimized_notify = crate::fast_lock::optimized_notify::OptimizedNotify::new();
     }
 }

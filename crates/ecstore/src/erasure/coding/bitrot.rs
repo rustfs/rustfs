@@ -1221,8 +1221,8 @@ where
 
 /// On-disk size of a shard file for a part of `size` data bytes.
 ///
-/// This is a byte-for-byte port of MinIO's `bitrotShardFileSize` and encodes
-/// MinIO's per-algorithm bitrot layout, NOT a uniform "one hash per block" rule:
+/// For compatibility with MinIO shard files, the size calculation depends on
+/// where the algorithm stores its checksums.
 ///
 /// - `HighwayHash256S` / `HighwayHash256SLegacy` are the *streaming* variants.
 ///   They use interleaved per-block bitrot: every `shard_size` block on disk is

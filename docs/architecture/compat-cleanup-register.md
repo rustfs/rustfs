@@ -21,6 +21,8 @@
 
 - `zstd-013-fixed-backend` dependency constraint bridge: Avro, Arrow IPC, Parquet, and Kafka still require zstd 0.13. The local adapter re-exports the fixed registry zstd 0.14.3 implementation and its zstd-safe types. Remove the adapter and Cargo patch after every dependency accepts the fixed zstd line without the 0.13 bridge.
 
+- `paste-1-pastey-bridge` dependency constraint bridge: transitive Lance and nalgebra dependencies (lance-bitpacking and simba) still declare paste 1.x on crates.io. The local crates/paste-compat adapter delegates paste, item, and expr macro invocations to maintained pastey without external git forks. Remove the adapter and Cargo patch after every consumer accepts pastey or migrates off paste on crates.io.
+
 - `8565` historical rebalance replacement recovery: older schema-seven intents can exhaust their retry budget before format repair when retained rebalance metadata describes removed pools. After validating blank targets, terminal historical topology, and ownership, grant one durable handoff and one rebuild attempt. Remove after supported direct upgrades no longer admit snapshots lacking replacement_preformat_handoff_retry_done and all retained affected intents have been resolved.
 - `authz-secret-header-conditions` legacy policy input: credential and SSE-C customer-key headers still reach the condition map consumed by OPA, while AuthzFacts excludes them. Preserve that input during the authorization-facts refactor. Remove the forwarding after a reviewed policy-input change stops sending those headers and defines migration for existing OPA policies.
 

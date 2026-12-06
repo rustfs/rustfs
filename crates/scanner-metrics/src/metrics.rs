@@ -1061,6 +1061,7 @@ pub struct Metrics {
     last_scan_cycle_heal_objects: AtomicU64,
     last_scan_cycle_replication_checks: AtomicU64,
     last_scan_cycle_usage_saves: AtomicU64,
+    completed_scan_cycles: AtomicU64,
     failed_scan_cycles: AtomicU64,
     superseded_scan_cycles: AtomicU64,
     partial_scan_cycles_unknown: AtomicU64,
@@ -1538,6 +1539,8 @@ pub struct ScannerMetricsReport {
     pub current_cycle_active: bool,
     pub current_started: Timestamp,
     pub cycles_completed_at: Vec<Timestamp>,
+    #[serde(default)]
+    pub cycles_completed: u64,
     pub ongoing_buckets: usize,
     #[serde(default)]
     pub active_scan_paths: usize,
@@ -2291,6 +2294,7 @@ impl Metrics {
             last_scan_cycle_heal_objects: AtomicU64::new(0),
             last_scan_cycle_replication_checks: AtomicU64::new(0),
             last_scan_cycle_usage_saves: AtomicU64::new(0),
+            completed_scan_cycles: AtomicU64::new(0),
             failed_scan_cycles: AtomicU64::new(0),
             superseded_scan_cycles: AtomicU64::new(0),
             partial_scan_cycles_unknown: AtomicU64::new(0),
@@ -2896,6 +2900,19 @@ impl Metrics {
         }
     }
 
+    /// Record the site runtime's durable admission decision. Replaying an existing operation does not queue a new run.
+    pub fn record_site_resync_admission<E>(&self, result: &Result<bool, E>) {
+        let work = ScannerSourceWorkUpdate {
+            checked: 1,
+            queued: u64::from(matches!(result, Ok(true))),
+            skipped: u64::from(matches!(result, Ok(false))),
+            missed: u64::from(result.is_err()),
+            ..Default::default()
+        };
+        self.record_scanner_source_work(ScannerWorkSource::SiteReplication, work);
+        self.record_scanner_replication_repair_work(ScannerReplicationRepairKind::SiteActiveResync, work);
+    }
+
     fn record_last_cycle_scanner_source_work(&self, source: ScannerWorkSource, work: ScannerSourceWorkUpdate) {
         if let Some(counters) = self.last_scan_cycle_source_work.get(source.index()) {
             counters.add(work);
@@ -3302,6 +3319,7 @@ impl Metrics {
 
     pub fn record_scan_cycle_complete(&self, success: bool, duration: Duration) {
         let result = if success {
+            self.completed_scan_cycles.fetch_add(1, Ordering::Relaxed);
             SCAN_CYCLE_RESULT_SUCCESS
         } else {
             self.failed_scan_cycles.fetch_add(1, Ordering::Relaxed);
@@ -3910,11 +3928,18 @@ impl Metrics {
             let has_cycle = if let Some(cycle) = cycle.as_ref() {
                 m.current_cycle = cycle.current;
                 m.cycles_completed_at = cycle.cycle_completed.clone();
+                if !cycle.cycle_completed.is_empty() {
+                    m.cycles_completed = cycle.next.max(cycle.cycle_completed.len() as u64);
+                }
                 m.current_started = cycle.started;
                 true
             } else {
                 false
             };
+            m.cycles_completed = m
+                .cycles_completed
+                .max(self.completed_scan_cycles.load(Ordering::Relaxed))
+                .max(m.cycles_completed_at.len() as u64);
             m.current_cycle_active = self.current_scan_cycle_work_active.load(Ordering::Acquire);
             if m.current_cycle_active {
                 // Keep cycle_info before cycle-baseline locks so active scrapes cannot mix two cycle identities.
@@ -4382,6 +4407,36 @@ mod tests {
         assert_eq!(value["collected_at"].as_str(), Some("2023-11-14T22:13:20.123456Z"));
         assert_eq!(value["current_started"].as_str(), Some("2023-11-14T22:12:20Z"));
         assert_eq!(value["cycles_completed_at"][0].as_str(), Some("2023-11-14T22:14:20.987654Z"));
+    }
+
+    #[tokio::test]
+    async fn site_resync_admission_distinguishes_new_work_replays_and_rejections() {
+        let metrics = Metrics::new();
+        for admission in [Ok(true), Ok(false), Err(())] {
+            metrics.record_site_resync_admission(&admission);
+        }
+        let report = metrics.report().await;
+        let site = report
+            .source_work
+            .iter()
+            .find(|work| work.source == "site_replication")
+            .unwrap();
+        let active = report
+            .replication_repair
+            .iter()
+            .find(|work| work.kind == "active_resync")
+            .unwrap();
+        assert_eq!((site.checked, site.queued, site.skipped, site.missed, site.executed), (3, 1, 1, 1, 0));
+        assert_eq!(
+            (active.checked, active.queued, active.skipped, active.missed, active.executed),
+            (3, 1, 1, 1, 0)
+        );
+        let bucket = report
+            .source_work
+            .iter()
+            .find(|work| work.source == "bucket_replication")
+            .unwrap();
+        assert_eq!((bucket.checked, bucket.queued), (0, 0));
     }
 
     #[tokio::test]

@@ -1162,6 +1162,7 @@ impl ObjectLockOwner {
 pub(crate) struct ObjectLockDiagGuard {
     guard: ObjectLockOwner,
     target: Option<Arc<rustfs_lock::NamespaceLockGuard>>,
+    local_queue_guard: Option<crate::set_disk::LocalCommitQueueGuard>,
     write_key: Option<(String, String)>,
     #[cfg(test)]
     test_namespace_lock_fence: Option<NamespaceLockFence>,
@@ -1191,6 +1192,7 @@ impl ObjectLockDiagGuard {
                 ObjectLockDiagMode::Write => ObjectLockOwner::Write(Arc::new(guard)),
             },
             target: None,
+            local_queue_guard: None,
             write_key: None,
             #[cfg(test)]
             test_namespace_lock_fence: None,
@@ -1203,6 +1205,11 @@ impl ObjectLockDiagGuard {
             acquired_at: Instant::now(),
             _attempt: ObjectLockAttempt::default(),
         }
+    }
+
+    fn with_local_queue_guard(mut self, local_queue_guard: Option<crate::set_disk::LocalCommitQueueGuard>) -> Self {
+        self.local_queue_guard = local_queue_guard;
+        self
     }
 
     fn with_attempt(mut self, attempt: ObjectLockAttempt) -> Self {
@@ -2949,6 +2956,16 @@ async fn await_conditional_capability_set_probe_gate(bucket: &str) -> Result<()>
     Ok(())
 }
 
+// Keep every version and duplicate receipt for one name under the same guard.
+// Cross-key receipts can complete independently when their on-disk paths are disjoint.
+fn attach_batch_delete_lock_fence(opts: &mut ObjectOptions, guards: &[ObjectLockDiagGuard]) {
+    opts.no_lock = true;
+    for signal in guards.iter().filter_map(ObjectLockDiagGuard::lock_lost_signal) {
+        opts.add_namespace_lock_lost_signal(signal);
+    }
+    opts.ensure_namespace_lock_fence();
+}
+
 struct BatchDeletePhasePlan<'a> {
     /// Unique input positions in request order.
     indices: &'a [usize],
@@ -3739,10 +3756,17 @@ impl ECStore {
         }
         let timeout = get_lock_acquire_timeout();
         let mut attempt = ObjectLockAttempt::start(op, bucket, object, None, &ns_lock, "write", timeout);
-        let result = if self.single_pool() {
-            ns_lock.get_write_lock(timeout).await
+        let (result, local_queue_guard) = if !self.single_pool() {
+            (ns_lock.get_write_lock_extending(timeout, &[]).await, None)
+        } else if op == "delete_object"
+            && let Some(fixed_set) = self.pools.first().and_then(|pool| pool.disk_set.first())
+        {
+            match fixed_set.acquire_write_lock_with_local_queue(op, &ns_lock, timeout).await {
+                Ok((guard, local_guard, _contended, _wait)) => (Ok(guard), local_guard),
+                Err(err) => (Err(err), None),
+            }
         } else {
-            ns_lock.get_write_lock_extending(timeout, &[]).await
+            (ns_lock.get_write_lock(timeout).await, None)
         };
         attempt.observe(&result);
         let guard = result.map_err(|err| Self::map_namespace_lock_error(bucket, object, "write", err))?;
@@ -3766,6 +3790,7 @@ impl ECStore {
             owner,
             ObjectLockDiagMode::Write,
         )
+        .with_local_queue_guard(local_queue_guard)
         .with_attempt(attempt)
         .with_write_key(bucket, object))
     }
@@ -3913,12 +3938,7 @@ impl ECStore {
                 "Bulk delete namespace lock acquisition failed for some keys"
             );
         }
-        opts.no_lock = true;
-        for signal in guards.iter().filter_map(ObjectLockDiagGuard::lock_lost_signal) {
-            opts.add_namespace_lock_lost_signal(signal);
-        }
-        opts.ensure_namespace_lock_fence();
-
+        attach_batch_delete_lock_fence(opts, &guards);
         Ok((guards, failures))
     }
 
@@ -5176,12 +5196,21 @@ impl ECStore {
             .and_then(RemoteTuplePublicationFence::fixed_read_anchor_guard);
         self.apply_decommission_target_mutation_fence(idx, object.as_str(), &mut opts, mutation_fence.or(fixed_read_anchor))
             .await;
+        let capacity_owner = DecommissionCapacityOwner::from_options(&opts);
+        if let Some(owner) = capacity_owner
+            && let Some(fence) = publication_fence.as_ref()
+            && let RemoteTuplePublicationSource::Object(source) = &fence.source
+            && let Some(target) =
+                crate::data_movement::reconcile_existing_decommission_copy(self, idx, bucket, source, owner).await?
+        {
+            return Ok((idx, Ok(target)));
+        }
         let expected_data_bytes = usize::try_from(data.size()).ok();
         let mut transition_opts = opts.clone();
         let result = self
             .run_decommission_capacity_admitted_mutation_with_capacity_lease(
                 idx,
-                DecommissionCapacityOwner::from_options(&opts),
+                capacity_owner,
                 expected_data_bytes,
                 |capacity_lease| async move {
                     if let Some(capacity_lease) = capacity_lease {
@@ -6174,6 +6203,26 @@ impl ECStore {
         if _object_lock_guard.is_some() {
             notify_delete_namespace_acquired(bucket);
         }
+        if let Some(expected) = &opts.hourly_expiry_target {
+            // The lifecycle delete owns the object write lock here. A fresh upload
+            // with the same key, or a concurrent tag edit, invalidates the event.
+            let (current, _) = self
+                .get_latest_object_info_for_conditional_write(
+                    bucket,
+                    object,
+                    &ObjectOptions {
+                        no_lock: true,
+                        metadata_cache_safe: false,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            if !expected.matches(&current)
+                || crate::bucket::lifecycle::bucket_lifecycle_ops::lifecycle_replication_blocks_action(&current)
+            {
+                return Err(StorageError::PreconditionFailed);
+            }
+        }
         if let Some(trigger) = opts.lifecycle_delete_all.as_ref() {
             let configs = delete_all_configs.as_ref().ok_or(StorageError::PreconditionFailed)?;
             let expected_bucket_incarnation_id = opts.expected_bucket_incarnation_id.ok_or(StorageError::PreconditionFailed)?;
@@ -6709,14 +6758,18 @@ impl ECStore {
             }
         }
         if pending_markers != 0 {
+            const BATCH_DELETE_MARKER_LOOKUP_CONCURRENCY: usize = 64;
             let lookups = indices
                 .iter()
                 .copied()
                 .filter(|&idx| matches!(routes[idx], BatchDeleteRoute::PendingMarker))
-                // Bound join_all's size hint by the unresolved markers.
+                // Bound stream size hint by the unresolved markers.
                 .take(pending_markers)
                 .map(|idx| async move { (idx, self.get_pool_idx_no_lock(bucket, &objects[idx].object_name, 0).await) });
-            let lookup_results = join_all(lookups).await;
+            let lookup_results = futures::stream::iter(lookups)
+                .buffer_unordered(BATCH_DELETE_MARKER_LOOKUP_CONCURRENCY)
+                .collect::<Vec<_>>()
+                .await;
             for (idx, result) in lookup_results {
                 routes[idx] = match result {
                     Ok(pool_idx) => BatchDeleteRoute::Marker(pool_idx),
@@ -7035,17 +7088,28 @@ impl ECStore {
     async fn delete_batch_under_bucket_guards(
         &self,
         bucket: &str,
+        objects: Vec<ObjectToDelete>,
+        mut opts: ObjectOptions,
+    ) -> (Vec<DeletedObject>, Vec<Option<Error>>, Vec<Option<DeleteAccounting>>) {
+        let (guards, failures) = match self.acquire_delete_objects_write_locks(bucket, &objects, &mut opts).await {
+            Ok(result) => result,
+            Err(error) => return return_batch_delete_lock_error_with_accounting(&objects, error),
+        };
+        self.delete_batch_with_object_guards(bucket, objects, opts, guards, &failures)
+            .await
+    }
+
+    async fn delete_batch_with_object_guards(
+        &self,
+        bucket: &str,
         mut objects: Vec<ObjectToDelete>,
         mut opts: ObjectOptions,
+        object_lock_guards: Vec<ObjectLockDiagGuard>,
+        object_lock_failures: &HashMap<String, StorageError>,
     ) -> (Vec<DeletedObject>, Vec<Option<Error>>, Vec<Option<DeleteAccounting>>) {
         let mut del_objects = vec![DeletedObject::default(); objects.len()];
         let mut del_errs = vec![None; objects.len()];
         let mut accounting = vec![None; objects.len()];
-        let (object_lock_guards, object_lock_failures) =
-            match self.acquire_delete_objects_write_locks(bucket, &objects, &mut opts).await {
-                Ok(result) => result,
-                Err(err) => return return_batch_delete_lock_error_with_accounting(objects.as_slice(), err),
-            };
         // Lock outcomes are per key: a locked-out key fails alone and the rest
         // of the batch proceeds, matching the set layer's per-key lock errors.
         if !object_lock_failures.is_empty() {
@@ -7177,25 +7241,39 @@ impl ECStore {
 
         if !has_conditions {
             // Keys whose write lock failed are already reported in `del_errs`;
-            // the phase only runs for the keys this batch actually holds, and
-            // only its outcomes replace the outer per-key state.
-            let indices = (0..objects.len()).filter(|idx| del_errs[*idx].is_none()).collect::<Vec<_>>();
-            let (mut phase_deleted, mut phase_errors, mut phase_accounting) = self
-                .run_batch_delete_phase(
-                    bucket,
-                    &objects,
-                    &opts,
-                    BatchDeletePhasePlan {
-                        indices: &indices,
-                        pool_generations,
-                        marker_targets: &conditional_marker_targets,
-                    },
-                )
-                .await;
-            for idx in indices {
-                del_objects[idx] = std::mem::take(&mut phase_deleted[idx]);
-                del_errs[idx] = phase_errors[idx].take();
-                accounting[idx] = phase_accounting[idx].take();
+            // deduplicate identical `(object_name, version_id)` actions so a batch
+            // with duplicate versionless keys creates one persisted delete marker
+            // and echoes that exact marker VersionId across all duplicate rows.
+            let mut unconditional_actions = HashMap::with_capacity(objects.len());
+            let mut indices = Vec::with_capacity(objects.len());
+            for (idx, object) in objects.iter().enumerate() {
+                if del_errs[idx].is_some() {
+                    continue;
+                }
+                let representative = *unconditional_actions.entry(batch_delete_action_key(object)).or_insert(idx);
+                representatives[idx] = representative;
+                if representative == idx {
+                    indices.push(idx);
+                }
+            }
+            if !indices.is_empty() {
+                let (mut phase_deleted, mut phase_errors, mut phase_accounting) = self
+                    .run_batch_delete_phase(
+                        bucket,
+                        &objects,
+                        &opts,
+                        BatchDeletePhasePlan {
+                            indices: &indices,
+                            pool_generations,
+                            marker_targets: &conditional_marker_targets,
+                        },
+                    )
+                    .await;
+                for idx in indices {
+                    del_objects[idx] = std::mem::take(&mut phase_deleted[idx]);
+                    del_errs[idx] = phase_errors[idx].take();
+                    accounting[idx] = phase_accounting[idx].take();
+                }
             }
         } else {
             let mut conditional_actions = HashMap::with_capacity(objects.len());
@@ -7276,14 +7354,14 @@ impl ECStore {
             }
         }
 
-        if has_conditions {
-            for (idx, representative) in representatives.into_iter().enumerate() {
-                if representative != idx {
-                    del_objects[idx] = del_objects[representative].clone();
-                    del_errs[idx] = del_errs[representative].clone();
-                    accounting[idx] = None;
-                }
+        for (idx, representative) in representatives.into_iter().enumerate() {
+            if representative != idx {
+                del_objects[idx] = del_objects[representative].clone();
+                del_errs[idx] = del_errs[representative].clone();
+                accounting[idx] = None;
             }
+        }
+        if has_conditions {
             let mut first_successes = HashMap::with_capacity(objects.len());
             for (idx, object) in objects.iter().enumerate() {
                 if del_errs[idx].is_none() {
@@ -10834,6 +10912,7 @@ mod tests {
             pool_meta_save_gate: crate::core::pools::PoolMetaSaveGate::default(),
             ctx: crate::runtime::instance::bootstrap_ctx(),
             bucket_fence_registry: std::sync::Arc::default(),
+            bucket_validation: Default::default(),
         }
     }
 
@@ -10926,6 +11005,7 @@ mod tests {
             pool_meta_save_gate: crate::core::pools::PoolMetaSaveGate::default(),
             ctx,
             bucket_fence_registry: std::sync::Arc::default(),
+            bucket_validation: Default::default(),
         }
     }
 

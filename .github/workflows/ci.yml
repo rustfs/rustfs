@@ -35,7 +35,7 @@ on:
       - ".github/workflows/audit.yml"
       - "flake.lock"
   pull_request:
-    types: [ opened, synchronize, reopened, closed ]
+    types: [ opened, synchronize, reopened, ready_for_review, closed ]
     branches: [ main ]
   merge_group:
     types: [ checks_requested ]
@@ -113,7 +113,7 @@ jobs:
             printf '%s\n' 'mode=full' >> "$GITHUB_OUTPUT"
             echo "Base CI policy unavailable; running the full matrix."
           fi
-          if ! grep -q '^plan=' "$GITHUB_OUTPUT" || ! grep -q '^plan_contract=12$' "$GITHUB_OUTPUT"; then
+          if ! grep -q '^plan=' "$GITHUB_OUTPUT" || ! grep -q '^plan_contract=13$' "$GITHUB_OUTPUT"; then
             printf '%s\n' 'mode=full' 'connect=true' 'full_validation=true' 'packages=' 'plan=' >> "$GITHUB_OUTPUT"
             echo "Base policy does not cover this workflow contract; retaining the full matrix."
           fi
@@ -290,6 +290,7 @@ jobs:
           ./scripts/ci/resource_sampler.sh start clippy
           trap './scripts/ci/resource_sampler.sh stop' EXIT
           python3 scripts/ci_test_artifact.py cargo lint --configuration workspace
+          cargo clippy --locked -p e2e_test --tests --features catalog-fault-worker -- -D warnings
 
       - name: Upload lint diagnostics
         if: always()
@@ -402,11 +403,12 @@ jobs:
   workspace-tests:
     name: Workspace tests
     needs: [ workspace-lint-and-build, classify-changes ]
-    # The archive retains compile-time fixture paths and the large test set
-    # requires the same runner image until the hosted-runtime pilot passes.
+    # Disk & workspace_root: retains ARC checkout path for ci_test_artifact.py verify
+    # and unpacks the prebuilt archive without compiling, so sm-standard-2 suffices
+    # instead of the 14-CPU sm-standard-4 builder pod.
     # Full mode runs archive extraction, the 75m workspace suite, the 80m
     # serial ILM suite, and Vector KMS verification under their own step budgets.
-    runs-on: sm-standard-4
+    runs-on: sm-standard-2
     timeout-minutes: 180
     env:
       CI_PACKAGES: ${{ needs.classify-changes.outputs.packages }}
@@ -889,8 +891,9 @@ jobs:
   core-contract:
     name: Core contract
     needs: [ build-rustfs-debug-binary ]
-    # Compile-time fixture paths must match the producer until the pilot passes.
-    runs-on: sm-standard-4
+    # Retains ARC workspace_root/image for ci_test_artifact.py verify; runs only
+    # prebuilt binaries, so sm-standard-2 suffices instead of 14-CPU sm-standard-4.
+    runs-on: sm-standard-2
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
@@ -929,8 +932,9 @@ jobs:
   e2e-tests:
     name: End-to-End Tests
     needs: [ build-rustfs-debug-binary ]
-    # Retain the producer image and fixture paths until the runtime pilot passes.
-    runs-on: sm-standard-4
+    # Retains ARC workspace_root/image for ci_test_artifact.py verify; runs only
+    # prebuilt binaries, so sm-standard-2 suffices instead of 14-CPU sm-standard-4.
+    runs-on: sm-standard-2
     timeout-minutes: 30
     steps:
       - name: Checkout repository
@@ -1054,19 +1058,21 @@ jobs:
 
   e2e-full:
     name: End-to-End Tests (full merge gate)
-    # Merge gate only (backlog#1149 ci-5): the never-automated user-visible
+    # Merge gate + nightly soak (backlog#1149 ci-5): the never-automated user-visible
     # suites — KMS, object_lock, multipart_auth, quota, checksum, encryption,
     # security-boundary, ... — via the e2e-full nextest profile. Too heavy for
-    # every PR, so it is gated to main pushes, the merge
-    # queue, and manual dispatch. protocols / the 7 cluster suites / replication
-    # / #[ignore] are owned by other lanes (see .config/nextest.toml profile.e2e-full).
+    # every PR, so it is gated to main pushes, the merge queue, the 00:11 UTC
+    # nightly schedule, and manual dispatch. protocols / the 7 cluster suites /
+    # replication / #[ignore] are owned by other lanes (see .config/nextest.toml profile.e2e-full).
     if: >-
       github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'schedule' ||
       github.event_name == 'merge_group' ||
       (github.event_name == 'push' && github.ref == 'refs/heads/main')
     needs: [ build-rustfs-debug-binary ]
-    # Retain the producer image and fixture paths until the runtime pilot passes.
-    runs-on: sm-standard-4
+    # Retains ARC workspace_root/image for ci_test_artifact.py verify; runs only
+    # prebuilt binaries, so sm-standard-2 suffices instead of 14-CPU sm-standard-4.
+    runs-on: sm-standard-2
     timeout-minutes: 55
     steps:
       - name: Checkout repository

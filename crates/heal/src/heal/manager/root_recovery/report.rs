@@ -157,8 +157,8 @@ pub(super) async fn write_report(disk: &DiskStore, task_id: &str, report: &RootH
     if previous.as_ref().is_some_and(|(_, current)| *current == bytes) {
         return Ok(());
     }
-    match EcstoreDiskAPI::compare_and_update_file(
-        disk.as_ref(),
+    match compare_and_update_with_lock_retry(
+        disk,
         RUSTFS_META_BUCKET,
         &report_path(task_id)?,
         previous.map(|(_, bytes)| bytes),
@@ -172,9 +172,7 @@ pub(super) async fn write_report(disk: &DiskStore, task_id: &str, report: &RootH
 }
 
 pub(super) async fn remove_report(disk: &DiskStore, task_id: &str, bytes: EcstoreDiskBytes) -> Result<()> {
-    match EcstoreDiskAPI::compare_and_update_file(disk.as_ref(), RUSTFS_META_BUCKET, &report_path(task_id)?, Some(bytes), None)
-        .await?
-    {
+    match compare_and_update_with_lock_retry(disk, RUSTFS_META_BUCKET, &report_path(task_id)?, Some(bytes), None).await? {
         EcstoreConditionalFileUpdate::Updated => Ok(()),
         _ => Err(Error::Other(format!("Root heal report changed while pruning {task_id}"))),
     }

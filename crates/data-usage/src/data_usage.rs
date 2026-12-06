@@ -1051,6 +1051,8 @@ pub struct SizeSummary {
     /// remove versions that resolved without allocating one key per healthy
     /// version on the hot path.
     pub reconciliation_scopes: Vec<SizeReconciliationScope>,
+    /// True when lifecycle evaluation queued deletion for every remaining version of the object.
+    pub all_versions_queued_for_delete: bool,
 }
 
 /// Replication target size summary

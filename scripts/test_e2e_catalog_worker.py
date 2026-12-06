@@ -89,6 +89,71 @@ print(receipt)
         self.assertFalse(Path(result.stdout.strip()).exists())
         self.assertFalse(self.manifest.with_name(self.manifest.name + ".e2e.lock").exists())
 
+    def ci_case_binary(self, probe_namespace=False):
+        self.build()
+        binary = self.manifest.parent / "deps/e2e_test-deadbeef"
+        binary.write_text(f"#!{sys.executable}\nprobe_namespace = {probe_namespace!r}\n" + '''import json, os, pathlib, subprocess, sys
+if sys.argv[1] != "--list":
+    receipt = pathlib.Path(os.environ["RUSTFS_CATALOG_WORKER_RECEIPT"])
+    assert receipt.stat().st_uid == os.geteuid()
+    assert receipt.stat().st_mode & 0o777 == 0o600
+    subprocess.run([os.environ["RUSTFS_CATALOG_WORKER_LAUNCHER"]], check=True, stdout=subprocess.DEVNULL)
+    assert "RUSTFS_NOTIFY_ENDPOINT" not in os.environ
+    if probe_namespace:
+        child = subprocess.check_output(["unshare", "--mount", "--propagation", "private", "--", "readlink", "/proc/self/ns/mnt"], text=True)
+        assert child.strip() != os.readlink("/proc/self/ns/mnt")
+print(json.dumps([os.geteuid(), sys.argv[1:], os.environ.get("RUNNER_SENTINEL"), os.environ.get("RUSTFS_CATALOG_FAULT_ARTIFACT_DIR")]))
+''')
+        binary.chmod(0o755)
+        return str(binary)
+
+    def invoke_ci_case(self, binary, *args, env=None):
+        return self.invoke("run", "--", sys.executable, str(self.root / "scripts/e2e_catalog_worker.py"),
+                           "ci-case", "--", binary, *args, env=env)
+
+    def test_ci_case_lists_and_runs_ordinary_cases_as_caller(self):
+        binary = self.ci_case_binary()
+        case = "distributed::catalog_fault_acceptance_test::catalog_empty_directory_recovers_from_quorum_extra"
+        for args in (["--list", "--format", "terse"], ["--list", "--format", "terse", "--ignored"], ["--exact", case, "--nocapture"]):
+            with self.subTest(args=args):
+                result = self.invoke_ci_case(binary, *args, env=dict(self.env, RUNNER_SENTINEL="present", RUSTFS_NOTIFY_ENDPOINT="unused"))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)[:3], [os.geteuid(), args, "present"])
+        device = "distributed::catalog_fault_acceptance_test::catalog_empty_directory_recovers_from_quorum"
+        self.assertNotEqual(self.invoke_ci_case(binary, "--exact", device, "--include-ignored").returncode, 0)
+        self.assertNotEqual(self.invoke_ci_case(sys.executable, "--exact", device, "--nocapture").returncode, 0)
+
+    @unittest.skipUnless(os.environ.get("CATALOG_TEST_HOSTED_SUDO") == "1", "requires a hosted Linux runner with noninteractive sudo")
+    def test_ci_device_cases_create_private_root_receipts_with_clean_environment(self):
+        self.assertEqual(sys.platform, "linux")
+        self.assertNotEqual(os.geteuid(), 0)
+        binary = self.ci_case_binary(probe_namespace=True)
+        artifacts = self.root / "target/artifacts"
+        env = dict(self.env, RUNNER_SENTINEL="private", RUSTFS_CATALOG_FAULT_ARTIFACT_DIR=str(artifacts))
+        for name in ("catalog_empty_directory_recovers_from_quorum", "catalog_stale_directory_cannot_replace_later_head",
+                     "catalog_replacement_directory_preserves_acknowledged_data"):
+            args = ["--exact", "distributed::catalog_fault_acceptance_test::" + name, "--nocapture"]
+            with self.subTest(name=name):
+                result = self.invoke_ci_case(binary, *args, env=env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), [0, args, None, str(artifacts / "devices")])
+        self.assertEqual(artifacts.stat().st_uid, os.geteuid())
+        result = self.run_code('''import json, os, pathlib, subprocess, sys
+receipt = pathlib.Path(os.environ["RUSTFS_CATALOG_WORKER_RECEIPT"])
+original = receipt.read_text()
+record = json.loads(original)
+record["build_manifest_sha256"] = "0" * 64
+receipt.write_text(json.dumps(record))
+try:
+    result = subprocess.run([sys.executable, "scripts/e2e_catalog_worker.py", "ci-case", "--", ''' + repr(binary) + ''',
+                             "--exact", "distributed::catalog_fault_acceptance_test::catalog_empty_directory_recovers_from_quorum",
+                             "--nocapture"], capture_output=True)
+    assert result.returncode != 0 and b"manifest differs from the suite receipt" in result.stderr, result
+finally:
+    receipt.write_text(original)
+''', env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_failed_build_removes_previous_identity(self):
         self.build()
         result = self.invoke("build", env=dict(self.env, FAKE_BUILD_FAIL="1"))

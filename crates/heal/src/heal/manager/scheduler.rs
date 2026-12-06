@@ -15,6 +15,32 @@ use super::disposition::record_task_disposition;
 /// The heal scheduler: queue consumption loop and its skip/metric helpers.
 use super::*;
 
+#[cfg(test)]
+pub(super) struct RescanHandoffTestHook {
+    pub(super) task_id: String,
+    pub(super) reached: Notify,
+    pub(super) release: Notify,
+}
+
+#[cfg(test)]
+pub(super) static RESCAN_HANDOFF_TEST_HOOK: LazyLock<Mutex<Option<Arc<RescanHandoffTestHook>>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+#[cfg(test)]
+async fn pause_rescan_handoff(task_id: &str) {
+    let mut guard = RESCAN_HANDOFF_TEST_HOOK.lock().await;
+    let hook = if guard.as_ref().is_some_and(|hook| hook.task_id == task_id) {
+        guard.take()
+    } else {
+        None
+    };
+    drop(guard);
+    if let Some(hook) = hook {
+        hook.reached.notify_one();
+        hook.release.notified().await;
+    }
+}
+
 pub(super) fn retry_admission_delay(
     grace_deadline: Option<u64>,
     ordinary_delay: Duration,
@@ -273,7 +299,26 @@ impl HealManager {
                         state = "task_started",
                         "Heal scheduler task started"
                     );
-                    let result = task.execute_owned(parent.clone()).await;
+                    let result = loop {
+                        let result = task.execute_owned(parent.clone()).await;
+                        #[cfg(test)]
+                        pause_rescan_handoff(&task_id).await;
+                        if task.should_reenter_or_close_rescan(result.is_ok()) {
+                            debug!(
+                                target: "rustfs::heal::manager",
+                                event = EVENT_HEAL_SCHEDULER_STATE,
+                                component = LOG_COMPONENT_HEAL,
+                                subsystem = LOG_SUBSYSTEM_MANAGER,
+                                task_id,
+                                heal_type = %task_type_label,
+                                set = %task_set_label,
+                                state = "task_rescanning",
+                                "Heal scheduler task re-entering execution for coalesced rescan"
+                            );
+                            continue;
+                        }
+                        break result;
+                    };
                     crate::heal::mrf_queue::management::record_heal_source_executed(task.source);
                     if task.source == HealRequestSource::Mrf
                         && matches!(&result, Err(err) if err.to_string().contains("recreate_failed"))
@@ -645,7 +690,7 @@ impl HealManager {
 
                                 let active_duplicate_task_id = {
                                     let active_heals_guard = retry_active_heals.lock().await;
-                                    active_heal_for_dedup_key(&active_heals_guard, &retry_key).map(|(task_id, _)| task_id)
+                                    active_heal_for_dedup_key(&active_heals_guard, &retry_key)
                                 };
                                 if let Some(active_duplicate_task_id) = active_duplicate_task_id {
                                     retrying_heals_for_spawn.lock().await.remove(&retry_request_id);
@@ -1016,6 +1061,7 @@ pub(super) fn publish_verified_mrf_repair_events(targets: &[MrfRepairNoticeTarge
     if outcome.execution != crate::heal::outcome::HealExecutionOutcome::Completed {
         return;
     }
+    let mut published = false;
     for target in targets {
         if let Some(event) = outcome
             .objects
@@ -1023,7 +1069,11 @@ pub(super) fn publish_verified_mrf_repair_events(targets: &[MrfRepairNoticeTarge
             .find_map(|object| mrf_verified_repair_event_for_target(target, object))
         {
             rustfs_common::mrf_channel::note_mrf_verified_repair(event);
+            published = true;
         }
+    }
+    if published {
+        crate::heal::mrf_queue::notify_mrf_durable_discharge();
     }
 }
 
@@ -1079,6 +1129,7 @@ pub(super) fn publish_unverified_legacy_mrf_events(
     if outcome.execution != HealExecutionOutcome::Completed {
         return;
     }
+    let mut published = false;
     for target in targets {
         if let Some(event) = outcome
             .objects
@@ -1086,7 +1137,11 @@ pub(super) fn publish_unverified_legacy_mrf_events(
             .find_map(|object| unverified_legacy_mrf_event_for_target(target, object))
         {
             rustfs_common::mrf_channel::note_mrf_unverified_legacy(event);
+            published = true;
         }
+    }
+    if published {
+        crate::heal::mrf_queue::notify_mrf_durable_discharge();
     }
 }
 
