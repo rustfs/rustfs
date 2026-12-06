@@ -466,17 +466,26 @@ pub(in crate::set_disk) fn bounded_metadata_fanout_order(
     object: &str,
     total_disks: usize,
     default_parity_count: usize,
-) -> Vec<usize> {
+) -> smallvec::SmallVec<[usize; MAX_ERASURE_SET_DRIVE_COUNT]> {
+    let mut order = smallvec::SmallVec::with_capacity(total_disks);
     if default_parity_count == 0 || default_parity_count >= total_disks {
-        return (0..total_disks).collect();
+        order.extend(0..total_disks);
+        return order;
     }
 
     let data_blocks = total_disks - default_parity_count;
-    let start = FileInfo::distribution_start(bucket, object, total_disks);
-    let offset = (start + 1) % total_disks;
-    let mut order = Vec::with_capacity(total_disks);
-    order.extend((0..data_blocks).map(|i| (total_disks + i - offset) % total_disks));
-    order.extend((0..total_disks).filter(|&disk_index| (start + disk_index + 1) % total_disks >= data_blocks));
+    let offset = (FileInfo::distribution_start(bucket, object, total_disks) + 1) % total_disks;
+    let data_start = (total_disks - offset) % total_disks;
+    let data_end = data_start + data_blocks;
+    // The data slots follow logical block order across the wrap.
+    order.extend(data_start..data_end.min(total_disks));
+    order.extend(0..data_end.saturating_sub(total_disks));
+
+    // Parity slots follow physical disk order, so emit any wrapped slots first.
+    let parity_start = data_end % total_disks;
+    let parity_end = parity_start + default_parity_count;
+    order.extend(0..parity_end.saturating_sub(total_disks));
+    order.extend(parity_start..parity_end.min(total_disks));
     order
 }
 
@@ -1312,7 +1321,7 @@ impl SetDisks {
         let fanout_order = if bounded_fanout {
             bounded_metadata_fanout_order(bucket.as_ref(), object.as_ref(), disks.len(), default_parity_count)
         } else {
-            Vec::new()
+            smallvec::SmallVec::new()
         };
         let mut next_fanout_index = 0usize;
         let mut scheduled_count = 0usize;
