@@ -27,8 +27,8 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = 0a6751e070675e328abf36cb15afa76a7cdb62af
-          test "$(git rev-parse HEAD^^)" = 19e2fcf7f00e074f4f3638f0e477d026cde8c04d
+          test "$(git rev-parse HEAD^)" = 1a696996c3597298fa25c1f2a104d35e90504062
+          test "$(git rev-parse HEAD^^)" = 0a6751e070675e328abf36cb15afa76a7cdb62af
       - name: Setup Rust environment
         uses: ./.github/actions/setup
         with:
@@ -38,18 +38,19 @@ jobs:
           install-build-packaging-tools: 'false'
       - name: Build exact-source test binary
         run: python3 scripts/e2e_binary.py build --bins --features e2e-test-hooks
-      - name: Run both isolated replay cases
+      - name: Run the isolated replay cases
         env:
           RUSTFS_E2E_LOG_DIR: ${{ runner.temp }}/mrf-version-evidence
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/replay-results"
           status=0
-          for mode in plain encrypted; do
-            test=matrix_mint_own_version_ids_redrive_does_not_duplicate
-            if [[ "$mode" == encrypted ]]; then
-              test=matrix_mint_own_version_ids_encrypted_redrive_does_not_duplicate
-            fi
+          for mode in plain encrypted missing-origin; do
+            case "$mode" in
+              plain) test=matrix_mint_own_version_ids_redrive_does_not_duplicate ;;
+              encrypted) test=matrix_mint_own_version_ids_encrypted_redrive_does_not_duplicate ;;
+              missing-origin) test=matrix_mint_own_version_ids_redrive_without_origin_marker_does_not_duplicate ;;
+            esac
             export RUSTFS_E2E_REPLAY_TRACE="$RUNNER_TEMP/replay-results/$mode-requests.json"
             rc=0
             python3 scripts/e2e_binary.py run --features e2e-test-hooks -- cargo nextest run --locked \

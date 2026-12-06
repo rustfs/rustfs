@@ -328,9 +328,15 @@ async fn matrix_mint_own_version_ids_encrypted_redrive_does_not_duplicate() -> T
     run_redrive_does_not_duplicate(RedriveObjects::SseKmsOnEtagComputingTarget).await
 }
 
+#[tokio::test]
+async fn matrix_mint_own_version_ids_redrive_without_origin_marker_does_not_duplicate() -> TestResult {
+    run_redrive_does_not_duplicate(RedriveObjects::PlaintextWithoutOriginMarker).await
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RedriveObjects {
     Plaintext,
+    PlaintextWithoutOriginMarker,
     SseKmsOnEtagComputingTarget,
 }
 
@@ -343,6 +349,10 @@ async fn run_redrive_does_not_duplicate(objects: RedriveObjects) -> TestResult {
     target.create_bucket_with_object_lock(target_bucket.clone());
     target.assign_own_version_ids(true);
     target.ignore_source_etags(encrypted);
+    let drops_origin_marker = objects == RedriveObjects::PlaintextWithoutOriginMarker;
+    if drops_origin_marker {
+        target.drop_replica_source_version_marker();
+    }
 
     let mut env_vars = replication_fast_env();
     env_vars.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
@@ -434,7 +444,10 @@ async fn run_redrive_does_not_duplicate(objects: RedriveObjects) -> TestResult {
             .into());
         }
     }
-    verify_uncommitted_write_preserves_target_version(&source_client, source_bucket, &target, &target_bucket, encrypted).await?;
+    if !drops_origin_marker {
+        verify_uncommitted_write_preserves_target_version(&source_client, source_bucket, &target, &target_bucket, encrypted)
+            .await?;
+    }
 
     // Shape 1: the target already holds an independent version with the
     // same bytes. It then stores the replica but drops the PUT response.
@@ -446,6 +459,37 @@ async fn run_redrive_does_not_duplicate(objects: RedriveObjects) -> TestResult {
     let healed_version = healed.version_id().ok_or("source PUT returned no version id")?.to_string();
     if !encrypted {
         assert_eq!(healed.e_tag().map(|etag| etag.trim_matches('"')), Some(seed_etag.as_str()));
+    }
+    if drops_origin_marker {
+        let replay = wait_until("repeated reconciliation of a target that discards provenance", || async {
+            let requests = target.requests();
+            let uploads = requests.iter().filter(|request| {
+                request.operation == FakeTargetOperation::PutObject && request.key.as_deref() == Some(heal_key)
+            });
+            let lookups = requests.iter().filter(|request| {
+                request.operation == FakeTargetOperation::ListObjectVersions && request.prefix.as_deref() == Some(heal_key)
+            });
+            Ok(uploads.count() > 1 || lookups.count() > 1)
+        })
+        .await;
+        record_replay_trace(&target, &target_bucket, heal_key)?;
+        replay?;
+        let versions = target.stored_versions(&target_bucket, heal_key);
+        let upload_count = target
+            .requests()
+            .iter()
+            .filter(|request| request.operation == FakeTargetOperation::PutObject && request.key.as_deref() == Some(heal_key))
+            .count();
+        assert_eq!(upload_count, 1, "a lost response with no provenance must not issue a second PUT");
+        assert_eq!(versions.len(), 2, "retain the independent version and the original replica");
+        assert!(versions.contains(&(seed_version, false)));
+        let head = source_client.head_object().bucket(source_bucket).key(heal_key).send().await?;
+        assert!(
+            !head.replication_status().is_some_and(|status| status.as_str() == "COMPLETED"),
+            "an ambiguous target version must not be reported as confirmed"
+        );
+        target.shutdown().await;
+        return Ok(());
     }
     wait_for_replication_status_and_version_count(&source_client, source_bucket, &target, &target_bucket, heal_key, 2).await?;
     let target_requests = target.requests();
