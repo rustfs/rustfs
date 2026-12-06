@@ -6250,7 +6250,6 @@ impl SetDisks {
                 return Err(DiskError::Unexpected);
             }
         };
-        let mut file_infos = Arc::try_unwrap(file_infos).unwrap_or_else(|file_infos| file_infos.as_ref().clone());
         if rustfs_io_metrics::put_stage_metrics_enabled() {
             let mut fanout_success = 0;
             let mut fanout_error = 0;
@@ -6400,7 +6399,7 @@ impl SetDisks {
             } else {
                 rollback_failed_rename(
                     disks,
-                    file_infos,
+                    Arc::unwrap_or_clone(file_infos),
                     &errs,
                     &dispatch_states,
                     &data_dirs,
@@ -6503,7 +6502,12 @@ impl SetDisks {
         }
         let online_disks = Self::reuse_completed_rename_disks(disk_snapshot, &errs);
         let committed_slot = online_disks.iter().position(Option::is_some).ok_or(DiskError::Unexpected)?;
-        let mut committed_file_info = std::mem::take(&mut file_infos[committed_slot]);
+        let mut committed_file_info = match Arc::try_unwrap(file_infos) {
+            Ok(mut file_infos) => file_infos.get_mut(committed_slot).map(std::mem::take),
+            // The detached tail can still hold the input snapshot.
+            Err(file_infos) => file_infos.get(committed_slot).cloned(),
+        }
+        .ok_or(DiskError::Unexpected)?;
         if protected_multipart {
             crate::disk::multipart_source::strip_transport_condition(&mut committed_file_info.metadata);
         }
@@ -14238,6 +14242,51 @@ mod tests {
                 .expect("quorum metadata survives reopening");
             assert_eq!(stored.metadata.get("etag").map(String::as_str), Some("bounded-connect-etag"));
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(capacity_dirty_scope)]
+    async fn rename_data_detached_tail_returns_committed_slot_metadata() {
+        const DISKS: usize = 4;
+        let bucket = "rename-detached-metadata-bucket";
+        let object = "rename-detached-metadata-object";
+        let (dirs, disks) = call_counter_local_disks(bucket, DISKS).await;
+        prepare_rename_source_dirs(&dirs, &disks, "source").await;
+        let file_infos = rename_commit_fileinfos(object, DISKS, "detached-etag");
+        let expected = file_infos[1].clone();
+        let tracker = rename_fanout_barrier::observe_tasks(object);
+        let tail = rename_fanout_barrier::arm(object, 0, rename_fanout_barrier::PHASE_RENAME);
+        let rename = SetDisks::rename_data_owned_with_fence(
+            &disks,
+            (RUSTFS_META_TMP_BUCKET, "source"),
+            file_infos,
+            (bucket, object),
+            false,
+            RenameDataFenceOptions::new(3, None),
+        );
+        let (commit, ()) = tokio::time::timeout(BARRIER_PAUSE_GUARD, async { tokio::join!(rename, tail.wait_until_paused()) })
+            .await
+            .expect("the three committed disks must finish while the tail is parked");
+        let commit = commit.expect("three durable renames reach write quorum");
+        assert!(tail.is_paused());
+        assert!(commit.online_disks[0].is_none());
+        assert_eq!(commit.committed_file_info, expected);
+        assert_eq!(commit.convergence, RenameConvergence::PartialCommit);
+
+        tail.release();
+        tokio::time::timeout(BARRIER_PAUSE_GUARD, async {
+            while tracker.running() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the detached tail must drain");
+        let reopened = reopen_local_disk(&dirs[0]).await;
+        let stored = reopened
+            .read_version("", bucket, object, "", &ReadOptions::default())
+            .await
+            .expect("the detached tail retains the metadata it needs to publish");
+        assert_eq!(stored.metadata.get("etag").map(String::as_str), Some("detached-etag"));
     }
 
     #[tokio::test]
