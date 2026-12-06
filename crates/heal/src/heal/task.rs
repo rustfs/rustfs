@@ -167,6 +167,35 @@ impl HealType {
         }
     }
 
+    /// The bucket, object and version a failure belongs to.
+    ///
+    /// Aggregate tasks are not tied to one key; they report empty bucket and
+    /// object fields and no version so scheduler failure events keep a stable
+    /// shape for every heal type.
+    pub(crate) fn failure_identity(&self) -> (&str, &str, Option<&str>) {
+        match self {
+            Self::Object {
+                bucket,
+                object,
+                version_id,
+            }
+            | Self::ECDecode {
+                bucket,
+                object,
+                version_id,
+            } => (bucket, object, version_id.as_deref()),
+            Self::Metadata { bucket, object } => (bucket, object, None),
+            Self::DeleteMarkerPurge {
+                bucket,
+                object,
+                version_id,
+                ..
+            } => (bucket, object, Some(version_id)),
+            Self::Bucket { bucket } | Self::Prefix { bucket, .. } => (bucket, "", None),
+            Self::ErasureSet { .. } | Self::Cluster => ("", "", None),
+        }
+    }
+
     /// Task kinds enqueued at per-object granularity (MRF, autoheal, scanner,
     /// read-repair loops; the MRF loop queues Object/ECDecode/Metadata
     /// tasks). Their lifecycle and admission logs stay at `debug!`

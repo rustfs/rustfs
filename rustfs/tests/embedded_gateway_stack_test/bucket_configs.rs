@@ -851,6 +851,23 @@ async fn public_access_block_configuration(server: RustFSServer, checks_expected
         404,
         "delete missing bucket",
     );
+    let initial_error = reader
+        .get_public_access_block()
+        .bucket(GRANTED)
+        .send()
+        .await
+        .expect_err("never configured");
+    assert_eq!(
+        initial_error.message(),
+        Some("Public access block configuration does not exist"),
+        "never configured"
+    );
+    assert_read_error(
+        outcome(Err::<(), _>(initial_error)),
+        "NoSuchPublicAccessBlockConfiguration",
+        404,
+        "never configured",
+    );
 
     assert_eq!(
         put_public_access_block(&writer, GRANTED).await,
@@ -895,7 +912,7 @@ async fn public_access_block_configuration(server: RustFSServer, checks_expected
             .await
             .expect_err(attempt);
         assert_eq!(error.message(), Some("Public access block configuration does not exist"), "{attempt}");
-        assert_read_error(outcome(Err::<(), _>(error)), "NoSuchPublicAccessBlockConfiguration", 500, attempt);
+        assert_read_error(outcome(Err::<(), _>(error)), "NoSuchPublicAccessBlockConfiguration", 404, attempt);
     }
 
     assert_eq!(put_public_access_block(&root, RESERVED).await, Ok(()));

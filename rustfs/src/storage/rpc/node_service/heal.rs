@@ -433,6 +433,8 @@ struct ReplacementRecoveryRecordWire {
     set_disk_id: Option<String>,
     target_slots: Vec<String>,
     reason: Option<String>,
+    #[serde(default)]
+    successor_task_id: Option<String>,
     verified_at: Option<u64>,
 }
 
@@ -445,6 +447,7 @@ impl From<ReplacementRecoveryRecordWire> for rustfs_heal::ReplacementRecoveryRec
             set_disk_id: record.set_disk_id,
             target_slots: record.target_slots,
             reason: record.reason,
+            successor_task_id: record.successor_task_id,
             verified_at: record.verified_at,
         }
     }
@@ -864,15 +867,28 @@ mod tests {
     #[test]
     fn node_replacement_recovery_status_round_trip_is_versioned() {
         let snapshot = NodeReplacementRecoveryStatusSnapshot::new(ReplacementRecoverySnapshot {
-            records: vec![ReplacementRecoveryRecord {
-                task_id: "11111111-1111-4111-8111-111111111111".to_string(),
-                state: ReplacementRecoveryState::Completed,
-                generation: Some("11111111-1111-4111-8111-111111111111".to_string()),
-                set_disk_id: Some("pool_0_set_0".to_string()),
-                target_slots: vec!["http://node-a:9000/mnt/disk1".to_string()],
-                reason: None,
-                verified_at: Some(42),
-            }],
+            records: vec![
+                ReplacementRecoveryRecord {
+                    task_id: "11111111-1111-4111-8111-111111111111".to_string(),
+                    state: ReplacementRecoveryState::Completed,
+                    generation: Some("11111111-1111-4111-8111-111111111111".to_string()),
+                    set_disk_id: Some("pool_0_set_0".to_string()),
+                    target_slots: vec!["http://node-a:9000/mnt/disk1".to_string()],
+                    reason: None,
+                    successor_task_id: None,
+                    verified_at: Some(42),
+                },
+                ReplacementRecoveryRecord {
+                    task_id: "22222222-2222-4222-8222-222222222222".to_string(),
+                    state: ReplacementRecoveryState::Transferred,
+                    generation: Some("22222222-2222-4222-8222-222222222222".to_string()),
+                    set_disk_id: Some("pool_0_set_0".to_string()),
+                    target_slots: vec!["http://node-a:9000/mnt/disk1".to_string()],
+                    reason: Some("replacement responsibility transferred".to_string()),
+                    successor_task_id: Some("33333333-3333-4333-8333-333333333333".to_string()),
+                    verified_at: None,
+                },
+            ],
             definitive: true,
             reason: None,
         });
