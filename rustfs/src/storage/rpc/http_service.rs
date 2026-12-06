@@ -2090,10 +2090,7 @@ where
                     }
                     return Err((stage, primary));
                 }
-                return Err((
-                    stage,
-                    Box::new(io::Error::other(format!("{primary}; staging cleanup failed: {cleanup}"))) as BoxError,
-                ));
+                return Err((stage, Box::new(PutFileStagingCleanupError { primary, cleanup }) as BoxError));
             }
             Err((stage, primary))
         }
@@ -2268,6 +2265,24 @@ enum PutFileBodyError {
     Short { expected: i64, received: u64 },
     #[error("put_file auth trailer is incomplete")]
     IncompleteAuthTrailer,
+}
+
+#[derive(Debug)]
+struct PutFileStagingCleanupError {
+    primary: BoxError,
+    cleanup: BoxError,
+}
+
+impl std::fmt::Display for PutFileStagingCleanupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}; staging cleanup failed: {}", self.primary, self.cleanup)
+    }
+}
+
+impl std::error::Error for PutFileStagingCleanupError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.primary.as_ref())
+    }
 }
 
 fn incomplete_put_file_body(expected: i64, received: u64) -> io::Error {
@@ -5023,5 +5038,40 @@ mod tests {
         assert!(super::parse_stream_response_auth(Some(STREAM_RESPONSE_AUTH_V1), None, false).is_err());
         assert!(super::parse_stream_response_auth(Some(STREAM_RESPONSE_AUTH_V1), Some(uuid::Uuid::nil()), false).is_err());
         assert!(super::parse_stream_response_auth(Some("framed-v99"), Some(read_nonce), false).is_err());
+    }
+
+    #[test]
+    fn put_file_staging_cleanup_error_preserves_primary_status_classification() {
+        let faulty = super::PutFileStagingCleanupError {
+            primary: Box::new(DiskError::FaultyDisk) as super::BoxError,
+            cleanup: Box::new(DiskError::FileNotFound) as super::BoxError,
+        };
+        assert_eq!(super::classify_put_file_stage_status(&faulty), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(faulty.to_string().contains("staging cleanup failed:"));
+        assert!(std::error::Error::source(&faulty).is_some());
+
+        let timeout = super::PutFileStagingCleanupError {
+            primary: Box::new(DiskError::Timeout) as super::BoxError,
+            cleanup: Box::new(std::io::Error::other("cleanup failed")) as super::BoxError,
+        };
+        assert_eq!(super::classify_put_file_stage_status(&timeout), StatusCode::SERVICE_UNAVAILABLE);
+
+        let short_body = super::PutFileStagingCleanupError {
+            primary: Box::new(super::incomplete_put_file_body(128, 32)) as super::BoxError,
+            cleanup: Box::new(DiskError::FileNotFound) as super::BoxError,
+        };
+        assert_eq!(super::classify_put_file_stage_status(&short_body), StatusCode::BAD_REQUEST);
+
+        let incomplete_trailer = super::PutFileStagingCleanupError {
+            primary: Box::new(super::PutFileBodyError::IncompleteAuthTrailer) as super::BoxError,
+            cleanup: Box::new(DiskError::FileNotFound) as super::BoxError,
+        };
+        assert_eq!(super::classify_put_file_stage_status(&incomplete_trailer), StatusCode::BAD_REQUEST);
+
+        let internal = super::PutFileStagingCleanupError {
+            primary: Box::new(std::io::Error::other("unexpected primary failure")) as super::BoxError,
+            cleanup: Box::new(DiskError::FileNotFound) as super::BoxError,
+        };
+        assert_eq!(super::classify_put_file_stage_status(&internal), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

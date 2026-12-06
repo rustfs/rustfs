@@ -96,8 +96,8 @@ fn preflight_startup_rpc_secret_with(
     }
 }
 
-const LOCAL_DECOMMISSION_RESUME_RETRY_DELAY: Duration = Duration::from_secs(30);
-const LOCAL_DECOMMISSION_WATCHDOG_INTERVAL: Duration = Duration::from_secs(30);
+const LOCAL_DECOMMISSION_RESUME_RETRY_DELAY: Duration = Duration::from_secs(5);
+const LOCAL_DECOMMISSION_WATCHDOG_INTERVAL: Duration = Duration::from_secs(5);
 const LOCAL_DECOMMISSION_WATCHDOG_MAX_RETRY_DELAY: Duration = Duration::from_secs(60 * 5);
 const REBALANCE_INITIAL_RESUME_DELAY: Duration = Duration::from_secs(10);
 const REBALANCE_RESUME_RETRY_DELAY: Duration = Duration::from_secs(10);
@@ -129,7 +129,7 @@ async fn wait_for_local_decommission_resume_delay(rx: &CancellationToken, delay:
 }
 
 fn local_decommission_watchdog_retry_delay(consecutive_failures: u32) -> Duration {
-    let exponent = consecutive_failures.saturating_sub(1).min(4);
+    let exponent = consecutive_failures.saturating_sub(1).min(6);
     LOCAL_DECOMMISSION_RESUME_RETRY_DELAY
         .saturating_mul(1_u32 << exponent)
         .min(LOCAL_DECOMMISSION_WATCHDOG_MAX_RETRY_DELAY)
@@ -387,11 +387,17 @@ async fn reconcile_local_decommission_after_init(store: &Arc<ECStore>, rx: Cance
     if store.has_active_local_decommission_worker().await {
         return Ok(());
     }
-    store.refresh_pool_status_meta().await?;
-    let resume_required = pool_meta_has_active_decommission(&*store.pool_meta.read().await);
-    if resume_required {
-        crate::core::pools::acquire_pool_activation_fleet_proof(&store.ctx).await?;
+    let (pool_meta, published) = store.try_refresh_pool_status_meta().await?;
+    let resume_required = pool_meta_has_active_decommission(&pool_meta);
+    if !resume_required {
+        return Ok(());
     }
+    if !published && !pool_meta_has_active_decommission(&*store.pool_meta.read().await) {
+        return Err(Error::other(
+            "decommission worker recovery deferred while data movement operation gate is busy",
+        ));
+    }
+    crate::core::pools::acquire_pool_activation_fleet_proof(&store.ctx).await?;
     store.spawn_missing_local_decommission_routines_with_token(rx).await
 }
 
@@ -481,10 +487,101 @@ async fn resume_rebalance_after_init(store: Arc<ECStore>, rx: CancellationToken)
     }
 }
 
+fn validate_uniform_pool_stripe_and_parity_raw(pools: &[(&str, usize)], config: &storageclass::Config) -> Result<()> {
+    let Some(&(first_cmd_line, expected_width)) = pools.first() else {
+        return Err(Error::other("storage topology requires at least one pool"));
+    };
+    let expected_standard = config
+        .parity_for_pool(storageclass::STANDARD, 0, expected_width)
+        .unwrap_or_else(|| storageclass::default_parity_count(expected_width));
+    let expected_rrs = config
+        .parity_for_pool(storageclass::RRS, 0, expected_width)
+        .unwrap_or(if expected_width == 1 {
+            0
+        } else {
+            storageclass::DEFAULT_RRS_PARITY
+        });
+
+    for (pool_idx, &(cmd_line, drives_per_set)) in pools.iter().enumerate().skip(1) {
+        if drives_per_set != expected_width {
+            return Err(Error::InvalidArgument(
+                "pool".to_owned(),
+                "topology".to_owned(),
+                format!(
+                    "erasure stripe width mismatch across storage pools: pool {pool_idx} (`{cmd_line}`) has {drives_per_set} drive(s) per erasure set, expected {expected_width} matching pool 0 (`{first_cmd_line}`)"
+                ),
+            ));
+        }
+        let standard = config
+            .parity_for_pool(storageclass::STANDARD, pool_idx, drives_per_set)
+            .unwrap_or_else(|| storageclass::default_parity_count(drives_per_set));
+        if standard != expected_standard {
+            return Err(Error::InvalidArgument(
+                "pool".to_owned(),
+                "topology".to_owned(),
+                format!(
+                    "storage class parity mismatch across storage pools: pool {pool_idx} (`{cmd_line}`) resolves STANDARD EC:{standard}, expected EC:{expected_standard} matching pool 0"
+                ),
+            ));
+        }
+        let rrs = config
+            .parity_for_pool(storageclass::RRS, pool_idx, drives_per_set)
+            .unwrap_or(if drives_per_set == 1 {
+                0
+            } else {
+                storageclass::DEFAULT_RRS_PARITY
+            });
+        if rrs != expected_rrs {
+            return Err(Error::InvalidArgument(
+                "pool".to_owned(),
+                "topology".to_owned(),
+                format!(
+                    "storage class parity mismatch across storage pools: pool {pool_idx} (`{cmd_line}`) resolves RRS EC:{rrs}, expected EC:{expected_rrs} matching pool 0"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_uniform_pool_stripe_and_parity(endpoint_pools: &EndpointServerPools, config: &storageclass::Config) -> Result<()> {
+    let raw: Vec<(&str, usize)> = endpoint_pools
+        .as_ref()
+        .iter()
+        .map(|pool| (pool.cmd_line.as_str(), pool.drives_per_set))
+        .collect();
+    validate_uniform_pool_stripe_and_parity_raw(&raw, config)
+}
+
 impl ECStore {
     /// Shutdown token owned by this store instance.
     pub fn background_cancel_token(&self) -> Option<CancellationToken> {
         self.ctx.background_cancel_token()
+    }
+
+    /// Validate pool stripe-width uniformity and process storage-class overrides
+    /// directly from raw volume specifications BEFORE remote peer DNS resolution.
+    ///
+    /// Rejecting invalid mixed-width or out-of-range parity configurations before
+    /// DNS lookup prevents surviving nodes from blocking on startup DNS retries
+    /// when peers have already exited on the same invalid topology.
+    pub fn validate_startup_storage_class_for_volumes(volumes: &[String]) -> Result<()> {
+        let layouts = crate::layout::disks_layout::DisksLayout::from_volumes(volumes).map_err(Error::other)?;
+        if layouts.legacy {
+            return Ok(());
+        }
+        let raw_pools: Vec<(&str, usize)> = layouts
+            .pools
+            .iter()
+            .map(|pool| (pool.cmd_line(), pool.iter().next().map_or(0, Vec::len)))
+            .collect();
+        let drive_counts: Vec<usize> = raw_pools.iter().map(|&(_, width)| width).collect();
+        let merged = runtime_sources::server_config()
+            .and_then(|cfg| cfg.get_value(crate::config::com::STORAGE_CLASS_SUB_SYS, rustfs_config::DEFAULT_DELIMITER))
+            .unwrap_or_default();
+        let config = storageclass::lookup_config_for_pools(&merged, &drive_counts)?;
+        validate_uniform_pool_stripe_and_parity_raw(&raw_pools, &config)?;
+        Ok(())
     }
 
     /// Validate topology and process storage-class overrides before any disk is opened.
@@ -507,7 +604,9 @@ impl ECStore {
                 merged.insert(kv.key.clone(), kv.value.clone());
             }
         }
-        storageclass::lookup_config_for_pools(&merged, &drive_counts)
+        let config = storageclass::lookup_config_for_pools(&merged, &drive_counts)?;
+        validate_uniform_pool_stripe_and_parity(endpoint_pools, &config)?;
+        Ok(config)
     }
 
     /// Validate storage-class parity settings against `endpoint_pools`, applying
@@ -516,12 +615,12 @@ impl ECStore {
         endpoint_pools: &EndpointServerPools,
         standard_override: Option<&str>,
         rrs_override: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<storageclass::Config> {
         let drive_counts = startup_pool_drive_counts(endpoint_pools);
         let merged = runtime_sources::server_config()
             .and_then(|cfg| cfg.get_value(crate::config::com::STORAGE_CLASS_SUB_SYS, rustfs_config::DEFAULT_DELIMITER))
             .unwrap_or_default();
-        storageclass::lookup_config_for_pools_with_overrides(
+        let config = storageclass::lookup_config_for_pools_with_overrides(
             &merged,
             &drive_counts,
             standard_override
@@ -529,8 +628,9 @@ impl ECStore {
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned),
             rrs_override.map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned),
-        )
-        .map(|_| ())
+        )?;
+        validate_uniform_pool_stripe_and_parity(endpoint_pools, &config)?;
+        Ok(config)
     }
 
     /// Whether this `ECStore` generation has been superseded by a newer live
@@ -594,6 +694,7 @@ impl ECStore {
         init_encode_queue_budget().await;
 
         let mut deployment_id = None;
+        let mut expected_on_disk_stripe_width: Option<usize> = None;
         let mut pool_meta_bootstrap_authorities = Vec::new();
 
         // let (endpoint_pools, _) = EndpointServerPools::create_server_endpoints(address.as_str(), &layouts)?;
@@ -722,6 +823,20 @@ impl ECStore {
             // `None` when it merely read a format another node created.
             pool_meta_bootstrap_authorities.push(loaded_format.pool_meta_bootstrap_authority);
             let fm = loaded_format.format;
+            let on_disk_stripe_width = fm.erasure.sets.first().map_or(0, Vec::len);
+            if let Some(expected_width) = expected_on_disk_stripe_width {
+                if on_disk_stripe_width != expected_width {
+                    return Err(Error::InvalidArgument(
+                        "pool".to_owned(),
+                        "topology".to_owned(),
+                        format!(
+                            "store init failed: erasure stripe width mismatch across pools (pool {i} on-disk format has {on_disk_stripe_width} drives/set, expected {expected_width} matching pool 0)"
+                        ),
+                    ));
+                }
+            } else {
+                expected_on_disk_stripe_width = Some(on_disk_stripe_width);
+            }
 
             // Format loading succeeded, enable health monitoring on all disks
             for disk in disks.iter().flatten() {
@@ -3397,6 +3512,73 @@ mod tests {
         worker_rx.cancel();
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_local_decommission_reconcile_does_not_starve_movement_gate_readers() {
+        let (_temp_dirs, store, _other_store) = crate::services::rebalance::test_two_pool_stores(None).await;
+        crate::services::rebalance::promote_test_pool_meta_to_v2(&store).await;
+        let worker_rx = CancellationToken::new();
+
+        // Simulate a held scanner publication lease read guard on `data_movement_operation_gate`.
+        let lease_guard = store.ctx.data_movement_operation_gate().read_owned().await;
+
+        // With no active decommission, the periodic watchdog tick must complete immediately
+        // without queueing a blocking writer on the fair RwLock.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            super::reconcile_local_decommission_after_init(&store, worker_rx.clone()),
+        )
+        .await
+        .expect("reconcile must not block behind a held scanner publication lease")
+        .expect("idle reconcile should succeed while movement gate is read-locked");
+
+        // Concurrent readers (such as DeleteBucket usage cleanup or ScannerActivity) must NOT
+        // be starved behind a queued writer.
+        let _concurrent_reader =
+            tokio::time::timeout(Duration::from_secs(1), store.ctx.data_movement_operation_gate().read_owned())
+                .await
+                .expect("movement gate readers must remain unblocked after watchdog reconcile");
+
+        // Persist an active decommission on disk without updating in-memory `store.pool_meta`
+        // while `lease_guard` is still held: reconcile must defer cleanly rather than deadlock.
+        let mut persisted = store.pool_meta.read().await.clone();
+        persisted.pools[0].last_update += time::Duration::minutes(1);
+        persisted.pools[0].decommission = Some(crate::core::pools::PoolDecommissionInfo {
+            start_time: Some(time::OffsetDateTime::now_utc()),
+            ..Default::default()
+        });
+        persisted
+            .save(store.pools.clone())
+            .await
+            .expect("persist active decommission metadata");
+
+        let deferred_err = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::reconcile_local_decommission_after_init(&store, worker_rx.clone()),
+        )
+        .await
+        .expect("reconcile with persisted decommission must defer instead of hanging on busy gate")
+        .expect_err("reconcile must return retryable deferral when gate is busy and state is unpublished");
+        assert!(
+            deferred_err.to_string().contains("movement operation gate is busy"),
+            "unexpected deferral error: {deferred_err}"
+        );
+
+        drop(_concurrent_reader);
+        drop(lease_guard);
+
+        // Once the lease clears, reconcile publishes the persisted decommission and spawns the worker.
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            super::reconcile_local_decommission_after_init(&store, worker_rx.clone()),
+        )
+        .await
+        .expect("reconcile should publish once movement gate is free")
+        .expect("reconcile should admit the persisted local decommission worker");
+        assert!(store.has_active_local_decommission_worker().await);
+        worker_rx.cancel();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn test_local_decommission_watchdog_retries_general_failures_until_cancelled() {
         let rx = CancellationToken::new();
@@ -3951,9 +4133,13 @@ mod tests {
                     .expect("explicit standard parity must resolve the runtime candidate");
                 assert_eq!(runtime.parities_for_sc(crate::config::storageclass::STANDARD), Some(vec![1, 1]));
 
-                let defaults = super::resolve_startup_pool_defaults(&endpoint_pools_with_drive_counts(&[6, 4]))
-                    .expect("explicit standard parity must validate for every pool");
-                assert_eq!(defaults, vec![3, 2]);
+                let defaults = super::resolve_startup_pool_defaults(&endpoint_pools_with_drive_counts(&[6, 6]))
+                    .expect("explicit standard parity must validate for uniform pools without changing metadata fallback");
+                assert_eq!(defaults, vec![3, 3]);
+
+                let mismatch = super::resolve_startup_pool_defaults(&endpoint_pools_with_drive_counts(&[6, 4]))
+                    .expect_err("mixed-width multi-pool startup must be rejected under uniform W/M contract");
+                assert!(mismatch.to_string().contains("erasure stripe width mismatch"));
             },
         );
     }
@@ -4794,8 +4980,7 @@ mod tests {
                     drop(store);
                     drop(ctx);
                     (ctx, store, shutdown) =
-                        without_storage_class_env(build_isolated_test_store(temp_dir.path(), "tier-overwrite-restart", &[4]))
-                            .await;
+                        without_storage_class_env(build_isolated_test_store(temp_dir.path(), "tier-overwrite", &[4])).await;
                     crate::bucket::metadata_sys::init_bucket_metadata_sys(Arc::clone(&store), Vec::new()).await;
                     {
                         let manager = ctx.tier_config_mgr();
@@ -8394,7 +8579,7 @@ mod tests {
                     let (_ctx, store, shutdown) = Box::pin(without_storage_class_env(build_isolated_test_store(
                         temp_dir.path(),
                         "decommission-inline-listing",
-                        &[3, 9],
+                        &[4, 4],
                     )))
                     .await;
                     let _shutdown_guard = shutdown.drop_guard();
@@ -8415,7 +8600,7 @@ mod tests {
                             (OPTIMIZE_ENV, None),
                             (INLINE_BLOCK_ENV, Some("0")),
                         ],
-                        || lookup_config_for_pools(&KVS::new(), &[3, 9]),
+                        || lookup_config_for_pools(&KVS::new(), &[4, 4]),
                     )
                     .expect("external storage policy");
                     for set in &store.pools[1].disk_set {
@@ -15714,12 +15899,9 @@ mod tests {
         drop(store);
         drop(ctx);
 
-        let (_restarted_ctx, restarted_store, restarted_shutdown) = without_storage_class_env(build_isolated_test_store(
-            temp_dir.path(),
-            "bounded-detached-dispatch-rollback-restart",
-            &[4],
-        ))
-        .await;
+        let (_restarted_ctx, restarted_store, restarted_shutdown) =
+            without_storage_class_env(build_isolated_test_store(temp_dir.path(), "bounded-detached-dispatch-rollback", &[4]))
+                .await;
         crate::bucket::metadata_sys::init_bucket_metadata_sys(restarted_store.clone(), Vec::new()).await;
         assert!(!restarted_shutdown.is_cancelled(), "the restarted store needs a fresh shutdown token");
         tokio::time::timeout(Duration::from_secs(30), async {
@@ -15835,12 +16017,9 @@ mod tests {
         drop(store);
         drop(ctx);
 
-        let (_restarted_ctx, restarted_store, restarted_shutdown) = without_storage_class_env(build_isolated_test_store(
-            temp_dir.path(),
-            "dispatch-validation-read-shutdown-restart",
-            &[4],
-        ))
-        .await;
+        let (_restarted_ctx, restarted_store, restarted_shutdown) =
+            without_storage_class_env(build_isolated_test_store(temp_dir.path(), "dispatch-validation-read-shutdown", &[4]))
+                .await;
         crate::bucket::metadata_sys::init_bucket_metadata_sys(restarted_store.clone(), Vec::new()).await;
         drive_tier_delete_dispatch_restart_to_convergence(restarted_store.clone()).await;
         restarted_shutdown.cancel();
@@ -15949,12 +16128,9 @@ mod tests {
         drop(store);
         drop(ctx);
 
-        let (restarted_ctx, restarted_store, restarted_shutdown) = without_storage_class_env(build_isolated_test_store(
-            temp_dir.path(),
-            "dispatch-authorized-read-shutdown-restart",
-            &[4],
-        ))
-        .await;
+        let (restarted_ctx, restarted_store, restarted_shutdown) =
+            without_storage_class_env(build_isolated_test_store(temp_dir.path(), "dispatch-authorized-read-shutdown", &[4]))
+                .await;
         {
             let tier_config_mgr = restarted_ctx.tier_config_mgr();
             let mut manager = tier_config_mgr.write().await;
@@ -16171,12 +16347,8 @@ mod tests {
         drop(store);
         drop(ctx);
 
-        let (_restarted_ctx, restarted_store, restarted_shutdown) = without_storage_class_env(build_isolated_test_store(
-            temp_dir.path(),
-            "dispatch-completed-read-shutdown-restart",
-            &[4],
-        ))
-        .await;
+        let (_restarted_ctx, restarted_store, restarted_shutdown) =
+            without_storage_class_env(build_isolated_test_store(temp_dir.path(), "dispatch-completed-read-shutdown", &[4])).await;
         crate::bucket::metadata_sys::init_bucket_metadata_sys(restarted_store.clone(), Vec::new()).await;
         drive_tier_delete_dispatch_restart_to_convergence(restarted_store.clone()).await;
         restarted_shutdown.cancel();
@@ -16263,12 +16435,8 @@ mod tests {
         drop(store);
         drop(ctx);
 
-        let (_restarted_ctx, restarted_store, restarted_shutdown) = without_storage_class_env(build_isolated_test_store(
-            temp_dir.path(),
-            "dispatch-preparing-cas-shutdown-restart",
-            &[4],
-        ))
-        .await;
+        let (_restarted_ctx, restarted_store, restarted_shutdown) =
+            without_storage_class_env(build_isolated_test_store(temp_dir.path(), "dispatch-preparing-cas-shutdown", &[4])).await;
         crate::bucket::metadata_sys::init_bucket_metadata_sys(restarted_store.clone(), Vec::new()).await;
         tokio::time::timeout(Duration::from_secs(30), async {
             let mut stable_empty_observations = 0;
@@ -16392,8 +16560,7 @@ mod tests {
         drop(ctx);
 
         let (_restarted_ctx, restarted_store, restarted_shutdown) =
-            without_storage_class_env(build_isolated_test_store(temp_dir.path(), "dispatch-delete-batch-shutdown-restart", &[4]))
-                .await;
+            without_storage_class_env(build_isolated_test_store(temp_dir.path(), "dispatch-delete-batch-shutdown", &[4])).await;
         crate::bucket::metadata_sys::init_bucket_metadata_sys(restarted_store.clone(), Vec::new()).await;
         tokio::time::timeout(Duration::from_secs(30), async {
             let mut stable_empty_observations = 0;
@@ -19144,9 +19311,8 @@ mod tests {
             drop(store);
             drop(ctx);
 
-            let restarted_name = format!("chunk-crash-boundary-{case}-restart");
             let (restarted_ctx, restarted_store, restarted_shutdown) =
-                without_storage_class_env(build_isolated_test_store(temp_dir.path(), &restarted_name, &[4])).await;
+                without_storage_class_env(build_isolated_test_store(temp_dir.path(), &initial_name, &[4])).await;
             {
                 let tier_config_mgr = restarted_ctx.tier_config_mgr();
                 let mut manager = tier_config_mgr.write().await;
@@ -20917,7 +21083,7 @@ mod tests {
         drop(store);
         drop(ctx);
         let (restarted_ctx, restarted_store, restarted_shutdown) =
-            without_storage_class_env(build_isolated_test_store(temp_dir.path(), "transitioned-delete-restart-after", &[4]))
+            without_storage_class_env(build_isolated_test_store(temp_dir.path(), "transitioned-delete-restart-before", &[4]))
                 .await;
         crate::bucket::metadata_sys::init_bucket_metadata_sys(restarted_store.clone(), Vec::new()).await;
         {
@@ -21722,13 +21888,19 @@ mod tests {
     async fn new_with_instance_ctx_applies_default_parity_to_each_real_pool() {
         let temp_dir = tempfile::tempdir().expect("create multi-pool store dir");
         let (_, store, _shutdown) =
-            without_storage_class_env(build_isolated_test_store(temp_dir.path(), "pool-parity-regression", &[4, 2])).await;
+            without_storage_class_env(build_isolated_test_store(temp_dir.path(), "pool-parity-regression", &[4, 4])).await;
 
         assert_eq!(store.pools.len(), 2);
         assert_eq!(store.pools[0].default_parity_count, 2);
         assert_eq!(store.pools[0].disk_set[0].default_parity_count, 2);
-        assert_eq!(store.pools[1].default_parity_count, 1);
-        assert_eq!(store.pools[1].disk_set[0].default_parity_count, 1);
+        assert_eq!(store.pools[1].default_parity_count, 2);
+        assert_eq!(store.pools[1].disk_set[0].default_parity_count, 2);
+
+        let temp_two = tempfile::tempdir().expect("create 2-drive store dir");
+        let (_, two_drive_store, _shutdown_two) =
+            without_storage_class_env(build_isolated_test_store(temp_two.path(), "pool-parity-two", &[2])).await;
+        assert_eq!(two_drive_store.pools[0].default_parity_count, 1);
+        assert_eq!(two_drive_store.pools[0].disk_set[0].default_parity_count, 1);
     }
 
     // backlog#1052 S3: two stores in one process each initialize their own
@@ -22182,7 +22354,16 @@ mod tests {
         // data dir and a rollback backup until its cleanup pass runs.
         let mut reader = PutObjReader::from_vec(vec![7u8; 2 * 1024 * 1024]);
         store
-            .put_object(bucket, object, &mut reader, &ObjectOptions::default())
+            .put_object(
+                bucket,
+                object,
+                &mut reader,
+                &ObjectOptions {
+                    // Per-disk delete setup bypasses the object's namespace lock.
+                    write_completion: crate::object_api::WriteCompletion::TailDrained,
+                    ..Default::default()
+                },
+            )
             .await
             .expect("put detached delete fixture");
     }

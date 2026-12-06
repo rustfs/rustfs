@@ -26,6 +26,7 @@ core = [
     "dep:rustfs-security-governance",
     "dep:rustfs-signer",
     "dep:rustfs-sse",
+    "dep:rustfs-storage-api",
     "dep:rustfs-utils",
 ]
 s3-select = ["dep:rustfs-s3select-api", "dep:rustfs-s3select-query"]
@@ -37,7 +38,9 @@ http = "1.6.0"
 jiff = { version = "1.0.2", features = ["serde"] }
 libfuzzer-sys = "0.4"
 quick-xml = { version = "0.42.0", features = ["serialize", "serde-types", "encoding"] }
+rustfs-concurrency = { path = "../crates/concurrency" }
 rustfs-ecstore = { path = "../crates/ecstore", features = ["fuzzing"], optional = true }
+rustfs-heal-contracts = { path = "../crates/heal-contracts" }
 rustfs-filemeta = { path = "../crates/filemeta", optional = true }
 rustfs-kms = { path = "../crates/kms", default-features = false, features = ["fuzzing"], optional = true }
 rustfs-lifecycle = { path = "../crates/lifecycle", optional = true }
@@ -49,12 +52,13 @@ rustfs-s3select-query = { path = "../crates/s3select-query", default-features = 
 rustfs-security-governance = { path = "../crates/security-governance", optional = true }
 rustfs-signer = { path = "../crates/signer", optional = true }
 rustfs-sse = { path = "../crates/sse", default-features = false, optional = true }
+rustfs-storage-api = { path = "../crates/storage-api", optional = true }
 rustfs-utils = { path = "../crates/utils", features = ["compress", "path", "http"], optional = true }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11.1"
 time = { version = "0.3.55", features = ["macros"] }
-tokio = { version = "1.54.1", features = ["rt", "io-util", "macros"] }
+tokio = { version = "1.54.1", features = ["rt", "io-util", "macros", "time"] }
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 
 [patch.crates-io]
@@ -130,6 +134,13 @@ debug = "line-tables-only"
 [profile.release.package.rustfs-utils]
 opt-level = 3
 debug = "line-tables-only"
+
+[[bin]]
+name = "admission_permit"
+path = "fuzz_targets/admission_permit.rs"
+test = false
+doc = false
+bench = false
 
 [[bin]]
 name = "bucket_validation"
@@ -235,6 +246,68 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "fuzz_compression_stream"
+path = "fuzz_targets/fuzz_compression_stream.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_erasure_range_decode"
+path = "fuzz_targets/fuzz_erasure_range_decode.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_filemeta_version_history"
+path = "fuzz_targets/fuzz_filemeta_version_history.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_lifecycle_version_selection"
+path = "fuzz_targets/fuzz_lifecycle_version_selection.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_multipart_checksum"
+path = "fuzz_targets/fuzz_multipart_checksum.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_multipart_read_ranges"
+path = "fuzz_targets/fuzz_multipart_read_ranges.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
 [[test]]
 name = "corpus_smoke"
 required-features = ["core", "s3-select"]
+
+[[bin]]
+name = "heal_admission"
+path = "fuzz_targets/heal_admission.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "peer_ip_snapshot"
+path = "fuzz_targets/peer_ip_snapshot.rs"
+test = false
+doc = false
+bench = false

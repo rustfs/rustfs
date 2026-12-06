@@ -249,7 +249,7 @@ impl SetDisks {
         self.update_object_meta_with_opts(
             bucket,
             object,
-            fi.clone(),
+            &fi,
             &disks,
             &UpdateMetadataOpts {
                 replace_user_metadata: true,
@@ -352,7 +352,7 @@ impl SetDisks {
         self.update_object_meta_with_opts(
             bucket,
             object,
-            fi,
+            &fi,
             &disks,
             &UpdateMetadataOpts {
                 replace_user_metadata: true,
@@ -372,8 +372,7 @@ impl SetDisks {
                     self.default_write_quorum(),
                 )
                 .await;
-            self.report_old_data_dir_cleanup(bucket, object, &data_dir.to_string(), &cleanup)
-                .await;
+            self.report_old_data_dir_cleanup(bucket, object, &data_dir.to_string(), &cleanup);
         }
         Ok(())
     }

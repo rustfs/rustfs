@@ -255,6 +255,30 @@ impl QuotaChecker {
         Ok((quota, current_usage))
     }
 
+    /// Best-effort fallback for admin quota handlers when no complete scanner
+    /// snapshot has flushed yet: reads the durable accounted usage directly
+    /// from the bucket's active reservation ledger (v1 or v2 sharded).
+    pub async fn get_durable_accounted_usage(&self, bucket: &str) -> Option<u64> {
+        let (store, meta) = {
+            let sys = self.metadata_sys.read().await;
+            let store = sys.object_store_if_live()?;
+            let (meta, _) = sys.get_config(bucket).await.ok()?;
+            (store, meta)
+        };
+        if meta.quota_config_json.is_empty() {
+            return None;
+        }
+        let quota: BucketQuota = serde_json::from_slice(&meta.quota_config_json).ok()?;
+        crate::bucket::quota::reservation::read_durable_accounted_usage(
+            store,
+            bucket,
+            meta.bucket_incarnation_id,
+            meta.quota_config_updated_at,
+            &quota,
+        )
+        .await
+    }
+
     fn report_usage(bucket: &str, usage: Option<u64>) -> Option<u64> {
         if usage.is_none() {
             metrics::counter!(METRIC_QUOTA_USAGE_REPORT_UNAVAILABLE_TOTAL).increment(1);

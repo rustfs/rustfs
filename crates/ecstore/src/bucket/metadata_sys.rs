@@ -285,9 +285,21 @@ pub async fn init_bucket_metadata_sys(api: Arc<ECStore>, buckets: Vec<String>) {
 
     let sys = Arc::new(RwLock::new(sys));
 
-    instance_ctx.init_bucket_metadata_sys_with_store_cell(sys.clone(), store_cell);
+    instance_ctx.init_bucket_metadata_sys_with_store_cell(sys, store_cell);
 
     if is_dist_erasure {
+        ensure_refresh_buckets_metadata_loop_started(&instance_ctx);
+    }
+}
+
+/// Start the distributed bucket-metadata refresh loop for `instance_ctx` if it
+/// has not already been spawned. Used both at `DistErasure` boot and when a
+/// single-node deployment transitions to `DistErasure` via live hot-reload.
+pub(crate) fn ensure_refresh_buckets_metadata_loop_started(instance_ctx: &crate::runtime::instance::InstanceContext) {
+    let Some(sys) = instance_ctx.bucket_metadata_sys() else {
+        return;
+    };
+    if instance_ctx.claim_bucket_metadata_refresh_loop() {
         start_refresh_buckets_metadata_loop(sys);
     }
 }
@@ -1778,7 +1790,7 @@ pub async fn get_bucket_policy_raw(bucket: &str) -> Result<(String, OffsetDateTi
 
 #[allow(
     dead_code,
-    reason = "free-function facade over the live BucketMetadataSys::get_bucket_acl_config; no caller in this port (backlog#1823)"
+    reason = "global wrapper for BucketMetadataSys::get_bucket_acl_config (backlog#1823)"
 )]
 pub async fn get_bucket_acl_config(bucket: &str) -> Result<(String, OffsetDateTime)> {
     let bucket_meta_sys_lock = get_bucket_metadata_sys()?;
@@ -2386,7 +2398,7 @@ pub async fn get_config_from_disk(bucket: &str) -> Result<BucketMetadata> {
 
 #[allow(
     dead_code,
-    reason = "ambient-facade variant of the live created_at_in; no caller in this port (backlog#1823)"
+    reason = "global wrapper for the instance-scoped created_at_in lookup (backlog#1823)"
 )]
 pub async fn created_at(bucket: &str) -> Result<OffsetDateTime> {
     let bucket_meta_sys_lock = get_bucket_metadata_sys()?;

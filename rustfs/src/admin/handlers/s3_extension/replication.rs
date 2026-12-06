@@ -405,7 +405,7 @@ fn collect_resettable_replication_target_arns(config: &PersistedReplicationConfi
             continue;
         }
 
-        let legacy_role = replication::legacy_role_target_arn(&config.role);
+        let legacy_role = replication::effective_role_target_arn(config);
         let arn = if let Some(role) = legacy_role {
             role.to_string()
         } else {

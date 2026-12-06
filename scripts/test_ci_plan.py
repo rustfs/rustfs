@@ -46,8 +46,8 @@ class Repository:
         self.git('commit', '-qm', 'fixture')
         return self.git('rev-parse', 'HEAD')
 
-    def plan(self, head=None, event='pull_request', base=None, action='opened', proof=None):
-        return gate.select_plan(event, base or self.base, head or self.git('rev-parse', 'HEAD'), 'refs/heads/main', self.root, action, proof=proof)
+    def plan(self, head=None, event='pull_request', base=None, action='opened', proof=None, draft=False):
+        return gate.select_plan(event, base or self.base, head or self.git('rev-parse', 'HEAD'), 'refs/heads/main', self.root, action, proof=proof, draft=draft)
 
 
 class PlannerTests(unittest.TestCase):
@@ -406,8 +406,11 @@ shift 2
         script = self.repo.root / 'trusted.py'
         script.write_text(Path(gate.__file__).read_text())
         output = self.repo.root / 'outputs'
-        env = dict(os.environ, GITHUB_EVENT_NAME='pull_request', GITHUB_REF='refs/heads/main', GITHUB_SHA=head,
-                   CI_BASE_SHA=self.repo.base, GITHUB_OUTPUT=str(output))
+        event_path = self.repo.root / 'ready-event.json'
+        self.repo.write(event_path.name, json.dumps({'action': 'opened', 'pull_request': {'draft': False, 'base': {'sha': self.repo.base}}}))
+        env = dict(os.environ, GITHUB_EVENT_NAME='pull_request', GITHUB_EVENT_PATH=str(event_path),
+                   GITHUB_REF='refs/heads/main', GITHUB_SHA=head, CI_BASE_SHA=self.repo.base,
+                   CI_EVENT_ACTION='opened', GITHUB_OUTPUT=str(output), GITHUB_STEP_SUMMARY='')
         result = subprocess.run([sys.executable, '-I', str(script), 'select'], cwd=self.repo.root, env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         values = dict(line.split('=', 1) for line in output.read_text().splitlines())
@@ -573,7 +576,7 @@ class GateTests(unittest.TestCase):
             elif job in gate.NIGHTLY_JOBS:
                 expression = "needs.classify-changes.outputs.mode == 'full' && contains(fromJSON('[\"schedule\",\"workflow_dispatch\"]'), github.event_name)"
             elif job == 'e2e-full':
-                expression = "needs.classify-changes.outputs.mode == 'full' && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))"
+                expression = "needs.classify-changes.outputs.mode == 'full' && (github.event_name == 'merge_group' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))"
             elif job in gate.E2E_JOBS:
                 expression = "contains(fromJSON('[\"full\",\"e2e\"]'), needs.classify-changes.outputs.mode)"
             else:
@@ -608,7 +611,7 @@ class GateTests(unittest.TestCase):
         jobs['required-checks'] = {'name': 'Test and Lint', 'if': "always() && (github.event_name != 'pull_request' || github.event.action != 'closed')",
                                    'needs': list(gate.ALWAYS_JOBS + gate.CODE_JOBS + gate.OPTIONAL_JOBS),
                                    'steps': [{'shell': 'bash', 'env': {'CI_NEEDS': '${{ toJSON(needs) }}'}, 'run': 'python3 scripts/ci_gate.py verify'}]}
-        return {'on': {'pull_request': {}}, 'jobs': jobs}
+        return {'on': {'pull_request': {'types': ['opened', 'synchronize', 'reopened', 'ready_for_review', 'closed']}}, 'jobs': jobs}
 
     def check(self, workflow):
         with tempfile.TemporaryDirectory() as directory:
@@ -727,6 +730,7 @@ class GateTests(unittest.TestCase):
         for event in ("push", "pull_request"):
             self.assertEqual(triggers[event]["branches"], ["main"])
         for event, ref, required in (
+            ("schedule", "refs/heads/main", "success"),
             ("push", "refs/heads/main", "success"),
             ("push", "refs/heads/gateway/integration", "skipped"),
             ("push", "refs/heads/release", "skipped"),
@@ -929,6 +933,8 @@ class GateTests(unittest.TestCase):
             lambda w: w['jobs']['test-and-lint-protocols']['strategy']['matrix']['features'].pop(),
             lambda w: w['jobs'].update({'unaccounted': {'name': 'New'}}),
             lambda w: w['on']['pull_request'].update({'paths': ['README.md']}),
+            lambda w: w['on']['pull_request'].pop('types'),
+            lambda w: w['on']['pull_request'].update({'types': ['opened', 'synchronize', 'reopened', 'closed']}),
             lambda w: w['jobs']['core-contract'].update({'if': 'false'}),
         ):
             changed = copy.deepcopy(workflow)
@@ -936,6 +942,67 @@ class GateTests(unittest.TestCase):
             self.assertTrue(self.check(changed))
         with self.assertRaises(ValueError):
             gate.workflow_document('jobs: { test: {}, test: {} }')
+
+    def test_draft_pull_request_skips_code_lanes_and_fails_closed(self):
+        expected = gate.expected_results('draft', 'pull_request', 'refs/heads/main', connect=False)
+        for job in gate.ALWAYS_JOBS:
+            self.assertEqual(expected[job], 'success')
+        for job in gate.CODE_JOBS + gate.OPTIONAL_JOBS:
+            self.assertEqual(expected[job], 'skipped')
+        with self.assertRaises(ValueError):
+            gate.expected_results('draft', 'push', 'refs/heads/main', connect=False)
+        with self.assertRaises(ValueError):
+            gate.expected_results('draft', 'merge_group', 'refs/heads/main', connect=False)
+
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Repository(Path(directory))
+            repo.write('crates/core/src/lib.rs', 'pub fn changed() {}\n')
+            head = repo.commit()
+
+            draft_plan = repo.plan(head, draft=True)
+            self.assertEqual(draft_plan['mode'], 'draft')
+            self.assertEqual(draft_plan['packages'], [])
+            self.assertFalse(draft_plan['connect'])
+            self.assertFalse(draft_plan['full_validation'])
+            for job in gate.ALWAYS_JOBS:
+                self.assertEqual(draft_plan['jobs'][job], 'success')
+            for job in gate.CODE_JOBS + gate.OPTIONAL_JOBS:
+                self.assertEqual(draft_plan['jobs'][job], 'skipped')
+
+            closed_plan = repo.plan(head, action='closed', draft=True)
+            self.assertNotEqual(closed_plan['mode'], 'draft')
+            for result in closed_plan['jobs'].values():
+                self.assertEqual(result, 'skipped')
+
+            self.assertEqual(gate.validate_plan(draft_plan, 'pull_request', 'refs/heads/main', head, draft_plan['tree'], repo.base, 'opened', draft=True), expected)
+            with self.assertRaises(ValueError):
+                gate.validate_plan(draft_plan, 'pull_request', 'refs/heads/main', head, draft_plan['tree'], repo.base, 'opened', draft=False)
+
+            needs = {job: {'result': result} for job, result in expected.items()}
+            needs['classify-changes'] = {
+                'result': 'success',
+                'outputs': {
+                    'mode': 'draft',
+                    'connect': 'false',
+                    'full_validation': 'false',
+                    'packages': '[]',
+                    'plan': json.dumps(draft_plan),
+                },
+            }
+            errors = gate.verify_results(needs, 'pull_request', 'refs/heads/main', head, draft_plan['tree'], repo.base, 'opened', draft=True)
+            self.assertEqual(errors, ['draft PR skipped paid self-hosted CI lanes; mark Ready for review to run full Test and Lint'])
+
+            event_path = repo.root / 'draft-event.json'
+            output_path = repo.root / 'github-output.txt'
+            event_path.write_text(json.dumps({'action': 'opened', 'pull_request': {'draft': True, 'base': {'sha': repo.base}}}))
+            env = dict(os.environ, GITHUB_EVENT_NAME='pull_request', GITHUB_EVENT_PATH=str(event_path),
+                       GITHUB_REF='refs/heads/main', GITHUB_SHA=head, CI_BASE_SHA=repo.base,
+                       CI_EVENT_ACTION='opened', GITHUB_OUTPUT=str(output_path))
+            subprocess.run([sys.executable, str(Path(gate.__file__).resolve()), 'select'], cwd=repo.root, env=env, check=True, capture_output=True)
+            outputs = dict(line.split('=', 1) for line in output_path.read_text().splitlines() if '=' in line)
+            self.assertEqual(outputs['mode'], 'draft')
+            self.assertEqual(outputs['packages'], '[]')
+            self.assertEqual(outputs['plan_contract'], gate.PLAN_CONTRACT)
 
 
 if __name__ == '__main__':

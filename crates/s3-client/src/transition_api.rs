@@ -608,10 +608,7 @@ where
 }
 
 impl<C: TransitionConnector> TransitionClient<C> {
-    #[allow(
-        dead_code,
-        reason = "MinIO-parity transition client surface with no caller in this port (backlog#1823)"
-    )]
+    #[allow(dead_code, reason = "endpoint accessor for the transition client (backlog#1823)")]
     fn endpoint_url(&self) -> Url {
         self.endpoint_url.clone()
     }
@@ -640,20 +637,14 @@ impl<C: TransitionConnector> TransitionClient<C> {
             .to_string())
     }
 
-    #[allow(
-        dead_code,
-        reason = "MinIO-parity transition client method with no caller in this port (backlog#1823)"
-    )]
+    #[allow(dead_code, reason = "optional error-only trace control (backlog#1823)")]
     fn trace_errors_only_off(&self) {
         if let Ok(mut trace_errors_only) = self.trace_errors_only.lock() {
             *trace_errors_only = false;
         }
     }
 
-    #[allow(
-        dead_code,
-        reason = "MinIO-parity transition client method with no caller in this port (backlog#1823)"
-    )]
+    #[allow(dead_code, reason = "optional HTTP trace control (backlog#1823)")]
     fn trace_off(&self) {
         if let Ok(mut is_trace_enabled) = self.is_trace_enabled.lock() {
             *is_trace_enabled = false;
@@ -663,20 +654,14 @@ impl<C: TransitionConnector> TransitionClient<C> {
         }
     }
 
-    #[allow(
-        dead_code,
-        reason = "MinIO-parity transition client method with no caller in this port (backlog#1823)"
-    )]
+    #[allow(dead_code, reason = "optional transfer acceleration setting (backlog#1823)")]
     fn set_s3_transfer_accelerate(&self, accelerate_endpoint: &str) {
         if let Ok(mut endpoint) = self.s3_accelerate_endpoint.lock() {
             *endpoint = accelerate_endpoint.to_string();
         }
     }
 
-    #[allow(
-        dead_code,
-        reason = "MinIO-parity transition client method with no caller in this port (backlog#1823)"
-    )]
+    #[allow(dead_code, reason = "optional dual-stack endpoint setting (backlog#1823)")]
     fn set_s3_enable_dual_stack(&self, enabled: bool) {
         if let Ok(mut dual_stack) = self.s3_dual_stack_enabled.lock() {
             *dual_stack = enabled;
@@ -706,18 +691,12 @@ impl<C: TransitionConnector> TransitionClient<C> {
         (hash_algos, hash_sums)
     }
 
-    #[allow(
-        dead_code,
-        reason = "MinIO-parity transition client method with no caller in this port (backlog#1823)"
-    )]
+    #[allow(dead_code, reason = "transition client health state accessor (backlog#1823)")]
     fn is_online(&self) -> bool {
         !self.is_offline()
     }
 
-    #[allow(
-        dead_code,
-        reason = "MinIO-parity transition client method with no caller in this port (backlog#1823)"
-    )]
+    #[allow(dead_code, reason = "transition client health state update (backlog#1823)")]
     fn mark_offline(&self) {
         self.health_status
             .compare_exchange(C_ONLINE, C_OFFLINE, Ordering::SeqCst, Ordering::SeqCst);
@@ -727,18 +706,12 @@ impl<C: TransitionConnector> TransitionClient<C> {
         self.health_status.load(Ordering::SeqCst) == C_OFFLINE
     }
 
-    #[allow(
-        dead_code,
-        reason = "MinIO-parity transition client method with no caller in this port (backlog#1823)"
-    )]
+    #[allow(dead_code, reason = "reserved health-check hook (backlog#1823)")]
     fn health_check(hc_duration: Duration) {
         let _ = hc_duration;
     }
 
-    #[allow(
-        dead_code,
-        reason = "MinIO-parity transition client method with no caller in this port (backlog#1823)"
-    )]
+    #[allow(dead_code, reason = "HTTP trace formatting helper (backlog#1823)")]
     fn dump_http(&self, req: &Request<rustfs_s3_types::Body>, resp: &Response<Incoming>) -> Result<(), std::io::Error> {
         let mut resp_trace: Vec<u8>;
 
@@ -1057,12 +1030,6 @@ impl<C: TransitionConnector> TransitionClient<C> {
 
         if signer_type == SignatureType::SignatureV2 {
             req = rustfs_signer::sign_v2(req, metadata.content_length, &access_key_id, &secret_access_key, is_virtual_host);
-        } else if metadata.stream_sha256 && !self.secure {
-            if metadata.trailer.len() > 0 {
-                for (_, v) in &metadata.trailer {
-                    req.headers_mut().insert(http::header::TRAILER, v.clone());
-                }
-            }
         } else {
             let mut sha_header = UNSIGNED_PAYLOAD.to_string();
             if metadata.content_sha256_hex != "" {
@@ -1485,7 +1452,7 @@ impl Default for ObjectInfo {
 }
 
 impl ObjectInfo {
-    #[allow(dead_code, reason = "MinIO-parity accessor with no caller in this port (backlog#1823)")]
+    #[allow(dead_code, reason = "version lookup for remote object metadata (backlog#1823)")]
     pub fn remote_version(
         &self,
         capabilities: ProviderVersionCapabilities,

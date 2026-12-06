@@ -783,6 +783,14 @@ impl ECStore {
                             ));
                             break;
                         }
+                    } else if !cfg!(any(test, feature = "test-util"))
+                        && let Err(err) = super::worker::wait_rebalance_listing_retry(&rx, Duration::from_secs(3)).await
+                    {
+                        final_result = Err(resolve_rebalance_terminal_error(
+                            err.clone(),
+                            send_rebalance_done_signal(&done_tx, Err(err.clone()), pool_index).await,
+                        ));
+                        break;
                     }
                     continue;
                 }

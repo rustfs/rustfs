@@ -80,6 +80,7 @@ impl SetDisks {
             let lockers_count = lockers.len();
             let write_quorum = if lockers_count > 1 { (lockers_count / 2) + 1 } else { 1 };
             NamespaceLock::with_clients_and_quorum_shared(self.set_lock_namespace.clone(), lockers, write_quorum)
+                .with_canonical_coordinator(true)
         } else {
             NamespaceLock::with_local_manager_shared(self.set_lock_namespace.clone(), self.local_lock_manager.clone())
         };
@@ -194,7 +195,7 @@ impl SetDisks {
         guards
     }
 
-    #[allow(dead_code, reason = "lock diagnostics formatter with no caller in this port (backlog#1823)")]
+    #[allow(dead_code, reason = "lock diagnostic formatter (backlog#1823)")]
     pub(in crate::set_disk) fn format_lock_error(&self, bucket: &str, object: &str, mode: &str, err: &LockResult) -> String {
         match err {
             LockResult::Timeout => {
@@ -208,7 +209,7 @@ impl SetDisks {
         }
     }
 
-    #[allow(dead_code, reason = "lock diagnostics formatter with no caller in this port (backlog#1823)")]
+    #[allow(dead_code, reason = "lock diagnostic formatter (backlog#1823)")]
     pub(in crate::set_disk) fn format_lock_error_from_error(
         &self,
         bucket: &str,
@@ -284,10 +285,7 @@ impl SetDisks {
         disks
     }
 
-    #[allow(
-        dead_code,
-        reason = "local-only sibling of the test-covered get_online_disks; no caller in this port (backlog#1823)"
-    )]
+    #[allow(dead_code, reason = "local-disk variant of get_online_disks (backlog#1823)")]
     pub(in crate::set_disk) async fn get_online_local_disks(&self) -> Vec<Option<DiskStore>> {
         let snapshot = self.drive_membership_snapshot().await;
         let mut disks = snapshot
@@ -453,6 +451,13 @@ impl SetDisks {
                         && disk.get_disk_location().set_idx.is_some()
                         && let disk::Disk::Local(local) = disk.as_ref()
                         && local.can_skip_background_probe().await
+                    {
+                        return None;
+                    }
+                    if !local_retired
+                        && disk.get_disk_location().set_idx.is_some()
+                        && let disk::Disk::Local(local) = disk.as_ref()
+                        && local.is_fault_recovery_active()
                     {
                         return None;
                     }
@@ -747,10 +752,7 @@ impl SetDisks {
         Ok((disk, fm))
     }
 
-    #[allow(
-        dead_code,
-        reason = "MinIO-parity healing-disk accessor with no caller in this port (backlog#1823)"
-    )]
+    #[allow(dead_code, reason = "online disk lookup with aggregate healing status (backlog#1823)")]
     pub(in crate::set_disk) async fn get_online_disk_with_healing(
         &self,
         incl_healing: bool,
@@ -759,10 +761,7 @@ impl SetDisks {
         Ok((new_disks, healing > 0))
     }
 
-    #[allow(
-        dead_code,
-        reason = "reached only from get_online_disk_with_healing, itself uncalled in this port (backlog#1823)"
-    )]
+    #[allow(dead_code, reason = "disk lookup used by get_online_disk_with_healing (backlog#1823)")]
     pub(in crate::set_disk) async fn get_online_disk_with_healing_and_info(
         &self,
         incl_healing: bool,
@@ -1731,5 +1730,68 @@ mod tests {
             .expect("delete_all public entry should stay in sync");
 
         drop(temp_dirs);
+    }
+
+    #[tokio::test]
+    async fn connect_disks_skips_closing_and_reconnecting_local_disk_with_active_fault_recovery() {
+        use disk::health_state::RuntimeDriveHealthState;
+
+        let format = FormatV3::new(1, 1);
+        let (_dir, endpoint, disk) = make_formatted_local_disk(0, &format).await;
+        assert!(disk.is_online().await, "initialize disk identity before fault injection");
+        let set = SetDisks::new(
+            "local-fault-recovery".to_owned(),
+            Arc::new(RwLock::new(vec![Some(disk.clone())])),
+            1,
+            0,
+            0,
+            0,
+            vec![endpoint.clone()],
+            format,
+            Vec::new(),
+        )
+        .await;
+
+        let disk::Disk::Local(local) = disk.as_ref() else {
+            panic!("fixture must use a local disk");
+        };
+        assert!(!local.is_fault_recovery_active());
+        let monitor_guard = local.enter_fault_recovery_monitor_for_test();
+        assert!(local.is_fault_recovery_active());
+        assert!(!disk.is_online().await);
+
+        for active_monitoring in [true, false] {
+            set.connect_disks_with_active_monitoring(active_monitoring).await;
+            let current = set.get_disks_internal().await[0]
+                .clone()
+                .expect("quarantined local disk must remain attached");
+            assert!(
+                Arc::ptr_eq(&current, &disk),
+                "active_monitoring={active_monitoring}: connect_disks must not close/replace a local disk with active fault recovery"
+            );
+            assert!(
+                !local.retirement_token().is_cancelled(),
+                "active_monitoring={active_monitoring}: quarantined local wrapper must not be retired"
+            );
+            assert_eq!(current.runtime_state(), RuntimeDriveHealthState::Offline);
+            assert!(local.is_fault_recovery_active());
+        }
+
+        // Once the recovery monitor stops (e.g. yielded on missing/unformatted disk),
+        // connect_disks resumes normal reconnect ownership.
+        drop(monitor_guard);
+        assert!(!local.is_fault_recovery_active());
+
+        set.connect_disks_with_active_monitoring(true).await;
+        let recovered = set.get_disks_internal().await[0]
+            .clone()
+            .expect("disk should reconnect after recovery monitor stops");
+        assert!(!Arc::ptr_eq(&recovered, &disk), "reconnect should install a fresh wrapper");
+        assert!(recovered.is_online().await);
+        recovered.close().await.expect("close reconnected disk");
+        runtime_sources::local_disk_map_handle()
+            .write()
+            .await
+            .remove(&endpoint.to_string());
     }
 }
