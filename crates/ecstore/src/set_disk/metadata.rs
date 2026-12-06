@@ -1711,21 +1711,22 @@ impl SetDisks {
             return Err(DiskError::ErasureReadQuorum);
         };
         let first_props = object_props(first);
-        let mut first_count = 1;
-        let mut other_counts = HashMap::new();
-        for meta in matches {
-            let props = object_props(meta);
-            if props == first_props {
-                first_count += 1;
-            } else {
-                *other_counts.entry(props).or_insert(0) += 1;
-            }
-        }
-
+        let first_votes_needed = quorum - 1;
+        let first_has_quorum = matches
+            .clone()
+            .map(object_props)
+            .filter(|props| *props == first_props)
+            .take(first_votes_needed)
+            .count()
+            == first_votes_needed;
         // Keep the first shape in disk order that reaches quorum.
-        let quorum_props = if first_count >= quorum {
+        let quorum_props = if first_has_quorum {
             Some(first_props)
         } else {
+            let mut other_counts = HashMap::new();
+            for props in matches.map(object_props).filter(|props| *props != first_props) {
+                *other_counts.entry(props).or_insert(0) += 1;
+            }
             matching()
                 .map(object_props)
                 .find(|props| other_counts.get(props).is_some_and(|&count| count >= quorum))
@@ -2086,6 +2087,26 @@ mod tests {
         assert_eq!(selected.num_versions, 2);
         assert_eq!(selected.successor_mod_time, Some(time + time::Duration::seconds(1)));
         assert!(!selected.is_latest);
+    }
+
+    #[test]
+    fn metadata_quorum_retains_the_first_shape_with_nonconsecutive_votes() {
+        let time = OffsetDateTime::UNIX_EPOCH;
+        let first = metadata_quorum_test_fileinfo(time, 1);
+        let mut other = first.clone();
+        other.num_versions = first.num_versions + 1;
+        other.successor_mod_time = Some(time + time::Duration::seconds(1));
+
+        let (selected, votes) = SetDisks::find_file_info_in_quorum_counted(
+            &[first.clone(), other.clone(), other, first.clone()],
+            &Some(time),
+            None,
+            2,
+        )
+        .expect("the first version-stack shape has quorum");
+        assert_eq!(votes, 4);
+        assert_eq!(selected.num_versions, first.num_versions);
+        assert_eq!(selected.successor_mod_time, first.successor_mod_time);
     }
 
     #[test]
