@@ -21,6 +21,7 @@ use arbitrary::{Arbitrary, Unstructured};
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue, Method, Request, Uri};
 use quick_xml::events::Event as XmlEvent;
+use rustfs_ecstore::api::bucket as ecstore_bucket;
 use rustfs_ecstore::fuzz_exports::{
     BitrotReader, BitrotWriter, bitrot_verify,
     cors_tagging::{parse_cors, parse_tagging},
@@ -249,7 +250,7 @@ pub fn fuzz_filemeta_decode(data: &[u8]) {
 
 /// Exercise the persisted metadata mutation behind configuration-only deletes.
 pub fn fuzz_bucket_config_clear(data: &[u8]) {
-    use rustfs_ecstore::api::bucket::metadata::{BUCKET_LOGGING_CONFIG, BUCKET_NOTIFICATION_CONFIG, BucketMetadata};
+    use ecstore_bucket::metadata::{BUCKET_LOGGING_CONFIG, BUCKET_NOTIFICATION_CONFIG, BucketMetadata};
     use time::{Duration, OffsetDateTime};
 
     let Some((&selector, payload)) = data.split_first() else {
