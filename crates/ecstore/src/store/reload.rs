@@ -1102,6 +1102,11 @@ impl ECStore {
         self.ctx.topology_generation()
     }
 
+    /// Subscribe to monotonic topology hot-reload generation updates for this store instance.
+    pub fn subscribe_topology_generation(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.ctx.subscribe_topology_generation()
+    }
+
     /// Advance this instance's topology generation monotonically to at least
     /// `min_generation` (used when a newly joined standby peer converges onto an
     /// active cluster's reload generation).

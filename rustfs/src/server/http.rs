@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod cluster_peer_ips;
+
+use self::cluster_peer_ips::ClusterPeerIps;
+
 // Import HTTP server components and compression configuration
 use crate::admin;
 use crate::app::object::request_body::{BodyReadControl, ObservedBody};
@@ -1055,6 +1059,7 @@ struct HttpLeafTestControl {
     deadline: parking_lot::Mutex<Option<tokio::time::Instant>>,
     panic_task: parking_lot::Mutex<Option<tokio::task::Id>>,
     connection_task: parking_lot::Mutex<Option<tokio::task::Id>>,
+    peer_refresh_task: parking_lot::Mutex<Option<tokio::task::Id>>,
     tasks: parking_lot::Mutex<std::sync::Weak<HttpTasks>>,
 }
 
@@ -2495,8 +2500,41 @@ async fn start_http_server_inner(
             h2_params,
             h2_internode_max_pending_accept_reset_streams,
         ));
-        let cluster_peer_ips = ClusterPeerIpMatcher::new(Arc::clone(&server_ctx));
-        cluster_peer_ips.trigger_refresh();
+        let cluster_peer_ips = Arc::new(ClusterPeerIps::default());
+        let peer_refresh_stop = tokio_util::sync::CancellationToken::new();
+        let stopped_during_warmup = if is_console {
+            false
+        } else {
+            let (initial_refresh, warmed) = tokio::sync::oneshot::channel();
+            let peer_ips = Arc::clone(&cluster_peer_ips);
+            let peer_ctx = Arc::clone(&server_ctx);
+            let stop = peer_refresh_stop.clone();
+            let peer_refresh_task = tasks.spawn(async move {
+                tokio::select! {
+                    biased;
+                    () = stop.cancelled() => {}
+                    () = peer_ips.run(
+                        initial_refresh,
+                        || peer_ctx.transport_endpoint_snapshot(),
+                        peer_ctx.subscribe_transport_topology(),
+                    ) => {}
+                }
+            });
+            #[cfg(test)]
+            if let Some(control) = tasks.test_control() {
+                *control.peer_refresh_task.lock() = Some(peer_refresh_task);
+            }
+            #[cfg(not(test))]
+            let _ = peer_refresh_task;
+            // The first bounded DNS refresh must publish before the first connection
+
+            // chooses its lifetime HTTP/2 settings.
+            tokio::select! {
+                biased;
+                _ = shutdown_rx.recv() => true,
+                _ = warmed => false,
+            }
+        };
         let graceful = GracefulShutdown::new();
         let tls_handshake_stop = tokio_util::sync::CancellationToken::new();
         debug!(
@@ -2510,7 +2548,8 @@ async fn start_http_server_inner(
         'accept_root: loop {
             tasks.reap_ready();
             trace!("Waiting for new connection");
-            if !matches!(shutdown_rx.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Empty)) {
+            if stopped_during_warmup || !matches!(shutdown_rx.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Empty))
+            {
                 break;
             }
             // Keep the original queued permit future while observing child completion.
@@ -2628,7 +2667,7 @@ async fn start_http_server_inner(
             let connection_ctx = ConnectionContext {
                 http_server: http_server.clone(),
                 internode_http_server: internode_http_server.clone(),
-                cluster_peer_ips: cluster_peer_ips.clone(),
+                cluster_peer_ips: Arc::clone(&cluster_peer_ips),
                 task_owner: tasks.clone(),
                 s3_service: s3_service.clone(),
                 compression_config: compression_config.clone(),
@@ -2682,6 +2721,7 @@ async fn start_http_server_inner(
         // Unestablished TLS peers cannot receive HTTP graceful shutdown yet, but
         // already hold a watcher. Retire only that pre-request phase immediately.
         tls_handshake_stop.cancel();
+        peer_refresh_stop.cancel();
         drop(http_server);
         drop(internode_http_server);
         #[cfg(feature = "http3")]
@@ -2781,214 +2821,11 @@ fn build_http_conn_builder<E>(
     conn_builder
 }
 
-const CLUSTER_PEER_IP_TTL: Duration = Duration::from_secs(30);
-const CLUSTER_PEER_IP_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
-const CLUSTER_PEER_IP_FAILURE_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
-const CLUSTER_PEER_DNS_TIMEOUT: Duration = Duration::from_secs(2);
-
-#[derive(Default)]
-struct ClusterPeerIpCache {
-    ips: std::collections::HashSet<IpAddr>,
-    /// Last refresh that established current cluster peer membership. Never advanced when all
-    /// lookups fail, so stale addresses strictly expire at `CLUSTER_PEER_IP_TTL`.
-    last_success: Option<Instant>,
-    /// Last refresh attempt, used to rate-limit retries while DNS is unavailable.
-    last_attempt: Option<Instant>,
-    refresh_in_flight: bool,
-}
-
-struct RefreshFlightGuard {
-    cache: Arc<parking_lot::RwLock<ClusterPeerIpCache>>,
-}
-
-impl Drop for RefreshFlightGuard {
-    fn drop(&mut self) {
-        self.cache.write().refresh_in_flight = false;
-    }
-}
-
-/// Identifies TCP peers belonging to configured cluster endpoints so inter-node HTTP/2
-/// connections can tolerate legitimate quorum/hedge `RST_STREAM` bursts without relaxing
-/// CVE-2023-44487 bounds for external HTTP/2 clients.
-///
-/// Lookups are strictly non-blocking on the connection accept path: DNS resolution runs
-/// concurrently in a bounded background task, never holding a lock across `.await` or stalling
-/// unrelated S3 connections before TLS. When membership cannot be established or expires past
-/// `CLUSTER_PEER_IP_TTL`, connections fail closed to the external HTTP/2 reset limit.
-#[derive(Clone)]
-struct ClusterPeerIpMatcher {
-    server_ctx: Arc<ServerContextSlot>,
-    cache: Arc<parking_lot::RwLock<ClusterPeerIpCache>>,
-    #[cfg(test)]
-    static_ips: Option<Arc<std::collections::HashSet<IpAddr>>>,
-}
-
-impl ClusterPeerIpMatcher {
-    fn new(server_ctx: Arc<ServerContextSlot>) -> Self {
-        Self {
-            server_ctx,
-            cache: Arc::new(parking_lot::RwLock::new(ClusterPeerIpCache::default())),
-            #[cfg(test)]
-            static_ips: None,
-        }
-    }
-
-    #[cfg(test)]
-    fn with_static_ips(ips: impl IntoIterator<Item = IpAddr>) -> Self {
-        let canonical = ips.into_iter().map(canonical_peer_ip).collect();
-        Self {
-            server_ctx: ServerContextSlot::new(),
-            cache: Arc::new(parking_lot::RwLock::new(ClusterPeerIpCache::default())),
-            static_ips: Some(Arc::new(canonical)),
-        }
-    }
-
-    fn is_cluster_peer(&self, peer_ip: IpAddr) -> bool {
-        self.is_cluster_peer_at(peer_ip, Instant::now())
-    }
-
-    fn is_cluster_peer_at(&self, peer_ip: IpAddr, now: Instant) -> bool {
-        let canonical = canonical_peer_ip(peer_ip);
-        #[cfg(test)]
-        if let Some(static_ips) = &self.static_ips {
-            return static_ips.contains(&canonical);
-        }
-        let (is_fresh, matched, needs_refresh) = {
-            let guard = self.cache.read();
-            let is_fresh = guard
-                .last_success
-                .is_some_and(|ts| now.saturating_duration_since(ts) < CLUSTER_PEER_IP_TTL);
-            let matched = is_fresh && guard.ips.contains(&canonical);
-            let cooldown_elapsed = guard
-                .last_attempt
-                .is_none_or(|ts| now.saturating_duration_since(ts) >= CLUSTER_PEER_IP_FAILURE_RETRY_COOLDOWN);
-            let refresh_due = !is_fresh
-                || guard
-                    .last_success
-                    .is_some_and(|ts| now.saturating_duration_since(ts) >= CLUSTER_PEER_IP_REFRESH_INTERVAL);
-            let needs_refresh = !guard.refresh_in_flight && refresh_due && cooldown_elapsed;
-            (is_fresh, matched, needs_refresh)
-        };
-        if needs_refresh {
-            self.trigger_refresh_at(now);
-            // Re-read once in case pure IP-literal endpoints updated synchronously without DNS.
-            let guard = self.cache.read();
-            let fresh_now = guard
-                .last_success
-                .is_some_and(|ts| now.saturating_duration_since(ts) < CLUSTER_PEER_IP_TTL);
-            return fresh_now && guard.ips.contains(&canonical);
-        }
-        is_fresh && matched
-    }
-
-    fn trigger_refresh(&self) {
-        self.trigger_refresh_at(Instant::now());
-    }
-
-    fn trigger_refresh_at(&self, now: Instant) {
-        let endpoints = self
-            .server_ctx
-            .app_context()
-            .and_then(|ctx| ctx.endpoints().handle())
-            .or_else(storage::get_global_endpoints_opt);
-        let Some(pools) = endpoints else {
-            return;
-        };
-        let (peer_host_ports, _) = pools.peers();
-        let peer_count = peer_host_ports.len();
-        let mut literal_ips = std::collections::HashSet::with_capacity(peer_count);
-        let mut dns_hosts = Vec::new();
-        for host_port in peer_host_ports {
-            if let Ok(addr) = host_port.parse::<SocketAddr>() {
-                literal_ips.insert(canonical_peer_ip(addr.ip()));
-                continue;
-            }
-            let bare_host = host_port
-                .rsplit_once(':')
-                .map(|(h, _)| h)
-                .unwrap_or(host_port.as_str())
-                .trim_start_matches('[')
-                .trim_end_matches(']');
-            if let Ok(ip) = bare_host.parse::<IpAddr>() {
-                literal_ips.insert(canonical_peer_ip(ip));
-                continue;
-            }
-            dns_hosts.push(host_port);
-        }
-        if dns_hosts.is_empty() {
-            self.apply_refresh_result(now, peer_count, literal_ips);
-            return;
-        }
-        {
-            let mut guard = self.cache.write();
-            if guard.refresh_in_flight {
-                return;
-            }
-            if guard
-                .last_attempt
-                .is_some_and(|ts| now.saturating_duration_since(ts) < CLUSTER_PEER_IP_FAILURE_RETRY_COOLDOWN)
-            {
-                return;
-            }
-            guard.refresh_in_flight = true;
-            guard.last_attempt = Some(now);
-        }
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            self.cache.write().refresh_in_flight = false;
-            return;
-        };
-        let matcher = self.clone();
-        handle.spawn(async move {
-            let _flight_guard = RefreshFlightGuard {
-                cache: Arc::clone(&matcher.cache),
-            };
-            let lookups = dns_hosts.into_iter().map(|host_port| async move {
-                tokio::time::timeout(CLUSTER_PEER_DNS_TIMEOUT, tokio::net::lookup_host(host_port))
-                    .await
-                    .ok()
-                    .and_then(std::result::Result::ok)
-                    .map(|addrs| addrs.map(|addr| canonical_peer_ip(addr.ip())).collect::<Vec<_>>())
-            });
-            let results = futures::future::join_all(lookups).await;
-            let mut resolved = literal_ips;
-            for ips in results.into_iter().flatten() {
-                resolved.extend(ips);
-            }
-            matcher.apply_refresh_result(Instant::now(), peer_count, resolved);
-        });
-    }
-
-    fn apply_refresh_result(&self, now: Instant, peer_count: usize, resolved: std::collections::HashSet<IpAddr>) {
-        let mut guard = self.cache.write();
-        guard.refresh_in_flight = false;
-        guard.last_attempt = Some(now);
-        if !resolved.is_empty() || peer_count == 0 {
-            guard.ips = resolved;
-            guard.last_success = Some(now);
-        } else if guard
-            .last_success
-            .is_some_and(|ts| now.saturating_duration_since(ts) >= CLUSTER_PEER_IP_TTL)
-        {
-            // Never renew an expired peer set when every lookup fails; clear stale entries so
-            // removed or reassigned addresses fall back to the external HTTP/2 reset limit.
-            guard.ips.clear();
-            guard.last_success = None;
-        }
-    }
-}
-
-fn canonical_peer_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
-        IpAddr::V4(v4) => IpAddr::V4(v4),
-    }
-}
-
 #[derive(Clone)]
 struct ConnectionContext {
     http_server: Arc<ConnBuilder<HttpTaskExecutor>>,
     internode_http_server: Arc<ConnBuilder<HttpTaskExecutor>>,
-    cluster_peer_ips: ClusterPeerIpMatcher,
+    cluster_peer_ips: Arc<ClusterPeerIps>,
     task_owner: HttpTaskExecutor,
     s3_service: S3EdgeService,
     compression_config: HttpCompressionConfig,
@@ -3359,13 +3196,15 @@ fn process_connection(
         };
         let hybrid_service = TowerToHyperService::new(hybrid_service);
 
-        let conn_server = if !is_console
-            && let Some(remote) = remote_addr
-            && cluster_peer_ips.is_cluster_peer(remote.0.ip())
-        {
-            &internode_http_server
-        } else {
-            &http_server
+        let conn_server = || {
+            if !is_console
+                && let Some(remote) = remote_addr
+                && cluster_peer_ips.contains(remote.0.ip())
+            {
+                &internode_http_server
+            } else {
+                &http_server
+            }
         };
 
         // Decide whether to handle HTTPS or HTTP connections based on the existence of TLS Acceptor
@@ -3389,7 +3228,7 @@ fn process_connection(
                 Ok(tls_socket) => {
                     trace!("TLS handshake successful");
                     let stream = TokioIo::new(tls_socket);
-                    let conn = conn_server.serve_connection(stream, hybrid_service);
+                    let conn = conn_server().serve_connection(stream, hybrid_service);
                     if let Err(err) = graceful.watch(conn).await {
                         handle_connection_error(Some(peer_addr.as_str()), &*err);
                     }
@@ -3422,7 +3261,7 @@ fn process_connection(
             trace!("HTTP connection handling start");
             let peer_addr = socket.peer_addr().ok().map(|addr| addr.to_string());
             let stream = TokioIo::new(socket);
-            let conn = conn_server.serve_connection(stream, hybrid_service);
+            let conn = conn_server().serve_connection(stream, hybrid_service);
             if let Err(err) = graceful.watch(conn).await {
                 handle_connection_error(peer_addr.as_deref(), &*err);
             }
@@ -6823,14 +6662,14 @@ mod tests {
             let idle_reaped = tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
                     let connection_id = *control.connection_task.lock();
+                    let peer_refresh_id = *control.peer_refresh_task.lock();
                     let only_original_connection = control.tasks.lock().upgrade().is_some_and(|tasks| {
                         let joins = tasks.joins.lock();
-                        joins.handles.len() == 1
-                            && joins
-                                .handles
-                                .iter()
-                                .next()
-                                .is_some_and(|handle| Some(handle.id()) == connection_id && !handle.is_finished())
+                        let mut connection_handles = joins.handles.iter().filter(|handle| Some(handle.id()) != peer_refresh_id);
+                        connection_handles
+                            .next()
+                            .is_some_and(|handle| Some(handle.id()) == connection_id && !handle.is_finished())
+                            && connection_handles.next().is_none()
                     });
                     if only_original_connection {
                         break;
@@ -10737,62 +10576,6 @@ mod tests {
                 "retired s3s compat layer `{retired}` must not be mounted on the gateway stack: {rendered:?}"
             );
         }
-    }
-
-    #[test]
-    fn cluster_peer_ip_matcher_canonicalizes_ipv4_mapped_ipv6_and_rejects_external_ips() {
-        let matcher =
-            ClusterPeerIpMatcher::with_static_ips(["10.0.0.5".parse::<IpAddr>().unwrap(), "::1".parse::<IpAddr>().unwrap()]);
-
-        assert!(matcher.is_cluster_peer("10.0.0.5".parse().unwrap()));
-        assert!(matcher.is_cluster_peer("::ffff:10.0.0.5".parse().unwrap()));
-        assert!(matcher.is_cluster_peer("::1".parse().unwrap()));
-        assert!(!matcher.is_cluster_peer("10.0.0.4".parse().unwrap()));
-        assert!(!matcher.is_cluster_peer("::ffff:10.0.0.4".parse().unwrap()));
-        assert!(!matcher.is_cluster_peer("203.0.113.9".parse().unwrap()));
-    }
-
-    #[test]
-    fn cluster_peer_ip_matcher_expires_stale_ips_when_refresh_fails() {
-        let matcher = ClusterPeerIpMatcher::new(ServerContextSlot::new());
-        let peer_ip: IpAddr = "10.0.0.5".parse().unwrap();
-        let t0 = Instant::now();
-        matcher.apply_refresh_result(t0, 4, [peer_ip].into_iter().collect());
-        assert!(matcher.is_cluster_peer_at(peer_ip, t0 + Duration::from_secs(10)));
-
-        // A failed lookup before expiry must NOT restart the TTL.
-        matcher.apply_refresh_result(t0 + Duration::from_secs(20), 4, std::collections::HashSet::new());
-        assert!(matcher.is_cluster_peer_at(peer_ip, t0 + Duration::from_secs(25)));
-
-        // Once the original TTL from `t0` elapses, stale membership must expire and fail closed.
-        let t_expired = t0 + CLUSTER_PEER_IP_TTL + Duration::from_secs(1);
-        assert!(
-            !matcher.is_cluster_peer_at(peer_ip, t_expired),
-            "expired peer IP must fall back to external limit when refresh failed"
-        );
-        matcher.apply_refresh_result(t_expired, 4, std::collections::HashSet::new());
-        assert!(
-            matcher.cache.read().ips.is_empty(),
-            "failed refresh after TTL expiry must clear stale IP set"
-        );
-    }
-
-    #[test]
-    fn cluster_peer_ip_matcher_proceeds_without_blocking_while_refresh_is_in_flight() {
-        let matcher = ClusterPeerIpMatcher::new(ServerContextSlot::new());
-        let peer_ip: IpAddr = "10.0.0.5".parse().unwrap();
-        let t0 = Instant::now();
-        {
-            let mut guard = matcher.cache.write();
-            guard.ips.insert(peer_ip);
-            guard.last_success = Some(t0);
-            guard.last_attempt = Some(t0);
-            guard.refresh_in_flight = true;
-        }
-        // Within TTL, cached membership returns immediately without blocking.
-        assert!(matcher.is_cluster_peer_at(peer_ip, t0 + Duration::from_secs(10)));
-        // Past TTL while refresh is still in flight, connections immediately use external limit.
-        assert!(!matcher.is_cluster_peer_at(peer_ip, t0 + CLUSTER_PEER_IP_TTL + Duration::from_secs(1)));
     }
 
     #[tokio::test]

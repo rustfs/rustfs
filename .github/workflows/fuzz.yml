@@ -270,9 +270,8 @@ jobs:
           binary_root="fuzz/prebuilt/${CARGO_BUILD_TARGET}/release"
           mkdir -p "${binary_root}"
           # Keep this list in sync with fuzz/Cargo.toml, scripts/fuzz/run.sh,
-          # scripts/fuzz/select_targets.py, and the nightly matrix below (all 14
-          # buildable bins). The *_storage_api.rs files are `mod` submodules.
-          for target in admission_permit archive_extract bucket_validation fuzz_bitrot_framing fuzz_filemeta_decode fuzz_iam_policy_eval fuzz_kms_envelope fuzz_s3_select_sql fuzz_s3_sigv4_and_xml heal_admission local_metadata notify_xml path_containment policy_ingress sigv4_request; do
+          # scripts/fuzz/select_targets.py, and the nightly matrix below.
+          for target in admission_permit archive_extract bucket_validation fuzz_bitrot_framing fuzz_filemeta_decode fuzz_iam_policy_eval fuzz_kms_envelope fuzz_s3_select_sql fuzz_s3_sigv4_and_xml heal_admission local_metadata notify_xml path_containment peer_ip_snapshot policy_ingress sigv4_request; do
             case ",${SELECTED_TARGETS_CSV}," in
               *",${target},"*)
                 install -Dm755 "fuzz/target/${CARGO_BUILD_TARGET}/release/${target}" "${binary_root}/${target}"
@@ -419,7 +418,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [admission_permit, archive_extract, bucket_validation, fuzz_bitrot_framing, fuzz_filemeta_decode, fuzz_iam_policy_eval, fuzz_kms_envelope, fuzz_s3_select_sql, fuzz_s3_sigv4_and_xml, heal_admission, local_metadata, notify_xml, path_containment, policy_ingress, sigv4_request]
+        target: [admission_permit, archive_extract, bucket_validation, fuzz_bitrot_framing, fuzz_filemeta_decode, fuzz_iam_policy_eval, fuzz_kms_envelope, fuzz_s3_select_sql, fuzz_s3_sigv4_and_xml, heal_admission, local_metadata, notify_xml, path_containment, peer_ip_snapshot, policy_ingress, sigv4_request]
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
       CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu

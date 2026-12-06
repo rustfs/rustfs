@@ -868,6 +868,11 @@ impl ECStore {
         self.ctx.endpoints()
     }
 
+    /// Pin the endpoint topology published by this store's instance.
+    pub fn instance_endpoint_snapshot(&self) -> Option<Arc<EndpointServerPools>> {
+        self.ctx.endpoint_snapshot()
+    }
+
     /// Get this store instance's configured region.
     pub fn region(&self) -> Option<rustfs_s3_types::Region> {
         self.ctx.region()

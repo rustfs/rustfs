@@ -208,10 +208,6 @@ pub(crate) mod server {
             crate::storage::storage_api::try_current_local_node_name()
         }
 
-        pub(crate) fn get_global_endpoints_opt() -> Option<crate::storage::storage_api::EndpointServerPools> {
-            crate::storage::storage_api::get_global_endpoints_opt()
-        }
-
         #[cfg(test)]
         pub(crate) use crate::storage::storage_api::{
             Endpoint, EndpointServerPools, Endpoints, PeerRestClient, PoolEndpoints, ScannerScopedDirtyUsageAckEntry,

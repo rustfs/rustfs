@@ -178,7 +178,7 @@ PATH="$TMP_ROOT/bin:$PATH" \
 FAKE_CARGO_ARGS_FILE="$TMP_ROOT/core-build-args" \
 FAKE_CARGO_COMMANDS="$TMP_ROOT/core-build-commands" \
 CARGO_TARGET_DIR='' \
-FUZZ_TARGET=admission_permit,archive_extract,bucket_validation,fuzz_bitrot_framing,fuzz_filemeta_decode,fuzz_iam_policy_eval,fuzz_kms_envelope,fuzz_s3_sigv4_and_xml,heal_admission,local_metadata,notify_xml,path_containment,policy_ingress,sigv4_request \
+FUZZ_TARGET=admission_permit,archive_extract,bucket_validation,fuzz_bitrot_framing,fuzz_filemeta_decode,fuzz_iam_policy_eval,fuzz_kms_envelope,fuzz_s3_sigv4_and_xml,heal_admission,local_metadata,notify_xml,path_containment,peer_ip_snapshot,policy_ingress,sigv4_request \
 ARTIFACT_ROOT="$BUILD_ARTIFACTS" \
 BUILD_ONLY=1 \
     "$REPO_ROOT/scripts/fuzz/run.sh"

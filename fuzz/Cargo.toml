@@ -254,3 +254,10 @@ path = "fuzz_targets/heal_admission.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "peer_ip_snapshot"
+path = "fuzz_targets/peer_ip_snapshot.rs"
+test = false
+doc = false
+bench = false
