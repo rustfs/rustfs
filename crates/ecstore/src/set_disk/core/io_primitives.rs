@@ -12230,7 +12230,7 @@ mod tests {
         ];
 
         let expected_items = expected_batch_read_version_items(&expected_items);
-        let mut results = map_batch_read_version_responses(&expected_items, responses).into_iter();
+        let mut results = map_batch_read_version_responses(&expected_items, responses);
         let first = results
             .next()
             .expect("slot 0 should exist")
@@ -12271,7 +12271,7 @@ mod tests {
             },
         ];
         let expected_items = expected_batch_read_version_items(&expected_items);
-        let results = map_batch_read_version_responses(
+        let mut results = map_batch_read_version_responses(
             &expected_items,
             vec![
                 BatchReadVersionResp {
@@ -12295,9 +12295,9 @@ mod tests {
             ],
         );
 
-        assert!(matches!(results.first().expect("slot 0 should exist"), Err(DiskError::FileNotFound)));
+        assert!(matches!(results.next().expect("slot 0 should exist"), Err(DiskError::FileNotFound)));
         assert!(matches!(
-            results.get(1).expect("slot 1 should exist"),
+            results.next().expect("slot 1 should exist"),
             Err(DiskError::FileVersionNotFound)
         ));
     }
@@ -12326,7 +12326,7 @@ mod tests {
                 error_code: 0,
             }],
         )
-        .pop()
+        .next()
         .expect("slot 0 should exist")
         .expect_err("identity mismatch should fail closed");
         assert!(
@@ -12363,7 +12363,7 @@ mod tests {
                 },
             ],
         )
-        .pop()
+        .next()
         .expect("slot 0 should exist")
         .expect_err("duplicate response index should fail closed");
         assert!(
