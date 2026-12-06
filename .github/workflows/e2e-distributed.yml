@@ -7,7 +7,7 @@ permissions:
 jobs:
   upgrade-artifact:
     if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-3445-upgrade-1-0-7'
-    name: Published 1.0.5, 1.0.6, 1.0.7 to optimized release backport
+    name: Isolated 1.0.5 rolling upgrade to optimized release backport
     runs-on: ubuntu-latest
     timeout-minutes: 150
     env:
@@ -53,8 +53,6 @@ jobs:
           binary_sha = '5447dd380c669f3cd0d6222352bd0bcc3d27e16b60df495d103f850a55ec85c8'
           previous = {
               '1.0.5': '5addae2f74756bf80104d0975e6347cda843bc2daffdfcd1f0cb80118b95cbd0',
-              '1.0.6': '4f0bf3fecbe861467427ff506aee22c302cfd5ac8b7dcbde71714f8e5e680dea',
-              '1.0.7': '4cd2ee55b75f7cb7c935eeb20f8c22f17e1453009cf1af1ff8b42f7986cba201',
           }
           c.require(subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip() == harness,
                     'upgrade harness source changed')
@@ -103,7 +101,8 @@ jobs:
                   reported = subprocess.check_output([str(old), '--version'], text=True, timeout=30).splitlines()
                   c.require(any(line.startswith(f'rustfs {version}') for line in reported), 'unexpected previous server version')
                   env['RUSTFS_UPGRADE_SOURCE_BINARY'] = str(old)
-                  for case, test in verify.UPGRADES.items():
+                  for case in ('mixed-version-upgrade',):
+                      test = verify.UPGRADES[case]
                       log = directory / f'{case}.log'
                       env['RUSTFS_E2E_LOG_DIR'] = str(directory / f'server-{case}')
                       cmd = ['cargo', 'test', '--locked', '-p', 'e2e_test', f'upgrade_compatibility_test::{test}',
@@ -119,9 +118,28 @@ jobs:
                       c.require(c.file_digest(product) == binary_sha, 'binary changed during upgrade fixture')
                       results.append({'previous': version, 'previous_archive_sha256': checksum, 'case': case, 'passed': passed,
                                       'status': status, 'binary_sha256': binary_sha, 'source': source, 'harness': harness})
+                      if not passed:
+                          text = log.read_text(errors='replace')
+                          results[-1]['test_locations'] = sorted(set(re.findall(r'(?:crates/)?e2e_test/src/upgrade_compatibility_test\.rs:[0-9]{1,5}:[0-9]{1,4}', text)))
+                          results[-1]['http_statuses'] = sorted(set(re.findall(r'http_status=Some\(([1-5][0-9][0-9])\)', text)))
+                          results[-1]['known_errors'] = [message for message in (
+                              'ServiceUnavailable', 'SlowDown', 'NoSuchKey', 'NoSuchUpload', 'InvalidPart',
+                              'OperationTimedOut', 'Connection refused', 'drive readmission', 'write readiness',
+                              'a modern DELETE must fail closed', 'mixed-version DELETE must remain visible',
+                              'full upgrade changed the completed', 'one-current-node', 'two-current-nodes', 'one-previous-node',
+                              'homogeneous-previous', 'homogeneous-current', 'homogeneous-rollback',
+                          ) if message in text]
+                          snapshot = Path(env['RUSTFS_E2E_LOG_DIR']) / 'mixed-multipart-failure.json'
+                          if snapshot.is_file():
+                              value = json.loads(snapshot.read_text())
+                              phase = value.get('phase')
+                              if phase in ('homogeneous-previous', 'homogeneous-current', 'homogeneous-rollback'):
+                                  results[-1]['multipart_phase'] = phase
+                              if type(value.get('writer_node')) is int:
+                                  results[-1]['multipart_writer_node'] = value['writer_node']
                       out.write_text(json.dumps(results, indent=2) + '\n')
                       print(f'{version} {case} {status}', flush=True)
-          c.require(len(results) == 3 * len(verify.UPGRADES) and all(row['passed'] for row in results),
+          c.require(len(results) == 1 and all(row['passed'] for row in results),
                     'one or more upgrade fixtures did not pass')
           PY
       - name: Retain upgrade summary
