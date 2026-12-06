@@ -40,6 +40,7 @@ mod crash_inject;
 mod data_movement;
 mod data_usage;
 mod diagnostics;
+pub use diagnostics::admin_server_info::set_build_commit_id;
 mod disk;
 mod erasure;
 mod error;
