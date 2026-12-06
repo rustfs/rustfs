@@ -1761,7 +1761,14 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
     /// delete-marker purge intents whose watch window drained with targets still
     /// dirty). Replaying only at startup left them waiting for a restart.
     async fn start_mrf_replayer(&self) {
-        let handle = spawn_mrf_replay_loop(self.storage.clone(), MRF_REPLAY_INTERVAL);
+        let period = MRF_REPLAY_INTERVAL;
+        // Exercise the regular journal replay without waiting five minutes in isolated E2E runs.
+        #[cfg(feature = "e2e-test-hooks")]
+        let period = match rustfs_utils::get_env_u64("RUSTFS_E2E_REPL_MRF_REPLAY_INTERVAL_MS", 0) {
+            0 => period,
+            milliseconds => Duration::from_millis(milliseconds.max(10)),
+        };
+        let handle = spawn_mrf_replay_loop(self.storage.clone(), period);
         self.task_handles.lock().await.push(handle);
     }
 

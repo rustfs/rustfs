@@ -352,7 +352,10 @@ async fn run_redrive_does_not_duplicate(objects: RedriveObjects) -> TestResult {
     } else {
         // Isolate the journal replay so a scanner pass cannot settle the
         // lost response before the MRF worker has to reconcile it.
-        env_vars.push(("RUSTFS_SCANNER_ENABLED", "false"));
+        env_vars.extend_from_slice(&[
+            ("RUSTFS_SCANNER_ENABLED", "false"),
+            ("RUSTFS_E2E_REPL_MRF_REPLAY_INTERVAL_MS", "500"),
+        ]);
     }
     let env = OdmTestEnv::start_with(OdmEnvOptions {
         env: env_vars,
