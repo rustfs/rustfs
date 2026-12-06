@@ -353,12 +353,9 @@ impl FileMeta {
         if let Some(vid) = version_id.filter(|v| !v.is_nil()) {
             let mut buf = Uuid::encode_buffer();
             let key = vid.hyphenated().encode_lower(&mut buf);
-            InlineData::find_slice_in_raw(inline_data, key)
+            InlineData::find_slice_in_raw(inline_data, key, None)
         } else {
-            if let Some(data) = InlineData::find_slice_in_raw(inline_data, NULL_VERSION_ID)? {
-                return Ok(Some(data));
-            }
-            InlineData::find_slice_in_raw(inline_data, "00000000-0000-0000-0000-000000000000")
+            InlineData::find_slice_in_raw(inline_data, NULL_VERSION_ID, Some("00000000-0000-0000-0000-000000000000"))
         }
     }
 
