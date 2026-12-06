@@ -14,6 +14,7 @@
 
 use crate::version;
 use serde::{Deserialize, Serialize};
+use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 use thiserror::Error;
 use tracing::{debug, error, info};
@@ -55,6 +56,66 @@ pub struct UpdateCheckResult {
     pub latest_version: Option<VersionInfo>,
     /// Check time
     pub check_time: jiff::ZonedDateTime,
+}
+
+/// Read-only version check snapshot exposed to authenticated admin clients.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionCheckSnapshot {
+    /// Current running RustFS version.
+    pub current_version: String,
+    /// Latest released RustFS version, when available from the update check.
+    pub latest_version: Option<String>,
+    /// Whether a newer release is available.
+    pub update_available: bool,
+}
+
+static LAST_UPDATE_CHECK: OnceLock<RwLock<Option<UpdateCheckResult>>> = OnceLock::new();
+
+fn update_check_cache() -> &'static RwLock<Option<UpdateCheckResult>> {
+    LAST_UPDATE_CHECK.get_or_init(|| RwLock::new(None))
+}
+
+fn normalize_display_version(raw: &str) -> String {
+    let trimmed = raw.trim().trim_start_matches("refs/tags/").trim_start_matches("RELEASE.");
+    if trimmed.starts_with('@') {
+        trimmed.to_string()
+    } else {
+        trimmed.trim_start_matches('v').to_string()
+    }
+}
+
+/// Store the latest completed update check result in process memory.
+pub(crate) fn store_update_check_result(result: UpdateCheckResult) {
+    let mut guard = update_check_cache().write().unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = Some(result);
+}
+
+/// Return the current cached version check snapshot.
+pub(crate) fn current_version_check_snapshot() -> VersionCheckSnapshot {
+    let guard = update_check_cache().read().unwrap_or_else(|poisoned| poisoned.into_inner());
+    version_check_snapshot_from_result(guard.as_ref(), &get_current_version())
+}
+
+pub(crate) fn version_check_snapshot_from_result(
+    result: Option<&UpdateCheckResult>,
+    fallback_current_version: &str,
+) -> VersionCheckSnapshot {
+    match result {
+        Some(res) => VersionCheckSnapshot {
+            current_version: normalize_display_version(&res.current_version),
+            latest_version: res
+                .latest_version
+                .as_ref()
+                .map(|info| normalize_display_version(&info.version))
+                .filter(|v| !v.is_empty()),
+            update_available: res.update_available,
+        },
+        None => VersionCheckSnapshot {
+            current_version: normalize_display_version(fallback_current_version),
+            latest_version: None,
+            update_available: false,
+        },
+    }
 }
 
 /// Version checker
@@ -340,5 +401,70 @@ mod tests {
         assert_eq!(version::parse_version("2.1.3-alpha.1").unwrap(), (2, 1, 3, Some("alpha.1".to_string())));
 
         debug!("Version functions integration tests passed successfully");
+    }
+
+    #[test]
+    fn test_version_check_snapshot_without_cached_result() {
+        let snapshot = version_check_snapshot_from_result(None, "refs/tags/1.0.6");
+        assert_eq!(
+            snapshot,
+            VersionCheckSnapshot {
+                current_version: "1.0.6".to_string(),
+                latest_version: None,
+                update_available: false,
+            }
+        );
+
+        let commit_snapshot = version_check_snapshot_from_result(None, "@a1b2c3d");
+        assert_eq!(commit_snapshot.current_version, "@a1b2c3d");
+        assert_eq!(commit_snapshot.latest_version, None);
+        assert!(!commit_snapshot.update_available);
+    }
+
+    #[test]
+    fn test_version_check_snapshot_with_cached_update_result() {
+        let update_result = UpdateCheckResult {
+            update_available: true,
+            current_version: "refs/tags/1.0.6".to_string(),
+            latest_version: Some(VersionInfo {
+                version: "v1.0.7".to_string(),
+                release_date: Some("2026-11-26T08:09:27Z".to_string()),
+                release_notes: None,
+                download_url: Some("https://github.com/rustfs/rustfs/releases/tag/1.0.7".to_string()),
+            }),
+            check_time: jiff::ZonedDateTime::now(),
+        };
+
+        let snapshot = version_check_snapshot_from_result(Some(&update_result), "fallback");
+        assert_eq!(
+            snapshot,
+            VersionCheckSnapshot {
+                current_version: "1.0.6".to_string(),
+                latest_version: Some("1.0.7".to_string()),
+                update_available: true,
+            }
+        );
+
+        let up_to_date = UpdateCheckResult {
+            update_available: false,
+            current_version: "refs/tags/1.0.7".to_string(),
+            latest_version: Some(VersionInfo {
+                version: "1.0.7".to_string(),
+                release_date: None,
+                release_notes: None,
+                download_url: None,
+            }),
+            check_time: jiff::ZonedDateTime::now(),
+        };
+
+        let latest_snapshot = version_check_snapshot_from_result(Some(&up_to_date), "fallback");
+        assert_eq!(
+            latest_snapshot,
+            VersionCheckSnapshot {
+                current_version: "1.0.7".to_string(),
+                latest_version: Some("1.0.7".to_string()),
+                update_available: false,
+            }
+        );
     }
 }

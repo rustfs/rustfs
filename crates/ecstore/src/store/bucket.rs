@@ -5790,6 +5790,7 @@ mod tests {
 
     #[cfg(unix)]
     async fn check_native_retry_error_reduction(
+        width: usize,
         faults: &[(usize, usize, NativeRetryPublicationFault)],
         force_create: bool,
         check: impl FnOnce(&str, crate::error::Result<()>),
@@ -5797,7 +5798,7 @@ mod tests {
         use crate::disk::os::prepared_publication_test_hooks;
         use futures::FutureExt;
 
-        let (_temp_dir, store) = setup_bucket_quorum_test_env(&[4, 6], None).await;
+        let (_temp_dir, store) = setup_bucket_quorum_test_env(&[width, width], None).await;
         metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
         let bucket = format!("retry-reduction-{}", Uuid::new_v4().simple());
         let opts = MakeBucketOptions {
@@ -5841,7 +5842,7 @@ mod tests {
                     .collect::<Vec<_>>(),
             );
         }
-        assert_eq!(roots.iter().map(Vec::len).collect::<Vec<_>>(), [4, 6]);
+        assert_eq!(roots.iter().map(Vec::len).collect::<Vec<_>>(), [width, width]);
         let observations = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut hooks = Vec::new();
         let mut owned_paths = Vec::new();
@@ -5884,7 +5885,7 @@ mod tests {
             let result = store.make_bucket(&bucket, &opts).await;
             {
                 let observations = observations.lock().expect("publication observations mutex");
-                assert_eq!(observations.len(), 10, "every disk must reach real continuation fanout");
+                assert_eq!(observations.len(), 2 * width, "every disk must reach real continuation fanout");
                 for (pool, disk, fault, installed, observed) in observations.iter() {
                     assert!(installed.is_ok(), "pool {pool}, disk {disk}: cannot install real fault: {installed:?}");
                     match fault {
@@ -5991,14 +5992,16 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn native_creation_retry_requires_each_sets_actual_majority() {
-        for (first_faults, second_faults, succeeds) in [(1, 2, true), (2, 0, false), (0, 3, false)] {
+        for (width, first_faults, second_faults, succeeds) in
+            [(4, 1, 1, true), (4, 2, 0, false), (6, 2, 2, true), (6, 0, 3, false)]
+        {
             let faults = [(0, first_faults), (1, second_faults)]
                 .into_iter()
                 .flat_map(|(pool, count)| (0..count).map(move |disk| (pool, disk, NativeRetryPublicationFault::SymlinkLoop)))
                 .collect::<Vec<_>>();
-            check_native_retry_error_reduction(&faults, false, |bucket, result| {
+            check_native_retry_error_reduction(width, &faults, false, |bucket, result| {
                 if succeeds {
-                    result.expect("three of four and four of six actual successful publications must suffice");
+                    result.expect("an exact majority of successful publications in each set must suffice");
                 } else {
                     assert!(
                         matches!(&result, Err(StorageError::InsufficientWriteQuorum(name, object)) if name == bucket && object.is_empty()),
@@ -6016,7 +6019,7 @@ mod tests {
     async fn native_creation_retry_prioritizes_hard_error_over_volume_exists_in_both_set_orders() {
         for hard_pool in [0, 1] {
             for force_create in [false, true] {
-                let faults = [(0, 3), (1, 4)]
+                let faults = [(0, 3), (1, 3)]
                     .into_iter()
                     .flat_map(|(pool, count)| {
                         (0..count).map(move |disk| {
@@ -6032,7 +6035,7 @@ mod tests {
                         })
                     })
                     .collect::<Vec<_>>();
-                check_native_retry_error_reduction(&faults, force_create, |_, result| {
+                check_native_retry_error_reduction(4, &faults, force_create, |_, result| {
                     assert!(
                         matches!(
                             &result,
@@ -6052,12 +6055,12 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn native_creation_retry_force_create_normalizes_volume_exists() {
-        let faults = [(0, 3), (1, 4)]
+        let faults = [(0, 3), (1, 3)]
             .into_iter()
             .flat_map(|(pool, count)| (0..count).map(move |disk| (pool, disk, NativeRetryPublicationFault::ExistingDirectory)))
             .collect::<Vec<_>>();
         for force_create in [false, true] {
-            check_native_retry_error_reduction(&faults, force_create, |bucket, result| {
+            check_native_retry_error_reduction(4, &faults, force_create, |bucket, result| {
                 if force_create {
                     result.expect("force_create must accept real VolumeExists at both sets' quorums");
                 } else {
@@ -6076,7 +6079,7 @@ mod tests {
     #[serial]
     async fn native_creation_retry_preserves_first_hard_error_in_set_order() {
         for first_is_loop in [false, true] {
-            let faults = [(0, 3), (1, 4)]
+            let faults = [(0, 3), (1, 3)]
                 .into_iter()
                 .flat_map(|(pool, count)| {
                     (0..count).map(move |disk| {
@@ -6092,7 +6095,7 @@ mod tests {
                     })
                 })
                 .collect::<Vec<_>>();
-            check_native_retry_error_reduction(&faults, false, |bucket, result| {
+            check_native_retry_error_reduction(4, &faults, false, |bucket, result| {
                 if first_is_loop {
                     assert!(
                         matches!(
@@ -6936,9 +6939,9 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn bucket_info_read_quorum_is_scoped_to_each_erasure_set() {
-        let (_temp_dir, store) = setup_bucket_quorum_test_env(&[4, 6], None).await;
+        let (_temp_dir, store) = setup_multi_pool_bucket_test_env().await;
         metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
-        let bucket = "read-quorum-mixed-pools";
+        let bucket = "read-quorum-multi-pool";
         store
             .make_bucket(bucket, &MakeBucketOptions::default())
             .await
@@ -6947,14 +6950,17 @@ mod tests {
         let first_set = &store.pools[0].disk_set[0];
         let second_set = &store.pools[1].disk_set[0];
         let first_offline = take_set_disks_offline(&store, first_set, &[0, 1]).await;
-        let second_offline = take_set_disks_offline(&store, second_set, &[0, 1, 2]).await;
+        let second_offline = take_set_disks_offline(&store, second_set, &[0, 1]).await;
         store
             .get_bucket_info(bucket, &BucketOptions::default())
             .await
             .expect("each set independently satisfies its namespace read quorum");
 
-        for (set, extra_disk) in [(first_set, 2), (second_set, 3)] {
-            let extra_offline = take_set_disks_offline(&store, set, &[extra_disk]).await;
+        restore_set_disks(&store, first_set, first_offline).await;
+        restore_set_disks(&store, second_set, second_offline).await;
+
+        for set in [first_set, second_set] {
+            let offline = take_set_disks_offline(&store, set, &[0, 1, 2]).await;
             assert_eq!(
                 store
                     .get_bucket_info(bucket, &BucketOptions::default())
@@ -6962,10 +6968,8 @@ mod tests {
                     .expect_err("another pool must not subsidize a set below its read quorum"),
                 StorageError::ErasureReadQuorum
             );
-            restore_set_disks(&store, set, extra_offline).await;
+            restore_set_disks(&store, set, offline).await;
         }
-        restore_set_disks(&store, first_set, first_offline).await;
-        restore_set_disks(&store, second_set, second_offline).await;
     }
 
     #[tokio::test]
@@ -7110,7 +7114,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn metadata_startup_listing_uses_each_sets_read_quorum() {
-        for drives_per_pool in [vec![2], vec![3], vec![4], vec![6], vec![8], vec![4, 6]] {
+        for drives_per_pool in [vec![2], vec![3], vec![4], vec![6], vec![8], vec![4, 4]] {
             let (_temp_dir, store) = setup_bucket_quorum_test_env(&drives_per_pool, None).await;
             let bucket = "metadata-startup-read-quorum";
             for pool in &store.pools {
