@@ -14,6 +14,11 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+import tarfile
+
+SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
 
 from ci_gate import workflow_document
 from test_security_workflow import named_steps, shell_body, yaml_block
@@ -69,6 +74,7 @@ class ReleaseBuildTests(unittest.TestCase):
 cargo() {
   printf '%q ' "$@" >> cargo-call
   printf '\n' >> cargo-call
+  printf '%s\n' "${RUSTFLAGS:-}" > cargo-rustflags
   local file="target/$BUILD_TARGET/release/rustfs"
   if [[ "$BUILD_TARGET" == *-windows-msvc ]]; then file+='.exe'; fi
   mkdir -p "$(dirname "$file")"
@@ -91,8 +97,10 @@ BIN
                 readelf.write_text("#!/bin/sh\nprintf '%s\\n' 'Version needs section:' 'Name: GLIBC_2.30'\n")
                 readelf.chmod(0o755)
                 script = mock_cargo + render(shell_body(STEPS['Build RustFS']), target)
-                environment = {**os.environ, 'BUILD_TARGET': target['target'],
+                environment = {**os.environ, 'BUILD_TYPE': 'development', 'VERSION': 'dev-1234567',
+                               'TARGET_ID': target['target_id'], 'BUILD_TARGET': target['target'],
                                'BUILD_OS': target['platform'] + '-' + target['target'].split('-')[0],
+                               'RUSTFLAGS': target['rustflags'],
                                'PATH': str(path / 'tools') + os.pathsep + os.environ['PATH']}
                 result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', script], cwd=path,
                                         env=environment, capture_output=True, text=True)
@@ -101,6 +109,8 @@ BIN
                 self.assertEqual(len(calls), 1)
                 args = shlex.split(calls[0])
                 self.assertEqual(args[0], 'zigbuild' if target['cross'] else 'build')
+                self.assertIn('--release', args)
+                self.assertNotIn('--profile', args)
                 self.assertEqual(args[args.index('--bin') + 1], 'rustfs')
                 self.assertNotIn('rustfs-cli', args)
                 self.assertIn('--locked', args)
@@ -110,6 +120,135 @@ BIN
                     self.assertEqual(args[args.index('--features') + 1], target['features'])
                 if target['glibc']:
                     self.assertEqual(args[args.index('--config') + 1], 'profile.release.strip="none"')
+                self.assertEqual((path / 'cargo-rustflags').read_text().strip(), '')
+                self.assertEqual(list(path.glob('rustfs-debug-symbols-*')), [])
+
+    def test_candidate_builds_use_production_profile_and_extract_debug_symbols(self):
+        mock_cargo = r'''
+cargo() {
+  printf '%q ' "$@" >> cargo-call
+  printf '\n' >> cargo-call
+  printf '%s\n' "${RUSTFLAGS:-}" > cargo-rustflags
+  local dir="target/$BUILD_TARGET/production"
+  local file="$dir/rustfs"
+  if [[ "$BUILD_TARGET" == *-windows-msvc ]]; then file+='.exe'; fi
+  mkdir -p "$dir"
+  cat > "$file" <<'BIN'
+#!/usr/bin/env bash
+printf 'build target : %s\nbuild os     : %s\nrust channel : stable-%s\n' "$BUILD_TARGET" "$BUILD_OS" "$BUILD_TARGET"
+BIN
+  chmod +x "$file"
+  if [[ "$BUILD_TARGET" == "aarch64-apple-darwin" ]]; then
+    mkdir -p "$dir/rustfs.dSYM/Contents/Resources/DWARF"
+    printf 'dwarf-fixture\n' > "$dir/rustfs.dSYM/Contents/Resources/DWARF/rustfs"
+  elif [[ "$BUILD_TARGET" == "x86_64-pc-windows-msvc" ]]; then
+    printf 'pdb-fixture\n' > "$dir/rustfs.pdb"
+  fi
+}
+'''
+        version = '1.2.3'
+        for target in MATRIX:
+            with self.subTest(target=target['target_id']), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory)
+                (path / 'rustfs').mkdir()
+                (path / 'rustfs/build.rs').touch()
+                (path / 'scripts/release').mkdir(parents=True)
+                (path / 'scripts/release/check_glibc.py').write_bytes((ROOT / 'scripts/release/check_glibc.py').read_bytes())
+                tools = path / 'tools'
+                tools.mkdir()
+                (tools / 'readelf').write_text("#!/bin/sh\nprintf '%s\\n' 'Version needs section:' 'Name: GLIBC_2.30'\n")
+                (tools / 'readelf').chmod(0o755)
+                (tools / 'objcopy').write_text(
+                    "#!/usr/bin/env bash\n"
+                    "printf '%q ' \"$@\" >> objcopy-calls\n"
+                    "printf '\\n' >> objcopy-calls\n"
+                    "if [[ \"$1\" == \"--only-keep-debug\" ]]; then\n"
+                    "  cp \"$2\" \"$3\"\n"
+                    "fi\n"
+                )
+                (tools / 'objcopy').chmod(0o755)
+                (tools / 'strip').write_text(
+                    "#!/usr/bin/env bash\n"
+                    "printf '%q ' \"$@\" >> strip-calls\n"
+                    "printf '\\n' >> strip-calls\n"
+                )
+                (tools / 'strip').chmod(0o755)
+                script = mock_cargo + render(shell_body(STEPS['Build RustFS']), target)
+                environment = {**os.environ, 'BUILD_TYPE': 'candidate', 'VERSION': version,
+                               'TARGET_ID': target['target_id'], 'BUILD_TARGET': target['target'],
+                               'BUILD_OS': target['platform'] + '-' + target['target'].split('-')[0],
+                               'RUSTFLAGS': '-C target-feature=+crt-static' if target['target_id'] == 'linux-x86_64-musl' else '',
+                               'PATH': str(tools) + os.pathsep + os.environ['PATH']}
+                result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', script], cwd=path,
+                                        env=environment, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+                calls = (path / 'cargo-call').read_text().splitlines()
+                self.assertEqual(len(calls), 1)
+                args = shlex.split(calls[0])
+                self.assertEqual(args[0], 'zigbuild' if target['cross'] else 'build')
+                self.assertNotIn('--release', args)
+                self.assertEqual(args[args.index('--profile') + 1], 'production')
+                self.assertNotIn('profile.release.strip="none"', args)
+
+                rustflags = (path / 'cargo-rustflags').read_text().strip()
+                if target['platform'] in ('linux', 'macos'):
+                    self.assertIn('-C force-frame-pointers=yes', rustflags)
+                    if target['target_id'] == 'linux-x86_64-musl':
+                        self.assertEqual(rustflags, '-C target-feature=+crt-static -C force-frame-pointers=yes')
+                else:
+                    self.assertNotIn('-C force-frame-pointers=yes', rustflags)
+
+                if target['platform'] == 'linux':
+                    expected_bin = f"target/{target['target']}/production/rustfs"
+                    objcopy_calls = [shlex.split(line) for line in (path / 'objcopy-calls').read_text().splitlines()]
+                    self.assertEqual(objcopy_calls, [
+                        ['--only-keep-debug', expected_bin, f'{expected_bin}.debug'],
+                        [f'--add-gnu-debuglink={expected_bin}.debug', expected_bin],
+                    ])
+                    strip_calls = [shlex.split(line) for line in (path / 'strip-calls').read_text().splitlines()]
+                    self.assertEqual(strip_calls, [['--strip-debug', expected_bin]])
+                    self.assertTrue((path / f'{expected_bin}.debug').is_file())
+                    archive_path = path / f"rustfs-debug-symbols-{target['target_id']}-{version}.tar.gz"
+                    self.assertTrue(archive_path.is_file())
+                    self.assertTrue((path / f'{archive_path.name}.sha256').is_file())
+                    with tarfile.open(archive_path, 'r:gz') as tar:
+                        members = [name for name in tar.getnames() if not name.startswith('._')]
+                        self.assertEqual(members, ['rustfs.debug'])
+                elif target['platform'] == 'macos':
+                    self.assertEqual(args[args.index('--config') + 1], 'profile.production.split-debuginfo="packed"')
+                    expected_bin = f"target/{target['target']}/production/rustfs"
+                    strip_calls = [shlex.split(line) for line in (path / 'strip-calls').read_text().splitlines()]
+                    self.assertEqual(strip_calls, [['-S', expected_bin]])
+                    archive_path = path / f"rustfs-debug-symbols-{target['target_id']}-{version}.dSYM.tar.gz"
+                    self.assertTrue(archive_path.is_file())
+                    self.assertTrue((path / f'{archive_path.name}.sha256').is_file())
+                    with tarfile.open(archive_path, 'r:gz') as tar:
+                        self.assertTrue(any(name.startswith('rustfs.dSYM') for name in tar.getnames()))
+                elif target['platform'] == 'windows':
+                    archive_path = path / f"rustfs-debug-symbols-{target['target_id']}-{version}.pdb.zip"
+                    self.assertTrue(archive_path.is_file())
+                    self.assertTrue((path / f'{archive_path.name}.sha256').is_file())
+                    with zipfile.ZipFile(archive_path) as zf:
+                        self.assertEqual(zf.namelist(), ['rustfs.pdb'])
+
+    def test_upload_artifacts_separates_debug_symbols_from_release_packages(self):
+        step_order = list(STEPS.keys())
+        self.assertLess(
+            step_order.index('Upload debug symbols to GitHub artifacts'),
+            step_order.index('Upload to GitHub artifacts'),
+            'debug symbols must upload before the candidate package marks the platform reusable',
+        )
+        upload_pkg = '\n'.join(STEPS['Upload to GitHub artifacts'])
+        self.assertIn('!rustfs-debug-symbols-*', upload_pkg)
+        upload_dbg = '\n'.join(STEPS['Upload debug symbols to GitHub artifacts'])
+        self.assertIn("needs.build-check.outputs.build_type == 'candidate'", upload_dbg)
+        self.assertIn("needs.build-check.outputs.build_type == 'release'", upload_dbg)
+        self.assertIn("needs.build-check.outputs.build_type == 'prerelease'", upload_dbg)
+        self.assertIn('name: debug-symbols-${{ matrix.target_id }}-${{ needs.build-check.outputs.version }}', upload_dbg)
+        self.assertIn('path: rustfs-debug-symbols-*', upload_dbg)
+        self.assertIn('overwrite: true', upload_dbg)
+        self.assertIn('retention-days: 30', upload_dbg)
 
     def test_packaged_linux_server_and_catalog_members(self):
         binary = b'#!/bin/sh\necho rustfs-fixture\n'

@@ -24,6 +24,7 @@ use rand::RngExt as _;
 pub(crate) use rustfs_ecstore::api::disk::BackgroundMemoryBudget;
 #[cfg(any(target_os = "linux", all(test, unix)))]
 pub(crate) use rustfs_ecstore::api::disk::{PhysicalDiskSample, PhysicalDiskSampler};
+pub(crate) use rustfs_ecstore::set_build_commit_id;
 use rustfs_storage_api as storage_contracts;
 
 pub(crate) mod ecstore_integrity {
@@ -1469,10 +1470,11 @@ pub(crate) async fn init_global_config_sys(store: Arc<ECStore>) -> Result<()> {
 }
 
 /// Returns true when an `init_global_config_sys` failure is deterministic
-/// (corrupt persisted server config with the recovery fallback disabled), so
-/// retrying it cannot succeed and startup should fail fast.
+/// (corrupt persisted server config with the recovery fallback disabled, or
+/// an immutable erasure stripe-width/EC policy violation), so retrying it
+/// cannot succeed and startup should fail fast.
 pub(crate) fn global_config_init_error_is_deterministic(err: &Error) -> bool {
-    ecstore_config::com::is_server_config_corrupt_error(err)
+    ecstore_config::com::is_server_config_corrupt_error(err) || matches!(err, Error::InvalidArgument(..))
 }
 
 pub(crate) async fn init_local_disks_with_instance_ctx(
@@ -2245,6 +2247,7 @@ pub(crate) mod managed {
     where
         P: FnOnce(&BucketMetadata) -> PFut + Send,
         PFut: std::future::Future<Output = core::result::Result<(), E>> + Send,
+        E: Send,
     {
         store
             .mutate_managed_bucket_config_with_precheck(identity, mutation, precheck)
@@ -2260,6 +2263,7 @@ pub(crate) mod managed {
     where
         P: FnOnce(&BucketMetadata) -> PFut + Send,
         PFut: std::future::Future<Output = core::result::Result<(), E>> + Send,
+        E: Send,
         F: FnOnce(Arc<BucketIncarnationFenceGuard>) -> Fut + Send,
         Fut: std::future::Future<Output = Result<()>> + Send,
     {

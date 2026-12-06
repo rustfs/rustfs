@@ -17,7 +17,7 @@
 //! discovery obligation. Only the canonical recovery path decides mutations.
 
 use super::ECStore;
-use crate::bucket::utils::is_meta_bucketname;
+use super::utils::is_reserved_or_invalid_bucket;
 use crate::disk::{DeleteTransactionId, Disk, DiskAPI, DiskStore, error::DiskError, local::DiscoverySession};
 use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use rand::RngExt as _;
@@ -546,6 +546,12 @@ struct RecoveryPass {
     scans: VecDeque<DiskScan>,
     scan_generation: Option<Uuid>,
     deferred: VecDeque<(Instant, DiskScan)>,
+    completed_scans: usize,
+}
+
+/// A clean sweep scanned at least one source and left nothing deferred.
+fn clean_sweep_completion(deferred_sources: usize, completed_scans: usize) -> Option<usize> {
+    (deferred_sources == 0 && completed_scans > 0).then_some(completed_scans)
 }
 
 impl RecoveryPass {
@@ -662,7 +668,8 @@ impl RecoveryPass {
                         volumes
                             .into_iter()
                             .filter(|volume| {
-                                !is_meta_bucketname(&volume.name) && !unopened_retries.contains(volume.name.as_str())
+                                !is_reserved_or_invalid_bucket(&volume.name, false)
+                                    && !unopened_retries.contains(volume.name.as_str())
                             })
                             .map(|volume| BucketScan {
                                 bucket: volume.name,
@@ -794,6 +801,8 @@ impl RecoveryPass {
         }
         if scan.buckets.as_ref().is_some_and(|buckets| !buckets.is_empty()) {
             self.scans.push_back(scan);
+        } else if scan.buckets.is_some() {
+            self.completed_scans += 1;
         }
     }
 
@@ -819,6 +828,7 @@ impl RecoveryPass {
             }
             if let Some(generation) = hints.rescan() {
                 self.scan_generation = Some(generation);
+                self.completed_scans = 0;
                 // A due retry may already have a live page even though the
                 // previous full sweep completed. Keep it ahead of fresh work.
                 for source in &self.sources {
@@ -858,6 +868,19 @@ impl RecoveryPass {
         {
             hints.ack_rescan(generation);
             self.next_sweep = Some(Instant::now() + ANTI_ENTROPY_INTERVAL);
+            if let Some(completed_scans) = clean_sweep_completion(self.deferred.len(), self.completed_scans) {
+                tracing::info!(
+                    event = EVENT_DELETE_RECOVERY_STATUS,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_DELETE_RECOVERY,
+                    state = "discovery_complete",
+                    deferred_sources = 0,
+                    pending_keys = hints.pending_len(),
+                    completed_scans,
+                    "Delete recovery discovery completed a clean full sweep"
+                );
+            }
+            self.completed_scans = 0;
         }
     }
 
@@ -2489,6 +2512,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delete_recovery_discovery_skips_non_bucket_directories() {
+        let bucket = "runtime-valid-bucket";
+        let (dirs, store, disks) = fixture(bucket).await;
+        std::fs::create_dir_all(dirs[0].path().join(".rustfs").join("events")).expect("create the image's events directory");
+
+        let mut pass = RecoveryPass::default();
+        pass.scans.push_back(DiskScan {
+            source: LocalSource {
+                pool: 0,
+                set: 0,
+                disk: disks[0].clone(),
+                available: true,
+            },
+            buckets: None,
+        });
+        let cancel = CancellationToken::new();
+        pass.discover_page(&store, Instant::now() + Duration::from_secs(30), &cancel)
+            .await;
+
+        let names: Vec<&str> = pass
+            .scans
+            .front()
+            .and_then(|scan| scan.buckets.as_ref())
+            .expect("discovery lists the drive's volumes")
+            .iter()
+            .map(|scan| scan.bucket.as_str())
+            .collect();
+        assert!(names.contains(&bucket), "a real bucket must stay discoverable: {names:?}");
+        assert!(!names.contains(&".rustfs"), "the image's .rustfs directory cannot be a bucket: {names:?}");
+        assert!(
+            !names.iter().any(|name| name.starts_with(".rustfs.sys")),
+            "the metadata bucket must stay hidden: {names:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn deleted_bucket_hint_is_dropped_without_requeuing() {
         let bucket = "runtime-deleted-bucket-hint";
         let (_dirs, store, _disks) = fixture(bucket).await;
@@ -2675,5 +2734,20 @@ mod tests {
             }),
             "settled delete recovery must mark the affected bucket/object dirty for scanner usage convergence: {events:?}"
         );
+    }
+
+    #[test]
+    fn clean_sweep_completion_requires_a_scanned_source_and_no_deferred_work() {
+        assert_eq!(
+            clean_sweep_completion(0, 0),
+            None,
+            "a sweep that scanned no source must not report completion"
+        );
+        assert_eq!(
+            clean_sweep_completion(1, 2),
+            None,
+            "a sweep with deferred sources must not report completion"
+        );
+        assert_eq!(clean_sweep_completion(0, 2), Some(2), "a clean sweep reports the scans it completed");
     }
 }

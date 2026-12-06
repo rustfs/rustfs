@@ -548,11 +548,10 @@ fn set_transition_version_state(
     apply_transition_version_state(meta_sys, state, has_state_key);
 }
 
-fn transitioned_version_bytes(fi: &FileInfo) -> Option<Vec<u8>> {
-    fi.transition_version
-        .as_ref()
-        .map(|version| version.as_bytes().to_vec())
-        .or_else(|| fi.transition_version_id.map(|version_id| version_id.as_bytes().to_vec()))
+fn transitioned_version_bytes(version: Option<impl Into<Vec<u8>>>, version_id: Option<Uuid>) -> Option<Vec<u8>> {
+    version
+        .map(Into::into)
+        .or_else(|| version_id.map(|id| id.as_bytes().to_vec()))
 }
 
 fn parse_legacy_erasure_algo(value: &str) -> ErasureAlgo {
@@ -2675,6 +2674,7 @@ impl MetaObject {
 
     fn estimated_encoded_len(&self) -> usize {
         256 + self.part_etags.len().saturating_mul(48)
+            + self.part_indices.iter().map(Bytes::len).sum::<usize>()
             + self.meta_sys.iter().map(|(k, v)| k.len() + v.len() + 6).sum::<usize>()
             + self.meta_user.iter().map(|(k, v)| k.len() + v.len() + 6).sum::<usize>()
     }
@@ -3503,7 +3503,7 @@ impl MetaObject {
             SUFFIX_TRANSITIONED_OBJECTNAME,
             fi.transitioned_objname.as_bytes().to_vec(),
         );
-        if let Some(transition_version) = transitioned_version_bytes(fi) {
+        if let Some(transition_version) = transitioned_version_bytes(fi.transition_version.as_deref(), fi.transition_version_id) {
             insert_bytes(&mut self.meta_sys, SUFFIX_TRANSITIONED_VERSION_ID, transition_version);
         } else {
             remove_bytes(&mut self.meta_sys, SUFFIX_TRANSITIONED_VERSION_ID);
@@ -3613,7 +3613,7 @@ impl MetaObject {
 
 impl From<FileInfo> for MetaObject {
     fn from(value: FileInfo) -> Self {
-        let transition_version = transitioned_version_bytes(&value);
+        let transition_version = transitioned_version_bytes(value.transition_version, value.transition_version_id);
         let has_transition_status = !value.transition_status.is_empty();
         let has_transition_version_state_key = has_transition_status
             && rustfs_utils::http::metadata_compat::contains_key_str(&value.metadata, SUFFIX_TRANSITIONED_VERSION_STATE);
@@ -3632,34 +3632,26 @@ impl From<FileInfo> for MetaObject {
             part_indices.push(part.index.unwrap_or_default());
         }
 
-        let mut internal_count = 0usize;
-        let mut user_count = 0usize;
-        for k in value.metadata.keys() {
-            if is_internal_key(k) {
-                if !is_skip_meta_key(k) {
-                    internal_count += 1;
-                }
-            } else {
-                user_count += 1;
-            }
-        }
+        let internal_count = value
+            .metadata
+            .keys()
+            .filter(|key| is_internal_key(key) && !is_skip_meta_key(key))
+            .count();
         let extra_sys = usize::from(has_transition_status) * 4
             + usize::from(!value.transitioned_objname.is_empty()) * 2
             + usize::from(transition_version.is_some()) * 2
             + usize::from(!value.transition_tier.is_empty()) * 2
             + usize::from(value.checksum.is_some()) * 2;
         let mut meta_sys = HashMap::with_capacity(internal_count + extra_sys);
-        let mut meta_user = HashMap::with_capacity(user_count);
-        for (k, v) in value.metadata {
-            if is_internal_key(&k) {
-                if is_skip_meta_key(&k) {
-                    continue;
-                }
-
+        let mut meta_user = value.metadata;
+        for (k, v) in meta_user.extract_if(|key, _| is_internal_key(key)) {
+            if !is_skip_meta_key(&k) {
                 meta_sys.insert(k, v.into_bytes());
-            } else {
-                meta_user.insert(k, v);
             }
+        }
+        // Avoid retaining a large sparse table after removing internal metadata.
+        if meta_user.len() < meta_user.capacity() / 2 {
+            meta_user.shrink_to_fit();
         }
 
         if has_transition_status {
@@ -4053,7 +4045,9 @@ impl From<FileInfo> for MetaDeleteMarker {
                 value.transitioned_objname.as_bytes().to_vec(),
             );
         }
-        if let Some(transition_version) = transitioned_version_bytes(&value) {
+        if let Some(transition_version) =
+            transitioned_version_bytes(value.transition_version.as_deref(), value.transition_version_id)
+        {
             insert_bytes(&mut meta_sys, SUFFIX_TRANSITIONED_VERSION_ID, transition_version);
         }
         if !value.transition_status.is_empty() || value.tier_free_version() {
@@ -4578,6 +4572,41 @@ pub fn read_xl_meta_no_data_sync<R: std::io::Read>(reader: &mut R, size: usize) 
 mod tests {
     use super::*;
     use serde::Serialize;
+
+    #[test]
+    fn object_metadata_reserves_space_for_part_index_payloads() {
+        let object = MetaObject {
+            part_indices: vec![Bytes::from(vec![0x5a; 4096]), Bytes::from_static(b"second index")],
+            ..Default::default()
+        };
+        let encoded = object.marshal_msg().expect("encode object with part indices");
+        assert!(encoded.len() <= object.estimated_encoded_len());
+        let mut decoded = MetaObject::default();
+        decoded.unmarshal_msg(&encoded).expect("decode object with part indices");
+        assert_eq!(decoded.part_indices, object.part_indices);
+    }
+
+    #[test]
+    fn object_conversion_keeps_user_and_durable_internal_metadata_separate() {
+        let mut info = FileInfo::new("key", 2, 1);
+        info.set_inline_data();
+        info.metadata.insert("Content-Type".to_owned(), "text/plain".to_owned());
+        info.metadata.insert("x-amz-meta-user".to_owned(), "value".to_owned());
+        info.metadata.insert("X-Minio-Internal-healing".to_owned(), "true".to_owned());
+        info.metadata
+            .insert("x-rustfs-internal-healing".to_owned(), "true".to_owned());
+
+        let object = MetaObject::from(info);
+        assert_eq!(
+            object.meta_user,
+            HashMap::from([
+                ("Content-Type".to_owned(), "text/plain".to_owned()),
+                ("x-amz-meta-user".to_owned(), "value".to_owned()),
+            ])
+        );
+        assert_eq!(object.meta_sys.len(), 2);
+        assert_eq!(get_consistent_bytes(&object.meta_sys, SUFFIX_INLINE_DATA), Some(b"true".as_slice()));
+    }
 
     #[test]
     fn object_metadata_sort_is_stable_for_inline_and_heap_scratch() {
@@ -5505,6 +5534,24 @@ mod tests {
             rustfs_utils::http::metadata_compat::get_consistent_str(&decoded.metadata, SUFFIX_TRANSITIONED_VERSION_STATE,),
             Some("unknown")
         );
+    }
+
+    #[test]
+    fn object_conversion_reuses_owned_transition_version_bytes() {
+        let version = "opaque-remote-generation".to_owned();
+        let storage = version.as_ptr();
+        let info = FileInfo {
+            transition_version: Some(version),
+            transition_version_id: Some(Uuid::from_u128(7)),
+            ..Default::default()
+        };
+
+        let object = MetaObject::from(info);
+        assert_eq!(
+            get_consistent_bytes(&object.meta_sys, SUFFIX_TRANSITIONED_VERSION_ID),
+            Some(b"opaque-remote-generation".as_slice()),
+        );
+        assert!(object.meta_sys.values().any(|value| value.as_ptr() == storage));
     }
 
     #[test]

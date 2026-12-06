@@ -6155,3 +6155,62 @@ async fn crash_recovery_skips_stale_incarnation_during_bucket_heal_and_delete_re
         "prepass StaleBucketIncarnation must skip delete recovery for that bucket while continuing live buckets"
     );
 }
+
+#[test]
+fn heal_type_failure_identity_names_per_key_work_and_leaves_aggregate_types_empty() {
+    let version = "version-1".to_string();
+    for heal_type in [
+        HealType::Object {
+            bucket: "bucket".to_string(),
+            object: "key".to_string(),
+            version_id: Some(version.clone()),
+        },
+        HealType::ECDecode {
+            bucket: "bucket".to_string(),
+            object: "key".to_string(),
+            version_id: Some(version.clone()),
+        },
+    ] {
+        assert_eq!(heal_type.failure_identity(), ("bucket", "key", Some(version.as_str())));
+    }
+    assert_eq!(
+        HealType::Metadata {
+            bucket: "bucket".to_string(),
+            object: "key".to_string(),
+        }
+        .failure_identity(),
+        ("bucket", "key", None)
+    );
+    assert_eq!(
+        HealType::DeleteMarkerPurge {
+            bucket: "bucket".to_string(),
+            object: "key".to_string(),
+            version_id: version.clone(),
+            purge: rustfs_common::mrf_channel::MrfDeleteMarkerPurge::new(
+                Uuid::from_u128(1),
+                Uuid::from_u128(1),
+                [0; 32],
+                vec![1],
+            )
+            .expect("purge identity"),
+        }
+        .failure_identity(),
+        ("bucket", "key", Some(version.as_str()))
+    );
+    assert_eq!(
+        HealType::Bucket {
+            bucket: "bucket".to_string(),
+        }
+        .failure_identity(),
+        ("bucket", "", None)
+    );
+    assert_eq!(
+        HealType::Prefix {
+            bucket: "bucket".to_string(),
+            prefix: "prefix/".to_string(),
+        }
+        .failure_identity(),
+        ("bucket", "", None)
+    );
+    assert_eq!(HealType::Cluster.failure_identity(), ("", "", None));
+}

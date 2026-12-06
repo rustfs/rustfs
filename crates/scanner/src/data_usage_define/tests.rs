@@ -35,16 +35,30 @@ mod save_metrics;
 
 #[test]
 fn quota_exempt_pagination_keeps_physical_bytes_in_scanner_accounting() {
+    let key = format!(".rustfs-table/{}/query-results/{}.session", uuid::Uuid::new_v4(), "a".repeat(64));
     let mut summary = SizeSummary::default();
     let info = ObjectInfo {
-        bucket: "rustfs-v-example".into(),
-        name: format!(".rustfs-table/{}/query-results/{}.session", uuid::Uuid::new_v4(), "a".repeat(64)),
+        bucket: "rustfs-v-0123456789abcdef0123456789abcdef".into(),
+        name: key.clone(),
         size: 79,
         ..Default::default()
     };
     summary.actions_accounting(&info, 64, 64);
     assert_eq!(summary.total_size, 0);
+    assert_eq!(summary.tier_accounting_proof.logical_total, 0);
     assert_eq!(summary.tier_accounting_proof.physical_total, 79);
+
+    let mut legacy_general = SizeSummary::default();
+    let legacy_info = ObjectInfo {
+        bucket: "rustfs-v-example".into(),
+        name: key,
+        size: 79,
+        ..Default::default()
+    };
+    legacy_general.actions_accounting(&legacy_info, 64, 64);
+    assert_eq!(legacy_general.total_size, 64);
+    assert_eq!(legacy_general.tier_accounting_proof.logical_total, 64);
+    assert_eq!(legacy_general.tier_accounting_proof.physical_total, 79);
 }
 
 #[test]

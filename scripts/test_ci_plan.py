@@ -603,6 +603,20 @@ class GateTests(unittest.TestCase):
                 'ci_mode': '${{ needs.classify-changes.outputs.mode }}',
             },
         }
+        jobs[gate.PRODUCTION_DST_JOB].update({
+            'name': 'Production DST (ecstore)',
+            'runs-on': 'ubuntu-latest',
+            'steps': [
+                {'run': gate.PRODUCTION_DST_CLIPPY_COMMAND},
+                {'run': "\n".join((
+                    f"{gate.PRODUCTION_DST_LIST_COMMAND} > artifacts/production-dst/test-listing.json",
+                    gate.PRODUCTION_DST_WIRING_LIST_COMMAND,
+                    f"NEXTEST_HIDE_PROGRESS_BAR=1 {gate.PRODUCTION_DST_RUN_COMMAND} --status-level all --final-status-level all 2>&1 | tee artifacts/production-dst/nextest.log",
+                    gate.PRODUCTION_DST_EVIDENCE_COMMAND,
+                    gate.PRODUCTION_DST_WIRING_JUNIT_COMMAND,
+                ))},
+            ],
+        })
         jobs['workspace-tests']['needs'] = [gate.ARCHIVE_PRODUCER]
         jobs['classify-changes']['steps'] = [{'id': 'scope', 'run': f"grep -q '^plan_contract={gate.PLAN_CONTRACT}$' \"$GITHUB_OUTPUT\""}]
         jobs['test-and-lint-protocols']['strategy'] = {'matrix': {'features': [
@@ -665,6 +679,7 @@ class GateTests(unittest.TestCase):
             (lambda d: step(d['cache-warm.yml'], 'warm-ci-dev', e2e).pop('if'), 'warm-ci-dev builds after an exact cache hit'),
             (lambda d: step(d['cache-warm.yml'], 'warm-ci-dev', gate.LINT_COMMANDS[1]).update({'if': 'always()'}), 'warm-ci-dev builds after an exact cache hit'),
             (lambda d: step(d['cache-warm.yml'], 'warm-ci-uring', 'cargo build').pop('if'), 'warm-ci-uring builds after an exact cache hit'),
+            (lambda d: step(d['cache-warm.yml'], 'warm-ci-dst', 'cargo test').pop('if'), 'warm-ci-dst builds after an exact cache hit'),
             (lambda d: step(d['cache-warm.yml'], 'warm-ci-feat-proto', './.github/actions/setup').pop('id'),
              'warm-ci-feat-proto builds after an exact cache hit'),
         ]
@@ -849,6 +864,54 @@ class GateTests(unittest.TestCase):
             (lambda w: w['jobs'][job]['with'].pop('base_sha'), f'{job} missing required with inputs: base_sha'),
             (lambda w: w['jobs'][job]['with'].update({'shell_cmd': 'id'}), f'{job} has unexpected with inputs: shell_cmd'),
             (lambda w: w['jobs'][job]['with'].update({'mode': 'nightly'}), f'{job} must invoke fuzz.yml in smoke mode'),
+            (lambda w: w['jobs'][job].update({'continue-on-error': 'true'}), f'{job} cannot convert a validation failure into success'),
+        )):
+            changed = copy.deepcopy(workflow)
+            mutate(changed)
+            self.assertIn(message, self.check(changed), case)
+
+    def test_production_dst_lane_gates_full_events_and_validates_contract(self):
+        job = gate.PRODUCTION_DST_JOB
+        self.assertIn(job, gate.CODE_JOBS)
+        self.assertNotIn(job, gate.NIGHTLY_JOBS)
+        self.assertNotIn(job, gate.E2E_JOBS)
+        for event, mode, required in (
+            ('pull_request', 'full', 'success'),
+            ('pull_request', 'e2e', 'skipped'),
+            ('pull_request', 'docs', 'skipped'),
+            ('pull_request', 'draft', 'skipped'),
+            ('push', 'full', 'success'),
+            ('push', 'proven', 'skipped'),
+            ('merge_group', 'full', 'success'),
+            ('schedule', 'full', 'success'),
+            ('workflow_dispatch', 'full', 'success'),
+        ):
+            if mode == 'draft':
+                self.assertEqual(gate.expected_results(mode, event, 'refs/heads/main', connect=False)[job], required)
+                continue
+            plan = self.plan(event, mode)
+            self.assertEqual(plan['jobs'][job], required, (event, mode))
+            self.assertEqual(gate.verify_results(self.needs(plan), event, plan['ref']), [])
+            config_ids = {item['id']: item['features'] for item in gate.configurations(plan['jobs']) if item['job'] == job}
+            expected_configs = {'production-dst-lint': ['dst'], 'production-dst-tests': ['dst']} if required == 'success' else {}
+            self.assertEqual(config_ids, expected_configs, (event, mode))
+            for bad in ({'failure', 'cancelled', 'skipped', 'success', None} - {required}):
+                needs = self.needs(plan)
+                needs[job]['result'] = bad
+                errors = gate.verify_results(needs, event, plan['ref'])
+                self.assertTrue(any(error.startswith(f'{job}: expected {required}') for error in errors), (event, mode, bad, errors))
+        workflow = self.workflow()
+        self.assertEqual(self.check(workflow), [])
+        for case, (mutate, message) in enumerate((
+            (lambda w: w['jobs']['required-checks']['needs'].remove(job), 'required-checks must directly depend on every verification job exactly once'),
+            (lambda w: w['jobs'][job].update({'name': 'Other DST'}), f"{job} must keep stable display name 'Production DST (ecstore)'"),
+            (lambda w: w['jobs'][job].update({'runs-on': 'sm-standard-4'}), f'{job} must run on ubuntu-latest'),
+            (lambda w: w['jobs'][job]['steps'][0].update({'if': "github.event_name == 'schedule'"}), f'{job} must unconditionally run {gate.PRODUCTION_DST_CLIPPY_COMMAND}'),
+            (lambda w: w['jobs'][job]['steps'][0].update({'run': f'{gate.PRODUCTION_DST_CLIPPY_COMMAND} || true'}), f'{job} must not mask clippy failures'),
+            (lambda w: w['jobs'][job]['steps'][1].update({'if': "github.event_name == 'schedule'"}), f'{job} must unconditionally run {gate.PRODUCTION_DST_RUN_COMMAND}'),
+            (lambda w: w['jobs'][job]['steps'][1].update({'run': w['jobs'][job]['steps'][1]['run'] + '\n|| true'}), f'{job} must not mask test failures or change ignored selection'),
+            (lambda w: w['jobs'][job]['steps'][1].update({'run': w['jobs'][job]['steps'][1]['run'].replace(gate.PRODUCTION_DST_WIRING_JUNIT_COMMAND, '')}), f'{job} must execute {gate.PRODUCTION_DST_WIRING_JUNIT_COMMAND} in sequence'),
+            (lambda w: w['jobs'][job]['steps'][1].update({'run': w['jobs'][job]['steps'][1]['run'].replace(gate.PRODUCTION_DST_EVIDENCE_COMMAND, '')}), f'{job} must execute {gate.PRODUCTION_DST_EVIDENCE_COMMAND} in sequence'),
             (lambda w: w['jobs'][job].update({'continue-on-error': 'true'}), f'{job} cannot convert a validation failure into success'),
         )):
             changed = copy.deepcopy(workflow)

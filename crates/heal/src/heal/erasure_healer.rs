@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::error::{HealErrorClass, classify_heal_error};
+use crate::heal::outcome::{HealObjectDisposition, HealObjectIdentity, HealObjectKind, HealObjectReceiptExt};
 use crate::heal::{
     pacing::HealPageRate,
     progress::{HealProgress, add_bytes, increment_counter},
@@ -1782,16 +1783,35 @@ impl ErasureSetHealer {
                                             &cancel_token,
                                         )
                                         .await
-                                        .map(|result| (result.item, result.error)),
+                                        .map(|result| (result.item, result.error, result.receipt)),
                                     None => Err(Error::ReplacementNamespaceChanged),
                                 }
                             } else {
                                 storage
                                     .heal_object(&bucket_name, &object_name, version_id.as_deref(), &heal_opts)
                                     .await
+                                    .map(|(item, error)| (item, error, None))
                             };
                             match result {
-                                Ok((result, None)) if target_outcomes_complete(&result, &target_endpoints) => {
+                                // A version deleted after the listing is proven absent on every
+                                // drive, so the replacement target has nothing to commit. Settle it
+                                // as absence instead of treating the missing target as an
+                                // uncommitted repair that consumes the rebuild attempts.
+                                Ok((result, None, Some(receipt)))
+                                    if receipt.disposition == HealObjectDisposition::AuthoritativelyAbsent
+                                        && receipt.verified_for(&HealObjectIdentity {
+                                            kind: HealObjectKind::Object,
+                                            bucket: bucket_name.clone(),
+                                            object: object_name.clone(),
+                                            version_id: version_id.clone(),
+                                            bucket_incarnation_id: incarnation,
+                                            pool_index: heal_opts.pool,
+                                            set_index: heal_opts.set,
+                                        }) =>
+                                {
+                                    (result_object_size_u64(&result), Ok(false))
+                                }
+                                Ok((result, None, _)) if target_outcomes_complete(&result, &target_endpoints) => {
                                     let object_size = result_object_size_u64(&result);
                                     if !replacement_commit_evidence_required {
                                         (object_size, Ok(true))
@@ -1822,17 +1842,17 @@ impl ErasureSetHealer {
                                         }
                                     }
                                 }
-                                Ok((result, None)) if !target_endpoints.is_empty() => (
+                                Ok((result, None, _)) if !target_endpoints.is_empty() => (
                                     result_object_size_u64(&result),
                                     Err(Error::transient_skip(format!(
                                         "Skipped heal for {bucket_name}/{object_name} because a replacement target was not committed"
                                     ))),
                                 ),
-                                Ok((result, None)) => (result_object_size_u64(&result), Ok(true)),
-                                Ok((result, Some(err))) if is_missing_object_dir_heal_result(&object_name, &err) => {
+                                Ok((result, None, _)) => (result_object_size_u64(&result), Ok(true)),
+                                Ok((result, Some(err), _)) if is_missing_object_dir_heal_result(&object_name, &err) => {
                                     (result_object_size_u64(&result), Ok(false))
                                 }
-                                Ok((result, Some(err))) => {
+                                Ok((result, Some(err), _)) => {
                                     let object_size = result_object_size_u64(&result);
                                     match Self::classify_heal_object_error(&err) {
                                         HealObjectOutcome::Absent => (object_size, Ok(false)),
@@ -4810,6 +4830,58 @@ mod resume_loop_tests {
         assert_eq!(state.retry_count, 0, "readiness deferral must preserve the retry budget");
         assert!(!state.completed);
         assert!(env.checkpoint.get_checkpoint().await.skipped_objects.is_empty());
+    }
+
+    #[tokio::test]
+    async fn auto_replacement_settles_a_version_deleted_after_listing() {
+        let mut env = make_env_with_targets(vec!["replacement-a".to_string()]).await;
+        env.healer.source = HealRequestSource::AutoHeal;
+        let execution = crate::heal::storage::ReplacementExecution::for_test(Vec::new(), Vec::new());
+        env.healer = env
+            .healer
+            .with_replacement_targets(vec!["replacement-a".to_string()], Some(env.task_id.clone()))
+            .with_replacement_execution(Some(execution));
+
+        // The heal listing reports the null slot of an unversioned object as the nil UUID.
+        let version = uuid::Uuid::nil().to_string();
+        env.storage.set_page(
+            None,
+            Page {
+                items: vec![item("deleted-after-listing", Some(&version), false)],
+                next: None,
+                truncated: false,
+            },
+        );
+        // What `ECStore::heal_object_at_incarnation` returns once the object is gone
+        // from every drive: no error, an absence proof, and no drive reported "ok".
+        env.storage.set_result(
+            "deleted-after-listing",
+            Some(&version),
+            HealResultItem {
+                object: "deleted-after-listing".to_string(),
+                after: Infos {
+                    drives: vec![HealDriveInfo {
+                        endpoint: "replacement-a".to_string(),
+                        state: "missing".to_string(),
+                        ..Default::default()
+                    }],
+                },
+                ..Default::default()
+            },
+        );
+        env.storage.receipts.lock().expect("receipt fixture").insert(
+            compose_key("deleted-after-listing", Some(&version)),
+            Some(crate::heal::outcome::HealObjectDisposition::AuthoritativelyAbsent),
+        );
+
+        let (processed, successful, failed, skipped, result) = run(&env).await;
+        result.expect("a version that no longer exists leaves nothing to rebuild");
+        assert_eq!(
+            (processed, successful, failed, skipped),
+            (1, 1, 0, 0),
+            "a proven-absent version must settle instead of being skipped as an uncommitted target"
+        );
+        assert_eq!(env.storage.calls().len(), 1, "absence must not be retried");
     }
 
     #[tokio::test]

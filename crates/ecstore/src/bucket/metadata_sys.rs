@@ -1395,6 +1395,7 @@ pub(crate) async fn mutate_managed_bucket_config_in_with_precheck<P, PFut, E>(
 where
     P: FnOnce(&BucketMetadata) -> PFut + Send,
     PFut: Future<Output = std::result::Result<(), E>> + Send,
+    E: Send,
 {
     use crate::storage_api_contracts::bucket::{BucketKind, ManagedBucketPrecheckError};
 
@@ -1475,6 +1476,7 @@ async fn mutate_managed_bucket_config_under_guard_with_precheck<P, PFut, E>(
 where
     P: FnOnce(&BucketMetadata) -> PFut + Send,
     PFut: Future<Output = std::result::Result<(), E>> + Send,
+    E: Send,
 {
     use crate::storage_api_contracts::bucket::{ManagedBucketConfigMutation, ManagedBucketPrecheckError};
 

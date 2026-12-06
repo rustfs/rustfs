@@ -1684,12 +1684,16 @@ impl FolderScanner {
     ) {
         let Some(checkpoint_tx) = self.checkpoint_tx.clone() else { return };
         let elapsed = self.last_checkpoint_at.elapsed();
-        if (into.compacted && work.is_none())
+        let skip = (into.compacted && work.is_none())
             || self.new_cache.info.scan_progress.is_none()
             || elapsed < checkpoint_interval_for_build_time(self.last_checkpoint_build_time)
             || (self.checkpoint_objects.saturating_sub(self.last_checkpoint_objects) < SCANNER_CHECKPOINT_OBJECT_INTERVAL
-                && elapsed < SCANNER_CHECKPOINT_INTERVAL)
-        {
+                && elapsed < SCANNER_CHECKPOINT_INTERVAL);
+        // A fault test forces a checkpoint for the attempt that still owes a retry; the
+        // retried walk emits no periodic checkpoint and settles through the normal publish.
+        #[cfg(test)]
+        let skip = skip && !crate::scanner_io::tests::checkpoint_retry::pending(&folder.name);
+        if skip {
             return;
         }
         if self.new_cache.root().is_none() && self.raw_enumeration_progress.is_empty() && work.is_none() {

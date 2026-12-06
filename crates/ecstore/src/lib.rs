@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#![recursion_limit = "256"]
-
 /// Scope-based hotpath measurement for `#[async_trait]` methods, where
 /// `#[hotpath::measure]` would only time the boxed-future construction.
 /// The guard records wall time from this statement until the enclosing
@@ -42,6 +40,7 @@ mod crash_inject;
 mod data_movement;
 mod data_usage;
 mod diagnostics;
+pub use diagnostics::admin_server_info::set_build_commit_id;
 mod disk;
 mod erasure;
 mod error;
@@ -98,7 +97,9 @@ pub mod fuzz_exports {
     pub use crate::disk::DeleteOptions;
     pub use crate::erasure::coding::{BitrotReader, BitrotWriter, ShardChunkRead, ShardSource, bitrot_verify};
     pub use crate::set_disk::multipart_object_checksum_record;
-    pub use rustfs_gateway_types::{cors_tagging, persistence};
+    pub use rustfs_gateway_core::{CodecError, DocumentReading, MetaView, OperationCodec, RequestBody, TargetKind};
+    pub use rustfs_gateway_http::{Limits, WireRequest};
+    pub use rustfs_gateway_types::{ErrorCode, cors_tagging, dto, persistence};
 
     /// Encode [`DeleteOptions`] as named-map MessagePack matching the remote-disk wire codec.
     pub fn encode_delete_options_msgpack(opts: &DeleteOptions) -> std::result::Result<Vec<u8>, String> {

@@ -100,7 +100,7 @@ RUSTFS_KMS_DEFAULT_KEY_ID=arn:aws:kms:eu-north-1:<account-id>:key/<key-id>
 说明：
 
 - `RUSTFS_KMS_DEFAULT_KEY_ID` 是请求要求加密但未指定密钥时使用的密钥，也是包裹所有 SSE-S3 数据密钥的密钥。密钥 ID 和 ARN 两种写法都可以。
-- **不要**设置 `RUSTFS_SSE_S3_MASTER_KEY`。它配置的是无 KMS 时的回退方案，KMS 后端启用后不起任何作用。
+- **不要**设置 `RUSTFS_SSE_S3_MASTER_KEY`。它用于未配置可用 KMS 默认密钥的部署，在本地封装 SSE-S3 数据密钥。本示例的 AWS 配置已指定默认密钥。
 - `RUSTFS_KMS_AWS_ENDPOINT_URL` 仅用于模拟器和非默认端点。明文 `http://` 端点会被拒绝，除非设置 `RUSTFS_KMS_ALLOW_INSECURE_DEV_DEFAULTS=true`，而该开关只用于开发环境。使用 VPC 接口终端节点并开启私有 DNS 时，默认的区域域名已经解析到终端节点，无需额外设置。
 - 同样的配置也可以在运行时通过 admin API 下发（`POST /rustfs/admin/v3/kms/configure`，请求体 `{"backend_type": "AWS", "region": "...", "default_key_id": "..."}`）。凭据仍然来自各节点自己的环境。
 

@@ -56,7 +56,7 @@ fn main() -> shadow_rs::SdResult<()> {
     // Generate target metadata once so every shadow-rs consumer agrees, even
     // when the build script and compiler run on a different host platform.
     let mut deny = shadow_rs::default_deny();
-    deny.extend([shadow_rs::BUILD_OS, shadow_rs::RUST_CHANNEL]);
+    deny.extend([shadow_rs::BUILD_OS, shadow_rs::CARGO_TREE, shadow_rs::RUST_CHANNEL]);
     shadow_rs::ShadowBuilder::builder()
         .deny_const(deny)
         .hook(|file: &std::fs::File| {

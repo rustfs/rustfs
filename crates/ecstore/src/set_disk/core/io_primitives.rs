@@ -6601,12 +6601,14 @@ impl SetDisks {
         old_current_sources: &[Option<FileInfo>],
         write_quorum: usize,
     ) -> Option<FileInfo> {
-        let mut counts: HashMap<[u8; 32], (usize, FileInfo)> = HashMap::new();
+        let sources = old_current_sources.iter().flatten();
+        if sources.clone().count() < write_quorum {
+            return None;
+        }
 
-        for source in old_current_sources.iter().flatten() {
-            let entry = counts
-                .entry(Self::file_info_quorum_hash(source))
-                .or_insert_with(|| (0, source.clone()));
+        let mut counts = HashMap::new();
+        for source in sources {
+            let entry = counts.entry(Self::file_info_quorum_hash(source)).or_insert((0, source));
             entry.0 += 1;
         }
 
@@ -6614,7 +6616,7 @@ impl SetDisks {
             .into_values()
             .filter(|(count, _)| *count >= write_quorum)
             .max_by_key(|(count, _)| *count)
-            .map(|(_, source)| source)
+            .map(|(_, source)| source.clone())
     }
 
     /// rustfs/backlog#1009: reduce the per-disk observations of the
@@ -6677,38 +6679,20 @@ impl SetDisks {
             return RenameConvergence::PartialCommit;
         }
 
-        // Every disk committed. Compare their reported version signatures.
-        let mut seen: Option<&Vec<u8>> = None;
-        let mut signed_count = 0usize;
-        let mut divergent = false;
-        for signature in disk_versions.iter() {
-            let Some(sig) = signature.as_ref() else {
-                continue;
-            };
-            signed_count += 1;
-            match seen {
-                None => seen = Some(sig),
-                Some(prev) if prev != sig => divergent = true,
-                Some(_) => {}
-            }
-        }
-
-        if divergent {
-            return RenameConvergence::SignatureDivergent;
-        }
-        if signed_count == 0 {
-            // No disk produced a signature (all observed >10 versions): a
-            // latent divergence cannot be proven or ruled out here, so it is
-            // left to the scanner backstop rather than enqueued for heal.
+        let Some((first, remaining)) = disk_versions.split_first() else {
             return RenameConvergence::Unknown;
-        }
-        if signed_count < disk_versions.len() {
-            // A mix of signed (<=10 versions) and unsigned (>10 versions) disks
-            // is itself a version-count divergence between committed replicas:
-            // reconcile it via heal.
+        };
+        // A signed replica and an unsigned replica also disagree on the
+        // version count because only short histories return a signature.
+        if remaining.iter().any(|signature| signature != first) {
             return RenameConvergence::SignatureDivergent;
         }
-        RenameConvergence::AllSuccessIdentical
+        if first.is_some() {
+            RenameConvergence::AllSuccessIdentical
+        } else {
+            // Uniformly unsigned histories are left to the scanner backstop.
+            RenameConvergence::Unknown
+        }
     }
 
     /// Reclaim the old (now dereferenced) `object/<old_data_dir>` on the disks
@@ -17518,6 +17502,36 @@ mod tests {
         fn empty_observations_are_unknown() {
             assert_eq!(SetDisks::reduce_common_old_current_size(&[], 2), None);
         }
+    }
+
+    #[test]
+    fn rename_convergence_distinguishes_empty_and_missing_signatures() {
+        let empty = Some(Vec::new());
+        assert_eq!(
+            SetDisks::classify_rename_convergence(&[None, empty.clone()], &[None, None]),
+            RenameConvergence::SignatureDivergent
+        );
+        assert_eq!(
+            SetDisks::classify_rename_convergence(&[empty.clone(), empty], &[None, None]),
+            RenameConvergence::AllSuccessIdentical
+        );
+        assert_eq!(
+            SetDisks::classify_rename_convergence(&[None, None], &[None, None]),
+            RenameConvergence::Unknown
+        );
+    }
+
+    #[test]
+    fn old_current_source_votes_return_only_the_winning_metadata() {
+        let mut winner = metadata_test_fileinfo("prior");
+        winner.transitioned_objname = "previous/winner".to_owned();
+        let mut minority = winner.clone();
+        minority.transitioned_objname = "previous/minority".to_owned();
+        let sources = [None, Some(winner.clone()), Some(minority), Some(winner)];
+        let selected = SetDisks::reduce_common_old_current_source(&sources, 2).expect("winning source has quorum");
+        assert_eq!(selected.transitioned_objname, "previous/winner");
+        assert!(SetDisks::reduce_common_old_current_source(&sources, 3).is_none());
+        assert!(SetDisks::reduce_common_old_current_source(&sources, 4).is_none());
     }
 
     #[test]
