@@ -313,6 +313,129 @@ async fn verify_unprotected_successor(
     Ok(false)
 }
 
+/// Prove on disk that a journal-less `LegacyAmbiguous` group consists solely of
+/// pure write rollback backups (`xl.meta.bkp` with no delete markers or receipts)
+/// of unprotected null generations already superseded by (or matching) a
+/// quorum-committed absence-delete `authority` on the same key. Fails closed on
+/// any real legacy delete residue, versioned/locked/tiered backup, or newer
+/// generation.
+async fn verify_write_backup_superseded_by_committed_delete(
+    disks: &[Option<DiskStore>],
+    copies: &[DeleteRecoveryInspection],
+    authorities: &[DecisionEvidence],
+    bucket: &str,
+    object: &str,
+) -> Result<bool> {
+    let deleted_null_originals: Vec<&DeleteRecoveryVersionIdentity> = authorities
+        .iter()
+        .filter(|authority| authority.target_absent && authority.deleted_versions.contains(&Uuid::nil()))
+        .flat_map(|authority| authority.original_null_versions.iter())
+        .collect();
+    if deleted_null_originals.is_empty() {
+        return Ok(false);
+    }
+    if copies.len() != disks.len()
+        || !copies.iter().all(|copy| {
+            copy.current_digest.is_none()
+                && match copy.state {
+                    DeleteRecoveryState::Absent => true,
+                    DeleteRecoveryState::LegacyAmbiguous => copy.journal.is_none() && copy.explicit_delete_safe,
+                    _ => false,
+                }
+        })
+    {
+        return Ok(false);
+    }
+    // Only discard pure write-rollback backups stranded on a non-majority subset of drives
+    // (e.g., a drive partitioned during an overwrite prior to a quorum-committed absence delete).
+    // A quorum-wide uncertified backup remains explicit recovery work.
+    let legacy_count = copies
+        .iter()
+        .filter(|copy| copy.state == DeleteRecoveryState::LegacyAmbiguous)
+        .count();
+    if legacy_count == 0 || legacy_count > disks.len() / 2 {
+        return Ok(false);
+    }
+    for (index, copy) in copies.iter().enumerate() {
+        if copy.state != DeleteRecoveryState::LegacyAmbiguous {
+            continue;
+        }
+        let Some(disk) = disks.get(index).and_then(Option::as_ref) else {
+            return Ok(false);
+        };
+        let tx_dir = format!("{object}/{}", copy.id.transaction);
+        let entries = match disk.list_dir("", bucket, &tx_dir, -1).await {
+            Ok(entries) => entries,
+            Err(error)
+                if unavailable(&error)
+                    || matches!(error, DiskError::FileNotFound | DiskError::PathNotFound | DiskError::VolumeNotFound) =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        let mut has_backup = false;
+        for entry in &entries {
+            if entry.ends_with('/') {
+                return Ok(false);
+            }
+            if entry == crate::disk::STORAGE_FORMAT_FILE_BACKUP {
+                has_backup = true;
+            } else if !crate::disk::local::delete_recovery_part_file(entry) {
+                return Ok(false);
+            }
+        }
+        if !has_backup {
+            return Ok(false);
+        }
+        let backup_path = format!("{tx_dir}/{}", crate::disk::STORAGE_FORMAT_FILE_BACKUP);
+        let raw = match disk.read_all(bucket, &backup_path).await {
+            Ok(raw) => raw,
+            Err(error)
+                if unavailable(&error)
+                    || matches!(error, DiskError::FileNotFound | DiskError::PathNotFound | DiskError::VolumeNotFound) =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        let Ok(backup_meta) = rustfs_filemeta::FileMeta::load(&raw) else {
+            return Ok(false);
+        };
+        if backup_meta.versions.is_empty() {
+            return Ok(false);
+        }
+        for version in &backup_meta.versions {
+            if version.header.version_type != rustfs_filemeta::VersionType::Object {
+                return Ok(false);
+            }
+            let Ok(mut info) = version.into_fileinfo(bucket, object, true) else {
+                return Ok(false);
+            };
+            if !is_unprotected_null_object(&info) {
+                return Ok(false);
+            }
+            let Some(backup_mod_time) = info.mod_time else {
+                return Ok(false);
+            };
+            rustfs_utils::http::metadata_compat::remove_str(
+                &mut info.metadata,
+                rustfs_utils::http::metadata_compat::SUFFIX_HEALING,
+            );
+            let Ok(backup_identity) = DeleteRecoveryVersionIdentity::from_file_info(info) else {
+                return Ok(false);
+            };
+            let covered = deleted_null_originals.iter().any(|orig| {
+                orig.mod_time.is_some_and(|deleted_time| backup_mod_time < deleted_time) || *orig == &backup_identity
+            });
+            if !covered {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 pub(in crate::set_disk) fn unsupported_recovery(error: &DiskError) -> bool {
     matches!(error, DiskError::UnsupportedDisk)
         || matches!(error, DiskError::Io(source) if source.get_ref()
@@ -357,27 +480,92 @@ fn receipt(state: DeleteRecoveryState) -> bool {
     matches!(state, DeleteRecoveryState::QuorumCommitted | DeleteRecoveryState::CommitFinished)
 }
 
+fn receipt_journals(copies: &[DeleteRecoveryInspection]) -> Vec<&DeleteRecoveryJournal> {
+    copies
+        .iter()
+        .filter(|state| receipt(state.state))
+        .filter_map(|state| state.journal.as_ref())
+        .collect()
+}
+
+fn select_adoption_authority<'a>(
+    receipts: &[&'a DeleteRecoveryJournal],
+    copy: &DeleteRecoveryInspection,
+    fallback: &'a DeleteRecoveryJournal,
+) -> &'a DeleteRecoveryJournal {
+    if copy.state == DeleteRecoveryState::NewPrepared {
+        if let Some(local) = copy.journal.as_ref()
+            && let Some(matched) = receipts
+                .iter()
+                .copied()
+                .find(|journal| local.matches_prepared_authority(journal))
+        {
+            return matched;
+        }
+        return fallback;
+    }
+    if copy.state == DeleteRecoveryState::Absent && copy.current_digest.is_some() {
+        if let Some(exact) = receipts.iter().copied().find(|journal| {
+            journal.matches_adoption_source(&copy.current_versions)
+                && !journal.uses_superseded_null_adoption(&copy.current_versions)
+        }) {
+            return exact;
+        }
+        let null_mod_time = |journal: &DeleteRecoveryJournal| {
+            journal
+                .original_versions
+                .iter()
+                .find(|version| version.version_id.is_none_or(|id| id.is_nil()))
+                .and_then(|version| version.mod_time)
+        };
+        if let Some(superseded) = receipts
+            .iter()
+            .copied()
+            .filter(|journal| journal.matches_adoption_source(&copy.current_versions))
+            .max_by_key(|journal| null_mod_time(journal))
+        {
+            return superseded;
+        }
+    }
+    fallback
+}
+
 fn has_conflicting_null_generation(copies: &[DeleteRecoveryInspection], authority: &DeleteRecoveryJournal) -> bool {
-    if authority.requests.is_empty() || !authority.deleted_versions.contains(&Uuid::nil()) {
+    let has_receipt = copies.iter().any(|peer| receipt(peer.state));
+    let null_generation = |version: &&DeleteRecoveryVersionIdentity| version.version_id.is_none_or(|id| id.is_nil());
+    let deletes_null = authority.deleted_versions.contains(&Uuid::nil())
+        || copies.iter().filter(|peer| receipt(peer.state)).any(|peer| {
+            peer.journal
+                .as_ref()
+                .is_some_and(|journal| journal.deleted_versions.contains(&Uuid::nil()))
+        });
+    let witness_only = has_receipt
+        && copies
+            .iter()
+            .filter(|peer| receipt(peer.state))
+            .all(|peer| peer.journal.as_ref().is_some_and(|journal| journal.requests.is_empty()));
+    if !deletes_null && !witness_only {
         return false;
     }
-    let null_generation = |version: &&DeleteRecoveryVersionIdentity| version.version_id.is_none_or(|id| id.is_nil());
-    let Some(source) = authority.original_versions.iter().find(null_generation) else {
-        return false;
-    };
+    let source = authority.original_versions.iter().find(null_generation);
     copies.iter().any(|copy| {
+        let adoption_matches = if has_receipt {
+            copies.iter().filter(|peer| receipt(peer.state)).any(|peer| {
+                peer.journal
+                    .as_ref()
+                    .is_some_and(|journal| journal.matches_adoption_source(&copy.current_versions))
+            })
+        } else {
+            authority.matches_adoption_source(&copy.current_versions)
+        };
         copy.state == DeleteRecoveryState::Absent
             && copy.current_digest.is_some()
             && copy
                 .current_versions
                 .iter()
                 .find(null_generation)
-                .is_some_and(|live| live != source)
-            && copies.iter().filter(|peer| receipt(peer.state)).all(|peer| {
-                peer.journal
-                    .as_ref()
-                    .is_some_and(|journal| !journal.matches_adoption_source(&copy.current_versions))
-            })
+                .is_some_and(|live| witness_only || source.is_none_or(|source| live != source))
+            && !adoption_matches
     })
 }
 
@@ -419,12 +607,12 @@ async fn inspect(
     .await
 }
 
-async fn discover_bounded(
+async fn discover_bounded_with_visited(
     disk: &DiskStore,
     bucket: &str,
     object: &str,
     budget: &crate::object_api::DeleteRecoveryWorkBudget,
-) -> Result<Vec<DeleteTransactionId>> {
+) -> Result<(Vec<DeleteTransactionId>, u32)> {
     let admitted = budget.admit(crate::disk::DELETE_RECOVERY_MAX_DISCOVERY_ENTRIES)?;
     let page = disk.discover_delete_transactions_bounded(bucket, object, admitted).await?;
     if page.visited > admitted
@@ -441,7 +629,18 @@ async fn discover_bounded(
     if !page.complete {
         return Err(DiskError::DeleteRecoveryWorkLimit);
     }
-    Ok(page.transactions)
+    Ok((page.transactions, page.visited))
+}
+
+async fn discover_bounded(
+    disk: &DiskStore,
+    bucket: &str,
+    object: &str,
+    budget: &crate::object_api::DeleteRecoveryWorkBudget,
+) -> Result<Vec<DeleteTransactionId>> {
+    discover_bounded_with_visited(disk, bucket, object, budget)
+        .await
+        .map(|(transactions, _)| transactions)
 }
 
 async fn discover(disk: &DiskStore, bucket: &str, object: Option<&str>) -> Result<Vec<DeleteTransactionId>> {
@@ -630,19 +829,25 @@ fn causal_transaction_order(states: &BTreeMap<Uuid, Vec<DeleteRecoveryInspection
             }
         }
     }
+    let is_journal_less_legacy = |transaction: Uuid| {
+        states.get(&transaction).is_some_and(|copies| {
+            copies.iter().any(|copy| copy.state == DeleteRecoveryState::LegacyAmbiguous)
+                && copies.iter().all(|copy| copy.journal.is_none())
+        })
+    };
     let mut ready: BTreeSet<_> = indegrees
         .iter()
-        .filter_map(|(id, degree)| (*degree == 0).then_some(*id))
+        .filter_map(|(id, degree)| (*degree == 0).then_some((is_journal_less_legacy(*id), *id)))
         .collect();
     let mut order = Vec::with_capacity(states.len());
-    while let Some(transaction) = ready.pop_first() {
+    while let Some((_, transaction)) = ready.pop_first() {
         order.push(transaction);
         if let Some(children) = successors.get(&transaction) {
             for child in children {
                 let degree = indegrees.get_mut(child).ok_or(DiskError::FileCorrupt)?;
                 *degree = degree.checked_sub(1).ok_or(DiskError::FileCorrupt)?;
                 if *degree == 0 {
-                    ready.insert(*child);
+                    ready.insert((is_journal_less_legacy(*child), *child));
                 }
             }
         }
@@ -1001,6 +1206,94 @@ impl SetDisks {
         self.recover_delete_prefix(bucket, "", context).await
     }
 
+    /// Read-only probe returning `true` iff at least one online disk in this set
+    /// currently reports a pending delete-recovery transaction for `bucket` (or
+    /// `bucket/object`). Never acquires namespace locks or mutates scanner counters.
+    pub(crate) async fn has_pending_delete_recovery_transactions(&self, bucket: &str, object: Option<&str>) -> bool {
+        let disks = self.disk_inventory().await;
+        if disks.len() != self.set_drive_count || disks.iter().any(Option::is_none) {
+            return false;
+        }
+        let pages = join_all(disks.iter().flatten().map(|disk| discover(disk, bucket, object))).await;
+        pages.into_iter().any(|page| matches!(page, Ok(ids) if !ids.is_empty()))
+    }
+
+    pub(crate) async fn recover_delete_bucket_with_bucket_ns_lock(
+        &self,
+        bucket: &str,
+        bucket_ns_guard: Option<&Arc<rustfs_lock::NamespaceLockGuard>>,
+        context: DeleteRecoveryContext<'_>,
+    ) -> Result<DeleteRecoverySummary> {
+        let disks = self.disk_inventory().await;
+        if disks.len() != self.set_drive_count || disks.iter().any(Option::is_none) {
+            return Ok(DeleteRecoverySummary {
+                pending: 1,
+                ..Default::default()
+            });
+        }
+        let pages = join_all(disks.iter().flatten().map(|disk| discover(disk, bucket, None))).await;
+        let mut keys = BTreeSet::new();
+        let mut summary = DeleteRecoverySummary::default();
+        for page in pages {
+            match page {
+                Ok(ids) => {
+                    keys.extend(ids.into_iter().map(|id| id.object));
+                }
+                Err(error) if unavailable(&error) => {
+                    summary.pending += 1;
+                }
+                Err(DiskError::FileCorrupt) => summary.failed += 1,
+                Err(error) => return Err(error),
+            }
+        }
+        if summary.pending > 0 {
+            return Ok(summary);
+        }
+        for object in keys {
+            match self
+                .recover_delete_object_with_bucket_ns_lock(bucket, &object, bucket_ns_guard, context.clone())
+                .await
+            {
+                Ok(result) => summary.add(result),
+                Err(DiskError::FileCorrupt) => summary.failed += 1,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(summary)
+    }
+
+    pub(crate) async fn recover_delete_object_with_bucket_ns_lock(
+        &self,
+        bucket: &str,
+        object: &str,
+        bucket_ns_guard: Option<&Arc<rustfs_lock::NamespaceLockGuard>>,
+        mut context: DeleteRecoveryContext<'_>,
+    ) -> Result<DeleteRecoverySummary> {
+        // DeleteBucket acquires `ECStore::new_ns_lock(bucket, bucket)`, which delegates
+        // strictly to `pools[0].disk_set[0]`'s lock domain. Reuse that guard ONLY on
+        // `(pool_index == 0, set_index == 0)` when `object == bucket`; every other set
+        // owns a distinct `set_lock_namespace` / locker set and must acquire its own
+        // write lock cleanly without bypassing locking.
+        if object == bucket
+            && self.pool_index == 0
+            && self.set_index == 0
+            && let Some(guard) = bucket_ns_guard
+        {
+            if !context.dry_run {
+                let namespace_owner = context
+                    .namespace_owner
+                    .clone()
+                    .unwrap_or_else(|| self.ctx.begin_namespace_commit_for_bucket(bucket));
+                context.namespace_owner = Some(Arc::new((namespace_owner, Arc::clone(guard))));
+            }
+            let can_commit = context.can_commit;
+            let fence = || can_commit() && !guard.is_lock_lost();
+            context.can_commit = &fence;
+            return self.recover_delete_key(bucket, object, context).await;
+        }
+        self.recover_delete_object(bucket, object, context).await
+    }
+
     pub(crate) async fn recover_delete_prefix(
         &self,
         bucket: &str,
@@ -1077,6 +1370,30 @@ impl SetDisks {
     /// Fast-path check used while holding the key's write and transaction locks:
     /// returns `true` only when every drive in the set is online and reports zero
     /// pending delete recovery transactions for `bucket/object`.
+    pub(in crate::set_disk) async fn has_no_pending_delete_recovery_transactions_for_prelock(
+        &self,
+        bucket: &str,
+        object: &str,
+        work_budget: Option<&crate::object_api::DeleteRecoveryWorkBudget>,
+        require_zero_visited: bool,
+    ) -> bool {
+        let disks = self.disk_inventory().await;
+        if disks.len() != self.set_drive_count || disks.iter().any(Option::is_none) {
+            return false;
+        }
+        let pages = join_all(disks.iter().flatten().map(|disk| async {
+            match work_budget {
+                Some(budget) => discover_bounded_with_visited(disk, bucket, object, budget).await,
+                None if require_zero_visited => Err(DiskError::DeleteRecoveryWorkLimit),
+                None => discover(disk, bucket, Some(object)).await.map(|ids| (ids, 0)),
+            }
+        }))
+        .await;
+        pages
+            .into_iter()
+            .all(|page| matches!(page, Ok((ids, visited)) if ids.is_empty() && (!require_zero_visited || visited == 0)))
+    }
+
     pub(in crate::set_disk) async fn has_no_pending_delete_recovery_transactions(
         &self,
         bucket: &str,
@@ -1366,6 +1683,10 @@ impl SetDisks {
                     } else {
                         (true, false)
                     }
+                } else if !explicit_legacy_removal
+                    && verify_write_backup_superseded_by_committed_delete(&disks, copies, &authorities, bucket, object).await?
+                {
+                    (false, true)
                 } else {
                     (false, false)
                 };
@@ -1418,11 +1739,8 @@ impl SetDisks {
                 summary.committed += 1;
                 continue;
             }
-            let authority = copies
-                .iter()
-                .filter(|state| receipt(state.state))
-                .filter_map(|state| state.journal.as_ref())
-                .max_by_key(|journal| !journal.requests.is_empty());
+            let receipts = receipt_journals(copies);
+            let authority = receipts.iter().copied().max_by_key(|journal| !journal.requests.is_empty());
             let finished =
                 |copy: &DeleteRecoveryInspection| copy.state == DeleteRecoveryState::CommitFinished && copy.commit_data_safe;
             if authority.is_some() && copies.iter().all(finished) {
@@ -1480,6 +1798,7 @@ impl SetDisks {
                 }
                 if dry_run {
                     if copies.iter().any(|copy| {
+                        let copy_authority = select_adoption_authority(&receipts, copy, reference);
                         if certified_same_transaction
                             && copy.state == DeleteRecoveryState::NewPrepared
                             && copy.current_digest.is_none()
@@ -1487,9 +1806,9 @@ impl SetDisks {
                         {
                             copy.journal
                                 .as_ref()
-                                .is_none_or(|local| !local.matches_prepared_authority(reference))
+                                .is_none_or(|local| !local.matches_prepared_authority(copy_authority))
                         } else if copy.state == DeleteRecoveryState::Absent {
-                            copy.current_digest.is_some() && !reference.matches_adoption_source(&copy.current_versions)
+                            copy.current_digest.is_some() && !copy_authority.matches_adoption_source(&copy.current_versions)
                         } else {
                             !copy.commit_data_safe
                         }
@@ -1507,7 +1826,14 @@ impl SetDisks {
                             && copy.current_digest.is_none()
                             && !copy.commit_data_safe)
                 };
-                let adoption_source = copies.iter().any(needs_adoption).then(|| reference.clone());
+                let any_adoption = copies.iter().any(needs_adoption);
+                let adoption_receipts: Vec<DeleteRecoveryJournal> = if any_adoption {
+                    receipts.iter().map(|journal| (*journal).clone()).collect()
+                } else {
+                    Vec::new()
+                };
+                let adoption_fallback = any_adoption.then(|| reference.clone());
+                let adoption_receipt_refs: Vec<&DeleteRecoveryJournal> = adoption_receipts.iter().collect();
                 mutated = true;
                 let mut pending = settle_group(
                     &disks,
@@ -1517,10 +1843,13 @@ impl SetDisks {
                         if receipt(copy.state) && copy.commit_data_safe {
                             return None;
                         }
-                        Some(match adoption_source.as_ref().filter(|_| needs_adoption(copy)) {
-                            Some(authority) => DeleteRecoveryAction::AdoptCommit {
-                                authority: Box::new(authority.clone()),
-                            },
+                        Some(match adoption_fallback.as_ref().filter(|_| needs_adoption(copy)) {
+                            Some(fallback) => {
+                                let copy_authority = select_adoption_authority(&adoption_receipt_refs, copy, fallback);
+                                DeleteRecoveryAction::AdoptCommit {
+                                    authority: Box::new(copy_authority.clone()),
+                                }
+                            }
                             None => DeleteRecoveryAction::PublishCommit,
                         })
                     },
@@ -5726,6 +6055,384 @@ mod tests {
             outcome.logs.contains(EVENT_DELETE_RECOVERY_CLEANUP_DEFERRED) && outcome.logs.contains("outdated XL meta"),
             "the stale snapshot, not a retry under a lost fence, is reported: {}",
             outcome.logs
+        );
+    }
+
+    #[tokio::test]
+    async fn divergent_old_data_dir_overwrite_reclaims_lagging_backup_and_allows_delete_bucket() {
+        let bucket = "bug18a-divergent-backup";
+        let object = "overwritten.bin";
+        let (dirs, store, disks) = fixture(bucket).await;
+        let set = &store.pools[0].disk_set[0];
+
+        // 1. Write non-inline gen0 (data_dir = D0) to all 4 drives.
+        let payload0 = vec![0x11_u8; 256 * 1024];
+        store
+            .put_object(bucket, object, &mut PutObjReader::from_vec(payload0), &ObjectOptions::default())
+            .await
+            .expect("put gen0");
+        let gen0_fi = disks[3]
+            .read_version("", bucket, object, "", &ReadOptions::default())
+            .await
+            .expect("read gen0 on disk 3");
+        let d0 = gen0_fi.data_dir.expect("gen0 must be non-inline");
+
+        // 2. Partition disk 3 and overwrite with non-inline gen1 (D1) on quorum drives 0..3.
+        let full_inventory = set.disks.read().await.clone();
+        *set.disks.write().await = vec![Some(disks[0].clone()), Some(disks[1].clone()), Some(disks[2].clone()), None];
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let payload1 = vec![0x22_u8; 256 * 1024];
+        store
+            .put_object(bucket, object, &mut PutObjReader::from_vec(payload1), &ObjectOptions::default())
+            .await
+            .expect("put gen1 on quorum");
+
+        // 3. Heal disk 3 (still on D0 while quorum drives 0..3 are on D1) and overwrite with gen2 (D2).
+        *set.disks.write().await = full_inventory;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let payload2 = vec![0x33_u8; 256 * 1024];
+        store
+            .put_object(bucket, object, &mut PutObjReader::from_vec(payload2), &ObjectOptions::default())
+            .await
+            .expect("put gen2 across all drives");
+
+        // Bug #18A: disk 3 had divergent old_data_dir D0 (!= quorum D1); its D0/xl.meta.bkp must be reclaimed.
+        let lagging_bkp = dirs[3]
+            .path()
+            .join(bucket)
+            .join(object)
+            .join(d0.to_string())
+            .join(crate::disk::STORAGE_FORMAT_FILE_BACKUP);
+        assert!(
+            !lagging_bkp.exists(),
+            "divergent lagging drive rollback backup must not be stranded: {}",
+            lagging_bkp.display()
+        );
+
+        // 4. Delete object and verify DeleteBucket succeeds cleanly with zero residual transactions.
+        store
+            .delete_object(bucket, object, ObjectOptions::default())
+            .await
+            .expect("delete gen2");
+        store
+            .delete_bucket(bucket, &DeleteBucketOptions::default())
+            .await
+            .expect("bucket must delete cleanly without BucketNotEmpty");
+    }
+
+    #[tokio::test]
+    async fn committed_absence_delete_discards_stranded_write_backup_and_finalizes() {
+        let bucket = "bug18b-stranded-backup";
+        let object = "deleted-with-backup.bin";
+        let (dirs, store, disks) = fixture(bucket).await;
+        let set = &store.pools[0].disk_set[0];
+        let incarnation = store
+            .bucket_incarnation_id_from_disk(bucket)
+            .await
+            .expect("bucket incarnation");
+
+        // 1. Write gen0 (T1), snapshot its xl.meta bytes, then overwrite with gen1 (T2 > T1).
+        store
+            .put_object(
+                bucket,
+                object,
+                &mut PutObjReader::from_vec(b"gen0-inline".to_vec()),
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("put gen0");
+        let gen0_xl =
+            std::fs::read(dirs[3].path().join(bucket).join(object).join(STORAGE_FORMAT_FILE)).expect("read gen0 xl.meta");
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        store
+            .put_object(
+                bucket,
+                object,
+                &mut PutObjReader::from_vec(b"gen1-inline".to_vec()),
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("put gen1");
+
+        // 2. Plant a stranded pure write rollback backup (no delete evidence) on disk 3, as left
+        //    when a partition drops backup_reclaims right after rename_data.
+        let backup_tx = Uuid::new_v4();
+        let backup_dir = dirs[3].path().join(bucket).join(object).join(backup_tx.to_string());
+        std::fs::create_dir_all(&backup_dir).expect("create stranded backup dir");
+        std::fs::write(backup_dir.join(crate::disk::STORAGE_FORMAT_FILE_BACKUP), &gen0_xl).expect("write stranded write backup");
+
+        // 3. Partition disk 3 and commit DELETE on quorum drives 0..3 -> T_del commits to absence.
+        let full_inventory = set.disks.read().await.clone();
+        *set.disks.write().await = vec![Some(disks[0].clone()), Some(disks[1].clone()), Some(disks[2].clone()), None];
+        store
+            .delete_object(bucket, object, ObjectOptions::default())
+            .await
+            .expect("quorum delete gen1 while disk 3 partitioned");
+
+        // 4. Heal disk 3 and run background delete recovery (explicit_delete = false).
+        *set.disks.write().await = full_inventory;
+        let summary = set
+            .recover_delete_object(bucket, object, DeleteRecoveryContext::new(Some(incarnation), &|| true))
+            .await
+            .expect("background delete recovery must succeed");
+        assert_eq!(summary.blocked, 0, "stranded write backup must not block recovery: {summary:?}");
+        assert_eq!(summary.legacy_ambiguous, 0, "must not remain legacy ambiguous: {summary:?}");
+        assert_eq!(summary.pending, 0, "must finalize cleanly in one pass: {summary:?}");
+
+        for disk in &disks {
+            let remaining = disk
+                .discover_delete_transactions(bucket, Some(object), None, 128)
+                .await
+                .expect("discover after recovery");
+            assert!(
+                remaining.transactions.is_empty(),
+                "all transactions including T_del and stranded backup must finalize: {:?}",
+                remaining.transactions
+            );
+        }
+
+        // 5. Bucket deletes cleanly without BucketNotEmpty.
+        store
+            .delete_bucket(bucket, &DeleteBucketOptions::default())
+            .await
+            .expect("bucket must delete cleanly after background recovery");
+    }
+
+    #[tokio::test]
+    async fn committed_absence_delete_preserves_legacy_residue_with_delete_marker() {
+        let bucket = "bug18b-fail-closed";
+        let object = "legacy-marker.bin";
+        let (dirs, store, disks) = fixture(bucket).await;
+        let set = &store.pools[0].disk_set[0];
+        let incarnation = store
+            .bucket_incarnation_id_from_disk(bucket)
+            .await
+            .expect("bucket incarnation");
+
+        store
+            .put_object(
+                bucket,
+                object,
+                &mut PutObjReader::from_vec(b"gen0-inline".to_vec()),
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("put gen0");
+        let gen0_xl =
+            std::fs::read(dirs[3].path().join(bucket).join(object).join(STORAGE_FORMAT_FILE)).expect("read gen0 xl.meta");
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        store
+            .put_object(
+                bucket,
+                object,
+                &mut PutObjReader::from_vec(b"gen1-inline".to_vec()),
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("put gen1");
+
+        // Plant a legacy delete residue WITH a legacy quorum-commit receipt (NOT a pure write rollback backup).
+        let legacy_tx = Uuid::new_v4();
+        let legacy_dir = dirs[3].path().join(bucket).join(object).join(legacy_tx.to_string());
+        std::fs::create_dir_all(&legacy_dir).expect("create legacy dir");
+        std::fs::write(legacy_dir.join(crate::disk::STORAGE_FORMAT_FILE_BACKUP), &gen0_xl).expect("write legacy backup");
+        std::fs::write(legacy_dir.join(crate::disk::local::DELETE_QUORUM_COMMITTED_FILE), b"")
+            .expect("write legacy empty quorum receipt");
+
+        let full_inventory = set.disks.read().await.clone();
+        *set.disks.write().await = vec![Some(disks[0].clone()), Some(disks[1].clone()), Some(disks[2].clone()), None];
+        store
+            .delete_object(bucket, object, ObjectOptions::default())
+            .await
+            .expect("quorum delete gen1");
+
+        *set.disks.write().await = full_inventory;
+        let summary = set
+            .recover_delete_object(bucket, object, DeleteRecoveryContext::new(Some(incarnation), &|| true))
+            .await
+            .expect("recovery runs");
+        assert_eq!(
+            summary.legacy_ambiguous, 1,
+            "real legacy delete residue with delete marker MUST remain fail-closed: {summary:?}"
+        );
+        assert_eq!(summary.blocked, 1);
+    }
+
+    #[test]
+    fn select_adoption_authority_picks_matching_receipt_peer() {
+        let tx = Uuid::new_v4();
+        let incarnation = Some(Uuid::new_v4());
+        let t1 = time::OffsetDateTime::from_unix_timestamp(1_700_000_001).expect("t1");
+        let t2 = time::OffsetDateTime::from_unix_timestamp(1_700_000_002).expect("t2");
+        let gen1 = DeleteRecoveryVersionIdentity {
+            version_id: None,
+            mod_time: Some(t1),
+            data_dir: Some(Uuid::new_v4()),
+            deleted: false,
+            metadata_digest: [1u8; 32],
+        };
+        let gen2 = DeleteRecoveryVersionIdentity {
+            version_id: None,
+            mod_time: Some(t2),
+            data_dir: Some(Uuid::new_v4()),
+            deleted: false,
+            metadata_digest: [2u8; 32],
+        };
+        let make_journal = |orig: DeleteRecoveryVersionIdentity| DeleteRecoveryJournal {
+            protocol_version: DELETE_RECOVERY_PROTOCOL_VERSION,
+            volume: "bucket".to_owned(),
+            object: "obj".to_owned(),
+            transaction: tx,
+            bucket_incarnation: incarnation,
+            original_digest: Some([3u8; 32]),
+            target_digest: None,
+            data_dirs: vec![],
+            deleted_versions: vec![Uuid::nil()],
+            requests: vec![FileInfo {
+                name: "obj".to_owned(),
+                ..Default::default()
+            }],
+            original_versions: vec![orig],
+            predecessors: vec![],
+        };
+        let make_inspection = |state, journal, current_digest, current_versions| DeleteRecoveryInspection {
+            protocol_version: DELETE_RECOVERY_PROTOCOL_VERSION,
+            id: DeleteTransactionId {
+                object: "obj".to_owned(),
+                transaction: tx,
+            },
+            state,
+            journal,
+            current_digest,
+            current_versions,
+            backup_digest: None,
+            rollback_data_complete: true,
+            commit_data_safe: true,
+            explicit_delete_safe: false,
+            fingerprint: [0u8; 32],
+        };
+
+        let peer_gen1 = make_inspection(DeleteRecoveryState::QuorumCommitted, Some(make_journal(gen1)), None, vec![]);
+        let peer_gen2 = make_inspection(DeleteRecoveryState::QuorumCommitted, Some(make_journal(gen2.clone())), None, vec![]);
+        let adopting_gen2 = make_inspection(DeleteRecoveryState::Absent, None, Some([9u8; 32]), vec![gen2.clone()]);
+        let copies = vec![peer_gen1, peer_gen2, adopting_gen2];
+        let receipts = receipt_journals(&copies);
+        let fallback = receipts[0]; // gen1 receipt would fail matches_adoption_source for gen2!
+
+        let chosen = select_adoption_authority(&receipts, &copies[2], fallback);
+        assert!(
+            chosen.matches_adoption_source(&copies[2].current_versions),
+            "must select peer_gen2 rather than returning non-matching peer_gen1"
+        );
+        assert_eq!(chosen.original_versions, vec![gen2]);
+        assert!(
+            !has_conflicting_null_generation(&copies, fallback),
+            "matching receipt peer must not be misclassified as a generation conflict"
+        );
+    }
+
+    #[test]
+    fn has_conflicting_null_generation_classifies_witness_only_receipt_conflict() {
+        let tx = Uuid::new_v4();
+        let t1 = time::OffsetDateTime::from_unix_timestamp(1_700_000_010).expect("t1");
+        let live_null = DeleteRecoveryVersionIdentity {
+            version_id: None,
+            mod_time: Some(t1),
+            data_dir: Some(Uuid::new_v4()),
+            deleted: false,
+            metadata_digest: [7u8; 32],
+        };
+        let witness_journal = DeleteRecoveryJournal {
+            protocol_version: DELETE_RECOVERY_PROTOCOL_VERSION,
+            volume: "bucket".to_owned(),
+            object: "obj".to_owned(),
+            transaction: tx,
+            bucket_incarnation: None,
+            original_digest: None,
+            target_digest: None,
+            data_dirs: vec![],
+            deleted_versions: vec![Uuid::nil()],
+            requests: vec![],
+            original_versions: vec![],
+            predecessors: vec![],
+        };
+        let make_inspection = |state, journal, current_digest, current_versions| DeleteRecoveryInspection {
+            protocol_version: DELETE_RECOVERY_PROTOCOL_VERSION,
+            id: DeleteTransactionId {
+                object: "obj".to_owned(),
+                transaction: tx,
+            },
+            state,
+            journal,
+            current_digest,
+            current_versions,
+            backup_digest: None,
+            rollback_data_complete: true,
+            commit_data_safe: true,
+            explicit_delete_safe: false,
+            fingerprint: [0u8; 32],
+        };
+        let copies = vec![
+            make_inspection(DeleteRecoveryState::QuorumCommitted, Some(witness_journal.clone()), None, vec![]),
+            make_inspection(DeleteRecoveryState::Absent, None, Some([8u8; 32]), vec![live_null]),
+        ];
+        assert!(
+            has_conflicting_null_generation(&copies, &witness_journal),
+            "witness-only receipt against live null copy must classify as generation conflict instead of looping on OutdatedXLMeta"
+        );
+    }
+
+    #[test]
+    fn has_conflicting_null_generation_ignores_live_null_on_non_null_delete_with_zero_receipts() {
+        let tx = Uuid::new_v4();
+        let non_null_vid = Uuid::new_v4();
+        let t1 = time::OffsetDateTime::from_unix_timestamp(1_700_000_010).expect("t1");
+        let live_null = DeleteRecoveryVersionIdentity {
+            version_id: None,
+            mod_time: Some(t1),
+            data_dir: Some(Uuid::new_v4()),
+            deleted: false,
+            metadata_digest: [7u8; 32],
+        };
+        let non_null_journal = DeleteRecoveryJournal {
+            protocol_version: DELETE_RECOVERY_PROTOCOL_VERSION,
+            volume: "bucket".to_owned(),
+            object: "obj".to_owned(),
+            transaction: tx,
+            bucket_incarnation: None,
+            original_digest: None,
+            target_digest: None,
+            data_dirs: vec![],
+            deleted_versions: vec![non_null_vid],
+            requests: vec![],
+            original_versions: vec![],
+            predecessors: vec![],
+        };
+        let make_inspection = |state, journal, current_digest, current_versions| DeleteRecoveryInspection {
+            protocol_version: DELETE_RECOVERY_PROTOCOL_VERSION,
+            id: DeleteTransactionId {
+                object: "obj".to_owned(),
+                transaction: tx,
+            },
+            state,
+            journal,
+            current_digest,
+            current_versions,
+            backup_digest: None,
+            rollback_data_complete: true,
+            commit_data_safe: true,
+            explicit_delete_safe: false,
+            fingerprint: [0u8; 32],
+        };
+        // Zero receipt peers (only Prepared + Absent with live null version): must NOT
+        // vacuously treat `witness_only` as true and misclassify the non-null delete.
+        let copies = vec![
+            make_inspection(DeleteRecoveryState::NewPrepared, Some(non_null_journal.clone()), None, vec![]),
+            make_inspection(DeleteRecoveryState::Absent, None, Some([8u8; 32]), vec![live_null]),
+        ];
+        assert!(
+            !has_conflicting_null_generation(&copies, &non_null_journal),
+            "zero receipt peers on a non-null delete must not vacuously classify a live null version as conflicting"
         );
     }
 }

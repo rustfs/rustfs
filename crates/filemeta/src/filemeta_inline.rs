@@ -13,8 +13,9 @@
 // limitations under the License.
 
 use crate::error::{Error, Result};
-use crate::filemeta::msgp_decode::{MAX_MSGP_ELEMENT_SIZE, prealloc_hint, read_exact_vec};
+use crate::filemeta::msgp_decode::{MAX_MSGP_ELEMENT_SIZE, prealloc_hint};
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 use std::collections::HashSet;
 use std::io::Cursor;
 use uuid::Uuid;
@@ -23,6 +24,7 @@ use uuid::Uuid;
 pub struct InlineData(Vec<u8>);
 
 const INLINE_DATA_VER: u8 = 1;
+type InlineEntries<'a> = SmallVec<[(&'a str, &'a [u8]); 4]>;
 
 impl InlineData {
     fn contains_key_by<F>(&self, mut should_remove: F) -> Result<bool>
@@ -64,14 +66,14 @@ impl InlineData {
         Ok(false)
     }
 
-    fn borrowed_entries(&self) -> Result<Vec<(&str, &[u8])>> {
+    fn borrowed_entries(&self) -> Result<InlineEntries<'_>> {
         let buf = self.after_version();
         if buf.is_empty() {
-            return Ok(Vec::new());
+            return Ok(SmallVec::new());
         }
         let mut cur = Cursor::new(buf);
         let count = usize::try_from(rmp::decode::read_map_len(&mut cur)?).map_err(Error::other)?;
-        let mut entries = Vec::with_capacity(prealloc_hint(count));
+        let mut entries = SmallVec::with_capacity(prealloc_hint(count));
         for _ in 0..count {
             let key_len = usize::try_from(rmp::decode::read_str_len(&mut cur)?).map_err(Error::other)?;
             if key_len > MAX_MSGP_ELEMENT_SIZE {
@@ -119,7 +121,18 @@ impl InlineData {
         self.remove_keys_by(|key| keys.contains(key))
     }
 
-    fn remove_keys_by<F>(&mut self, mut should_remove: F) -> Result<bool>
+    fn remove_keys_by<F>(&mut self, should_remove: F) -> Result<bool>
+    where
+        F: FnMut(&[u8]) -> bool,
+    {
+        let Some(updated) = self.without_keys_by(should_remove)? else {
+            return Ok(false);
+        };
+        *self = updated;
+        Ok(true)
+    }
+
+    fn without_keys_by<F>(&self, mut should_remove: F) -> Result<Option<Self>>
     where
         F: FnMut(&[u8]) -> bool,
     {
@@ -127,16 +140,19 @@ impl InlineData {
         let original_count = entries.len();
         entries.retain(|(key, _)| !should_remove(key.as_bytes()));
         if entries.len() == original_count {
-            return Ok(false);
+            return Ok(None);
         }
         if entries.is_empty() {
-            self.0.clear();
-            return Ok(true);
+            return Ok(Some(Self::new()));
         }
 
-        // Borrow payloads until the final encoding so every retained body is
-        // copied only once, regardless of the number of removed versions.
-        let capacity = entries.iter().try_fold(6_usize, |size, (key, value)| {
+        Self::encode_entries(&entries, None).map(Some)
+    }
+
+    fn encode_entries<'a>(entries: &[(&'a str, &'a [u8])], appended: Option<(&'a str, &'a [u8])>) -> Result<Self> {
+        let count = u32::try_from(entries.len() + usize::from(appended.is_some())).map_err(Error::other)?;
+        let items = entries.iter().copied().chain(appended);
+        let capacity = items.clone().try_fold(6_usize, |size, (key, value)| {
             // A string and binary value each need at most five header bytes.
             size.checked_add(key.len())
                 .and_then(|size| size.checked_add(value.len()))
@@ -145,13 +161,12 @@ impl InlineData {
         })?;
         let mut encoded = Vec::with_capacity(capacity);
         encoded.push(INLINE_DATA_VER);
-        rmp::encode::write_map_len(&mut encoded, u32::try_from(entries.len()).map_err(Error::other)?)?;
-        for (key, value) in entries {
+        rmp::encode::write_map_len(&mut encoded, count)?;
+        for (key, value) in items {
             rmp::encode::write_str(&mut encoded, key)?;
             rmp::encode::write_bin(&mut encoded, value)?;
         }
-        self.0 = encoded;
-        Ok(true)
+        Ok(Self(encoded))
     }
 
     fn remove_two_keys_by_bytes(&mut self, first_key: &[u8], second_key: &[u8]) -> Result<bool> {
@@ -230,7 +245,8 @@ impl InlineData {
         Self::find_in_slice(&self.0, key)
     }
 
-    pub(crate) fn find_slice_in_raw<'a>(raw: &'a [u8], key: &str) -> Result<Option<&'a [u8]>> {
+    #[inline]
+    pub(crate) fn find_slice_in_raw<'a>(raw: &'a [u8], key: &str, fallback_key: Option<&str>) -> Result<Option<&'a [u8]>> {
         if raw.is_empty() || raw[0] == 0 || raw[0] > INLINE_DATA_VER {
             return Ok(None);
         }
@@ -238,6 +254,7 @@ impl InlineData {
         let buf = &raw[1..];
         let mut cur = Cursor::new(buf);
         let mut fields_len = rmp::decode::read_map_len(&mut cur)?;
+        let mut fallback = None;
 
         while fields_len > 0 {
             fields_len -= 1;
@@ -245,13 +262,16 @@ impl InlineData {
             if field == key {
                 return Ok(Some(value));
             }
+            if fallback.is_none() && fallback_key == Some(field) {
+                fallback = Some(value);
+            }
         }
 
-        Ok(None)
+        Ok(fallback)
     }
 
     pub(crate) fn find_in_slice(raw: &[u8], key: &str) -> Result<Option<Vec<u8>>> {
-        Ok(Self::find_slice_in_raw(raw, key)?.map(<[u8]>::to_vec))
+        Ok(Self::find_slice_in_raw(raw, key, None)?.map(<[u8]>::to_vec))
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -276,66 +296,36 @@ impl InlineData {
     }
 
     pub fn replace(&mut self, key: &str, value: Vec<u8>) -> Result<()> {
-        if self.after_version().is_empty() {
-            let mut keys = Vec::with_capacity(1);
-            let mut values = Vec::with_capacity(1);
+        *self = self.with_replaced(key, &value)?;
+        Ok(())
+    }
 
-            keys.push(key.to_owned());
-            values.push(value);
-
-            return self.serialize(keys, values);
-        }
-
-        let buf = self.after_version();
-        let mut cur = Cursor::new(buf);
-
-        let mut fields_len = rmp::decode::read_map_len(&mut cur)? as usize;
-        let mut keys = Vec::with_capacity(prealloc_hint(fields_len) + 1);
-        let mut values = Vec::with_capacity(prealloc_hint(fields_len) + 1);
-
+    pub(crate) fn with_replaced(&self, key: &str, value: &[u8]) -> Result<Self> {
+        let mut entries = self.borrowed_entries()?;
         let mut replaced = false;
-
-        while fields_len > 0 {
-            fields_len -= 1;
-
-            let str_len = rmp::decode::read_str_len(&mut cur)?;
-
-            let field_buff = read_exact_vec(&mut cur, str_len as usize)?;
-
-            let find_key = String::from_utf8(field_buff)?;
-
-            let bin_len = rmp::decode::read_bin_len(&mut cur)? as usize;
-            let start = cur.position() as usize;
-            let end = start + bin_len;
-            let find_value = buf
-                .get(start..end)
-                .ok_or_else(|| Error::other("InlineData value out of range"))?;
-            cur.set_position(end as u64);
-
-            if find_key.as_str() == key {
-                values.push(value.clone());
-                replaced = true
-            } else {
-                values.push(find_value.to_vec());
+        for (entry_key, entry_value) in &mut entries {
+            if *entry_key == key {
+                *entry_value = value;
+                replaced = true;
             }
-
-            keys.push(find_key);
         }
-
-        if !replaced {
-            keys.push(key.to_owned());
-            values.push(value);
-        }
-
-        self.serialize(keys, values)
+        Self::encode_entries(&entries, (!replaced).then_some((key, value)))
     }
 
     pub fn remove_key(&mut self, key: &str) -> Result<bool> {
+        let Some(updated) = self.without_key(key)? else {
+            return Ok(false);
+        };
+        *self = updated;
+        Ok(true)
+    }
+
+    pub(crate) fn without_key(&self, key: &str) -> Result<Option<Self>> {
         let key_bytes = key.as_bytes();
         if !self.contains_key_by(|candidate| candidate == key_bytes)? {
-            return Ok(false);
+            return Ok(None);
         }
-        self.remove_keys_by(|candidate| candidate == key_bytes)
+        self.without_keys_by(|candidate| candidate == key_bytes)
     }
 
     pub fn remove(&mut self, remove_keys: Vec<Uuid>) -> Result<bool> {
@@ -355,36 +345,36 @@ impl InlineData {
         let second_key = second.hyphenated().encode_lower(&mut second_buf).as_bytes();
         self.remove_two_keys_by_bytes(first_key, second_key)
     }
-    fn serialize(&mut self, keys: Vec<String>, values: Vec<Vec<u8>>) -> Result<()> {
-        assert_eq!(keys.len(), values.len(), "InlineData serialize: keys/values not match");
-
-        if keys.is_empty() {
-            self.0 = Vec::new();
-            return Ok(());
-        }
-
-        let mut wr = Vec::new();
-
-        wr.push(INLINE_DATA_VER);
-
-        let map_len = keys.len();
-
-        rmp::encode::write_map_len(&mut wr, map_len as u32)?;
-
-        for i in 0..map_len {
-            rmp::encode::write_str(&mut wr, keys[i].as_str())?;
-            rmp::encode::write_bin(&mut wr, values[i].as_slice())?;
-        }
-
-        self.0 = wr;
-
-        Ok(())
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_lookup_prefers_primary_and_only_uses_fallback_after_a_valid_scan() {
+        let raw = b"\x01\x83\xa1a\xc4\x01A\xa1a\xc4\x01B\xa1n\xc4\x01N";
+        assert_eq!(InlineData::find_slice_in_raw(raw, "n", Some("a")).unwrap(), Some(b"N".as_slice()));
+        assert_eq!(InlineData::find_slice_in_raw(raw, "x", Some("a")).unwrap(), Some(b"A".as_slice()));
+        assert!(InlineData::find_slice_in_raw(&raw[..raw.len() - 1], "x", Some("a")).is_err());
+    }
+
+    #[test]
+    fn inline_replace_preserves_order_duplicate_keys_and_wire_bytes() {
+        let old = b"\x01\x83\xa1a\xc4\x01A\xa1b\xc4\x01B\xa1a\xc4\x01C";
+        let data = InlineData(old.to_vec());
+
+        let replaced = data.with_replaced("a", b"new").expect("replace both matching entries");
+        assert_eq!(replaced.as_slice(), b"\x01\x83\xa1a\xc4\x03new\xa1b\xc4\x01B\xa1a\xc4\x03new");
+
+        let appended = data.with_replaced("c", b"").expect("append an empty value");
+        assert_eq!(appended.as_slice(), b"\x01\x84\xa1a\xc4\x01A\xa1b\xc4\x01B\xa1a\xc4\x01C\xa1c\xc4\x00");
+        assert_eq!(data.as_slice(), old);
+
+        let mut truncated = InlineData(old[..old.len() - 1].to_vec());
+        assert!(truncated.replace("a", b"new".to_vec()).is_err());
+        assert_eq!(truncated.as_slice(), &old[..old.len() - 1]);
+    }
 
     #[test]
     fn remove_key_miss_keeps_inline_data_unchanged() {

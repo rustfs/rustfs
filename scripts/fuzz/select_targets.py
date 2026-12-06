@@ -42,17 +42,26 @@ MAX_BUDGET_SECONDS = 3600
 
 # Canonical registered fuzz targets (must match fuzz/Cargo.toml [[bin]] names).
 ALL_TARGETS = (
+    "admission_permit",
     "archive_extract",
     "bucket_validation",
     "fuzz_bitrot_framing",
+    "fuzz_compression_stream",
+    "fuzz_erasure_range_decode",
     "fuzz_filemeta_decode",
+    "fuzz_filemeta_version_history",
     "fuzz_iam_policy_eval",
     "fuzz_kms_envelope",
+    "fuzz_lifecycle_version_selection",
+    "fuzz_multipart_checksum",
+    "fuzz_multipart_read_ranges",
     "fuzz_s3_select_sql",
     "fuzz_s3_sigv4_and_xml",
+    "heal_admission",
     "local_metadata",
     "notify_xml",
     "path_containment",
+    "peer_ip_snapshot",
     "policy_ingress",
     "sigv4_request",
 )
@@ -72,24 +81,35 @@ FULL_TRIGGER_PATTERNS = (
 # Per-crate / per-surface path triggers. Every direct `../crates/*` dependency
 # of `fuzz/Cargo.toml` must remain represented here.
 TARGET_PATH_RULES: dict[str, tuple[str, ...]] = {
+    "admission_permit": ("crates/concurrency/**",),
     "archive_extract": ("crates/utils/**",),
     "bucket_validation": ("crates/ecstore/**", "crates/utils/**", "rustfs/src/vector/**"),
     "fuzz_bitrot_framing": ("crates/ecstore/**", "crates/utils/**"),
+    "fuzz_compression_stream": ("crates/rio/**", "crates/utils/**"),
+    "fuzz_erasure_range_decode": ("crates/ecstore/**", "crates/filemeta/**", "crates/storage-api/**", "crates/utils/**"),
     "fuzz_filemeta_decode": ("crates/filemeta/**", "crates/utils/**"),
+    "fuzz_filemeta_version_history": ("crates/filemeta/**", "crates/utils/**"),
     "fuzz_iam_policy_eval": ("crates/policy/**", "crates/security-governance/**", "rustfs/src/vector/**"),
     "fuzz_kms_envelope": ("crates/kms/**", "crates/rio/**", "crates/sse/**", "crates/utils/**"),
+    "fuzz_lifecycle_version_selection": ("crates/ecstore/**", "crates/filemeta/**", "crates/lifecycle/**"),
+    "fuzz_multipart_checksum": ("crates/ecstore/**", "crates/rio/**", "crates/utils/**"),
+    "fuzz_multipart_read_ranges": ("crates/filemeta/**", "crates/storage-api/**"),
     "fuzz_s3_select_sql": ("crates/s3select-api/**", "crates/s3select-query/**"),
     "fuzz_s3_sigv4_and_xml": (
         "crates/ecstore/**",
         "crates/lifecycle/**",
         "crates/notify/**",
+        "crates/rio/**",
         "crates/signer/**",
         "crates/utils/**",
+        "rustfs/src/app/multipart_usecase/upload_part.rs",
         "rustfs/src/auth.rs",
     ),
+    "heal_admission": ("crates/heal-contracts/**", "crates/heal/**", "crates/ecstore/src/set_disk/**"),
     "local_metadata": ("crates/filemeta/**", "crates/utils/**"),
     "notify_xml": ("crates/notify/**",),
     "path_containment": ("crates/ecstore/**", "crates/utils/**"),
+    "peer_ip_snapshot": ("rustfs/src/server/http/cluster_peer_ips.rs", "rustfs/src/server/http/cluster_peer_ips/**"),
     "policy_ingress": ("crates/policy/**", "crates/security-governance/**", "rustfs/src/vector/**"),
     "sigv4_request": ("crates/signer/**", "crates/utils/**", "rustfs/src/auth.rs"),
 }
@@ -390,6 +410,29 @@ class SelectTargetsTests(unittest.TestCase):
                 self.assertEqual(result["targets"], expected_targets)
                 self.assertTrue(result["run_mutants"])
 
+    def test_peer_snapshot_selects_its_fuzz_target(self) -> None:
+        result = select_from_changed_files(
+            event_name="pull_request",
+            mode="smoke",
+            max_total_time=60,
+            registered=list(ALL_TARGETS),
+            changed_files=["rustfs/src/server/http/cluster_peer_ips/snapshot.rs"],
+        )
+        self.assertTrue(result["applicable"])
+        self.assertEqual(result["targets"], ["peer_ip_snapshot"])
+        self.assertFalse(result["run_mutants"])
+
+    def test_heal_contracts_changes_select_background_admission(self) -> None:
+        result = select_from_changed_files(
+            event_name="pull_request",
+            mode="smoke",
+            max_total_time=60,
+            registered=list(ALL_TARGETS),
+            changed_files=["crates/heal-contracts/src/heal_channel.rs"],
+        )
+        self.assertEqual(result["targets"], ["heal_admission"])
+        self.assertFalse(result["run_mutants"])
+
     def test_docs_only_and_unrelated_paths_record_explicit_na(self) -> None:
         registered = list(ALL_TARGETS)
         docs = select_from_changed_files(
@@ -464,7 +507,8 @@ class SelectTargetsTests(unittest.TestCase):
 
     def test_manifest_matches_selector_and_direct_deps_are_covered(self) -> None:
         registered = load_manifest_targets(ROOT)
-        self.assertEqual(len(registered), 13)
+        self.assertEqual(tuple(registered), ALL_TARGETS)
+        self.assertEqual(set(registered), set(TARGET_PATH_RULES))
         manifest = tomllib.loads((ROOT / "fuzz/Cargo.toml").read_text(encoding="utf-8"))
         all_rule_paths = {p for rules in TARGET_PATH_RULES.values() for p in rules}
         for dep in manifest.get("dependencies", {}).values():

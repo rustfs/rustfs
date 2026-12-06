@@ -30,6 +30,7 @@ const MAX_VERSIONS_EXCEEDED_CODE: &str = "MaxVersionsExceeded";
 const MAX_VERSIONS_EXCEEDED_MESSAGE: &str = "You've exceeded the limit on the number of versions you can create on this object";
 const SLOW_DOWN_READ_CODE: &str = "SlowDownRead";
 const SLOW_DOWN_READ_MESSAGE: &str = "The object could not be read from storage.";
+pub(crate) const OBJECT_RETENTION_ADMISSION_ERROR: &str = "Object retention concurrency limit reached; retry later";
 const NAMESPACE_LOCK_TIMEOUT_CAUSE: &str = "namespace_lock_timeout";
 const RPC_ADMISSION_METADATA_KEY: &str = "x-rustfs-rpc-admission";
 const RPC_REPLAY_ADMISSION_METADATA_VALUE: &str = "replay-cache";
@@ -759,6 +760,9 @@ pub(crate) fn classify_s3_503_subcause(
 
     let msg = message.unwrap_or_default();
     if code == &S3ErrorCode::SlowDown {
+        if msg == OBJECT_RETENTION_ADMISSION_ERROR {
+            return "object_retention_admission";
+        }
         if msg.starts_with("foreground write concurrency limit reached") {
             return "foreground_write_admission";
         }
@@ -1133,6 +1137,12 @@ impl ApiError {
         // repair rather than a generic 500 (rustfs/backlog#1734).
         if let Some(message) = unreadable_config_refusal(err).map(ToString::to_string) {
             return (S3ErrorCode::ServiceUnavailable, message);
+        }
+        if let Some(header) = err.multipart_part_required_checksum_header() {
+            return (
+                S3ErrorCode::InvalidRequest,
+                format!("This multipart upload requires a checksum in {header}."),
+            );
         }
         if let StorageError::Io(io_err) = err
             && let Some(inner) = io_err.get_ref()

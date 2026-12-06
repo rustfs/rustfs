@@ -19,8 +19,12 @@ use super::*;
 pub(super) mod erasure_probe;
 mod mrf_ownership;
 mod pacing;
+use crate::data_usage_define::DATA_USAGE_CACHE_NAME;
 use crate::storage_api::VersionPurgeStatusType;
-use crate::{DiskOption, Endpoint, STORAGE_FORMAT_FILE, TierStats, new_disk, storageclass};
+use crate::storage_api::scan::{BucketOperations as _, MakeBucketOptions, ObjectIO as _};
+use crate::{
+    DiskOption, Endpoint, STORAGE_FORMAT_FILE, ScannerObjectOptions, ScannerPutObjReader, TierStats, new_disk, storageclass,
+};
 use rustfs_filemeta::{FileInfo, FileMeta, MetadataResolutionParams};
 use serial_test::serial;
 use std::io::Write;
@@ -1117,6 +1121,79 @@ async fn test_scanner_heal_admission_accounting_maps_deep_scan_to_bitrot() {
     assert_eq!(bitrot.missed, 1);
     assert_eq!(bitrot.executed, 0);
     assert_eq!(heal.queued + heal.skipped + heal.missed + heal.executed, 0);
+}
+
+#[tokio::test]
+async fn test_scanner_heal_admission_cancelled_or_stopping_records_skipped_instead_of_missed() {
+    let metrics = Metrics::new();
+
+    assert!(record_scanner_heal_admission_with_shutdown(
+        &metrics,
+        HealScanMode::Normal,
+        Ok(HealAdmissionResult::Accepted),
+        true
+    ));
+    assert!(!record_scanner_heal_admission_with_shutdown(
+        &metrics,
+        HealScanMode::Normal,
+        Ok(HealAdmissionResult::Full),
+        true
+    ));
+    assert!(!record_scanner_heal_admission_with_shutdown(
+        &metrics,
+        HealScanMode::Normal,
+        Ok(HealAdmissionResult::Dropped(HealAdmissionDropReason::QueueFull)),
+        true
+    ));
+    assert!(!record_scanner_heal_admission_with_shutdown(
+        &metrics,
+        HealScanMode::Normal,
+        Err(()),
+        true
+    ));
+    assert!(!record_scanner_heal_admission_with_shutdown(&metrics, HealScanMode::Deep, Err(()), true));
+
+    let report = metrics.report().await;
+    let heal = report
+        .source_work
+        .iter()
+        .find(|work| work.source == ScannerWorkSource::Heal.as_str())
+        .expect("heal source work should be visible");
+    let bitrot = report
+        .source_work
+        .iter()
+        .find(|work| work.source == ScannerWorkSource::Bitrot.as_str())
+        .expect("bitrot source work should be visible");
+
+    assert_eq!(heal.checked, 4);
+    assert_eq!(heal.queued, 1);
+    assert_eq!(heal.skipped, 3);
+    assert_eq!(heal.missed, 0);
+    assert_eq!(bitrot.checked, 1);
+    assert_eq!(bitrot.skipped, 1);
+    assert_eq!(bitrot.missed, 0);
+
+    assert!(is_heal_channel_shutdown_error(&ScannerError::Other(
+        "Heal channel is stopping".to_string()
+    )));
+    assert!(is_heal_channel_shutdown_error(&ScannerError::Other(
+        "Heal manager is stopping".to_string()
+    )));
+    assert!(is_heal_channel_shutdown_error(&ScannerError::Other(
+        "heal manager workers are stopping or terminally closed".to_string()
+    )));
+    assert!(is_heal_channel_shutdown_error(&ScannerError::Other(
+        "Failed to send heal receipt command: channel closed".to_string()
+    )));
+    assert!(is_heal_channel_shutdown_error(&ScannerError::Other(
+        "Failed to receive heal admission response: channel closed".to_string()
+    )));
+    assert!(!is_heal_channel_shutdown_error(&ScannerError::Other(
+        "Heal channel not initialized".to_string()
+    )));
+    assert!(!is_heal_channel_shutdown_error(&ScannerError::Other(
+        "Heal request queue is full".to_string()
+    )));
 }
 
 #[test]
@@ -2394,6 +2471,111 @@ async fn test_scan_folder_treats_child_removed_before_open_as_empty() {
     assert!(result.is_ok(), "expected a child removed before open to be skipped, got {result:?}");
     assert_eq!(into.objects, 0);
     assert_eq!(into.size, 0);
+}
+
+/// A child prefix that disappears between the parent listing and its open must
+/// not be charged as a bucket sweep failure: the sweep still certifies the
+/// bucket, so previously persisted `bucket_failure_debt` clears
+/// (rustfs/rustfs#9543).
+#[test]
+#[serial]
+fn vanished_child_directory_does_not_leave_bucket_failure_debt() {
+    // The full-cycle fixture keeps many scanner futures live at once and
+    // overflows libtest's default test-thread stack.
+    let handle = std::thread::Builder::new()
+        .name("scanner-vanished-child-debt".to_string())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("vanished-child cycle runtime should build");
+            runtime.block_on(vanished_child_directory_does_not_leave_bucket_failure_debt_case());
+        })
+        .expect("vanished-child cycle thread should spawn");
+    if let Err(payload) = handle.join() {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+async fn vanished_child_directory_does_not_leave_bucket_failure_debt_case() {
+    const BUCKET: &str = "vanished-child-debt";
+    let (_directory, store) = crate::scanner_io::tests::setup_local_scanner_store(1, 1).await;
+    crate::scanner_io::clear_dirty_usage_buckets_for_tests();
+    store
+        .make_bucket(BUCKET, &MakeBucketOptions::default())
+        .await
+        .expect("create bucket");
+    store
+        .put_object(
+            BUCKET,
+            "keep/object",
+            &mut ScannerPutObjReader::from_vec(vec![7; 13]),
+            &ScannerObjectOptions::default(),
+        )
+        .await
+        .expect("write object");
+    crate::scanner_io::tests::wait_for_namespace_commit_tails(store.as_ref()).await;
+
+    // Cycle 1: a failed bucket sweep persists debt for BUCKET.
+    let failing = crate::scanner_io::tests::fail_coordinator_bucket_scan(BUCKET);
+    let (failed, _) = crate::scanner_io::tests::run_full_cycle(&store, 1).await;
+    assert!(failed.has_failed_dirty_usage(), "the forced sweep failure must be recorded");
+    drop(failing);
+    let set = store.pools[0].disk_set[0].clone();
+    let mut cache = DataUsageCache::default();
+    cache
+        .load(set.clone(), DATA_USAGE_CACHE_NAME)
+        .await
+        .expect("load persisted service ledger");
+    let first = cache.info.scan_bucket_service.as_ref().expect("service ledger").buckets[BUCKET];
+    assert!(first.failure_debt > 0, "the failed sweep must leave debt");
+    assert!(
+        first.service_quanta >= 1,
+        "the failed sweep must be admitted into the service ledger: {first:?}"
+    );
+
+    // Cycle 2: the bucket's `gone` child is removed before the walk opens it.
+    let disk = crate::scanner_io::scanner_set_disk_inventory(&set)
+        .await
+        .pop()
+        .expect("fixture disk inventory");
+    let bucket_root = crate::storage_api::owner::EcstoreDiskAPI::path(disk.as_ref()).join(BUCKET);
+    tokio::fs::create_dir_all(bucket_root.join("gone"))
+        .await
+        .expect("create the child directory that will vanish");
+    let vanished = bucket_root.join("gone");
+    let _vanished = erasure_probe::OrderedDirectory::fail_open(&vanished, ErrorKind::NotFound);
+    let (swept, usage) = crate::scanner_io::tests::run_full_cycle(&store, 2).await;
+    let fail_open_hits = erasure_probe::fail_open_hits(&vanished);
+    assert!(
+        fail_open_hits >= 1,
+        "the vanished child's directory open must be injected, not skipped: {fail_open_hits}"
+    );
+    assert_eq!(swept.status, crate::scanner_io::ScannerCycleStatus::Complete, "{swept:?}");
+    assert!(
+        !swept.has_failed_dirty_usage(),
+        "a vanished child must not fail the bucket sweep: {swept:?}"
+    );
+    assert_eq!(usage.expect("a complete cycle publishes usage").buckets_usage[BUCKET].objects_count, 1);
+    cache = DataUsageCache::default();
+    cache.load(set, DATA_USAGE_CACHE_NAME).await.expect("reload service ledger");
+    let ledger = cache.info.scan_bucket_service.expect("service ledger");
+    let second = ledger.buckets[BUCKET];
+    assert_eq!(
+        second.failure_debt, 0,
+        "the completed sweep must pay off the bucket's failure debt: first={first:?} second={second:?}"
+    );
+    assert!(
+        second.service_quanta > first.service_quanta && second.service_quanta >= 2,
+        "the service ledger must continue across both cycles instead of restarting: first={first:?} second={second:?}"
+    );
+    assert_eq!(
+        second.incarnation, first.incarnation,
+        "the bucket incarnation must survive both cycles: first={first:?} second={second:?}"
+    );
+    assert!(second.last_certified.is_some());
+    crate::scanner_io::clear_dirty_usage_buckets_for_tests();
 }
 
 #[cfg(unix)]

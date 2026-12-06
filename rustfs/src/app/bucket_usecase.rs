@@ -713,6 +713,7 @@ impl DefaultBucketUsecase {
     where
         P: FnOnce(&managed::BucketMetadata) -> PFut + Send,
         PFut: Future<Output = Result<(), E>> + Send,
+        E: Send,
     {
         let store = self
             .checked_vector_store(identity)
@@ -917,6 +918,7 @@ impl DefaultBucketUsecase {
         } else {
             log_list_buckets_iam_implicit_deny(&envelope)?;
             let bucket_infos = store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?;
+            let had_buckets = !bucket_infos.is_empty();
             let mut visible_bucket_infos = Vec::new();
             for info in bucket_infos {
                 if iam_authorization.is_allowed(&info.name, S3Action::ListBucketAction).await
@@ -928,7 +930,11 @@ impl DefaultBucketUsecase {
                 }
             }
 
-            if visible_bucket_infos.is_empty() {
+            if !had_buckets {
+                if !iam_authorization.has_bucket_discovery_potential().await {
+                    return Err(ApiError::access_denied().into());
+                }
+            } else if visible_bucket_infos.is_empty() {
                 return Err(ApiError::access_denied().into());
             }
             visible_bucket_infos

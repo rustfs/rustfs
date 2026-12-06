@@ -332,8 +332,8 @@ pub mod bucket {
             ReplicationType, ResyncOpts, ResyncStatusType, RuntimeReplicationTargetBacklog, ScannerDirtyUsageMutationObserver,
             ScannerDirtyUsageMutationSource, TargetReplicationResyncStatus, VersionPurgeStatusType, XferStats,
             assign_site_replication_rule_priorities, commit_force_delete_intent, complete_force_delete_intent,
-            delete_replication_state_from_config, delete_replication_version_id, get_global_replication_pool,
-            get_global_replication_stats, get_proxy_targets, init_background_replication,
+            delete_replication_state_from_config, delete_replication_version_id, effective_role_target_arn,
+            get_global_replication_pool, get_global_replication_stats, get_proxy_targets, init_background_replication,
             invalid_replication_config_status_field, is_site_replication_role, is_site_replication_rule, legacy_role_target_arn,
             merge_incoming_replication_config, merge_user_replication_config, persist_force_delete_intent,
             read_durable_mrf_backlog, replication_state_to_filemeta, replication_status_to_filemeta, replication_statuses_map,
@@ -433,12 +433,13 @@ pub mod config {
 
     pub mod storageclass {
         pub use crate::config::storageclass::{
-            CAPABILITY_CONTRACT_VERSION, CLASS_RRS, CLASS_STANDARD, Config, DEEP_ARCHIVE, DEFAULT_INLINE_BLOCK, DEFAULT_KVS,
-            DEFAULT_RRS_PARITY, EXPRESS_ONEZONE, GLACIER, GLACIER_IR, INLINE_BLOCK, INLINE_BLOCK_ENV, INTELLIGENT_TIERING,
-            LEGACY_LABEL_BEHAVIOR, MIN_PARITY_DRIVES, ONEZONE_IA, OPTIMIZE, OPTIMIZE_ENV, OUTPOSTS, RRS, RRS_ENV, SCHEME_PREFIX,
-            SNOW, STANDARD, STANDARD_ENV, STANDARD_IA, SUPPORTED_WRITE_CLASSES, StorageClass, UNSUPPORTED_WRITE_ERROR,
-            default_parity_count, effective_class, is_supported_write_class, lookup_config, lookup_config_for_pools,
-            parse_storage_class, validate_parity, validate_parity_inner,
+            CAPABILITY_CONTRACT_VERSION, CLASS_RRS, CLASS_STANDARD, CLUSTER_ERASURE_POLICY_LOCK_FILE, ClusterErasurePolicyLock,
+            Config, DEEP_ARCHIVE, DEFAULT_INLINE_BLOCK, DEFAULT_KVS, DEFAULT_RRS_PARITY, DEFAULT_RRS_STORAGE_CLASS,
+            EXPRESS_ONEZONE, GLACIER, GLACIER_IR, INLINE_BLOCK, INLINE_BLOCK_ENV, INTELLIGENT_TIERING, LEGACY_LABEL_BEHAVIOR,
+            MIN_PARITY_DRIVES, ONEZONE_IA, OPTIMIZE, OPTIMIZE_ENV, OUTPOSTS, RRS, RRS_ENV, SCHEME_PREFIX, SNOW, STANDARD,
+            STANDARD_ENV, STANDARD_IA, SUPPORTED_WRITE_CLASSES, StorageClass, UNSUPPORTED_WRITE_ERROR, default_parity_count,
+            effective_class, is_supported_write_class, lookup_config, lookup_config_for_pools, parse_storage_class,
+            resolve_persisted_rrs_parity, resolve_persisted_standard_parity, validate_parity, validate_parity_inner,
         };
     }
 
@@ -574,13 +575,15 @@ pub mod global {
 }
 
 pub mod runtime {
+    pub use crate::runtime::global::current_ctx;
     #[cfg(any(test, feature = "test-util"))]
     pub use crate::runtime::global::set_object_store_resolver;
-    pub use crate::runtime::instance::{InstanceContext, bootstrap_ctx};
+    pub use crate::runtime::instance::{InstanceContext, StagedLocalIdentitiesGuard, bootstrap_ctx};
     pub use crate::runtime::sources::{
-        boot_time, bucket_monitor, deployment_id, endpoint_pools, expiry_state_handle, first_cluster_node_is_local,
-        global_lock_client, global_lock_clients, global_tier_config_mgr, local_disk_map_read, object_store_handle, region,
-        rustfs_port, setup_is_dist_erasure, setup_is_erasure, setup_is_erasure_sd, transition_state_handle,
+        ScannerRecoveryWakeHook, boot_time, bucket_monitor, deployment_id, endpoint_pools, expiry_state_handle,
+        first_cluster_node_is_local, global_lock_client, global_lock_clients, global_tier_config_mgr, local_disk_map_read,
+        object_store_handle, region, register_scanner_recovery_wake_hook, rustfs_port, setup_is_dist_erasure, setup_is_erasure,
+        setup_is_erasure_sd, transition_state_handle,
     };
     pub use crate::runtime::usage_watch::{
         SCANNER_USAGE_WATCH_COVERAGE_VERSION, SCANNER_USAGE_WATCH_LEASE_MS, ScannerUsageWatchKnown, ScannerUsageWatchObservation,
@@ -603,14 +606,15 @@ pub mod notification {
         LegacyTransitionStateReconcileFleetProofToken, MrfLifecycleWriterFleetProofToken, NotificationPeerErr, NotificationSys,
         ScannerPublicationLeaseGrant, acquire_cross_pool_fence_fleet_proof, acquire_ilm_recovery_export_fleet_proof,
         acquire_legacy_transition_state_reconcile_fleet_proof, acquire_mrf_lifecycle_writer_fleet_proof,
-        configured_fleet_topology_fingerprint, cross_pool_fence_fleet_proof_matches, get_global_notification_sys,
-        has_decommission_target_fence_fleet_proof, ilm_recovery_export_fleet_proof_matches,
-        ilm_recovery_export_local_process_epoch, ilm_recovery_export_member_epochs_sha256,
-        ilm_recovery_export_topology_generation, legacy_transition_state_reconcile_fleet_proof_matches,
-        mrf_lifecycle_reader_local_process_epoch, mrf_lifecycle_writer_fleet_proof_current,
-        mrf_lifecycle_writer_fleet_proof_matches, new_global_notification_sys, replace_global_notification_sys,
-        replace_remote_version_state_probe_topology, scanner_peer_transport_error_message_is_retryable,
-        start_remote_version_state_fleet_probe, trigger_fleet_capability_probe_refresh, with_mrf_lifecycle_writer_fleet_proof,
+        acquire_or_probe_cross_pool_fence_fleet_proof, configured_fleet_topology_fingerprint,
+        cross_pool_fence_fleet_proof_matches, get_global_notification_sys, has_decommission_target_fence_fleet_proof,
+        ilm_recovery_export_fleet_proof_matches, ilm_recovery_export_local_process_epoch,
+        ilm_recovery_export_member_epochs_sha256, ilm_recovery_export_topology_generation,
+        legacy_transition_state_reconcile_fleet_proof_matches, mrf_lifecycle_reader_local_process_epoch,
+        mrf_lifecycle_writer_fleet_proof_current, mrf_lifecycle_writer_fleet_proof_matches, new_global_notification_sys,
+        replace_global_notification_sys, replace_remote_version_state_probe_topology,
+        scanner_peer_transport_error_message_is_retryable, start_remote_version_state_fleet_probe,
+        trigger_fleet_capability_probe_refresh, with_mrf_lifecycle_writer_fleet_proof,
     };
     #[cfg(any(test, feature = "test-util"))]
     pub use crate::services::notification_sys::{

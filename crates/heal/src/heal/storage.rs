@@ -31,7 +31,8 @@ use super::progress::stable_generation;
 pub use super::replacement_execution::ReplacementExecution;
 use super::storage_api::owner::{
     EcstoreDynamicStoreHandle, EcstoreHealLifecycleExpiryContext, PhysicalResourcePlan,
-    ecstore_load_admin_data_usage_from_backend_cached, ecstore_with_background_resource_set,
+    ecstore_load_admin_data_usage_from_backend_cached, ecstore_with_background_disk_io, ecstore_with_background_resource_set,
+    ecstore_with_rpc_background_request,
 };
 use super::storage_api::storage::{
     BucketInfo, BucketOperations, DiskSetSelector, EcstoreHealObjectStorageResult, HealOperations as _, ListOperations as _,
@@ -688,6 +689,16 @@ pub trait HealStorageAPI: Send + Sync {
         Err(Error::other("replacement pool metadata placement is unsupported"))
     }
 
+    /// Inspect locally admitted pool metadata shards without repairing them.
+    async fn unclean_pool_metadata_needs_repair(&self, _pool: usize, _set: usize, _disks: &[(String, Uuid)]) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Verify and restore absent pool metadata after an unclean set rejoin.
+    async fn repair_unclean_pool_metadata(&self, _pool: usize, _set: usize, _disks: Vec<(String, Uuid)>) -> Result<()> {
+        Err(Error::Storage(StorageError::PreconditionFailed))
+    }
+
     /// Heal and physically verify bucket configuration on its replacement targets.
     async fn heal_replacement_bucket_metadata(&self, _bucket: &str, _opts: &HealOpts, _targets: &[String]) -> Result<()> {
         Err(Error::Storage(StorageError::PreconditionFailed))
@@ -860,9 +871,6 @@ pub(super) async fn run_local_metadata<T>(
     if !plan.is_current() {
         return Err(Error::transient_skip("local metadata physical resource discovery expired"));
     }
-    use super::storage_api::owner::{
-        ecstore_with_background_disk_io, ecstore_with_background_resource_set, ecstore_with_rpc_background_request,
-    };
     let mut operation = std::pin::pin!(ecstore_with_rpc_background_request(
         false,
         ecstore_with_background_disk_io(
@@ -948,7 +956,14 @@ async fn run_background_object_inner<T>(
     if let Some(cancel) = task_cancel {
         return await_admitted_object(permit, opts, cancel, completed, operation).await;
     }
-    let result = ecstore_with_background_resource_set(permit.resources().clone(), operation).await;
+    let result = ecstore_with_rpc_background_request(
+        true,
+        ecstore_with_background_disk_io(
+            CancellationToken::new(),
+            ecstore_with_background_resource_set(permit.resources().clone(), operation),
+        ),
+    )
+    .await;
     if !opts.dry_run && result.as_ref().is_ok_and(completed) {
         permit.complete();
     }
@@ -964,7 +979,13 @@ async fn await_admitted_object<T>(
     completed: impl FnOnce(&T) -> bool,
     operation: impl std::future::Future<Output = Result<T>>,
 ) -> Result<T> {
-    let mut operation = std::pin::pin!(ecstore_with_background_resource_set(permit.resources().clone(), operation));
+    let mut operation = std::pin::pin!(ecstore_with_rpc_background_request(
+        true,
+        ecstore_with_background_disk_io(
+            task_cancel.clone(),
+            ecstore_with_background_resource_set(permit.resources().clone(), operation),
+        ),
+    ));
     let mut started = false;
     let selected = {
         tokio::select! {
@@ -2060,6 +2081,20 @@ impl HealStorageAPI for ECStoreHealStorage {
             .ok_or_else(|| Error::other("replacement pool metadata placement is missing set scope"))?;
         self.live_ecstore()
             .replacement_pool_metadata_required(pool_index, set_index)
+            .map_err(Error::Storage)
+    }
+
+    async fn unclean_pool_metadata_needs_repair(&self, pool: usize, set: usize, disks: &[(String, Uuid)]) -> Result<bool> {
+        self.live_ecstore()
+            .unclean_pool_metadata_needs_repair(pool, set, disks)
+            .await
+            .map_err(Error::Storage)
+    }
+
+    async fn repair_unclean_pool_metadata(&self, pool: usize, set: usize, disks: Vec<(String, Uuid)>) -> Result<()> {
+        self.live_ecstore()
+            .repair_unclean_pool_metadata(pool, set, disks)
+            .await
             .map_err(Error::Storage)
     }
 

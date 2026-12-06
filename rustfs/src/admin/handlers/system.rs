@@ -435,24 +435,25 @@ struct ServerInfoResponse {
 struct StorageInfoResponse {
     info: StorageInfo,
     admin_discovery: SystemAdminDiscovery,
-    backend: StorageInfoDriveCounts,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct StorageInfoDriveCounts {
-    online_disks: usize,
-    offline_disks: usize,
-    unknown_disks: usize,
+    backend: rustfs_madmin::ErasureBackend,
 }
 
 impl StorageInfoResponse {
     fn new(mut info: StorageInfo, admin_discovery: SystemAdminDiscovery) -> Self {
         let (online, offline, unknown) = get_online_offline_disks_stats(&info.disks);
-        let backend = StorageInfoDriveCounts {
+        let backend_type = match info.backend.backend_type {
+            rustfs_madmin::BackendByte::FS => rustfs_madmin::BackendType::FsType,
+            rustfs_madmin::BackendByte::Erasure | rustfs_madmin::BackendByte::Unknown => rustfs_madmin::BackendType::ErasureType,
+        };
+        let backend = rustfs_madmin::ErasureBackend {
+            backend_type,
             online_disks: online.sum(),
             offline_disks: offline.sum(),
             unknown_disks: unknown.sum(),
+            standard_sc_parity: info.backend.standard_sc_parity,
+            rr_sc_parity: info.backend.rr_sc_parity,
+            total_sets: info.backend.total_sets.clone(),
+            drives_per_set: info.backend.drives_per_set.clone(),
         };
         info.backend.online_disks = online;
         info.backend.offline_disks = offline;
@@ -483,7 +484,8 @@ fn server_info_inventory_requested(uri: &http::Uri) -> bool {
 }
 
 /// Same split as [`encode_server_info_response`]: madmin decodes `StorageInfo`
-/// from the bare body.
+/// from the bare body, while `/rustfs/admin/v3/storageinfo` exposes the envelope
+/// alongside a top-level `backend` summary for direct health probes.
 fn encode_storage_info_response(path: &str, response: &StorageInfoResponse) -> serde_json::Result<Vec<u8>> {
     if is_compat_admin_request(path) {
         serde_json::to_vec(&response.info)
@@ -2021,6 +2023,14 @@ mod tests {
                 ..Default::default()
             })
             .collect(),
+            backend: rustfs_madmin::BackendInfo {
+                backend_type: rustfs_madmin::BackendByte::Erasure,
+                standard_sc_parity: Some(2),
+                rr_sc_parity: Some(2),
+                total_sets: vec![1],
+                drives_per_set: vec![4],
+                ..Default::default()
+            },
             ..Default::default()
         };
         let discovery = || system_admin_discovery(&DefaultAdminUsecase::without_context());
@@ -2039,18 +2049,28 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&body).expect("storage info must be json");
         assert!(value["info"]["disks"].is_array(), "RustFS body must keep the envelope: {value}");
         assert_eq!(value["admin_discovery"]["clusterSnapshot"], "/rustfs/admin/v4/cluster/snapshot");
+        assert_eq!(value["backend"]["backendType"], "Erasure");
         assert_eq!(value["backend"]["onlineDisks"], 1);
         assert_eq!(value["backend"]["offlineDisks"], 1);
         assert_eq!(value["backend"]["unknownDisks"], 1);
 
         info.disks[1].state = info.disks[0].state.clone();
-        let healed = super::StorageInfoResponse::new(info, discovery());
+        let healed = super::StorageInfoResponse::new(info.clone(), discovery());
         let body = super::encode_storage_info_response("/rustfs/admin/v3/storageinfo", &healed)
             .expect("recovered storage info should encode");
         let value: serde_json::Value = serde_json::from_slice(&body).expect("storage info must be json");
         assert_eq!(value["backend"]["onlineDisks"], 2);
         assert_eq!(value["backend"]["offlineDisks"], 0);
         assert_eq!(value["backend"]["unknownDisks"], 1);
+
+        info.disks[2].state = info.disks[0].state.clone();
+        let fully_recovered = super::StorageInfoResponse::new(info, discovery());
+        let body = super::encode_storage_info_response("/rustfs/admin/v3/storageinfo", &fully_recovered)
+            .expect("fully recovered storage info should encode");
+        let value: serde_json::Value = serde_json::from_slice(&body).expect("storage info must be json");
+        assert_eq!(value["backend"]["onlineDisks"], 3);
+        assert_eq!(value["backend"]["offlineDisks"], 0);
+        assert_eq!(value["backend"]["unknownDisks"], 0);
     }
 
     #[test]

@@ -4377,8 +4377,8 @@ mod decommission_lock_order_tests {
                 );
                 assert_eq!(reservation.targets[0].pool_index, 2);
 
-                let barrier =
-                    crate::set_disk::rename_fanout_barrier::arm(object, 0, crate::set_disk::rename_fanout_barrier::PHASE_RENAME);
+                // A single parked rename slot can lag a durable write quorum.
+                let barrier = PutObjectCommitBarrier::install(&bucket, object, PutObjectCommitPause::BeforeQuotaRename);
                 let migration_store = Arc::clone(&store);
                 let migration_bucket = bucket.clone();
                 let migration = tokio::spawn(async move {
@@ -4396,7 +4396,7 @@ mod decommission_lock_order_tests {
                 });
                 tokio::time::timeout(Duration::from_secs(30), barrier.wait_until_paused())
                     .await
-                    .expect("migration must reach target publication");
+                    .expect("migration must reach the target commit before rename");
                 assert!(!migration.is_finished());
                 let mut pending = crate::core::pools::PoolMeta::default();
                 pending
@@ -4482,6 +4482,15 @@ mod decommission_lock_order_tests {
                 .await
                 .expect("business multipart operations must finish while migration I/O is paused");
                 assert!(!migration.is_finished(), "business publication must overlap paused migration I/O");
+                assert!(
+                    other_store.pools[2]
+                        .get_disks_by_key(object)
+                        .load_file_info_versions_exact(&bucket, object)
+                        .await
+                        .expect("inspect the exact target before publication")
+                        .is_none(),
+                    "the migration target must still be unpublished"
+                );
                 let mut after_business = crate::core::pools::PoolMeta::default();
                 after_business
                     .load_no_lock_from_replicas(other_store.pools.clone())

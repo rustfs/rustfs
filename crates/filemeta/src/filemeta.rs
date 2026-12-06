@@ -108,11 +108,10 @@ fn set_object_max_versions_override_for_test(limit: Option<usize>) -> Option<usi
 }
 
 /// Returns the inline data map key for a version_id. "null" for null version.
-pub(crate) fn data_key_for_version(version_id: Option<Uuid>) -> String {
-    if version_id.is_none() || version_id == Some(Uuid::nil()) {
-        NULL_VERSION_ID.to_string()
-    } else {
-        version_id.unwrap_or_default().to_string()
+fn data_key_for_version(version_id: Option<Uuid>, buffer: &mut [u8; uuid::fmt::Hyphenated::LENGTH]) -> &str {
+    match version_id.filter(|id| !id.is_nil()) {
+        Some(id) => id.hyphenated().encode_lower(buffer),
+        None => NULL_VERSION_ID,
     }
 }
 
@@ -353,12 +352,9 @@ impl FileMeta {
         if let Some(vid) = version_id.filter(|v| !v.is_nil()) {
             let mut buf = Uuid::encode_buffer();
             let key = vid.hyphenated().encode_lower(&mut buf);
-            InlineData::find_slice_in_raw(inline_data, key)
+            InlineData::find_slice_in_raw(inline_data, key, None)
         } else {
-            if let Some(data) = InlineData::find_slice_in_raw(inline_data, NULL_VERSION_ID)? {
-                return Ok(Some(data));
-            }
-            InlineData::find_slice_in_raw(inline_data, "00000000-0000-0000-0000-000000000000")
+            InlineData::find_slice_in_raw(inline_data, NULL_VERSION_ID, Some("00000000-0000-0000-0000-000000000000"))
         }
     }
 
@@ -600,9 +596,7 @@ impl FileMeta {
     }
 
     fn add_version_inner(&mut self, mut fi: FileInfo) -> Result<()> {
-        if contains_key_str(&fi.metadata, rustfs_utils::http::SUFFIX_TIER_FV_ID) {
-            rustfs_utils::http::remove_str(&mut fi.metadata, rustfs_utils::http::SUFFIX_TIER_FV_ID);
-        }
+        rustfs_utils::http::remove_str(&mut fi.metadata, rustfs_utils::http::SUFFIX_TIER_FV_ID);
         // empty version_id means "null" (versioning disabled/suspended)
         if fi.version_id.is_none() {
             fi.version_id = Some(Uuid::nil());
@@ -613,19 +607,19 @@ impl FileMeta {
             return self.add_version_filemata(version);
         }
 
-        let version_key = data_key_for_version(fi.version_id);
-        let mut next_data = self.data.clone();
-
-        if let Some(ref data) = fi.data {
-            next_data.replace(&version_key, data.to_vec())?;
-        } else {
-            let _ = next_data.remove_key(&version_key)?;
-        }
+        let mut key_buffer = [0; uuid::fmt::Hyphenated::LENGTH];
+        let version_key = data_key_for_version(fi.version_id, &mut key_buffer);
+        let next_data = match fi.data.as_ref() {
+            Some(data) => Some(self.data.with_replaced(version_key, data)?),
+            None => self.data.without_key(version_key)?,
+        };
 
         let version = FileMetaVersion::from(fi);
 
         self.add_version_filemata(version)?;
-        self.data = next_data;
+        if let Some(next_data) = next_data {
+            self.data = next_data;
+        }
 
         Ok(())
     }
@@ -682,7 +676,10 @@ impl FileMeta {
         // by `sorts_before`. Re-sort so an insert leaves the list canonical either
         // way, matching what `set_idx` already does on the replace path. Cheap: after
         // a correctly placed insert the slice is a single sorted run.
-        self.sort_by_mod_time();
+        // A one-entry history was already ordered before the insert.
+        if self.versions.len() > 2 {
+            self.sort_by_mod_time();
+        }
         Ok(())
 
         // if !ver.valid() {
@@ -1105,9 +1102,17 @@ impl FileMeta {
             self.data.as_slice(),
             volume,
             path,
-            version_id,
+            Self::parse_version_selector(version_id)?,
             opts,
         )
+    }
+
+    fn parse_version_selector(version_id: &str) -> Result<Option<Uuid>> {
+        if version_id.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(Uuid::parse_str(version_id)?))
+        }
     }
 
     fn decode_fileinfo_from_buf(
@@ -1117,11 +1122,7 @@ impl FileMeta {
         version_id: &str,
         opts: FileInfoDecodeOptions,
     ) -> Result<FileInfo> {
-        let vid = if version_id.is_empty() {
-            None
-        } else {
-            Some(Uuid::parse_str(version_id)?)
-        };
+        let vid = Self::parse_version_selector(version_id)?;
 
         let (meta, inline_buf) = Self::parse_validated_xl_envelope(buf)?;
         let (versions_len, header_ver, meta) = if meta.is_empty() {
@@ -1150,7 +1151,7 @@ impl FileMeta {
             inline_buf,
             volume,
             path,
-            version_id,
+            vid,
             opts,
         )
     }
@@ -1161,19 +1162,13 @@ impl FileMeta {
         inline_data: &[u8],
         volume: &str,
         path: &str,
-        version_id: &str,
+        requested_version: Option<Uuid>,
         opts: FileInfoDecodeOptions,
     ) -> Result<FileInfo>
     where
         I: IntoIterator<Item = Result<(FileMetaVersionHeader, &'a [u8])>>,
     {
-        let vid = {
-            if !version_id.is_empty() {
-                Uuid::parse_str(version_id)?
-            } else {
-                Uuid::nil()
-            }
-        };
+        let vid = requested_version.unwrap_or_default();
         // A nil selector denotes the null version slot, which legacy metadata
         // may encode as either an absent UUID or an explicit nil UUID.
         let matches_version = |actual: Option<Uuid>| {
@@ -1233,7 +1228,7 @@ impl FileMeta {
                 continue;
             }
 
-            if !version_id.is_empty() && !matches_version(header.version_id) {
+            if requested_version.is_some() && !matches_version(header.version_id) {
                 is_latest = false;
                 succ_mod_time = header.mod_time;
                 continue;
@@ -1260,7 +1255,7 @@ impl FileMeta {
         }
 
         if !found {
-            if version_id.is_empty() {
+            if requested_version.is_none() {
                 if opts.include_free_versions
                     && non_free_versions == 0
                     && let Some(free_version) = found_free_version
@@ -1280,7 +1275,7 @@ impl FileMeta {
             return Ok(fi);
         }
 
-        if version_id.is_empty() {
+        if requested_version.is_none() {
             Err(Error::FileNotFound)
         } else {
             Err(Error::FileVersionNotFound)
@@ -1909,6 +1904,26 @@ mod test {
                 );
             }
         }
+    }
+
+    #[test]
+    fn versioned_put_strips_transient_tier_aliases_without_dropping_other_metadata() {
+        let mut info = FileInfo::new("test", 2, 1);
+        info.version_id = Some(Uuid::from_u128(7));
+        info.mod_time = Some(OffsetDateTime::now_utc());
+        info.metadata
+            .insert("X-Minio-Internal-Tier-Free-VersionID".to_owned(), "transient".to_owned());
+        info.metadata
+            .insert("x-rustfs-internal-tier-free-versionID".to_owned(), "transient".to_owned());
+        info.metadata.insert("etag".to_owned(), "kept".to_owned());
+
+        let mut meta = FileMeta::new();
+        meta.add_version(info).expect("write an explicit object version");
+        let read = meta
+            .into_fileinfo("bucket", "test", "", false, false, true)
+            .expect("read back the stored metadata");
+        assert_eq!(read.get_etag().as_deref(), Some("kept"));
+        assert!(!contains_key_str(&read.metadata, rustfs_utils::http::SUFFIX_TIER_FV_ID));
     }
 
     #[test]
@@ -3119,11 +3134,11 @@ mod test {
         fi.set_inline_data();
         fm.add_version(fi).unwrap();
 
-        let current_key = data_key_for_version(Some(Uuid::nil()));
+        let current_key = NULL_VERSION_ID;
         let legacy_key = legacy_data_key_for_version(Some(Uuid::nil())).unwrap();
-        let payload = fm.data.find(current_key.as_str()).unwrap().unwrap();
+        let payload = fm.data.find(current_key).unwrap().unwrap();
 
-        fm.data.remove_key(current_key.as_str()).unwrap();
+        fm.data.remove_key(current_key).unwrap();
         fm.data.replace(legacy_key.as_str(), payload.clone()).unwrap();
 
         let restored = fm.into_fileinfo("bucket", "test", "", true, false, true).unwrap();
@@ -3975,6 +3990,38 @@ mod test {
     }
 
     #[test]
+    fn inline_version_key_preserves_null_and_canonical_uuid_spelling() {
+        let id = Uuid::from_u128(0xAABBCCDD_EEFF_1020_3040_5060AABBCCDD);
+        let mut key_buffer = [0; uuid::fmt::Hyphenated::LENGTH];
+        assert_eq!(data_key_for_version(Some(id), &mut key_buffer), "aabbccdd-eeff-1020-3040-5060aabbccdd");
+        assert_eq!(data_key_for_version(Some(Uuid::nil()), &mut key_buffer), NULL_VERSION_ID);
+        assert_eq!(data_key_for_version(None, &mut key_buffer), NULL_VERSION_ID);
+    }
+
+    #[test]
+    fn appending_non_inline_version_reuses_existing_inline_bytes() {
+        let mut meta = FileMeta::new();
+        let mut inline = FileInfo::new("test", 2, 1);
+        inline.mod_time = Some(OffsetDateTime::now_utc());
+        inline.set_inline_data();
+        inline.data = Some(Bytes::from_static(b"inline"));
+        meta.add_version(inline).expect("commit original inline version");
+        let original = meta.data.as_slice().as_ptr();
+
+        let mut physical = FileInfo::new("test", 2, 1);
+        physical.mod_time = Some(OffsetDateTime::now_utc() + time::Duration::seconds(1));
+        physical.version_id = Some(Uuid::from_u128(1));
+        physical.size = 1024;
+        meta.add_version(physical).expect("append non-inline version");
+
+        assert_eq!(meta.data.as_slice().as_ptr(), original);
+        assert_eq!(
+            meta.data.find(NULL_VERSION_ID).expect("read original inline version"),
+            Some(b"inline".to_vec())
+        );
+    }
+
+    #[test]
     fn test_add_version_clears_stale_inline_data_for_null_version() {
         let mut fm = FileMeta::new();
 
@@ -3998,7 +4045,7 @@ mod test {
         assert!(latest.data.is_none());
         assert!(
             fm.data
-                .find(data_key_for_version(latest.version_id).as_str())
+                .find(data_key_for_version(latest.version_id, &mut [0; uuid::fmt::Hyphenated::LENGTH]))
                 .unwrap()
                 .is_none()
         );
@@ -4014,14 +4061,14 @@ mod test {
         inline_fi.set_inline_data();
         fm.add_version(inline_fi).unwrap();
 
-        let before = fm.data.find(data_key_for_version(Some(Uuid::nil())).as_str()).unwrap();
+        let before = fm.data.find(NULL_VERSION_ID).unwrap();
         assert_eq!(before, Some(Bytes::from_static(b"inline").to_vec()));
 
         let invalid_disk_fi = crate::fileinfo::FileInfo::new("test", 2, 1);
         let err = fm.add_version(invalid_disk_fi).unwrap_err();
         assert!(err.to_string().contains("file meta version invalid"));
 
-        let after = fm.data.find(data_key_for_version(Some(Uuid::nil())).as_str()).unwrap();
+        let after = fm.data.find(NULL_VERSION_ID).unwrap();
         assert_eq!(after, Some(Bytes::from_static(b"inline").to_vec()));
     }
 

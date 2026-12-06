@@ -24,9 +24,11 @@ use crate::disk::DiskOption;
 use crate::disk::endpoint::Endpoint;
 #[cfg(test)]
 use crate::disk::new_disk;
+use crate::layout::disks_layout::MAX_ERASURE_SET_DRIVE_COUNT;
 use rustfs_filemeta::metadata_keys;
 use rustfs_utils::http;
 use sha2::Digest;
+use smallvec::SmallVec;
 
 const MAX_INCOMPLETE_OVERWRITE_ROLLBACK_STEPS: usize = 4;
 
@@ -261,9 +263,17 @@ impl SetDisks {
     }
 
     pub(super) fn reduce_common_data_dir(data_dirs: &[Option<Uuid>], write_quorum: usize) -> Option<Uuid> {
-        let mut data_dirs_count = HashMap::new();
+        let mut votes = data_dirs.iter().flatten().copied();
+        let first = votes.next()?;
+        if let Some(count) = votes
+            .clone()
+            .try_fold(1, |count, data_dir| (data_dir == first).then_some(count + 1))
+        {
+            return (count >= write_quorum).then_some(first);
+        }
 
-        for ddir in data_dirs.iter().flatten().copied() {
+        let mut data_dirs_count = HashMap::from([(first, 1)]);
+        for ddir in votes {
             *data_dirs_count.entry(ddir).or_insert(0) += 1;
         }
 
@@ -370,17 +380,17 @@ impl SetDisks {
         cparity
     }
 
-    pub(super) fn list_object_modtimes(parts_metadata: &[FileInfo], errs: &[Option<DiskError>]) -> Vec<Option<OffsetDateTime>> {
-        let mut times = vec![None; parts_metadata.len()];
-
-        for (i, metadata) in parts_metadata.iter().enumerate() {
-            if errs[i].is_some() {
-                continue;
-            }
-
-            times[i] = metadata.mod_time
-        }
-
+    pub(super) fn list_object_modtimes(
+        parts_metadata: &[FileInfo],
+        errs: &[Option<DiskError>],
+    ) -> SmallVec<[Option<OffsetDateTime>; MAX_ERASURE_SET_DRIVE_COUNT]> {
+        let mut times = SmallVec::with_capacity(parts_metadata.len());
+        times.extend(
+            parts_metadata
+                .iter()
+                .enumerate()
+                .map(|(i, metadata)| if errs[i].is_none() { metadata.mod_time } else { None }),
+        );
         times
     }
 
@@ -398,9 +408,8 @@ impl SetDisks {
         if valid_times.all(|t| {
             count += 1;
             t == first_time
-        }) && first_time.unix_timestamp_nanos() != 0
-        {
-            return (Some(first_time), count);
+        }) {
+            return ((first_time.unix_timestamp_nanos() != 0).then_some(first_time), count);
         }
 
         let mut time_occurrence_map = HashMap::new();
@@ -438,15 +447,24 @@ impl SetDisks {
         }
     }
 
-    pub(super) fn common_etag(etags: &[Option<String>], quorum: usize) -> Option<String> {
+    pub(super) fn common_etag<'a>(etags: &[Option<&'a str>], quorum: usize) -> Option<&'a str> {
         let (etag, count) = Self::common_etags(etags);
         if count >= quorum { etag } else { None }
     }
 
-    pub(super) fn common_etags(etags: &[Option<String>]) -> (Option<String>, usize) {
-        let mut etags_map = HashMap::new();
+    pub(super) fn common_etags<'a>(etags: &[Option<&'a str>]) -> (Option<&'a str>, usize) {
+        let mut votes = etags.iter().flatten().copied();
+        let Some(first) = votes.next() else {
+            return (None, 0);
+        };
+        let (first_count, dissent) =
+            match votes.try_fold(1, |count, etag| if etag == first { Ok(count + 1) } else { Err((count, etag)) }) {
+                Ok(count) => return (Some(first), count),
+                Err(prefix) => prefix,
+            };
 
-        for etag in etags.iter().flatten() {
+        let mut etags_map = HashMap::from([(first, first_count), (dissent, 1)]);
+        for etag in votes {
             *etags_map.entry(etag).or_insert(0) += 1;
         }
 
@@ -461,34 +479,39 @@ impl SetDisks {
             // We are at or above maxima
             if count > maxima {
                 maxima = count;
-                latest = Some(etag.clone());
+                latest = Some(etag);
             }
         }
 
         (latest, maxima)
     }
 
-    pub(super) fn list_object_etags(parts_metadata: &[FileInfo], errs: &[Option<DiskError>]) -> Vec<Option<String>> {
-        let mut etags = vec![None; parts_metadata.len()];
-
-        for (i, metadata) in parts_metadata.iter().enumerate() {
-            if errs[i].is_some() {
-                continue;
-            }
-
-            if let Some(etag) = metadata.metadata.get("etag") {
-                etags[i] = Some(etag.clone())
-            }
-        }
-
-        etags
+    pub(super) fn list_object_etags<'a>(
+        parts_metadata: &'a [FileInfo],
+        errs: &[Option<DiskError>],
+    ) -> SmallVec<[Option<&'a str>; MAX_ERASURE_SET_DRIVE_COUNT]> {
+        parts_metadata
+            .iter()
+            .enumerate()
+            .map(|(i, metadata)| {
+                if errs[i].is_some() {
+                    None
+                } else {
+                    metadata.metadata.get("etag").map(String::as_str)
+                }
+            })
+            .collect()
     }
 
-    pub(super) fn list_object_parities(parts_metadata: &[FileInfo], errs: &[Option<DiskError>]) -> Vec<i32> {
+    pub(super) fn list_object_parities(
+        parts_metadata: &[FileInfo],
+        errs: &[Option<DiskError>],
+    ) -> SmallVec<[i32; MAX_ERASURE_SET_DRIVE_COUNT]> {
         let total_shards = parts_metadata.len();
         let total_shards_i32 = i32::try_from(total_shards).unwrap_or(i32::MAX);
         let half = total_shards_i32 / 2;
-        let mut parities: Vec<i32> = vec![-1; total_shards];
+        let mut parities = SmallVec::with_capacity(total_shards);
+        parities.resize(total_shards, -1);
 
         for (index, metadata) in parts_metadata.iter().enumerate() {
             if errs[index].is_some() {
@@ -577,7 +600,17 @@ impl SetDisks {
                 );
                 return Err(DiskError::FileCorrupt);
             }
-            error!("object_quorum_from_meta: parity_blocks < 0, errs={:?}", errs);
+            let expected_data_quorum = parts_metadata.len().saturating_sub(default_parity_count);
+            if healthy_replies < expected_data_quorum {
+                debug!(
+                    healthy_replies,
+                    expected_data_quorum,
+                    ?errs,
+                    "object_quorum_from_meta: sub-quorum metadata replies (parity_blocks < 0)"
+                );
+            } else {
+                warn!(healthy_replies, expected_data_quorum, ?errs, "object_quorum_from_meta: parity_blocks < 0");
+            }
             return Err(DiskError::ErasureReadQuorum);
         }
 
@@ -616,7 +649,7 @@ impl SetDisks {
                     }
                 }
 
-                return (new_disk, None, Some(etag));
+                return (new_disk, None, Some(etag.to_owned()));
             }
         }
 
@@ -810,12 +843,18 @@ impl SetDisks {
         version_id.is_empty() || Uuid::parse_str(version_id).is_ok_and(|id| id.is_nil())
     }
 
+    fn is_clean_metadata_absence_error(err: &DiskError) -> bool {
+        matches!(err, DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::VolumeNotFound)
+    }
+
     /// Quick complete-set check before inspecting per-disk `xl.meta.bkp` files:
     /// requires a non-system null-version target, every set member online and
-    /// returning valid metadata without errors (a missing/replaced drive could
-    /// have held a committed quorum copy of the newest generation), and every
-    /// live identity at the newest modification time strictly below its write
-    /// quorum.
+    /// answering either with valid metadata or clean absence (never offline,
+    /// timeout, or corrupt), at least one live metadata copy, and every live
+    /// identity at the newest modification time strictly below its write quorum
+    /// even when conservatively counting all absent drives toward that
+    /// generation (so freshly replaced drives that could have held a committed
+    /// quorum copy still fail closed).
     pub(super) fn may_have_incomplete_null_overwrite(
         &self,
         bucket: &str,
@@ -834,7 +873,20 @@ impl SetDisks {
         {
             return false;
         }
-        if errs.iter().any(Option::is_some) || !parts_metadata.iter().all(file_info_is_valid_for_metadata) {
+        let mut has_live_metadata = false;
+        for (fi, err) in parts_metadata.iter().zip(errs.iter()) {
+            match err {
+                None => {
+                    if !file_info_is_valid_for_metadata(fi) {
+                        return false;
+                    }
+                    has_live_metadata = true;
+                }
+                Some(err) if Self::is_clean_metadata_absence_error(err) => {}
+                Some(_) => return false,
+            }
+        }
+        if !has_live_metadata {
             return false;
         }
         Self::newest_live_generation_below_write_quorum(parts_metadata, errs, self.default_write_quorum()).is_some()
@@ -845,6 +897,7 @@ impl SetDisks {
         errs: &[Option<DiskError>],
         default_write_quorum: usize,
     ) -> Option<OffsetDateTime> {
+        let absent_count = errs.iter().filter(|err| err.is_some()).count();
         let latest_mod_time = parts_metadata
             .iter()
             .zip(errs.iter())
@@ -857,10 +910,13 @@ impl SetDisks {
             if err.is_some() || !file_info_is_valid_for_metadata(fi) || fi.mod_time != Some(latest_mod_time) {
                 continue;
             }
-            let write_quorum = fi.write_quorum(default_write_quorum);
+            let mut write_quorum = fi.write_quorum(default_write_quorum);
+            if default_write_quorum < parts_metadata.len() && (fi.is_canonical_delete_marker() || fi.size == 0) {
+                write_quorum = write_quorum.min(parts_metadata.len() / 2 + 1);
+            }
             let entry = counts.entry(Self::file_info_quorum_key(fi)).or_insert((0, write_quorum));
             entry.0 += 1;
-            if entry.0 >= entry.1 {
+            if entry.0.saturating_add(absent_count) >= entry.1 {
                 return None;
             }
         }
@@ -893,6 +949,11 @@ impl SetDisks {
         let disk_object = rustfs_utils::path::encode_dir_object(object);
         let mut candidate_metadata = parts_metadata.to_vec();
         let candidate_errs = errs.to_vec();
+        for (meta, err) in candidate_metadata.iter_mut().zip(candidate_errs.iter()) {
+            if err.is_some() {
+                *meta = FileInfo::default();
+            }
+        }
         let mut rolled_back_slots = vec![false; disks.len()];
         let mut rollbacks = Vec::new();
         let default_write_quorum = self.default_write_quorum();
@@ -1220,13 +1281,13 @@ impl SetDisks {
     }
 
     fn update_hash_quorum_metadata_map(hasher: &mut Sha256, entries: &HashMap<String, String>) {
-        let mut entries = entries
+        let mut entries: SmallVec<[_; 8]> = entries
             .iter()
             .filter(|(name, _)| !Self::is_replication_quorum_metadata_key(name))
-            .collect::<Vec<_>>();
-        entries.sort_by(|left, right| left.0.cmp(right.0));
+            .collect();
+        entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
         hasher.update(entries.len().to_le_bytes());
-        for (name, value) in entries {
+        for &(name, value) in &entries {
             Self::update_hash_str(hasher, name);
             Self::update_hash_str(hasher, value);
         }
@@ -1322,10 +1383,11 @@ impl SetDisks {
             Self::update_hash_optional_str(hasher, part.error.as_deref());
 
             if let Some(checksums) = &part.checksums {
-                let mut checksum_entries = checksums.iter().collect::<Vec<_>>();
-                checksum_entries.sort_by(|left, right| left.0.cmp(right.0));
+                let mut checksum_entries: SmallVec<[_; 4]> = SmallVec::with_capacity(checksums.len());
+                checksum_entries.extend(checksums.iter());
+                checksum_entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
                 hasher.update(checksum_entries.len().to_le_bytes());
-                for (name, value) in checksum_entries {
+                for &(name, value) in &checksum_entries {
                     Self::update_hash_str(hasher, name);
                     Self::update_hash_str(hasher, value);
                 }
@@ -1344,14 +1406,15 @@ impl SetDisks {
         }
     }
 
-    fn latest_fileinfo_identity_groups(parts_metadata: &[FileInfo], errs: &[Option<DiskError>]) -> Vec<FileInfoIdentityGroup> {
+    fn latest_fileinfo_identity_groups(
+        parts_metadata: &[FileInfo],
+        identities: &[Option<FileInfoQuorumKey>],
+    ) -> Vec<FileInfoIdentityGroup> {
         let mut groups: Vec<FileInfoIdentityGroup> = Vec::with_capacity(parts_metadata.len());
-        for (meta, err) in parts_metadata.iter().zip(errs.iter()) {
-            if err.is_some() || !file_info_is_valid_for_metadata(meta) {
+        for (meta, identity) in parts_metadata.iter().zip(identities.iter()) {
+            let Some(key) = *identity else {
                 continue;
-            }
-
-            let key = Self::file_info_quorum_key(meta);
+            };
             if let Some(group) = groups.iter_mut().find(|group| group.key == key) {
                 group.count += 1;
                 continue;
@@ -1370,7 +1433,7 @@ impl SetDisks {
     fn pick_fileinfo_identity(
         disks: &[Option<DiskStore>],
         parts_metadata: &[FileInfo],
-        errs: &[Option<DiskError>],
+        identities: &[Option<FileInfoQuorumKey>],
         key: FileInfoQuorumKey,
         quorum: usize,
     ) -> disk::error::Result<(Vec<Option<DiskStore>>, FileInfo)> {
@@ -1378,8 +1441,8 @@ impl SetDisks {
         let mut selected = None;
         let mut count = 0;
 
-        for (i, ((meta, err), disk)) in parts_metadata.iter().zip(errs.iter()).zip(disks.iter()).enumerate() {
-            if err.is_some() || !file_info_is_valid_for_metadata(meta) || Self::file_info_quorum_key(meta) != key {
+        for (i, ((meta, identity), disk)) in parts_metadata.iter().zip(identities.iter()).zip(disks.iter()).enumerate() {
+            if *identity != Some(key) {
                 continue;
             }
 
@@ -1409,7 +1472,12 @@ impl SetDisks {
         read_quorum: usize,
         write_quorum: usize,
     ) -> disk::error::Result<(Vec<Option<DiskStore>>, FileInfo)> {
-        let mut groups = Self::latest_fileinfo_identity_groups(parts_metadata, errs);
+        let mut identities: SmallVec<[_; MAX_ERASURE_SET_DRIVE_COUNT]> =
+            SmallVec::with_capacity(parts_metadata.len().min(errs.len()));
+        identities.extend(parts_metadata.iter().zip(errs.iter()).map(|(meta, err)| {
+            (err.is_none() && file_info_is_valid_for_metadata(meta)).then(|| Self::file_info_quorum_key(meta))
+        }));
+        let mut groups = Self::latest_fileinfo_identity_groups(parts_metadata, &identities);
         if groups.is_empty() {
             return Err(DiskError::ErasureReadQuorum);
         }
@@ -1420,7 +1488,7 @@ impl SetDisks {
         let mut older_start = 0;
         while older_start < groups.len() && groups[older_start].mod_time == latest_mod_time {
             if groups[older_start].count >= write_quorum {
-                return Self::pick_fileinfo_identity(disks, parts_metadata, errs, groups[older_start].key, write_quorum);
+                return Self::pick_fileinfo_identity(disks, parts_metadata, &identities, groups[older_start].key, write_quorum);
             }
             older_start += 1;
         }
@@ -1431,7 +1499,7 @@ impl SetDisks {
 
         for group in groups.iter().skip(older_start) {
             if group.count >= read_quorum {
-                return Self::pick_fileinfo_identity(disks, parts_metadata, errs, group.key, read_quorum);
+                return Self::pick_fileinfo_identity(disks, parts_metadata, &identities, group.key, read_quorum);
             }
         }
 
@@ -1466,21 +1534,21 @@ impl SetDisks {
             return Err(DiskError::ErasureReadQuorum);
         }
 
-        let matches_time_or_etag = |meta: &FileInfo| {
-            mod_time == &meta.mod_time
-                || (mod_time.is_none() && etag.as_deref().is_some_and(|e| meta.get_etag().as_deref() == Some(e)))
+        let matches_etag = |meta: &FileInfo| {
+            mod_time.is_none()
+                && etag
+                    .as_ref()
+                    .is_some_and(|expected| meta.metadata.get("etag") == Some(expected))
         };
+        let matches_time_or_etag = |meta: &FileInfo| mod_time == &meta.mod_time || matches_etag(meta);
 
-        if let Some(first) = metas
+        let mut candidates = metas
             .iter()
-            .find(|meta| file_info_is_valid_for_metadata(meta) && matches_time_or_etag(meta))
-        {
-            let mut total_valid = 0usize;
-            let mut same_count = 0usize;
-            for meta in metas {
-                if !file_info_is_valid_for_metadata(meta) || !matches_time_or_etag(meta) {
-                    continue;
-                }
+            .filter(|meta| file_info_is_valid_for_metadata(meta) && matches_time_or_etag(meta));
+        if let Some(first) = candidates.next() {
+            let mut total_valid = 1usize;
+            let mut same_count = 1usize;
+            for meta in candidates {
                 total_valid += 1;
                 if super::core::metadata_quorum::metadata_early_stop_candidate_matches(first, meta) {
                     same_count += 1;
@@ -1493,7 +1561,8 @@ impl SetDisks {
             }
         }
 
-        let mut meta_hashes = vec![None; metas.len()];
+        let mut meta_hashes: SmallVec<[_; MAX_ERASURE_SET_DRIVE_COUNT]> = SmallVec::with_capacity(metas.len());
+        meta_hashes.resize(metas.len(), None);
 
         for (i, meta) in metas.iter().enumerate() {
             if !file_info_is_valid_for_metadata(meta) {
@@ -1517,11 +1586,7 @@ impl SetDisks {
                 "find_file_info_in_quorum: inspecting meta"
             );
 
-            let etag_only = mod_time.is_none()
-                && etag.is_some()
-                && meta
-                    .get_etag()
-                    .is_some_and(|v| &v == etag.as_ref().expect("operation should succeed"));
+            let etag_only = matches_etag(meta);
             let mod_valid = mod_time == &meta.mod_time;
 
             if etag_only || mod_valid {
@@ -1560,57 +1625,49 @@ impl SetDisks {
             return Err(DiskError::ErasureReadQuorum);
         }
 
-        let mut found_fi = None;
-        let mut found = false;
-
-        let mut valid_obj_map = HashMap::new();
-
-        for (i, op_hash) in meta_hashes.iter().enumerate() {
-            if let Some(hash) = op_hash
-                && let Some(max_hash) = max_val
-                && *hash == max_hash
-                && file_info_is_valid_for_metadata(&metas[i])
-            {
-                if !found {
-                    found_fi = Some(metas[i].clone());
-                    found = true;
-                }
-
-                let props = ObjProps {
-                    successor_mod_time: metas[i].successor_mod_time,
-                    num_versions: metas[i].num_versions,
-                };
-
-                *valid_obj_map.entry(props).or_insert(0) += 1;
-            }
-        }
-
-        if found {
-            let mut fi = found_fi.expect("operation should succeed");
-
-            // Scan in disk order so that two version-stack shapes with equal
-            // counts resolve the same way on every read.
-            let quorum_props = metas
+        // Only metadata validated above receives a digest.
+        let matching = || {
+            metas
                 .iter()
                 .zip(meta_hashes.iter())
-                .filter(|(meta, hash)| hash.is_some() && **hash == max_val && file_info_is_valid_for_metadata(meta))
-                .map(|(meta, _)| ObjProps {
-                    successor_mod_time: meta.successor_mod_time,
-                    num_versions: meta.num_versions,
-                })
-                .find(|props| valid_obj_map.get(props).is_some_and(|&count| count >= quorum));
-            if let Some(props) = quorum_props {
-                fi.successor_mod_time = props.successor_mod_time;
-                fi.num_versions = props.num_versions;
-                fi.is_latest = props.successor_mod_time.is_none();
+                .filter_map(|(meta, hash)| (hash.is_some() && *hash == max_val).then_some(meta))
+        };
+        let object_props = |meta: &FileInfo| ObjProps {
+            successor_mod_time: meta.successor_mod_time,
+            num_versions: meta.num_versions,
+        };
+        let mut matches = matching();
+        let Some(first) = matches.next() else {
+            warn!("find_file_info_in_quorum: fileinfo not found");
+            return Err(DiskError::ErasureReadQuorum);
+        };
+        let first_props = object_props(first);
+        let mut first_count = 1;
+        let mut other_counts = HashMap::new();
+        for meta in matches {
+            let props = object_props(meta);
+            if props == first_props {
+                first_count += 1;
+            } else {
+                *other_counts.entry(props).or_insert(0) += 1;
             }
-
-            return Ok((fi, max_count));
         }
 
-        warn!("find_file_info_in_quorum: fileinfo not found");
-
-        Err(DiskError::ErasureReadQuorum)
+        // Keep the first shape in disk order that reaches quorum.
+        let quorum_props = if first_count >= quorum {
+            Some(first_props)
+        } else {
+            matching()
+                .map(object_props)
+                .find(|props| other_counts.get(props).is_some_and(|&count| count >= quorum))
+        };
+        let mut fi = first.clone();
+        if let Some(props) = quorum_props {
+            fi.successor_mod_time = props.successor_mod_time;
+            fi.num_versions = props.num_versions;
+            fi.is_latest = props.successor_mod_time.is_none();
+        }
+        Ok((fi, max_count))
     }
 
     /// Ownership-taking variant of `shuffle_disks_and_parts_metadata_by_index`
@@ -1875,6 +1932,88 @@ mod tests {
     }
 
     #[test]
+    fn metadata_quorum_counts_first_valid_candidate_after_rejected_slots() {
+        let time = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("valid timestamp");
+        let good = metadata_quorum_test_fileinfo(time, 1);
+        let mut stale = good.clone();
+        stale.mod_time = Some(time - time::Duration::seconds(1));
+        let metas = [FileInfo::default(), stale, good.clone(), good.clone()];
+        let (winner, count) = SetDisks::find_file_info_in_quorum_counted(&metas, &Some(time), &None, 2)
+            .expect("only the matching copies should vote");
+        assert_eq!(winner.mod_time, good.mod_time);
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn uniform_epoch_modtimes_have_votes_without_a_timestamp() {
+        let times = [Some(OffsetDateTime::UNIX_EPOCH), None, Some(OffsetDateTime::UNIX_EPOCH)];
+        assert_eq!(SetDisks::common_time_and_occurrence(&times), (None, 2));
+        assert_eq!(SetDisks::common_time(&times, 2), None);
+    }
+
+    #[test]
+    fn degraded_metadata_quorum_counts_only_replies_that_have_an_identity() {
+        let newer = OffsetDateTime::from_unix_timestamp(1_700_000_002).expect("valid timestamp");
+        let older = newer - time::Duration::seconds(1);
+        let newer_meta = metadata_quorum_test_fileinfo(newer, 1);
+        let older_meta = metadata_quorum_test_fileinfo(older, 2);
+        let mut metas = [
+            newer_meta.clone(),
+            older_meta.clone(),
+            newer_meta.clone(),
+            older_meta,
+            newer_meta,
+        ];
+        for (slot, metadata) in metas.iter_mut().take(4).enumerate() {
+            metadata.erasure.index = slot + 1;
+        }
+        let errors = [None, None, None, None, Some(DiskError::DiskNotFound)];
+        let (_, selected) = SetDisks::pick_degraded_latest_fileinfo(&vec![None; 5], &metas, &errors, 2, 3)
+            .expect("older metadata has read quorum and newer metadata lacks write quorum");
+        assert_eq!(selected.mod_time, Some(older));
+    }
+
+    #[test]
+    fn metadata_quorum_fallback_can_select_a_different_version_stack_shape() {
+        let time = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("valid timestamp");
+        let mut first = metadata_quorum_test_fileinfo(time, 1);
+        first.num_versions = 1;
+        let mut other = first.clone();
+        other.num_versions = 2;
+        other.successor_mod_time = Some(time + time::Duration::seconds(1));
+
+        let selected = SetDisks::find_file_info_in_quorum(&[first, other.clone(), other], &Some(time), &None, 2)
+            .expect("version-stack shape with quorum");
+        assert_eq!(selected.num_versions, 2);
+        assert_eq!(selected.successor_mod_time, Some(time + time::Duration::seconds(1)));
+        assert!(!selected.is_latest);
+    }
+
+    #[test]
+    fn metadata_quorum_tie_keeps_disk_order_with_inline_or_heap_slots() {
+        let mod_time = OffsetDateTime::UNIX_EPOCH;
+        let mut first = metadata_quorum_test_fileinfo(mod_time, 1);
+        first.metadata.insert("etag".to_owned(), "first".to_owned());
+        let mut second = first.clone();
+        second.metadata.insert("etag".to_owned(), "second".to_owned());
+        for disks in [4, MAX_ERASURE_SET_DRIVE_COUNT, MAX_ERASURE_SET_DRIVE_COUNT + 2] {
+            let metas: Vec<_> = (0..disks)
+                .map(|slot| if slot % 2 == 0 { first.clone() } else { second.clone() })
+                .collect();
+            let selected = SetDisks::find_file_info_in_quorum(&metas, &Some(mod_time), &None, disks / 2)
+                .expect("each identity has read quorum");
+            assert_eq!(selected.get_etag().as_deref(), Some("first"));
+        }
+    }
+
+    #[test]
+    fn common_etag_uniform_votes_do_not_count_missing_slots() {
+        let etags = [None, Some(""), None, Some("")];
+        assert_eq!(SetDisks::common_etags(&etags), (Some(""), 2));
+        assert_eq!(SetDisks::common_etag(&etags, 3), None);
+    }
+
+    #[test]
     fn metadata_quorum_covers_etag_fallback_and_object_quorum_failures() {
         let mut parts_metadata = (1..=3)
             .map(|index| {
@@ -1903,6 +2042,42 @@ mod tests {
         // A full set of healthy replies whose metadata cannot be reconciled is
         // corrupt (heal-actionable), not a retryable quorum outage (rustfs#5801).
         assert_eq!(err, DiskError::FileCorrupt);
+    }
+
+    #[test]
+    fn metadata_quorum_map_digest_matches_sorted_entries_across_scratch_capacity() {
+        for count in [0_usize, 8, 9, 40] {
+            let mut entries: HashMap<_, _> = (0..count)
+                .rev()
+                .map(|index| (format!("x-amz-meta-{index:02}"), format!("value-{index:02}")))
+                .collect();
+            entries.insert(
+                format!("{}{}", http::MINIO_INTERNAL_PREFIX, http::SUFFIX_REPLICATION_STATUS),
+                "noise".to_owned(),
+            );
+            let mut actual = Sha256::new();
+            SetDisks::update_hash_quorum_metadata_map(&mut actual, &entries);
+
+            let mut expected = Sha256::new();
+            expected.update(count.to_le_bytes());
+            for index in 0..count {
+                SetDisks::update_hash_str(&mut expected, &format!("x-amz-meta-{index:02}"));
+                SetDisks::update_hash_str(&mut expected, &format!("value-{index:02}"));
+            }
+            assert_eq!(actual.finalize(), expected.finalize());
+        }
+    }
+
+    #[test]
+    fn part_checksum_quorum_hash_is_independent_of_map_order() {
+        let mut left = metadata_quorum_test_fileinfo(OffsetDateTime::UNIX_EPOCH, 1);
+        let mut right = left.clone();
+        for count in [0, 4, 5, 12] {
+            let pairs = (0..count).map(|index| (format!("algorithm-{index}"), format!("value-{index}")));
+            left.parts[0].checksums = Some(pairs.clone().collect());
+            right.parts[0].checksums = Some(pairs.rev().collect());
+            assert_eq!(SetDisks::file_info_quorum_hash(&left), SetDisks::file_info_quorum_hash(&right));
+        }
     }
 
     #[test]
@@ -2028,7 +2203,7 @@ mod tests {
         let quorum = SetDisks::object_quorum_from_meta(&parts_metadata, &errs, 1)
             .expect("transitioned metadata should resolve object quorum");
 
-        assert_eq!(parities, vec![2; 6]);
+        assert_eq!(parities.as_slice(), &[2; 6]);
         assert_eq!(quorum, (4, 4));
     }
 
@@ -2343,7 +2518,7 @@ mod tests {
         let errs: Vec<Option<DiskError>> = vec![None; 4];
 
         let parities = SetDisks::list_object_parities(&metas, &errs);
-        assert_eq!(parities, vec![-1; 4], "garbage parity must not survive as a candidate");
+        assert_eq!(parities.as_slice(), &[-1; 4], "garbage parity must not survive as a candidate");
     }
 
     /// rustfs#5801: when a read quorum of healthy disks answers but their
@@ -2413,5 +2588,292 @@ mod tests {
 
         let err = SetDisks::object_quorum_from_meta(&metas, &errs, 2).expect_err("one healthy reply is below quorum");
         assert_eq!(err, DiskError::ErasureReadQuorum);
+    }
+
+    fn ec_fileinfo_with_layout(
+        layout: (usize, usize),
+        mod_time: OffsetDateTime,
+        data_dir: Uuid,
+        erasure_index: usize,
+        etag: &str,
+    ) -> FileInfo {
+        let (data_blocks, parity_blocks) = layout;
+        let mut fi = FileInfo::new("mp-1", data_blocks, parity_blocks);
+        fi.volume = "jepsen".to_string();
+        fi.name = "mp-1".to_string();
+        fi.version_id = Some(Uuid::nil());
+        fi.size = 4096;
+        fi.mod_time = Some(mod_time);
+        fi.data_dir = Some(data_dir);
+        fi.metadata.insert("etag".to_string(), etag.to_string());
+        fi.add_object_part(1, etag.to_string(), 4096, Some(mod_time), 4096, None, None);
+        fi.erasure.index = erasure_index;
+        fi
+    }
+
+    #[tokio::test]
+    async fn may_have_incomplete_null_overwrite_allows_clean_absence_when_strictly_below_write_quorum() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let disks = shuffle_test_disks(&tempdir, 16).await;
+        let set = SetDisks::new(
+            "metadata-incomplete-overwrite-test".to_string(),
+            std::sync::Arc::new(tokio::sync::RwLock::new(disks.clone())),
+            16,
+            4,
+            0,
+            0,
+            Vec::new(),
+            crate::layout::format::FormatV3::new(1, 1),
+            Vec::new(),
+        )
+        .await;
+
+        let t1 = OffsetDateTime::from_unix_timestamp(1_705_312_300).expect("t1");
+        let t2 = OffsetDateTime::from_unix_timestamp(1_705_312_400).expect("t2");
+        let v1_dir = Uuid::new_v4();
+        let v2_dir = Uuid::new_v4();
+
+        // 11 drives hold V1, 4 drives hold partial V2, 1 drive cleanly answers absence (4 + 1 = 5 < write_quorum = 12).
+        let mut metas = Vec::with_capacity(16);
+        for slot in 0..16 {
+            if slot < 11 {
+                metas.push(ec_fileinfo_with_layout((12, 4), t1, v1_dir, slot + 1, "etag-v1"));
+            } else if slot < 15 {
+                metas.push(ec_fileinfo_with_layout((12, 4), t2, v2_dir, slot + 1, "etag-v2"));
+            } else {
+                metas.push(FileInfo::default());
+            }
+        }
+
+        for clean_absence in [
+            DiskError::FileNotFound,
+            DiskError::FileVersionNotFound,
+            DiskError::VolumeNotFound,
+        ] {
+            let mut errs = vec![None; 16];
+            errs[15] = Some(clean_absence.clone());
+            assert!(
+                set.may_have_incomplete_null_overwrite("jepsen", "", &disks, &metas, &errs),
+                "clean absence {clean_absence:?} with 4 V2 + 1 absent < 12 must allow rollback"
+            );
+        }
+
+        for non_absence in [
+            DiskError::DiskNotFound,
+            DiskError::Timeout,
+            DiskError::FileCorrupt,
+            DiskError::Unexpected,
+        ] {
+            let mut errs = vec![None; 16];
+            errs[15] = Some(non_absence.clone());
+            assert!(
+                !set.may_have_incomplete_null_overwrite("jepsen", "", &disks, &metas, &errs),
+                "non-absence error {non_absence:?} must fail closed"
+            );
+        }
+
+        // Invalid FileInfo on a supposedly error-free slot must fail closed.
+        assert!(
+            !set.may_have_incomplete_null_overwrite("jepsen", "", &disks, &metas, &vec![None; 16]),
+            "invalid default FileInfo with err=None must fail closed"
+        );
+
+        // Genuinely nonexistent object (all 16 FileNotFound) must not trigger rollback.
+        let all_missing_metas = vec![FileInfo::default(); 16];
+        let all_missing_errs = vec![Some(DiskError::FileNotFound); 16];
+        assert!(
+            !set.may_have_incomplete_null_overwrite("jepsen", "", &disks, &all_missing_metas, &all_missing_errs),
+            "all-absent object must return false"
+        );
+
+        // Linearizability guard: 4 V1 + 8 V2 + 4 FileNotFound => 8 + 4 = 12 >= write_quorum(12) must fail closed.
+        let mut ambiguous_metas = Vec::with_capacity(16);
+        let mut ambiguous_errs = vec![None; 16];
+        for (slot, err_slot) in ambiguous_errs.iter_mut().enumerate() {
+            if slot < 4 {
+                ambiguous_metas.push(ec_fileinfo_with_layout((12, 4), t1, v1_dir, slot + 1, "etag-v1"));
+            } else if slot < 12 {
+                ambiguous_metas.push(ec_fileinfo_with_layout((12, 4), t2, v2_dir, slot + 1, "etag-v2"));
+            } else {
+                ambiguous_metas.push(FileInfo::default());
+                *err_slot = Some(DiskError::FileNotFound);
+            }
+        }
+        assert!(
+            !set.may_have_incomplete_null_overwrite("jepsen", "", &disks, &ambiguous_metas, &ambiguous_errs),
+            "8 V2 + 4 absent reaches write_quorum(12) and must fail closed"
+        );
+
+        // Replacement-drive linearizability guard on 6-drive EC:3 (write_quorum = 4):
+        // 2 V1 + 2 V2 + 2 FileNotFound => 2 + 2 = 4 >= 4 must fail closed, while 3 V1 + 2 V2 + 1 FileNotFound => 3 < 4 allows rollback.
+        let disks6 = disks[..6].to_vec();
+        let set6 = SetDisks::new(
+            "metadata-incomplete-overwrite-ec3-test".to_string(),
+            std::sync::Arc::new(tokio::sync::RwLock::new(disks6.clone())),
+            6,
+            3,
+            0,
+            0,
+            Vec::new(),
+            crate::layout::format::FormatV3::new(1, 1),
+            Vec::new(),
+        )
+        .await;
+        let ec3_metas = vec![
+            ec_fileinfo_with_layout((3, 3), t1, v1_dir, 1, "etag-v1"),
+            ec_fileinfo_with_layout((3, 3), t1, v1_dir, 2, "etag-v1"),
+            ec_fileinfo_with_layout((3, 3), t2, v2_dir, 3, "etag-v2"),
+            ec_fileinfo_with_layout((3, 3), t2, v2_dir, 4, "etag-v2"),
+            FileInfo::default(),
+            FileInfo::default(),
+        ];
+        let ec3_errs_two_missing = vec![
+            None,
+            None,
+            None,
+            None,
+            Some(DiskError::FileNotFound),
+            Some(DiskError::FileNotFound),
+        ];
+        assert!(
+            !set6.may_have_incomplete_null_overwrite("jepsen", "", &disks6, &ec3_metas, &ec3_errs_two_missing),
+            "2 V2 + 2 replaced drives reaches write_quorum(4) and must fail closed"
+        );
+
+        let mut ec3_metas_one_missing = ec3_metas;
+        ec3_metas_one_missing[4] = ec_fileinfo_with_layout((3, 3), t1, v1_dir, 5, "etag-v1");
+        let ec3_errs_one_missing = vec![None, None, None, None, None, Some(DiskError::FileNotFound)];
+        assert!(
+            set6.may_have_incomplete_null_overwrite("jepsen", "", &disks6, &ec3_metas_one_missing, &ec3_errs_one_missing),
+            "3 V1 + 2 V2 + 1 absent proves V2 <= 3 < write_quorum(4)"
+        );
+    }
+
+    #[tokio::test]
+    async fn discover_incomplete_overwrite_rollbacks_recovers_split_with_clean_absence() {
+        let bucket = "jepsen";
+        let object = "mp-1";
+        let mut tempdirs = Vec::with_capacity(6);
+        let mut disks = Vec::with_capacity(6);
+        for _ in 0..6 {
+            let dir = tempfile::tempdir().expect("disk tempdir");
+            let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf8 tempdir")).expect("endpoint should parse");
+            let disk = new_disk(
+                &endpoint,
+                &DiskOption {
+                    cleanup: false,
+                    health_check: false,
+                },
+            )
+            .await
+            .expect("disk should initialize");
+            disk.make_volume(bucket).await.expect("bucket volume");
+            tempdirs.push(dir);
+            disks.push(Some(disk));
+        }
+
+        let set = SetDisks::new(
+            "metadata-discover-absence-test".to_string(),
+            std::sync::Arc::new(tokio::sync::RwLock::new(disks.clone())),
+            6,
+            2,
+            0,
+            0,
+            Vec::new(),
+            crate::layout::format::FormatV3::new(1, 1),
+            Vec::new(),
+        )
+        .await;
+
+        let t1 = OffsetDateTime::from_unix_timestamp(1_705_312_300).expect("t1");
+        let t2 = OffsetDateTime::from_unix_timestamp(1_705_312_400).expect("t2");
+        let v1_dir = Uuid::new_v4();
+        let v2_dir = Uuid::new_v4();
+
+        // 6-drive EC:2 (read_quorum = 4, write_quorum = 4):
+        // Slots 0..3 hold V1; slots 3..5 hold uncommitted V2 with `<v1_dir>/xl.meta.bkp`; slot 5 is FileNotFound.
+        let mut parts_metadata = Vec::with_capacity(6);
+        let mut errs = vec![None; 6];
+        for slot in 0..6 {
+            let v1 = ec_fileinfo_with_layout((4, 2), t1, v1_dir, slot + 1, "etag-v1");
+            let shard_len = usize::try_from(v1.erasure.shard_file_size(v1.size)).expect("shard len");
+            let mut v1_meta = rustfs_filemeta::FileMeta::new();
+            v1_meta.add_version(v1).expect("v1 filemeta");
+            let v1_bytes = v1_meta.marshal_msg().expect("marshal v1");
+
+            if slot < 3 {
+                let obj_dir = tempdirs[slot].path().join(bucket).join(object);
+                std::fs::create_dir_all(obj_dir.join(v1_dir.to_string())).expect("v1 dir");
+                std::fs::write(obj_dir.join(crate::disk::STORAGE_FORMAT_FILE), &v1_bytes).expect("write v1 xl.meta");
+                std::fs::write(obj_dir.join(v1_dir.to_string()).join("part.1"), vec![0x11; shard_len]).expect("write v1 part");
+                parts_metadata.push(
+                    rustfs_filemeta::get_file_info(
+                        &v1_bytes,
+                        bucket,
+                        object,
+                        "",
+                        rustfs_filemeta::FileInfoOpts {
+                            data: false,
+                            include_free_versions: false,
+                            include_part_checksums: false,
+                        },
+                    )
+                    .expect("decode v1"),
+                );
+            } else if slot < 5 {
+                let v2 = ec_fileinfo_with_layout((4, 2), t2, v2_dir, slot + 1, "etag-v2");
+                let mut v2_meta = rustfs_filemeta::FileMeta::new();
+                v2_meta.add_version(v2).expect("v2 filemeta");
+                let v2_bytes = v2_meta.marshal_msg().expect("marshal v2");
+                let obj_dir = tempdirs[slot].path().join(bucket).join(object);
+                std::fs::create_dir_all(obj_dir.join(v1_dir.to_string())).expect("v1 backup dir");
+                std::fs::create_dir_all(obj_dir.join(v2_dir.to_string())).expect("v2 dir");
+                std::fs::write(obj_dir.join(crate::disk::STORAGE_FORMAT_FILE), &v2_bytes).expect("write v2 xl.meta");
+                std::fs::write(obj_dir.join(v2_dir.to_string()).join("part.1"), vec![0x22; shard_len]).expect("write v2 part");
+                std::fs::write(obj_dir.join(v1_dir.to_string()).join("part.1"), vec![0x11; shard_len]).expect("preserve v1 part");
+                std::fs::write(obj_dir.join(v1_dir.to_string()).join(crate::disk::STORAGE_FORMAT_FILE_BACKUP), &v1_bytes)
+                    .expect("write v1 xl.meta.bkp");
+                parts_metadata.push(
+                    rustfs_filemeta::get_file_info(
+                        &v2_bytes,
+                        bucket,
+                        object,
+                        "",
+                        rustfs_filemeta::FileInfoOpts {
+                            data: false,
+                            include_free_versions: false,
+                            include_part_checksums: false,
+                        },
+                    )
+                    .expect("decode v2"),
+                );
+            } else {
+                parts_metadata.push(FileInfo::default());
+                errs[slot] = Some(DiskError::FileNotFound);
+            }
+        }
+
+        let resolution = set
+            .discover_incomplete_overwrite_rollbacks(&disks, bucket, object, "", &parts_metadata, &errs, false, false)
+            .await
+            .expect("split with 1 clean FileNotFound and 2 uncommitted V2 must recover V1");
+        assert_eq!(resolution.fi.mod_time, Some(t1));
+        assert_eq!(resolution.fi.data_dir, Some(v1_dir));
+        assert_eq!(resolution.online_disks.iter().filter(|d| d.is_some()).count(), 5);
+        assert_eq!(resolution.rollbacks.len(), 2);
+        assert_eq!(resolution.rollbacks[0].slot_index, 3);
+        assert_eq!(resolution.rollbacks[0].rollback_dir, v1_dir);
+        assert_eq!(resolution.rollbacks[1].slot_index, 4);
+        assert_eq!(resolution.rollbacks[1].rollback_dir, v1_dir);
+
+        // Replacing the clean absence with an offline disk error must fail closed.
+        let mut offline_errs = errs;
+        offline_errs[5] = Some(DiskError::DiskNotFound);
+        assert!(
+            set.discover_incomplete_overwrite_rollbacks(&disks, bucket, object, "", &parts_metadata, &offline_errs, false, false)
+                .await
+                .is_none(),
+            "offline disk error must prevent incomplete overwrite rollback"
+        );
     }
 }

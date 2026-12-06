@@ -59,7 +59,7 @@ build-cross-all: core-deps ## Build binaries for all architectures
 	@echo "🔧 Building all target architectures..."
 	@echo "💡 On macOS/Windows, use 'make docker-dev' for reliable multi-arch builds"
 	@echo "🔨 Generating protobuf code..."
-	cargo run --bin gproto || true
+	cargo run -p rustfs-protos --features codegen --bin gproto || true
 
 	@echo "🔨 Building rustfs for x86_64-unknown-linux-musl..."
 	./build-rustfs.sh --platform x86_64-unknown-linux-musl

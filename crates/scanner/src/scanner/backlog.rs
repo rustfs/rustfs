@@ -2650,6 +2650,19 @@ mod tests {
                 .expect("persist the completed middle pool through the ILM receipt checks");
             shutdown_native_retirement_store(store).await;
 
+            // Persist the retirement before appending a replacement pool.
+            let surviving = super::super::tests::setup_scanner_cycle_store_with_pool_order(
+                root.path(),
+                false,
+                &[0, 2],
+                1,
+                NATIVE_RETIREMENT_DRIVES_PER_SET,
+                false,
+            )
+            .await;
+            assert_eq!(native_replica_id(&surviving, 1, 0).set_id, surviving_id);
+            shutdown_native_retirement_store(surviving).await;
+
             let reordered = super::super::tests::setup_scanner_cycle_store_with_pool_order(
                 root.path(),
                 false,

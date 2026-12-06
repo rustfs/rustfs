@@ -614,12 +614,11 @@ pub(crate) mod ecstore_disk {
         ReadMultipleReq, ReadMultipleResp, ReadOptions, RemoteBackgroundIo, RenameDataResp, SnapshotLeaseToken,
         UpdateMetadataOpts, VolumeInfo, WalkDirOptions, get_object_disk_read_timeout, is_quota_mutation_fence_path,
         require_source_condition, validate_batch_read_version_item_count, validate_format_control_path,
-        with_remote_background_io,
+        with_background_resource_unit, with_remote_background_io,
     };
     #[cfg(test)]
     pub(crate) use rustfs_ecstore::api::disk::{
         CurrentDeleteGeneration, DiskOption, capture_source_condition, new_disk, strip_native_controls,
-        with_background_resource_unit,
     };
     pub(crate) use rustfs_ecstore::api::disk::{
         MULTIPART_INDEX_RPC_MAX_BYTES, MULTIPART_INDEX_RPC_MAX_REQUEST_BYTES, MultipartIndexPage, MultipartIndexRpcReply,
@@ -649,8 +648,9 @@ pub(crate) mod ecstore_global {
 
 pub(crate) mod ecstore_runtime {
     pub(crate) use rustfs_ecstore::api::runtime::{
-        InstanceContext, ScannerUsageWatchRequest, boot_time, bootstrap_ctx, bucket_monitor, deployment_id, endpoint_pools,
-        global_lock_client, global_lock_clients, global_tier_config_mgr, region, rustfs_port, setup_is_dist_erasure,
+        InstanceContext, ScannerUsageWatchRequest, boot_time, bootstrap_ctx, bucket_monitor, current_ctx, deployment_id,
+        endpoint_pools, global_lock_client, global_lock_clients, global_tier_config_mgr, region, rustfs_port,
+        setup_is_dist_erasure,
     };
 }
 
@@ -667,8 +667,9 @@ pub(crate) mod ecstore_metrics {
 pub(crate) mod ecstore_notification {
     pub(crate) use rustfs_ecstore::api::notification::{
         ClusterTierDailyStats, CrossPoolFenceFleetProofToken, NotificationPeerErr, NotificationSys,
-        acquire_cross_pool_fence_fleet_proof, configured_fleet_topology_fingerprint, cross_pool_fence_fleet_proof_matches,
-        get_global_notification_sys, has_decommission_target_fence_fleet_proof, ilm_recovery_export_local_process_epoch,
+        acquire_cross_pool_fence_fleet_proof, acquire_or_probe_cross_pool_fence_fleet_proof,
+        configured_fleet_topology_fingerprint, cross_pool_fence_fleet_proof_matches, get_global_notification_sys,
+        has_decommission_target_fence_fleet_proof, ilm_recovery_export_local_process_epoch,
         mrf_lifecycle_reader_local_process_epoch, new_global_notification_sys, replace_remote_version_state_probe_topology,
         start_remote_version_state_fleet_probe, trigger_fleet_capability_probe_refresh,
     };
@@ -1468,10 +1469,11 @@ pub(crate) async fn init_global_config_sys(store: Arc<ECStore>) -> Result<()> {
 }
 
 /// Returns true when an `init_global_config_sys` failure is deterministic
-/// (corrupt persisted server config with the recovery fallback disabled), so
-/// retrying it cannot succeed and startup should fail fast.
+/// (corrupt persisted server config with the recovery fallback disabled, or
+/// an immutable erasure stripe-width/EC policy violation), so retrying it
+/// cannot succeed and startup should fail fast.
 pub(crate) fn global_config_init_error_is_deterministic(err: &Error) -> bool {
-    ecstore_config::com::is_server_config_corrupt_error(err)
+    ecstore_config::com::is_server_config_corrupt_error(err) || matches!(err, Error::InvalidArgument(..))
 }
 
 pub(crate) async fn init_local_disks_with_instance_ctx(
@@ -2244,6 +2246,7 @@ pub(crate) mod managed {
     where
         P: FnOnce(&BucketMetadata) -> PFut + Send,
         PFut: std::future::Future<Output = core::result::Result<(), E>> + Send,
+        E: Send,
     {
         store
             .mutate_managed_bucket_config_with_precheck(identity, mutation, precheck)
@@ -2259,6 +2262,7 @@ pub(crate) mod managed {
     where
         P: FnOnce(&BucketMetadata) -> PFut + Send,
         PFut: std::future::Future<Output = core::result::Result<(), E>> + Send,
+        E: Send,
         F: FnOnce(Arc<BucketIncarnationFenceGuard>) -> Fut + Send,
         Fut: std::future::Future<Output = Result<()>> + Send,
     {

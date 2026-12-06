@@ -14,6 +14,12 @@
 // limitations under the License.
 
 use crate::disk::error_reduce::count_errs;
+
+static ENDPOINT_RECONNECT_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> = std::sync::LazyLock::new(tokio::sync::Notify::new);
+
+pub(crate) fn notify_endpoint_reconnect() {
+    ENDPOINT_RECONNECT_NOTIFY.notify_waiters();
+}
 #[cfg(any(test, feature = "test-util"))]
 use crate::disk::new_disk;
 use crate::error::{Error, Result, is_all_volume_not_found, is_err_object_not_found, is_err_strict_volume_not_found};
@@ -419,11 +425,16 @@ impl Sets {
     }
 
     async fn monitor_and_connect_endpoints_task(sets: Weak<Sets>, mut rx: Receiver<()>) {
-        let startup_delay = tokio::time::sleep(Duration::from_secs(5));
+        let startup_delay = tokio::time::sleep(if cfg!(any(test, feature = "test-util")) {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_secs(1)
+        });
         tokio::pin!(startup_delay);
 
         tokio::select! {
             _ = &mut startup_delay => {}
+            _ = ENDPOINT_RECONNECT_NOTIFY.notified() => {}
             _ = rx.recv() => {
                 warn!("monitor_and_connect_endpoints ctx cancelled");
                 return;
@@ -439,17 +450,26 @@ impl Sets {
         current.connect_disks().await;
         drop(current);
 
-        // TODO(backlog): make monitor_and_connect interval configurable instead of hardcoded 15s
-        let mut interval = tokio::time::interval(Duration::from_secs(15));
+        let mut interval = tokio::time::interval(if cfg!(any(test, feature = "test-util")) {
+            Duration::from_secs(15)
+        } else {
+            Duration::from_secs(2)
+        });
         loop {
             tokio::select! {
-               _= interval.tick()=>{
-                // debug!("tick...");
+               _ = interval.tick() => {
                 let Some(current) = sets.upgrade() else {
                     break;
                 };
                 current.connect_disks().await;
 
+                interval.reset();
+               },
+               _ = ENDPOINT_RECONNECT_NOTIFY.notified() => {
+                let Some(current) = sets.upgrade() else {
+                    break;
+                };
+                current.connect_disks().await;
                 interval.reset();
                },
 

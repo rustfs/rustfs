@@ -140,15 +140,10 @@ ARTIFACT_ROOT="$BUILD_ARTIFACTS" \
 BUILD_ONLY=1 \
     "$REPO_ROOT/scripts/fuzz/run.sh"
 cat > "$TMP_ROOT/expected-build-commands" <<'EOF'
-+nightly fuzz build --no-default-features --features core bucket_validation
-+nightly fuzz build --no-default-features --features core fuzz_bitrot_framing
-+nightly fuzz build --no-default-features --features core fuzz_s3_sigv4_and_xml
-+nightly fuzz build --no-default-features --features core path_containment
++nightly fuzz build --no-default-features --features core
 +nightly fuzz build --no-default-features --features s3-select fuzz_s3_select_sql
 EOF
 cmp "$TMP_ROOT/build-commands" "$TMP_ROOT/expected-build-commands"
-grep -Fx -- '--no-default-features' "$TMP_ROOT/cargo-args"
-grep -Fx -- 'core' "$TMP_ROOT/cargo-args"
 
 failed_build_status=0
 PATH="$TMP_ROOT/bin:$PATH" \
@@ -178,7 +173,7 @@ PATH="$TMP_ROOT/bin:$PATH" \
 FAKE_CARGO_ARGS_FILE="$TMP_ROOT/core-build-args" \
 FAKE_CARGO_COMMANDS="$TMP_ROOT/core-build-commands" \
 CARGO_TARGET_DIR='' \
-FUZZ_TARGET=archive_extract,bucket_validation,fuzz_bitrot_framing,fuzz_filemeta_decode,fuzz_iam_policy_eval,fuzz_kms_envelope,fuzz_s3_sigv4_and_xml,local_metadata,notify_xml,path_containment,policy_ingress,sigv4_request \
+FUZZ_TARGET=admission_permit,archive_extract,bucket_validation,fuzz_bitrot_framing,fuzz_compression_stream,fuzz_erasure_range_decode,fuzz_filemeta_decode,fuzz_filemeta_version_history,fuzz_iam_policy_eval,fuzz_kms_envelope,fuzz_lifecycle_version_selection,fuzz_multipart_checksum,fuzz_multipart_read_ranges,fuzz_s3_sigv4_and_xml,heal_admission,local_metadata,notify_xml,path_containment,peer_ip_snapshot,policy_ingress,sigv4_request \
 ARTIFACT_ROOT="$BUILD_ARTIFACTS" \
 BUILD_ONLY=1 \
     "$REPO_ROOT/scripts/fuzz/run.sh"
@@ -199,13 +194,23 @@ for invalid_target in nonexistent "path_containment;id"; do
     fi
 done
 
+if FUZZ_TARGET='Cargo.*' BUILD_ONLY=1 "$REPO_ROOT/scripts/fuzz/run.sh" 2>"$TMP_ROOT/glob-error"; then
+    echo "glob FUZZ_TARGET was accepted" >&2
+    exit 1
+fi
+grep -Fx 'Unregistered FUZZ_TARGET: Cargo.*' "$TMP_ROOT/glob-error"
+
 PATH="$TMP_ROOT/bin:$PATH" \
 FAKE_CARGO_ARGS_FILE="$TMP_ROOT/build-cgu-args" \
-FUZZ_TARGET=path_containment \
+FAKE_CARGO_COMMANDS="$TMP_ROOT/single-build-commands" \
+CARGO_TARGET_DIR='' \
+FUZZ_TARGET=path_containment,path_containment \
 FUZZ_CODEGEN_UNITS=16 \
 BUILD_ONLY=1 \
     "$REPO_ROOT/scripts/fuzz/run.sh"
 
+printf '%s\n' '+nightly fuzz build --codegen-units 16 --no-default-features --features core path_containment' > "$TMP_ROOT/expected-single-build-command"
+cmp "$TMP_ROOT/single-build-commands" "$TMP_ROOT/expected-single-build-command"
 grep -Fx '+nightly' "$TMP_ROOT/build-cgu-args"
 grep -Fx 'fuzz' "$TMP_ROOT/build-cgu-args"
 grep -Fx 'build' "$TMP_ROOT/build-cgu-args"

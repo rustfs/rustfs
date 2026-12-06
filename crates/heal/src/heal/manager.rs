@@ -41,7 +41,7 @@ use std::future::Future;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
-    collections::{BinaryHeap, HashMap, HashSet},
+    collections::{BTreeSet, BinaryHeap, HashMap, HashSet},
     sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard},
     time::{Duration, Instant, SystemTime},
 };
@@ -830,6 +830,7 @@ fn request_matches_task(request: &HealRequest, task: &HealTask) -> bool {
         && request.source == task.source
         && request.retry_attempts == task.retry_attempts
         && request.heal_endpoints == task.heal_endpoints
+        && task.unclean_pool_metadata_disks.is_empty()
 }
 
 fn request_matches_request(request: &HealRequest, existing: &HealRequest) -> bool {
@@ -1052,6 +1053,36 @@ fn admin_heal_options_compatible(left: &HealOptions, right: &HealOptions) -> boo
         && left.no_lock == right.no_lock
 }
 
+fn merge_admin_options_for_pending_request(
+    existing_source: HealRequestSource,
+    existing_options: &HealOptions,
+    incoming_options: &HealOptions,
+) -> HealOptions {
+    let mut merged = existing_options.merge_strongest(incoming_options);
+    if existing_source == HealRequestSource::Admin && existing_options.timeout.is_some() {
+        // Never refund a consumed Admin timeout budget on duplicate merge.
+        merged.timeout = existing_options.timeout;
+    }
+    merged
+}
+
+fn merge_queued_admin_options(
+    queue: &mut PriorityHealQueue,
+    task_id: &str,
+    incoming_options: &HealOptions,
+    incoming_priority: HealPriority,
+) {
+    let mut items = std::mem::take(&mut queue.heap).into_vec();
+    if let Some(item) = items.iter_mut().find(|item| item.request.id == task_id) {
+        item.request.options =
+            merge_admin_options_for_pending_request(item.request.source, &item.request.options, incoming_options);
+        let upgraded_priority = item.priority.max(incoming_priority);
+        item.priority = upgraded_priority;
+        item.request.priority = upgraded_priority;
+    }
+    queue.heap = BinaryHeap::from(items);
+}
+
 fn replacement_request_compatible(
     request: &HealRequest,
     owner_type: &HealType,
@@ -1234,6 +1265,59 @@ pub struct HealState {
     pub active_heal_count: usize,
 }
 
+type PoolMetadataDisks = Vec<(String, Uuid)>;
+
+/// Recovery payloads follow private queue and retry ownership without changing
+/// the public request type. Active tasks take their payload out of this map.
+#[derive(Clone, Default)]
+struct QueuedPoolMetadata(Arc<StdMutex<PoolMetadataRequests>>);
+
+#[derive(Default)]
+struct PoolMetadataRequests {
+    disks: HashMap<String, PoolMetadataDisks>,
+    deferred: BTreeSet<String>,
+}
+
+impl PoolMetadataRequests {
+    fn insert(&mut self, id: String, disks: PoolMetadataDisks) {
+        self.disks.insert(id, disks);
+    }
+
+    fn remove(&mut self, id: &str) -> Option<PoolMetadataDisks> {
+        self.deferred.remove(id);
+        self.disks.remove(id)
+    }
+
+    fn contains_key(&self, id: &str) -> bool {
+        self.disks.contains_key(id)
+    }
+}
+
+impl QueuedPoolMetadata {
+    fn lock(&self) -> StdMutexGuard<'_, PoolMetadataRequests> {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A displaced startup repair still needs to run. Hold the same request
+    /// in the retry queue until there is capacity, without charging a retry.
+    fn defer_displaced(&self, request: &HealRequest, retrying: &mut HashMap<String, RetryingHeal>) -> bool {
+        let mut pending = self.lock();
+        if !pending.contains_key(&request.id) {
+            return false;
+        }
+        pending.deferred.insert(request.id.clone());
+        retrying.insert(
+            request.id.clone(),
+            RetryingHeal {
+                request: request.clone(),
+                error: "Waiting for heal queue capacity after displacement".to_string(),
+                cancel_token: CancellationToken::new(),
+            },
+        );
+        true
+    }
+}
+
 /// Heal manager
 pub struct HealManager {
     workers: HealWorkers,
@@ -1261,6 +1345,7 @@ pub struct HealManager {
     task_aliases: Arc<Mutex<HashMap<String, HealTaskAlias>>>,
     /// Heal tasks waiting for a retry backoff to expire.
     retrying_heals: Arc<Mutex<HashMap<String, RetryingHeal>>>,
+    queued_pool_metadata: QueuedPoolMetadata,
     /// MRF repaired-event targets keyed by canonical heal task id. Admission
     /// only registers ownership; the scheduler emits the event after a real
     /// successful completion.
@@ -1315,6 +1400,7 @@ struct HealQueueContext<'a> {
     displaced_terminals: &'a Arc<StdMutex<HashMap<String, Arc<CompletedHealStatus>>>>,
     task_aliases: &'a Arc<Mutex<HashMap<String, HealTaskAlias>>>,
     retrying_heals: &'a Arc<Mutex<HashMap<String, RetryingHeal>>>,
+    queued_pool_metadata: &'a QueuedPoolMetadata,
     mrf_repair_notice_targets: &'a Arc<StdMutex<HashMap<String, Vec<MrfRepairNoticeTarget>>>>,
     replacement_recovery_anchors: &'a Arc<std::sync::Mutex<HashMap<String, String>>>,
     root_recovery: &'a Arc<root_recovery::RootHealRecovery>,
@@ -1961,6 +2047,7 @@ impl HealManager {
             displaced_terminals: Arc::new(StdMutex::new(HashMap::new())),
             task_aliases: Arc::new(Mutex::new(HashMap::new())),
             retrying_heals: Arc::new(Mutex::new(HashMap::new())),
+            queued_pool_metadata: QueuedPoolMetadata::default(),
             mrf_repair_notice_targets: Arc::new(StdMutex::new(HashMap::new())),
             replacement_recovery_anchors: Arc::new(std::sync::Mutex::new(HashMap::new())),
             replacement_recovery_blocks: ReplacementRecoveryBlocks::default(),
@@ -2052,7 +2139,7 @@ impl HealManager {
 
         // Recover durable replacement intents before the scanner can admit a
         // competing task for the same set.
-        self.process_unclean_shutdown().await;
+        self.process_unclean_shutdown(&starting.work).await;
 
         // Inspect resume artifacts in a bounded, fail-closed background task.
         self.start_resume_gc().await?;
@@ -2146,6 +2233,7 @@ impl HealManager {
             }
             self.workers.close()?;
             self.cancel_token.cancel();
+            *self.queued_pool_metadata.lock() = PoolMetadataRequests::default();
         }
         drop(retrying);
         drop(queue);
@@ -2423,7 +2511,7 @@ impl HealManager {
                     .map(|_| (false, "durable"))
             });
         if let Some((matches_existing, duplicate_state)) = request_id_admission {
-            let admission = if matches_existing {
+            let admission = if matches_existing && !self.queued_pool_metadata.lock().contains_key(&request.id) {
                 if accept_same_request_id_replay {
                     HealAdmissionResult::Accepted
                 } else {
@@ -2575,42 +2663,23 @@ impl HealManager {
             // HS-06: under the minio_error overlap policy an exact duplicate
             // admin start reports the typed AlreadyRunning rejection instead
             // of the silent merge (MinIO's ErrHealAlreadyRunning).
-            let mut admission = if (request.source == HealRequestSource::Admin
-                && config.overlap_policy == HealOverlapPolicy::MinioError)
+            let metadata_only_owner = match duplicate_state {
+                "active" => active_heals
+                    .get(&merged_task_id)
+                    .is_some_and(|owner| !owner.unclean_pool_metadata_disks.is_empty()),
+                "queued" | "retrying" => self.queued_pool_metadata.lock().contains_key(&merged_task_id),
+                _ => false,
+            };
+            let mut admission = if metadata_only_owner
+                || (request.source == HealRequestSource::Admin && config.overlap_policy == HealOverlapPolicy::MinioError)
                 || (duplicate_state != "queued" && mrf_notice_target.as_ref().is_some_and(|target| target.kind.is_durable()))
             {
-                // A running/retrying task may have observed the object before
-                // this write committed. Its receipt cannot prove the new lease.
+                // A metadata-only owner cannot certify an ordinary set sweep.
+                // A running/retrying MRF task cannot certify a later write's lease.
                 HealAdmissionResult::Dropped(HealAdmissionDropReason::AlreadyRunning)
             } else {
                 Self::duplicate_admission_for_request(&request, &config)
             };
-            if matches!(admission, HealAdmissionResult::Merged)
-                && source == HealRequestSource::Admin
-                && matches!(&request.heal_type, HealType::Bucket { .. })
-            {
-                let covers_request = |source, incarnation, options| {
-                    source == HealRequestSource::Admin
-                        && incarnation == request.bucket_incarnation_id
-                        && admin_heal_options_compatible(&request.options, options)
-                };
-                let covered = match duplicate_state {
-                    "active" => active_heals.get(&merged_task_id).is_some_and(|task| {
-                        covers_request(task.source, task.bucket_incarnation_id, &task.options) && task.request_bucket_rescan()
-                    }),
-                    "queued" => queue
-                        .requests()
-                        .find(|owner| owner.id == merged_task_id)
-                        .is_some_and(|owner| covers_request(owner.source, owner.bucket_incarnation_id, &owner.options)),
-                    _ => retrying_heals.get(&merged_task_id).is_some_and(|retry| {
-                        let owner = &retry.request;
-                        covers_request(owner.source, owner.bucket_incarnation_id, &owner.options)
-                    }),
-                };
-                if !covered {
-                    admission = HealAdmissionResult::Dropped(HealAdmissionDropReason::AlreadyRunning);
-                }
-            }
             if matches!(admission, HealAdmissionResult::Merged)
                 && request.source == HealRequestSource::AutoHeal
                 && !request.heal_endpoints.is_empty()
@@ -2649,6 +2718,84 @@ impl HealManager {
                     admission = HealAdmissionResult::Dropped(HealAdmissionDropReason::AlreadyRunning);
                 }
             }
+            let mut promoted_retrying_task_id = None;
+            let mut should_notify_scheduler = false;
+            if matches!(admission, HealAdmissionResult::Merged) && request.source == HealRequestSource::Admin {
+                let is_bucket_heal = matches!(&request.heal_type, HealType::Bucket { .. });
+                let bucket_owner_compatible =
+                    |owner_source: HealRequestSource, owner_incarnation: Option<Uuid>, owner_options: &HealOptions| {
+                        if !is_bucket_heal {
+                            return true;
+                        }
+                        if owner_source == HealRequestSource::Admin {
+                            owner_incarnation == request.bucket_incarnation_id
+                                && admin_heal_options_compatible(&request.options, owner_options)
+                        } else {
+                            match (owner_incarnation, request.bucket_incarnation_id) {
+                                (Some(existing), Some(incoming)) => existing == incoming,
+                                _ => true,
+                            }
+                        }
+                    };
+                match duplicate_state {
+                    "active" => {
+                        let admitted = active_heals.get(&merged_task_id).is_some_and(|active_task| {
+                            bucket_owner_compatible(active_task.source, active_task.bucket_incarnation_id, &active_task.options)
+                                && active_task.request_rescan(&request.options)
+                        });
+                        if !admitted {
+                            admission = HealAdmissionResult::Dropped(HealAdmissionDropReason::AlreadyRunning);
+                        }
+                    }
+                    "queued" => {
+                        let compatible = queue
+                            .requests()
+                            .find(|owner| owner.id == merged_task_id)
+                            .is_some_and(|owner| {
+                                bucket_owner_compatible(owner.source, owner.bucket_incarnation_id, &owner.options)
+                            });
+                        if compatible {
+                            merge_queued_admin_options(&mut queue, &merged_task_id, &request.options, request.priority);
+                        } else {
+                            admission = HealAdmissionResult::Dropped(HealAdmissionDropReason::AlreadyRunning);
+                        }
+                    }
+                    "retrying" => {
+                        let compatible = retrying_heals.get(&merged_task_id).is_some_and(|retrying| {
+                            let owner = &retrying.request;
+                            bucket_owner_compatible(owner.source, owner.bucket_incarnation_id, &owner.options)
+                        });
+                        if !compatible {
+                            admission = HealAdmissionResult::Dropped(HealAdmissionDropReason::AlreadyRunning);
+                        } else {
+                            let upgraded_options = retrying_heals.get(&merged_task_id).and_then(|retrying| {
+                                let merged = merge_admin_options_for_pending_request(
+                                    retrying.request.source,
+                                    &retrying.request.options,
+                                    &request.options,
+                                );
+                                (merged != retrying.request.options).then_some(merged)
+                            });
+                            if let Some(merged_options) = upgraded_options
+                                && let Some(mut promoted) = retrying_heals.remove(&merged_task_id)
+                            {
+                                // A sleeping retry timer in scheduler.rs holds a pre-merge clone
+                                // of the request. Cancel it and enqueue the upgraded request so
+                                // the stronger Admin options take effect on execution.
+                                promoted.cancel_token.cancel();
+                                promoted.request.options = merged_options;
+                                promoted.request.priority = promoted.request.priority.max(request.priority);
+                                if queue.push_with_replacement_scope(promoted.request, true) == QueuePushOutcome::Accepted {
+                                    publish_heal_queue_length(&queue);
+                                    promoted_retrying_task_id = Some(merged_task_id.clone());
+                                    should_notify_scheduler = config.event_driven_scheduler_enable;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
             if matches!(admission, HealAdmissionResult::Merged)
                 && let Some(target) = mrf_notice_target
             {
@@ -2660,6 +2807,19 @@ impl HealManager {
             drop(active_heals);
             let lock_timing =
                 HealAdmissionLockTiming::finish(lock_phase_start, active_lock_acquired, active_lock_wait, active_lock_hold);
+            if let Some(promoted_id) = promoted_retrying_task_id {
+                let mut completed = self.completed_heals.lock().await;
+                if completed
+                    .get(&promoted_id)
+                    .is_some_and(|entry| completed_status_is_retrying(&entry.status))
+                {
+                    completed.remove(&promoted_id);
+                }
+                drop(completed);
+                if should_notify_scheduler {
+                    self.notify.notify_one();
+                }
+            }
             Self::record_admission_metric(request.source, admission, "duplicate");
             self.record_admission_observation(HealAdmissionObservation {
                 source,
@@ -2825,11 +2985,12 @@ impl HealManager {
             task_id = queued_id.to_owned();
         }
         let should_notify = matches!(admission, HealAdmissionResult::Accepted) && config.event_driven_scheduler_enable;
-        let displaced_task_id = admission_decision.displaced_task_id().map(ToOwned::to_owned);
-        let displaced_terminal = admission_decision
+        let displaced_request = admission_decision
             .displaced_request
             .as_ref()
-            .map(|request| record_displaced_terminal(&self.displaced_terminals, request));
+            .filter(|request| !self.queued_pool_metadata.defer_displaced(request, &mut retrying_heals));
+        let displaced_task_id = displaced_request.map(|request| request.id.clone());
+        let displaced_terminal = displaced_request.map(|request| record_displaced_terminal(&self.displaced_terminals, request));
         if matches!(admission, HealAdmissionResult::Accepted | HealAdmissionResult::Merged)
             && let Some(target) = mrf_notice_target
         {
@@ -3271,6 +3432,7 @@ impl HealManager {
             }
             if let Some(retrying) = retrying_heals.remove(&canonical_task_id) {
                 retrying.cancel_token.cancel();
+                self.queued_pool_metadata.lock().remove(&canonical_task_id);
                 drop(retrying_heals);
                 drop(queue);
                 drop(active_heals);
@@ -3298,6 +3460,7 @@ impl HealManager {
                 .await?;
         }
         if queue.remove_request_id(&canonical_task_id).is_some() {
+            self.queued_pool_metadata.lock().remove(&canonical_task_id);
             publish_heal_queue_length(&queue);
             info!(
                 target: "rustfs::heal::manager",
@@ -3386,6 +3549,7 @@ impl HealManager {
                 }
                 if let Some(retrying) = retrying_heals.remove(task_id) {
                     retrying.cancel_token.cancel();
+                    self.queued_pool_metadata.lock().remove(task_id);
                     cancelled += 1;
                 }
             }
@@ -3423,6 +3587,10 @@ impl HealManager {
         let mut queue = self.heal_queue.lock().await;
         let queued_cancelled = queue.remove_matching(|request| heal_type_matches_path(&request.heal_type, heal_path));
         if !queued_cancelled.is_empty() {
+            let mut metadata = self.queued_pool_metadata.lock();
+            for request in &queued_cancelled {
+                metadata.remove(&request.id);
+            }
             publish_heal_queue_length(&queue);
             cancelled += queued_cancelled.len();
         }
@@ -3566,3 +3734,487 @@ use unclean_shutdown::*;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod coalescing_rescan_tests {
+    use super::*;
+    use crate::heal::DiskStore;
+    use crate::heal::storage::{HealListItem, HealObjectInfo, HealStorageAPI, ReplacementResumeDisk};
+    use crate::heal::storage_api::status::BucketInfo;
+    use crate::heal::storage_api::storage::DiskSetSelector;
+    use rustfs_heal_contracts::heal_channel::{HealOpts, HealScanMode};
+    use std::sync::atomic::AtomicUsize;
+
+    struct CoalescingRescanStorage {
+        incarnation: Uuid,
+        bucket_heal_calls: AtomicUsize,
+        healed_objects: StdMutex<Vec<(String, HealScanMode)>>,
+        pass1_paused_at_second_object: Notify,
+        pass1_release: Notify,
+        pause_on_first_pass_tail: bool,
+    }
+
+    impl CoalescingRescanStorage {
+        fn new(pause_on_first_pass_tail: bool) -> Self {
+            Self {
+                incarnation: Uuid::new_v4(),
+                bucket_heal_calls: AtomicUsize::new(0),
+                healed_objects: StdMutex::new(Vec::new()),
+                pass1_paused_at_second_object: Notify::new(),
+                pass1_release: Notify::new(),
+                pause_on_first_pass_tail,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl HealStorageAPI for CoalescingRescanStorage {
+        async fn bucket_incarnation_id(&self, _bucket: &str) -> Result<Option<Uuid>> {
+            Ok(Some(self.incarnation))
+        }
+
+        async fn admit_bucket_incarnation(&self, _bucket: &str) -> Result<Uuid> {
+            Ok(self.incarnation)
+        }
+
+        async fn heal_bucket_at_incarnation(&self, bucket: &str, _expected: Uuid, opts: &HealOpts) -> Result<HealResultItem> {
+            self.heal_bucket(bucket, opts).await
+        }
+
+        async fn heal_object_at_incarnation(
+            &self,
+            bucket: &str,
+            object: &str,
+            version_id: Option<&str>,
+            _expected: Uuid,
+            opts: &HealOpts,
+        ) -> Result<crate::heal::storage::HealStorageObjectResult> {
+            self.heal_object_with_receipt(bucket, object, version_id, opts).await
+        }
+
+        async fn get_object_meta(&self, _bucket: &str, _object: &str) -> Result<Option<HealObjectInfo>> {
+            Ok(None)
+        }
+
+        async fn ec_decode_rebuild(&self, _bucket: &str, _object: &str) -> Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+
+        async fn get_bucket_info(&self, bucket: &str) -> Result<Option<BucketInfo>> {
+            Ok(Some(BucketInfo {
+                name: bucket.to_string(),
+                ..Default::default()
+            }))
+        }
+
+        async fn list_buckets(&self) -> Result<Vec<BucketInfo>> {
+            Ok(Vec::new())
+        }
+
+        async fn list_buckets_for_admin_heal(&self, _selector: Option<DiskSetSelector>) -> Result<Vec<BucketInfo>> {
+            Ok(Vec::new())
+        }
+
+        async fn object_exists(&self, _bucket: &str, _object: &str) -> Result<bool> {
+            Ok(true)
+        }
+
+        async fn heal_object(
+            &self,
+            _bucket: &str,
+            object: &str,
+            _version_id: Option<&str>,
+            opts: &HealOpts,
+        ) -> Result<(HealResultItem, Option<Error>)> {
+            if self.pause_on_first_pass_tail && object == "ec-bitrot-1" && self.bucket_heal_calls.load(Ordering::Acquire) == 1 {
+                self.pass1_paused_at_second_object.notify_one();
+                self.pass1_release.notified().await;
+            }
+            self.healed_objects
+                .lock()
+                .expect("healed objects lock")
+                .push((object.to_string(), opts.scan_mode));
+            Ok((HealResultItem::default(), None))
+        }
+
+        async fn heal_bucket(&self, _bucket: &str, _opts: &HealOpts) -> Result<HealResultItem> {
+            self.bucket_heal_calls.fetch_add(1, Ordering::AcqRel);
+            Ok(HealResultItem::default())
+        }
+
+        async fn heal_format(&self, _dry_run: bool) -> Result<(HealResultItem, Option<Error>)> {
+            Ok((HealResultItem::default(), None))
+        }
+
+        async fn heal_replacement_format(
+            &self,
+            _dry_run: bool,
+            _pool_index: usize,
+            _set_index: usize,
+            _targets: &[String],
+        ) -> Result<(HealResultItem, Option<Error>)> {
+            Ok((HealResultItem::default(), None))
+        }
+
+        async fn list_objects_for_heal_page(
+            &self,
+            _bucket: &str,
+            _prefix: &str,
+            _continuation_token: Option<&str>,
+            _include_lifecycle_object_info: bool,
+        ) -> Result<(Vec<HealListItem>, Option<String>, bool)> {
+            let items = ["ec-bitrot-0", "ec-bitrot-1"]
+                .into_iter()
+                .map(|name| HealListItem {
+                    name: name.to_string(),
+                    version_id: None,
+                    mod_time_unix_nanos: None,
+                    lifecycle_object_info: None,
+                    is_delete_marker: false,
+                })
+                .collect();
+            Ok((items, None, false))
+        }
+
+        async fn get_disk_for_resume(&self, _set_disk_id: &str) -> Result<DiskStore> {
+            Err(Error::other("unused"))
+        }
+
+        async fn get_replacement_resume_disk(
+            &self,
+            _set_disk_id: &str,
+            _task_id: &str,
+            _excluded_targets: &[String],
+        ) -> Result<ReplacementResumeDisk> {
+            Err(Error::other("unused"))
+        }
+    }
+
+    fn admin_deep_bucket_request(bucket: &str) -> HealRequest {
+        let mut request = HealRequest::new(
+            HealType::Bucket {
+                bucket: bucket.to_string(),
+            },
+            HealOptions {
+                scan_mode: HealScanMode::Deep,
+                recursive: true,
+                recreate_missing: true,
+                update_parity: true,
+                ..HealOptions::default()
+            },
+            HealPriority::High,
+        );
+        request.source = HealRequestSource::Admin;
+        request
+    }
+
+    #[tokio::test]
+    async fn admin_merge_into_active_bucket_heal_runs_coalesced_rescan_before_completion() {
+        let storage = Arc::new(CoalescingRescanStorage::new(true));
+        let config = HealConfig {
+            enable_auto_heal: false,
+            overlap_policy: HealOverlapPolicy::Merge,
+            ..HealConfig::default()
+        };
+        let manager = HealManager::new_without_root_recovery_for_test(storage.clone(), Some(config));
+        manager.start().await.expect("manager should start");
+
+        let first = manager
+            .submit_heal_request_with_receipt(admin_deep_bucket_request("bitrot-bucket"))
+            .await
+            .expect("first admin heal should be admitted");
+        assert_eq!(first.result, HealAdmissionResult::Accepted);
+
+        // Wait until Pass 1 has already passed `ec-bitrot-0` and is paused on `ec-bitrot-1`.
+        tokio::time::timeout(Duration::from_secs(5), storage.pass1_paused_at_second_object.notified())
+            .await
+            .expect("Pass 1 should reach tail object");
+
+        // Submit a second Admin bucket heal while Pass 1 is still Active (e.g. after bitrot injected into ec-bitrot-0).
+        let second = manager
+            .submit_heal_request_with_receipt(admin_deep_bucket_request("bitrot-bucket"))
+            .await
+            .expect("overlapping active admin heal should merge");
+        assert_eq!(second.result, HealAdmissionResult::Merged);
+        assert_eq!(second.task_id, first.task_id);
+
+        // Release Pass 1 and wait for the task to reach terminal Completed.
+        storage.pass1_release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if matches!(manager.get_task_status(&first.task_id).await, Ok(HealTaskStatus::Completed))
+                    && manager.active_heals.lock().await.is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("merged admin heal should complete after coalesced rescan");
+
+        assert_eq!(
+            storage.bucket_heal_calls.load(Ordering::Acquire),
+            2,
+            "merging an admin heal into an active bucket task must trigger a follow-up rescan pass"
+        );
+        {
+            let healed = storage.healed_objects.lock().expect("healed objects lock");
+            let ec0_passes = healed
+                .iter()
+                .filter(|(name, mode)| name == "ec-bitrot-0" && *mode == HealScanMode::Deep)
+                .count();
+            let ec1_passes = healed
+                .iter()
+                .filter(|(name, mode)| name == "ec-bitrot-1" && *mode == HealScanMode::Deep)
+                .count();
+            assert_eq!(ec0_passes, 2, "ec-bitrot-0 must be re-scanned on the coalesced pass");
+            assert_eq!(ec1_passes, 2, "ec-bitrot-1 must be re-scanned on the coalesced pass");
+        }
+
+        let _ = manager.stop().await;
+    }
+
+    #[tokio::test]
+    async fn admin_merge_during_scheduler_completion_handoff_reenters_once_without_premature_completion() {
+        let storage = Arc::new(CoalescingRescanStorage::new(false));
+        let config = HealConfig {
+            enable_auto_heal: false,
+            overlap_policy: HealOverlapPolicy::Merge,
+            ..HealConfig::default()
+        };
+        let manager = HealManager::new_without_root_recovery_for_test(storage.clone(), Some(config));
+        let first_req = admin_deep_bucket_request("bitrot-handoff-bucket");
+        let owner_id = first_req.id.clone();
+
+        let hook = Arc::new(RescanHandoffTestHook {
+            task_id: owner_id.clone(),
+            reached: Notify::new(),
+            release: Notify::new(),
+        });
+        *RESCAN_HANDOFF_TEST_HOOK.lock().await = Some(Arc::clone(&hook));
+
+        manager.start().await.expect("manager should start");
+        let first = manager
+            .submit_heal_request_with_receipt(first_req)
+            .await
+            .expect("first admin heal should be admitted");
+        assert_eq!(first.result, HealAdmissionResult::Accepted);
+
+        // Wait until Pass 1 finished `execute_owned` and paused just before `active_heals` lock.
+        tokio::time::timeout(Duration::from_secs(5), hook.reached.notified())
+            .await
+            .expect("scheduler should pause at completion handoff");
+        assert_eq!(storage.bucket_heal_calls.load(Ordering::Acquire), 1);
+
+        // Merge an Admin heal right inside the TOCTOU window.
+        let second = manager
+            .submit_heal_request_with_receipt(admin_deep_bucket_request("bitrot-handoff-bucket"))
+            .await
+            .expect("merge during completion handoff should succeed");
+        assert_eq!(second.result, HealAdmissionResult::Merged);
+        assert_eq!(second.task_id, owner_id);
+
+        // Polling clients must observe Running, never premature Completed, while rescan is pending.
+        assert_eq!(
+            manager
+                .get_task_status(&owner_id)
+                .await
+                .expect("status should remain queryable"),
+            HealTaskStatus::Running
+        );
+
+        hook.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if matches!(manager.get_task_status(&owner_id).await, Ok(HealTaskStatus::Completed))
+                    && manager.active_heals.lock().await.is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("re-entered rescan pass should complete");
+
+        // Must have run exactly 2 passes (initial + 1 coalesced rescan), never double-run (3).
+        assert_eq!(
+            storage.bucket_heal_calls.load(Ordering::Acquire),
+            2,
+            "scheduler TOCTOU re-entry must execute exactly one coalesced rescan pass"
+        );
+
+        let _ = manager.stop().await;
+    }
+
+    #[tokio::test]
+    async fn admin_merge_into_queued_normal_bucket_heal_upgrades_options_to_deep() {
+        let storage = Arc::new(CoalescingRescanStorage::new(false));
+        let config = HealConfig {
+            enable_auto_heal: false,
+            overlap_policy: HealOverlapPolicy::Merge,
+            ..HealConfig::default()
+        };
+        let manager = HealManager::new_without_root_recovery_for_test(storage.clone(), Some(config));
+
+        let mut queued_req = HealRequest::new(
+            HealType::Bucket {
+                bucket: "queued-merge-bucket".to_string(),
+            },
+            HealOptions {
+                scan_mode: HealScanMode::Normal,
+                recursive: false,
+                remove_corrupted: false,
+                ..HealOptions::default()
+            },
+            HealPriority::Low,
+        );
+        queued_req.source = HealRequestSource::AutoHeal;
+        let first = manager
+            .submit_heal_request_with_receipt(queued_req)
+            .await
+            .expect("background normal heal should enqueue");
+        assert_eq!(first.result, HealAdmissionResult::Accepted);
+
+        let mut admin_req = admin_deep_bucket_request("queued-merge-bucket");
+        admin_req.options.remove_corrupted = true;
+        let second = manager
+            .submit_heal_request_with_receipt(admin_req)
+            .await
+            .expect("overlapping admin deep heal should merge into queued task");
+        assert_eq!(second.result, HealAdmissionResult::Merged);
+        assert_eq!(second.task_id, first.task_id);
+
+        let report = manager
+            .get_task_report(&first.task_id)
+            .await
+            .expect("queued task report should be available");
+        let merged_opts = report.options.expect("queued task must retain merged options");
+        assert_eq!(merged_opts.scan_mode, HealScanMode::Deep);
+        assert!(merged_opts.recursive);
+        assert!(merged_opts.remove_corrupted);
+
+        manager.start().await.expect("manager should start");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if matches!(manager.get_task_status(&first.task_id).await, Ok(HealTaskStatus::Completed))
+                    && manager.active_heals.lock().await.is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("upgraded queued task should complete");
+
+        {
+            let healed = storage.healed_objects.lock().expect("healed objects lock");
+            assert!(
+                healed
+                    .iter()
+                    .any(|(name, mode)| name == "ec-bitrot-0" && *mode == HealScanMode::Deep),
+                "upgraded queued task must execute deep scan on ec-bitrot-0: {healed:?}"
+            );
+            assert!(
+                healed
+                    .iter()
+                    .any(|(name, mode)| name == "ec-bitrot-1" && *mode == HealScanMode::Deep),
+                "upgraded queued task must execute deep scan on ec-bitrot-1: {healed:?}"
+            );
+        }
+
+        let _ = manager.stop().await;
+    }
+
+    #[tokio::test]
+    async fn admin_merge_into_retrying_normal_bucket_heal_upgrades_options_and_executes_deep() {
+        let storage = Arc::new(CoalescingRescanStorage::new(false));
+        let config = HealConfig {
+            enable_auto_heal: false,
+            overlap_policy: HealOverlapPolicy::Merge,
+            ..HealConfig::default()
+        };
+        let manager = HealManager::new_without_root_recovery_for_test(storage.clone(), Some(config));
+
+        let mut retrying_req = HealRequest::new(
+            HealType::Bucket {
+                bucket: "retrying-merge-bucket".to_string(),
+            },
+            HealOptions {
+                scan_mode: HealScanMode::Normal,
+                recursive: false,
+                remove_corrupted: false,
+                ..HealOptions::default()
+            },
+            HealPriority::Low,
+        );
+        retrying_req.source = HealRequestSource::AutoHeal;
+        let owner_id = retrying_req.id.clone();
+        let retry_cancel_token = CancellationToken::new();
+        manager.retrying_heals.lock().await.insert(
+            owner_id.clone(),
+            RetryingHeal {
+                request: retrying_req,
+                error: "transient lock contention".to_string(),
+                cancel_token: retry_cancel_token.clone(),
+            },
+        );
+
+        let mut admin_req = admin_deep_bucket_request("retrying-merge-bucket");
+        admin_req.options.remove_corrupted = true;
+        let merged = manager
+            .submit_heal_request_with_receipt(admin_req)
+            .await
+            .expect("overlapping admin deep heal should merge into retrying task");
+        assert_eq!(merged.result, HealAdmissionResult::Merged);
+        assert_eq!(merged.task_id, owner_id);
+        assert!(
+            retry_cancel_token.is_cancelled(),
+            "stale retry timer holding pre-merge options must be cancelled on upgrade"
+        );
+        assert!(manager.retrying_heals.lock().await.is_empty());
+
+        let report = manager
+            .get_task_report(&owner_id)
+            .await
+            .expect("promoted task report should be available");
+        let merged_opts = report.options.expect("promoted task must retain merged options");
+        assert_eq!(merged_opts.scan_mode, HealScanMode::Deep);
+        assert!(merged_opts.recursive);
+        assert!(merged_opts.remove_corrupted);
+
+        manager.start().await.expect("manager should start");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if matches!(manager.get_task_status(&owner_id).await, Ok(HealTaskStatus::Completed))
+                    && manager.active_heals.lock().await.is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("upgraded retrying task should complete");
+
+        {
+            let healed = storage.healed_objects.lock().expect("healed objects lock");
+            assert!(
+                healed
+                    .iter()
+                    .any(|(name, mode)| name == "ec-bitrot-0" && *mode == HealScanMode::Deep),
+                "upgraded retrying task must execute deep scan on ec-bitrot-0: {healed:?}"
+            );
+            assert!(
+                healed
+                    .iter()
+                    .any(|(name, mode)| name == "ec-bitrot-1" && *mode == HealScanMode::Deep),
+                "upgraded retrying task must execute deep scan on ec-bitrot-1: {healed:?}"
+            );
+        }
+
+        let _ = manager.stop().await;
+    }
+}

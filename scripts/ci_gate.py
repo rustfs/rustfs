@@ -17,7 +17,7 @@ import unittest
 ROOT = Path(__file__).resolve().parent.parent
 ALWAYS_JOBS = ("classify-changes", "typos", "quick-checks", "security-advisories", "security-input-gate")
 CODE_JOBS = (
-    "workspace-clippy", "workspace-lint-and-build", "workspace-tests", "core-contract", "connect-feature-boundaries", "fips-provider",
+    "workspace-clippy", "workspace-lint-and-build", "workspace-tests", "production-dst", "core-contract", "connect-feature-boundaries", "fips-provider",
     "test-and-lint-protocols", "build-rustfs-debug-binary", "uring-integration",
     "e2e-tests", "s3-implemented-tests", "s3-lifecycle-behavior-tests",
 )
@@ -26,15 +26,15 @@ CODE_JOBS = (
 # runs, which report a regression within a day; repeating them on every PR
 # revision and merge group bought no earlier signal worth the runner occupancy
 # (Connect alone measured 53.5 median minutes per run and occasionally set the
-# wall). Workspace lint and tests, the short core contract, the debug build,
-# E2E smoke and the S3 lanes stay on the pull-request path because they cover
-# the product's core correctness and S3 compatibility surface.
+# wall). Workspace lint and tests, production DST, the short core contract,
+# the debug build, E2E smoke and the S3 lanes stay on the pull-request path
+# because they cover the product's core correctness and S3 compatibility surface.
 NIGHTLY_JOBS = ("connect-feature-boundaries", "fips-provider", "uring-integration", "test-and-lint-protocols")
 # Bump when a plan produced by an older `select` can no longer be checked
 # against this revision's expected job contract. The workflow refuses a plan
 # that does not carry the current marker and falls back to the full matrix, so
 # a base planner predating the contract cannot authorize a narrower selection.
-PLAN_CONTRACT = "13"
+PLAN_CONTRACT = "14"
 # These jobs still exercise the server and its black-box harness when only E2E
 # Rust sources change. Production code, manifests and shared test configuration
 # always select the full matrix. No production package depends on e2e_test.
@@ -64,6 +64,13 @@ ADVISORIES_COMMAND = "python3 scripts/security/check_advisories.py"
 SECURITY_INPUT_JOB = "security-input-gate"
 SECURITY_INPUT_WORKFLOW = "./.github/workflows/fuzz.yml"
 SECURITY_INPUT_REQUIRED_WITH = ("mode", "targets", "max_total_time", "base_sha", "head_sha", "event_name", "ref_name", "ci_mode")
+PRODUCTION_DST_JOB = "production-dst"
+PRODUCTION_DST_CLIPPY_COMMAND = "cargo clippy --locked -p rustfs-ecstore --features dst --lib --test dst_production_ecstore -- -D warnings"
+PRODUCTION_DST_LIST_COMMAND = "cargo nextest list --locked --profile ci -p rustfs-ecstore --features dst --test dst_production_ecstore --message-format json"
+PRODUCTION_DST_RUN_COMMAND = "cargo nextest run --locked --profile ci -p rustfs-ecstore --features dst --test dst_production_ecstore --no-tests fail"
+PRODUCTION_DST_WIRING_LIST_COMMAND = "python3 scripts/check_test_wiring.py --check-production-dst artifacts/production-dst/test-listing.json"
+PRODUCTION_DST_EVIDENCE_COMMAND = "python3 scripts/ci_test_artifact.py evidence artifacts/production-dst/test-listing.json target/nextest/ci/junit.xml"
+PRODUCTION_DST_WIRING_JUNIT_COMMAND = "python3 scripts/check_test_wiring.py --check-production-dst artifacts/production-dst/test-listing.json target/nextest/ci/junit.xml"
 OPTIONAL_JOBS = ("e2e-full",)
 NON_VALIDATION_JOBS = {"required-checks", "cancel-closed-pr-runs", "alert-on-failure"}
 
@@ -248,7 +255,7 @@ def expected_results(mode: str, event: str, ref: str, connect: bool = True, acti
     nightly = mode == "full" and event in ("schedule", "workflow_dispatch")
     expected.update({job: "success" if nightly else "skipped" for job in NIGHTLY_JOBS})
     expected["connect-feature-boundaries"] = "success" if nightly and connect else "skipped"
-    full = mode == "full" and (event in ("merge_group", "workflow_dispatch") or (event == "push" and ref == "refs/heads/main"))
+    full = mode == "full" and (event in ("merge_group", "schedule", "workflow_dispatch") or (event == "push" and ref == "refs/heads/main"))
     expected["e2e-full"] = "success" if full else "skipped"
     if event == "pull_request" and action == "closed":
         return {job: "skipped" for job in expected}
@@ -269,6 +276,8 @@ def configurations(jobs: dict[str, str]) -> list[dict]:
     values = [
         ("workspace-lint", LINT_JOB, "dev", []),
         ("workspace-tests", ARCHIVE_PRODUCER, "test", []),
+        ("production-dst-lint", PRODUCTION_DST_JOB, "dev", ["dst"]),
+        ("production-dst-tests", PRODUCTION_DST_JOB, "test", ["dst"]),
         ("e2e-harness", "build-rustfs-debug-binary", "test", []),
         ("uring-tests", "uring-integration", "test", []),
         ("server-e2e-hooks", "build-rustfs-debug-binary", "dev", ["e2e-test-hooks"]),
@@ -754,6 +763,67 @@ def check_security_input_gate_lane(jobs: dict) -> list[str]:
     return errors
 
 
+def _active_shell_lines(script: str) -> list[str]:
+    joined = re.sub(r"\\\n[ \t]*", " ", script)
+    lines = []
+    for raw in joined.splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        lines.append(re.sub(r"\s+", " ", stripped))
+    return lines
+
+
+def check_production_dst_lane(jobs: dict) -> list[str]:
+    """Keep production-dst linting, executing, and verifying all ecstore DST proofs."""
+    errors = []
+    block = jobs.get(PRODUCTION_DST_JOB, {})
+    if block.get("name") != "Production DST (ecstore)":
+        errors.append(f"{PRODUCTION_DST_JOB} must keep stable display name 'Production DST (ecstore)'")
+    if block.get("runs-on") != "ubuntu-latest":
+        errors.append(f"{PRODUCTION_DST_JOB} must run on ubuntu-latest")
+    steps = block.get("steps", [])
+    clippy_steps = [step for step in steps if any(PRODUCTION_DST_CLIPPY_COMMAND in line for line in _active_shell_lines(step.get("run", "")))]
+    if len(clippy_steps) != 1 or "if" in clippy_steps[0]:
+        errors.append(f"{PRODUCTION_DST_JOB} must unconditionally run {PRODUCTION_DST_CLIPPY_COMMAND}")
+    else:
+        active = _active_shell_lines(clippy_steps[0].get("run", ""))
+        if any(re.search(r"\|\|\s*(?:true|:)\b|\bset\s+\+e\b", line) for line in active) or PRODUCTION_DST_CLIPPY_COMMAND not in active:
+            errors.append(f"{PRODUCTION_DST_JOB} must not mask clippy failures")
+    run_steps = [step for step in steps if any(PRODUCTION_DST_RUN_COMMAND in line for line in _active_shell_lines(step.get("run", "")))]
+    if len(run_steps) != 1 or "if" in run_steps[0]:
+        errors.append(f"{PRODUCTION_DST_JOB} must unconditionally run {PRODUCTION_DST_RUN_COMMAND}")
+    else:
+        active = _active_shell_lines(run_steps[0].get("run", ""))
+        if any(re.search(r"\|\|\s*(?:true|:)\b|\bset\s+\+e\b|--run-ignored\b", line) for line in active):
+            errors.append(f"{PRODUCTION_DST_JOB} must not mask test failures or change ignored selection")
+        required_sequence = (
+            (PRODUCTION_DST_LIST_COMMAND, f"{PRODUCTION_DST_LIST_COMMAND} > artifacts/production-dst/test-listing.json"),
+            (PRODUCTION_DST_WIRING_LIST_COMMAND, PRODUCTION_DST_WIRING_LIST_COMMAND),
+            (PRODUCTION_DST_RUN_COMMAND, None),
+            (PRODUCTION_DST_EVIDENCE_COMMAND, PRODUCTION_DST_EVIDENCE_COMMAND),
+            (PRODUCTION_DST_WIRING_JUNIT_COMMAND, PRODUCTION_DST_WIRING_JUNIT_COMMAND),
+        )
+        cursor = 0
+        for label, exact in required_sequence:
+            if exact is not None:
+                found = next((idx for idx in range(cursor, len(active)) if active[idx] == exact), None)
+            else:
+                found = next(
+                    (
+                        idx
+                        for idx in range(cursor, len(active))
+                        if re.match(rf"^(?:NEXTEST_HIDE_PROGRESS_BAR=1 )?{re.escape(label)}(?: |$)", active[idx])
+                    ),
+                    None,
+                )
+            if found is None:
+                errors.append(f"{PRODUCTION_DST_JOB} must execute {label} in sequence")
+                break
+            cursor = found + 1
+    return errors
+
+
 def check_workflow(root: Path) -> list[str]:
     try:
         document = workflow_document((root / ".github/workflows/ci.yml").read_text())
@@ -791,6 +861,7 @@ def check_workflow(root: Path) -> list[str]:
     errors.extend(check_lint_lane(jobs))
     errors.extend(check_advisories_lane(jobs))
     errors.extend(check_security_input_gate_lane(jobs))
+    errors.extend(check_production_dst_lane(jobs))
     errors.extend(check_plan_contract_marker(jobs))
     matrix = jobs.get("test-and-lint-protocols", {}).get("strategy", {}).get("matrix", {})
     features = matrix.get("features", [])

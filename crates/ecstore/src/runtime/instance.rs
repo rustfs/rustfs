@@ -273,6 +273,10 @@ pub struct InstanceContext {
     endpoints: ArcSwapOption<EndpointServerPools>,
     /// Monotonic topology generation counter incremented on each live hot-reload.
     topology_generation: AtomicU64,
+    /// Monotonic watch channel broadcasting live topology hot-reload generations
+    /// so long-lived background tasks (such as the data scanner) wake immediately
+    /// and rebind onto the newly published `ECStore` generation.
+    topology_generation_tx: tokio::sync::watch::Sender<u64>,
     /// Weak pointer to the currently active `ECStore` generation for this
     /// instance context, updated on startup and on every live hot-reload so
     /// long-lived background subsystems resolve the live generation without
@@ -294,11 +298,15 @@ pub struct InstanceContext {
     /// Set once startup disk format discovery/creation and local disk-ID map
     /// prewarming have completed (before entering `pool_join_standby`).
     startup_formats_ready: AtomicBool,
+    /// Ensures the distributed `BucketMetadataSys` background refresh loop is
+    /// spawned at most once (either at `DistErasure` boot or upon live
+    /// `Erasure`/`ErasureSD` -> `DistErasure` hot-reload).
+    bucket_metadata_refresh_started: AtomicBool,
     /// Instant wakeup notifier for a node waiting in `pool_join_standby` once
     /// the elected pool writer commits `pool.bin`.
     pool_join_wakeup: Notify,
     /// Only a complete validated topology may enable native local proof origin.
-    multipart_proof_topology: OnceLock<([u8; 32], ProofVerificationContext)>,
+    multipart_proof_topology: parking_lot::RwLock<Option<([u8; 32], ProofVerificationContext)>>,
     /// This instance's tier configuration manager (Phase 5 Slice 7, backlog#939).
     ///
     /// Lazily materialized on first access so `InstanceContext::new()` stays
@@ -347,6 +355,12 @@ pub struct InstanceContext {
     local_disk_map: Arc<RwLock<HashMap<String, Option<DiskStore>>>>,
     local_disk_id_map: Arc<RwLock<HashMap<Uuid, String>>>,
     local_disk_set_drives: Arc<RwLock<TypeLocalDiskSetDrives>>,
+    /// Receiver-verified local `host:port` identities explicitly staged during a
+    /// live Path->URL promotion or topology reload window (ref-counted for RAII).
+    staged_local_identities: Arc<parking_lot::RwLock<HashMap<String, usize>>>,
+    /// Cluster-wide immutable erasure stripe width (`W`) and storage-class EC
+    /// parities (`STANDARD`, `RRS`), latched at startup and persisted on disk.
+    locked_erasure_policy: std::sync::RwLock<Option<crate::config::storageclass::ClusterErasurePolicyLock>>,
     /// This instance's bucket metadata system (backlog#1052 S3).
     ///
     /// Set once when storage startup initializes bucket metadata for this
@@ -522,14 +536,16 @@ impl InstanceContext {
             deployment_id: OnceLock::new(),
             endpoints: ArcSwapOption::empty(),
             topology_generation: AtomicU64::new(0),
+            topology_generation_tx: tokio::sync::watch::channel(0).0,
             live_store: std::sync::RwLock::new(std::sync::Weak::new()),
             rebindable_store_cells: std::sync::Mutex::new(Vec::new()),
             active_store_ptr: std::sync::atomic::AtomicUsize::new(0),
             active_generation_cancel: std::sync::Mutex::new(None),
             movement_start_gate: Arc::new(Mutex::new(())),
             startup_formats_ready: AtomicBool::new(false),
+            bucket_metadata_refresh_started: AtomicBool::new(false),
             pool_join_wakeup: Notify::new(),
-            multipart_proof_topology: OnceLock::new(),
+            multipart_proof_topology: parking_lot::RwLock::new(None),
             tier_config_mgr: OnceLock::new(),
             event_notifier: OnceLock::new(),
             expiry_state: OnceLock::new(),
@@ -540,6 +556,8 @@ impl InstanceContext {
             local_disk_map: Arc::new(RwLock::new(HashMap::new())),
             local_disk_id_map: Arc::new(RwLock::new(HashMap::new())),
             local_disk_set_drives: Arc::new(RwLock::new(Vec::new())),
+            staged_local_identities: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            locked_erasure_policy: std::sync::RwLock::new(None),
             bucket_metadata_sys: std::sync::Mutex::new(None),
             bucket_metadata_store_cell: std::sync::Mutex::new(None),
             background_cancel_token: OnceLock::new(),
@@ -583,6 +601,25 @@ impl InstanceContext {
     /// This instance's namespace lock manager.
     pub fn lock_manager(&self) -> Arc<GlobalLockManager> {
         self.lock_manager.clone()
+    }
+
+    /// Returns the startup-locked cluster erasure policy (`W`, `STANDARD` EC,
+    /// `RRS` EC) once established for this instance.
+    pub fn locked_erasure_policy(&self) -> Option<crate::config::storageclass::ClusterErasurePolicyLock> {
+        *self
+            .locked_erasure_policy
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Records the startup-locked cluster erasure policy (`W`, `STANDARD` EC,
+    /// `RRS` EC) for this instance.
+    pub fn set_locked_erasure_policy(&self, policy: crate::config::storageclass::ClusterErasurePolicyLock) {
+        let mut guard = self
+            .locked_erasure_policy
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(policy);
     }
 
     /// Run a multi-step mutation on its own task and wait for its output.
@@ -1063,9 +1100,23 @@ impl InstanceContext {
         self.topology_generation.load(Ordering::Acquire)
     }
 
+    /// Subscribe to monotonic topology hot-reload generation updates for this instance.
+    pub fn subscribe_topology_generation(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.topology_generation_tx.subscribe()
+    }
+
     /// Increment and return the new topology generation after a live hot-reload commit.
     pub(crate) fn advance_topology_generation(&self) -> u64 {
-        self.topology_generation.fetch_add(1, Ordering::AcqRel).saturating_add(1)
+        let next = self.topology_generation.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+        self.topology_generation_tx.send_if_modified(|watched| {
+            if *watched < next {
+                *watched = next;
+                true
+            } else {
+                false
+            }
+        });
+        next
     }
 
     pub(crate) fn sync_topology_generation_at_least(&self, min_generation: u64) -> u64 {
@@ -1075,7 +1126,17 @@ impl InstanceContext {
                 .topology_generation
                 .compare_exchange_weak(current, min_generation, Ordering::AcqRel, Ordering::Acquire)
             {
-                Ok(_) => return min_generation,
+                Ok(_) => {
+                    self.topology_generation_tx.send_if_modified(|watched| {
+                        if *watched < min_generation {
+                            *watched = min_generation;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    return min_generation;
+                }
                 Err(observed) => current = observed,
             }
         }
@@ -1165,9 +1226,14 @@ impl InstanceContext {
         self.pool_join_wakeup.notified().await;
     }
 
+    /// Pin this instance's published endpoint topology, if it has been set.
+    pub fn endpoint_snapshot(&self) -> Option<Arc<EndpointServerPools>> {
+        self.endpoints.load_full()
+    }
+
     /// This instance's endpoint topology, if it has been set.
     pub fn endpoints(&self) -> Option<EndpointServerPools> {
-        self.endpoints.load_full().map(|eps| eps.as_ref().clone())
+        self.endpoint_snapshot().map(|eps| eps.as_ref().clone())
     }
 
     /// Keep one authority identity across complete local registry reinitializations.
@@ -1188,15 +1254,21 @@ impl InstanceContext {
             return Err(crate::disk::error::DiskError::InconsistentDisk);
         }
         let (identity, authority) = ProofVerificationContext::for_topology(endpoints)?;
-        let stored = self.multipart_proof_topology.get_or_init(|| (identity, authority.clone()));
-        if stored.0 != identity {
-            stored.1.register_topology(&authority)?;
+        let mut guard = self.multipart_proof_topology.write();
+        if let Some((stored_id, stored_auth)) = guard.as_ref() {
+            if *stored_id != identity {
+                stored_auth.register_topology(&authority)?;
+            }
+            return Ok(stored_auth.clone());
         }
-        Ok(stored.1.clone())
+        *guard = Some((identity, authority.clone()));
+        Ok(authority)
     }
 
     /// Atomically replace the multipart proof topology's active endpoint set
-    /// during a committed live hot-reload (pruning removed local endpoints).
+    /// during a committed live hot-reload (supporting both local endpoint pruning
+    /// and explicit `Local` <-> `RpcOnly` authority-kind transitions while failing
+    /// closed on any genuine `replace_topology` inconsistency).
     pub(crate) fn replace_multipart_proof_topology(
         &self,
         endpoints: &EndpointServerPools,
@@ -1211,14 +1283,122 @@ impl InstanceContext {
             return Err(crate::disk::error::DiskError::InconsistentDisk);
         }
         let (identity, authority) = ProofVerificationContext::for_topology(endpoints)?;
-        let stored = self.multipart_proof_topology.get_or_init(|| (identity, authority.clone()));
-        stored.1.replace_topology(&authority)?;
-        Ok(stored.1.clone())
+        let mut guard = self.multipart_proof_topology.write();
+        if let Some((stored_id, stored_auth)) = guard.as_mut() {
+            if stored_auth.is_authority_kind_transition(&authority) {
+                *guard = Some((identity, authority.clone()));
+                return Ok(authority);
+            }
+            stored_auth.replace_topology(&authority)?;
+            *stored_id = identity;
+            return Ok(stored_auth.clone());
+        }
+        *guard = Some((identity, authority.clone()));
+        Ok(authority)
+    }
+
+    /// Temporarily register receiver-verified local `host:port` identities staged
+    /// during a live Path->URL promotion or topology reload window.
+    ///
+    /// Dropping the returned RAII guard decrements the reference count and removes
+    /// any alias once no staging scope retains it.
+    pub fn register_staged_local_identities(&self, identities: impl IntoIterator<Item = String>) -> StagedLocalIdentitiesGuard {
+        let mut registered = Vec::new();
+        let mut guard = self.staged_local_identities.write();
+        for raw in identities {
+            if let Some(canonical) = canonicalize_authority_host_port(&raw) {
+                *guard.entry(canonical.clone()).or_insert(0) += 1;
+                registered.push(canonical);
+            }
+        }
+        StagedLocalIdentitiesGuard {
+            registry: Arc::clone(&self.staged_local_identities),
+            identities: registered,
+        }
+    }
+
+    /// Return whether `(host, port)` matches a receiver-verified local identity for
+    /// this instance:
+    /// 1. An active local URL endpoint in `self.endpoints()` (or fallback global endpoints);
+    /// 2. An explicitly staged local promotion identity in `self.staged_local_identities`;
+    /// 3. An explicit non-wildcard `RUSTFS_LOCAL_ENDPOINT_HOST` paired with `local_port`;
+    /// 4. A non-wildcard `global_local_node_name` matching `(host, port)`;
+    /// 5. Only when this instance has no explicit local URL endpoints yet (Path-only /
+    ///    wildcard bootstrap promotion window): a verified local interface IP
+    ///    (`rustfs_utils::is_local_ip`) or this host's OS hostname (`localhost` / `hostname`)
+    ///    paired with `local_port`.
+    pub fn matches_verified_local_authority(&self, host: &str, port: u16, local_port: u16) -> bool {
+        let Some(canonical) = format_canonical_host_port(host, port) else {
+            return false;
+        };
+
+        let endpoints = self.endpoints().or_else(crate::runtime::sources::endpoint_pools);
+        let mut has_explicit_local_url_endpoints = false;
+        if let Some(ref pools) = endpoints {
+            for pool in pools.as_ref() {
+                for ep in pool.endpoints.as_ref() {
+                    if ep.is_local {
+                        let hp = ep.host_port();
+                        if !hp.is_empty() {
+                            has_explicit_local_url_endpoints = true;
+                            if canonicalize_authority_host_port(&hp).as_deref() == Some(canonical.as_str()) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if self
+            .staged_local_identities
+            .read()
+            .get(&canonical)
+            .is_some_and(|&count| count > 0)
+        {
+            return true;
+        }
+
+        if port == local_port
+            && let Ok(explicit_host) = std::env::var(rustfs_config::ENV_LOCAL_ENDPOINT_HOST)
+        {
+            let trimmed = explicit_host.trim();
+            if !trimmed.is_empty()
+                && !is_unspecified_host_literal(trimmed)
+                && format_canonical_host_port(trimmed, local_port).as_deref() == Some(canonical.as_str())
+            {
+                return true;
+            }
+        }
+
+        if let Some(local_node_name) = rustfs_common::try_get_global_local_node_name()
+            && !is_wildcard_node_name(&local_node_name)
+            && canonicalize_authority_host_port(&local_node_name).as_deref() == Some(canonical.as_str())
+        {
+            return true;
+        }
+
+        // Only fall back to OS local interface IPs / OS hostname when this instance has
+        // no explicit local URL endpoints (e.g. Path-only single-node serving Path->URL
+        // promotion probes before cutover, or wildcard-bound bootstrap without URL endpoints).
+        if !has_explicit_local_url_endpoints && port == local_port {
+            let trimmed_host = host.trim().trim_start_matches('[').trim_end_matches(']');
+            if let Ok(ip) = trimmed_host.parse::<std::net::IpAddr>() {
+                return !ip.is_unspecified() && rustfs_utils::is_local_ip(&ip);
+            }
+            let lower = trimmed_host.to_ascii_lowercase();
+            if local_os_hostnames().contains(lower.as_str()) {
+                return true;
+            }
+        }
+
+        false
     }
 
     pub(crate) fn multipart_proof_verification_context(&self) -> ProofVerificationContext {
         self.multipart_proof_topology
-            .get()
+            .read()
+            .as_ref()
             .map(|(_, authority)| authority.clone())
             .unwrap_or_default()
     }
@@ -1363,6 +1543,14 @@ impl InstanceContext {
             .lock()
             .expect("bucket_metadata_sys lock poisoned")
             .clone()
+    }
+
+    /// Claim one-shot ownership of spawning the distributed bucket metadata
+    /// refresh loop for this instance. Returns `true` only on the first call.
+    pub(crate) fn claim_bucket_metadata_refresh_loop(&self) -> bool {
+        self.bucket_metadata_refresh_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 
     /// Rebind this instance's bucket metadata system to a newly hot-reloaded
@@ -1549,6 +1737,87 @@ impl std::fmt::Debug for InstanceContext {
             )
             .finish_non_exhaustive()
     }
+}
+
+/// RAII guard that revokes staged local promotion identities on drop.
+pub struct StagedLocalIdentitiesGuard {
+    registry: Arc<parking_lot::RwLock<HashMap<String, usize>>>,
+    identities: Vec<String>,
+}
+
+impl Drop for StagedLocalIdentitiesGuard {
+    fn drop(&mut self) {
+        let mut guard = self.registry.write();
+        for identity in &self.identities {
+            if let Some(count) = guard.get_mut(identity) {
+                if *count <= 1 {
+                    guard.remove(identity);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+    }
+}
+
+fn format_canonical_host_port(host: &str, port: u16) -> Option<String> {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains(':') {
+        Some(format!("[{lower}]:{port}"))
+    } else {
+        Some(format!("{lower}:{port}"))
+    }
+}
+
+fn canonicalize_authority_host_port(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let auth = trimmed.parse::<http::uri::Authority>().ok()?;
+    let port = auth.port_u16()?;
+    format_canonical_host_port(auth.host(), port)
+}
+
+fn is_unspecified_host_literal(host: &str) -> bool {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    trimmed.is_empty() || trimmed.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_unspecified())
+}
+
+fn is_wildcard_node_name(node_name: &str) -> bool {
+    if node_name.starts_with(":::") {
+        return true;
+    }
+    if let Ok(sock) = node_name.parse::<std::net::SocketAddr>() {
+        return sock.ip().is_unspecified();
+    }
+    false
+}
+
+fn local_os_hostnames() -> &'static HashSet<String> {
+    static HOSTNAMES: OnceLock<HashSet<String>> = OnceLock::new();
+    HOSTNAMES.get_or_init(|| {
+        let mut set = HashSet::new();
+        set.insert("localhost".to_owned());
+        if let Ok(os_name) = hostname::get()
+            && let Some(name) = os_name.to_str()
+        {
+            let lower = name.trim().to_ascii_lowercase();
+            if !lower.is_empty() {
+                if let Some((short, _)) = lower.split_once('.')
+                    && !short.is_empty()
+                {
+                    set.insert(short.to_owned());
+                }
+                set.insert(lower);
+            }
+        }
+        set
+    })
 }
 
 /// Process-level bootstrap instance context.
@@ -2446,7 +2715,7 @@ mod multipart_instance_authority_tests {
         let fresh = InstanceContext::new();
         assert!(fresh.bind_multipart_proof_topology(&outside).is_err());
         assert!(
-            fresh.multipart_proof_topology.get().is_none(),
+            fresh.multipart_proof_topology.read().is_none(),
             "invalid initial registration must have no authority effect"
         );
 
@@ -2475,5 +2744,62 @@ mod multipart_instance_authority_tests {
         assert!(first.validate_endpoint(&candidate.0[0].endpoints.as_ref()[0]).is_err());
         assert!(first.same_authority(&ctx.multipart_proof_verification_context()));
         first.validate_endpoint(&original.0[0].endpoints.as_ref()[0]).unwrap();
+    }
+
+    #[test]
+    fn replace_multipart_proof_topology_allows_explicit_authority_kind_transition_and_fails_closed_on_inconsistency() {
+        let ctx = InstanceContext::new();
+        let local_a = local_topology("/tmp/multipart-replace-local-a");
+        let auth_a = ctx
+            .bind_multipart_proof_topology(&local_a)
+            .expect("initial local topology bind");
+        assert!(matches!(auth_a, ProofVerificationContext::Local(_)));
+
+        // Same-kind Local -> Local replacement updates in place preserving the authority handle.
+        let local_b = local_topology("/tmp/multipart-replace-local-b");
+        let auth_b = ctx
+            .replace_multipart_proof_topology(&local_b)
+            .expect("local -> local replacement must update in place");
+        assert!(auth_a.same_authority(&auth_b));
+        assert!(auth_b.validate_endpoint(&local_b.0[0].endpoints.as_ref()[0]).is_ok());
+        assert!(
+            auth_b.validate_endpoint(&local_a.0[0].endpoints.as_ref()[0]).is_err(),
+            "removed local endpoint must be pruned on replacement"
+        );
+
+        // Genuine inconsistency must fail closed and leave the stored authority unchanged.
+        let mut inconsistent = local_topology("/tmp/multipart-replace-inconsistent");
+        inconsistent.0[0].endpoints.as_mut()[0].set_pool_index(2);
+        assert!(
+            ctx.replace_multipart_proof_topology(&inconsistent).is_err(),
+            "invalid pool_idx replacement must fail closed"
+        );
+        assert!(auth_a.same_authority(&ctx.multipart_proof_verification_context()));
+        assert!(auth_b.validate_endpoint(&local_b.0[0].endpoints.as_ref()[0]).is_ok());
+
+        // Direct replace_topology must still fail closed on authority kind mismatch.
+        let mut dist = local_topology("/tmp/multipart-replace-dist");
+        dist.0[0].endpoints.as_mut()[0].is_local = false;
+        let (_, dist_auth) = ProofVerificationContext::for_topology(&dist).expect("valid rpc-only candidate");
+        assert!(
+            auth_b.replace_topology(&dist_auth).is_err(),
+            "raw replace_topology must fail closed on Local -> RpcOnly mismatch"
+        );
+
+        // Explicit Local -> RpcOnly committed hot-reload transition succeeds and swaps authority.
+        let replaced_rpc = ctx
+            .replace_multipart_proof_topology(&dist)
+            .expect("explicit Local -> RpcOnly transition must succeed");
+        assert!(matches!(replaced_rpc, ProofVerificationContext::RpcOnly));
+        assert!(matches!(ctx.multipart_proof_verification_context(), ProofVerificationContext::RpcOnly));
+
+        // Explicit RpcOnly -> Local committed hot-reload transition succeeds and swaps back.
+        let local_c = local_topology("/tmp/multipart-replace-local-c");
+        let replaced_local = ctx
+            .replace_multipart_proof_topology(&local_c)
+            .expect("explicit RpcOnly -> Local transition must succeed");
+        assert!(matches!(replaced_local, ProofVerificationContext::Local(_)));
+        assert!(replaced_local.validate_endpoint(&local_c.0[0].endpoints.as_ref()[0]).is_ok());
+        assert!(replaced_local.same_authority(&ctx.multipart_proof_verification_context()));
     }
 }
