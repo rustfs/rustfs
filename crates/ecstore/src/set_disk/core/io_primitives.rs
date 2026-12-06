@@ -6567,15 +6567,36 @@ impl SetDisks {
     }
 
     fn common_old_current_source_index(old_current_sources: &[Option<FileInfo>], write_quorum: usize) -> Option<usize> {
-        let sources = old_current_sources
+        let mut sources = old_current_sources
             .iter()
             .enumerate()
             .filter_map(|(slot, source)| Some((slot, source.as_ref()?)));
-        if sources.clone().count() < write_quorum {
+        let source_count = sources.clone().count();
+        if source_count < write_quorum {
             return None;
         }
 
-        let mut counts = HashMap::new();
+        let (first_slot, first_source) = sources.next()?;
+        let decisive = write_quorum.max(source_count / 2 + 1);
+        if decisive == 1 {
+            return Some(first_slot);
+        }
+        let first_hash = Self::file_info_quorum_hash(first_source);
+        let mut first_count = 1;
+        let (dissent_slot, dissent_hash) = loop {
+            let (slot, source) = sources.next()?;
+            let hash = Self::file_info_quorum_hash(source);
+            if hash != first_hash {
+                break (slot, hash);
+            }
+            first_count += 1;
+            // Even if every remaining source agrees on a different hash, it cannot tie this one.
+            if first_count >= decisive {
+                return Some(first_slot);
+            }
+        };
+
+        let mut counts = HashMap::from([(first_hash, (first_count, first_slot)), (dissent_hash, (1, dissent_slot))]);
         for (slot, source) in sources {
             let entry = counts.entry(Self::file_info_quorum_hash(source)).or_insert((0, slot));
             entry.0 += 1;
@@ -17455,6 +17476,21 @@ mod tests {
         assert_eq!(selected, 1);
         assert!(SetDisks::common_old_current_source_index(&sources, 3).is_none());
         assert!(SetDisks::common_old_current_source_index(&sources, 4).is_none());
+    }
+
+    #[test]
+    fn old_current_source_votes_keep_the_first_slot_of_a_decisive_majority() {
+        let source = metadata_test_fileinfo("prior");
+        let mut dissent = source.clone();
+        dissent.transitioned_objname = "a-different-remote-object".to_owned();
+
+        let sources = [None, Some(source.clone()), Some(source.clone()), Some(dissent.clone())];
+        assert_eq!(SetDisks::common_old_current_source_index(&sources, 2), Some(1));
+        assert_eq!(SetDisks::common_old_current_source_index(&sources, 3), None);
+        assert_eq!(SetDisks::common_old_current_source_index(&sources[..2], 1), Some(1));
+
+        let dissent_first = [Some(dissent), None, Some(source.clone()), Some(source)];
+        assert_eq!(SetDisks::common_old_current_source_index(&dissent_first, 2), Some(2));
     }
 
     #[test]
