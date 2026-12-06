@@ -1202,6 +1202,9 @@ pub(crate) async fn build_sr_info(state: &SiteReplicationState, local_peer: &Pee
 
     let buckets = store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?;
     for bucket in buckets {
+        if crate::storage_api::site_replication::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
+            continue;
+        }
         let metadata = metadata_sys::get(&bucket.name).await.ok();
         let mut entry = SRBucketInfo {
             bucket: bucket.name.clone(),

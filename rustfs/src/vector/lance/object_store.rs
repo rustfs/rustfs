@@ -1071,13 +1071,49 @@ impl ObjectStoreProvider for ManagedStoreProvider {
 
     fn calculate_object_store_prefix(&self, url: &Url, _options: Option<&HashMap<String, String>>) -> lance_core::Result<String> {
         let access = self.store.access();
-        if url.scheme() != "rustfs-vector" || url.host_str() != Some(access.bucket().storage_bucket_id().as_str()) {
+        if url.scheme() != "rustfs-vector"
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.port().is_some()
+            || url.fragment().is_some()
+            || url.host_str() != Some(access.bucket().storage_bucket_id().as_str())
+        {
             return Err(lance_core::Error::invalid_input("URL differs from the bound Vector bucket"));
+        }
+        let extracted_path = Path::from_url_path(url.path())
+            .map_err(|err| lance_core::Error::invalid_input(format!("invalid Vector dataset URL path: {err}")))?;
+        let expected_path = Path::from(access.allowed_prefix().trim_end_matches('/'));
+        if extracted_path != expected_path {
+            return Err(lance_core::Error::invalid_input("URL path differs from the bound Vector dataset prefix"));
+        }
+        let expected_incarnation = access.bucket().incarnation().as_uuid().to_string();
+        let mut incarnation = None;
+        let mut encryption = None;
+        for (key, value) in url.query_pairs() {
+            match key.as_ref() {
+                "incarnation" if incarnation.is_none() => incarnation = Some(value),
+                "encryption" if encryption.is_none() => encryption = Some(value),
+                _ => {
+                    return Err(lance_core::Error::invalid_input(
+                        "URL query carries unexpected or duplicate Vector namespace parameters",
+                    ));
+                }
+            }
+        }
+        if incarnation.as_deref() != Some(expected_incarnation.as_str()) {
+            return Err(lance_core::Error::invalid_input(
+                "URL incarnation differs from the bound Vector bucket incarnation",
+            ));
+        }
+        if encryption.as_deref() != Some(self.encryption_descriptor_sha256.as_str()) {
+            return Err(lance_core::Error::invalid_input(
+                "URL encryption binding differs from the bound Vector index encryption",
+            ));
         }
         Ok(format!(
             "rustfs-vector${}${}${}${}",
             access.bucket().storage_bucket_id().as_str(),
-            access.bucket().incarnation().as_uuid(),
+            expected_incarnation,
             access.table_id().as_str(),
             self.encryption_descriptor_sha256
         ))

@@ -802,7 +802,7 @@ impl DefaultBucketUsecase {
         }
         let mut snapshots = Vec::new();
         for bucket in buckets {
-            if !bucket.name.starts_with(managed::BUCKET_VECTOR_STORAGE_PREFIX) {
+            if !managed::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
                 continue;
             }
             let mut observed = None;
@@ -813,6 +813,9 @@ impl DefaultBucketUsecase {
                     Err(error) => return Err(error.into()),
                 };
                 if metadata.is_uncommitted_vector_creation_intent()? {
+                    break;
+                }
+                if metadata.bucket_kind()? != BucketKind::Vector {
                     break;
                 }
                 let identity = metadata.bucket_handle(account, region)?;
@@ -918,9 +921,13 @@ impl DefaultBucketUsecase {
         } else {
             log_list_buckets_iam_implicit_deny(&envelope)?;
             let bucket_infos = store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?;
-            let had_buckets = !bucket_infos.is_empty();
+            let mut had_buckets = false;
             let mut visible_bucket_infos = Vec::new();
             for info in bucket_infos {
+                if managed::BucketMetadata::is_canonical_vector_storage_bucket_id(&info.name) {
+                    continue;
+                }
+                had_buckets = true;
                 if iam_authorization.is_allowed(&info.name, S3Action::ListBucketAction).await
                     || iam_authorization
                         .is_allowed(&info.name, S3Action::GetBucketLocationAction)
@@ -942,7 +949,7 @@ impl DefaultBucketUsecase {
 
         let buckets = bucket_infos
             .iter()
-            .filter(|info| !info.name.starts_with(managed::BUCKET_VECTOR_STORAGE_PREFIX))
+            .filter(|info| !managed::BucketMetadata::is_canonical_vector_storage_bucket_id(&info.name))
             .map(|info| {
                 Ok(gateway_dto::Bucket {
                     name: dto_values::stored_bucket_name(&info.name)?,
@@ -1631,6 +1638,31 @@ mod tests {
         assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::InternalError);
     }
 
+    struct LegacyDiskBucketGuard {
+        disk_paths: Vec<std::path::PathBuf>,
+        bucket: String,
+    }
+
+    impl Drop for LegacyDiskBucketGuard {
+        fn drop(&mut self) {
+            for disk_path in &self.disk_paths {
+                let _ = std::fs::remove_dir_all(disk_path.join(&self.bucket));
+            }
+        }
+    }
+
+    async fn seed_legacy_general_rustfs_v_bucket() -> LegacyDiskBucketGuard {
+        let (disk_paths, _) = crate::app::gating_test_env::shared_gating_ecstore_and_disk_paths().await;
+        let bucket = format!("rustfs-v-legacy-{}", uuid::Uuid::new_v4());
+        assert!(!managed::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket));
+        for disk_path in &disk_paths {
+            tokio::fs::create_dir_all(disk_path.join(&bucket))
+                .await
+                .expect("seed pre-existing non-canonical rustfs-v-* directory");
+        }
+        LegacyDiskBucketGuard { disk_paths, bucket }
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn execute_list_buckets_hides_managed_storage_from_owner() {
@@ -1643,6 +1675,7 @@ mod tests {
             .make_bucket(&general, &MakeBucketOptions::default())
             .await
             .expect("ordinary bucket");
+        let legacy = seed_legacy_general_rustfs_v_bucket().await;
         let mut extensions = http::Extensions::new();
         extensions.insert(ReqInfo {
             cred: Some(rustfs_credentials::Credentials {
@@ -1672,6 +1705,10 @@ mod tests {
             .await
             .expect("owner bucket listing");
         assert!(output.buckets.iter().any(|bucket| bucket.name.as_str() == general));
+        assert!(
+            output.buckets.iter().any(|bucket| bucket.name.as_str() == legacy.bucket),
+            "pre-existing non-canonical rustfs-v-* general bucket must remain visible in ListBuckets"
+        );
         assert!(
             output
                 .buckets
@@ -2002,6 +2039,7 @@ mod tests {
             .unwrap();
         let general = format!("general-{}", uuid::Uuid::new_v4().simple());
         store.make_bucket(&general, &MakeBucketOptions::default()).await.unwrap();
+        let legacy = seed_legacy_general_rustfs_v_bucket().await;
         let listed = usecase
             .list_managed_buckets(first.account_namespace_id(), first.region())
             .await
@@ -2016,6 +2054,7 @@ mod tests {
         for (identity, snapshot) in &listed {
             assert_eq!(identity.kind(), BucketKind::Vector);
             assert_ne!(identity.storage_bucket_id().as_str(), general);
+            assert_ne!(identity.storage_bucket_id().as_str(), legacy.bucket);
             snapshot.validate_bucket_handle(identity).unwrap();
             assert_eq!(snapshot.name, identity.storage_bucket_id().as_str());
         }
