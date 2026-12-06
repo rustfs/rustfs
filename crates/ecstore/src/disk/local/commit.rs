@@ -1026,7 +1026,7 @@ impl LocalDisk {
                 }
                 let has_old_data_dir = xlmeta.find_unshared_data_dir_for_version(Some(version_id));
                 let rollback_data_dir = has_old_data_dir.or_else(|| {
-                    if old_destination_file.is_some() && xlmeta.find_version(Some(version_id)).is_ok() {
+                    if old_destination_file.is_some() && xlmeta.has_decodable_version(Some(version_id)) {
                         Some(inline_metadata_rollback_dir(version_id, &xlmeta))
                     } else {
                         None
@@ -1076,10 +1076,11 @@ impl LocalDisk {
                 let version_signature = rename_data_versions_signature(&xlmeta);
                 let new_dst_buf = xlmeta.marshal_msg().map_err(std::io::Error::other)?;
                 let destination_was_absent = old_destination_file.is_none();
-                let mut skip_parent = dst_volume_dir_owned.clone();
-                if old_destination_file.is_some() {
-                    skip_parent = dst_parent_owned.clone();
-                }
+                let skip_parent = if destination_was_absent {
+                    dst_volume_dir_owned.as_path()
+                } else {
+                    dst_parent_owned.as_path()
+                };
 
                 #[cfg(test)]
                 run_owned_file_before_open(&src_file_path_owned);
@@ -1288,7 +1289,7 @@ impl LocalDisk {
                         prepared_metadata_source,
                         &src_file_path_owned,
                         &dst_file_path_owned,
-                        &skip_parent,
+                        skip_parent,
                         &publication_root_owned,
                         &guard,
                     )
@@ -1524,10 +1525,10 @@ impl LocalDisk {
                             dst_meta_unparsable = true;
                         }
                     }
-                    let skip_parent_owned = if destination_was_absent {
-                        dst_volume_dir_owned.clone()
+                    let skip_parent = if destination_was_absent {
+                        dst_volume_dir_owned.as_path()
                     } else {
-                        dst_parent_owned.clone()
+                        dst_parent_owned.as_path()
                     };
                     let version_id = fi_moved.version_id.unwrap_or_default();
                     let (old_current_size, old_current_source_checked, old_current_source) = observe_old_current(
@@ -1540,7 +1541,7 @@ impl LocalDisk {
                     );
                     let has_old_data_dir = xlmeta.find_unshared_data_dir_for_version(Some(version_id));
                     let rollback_data_dir = has_old_data_dir.or_else(|| {
-                        if !destination_was_absent && xlmeta.find_version(Some(version_id)).is_ok() {
+                        if !destination_was_absent && xlmeta.has_decodable_version(Some(version_id)) {
                             Some(inline_metadata_rollback_dir(version_id, &xlmeta))
                         } else {
                             None
@@ -1660,7 +1661,7 @@ impl LocalDisk {
                             prepared_metadata_source,
                             &src_file_path_owned,
                             &dst_file_path_owned,
-                            &skip_parent_owned,
+                            skip_parent,
                             &publication_root_owned,
                             &directory_guard_owned,
                         )
@@ -1853,12 +1854,11 @@ impl LocalDisk {
                 }
             }
 
-            let mut skip_parent = dst_volume_dir.clone();
-            if has_dst_buf.as_ref().is_some()
-                && let Some(parent) = dst_file_path.parent()
-            {
-                skip_parent = parent.to_path_buf();
-            }
+            let skip_parent = if has_dst_buf.is_some() {
+                dst_file_path.parent().unwrap_or(&dst_volume_dir)
+            } else {
+                dst_volume_dir.as_path()
+            };
 
             let version_id = fi.version_id.unwrap_or_default();
             let (old_current_size, old_current_source_checked, old_current_source) =
@@ -1868,7 +1868,7 @@ impl LocalDisk {
                 condition.has_parent().then_some(condition.attempt_id)
             } else {
                 has_old_data_dir.or_else(|| {
-                    if has_dst_buf.is_some() && xlmeta.find_version(Some(version_id)).is_ok() {
+                    if has_dst_buf.is_some() && xlmeta.has_decodable_version(Some(version_id)) {
                         Some(inline_metadata_rollback_dir(version_id, &xlmeta))
                     } else {
                         None
@@ -2026,7 +2026,7 @@ impl LocalDisk {
                 if let Err(err) = os::rename_all_with_commit_guard(
                     src_data_path,
                     dst_data_path,
-                    &skip_parent,
+                    skip_parent,
                     commit.publication_root,
                     directory_guard,
                     commit.mutation_lease.clone(),
@@ -2084,7 +2084,7 @@ impl LocalDisk {
             if let Some((old_data_dir, dst_buf)) = recovery_backup {
                 let backup_parent = dst_file_parent.join(old_data_dir.to_string());
                 #[cfg(not(windows))]
-                if let Err(err) = os::make_dir_all(&backup_parent, &skip_parent).await {
+                if let Err(err) = os::make_dir_all(&backup_parent, skip_parent).await {
                     commit.restore_published_data_source().await?;
                     return Err(err);
                 }
@@ -2153,7 +2153,7 @@ impl LocalDisk {
                 prepared_metadata_source,
                 &src_file_path,
                 &dst_file_path,
-                &skip_parent,
+                skip_parent,
                 commit.publication_root,
                 &commit.directory_guard,
                 commit.mutation_lease.clone(),
@@ -2356,9 +2356,8 @@ impl LocalDisk {
             // allowing a retry to reuse the deterministic staging path too early.
             let src = src_file_path.clone();
             let dst = dst_file_path.clone();
-            let dst_path_for_failpoint = dst_path.to_string();
+            let dst_object = dst_path.to_owned();
             let dst_volume_for_source = dst_volume.to_string();
-            let dst_path_for_source = dst_path.to_string();
             let dst_volume_dir_for_commit = dst_volume_dir.clone();
             let publication_root_for_commit = self.publication_root.clone();
             let cleanup_src_parent = !flat_inline_tmp && multipart_publication.is_none() && !preserve_upload_metadata;
@@ -2424,7 +2423,7 @@ impl LocalDisk {
                 let mut dst_meta_unparsable = false;
                 if let Some(ref buf) = has_dst_buf {
                     if FileMeta::is_xl2_v1_format(buf)
-                        && let Ok(nmeta) = FileMeta::load(buf)
+                        && let Ok(nmeta) = FileMeta::load_for_inline_replacement(buf, &fi)
                     {
                         xlmeta = nmeta
                     } else {
@@ -2438,7 +2437,7 @@ impl LocalDisk {
                     dst_meta_unparsable,
                     &xlmeta,
                     &dst_volume_for_source,
-                    &dst_path_for_source,
+                    &dst_object,
                     version_id,
                 );
                 let old_data_dir = xlmeta.find_unshared_data_dir_for_version(Some(version_id));
@@ -2451,7 +2450,7 @@ impl LocalDisk {
                     None
                 } else {
                     old_data_dir.or_else(|| {
-                        if has_dst_buf.is_some() && xlmeta.find_version(Some(version_id)).is_ok() {
+                        if has_dst_buf.is_some() && xlmeta.has_decodable_version(Some(version_id)) {
                             Some(inline_metadata_rollback_dir(version_id, &xlmeta))
                         } else {
                             None
@@ -2470,7 +2469,7 @@ impl LocalDisk {
                     let _new_file = os::StageTimer::new(native_timing, "pool_meta_native_staged_write_sync");
                     prepared_metadata_source.write_all(&new_buf, sync_metadata_files)?;
                 }
-                run_inline_preparation_before_backup(&dst_path_for_failpoint);
+                run_inline_preparation_before_backup(&dst_object);
                 #[cfg(unix)]
                 let mut receipt_candidate = receipt_identity.and_then(|identity| {
                     os::DurableFileReceipt::capture(&publication_root_for_commit, &src, &new_buf)
@@ -2545,9 +2544,9 @@ impl LocalDisk {
                 if !is_cancelled()
                     && rollback_data_dir.is_none()
                     && (!sync_commit_directories || !os::dst_dir_fsync_group_commit_enabled())
-                    && !has_inline_commit_test_failpoints(&dst_path_for_failpoint)
+                    && !has_inline_commit_test_failpoints(&dst_object)
                 {
-                    let rename_res = if should_fail_commit_rename(&dst_path_for_failpoint) {
+                    let rename_res = if should_fail_commit_rename(&dst_object) {
                         drop(prepared_metadata_source);
                         Err(DiskError::other("test fail during metadata commit rename"))
                     } else {
@@ -2571,7 +2570,7 @@ impl LocalDisk {
                         return Ok(InlinePreparationOutcome::CommitErr(err));
                     }
 
-                    if should_fail_after_metadata_commit(&dst_path_for_failpoint) {
+                    if should_fail_after_metadata_commit(&dst_object) {
                         let err = rollback_inline_metadata_std(&dst, None, staged_rollback_path.as_ref())
                             .err()
                             .unwrap_or_else(|| std::io::Error::other("test fail after metadata commit"));
@@ -2989,7 +2988,7 @@ impl LocalDisk {
         &self,
         src_volume: &str,
         src_path: &str,
-        fi: &FileInfo,
+        fi: FileInfo,
         dst_volume: &str,
         dst_path: &str,
         namespace_owner: Option<Arc<dyn Send + Sync>>,
@@ -2999,7 +2998,7 @@ impl LocalDisk {
             ..Default::default()
         };
         let result = self
-            .rename_data_inner(src_volume, src_path, fi.clone(), dst_volume, dst_path, &mut state)
+            .rename_data_inner(src_volume, src_path, fi, dst_volume, dst_path, &mut state)
             .await;
         super::super::RenameDataObservation {
             result,

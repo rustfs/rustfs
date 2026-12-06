@@ -1946,7 +1946,7 @@ mod tests {
                 "the alias must classify as the protected logical object"
             );
             let observed = disk
-                .rename_data_observed(RUSTFS_META_TMP_BUCKET, "alias-staging", &next, &volume, &path, None)
+                .rename_data_observed(RUSTFS_META_TMP_BUCKET, "alias-staging", next.clone(), &volume, &path, None)
                 .await;
             assert!(
                 observed.rejected_before_publication(),
