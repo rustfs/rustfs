@@ -4094,7 +4094,7 @@ impl SetDisks {
                             file_info.metadata.get(RUSTFS_MULTIPART_OBJECT_KEY),
                         ) {
                             (Some(stored_bucket), Some(object)) if stored_bucket == bucket && !object.is_empty() => {
-                                object.clone()
+                                decode_dir_object(object)
                             }
                             // A healthy upload that belongs to another bucket:
                             // not ours to list, and not corruption.
@@ -4124,7 +4124,6 @@ impl SetDisks {
                         // retry instead of silently losing entries.
                         Err(err) => return Err(err),
                     };
-                    let object = decode_dir_object(&object);
                     if (exact_key && object != prefix) || !object.starts_with(prefix) {
                         return Ok(None);
                     }
@@ -4154,30 +4153,27 @@ impl SetDisks {
                     }))
                 }
             })
-            .buffer_unordered(MULTIPART_LIST_IO_CONCURRENCY)
-            .collect::<Vec<disk::error::Result<Option<MultipartInfo>>>>()
-            .await;
-
-        let mut uploads = Vec::with_capacity(listed_uploads.len());
-        for result in listed_uploads {
-            if let Some(upload) = result.map_err(Error::from)? {
-                uploads.push(upload);
-            }
-        }
+            .buffer_unordered(MULTIPART_LIST_IO_CONCURRENCY);
 
         let mut common_prefixes = HashSet::new();
-        let mut unfolded_uploads = Vec::with_capacity(uploads.len());
+        let mut unfolded_uploads = Vec::new();
         let delimiter_value = delimiter.as_deref().filter(|delimiter| !delimiter.is_empty());
-        for upload in uploads {
-            let Some(delimiter) = delimiter_value else {
-                unfolded_uploads.push(upload);
-                continue;
-            };
-            let suffix = upload.object.strip_prefix(prefix).ok_or(DiskError::CorruptedFormat)?;
-            if let Some((common_prefix, _)) = suffix.split_once(delimiter) {
-                common_prefixes.insert(format!("{prefix}{common_prefix}{delimiter}"));
-            } else {
-                unfolded_uploads.push(upload);
+        {
+            tokio::pin!(listed_uploads);
+            while let Some(result) = listed_uploads.next().await {
+                let Some(upload) = result.map_err(Error::from)? else {
+                    continue;
+                };
+                let Some(delimiter) = delimiter_value else {
+                    unfolded_uploads.push(upload);
+                    continue;
+                };
+                let suffix = upload.object.strip_prefix(prefix).ok_or(DiskError::CorruptedFormat)?;
+                if let Some((common_prefix, _)) = suffix.split_once(delimiter) {
+                    common_prefixes.insert(format!("{prefix}{common_prefix}{delimiter}"));
+                } else {
+                    unfolded_uploads.push(upload);
+                }
             }
         }
 
