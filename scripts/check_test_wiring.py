@@ -921,8 +921,8 @@ def check_ilm_build_budget(root: Path) -> list[str]:
             return ["ILM integration requires one workspace archive producer"]
         budget = builds[0].get("env", {}).get("CARGO_BUILD_JOBS", "")
         # Execution reuses this archive and does not invoke Cargo builds.
-        if str(budget) != "2":
-            return ["workspace archive must use the measured two-worker Cargo build budget"]
+        if str(budget) != "6":
+            return ["workspace archive must use the measured six-worker Cargo build budget"]
     except (OSError, KeyError, TypeError, ValueError) as error:
         return [f"invalid ILM workflow contract: {error}"]
     return []
@@ -5888,11 +5888,12 @@ class SelfTests(unittest.TestCase):
             workflow.write_text(valid)
             self.assertEqual(check_ilm_build_budget(root), [])
             for old, new in (
-                ('CARGO_BUILD_JOBS: "2"', 'CARGO_BUILD_JOBS: "3"'),
+                ('CARGO_BUILD_JOBS: "6"', 'CARGO_BUILD_JOBS: "2"'),
+                ('CARGO_BUILD_JOBS: "6"', 'CARGO_BUILD_JOBS: "8"'),
                 (
-                    'CARGO_BUILD_JOBS: "2"',
+                    'CARGO_BUILD_JOBS: "6"',
                     "CARGO_BUILD_JOBS: ${{ (github.event_name == 'push' "
-                    "|| github.event_name == 'workflow_dispatch') && '3' || '2' }}",
+                    "|| github.event_name == 'workflow_dispatch') && '8' || '6' }}",
                 ),
                 ("outputs.mode == 'full'", "outputs.mode == 'docs'"),
                 ("--profile default -j1", "--profile ci -j1"),
@@ -5911,7 +5912,7 @@ class SelfTests(unittest.TestCase):
                 workflow.write_text(valid.replace(old, new))
                 self.assertTrue(check_ilm_build_budget(root), (old, new))
             # Formatting and the consumer job ID are not execution contracts.
-            workflow.write_text(valid.replace('CARGO_BUILD_JOBS: "2"', 'CARGO_BUILD_JOBS: 2'))
+            workflow.write_text(valid.replace('CARGO_BUILD_JOBS: "6"', 'CARGO_BUILD_JOBS: 6'))
             self.assertEqual(check_ilm_build_budget(root), [])
             workflow.write_text(valid.replace("  workspace-tests:", "  renamed-workspace-tests:"))
             self.assertEqual(check_ilm_build_budget(root), [])
