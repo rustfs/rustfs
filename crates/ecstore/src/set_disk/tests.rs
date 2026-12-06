@@ -6854,7 +6854,7 @@ async fn inline_bitrot_files_for_payload_with_mode(
     payload: &[u8],
     uses_legacy: bool,
 ) -> (coding::Erasure, Vec<FileInfo>, usize, HashAlgorithm) {
-    let erasure = coding::Erasure::new_with_options(4, 2, 1024 * 1024, uses_legacy);
+    let erasure = coding::Erasure::try_new_with_options(4, 2, 1024 * 1024, uses_legacy).expect("valid fixture erasure geometry");
     let read_length = erasure.shard_file_offset(0, payload.len(), payload.len());
     let checksum_algo = if uses_legacy {
         HashAlgorithm::HighwayHash256SLegacy
@@ -7036,7 +7036,7 @@ fn inline_data_shard_fileinfo(
 fn inline_put_admission_bounds_only_the_multi_block_extension() {
     let block = 1024 * 1024;
     let config = crate::config::storageclass::Config::default();
-    let erasure = coding::Erasure::new(12, 4, block);
+    let erasure = coding::Erasure::try_new(12, 4, block).expect("valid fixture erasure geometry");
     let admits = |stored, actual, protected| should_inline_put(&config, &erasure, stored, actual, false, protected);
     assert!(admits(1280 * 1024, 1280 * 1024, false));
     assert!(!admits(1280 * 1024, 1280 * 1024, true));
@@ -7049,7 +7049,7 @@ fn inline_put_admission_bounds_only_the_multi_block_extension() {
     assert!(!admits(1_572_857, 0, false));
     assert!(should_inline_put(&config, &erasure, 196_608, 0, true, false));
     assert!(!should_inline_put(&config, &erasure, 196_609, 0, true, false));
-    let small_blocks = coding::Erasure::new(12, 4, 4096);
+    let small_blocks = coding::Erasure::try_new(12, 4, 4096).expect("valid fixture erasure geometry");
     assert!(should_inline_put(&config, &small_blocks, 32 * 4096, 0, false, false));
     assert!(!should_inline_put(&config, &small_blocks, 32 * 4096 + 1, 0, false, false));
 }
@@ -7130,7 +7130,7 @@ async fn inline_frame_decoder_handles_legacy_padding_hashes_and_unhashed_parts()
             (true, HashAlgorithm::HighwayHash256SLegacy),
             (false, HashAlgorithm::None),
         ] {
-            let erasure = coding::Erasure::new_with_options(2, 2, 8, legacy);
+            let erasure = coding::Erasure::try_new_with_options(2, 2, 8, legacy).expect("valid fixture erasure geometry");
             let mut writers: Vec<_> = (0..4)
                 .map(|_| {
                     coding::BitrotWriterWrapper::new(
@@ -7293,7 +7293,8 @@ async fn inline_data_shards_direct_read_rejects_corrupt_shard() {
 #[test]
 fn inline_erasure_size_helpers_match_erasure_methods() {
     for uses_legacy in [false, true] {
-        let erasure = coding::Erasure::new_with_options(4, 2, 1024 * 1024, uses_legacy);
+        let erasure =
+            coding::Erasure::try_new_with_options(4, 2, 1024 * 1024, uses_legacy).expect("valid fixture erasure geometry");
         for object_size in [1usize, 1024, 100 * 1024, 1024 * 1024, 1024 * 1024 + 1, 2 * 1024 * 1024 + 1] {
             assert_eq!(
                 inline_erasure_shard_size(erasure.block_size, erasure.data_shards, uses_legacy),
@@ -7441,12 +7442,13 @@ async fn direct_memory_data_shards_direct_read_reassembles_single_block_payload(
     fi.size = payload.len() as i64;
     fi.add_object_part(1, String::new(), payload.len(), None, payload.len() as i64, None, None);
 
-    let erasure = coding::Erasure::new_with_options(
+    let erasure = coding::Erasure::try_new_with_options(
         fi.erasure.data_blocks,
         fi.erasure.parity_blocks,
         fi.erasure.block_size,
         fi.uses_legacy_checksum,
-    );
+    )
+    .expect("valid fixture erasure geometry");
     let shard_path = format!("{object}/{data_dir}/part.1");
     let checksum_info = fi.erasure.get_checksum_info(1);
 
@@ -7525,12 +7527,13 @@ async fn range_reads_use_shard_span_length_for_non_zero_offsets() {
     fi.size = payload.len() as i64;
     fi.add_object_part(1, String::new(), payload.len(), None, payload.len() as i64, None, None);
 
-    let erasure = coding::Erasure::new_with_options(
+    let erasure = coding::Erasure::try_new_with_options(
         fi.erasure.data_blocks,
         fi.erasure.parity_blocks,
         fi.erasure.block_size,
         fi.uses_legacy_checksum,
-    );
+    )
+    .expect("valid fixture erasure geometry");
     let shard_path = format!("{object}/{data_dir}/part.1");
     let checksum_info = fi.erasure.get_checksum_info(1);
 
@@ -7635,12 +7638,13 @@ async fn multipart_reads_stream_all_parts_with_setup_prefetch() {
         fi.add_object_part(index + 1, String::new(), part.len(), None, part.len() as i64, None, None);
     }
 
-    let erasure = coding::Erasure::new_with_options(
+    let erasure = coding::Erasure::try_new_with_options(
         fi.erasure.data_blocks,
         fi.erasure.parity_blocks,
         fi.erasure.block_size,
         fi.uses_legacy_checksum,
-    );
+    )
+    .expect("valid fixture erasure geometry");
 
     for (index, payload) in parts.iter().enumerate() {
         let part_number = index + 1;
@@ -7823,7 +7827,7 @@ fn put_object_classification_uses_only_known_storage_size() {
 #[test]
 fn inline_admission_falls_back_to_actual_size_for_transformed_streams() {
     let config = crate::config::storageclass::Config::default();
-    let erasure = coding::Erasure::new(2, 2, 1024 * 1024);
+    let erasure = coding::Erasure::try_new(2, 2, 1024 * 1024).expect("valid fixture erasure geometry");
     let unknown = HashReader::SIZE_PRESERVE_LAYER;
     assert!(should_inline_put(&config, &erasure, 16 * 1024, 4 * 1024 * 1024, false, false));
     assert!(should_inline_put(&config, &erasure, 0, 4 * 1024, false, false));

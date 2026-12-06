@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use rustfs_s3_types::s3_error;
 
 use http::{HeaderMap, HeaderName, HeaderValue};
 use rustfs_gateway_stream::Body;
