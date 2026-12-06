@@ -1,4 +1,3 @@
-# Reuse immutable official binaries for a test-only upgrade harness diagnostic.
 name: e2e-distributed
 on:
   workflow_dispatch:
@@ -6,14 +5,13 @@ permissions:
   contents: read
   actions: read
 jobs:
-  upgrade-1-0-7:
+  upgrade-artifact:
     if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-3445-upgrade-1-0-7'
-    name: 1.0.7 upgrade matrix with published binaries
+    name: Published 1.0.5, 1.0.6, 1.0.7 to optimized release backport
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 150
     env:
-      RUSTUP_TOOLCHAIN: '1.100.1'
-      NO_PROXY: 127.0.0.1,localhost,::1
+      NO_PROXY: '127.0.0.1,localhost,::1'
       HTTP_PROXY: ''
       HTTPS_PROXY: ''
       ALL_PROXY: ''
@@ -21,124 +19,114 @@ jobs:
       - name: Checkout exact upgrade fixture
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
-          ref: 2b53956d63ff2a00b6e1d37cd231ddd5a47fda75
+          ref: 2139c83d676996c0ecfe3e5570234952c8af9878
           persist-credentials: false
       - uses: ./.github/actions/setup
         with:
-          rust-version: '1.100.1'
+          rust-version: stable
           cache-shared-key: release-upgrade-harness-hosted
           cache-save-if: 'false'
           install-build-packaging-tools: 'false'
           install-test-tools: 'false'
-      - name: Verify the official 1.0.7 and preview.4 inputs
+      - name: Verify inputs and run the upgrade fixtures
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = 2b53956d63ff2a00b6e1d37cd231ddd5a47fda75
-          test -z "$(git status --porcelain)"
           python3 - <<'PY'
           import json
           import os
-          from pathlib import Path
-          import subprocess
-          import sys
-          import zipfile
-
-          sys.path.insert(0, "scripts/release")
-          import candidate as c
-          import verify
-
-          run = c.validate_run(c.github("repos/rustfs/rustfs/actions/runs/47501743022"),
-                               "release-candidate.yml", completed=False)
-          c.require(run["head_sha"] == "aa443f0ccd706f11f0e76c4acb630d39fdb82fbf", "unexpected workflow")
-          root = Path(os.environ["RUNNER_TEMP"]) / "upgrade-1-0-7"
-          logs = root / "results"
-          logs.mkdir(parents=True)
-          c.download_artifact(run, "release-inputs", root / "frozen")
-          inputs = c.validate_inputs(c.read_json(root / "frozen/inputs.json"))
-          c.require(inputs["origin_run_id"] == run["id"]
-                    and inputs["workflow_sha"] == run["head_sha"]
-                    and inputs["source_sha"] == "ada9b15444076be12113b7c3ccdae45c0f58191b"
-                    and inputs["candidate_id"] == "1.1.0-preview.4", "unexpected candidate identity")
-          target = "linux-x86_64-gnu"
-          archives = root / "archives"
-          c.download_artifact(run, f"candidate-{inputs['candidate_id']}-{target}", archives)
-          verified = root / "verified"
-          verified.mkdir()
-          product, record = verify.unpack(archives / "rustfs-linux-x86_64-gnu-v1.1.0.zip", target, inputs, verified)
-          c.require(record == c.read_json(archives / f"record-{target}.json")
-                    and record["binary_sha256"] == "e41db3893bbb9cc886c5c6639b45901fce449ba4b333f0e59e31c0db66a5cba7",
-                    "unexpected preview payload")
-          previous = inputs["previous"]
-          c.require(previous["version"] == "1.0.7" and previous["sha256"] ==
-                    "4cd2ee55b75f7cb7c935eeb20f8c22f17e1453009cf1af1ff8b42f7986cba201",
-                    "unexpected predecessor identity")
-          old_dir = root / "previous"
-          old_dir.mkdir()
-          old_archive = old_dir / previous["name"]
-          subprocess.run(["curl", "--fail", "--location", "--retry", "3", "--output", str(old_archive),
-                          previous["url"]], check=True, timeout=600)
-          c.require(c.file_digest(old_archive) == previous["sha256"], "previous release digest mismatch")
-          with zipfile.ZipFile(old_archive) as package:
-              c.require(package.namelist().count("rustfs") == 1, "ambiguous previous server")
-              package.extract("rustfs", old_dir)
-          old = old_dir / "rustfs"
-          old.chmod(0o755)
-          for path, version, source in (
-              (product, "1.1.0", inputs["source_sha"]),
-              (old, "1.0.7", "03c8a1733d57a6ffc3095f63f765d396f5d04a3a"),
-          ):
-              output = subprocess.check_output([str(path), "--version"], text=True, timeout=30)
-              c.require(f"rustfs {version}" in output and source in output, "binary reports a different identity")
-              (logs / f"version-{version}.txt").write_text(output)
-          c.write_json(logs / "test-inputs.json", {"previous": previous, "product": record, "source": inputs["source_sha"]})
-          identity = product.stat()
-          receipt = root / "test-binary.json"
-          receipt.write_text(json.dumps({"schema": 1, "workspace": str(c.ROOT.resolve()), "binary": str(product),
-                                         "size": identity.st_size, "modified_ns": identity.st_mtime_ns, "features": ["pyroscope"]}))
-          with open(os.environ["GITHUB_ENV"], "a") as env:
-              for name, value in {"CARGO_BIN_EXE_rustfs": product, "RUSTFS_E2E_BINARY_RECEIPT": receipt,
-                                  "RUSTFS_BUILD_FEATURES": "pyroscope", "RUSTFS_UPGRADE_SOURCE_BINARY": old}.items():
-                  print(f"{name}={value}", file=env)
-          PY
-      - name: Run the full 1.0.7 case set once
-        run: |
-          python3 - <<'PY'
-          import os
-          from pathlib import Path
           import re
           import subprocess
           import sys
+          import tempfile
+          import zipfile
+          from pathlib import Path
 
-          sys.path.insert(0, "scripts/release")
+          sys.path.insert(0, 'scripts/release')
           import candidate as c
           import verify
 
-          root = Path(os.environ["RUNNER_TEMP"]) / "upgrade-1-0-7"
-          out = root / "results"
-          inputs = c.read_json(out / "test-inputs.json")
-          failures = []
-          for case, test in verify.UPGRADES.items():
-              log = out / f"{case}.log"
-              env = dict(os.environ, RUSTFS_E2E_LOG_DIR=str(out / "server-logs" / case))
-              test_args = ["cargo", "test", "--locked", "-p", "e2e_test",
-                           f"upgrade_compatibility_test::{test}", "--", "--ignored", "--exact", "--nocapture"]
-              with log.open("w") as stream:
-                  result = subprocess.run(test_args, env=env, stdout=stream, stderr=subprocess.STDOUT, timeout=1800)
-              correct = result.returncode == 0 and re.search(r"test result: ok\. 1 passed; 0 failed;", log.read_text())
-              c.require(c.file_digest(env["CARGO_BIN_EXE_rustfs"]) == inputs["product"]["binary_sha256"],
-                        "preview executable changed")
-              if not correct:
-                  failures.append(case)
-                  print(log.read_text()[-6000:])
-              print(f"{'PASS' if correct else 'FAIL'} {case}", flush=True)
-          c.require(not failures, f"failed upgrade cases: {failures}")
+          workspace = Path.cwd().resolve()
+          harness = '2139c83d676996c0ecfe3e5570234952c8af9878'
+          source = '75b25655a5df0c9e5f6c3ec659e32094f7e4537d'
+          archive_sha = '0e26be438fd187c02a32a16155267bec62800fc6c45aff38a6036322491033a3'
+          binary_sha = '5447dd380c669f3cd0d6222352bd0bcc3d27e16b60df495d103f850a55ec85c8'
+          previous = {
+              '1.0.5': '5addae2f74756bf80104d0975e6347cda843bc2daffdfcd1f0cb80118b95cbd0',
+              '1.0.6': '4f0bf3fecbe861467427ff506aee22c302cfd5ac8b7dcbde71714f8e5e680dea',
+              '1.0.7': '4cd2ee55b75f7cb7c935eeb20f8c22f17e1453009cf1af1ff8b42f7986cba201',
+          }
+          c.require(subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip() == harness,
+                    'upgrade harness source changed')
+          run = c.github('repos/rustfs/rustfs/actions/runs/47589113120')
+          c.require(run['conclusion'] == 'success' and run['head_sha'] == source and run['path'] == '.github/workflows/build.yml',
+                    'unexpected source build')
+          out = Path(os.environ['RUNNER_TEMP']) / 'optimized-upgrade-summary.json'
+          results = []
+
+          def extract(archive, directory, sha):
+              c.require(c.file_digest(archive) == sha, 'archive checksum mismatch')
+              with zipfile.ZipFile(archive) as package:
+                  c.require(package.namelist().count('rustfs') == 1, 'missing or ambiguous binary')
+                  package.extract('rustfs', directory)
+                  archive.unlink()
+              binary = directory / 'rustfs'
+              binary.chmod(0o755)
+              return binary
+
+          with tempfile.TemporaryDirectory(prefix='optimized-upgrade-') as scratch:
+              root = Path(scratch)
+              package = 'rustfs-linux-x86_64-gnu-dev-75b2565'
+              c.download_artifact(run, package, root)
+              product = extract(root / f'{package}.zip', root, archive_sha)
+              c.require(c.file_digest(product) == binary_sha, 'unexpected optimized binary')
+              identity = subprocess.check_output([str(product), '--version'], text=True, timeout=30).splitlines()
+              c.require(f'git commit: {source}' in identity and 'build profile: release' in identity, 'invalid optimized build identity')
+              record = product.stat()
+              receipt = root / 'receipt.json'
+              receipt.write_text(json.dumps({'schema': 1, 'workspace': str(workspace), 'binary': str(product),
+                                             'size': record.st_size, 'modified_ns': record.st_mtime_ns,
+                                             'features': ['pyroscope']}))
+              env = dict(os.environ, CARGO_BIN_EXE_rustfs=str(product), RUSTFS_E2E_BINARY_RECEIPT=str(receipt),
+                         RUSTFS_BUILD_FEATURES='pyroscope')
+              env.pop('GH_TOKEN', None)
+              for version, checksum in previous.items():
+                  directory = root / version
+                  directory.mkdir()
+                  filename = f'rustfs-linux-x86_64-gnu-v{version}.zip'
+                  archive = directory / filename
+                  url = f'https://github.com/rustfs/rustfs/releases/download/{version}/{filename}'
+                  subprocess.run(['curl', '--fail', '--location', '--silent', '--show-error', '--retry', '3',
+                                  '--output', str(archive), url], check=True, timeout=600)
+                  old = extract(archive, directory, checksum)
+                  reported = subprocess.check_output([str(old), '--version'], text=True, timeout=30).splitlines()
+                  c.require(any(line.startswith(f'rustfs {version}') for line in reported), 'unexpected previous server version')
+                  env['RUSTFS_UPGRADE_SOURCE_BINARY'] = str(old)
+                  for case, test in verify.UPGRADES.items():
+                      log = directory / f'{case}.log'
+                      env['RUSTFS_E2E_LOG_DIR'] = str(directory / f'server-{case}')
+                      cmd = ['cargo', 'test', '--locked', '-p', 'e2e_test', f'upgrade_compatibility_test::{test}',
+                             '--', '--ignored', '--exact', '--nocapture']
+                      try:
+                          with log.open('w') as output:
+                              result = subprocess.run(cmd, env=env, stdout=output, stderr=subprocess.STDOUT, timeout=2100)
+                          with log.open(errors='replace') as output:
+                              passed = result.returncode == 0 and any(re.search(r'test result: ok\. 1 passed; 0 failed;', line) for line in output)
+                          status = 'passed' if passed else 'failed'
+                      except subprocess.TimeoutExpired:
+                          passed, status = False, 'timed_out'
+                      c.require(c.file_digest(product) == binary_sha, 'binary changed during upgrade fixture')
+                      results.append({'previous': version, 'previous_archive_sha256': checksum, 'case': case, 'passed': passed,
+                                      'status': status, 'binary_sha256': binary_sha, 'source': source, 'harness': harness})
+                      out.write_text(json.dumps(results, indent=2) + '\n')
+                      print(f'{version} {case} {status}', flush=True)
+          c.require(len(results) == 3 * len(verify.UPGRADES) and all(row['passed'] for row in results),
+                    'one or more upgrade fixtures did not pass')
           PY
-      - name: Retain diagnostic logs
+      - name: Retain upgrade summary
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: upgrade-1-0-7-diagnostic
-          path: ${{ runner.temp }}/upgrade-1-0-7/results/
+          name: optimized-upgrade-summary
+          path: ${{ runner.temp }}/optimized-upgrade-summary.json
           if-no-files-found: warn
