@@ -14491,12 +14491,16 @@ fn observe_old_current(
     if xlmeta.versions.is_empty() {
         return (Some(OldCurrentSize::Present(0)), false, None);
     }
-    match xlmeta.into_fileinfo(volume, path, "", false, false, true) {
-        Ok(old_current) => {
+    match xlmeta.into_fileinfo("", "", "", false, false, true) {
+        Ok(mut old_current) => {
             let size = Some(OldCurrentSize::Present(old_current.size));
             let source = (old_current.version_id.unwrap_or_default() == version_id
                 && old_current.transition_status == rustfs_filemeta::TRANSITION_COMPLETE)
-                .then_some(old_current);
+                .then(|| {
+                    old_current.volume = volume.to_owned();
+                    old_current.name = path.to_owned();
+                    old_current
+                });
             (size, true, source)
         }
         Err(rustfs_filemeta::Error::FileNotFound) => (Some(OldCurrentSize::Absent), false, None),
