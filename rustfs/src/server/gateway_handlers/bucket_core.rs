@@ -135,9 +135,10 @@ fn is_allowed_delete_bucket_query_param(key: &str) -> bool {
 /// The pinned `rustfs-gateway` legacy selector (`DELETE_BUCKET` in
 /// `crates/core/src/route/legacy_rustfs.rs`) falls back to `DeleteBucket` whenever a
 /// bucket `DELETE` carries a query parameter outside its explicit `DeleteBucket*`
-/// candidates. Allowing that fallback would delete an empty bucket (or return
-/// `409 BucketNotEmpty` on a non-empty bucket) for subresources such as `?notification`,
-/// `?logging`, `?versioning`, `?acl`, `?location`, `?object-lock`, or unknown query keys.
+/// candidates (and outside the configuration-only `?notification` / `?logging` overlays).
+/// Allowing that fallback would delete an empty bucket (or return `409 BucketNotEmpty` on a
+/// non-empty bucket) for unsupported subresources such as `?requestPayment`, `?accelerate`,
+/// `?notification&logging`, `?versioning`, `?acl`, `?location`, `?object-lock`, or unknown keys.
 fn reject_unsupported_delete_bucket_query(raw_query: &str) -> S3Result<()> {
     let mut unsupported_subresource = false;
     for (key, value) in url::form_urlencoded::parse(raw_query.as_bytes()) {
@@ -397,6 +398,7 @@ mod tests {
             "notification=",
             "logging",
             "logging=",
+            "notification&logging",
             "requestPayment",
             "accelerate",
             "x-id=DeleteBucket&notification",

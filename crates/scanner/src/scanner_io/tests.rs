@@ -47,6 +47,7 @@ use uuid::Uuid;
 mod checkpoint_coverage_identity;
 #[cfg(unix)]
 mod checkpoint_owner;
+pub(crate) mod checkpoint_retry;
 mod cold_bucket_service;
 mod collector_lifecycle;
 mod cycle_collector_diagnostics;

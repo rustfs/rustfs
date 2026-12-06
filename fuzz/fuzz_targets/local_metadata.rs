@@ -31,6 +31,7 @@ fn exercise_prefix(payload: &[u8]) {
 }
 
 fuzz_target!(|data: &[u8]| {
+    rustfs_fuzz::fuzz_bucket_config_clear(data);
     let algorithm = pick_algorithm(data.first().copied().unwrap_or_default());
 
     // Full exercise on the complete input.

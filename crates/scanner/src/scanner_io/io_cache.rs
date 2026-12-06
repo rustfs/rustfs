@@ -19,6 +19,10 @@ use rustfs_scanner_metrics::scan_observation::{ScannerBucketReuseKind, ScannerSc
 mod walker_slots;
 use walker_slots::AvailableWalkers;
 
+/// Bound the bucket reloads caused by a periodic checkpoint CAS conflict or an
+/// unconfirmed revision so a persistent conflict cannot spin on one bucket.
+pub(super) const MAX_CHECKPOINT_RELOAD_ATTEMPTS: u32 = 3;
+
 pub(super) use crate::workload_admission::pace_scanner_cache_save_for_foreground;
 
 pub(super) async fn collect_completed_bucket_results(
@@ -1081,6 +1085,7 @@ impl ScannerIOCache for SetDisks {
             bucket_work_complete.cancel();
         }
         let local_recovery_attempts = Arc::new(Mutex::new(HashSet::<String>::new()));
+        let checkpoint_reload_attempts = Arc::new(Mutex::new(HashMap::<String, u32>::new()));
         let walker_count = walkers.len();
         let available_walkers = Arc::new(AvailableWalkers::new(walkers, |disk| {
             crate::storage_api::owner::EcstoreDiskAPI::endpoint(disk.as_ref()).to_string()
@@ -1104,6 +1109,7 @@ impl ScannerIOCache for SetDisks {
             let bucket_result_tx_clone = bucket_result_tx.clone();
             let bucket_observations_clone = bucket_observations.clone();
             let local_recovery_attempts_clone = local_recovery_attempts.clone();
+            let checkpoint_reload_attempts_clone = checkpoint_reload_attempts.clone();
             let disk_scan_semaphore_clone = disk_scan_semaphore.clone();
             let queued_disk_bucket_scans_clone = queued_disk_bucket_scans.clone();
             let active_disk_bucket_scans_clone = active_disk_bucket_scans.clone();
@@ -1877,6 +1883,7 @@ impl ScannerIOCache for SetDisks {
                     let mut lock_watch = tokio::time::interval(SCANNER_CACHE_LOCK_POLL_INTERVAL);
                     lock_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     let mut checkpoint_channel_closed = false;
+                    let mut checkpoint_retry = None;
                     let scan_result = loop {
                         tokio::select! {
                             result = &mut scan => break result,
@@ -1961,6 +1968,7 @@ impl ScannerIOCache for SetDisks {
                                         break Err(Error::other("scanner bucket cache fence changed during checkpoint save"));
                                     }
                                     ScannerCheckpointPersistResult::RetryBucket(error) => {
+                                        checkpoint_retry = Some(error.to_string());
                                         scan_ctx.cancel();
                                         await_scanner_disk_shutdown(scan.as_mut()).await;
                                         break Err(error);
@@ -1969,7 +1977,9 @@ impl ScannerIOCache for SetDisks {
                             }
                         }
                     };
-                    let scan_result = check_local_scanner_handle(&disk).and(scan_result);
+                    let local_handle = check_local_scanner_handle(&disk);
+                    let local_handle_ready = local_handle.is_ok();
+                    let scan_result = local_handle.and(scan_result);
                     if let Err(error) = &scan_result && is_scanner_source_unavailable(error) {
                         // Discard the interrupted result. A replacement can resume
                         // from the last durable checkpoint after the cache lease is released.
@@ -2007,6 +2017,60 @@ impl ScannerIOCache for SetDisks {
                         );
                         break;
                     }
+                    if let Some(message) = checkpoint_retry.filter(|_| local_handle_ready) {
+                        drop(cache_guard);
+                        drop(_local_admission);
+                        drop(_active_guard);
+                        drop(_permit);
+                        let attempt = {
+                            let mut attempts = checkpoint_reload_attempts_clone.lock().await;
+                            let attempt = attempts.entry(bucket.name.clone()).or_insert(0);
+                            *attempt += 1;
+                            *attempt
+                        };
+                        if attempt <= MAX_CHECKPOINT_RELOAD_ATTEMPTS
+                            && requeue_bucket_work(&bucket_tx_clone, &bucket, &mut work_guard).await
+                        {
+                            increment_disk_bucket_scans_queued(
+                                &queued_disk_bucket_scans_clone, &pool_label_clone, &set_label_clone,
+                            );
+                            debug!(
+                                target: "rustfs::scanner::io",
+                                event = EVENT_SCANNER_DISK_BUCKET_STATE,
+                                component = LOG_COMPONENT_SCANNER,
+                                subsystem = LOG_SUBSYSTEM_IO,
+                                state = "checkpoint_retry_requeued",
+                                bucket = %bucket.name,
+                                pool = source.pool_index,
+                                set = source.set_index,
+                                cycle = want_cycle,
+                                attempt,
+                                max_attempts = MAX_CHECKPOINT_RELOAD_ATTEMPTS,
+                                error = %message,
+                                "Scanner requeued a bucket after a checkpoint persist retry"
+                            );
+                        } else {
+                            checkpoint_reload_attempts_clone.lock().await.remove(&bucket.name);
+                            record_failed_dirty_bucket(&failed_dirty_buckets_clone, &bucket.name).await;
+                            warn!(
+                                target: "rustfs::scanner::io",
+                                event = EVENT_SCANNER_DISK_BUCKET_STATE,
+                                component = LOG_COMPONENT_SCANNER,
+                                subsystem = LOG_SUBSYSTEM_IO,
+                                state = "checkpoint_retry_exhausted",
+                                bucket = %bucket.name,
+                                pool = source.pool_index,
+                                set = source.set_index,
+                                cycle = want_cycle,
+                                attempt,
+                                max_attempts = MAX_CHECKPOINT_RELOAD_ATTEMPTS,
+                                error = %message,
+                                "Scanner exhausted checkpoint reload attempts for a bucket"
+                            );
+                        }
+                        continue;
+                    }
+                    checkpoint_reload_attempts_clone.lock().await.remove(&bucket.name);
                     if let Some(expected) = checkpoint_identity {
                         let current_identity = match scanner_bucket_checkpoint_identity(
                             &store_clone_clone,

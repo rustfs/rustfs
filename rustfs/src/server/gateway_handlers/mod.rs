@@ -33,6 +33,7 @@ mod error;
 mod bucket_access;
 #[cfg(test)]
 pub(crate) use bucket_access::prepare_notification_configuration;
+pub(crate) mod bucket_config_delete;
 mod bucket_configs;
 mod bucket_core;
 mod bucket_replication_lifecycle;
@@ -173,8 +174,7 @@ fn register_one<O: Served>(builder: ServiceBuilder, backend: &Arc<GatewayBackend
 /// A table of served operations, one slice per family.
 pub(crate) type OperationTable = &'static [&'static [OpRow]];
 
-/// Every operation the gateway stack serves, in the order of the migration batches. A batch
-/// appends to its own family's `ROWS`; this list does not change.
+/// The standard S3 operations the gateway stack serves, grouped by family.
 pub(crate) static OPERATIONS: OperationTable = &[
     bucket_core::ROWS,
     bucket_configs::ROWS,

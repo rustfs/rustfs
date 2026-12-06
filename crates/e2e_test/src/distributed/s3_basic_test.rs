@@ -334,12 +334,11 @@ async fn delete_bucket_unsupported_subresources_preserves_empty_and_nonempty_buc
     put_object(&writer, &nonempty_bucket, object_key, payload.clone()).await?;
 
     let unsupported_queries = [
-        ("notification", 501, "NotImplemented"),
-        ("notification=", 501, "NotImplemented"),
-        ("logging", 501, "NotImplemented"),
-        ("logging=", 501, "NotImplemented"),
         ("requestPayment", 501, "NotImplemented"),
+        ("requestPayment=", 501, "NotImplemented"),
         ("accelerate", 501, "NotImplemented"),
+        ("accelerate=", 501, "NotImplemented"),
+        ("notification&logging", 501, "NotImplemented"),
         ("versioning", 501, "NotImplemented"),
         ("acl", 405, "MethodNotAllowed"),
         ("location", 501, "NotImplemented"),
@@ -348,6 +347,25 @@ async fn delete_bucket_unsupported_subresources_preserves_empty_and_nonempty_buc
     ];
 
     for bucket in [&empty_bucket, &nonempty_bucket] {
+        // Configuration-only bucket deletes (`?notification` / `?logging`) clear only the
+        // configuration and must preserve both empty and non-empty buckets.
+        for config_query in ["notification", "notification=", "logging", "logging="] {
+            writer
+                .delete_bucket()
+                .bucket(bucket)
+                .customize()
+                .mutate_request(move |request| {
+                    let uri = request.uri();
+                    let path = uri.split_once('?').map_or(uri, |(path, _)| path);
+                    request
+                        .set_uri(format!("{path}?{config_query}"))
+                        .expect("configuration-only bucket delete URI");
+                })
+                .send()
+                .await
+                .map_err(|err| format!("DELETE /{bucket}?{config_query} must clear configuration only: {err:?}"))?;
+        }
+
         for (query, expected_status, expected_code) in unsupported_queries {
             let err = writer
                 .delete_bucket()

@@ -648,14 +648,11 @@ fn bucket_delete_rejects_unsupported_configuration_operations() {
         put_object_in_the_store(NONEMPTY_BUCKET, KEY).await;
 
         let unsupported_queries = [
-            ("notification", "NotImplemented", 501),
-            ("notification=", "NotImplemented", 501),
-            ("logging", "NotImplemented", 501),
-            ("logging=", "NotImplemented", 501),
             ("requestPayment", "NotImplemented", 501),
             ("requestPayment=", "NotImplemented", 501),
             ("accelerate", "NotImplemented", 501),
             ("accelerate=", "NotImplemented", 501),
+            ("notification&logging", "NotImplemented", 501),
             ("versioning", "NotImplemented", 501),
             ("acl", "MethodNotAllowed", 405),
             ("location", "NotImplemented", 501),
@@ -710,6 +707,143 @@ fn bucket_delete_rejects_unsupported_configuration_operations() {
             .send()
             .await
             .expect("ordinary bucket delete on empty bucket");
+        server.shutdown().await;
+    });
+}
+
+#[test]
+fn bucket_configuration_delete_only_clears_the_authorized_configuration() {
+    with_stack(GATEWAY, |server| async move {
+        use super::bucket_configs::StatusCapture;
+        use aws_sdk_s3::types::{EventBridgeConfiguration, NotificationConfiguration};
+
+        const BUCKET: &str = "config-delete-scope";
+        const MISSING: &str = "config-delete-missing";
+        const KEY: &str = "kept-object";
+        const DELETE_ONLY: &str = "configdeletebucketonly";
+        const NOTIFICATION_WRITER: &str = "configdeletenotificationwriter";
+        const LOGGING_WRITER: &str = "configdeleteloggingwriter";
+        let endpoint = server.endpoint();
+        let root = s3_client(&endpoint, server.access_key(), server.secret_key());
+        create_bucket_in_the_store(BUCKET).await;
+        put_object_in_the_store(BUCKET, KEY).await;
+
+        root.put_bucket_notification_configuration()
+            .bucket(BUCKET)
+            .notification_configuration(
+                NotificationConfiguration::builder()
+                    .event_bridge_configuration(EventBridgeConfiguration::builder().build())
+                    .build(),
+            )
+            .send()
+            .await
+            .expect("enable notification configuration");
+        assert_eq!(put_bucket_logging(&root, BUCKET).await, Ok(()));
+
+        for (user, action) in [
+            (DELETE_ONLY, "s3:DeleteBucket"),
+            (NOTIFICATION_WRITER, "s3:PutBucketNotification"),
+            (LOGGING_WRITER, "s3:PutBucketLogging"),
+        ] {
+            create_user_allowed_on_one_bucket(user, action, BUCKET).await;
+        }
+        let delete_only = s3_client(&endpoint, DELETE_ONLY, USER_SECRET_KEY);
+        let notification_writer = s3_client(&endpoint, NOTIFICATION_WRITER, USER_SECRET_KEY);
+        let logging_writer = s3_client(&endpoint, LOGGING_WRITER, USER_SECRET_KEY);
+        let request = |client: &Client, bucket: &str, query: &'static str| {
+            client
+                .delete_bucket()
+                .bucket(bucket)
+                .customize()
+                .mutate_request(move |request| {
+                    let uri = request.uri();
+                    let path = uri.split_once('?').map_or(uri, |(path, _)| path);
+                    request.set_uri(format!("{path}?{query}")).expect("bucket configuration URI");
+                })
+        };
+
+        for (client, query) in [
+            (&delete_only, "notification"),
+            (&delete_only, "logging"),
+            (&logging_writer, "notification"),
+            (&notification_writer, "logging"),
+        ] {
+            let error = request(client, BUCKET, query).send().await.expect_err("wrong action denied");
+            assert_eq!(refusal(&error), (Some("AccessDenied".into()), Some(403)));
+        }
+        for query in ["notification", "logging"] {
+            let error = request(&root, MISSING, query).send().await.expect_err("bucket is absent");
+            assert_eq!(refusal(&error), (Some("NoSuchBucket".into()), Some(404)));
+        }
+        assert!(
+            root.get_bucket_notification_configuration()
+                .bucket(BUCKET)
+                .send()
+                .await
+                .unwrap()
+                .event_bridge_configuration()
+                .is_some()
+        );
+        assert!(
+            root.get_bucket_logging()
+                .bucket(BUCKET)
+                .send()
+                .await
+                .unwrap()
+                .logging_enabled()
+                .is_some()
+        );
+
+        for (client, query) in [
+            (&notification_writer, "notification=&x-id=DeleteBucket"),
+            (&notification_writer, "notification"),
+            (&logging_writer, "logging=&x-id=DeleteBucket"),
+            (&logging_writer, "logging"),
+        ] {
+            let status = StatusCapture::default();
+            request(client, BUCKET, query)
+                .interceptor(status.clone())
+                .send()
+                .await
+                .expect("delete only the configuration");
+            assert_eq!(status.take(), Some(204), "{query}");
+            if query.starts_with("notification") {
+                assert!(
+                    root.get_bucket_logging()
+                        .bucket(BUCKET)
+                        .send()
+                        .await
+                        .unwrap()
+                        .logging_enabled()
+                        .is_some()
+                );
+            }
+        }
+        assert!(
+            root.get_bucket_notification_configuration()
+                .bucket(BUCKET)
+                .send()
+                .await
+                .unwrap()
+                .event_bridge_configuration()
+                .is_none()
+        );
+        assert!(
+            root.get_bucket_logging()
+                .bucket(BUCKET)
+                .send()
+                .await
+                .unwrap()
+                .logging_enabled()
+                .is_none()
+        );
+        root.head_bucket().bucket(BUCKET).send().await.expect("bucket remains");
+        root.head_object()
+            .bucket(BUCKET)
+            .key(KEY)
+            .send()
+            .await
+            .expect("object remains");
         server.shutdown().await;
     });
 }

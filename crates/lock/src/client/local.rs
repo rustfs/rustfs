@@ -1040,12 +1040,46 @@ impl LocalGuardEntry {
 }
 
 impl LocalClient {
+    fn log_local_timeout_with_holder(&self, request: &LockRequest, started: Instant) {
+        if request.suppress_contention_logs || request.acquire_timeout < Duration::from_secs(1) {
+            return;
+        }
+        let lock_manager = self.get_lock_manager();
+        let holder = crate::client::format_lock_holder_diagnostic(lock_manager.get_lock_info(&request.resource).as_ref());
+        tracing::warn!(
+            event = EVENT_NAMESPACE_LOCK_ACQUIRE,
+            component = LOG_COMPONENT_LOCK,
+            subsystem = LOG_SUBSYSTEM_NAMESPACE,
+            state = "local_timeout",
+            resource = %request.resource,
+            mode = ?request.lock_type,
+            owner = %request.owner,
+            timeout_ms = u64::try_from(request.acquire_timeout.as_millis()).unwrap_or(u64::MAX),
+            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            local_holder = %holder,
+            "Local lock voter timed out waiting for lock holder"
+        );
+    }
+
     async fn acquire_lock_until(
         &self,
         request: &LockRequest,
         acquire_deadline: Instant,
     ) -> std::result::Result<LocalGrant, LocalAcquireFailure> {
         let started = Instant::now();
+        let result = self.acquire_lock_until_inner(request, acquire_deadline, started).await;
+        if matches!(result, Err(LocalAcquireFailure::Timeout)) {
+            self.log_local_timeout_with_holder(request, started);
+        }
+        result
+    }
+
+    async fn acquire_lock_until_inner(
+        &self,
+        request: &LockRequest,
+        acquire_deadline: Instant,
+        started: Instant,
+    ) -> std::result::Result<LocalGrant, LocalAcquireFailure> {
         self.ensure_reaper();
         if request.lock_id.resource != request.resource {
             return Err(LocalAcquireFailure::InvalidResource);
@@ -1207,23 +1241,6 @@ impl LocalClient {
                         }
                         retried_after_reclaim = true;
                         continue;
-                    }
-                    if !request.suppress_contention_logs && request.acquire_timeout >= Duration::from_secs(1) {
-                        let holder =
-                            crate::client::format_lock_holder_diagnostic(lock_manager.get_lock_info(&request.resource).as_ref());
-                        tracing::warn!(
-                            event = EVENT_NAMESPACE_LOCK_ACQUIRE,
-                            component = LOG_COMPONENT_LOCK,
-                            subsystem = LOG_SUBSYSTEM_NAMESPACE,
-                            state = "local_timeout",
-                            resource = %request.resource,
-                            mode = ?request.lock_type,
-                            owner = %request.owner,
-                            timeout_ms = u64::try_from(request.acquire_timeout.as_millis()).unwrap_or(u64::MAX),
-                            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                            local_holder = %holder,
-                            "Local lock voter timed out waiting for lock holder"
-                        );
                     }
                     return Err(LocalAcquireFailure::Timeout);
                 }
@@ -4024,5 +4041,204 @@ mod tests {
             .with_acquire_timeout(Duration::from_millis(50));
         assert!(client.acquire_lock(&new_req).await.expect("new acquire").success);
         assert!(client.release(&new_req.lock_id).await.expect("release new"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn local_timeout_diagnostic_covers_contention_deadline_shard_lock_and_suppression() {
+        use std::fmt::Write as _;
+        use std::sync::Mutex as StdMutex;
+        use tracing::field::{Field, Visit};
+        use tracing::{Event, Metadata, Subscriber, span};
+
+        #[derive(Clone, Default)]
+        struct CaptureSubscriber {
+            records: Arc<StdMutex<Vec<String>>>,
+        }
+
+        struct FieldCollector(String);
+        impl Visit for FieldCollector {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                let _ = write!(self.0, "{}={:?} ", field.name(), value);
+            }
+        }
+
+        impl Subscriber for CaptureSubscriber {
+            fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &span::Attributes<'_>) -> span::Id {
+                span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &span::Id, _values: &span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut collector = FieldCollector(format!("level={:?} ", event.metadata().level()));
+                event.record(&mut collector);
+                self.records
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(collector.0);
+            }
+            fn enter(&self, _span: &span::Id) {}
+            fn exit(&self, _span: &span::Id) {}
+        }
+
+        let manager = Arc::new(GlobalLockManager::Enabled(Arc::new(crate::FastObjectLockManager::new())));
+        let client = LocalClient::with_manager_and_reaper_interval(manager, Duration::from_secs(600));
+        let key = crate::ObjectKey::new("diag-bucket", "local-timeout-key");
+
+        let holder_req = LockRequest::new(key.clone(), LockType::Exclusive, "active-holder-owner")
+            .with_acquire_timeout(Duration::from_secs(1))
+            .with_ttl(Duration::from_secs(300));
+        let holder_resp = client.acquire_lock(&holder_req).await.expect("acquire holder lock");
+        assert!(holder_resp.success);
+        let holder_lock_id = holder_resp.lock_info.expect("holder lock info").id;
+
+        // 1. Normal contention timeout behind an active holder (acquire_timeout >= 1s) must log local_timeout.
+        {
+            let subscriber = CaptureSubscriber::default();
+            let records = Arc::clone(&subscriber.records);
+            let waiter = LockRequest::new(key.clone(), LockType::Exclusive, "waiter-contention")
+                .with_acquire_timeout(Duration::from_secs(1))
+                .with_ttl(Duration::from_secs(30));
+            let resp = tracing::instrument::WithSubscriber::with_subscriber(client.acquire_lock(&waiter), subscriber)
+                .await
+                .expect("contention timeout response");
+            assert!(!resp.success, "contended waiter must time out");
+            let captured = records.lock().unwrap_or_else(std::sync::PoisonError::into_inner).join("\n");
+            assert!(
+                captured.contains("Local lock voter timed out waiting for lock holder"),
+                "expected local_timeout warning on normal contention timeout, got: {captured}"
+            );
+            assert!(
+                captured.contains("state=\"local_timeout\"") && captured.contains("active-holder-owner"),
+                "expected local_timeout state and active holder diagnostic, got: {captured}"
+            );
+        }
+
+        // 2. Expired-deadline exit (remaining.is_zero() / preflight deadline) must also log local_timeout.
+        {
+            let subscriber = CaptureSubscriber::default();
+            let records = Arc::clone(&subscriber.records);
+            let waiter = LockRequest::new(key.clone(), LockType::Exclusive, "waiter-expired-deadline")
+                .with_acquire_timeout(Duration::from_secs(2))
+                .with_ttl(Duration::from_secs(30));
+            let res = tracing::instrument::WithSubscriber::with_subscriber(
+                client.acquire_lock_until(&waiter, Instant::now()),
+                subscriber,
+            )
+            .await;
+            assert!(matches!(res, Err(LocalAcquireFailure::Timeout)));
+            let captured = records.lock().unwrap_or_else(std::sync::PoisonError::into_inner).join("\n");
+            assert!(
+                captured.contains("Local lock voter timed out waiting for lock holder")
+                    && captured.contains("active-holder-owner"),
+                "expected local_timeout warning on expired deadline exit, got: {captured}"
+            );
+        }
+
+        // 3. Preflight shard-lock deadline exit must emit local_timeout with holder diagnostic.
+        {
+            let subscriber = CaptureSubscriber::default();
+            let records = Arc::clone(&subscriber.records);
+            let waiter = LockRequest::new(key.clone(), LockType::Exclusive, "waiter-preflight-shard")
+                .with_acquire_timeout(Duration::from_secs(1))
+                .with_ttl(Duration::from_secs(30));
+            let shard_write_guard = client.get_shard(&waiter.lock_id).write().await;
+            let resp = tracing::instrument::WithSubscriber::with_subscriber(client.acquire_lock(&waiter), subscriber)
+                .await
+                .expect("preflight shard timeout response");
+            drop(shard_write_guard);
+            assert!(!resp.success, "preflight shard-lock timeout must fail");
+            let captured = records.lock().unwrap_or_else(std::sync::PoisonError::into_inner).join("\n");
+            assert!(
+                captured.contains("Local lock voter timed out waiting for lock holder")
+                    && captured.contains("active-holder-owner"),
+                "expected local_timeout warning on preflight shard-lock timeout, got: {captured}"
+            );
+        }
+
+        // 4. Registration shard-lock deadline exit (after physical guard acquisition) must log local_timeout
+        //    and drop its physical guard before logging so the resource is not leaked.
+        {
+            let reg_key = crate::ObjectKey::new("diag-bucket", "local-timeout-registration-shard");
+            let subscriber = CaptureSubscriber::default();
+            let records = Arc::clone(&subscriber.records);
+            let waiter = LockRequest::new(reg_key.clone(), LockType::Exclusive, "waiter-registration-shard")
+                .with_acquire_timeout(Duration::from_secs(1))
+                .with_ttl(Duration::from_secs(30));
+            // Holding a shard read guard allows preflight's shard.read() and backend acquire_lock_fast()
+            // to succeed, then deterministically blocks registration's shard.write() until deadline expiry.
+            let shard_read_guard = client.get_shard(&waiter.lock_id).read().await;
+            let resp = tracing::instrument::WithSubscriber::with_subscriber(client.acquire_lock(&waiter), subscriber)
+                .await
+                .expect("registration shard timeout response");
+            drop(shard_read_guard);
+            assert!(!resp.success, "registration shard-lock timeout must fail");
+            let captured = records.lock().unwrap_or_else(std::sync::PoisonError::into_inner).join("\n");
+            assert!(
+                captured.contains("Local lock voter timed out waiting for lock holder") && captured.contains("local_holder=none"),
+                "expected local_timeout warning with dropped guard on registration shard timeout, got: {captured}"
+            );
+
+            // Verify the dropped physical guard left the resource immediately acquirable.
+            let verify_req = LockRequest::new(reg_key, LockType::Exclusive, "post-reg-timeout-owner")
+                .with_acquire_timeout(Duration::from_millis(50))
+                .with_ttl(Duration::from_secs(30));
+            let verify_resp = client.acquire_lock(&verify_req).await.expect("re-acquire after reg timeout");
+            assert!(verify_resp.success, "physical guard must have been released on registration timeout");
+            assert!(client.release(&verify_req.lock_id).await.expect("release verify lock"));
+        }
+
+        // 5. suppress_contention_logs=true must suppress local_timeout on both contention and shard-lock paths.
+        {
+            let subscriber = CaptureSubscriber::default();
+            let records = Arc::clone(&subscriber.records);
+            let suppressed_contention = LockRequest::new(key.clone(), LockType::Exclusive, "waiter-suppressed")
+                .with_acquire_timeout(Duration::from_secs(1))
+                .with_ttl(Duration::from_secs(30))
+                .with_suppress_contention_logs(true);
+            let resp = tracing::instrument::WithSubscriber::with_subscriber(
+                client.acquire_lock(&suppressed_contention),
+                subscriber.clone(),
+            )
+            .await
+            .expect("suppressed contention timeout");
+            assert!(!resp.success);
+
+            let shard_write_guard = client.get_shard(&suppressed_contention.lock_id).write().await;
+            let shard_resp =
+                tracing::instrument::WithSubscriber::with_subscriber(client.acquire_lock(&suppressed_contention), subscriber)
+                    .await
+                    .expect("suppressed shard timeout");
+            drop(shard_write_guard);
+            assert!(!shard_resp.success);
+
+            let captured = records.lock().unwrap_or_else(std::sync::PoisonError::into_inner).join("\n");
+            assert!(
+                !captured.contains("Local lock voter timed out waiting for lock holder"),
+                "suppressed requests must not emit local_timeout warning, got: {captured}"
+            );
+        }
+
+        // 6. Short acquire_timeout (< 1s) must not emit local_timeout warning.
+        {
+            let subscriber = CaptureSubscriber::default();
+            let records = Arc::clone(&subscriber.records);
+            let short_waiter = LockRequest::new(key.clone(), LockType::Exclusive, "waiter-short-timeout")
+                .with_acquire_timeout(Duration::from_millis(500))
+                .with_ttl(Duration::from_secs(30));
+            let resp = tracing::instrument::WithSubscriber::with_subscriber(client.acquire_lock(&short_waiter), subscriber)
+                .await
+                .expect("short timeout response");
+            assert!(!resp.success);
+            let captured = records.lock().unwrap_or_else(std::sync::PoisonError::into_inner).join("\n");
+            assert!(
+                !captured.contains("Local lock voter timed out waiting for lock holder"),
+                "sub-second acquire_timeout must not emit local_timeout warning, got: {captured}"
+            );
+        }
+
+        assert!(client.release(&holder_lock_id).await.expect("release holder lock"));
     }
 }
