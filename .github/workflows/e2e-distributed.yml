@@ -6,7 +6,7 @@ permissions:
 jobs:
   retired-marker:
     if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-9991-retired-marker'
-    name: Retired marker recovery before the optimization review changes
+    name: Retired marker recovery with the error classification fix
     # Match the Linux ARC checkout and disk capacity used by the workspace archive builder.
     runs-on: sm-standard-4
     timeout-minutes: 60
@@ -18,10 +18,17 @@ jobs:
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
-          ref: cd0a09572a67fdc460b5cbc60ef0f2c06daf90b0
+          ref: ${{ github.sha }}
+          fetch-depth: 6
           persist-credentials: false
-      - name: Verify exact pre-review source
-        run: test "$(git rev-parse HEAD)" = cd0a09572a67fdc460b5cbc60ef0f2c06daf90b0
+      - name: Verify optimization source and repair scope
+        run: |
+          set -euo pipefail
+          base=db6b5e84f71772d0fd49ef171bc834fac7595d2b
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD~5)" = "$base"
+          expected=$(printf '%s\n' crates/ecstore/src/set_disk/ops/heal.rs crates/ecstore/src/store/object.rs)
+          test "$(git diff --name-only "$base" -- crates)" = "$expected"
       - uses: ./.github/actions/setup
         with:
           rust-version: stable
@@ -32,10 +39,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          filter='test(=store::object::tests::retired_marker_converges_after_bucket_recreation_on_sixteen_disks)'
+          filter='test(=store::object::tests::retired_marker_converges_after_bucket_recreation_on_sixteen_disks) | test(=set_disk::ops::delete_recovery::tests::unresolved_heal_error_distinguishes_legacy_ambiguity_from_transient_blocks)'
           results="$RUNNER_TEMP/retired-marker-results.tsv"
           cargo nextest list --locked --profile ci -p rustfs-ecstore --lib -E "$filter" > "$RUNNER_TEMP/retired-marker-selection.txt"
           grep -Fq retired_marker_converges_after_bucket_recreation_on_sixteen_disks "$RUNNER_TEMP/retired-marker-selection.txt"
+          grep -Fq unresolved_heal_error_distinguishes_legacy_ambiguity_from_transient_blocks "$RUNNER_TEMP/retired-marker-selection.txt"
           status=0
           for trial in 1 2 3; do
             rc=0

@@ -3162,6 +3162,33 @@ impl SetDisks {
         }
     }
 
+    async fn confirms_delete_marker_for_deferred_recovery(&self, bucket: &str, object: &str, version_id: &str) -> bool {
+        let Ok(version) = Uuid::parse_str(version_id) else {
+            return false;
+        };
+        if version.is_nil() {
+            return false;
+        }
+        let disks = self.get_disks_internal().await;
+        let Ok(read) = Self::read_metadata(&disks, "", bucket, object, version_id, false, false, false).await else {
+            return false;
+        };
+        let (metadata, errors, _) = read.into_legacy();
+        let mut readable = metadata
+            .iter()
+            .zip(errors)
+            .filter_map(|(info, error)| error.is_none().then_some(info));
+        let Some(first) = readable.next() else {
+            return false;
+        };
+        if !first.is_canonical_delete_marker() || first.version_id != Some(version) || first.delete_marker_incarnation().is_none()
+        {
+            return false;
+        }
+        let marker = rustfs_filemeta::MetaDeleteMarker::from(first.clone());
+        readable.all(|info| info.is_canonical_delete_marker() && rustfs_filemeta::MetaDeleteMarker::from(info.clone()) == marker)
+    }
+
     fn retired_marker_candidate(
         metadata: &[FileInfo],
         errors: &[Option<DiskError>],
@@ -4978,6 +5005,21 @@ impl SetDisks {
             }
             if let Some(error) = recovery.unresolved_heal_error(bucket, object) {
                 if !recovery.blocked_only_by_superseded_write_backups() {
+                    // A missing disk can block discovery before ordinary marker
+                    // inspection. Preserve the marker-specific retry result only
+                    // for matching readable metadata, without publishing absence.
+                    if matches!(error, Error::SlowDown)
+                        && recovery.discovered == 0
+                        && opts.remove
+                        && !opts.dry_run
+                        && proof.retirement.is_some()
+                        && self
+                            .confirms_delete_marker_for_deferred_recovery(bucket, object, version_id)
+                            .await
+                        && !locks_lost()
+                    {
+                        return Err(DiskError::retired_marker_deferred("delete recovery could not inspect every target").into());
+                    }
                     return Err(error);
                 }
                 superseded_write_backups = true;
