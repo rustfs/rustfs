@@ -3237,7 +3237,7 @@ impl RenameConvergence {
 }
 
 struct RenameDataObservations<'a> {
-    disks: &'a [Option<DiskStore>],
+    disks: &'a Arc<Vec<Option<DiskStore>>>,
     file_infos: &'a [FileInfo],
     disk_versions: &'a [Option<Vec<u8>>],
     errs: &'a [Option<DiskError>],
@@ -3251,7 +3251,7 @@ pub(in crate::set_disk) struct RenameDataCommit {
     pub(in crate::set_disk) online_disks: Vec<Option<DiskStore>>,
     /// An early ACK marks candidates that include the unresolved tail beyond
     /// the quorum snapshot. A fully joined fanout uses its online disks.
-    early_ack_capacity_disks: Option<Vec<Option<DiskStore>>>,
+    early_ack_capacity_disks: Option<Arc<Vec<Option<DiskStore>>>>,
     pub(in crate::set_disk) convergence: RenameConvergence,
     pub(in crate::set_disk) data_dir: Option<Uuid>,
     /// Empty without an old-data directory quorum. Otherwise indexed by disk slot.
@@ -4587,7 +4587,9 @@ fn put_rename_early_ack_enabled() -> bool {
 
 impl RenameDataCommit {
     pub(in crate::set_disk) fn capacity_disks(&self) -> &[Option<DiskStore>] {
-        self.early_ack_capacity_disks.as_deref().unwrap_or(&self.online_disks)
+        self.early_ack_capacity_disks
+            .as_deref()
+            .map_or(self.online_disks.as_slice(), Vec::as_slice)
     }
 
     /// Whether the quorum snapshot is final enough to admit heal immediately.
@@ -4987,7 +4989,7 @@ impl SetDisks {
         };
 
         Ok(RenameDataCommit {
-            early_ack_capacity_disks: Some(disks.to_vec()),
+            early_ack_capacity_disks: Some(Arc::clone(disks)),
             online_disks,
             convergence,
             data_dir,
@@ -14386,6 +14388,14 @@ mod tests {
             assert_eq!(commit.cleanup_disks.capacity(), 0, "a fresh quorum snapshot needs no cleanup table");
             assert!(commit.online_disks[0].is_none(), "the paused slot has no observed success yet");
             assert!(commit.capacity_disks()[0].is_some(), "capacity scope retains the unresolved candidate");
+            let snapshot = commit
+                .early_ack_capacity_disks
+                .as_ref()
+                .expect("early ACK retains capacity candidates");
+            assert!(
+                Arc::strong_count(snapshot) >= 2,
+                "the paused coordinator and receipt share the disk snapshot"
+            );
             assert!(
                 tracker.running() >= 1,
                 "the paused tail disk must continue in the background after early ACK"
