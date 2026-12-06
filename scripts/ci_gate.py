@@ -248,7 +248,7 @@ def expected_results(mode: str, event: str, ref: str, connect: bool = True, acti
     nightly = mode == "full" and event in ("schedule", "workflow_dispatch")
     expected.update({job: "success" if nightly else "skipped" for job in NIGHTLY_JOBS})
     expected["connect-feature-boundaries"] = "success" if nightly and connect else "skipped"
-    full = mode == "full" and (event in ("merge_group", "workflow_dispatch") or (event == "push" and ref == "refs/heads/main"))
+    full = mode == "full" and (event in ("merge_group", "schedule", "workflow_dispatch") or (event == "push" and ref == "refs/heads/main"))
     expected["e2e-full"] = "success" if full else "skipped"
     if event == "pull_request" and action == "closed":
         return {job: "skipped" for job in expected}
