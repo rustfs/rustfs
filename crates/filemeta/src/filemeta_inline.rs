@@ -15,6 +15,7 @@
 use crate::error::{Error, Result};
 use crate::filemeta::msgp_decode::{MAX_MSGP_ELEMENT_SIZE, prealloc_hint};
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 use std::collections::HashSet;
 use std::io::Cursor;
 use uuid::Uuid;
@@ -23,6 +24,7 @@ use uuid::Uuid;
 pub struct InlineData(Vec<u8>);
 
 const INLINE_DATA_VER: u8 = 1;
+type InlineEntries<'a> = SmallVec<[(&'a str, &'a [u8]); 4]>;
 
 impl InlineData {
     fn contains_key_by<F>(&self, mut should_remove: F) -> Result<bool>
@@ -64,14 +66,14 @@ impl InlineData {
         Ok(false)
     }
 
-    fn borrowed_entries(&self) -> Result<Vec<(&str, &[u8])>> {
+    fn borrowed_entries(&self) -> Result<InlineEntries<'_>> {
         let buf = self.after_version();
         if buf.is_empty() {
-            return Ok(Vec::new());
+            return Ok(SmallVec::new());
         }
         let mut cur = Cursor::new(buf);
         let count = usize::try_from(rmp::decode::read_map_len(&mut cur)?).map_err(Error::other)?;
-        let mut entries = Vec::with_capacity(prealloc_hint(count));
+        let mut entries = SmallVec::with_capacity(prealloc_hint(count));
         for _ in 0..count {
             let key_len = usize::try_from(rmp::decode::read_str_len(&mut cur)?).map_err(Error::other)?;
             if key_len > MAX_MSGP_ELEMENT_SIZE {
