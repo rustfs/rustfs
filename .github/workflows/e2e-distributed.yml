@@ -6,7 +6,7 @@ permissions:
   contents: read
 jobs:
   resync-restart:
-    if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-3440-current-release-runtime'
+    if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-3440-release-failure-trace'
     name: Replica replay on current release runtime
     # Match the replication lane's native Linux build and dual-server capacity.
     runs-on: sm-standard-4
@@ -27,7 +27,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = dbea26d2aea20d58e7f46ac1587302eef2c12a46
+          test "$(git rev-parse HEAD^)" = d1a98ce09ccb4d1710f49730eadadce3362be1e0
       - name: Setup Rust environment
         uses: ./.github/actions/setup
         with:
@@ -44,6 +44,8 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/replay-results"
           status=0
+          raw_failure="$(mktemp "$RUNNER_TEMP/replay-failure-XXXXXX")"
+          trap 'rm -f "$raw_failure"' EXIT
           for mode in plain encrypted; do
             test=matrix_mint_own_version_ids_redrive_does_not_duplicate
             if [[ "$mode" == encrypted ]]; then
@@ -54,7 +56,38 @@ jobs:
             python3 scripts/e2e_binary.py run -- cargo nextest run --locked \
               --profile e2e-repl-nightly -p e2e_test \
               -E "test(=replication_target_matrix_test::$test)" \
-              --no-tests fail --retries 0 --success-output never --failure-output never || rc=$?
+              --no-tests fail --retries 0 --success-output never --failure-output final > "$raw_failure" 2>&1 || rc=$?
+            python3 - "$raw_failure" "$RUNNER_TEMP/replay-results/$mode-summary.json" "$rc" <<'PYREPORT'
+          import json
+          from pathlib import Path
+          import re
+          import sys
+
+          source, destination, status = sys.argv[1:]
+          content = Path(source).read_text(errors="replace")
+          labels = {
+              "uncommitted_write_did_not_replicate": "replication after a target PUT disconnected before commit",
+              "target_reused_uncommitted_version": "the uncommitted PUT must be retried as a distinct version",
+              "target_never_dropped_the_pending_write": "the target must disconnect the first write before committing it",
+              "unrelated_target_version_removed": "purge of only the replicated target version",
+              "lost_response_replay_did_not_complete": "heal re-drive did not converge to COMPLETED",
+              "lost_response_replay_minted_another_version": "expected one live target version",
+              "resync_did_not_complete": "existing-object resync did not complete",
+              "target_etag_did_not_differ": "must differ from the source fingerprint",
+              "no_test_selected": "no tests to run",
+              "compile_failure": "could not compile",
+          }
+          result = {
+              "exit": int(status),
+              "checks": [label for label, text in labels.items() if text in content],
+              "fixture_lines": sorted({int(n) for n in re.findall(r"replication_target_matrix_test\.rs:(\d+):\d+", content)}),
+              "service_codes": [code for code in ("AccessDenied", "BadDigest", "InternalError", "InvalidRequest",
+                                                   "NoSuchBucket", "NoSuchKey", "ServiceUnavailable", "Unimplemented")
+                                if re.search(r'code: Some\("' + code + r'"\)', content)],
+          }
+          Path(destination).write_text(json.dumps(result, indent=2) + "\n")
+          print(json.dumps(result))
+          PYREPORT
             printf '%s\n' "$rc" > "$RUNNER_TEMP/replay-results/$mode-exit.txt"
             if [[ "$rc" != 0 ]]; then status=1; fi
           done
