@@ -374,6 +374,7 @@ fn set_probe_topology_once(topology_fingerprint: String) -> std::result::Result<
         return Err(topology_fingerprint);
     }
     REMOTE_VERSION_STATE_PROBE_TOPOLOGY.store(Some(Arc::new(topology_fingerprint)));
+    crate::cluster::rpc::client::clear_all_peer_fleet_capabilities();
     Ok(())
 }
 
@@ -387,6 +388,7 @@ pub fn replace_remote_version_state_probe_topology(topology_fingerprint: String)
         state.topology_conflict = false;
         revoke_fleet_capability_proof_state(&mut state);
     }
+    crate::cluster::rpc::client::clear_all_peer_fleet_capabilities();
     NOTIFICATION_SYS_PUBLISHED.notify_one();
 }
 /// Signalled once `GLOBAL_NOTIFICATION_SYS` is published so the fleet probe can
@@ -468,9 +470,19 @@ fn revoke_fleet_capability_proof(slot: &std::sync::RwLock<FleetCapabilityProofSt
 }
 
 fn mark_fleet_capability_topology_conflict(slot: &std::sync::RwLock<FleetCapabilityProofState>) {
-    let mut state = slot.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-    state.topology_conflict = true;
-    revoke_fleet_capability_proof_state(&mut state);
+    {
+        let mut state = slot.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.topology_conflict = true;
+        revoke_fleet_capability_proof_state(&mut state);
+    }
+    // Clear cached peer fleet capability observations outside the proof-slot RwLock to preserve
+    // lock ordering, scoping invalidation to global slots so isolated unit-test slots stay pure.
+    if all_fleet_capability_proof_slots()
+        .iter()
+        .any(|global| std::ptr::eq(*global, slot))
+    {
+        crate::cluster::rpc::client::clear_all_peer_fleet_capabilities();
+    }
 }
 
 fn publish_fleet_capability_proof_ok_state(

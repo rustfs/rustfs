@@ -20,6 +20,8 @@ mod core;
 #[cfg(feature = "core")]
 mod filemeta_version_history;
 #[cfg(feature = "core")]
+mod fleet_capability_protocol;
+#[cfg(feature = "core")]
 mod lifecycle_version_selection;
 #[cfg(feature = "s3-select")]
 mod s3_select;
@@ -35,6 +37,8 @@ pub use core::{
 };
 #[cfg(feature = "core")]
 pub use filemeta_version_history::fuzz_filemeta_version_history;
+#[cfg(feature = "core")]
+pub use fleet_capability_protocol::fuzz_fleet_capability_protocol;
 #[cfg(feature = "core")]
 pub use lifecycle_version_selection::fuzz_lifecycle_version_selection;
 #[cfg(feature = "s3-select")]

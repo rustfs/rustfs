@@ -24,6 +24,7 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Metadata object path stored under `.rustfs.sys/` (`RUSTFS_META_BUCKET`).
@@ -340,6 +341,8 @@ pub enum FleetCapabilityError {
         min_reader_floor_bits: CapabilityBits,
         required_reader_floor_bits: CapabilityBits,
     },
+    #[error("cluster capability manifest history length {actual} does not match generation {expected}")]
+    InvalidHistoryLength { expected: u64, actual: usize },
     #[error("cluster capability manifest history entry generation {entry_generation} is outside 1..={manifest_generation}")]
     InvalidHistoryGeneration {
         entry_generation: u64,
@@ -349,6 +352,37 @@ pub enum FleetCapabilityError {
     InvalidHistoryAddedBits { bits: CapabilityBits },
     #[error("cluster capability manifest history entry topology_fingerprint must not be empty")]
     EmptyHistoryTopologyFingerprint,
+    #[error("cluster capability manifest history bootstrap entry violates bootstrap_origin provenance")]
+    InvalidHistoryBootstrapEntry,
+    #[error(
+        "cluster capability manifest history generation {entry_generation} added persistent format bits {historical_format_bits} missing from ever_activated_format_bits {ever_activated_format_bits}"
+    )]
+    HistoricalFormatBitsNotRecorded {
+        entry_generation: u64,
+        historical_format_bits: CapabilityBits,
+        ever_activated_format_bits: CapabilityBits,
+    },
+    #[error(
+        "cluster capability manifest ever_activated_format_bits {ever_activated_format_bits} contains persistent format bits absent from history {historical_format_bits}"
+    )]
+    EverActivatedFormatBitsNotInHistory {
+        ever_activated_format_bits: CapabilityBits,
+        historical_format_bits: CapabilityBits,
+    },
+    #[error(
+        "cluster capability manifest activated_bits {activated_bits} contains bits absent from history {historical_added_bits}"
+    )]
+    ActivatedBitsNotInHistory {
+        activated_bits: CapabilityBits,
+        historical_added_bits: CapabilityBits,
+    },
+    #[error(
+        "cluster capability manifest latest history entry added_bits {latest_added_bits} are not active in activated_bits {activated_bits}"
+    )]
+    LatestHistoryAddedBitsNotActive {
+        latest_added_bits: CapabilityBits,
+        activated_bits: CapabilityBits,
+    },
     #[error("cluster capability manifest transition cluster_id mismatch")]
     ClusterIdMismatch,
     #[error("cluster capability manifest transition bootstrap_origin changed from {expected:?} to {actual:?}")]
@@ -362,8 +396,20 @@ pub enum FleetCapabilityError {
     GenerationOverflow,
     #[error("cluster capability manifest transition regressed ever_activated_format_bits from {previous} to {next}")]
     EverActivatedFormatBitsRegressed { previous: CapabilityBits, next: CapabilityBits },
+    #[error("cluster capability manifest transition ever_activated_format_bits mismatch: expected {expected}, found {actual}")]
+    EverActivatedFormatBitsMismatch {
+        expected: CapabilityBits,
+        actual: CapabilityBits,
+    },
     #[error("cluster capability manifest transition regressed min_reader_floor_bits from {previous} to {next}")]
     MinReaderFloorRegressed { previous: CapabilityBits, next: CapabilityBits },
+    #[error("cluster capability manifest transition did not preserve previous history entries unchanged")]
+    HistoryNotPreserved,
+    #[error("cluster capability manifest transition history added_bits mismatch: expected {expected}, found {actual}")]
+    HistoryAddedBitsMismatch {
+        expected: CapabilityBits,
+        actual: CapabilityBits,
+    },
     #[error(
         "local binary supported reader bits {local_reader_bits} do not satisfy cluster min_reader_floor_bits {min_reader_floor_bits}"
     )]
@@ -371,6 +417,8 @@ pub enum FleetCapabilityError {
         local_reader_bits: CapabilityBits,
         min_reader_floor_bits: CapabilityBits,
     },
+    #[error("runtime capability reload rejected stale manifest generation {manifest} below current generation {current}")]
+    StaleRuntimeManifestGeneration { current: u64, manifest: u64 },
     #[error("invalid tri-state capability override value")]
     InvalidTriStateOverride,
 }
@@ -513,8 +561,19 @@ impl ClusterCapabilityManifest {
                 required_reader_floor_bits: required_floor,
             });
         }
-        for entry in &self.history {
-            if entry.generation == 0 || entry.generation > self.generation {
+        if u64::try_from(self.history.len()).ok() != Some(self.generation) {
+            return Err(FleetCapabilityError::InvalidHistoryLength {
+                expected: self.generation,
+                actual: self.history.len(),
+            });
+        }
+        let mut historical_added_bits = CapabilityBits::EMPTY;
+        for (idx, entry) in self.history.iter().enumerate() {
+            let expected_entry_gen = u64::try_from(idx)
+                .ok()
+                .and_then(|n| n.checked_add(1))
+                .ok_or(FleetCapabilityError::GenerationOverflow)?;
+            if entry.generation != expected_entry_gen {
                 return Err(FleetCapabilityError::InvalidHistoryGeneration {
                     entry_generation: entry.generation,
                     manifest_generation: self.generation,
@@ -526,6 +585,54 @@ impl ClusterCapabilityManifest {
             if entry.topology_fingerprint.trim().is_empty() {
                 return Err(FleetCapabilityError::EmptyHistoryTopologyFingerprint);
             }
+            if idx == 0 {
+                match self.bootstrap_origin {
+                    BootstrapOrigin::Fresh => {
+                        if entry.trigger != CapabilityActivationTrigger::FreshBootstrap
+                            || entry.added_bits != CapabilityBits::FRESH_DEFAULT_ACTIVATED_MASK
+                        {
+                            return Err(FleetCapabilityError::InvalidHistoryBootstrapEntry);
+                        }
+                    }
+                    BootstrapOrigin::Upgraded => {
+                        if entry.trigger == CapabilityActivationTrigger::FreshBootstrap {
+                            return Err(FleetCapabilityError::InvalidHistoryBootstrapEntry);
+                        }
+                    }
+                }
+            } else if entry.trigger == CapabilityActivationTrigger::FreshBootstrap {
+                return Err(FleetCapabilityError::InvalidHistoryBootstrapEntry);
+            }
+            let entry_format_bits = entry.added_bits.intersection(CapabilityBits::PERSISTENT_FORMAT_WRITE_MASK);
+            if !self.ever_activated_format_bits.contains(entry_format_bits) {
+                return Err(FleetCapabilityError::HistoricalFormatBitsNotRecorded {
+                    entry_generation: entry.generation,
+                    historical_format_bits: entry_format_bits,
+                    ever_activated_format_bits: self.ever_activated_format_bits,
+                });
+            }
+            historical_added_bits |= entry.added_bits;
+        }
+        let historical_format_bits = historical_added_bits.intersection(CapabilityBits::PERSISTENT_FORMAT_WRITE_MASK);
+        if !historical_format_bits.contains(self.ever_activated_format_bits) {
+            return Err(FleetCapabilityError::EverActivatedFormatBitsNotInHistory {
+                ever_activated_format_bits: self.ever_activated_format_bits,
+                historical_format_bits,
+            });
+        }
+        if !self.activated_bits.is_subset_of(historical_added_bits) {
+            return Err(FleetCapabilityError::ActivatedBitsNotInHistory {
+                activated_bits: self.activated_bits,
+                historical_added_bits,
+            });
+        }
+        if let Some(last) = self.history.last()
+            && !self.activated_bits.contains(last.added_bits)
+        {
+            return Err(FleetCapabilityError::LatestHistoryAddedBitsNotActive {
+                latest_added_bits: last.added_bits,
+                activated_bits: self.activated_bits,
+            });
         }
         Ok(())
     }
@@ -538,6 +645,8 @@ impl ClusterCapabilityManifest {
     /// - Matching `cluster_id` and immutable `bootstrap_origin`.
     /// - Strict sequential generation increment (`next.generation == prev.generation + 1`).
     /// - Monotonic `ever_activated_format_bits` and `min_reader_floor_bits`.
+    /// - Immutable preservation of `prev.history` plus a single appended entry matching
+    ///   `next.generation` and `next.activated_bits.difference(prev.activated_bits)`.
     ///
     /// # Errors
     ///
@@ -575,6 +684,40 @@ impl ClusterCapabilityManifest {
             return Err(FleetCapabilityError::MinReaderFloorRegressed {
                 previous: prev.min_reader_floor_bits,
                 next: next.min_reader_floor_bits,
+            });
+        }
+        let expected_ever_format = prev
+            .ever_activated_format_bits
+            .union(next.activated_bits.intersection(CapabilityBits::PERSISTENT_FORMAT_WRITE_MASK));
+        if next.ever_activated_format_bits != expected_ever_format {
+            return Err(FleetCapabilityError::EverActivatedFormatBitsMismatch {
+                expected: expected_ever_format,
+                actual: next.ever_activated_format_bits,
+            });
+        }
+        let Some((new_entry, prefix)) = next.history.split_last() else {
+            return Err(FleetCapabilityError::InvalidHistoryLength {
+                expected: next.generation,
+                actual: next.history.len(),
+            });
+        };
+        if prefix != prev.history.as_slice() {
+            return Err(FleetCapabilityError::HistoryNotPreserved);
+        }
+        if new_entry.generation != next.generation {
+            return Err(FleetCapabilityError::InvalidHistoryGeneration {
+                entry_generation: new_entry.generation,
+                manifest_generation: next.generation,
+            });
+        }
+        if new_entry.trigger == CapabilityActivationTrigger::FreshBootstrap {
+            return Err(FleetCapabilityError::InvalidHistoryBootstrapEntry);
+        }
+        let expected_added_bits = next.activated_bits.difference(prev.activated_bits);
+        if new_entry.added_bits != expected_added_bits {
+            return Err(FleetCapabilityError::HistoryAddedBitsMismatch {
+                expected: expected_added_bits,
+                actual: new_entry.added_bits,
             });
         }
         Ok(())
@@ -684,11 +827,13 @@ pub const fn resolve_effective(override_state: TriStateOverride, runtime_bit: bo
 ///
 /// Hot-path readers execute a single `AtomicU64::load(Ordering::Acquire)` with zero locking.
 /// `activated_bits` is the sole authoritative hot-path snapshot; `generation` is an
-/// observational monotonic publication counter updated alongside manifest reloads.
+/// observational monotonic publication counter updated under a writer-only mutex alongside
+/// manifest reloads.
 #[derive(Debug)]
 pub struct FleetCapabilityRuntime {
     activated_bits: AtomicU64,
     generation: AtomicU64,
+    reload_lock: Mutex<()>,
 }
 
 impl Default for FleetCapabilityRuntime {
@@ -710,6 +855,7 @@ impl FleetCapabilityRuntime {
         Self {
             activated_bits: AtomicU64::new(bits.bits()),
             generation: AtomicU64::new(0),
+            reload_lock: Mutex::new(()),
         }
     }
 
@@ -738,10 +884,15 @@ impl FleetCapabilityRuntime {
     /// Validate `manifest`, verify this binary satisfies `manifest.min_reader_floor_bits`,
     /// atomically publish `manifest.activated_bits`, and return the previous active bitmask.
     ///
+    /// Concurrent manifest reloads are serialized via a writer-only mutex and reject any
+    /// manifest whose generation is older than the last published generation without blocking
+    /// lock-free hot-path readers.
+    ///
     /// # Errors
     ///
     /// Returns a [`FleetCapabilityError`] without mutating the runtime snapshot if the manifest
-    /// is invalid or requires reader capabilities unsupported by this binary.
+    /// is invalid, requires reader capabilities unsupported by this binary, or has a generation
+    /// lower than the currently published runtime generation.
     pub fn reload_from_manifest(&self, manifest: &ClusterCapabilityManifest) -> Result<CapabilityBits, FleetCapabilityError> {
         manifest.validate()?;
         let local_reader_bits = Self::local_supported_reader_bits();
@@ -751,8 +902,17 @@ impl FleetCapabilityRuntime {
                 min_reader_floor_bits: manifest.min_reader_floor_bits,
             });
         }
+        let _guard = self.reload_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current_generation = self.generation.load(Ordering::Acquire);
+        if manifest.generation < current_generation {
+            return Err(FleetCapabilityError::StaleRuntimeManifestGeneration {
+                current: current_generation,
+                manifest: manifest.generation,
+            });
+        }
+        let previous = self.reload(manifest.activated_bits);
         self.generation.store(manifest.generation, Ordering::Release);
-        Ok(self.reload(manifest.activated_bits))
+        Ok(previous)
     }
 
     /// Return the observational manifest generation last published via [`Self::reload_from_manifest`].
@@ -975,6 +1135,126 @@ mod tests {
             zero_gen.validate(),
             Err(FleetCapabilityError::InvalidGeneration { generation: 0 })
         ));
+
+        // Copilot #discussion_r4812502933: clearing activated/ever/floor on a fresh manifest
+        // whose bootstrap history records persistent formats must fail closed.
+        let mut cleared_fresh = sample_fresh_manifest();
+        cleared_fresh.activated_bits = CapabilityBits::EMPTY;
+        cleared_fresh.ever_activated_format_bits = CapabilityBits::EMPTY;
+        cleared_fresh.min_reader_floor_bits = CapabilityBits::EMPTY;
+        assert!(matches!(
+            cleared_fresh.validate(),
+            Err(FleetCapabilityError::HistoricalFormatBitsNotRecorded { entry_generation: 1, .. })
+        ));
+        let cleared_fresh_bytes = serde_json::to_vec(&cleared_fresh).expect("serialize cleared fresh fixture");
+        assert!(matches!(
+            ClusterCapabilityManifest::from_json_bytes(&cleared_fresh_bytes),
+            Err(FleetCapabilityError::HistoricalFormatBitsNotRecorded { .. })
+        ));
+
+        // Empty history for generation >= 1 fails closed.
+        let mut empty_history = sample_fresh_manifest();
+        empty_history.history.clear();
+        assert!(matches!(
+            empty_history.validate(),
+            Err(FleetCapabilityError::InvalidHistoryLength { expected: 1, actual: 0 })
+        ));
+
+        // Duplicate / out-of-order / gapped history generations fail closed.
+        let mut duplicate_history_gen = sample_fresh_manifest();
+        duplicate_history_gen.generation = 2;
+        duplicate_history_gen.history.push(CapabilityHistoryEntry {
+            generation: 1,
+            trigger: CapabilityActivationTrigger::KillSwitch,
+            added_bits: CapabilityBits::EMPTY,
+            topology_fingerprint: "topo-sha256-v1".to_string(),
+            timestamp_unix: 1_764_920_100,
+        });
+        assert!(matches!(
+            duplicate_history_gen.validate(),
+            Err(FleetCapabilityError::InvalidHistoryGeneration {
+                entry_generation: 1,
+                manifest_generation: 2,
+            })
+        ));
+
+        // Bootstrap provenance: Fresh requires FreshBootstrap + FRESH_DEFAULT_ACTIVATED_MASK at gen 1,
+        // and FreshBootstrap is forbidden on generation > 1 or Upgraded clusters.
+        let mut bad_fresh_trigger = sample_fresh_manifest();
+        bad_fresh_trigger.history[0].trigger = CapabilityActivationTrigger::FleetConverged;
+        assert!(matches!(
+            bad_fresh_trigger.validate(),
+            Err(FleetCapabilityError::InvalidHistoryBootstrapEntry)
+        ));
+
+        let mut bad_fresh_gen2 = sample_fresh_manifest();
+        bad_fresh_gen2.generation = 2;
+        bad_fresh_gen2.history.push(CapabilityHistoryEntry {
+            generation: 2,
+            trigger: CapabilityActivationTrigger::FreshBootstrap,
+            added_bits: CapabilityBits::EMPTY,
+            topology_fingerprint: "topo-sha256-v1".to_string(),
+            timestamp_unix: 1_764_920_200,
+        });
+        assert!(matches!(
+            bad_fresh_gen2.validate(),
+            Err(FleetCapabilityError::InvalidHistoryBootstrapEntry)
+        ));
+
+        let mut upgraded_with_fresh_trigger = sample_fresh_manifest();
+        upgraded_with_fresh_trigger.bootstrap_origin = BootstrapOrigin::Upgraded;
+        assert!(matches!(
+            upgraded_with_fresh_trigger.validate(),
+            Err(FleetCapabilityError::InvalidHistoryBootstrapEntry)
+        ));
+
+        // Phantom ever_activated_format_bits absent from history fails closed.
+        let phantom_ever = ClusterCapabilityManifest {
+            schema_version: CLUSTER_CAPABILITIES_SCHEMA_VERSION,
+            cluster_id: "cluster-phantom".to_string(),
+            generation: 1,
+            bootstrap_origin: BootstrapOrigin::Upgraded,
+            activated_bits: CapabilityBits::EMPTY,
+            ever_activated_format_bits: CapabilityBits::SHARD_INTEGRITY_WRITE_V1,
+            min_reader_floor_bits: CapabilityBits::SHARD_INTEGRITY_READ_REPAIR_V1,
+            converged_topology_fingerprint: "topo-a".to_string(),
+            activated_at_unix: 1_764_920_000,
+            history: vec![CapabilityHistoryEntry {
+                generation: 1,
+                trigger: CapabilityActivationTrigger::ManualEnv,
+                added_bits: CapabilityBits::EMPTY,
+                topology_fingerprint: "topo-a".to_string(),
+                timestamp_unix: 1_764_920_000,
+            }],
+        };
+        assert!(matches!(
+            phantom_ever.validate(),
+            Err(FleetCapabilityError::EverActivatedFormatBitsNotInHistory { .. })
+        ));
+
+        // Activated bit absent from history fails closed.
+        let unrecorded_active = ClusterCapabilityManifest {
+            schema_version: CLUSTER_CAPABILITIES_SCHEMA_VERSION,
+            cluster_id: "cluster-unrecorded-active".to_string(),
+            generation: 1,
+            bootstrap_origin: BootstrapOrigin::Upgraded,
+            activated_bits: CapabilityBits::RPC_BODY_DIGEST_STRICT_V1,
+            ever_activated_format_bits: CapabilityBits::EMPTY,
+            min_reader_floor_bits: CapabilityBits::EMPTY,
+            converged_topology_fingerprint: "topo-a".to_string(),
+            activated_at_unix: 1_764_920_000,
+            history: vec![CapabilityHistoryEntry {
+                generation: 1,
+                trigger: CapabilityActivationTrigger::ManualEnv,
+                added_bits: CapabilityBits::EMPTY,
+                topology_fingerprint: "topo-a".to_string(),
+                timestamp_unix: 1_764_920_000,
+            }],
+        };
+        assert!(matches!(
+            unrecorded_active.validate(),
+            Err(FleetCapabilityError::ActivatedBitsNotInHistory { .. })
+        ));
     }
 
     #[test]
@@ -1025,6 +1305,13 @@ mod tests {
         // Out-of-order CAS generation (skip or replay) rejected.
         let mut skipped_gen = gen2_valid.clone();
         skipped_gen.generation = 3;
+        skipped_gen.history.push(CapabilityHistoryEntry {
+            generation: 3,
+            trigger: CapabilityActivationTrigger::FleetConverged,
+            added_bits: CapabilityBits::EMPTY,
+            topology_fingerprint: "topo-a".to_string(),
+            timestamp_unix: 1_764_921_000,
+        });
         assert!(matches!(
             ClusterCapabilityManifest::validate_transition(&gen1, &skipped_gen),
             Err(FleetCapabilityError::GenerationTransitionMismatch { expected: 2, actual: 3 })
@@ -1042,9 +1329,17 @@ mod tests {
             Err(FleetCapabilityError::ClusterIdMismatch)
         ));
 
-        // Changing bootstrap_origin rejected.
-        let mut wrong_origin = gen2_valid.clone();
-        wrong_origin.bootstrap_origin = BootstrapOrigin::Fresh;
+        // Changing bootstrap_origin rejected (using a standalone-valid Fresh gen-2 manifest).
+        let mut wrong_origin = sample_fresh_manifest();
+        wrong_origin.cluster_id = gen1.cluster_id.clone();
+        wrong_origin.generation = 2;
+        wrong_origin.history.push(CapabilityHistoryEntry {
+            generation: 2,
+            trigger: CapabilityActivationTrigger::FleetConverged,
+            added_bits: CapabilityBits::EMPTY,
+            topology_fingerprint: "topo-sha256-v1".to_string(),
+            timestamp_unix: 1_764_920_900,
+        });
         assert!(matches!(
             ClusterCapabilityManifest::validate_transition(&gen1, &wrong_origin),
             Err(FleetCapabilityError::BootstrapOriginMismatch {
@@ -1053,25 +1348,157 @@ mod tests {
             })
         ));
 
-        // Clearing ever_activated_format_bits rejected even if activated_bits is cleared.
-        let mut regressed_format = gen2_valid.clone();
-        regressed_format.activated_bits = CapabilityBits::EMPTY;
-        regressed_format.ever_activated_format_bits = CapabilityBits::EMPTY;
-        regressed_format.min_reader_floor_bits = CapabilityBits::EMPTY;
+        // Clearing ever_activated_format_bits without rewriting history fails standalone validate().
+        let mut regressed_format_unrewritten = gen2_valid.clone();
+        regressed_format_unrewritten.activated_bits = CapabilityBits::EMPTY;
+        regressed_format_unrewritten.ever_activated_format_bits = CapabilityBits::EMPTY;
+        regressed_format_unrewritten.min_reader_floor_bits = CapabilityBits::EMPTY;
+        assert!(matches!(
+            ClusterCapabilityManifest::validate_transition(&gen1, &regressed_format_unrewritten),
+            Err(FleetCapabilityError::HistoricalFormatBitsNotRecorded { .. })
+        ));
+
+        // Even with a standalone-valid rewritten empty history, clearing ever_activated_format_bits
+        // is rejected by validate_transition().
+        let regressed_format = ClusterCapabilityManifest {
+            schema_version: CLUSTER_CAPABILITIES_SCHEMA_VERSION,
+            cluster_id: gen1.cluster_id.clone(),
+            generation: 2,
+            bootstrap_origin: BootstrapOrigin::Upgraded,
+            activated_bits: CapabilityBits::EMPTY,
+            ever_activated_format_bits: CapabilityBits::EMPTY,
+            min_reader_floor_bits: CapabilityBits::EMPTY,
+            converged_topology_fingerprint: "topo-a".to_string(),
+            activated_at_unix: 1_764_920_900,
+            history: vec![
+                CapabilityHistoryEntry {
+                    generation: 1,
+                    trigger: CapabilityActivationTrigger::ManualEnv,
+                    added_bits: CapabilityBits::EMPTY,
+                    topology_fingerprint: "topo-a".to_string(),
+                    timestamp_unix: 1_764_920_000,
+                },
+                CapabilityHistoryEntry {
+                    generation: 2,
+                    trigger: CapabilityActivationTrigger::KillSwitch,
+                    added_bits: CapabilityBits::EMPTY,
+                    topology_fingerprint: "topo-a".to_string(),
+                    timestamp_unix: 1_764_920_900,
+                },
+            ],
+        };
         assert!(matches!(
             ClusterCapabilityManifest::validate_transition(&gen1, &regressed_format),
             Err(FleetCapabilityError::EverActivatedFormatBitsRegressed { .. })
         ));
 
-        // Regressing min_reader_floor_bits rejected even when ever_activated_format_bits stays constant.
+        // Regressing min_reader_floor_bits rejected even when ever_activated_format_bits & history stay intact.
         let mut gen1_extra_floor = gen1.clone();
         gen1_extra_floor.min_reader_floor_bits |= CapabilityBits::RPC_BODY_DIGEST_SIGN_V1;
         let mut regressed_floor = gen1.clone();
         regressed_floor.generation = 2;
+        regressed_floor.history.push(CapabilityHistoryEntry {
+            generation: 2,
+            trigger: CapabilityActivationTrigger::FleetConverged,
+            added_bits: CapabilityBits::EMPTY,
+            topology_fingerprint: "topo-a".to_string(),
+            timestamp_unix: 1_764_920_900,
+        });
         assert!(matches!(
             ClusterCapabilityManifest::validate_transition(&gen1_extra_floor, &regressed_floor),
             Err(FleetCapabilityError::MinReaderFloorRegressed { .. })
         ));
+
+        // Copilot #discussion_r4812502980: deleted, truncated, rewritten, missing, or inconsistent
+        // history entries across transitions must be rejected.
+        let mut cleared_history = gen2_valid.clone();
+        cleared_history.history.clear();
+        assert!(matches!(
+            ClusterCapabilityManifest::validate_transition(&gen1, &cleared_history),
+            Err(FleetCapabilityError::InvalidHistoryLength { expected: 2, actual: 0 })
+        ));
+
+        let mut missing_new_entry = gen2_valid.clone();
+        missing_new_entry.history.pop();
+        assert!(matches!(
+            ClusterCapabilityManifest::validate_transition(&gen1, &missing_new_entry),
+            Err(FleetCapabilityError::InvalidHistoryLength { expected: 2, actual: 1 })
+        ));
+
+        let mut rewritten_prior_entry = gen2_valid.clone();
+        rewritten_prior_entry.history[0].topology_fingerprint = "tampered-topo".to_string();
+        assert!(matches!(
+            ClusterCapabilityManifest::validate_transition(&gen1, &rewritten_prior_entry),
+            Err(FleetCapabilityError::HistoryNotPreserved)
+        ));
+
+        let mut inconsistent_added_bits_extra = gen2_valid.clone();
+        inconsistent_added_bits_extra.history[1].added_bits =
+            CapabilityBits::SHARD_INTEGRITY_WRITE_V1 | CapabilityBits::MULTIPART_SEGMENT_NONCE_WRITE_V1;
+        assert!(matches!(
+            ClusterCapabilityManifest::validate_transition(&gen1, &inconsistent_added_bits_extra),
+            Err(FleetCapabilityError::HistoryAddedBitsMismatch {
+                expected,
+                actual,
+            }) if expected == CapabilityBits::MULTIPART_SEGMENT_NONCE_WRITE_V1
+                && actual == (CapabilityBits::SHARD_INTEGRITY_WRITE_V1 | CapabilityBits::MULTIPART_SEGMENT_NONCE_WRITE_V1)
+        ));
+
+        let mut inconsistent_added_bits_empty = gen1.clone();
+        inconsistent_added_bits_empty.generation = 2;
+        inconsistent_added_bits_empty.activated_bits |= CapabilityBits::POLICY_BUCKET_CONFIG_PARSE_STRICT;
+        inconsistent_added_bits_empty.history.push(CapabilityHistoryEntry {
+            generation: 2,
+            trigger: CapabilityActivationTrigger::ManualEnv,
+            added_bits: CapabilityBits::EMPTY,
+            topology_fingerprint: "topo-a".to_string(),
+            timestamp_unix: 1_764_920_900,
+        });
+        assert!(matches!(
+            ClusterCapabilityManifest::validate_transition(&gen1, &inconsistent_added_bits_empty),
+            Err(FleetCapabilityError::ActivatedBitsNotInHistory { .. })
+        ));
+
+        // Valid A4 reactivation (gen2 -> gen3) and kill-switch deactivation (gen3 -> gen4).
+        let gen3_reactivate_a4 = ClusterCapabilityManifest {
+            generation: 3,
+            activated_bits: gen2_valid.activated_bits | CapabilityBits::RPC_BODY_DIGEST_STRICT_V1,
+            activated_at_unix: 1_764_921_200,
+            history: {
+                let mut h = gen2_valid.history.clone();
+                h.push(CapabilityHistoryEntry {
+                    generation: 3,
+                    trigger: CapabilityActivationTrigger::FleetConverged,
+                    added_bits: CapabilityBits::RPC_BODY_DIGEST_STRICT_V1,
+                    topology_fingerprint: "topo-a".to_string(),
+                    timestamp_unix: 1_764_921_200,
+                });
+                h
+            },
+            ..gen2_valid.clone()
+        };
+        ClusterCapabilityManifest::validate_transition(&gen2_valid, &gen3_reactivate_a4)
+            .expect("A4 reactivation must record A4 in appended history entry");
+
+        let gen4_kill_switch = ClusterCapabilityManifest {
+            generation: 4,
+            activated_bits: CapabilityBits::SHARD_INTEGRITY_WRITE_V1,
+            activated_at_unix: 1_764_921_500,
+            history: {
+                let mut h = gen3_reactivate_a4.history.clone();
+                h.push(CapabilityHistoryEntry {
+                    generation: 4,
+                    trigger: CapabilityActivationTrigger::KillSwitch,
+                    added_bits: CapabilityBits::EMPTY,
+                    topology_fingerprint: "topo-a".to_string(),
+                    timestamp_unix: 1_764_921_500,
+                });
+                h
+            },
+            ..gen3_reactivate_a4.clone()
+        };
+        ClusterCapabilityManifest::validate_transition(&gen3_reactivate_a4, &gen4_kill_switch)
+            .expect("kill-switch deactivation with preserved format watermarks and EMPTY added_bits must succeed");
 
         // Attempting to put A4 into ever_activated_format_bits rejected.
         let mut a4_promoted_to_format = gen2_valid;
@@ -1207,6 +1634,95 @@ mod tests {
 
         // Process-global runtime remains zero-initialized in PR 1 (zero behavior change).
         assert_eq!(fleet_capability_runtime().load(), CapabilityBits::EMPTY);
+    }
+
+    #[test]
+    fn fleet_capability_runtime_reload_from_manifest_is_monotonic_under_concurrency() {
+        let gen1 = sample_fresh_manifest();
+        let gen2 = ClusterCapabilityManifest {
+            generation: 2,
+            activated_bits: CapabilityBits::FRESH_DEFAULT_ACTIVATED_MASK.difference(CapabilityBits::RPC_BODY_DIGEST_STRICT_V1),
+            activated_at_unix: 1_764_920_500,
+            history: {
+                let mut h = gen1.history.clone();
+                h.push(CapabilityHistoryEntry {
+                    generation: 2,
+                    trigger: CapabilityActivationTrigger::KillSwitch,
+                    added_bits: CapabilityBits::EMPTY,
+                    topology_fingerprint: "topo-sha256-v1".to_string(),
+                    timestamp_unix: 1_764_920_500,
+                });
+                h
+            },
+            ..gen1.clone()
+        };
+        let gen3 = ClusterCapabilityManifest {
+            generation: 3,
+            activated_bits: gen2.activated_bits | CapabilityBits::POLICY_KMS_ENFORCE_SSE_KEY_POLICY,
+            activated_at_unix: 1_764_920_900,
+            history: {
+                let mut h = gen2.history.clone();
+                h.push(CapabilityHistoryEntry {
+                    generation: 3,
+                    trigger: CapabilityActivationTrigger::ManualEnv,
+                    added_bits: CapabilityBits::POLICY_KMS_ENFORCE_SSE_KEY_POLICY,
+                    topology_fingerprint: "topo-sha256-v1".to_string(),
+                    timestamp_unix: 1_764_920_900,
+                });
+                h
+            },
+            ..gen2.clone()
+        };
+
+        let runtime = Arc::new(FleetCapabilityRuntime::new());
+        runtime.reload_from_manifest(&gen2).expect("gen2 reload succeeds");
+        assert_eq!(runtime.generation(), 2);
+        assert_eq!(runtime.load(), gen2.activated_bits);
+
+        // Stale gen1 reload must be rejected without mutating activated_bits or generation.
+        assert!(matches!(
+            runtime.reload_from_manifest(&gen1),
+            Err(FleetCapabilityError::StaleRuntimeManifestGeneration { current: 2, manifest: 1 })
+        ));
+        assert_eq!(runtime.generation(), 2);
+        assert_eq!(runtime.load(), gen2.activated_bits);
+
+        // Same-generation idempotent reload succeeds.
+        runtime
+            .reload_from_manifest(&gen2)
+            .expect("idempotent same-generation reload succeeds");
+        assert_eq!(runtime.generation(), 2);
+
+        // Concurrent reloads across gen1/gen2/gen3 must never regress generation and must converge on gen3.
+        let race_rt = Arc::new(FleetCapabilityRuntime::new());
+        let barrier = Arc::new(Barrier::new(4));
+        let mut handles = Vec::new();
+        for manifest in [gen1, gen2, gen3.clone()] {
+            let rt = Arc::clone(&race_rt);
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                b.wait();
+                for _ in 0..200 {
+                    let _ = rt.reload_from_manifest(&manifest);
+                }
+            }));
+        }
+        let obs_rt = Arc::clone(&race_rt);
+        let obs_b = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            obs_b.wait();
+            let mut max_seen_gen = 0u64;
+            for _ in 0..1_000 {
+                let g = obs_rt.generation();
+                assert!(g >= max_seen_gen, "runtime generation regressed from {max_seen_gen} to {g}");
+                max_seen_gen = g;
+            }
+        }));
+        for handle in handles {
+            handle.join().expect("concurrent manifest reload thread must not panic");
+        }
+        assert_eq!(race_rt.generation(), 3);
+        assert_eq!(race_rt.load(), gen3.activated_bits);
     }
 
     proptest! {

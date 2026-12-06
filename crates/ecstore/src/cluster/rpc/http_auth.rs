@@ -1711,11 +1711,11 @@ fn update_capability_bitset_proof(
     active_writer_bits: CapabilityBits,
     topology_fingerprint: &str,
 ) -> std::io::Result<()> {
-    if audience.is_empty()
+    if audience.trim().is_empty()
         || challenge.is_nil()
         || boot_epoch.is_nil()
         || bitset_version != RPC_CAPABILITY_BITSET_VERSION_V1
-        || topology_fingerprint.is_empty()
+        || topology_fingerprint.trim().is_empty()
     {
         return Err(std::io::Error::other("Invalid RPC capability bitset proof scope"));
     }
@@ -1984,7 +1984,7 @@ pub fn tonic_boot_epoch_response_headers_with_local_fleet_capabilities(
     let topology_fingerprint = crate::services::notification_sys::configured_fleet_topology_fingerprint();
     let capability_bitset = topology_fingerprint
         .as_deref()
-        .filter(|fingerprint| !fingerprint.is_empty())
+        .filter(|fingerprint| !fingerprint.trim().is_empty())
         .map(|fingerprint| CapabilityBitsetAdvertisement {
             bitset_version: RPC_CAPABILITY_BITSET_VERSION_V1,
             supported_reader_bits: FleetCapabilityRuntime::local_supported_reader_bits(),
@@ -2185,7 +2185,8 @@ fn verify_tonic_peer_capability_bitset_for_epoch_with_secret(
     expected_topology_fingerprint: &str,
     headers: &HeaderMap,
 ) -> std::io::Result<PeerCapabilityBitsetObservation> {
-    if audience.is_empty() || challenge.is_nil() || boot_epoch.is_nil() || expected_topology_fingerprint.is_empty() {
+    if audience.trim().is_empty() || challenge.is_nil() || boot_epoch.is_nil() || expected_topology_fingerprint.trim().is_empty()
+    {
         return Err(std::io::Error::other("Invalid RPC capability bitset proof scope"));
     }
     let bitset = single_optional_header_str(headers, RPC_CAPABILITY_BITSET_HEADER, "Invalid RPC capability bitset value")?;
@@ -2215,6 +2216,53 @@ fn verify_tonic_peer_capability_bitset_for_epoch_with_secret(
             }))
         }
     }
+}
+
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_parse_capability_bitset_header(raw: &str) -> std::io::Result<(u32, CapabilityBits, CapabilityBits)> {
+    parse_capability_bitset_header(raw)
+}
+
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_generate_capability_bitset_headers(
+    secret: &str,
+    audience: &str,
+    challenge: Uuid,
+    boot_epoch: Uuid,
+    advertisement: CapabilityBitsetAdvertisement<'_>,
+) -> std::io::Result<HeaderMap> {
+    let encoded_bitset = format_capability_bitset_header(
+        advertisement.bitset_version,
+        advertisement.supported_reader_bits,
+        advertisement.active_writer_bits,
+    )?;
+    let bitset_proof = generate_capability_bitset_proof(secret, audience, challenge, boot_epoch, advertisement)?;
+    let mut headers = HeaderMap::new();
+    headers.insert(RPC_CAPABILITY_BITSET_HEADER, header_value(&encoded_bitset, RPC_CAPABILITY_BITSET_HEADER)?);
+    headers.insert(
+        RPC_CAPABILITY_BITSET_PROOF_HEADER,
+        header_value(&bitset_proof, RPC_CAPABILITY_BITSET_PROOF_HEADER)?,
+    );
+    Ok(headers)
+}
+
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_verify_capability_bitset_headers(
+    secret: &str,
+    audience: &str,
+    challenge: Uuid,
+    boot_epoch: Uuid,
+    expected_topology_fingerprint: &str,
+    headers: &HeaderMap,
+) -> std::io::Result<PeerCapabilityBitsetObservation> {
+    verify_tonic_peer_capability_bitset_for_epoch_with_secret(
+        secret,
+        audience,
+        challenge,
+        boot_epoch,
+        expected_topology_fingerprint,
+        headers,
+    )
 }
 
 fn valid_content_sha256(value: &str) -> bool {
@@ -5877,6 +5925,29 @@ mod tests {
             .clone();
         duplicate_bitset.append(RPC_CAPABILITY_BITSET_HEADER, original);
         assert!(verify_tonic_peer_capability_bitset_response(audience, challenge, topology, &duplicate_bitset).is_err());
+
+        // Empty and whitespace-only topology fingerprints must fail closed on both generation and verification.
+        for blank_topology in ["", "   ", "\t\n"] {
+            assert!(
+                tonic_boot_epoch_response_headers_with_capabilities(
+                    audience,
+                    challenge,
+                    false,
+                    Some(CapabilityBitsetAdvertisement {
+                        bitset_version: RPC_CAPABILITY_BITSET_VERSION_V1,
+                        supported_reader_bits: reader_bits,
+                        active_writer_bits: writer_bits,
+                        topology_fingerprint: blank_topology,
+                    }),
+                )
+                .is_err(),
+                "blank topology fingerprint {blank_topology:?} must fail proof generation"
+            );
+            assert!(
+                verify_tonic_peer_capability_bitset_response(audience, challenge, blank_topology, &headers).is_err(),
+                "blank topology fingerprint {blank_topology:?} must fail proof verification"
+            );
+        }
 
         // Malformed hex (uppercase, short width, extra segment) rejected.
         for bad in [
