@@ -12983,7 +12983,8 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     }
                 })
                 .collect();
-            let fast_states = if commit_groups.len() >= 2 {
+            const BATCH_DELETE_PUBLICATION_CONTROL: bool = false;
+            let fast_states = if BATCH_DELETE_PUBLICATION_CONTROL && commit_groups.len() >= 2 {
                 // Cap permits at BULK_DELETE_JOURNAL_PUBLICATIONS / 4 (= 8) so up to 4
                 // concurrent bulk-delete windows never deadlock on the shared semaphore.
                 let batch_permits = u32::try_from(commit_groups.len().min((BULK_DELETE_JOURNAL_PUBLICATIONS / 4).max(1)))
