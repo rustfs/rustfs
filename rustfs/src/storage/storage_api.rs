@@ -2246,6 +2246,7 @@ pub(crate) mod managed {
     where
         P: FnOnce(&BucketMetadata) -> PFut + Send,
         PFut: std::future::Future<Output = core::result::Result<(), E>> + Send,
+        E: Send,
     {
         store
             .mutate_managed_bucket_config_with_precheck(identity, mutation, precheck)
@@ -2261,6 +2262,7 @@ pub(crate) mod managed {
     where
         P: FnOnce(&BucketMetadata) -> PFut + Send,
         PFut: std::future::Future<Output = core::result::Result<(), E>> + Send,
+        E: Send,
         F: FnOnce(Arc<BucketIncarnationFenceGuard>) -> Fut + Send,
         Fut: std::future::Future<Output = Result<()>> + Send,
     {

@@ -2202,7 +2202,7 @@ impl DefaultObjectUsecase {
             }
             input
         };
-        Box::pin(self.execute_put_object_extract_inner(envelope, input)).await
+        (Box::pin(self.execute_put_object_extract_inner(envelope, input)) as futures::future::BoxFuture<'_, _>).await
     }
 
     async fn execute_put_object_extract_inner(
