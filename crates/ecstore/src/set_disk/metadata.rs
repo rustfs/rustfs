@@ -1639,20 +1639,50 @@ impl SetDisks {
             }
         }
 
-        let mut count_map = HashMap::new();
+        let counts_by_identity = || {
+            let mut counts = HashMap::new();
+            for hash in meta_hashes.iter().flatten().copied() {
+                *counts.entry(hash).or_insert(0) += 1;
+            }
+            counts
+        };
 
-        for hash in meta_hashes.iter().flatten().copied() {
-            *count_map.entry(hash).or_insert(0) += 1;
-        }
+        let mut count_map = None;
+        let (max_val, max_count) = if meta_hashes.len() <= MAX_ERASURE_SET_DRIVE_COUNT {
+            let mut counts = [0; MAX_ERASURE_SET_DRIVE_COUNT];
+            for (slot, hash) in meta_hashes.iter().enumerate() {
+                if hash.is_some() {
+                    let first = meta_hashes[..slot]
+                        .iter()
+                        .position(|previous| previous == hash)
+                        .unwrap_or(slot);
+                    counts[first] += 1;
+                }
+            }
 
-        let max_count = count_map.values().copied().max().unwrap_or(0);
-        let max_val = meta_hashes
-            .iter()
-            .flatten()
-            .find(|hash| count_map.get(*hash) == Some(&max_count))
-            .copied();
+            let mut winner = None;
+            let mut max_count = 0;
+            for (hash, count) in meta_hashes.iter().zip(counts) {
+                if count > max_count {
+                    max_count = count;
+                    winner = *hash;
+                }
+            }
+            (winner, max_count)
+        } else {
+            let counts = counts_by_identity();
+            let max_count = counts.values().copied().max().unwrap_or(0);
+            let winner = meta_hashes
+                .iter()
+                .flatten()
+                .find(|hash| counts.get(*hash) == Some(&max_count))
+                .copied();
+            count_map = Some(counts);
+            (winner, max_count)
+        };
 
         if max_count < quorum {
+            let count_map = count_map.unwrap_or_else(counts_by_identity);
             warn!(
                 quorum,
                 max_count,
