@@ -12042,6 +12042,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn metadata_full_wait_preserves_sparse_disk_slots() {
         let bucket = "full-wait-sparse-bucket";
         let object = "full-wait-sparse-object";
@@ -12050,23 +12051,36 @@ mod tests {
         disks[1] = None;
         let reads = disk_call_counters::observe(object);
 
-        let full_wait = SetDisks::read_all_fileinfo_observed(&disks, bucket, bucket, object, "", false, false, false, false, 2)
-            .await
-            .expect("full-wait metadata read");
-        let late_refresh = SetDisks::read_metadata_for_late_refresh(&disks, bucket, bucket, object, "", false, false, false)
-            .await
-            .expect("late refresh metadata read");
-        assert!(late_refresh.is_complete());
-        for (files, errs, diagnostics) in [full_wait, late_refresh.into_legacy()] {
-            assert_eq!(errs, [None, Some(DiskError::DiskNotFound), None, None]);
-            assert!(files[1].name.is_empty());
-            assert!([0, 2, 3].into_iter().all(|index| files[index].name == object));
-            assert_eq!(diagnostics.total_responses(), 4);
-            assert_eq!(diagnostics.valid_responses(), 3);
-            assert_eq!(diagnostics.ignored_responses(), 1);
-            assert_eq!(diagnostics.first_response_latency(), Some(Duration::ZERO));
+        let previous_gate = rustfs_io_metrics::get_stage_metrics_enabled();
+        for timing_enabled in [false, true] {
+            rustfs_io_metrics::set_get_stage_metrics_enabled(timing_enabled);
+            let full_wait =
+                SetDisks::read_all_fileinfo_observed(&disks, bucket, bucket, object, "", false, false, false, false, 2).await;
+            let late_refresh =
+                SetDisks::read_metadata_for_late_refresh(&disks, bucket, bucket, object, "", false, false, false).await;
+            rustfs_io_metrics::set_get_stage_metrics_enabled(previous_gate);
+
+            let full_wait = full_wait.expect("full-wait metadata read");
+            let late_refresh = late_refresh.expect("late refresh metadata read");
+            assert!(late_refresh.is_complete());
+            for (files, errs, diagnostics) in [full_wait, late_refresh.into_legacy()] {
+                assert_eq!(errs, [None, Some(DiskError::DiskNotFound), None, None]);
+                assert!(files[1].name.is_empty());
+                assert!([0, 2, 3].into_iter().all(|index| files[index].name == object));
+                assert_eq!(diagnostics.total_responses(), 4);
+                assert_eq!(diagnostics.valid_responses(), 3);
+                assert_eq!(diagnostics.ignored_responses(), 1);
+                assert_eq!(diagnostics.first_response_latency(), Some(Duration::ZERO));
+                assert_eq!(!diagnostics.fanout_duration.is_zero(), timing_enabled);
+                assert_eq!(
+                    diagnostics
+                        .slowest_response_latency()
+                        .is_some_and(|elapsed| !elapsed.is_zero()),
+                    timing_enabled
+                );
+            }
         }
-        assert_eq!(reads.total(disk_call_counters::KIND_READ_VERSION), 6);
+        assert_eq!(reads.total(disk_call_counters::KIND_READ_VERSION), 12);
     }
 
     #[cfg(feature = "diagnostic-read-version-caller")]

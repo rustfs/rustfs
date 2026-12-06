@@ -1072,7 +1072,8 @@ impl SetDisks {
         allow_coalescing: bool,
         allow_straggler_cutoff: bool,
     ) -> disk::error::Result<MetadataReadResult> {
-        let fanout_start = observe.then(Instant::now);
+        let timing_enabled = observe && rustfs_io_metrics::get_stage_metrics_enabled();
+        let fanout_start = timing_enabled.then(Instant::now);
         let mut slots = MetadataReadResult::pending(disks.len());
         let mut observations = observe.then(|| Vec::with_capacity(disks.len()));
         let scheduled_count = disks.len();
@@ -1110,7 +1111,7 @@ impl SetDisks {
             let diagnostic_context = diagnostic_context;
             let task = AbortOnDropJoinHandle(tokio::spawn(crate::cluster::rpc::with_captured_request_id(async move {
                 let read = async move {
-                    let response_start = observe.then(Instant::now);
+                    let response_start = timing_enabled.then(Instant::now);
                     Self::record_read_version_call(&object, disk_index);
                     #[cfg(test)]
                     Self::read_version_fanout_barrier(&object, disk_index).await;
@@ -1128,7 +1129,7 @@ impl SetDisks {
                         allow_coalescing,
                     )
                     .await;
-                    let elapsed = response_start.map(|start| start.elapsed());
+                    let elapsed = response_start.map_or(Duration::ZERO, |start| start.elapsed());
                     (result, elapsed)
                 };
                 #[cfg(feature = "diagnostic-read-version-caller")]
@@ -1187,7 +1188,7 @@ impl SetDisks {
                         Ok(file_info) => {
                             // Votes only determine whether to arm the grace timer.
                             let can_vote = grace_deadline.is_none() && !conflicting;
-                            let valid = if let (Some(observations), Some(elapsed)) = (&mut observations, elapsed) {
+                            let valid = if let Some(observations) = &mut observations {
                                 let observation = MetadataFanoutObservation::from_file_info(&file_info, elapsed);
                                 let valid = observation.valid;
                                 observations.push(observation);
@@ -1219,7 +1220,7 @@ impl SetDisks {
                             slots[index].result = Some(Ok(file_info));
                         }
                         Err(e) => {
-                            if let (Some(observations), Some(elapsed)) = (&mut observations, elapsed) {
+                            if let Some(observations) = &mut observations {
                                 observations.push(MetadataFanoutObservation::from_error(&e, elapsed));
                             }
                             slots[index].result = Some(Err(e));
@@ -1266,13 +1267,13 @@ impl SetDisks {
                 match join_result {
                     Ok((res, elapsed)) => match res {
                         Ok(file_info) => {
-                            if let (Some(observations), Some(elapsed)) = (&mut observations, elapsed) {
+                            if let Some(observations) = &mut observations {
                                 observations.push(MetadataFanoutObservation::from_file_info(&file_info, elapsed));
                             }
                             slots[index].result = Some(Ok(file_info));
                         }
                         Err(e) => {
-                            if let (Some(observations), Some(elapsed)) = (&mut observations, elapsed) {
+                            if let Some(observations) = &mut observations {
                                 observations.push(MetadataFanoutObservation::from_error(&e, elapsed));
                             }
                             slots[index].result = Some(Err(e));
@@ -1288,10 +1289,9 @@ impl SetDisks {
                 }
             }
         }
-        let diagnostics = match (fanout_start, observations) {
-            (Some(fanout_start), Some(observations)) => MetadataFanoutDiagnostics::new(fanout_start.elapsed(), observations),
-            _ => MetadataFanoutDiagnostics::default(),
-        };
+        let diagnostics = observations.map_or_else(MetadataFanoutDiagnostics::default, |observations| {
+            MetadataFanoutDiagnostics::new(fanout_start.map_or(Duration::ZERO, |start| start.elapsed()), observations)
+        });
         if observe {
             rustfs_io_metrics::record_get_object_metadata_fanout_lifecycle(
                 metadata_metrics_path(bucket.as_ref()),
