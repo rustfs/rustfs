@@ -6071,7 +6071,7 @@ pub(super) fn coordinator_bucket_scan_fails(bucket: &str) -> bool {
         .contains(bucket)
 }
 
-struct FailingCoordinatorBucket(String);
+pub(crate) struct FailingCoordinatorBucket(String);
 
 impl Drop for FailingCoordinatorBucket {
     fn drop(&mut self) {
@@ -6082,7 +6082,7 @@ impl Drop for FailingCoordinatorBucket {
     }
 }
 
-fn fail_coordinator_bucket_scan(bucket: &str) -> FailingCoordinatorBucket {
+pub(crate) fn fail_coordinator_bucket_scan(bucket: &str) -> FailingCoordinatorBucket {
     FAILING_COORDINATOR_BUCKETS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -6177,7 +6177,7 @@ fn namespace_scanner_walkers_multiply_local_disks_and_share_their_admission() {
     }
 }
 
-async fn run_full_cycle(store: &Arc<ECStore>, cycle: u64) -> (ScannerCycleResult, Option<DataUsageInfo>) {
+pub(crate) async fn run_full_cycle(store: &Arc<ECStore>, cycle: u64) -> (ScannerCycleResult, Option<DataUsageInfo>) {
     let ctx = CancellationToken::new();
     let budget = ScannerCycleBudget::new(&ctx, ScannerCycleBudgetConfig::default());
     let (updates, mut receiver) = mpsc::channel(8);

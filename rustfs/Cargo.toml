@@ -302,7 +302,7 @@ rustfs-targets = { workspace = true }
 rustfs-storage-api = { workspace = true }
 rustfs-tls-runtime = { workspace = true }
 rustfs-trusted-proxies = { workspace = true }
-rustfs-utils = { workspace = true, features = ["full"] }
+rustfs-utils = { workspace = true, features = ["compress", "crypto", "egress", "hash", "http", "io", "net", "obj", "os", "path", "string"] }
 rustfs-zip = { workspace = true }
 rustfs-io-core = { workspace = true }
 rustfs-io-metrics = { workspace = true }
