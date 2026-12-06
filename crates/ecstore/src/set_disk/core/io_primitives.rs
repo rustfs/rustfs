@@ -6612,21 +6612,7 @@ impl SetDisks {
             }
         };
 
-        let mut counts = HashMap::from([(first, first_count), (dissent, 1)]);
-        for observation in observations {
-            *counts.entry(observation).or_insert(0) += 1;
-        }
-
-        let mut max = 0;
-        let mut old_current_size = None;
-        for (observation, count) in counts {
-            if count > max {
-                max = count;
-                old_current_size = Some(observation);
-            }
-        }
-
-        if max >= write_quorum { old_current_size } else { None }
+        Self::reduce_write_quorum_after_dissent(first, first_count, dissent, observations, write_quorum)
     }
 
     /// Classify a *post-quorum* `rename_data` commit into an explicit

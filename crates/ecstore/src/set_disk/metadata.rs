@@ -265,28 +265,47 @@ impl SetDisks {
     pub(super) fn reduce_common_data_dir(data_dirs: &[Option<Uuid>], write_quorum: usize) -> Option<Uuid> {
         let mut votes = data_dirs.iter().flatten().copied();
         let first = votes.next()?;
-        if let Some(count) = votes
-            .clone()
-            .try_fold(1, |count, data_dir| (data_dir == first).then_some(count + 1))
-        {
-            return (count >= write_quorum).then_some(first);
+        let mut first_count = 1;
+        let dissent = votes.find(|&vote| {
+            if vote == first {
+                first_count += 1;
+                false
+            } else {
+                true
+            }
+        });
+        let Some(dissent) = dissent else {
+            return (first_count >= write_quorum).then_some(first);
+        };
+        // A strict majority of all slots cannot be tied by any remaining vote.
+        if first_count >= write_quorum && first_count > data_dirs.len() / 2 {
+            return Some(first);
         }
+        Self::reduce_write_quorum_after_dissent(first, first_count, dissent, votes, write_quorum)
+    }
 
-        let mut data_dirs_count = HashMap::from([(first, 1)]);
-        for ddir in votes {
-            *data_dirs_count.entry(ddir).or_insert(0) += 1;
+    pub(super) fn reduce_write_quorum_after_dissent<T: Copy + Eq + std::hash::Hash>(
+        first: T,
+        first_count: usize,
+        dissent: T,
+        observations: impl Iterator<Item = T>,
+        write_quorum: usize,
+    ) -> Option<T> {
+        let mut counts = HashMap::from([(first, first_count), (dissent, 1)]);
+        for observation in observations {
+            *counts.entry(observation).or_insert(0) += 1;
         }
 
         let mut max = 0;
-        let mut data_dir = None;
-        for (ddir, count) in data_dirs_count {
+        let mut winner = None;
+        for (observation, count) in counts {
             if count > max {
                 max = count;
-                data_dir = Some(ddir);
+                winner = Some(observation);
             }
         }
 
-        if max >= write_quorum { data_dir } else { None }
+        if max >= write_quorum { winner } else { None }
     }
 
     pub(super) fn get_upload_id_dir(bucket: &str, object: &str, upload_id: &str) -> String {
