@@ -330,17 +330,30 @@ impl SetDisks {
         let Some(first_parity) = valid_parities.next() else {
             return -1;
         };
+        let read_quorum = |parity| {
+            if default_parity_count > 0 && parity == 0 {
+                // A delete marker needs a majority even when its parity is zero.
+                n / 2 + 1
+            } else {
+                n - parity
+            }
+        };
         let mut same_count = 1i32;
         if valid_parities.all(|p| {
             same_count += 1;
             p == first_parity
         }) {
-            let read_quorum = if default_parity_count > 0 && first_parity == 0 {
-                n / 2 + 1
+            return if same_count >= read_quorum(first_parity) {
+                first_parity
             } else {
-                n - first_parity
+                -1
             };
-            return if same_count >= read_quorum { first_parity } else { -1 };
+        }
+
+        // The first mismatch is included in same_count but cannot vote for first_parity.
+        let first_count = same_count - 1;
+        if first_count > n / 2 && first_count >= read_quorum(first_parity) {
+            return first_parity;
         }
 
         let mut occ_map: HashMap<i32, i32> = HashMap::new();
@@ -356,13 +369,7 @@ impl SetDisks {
                 continue;
             }
 
-            let mut read_quorum = n - parity;
-            if default_parity_count > 0 && parity == 0 {
-                // In this case, parity == 0 implies that this object version is a
-                // delete marker
-                read_quorum = n / 2 + 1;
-            }
-            if occ < read_quorum {
+            if occ < read_quorum(parity) {
                 // Ignore this parity since we don't have enough shards for read quorum
                 continue;
             }
