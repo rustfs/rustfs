@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 pub(crate) use crate::bucket::bucket_target_sys::BucketTargetError;
 use crate::bucket::bucket_target_sys::BucketTargetSys;
+pub(super) use crate::bucket::bucket_target_sys::{REPLICA_ORIGIN_INDETERMINATE, ReplicaOriginIndeterminate};
 use aws_sdk_s3::operation::head_object::HeadObjectOutput;
 use aws_sdk_s3::types::{ObjectLockLegalHoldStatus, ObjectLockRetentionMode};
 use http::HeaderMap;

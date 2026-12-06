@@ -963,7 +963,7 @@ async fn replay_mrf_object_entry<S: ReplicationStorage>(
         })
     } else {
         let roi = admitted_mrf_replicate_object(oi, entry, entry.op.replication_type());
-        if replicate_object_with_outcome(&roi, storage.clone())
+        if replicate_object_with_outcome(&roi, storage.clone(), true)
             .await
             .1
             .consumes_mrf_entry()
@@ -1761,7 +1761,14 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
     /// delete-marker purge intents whose watch window drained with targets still
     /// dirty). Replaying only at startup left them waiting for a restart.
     async fn start_mrf_replayer(&self) {
-        let handle = spawn_mrf_replay_loop(self.storage.clone(), MRF_REPLAY_INTERVAL);
+        let period = MRF_REPLAY_INTERVAL;
+        // Exercise the regular journal replay without waiting five minutes in isolated E2E runs.
+        #[cfg(feature = "e2e-test-hooks")]
+        let period = match rustfs_utils::get_env_u64("RUSTFS_E2E_REPL_MRF_REPLAY_INTERVAL_MS", 0) {
+            0 => period,
+            milliseconds => Duration::from_millis(milliseconds.max(10)),
+        };
+        let handle = spawn_mrf_replay_loop(self.storage.clone(), period);
         self.task_handles.lock().await.push(handle);
     }
 
@@ -2604,7 +2611,7 @@ async fn process_replication_operation<S: ReplicationStorage>(
         ReplicationOperation::Object(obj_info) => {
             let _backlog = ReplicationBacklogGuard::for_object(stats, obj_info.as_ref());
             let _in_flight = ReplicationInFlightGuard::new(in_flight, obj_info.as_ref());
-            let (_, disposition) = replicate_object_with_outcome(&obj_info, storage).await;
+            let (_, disposition) = replicate_object_with_outcome(&obj_info, storage, false).await;
             if !disposition.consumes_mrf_entry() {
                 queue_mrf_save_entry(mrf_save_tx, obj_info.to_mrf_entry(), "object_retry").await;
             }

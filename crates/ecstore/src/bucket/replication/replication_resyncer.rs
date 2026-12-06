@@ -61,12 +61,12 @@ use super::replication_storage_boundary::{NamespaceLockFence, NamespaceLockSigna
 use super::replication_tagging_boundary::ReplicationTagFilter;
 use super::replication_target_boundary::{
     ERR_REPLICATION_SSEC_PASSTHROUGH_UNSUPPORTED, EncryptedReplicaShape, HeadObjectSdkError, PutObjectOptions,
-    PutObjectPartOptions, RemotePutObjectResponse, ReplicaCandidates, ReplicaEvidence, ReplicaIdentity, ReplicaLocation,
-    ReplicationTargetStore, S3ClientError, SsecPassthroughCapability, SsecPassthroughGate, TargetClient,
-    VersionIdentityCapability, is_replication_target_offline_error, replication_action_for_target_head,
-    replication_complete_multipart_options, replication_delete_marker_purge_remove_options, replication_delete_remove_options,
-    replication_force_delete_remove_options, replication_object_is_ssec_encrypted, replication_put_object_header_size,
-    replication_put_object_options_for_target, replication_source_etag_is_comparable,
+    PutObjectPartOptions, REPLICA_ORIGIN_INDETERMINATE, RemotePutObjectResponse, ReplicaCandidates, ReplicaEvidence,
+    ReplicaIdentity, ReplicaLocation, ReplicaOriginIndeterminate, ReplicationTargetStore, S3ClientError,
+    SsecPassthroughCapability, SsecPassthroughGate, TargetClient, VersionIdentityCapability, is_replication_target_offline_error,
+    replication_action_for_target_head, replication_complete_multipart_options, replication_delete_marker_purge_remove_options,
+    replication_delete_remove_options, replication_force_delete_remove_options, replication_object_is_ssec_encrypted,
+    replication_put_object_header_size, replication_put_object_options_for_target, replication_source_etag_is_comparable,
     replication_target_head_is_newer_null_version, resolve_read_api_version_id, ssec_passthrough_evidence_present,
     ssec_passthrough_gate, version_identity_capability_from_put, version_identity_drifted,
 };
@@ -91,7 +91,7 @@ use rustfs_s3_types::EventName;
 use rustfs_utils::http::{
     AMZ_OBJECT_LOCK_LEGAL_HOLD, AMZ_OBJECT_LOCK_MODE, AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE, SUFFIX_REPLICATION_RESET,
     SUFFIX_REPLICATION_RESET_ARN_PREFIX, SUFFIX_REPLICATION_STATUS, SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX,
-    get_consistent_str, has_internal_suffix, insert_str, replication_target_versions,
+    contains_key_str, get_consistent_str, has_internal_suffix, insert_str, replication_target_versions,
 };
 use rustfs_utils::{DEFAULT_SIP_HASH_KEY, get_env_usize, sip_hash};
 use std::collections::{HashMap, HashSet};
@@ -118,7 +118,18 @@ const ENV_REPL_RESYNC_MAX_JOBS: &str = "RUSTFS_REPL_RESYNC_MAX_JOBS";
 const DEFAULT_REPL_RESYNC_MAX_JOBS: usize = 2;
 const MAX_REPL_RESYNC_MAX_JOBS: usize = 32;
 const TARGET_CLIENT_UNAVAILABLE_ERROR: &str = "replication target client is unavailable";
+const TARGET_OFFLINE_ERROR: &str = "replication target is offline";
+const REPLICA_HISTORY_PERSIST_FAILED: &str = "pre-write replica history could not be persisted";
 use uuid::Uuid;
+
+fn target_requires_mrf_retry(target: &ReplicatedTargetInfo) -> bool {
+    !target.is_empty()
+        && target.replication_status == ReplicationStatusType::Failed
+        && target.error.as_deref().is_some_and(|err| {
+            matches!(err, TARGET_OFFLINE_ERROR | REPLICA_ORIGIN_INDETERMINATE | REPLICA_HISTORY_PERSIST_FAILED)
+                || is_replication_target_offline_error(err)
+        })
+}
 
 const EVENT_RESYNC_STATUS_UPDATE_SKIPPED: &str = "replication_resync_status_update_skipped";
 const EVENT_RESYNC_OBJECT_PROCESSED: &str = "replication_resync_object_processed";
@@ -515,6 +526,8 @@ struct LocatedReplica {
 enum LocatedBy {
     /// The target version the source ledger recorded for this version.
     Ledger,
+    /// The target version carries the exact source version from its write.
+    SourceVersion,
     /// The one candidate content identity left (`ListObjectVersions`).
     ContentIdentity,
     /// Whatever version is current under the key (AWS-style fallback):
@@ -558,6 +571,11 @@ fn located_replica_matches(identity: Option<&ReplicaIdentity<'_>>, located: &Loc
         return false;
     };
     let head = &located.head;
+    if located.by == LocatedBy::SourceVersion
+        && let ReplicaIdentity::Encrypted { shape, .. } = identity
+    {
+        return head.content_length() == Some(shape.size);
+    }
     match identity.evidence(head.e_tag(), head.content_length(), head.last_modified()) {
         Some(ReplicaEvidence::Etag) => true,
         Some(ReplicaEvidence::Shape) => located.by != LocatedBy::CurrentVersion,
@@ -676,6 +694,18 @@ struct ReplicaSource<'a> {
     version_id: Option<Uuid>,
     identity: Option<ReplicaIdentity<'a>>,
     ledger_version_id: Option<&'a str>,
+    origin_replay_object: Option<&'a ObjectInfo>,
+}
+
+fn replica_history_suffix(arn: &str, version: Uuid) -> String {
+    format!("replication-target-before-write-{version}-{arn}")
+}
+
+fn replica_lookup_error(error: &HeadObjectSdkError) -> String {
+    if std::error::Error::source(error.as_ref()).is_some_and(|cause| cause.is::<ReplicaOriginIndeterminate>()) {
+        return REPLICA_ORIGIN_INDETERMINATE.to_string();
+    }
+    error.to_string()
 }
 
 async fn replica_head_fallback(
@@ -690,6 +720,7 @@ async fn replica_head_fallback(
         version_id: source_version_id,
         identity,
         ledger_version_id,
+        origin_replay_object,
     } = source;
     let format_mismatch = is_version_id_format_mismatch(err);
     if !format_mismatch && !head_object_not_found(err) {
@@ -711,6 +742,44 @@ async fn replica_head_fallback(
             // before concluding that the replica is missing.
             Err(e) if head_object_not_found(&e) || is_version_id_format_mismatch(&e) => {}
             Err(e) => return Some(Err(e)),
+        }
+    }
+    if tgt_client.uses_replica_source_version_marker()
+        && let Some(version) = source_version_id.filter(|id| !id.is_nil())
+    {
+        if let Some(source_object) = origin_replay_object {
+            let history = get_consistent_str(&source_object.user_defined, &replica_history_suffix(&tgt_client.arn, version));
+            return Some(
+                tgt_client
+                    .replica_with_source_version(object, version, identity, history)
+                    .await
+                    .and_then(|result| {
+                        result
+                            .map(|(assigned, head)| {
+                                let located = LocatedReplica {
+                                    head,
+                                    version_id: Some(assigned),
+                                    by: LocatedBy::SourceVersion,
+                                };
+                                if !located_replica_matches(identity.as_ref(), &located) {
+                                    return Err(Box::new(SdkError::construction_failure(std::io::Error::other(
+                                        "target replica with this source version has unexpected content",
+                                    ))));
+                                }
+                                Ok(located)
+                            })
+                            .transpose()
+                    }),
+            );
+        }
+        // An initial object transfer already knows it has not sent this
+        // version. A current-version HEAD by content can find a sibling.
+        if content_identity.is_none() {
+            return Some(if format_mismatch {
+                head_object_fallback(tgt_client, object).await.map(|_| None)
+            } else {
+                Ok(None)
+            });
         }
     }
     let encrypted = matches!(identity, Some(ReplicaIdentity::Encrypted { .. }));
@@ -2078,6 +2147,7 @@ async fn verify_resync_head_result(
                     version_id: roi.version_id,
                     identity,
                     ledger_version_id: ledger_version_id.as_deref(),
+                    origin_replay_object: None,
                 },
                 Some(&NoSiblingLedger),
                 &err,
@@ -2156,7 +2226,7 @@ async fn resync_worker_replicate_object<S: ReplicationStorage>(
 
     roi.op_type = ReplicationType::ExistingObject;
     roi.event_type = REPLICATE_EXISTING.to_string();
-    let (_, disposition) = replicate_object_with_outcome(roi, storage.clone()).await;
+    let (_, disposition) = replicate_object_with_outcome(roi, storage.clone(), false).await;
     disposition == ReplicationAttemptDisposition::LockBusy && roi.version_id.is_some_and(|id| !id.is_nil())
 }
 
@@ -4173,7 +4243,7 @@ async fn replicate_delete_to_target(
 }
 
 pub async fn replicate_object<S: ReplicationStorage>(roi: ReplicateObjectInfo, storage: Arc<S>) -> ReplicationState {
-    replicate_object_with_outcome(&roi, storage).await.0
+    replicate_object_with_outcome(&roi, storage, false).await.0
 }
 
 enum ReplicationStatePersistOutcome {
@@ -4184,6 +4254,7 @@ enum ReplicationStatePersistOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReplicationAttemptDisposition {
     Persisted,
+    PersistedTargetNeedsRetry,
     Superseded,
     Retry,
     LockBusy,
@@ -4323,9 +4394,56 @@ async fn persist_replication_state_if_current<S: ReplicationStorage>(
     }
 }
 
+/// Publish the pre-write snapshot while the replication namespace lock is
+/// held, before opening the source reader or sending data to the target.
+async fn prepare_replica_origin<S: ReplicationStorage>(
+    roi: &ReplicateObjectInfo,
+    storage: &S,
+    target: &TargetClient,
+    read_opts: &ObjectOptions,
+    replication_lock_guard: &rustfs_lock::NamespaceLockGuard,
+) -> Result<bool> {
+    let source = storage.get_object_info(&roi.bucket, &roi.name, read_opts).await?;
+    let Some(version) = source.version_id.filter(|id| !id.is_nil()) else {
+        return Ok(true);
+    };
+    let suffix = replica_history_suffix(&target.arn, version);
+    if contains_key_str(&source.user_defined, &suffix)
+        || !matches!(
+            source.target_replication_status(&target.arn),
+            ReplicationStatusType::Pending | ReplicationStatusType::Empty
+        )
+    {
+        return Ok(true);
+    }
+
+    // Targets without a complete version listing can still receive their first
+    // write. An absent or unreadable snapshot never proves a retry is safe.
+    let history = target
+        .replica_history_before_write(&roi.name)
+        .await
+        .unwrap_or_else(|_| "unknown".to_string());
+    let mut write_opts = replication_status_writeback_options(
+        roi,
+        replication_lock_guard,
+        ReplicationStatusWriteback {
+            replication_internal: None,
+            target_version_ledger: &[],
+            resync_stamps: &[],
+        },
+        ReplicationStatusWritebackMode::Update,
+    );
+    let mut metadata = HashMap::new();
+    insert_str(&mut metadata, &suffix, history);
+    write_opts.eval_metadata = Some(metadata);
+    storage.put_object_metadata(&roi.bucket, &roi.name, &write_opts).await?;
+    Ok(false)
+}
+
 pub(crate) async fn replicate_object_with_outcome<S: ReplicationStorage>(
     roi: &ReplicateObjectInfo,
     storage: Arc<S>,
+    from_mrf: bool,
 ) -> (ReplicationState, ReplicationAttemptDisposition) {
     // Conflicting compatibility aliases, empty opaque timestamps, and invalid
     // mutation UUIDs are corruption, not evidence that another generation
@@ -4399,6 +4517,7 @@ pub(crate) async fn replicate_object_with_outcome<S: ReplicationStorage>(
         }
     };
 
+    let obj_lock_guard = Arc::new(obj_lock_guard);
     let mut join_set = JoinSet::new();
     let mut rinfos = ReplicatedInfos {
         replication_timestamp: Some(OffsetDateTime::now_utc()),
@@ -4429,10 +4548,13 @@ pub(crate) async fn replicate_object_with_outcome<S: ReplicationStorage>(
 
         let roi_clone = roi.clone();
         let storage_clone = storage.clone();
+        let replication_lock_guard = Arc::clone(&obj_lock_guard);
         let is_site_peer = tgt_client.is_site_replication_peer();
         join_set.spawn(async move {
             let tgt_info = if roi_clone.op_type == ReplicationType::Object {
-                roi_clone.replicate_object(storage_clone, tgt_client).await
+                roi_clone
+                    .replicate_object(storage_clone, tgt_client, from_mrf, &replication_lock_guard)
+                    .await
             } else {
                 roi_clone.replicate_all(storage_clone, tgt_client).await
             };
@@ -4489,6 +4611,7 @@ pub(crate) async fn replicate_object_with_outcome<S: ReplicationStorage>(
     let mut replication_status = merged_state.composite_replication_status();
     let new_replication_internal = merged_state.replication_status_internal.clone();
     let mut object_info = roi.to_object_info();
+    let any_target_needs_retry = rinfos.targets.iter().any(target_requires_mrf_retry);
     let mut disposition = ReplicationAttemptDisposition::Persisted;
     let mut suppress_terminal_publication = false;
     let target_version_ledger: Vec<(String, String)> = rinfos
@@ -4522,7 +4645,11 @@ pub(crate) async fn replicate_object_with_outcome<S: ReplicationStorage>(
     )
     .await
     {
-        Ok(ReplicationStatePersistOutcome::Updated) => {}
+        Ok(ReplicationStatePersistOutcome::Updated) => {
+            if any_target_needs_retry {
+                disposition = ReplicationAttemptDisposition::PersistedTargetNeedsRetry;
+            }
+        }
         Ok(ReplicationStatePersistOutcome::Superseded) => {
             // A tag/retention/legal-hold mutation committed while this
             // worker was in flight. Its PENDING state is authoritative and
@@ -4713,20 +4840,24 @@ fn unavailable_object_target_info(roi: &ReplicateObjectInfo, arn: &str) -> Repli
 }
 
 trait ReplicateObjectInfoExt {
-    async fn replicate_object<S: ReplicationObjectIO>(
+    async fn replicate_object<S: ReplicationStorage>(
         &self,
         storage: Arc<S>,
         tgt_client: Arc<TargetClient>,
+        from_mrf: bool,
+        replication_lock_guard: &rustfs_lock::NamespaceLockGuard,
     ) -> ReplicatedTargetInfo;
     async fn replicate_all<S: ReplicationStorage>(&self, storage: Arc<S>, tgt_client: Arc<TargetClient>) -> ReplicatedTargetInfo;
     fn to_object_info(&self) -> ObjectInfo;
 }
 
 impl ReplicateObjectInfoExt for ReplicateObjectInfo {
-    async fn replicate_object<S: ReplicationObjectIO>(
+    async fn replicate_object<S: ReplicationStorage>(
         &self,
         storage: Arc<S>,
         tgt_client: Arc<TargetClient>,
+        from_mrf: bool,
+        replication_lock_guard: &rustfs_lock::NamespaceLockGuard,
     ) -> ReplicatedTargetInfo {
         let bucket = self.bucket.clone();
         let object = self.name.clone();
@@ -4745,6 +4876,7 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
         };
 
         if ReplicationTargetStore::target_is_offline(&tgt_client).await {
+            rinfo.error = Some(TARGET_OFFLINE_ERROR.to_string());
             // The object is reported FAILED here, so this must be as loud as a
             // per-object put_object failure or the key never reaches the logs.
             warn!(
@@ -4797,6 +4929,20 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
             // decrypting reader cannot serve it (no customer key server-side).
             raw_data_movement_read: self.ssec,
             ..Default::default()
+        };
+
+        let reconcile_origin = if from_mrf {
+            true
+        } else if tgt_client.uses_replica_source_version_marker() && self.version_id.is_some_and(|id| !id.is_nil()) {
+            match prepare_replica_origin(self, storage.as_ref(), &tgt_client, &obj_opts, replication_lock_guard).await {
+                Ok(reconcile) => reconcile,
+                Err(_) => {
+                    rinfo.error = Some(REPLICA_HISTORY_PERSIST_FAILED.to_string());
+                    return rinfo;
+                }
+            }
+        } else {
+            false
         };
 
         let mut gr = match storage
@@ -4911,8 +5057,8 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
                 let ledger_version_id = ledger_target_version_id(&object_info.user_defined, &tgt_client.arn);
                 // A fresh write has no replica to find by content: an older
                 // generation with the same bytes would be mistaken for one.
-                // Only the ledger (a lost response of this very version) and
-                // the AWS-style format fallback apply here.
+                // A replay can re-use the target version only when its
+                // source marker or the source ledger identifies it.
                 let identity = replica_identity(&object_info);
                 if let Some(fallback) = replica_head_fallback(
                     &tgt_client,
@@ -4922,6 +5068,9 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
                         version_id: self.version_id,
                         identity,
                         ledger_version_id: ledger_version_id.as_deref(),
+                        origin_replay_object: (reconcile_origin
+                            || rinfo.prev_replication_status == ReplicationStatusType::Failed)
+                            .then_some(&object_info),
                     },
                     None,
                     &e,
@@ -4948,7 +5097,7 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
                         }
                         Ok(_) => {}
                         Err(e2) => {
-                            rinfo.error = Some(e2.to_string());
+                            rinfo.error = Some(replica_lookup_error(&e2));
                             warn!(
                                 event = EVENT_RESYNC_TARGET_OPERATION_FAILED,
                                 component = LOG_COMPONENT_ECSTORE,
@@ -5127,6 +5276,7 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
         let mut rinfo = replicate_all_target_info(self, &tgt_client);
 
         if ReplicationTargetStore::target_is_offline(&tgt_client).await {
+            rinfo.error = Some(TARGET_OFFLINE_ERROR.to_string());
             note_replicate_all_target_offline(self, &bucket, &tgt_client);
             return rinfo;
         }
@@ -5589,6 +5739,9 @@ async fn resolve_replicate_all_action(
                     version_id: roi.version_id,
                     identity,
                     ledger_version_id: ledger_version_id.as_deref(),
+                    origin_replay_object: (roi.op_type == ReplicationType::Heal
+                        || rinfo.prev_replication_status == ReplicationStatusType::Failed)
+                        .then_some(&object_info),
                 },
                 Some(siblings),
                 &e,
@@ -5660,7 +5813,7 @@ async fn resolve_replicate_all_action(
                         replication_action = ReplicationAction::All;
                     }
                     Err(e2) => {
-                        rinfo.error = Some(e2.to_string());
+                        rinfo.error = Some(replica_lookup_error(&e2));
                         debug!(
                             event = EVENT_RESYNC_RUNTIME_SKIPPED,
                             component = LOG_COMPONENT_ECSTORE,
@@ -6502,6 +6655,51 @@ mod tests {
     fn same_state_terminal_retry_uses_validate_only() {
         assert_eq!(replication_status_writeback_mode(false), ReplicationStatusWritebackMode::ValidateOnly);
         assert_eq!(replication_status_writeback_mode(true), ReplicationStatusWritebackMode::Update);
+    }
+
+    #[test]
+    fn persisted_target_needs_retry_retains_mrf_entry_for_offline_and_ambiguous_targets() {
+        assert!(!ReplicationAttemptDisposition::PersistedTargetNeedsRetry.consumes_mrf_entry());
+
+        let base_failed = ReplicatedTargetInfo {
+            arn: "arn:target".to_string(),
+            replication_status: ReplicationStatusType::Failed,
+            ..Default::default()
+        };
+        let mut offline_skipped = base_failed.clone();
+        offline_skipped.error = Some(TARGET_OFFLINE_ERROR.to_string());
+        assert!(target_requires_mrf_retry(&offline_skipped));
+
+        let mut transport_failed = base_failed.clone();
+        transport_failed.error = Some("dispatch failure: tcp connect error: connection refused".to_string());
+        assert!(target_requires_mrf_retry(&transport_failed));
+
+        for reason in [
+            ReplicaOriginIndeterminate::UnmarkedVersion,
+            ReplicaOriginIndeterminate::IncompleteHistory,
+            ReplicaOriginIndeterminate::DuplicateMarker,
+        ] {
+            let mut ambiguous_origin = base_failed.clone();
+            ambiguous_origin.error = Some(replica_lookup_error(&Box::new(SdkError::construction_failure(reason))));
+            assert!(target_requires_mrf_retry(&ambiguous_origin));
+        }
+
+        let mut access_denied = base_failed.clone();
+        access_denied.error = Some("AccessDenied: forbidden".to_string());
+        assert!(!target_requires_mrf_retry(&access_denied));
+
+        let mut client_missing = base_failed;
+        client_missing.error = Some(TARGET_CLIENT_UNAVAILABLE_ERROR.to_string());
+        assert!(!target_requires_mrf_retry(&client_missing));
+
+        let completed = ReplicatedTargetInfo {
+            arn: "arn:target".to_string(),
+            replication_status: ReplicationStatusType::Completed,
+            error: Some(TARGET_OFFLINE_ERROR.to_string()),
+            ..Default::default()
+        };
+        assert!(!target_requires_mrf_retry(&completed));
+        assert!(!target_requires_mrf_retry(&ReplicatedTargetInfo::default()));
     }
 
     #[test]
