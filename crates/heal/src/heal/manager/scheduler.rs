@@ -351,6 +351,7 @@ impl HealManager {
                             );
                         }
                         Err(e) => {
+                            let (bucket, object, version_id) = task.heal_type.failure_identity();
                             let will_retry = retry_request.is_some();
                             if will_retry {
                                 demote_to_debug_when!(task.heal_type.is_per_object(), warn, target: "rustfs::heal::manager", {
@@ -360,6 +361,9 @@ impl HealManager {
                                     task_id,
                                     heal_type = %task_type_label,
                                     set = %task_set_label,
+                                    bucket,
+                                    object,
+                                    version_id = ?version_id,
                                     state = "task_retrying",
                                     retry_attempt = task.retry_attempts.saturating_add(1),
                                     error = %e,
@@ -374,6 +378,9 @@ impl HealManager {
                                     task_id,
                                     heal_type = %task_type_label,
                                     set = %task_set_label,
+                                    bucket,
+                                    object,
+                                    version_id = ?version_id,
                                     error = %e,
                                     "Heal scheduler task failed"
                                 });
