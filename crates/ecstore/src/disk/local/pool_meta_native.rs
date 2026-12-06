@@ -503,6 +503,22 @@ impl LocalDisk {
         })
     }
 
+    /// Hold the disk's format publication fence after checking the admitted
+    /// identity against the format file on the pinned local root.
+    pub(crate) async fn pool_meta_repair_format_fence(&self, expected: Uuid) -> Result<Option<Arc<dyn Send + Sync>>> {
+        let owner = os::acquire_namespace_mutation_lease_with_owner(&self.format_control_key, None).await;
+        #[cfg(target_os = "linux")]
+        if !self.has_replacement_mount_lease() {
+            return Ok(None);
+        }
+        let bytes = self.read_format_json().await?;
+        let format = FormatV3::try_from(bytes.as_slice())?;
+        if expected.is_nil() || format.erasure.this != expected {
+            return Ok(None);
+        }
+        Ok(Some(owner))
+    }
+
     pub(crate) async fn pool_meta_native_recovery(
         &self,
         request: PoolMetaNativeRecoveryRequest,

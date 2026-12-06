@@ -101,6 +101,7 @@ async fn process_manager_queue_once(manager: &HealManager) {
         displaced_terminals: &manager.displaced_terminals,
         task_aliases: &manager.task_aliases,
         retrying_heals: &manager.retrying_heals,
+        queued_pool_metadata: &manager.queued_pool_metadata,
         mrf_repair_notice_targets: &manager.mrf_repair_notice_targets,
         replacement_recovery_anchors: &manager.replacement_recovery_anchors,
         root_recovery: &manager.root_recovery,
@@ -1016,6 +1017,10 @@ async fn completed_retention_scheduler_preserves_progress_aliases_and_atomic_han
 
 #[async_trait::async_trait]
 impl HealStorageAPI for MockStorage {
+    async fn repair_unclean_pool_metadata(&self, _pool: usize, _set: usize, _disks: Vec<(String, Uuid)>) -> Result<()> {
+        Err(Error::Storage(crate::heal::StorageError::SlowDown))
+    }
+
     async fn bucket_incarnation_id(&self, bucket: &str) -> Result<Option<Uuid>> {
         Ok(if bucket.starts_with("legacy-held-") {
             root_recovery::test_bucket_incarnation(bucket)
@@ -1736,6 +1741,99 @@ fn scoped_object_request(bucket: &str, object: &str, pool_index: usize, set_inde
         },
         HealPriority::Normal,
     )
+}
+
+#[tokio::test]
+async fn unclean_pool_metadata_payload_follows_retry_and_queue_cancellation() {
+    let manager = HealManager::new_without_root_recovery_for_test(Arc::new(MockStorage), None);
+    manager.config.write().await.mainline_throttle_enable = false;
+    let mut request = HealRequest::new(
+        HealType::ErasureSet {
+            buckets: Vec::new(),
+            set_disk_id: "pool_0_set_1".to_string(),
+        },
+        HealOptions {
+            pool_index: Some(0),
+            set_index: Some(1),
+            ..HealOptions::default()
+        },
+        HealPriority::Low,
+    );
+    request.source = HealRequestSource::AutoHeal;
+    let task_id = request.id.clone();
+    let disks = vec![("http://node-a:9000/disk".to_string(), Uuid::new_v4())];
+    manager.queued_pool_metadata.lock().insert(task_id.clone(), disks.clone());
+    assert_eq!(manager.heal_queue.lock().await.push(request.clone()), QueuePushOutcome::Accepted);
+    assert_eq!(
+        manager.submit_heal_request(request.clone()).await.expect("duplicate checked"),
+        HealAdmissionResult::Dropped(HealAdmissionDropReason::AlreadyRunning)
+    );
+
+    process_manager_queue_once(&manager).await;
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            if manager
+                .heal_queue
+                .lock()
+                .await
+                .requests()
+                .any(|queued| queued.id == task_id && queued.retry_attempts == 1)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("transient metadata error retained the original task through retry admission");
+    assert_eq!(manager.queued_pool_metadata.lock().disks.get(&task_id), Some(&disks));
+
+    manager.config.write().await.queue_size = 1;
+    let mut priority = HealRequest::object("priority-bucket".to_string(), "object".to_string(), None);
+    priority.source = HealRequestSource::Admin;
+    priority.priority = HealPriority::High;
+    let priority_id = priority.id.clone();
+    assert_eq!(
+        manager.submit_heal_request(priority).await.expect("higher priority admitted"),
+        HealAdmissionResult::Accepted
+    );
+    assert!(manager.queued_pool_metadata.lock().deferred.contains(&task_id));
+    assert_eq!(
+        manager
+            .retrying_heals
+            .lock()
+            .await
+            .get(&task_id)
+            .expect("displaced metadata owner")
+            .request
+            .retry_attempts,
+        1
+    );
+    manager.cancel_task(&priority_id).await.expect("release queue capacity");
+    {
+        let config = manager.config.read().await;
+        let active = manager.active_heals.lock().await;
+        let mut queue = manager.heal_queue.lock().await;
+        let mut retrying = manager.retrying_heals.lock().await;
+        restore_displaced_pool_metadata(&config, &active, &mut queue, &mut retrying, &manager.queued_pool_metadata);
+        assert!(
+            queue
+                .requests()
+                .any(|request| request.id == task_id && request.retry_attempts == 1)
+        );
+        assert!(!manager.queued_pool_metadata.lock().deferred.contains(&task_id));
+    }
+
+    manager.cancel_task(&task_id).await.expect("cancel the queued retry");
+    assert!(!manager.queued_pool_metadata.lock().contains_key(&task_id));
+    assert_eq!(
+        manager
+            .submit_heal_request(request)
+            .await
+            .expect("ordinary reuse of retired ID"),
+        HealAdmissionResult::Accepted
+    );
+    assert!(!manager.queued_pool_metadata.lock().contains_key(&task_id));
 }
 
 #[tokio::test]
