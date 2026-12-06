@@ -486,11 +486,15 @@ impl SetDisks {
             .collect()
     }
 
-    pub(super) fn list_object_parities(parts_metadata: &[FileInfo], errs: &[Option<DiskError>]) -> Vec<i32> {
+    pub(super) fn list_object_parities(
+        parts_metadata: &[FileInfo],
+        errs: &[Option<DiskError>],
+    ) -> SmallVec<[i32; MAX_ERASURE_SET_DRIVE_COUNT]> {
         let total_shards = parts_metadata.len();
         let total_shards_i32 = i32::try_from(total_shards).unwrap_or(i32::MAX);
         let half = total_shards_i32 / 2;
-        let mut parities: Vec<i32> = vec![-1; total_shards];
+        let mut parities = SmallVec::with_capacity(total_shards);
+        parities.resize(total_shards, -1);
 
         for (index, metadata) in parts_metadata.iter().enumerate() {
             if errs[index].is_some() {
@@ -2129,7 +2133,7 @@ mod tests {
         let quorum = SetDisks::object_quorum_from_meta(&parts_metadata, &errs, 1)
             .expect("transitioned metadata should resolve object quorum");
 
-        assert_eq!(parities, vec![2; 6]);
+        assert_eq!(parities.as_slice(), &[2; 6]);
         assert_eq!(quorum, (4, 4));
     }
 
@@ -2444,7 +2448,7 @@ mod tests {
         let errs: Vec<Option<DiskError>> = vec![None; 4];
 
         let parities = SetDisks::list_object_parities(&metas, &errs);
-        assert_eq!(parities, vec![-1; 4], "garbage parity must not survive as a candidate");
+        assert_eq!(parities.as_slice(), &[-1; 4], "garbage parity must not survive as a candidate");
     }
 
     /// rustfs#5801: when a read quorum of healthy disks answers but their

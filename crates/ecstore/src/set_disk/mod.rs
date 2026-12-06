@@ -14052,7 +14052,7 @@ mod tests {
 
         assert!(parts_metadata.iter().all(file_info_is_valid_for_metadata));
         assert!(parts_metadata.iter().all(|metadata| !metadata.is_valid()));
-        assert_eq!(SetDisks::list_object_parities(&parts_metadata, &errs), vec![2; 4]);
+        assert_eq!(SetDisks::list_object_parities(&parts_metadata, &errs).as_slice(), &[2; 4]);
         assert_eq!(
             SetDisks::object_quorum_from_meta(&parts_metadata, &errs, 2)
                 .expect("four matching delete markers must reach metadata quorum"),
@@ -14126,7 +14126,7 @@ mod tests {
 
         assert!(parts_metadata.iter().all(file_info_is_valid_for_metadata));
         assert!(parts_metadata.iter().all(|metadata| !metadata.is_canonical_delete_marker()));
-        assert_eq!(SetDisks::list_object_parities(&parts_metadata, &errs), vec![1; 6]);
+        assert_eq!(SetDisks::list_object_parities(&parts_metadata, &errs).as_slice(), &[1; 6]);
         assert_eq!(
             SetDisks::object_quorum_from_meta(&parts_metadata, &errs, 3)
                 .expect("purge-pending payload should retain its EC:1 quorum"),
