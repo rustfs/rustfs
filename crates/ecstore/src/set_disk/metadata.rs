@@ -1602,57 +1602,49 @@ impl SetDisks {
             return Err(DiskError::ErasureReadQuorum);
         }
 
-        let mut found_fi = None;
-        let mut found = false;
-
-        let mut valid_obj_map = HashMap::new();
-
-        for (i, op_hash) in meta_hashes.iter().enumerate() {
-            // Only metadata validated above receives a digest.
-            if let Some(hash) = op_hash
-                && let Some(max_hash) = max_val
-                && *hash == max_hash
-            {
-                if !found {
-                    found_fi = Some(metas[i].clone());
-                    found = true;
-                }
-
-                let props = ObjProps {
-                    successor_mod_time: metas[i].successor_mod_time,
-                    num_versions: metas[i].num_versions,
-                };
-
-                *valid_obj_map.entry(props).or_insert(0) += 1;
-            }
-        }
-
-        if found {
-            let mut fi = found_fi.expect("operation should succeed");
-
-            // Scan in disk order so that two version-stack shapes with equal
-            // counts resolve the same way on every read.
-            let quorum_props = metas
+        // Only metadata validated above receives a digest.
+        let matching = || {
+            metas
                 .iter()
                 .zip(meta_hashes.iter())
-                .filter(|(_, hash)| hash.is_some() && **hash == max_val)
-                .map(|(meta, _)| ObjProps {
-                    successor_mod_time: meta.successor_mod_time,
-                    num_versions: meta.num_versions,
-                })
-                .find(|props| valid_obj_map.get(props).is_some_and(|&count| count >= quorum));
-            if let Some(props) = quorum_props {
-                fi.successor_mod_time = props.successor_mod_time;
-                fi.num_versions = props.num_versions;
-                fi.is_latest = props.successor_mod_time.is_none();
+                .filter_map(|(meta, hash)| (hash.is_some() && *hash == max_val).then_some(meta))
+        };
+        let object_props = |meta: &FileInfo| ObjProps {
+            successor_mod_time: meta.successor_mod_time,
+            num_versions: meta.num_versions,
+        };
+        let mut matches = matching();
+        let Some(first) = matches.next() else {
+            warn!("find_file_info_in_quorum: fileinfo not found");
+            return Err(DiskError::ErasureReadQuorum);
+        };
+        let first_props = object_props(first);
+        let mut first_count = 1;
+        let mut other_counts = HashMap::new();
+        for meta in matches {
+            let props = object_props(meta);
+            if props == first_props {
+                first_count += 1;
+            } else {
+                *other_counts.entry(props).or_insert(0) += 1;
             }
-
-            return Ok((fi, max_count));
         }
 
-        warn!("find_file_info_in_quorum: fileinfo not found");
-
-        Err(DiskError::ErasureReadQuorum)
+        // Keep the first shape in disk order that reaches quorum.
+        let quorum_props = if first_count >= quorum {
+            Some(first_props)
+        } else {
+            matching()
+                .map(object_props)
+                .find(|props| other_counts.get(props).is_some_and(|&count| count >= quorum))
+        };
+        let mut fi = first.clone();
+        if let Some(props) = quorum_props {
+            fi.successor_mod_time = props.successor_mod_time;
+            fi.num_versions = props.num_versions;
+            fi.is_latest = props.successor_mod_time.is_none();
+        }
+        Ok((fi, max_count))
     }
 
     /// Ownership-taking variant of `shuffle_disks_and_parts_metadata_by_index`
@@ -1934,6 +1926,22 @@ mod tests {
         let times = [Some(OffsetDateTime::UNIX_EPOCH), None, Some(OffsetDateTime::UNIX_EPOCH)];
         assert_eq!(SetDisks::common_time_and_occurrence(&times), (None, 2));
         assert_eq!(SetDisks::common_time(&times, 2), None);
+    }
+
+    #[test]
+    fn metadata_quorum_fallback_can_select_a_different_version_stack_shape() {
+        let time = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("valid timestamp");
+        let mut first = metadata_quorum_test_fileinfo(time, 1);
+        first.num_versions = 1;
+        let mut other = first.clone();
+        other.num_versions = 2;
+        other.successor_mod_time = Some(time + time::Duration::seconds(1));
+
+        let selected = SetDisks::find_file_info_in_quorum(&[first, other.clone(), other], &Some(time), &None, 2)
+            .expect("version-stack shape with quorum");
+        assert_eq!(selected.num_versions, 2);
+        assert_eq!(selected.successor_mod_time, Some(time + time::Duration::seconds(1)));
+        assert!(!selected.is_latest);
     }
 
     #[test]
