@@ -72,7 +72,7 @@ crc-fast = { workspace = true }
 pin-project-lite.workspace = true
 serde = { workspace = true, features = ["derive"] }
 bytes = { workspace = true, features = ["serde"] }
-reqwest = { workspace = true, features = ["rustls", "http2", "stream"] }
+reqwest = { workspace = true, features = ["rustls", "http2", "system-proxy", "stream"] }
 rustls-pki-types.workspace = true
 tokio-util = { workspace = true, features = ["io", "compat"] }
 futures.workspace = true

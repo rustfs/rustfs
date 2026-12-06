@@ -280,7 +280,7 @@ proptest = "1"
 rcgen.workspace = true
 insta = { workspace = true, features = ["yaml", "json"] }
 rustfs-crypto = { workspace = true }
-tonic = { workspace = true, features = ["router", "server"] }
+tonic = { workspace = true, features = ["codegen", "router", "server"] }
 tonic-prost = { workspace = true }
 
 [build-dependencies]

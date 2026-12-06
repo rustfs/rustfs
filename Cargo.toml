@@ -288,7 +288,7 @@ tar-codec = "0.0.20"
 tar-framing = "0.0.20"
 atoi = "3.1.1"
 atomic_enum = "0.3.0"
-aws-config = { version = "1.13.4", default-features = false, features = ["default-https-client", "rt-tokio", "credentials-process"] }
+aws-config = { version = "1.13.4" }
 aws-credential-types = { version = "1.3.1" }
 aws-sdk-kms = { default-features = false, version = "1.134.0" }
 aws-sdk-s3 = { default-features = false, version = "1.163.0" }
