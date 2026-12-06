@@ -14,13 +14,14 @@
 
 use crate::error::{HealErrorClass, classify_heal_error};
 use crate::heal::{
+    outcome::{HealObjectDisposition, HealObjectIdentity, HealObjectKind, HealObjectReceiptExt},
     pacing::HealPageRate,
     progress::{HealProgress, add_bytes, increment_counter},
     resume::{
         CheckpointManager, CheckpointObjectOutcome, CheckpointObjectOutcomeRecord, ReplacementTargetIdentity, ResumeManager,
         ResumeUtils, compose_key, replacement_target_identities_match,
     },
-    storage::{HealStorageAPI, next_heal_listing_token},
+    storage::{HealStorageAPI, HealStorageObjectResult, next_heal_listing_token},
     task::{demote_to_debug_when, is_missing_object_dir_heal_result, take_failure_log_sample},
 };
 use crate::{Error, Result};
@@ -1772,27 +1773,51 @@ impl ErasureSetHealer {
                         } else {
                             let result = if replacement_object {
                                 match incarnation {
-                                    Some(expected) => storage
-                                        .heal_replacement_object_at_incarnation(
-                                            &bucket_name,
-                                            &object_name,
-                                            version_id.as_deref(),
-                                            expected,
-                                            &heal_opts,
-                                            &cancel_token,
-                                        )
-                                        .await
-                                        .map(|result| (result.item, result.error)),
+                                    Some(expected) => {
+                                        storage
+                                            .heal_replacement_object_at_incarnation(
+                                                &bucket_name,
+                                                &object_name,
+                                                version_id.as_deref(),
+                                                expected,
+                                                &heal_opts,
+                                                &cancel_token,
+                                            )
+                                            .await
+                                    }
                                     None => Err(Error::ReplacementNamespaceChanged),
                                 }
                             } else {
                                 storage
                                     .heal_object(&bucket_name, &object_name, version_id.as_deref(), &heal_opts)
                                     .await
+                                    .map(Into::into)
                             };
                             match result {
-                                Ok((result, None)) if target_outcomes_complete(&result, &target_endpoints) => {
-                                    let object_size = result_object_size_u64(&result);
+                                // A version deleted after listing has no replacement copy to verify.
+                                Ok(HealStorageObjectResult {
+                                    item,
+                                    error: None,
+                                    receipt: Some(receipt),
+                                }) if replacement_object
+                                    && !heal_opts.dry_run
+                                    && receipt.disposition == HealObjectDisposition::AuthoritativelyAbsent
+                                    && receipt.verified_for(&HealObjectIdentity {
+                                        kind: HealObjectKind::Object,
+                                        bucket: bucket_name.clone(),
+                                        object: object_name.clone(),
+                                        version_id: version_id.clone(),
+                                        bucket_incarnation_id: incarnation,
+                                        pool_index: heal_opts.pool,
+                                        set_index: heal_opts.set,
+                                    }) =>
+                                {
+                                    (result_object_size_u64(&item), Ok(false))
+                                }
+                                Ok(HealStorageObjectResult { item, error: None, .. })
+                                    if target_outcomes_complete(&item, &target_endpoints) =>
+                                {
+                                    let object_size = result_object_size_u64(&item);
                                     if !replacement_commit_evidence_required {
                                         (object_size, Ok(true))
                                     } else {
@@ -1822,18 +1847,24 @@ impl ErasureSetHealer {
                                         }
                                     }
                                 }
-                                Ok((result, None)) if !target_endpoints.is_empty() => (
-                                    result_object_size_u64(&result),
+                                Ok(HealStorageObjectResult { item, error: None, .. }) if !target_endpoints.is_empty() => (
+                                    result_object_size_u64(&item),
                                     Err(Error::transient_skip(format!(
                                         "Skipped heal for {bucket_name}/{object_name} because a replacement target was not committed"
                                     ))),
                                 ),
-                                Ok((result, None)) => (result_object_size_u64(&result), Ok(true)),
-                                Ok((result, Some(err))) if is_missing_object_dir_heal_result(&object_name, &err) => {
-                                    (result_object_size_u64(&result), Ok(false))
+                                Ok(HealStorageObjectResult { item, error: None, .. }) => {
+                                    (result_object_size_u64(&item), Ok(true))
                                 }
-                                Ok((result, Some(err))) => {
-                                    let object_size = result_object_size_u64(&result);
+                                Ok(HealStorageObjectResult {
+                                    item, error: Some(err), ..
+                                }) if is_missing_object_dir_heal_result(&object_name, &err) => {
+                                    (result_object_size_u64(&item), Ok(false))
+                                }
+                                Ok(HealStorageObjectResult {
+                                    item, error: Some(err), ..
+                                }) => {
+                                    let object_size = result_object_size_u64(&item);
                                     match Self::classify_heal_object_error(&err) {
                                         HealObjectOutcome::Absent => (object_size, Ok(false)),
                                         HealObjectOutcome::DanglingDeleteDeferred { retry_not_before } => {
@@ -4388,6 +4419,64 @@ mod resume_loop_tests {
         result.expect("the transient repair should succeed during the current pass");
         assert_eq!((processed, successful, failed, skipped), (1, 1, 0, 0));
         assert_eq!(env.storage.calls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn auto_replacement_settles_an_authoritatively_absent_version() {
+        use crate::heal::outcome::HealObjectDisposition;
+
+        let absent = Some(HealObjectDisposition::AuthoritativelyAbsent);
+        for (disposition, mismatch, settles) in [
+            (absent.clone(), None, true),
+            (None, None, false),
+            (absent.clone(), Some("version"), false),
+            (absent.clone(), Some("incarnation"), false),
+            (absent, Some("set"), false),
+        ] {
+            let mut env = make_env_with_targets(vec!["replacement-a".to_string()]).await;
+            env.healer.source = HealRequestSource::AutoHeal;
+            env.healer = env
+                .healer
+                .with_replacement_targets(vec!["replacement-a".to_string()], Some(env.task_id.clone()))
+                .with_replacement_execution(Some(crate::heal::storage::ReplacementExecution::for_test(Vec::new(), Vec::new())));
+            let object = "deleted-after-listing";
+            let version = uuid::Uuid::nil().to_string();
+            env.storage.set_page(
+                None,
+                Page {
+                    items: vec![item(object, Some(&version), false)],
+                    next: None,
+                    truncated: false,
+                },
+            );
+            env.storage.set_result(
+                object,
+                Some(&version),
+                HealResultItem {
+                    object: object.to_string(),
+                    after: Infos {
+                        drives: vec![HealDriveInfo {
+                            endpoint: "replacement-a".to_string(),
+                            state: "missing".to_string(),
+                            ..Default::default()
+                        }],
+                    },
+                    ..Default::default()
+                },
+            );
+            env.storage
+                .receipts
+                .lock()
+                .expect("receipt fixture")
+                .insert(compose_key(object, Some(&version)), disposition);
+            *env.storage.receipt_mismatch.lock().expect("receipt mismatch fixture") = mismatch;
+
+            let (processed, successful, failed, skipped, result) = run(&env).await;
+            result.expect("the test page should finish");
+            let expected = if settles { (1, 1, 0, 0) } else { (1, 0, 0, 1) };
+            assert_eq!((processed, successful, failed, skipped), expected, "receipt mismatch: {mismatch:?}");
+            assert_eq!(env.storage.calls().len() == 1, settles, "receipt mismatch: {mismatch:?}");
+        }
     }
 
     #[tokio::test]
