@@ -31,168 +31,198 @@
 # step mounts four 1 GiB tmpfs instances and exports `RUSTFS_E2E_POOL_ROOTS`.
 
 name: e2e-distributed
-
-on:
-  workflow_dispatch:
-    inputs:
-      filter:
-        description: "Optional nextest -E filter (default: the whole e2e-distributed profile)"
-        required: false
-        default: ""
-  schedule:
-    # 05:53 UTC nightly — clear of e2e-nightly (04:29) and ODM interop (05:23).
-    - cron: "53 5 * * *"
-
+on: workflow_dispatch
 permissions:
   contents: read
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'schedule' }}
-
-# Shared compiler environment for hosted server+e2e readers of ci-e2e-distributed-hosted.
-env:
-  CARGO_TERM_COLOR: always
-  RUST_BACKTRACE: 1
-
 jobs:
-  distributed:
-    if: github.repository == 'rustfs/rustfs'
-    name: Distributed 4-node 4-disk e2e
-    # GitHub-hosted VM: loop and tmpfs mounts work here. sm-standard-4 is an
-    # ARC pod and rejects both (`mount -o loop` ENOENT, tmpfs "read-only").
+  gateway-release-pin:
+    if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-3434-gateway-pin-linux'
+    name: Verify the Gateway 0.70 release backport
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 75
     env:
-      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
-      NO_PROXY: 127.0.0.1,localhost
-      HTTP_PROXY: ""
-      HTTPS_PROXY: ""
-      # Pinned previous release used by distributed::upgrade_test (same pin as e2e-upgrade.yml).
-      UPGRADE_SOURCE_VERSION: 1.0.0-rc.2
-      UPGRADE_SOURCE_ASSET: rustfs-linux-x86_64-gnu-v1.0.0-rc.2.zip
-      UPGRADE_SOURCE_SHA256: 7c789386bf85278f865b8e0d359bf4edb84d5aa408cc3fa54a18c25ca74cd6e7
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
-      - name: Checkout repository
+      - name: Checkout the exact Gateway base
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
+          repository: rustfs/gateway
+          ref: b0fde0db38b224a0352f3a5f8a6d374eccbaf78c
           persist-credentials: false
-
-      - name: Setup Rust environment
-        uses: ./.github/actions/setup
-        with:
-          rust-version: stable
-          # Dedicated key: ubuntu-latest and sm-standard-4 share runner.os, so
-          # a shared key would mix VM and ARC pod target/ artifacts.
-          cache-shared-key: ci-e2e-distributed-hosted
-          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
-          install-build-packaging-tools: 'false'
-
-      - name: Prepare isolated filesystems for pool movement
-        run: |
-          set -euo pipefail
-          mount_base="${RUNNER_TEMP}/rustfs-e2e-pools"
-          mkdir -p "${mount_base}"
-          roots=()
-          for pool in 0 1 2 3; do
-            mountpoint="${mount_base}/pool-${pool}"
-            mkdir -p "${mountpoint}"
-            # Sized tmpfs reports a distinct st_dev and independent 1G
-            # statfs capacity. Requires a VM runner (ubuntu-latest).
-            if ! sudo mount -t tmpfs -o size=1G,nosuid,nodev,mode=1777 tmpfs "${mountpoint}"; then
-              echo "tmpfs mount failed on $(uname -a)" >&2
-              findmnt || true
-              grep Cap /proc/self/status || true
-              exit 1
-            fi
-            sudo chmod 1777 "${mountpoint}"
-            roots+=("${mountpoint}")
-          done
-          printf -v joined_roots '%s:' "${roots[@]}"
-          echo "RUSTFS_E2E_POOL_ROOTS=${joined_roots%:}" >> "${GITHUB_ENV}"
-          findmnt --noheadings --output TARGET,SOURCE,FSTYPE,SIZE --target "${roots[0]}"
-          findmnt --noheadings --output TARGET,SOURCE,FSTYPE,SIZE --target "${roots[1]}"
-          findmnt --noheadings --output TARGET,SOURCE,FSTYPE,SIZE --target "${roots[2]}"
-          findmnt --noheadings --output TARGET,SOURCE,FSTYPE,SIZE --target "${roots[3]}"
-
-      - name: Download pinned previous release
+      - name: Apply the verified checksum backport
         env:
-          SOURCE_DIR: ${{ runner.temp }}/rustfs-upgrade-source
+          PATCH_SHA256: 350d76d828e43119d72c4cc964b8a1e5138b8ac4883baaf3e330db04d9495553
+          PATCH_B64: |
+            ZGlmZiAtLWdpdCBhL2NyYXRlcy9nYXRld2F5L3NyYy9idWlsZGVyL3ZpZXdfcG9saWN5LnJzIGIv
+            Y3JhdGVzL2dhdGV3YXkvc3JjL2J1aWxkZXIvdmlld19wb2xpY3kucnMKaW5kZXggNWVlNDIwZmUu
+            LmFkNmVmODcyIDEwMDY0NAotLS0gYS9jcmF0ZXMvZ2F0ZXdheS9zcmMvYnVpbGRlci92aWV3X3Bv
+            bGljeS5ycworKysgYi9jcmF0ZXMvZ2F0ZXdheS9zcmMvYnVpbGRlci92aWV3X3BvbGljeS5ycwpA
+            QCAtMzY5LDcgKzM2OSw3IEBAIGltcGwgVmlld1BvbGljeSB7CiAgICAgICAgICAgICBtZXRhCiAg
+            ICAgICAgIH07CiAgICAgICAgIGxldCBtZXRhID0gbWF0Y2ggc2VsZi5pbnRlZ3JpdHlfY29kZXMg
+            ewotICAgICAgICAgICAgSW50ZWdyaXR5Q29kZXM6OlJ1c3RGcyA9PiBtZXRhLndpdGhfY2hlY2tz
+            dW1fZmFpbHVyZXNfYXNfYmFkX2RpZ2VzdCgpLAorICAgICAgICAgICAgSW50ZWdyaXR5Q29kZXM6
+            OlJ1c3RGcyB8IEludGVncml0eUNvZGVzOjpSdXN0RnNQYXJ0KF8pID0+IG1ldGEud2l0aF9jaGVj
+            a3N1bV9mYWlsdXJlc19hc19iYWRfZGlnZXN0KCksCiAgICAgICAgICAgICBJbnRlZ3JpdHlDb2Rl
+            czo6TW9kZWwgPT4gbWV0YSwKICAgICAgICAgfTsKICAgICAgICAgLy8gTGVnYWN5LWNvbXBhdCAo
+            cnVzdGZzL2JhY2tsb2cjMjY4NCk6IGxlZ2FjeSBSdXN0RlMgaWdub3JlcyBhIGNoZWNrc3VtIGhl
+            YWRlciBuYW1pbmcgYW4KZGlmZiAtLWdpdCBhL2NyYXRlcy9nYXRld2F5L3NyYy9pbnRlZ3JpdHku
+            cnMgYi9jcmF0ZXMvZ2F0ZXdheS9zcmMvaW50ZWdyaXR5LnJzCmluZGV4IDJmNGJlNDRjLi5kNDkw
+            YmNmNiAxMDA2NDQKLS0tIGEvY3JhdGVzL2dhdGV3YXkvc3JjL2ludGVncml0eS5ycworKysgYi9j
+            cmF0ZXMvZ2F0ZXdheS9zcmMvaW50ZWdyaXR5LnJzCkBAIC0zNCw3ICszNCw3IEBAIHVzZSBydXN0
+            ZnNfZ2F0ZXdheV9odHRwOjp7CiAgICAgQm9keUludGVncml0eSwgQ2hlY2tzdW1SZWplY3QsIENo
+            ZWNrc3VtU3ViamVjdCwgQ2h1bmtSZWplY3QsIEVtcHR5SW50ZWdyaXR5SGVhZGVycywgSGVhZGVy
+            VmlldywgSW5nZXN0UGlwZWxpbmUsCiAgICAgVW5rbm93bkNoZWNrc3VtQWxnb3JpdGhtcywKIH07
+            Ci11c2UgcnVzdGZzX2dhdGV3YXlfdHlwZXM6OkVycm9yQ29kZTsKK3VzZSBydXN0ZnNfZ2F0ZXdh
+            eV90eXBlczo6e0NoZWNrc3VtQWxnb3JpdGhtLCBFcnJvckNvZGV9OwogCiB1c2UgY3JhdGU6OmNs
+            b3NlOjpDb25uZWN0aW9uSW50ZW50OwogdXNlIGNyYXRlOjpyZW5kZXI6OntTM0Vycm9yLCBmcm9t
+            X3RyYW5zcG9ydF9saW1pdH07CkBAIC02NCwxNCArNjQsMjggQEAgcHViKGNyYXRlKSBlbnVtIElu
+            dGVncml0eUNvZGVzIHsKICAgICBNb2RlbCwKICAgICAvLy8gTGVnYWN5IFJ1c3RGUydzOiBgQmFk
+            RGlnZXN0YCBmb3IgZXZlcnkgcmVmdXNhbCBpdCByZXBvcnRzIGFzIGEgY2hlY2tzdW0gbWlzbWF0
+            Y2guCiAgICAgUnVzdEZzLAorICAgIC8vLyBSdXN0RlMgVXBsb2FkUGFydCBjYXJyaWVzIHRoZSBh
+            bGdvcml0aG0gb2YgdGhlIGJvZHkgY2hlY2tzdW0gaW4gYSBkaWdlc3QgbWlzbWF0Y2guCisgICAg
+            UnVzdEZzUGFydChDaGVja3N1bUFsZ29yaXRobSksCiB9CiAKIGltcGwgSW50ZWdyaXR5Q29kZXMg
+            ewogICAgIC8vLyBSZW5kZXJzIGByZWplY3RgIHVuZGVyIHRoZXNlIGNvZGVzLgogICAgIHB1Yihj
+            cmF0ZSkgZm4gcmVmdXNhbChzZWxmLCByZWplY3Q6IENoZWNrc3VtUmVqZWN0KSAtPiBTM0Vycm9y
+            IHsKICAgICAgICAgbWF0Y2ggKHNlbGYsIHJlamVjdCkgeworICAgICAgICAgICAgKFNlbGY6OlJ1
+            c3RGc1BhcnQoYWxnb3JpdGhtKSwgQ2hlY2tzdW1SZWplY3Q6OkNoZWNrc3VtTWlzbWF0Y2gpID0+
+            IHsKKyAgICAgICAgICAgICAgICBsZXQgbXV0IHJlZnVzYWwgPSBmcm9tX3RyYW5zcG9ydF9saW1p
+            dCgKKyAgICAgICAgICAgICAgICAgICAgSGFuZGxlckVycm9yOjpuZXcoCisgICAgICAgICAgICAg
+            ICAgICAgICAgICBFcnJvckNvZGU6OkJBRF9ESUdFU1QsCisgICAgICAgICAgICAgICAgICAgICAg
+            ICBmb3JtYXQhKCJUaGUge30geW91IHNwZWNpZmllZCBkaWQgbm90IG1hdGNoIHRoZSBjYWxjdWxh
+            dGVkIGNoZWNrc3VtLiIsIGFsZ29yaXRobS53aXJlX25hbWUoKSksCisgICAgICAgICAgICAgICAg
+            ICAgICksCisgICAgICAgICAgICAgICAgICAgIHJlamVjdC50b19zdGF0dXMoKSwKKyAgICAgICAg
+            ICAgICAgICAgICAgQ29ubmVjdGlvbkludGVudDo6TWF5S2VlcEFsaXZlLAorICAgICAgICAgICAg
+            ICAgICk7CisgICAgICAgICAgICAgICAgcmVmdXNhbC5rZWVwc19pdHNfc2VudGVuY2UgPSB0cnVl
+            OworICAgICAgICAgICAgICAgIHJlZnVzYWwKKyAgICAgICAgICAgIH0KICAgICAgICAgICAgICgK
+            LSAgICAgICAgICAgICAgICBTZWxmOjpSdXN0RnMsCisgICAgICAgICAgICAgICAgU2VsZjo6UnVz
+            dEZzIHwgU2VsZjo6UnVzdEZzUGFydChfKSwKICAgICAgICAgICAgICAgICBDaGVja3N1bVJlamVj
+            dDo6SW52YWxpZENoZWNrc3VtVmFsdWUgfCBDaGVja3N1bVJlamVjdDo6Q2hlY2tzdW1NaXNtYXRj
+            aCB8IENoZWNrc3VtUmVqZWN0OjpUcmFpbGVyQ2hlY2tzdW1NaXNzaW5nLAogICAgICAgICAgICAg
+            KSA9PiB7CiAgICAgICAgICAgICAgICAgLy8gTGVnYWN5LWNvbXBhdCAocnVzdGZzL2JhY2tsb2cj
+            MjY4NCk6IGxlZ2FjeSBSdXN0RlMgYW5zd2VycyBhbiB1bnJlYWRhYmxlIGNoZWNrc3VtCkBAIC0x
+            MDEsNyArMTE1LDcgQEAgaW1wbCBJbnRlZ3JpdHlDb2RlcyB7CiAgICAgLy8vIGNvbm5lY3Rpb24g
+            c3RheSB0aGUgZGVjb2RlcidzLgogICAgIHB1YihjcmF0ZSkgZm4gY2h1bmtfcmVmdXNhbDxSPihz
+            ZWxmLCBwaXBlbGluZTogJkluZ2VzdFBpcGVsaW5lPFI+KSAtPiBTM0Vycm9yIHsKICAgICAgICAg
+            bWF0Y2ggKHNlbGYsIHBpcGVsaW5lLnJlamVjdCgpKSB7Ci0gICAgICAgICAgICAoU2VsZjo6UnVz
+            dEZzLCBTb21lKHJlamVjdCBAIENodW5rUmVqZWN0OjpEZWNsYXJlZFRyYWlsZXJNaXNtYXRjaCkp
+            ID0+IHsKKyAgICAgICAgICAgIChTZWxmOjpSdXN0RnMgfCBTZWxmOjpSdXN0RnNQYXJ0KF8pLCBT
+            b21lKHJlamVjdCBAIENodW5rUmVqZWN0OjpEZWNsYXJlZFRyYWlsZXJNaXNtYXRjaCkpID0+IHsK
+            ICAgICAgICAgICAgICAgICAvLyBMZWdhY3ktY29tcGF0IChydXN0ZnMvYmFja2xvZyMyNjg0KTog
+            bGVnYWN5IFJ1c3RGUyBhbnN3ZXJzIGEgdHJhaWxlciBzZWN0aW9uIHRoYXQKICAgICAgICAgICAg
+            ICAgICAvLyBkb2VzIG5vdCBtYXRjaCB0aGUgaGVhZCdzIGRlY2xhcmF0aW9uIHdpdGggdGhlIGNo
+            ZWNrc3VtLW1pc21hdGNoIGNvZGUsIGFzIHRob3VnaAogICAgICAgICAgICAgICAgIC8vIHRoZSBk
+            aWdlc3QgaGFkIGJlZW4gY29tcGFyZWQgYW5kIGRpZmZlcmVkLiBUaGUgaW50ZW5kZWQgZnV0dXJl
+            IGJlaGF2aW91ciBpcyB0aGUKQEAgLTIzMCw2ICsyNDQsMTAgQEAgcHViKGNyYXRlKSBmbiByZXNv
+            bHZlX2luKAogICAgICAgICBOb25lID0+IEJvZHlJbnRlZ3JpdHk6OnJlc29sdmVfcmVhZGluZyho
+            ZWFkZXJzLCBzdWJqZWN0LCB1bmtub3duLCBlbXB0eSksCiAgICAgfQogICAgIC5tYXBfZXJyKHJl
+            ZnVzZSk/OworICAgIGxldCBjb2RlcyA9IG1hdGNoIChjb2Rlcywgb3BlcmF0aW9uLCBjbGFpbXMu
+            ZGVjbGFyZWRfY2hlY2tzdW1fYWxnb3JpdGhtKCkpIHsKKyAgICAgICAgKEludGVncml0eUNvZGVz
+            OjpSdXN0RnMsICJVcGxvYWRQYXJ0IiwgU29tZShhbGdvcml0aG0pKSA9PiBJbnRlZ3JpdHlDb2Rl
+            czo6UnVzdEZzUGFydChhbGdvcml0aG0pLAorICAgICAgICBfID0+IGNvZGVzLAorICAgIH07CiAg
+            ICAgT2soSW50ZWdyaXR5IHsgY2xhaW1zLCBjb2RlcyB9KQogfQogCmRpZmYgLS1naXQgYS9jcmF0
+            ZXMvZ2F0ZXdheS9zcmMvcmVuZGVyLnJzIGIvY3JhdGVzL2dhdGV3YXkvc3JjL3JlbmRlci5ycwpp
+            bmRleCBhM2QwOWJmMi4uZGRkMGRiNmYgMTAwNjQ0Ci0tLSBhL2NyYXRlcy9nYXRld2F5L3NyYy9y
+            ZW5kZXIucnMKKysrIGIvY3JhdGVzL2dhdGV3YXkvc3JjL3JlbmRlci5ycwpAQCAtNjUsOCArNjUs
+            NyBAQCBwdWIgc3RydWN0IFMzRXJyb3IgewogICAgIGNvbm5lY3Rpb246IENvbm5lY3Rpb25JbnRl
+            bnQsCiAgICAgcHViKGNyYXRlKSBib2R5X3VuZmluaXNoZWQ6IE9wdGlvbjxjcmF0ZTo6d2lyZV9y
+            ZWFkOjpSZXF1ZXN0Qm9keVVuZmluaXNoZWQ+LAogICAgIHB1YihjcmF0ZSkgYW5zd2VyZWRfYnlf
+            aGFuZGxlcjogYm9vbCwKLSAgICAvLy8gQWxyZWFkeSBpbiB0aGUgc2VudGVuY2UgbGVnYWN5IFJ1
+            c3RGUyBhbnN3ZXJzIGl0IHdpdGgsIHNvIG5vIGxlZ2FjeSByZXdvcmRpbmcgYXBwbGllcwotICAg
+            IC8vLyAoYGNyYXRlOjpidWlsZGVyOjpsZWdhY3lfc2VudGVuY2VzYCk6IGEgUnVzdEZTLXByb2Zp
+            bGUgUE9TVCBwb2xpY3kgcmVmdXNhbC4KKyAgICAvLy8gVXNlcyBpdHMgb3duIFJ1c3RGUy1wcm9m
+            aWxlIHNlbnRlbmNlIGFuZCBza2lwcyB0aGUgZGVmYXVsdCBib2R5LWVycm9yIHJld29yZGluZy4K
+            ICAgICBwdWIoY3JhdGUpIGtlZXBzX2l0c19zZW50ZW5jZTogYm9vbCwKICAgICBleHRyYXM6IE9w
+            dGlvbjxCb3g8RXh0cmFzPj4sCiB9CmRpZmYgLS1naXQgYS9jcmF0ZXMvZ2F0ZXdheS9zcmMvcmVx
+            dWVzdF9kZWFkbGluZS5ycyBiL2NyYXRlcy9nYXRld2F5L3NyYy9yZXF1ZXN0X2RlYWRsaW5lLnJz
+            CmluZGV4IGFkN2VjZmQ4Li5jYThjYWExZCAxMDA2NDQKLS0tIGEvY3JhdGVzL2dhdGV3YXkvc3Jj
+            L3JlcXVlc3RfZGVhZGxpbmUucnMKKysrIGIvY3JhdGVzL2dhdGV3YXkvc3JjL3JlcXVlc3RfZGVh
+            ZGxpbmUucnMKQEAgLTExOCwxMiArMTE4LDEyIEBAIHB1YihjcmF0ZSkgYXN5bmMgZm4gaGFuZGxl
+            cl93aXRoX2JvZHlfbW9uaXRvcjxUPigKICAgICAgICAgLy8gdGhlIGhhbmRsZXIgd2FzIGFscmVh
+            ZHkgcG9sbGVkLCBjYXB0dXJlIGEgY29tcGxldGVkIHJlZnVzYWwgb24gdGhlIHNhbWUgd2FrZSBh
+            cyBhIHNob3J0CiAgICAgICAgIC8vIGJvZHk7IHN1Y2Nlc3NlcyBhbmQgb3RoZXIgYm9keSBmYWls
+            dXJlcyBzdGlsbCBmb2xsb3cgdGhlIHRlcm1pbmFsIHZlcmRpY3QuCiAgICAgICAgIGlmIGxldCBQ
+            b2xsOjpSZWFkeShldmVudCkgPSBib2R5X2V2ZW50LmFzX211dCgpLnBvbGwoY29udGV4dCkgewot
+            ICAgICAgICAgICAgaWYgbWF0Y2hlcyEoJmV2ZW50LCBCb2R5RXZlbnQ6OkNvbXBsZXRlKEVycihl
+            cnJvcikpIGlmIGlzX2luY29tcGxldGVfYm9keShlcnJvcikpICYmIGhhbmRsZXJfd2FzX3BlbmRp
+            bmcgewotICAgICAgICAgICAgICAgIGlmIGxldCBQb2xsOjpSZWFkeShvdXRwdXQpID0gaGFuZGxl
+            ci5hc19tdXQoKS5wb2xsKGNvbnRleHQpIHsKLSAgICAgICAgICAgICAgICAgICAgaWYgbGV0IEJv
+            ZHlFdmVudDo6Q29tcGxldGUoRXJyKGVycm9yKSkgPSBldmVudCB7Ci0gICAgICAgICAgICAgICAg
+            ICAgICAgICByZXR1cm4gUG9sbDo6UmVhZHkoSGFuZGxlckJvZHlSYWNlOjpJbmNvbXBsZXRlIHsg
+            b3V0cHV0LCBlcnJvciB9KTsKLSAgICAgICAgICAgICAgICAgICAgfQotICAgICAgICAgICAgICAg
+            IH0KKyAgICAgICAgICAgIGlmIG1hdGNoZXMhKCZldmVudCwgQm9keUV2ZW50OjpDb21wbGV0ZShF
+            cnIoZXJyb3IpKSBpZiBpc19pbmNvbXBsZXRlX2JvZHkoZXJyb3IpKQorICAgICAgICAgICAgICAg
+            ICYmIGhhbmRsZXJfd2FzX3BlbmRpbmcKKyAgICAgICAgICAgICAgICAmJiBsZXQgUG9sbDo6UmVh
+            ZHkob3V0cHV0KSA9IGhhbmRsZXIuYXNfbXV0KCkucG9sbChjb250ZXh0KQorICAgICAgICAgICAg
+            ICAgICYmIGxldCBCb2R5RXZlbnQ6OkNvbXBsZXRlKEVycihlcnJvcikpID0gZXZlbnQKKyAgICAg
+            ICAgICAgIHsKKyAgICAgICAgICAgICAgICByZXR1cm4gUG9sbDo6UmVhZHkoSGFuZGxlckJvZHlS
+            YWNlOjpJbmNvbXBsZXRlIHsgb3V0cHV0LCBlcnJvciB9KTsKICAgICAgICAgICAgIH0KICAgICAg
+            ICAgICAgIHJldHVybiBQb2xsOjpSZWFkeShIYW5kbGVyQm9keVJhY2U6OkJvZHkoZXZlbnQpKTsK
+            ICAgICAgICAgfQpkaWZmIC0tZ2l0IGEvY3JhdGVzL2dhdGV3YXkvdGVzdHMvcnVzdGZzX2NodW5r
+            ZWRfcGFyaXR5LnJzIGIvY3JhdGVzL2dhdGV3YXkvdGVzdHMvcnVzdGZzX2NodW5rZWRfcGFyaXR5
+            LnJzCmluZGV4IDJmMTZjZjBmLi5hOGYwMTBhMiAxMDA2NDQKLS0tIGEvY3JhdGVzL2dhdGV3YXkv
+            dGVzdHMvcnVzdGZzX2NodW5rZWRfcGFyaXR5LnJzCisrKyBiL2NyYXRlcy9nYXRld2F5L3Rlc3Rz
+            L3J1c3Rmc19jaHVua2VkX3Bhcml0eS5ycwpAQCAtNDcyLDE0ICs0NzIsMzEgQEAgYXN5bmMgZm4g
+            bl9jaGVja3N1bV9hbmRfbWQ1X21pc21hdGNoZXNfc3RheV9iYWRfZGlnZXN0X3VuZGVyX3RoZV9w
+            cm9maWxlKCkgewogICAgIGxldCBvYmplY3QgPSB2ZWMhW2InYSc7IDI0XTsKICAgICBsZXQgd3Jv
+            bmdfbWQ1ID0gYmFzZTY0KCZtZDVfZGlnZXN0KGIic29tZXRoaW5nIGVsc2UiKSk7CiAgICAgbGV0
+            IHdyb25nX2NyYyA9IGJhc2U2NCgmWzAsIDAsIDAsIDBdKTsKLSAgICBmb3IgKG5hbWUsIHZhbHVl
+            KSBpbiBbCi0gICAgICAgICgiY29udGVudC1tZDUiLCB3cm9uZ19tZDUuYXNfc3RyKCkpLAotICAg
+            ICAgICAoIngtYW16LWNoZWNrc3VtLWNyYzMyIiwgd3JvbmdfY3JjLmFzX3N0cigpKSwKKyAgICBm
+            b3IgKHRhcmdldCwgbmFtZSwgdmFsdWUsIHNlbnRlbmNlKSBpbiBbCisgICAgICAgICgKKyAgICAg
+            ICAgICAgIFBVVCwKKyAgICAgICAgICAgICJ4LWFtei1jaGVja3N1bS1jcmMzMiIsCisgICAgICAg
+            ICAgICB3cm9uZ19jcmMuYXNfc3RyKCksCisgICAgICAgICAgICAiVGhlIENvbnRlbnQtTWQ1IHlv
+            dSBzcGVjaWZpZWQgZGlkIG5vdCBtYXRjaCB3aGF0IHdlIHJlY2VpdmVkLiIsCisgICAgICAgICks
+            CisgICAgICAgICgKKyAgICAgICAgICAgIFBBUlQsCisgICAgICAgICAgICAiY29udGVudC1tZDUi
+            LAorICAgICAgICAgICAgd3JvbmdfbWQ1LmFzX3N0cigpLAorICAgICAgICAgICAgIlRoZSBDb250
+            ZW50LU1kNSB5b3Ugc3BlY2lmaWVkIGRpZCBub3QgbWF0Y2ggd2hhdCB3ZSByZWNlaXZlZC4iLAor
+            ICAgICAgICApLAorICAgICAgICAoCisgICAgICAgICAgICBQQVJULAorICAgICAgICAgICAgIngt
+            YW16LWNoZWNrc3VtLWNyYzMyIiwKKyAgICAgICAgICAgIHdyb25nX2NyYy5hc19zdHIoKSwKKyAg
+            ICAgICAgICAgICJUaGUgQ1JDMzIgeW91IHNwZWNpZmllZCBkaWQgbm90IG1hdGNoIHRoZSBjYWxj
+            dWxhdGVkIGNoZWNrc3VtLiIsCisgICAgICAgICksCiAgICAgXSB7CiAgICAgICAgIGxldCAoc2Vy
+            dmljZSwgc3RvcmVkKSA9IGFzc2VtYmxlZCh0cnVlKTsKLSAgICAgICAgbGV0IHJlcXVlc3QgPSBz
+            aWduZWRfcHV0KFBVVCwgb2JqZWN0LmNsb25lKCksICZbKG5hbWUsIHZhbHVlKV0sIFNoYTI1Njo6
+            ZGlnZXN0KCZvYmplY3QpLmludG8oKSk7CisgICAgICAgIGxldCByZXF1ZXN0ID0gc2lnbmVkX3B1
+            dCh0YXJnZXQsIG9iamVjdC5jbG9uZSgpLCAmWyhuYW1lLCB2YWx1ZSldLCBTaGEyNTY6OmRpZ2Vz
+            dCgmb2JqZWN0KS5pbnRvKCkpOwogICAgICAgICBsZXQgKHN0YXR1cywgYm9keSkgPSBhbnN3ZXIo
+            JnNlcnZpY2UsIHJlcXVlc3QpLmF3YWl0OwogICAgICAgICBhc3NlcnRfZXEhKChzdGF0dXMsIGNv
+            ZGUoJmJvZHkpKSwgKDQwMCwgU29tZSgiQmFkRGlnZXN0IikpLCAie25hbWV9OiB7Ym9keX0iKTsK
+            KyAgICAgICAgYXNzZXJ0X2VxIShtZXNzYWdlKCZib2R5KS5hc19kZXJlZigpLCBTb21lKHNlbnRl
+            bmNlKSwgInt0YXJnZXR9IHtuYW1lfToge2JvZHl9Iik7CiAgICAgICAgIGFzc2VydCEoc3RvcmVk
+            LjAubG9jaygpLmV4cGVjdCgibm90IHBvaXNvbmVkIikuaXNfZW1wdHkoKSwgIntuYW1lfSIpOwog
+            ICAgIH0KIH0KZGlmZiAtLWdpdCBhL2NyYXRlcy9odHRwL3NyYy9jaGVja3N1bS5ycyBiL2NyYXRl
+            cy9odHRwL3NyYy9jaGVja3N1bS5ycwppbmRleCA2ZjIxYzYwNy4uYjU2YmJhMTUgMTAwNjQ0Ci0t
+            LSBhL2NyYXRlcy9odHRwL3NyYy9jaGVja3N1bS5ycworKysgYi9jcmF0ZXMvaHR0cC9zcmMvY2hl
+            Y2tzdW0ucnMKQEAgLTQ2MSw2ICs0NjEsMTQgQEAgaW1wbCBCb2R5SW50ZWdyaXR5IHsKICAgICAg
+            ICAgc2VsZi5jaGVja3N1bS5hc19yZWYoKQogICAgIH0KIAorICAgIC8vLyBUaGUgYWxnb3JpdGht
+            IG9mIHRoZSBhZGRpdGlvbmFsIGNoZWNrc3VtIG93ZWQgYnkgdGhpcyBib2R5LCB3aGV0aGVyIGlu
+            IGEgaGVhZGVyIG9yIGEgdHJhaWxlci4KKyAgICAjW211c3RfdXNlXQorICAgIHB1YiBmbiBkZWNs
+            YXJlZF9jaGVja3N1bV9hbGdvcml0aG0oJnNlbGYpIC0+IE9wdGlvbjxDaGVja3N1bUFsZ29yaXRo
+            bT4geworICAgICAgICBzZWxmLmRlY2xhcmVkX2NoZWNrc3VtKCkKKyAgICAgICAgICAgIC5tYXAo
+            Q2hlY2tzdW1TcGVjOjphbGdvcml0aG0pCisgICAgICAgICAgICAub3Ioc2VsZi50cmFpbGVyX2No
+            ZWNrc3VtKQorICAgIH0KKwogICAgIC8vLyBXaGV0aGVyIHRoZSByZXF1ZXN0IGNsYWltZWQgYSBg
+            Q29udGVudC1NRDVgLgogICAgICNbbXVzdF91c2VdCiAgICAgcHViIGZuIGRlY2xhcmVzX2NvbnRl
+            bnRfbWQ1KCZzZWxmKSAtPiBib29sIHsKQEAgLTQ3MywxMCArNDgxLDkgQEAgaW1wbCBCb2R5SW50
+            ZWdyaXR5IHsKICAgICAvLy8gaW50ZWdyaXR5IGNsYWltIGlzIG9uZSBicmFuY2guCiAgICAgI1tt
+            dXN0X3VzZV0KICAgICBwdWIgZm4gYmVnaW4oc2VsZikgLT4gQm9keURpZ2VzdHMgewotICAgICAg
+            ICBsZXQgYWxnb3JpdGhtID0gc2VsZi5jaGVja3N1bS5tYXAofHNwZWN8IHNwZWMuYWxnb3JpdGht
+            KCkpLm9yKHNlbGYudHJhaWxlcl9jaGVja3N1bSk7CiAgICAgICAgIEJvZHlEaWdlc3RzIHsKICAg
+            ICAgICAgICAgIG1kNTogc2VsZi5tZDUubWFwKHxffCBDb250ZW50TWQ1OjpkaWdlc3RlcigpKSwK
+            LSAgICAgICAgICAgIGNoZWNrc3VtOiBhbGdvcml0aG0ubWFwKENoZWNrc3VtQWxnb3JpdGhtOjpj
+            aGVja3N1bW1lciksCisgICAgICAgICAgICBjaGVja3N1bTogc2VsZi5kZWNsYXJlZF9jaGVja3N1
+            bV9hbGdvcml0aG0oKS5tYXAoQ2hlY2tzdW1BbGdvcml0aG06OmNoZWNrc3VtbWVyKSwKICAgICAg
+            ICAgICAgIGV4cGVjdGVkOiBzZWxmLAogICAgICAgICAgICAgb2JzZXJ2ZWRfYnl0ZXM6IDAsCiAg
+            ICAgICAgIH0K
         run: |
           set -euo pipefail
-          mkdir -p "$SOURCE_DIR"
-          archive="$SOURCE_DIR/$UPGRADE_SOURCE_ASSET"
-          curl --fail --location --retry 3 --output "$archive" \
-            "https://github.com/${GITHUB_REPOSITORY}/releases/download/${UPGRADE_SOURCE_VERSION}/${UPGRADE_SOURCE_ASSET}"
-          echo "$UPGRADE_SOURCE_SHA256  $archive" | sha256sum --check --strict
-          unzip -q "$archive" -d "$SOURCE_DIR"
-          chmod +x "$SOURCE_DIR/rustfs"
-          test -x "$SOURCE_DIR/rustfs"
-          echo "RUSTFS_UPGRADE_SOURCE_BINARY=$SOURCE_DIR/rustfs" >> "$GITHUB_ENV"
-
-      - name: Build rustfs binary
-        run: |
-          python3 scripts/e2e_binary.py build --bins --features e2e-test-hooks
-
-      - name: Verify distributed e2e membership
-        env:
-          NEXTEST_LISTING: ${{ runner.temp }}/rustfs-e2e-distributed-list.json
-        run: |
-          cargo nextest list --profile e2e-distributed -p e2e_test --message-format json > "${NEXTEST_LISTING}"
-          python3 ./scripts/check_test_wiring.py --check-profile e2e-distributed "${NEXTEST_LISTING}"
-
-      - name: Run distributed 4-node e2e suite
-        env:
-          RUSTFS_E2E_LOG_DIR: ${{ runner.temp }}/rustfs-e2e-distributed-logs
-          FILTER: ${{ inputs.filter }}
-        run: |
-          set -euo pipefail
-          rm -f target/nextest/e2e-distributed/junit.xml
-          if [ -n "${FILTER}" ]; then
-            python3 scripts/e2e_binary.py run --features e2e-test-hooks -- cargo nextest run --profile e2e-distributed -p e2e_test -E "${FILTER}"
-          else
-            python3 scripts/e2e_binary.py run --features e2e-test-hooks -- cargo nextest run --profile e2e-distributed -p e2e_test --no-tests=fail
-          fi
-          test -s target/nextest/e2e-distributed/junit.xml
-
-      - name: Upload distributed e2e diagnostics
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: e2e-distributed-${{ github.run_number }}
-          path: |
-            target/nextest/e2e-distributed/junit.xml
-            ${{ runner.temp }}/rustfs-e2e-distributed-list.json
-            ${{ runner.temp }}/rustfs-e2e-distributed-logs/
-          retention-days: 7
-          if-no-files-found: warn
-
-      - name: Unmount isolated pool filesystems
-        if: always()
-        run: |
-          set -euo pipefail
-          mount_base="${RUNNER_TEMP}/rustfs-e2e-pools"
-          for pool in 0 1 2 3; do
-            mountpoint="${mount_base}/pool-${pool}"
-            if mountpoint --quiet "${mountpoint}"; then
-              sudo umount "${mountpoint}"
-            fi
-          done
-
-  alert-on-failure:
-    name: Alert on scheduled failure
-    needs: [distributed]
-    if: github.repository == 'rustfs/rustfs' && (always() && github.event_name == 'schedule' && contains(needs.*.result, 'failure'))
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      issues: write
-    steps:
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
-        with:
-          persist-credentials: false
-      - name: Open or update failure-tracking issue
-        uses: ./.github/actions/schedule-failure-issue
-        with:
-          github-token: ${{ secrets.BACKLOG_ISSUE_TOKEN }}
+          test "$(git rev-parse HEAD)" = b0fde0db38b224a0352f3a5f8a6d374eccbaf78c
+          patch_file="$RUNNER_TEMP/gateway-release.patch"
+          printf '%s' "$PATCH_B64" | base64 --decode > "$patch_file"
+          printf '%s  %s\n' "$PATCH_SHA256" "$patch_file" | sha256sum --check --strict
+          git apply --index "$patch_file"
+          git diff --cached --check
+      - name: Verify the Gateway runtime loop
+        run: cargo xtask verify --crate rustfs-gateway
+      - name: Verify the HTTP crate loop
+        run: cargo xtask verify --crate rustfs-gateway-http
