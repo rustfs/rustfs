@@ -490,8 +490,19 @@ impl FileMeta {
         Ok(())
     }
 
-    pub fn add_version(&mut self, fi: FileInfo) -> Result<()> {
-        if let Some(free_version) = self.overwritten_tier_free_version(&fi)? {
+    pub fn add_version(&mut self, mut fi: FileInfo) -> Result<()> {
+        let version_is_null = fi.version_id.is_none_or(|id| id.is_nil());
+        let has_legacy_tier_hint = version_is_null && contains_key_str(&fi.metadata, rustfs_utils::http::SUFFIX_TIER_FV_ID);
+        let free_version = if version_is_null {
+            self.overwritten_tier_free_version(&fi, has_legacy_tier_hint)?
+        } else {
+            None
+        };
+
+        if !version_is_null || has_legacy_tier_hint {
+            rustfs_utils::http::remove_str(&mut fi.metadata, rustfs_utils::http::SUFFIX_TIER_FV_ID);
+        }
+        if let Some(free_version) = free_version {
             // The replacement and its cleanup owner must share one xl.meta
             // commit. Keep the original intact if either insertion fails.
             let mut next = self.clone();
@@ -503,17 +514,14 @@ impl FileMeta {
         self.add_version_inner(fi)
     }
 
-    fn overwritten_tier_free_version(&self, fi: &FileInfo) -> Result<Option<FileMetaVersion>> {
+    fn overwritten_tier_free_version(&self, fi: &FileInfo, has_legacy_tier_hint: bool) -> Result<Option<FileMetaVersion>> {
         use rustfs_utils::http::{
             SUFFIX_TIER_FV_ID, SUFFIX_TRANSITION_STATUS, SUFFIX_TRANSITION_TIER, SUFFIX_TRANSITION_TIER_DESTINATION_ID,
             SUFFIX_TRANSITIONED_OBJECTNAME, SUFFIX_TRANSITIONED_VERSION_ID, SUFFIX_TRANSITIONED_VERSION_STATE,
             get_consistent_bytes, get_consistent_str, has_internal_suffix, strip_internal_prefix_preserving_case,
         };
 
-        if fi.version_id.is_some_and(|id| !id.is_nil()) {
-            return Ok(None);
-        }
-        let legacy_id = if contains_key_str(&fi.metadata, rustfs_utils::http::SUFFIX_TIER_FV_ID) {
+        let legacy_id = if has_legacy_tier_hint {
             Some(Uuid::parse_str(
                 get_consistent_str(&fi.metadata, SUFFIX_TIER_FV_ID).ok_or(Error::FileCorrupt)?,
             )?)
@@ -606,7 +614,6 @@ impl FileMeta {
     }
 
     fn add_version_inner(&mut self, mut fi: FileInfo) -> Result<()> {
-        rustfs_utils::http::remove_str(&mut fi.metadata, rustfs_utils::http::SUFFIX_TIER_FV_ID);
         // empty version_id means "null" (versioning disabled/suspended)
         if fi.version_id.is_none() {
             fi.version_id = Some(Uuid::nil());
