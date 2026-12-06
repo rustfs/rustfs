@@ -231,6 +231,59 @@ fn heal_format_pool_skip_error(skip: HealFormatPoolSkip) -> Error {
     }
 }
 
+fn unclean_pool_metadata_pool_barrier(
+    pool_idx: usize,
+    pool_cmd_line: &str,
+    pool_meta: &PoolMeta,
+    rebalance_meta: Option<&RebalanceMeta>,
+) -> Option<HealFormatPoolSkip> {
+    if let Some(skip) = classify_heal_format_pool(pool_idx, pool_cmd_line, pool_meta, rebalance_meta) {
+        return Some(skip);
+    }
+    if rebalance_meta.is_some_and(|meta| !meta.has_terminal_topology())
+        || pool_meta.pools.iter().any(|pool| {
+            pool.decommission
+                .as_ref()
+                .is_some_and(|info| info.has_decommission_state() && !info.complete && !info.failed && !info.canceled)
+        })
+    {
+        return Some(HealFormatPoolSkip::Retryable);
+    }
+    None
+}
+
+fn is_unclean_pool_metadata_inspect_unavailable(error: &disk::error::DiskError) -> bool {
+    match error {
+        disk::error::DiskError::DiskNotFound
+        | disk::error::DiskError::FaultyDisk
+        | disk::error::DiskError::FaultyRemoteDisk
+        | disk::error::DiskError::DiskOngoingReq
+        | disk::error::DiskError::Timeout
+        | disk::error::DiskError::RemoteClientUnavailable(_) => true,
+        disk::error::DiskError::Io(source) => {
+            if let Some(status) = crate::cluster::rpc::client::embedded_tonic_status(source) {
+                return status.code() == tonic::Code::DeadlineExceeded
+                    || crate::cluster::rpc::client::is_network_like_status(status)
+                    || (matches!(status.code(), tonic::Code::Internal | tonic::Code::Unknown)
+                        && std::error::Error::source(status).is_some_and(|inner| inner.is::<tonic::transport::Error>()));
+            }
+            matches!(
+                source.kind(),
+                std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::NotConnected
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::Interrupted
+            ) || crate::cluster::rpc::client::is_network_like_disk_error(error)
+        }
+        _ => false,
+    }
+}
+
 fn heal_format_fence_lost_error() -> Error {
     StorageError::SlowDown
 }
@@ -876,15 +929,10 @@ impl ECStore {
         }
 
         let (mut state, pool_guard, rebalance_guard, pool_meta, rebalance_meta) = self.acquire_heal_format_fence(true).await?;
-        if classify_heal_format_pool(pool_index, &pool.endpoints.cmd_line, &pool_meta, rebalance_meta.current()).is_some()
-            || rebalance_meta.current().is_some_and(|meta| !meta.has_terminal_topology())
-            || pool_meta.pools.iter().any(|pool| {
-                pool.decommission
-                    .as_ref()
-                    .is_some_and(|info| info.has_decommission_state() && !info.complete && !info.failed && !info.canceled)
-            })
-        {
-            return Err(Error::SlowDown);
+        match unclean_pool_metadata_pool_barrier(pool_index, &pool.endpoints.cmd_line, &pool_meta, rebalance_meta.current()) {
+            Some(HealFormatPoolSkip::Completed) => return Ok(()),
+            Some(HealFormatPoolSkip::Retryable) => return Err(Error::SlowDown),
+            None => {}
         }
         let ensure_fences = || {
             if pool_guard.is_lock_lost() || rebalance_guard.is_lock_lost() {
@@ -905,18 +953,30 @@ impl ECStore {
             ensure_fences()?;
             let name = endpoint.to_string();
             let expected = admitted.iter().find(|(admitted, _)| *admitted == name).map(|(_, id)| *id);
-            let disk = disks[slot].as_ref().ok_or(Error::SlowDown)?;
+            let Some(disk) = disks[slot].as_ref() else {
+                if expected.is_none() {
+                    shards.push(None);
+                    continue;
+                }
+                return Err(Error::SlowDown);
+            };
             let _format_fence = match expected {
                 Some(admitted_id) => Some(Self::verify_unclean_pool_metadata_disk(disk, admitted_id).await?),
                 None => None,
             };
-            let Response::Inspected(snapshot) = disk
+            let snapshot = match disk
                 .pool_meta_native_recovery(Request::Inspect {
                     object: PoolMetaNativeObject::PoolBin,
                 })
-                .await?
-            else {
-                return Err(Error::PreconditionFailed);
+                .await
+            {
+                Ok(Response::Inspected(snapshot)) => snapshot,
+                Ok(_) => return Err(Error::PreconditionFailed),
+                Err(err) if expected.is_none() && is_unclean_pool_metadata_inspect_unavailable(&err) => {
+                    shards.push(None);
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
             };
             if snapshot.disk_id.is_nil()
                 || !disk_ids.insert(snapshot.disk_id)
@@ -4218,6 +4278,208 @@ mod tests {
 
         assert_eq!(repair.await, Err(Error::OperationCanceled));
         assert!(disk.read_xl(RUSTFS_META_BUCKET, POOL_META_NAME, false).await.is_err());
+    }
+
+    #[test]
+    fn unclean_pool_metadata_inspect_unavailable_excludes_cancellation_and_precondition() {
+        use crate::disk::error::{DiskError, RpcStatusError};
+
+        for unavailable in [
+            DiskError::DiskNotFound,
+            DiskError::FaultyDisk,
+            DiskError::FaultyRemoteDisk,
+            DiskError::DiskOngoingReq,
+            DiskError::Timeout,
+            DiskError::RemoteClientUnavailable("peer offline".to_owned()),
+            DiskError::Io(std::io::Error::other(RpcStatusError::from(tonic::Status::unavailable("peer down")))),
+            DiskError::Io(std::io::Error::other(RpcStatusError::from(tonic::Status::deadline_exceeded(
+                "rpc timeout",
+            )))),
+            DiskError::Io(std::io::Error::from(std::io::ErrorKind::ConnectionRefused)),
+            DiskError::Io(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+        ] {
+            assert!(
+                is_unclean_pool_metadata_inspect_unavailable(&unavailable),
+                "expected unavailable error to be tolerated on non-admitted slot: {unavailable:?}"
+            );
+        }
+
+        for non_transient in [
+            DiskError::UnsupportedDisk,
+            DiskError::FileCorrupt,
+            DiskError::DiskAccessDenied,
+            DiskError::UnformattedDisk,
+            DiskError::Io(std::io::Error::other(RpcStatusError::from(tonic::Status::cancelled("caller cancelled")))),
+            DiskError::Io(std::io::Error::other(RpcStatusError::from(tonic::Status::failed_precondition(
+                "stale fence",
+            )))),
+            DiskError::Io(std::io::Error::other(RpcStatusError::from(tonic::Status::permission_denied("bad auth")))),
+            DiskError::Io(std::io::Error::other("invalid recovery response payload")),
+        ] {
+            assert!(
+                !is_unclean_pool_metadata_inspect_unavailable(&non_transient),
+                "non-transient error must not be swallowed: {non_transient:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unclean_pool_metadata_completed_decommission_classifies_as_completed_not_retryable() {
+        let completed = pool_meta_with_decommission(PoolDecommissionInfo {
+            complete: true,
+            ..Default::default()
+        });
+        assert!(matches!(
+            unclean_pool_metadata_pool_barrier(0, "pool-0", &completed, None),
+            Some(HealFormatPoolSkip::Completed)
+        ));
+
+        let active = pool_meta_with_decommission(PoolDecommissionInfo {
+            start_time: Some(OffsetDateTime::UNIX_EPOCH),
+            ..Default::default()
+        });
+        assert!(matches!(
+            unclean_pool_metadata_pool_barrier(0, "pool-0", &active, None),
+            Some(HealFormatPoolSkip::Retryable)
+        ));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn unclean_pool_metadata_repair_succeeds_with_offline_or_unreachable_non_admitted_slot() {
+        let (_temp_dir, store, shutdown) = multi_pool_heal_store().await;
+        tokio::time::timeout(std::time::Duration::from_secs(30), store.pools[0].stop_endpoint_monitor_for_test())
+            .await
+            .expect("endpoint monitor should stop");
+
+        let meta_set = store.pools[0].get_disks_by_key(POOL_META_NAME);
+        let non_admitted_disk = meta_set.disks.read().await[3]
+            .clone()
+            .expect("non-admitted fixture disk should be online");
+
+        // 1) Non-admitted slot is None (offline/dead) while 3 donors >= data_blocks (2) remain.
+        let missing_disk = remove_pool_meta_shard(&store, 0).await;
+        let admitted = vec![(missing_disk.endpoint().to_string(), missing_disk.get_disk_id().await.unwrap().unwrap())];
+        meta_set.disks.write().await[3] = None;
+        store
+            .repair_unclean_pool_metadata(0, 0, admitted.clone())
+            .await
+            .expect("repair should succeed when a non-admitted slot is None and >= data_blocks donors remain");
+        assert!(
+            missing_disk.read_xl(RUSTFS_META_BUCKET, POOL_META_NAME, false).await.is_ok(),
+            "admitted slot shard must be restored despite offline non-admitted slot"
+        );
+
+        // 2) Non-admitted slot is Some(disk) but unreachable/faulted.
+        let missing_disk = remove_pool_meta_shard(&store, 0).await;
+        non_admitted_disk.force_offline_for_test();
+        meta_set.disks.write().await[3] = Some(non_admitted_disk);
+        store
+            .repair_unclean_pool_metadata(0, 0, admitted)
+            .await
+            .expect("repair should succeed when a non-admitted slot is unreachable and >= data_blocks donors remain");
+        assert!(
+            missing_disk.read_xl(RUSTFS_META_BUCKET, POOL_META_NAME, false).await.is_ok(),
+            "admitted slot shard must be restored despite unreachable non-admitted slot"
+        );
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn unclean_pool_metadata_repair_fails_closed_below_data_blocks_or_with_non_admitted_backups() {
+        let (_temp_dir, store, shutdown) = multi_pool_heal_store().await;
+        tokio::time::timeout(std::time::Duration::from_secs(30), store.pools[0].stop_endpoint_monitor_for_test())
+            .await
+            .expect("endpoint monitor should stop");
+
+        let meta_set = store.pools[0].get_disks_by_key(POOL_META_NAME);
+        let non_admitted_disk = meta_set.disks.read().await[3]
+            .clone()
+            .expect("non-admitted fixture disk should be online");
+        let missing_disk = remove_pool_meta_shard(&store, 0).await;
+        let admitted = vec![(missing_disk.endpoint().to_string(), missing_disk.get_disk_id().await.unwrap().unwrap())];
+
+        // Reachable non-admitted slot with missing current and non-empty backups must fail closed with SlowDown.
+        let non_admitted_meta_dir = std::path::Path::new(&non_admitted_disk.endpoint().get_file_path())
+            .join(RUSTFS_META_BUCKET)
+            .join(POOL_META_NAME);
+        let non_admitted_backup_dir = non_admitted_meta_dir.join(Uuid::new_v4().to_string());
+        let non_admitted_head = tokio::fs::read(non_admitted_meta_dir.join("xl.meta"))
+            .await
+            .expect("read non-admitted pool.bin head");
+        tokio::fs::remove_dir_all(&non_admitted_meta_dir)
+            .await
+            .expect("remove non-admitted pool.bin");
+        tokio::fs::create_dir_all(&non_admitted_backup_dir)
+            .await
+            .expect("create non-admitted backup dir");
+        tokio::fs::write(non_admitted_backup_dir.join("xl.meta.bkp"), &non_admitted_head)
+            .await
+            .expect("write non-admitted backup");
+
+        let err = store
+            .repair_unclean_pool_metadata(0, 0, admitted.clone())
+            .await
+            .expect_err("non-admitted disk with backups must block repair with SlowDown");
+        assert!(matches!(err, Error::SlowDown), "expected SlowDown, got {err:?}");
+        assert!(missing_disk.read_xl(RUSTFS_META_BUCKET, POOL_META_NAME, false).await.is_err());
+
+        // Dropping two non-admitted slots leaves 1 donor < data_blocks (2); must fail closed.
+        tokio::fs::remove_dir_all(&non_admitted_meta_dir)
+            .await
+            .expect("clear non-admitted backup");
+        {
+            let mut disks = meta_set.disks.write().await;
+            disks[2] = None;
+            disks[3] = None;
+        }
+        assert!(
+            store.repair_unclean_pool_metadata(0, 0, admitted).await.is_err(),
+            "repair must fail closed when fewer than data_blocks donors remain"
+        );
+        assert!(missing_disk.read_xl(RUSTFS_META_BUCKET, POOL_META_NAME, false).await.is_err());
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn unclean_pool_metadata_repair_completed_decommission_returns_ok_without_slow_down() {
+        let (_temp_dir, store, shutdown) = multi_pool_heal_store().await;
+
+        let mut completed_meta = store.pool_meta.read().await.clone();
+        let started = OffsetDateTime::now_utc();
+        completed_meta.pools[0].last_update = started;
+        completed_meta.pools[0].decommission = Some(PoolDecommissionInfo {
+            start_time: Some(started),
+            ..Default::default()
+        });
+        completed_meta
+            .save(store.pools.clone())
+            .await
+            .expect("active decommission metadata should be persisted");
+        completed_meta.pools[0].last_update = started + time::Duration::seconds(1);
+        completed_meta.pools[0].decommission = Some(PoolDecommissionInfo {
+            complete: true,
+            ..Default::default()
+        });
+        completed_meta
+            .save(store.pools.clone())
+            .await
+            .expect("completed decommission metadata should be persisted");
+
+        let missing_disk = remove_pool_meta_shard(&store, 0).await;
+        let admitted = vec![(missing_disk.endpoint().to_string(), missing_disk.get_disk_id().await.unwrap().unwrap())];
+
+        store
+            .repair_unclean_pool_metadata(0, 0, admitted)
+            .await
+            .expect("completed decommission pool must return Ok(()) instead of SlowDown");
+        assert!(
+            missing_disk.read_xl(RUSTFS_META_BUCKET, POOL_META_NAME, false).await.is_err(),
+            "completed decommission skip must not rewrite the decommissioned pool's shard"
+        );
+        shutdown.cancel();
     }
 
     #[tokio::test]
