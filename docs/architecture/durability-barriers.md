@@ -5,7 +5,7 @@
 
 Status: normative for barrier ordering. A change that removes, merges, or reorders a barrier named here must state which invariant still holds and add or update a fault-injection test. A passing process-stop test (SIGKILL) is not a power-loss proof on every filesystem and device; see [What these barriers do not establish](#what-these-barriers-do-not-establish).
 
-RustFS performs more `fdatasync`/`fsync` barriers on DELETE, `CompleteMultipartUpload`, and non-inline PUT than an implementation that publishes a single metadata rewrite. That alternative is a different design, not a free optimization: it keeps no durable cross-drive receipt, no fenced multipart source state, and no generation-bound shard proof, so the recovery guarantees below do not hold for it. On hardware with a write cache, those barriers are directly visible as throughput cost on those workloads; the benchmark history is tracked in the issue that introduced this document (#9104) and in the performance PRs it cites, not here. The barriers are not incidental: each one is the ordering rule for one of the three recovery guarantees below.
+DELETE, multipart completion, and writes with external shard proofs use separate sync barriers to publish recovery evidence in order. These syncs can affect throughput on devices with write caches. The three sections below describe the evidence each protocol must preserve. See rustfs/backlog#9104 for the performance discussion.
 
 ## Barrier families at a glance
 
@@ -13,7 +13,7 @@ RustFS performs more `fdatasync`/`fsync` barriers on DELETE, `CompleteMultipartU
 |---|---|---|---|
 | Power loss or lost write quorum during DELETE | Two-phase recoverable delete | No drive removes the rollback backup or the payload before a durable cross-drive commit receipt exists; recovery can roll back or finish from persisted evidence | `crates/ecstore/src/disk/local/delete_recovery.rs`: `try_fused_recoverable_delete_version`, `try_publish_prepared_delete_local`, `try_finish_and_finalize_prepared_delete_local` |
 | Late RPC after multipart completion, abort, or bucket recreation | Multipart source fencing | Every state transition is durable before the next state is observable, so a late or replayed RPC can only observe an already-decided state | `crates/ecstore/src/disk/local/multipart_source_state.rs`: `prepare_and_install_head_on_thread`, `finish_on_thread`, `STATE`, `RETIREMENT_ANCHOR` |
-| Silent whole-shard misdirection, stale-generation replay, or bitrot | External Merkle shard integrity | Every non-inline shard's Merkle commitment is authenticated against this object's generation UUID and root in `xl.meta` before the payload is trusted | `crates/ecstore/src/io_support/shard_integrity.rs`; the `part.N.integrity.<generation>` proof index |
+| Silent whole-shard misdirection, stale-generation replay, or bitrot | External Merkle shard integrity | For protected objects, readers authenticate stripe proofs against the generation UUID and root in `xl.meta` before trusting the payload | `crates/ecstore/src/io_support/shard_integrity.rs`; the `part.N.integrity.<generation>` proof index |
 
 ## 1. Two-phase recoverable delete
 
@@ -36,9 +36,9 @@ The invariant is that no late RPC can observe a state that has not been durably 
 
 ## 3. External Merkle shard integrity
 
-Inline objects carry their payload in `xl.meta` and are covered by metadata checks. A non-inline object's shard is a separate `part.N` file with HighwayHash bitrot blocks; an attacker, a bug, or a stale-generation replay can present a well-formed shard from another object or generation that the erasure decoder would otherwise accept. RustFS writes an authenticated proof index beside the shard (`part.N.integrity.<generation>`, verified in `crates/ecstore/src/io_support/shard_integrity.rs`) that binds each stripe's Merkle root to the object's generation UUID recorded in `xl.meta`.
+An external part in a protected object has a proof sidecar `part.N.integrity.<generation>`. When reading a stripe, RustFS authenticates its proof against the generation and root selected from the metadata quorum, then verifies the shard payload before decoding. The sidecar format and legacy behavior are described in [erasure-coding.md](erasure-coding.md).
 
-The invariant is that a shard is trusted only after its proof index matches the generation and root the metadata names. The barriers that publish the shard, the proof index, and the `xl.meta` that names them are what make that check meaningful after a crash: a shard published without its durable proof is rejected as `FileCorrupt` rather than decoded into the object.
+Writers publish the payload and its proof on the same write quorum. A reader can use another authenticated replica of a missing or invalid proof. If it cannot authenticate the stripe, it rejects the data. Protected inline objects store a corresponding proof in `xl.meta`. Legacy objects continue to use their existing checksum path.
 
 ## What these barriers do not establish
 
