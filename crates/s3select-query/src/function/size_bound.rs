@@ -279,10 +279,6 @@ impl ScalarUDFImpl for ResultSizeBoundedUdf {
         self.inner.return_field_from_args(args)
     }
 
-    fn is_strict(&self) -> bool {
-        self.inner.is_strict()
-    }
-
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
         let bytes = self.result_size.bytes(&args.args, args.number_rows);
         if bytes > MAX_SCALAR_RESULT_BYTES {
@@ -367,10 +363,6 @@ impl ScalarUDFImpl for ResultSizeBoundedUdf {
 
     fn preserves_lex_ordering(&self, inputs: &[ExprProperties]) -> DFResult<bool> {
         self.inner.preserves_lex_ordering(inputs)
-    }
-
-    fn strictly_order_preserving(&self, inputs: &[ExprProperties]) -> DFResult<bool> {
-        self.inner.strictly_order_preserving(inputs)
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> DFResult<Vec<DataType>> {
