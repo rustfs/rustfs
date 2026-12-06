@@ -40,7 +40,7 @@ hotpath-cpu = []
 humantime.workspace = true
 http.workspace = true
 hyper = { workspace = true, features = ["http2", "http1", "server"] }
-reqwest = { workspace = true, features = ["json"] }
+reqwest = { workspace = true, features = ["rustls", "http2", "system-proxy", "json"] }
 rustfs-signer.workspace = true
 jiff = { workspace = true, features = ["serde"] }
 serde = { workspace = true, features = ["derive"] }

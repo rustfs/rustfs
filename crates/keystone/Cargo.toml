@@ -57,7 +57,7 @@ hotpath-cpu = [
 [dependencies]
 hotpath.workspace = true
 tokio = { workspace = true, features = ["rt", "sync"] }
-reqwest = { workspace = true, features = ["json"] }
+reqwest = { workspace = true, features = ["rustls", "http2", "system-proxy", "json"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 thiserror = { workspace = true }
