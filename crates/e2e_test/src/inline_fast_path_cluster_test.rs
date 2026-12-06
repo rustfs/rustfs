@@ -792,12 +792,13 @@ fn metric_attribute(key: &str, value: &str) -> KeyValue {
 }
 
 fn boundary_cases(state: VersionState) -> Vec<BoundaryCase> {
+    // EC2+2 has a default inline budget of 128 KiB per data shard,
+    // reduced to 16 KiB for versioned writes.
     let storage_limit = match state {
         VersionState::Enabled => 32 * KIB,
-        VersionState::Unversioned => 128 * KIB,
-        // A suspended bucket stores its null version using the unversioned
-        // default whole-object threshold, while ObjectInfo keeps version-aware GET semantics.
-        VersionState::Suspended => 128 * KIB,
+        VersionState::Unversioned => 256 * KIB,
+        // Suspended buckets use the unversioned shard budget for null versions.
+        VersionState::Suspended => 256 * KIB,
     };
     let mut sizes = vec![0, 16 * KIB - 1, 16 * KIB, 16 * KIB + 1, 32 * KIB - 1, 32 * KIB, 32 * KIB + 1];
     if !matches!(state, VersionState::Enabled) {

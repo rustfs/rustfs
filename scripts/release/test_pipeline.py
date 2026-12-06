@@ -257,7 +257,7 @@ class NativeEntryTests(unittest.TestCase):
         value = inputs()
         version = f"rustfs {value['version']}\nbuild target : {verify.TRIPLES[target]}\ngit commit   : {value['source_sha']}\nrust version : {value['toolchain']}\n"
         source = f'''#!/usr/bin/env python3
-import sys, threading
+import json, sys, threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 store = {{}}
 if '--version' in sys.argv:
@@ -265,10 +265,36 @@ if '--version' in sys.argv:
 else:
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
+            if self.path == '/rustfs/console/version':
+                payload = json.dumps({{'version': {value['version']!r}, 'version_info': 'RELEASE.fixture', 'date': '2026-01-01T00:00:00Z'}}).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            if self.path == '/rustfs/admin/v3/info':
+                if not self.headers.get('Authorization', '').startswith('AWS4-HMAC-SHA256 '):
+                    self.send_response(403); self.end_headers(); return
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(b'{{"mode":"local"}}')
+                return
             self.send_response(200)
             self.send_header('Content-Type', 'text/html')
             self.end_headers()
             self.wfile.write(store.get(self.path, b'<html>fixture</html>'))
+        def do_POST(self):
+            length = int(self.headers.get('Content-Length', '0'))
+            body = json.loads(self.rfile.read(length).decode())
+            if self.path == '/rustfs/admin/v4/account/permissions' and self.headers.get('Authorization', '').startswith('AWS4-HMAC-SHA256 '):
+                results = [{{'id': item['id'], 'decision': 'allowed'}} for item in body.get('checks', [])]
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(json.dumps({{'results': results}}).encode())
+                return
+            self.send_response(426); self.end_headers()
         def do_PUT(self):
             store[self.path] = self.rfile.read(int(self.headers.get('Content-Length', '0')))
             self.send_response(200); self.end_headers()
@@ -284,15 +310,29 @@ else:
 '''
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp)
+            tools = path / "tools"
+            tools.mkdir()
+            otool = tools / "otool"
+            otool.write_text(
+                "#!/bin/sh\n"
+                "printf '%s:\\n' \"$2\"\n"
+                "printf '\\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1351.0.0)\\n'\n"
+                "printf '\\t/System/Library/Frameworks/Security.framework/Versions/A/Security (compatibility version 1.0.0, current version 61439.1.1)\\n'\n",
+                encoding="utf-8",
+            )
+            otool.chmod(0o755)
             c.write_json(path / "inputs.json", value)
             binary = archive(path, target, value, binary=source.encode())
-            env = dict(os.environ, GITHUB_WORKFLOW_REF=f"{c.REPOSITORY}/.github/workflows/release-complete.yml@refs/heads/main",
+            env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ.get("PATH", ""),
+                       GITHUB_WORKFLOW_REF=f"{c.REPOSITORY}/.github/workflows/release-complete.yml@refs/heads/main",
                        GITHUB_RUN_ID="80", GITHUB_RUN_ATTEMPT="1", GITHUB_SHA="c" * 40)
             args = [sys.executable, str(ROOT / "scripts/release/verify.py"), "native", "--inputs", str(path / "inputs.json"),
                     "--archive", str(binary), "--target", target, "--output", str(path / "receipts")]
             result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(len(list((path / "receipts").glob("*.json"))), 2)
+            self.assertIn("/usr/lib/libSystem.B.dylib", (path / "receipts" / f"identity-{target}.log").read_text())
+            self.assertIn("POST /rustfs/admin/v4/account/permissions HTTP 200", (path / "receipts" / f"startup-{target}.log").read_text())
             archive(path, target, value, binary=source.replace("rustfs 1.2.3", "rustfs 1.2.4").encode())
             args[-1] = str(path / "rejected")
             result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=30)

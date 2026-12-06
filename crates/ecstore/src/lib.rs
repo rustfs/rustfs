@@ -97,6 +97,7 @@ pub fn mark_get_metadata_read_version_coalescing_service_ready() {
 pub mod fuzz_exports {
     pub use crate::disk::DeleteOptions;
     pub use crate::erasure::coding::{BitrotReader, BitrotWriter, ShardChunkRead, ShardSource, bitrot_verify};
+    pub use crate::set_disk::multipart_object_checksum_record;
     pub use rustfs_gateway_types::{cors_tagging, persistence};
 
     /// Encode [`DeleteOptions`] as named-map MessagePack matching the remote-disk wire codec.

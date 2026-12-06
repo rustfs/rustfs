@@ -1,0 +1,272 @@
+// Copyright 2026 RustFS Team
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use bytes::Bytes;
+use ecstore_disk::DiskError;
+use ecstore_erasure::{BitrotReader, BitrotWriter, Erasure};
+use rustfs_ecstore::api::disk as ecstore_disk;
+use rustfs_ecstore::api::erasure as ecstore_erasure;
+use rustfs_filemeta::{FileInfo, ObjectPartInfo};
+use rustfs_storage_api::HTTPRangeSpec;
+use rustfs_utils::{HashAlgorithm, get_env_bool};
+use std::io::{self, Cursor};
+use std::ops::Range;
+
+const MAX_PARTS: usize = 8;
+const MAX_OBJECT_BYTES: usize = 2048;
+const ERASURE_LAYOUTS: [(usize, usize); 5] = [(1, 0), (2, 1), (3, 3), (4, 2), (12, 4)];
+
+fn assert_part_range(file: &FileInfo, locations: &[(usize, usize)], range: HTTPRangeSpec, expected: Range<usize>) {
+    let (start, len) = range.get_offset_length(file.size).expect("nonempty satisfiable range");
+    let len = usize::try_from(len).expect("range length fits usize");
+    assert_eq!(start..start + len, expected, "wrong object byte range");
+
+    // Expand the ranges into byte locations independently of the storage
+    // methods, which calculate positions by skipping whole parts.
+    for offset in [start, start + len - 1] {
+        assert_eq!(
+            file.to_part_offset(offset).expect("byte exists in an object part"),
+            locations[offset],
+            "wrong part index or part-relative offset for object byte {offset}"
+        );
+    }
+}
+
+/// Check plaintext object ranges against the part locations used by storage reads.
+pub fn fuzz_multipart_read_ranges(data: &[u8]) {
+    let Some((&[part_count, start_lo, start_hi, span_lo, span_hi], body)) = data.split_first_chunk::<5>() else {
+        return;
+    };
+    let part_count = 1 + usize::from(part_count) % MAX_PARTS;
+    let Some(part_sizes) = body.get(..part_count) else { return };
+    let parts: Vec<_> = part_sizes
+        .iter()
+        .enumerate()
+        .map(|(index, &encoded_size)| ObjectPartInfo {
+            number: index + 1,
+            size: usize::from(encoded_size) + 1,
+            actual_size: i64::from(encoded_size) + 1,
+            ..Default::default()
+        })
+        .collect();
+    let locations: Vec<_> = parts
+        .iter()
+        .enumerate()
+        .flat_map(|(index, part)| (0..part.size).map(move |offset| (index, offset)))
+        .collect();
+    let size = locations.len();
+    let file = FileInfo {
+        size: i64::try_from(size).expect("bounded object size"),
+        parts,
+        ..Default::default()
+    };
+
+    let mut part_start = 0;
+    for part in &file.parts {
+        let part_end = part_start + part.size;
+        let range = HTTPRangeSpec::from_part_sizes(file.size, part.number, file.parts.iter().map(|part| part.actual_size))
+            .expect("existing nonempty part");
+        assert_part_range(&file, &locations, range, part_start..part_end);
+        part_start = part_end;
+    }
+
+    let offset = usize::from(u16::from_le_bytes([start_lo, start_hi])) % size;
+    let span = 1 + usize::from(u16::from_le_bytes([span_lo, span_hi]));
+    let end = offset + span;
+    let start = i64::try_from(offset).expect("bounded byte offset");
+    assert_part_range(
+        &file,
+        &locations,
+        HTTPRangeSpec {
+            is_suffix_length: false,
+            start,
+            end: i64::try_from(end - 1).expect("bounded byte offset"),
+        },
+        offset..end.min(size),
+    );
+    assert_part_range(
+        &file,
+        &locations,
+        HTTPRangeSpec {
+            is_suffix_length: false,
+            start,
+            end: -1,
+        },
+        offset..size,
+    );
+    assert_part_range(
+        &file,
+        &locations,
+        HTTPRangeSpec {
+            is_suffix_length: true,
+            start: -i64::try_from(span).expect("bounded suffix length"),
+            end: -1,
+        },
+        size.saturating_sub(span)..size,
+    );
+
+    for invalid_part in [0, part_count + 1] {
+        assert!(
+            HTTPRangeSpec::from_part_sizes(file.size, invalid_part, file.parts.iter().map(|part| part.actual_size)).is_none(),
+            "part selector outside the object should have no range"
+        );
+    }
+    let past_end = HTTPRangeSpec {
+        is_suffix_length: false,
+        start: file.size,
+        end: -1,
+    };
+    assert!(past_end.get_offset_length(file.size).is_err());
+    assert!(file.to_part_offset(size).is_err(), "the end of the object is outside all parts");
+}
+
+fn assert_read_quorum(error: Option<io::Error>) {
+    let error = DiskError::from(error.expect("decode below quorum must return an error"));
+    assert!(
+        matches!(error, DiskError::ErasureReadQuorum),
+        "expected a read-quorum error, got {error:?}"
+    );
+}
+
+/// Check byte identity and fail-closed behavior while reading framed erasure-coded ranges.
+pub fn fuzz_erasure_range_decode(data: &[u8]) {
+    let Some((header, body)) = data.split_first_chunk::<9>() else { return };
+    let [
+        layout,
+        block_shift,
+        legacy,
+        missing_lo,
+        missing_hi,
+        start_lo,
+        start_hi,
+        span_lo,
+        span_hi,
+    ] = *header;
+    let payload = &body[..body.len().min(MAX_OBJECT_BYTES)];
+    if payload.is_empty() {
+        return;
+    }
+    let (data_shards, parity_shards) = ERASURE_LAYOUTS[usize::from(layout) % ERASURE_LAYOUTS.len()];
+    let block_size = 64 << (block_shift % 4);
+    let legacy = legacy & 1 != 0;
+    let hash = if legacy {
+        HashAlgorithm::HighwayHash256SLegacy
+    } else {
+        HashAlgorithm::HighwayHash256S
+    };
+    let erasure =
+        Erasure::try_new_with_options(data_shards, parity_shards, block_size, legacy).expect("supported erasure coding layout");
+    let shard_count = data_shards + parity_shards;
+    let shard_size = erasure.shard_size();
+    let offset = usize::from(u16::from_le_bytes([start_lo, start_hi])) % payload.len();
+    let length = (1 + usize::from(u16::from_le_bytes([span_lo, span_hi]))).min(payload.len() - offset);
+
+    let wanted_missing = u16::from_le_bytes([missing_lo, missing_hi]);
+    let missing = (0..shard_count)
+        .map(|slot| 1u16 << slot)
+        .filter(|&bit| wanted_missing & bit != 0)
+        .take(parity_shards)
+        .fold(0, |mask, bit| mask | bit);
+    let data_mask = (1u16 << data_shards) - 1;
+    let parity_count = u32::try_from(parity_shards).expect("bounded parity count");
+    // Raw Erasure::decode uses the default task policy. In the opt-in lockstep
+    // mode, reconstructing a missing data shard requires one surplus source.
+    let requires_surplus = get_env_bool("RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE", false);
+
+    super::shared_runtime().block_on(async {
+        let mut streams = vec![Vec::new(); shard_count];
+        let mut block_positions = Vec::with_capacity(payload.len().div_ceil(block_size));
+        for block in payload.chunks(block_size) {
+            block_positions.push(streams[0].len());
+            let shards = erasure.encode_data(block).expect("encode object block");
+            assert_eq!(shards.len(), shard_count);
+            for (stream, shard) in streams.iter_mut().zip(&shards) {
+                let mut writer = BitrotWriter::new(stream, shard_size, hash.clone());
+                assert_eq!(writer.write(shard).await.expect("write authenticated shard"), shard.len());
+            }
+        }
+        // Range readers receive a cursor already positioned at the containing
+        // stripe. Use offsets from the framed writes, rather than deriving
+        // them from the range geometry being checked.
+        let position = u64::try_from(block_positions[offset / block_size]).expect("bounded shard file offset");
+        let shards: Vec<_> = streams.into_iter().map(Bytes::from).collect();
+        let readers = |shards: &[Bytes], missing: u16| {
+            shards
+                .iter()
+                .enumerate()
+                .map(|(slot, shard)| {
+                    if missing & (1u16 << slot) != 0 {
+                        return None;
+                    }
+                    let mut cursor = Cursor::new(shard.clone());
+                    cursor.set_position(position);
+                    Some(BitrotReader::new(cursor, shard_size, hash.clone(), false))
+                })
+                .collect()
+        };
+
+        let mut output = Vec::new();
+        let (written, error) = erasure
+            .decode(&mut output, readers(&shards, missing), offset, length, payload.len())
+            .await;
+        if requires_surplus && missing & data_mask != 0 && missing.count_ones() == parity_count {
+            assert_eq!(error.expect("reconstruction needs a surplus source").kind(), io::ErrorKind::InvalidData);
+            assert_eq!(written, 0);
+            assert!(output.is_empty());
+        } else {
+            assert!(
+                error.is_none(),
+                "recoverable range failed: layout={layout}, missing={missing:#018b}, {error:?}"
+            );
+            assert_eq!(written, length);
+            assert_eq!(output, payload[offset..offset + length], "range differs from original object bytes");
+        }
+
+        // Start one shard beyond the parity budget so the first stripe
+        // already lacks quorum.
+        let below_quorum = (1u16 << (parity_shards + 1)) - 1;
+        output.clear();
+        let (written, error) = erasure
+            .decode(&mut output, readers(&shards, below_quorum), offset, length, payload.len())
+            .await;
+        assert_read_quorum(error);
+        assert_eq!(written, 0, "range decode reported bytes below quorum");
+        assert!(output.is_empty(), "range decode emitted bytes below quorum");
+
+        let next_stripe = offset / block_size + 1;
+        let next_stripe_offset = next_stripe * block_size;
+        if parity_shards > 0 && next_stripe_offset < offset + length {
+            // All parity shards are unavailable. All data is readable in the
+            // first stripe, then one authenticated frame fails in the second.
+            let parity_mask = ((1u16 << parity_shards) - 1) << data_shards;
+            let changed_slot = usize::from(wanted_missing) % data_shards;
+            let mut damaged = shards.clone();
+            let mut changed = damaged[changed_slot].to_vec();
+            changed[block_positions[next_stripe] + hash.size()] ^= 1;
+            damaged[changed_slot] = Bytes::from(changed);
+
+            output.clear();
+            let (written, error) = erasure
+                .decode(&mut output, readers(&damaged, parity_mask), offset, length, payload.len())
+                .await;
+            assert_read_quorum(error);
+            assert_eq!(written, next_stripe_offset - offset);
+            assert_eq!(
+                output,
+                payload[offset..next_stripe_offset],
+                "only the authenticated prefix may be emitted"
+            );
+        }
+    });
+}

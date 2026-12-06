@@ -75,8 +75,8 @@ on:
         default: ""
   schedule:
     # Nightly at 06:41 UTC, clear of the overnight validation lanes
-    # (reference-parity 01:37, e2e-s3tests Sun 02:19, dual-stack-nightly 03:13,
-    # gateway-acceptance 03:29, e2e-nightly 04:29, e2e-distributed 05:53).
+    # (reference-parity 01:37, e2e-s3tests Sun 02:19, gateway-acceptance 03:29,
+    # e2e-nightly 04:29, e2e-distributed 05:53).
     - cron: "41 6 * * *"
 
 env:
