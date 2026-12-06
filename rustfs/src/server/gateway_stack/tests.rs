@@ -154,7 +154,11 @@ fn the_assembled_stack_registers_exactly_the_table() {
 
     let registered: std::collections::BTreeSet<&str> = stack.service.operations().collect();
     let table = rows(OPERATIONS).map(|row| row.name);
-    assert_eq!(registered, table.chain(metadata_listing::NAMES).collect());
+    let expected = table
+        .chain(bucket_config_delete::NAMES)
+        .chain(metadata_listing::NAMES)
+        .collect();
+    assert_eq!(registered, expected);
 }
 
 #[test]

@@ -3783,7 +3783,7 @@ where
 }
 
 /// Bounded reasons that make RustFS discard a cached channel and establish another one.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ChannelRebuildReason {
     RpcFailure,
     OperationTimeout,
@@ -4448,6 +4448,124 @@ pub async fn evict_failed_connection_with_log_level(addr: &str, log_level: Conne
     evict_failed_connection_with_reason(addr, ChannelRebuildReason::RpcFailure, log_level).await;
 }
 
+const EVICTION_LOG_COALESCE_WINDOW: Duration = Duration::from_secs(5);
+const EVICTION_LOG_MAX_ENTRIES: usize = 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EvictionLogDecision {
+    Emit { suppressed: u64 },
+    Suppress,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct EvictionLogState {
+    last_logged_at: Instant,
+    suppressed: u64,
+}
+
+/// Bounded per-`(addr, reason)` rate limiter for gRPC eviction logs.
+///
+/// Only controls log emission; connection eviction itself still executes
+/// immediately on every failure.
+struct EvictionLogRateLimiter {
+    window: Duration,
+    max_entries: usize,
+    total_entries: usize,
+    entries: HashMap<String, Vec<(ChannelRebuildReason, EvictionLogState)>>,
+}
+
+impl EvictionLogRateLimiter {
+    fn new(window: Duration, max_entries: usize) -> Self {
+        Self {
+            window,
+            max_entries: max_entries.max(1),
+            total_entries: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn check_at(&mut self, addr: &str, reason: ChannelRebuildReason, now: Instant) -> EvictionLogDecision {
+        if let Some(reasons) = self.entries.get_mut(addr)
+            && let Some((_, state)) = reasons.iter_mut().find(|(entry_reason, _)| *entry_reason == reason)
+        {
+            if now.saturating_duration_since(state.last_logged_at) >= self.window {
+                let suppressed = std::mem::take(&mut state.suppressed);
+                state.last_logged_at = now;
+                return EvictionLogDecision::Emit { suppressed };
+            }
+            state.suppressed = state.suppressed.saturating_add(1);
+            return EvictionLogDecision::Suppress;
+        }
+
+        if self.total_entries >= self.max_entries {
+            self.prune_expired(now);
+            if self.total_entries >= self.max_entries {
+                self.evict_oldest();
+            }
+        }
+
+        self.entries.entry(addr.to_owned()).or_default().push((
+            reason,
+            EvictionLogState {
+                last_logged_at: now,
+                suppressed: 0,
+            },
+        ));
+        self.total_entries = self.total_entries.saturating_add(1);
+        EvictionLogDecision::Emit { suppressed: 0 }
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        let window = self.window;
+        let mut removed = 0usize;
+        self.entries.retain(|_, reasons| {
+            let before = reasons.len();
+            reasons.retain(|(_, state)| now.saturating_duration_since(state.last_logged_at) < window);
+            removed = removed.saturating_add(before.saturating_sub(reasons.len()));
+            !reasons.is_empty()
+        });
+        self.total_entries = self.total_entries.saturating_sub(removed);
+    }
+
+    fn evict_oldest(&mut self) {
+        let oldest = self
+            .entries
+            .iter()
+            .flat_map(|(addr, reasons)| {
+                reasons
+                    .iter()
+                    .enumerate()
+                    .map(move |(idx, (_, state))| (state.last_logged_at, addr, idx))
+            })
+            .min_by_key(|(last_logged_at, _, _)| *last_logged_at)
+            .map(|(_, addr, idx)| (addr.clone(), idx));
+        if let Some((addr, idx)) = oldest
+            && let Some(reasons) = self.entries.get_mut(&addr)
+        {
+            reasons.swap_remove(idx);
+            self.total_entries = self.total_entries.saturating_sub(1);
+            if reasons.is_empty() {
+                self.entries.remove(&addr);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.total_entries
+    }
+}
+
+static EVICTION_LOG_RATE_LIMITER: LazyLock<StdMutex<EvictionLogRateLimiter>> =
+    LazyLock::new(|| StdMutex::new(EvictionLogRateLimiter::new(EVICTION_LOG_COALESCE_WINDOW, EVICTION_LOG_MAX_ENTRIES)));
+
+fn record_eviction_log(addr: &str, reason: ChannelRebuildReason) -> EvictionLogDecision {
+    EVICTION_LOG_RATE_LIMITER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .check_at(addr, reason, Instant::now())
+}
+
 /// Evict cached channels for one peer and retain a bounded reason for the next dial attempt.
 ///
 /// [`ChannelRebuildReason::LockTimeout`] only evicts the control path and does not advance
@@ -4458,24 +4576,32 @@ pub async fn evict_failed_connection_with_reason(
     reason: ChannelRebuildReason,
     log_level: ConnectionEvictionLogLevel,
 ) {
-    match log_level {
-        ConnectionEvictionLogLevel::Warn => {
-            warn!(
-                addr = %addr,
-                "Evicting cached gRPC connection after RPC failure; the next request will attempt to reconnect automatically"
-            );
-        }
-        ConnectionEvictionLogLevel::Info => {
-            info!(
-                addr = %addr,
-                "Evicting cached gRPC connection after RPC failure; the next request will attempt to reconnect automatically"
-            );
-        }
-        ConnectionEvictionLogLevel::Debug => {
-            debug!(
-                addr = %addr,
-                "Evicting cached gRPC connection after RPC failure; the next request will attempt to reconnect automatically"
-            );
+    if let EvictionLogDecision::Emit { suppressed } = record_eviction_log(addr, reason) {
+        match log_level {
+            ConnectionEvictionLogLevel::Warn => {
+                warn!(
+                    addr = %addr,
+                    reason = reason.as_str(),
+                    suppressed,
+                    "Evicting cached gRPC connection after RPC failure; the next request will attempt to reconnect automatically"
+                );
+            }
+            ConnectionEvictionLogLevel::Info => {
+                info!(
+                    addr = %addr,
+                    reason = reason.as_str(),
+                    suppressed,
+                    "Evicting cached gRPC connection after RPC failure; the next request will attempt to reconnect automatically"
+                );
+            }
+            ConnectionEvictionLogLevel::Debug => {
+                debug!(
+                    addr = %addr,
+                    reason = reason.as_str(),
+                    suppressed,
+                    "Evicting cached gRPC connection after RPC failure; the next request will attempt to reconnect automatically"
+                );
+            }
         }
     }
 
@@ -6164,6 +6290,113 @@ mod tests {
             evict_failed_connection_with_log_level(addr, ConnectionEvictionLogLevel::Debug).await;
         })
         .await;
+    }
+
+    #[test]
+    fn eviction_log_rate_limiter_coalesces_within_window_emits_suppressed_count_and_bounds_size() {
+        let mut limiter = EvictionLogRateLimiter::new(Duration::from_secs(5), 3);
+        let t0 = Instant::now();
+
+        // Immediate emission on first occurrence.
+        assert_eq!(
+            limiter.check_at("http://node1:9000", ChannelRebuildReason::RpcFailure, t0),
+            EvictionLogDecision::Emit { suppressed: 0 }
+        );
+        // Repeated identical (addr, reason) within the 5s window is suppressed.
+        assert_eq!(
+            limiter.check_at("http://node1:9000", ChannelRebuildReason::RpcFailure, t0 + Duration::from_secs(1)),
+            EvictionLogDecision::Suppress
+        );
+        assert_eq!(
+            limiter.check_at("http://node1:9000", ChannelRebuildReason::RpcFailure, t0 + Duration::from_secs(4)),
+            EvictionLogDecision::Suppress
+        );
+        // Distinct reason or distinct peer still emits immediately.
+        assert_eq!(
+            limiter.check_at("http://node1:9000", ChannelRebuildReason::OperationTimeout, t0 + Duration::from_secs(2)),
+            EvictionLogDecision::Emit { suppressed: 0 }
+        );
+        assert_eq!(
+            limiter.check_at("http://node2:9000", ChannelRebuildReason::RpcFailure, t0 + Duration::from_secs(3)),
+            EvictionLogDecision::Emit { suppressed: 0 }
+        );
+        assert_eq!(limiter.len(), 3);
+
+        // Once the window elapses, re-emission carries the exact suppressed count and resets it.
+        assert_eq!(
+            limiter.check_at("http://node1:9000", ChannelRebuildReason::RpcFailure, t0 + Duration::from_secs(5)),
+            EvictionLogDecision::Emit { suppressed: 2 }
+        );
+        assert_eq!(
+            limiter.check_at("http://node1:9000", ChannelRebuildReason::RpcFailure, t0 + Duration::from_secs(6)),
+            EvictionLogDecision::Suppress
+        );
+        assert_eq!(
+            limiter.check_at("http://node1:9000", ChannelRebuildReason::RpcFailure, t0 + Duration::from_secs(10)),
+            EvictionLogDecision::Emit { suppressed: 1 }
+        );
+
+        // Exceeding max_entries keeps map cardinality strictly bounded.
+        let t_burst = t0 + Duration::from_secs(11);
+        for idx in 0..20 {
+            let addr = format!("http://burst-node-{idx}:9000");
+            assert_eq!(
+                limiter.check_at(&addr, ChannelRebuildReason::TransportFailure, t_burst),
+                EvictionLogDecision::Emit { suppressed: 0 }
+            );
+            assert!(
+                limiter.len() <= 3,
+                "eviction log limiter must stay bounded at max_entries=3, got {}",
+                limiter.len()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn evict_failed_connection_with_reason_still_evicts_every_time_when_log_suppressed() {
+        use tracing::{Event, Level, Subscriber, instrument::WithSubscriber as _};
+        use tracing_subscriber::{Layer, Registry, layer::Context as LayerContext, layer::SubscriberExt};
+
+        struct WarnCountLayer(Arc<StdMutex<usize>>);
+
+        impl<S: Subscriber> Layer<S> for WarnCountLayer {
+            fn on_event(&self, event: &Event<'_>, _ctx: LayerContext<'_, S>) {
+                if *event.metadata().level() == Level::WARN {
+                    *self.0.lock().expect("warn count lock") += 1;
+                }
+            }
+        }
+
+        let addr = format!("http://evict-suppressed-{}.local:9000", Uuid::new_v4());
+        let endpoint = Endpoint::from_shared(addr.clone()).expect("valid endpoint");
+        let warn_count = Arc::new(StdMutex::new(0usize));
+
+        cache_connection(addr.clone(), endpoint.connect_lazy()).await;
+        assert!(rustfs_common::cached_connection(&addr).await.is_some());
+        evict_failed_connection_with_reason(&addr, ChannelRebuildReason::RpcFailure, ConnectionEvictionLogLevel::Warn)
+            .with_subscriber(Registry::default().with(WarnCountLayer(Arc::clone(&warn_count))))
+            .await;
+        assert!(
+            rustfs_common::cached_connection(&addr).await.is_none(),
+            "first eviction must remove cached channel immediately"
+        );
+        assert_eq!(*warn_count.lock().expect("warn count lock"), 1);
+
+        // Re-populate immediately within the 5s log suppression window and evict again.
+        cache_connection(addr.clone(), endpoint.connect_lazy()).await;
+        assert!(rustfs_common::cached_connection(&addr).await.is_some());
+        evict_failed_connection_with_reason(&addr, ChannelRebuildReason::RpcFailure, ConnectionEvictionLogLevel::Warn)
+            .with_subscriber(Registry::default().with(WarnCountLayer(Arc::clone(&warn_count))))
+            .await;
+        assert!(
+            rustfs_common::cached_connection(&addr).await.is_none(),
+            "suppressed eviction log must never skip actual channel eviction"
+        );
+        assert_eq!(
+            *warn_count.lock().expect("warn count lock"),
+            1,
+            "second eviction within the 5s window should suppress duplicate WARN log"
+        );
     }
 }
 
