@@ -15,7 +15,7 @@
 //! Proxy chain analysis and validation logic.
 
 use crate::{ProxyError, TrustedProxyConfig, ValidationMode, is_valid_ip_address};
-use axum::http::HeaderMap;
+use http::HeaderMap;
 use std::collections::HashSet;
 use std::net::IpAddr;
 use tracing::trace;
