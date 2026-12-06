@@ -6697,41 +6697,40 @@ impl SetDisks {
             return OldDataDirCleanup::default();
         }
 
-        let file_path = Arc::new(format!("{object}/{old_data_dir}"));
-        let bucket = Arc::new(bucket.to_string());
+        let destination = Arc::new((bucket.to_owned(), format!("{object}/{old_data_dir}")));
         // A disk slot was actually targeted for deletion iff it is `Some`; the
         // `None` slots are ignored placeholders and must be excluded from the
         // attempted/reclaimed/residue accounting (they leak nothing).
         let attempted: Vec<bool> = disks.iter().map(|d| d.is_some()).collect();
-        // Test-only object filter for the delete fault-injection seam. In
-        // non-test builds `cleanup_injected_error` is a `None`-returning no-op,
-        // so this clone and the per-disk check compile away to nothing.
+        #[cfg(test)]
         let object_for_fault = Arc::new(object.to_string());
 
         let futures = disks.iter().enumerate().map(|(idx, disk)| {
-            let file_path = file_path.clone();
-            let bucket = bucket.clone();
+            let destination = Arc::clone(&destination);
             let disk = disk.clone();
-            let object_for_fault = object_for_fault.clone();
+            #[cfg(test)]
+            let object_for_fault = Arc::clone(&object_for_fault);
+            #[cfg(not(test))]
+            let _ = idx;
             tokio::spawn(async move {
                 let Some(disk) = disk else {
                     // `None` slot: ignored placeholder. It is not `attempted`, so
                     // classification excludes it from residue regardless.
                     return (false, Some(DiskError::DiskNotFound));
                 };
-                // Test-only introspection guard + awaitable pause point for the
-                // old-data-dir cleanup fan-out. Both compile away in production.
-                #[allow(clippy::let_unit_value)]
+                #[cfg(test)]
                 let _fanout_task_guard = Self::rename_fanout_task_guard(&object_for_fault);
-                Self::rename_fanout_barrier(&object_for_fault, idx, rename_fanout_barrier_phase::CLEANUP).await;
-
-                if let Some(err) = Self::cleanup_injected_error(&object_for_fault, idx) {
-                    return (false, Some(err));
+                #[cfg(test)]
+                {
+                    Self::rename_fanout_barrier(&object_for_fault, idx, rename_fanout_barrier_phase::CLEANUP).await;
+                    if let Some(err) = Self::cleanup_injected_error(&object_for_fault, idx) {
+                        return (false, Some(err));
+                    }
                 }
                 match disk
                     .delete_data_dir(
-                        &bucket,
-                        &file_path,
+                        &destination.0,
+                        &destination.1,
                         DeleteOptions {
                             recursive: true,
                             ..Default::default()
@@ -6780,18 +6779,10 @@ impl SetDisks {
         cleanup
     }
 
-    /// Test-only fault-injection seam for the old-data-dir cleanup path
-    /// (backlog#898 §5). In production this is inlined to `None` and adds no
-    /// behavior; only the `#[cfg(test)]` variant consults the fault registry.
+    /// Fault-injection seam for old-data-dir cleanup (backlog#898 §5).
     #[cfg(test)]
     fn cleanup_injected_error(object: &str, disk_index: usize) -> Option<DiskError> {
         cleanup_fault_injection::injected_error(object, disk_index)
-    }
-
-    #[cfg(not(test))]
-    #[inline(always)]
-    fn cleanup_injected_error(_object: &str, _disk_index: usize) -> Option<DiskError> {
-        None
     }
 
     /// Test-only fault-injection seam for the rename-data fan-out. In production
@@ -9040,6 +9031,7 @@ pub(in crate::set_disk) mod rename_fanout_barrier_phase {
     /// The per-disk `rename_data` phase of the write-commit fan-out.
     pub const RENAME: &str = "rename";
     /// The per-disk old-data-dir cleanup phase of the commit fan-out.
+    #[cfg(test)]
     pub const CLEANUP: &str = "cleanup";
     pub const ROLLBACK: &str = "rollback";
     /// The per-disk `read_version` phase of metadata read fan-out.
