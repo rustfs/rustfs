@@ -120,6 +120,7 @@ jobs:
           cache-shared-key: ci-dev-ea7eec74fe14
           cache-save-if: 'false'
           install-build-packaging-tools: 'false'
+          install-fast-linker: 'true'
 
       - name: Build debug binary
         run: python3 scripts/e2e_binary.py build --bins --features e2e-test-hooks
@@ -288,6 +289,7 @@ jobs:
           cache-shared-key: ci-dev-ea7eec74fe14
           cache-save-if: 'false'
           install-build-packaging-tools: 'false'
+          install-fast-linker: 'true'
 
       - name: Fetch pinned reference binary
         id: reference
