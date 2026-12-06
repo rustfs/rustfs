@@ -349,6 +349,10 @@ impl InlineData {
     }
 
     pub fn remove_two(&mut self, first: Uuid, second: Uuid) -> Result<bool> {
+        if self.after_version().is_empty() {
+            return Ok(false);
+        }
+
         let mut first_buf = Uuid::encode_buffer();
         let mut second_buf = Uuid::encode_buffer();
         let first_key = first.hyphenated().encode_lower(&mut first_buf).as_bytes();
@@ -396,6 +400,15 @@ mod tests {
 
         assert!(!removed);
         assert_eq!(data.as_slice(), before.as_slice());
+    }
+
+    #[test]
+    fn remove_two_keeps_empty_inline_maps_unchanged() {
+        for wire in [&[][..], &[INLINE_DATA_VER][..], &[INLINE_DATA_VER, 0x80][..]] {
+            let mut data = InlineData(wire.to_vec());
+            assert!(!data.remove_two(Uuid::nil(), Uuid::from_u128(1)).expect("empty map"));
+            assert_eq!(data.as_slice(), wire);
+        }
     }
 
     #[test]
