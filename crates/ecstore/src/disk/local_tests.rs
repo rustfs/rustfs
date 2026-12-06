@@ -1245,6 +1245,16 @@ fn inline_metadata_rollback_dir_avoids_real_data_dir_collision() {
         inline_metadata_rollback_dir(Uuid::from_u128(INLINE_METADATA_ROLLBACK_DIR_XOR), &meta),
         Uuid::from_u128(1)
     );
+
+    for salt in 1..=5 {
+        let occupied_dir = Uuid::from_u128(colliding_dir.as_u128() ^ salt);
+        meta.add_version(test_file_info("object", Uuid::from_u128(salt), Some(occupied_dir), None))
+            .expect("version history should cross the inline directory capacity");
+    }
+    assert_eq!(
+        inline_metadata_rollback_dir(target_version, &meta),
+        Uuid::from_u128(colliding_dir.as_u128() ^ 6)
+    );
 }
 
 #[tokio::test]
@@ -8295,7 +8305,7 @@ async fn test_rename_data_fused_overwrite_and_rollback_double_failure() {
         .rename_data_observed(
             RUSTFS_META_TMP_BUCKET,
             "tmp-missing-vol",
-            &inline_probe_fi,
+            inline_probe_fi.clone(),
             "missing-volume",
             "probe-obj",
             None,
@@ -8313,7 +8323,7 @@ async fn test_rename_data_fused_overwrite_and_rollback_double_failure() {
         .rename_data_observed(
             RUSTFS_META_TMP_BUCKET,
             "tmp-symlink-vol",
-            &inline_probe_fi,
+            inline_probe_fi.clone(),
             "symlink-bucket",
             "probe-obj",
             None,
@@ -8328,7 +8338,7 @@ async fn test_rename_data_fused_overwrite_and_rollback_double_failure() {
         .rename_data_observed(
             RUSTFS_META_TMP_BUCKET,
             "tmp-dangling-vol",
-            &inline_probe_fi,
+            inline_probe_fi.clone(),
             "dangling-bucket",
             "probe-obj",
             None,
@@ -8340,7 +8350,7 @@ async fn test_rename_data_fused_overwrite_and_rollback_double_failure() {
     let file_vol = dir.path().join("file-bucket");
     fs::write(&file_vol, b"not-a-dir").await.expect("regular file at bucket path");
     let file_vol_obs = disk
-        .rename_data_observed(RUSTFS_META_TMP_BUCKET, "tmp-file-vol", &inline_probe_fi, "file-bucket", "probe-obj", None)
+        .rename_data_observed(RUSTFS_META_TMP_BUCKET, "tmp-file-vol", inline_probe_fi, "file-bucket", "probe-obj", None)
         .await;
     assert!(matches!(file_vol_obs.result, Err(DiskError::FileAccessDenied)));
     assert!(!file_vol_obs.rejected_before_publication());

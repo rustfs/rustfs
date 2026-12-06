@@ -265,28 +265,47 @@ impl SetDisks {
     pub(super) fn reduce_common_data_dir(data_dirs: &[Option<Uuid>], write_quorum: usize) -> Option<Uuid> {
         let mut votes = data_dirs.iter().flatten().copied();
         let first = votes.next()?;
-        if let Some(count) = votes
-            .clone()
-            .try_fold(1, |count, data_dir| (data_dir == first).then_some(count + 1))
-        {
-            return (count >= write_quorum).then_some(first);
+        let mut first_count = 1;
+        let dissent = votes.find(|&vote| {
+            if vote == first {
+                first_count += 1;
+                false
+            } else {
+                true
+            }
+        });
+        let Some(dissent) = dissent else {
+            return (first_count >= write_quorum).then_some(first);
+        };
+        // A strict majority of all slots cannot be tied by any remaining vote.
+        if first_count >= write_quorum && first_count > data_dirs.len() / 2 {
+            return Some(first);
         }
+        Self::reduce_write_quorum_after_dissent(first, first_count, dissent, votes, write_quorum)
+    }
 
-        let mut data_dirs_count = HashMap::from([(first, 1)]);
-        for ddir in votes {
-            *data_dirs_count.entry(ddir).or_insert(0) += 1;
+    pub(super) fn reduce_write_quorum_after_dissent<T: Copy + Eq + std::hash::Hash>(
+        first: T,
+        first_count: usize,
+        dissent: T,
+        observations: impl Iterator<Item = T>,
+        write_quorum: usize,
+    ) -> Option<T> {
+        let mut counts = HashMap::from([(first, first_count), (dissent, 1)]);
+        for observation in observations {
+            *counts.entry(observation).or_insert(0) += 1;
         }
 
         let mut max = 0;
-        let mut data_dir = None;
-        for (ddir, count) in data_dirs_count {
+        let mut winner = None;
+        for (observation, count) in counts {
             if count > max {
                 max = count;
-                data_dir = Some(ddir);
+                winner = Some(observation);
             }
         }
 
-        if max >= write_quorum { data_dir } else { None }
+        if max >= write_quorum { winner } else { None }
     }
 
     pub(super) fn get_upload_id_dir(bucket: &str, object: &str, upload_id: &str) -> String {
@@ -330,17 +349,53 @@ impl SetDisks {
         let Some(first_parity) = valid_parities.next() else {
             return -1;
         };
+        let read_quorum = |parity| {
+            if default_parity_count > 0 && parity == 0 {
+                // A delete marker needs a majority even when its parity is zero.
+                n / 2 + 1
+            } else {
+                n - parity
+            }
+        };
         let mut same_count = 1i32;
         if valid_parities.all(|p| {
             same_count += 1;
             p == first_parity
         }) {
-            let read_quorum = if default_parity_count > 0 && first_parity == 0 {
-                n / 2 + 1
+            return if same_count >= read_quorum(first_parity) {
+                first_parity
             } else {
-                n - first_parity
+                -1
             };
-            return if same_count >= read_quorum { first_parity } else { -1 };
+        }
+
+        // The first mismatch is included in same_count but cannot vote for first_parity.
+        let first_count = same_count - 1;
+        if first_count > n / 2 && first_count >= read_quorum(first_parity) {
+            return first_parity;
+        }
+
+        if parities.len() <= MAX_ERASURE_SET_DRIVE_COUNT {
+            let mut counts = [0; MAX_ERASURE_SET_DRIVE_COUNT / 2 + 1];
+            let supported_counts = &mut counts[..=parities.len() / 2];
+            let in_range = parities.iter().copied().filter(|&parity| parity != -1).all(|parity| {
+                if let Ok(index) = usize::try_from(parity)
+                    && let Some(count) = supported_counts.get_mut(index)
+                {
+                    *count += 1;
+                    true
+                } else {
+                    false
+                }
+            });
+            if in_range {
+                // At most one parity up to n/2 can meet its read quorum: the
+                // quorums for any two distinct values add up to more than n.
+                return (0..=n / 2)
+                    .zip(supported_counts.iter().copied())
+                    .find_map(|(parity, count)| (count >= read_quorum(parity)).then_some(parity))
+                    .unwrap_or(-1);
+            }
         }
 
         let mut occ_map: HashMap<i32, i32> = HashMap::new();
@@ -356,13 +411,7 @@ impl SetDisks {
                 continue;
             }
 
-            let mut read_quorum = n - parity;
-            if default_parity_count > 0 && parity == 0 {
-                // In this case, parity == 0 implies that this object version is a
-                // delete marker
-                read_quorum = n / 2 + 1;
-            }
-            if occ < read_quorum {
+            if occ < read_quorum(parity) {
                 // Ignore this parity since we don't have enough shards for read quorum
                 continue;
             }
@@ -405,36 +454,43 @@ impl SetDisks {
             return (None, 0);
         };
         let mut count = 1usize;
-        if valid_times.all(|t| {
+        if valid_times.by_ref().all(|t| {
             count += 1;
             t == first_time
         }) {
             return ((first_time.unix_timestamp_nanos() != 0).then_some(first_time), count);
         }
 
-        let mut time_occurrence_map = HashMap::new();
-
-        // Ignore the uuid sentinel and count the rest.
-        for time in times.iter().flatten() {
-            *time_occurrence_map.entry(time.unix_timestamp_nanos()).or_insert(0) += 1;
+        // The first mismatch consumed one slot without voting for first_time.
+        let first_count = count - 1;
+        if first_count > times.len() / 2 {
+            let count = first_count + valid_times.filter(|time| *time == first_time).count();
+            let nanos = first_time.unix_timestamp_nanos();
+            let winner = (nanos != 0)
+                .then(|| OffsetDateTime::from_unix_timestamp_nanos(nanos).ok())
+                .flatten();
+            return (winner, count);
         }
 
-        let mut maxima = 0; // Counter for remembering max occurrence of elements.
-        let mut latest = 0;
-
-        // Find the common cardinality from previously collected
-        // occurrences of elements.
-        for (&nano, &count) in &time_occurrence_map {
-            if count < maxima {
-                continue;
+        let (latest, maxima) = if times.len() <= MAX_ERASURE_SET_DRIVE_COUNT {
+            let mut votes: SmallVec<[(i128, usize); MAX_ERASURE_SET_DRIVE_COUNT]> = SmallVec::new();
+            for time in times.iter().flatten() {
+                let nanos = time.unix_timestamp_nanos();
+                if let Some((_, count)) = votes.iter_mut().find(|(value, _)| *value == nanos) {
+                    *count += 1;
+                } else {
+                    votes.push((nanos, 1));
+                }
             }
-
-            // We are at or above maxima
-            if count > maxima || nano > latest {
-                maxima = count;
-                latest = nano;
+            votes.into_iter().max_by_key(|&(nanos, count)| (count, nanos))
+        } else {
+            let mut votes = HashMap::new();
+            for time in times.iter().flatten() {
+                *votes.entry(time.unix_timestamp_nanos()).or_insert(0) += 1;
             }
+            votes.into_iter().max_by_key(|&(nanos, count)| (count, nanos))
         }
+        .unwrap_or_default();
 
         if latest == 0 {
             return (None, maxima);
@@ -462,6 +518,10 @@ impl SetDisks {
                 Ok(count) => return (Some(first), count),
                 Err(prefix) => prefix,
             };
+
+        if first_count > etags.len() / 2 {
+            return (Some(first), first_count + votes.filter(|etag| *etag == first).count());
+        }
 
         let mut etags_map = HashMap::from([(first, first_count), (dissent, 1)]);
         for etag in votes {
@@ -625,12 +685,12 @@ impl SetDisks {
     }
 
     #[tracing::instrument(level = "debug", skip(disks, parts_metadata))]
-    pub(super) fn list_online_disks(
+    pub(super) fn list_online_disks<'a>(
         disks: &[Option<DiskStore>],
-        parts_metadata: &[FileInfo],
+        parts_metadata: &'a [FileInfo],
         errs: &[Option<DiskError>],
         quorum: usize,
-    ) -> (Vec<Option<DiskStore>>, Option<OffsetDateTime>, Option<String>) {
+    ) -> (Vec<Option<DiskStore>>, Option<OffsetDateTime>, Option<&'a str>) {
         let mod_times = Self::list_object_modtimes(parts_metadata, errs);
 
         let mod_time = Self::common_time(&mod_times, quorum);
@@ -649,14 +709,14 @@ impl SetDisks {
                     }
                 }
 
-                return (new_disk, None, Some(etag.to_owned()));
+                return (new_disk, None, Some(etag));
             }
         }
 
         let mut new_disk = vec![None; disks.len()];
 
         for (i, &t) in mod_times.iter().enumerate() {
-            if file_info_is_valid_for_metadata(&parts_metadata[i]) && mod_time == t {
+            if mod_time == t && file_info_is_valid_for_metadata(&parts_metadata[i]) {
                 new_disk[i].clone_from(&disks[i]);
             }
         }
@@ -813,14 +873,15 @@ impl SetDisks {
         read_quorum: usize,
     ) -> disk::error::Result<(Vec<Option<DiskStore>>, FileInfo)> {
         let (online_disks, mod_time, etag) = Self::list_online_disks(disks, parts_metadata, errs, read_quorum);
-        let (fi, copies) = Self::find_file_info_in_quorum_counted(parts_metadata, &mod_time, &etag, read_quorum)?;
+        let (fi, copies) = Self::find_file_info_in_quorum_counted(parts_metadata, &mod_time, etag, read_quorum)?;
         if !fi.deleted && !fi.is_remote() && fi.size > 0 && copies < fi.erasure.data_blocks {
-            // The shortcut counts byte-identical copies only; count every copy
-            // of the content identity before refusing the version.
+            // The shortcut counts byte-identical copies only. Check whether
+            // the content identity has enough copies to decode.
             let identity = Self::file_info_quorum_hash(&fi);
             let copies = parts_metadata
                 .iter()
                 .filter(|meta| file_info_is_valid_for_metadata(meta) && Self::file_info_quorum_hash(meta) == identity)
+                .take(fi.erasure.data_blocks)
                 .count();
             if copies < fi.erasure.data_blocks {
                 return Err(DiskError::ErasureReadQuorum);
@@ -833,10 +894,10 @@ impl SetDisks {
     pub(super) fn pick_valid_fileinfo(
         metas: &[FileInfo],
         mod_time: Option<OffsetDateTime>,
-        etag: Option<String>,
+        etag: Option<&str>,
         quorum: usize,
     ) -> disk::error::Result<FileInfo> {
-        Self::find_file_info_in_quorum(metas, &mod_time, &etag, quorum)
+        Self::find_file_info_in_quorum(metas, &mod_time, etag, quorum)
     }
 
     pub(super) fn is_null_version_request(version_id: &str) -> bool {
@@ -1509,7 +1570,7 @@ impl SetDisks {
     pub(super) fn find_file_info_in_quorum(
         metas: &[FileInfo],
         mod_time: &Option<OffsetDateTime>,
-        etag: &Option<String>,
+        etag: Option<&str>,
         quorum: usize,
     ) -> disk::error::Result<FileInfo> {
         Self::find_file_info_in_quorum_counted(metas, mod_time, etag, quorum).map(|(fi, _)| fi)
@@ -1526,7 +1587,7 @@ impl SetDisks {
     fn find_file_info_in_quorum_counted(
         metas: &[FileInfo],
         mod_time: &Option<OffsetDateTime>,
-        etag: &Option<String>,
+        etag: Option<&str>,
         quorum: usize,
     ) -> disk::error::Result<(FileInfo, usize)> {
         if quorum < 1 {
@@ -1535,10 +1596,7 @@ impl SetDisks {
         }
 
         let matches_etag = |meta: &FileInfo| {
-            mod_time.is_none()
-                && etag
-                    .as_ref()
-                    .is_some_and(|expected| meta.metadata.get("etag") == Some(expected))
+            mod_time.is_none() && etag.is_some_and(|expected| meta.metadata.get("etag").map(String::as_str) == Some(expected))
         };
         let matches_time_or_etag = |meta: &FileInfo| mod_time == &meta.mod_time || matches_etag(meta);
 
@@ -1601,20 +1659,50 @@ impl SetDisks {
             }
         }
 
-        let mut count_map = HashMap::new();
+        let counts_by_identity = || {
+            let mut counts = HashMap::new();
+            for hash in meta_hashes.iter().flatten().copied() {
+                *counts.entry(hash).or_insert(0) += 1;
+            }
+            counts
+        };
 
-        for hash in meta_hashes.iter().flatten().copied() {
-            *count_map.entry(hash).or_insert(0) += 1;
-        }
+        let mut count_map = None;
+        let (max_val, max_count) = if meta_hashes.len() <= MAX_ERASURE_SET_DRIVE_COUNT {
+            let mut counts = [0; MAX_ERASURE_SET_DRIVE_COUNT];
+            for (slot, hash) in meta_hashes.iter().enumerate() {
+                if hash.is_some() {
+                    let first = meta_hashes[..slot]
+                        .iter()
+                        .position(|previous| previous == hash)
+                        .unwrap_or(slot);
+                    counts[first] += 1;
+                }
+            }
 
-        let max_count = count_map.values().copied().max().unwrap_or(0);
-        let max_val = meta_hashes
-            .iter()
-            .flatten()
-            .find(|hash| count_map.get(*hash) == Some(&max_count))
-            .copied();
+            let mut winner = None;
+            let mut max_count = 0;
+            for (hash, count) in meta_hashes.iter().zip(counts) {
+                if count > max_count {
+                    max_count = count;
+                    winner = *hash;
+                }
+            }
+            (winner, max_count)
+        } else {
+            let counts = counts_by_identity();
+            let max_count = counts.values().copied().max().unwrap_or(0);
+            let winner = meta_hashes
+                .iter()
+                .flatten()
+                .find(|hash| counts.get(*hash) == Some(&max_count))
+                .copied();
+            count_map = Some(counts);
+            (winner, max_count)
+        };
 
         if max_count < quorum {
+            let count_map = count_map.unwrap_or_else(counts_by_identity);
             warn!(
                 quorum,
                 max_count,
@@ -1642,21 +1730,22 @@ impl SetDisks {
             return Err(DiskError::ErasureReadQuorum);
         };
         let first_props = object_props(first);
-        let mut first_count = 1;
-        let mut other_counts = HashMap::new();
-        for meta in matches {
-            let props = object_props(meta);
-            if props == first_props {
-                first_count += 1;
-            } else {
-                *other_counts.entry(props).or_insert(0) += 1;
-            }
-        }
-
+        let first_votes_needed = quorum - 1;
+        let first_has_quorum = matches
+            .clone()
+            .map(object_props)
+            .filter(|props| *props == first_props)
+            .take(first_votes_needed)
+            .count()
+            == first_votes_needed;
         // Keep the first shape in disk order that reaches quorum.
-        let quorum_props = if first_count >= quorum {
+        let quorum_props = if first_has_quorum {
             Some(first_props)
         } else {
+            let mut other_counts = HashMap::new();
+            for props in matches.map(object_props).filter(|props| *props != first_props) {
+                *other_counts.entry(props).or_insert(0) += 1;
+            }
             matching()
                 .map(object_props)
                 .find(|props| other_counts.get(props).is_some_and(|&count| count >= quorum))
@@ -1690,6 +1779,20 @@ impl SetDisks {
             if disks[k].is_none() || !v.has_valid_erasure_geometry() || distribution[k] != v.erasure.index {
                 inconsistent += 1;
             }
+        }
+
+        // Writers normally assign a rotation of 1..=N. When every shard is
+        // eligible, rotate both owned buffers to the logical shard order.
+        if inconsistent == 0
+            && disks.len() == parts_metadata.len()
+            && distribution.len() == disks.len()
+            && let Some(offset) = distribution.first().and_then(|&slot| slot.checked_sub(1))
+            && offset < disks.len()
+            && distribution.iter().copied().eq((offset + 1..=disks.len()).chain(1..=offset))
+        {
+            disks.rotate_right(offset);
+            parts_metadata.rotate_right(offset);
+            return (disks, parts_metadata);
         }
 
         let use_by_index = inconsistent < fi.erasure.parity_blocks;
@@ -1927,7 +2030,7 @@ mod tests {
     }
 
     fn expect_metadata_quorum_error(metas: Vec<FileInfo>, mod_time: OffsetDateTime, message: &str) {
-        let err = SetDisks::find_file_info_in_quorum(&metas, &Some(mod_time), &None, 3).expect_err(message);
+        let err = SetDisks::find_file_info_in_quorum(&metas, &Some(mod_time), None, 3).expect_err(message);
         assert_eq!(err, DiskError::ErasureReadQuorum);
     }
 
@@ -1938,10 +2041,40 @@ mod tests {
         let mut stale = good.clone();
         stale.mod_time = Some(time - time::Duration::seconds(1));
         let metas = [FileInfo::default(), stale, good.clone(), good.clone()];
-        let (winner, count) = SetDisks::find_file_info_in_quorum_counted(&metas, &Some(time), &None, 2)
+        let (winner, count) = SetDisks::find_file_info_in_quorum_counted(&metas, &Some(time), None, 2)
             .expect("only the matching copies should vote");
         assert_eq!(winner.mod_time, good.mod_time);
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn mixed_modtimes_prefer_newest_tied_vote_with_inline_or_heap_slots() {
+        let older = OffsetDateTime::UNIX_EPOCH - time::Duration::seconds(2);
+        let newer = older + time::Duration::seconds(1);
+        for disk_count in [MAX_ERASURE_SET_DRIVE_COUNT, MAX_ERASURE_SET_DRIVE_COUNT + 2] {
+            let mut times = vec![Some(older), Some(newer), Some(older), Some(newer)];
+            times.resize(disk_count, None);
+            assert_eq!(SetDisks::common_time_and_occurrence(&times), (Some(newer), 2));
+            assert_eq!(SetDisks::common_time(&times, 3), None);
+        }
+    }
+
+    #[test]
+    fn mixed_modtimes_keep_utc_representation_and_count_all_majority_votes() {
+        let utc = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(5);
+        let offset = time::UtcOffset::from_hms(1, 0, 0).expect("valid fixed offset");
+        let same_instant = utc.to_offset(offset);
+        let other = utc + time::Duration::seconds(1);
+        let times = [Some(same_instant), Some(utc), Some(utc), Some(other), Some(utc)];
+        let (winner, count) = SetDisks::common_time_and_occurrence(&times);
+        let winner = winner.expect("a majority timestamp");
+        assert_eq!(winner, utc);
+        assert_eq!(winner.offset(), time::UtcOffset::UTC);
+        assert_eq!(count, 4);
+
+        let epoch = OffsetDateTime::UNIX_EPOCH;
+        let times = [Some(epoch), Some(epoch), Some(epoch), Some(other), None];
+        assert_eq!(SetDisks::common_time_and_occurrence(&times), (None, 3));
     }
 
     #[test]
@@ -1982,11 +2115,31 @@ mod tests {
         other.num_versions = 2;
         other.successor_mod_time = Some(time + time::Duration::seconds(1));
 
-        let selected = SetDisks::find_file_info_in_quorum(&[first, other.clone(), other], &Some(time), &None, 2)
+        let selected = SetDisks::find_file_info_in_quorum(&[first, other.clone(), other], &Some(time), None, 2)
             .expect("version-stack shape with quorum");
         assert_eq!(selected.num_versions, 2);
         assert_eq!(selected.successor_mod_time, Some(time + time::Duration::seconds(1)));
         assert!(!selected.is_latest);
+    }
+
+    #[test]
+    fn metadata_quorum_retains_the_first_shape_with_nonconsecutive_votes() {
+        let time = OffsetDateTime::UNIX_EPOCH;
+        let first = metadata_quorum_test_fileinfo(time, 1);
+        let mut other = first.clone();
+        other.num_versions = first.num_versions + 1;
+        other.successor_mod_time = Some(time + time::Duration::seconds(1));
+
+        let (selected, votes) = SetDisks::find_file_info_in_quorum_counted(
+            &[first.clone(), other.clone(), other, first.clone()],
+            &Some(time),
+            None,
+            2,
+        )
+        .expect("the first version-stack shape has quorum");
+        assert_eq!(votes, 4);
+        assert_eq!(selected.num_versions, first.num_versions);
+        assert_eq!(selected.successor_mod_time, first.successor_mod_time);
     }
 
     #[test]
@@ -2000,7 +2153,7 @@ mod tests {
             let metas: Vec<_> = (0..disks)
                 .map(|slot| if slot % 2 == 0 { first.clone() } else { second.clone() })
                 .collect();
-            let selected = SetDisks::find_file_info_in_quorum(&metas, &Some(mod_time), &None, disks / 2)
+            let selected = SetDisks::find_file_info_in_quorum(&metas, &Some(mod_time), None, disks / 2)
                 .expect("each identity has read quorum");
             assert_eq!(selected.get_etag().as_deref(), Some("first"));
         }
@@ -2011,6 +2164,21 @@ mod tests {
         let etags = [None, Some(""), None, Some("")];
         assert_eq!(SetDisks::common_etags(&etags), (Some(""), 2));
         assert_eq!(SetDisks::common_etag(&etags, 3), None);
+    }
+
+    #[test]
+    fn mixed_etags_count_later_matches_after_the_first_dissent() {
+        let etags = [
+            Some("first"),
+            None,
+            Some("first"),
+            Some("first"),
+            Some("first"),
+            Some("second"),
+            Some("first"),
+        ];
+        assert_eq!(SetDisks::common_etags(&etags), (Some("first"), 5));
+        assert_eq!(SetDisks::common_etag(&etags, 6), None);
     }
 
     #[test]
@@ -2030,7 +2198,7 @@ mod tests {
 
         let (_online, mod_time, etag) = SetDisks::list_online_disks(&disks, &parts_metadata, &errs, 2);
         assert!(mod_time.is_none());
-        assert_eq!(etag.as_deref(), Some("object-etag"));
+        assert_eq!(etag, Some("object-etag"));
 
         let zero_parity = SetDisks::object_quorum_from_meta(&parts_metadata, &errs, 0)
             .expect("zero default parity should require all metadata shards");
@@ -2140,10 +2308,10 @@ mod tests {
         );
 
         same_layout[2] = different_layout;
-        let selected = SetDisks::find_file_info_in_quorum(&same_layout, &Some(mod_time), &None, 2)
+        let selected = SetDisks::find_file_info_in_quorum(&same_layout, &Some(mod_time), None, 2)
             .expect("the two matching geometries should form a quorum");
         assert_eq!(selected.erasure.block_size, 64 * 1024);
-        let err = SetDisks::find_file_info_in_quorum(&same_layout, &Some(mod_time), &None, 3)
+        let err = SetDisks::find_file_info_in_quorum(&same_layout, &Some(mod_time), None, 3)
             .expect_err("mixed block sizes must never be combined into a quorum");
         assert_eq!(err, DiskError::ErasureReadQuorum);
     }
@@ -2179,7 +2347,7 @@ mod tests {
                 .expect("five honest EC:1 payload copies should determine object quorum"),
             (5, 5)
         );
-        let selected = SetDisks::find_file_info_in_quorum(&parts_metadata, &Some(mod_time), &None, 5)
+        let selected = SetDisks::find_file_info_in_quorum(&parts_metadata, &Some(mod_time), None, 5)
             .expect("the five matching EC:1 payload copies should determine metadata identity");
         assert_eq!(selected.erasure.data_blocks, 5);
         assert_eq!(selected.erasure.parity_blocks, 1);
@@ -2187,7 +2355,7 @@ mod tests {
 
     #[test]
     fn quorum_helpers_reject_zero_quorum_and_shuffle_check_parts_by_distribution() {
-        let err = SetDisks::find_file_info_in_quorum(&[], &None, &None, 0).expect_err("zero quorum cannot select metadata");
+        let err = SetDisks::find_file_info_in_quorum(&[], &None, None, 0).expect_err("zero quorum cannot select metadata");
         assert_eq!(err, DiskError::ErasureReadQuorum);
 
         assert_eq!(SetDisks::shuffle_check_parts(&[2, 1, 0], &[]), vec![2, 1, 0]);
@@ -2304,11 +2472,21 @@ mod tests {
     #[tokio::test]
     async fn owned_shuffle_matches_borrowing_variant_when_consistent() {
         let tempdir = tempfile::tempdir().expect("tempdir should be created");
-        let (fi, parts) = shuffle_fixture(true);
+        let (mut fi, mut parts) = shuffle_fixture(true);
+        fi.erasure.distribution = vec![3, 1, 2];
+        for (part, &slot) in parts.iter_mut().zip(&fi.erasure.distribution) {
+            part.erasure.distribution.clone_from(&fi.erasure.distribution);
+            part.erasure.index = slot;
+        }
         let disks = shuffle_test_disks(&tempdir, parts.len()).await;
+        let disk_storage = disks.as_ptr();
+        let metadata_storage = parts.as_ptr();
 
         let (expected_disks, expected_parts) = SetDisks::shuffle_disks_and_parts_metadata_by_index(&disks, &parts, &fi);
         let (owned_disks, owned_parts) = SetDisks::shuffle_disks_and_parts_metadata_by_index_owned(disks, parts, &fi);
+
+        assert_eq!(owned_disks.as_ptr(), disk_storage, "reuse the physical disk slot buffer");
+        assert_eq!(owned_parts.as_ptr(), metadata_storage, "reuse the metadata slot buffer");
 
         assert_eq!(owned_parts, expected_parts, "owned shuffle must place identical metadata");
         let expected_slots: Vec<bool> = expected_disks.iter().map(Option::is_some).collect();

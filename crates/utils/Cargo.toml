@@ -43,7 +43,7 @@ local-ip-address = { workspace = true, optional = true }
 lz4 = { workspace = true, optional = true }
 netif = { workspace = true, optional = true }
 regex = { workspace = true, optional = true }
-reqwest = { workspace = true, optional = true }
+reqwest = { workspace = true, features = ["rustls", "http2", "system-proxy"], optional = true }
 rustix = { workspace = true, optional = true, features = ["fs"] }
 serde = { workspace = true, optional = true, features = ["derive"] }
 sha1 = { workspace = true, optional = true }

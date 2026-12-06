@@ -48,6 +48,28 @@ impl FileMeta {
         Ok((xl, inline_buf))
     }
 
+    /// Loads the predecessor for an inline replacement with `replacement`.
+    ///
+    /// The replaced payload may be omitted. Callers must add the same
+    /// replacement before serializing the loaded metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same decoding errors as [`Self::load`].
+    pub fn load_for_inline_replacement(buf: &[u8], replacement: &FileInfo) -> Result<Self> {
+        if replacement.data.is_none() {
+            return Self::load(buf);
+        }
+
+        let (mut loaded, inline) = Self::load_with_borrowed_inline_data(buf)?;
+        let mut key_buffer = [0; uuid::fmt::Hyphenated::LENGTH];
+        let key = data_key_for_version(replacement.version_id, &mut key_buffer);
+        if !inline.is_empty() && !InlineData::has_only_key(inline, key) {
+            loaded.data.update(inline);
+        }
+        Ok(loaded)
+    }
+
     /// Read (major, minor, header_ver, meta_ver) from xl.meta without full parse.
     /// Returns Err if format is not feat (e.g. legacy  uses rmp_serde in meta block).
     pub fn read_format_versions(buf: &[u8]) -> Result<(u16, u16, u8, u8)> {

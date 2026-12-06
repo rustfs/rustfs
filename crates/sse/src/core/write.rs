@@ -449,7 +449,7 @@ pub(crate) async fn apply_managed_encryption_material_inner(
         }
     }
 
-    let object_context = build_object_encryption_context(bucket, key, ssekms_context.as_ref());
+    let object_context = build_object_encryption_context(bucket, key, ssekms_context.clone());
     let (kms_key_id, (data_key, encrypted_data_key)) = match (service, kms_key_id) {
         (Some(service), key_id @ Some(_)) => {
             let key = service

@@ -4897,7 +4897,7 @@ impl SetDisks {
             layout
         };
 
-        let mut fi = FileInfo::new([bucket, object].join("/").as_str(), data_drives, parity_drives);
+        let mut fi = FileInfo::new_for_object(bucket, object, data_drives, parity_drives);
         if let Some(block_size) = requested_ec_block_size {
             fi.erasure.block_size = block_size;
         }
