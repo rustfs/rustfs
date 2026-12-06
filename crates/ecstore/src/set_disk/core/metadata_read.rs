@@ -515,7 +515,11 @@ pub(in crate::set_disk) struct MetadataFanoutObservation {
 
 impl MetadataFanoutObservation {
     pub(in crate::set_disk) fn from_file_info(file_info: &FileInfo, elapsed: Duration) -> Self {
-        if file_info_is_valid_for_metadata(file_info) {
+        Self::from_validity(file_info_is_valid_for_metadata(file_info), elapsed)
+    }
+
+    fn from_validity(valid: bool, elapsed: Duration) -> Self {
+        if valid {
             Self {
                 outcome: GET_METADATA_RESPONSE_VALID,
                 elapsed,
@@ -1571,14 +1575,14 @@ impl SetDisks {
             match result {
                 Ok((_task_id, (index, res, elapsed))) => match res {
                     Ok(file_info) => {
-                        observations.push(MetadataFanoutObservation::from_file_info(&file_info, elapsed));
+                        let valid = accumulator.observe_file_info_at(index, &file_info);
+                        observations.push(MetadataFanoutObservation::from_validity(valid, elapsed));
                         let inline_candidate_miss_reason = if bounded_fanout && read_data && !force_full_wait {
                             data_read_early_stop_inline_candidate_miss_reason(&file_info)
                         } else {
                             None
                         };
                         slots[index].result = Some(Ok(file_info));
-                        accumulator.observe(&slots[index]);
                         if allow_non_inline_data_read_early_stop && non_inline_candidate_eligible.is_none() {
                             non_inline_candidate_eligible =
                                 accumulator.candidate.as_ref().map(non_inline_data_read_candidate_is_safe);
