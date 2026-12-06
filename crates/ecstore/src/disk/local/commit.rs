@@ -2356,9 +2356,8 @@ impl LocalDisk {
             // allowing a retry to reuse the deterministic staging path too early.
             let src = src_file_path.clone();
             let dst = dst_file_path.clone();
-            let dst_path_for_failpoint = dst_path.to_string();
+            let dst_object = dst_path.to_owned();
             let dst_volume_for_source = dst_volume.to_string();
-            let dst_path_for_source = dst_path.to_string();
             let dst_volume_dir_for_commit = dst_volume_dir.clone();
             let publication_root_for_commit = self.publication_root.clone();
             let cleanup_src_parent = !flat_inline_tmp && multipart_publication.is_none() && !preserve_upload_metadata;
@@ -2438,7 +2437,7 @@ impl LocalDisk {
                     dst_meta_unparsable,
                     &xlmeta,
                     &dst_volume_for_source,
-                    &dst_path_for_source,
+                    &dst_object,
                     version_id,
                 );
                 let old_data_dir = xlmeta.find_unshared_data_dir_for_version(Some(version_id));
@@ -2470,7 +2469,7 @@ impl LocalDisk {
                     let _new_file = os::StageTimer::new(native_timing, "pool_meta_native_staged_write_sync");
                     prepared_metadata_source.write_all(&new_buf, sync_metadata_files)?;
                 }
-                run_inline_preparation_before_backup(&dst_path_for_failpoint);
+                run_inline_preparation_before_backup(&dst_object);
                 #[cfg(unix)]
                 let mut receipt_candidate = receipt_identity.and_then(|identity| {
                     os::DurableFileReceipt::capture(&publication_root_for_commit, &src, &new_buf)
@@ -2545,9 +2544,9 @@ impl LocalDisk {
                 if !is_cancelled()
                     && rollback_data_dir.is_none()
                     && (!sync_commit_directories || !os::dst_dir_fsync_group_commit_enabled())
-                    && !has_inline_commit_test_failpoints(&dst_path_for_failpoint)
+                    && !has_inline_commit_test_failpoints(&dst_object)
                 {
-                    let rename_res = if should_fail_commit_rename(&dst_path_for_failpoint) {
+                    let rename_res = if should_fail_commit_rename(&dst_object) {
                         drop(prepared_metadata_source);
                         Err(DiskError::other("test fail during metadata commit rename"))
                     } else {
@@ -2571,7 +2570,7 @@ impl LocalDisk {
                         return Ok(InlinePreparationOutcome::CommitErr(err));
                     }
 
-                    if should_fail_after_metadata_commit(&dst_path_for_failpoint) {
+                    if should_fail_after_metadata_commit(&dst_object) {
                         let err = rollback_inline_metadata_std(&dst, None, staged_rollback_path.as_ref())
                             .err()
                             .unwrap_or_else(|| std::io::Error::other("test fail after metadata commit"));
