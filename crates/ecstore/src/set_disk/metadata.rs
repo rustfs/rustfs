@@ -609,6 +609,17 @@ impl SetDisks {
         parities
     }
 
+    /// Identity carried by the first usable metadata reply. Quorum failures
+    /// log it so a 503 can be correlated with the object that caused it.
+    fn quorum_metadata_identity(parts_metadata: &[FileInfo]) -> (&str, &str, Option<Uuid>) {
+        parts_metadata
+            .iter()
+            .find(|info| !info.name.is_empty())
+            .or_else(|| parts_metadata.first())
+            .map(|info| (info.volume.as_str(), info.name.as_str(), info.version_id))
+            .unwrap_or(("", "", None))
+    }
+
     #[tracing::instrument(level = "debug", skip(parts_metadata))]
     pub(super) fn object_quorum_from_meta(
         parts_metadata: &[FileInfo],
@@ -631,9 +642,17 @@ impl SetDisks {
             parts_metadata.len() / 2
         };
 
+        let (bucket, object, version_id) = Self::quorum_metadata_identity(parts_metadata);
+
         if let Some(err) = reduce_read_quorum_errs(errs, OBJECT_OP_IGNORED_ERRS, expected_rquorum) {
-            // let object = parts_metadata.first().map(|v| v.name.clone()).unwrap_or_default();
-            // error!("object_quorum_from_meta: {:?}, errs={:?}, object={:?}", err, errs, object);
+            debug!(
+                bucket,
+                object,
+                version_id = ?version_id,
+                error = ?err,
+                ?errs,
+                "object_quorum_from_meta: read quorum failed"
+            );
             return Err(err);
         }
 
@@ -656,20 +675,36 @@ impl SetDisks {
                 .filter(|&&parity| parities.iter().filter(|&&candidate| candidate == parity).count() == healthy_replies);
             if healthy_replies >= expected_rquorum && consistent_parity.is_none() {
                 error!(
-                    "object_quorum_from_meta: irreconcilable parity across {healthy_replies} healthy replies (corrupt metadata), errs={errs:?}"
+                    bucket,
+                    object,
+                    version_id = ?version_id,
+                    healthy_replies,
+                    ?errs,
+                    "object_quorum_from_meta: irreconcilable parity across healthy replies (corrupt metadata)"
                 );
                 return Err(DiskError::FileCorrupt);
             }
             let expected_data_quorum = parts_metadata.len().saturating_sub(default_parity_count);
             if healthy_replies < expected_data_quorum {
                 debug!(
+                    bucket,
+                    object,
+                    version_id = ?version_id,
                     healthy_replies,
                     expected_data_quorum,
                     ?errs,
                     "object_quorum_from_meta: sub-quorum metadata replies (parity_blocks < 0)"
                 );
             } else {
-                warn!(healthy_replies, expected_data_quorum, ?errs, "object_quorum_from_meta: parity_blocks < 0");
+                warn!(
+                    bucket,
+                    object,
+                    version_id = ?version_id,
+                    healthy_replies,
+                    expected_data_quorum,
+                    ?errs,
+                    "object_quorum_from_meta: parity_blocks < 0"
+                );
             }
             return Err(DiskError::ErasureReadQuorum);
         }
@@ -2360,6 +2395,32 @@ mod tests {
 
         assert_eq!(SetDisks::shuffle_check_parts(&[2, 1, 0], &[]), vec![2, 1, 0]);
         assert_eq!(SetDisks::shuffle_check_parts(&[2, 1, 0], &[3, 1, 2]), vec![1, 0, 2]);
+    }
+
+    #[test]
+    fn quorum_metadata_identity_reports_the_first_named_reply() {
+        assert_eq!(SetDisks::quorum_metadata_identity(&[]), ("", "", None));
+
+        let unnamed = FileInfo {
+            volume: "fallback-bucket".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            SetDisks::quorum_metadata_identity(std::slice::from_ref(&unnamed)),
+            ("fallback-bucket", "", None),
+            "an unnamed reply still identifies the bucket it came from"
+        );
+
+        let version = Uuid::new_v4();
+        let mut named = FileInfo::new("bucket/object", 5, 1);
+        named.volume = "bucket".to_string();
+        named.name = "object".to_string();
+        named.version_id = Some(version);
+        assert_eq!(
+            SetDisks::quorum_metadata_identity(&[unnamed, named]),
+            ("bucket", "object", Some(version)),
+            "the first named reply is the identity used for correlation"
+        );
     }
 
     #[test]
