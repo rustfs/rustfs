@@ -4961,7 +4961,8 @@ impl SetDisks {
             .filter(|(_, err)| err.is_none())
             .all(|(idx, _)| old_current_source_checked.get(idx).copied().unwrap_or(false));
         let old_current_source = if old_current_source_quorum_checked {
-            Self::reduce_common_old_current_source(old_current_sources, write_quorum)
+            Self::common_old_current_source_index(old_current_sources, write_quorum)
+                .and_then(|slot| old_current_sources[slot].clone())
         } else {
             None
         };
@@ -6491,7 +6492,8 @@ impl SetDisks {
             .filter(|(_, err)| err.is_none())
             .all(|(idx, _)| old_current_source_checked.get(idx).copied().unwrap_or(false));
         let old_current_source = if old_current_source_quorum_checked {
-            Self::reduce_common_old_current_source(&old_current_sources, write_quorum)
+            Self::common_old_current_source_index(&old_current_sources, write_quorum)
+                .and_then(|slot| old_current_sources[slot].take())
         } else {
             None
         };
@@ -6564,18 +6566,18 @@ impl SetDisks {
         counts.into_values().max().unwrap_or(0)
     }
 
-    pub(in crate::set_disk) fn reduce_common_old_current_source(
-        old_current_sources: &[Option<FileInfo>],
-        write_quorum: usize,
-    ) -> Option<FileInfo> {
-        let sources = old_current_sources.iter().flatten();
+    fn common_old_current_source_index(old_current_sources: &[Option<FileInfo>], write_quorum: usize) -> Option<usize> {
+        let sources = old_current_sources
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, source)| Some((slot, source.as_ref()?)));
         if sources.clone().count() < write_quorum {
             return None;
         }
 
         let mut counts = HashMap::new();
-        for source in sources {
-            let entry = counts.entry(Self::file_info_quorum_hash(source)).or_insert((0, source));
+        for (slot, source) in sources {
+            let entry = counts.entry(Self::file_info_quorum_hash(source)).or_insert((0, slot));
             entry.0 += 1;
         }
 
@@ -6583,7 +6585,7 @@ impl SetDisks {
             .into_values()
             .filter(|(count, _)| *count >= write_quorum)
             .max_by_key(|(count, _)| *count)
-            .map(|(_, source)| source.clone())
+            .map(|(_, slot)| slot)
     }
 
     /// rustfs/backlog#1009: reduce the per-disk observations of the
@@ -17442,10 +17444,10 @@ mod tests {
         let mut minority = winner.clone();
         minority.transitioned_objname = "previous/minority".to_owned();
         let sources = [None, Some(winner.clone()), Some(minority), Some(winner)];
-        let selected = SetDisks::reduce_common_old_current_source(&sources, 2).expect("winning source has quorum");
-        assert_eq!(selected.transitioned_objname, "previous/winner");
-        assert!(SetDisks::reduce_common_old_current_source(&sources, 3).is_none());
-        assert!(SetDisks::reduce_common_old_current_source(&sources, 4).is_none());
+        let selected = SetDisks::common_old_current_source_index(&sources, 2).expect("winning source has quorum");
+        assert_eq!(selected, 1);
+        assert!(SetDisks::common_old_current_source_index(&sources, 3).is_none());
+        assert!(SetDisks::common_old_current_source_index(&sources, 4).is_none());
     }
 
     #[test]
