@@ -1006,25 +1006,7 @@ async fn handle_read_file(req: Request<Incoming>) -> Response<Body> {
             Ok(file) => file,
             Err(e) => {
                 let message = format!("read file err {e}");
-                error!(
-                    event = EVENT_RPC_REQUEST_FAILED,
-                    component = LOG_COMPONENT_INTERNODE_RPC,
-                    subsystem = LOG_SUBSYSTEM_FILE_TRANSFER,
-                    operation = INTERNODE_OPERATION_READ_FILE_STREAM,
-                    request_id = %request_id,
-                    result = "failed",
-                    status_code = StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                    rpc_path = req.uri().path(),
-                    method = %req.method(),
-                    reason = "read_file_failed",
-                    disk = %query.disk,
-                    volume = %query.volume,
-                    path = %query.path,
-                    offset = query.offset,
-                    length = query.length,
-                    error = %e,
-                    "internode rpc request failed"
-                );
+                log_read_file_failure(&request_id, req.uri().path(), req.method(), &query, &e);
                 return response_with_disk_error(&e, message);
             }
         };
@@ -2475,6 +2457,81 @@ fn response_with_disk_error(error: &DiskError, message: impl Into<String>) -> Re
             .insert(rustfs_rio::INTERNODE_DISK_ERROR_HEADER, HeaderValue::from_static(disk_error));
     }
     response
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReadFileFailureLog {
+    level: tracing::Level,
+    status_code: StatusCode,
+    result: &'static str,
+    reason: &'static str,
+}
+
+/// Classifies `read_file_stream` disk errors for server-side observability
+/// without altering the HTTP 500 + `x-rustfs-disk-error` wire contract expected
+/// by `remote_disk` / `rustfs-rio` readers.
+fn classify_read_file_failure_log(error: &DiskError) -> ReadFileFailureLog {
+    match error {
+        DiskError::FileNotFound | DiskError::VolumeNotFound | DiskError::FileVersionNotFound | DiskError::PathNotFound => {
+            ReadFileFailureLog {
+                level: tracing::Level::DEBUG,
+                status_code: StatusCode::NOT_FOUND,
+                result: "not_found",
+                reason: "read_file_not_found",
+            }
+        }
+        DiskError::Timeout
+        | DiskError::FaultyDisk
+        | DiskError::FaultyRemoteDisk
+        | DiskError::DiskNotFound
+        | DiskError::DiskFull
+        | DiskError::TooManyOpenFiles
+        | DiskError::DiskOngoingReq => ReadFileFailureLog {
+            level: tracing::Level::WARN,
+            status_code: StatusCode::SERVICE_UNAVAILABLE,
+            result: "unavailable",
+            reason: "read_file_unavailable",
+        },
+        _ => ReadFileFailureLog {
+            level: tracing::Level::ERROR,
+            status_code: StatusCode::INTERNAL_SERVER_ERROR,
+            result: "failed",
+            reason: "read_file_failed",
+        },
+    }
+}
+
+fn log_read_file_failure(request_id: &str, rpc_path: &str, method: &Method, query: &ReadFileQuery, error: &DiskError) {
+    let classification = classify_read_file_failure_log(error);
+    macro_rules! emit_read_file_failure {
+        ($level:expr, $message:literal) => {
+            tracing::event!(
+                $level,
+                event = EVENT_RPC_REQUEST_FAILED,
+                component = LOG_COMPONENT_INTERNODE_RPC,
+                subsystem = LOG_SUBSYSTEM_FILE_TRANSFER,
+                operation = INTERNODE_OPERATION_READ_FILE_STREAM,
+                request_id = %request_id,
+                result = classification.result,
+                status_code = classification.status_code.as_u16(),
+                rpc_path = rpc_path,
+                method = %method,
+                reason = classification.reason,
+                disk = %query.disk,
+                volume = %query.volume,
+                path = %query.path,
+                offset = query.offset,
+                length = query.length,
+                error = %error,
+                $message
+            )
+        };
+    }
+    match classification.level {
+        tracing::Level::DEBUG => emit_read_file_failure!(tracing::Level::DEBUG, "internode rpc read_file target not found"),
+        tracing::Level::WARN => emit_read_file_failure!(tracing::Level::WARN, "internode storage unavailable"),
+        _ => emit_read_file_failure!(tracing::Level::ERROR, "internode rpc request failed"),
+    }
 }
 
 fn internode_rpc_subsystem(operation: Option<&'static str>) -> &'static str {
@@ -4581,6 +4638,111 @@ mod tests {
 
         let response = response_with_disk_error(&DiskError::DiskAccessDenied, "permission denied");
         assert!(response.headers().get(rustfs_rio::INTERNODE_DISK_ERROR_HEADER).is_none());
+    }
+
+    #[test]
+    fn read_file_failure_logging_downgrades_expected_not_found_probes_without_changing_wire_response() {
+        use std::sync::{Arc, Mutex};
+        use tracing::{Event, Level, Subscriber, field::Visit};
+        use tracing_subscriber::{Layer, Registry, layer::Context as LayerContext, layer::SubscriberExt};
+
+        #[derive(Debug, Default)]
+        struct RecordedEvent {
+            level: Option<Level>,
+            status_code: Option<u64>,
+            reason: Option<String>,
+            result: Option<String>,
+            volume: Option<String>,
+        }
+
+        impl Visit for RecordedEvent {
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                if field.name() == "status_code" {
+                    self.status_code = Some(value);
+                }
+            }
+
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                match field.name() {
+                    "reason" => self.reason = Some(value.to_owned()),
+                    "result" => self.result = Some(value.to_owned()),
+                    "volume" => self.volume = Some(value.to_owned()),
+                    _ => {}
+                }
+            }
+
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "volume" {
+                    self.volume = Some(format!("{value:?}").trim_matches('"').to_owned());
+                }
+            }
+        }
+
+        struct CaptureLayer(Arc<Mutex<Vec<RecordedEvent>>>);
+
+        impl<S: Subscriber> Layer<S> for CaptureLayer {
+            fn on_event(&self, event: &Event<'_>, _ctx: LayerContext<'_, S>) {
+                let mut record = RecordedEvent {
+                    level: Some(*event.metadata().level()),
+                    ..Default::default()
+                };
+                event.record(&mut record);
+                self.0.lock().expect("capture lock").push(record);
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = Registry::default().with(CaptureLayer(Arc::clone(&captured)));
+        let query = super::ReadFileQuery {
+            disk: "/data/rustfs1".to_owned(),
+            volume: super::MIGRATING_META_BUCKET.to_owned(),
+            path: "format.json".to_owned(),
+            offset: 0,
+            length: 0,
+            stream_auth: None,
+            stream_auth_nonce: None,
+        };
+
+        tracing::subscriber::with_default(subscriber, || {
+            for error in [
+                DiskError::VolumeNotFound,
+                DiskError::FileNotFound,
+                DiskError::FileVersionNotFound,
+                DiskError::PathNotFound,
+            ] {
+                super::log_read_file_failure("req-not-found", READ_FILE_STREAM_PATH, &Method::GET, &query, &error);
+            }
+            super::log_read_file_failure("req-timeout", READ_FILE_STREAM_PATH, &Method::GET, &query, &DiskError::Timeout);
+            super::log_read_file_failure("req-corrupt", READ_FILE_STREAM_PATH, &Method::GET, &query, &DiskError::FileCorrupt);
+        });
+
+        let events = captured.lock().expect("capture lock");
+        assert_eq!(events.len(), 6);
+        for event in &events[..4] {
+            assert_eq!(event.level, Some(Level::DEBUG), "missing probes must never log ERROR");
+            assert_eq!(event.status_code, Some(StatusCode::NOT_FOUND.as_u16() as u64));
+            assert_eq!(event.result.as_deref(), Some("not_found"));
+            assert_eq!(event.reason.as_deref(), Some("read_file_not_found"));
+            assert_eq!(event.volume.as_deref(), Some(super::MIGRATING_META_BUCKET));
+        }
+
+        assert_eq!(events[4].level, Some(Level::WARN));
+        assert_eq!(events[4].status_code, Some(StatusCode::SERVICE_UNAVAILABLE.as_u16() as u64));
+        assert_eq!(events[4].result.as_deref(), Some("unavailable"));
+        assert_eq!(events[4].reason.as_deref(), Some("read_file_unavailable"));
+
+        assert_eq!(events[5].level, Some(Level::ERROR));
+        assert_eq!(events[5].status_code, Some(StatusCode::INTERNAL_SERVER_ERROR.as_u16() as u64));
+        assert_eq!(events[5].result.as_deref(), Some("failed"));
+        assert_eq!(events[5].reason.as_deref(), Some("read_file_failed"));
+
+        // Wire compatibility check: remote_disk / rustfs-rio still relies on HTTP 500 + typed header.
+        let wire_response = response_with_disk_error(&DiskError::VolumeNotFound, "read file err volume not found");
+        assert_eq!(wire_response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            wire_response.headers().get(rustfs_rio::INTERNODE_DISK_ERROR_HEADER),
+            Some(&HeaderValue::from_static(rustfs_rio::INTERNODE_VOLUME_NOT_FOUND))
+        );
     }
 
     #[test]
