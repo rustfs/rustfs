@@ -430,8 +430,8 @@ async fn run_redrive_does_not_duplicate(objects: RedriveObjects) -> TestResult {
             )
             .into());
         }
-        verify_uncommitted_write_preserves_target_version(&source_client, source_bucket, &target, &target_bucket).await?;
     }
+    verify_uncommitted_write_preserves_target_version(&source_client, source_bucket, &target, &target_bucket, encrypted).await?;
 
     // Shape 1: the PUT is stored, its response is lost, and recovery replays it.
     let heal_key = "redrive/heal.bin";
@@ -516,26 +516,41 @@ async fn verify_uncommitted_write_preserves_target_version(
     source_bucket: &str,
     target: &FakeS3Target,
     target_bucket: &str,
+    encrypted: bool,
 ) -> TestResult {
     let key = "redrive/unrelated-target-version.bin";
     let old_body = payload(8 * 1024, 0x07);
-    let new_body = payload(8 * 1024, 0x08);
-    // The target clock is ahead. Size and a recent mtime can match an
-    // unrelated version even when the first replication PUT never committed.
+    let new_body = if encrypted {
+        payload(8 * 1024, 0x08)
+    } else {
+        old_body.clone()
+    };
+    // The target clock is ahead. An unrelated version can have the same
+    // size and a recent mtime, or even the same plaintext and ETag.
     let seed = SeedMetadata::new().last_modified(SystemTime::now() + Duration::from_secs(3600));
-    target.put_seed_object(target_bucket, key, old_body.clone(), &seed);
+    let old_etag = target.put_seed_object(target_bucket, key, old_body.clone(), &seed);
     let old_version = single_target_version(target, target_bucket, key)?;
 
     let fault = FakeTargetFault::DisconnectAfterBytes(1);
     target.inject_for_key(FakeTargetOperation::PutObject, key, fault.clone(), 1);
-    let put = source_client
+    let request = source_client
         .put_object()
         .bucket(source_bucket)
         .key(key)
-        .server_side_encryption(ServerSideEncryption::AwsKms)
-        .body(ByteStream::from(new_body.clone()))
-        .send()
-        .await?;
+        .body(ByteStream::from(new_body.clone()));
+    let request = if encrypted {
+        request.server_side_encryption(ServerSideEncryption::AwsKms)
+    } else {
+        request
+    };
+    let put = request.send().await?;
+    if !encrypted {
+        assert_eq!(
+            put.e_tag().map(|etag| etag.trim_matches('"')),
+            Some(old_etag.as_str()),
+            "the pre-existing target and the unrelated source version must have the same ETag"
+        );
+    }
     let source_version = put.version_id().ok_or("source PUT returned no version id")?;
     wait_until("replication after a target PUT disconnected before commit", || async {
         let head = source_client
