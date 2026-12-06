@@ -1,0 +1,1 @@
+{"Version":"1999-01-01","Statement":[{"Effect":"Allow","Action":["s3:InvalidAction"],"Resource":["not-an-arn"],"Condition":{"UnknownOperator":{"aws:SourceIp":["999.999.999.999"]}}}]}

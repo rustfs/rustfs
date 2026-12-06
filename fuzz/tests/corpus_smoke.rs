@@ -14,10 +14,24 @@
 
 //! Deterministic corpus smoke for differential and property-based fuzz targets.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-use serde_json::json;
+use rustfs_ecstore::fuzz_exports::{
+    CodecError, DocumentReading, ErrorCode,
+    cors_tagging::{CorsTaggingCodecError, parse_cors, parse_tagging},
+    persistence::{
+        PersistenceCodecError, parse_bucket_encryption, parse_lifecycle_legacy_dates, parse_object_lock,
+        parse_public_access_block, parse_replication, parse_versioning,
+    },
+};
+use rustfs_kms::fuzz_exports::DataKeyEnvelope;
+use rustfs_policy::policy::{
+    Args, BucketPolicy, BucketPolicyArgs, Policy, Validator,
+    action::{Action, S3Action},
+};
+use serde_json::{Value, json};
 
 fn replay_checked_in_corpus(target: &str, exercise: fn(&[u8])) {
     let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("corpus").join(target);
@@ -94,6 +108,30 @@ impl SplitMix64 {
     }
 }
 
+fn committed_corpus(target: &str) -> Vec<(String, Vec<u8>)> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("corpus").join(target);
+    let mut entries: Vec<_> = fs::read_dir(&dir)
+        .unwrap_or_else(|err| panic!("failed to read corpus dir {}: {err}", dir.display()))
+        .map(|entry| entry.expect("readable corpus directory entry").path())
+        .filter(|path| path.is_file())
+        .collect();
+    entries.sort();
+    assert!(
+        entries.len() >= 4,
+        "corpus directory {} must contain at least 4 seeds, found {}",
+        dir.display(),
+        entries.len()
+    );
+    entries
+        .into_iter()
+        .map(|path| {
+            let name = path.file_name().expect("corpus seed filename").to_string_lossy().into_owned();
+            let bytes = fs::read(&path).unwrap_or_else(|err| panic!("failed to read seed {}: {err}", path.display()));
+            (name, bytes)
+        })
+        .collect()
+}
+
 fn synthetic_corpus(seed: u64, count: usize) -> Vec<Vec<u8>> {
     let mut rng = SplitMix64(seed);
     let mut seeds = vec![Vec::new(), vec![0u8], vec![0xFF; 16], b"XL2 \x01\x00\x00\x00".to_vec()];
@@ -106,6 +144,17 @@ fn synthetic_corpus(seed: u64, count: usize) -> Vec<Vec<u8>> {
 
 #[test]
 fn smoke_fuzz_filemeta_decode() {
+    let committed = committed_corpus("fuzz_filemeta_decode");
+    let valid_seed = committed
+        .iter()
+        .find(|(name, _)| name == "seed-valid-marshaled.bin")
+        .expect("seed-valid-marshaled.bin must exist");
+    let loaded = rustfs_filemeta::FileMeta::load(&valid_seed.1).expect("seed-valid-marshaled.bin must decode cleanly");
+    assert_eq!(loaded.versions.len(), 2);
+    for (_, input) in &committed {
+        rustfs_fuzz::fuzz_filemeta_decode(input);
+    }
+
     let mut corpus = synthetic_corpus(0xF11E_AE7A_0001, 64);
     corpus.push(b"XL2 \x01\x03\x00\x00\x00\xc0\x00\x00\x00\x00".to_vec());
     corpus.push(vec![
@@ -118,14 +167,188 @@ fn smoke_fuzz_filemeta_decode() {
 
 #[test]
 fn smoke_fuzz_bitrot_framing() {
+    let committed = committed_corpus("fuzz_bitrot_framing");
+    for (_, input) in &committed {
+        rustfs_fuzz::fuzz_bitrot_framing(input);
+    }
+
     let corpus = synthetic_corpus(0xB172_07F2_0002, 64);
     for input in &corpus {
         rustfs_fuzz::fuzz_bitrot_framing(input);
     }
 }
 
+fn iam_conditions(source_ip: &str, username: &str) -> HashMap<String, Vec<String>> {
+    let mut conds = HashMap::new();
+    conds.insert("SourceIp".to_string(), vec![source_ip.to_string()]);
+    conds.insert("aws:SourceIp".to_string(), vec![source_ip.to_string()]);
+    conds.insert("username".to_string(), vec![username.to_string()]);
+    conds.insert("aws:username".to_string(), vec![username.to_string()]);
+    conds.insert("CurrentTime".to_string(), vec!["2026-06-01T00:00:00Z".to_string()]);
+    conds
+}
+
 #[test]
 fn smoke_fuzz_iam_policy_eval() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build current-thread runtime for IAM smoke");
+    let committed = committed_corpus("fuzz_iam_policy_eval");
+    let mut verified_seeds = 0usize;
+
+    for (name, input) in &committed {
+        match name.as_str() {
+            "seed-allow-ip-condition.json" => {
+                let policy =
+                    Policy::parse_config(input).unwrap_or_else(|err| panic!("{name} must parse as valid IAM policy: {err}"));
+                rt.block_on(async {
+                    let groups = Some(vec!["ops".to_string()]);
+                    let claims: HashMap<String, Value> = HashMap::from([("sub".to_string(), json!("alice"))]);
+
+                    let allowed_conds = iam_conditions("10.42.0.9", "alice");
+                    let allow_args = Args {
+                        account: "alice",
+                        groups: &groups,
+                        action: Action::S3Action(S3Action::GetObjectAction),
+                        bucket: "prod-bkt",
+                        conditions: &allowed_conds,
+                        is_owner: false,
+                        object: "secret/key.txt",
+                        claims: &claims,
+                        deny_only: false,
+                    };
+                    assert!(
+                        policy.is_allowed(&allow_args).await,
+                        "{name} must allow alice from 10.42.0.9 on prod-bkt/secret/key.txt"
+                    );
+
+                    let wrong_ip_conds = iam_conditions("192.0.2.5", "alice");
+                    let mut wrong_ip_args = allow_args.clone();
+                    wrong_ip_args.conditions = &wrong_ip_conds;
+                    assert!(!policy.is_allowed(&wrong_ip_args).await, "{name} must deny requests outside 10.42.0.0/16");
+
+                    let wrong_user_conds = iam_conditions("10.42.0.9", "bob");
+                    let mut wrong_user_args = allow_args.clone();
+                    wrong_user_args.account = "bob";
+                    wrong_user_args.conditions = &wrong_user_conds;
+                    assert!(
+                        !policy.is_allowed(&wrong_user_args).await,
+                        "{name} must deny requests where aws:username != alice"
+                    );
+
+                    let mut wrong_action_args = allow_args.clone();
+                    wrong_action_args.action = Action::S3Action(S3Action::PutObjectAction);
+                    assert!(
+                        !policy.is_allowed(&wrong_action_args).await,
+                        "{name} must deny actions outside s3:GetObject and s3:ListBucket"
+                    );
+                });
+                verified_seeds += 1;
+            }
+            "seed-not-action-deny.json" => {
+                let policy =
+                    Policy::parse_config(input).unwrap_or_else(|err| panic!("{name} must parse as valid IAM policy: {err}"));
+                rt.block_on(async {
+                    let groups = Some(vec!["ops".to_string()]);
+                    let claims: HashMap<String, Value> = HashMap::from([("sub".to_string(), json!("alice"))]);
+                    let conds = iam_conditions("10.42.0.9", "alice");
+
+                    let get_own = Args {
+                        account: "alice",
+                        groups: &groups,
+                        action: Action::S3Action(S3Action::GetObjectAction),
+                        bucket: "prod-bkt",
+                        conditions: &conds,
+                        is_owner: false,
+                        object: "alice/key.txt",
+                        claims: &claims,
+                        deny_only: false,
+                    };
+                    assert!(
+                        policy.is_allowed(&get_own).await,
+                        "{name} must allow s3:GetObject on prod-bkt/alice/key.txt (excluded from NotAction Deny)"
+                    );
+
+                    let mut put_own = get_own.clone();
+                    put_own.action = Action::S3Action(S3Action::PutObjectAction);
+                    assert!(
+                        !policy.is_allowed(&put_own).await,
+                        "{name} must deny non-excluded s3:PutObject via NotAction Deny"
+                    );
+
+                    let mut put_deny_only = put_own.clone();
+                    put_deny_only.deny_only = true;
+                    assert!(
+                        !policy.is_allowed(&put_deny_only).await,
+                        "{name} must trigger an explicit NotAction Deny for s3:PutObject"
+                    );
+
+                    let mut get_other_user = get_own.clone();
+                    get_other_user.object = "bob/key.txt";
+                    assert!(
+                        !policy.is_allowed(&get_other_user).await,
+                        "{name} must scope Allow to ${{aws:username}}/*"
+                    );
+                });
+                verified_seeds += 1;
+            }
+            "seed-bucket-policy-principal.json" => {
+                let bp: BucketPolicy =
+                    serde_json::from_slice(input).unwrap_or_else(|err| panic!("{name} must parse as BucketPolicy: {err}"));
+                bp.is_valid()
+                    .unwrap_or_else(|err| panic!("{name} must pass BucketPolicy::is_valid: {err}"));
+                rt.block_on(async {
+                    let groups = Some(vec!["ops".to_string()]);
+                    let in_subnet = iam_conditions("10.42.0.9", "alice");
+                    let out_of_subnet = iam_conditions("192.0.2.5", "alice");
+
+                    let public_outside = BucketPolicyArgs {
+                        account: "alice",
+                        groups: &groups,
+                        action: Action::S3Action(S3Action::GetObjectAction),
+                        bucket: "prod-bkt",
+                        conditions: &out_of_subnet,
+                        is_owner: false,
+                        object: "public/key.txt",
+                    };
+                    assert!(
+                        bp.is_allowed(&public_outside).await,
+                        "{name} must allow public/* reads from outside 10.42.0.0/16"
+                    );
+
+                    let secret_inside = BucketPolicyArgs {
+                        object: "secret/key.txt",
+                        conditions: &in_subnet,
+                        ..public_outside.clone()
+                    };
+                    assert!(
+                        bp.is_allowed(&secret_inside).await,
+                        "{name} must allow secret/* reads from inside 10.42.0.0/16"
+                    );
+
+                    let secret_outside = BucketPolicyArgs {
+                        object: "secret/key.txt",
+                        conditions: &out_of_subnet,
+                        ..public_outside
+                    };
+                    assert!(
+                        !bp.is_allowed(&secret_outside).await,
+                        "{name} must deny secret/* reads from outside 10.42.0.0/16 via NotIpAddress Deny"
+                    );
+                });
+                verified_seeds += 1;
+            }
+            "seed-malformed-invalid-version.json" => {
+                assert!(Policy::parse_config(input).is_err(), "{name} must be rejected by Policy::parse_config");
+                verified_seeds += 1;
+            }
+            _ => {}
+        }
+        rustfs_fuzz::fuzz_iam_policy_eval(input);
+    }
+    assert_eq!(verified_seeds, 4, "expected all 4 committed IAM seeds to be verified");
+
     let mut corpus = synthetic_corpus(0x1A40_9011_0003, 64);
     // Explicit Deny + Allow collision seed
     corpus.push(
@@ -157,7 +380,17 @@ fn smoke_fuzz_iam_policy_eval() {
 
 #[test]
 fn smoke_fuzz_kms_envelope() {
+    let committed = committed_corpus("fuzz_kms_envelope");
+    for (name, input) in &committed {
+        if name.ends_with(".json") {
+            let _: DataKeyEnvelope =
+                serde_json::from_slice(input).unwrap_or_else(|err| panic!("{name} must parse as DataKeyEnvelope: {err}"));
+        }
+        rustfs_fuzz::fuzz_kms_envelope(input);
+    }
+
     let mut corpus = synthetic_corpus(0x4B4D_5300_0004, 48);
+    corpus.push(vec![0; 128]); // Structured local SSE-S3 wrapping case.
     // Bound v1 envelope
     corpus.push(
         serde_json::to_vec(&json!({
@@ -191,25 +424,326 @@ fn smoke_fuzz_kms_envelope() {
     }
 }
 
+fn nested_unknown_subtree(levels: usize) -> String {
+    let mut xml = String::with_capacity(levels * 7 + 1);
+    for _ in 0..levels {
+        xml.push_str("<x>");
+    }
+    xml.push('v');
+    for _ in 0..levels {
+        xml.push_str("</x>");
+    }
+    xml
+}
+
+fn with_doctype_xxe(root_tag: &str, valid_xml: &str) -> Vec<u8> {
+    format!(r#"<?xml version="1.0"?><!DOCTYPE {root_tag} [<!ENTITY expand "payload">]>{valid_xml}"#).into_bytes()
+}
+
+fn with_invalid_utf8_comment(valid_xml: &str) -> Vec<u8> {
+    let mut bytes = b"<!-- \xff\xfe -->".to_vec();
+    bytes.extend_from_slice(valid_xml.as_bytes());
+    bytes
+}
+
+fn assert_persistence_xml_guards<T>(
+    label: &str,
+    root_tag: &str,
+    valid_xml: &str,
+    parse: impl Fn(&[u8]) -> Result<T, PersistenceCodecError>,
+) {
+    assert!(
+        parse(valid_xml.as_bytes()).is_ok(),
+        "{label}: valid shallow control XML must decode cleanly"
+    );
+
+    let xxe = with_doctype_xxe(root_tag, valid_xml);
+    let err = parse(&xxe)
+        .err()
+        .unwrap_or_else(|| panic!("{label}: DOCTYPE/XXE must be rejected"));
+    assert!(
+        matches!(err, PersistenceCodecError::Xml(_)) && err.to_string().contains("DOCTYPE"),
+        "{label}: expected XML DOCTYPE refusal, got {err:?} ({err})"
+    );
+
+    let invalid_utf8 = with_invalid_utf8_comment(valid_xml);
+    let err = parse(&invalid_utf8)
+        .err()
+        .unwrap_or_else(|| panic!("{label}: invalid UTF-8 must be rejected"));
+    assert!(
+        matches!(err, PersistenceCodecError::Xml(_)) && err.to_string().contains("not UTF-8"),
+        "{label}: expected XML NotUtf8 refusal, got {err:?} ({err})"
+    );
+
+    let err = parse(b"")
+        .err()
+        .unwrap_or_else(|| panic!("{label}: empty body must be rejected"));
+    assert!(
+        matches!(err, PersistenceCodecError::Xml(_)) && err.to_string().contains("no root element"),
+        "{label}: expected XML Empty refusal, got {err:?} ({err})"
+    );
+}
+
+fn assert_cors_tagging_xml_guards<T>(
+    label: &str,
+    root_tag: &str,
+    valid_xml: &str,
+    parse: impl Fn(&[u8]) -> Result<T, CorsTaggingCodecError>,
+) {
+    assert!(
+        parse(valid_xml.as_bytes()).is_ok(),
+        "{label}: valid shallow control XML must decode cleanly"
+    );
+
+    let xxe = with_doctype_xxe(root_tag, valid_xml);
+    let err = parse(&xxe)
+        .err()
+        .unwrap_or_else(|| panic!("{label}: DOCTYPE/XXE must be rejected"));
+    assert!(
+        matches!(err, CorsTaggingCodecError::Xml(_)) && err.to_string().contains("DOCTYPE"),
+        "{label}: expected XML DOCTYPE refusal, got {err:?} ({err})"
+    );
+
+    let invalid_utf8 = with_invalid_utf8_comment(valid_xml);
+    let err = parse(&invalid_utf8)
+        .err()
+        .unwrap_or_else(|| panic!("{label}: invalid UTF-8 must be rejected"));
+    assert!(
+        matches!(err, CorsTaggingCodecError::Xml(_)) && err.to_string().contains("not UTF-8"),
+        "{label}: expected XML NotUtf8 refusal, got {err:?} ({err})"
+    );
+
+    let err = parse(b"")
+        .err()
+        .unwrap_or_else(|| panic!("{label}: empty body must be rejected"));
+    assert!(
+        matches!(err, CorsTaggingCodecError::Xml(_)) && err.to_string().contains("no root element"),
+        "{label}: expected XML Empty refusal, got {err:?} ({err})"
+    );
+}
+
+fn assert_gateway_codec_security_guards<T>(
+    label: &str,
+    root_tag: &str,
+    inner_valid_body: &str,
+    rustfs_empty_code: &ErrorCode,
+    decode: impl Fn(&[u8], DocumentReading) -> Result<T, CodecError>,
+) {
+    let valid_xml = format!("<{root_tag}>{inner_valid_body}</{root_tag}>");
+    let xxe = with_doctype_xxe(root_tag, &valid_xml);
+    let invalid_utf8 = with_invalid_utf8_comment(&valid_xml);
+    // Depth 1 (root) + 31 nested unknown `<x>` elements = 32 (exact `rustfs_gateway_xml::MAX_DEPTH` ceiling).
+    let at_depth_limit = format!("<{root_tag}>{}{inner_valid_body}</{root_tag}>", nested_unknown_subtree(31));
+    // Depth 1 (root) + 32 nested unknown `<x>` elements = 33 (one past `MAX_DEPTH`).
+    let past_depth_limit = format!("<{root_tag}>{}{inner_valid_body}</{root_tag}>", nested_unknown_subtree(32));
+
+    for reading in [DocumentReading::RustFs, DocumentReading::Tree] {
+        assert!(
+            decode(valid_xml.as_bytes(), reading).is_ok(),
+            "{label} ({reading:?}): valid shallow control XML must decode cleanly"
+        );
+
+        let err = decode(&xxe, reading)
+            .err()
+            .unwrap_or_else(|| panic!("{label} ({reading:?}): DOCTYPE/XXE must be rejected"));
+        assert_eq!(
+            err.code(),
+            &ErrorCode::MALFORMED_XML,
+            "{label} ({reading:?}): DOCTYPE/XXE must fail with MalformedXML, got {err}"
+        );
+
+        let err = decode(&invalid_utf8, reading)
+            .err()
+            .unwrap_or_else(|| panic!("{label} ({reading:?}): invalid UTF-8 must be rejected"));
+        assert_eq!(
+            err.code(),
+            &ErrorCode::MALFORMED_XML,
+            "{label} ({reading:?}): invalid UTF-8 must fail with MalformedXML, got {err}"
+        );
+
+        let err = decode(b"", reading)
+            .err()
+            .unwrap_or_else(|| panic!("{label} ({reading:?}): empty body must be rejected"));
+        let expected_empty_code = match reading {
+            DocumentReading::RustFs => rustfs_empty_code,
+            DocumentReading::Tree => &ErrorCode::MALFORMED_XML,
+        };
+        assert_eq!(
+            err.code(),
+            expected_empty_code,
+            "{label} ({reading:?}): empty body must fail with {expected_empty_code}, got {err}"
+        );
+
+        assert!(
+            decode(at_depth_limit.as_bytes(), reading).is_ok(),
+            "{label} ({reading:?}): accepted shallow control at depth 32 must decode cleanly"
+        );
+
+        let err = decode(past_depth_limit.as_bytes(), reading)
+            .err()
+            .unwrap_or_else(|| panic!("{label} ({reading:?}): depth 33 (> MAX_DEPTH=32) must be rejected"));
+        assert_eq!(
+            err.code(),
+            &ErrorCode::MALFORMED_XML,
+            "{label} ({reading:?}): depth 33 must fail with MalformedXML, got {err}"
+        );
+    }
+}
+
 #[test]
 fn smoke_fuzz_s3_sigv4_and_xml() {
     // Explicit verification of XML security rejection gates (XXE / Billion Laughs / deep nesting)
-    let xxe = br#"<?xml version="1.0"?><!DOCTYPE lolz [<!ENTITY lol "lol">]><Delete><Object><Key>&lol;</Key></Object></Delete>"#;
+    let xxe = br#"<?xml version="1.0"?><!DOCTYPE root [<!ENTITY expand "payload">]><Delete><Object><Key>&expand;</Key></Object></Delete>"#;
     assert!(rustfs_fuzz::validate_xml_envelope_bounds(xxe).is_err());
 
-    let deep_open: String = (0..20).map(|i| format!("<n{i}>")).collect();
-    let deep_close: String = (0..20).rev().map(|i| format!("</n{i}>")).collect();
-    let deep_xml = format!("{deep_open}x{deep_close}");
-    assert!(rustfs_fuzz::validate_xml_envelope_bounds(deep_xml.as_bytes()).is_err());
+    let deep_open_20: String = (0..20).map(|i| format!("<n{i}>")).collect();
+    let deep_close_20: String = (0..20).rev().map(|i| format!("</n{i}>")).collect();
+    let deep_xml_20 = format!("{deep_open_20}x{deep_close_20}");
+    assert!(rustfs_fuzz::validate_xml_envelope_bounds(deep_xml_20.as_bytes()).is_err());
+
+    // Deep nesting beyond production `rustfs_gateway_xml::MAX_DEPTH` (32)
+    let deep_open_40: String = (0..40).map(|_| "<node>").collect();
+    let deep_close_40: String = (0..40).map(|_| "</node>").collect();
+    let deep_xml_40 = format!("{deep_open_40}x{deep_close_40}");
+
+    // Verify every production persisted-configuration XML decoder with an accepted per-decoder
+    // control document and exact XML-layer security refusals (DOCTYPE/XXE, invalid UTF-8, empty).
+    // Note: persisted-configuration codecs intentionally derive depth ceilings from `input.len()`
+    // for stored-metadata rolling-upgrade compatibility; HTTP `MAX_DEPTH=32` is enforced by the
+    // wire `OperationCodec` decoders verified immediately below.
+    assert_persistence_xml_guards(
+        "parse_lifecycle_legacy_dates",
+        "LifecycleConfiguration",
+        r#"<LifecycleConfiguration><Rule><ID>r1</ID><Status>Enabled</Status><Filter><Prefix>logs/</Prefix></Filter><Expiration><Days>30</Days></Expiration></Rule></LifecycleConfiguration>"#,
+        parse_lifecycle_legacy_dates,
+    );
+    assert_cors_tagging_xml_guards(
+        "parse_cors",
+        "CORSConfiguration",
+        r#"<CORSConfiguration><CORSRule><AllowedOrigin>https://example.com</AllowedOrigin><AllowedMethod>GET</AllowedMethod></CORSRule></CORSConfiguration>"#,
+        parse_cors,
+    );
+    assert_cors_tagging_xml_guards(
+        "parse_tagging",
+        "Tagging",
+        r#"<Tagging><TagSet><Tag><Key>env</Key><Value>prod</Value></Tag></TagSet></Tagging>"#,
+        parse_tagging,
+    );
+    assert_persistence_xml_guards(
+        "parse_versioning",
+        "VersioningConfiguration",
+        r#"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"#,
+        parse_versioning,
+    );
+    assert_persistence_xml_guards(
+        "parse_bucket_encryption",
+        "ServerSideEncryptionConfiguration",
+        r#"<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>"#,
+        parse_bucket_encryption,
+    );
+    assert_persistence_xml_guards(
+        "parse_public_access_block",
+        "PublicAccessBlockConfiguration",
+        r#"<PublicAccessBlockConfiguration><BlockPublicAcls>true</BlockPublicAcls></PublicAccessBlockConfiguration>"#,
+        parse_public_access_block,
+    );
+    assert_persistence_xml_guards(
+        "parse_object_lock",
+        "ObjectLockConfiguration",
+        r#"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>"#,
+        parse_object_lock,
+    );
+    assert_persistence_xml_guards(
+        "parse_replication",
+        "ReplicationConfiguration",
+        r#"<ReplicationConfiguration><Role>arn:aws:iam::123456789012:role/repl</Role><Rule><Status>Enabled</Status><Destination><Bucket>arn:aws:s3:::dest-bkt</Bucket></Destination></Rule></ReplicationConfiguration>"#,
+        parse_replication,
+    );
+
+    // Verify both production HTTP wire `OperationCodec` decoders with accepted shallow controls
+    // (including depth 32 == MAX_DEPTH) and security rejections (DOCTYPE/XXE, invalid UTF-8,
+    // empty body, and depth 33 == MAX_DEPTH + 1) in both RustFs and Tree reading modes.
+    assert_gateway_codec_security_guards(
+        "decode_delete_objects_xml",
+        "Delete",
+        r#"<Quiet>true</Quiet><Object><Key>a.txt</Key></Object>"#,
+        &ErrorCode::MISSING_REQUEST_BODY,
+        rustfs_fuzz::decode_delete_objects_xml,
+    );
+    assert_gateway_codec_security_guards(
+        "decode_complete_multipart_upload_xml",
+        "CompleteMultipartUpload",
+        r#"<Part><PartNumber>2</PartNumber><ETag>"e2"</ETag></Part><Part><PartNumber>1</PartNumber><ETag>"e1"</ETag></Part>"#,
+        &ErrorCode::MALFORMED_XML,
+        rustfs_fuzz::decode_complete_multipart_upload_xml,
+    );
+
+    // Verify valid DeleteObjects and CompleteMultipartUpload decode through production gateway codecs
+    let valid_delete = br#"<Delete><Quiet>true</Quiet><Object><Key>a.txt</Key></Object></Delete>"#;
+    let valid_cmu = br#"<CompleteMultipartUpload><Part><PartNumber>2</PartNumber><ETag>"e2"</ETag></Part><Part><PartNumber>1</PartNumber><ETag>"e1"</ETag></Part></CompleteMultipartUpload>"#;
+    for reading in [DocumentReading::RustFs, DocumentReading::Tree] {
+        let del = rustfs_fuzz::decode_delete_objects_xml(valid_delete, reading).expect("valid DeleteObjects XML");
+        assert_eq!(del.delete.quiet, Some(true));
+        assert_eq!(del.delete.objects.len(), 1);
+        assert_eq!(del.delete.objects[0].key.as_str(), "a.txt");
+
+        let cmu =
+            rustfs_fuzz::decode_complete_multipart_upload_xml(valid_cmu, reading).expect("valid CompleteMultipartUpload XML");
+        assert_eq!(cmu.multipart_upload.parts.len(), 2);
+        assert_eq!(cmu.multipart_upload.parts[0].part_number, 2);
+        assert_eq!(cmu.multipart_upload.parts[1].part_number, 1);
+    }
+
+    // Exercise every committed seed in `fuzz/corpus/fuzz_s3_sigv4_and_xml`
+    let committed = committed_corpus("fuzz_s3_sigv4_and_xml");
+    for (name, input) in &committed {
+        match name.as_str() {
+            "seed-complete-multipart-unordered.xml" => {
+                for reading in [DocumentReading::RustFs, DocumentReading::Tree] {
+                    let decoded = rustfs_fuzz::decode_complete_multipart_upload_xml(input, reading)
+                        .unwrap_or_else(|err| panic!("{name} must decode under {reading:?}: {err}"));
+                    let numbers: Vec<i32> = decoded.multipart_upload.parts.iter().map(|p| p.part_number).collect();
+                    assert_eq!(numbers, vec![3, 1, 1, 2]);
+                }
+            }
+            "seed-lifecycle-configuration.xml" => {
+                let lc =
+                    parse_lifecycle_legacy_dates(input).unwrap_or_else(|err| panic!("{name} must parse as lifecycle XML: {err}"));
+                assert_eq!(lc.rules.len(), 1);
+            }
+            _ => {}
+        }
+        rustfs_fuzz::fuzz_s3_sigv4_and_xml(input);
+    }
+
+    // >1000 keys batch delete boundary: non-panic codec coverage only.
+    // The S3 1000-object limit is enforced in the S3 request handler rather than at XML decode
+    // time, so this documents current codec behavior rather than requiring the codec to allow >1000 keys.
+    let mut over_1000_keys = String::from("<Delete>");
+    for idx in 0..1005 {
+        over_1000_keys.push_str(&format!("<Object><Key>k{idx}</Key></Object>"));
+    }
+    over_1000_keys.push_str("</Delete>");
+    assert!(
+        over_1000_keys.len() <= 64 * 1024,
+        "over_1000_keys seed must stay under fuzz_s3_sigv4_and_xml size cap"
+    );
+    for reading in [DocumentReading::RustFs, DocumentReading::Tree] {
+        let decoded = rustfs_fuzz::decode_delete_objects_xml(over_1000_keys.as_bytes(), reading)
+            .expect(">1000 keys XML must decode without panicking");
+        assert_eq!(decoded.delete.objects.len(), 1005);
+    }
 
     let mut corpus = synthetic_corpus(0x5164_8811_0005, 64);
     corpus.push(xxe.to_vec());
-    corpus.push(deep_xml.into_bytes());
-    corpus.push(br#"<Delete><Quiet>true</Quiet><Object><Key>a.txt</Key></Object></Delete>"#.to_vec());
-    corpus.push(
-        br#"<CompleteMultipartUpload><Part><PartNumber>2</PartNumber><ETag>"e2"</ETag></Part><Part><PartNumber>1</PartNumber><ETag>"e1"</ETag></Part></CompleteMultipartUpload>"#
-            .to_vec(),
-    );
+    corpus.push(deep_xml_20.into_bytes());
+    corpus.push(deep_xml_40.into_bytes());
+    corpus.push(valid_delete.to_vec());
+    corpus.push(valid_cmu.to_vec());
+    corpus.push(over_1000_keys.into_bytes());
+    corpus.push(b"<Delete><Object><Key>truncated".to_vec());
+    corpus.push(b"<CompleteMultipartUpload><Part><PartNumber>1".to_vec());
+    corpus.push(b"<Delete><Object><Key>bad-\xff\xfe</Key></Object></Delete>".to_vec());
     corpus.push(
         br#"<LifecycleConfiguration><Rule><ID>r1</ID><Status>Enabled</Status><Filter><Prefix>logs/</Prefix></Filter><Expiration><Days>30</Days></Expiration></Rule></LifecycleConfiguration>"#
             .to_vec(),
@@ -222,6 +756,11 @@ fn smoke_fuzz_s3_sigv4_and_xml() {
 #[test]
 fn smoke_fuzz_s3_select_sql() {
     rustfs_fuzz::verify_s3_select_dos_guards();
+
+    let committed = committed_corpus("fuzz_s3_select_sql");
+    for (_, input) in &committed {
+        rustfs_fuzz::fuzz_s3_select_sql(input);
+    }
 
     let mut corpus = synthetic_corpus(0x5345_1EC7_0006, 36);
     for sql in [

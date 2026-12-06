@@ -31,9 +31,11 @@ workspace = true
 [[bin]]
 name = "gproto"
 path = "src/main.rs"
+required-features = ["codegen"]
 
 [features]
 default = []
+codegen = ["dep:tonic-prost-build"]
 # Exact HTTP/2 keepalive timeout observation through Hyper's unstable tracing
 # event. Requires `RUSTFLAGS="--cfg hyper_unstable_tracing"`.
 diagnostic-internode-http2-ping = ["dep:hyper", "rustfs-io-metrics/diagnostic-internode-http2-ping"]
@@ -72,7 +74,7 @@ flatbuffers = { workspace = true }
 prost = { workspace = true }
 tonic = { workspace = true, features = ["transport", "tls-native-roots", "tls-aws-lc", "gzip", "deflate"] }
 tonic-prost = { workspace = true }
-tonic-prost-build = { workspace = true }
+tonic-prost-build = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true, features = ["tracing"] }
 hyper-util = { workspace = true, features = ["client-legacy", "tokio"] }
 tokio = { workspace = true, features = ["sync", "fs", "rt-multi-thread"] }

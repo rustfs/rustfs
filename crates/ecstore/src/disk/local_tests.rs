@@ -1236,8 +1236,15 @@ fn inline_metadata_rollback_dir_avoids_real_data_dir_collision() {
         .expect("test metadata should accept file info");
 
     let rollback_dir = inline_metadata_rollback_dir(target_version, &meta);
-    assert_ne!(rollback_dir, colliding_dir);
-    assert!(!rollback_dir.is_nil());
+    assert_eq!(rollback_dir, Uuid::from_u128(colliding_dir.as_u128() ^ 1));
+    assert_eq!(
+        inline_metadata_rollback_dir(other_version, &meta),
+        Uuid::from_u128(other_version.as_u128() ^ INLINE_METADATA_ROLLBACK_DIR_XOR)
+    );
+    assert_eq!(
+        inline_metadata_rollback_dir(Uuid::from_u128(INLINE_METADATA_ROLLBACK_DIR_XOR), &meta),
+        Uuid::from_u128(1)
+    );
 }
 
 #[tokio::test]

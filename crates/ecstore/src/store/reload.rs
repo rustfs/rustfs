@@ -701,10 +701,6 @@ pub fn analyze_topology_transition(
         }
     }
 
-    if let Err(err) = preflight_startup_rpc_secret(target) {
-        errors.push(format!("internode RPC secret preflight failed: {err}"));
-    }
-
     // Check cross-pool endpoint collisions, scheme uniformity, and stripe sanity.
     let mut seen_endpoints: HashMap<String, usize> = HashMap::new();
     let mut global_scheme: Option<String> = None;
@@ -1331,6 +1327,10 @@ impl ECStore {
         let mut warnings = Vec::new();
         let mut disks = Vec::new();
 
+        if let Err(err) = preflight_startup_rpc_secret(target) {
+            errors.push(format!("internode RPC secret preflight failed: {err}"));
+        }
+
         let active_endpoints = self
             .ctx
             .endpoints()
@@ -1813,6 +1813,17 @@ impl ECStore {
             .unwrap_or_default();
         let target_drive_counts: Vec<usize> = target_endpoints.as_ref().iter().map(|p| p.drives_per_set).collect();
         let target_storage_class = crate::config::storageclass::lookup_config_for_pools(&target_sc_kvs, &target_drive_counts)?;
+        if let Some(locked_policy) = self.locked_erasure_policy()
+            && let Some(&first_width) = target_drive_counts.first()
+            && let Some(target_policy) =
+                crate::config::storageclass::ClusterErasurePolicyLock::from_config(first_width, &target_storage_class)
+        {
+            locked_policy.validate_against(
+                target_policy.stripe_width,
+                target_policy.standard_parity,
+                target_policy.rrs_parity,
+            )?;
+        }
         let target_storage_class_arc = Arc::new(target_storage_class.clone());
 
         // Capture existing buckets BEFORE topology swap (propagating errors!) so every
@@ -2525,5 +2536,86 @@ mod tests {
         // Uniform all-unformatted or all-matching pools pass pool-level consistency.
         assert_eq!(classify_added_pool_disk_probe_error(2, cmd, 48, 48, 48, 0, true), None);
         assert_eq!(classify_added_pool_disk_probe_error(2, cmd, 48, 48, 0, 48, false), None);
+    }
+
+    #[test]
+    fn analyze_topology_transition_validates_all_stripe_widths_1_to_16_and_w8_multi_scale_expansions() {
+        // 1. User's exact W=8 multi-scale expansion chain: 4x2 (1x8) -> +4x8 (4x8) -> +8x2 (2x8) -> +16x24 (48x8).
+        let make_remote_pool = |pool_idx: usize, nodes: usize, drives: usize, sets: usize, width: usize| -> PoolEndpoints {
+            let mut eps = Vec::with_capacity(nodes * drives);
+            for d in 1..=drives {
+                for n in 1..=nodes {
+                    let mut ep = Endpoint::try_from(format!("http://p{pool_idx}-n{n}:9000/data/d{d}").as_str()).unwrap();
+                    ep.set_pool_index(pool_idx);
+                    eps.push(ep);
+                }
+            }
+            PoolEndpoints {
+                legacy: false,
+                set_count: sets,
+                drives_per_set: width,
+                endpoints: Endpoints::from(eps),
+                cmd_line: format!("http://p{pool_idx}-n{{1...{nodes}}}:9000/data/d{{1...{drives}}}"),
+                platform: String::new(),
+            }
+        };
+
+        let p0_4x2 = make_remote_pool(0, 4, 2, 1, 8);
+        let p1_4x8 = make_remote_pool(1, 4, 8, 4, 8);
+        let p2_8x2 = make_remote_pool(2, 8, 2, 2, 8);
+        let p3_16x24 = make_remote_pool(3, 16, 24, 48, 8);
+
+        let cur = EndpointServerPools::from(vec![p0_4x2.clone()]);
+        let meta = pool_meta_from(&cur, &[]);
+
+        for (label, target_pools) in [
+            ("4x2 -> +4x8", vec![p0_4x2.clone(), p1_4x8.clone()]),
+            ("4x2 -> +8x2", vec![p0_4x2.clone(), p2_8x2.clone()]),
+            ("4x2 -> +4x8 -> +8x2 -> +16x24", vec![p0_4x2.clone(), p1_4x8, p2_8x2, p3_16x24]),
+        ] {
+            let target = EndpointServerPools::from(target_pools);
+            let diff = analyze_topology_transition(&cur, &target, &meta, Some(TopologyReloadMode::Expand));
+            assert_eq!(diff.kind, TopologyTransitionKind::Expand, "{label}: errors={:?}", diff.errors);
+            assert!(diff.errors.is_empty(), "{label}: unexpected errors={:?}", diff.errors);
+            assert!(
+                diff.target_pools.iter().all(|p| p.drives_per_set == 8),
+                "{label}: every pool must maintain W=8"
+            );
+        }
+
+        // Incompatible stripe width on expansion (4x2 W=8 -> +4x3 W=12) MUST be rejected.
+        let p1_4x3_bad = make_remote_pool(1, 4, 3, 1, 12);
+        let bad_target = EndpointServerPools::from(vec![p0_4x2, p1_4x3_bad]);
+        let bad_diff = analyze_topology_transition(&cur, &bad_target, &meta, Some(TopologyReloadMode::Expand));
+        assert!(
+            bad_diff.errors.iter().any(|e| e.contains("erasure stripe width mismatch")),
+            "4x2 + 4x3 must reject stripe width drift: {:?}",
+            bad_diff.errors
+        );
+
+        // 2. Every stripe width W in 1..=16 accepts uniform multi-pool expansion and rejects width drift.
+        for width in 1usize..=crate::layout::disks_layout::MAX_ERASURE_SET_DRIVE_COUNT {
+            let p0 = make_remote_pool(0, 1, width, 1, width);
+            let p1_ok = make_remote_pool(1, 2, width, 2, width);
+            let cur_w = EndpointServerPools::from(vec![p0.clone()]);
+            let meta_w = pool_meta_from(&cur_w, &[]);
+            let tgt_ok = EndpointServerPools::from(vec![p0.clone(), p1_ok]);
+            let diff_ok = analyze_topology_transition(&cur_w, &tgt_ok, &meta_w, Some(TopologyReloadMode::Expand));
+            assert!(
+                diff_ok.errors.is_empty(),
+                "W={width} uniform expansion must succeed: {:?}",
+                diff_ok.errors
+            );
+
+            let other_width = if width == 16 { 8 } else { width + 1 };
+            let p1_drift = make_remote_pool(1, 1, other_width, 1, other_width);
+            let tgt_drift = EndpointServerPools::from(vec![p0, p1_drift]);
+            let diff_drift = analyze_topology_transition(&cur_w, &tgt_drift, &meta_w, Some(TopologyReloadMode::Expand));
+            assert!(
+                diff_drift.errors.iter().any(|e| e.contains("erasure stripe width mismatch")),
+                "W={width} -> W={other_width} drift must be rejected: {:?}",
+                diff_drift.errors
+            );
+        }
     }
 }

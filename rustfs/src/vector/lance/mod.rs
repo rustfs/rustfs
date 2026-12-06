@@ -20,6 +20,7 @@ mod initial;
 mod manifest;
 mod object_store;
 mod schema;
+mod spill;
 
 #[cfg(test)]
 pub(crate) use commit::CommittedManifestInfo;

@@ -38,7 +38,7 @@ rustfs-s3-types.workspace = true
 rustfs-signer.workspace = true
 rustfs-storage-api.workspace = true
 rustfs-tls-runtime.workspace = true
-rustfs-utils = { workspace = true, features = ["full"] }
+rustfs-utils = { workspace = true, features = ["crypto", "egress", "hash", "http", "io", "net", "path"] }
 base64-simd.workspace = true
 bytes = { workspace = true, features = ["serde"] }
 hex-simd = { workspace = true }

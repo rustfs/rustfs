@@ -20,11 +20,14 @@ use crate::admin::runtime_sources::{
     current_action_credentials, current_app_context, current_object_store_handle_for_context, current_server_config_for_context,
 };
 use crate::admin::service::config::{
-    FULL_CONFIG_WORKER_SUBSYSTEMS, is_dynamic_config_subsystem, preflight_dynamic_config_reload, prepare_server_config,
-    publish_latest_runtime_config_snapshot, reload_dynamic_config_runtime_state, reload_runtime_config_snapshot,
-    signal_config_snapshot_reload, signal_config_snapshot_reload_checked, signal_dynamic_config_reload_checked,
+    FULL_CONFIG_WORKER_SUBSYSTEMS, StorageClassMutationCheck, is_dynamic_config_subsystem, preflight_dynamic_config_reload,
+    prepare_server_config_mutation, publish_latest_runtime_config_snapshot, reload_dynamic_config_runtime_state,
+    reload_runtime_config_snapshot, signal_config_snapshot_reload, signal_config_snapshot_reload_checked,
+    signal_dynamic_config_reload_checked,
 };
-use crate::admin::storage_api::config::storageclass::{INLINE_BLOCK_ENV, OPTIMIZE_ENV, RRS_ENV, STANDARD_ENV};
+use crate::admin::storage_api::config::storageclass::{
+    CLASS_RRS, CLASS_STANDARD, INLINE_BLOCK_ENV, OPTIMIZE_ENV, RRS_ENV, STANDARD_ENV,
+};
 use crate::admin::storage_api::config::{
     AdminServerConfigSaveResult, AdminServerConfigSnapshot, RUSTFS_META_BUCKET, STORAGE_CLASS_SUB_SYS, delete_admin_config,
     read_admin_config, read_admin_config_without_migrate, read_admin_server_config_snapshot, save_admin_config,
@@ -2066,6 +2069,23 @@ impl Operation for GetConfigKVHandler {
     }
 }
 
+fn storage_class_directive_explicit_keys(directives: &[ConfigDirective]) -> (bool, bool) {
+    let mut explicit_standard = false;
+    let mut explicit_rrs = false;
+    for directive in directives {
+        if directive.sub_system == STORAGE_CLASS_SUB_SYS && directive.target == DEFAULT_DELIMITER {
+            for entry in &directive.entries {
+                if entry.key == CLASS_STANDARD {
+                    explicit_standard = true;
+                } else if entry.key == CLASS_RRS {
+                    explicit_rrs = true;
+                }
+            }
+        }
+    }
+    (explicit_standard, explicit_rrs)
+}
+
 pub struct SetConfigKVHandler {}
 
 #[async_trait::async_trait]
@@ -2080,6 +2100,7 @@ impl Operation for SetConfigKVHandler {
         }
         validate_config_directives(&directives)?;
 
+        let (explicit_standard, explicit_rrs) = storage_class_directive_explicit_keys(&directives);
         let sub_system = config_update_sub_system(&directives)?.map(str::to_owned);
         let config_applied = supervise_admin_mutation("config mutation", async move {
             preflight_config_intent(sub_system.as_deref()).await?;
@@ -2087,7 +2108,12 @@ impl Operation for SetConfigKVHandler {
             let mut config = snapshot.config.clone();
             apply_set_directives(&mut config, &directives)?;
             authorize_federation_change(&req, &snapshot.config, &config).await?;
-            prepare_server_config(&config, sub_system.as_deref()).await?;
+            prepare_server_config_mutation(
+                &config,
+                sub_system.as_deref(),
+                StorageClassMutationCheck::new(&snapshot.config, explicit_standard, explicit_rrs),
+            )
+            .await?;
             commit_server_config_transaction(config, snapshot, sub_system).await
         })
         .await?;
@@ -2110,6 +2136,7 @@ impl Operation for DelConfigKVHandler {
         }
         validate_config_directives(&directives)?;
 
+        let (explicit_standard, explicit_rrs) = storage_class_directive_explicit_keys(&directives);
         let sub_system = config_update_sub_system(&directives)?.map(str::to_owned);
         let config_applied = supervise_admin_mutation("config mutation", async move {
             preflight_config_intent(sub_system.as_deref()).await?;
@@ -2117,7 +2144,12 @@ impl Operation for DelConfigKVHandler {
             let mut config = snapshot.config.clone();
             apply_delete_directives(&mut config, &directives);
             authorize_federation_change(&req, &snapshot.config, &config).await?;
-            prepare_server_config(&config, sub_system.as_deref()).await?;
+            prepare_server_config_mutation(
+                &config,
+                sub_system.as_deref(),
+                StorageClassMutationCheck::new(&snapshot.config, explicit_standard, explicit_rrs),
+            )
+            .await?;
             commit_server_config_transaction(config, snapshot, sub_system).await
         })
         .await?;
@@ -2202,7 +2234,7 @@ impl Operation for RestoreConfigHistoryKVHandler {
             preflight_config_intent(None).await?;
             let snapshot = load_server_config_snapshot_from_store().await?;
             authorize_federation_change(&req, &snapshot.config, &config).await?;
-            prepare_server_config(&config, None).await?;
+            prepare_server_config_mutation(&config, None, StorageClassMutationCheck::new(&snapshot.config, false, false)).await?;
             let transaction = persist_server_config_transaction(config, snapshot).await?;
             let Err(restore_error) = reconcile_committed_config(None, transaction.persisted).await else {
                 return Ok(());
@@ -2240,7 +2272,13 @@ impl Operation for RestoreConfigHistoryKVHandler {
                 ));
             }
 
-            if let Err(rollback_error) = prepare_server_config(&previous_config, None).await {
+            if let Err(rollback_error) = prepare_server_config_mutation(
+                &previous_config,
+                None,
+                StorageClassMutationCheck::new(&previous_config, false, false),
+            )
+            .await
+            {
                 return Err(s3_error!(
                     InternalError,
                     "config restore failed: {}; automatic rollback failed: {}; recovery snapshot restoreId={}",
@@ -2329,7 +2367,7 @@ impl Operation for SetConfigHandler {
             let mut config = ServerConfig::new();
             apply_set_directives(&mut config, &directives)?;
             authorize_federation_change(&req, &snapshot.config, &config).await?;
-            prepare_server_config(&config, None).await?;
+            prepare_server_config_mutation(&config, None, StorageClassMutationCheck::new(&snapshot.config, false, false)).await?;
             commit_server_config_transaction(config, snapshot, None).await?;
             Ok(())
         })

@@ -33,6 +33,28 @@ impl HealTask {
         set_disk_id: String,
         parent: Option<&super::super::manager::HealWork>,
     ) -> Result<()> {
+        if !self.unclean_pool_metadata_disks.is_empty() {
+            let (pool, set) = crate::heal::utils::parse_set_disk_id(&set_disk_id)?;
+            if self.source != HealRequestSource::AutoHeal
+                || !buckets.is_empty()
+                || !self.heal_endpoints.is_empty()
+                || self.options.pool_index != Some(pool)
+                || self.options.set_index != Some(set)
+                || !self.options.recreate_missing
+                || self.options.dry_run
+                || self.options.no_lock
+            {
+                return Err(Error::Storage(crate::heal::StorageError::PreconditionFailed));
+            }
+            self.check_control_flags().await?;
+            self.await_with_control(self.storage.repair_unclean_pool_metadata(
+                pool,
+                set,
+                self.unclean_pool_metadata_disks.clone(),
+            ))
+            .await?;
+            return self.check_control_flags().await;
+        }
         debug!(
             target: "rustfs::heal::task",
             event = EVENT_HEAL_ERASURE_SET_STAGE,

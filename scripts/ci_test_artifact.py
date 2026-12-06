@@ -19,6 +19,13 @@ BUILD_ENVIRONMENT = (
     "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTC",
     "RUSTFS_BUILD_VERSION", "CC", "CXX", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "AR",
 )
+# Linker-only flags set by .github/actions/setup (install-fast-linker) do not
+# affect codegen or test semantics, while .github/actions/test-runtime consumers
+# do not install lld or export RUSTFLAGS.
+BENIGN_RUSTFLAGS_LINK_ARGS = frozenset({
+    "link-arg=-fuse-ld=lld",
+    "link-arg=-Wl,--threads=2",
+})
 CORE_TESTS = {
     "anonymous_access_test::test_anonymous_access_denied_when_restrict_public_buckets_enabled",
     "head_object_consistency_test::head_object_consistency_after_write_and_multipart_and_presigned_head",
@@ -30,9 +37,28 @@ def output(*args):
     return subprocess.check_output(args, cwd=ROOT, text=True).strip()
 
 
+def normalize_rustflags(value):
+    tokens = value.split()
+    kept = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "-C" and index + 1 < len(tokens) and tokens[index + 1] in BENIGN_RUSTFLAGS_LINK_ARGS:
+            index += 2
+            continue
+        if token.startswith("-C") and token[2:] in BENIGN_RUSTFLAGS_LINK_ARGS:
+            index += 1
+            continue
+        kept.append(token)
+        index += 1
+    return " ".join(kept)
+
+
 def build_environment():
     keys = set(BUILD_ENVIRONMENT) | {key for key in os.environ if key.startswith(("CARGO_PROFILE_", "CARGO_TARGET_"))}
-    return {key: os.environ.get(key, "") for key in sorted(keys)}
+    env = {key: os.environ.get(key, "") for key in sorted(keys)}
+    env["RUSTFLAGS"] = normalize_rustflags(env["RUSTFLAGS"])
+    return env
 
 
 def identity(configuration):

@@ -1518,16 +1518,15 @@ impl SetDisks {
         Ok((Arc::new(guard), fresh_meta, fresh_errs))
     }
 
-    async fn heal_object_with_explicit_version_regen(
-        &self,
-        bucket: &str,
-        object: &str,
-        version_id: &str,
-        run: ExplicitVersionHeal<'_>,
-        absence: &mut Option<HealedObjectAbsence>,
-    ) -> disk::error::Result<(HealResultItem, Option<DiskError>)> {
-        self.heal_object_with_explicit_version_regen_with_read_lock(bucket, object, version_id, run, absence, None)
-            .await
+    fn heal_object_with_explicit_version_regen<'a>(
+        &'a self,
+        bucket: &'a str,
+        object: &'a str,
+        version_id: &'a str,
+        run: ExplicitVersionHeal<'a>,
+        absence: &'a mut Option<HealedObjectAbsence>,
+    ) -> futures::future::BoxFuture<'a, disk::error::Result<(HealResultItem, Option<DiskError>)>> {
+        Box::pin(self.heal_object_with_explicit_version_regen_with_read_lock(bucket, object, version_id, run, absence, None))
     }
 
     #[allow(clippy::too_many_lines)]

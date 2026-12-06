@@ -57,6 +57,7 @@ use super::{
     manifest::{LanceManifestDescriptorV1, ValidatedLanceManifest, encode_manifest},
     object_store::{ManagedObjectStore, ManagedStoreProvider},
     schema,
+    spill::EncryptedSpillStore,
 };
 
 pub(crate) struct ManifestPrepareRequest {
@@ -225,6 +226,7 @@ pub(crate) struct LanceNumericProofCache {
     base_index_proofs: Mutex<VecDeque<([u8; 32], usize)>>,
     snapshot_owner: OnceLock<uuid::Uuid>,
     session_caches: std::sync::OnceLock<SharedSessionCaches>,
+    spill_store: std::sync::OnceLock<Arc<EncryptedSpillStore>>,
 }
 
 impl Drop for LanceNumericProofCache {
@@ -323,6 +325,16 @@ impl LanceNumericProofCache {
         registry
     }
 
+    fn spill_store(&self) -> Arc<EncryptedSpillStore> {
+        self.spill_store
+            .get_or_init(|| Arc::new(EncryptedSpillStore::default()))
+            .clone()
+    }
+
+    fn isolated_session(&self, objects: &Arc<ManagedObjectStore>, index: &VectorIndexManifestSpec) -> Arc<Session> {
+        Arc::new(Session::new(0, 0, Self::store_registry(objects, index)).with_spill_store(self.spill_store()))
+    }
+
     fn build_session(&self, objects: &Arc<ManagedObjectStore>, index: &VectorIndexManifestSpec) -> Session {
         let (index_cache, metadata_cache) = self.session_caches();
         Session::with_cache_backends(
@@ -330,11 +342,30 @@ impl LanceNumericProofCache {
             CacheSpec::Backend(metadata_cache.clone()),
             Self::store_registry(objects, index),
         )
+        .with_spill_store(self.spill_store())
     }
 
     #[cfg(test)]
     pub(crate) fn has_initialized_session_caches(&self) -> bool {
         self.session_caches.get().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn session_cache_entry_counts(&self) -> (usize, usize) {
+        let Some((index_cache, metadata_cache)) = self.session_caches.get() else {
+            return (0, 0);
+        };
+        (index_cache.num_entries().await, metadata_cache.num_entries().await)
+    }
+
+    #[cfg(test)]
+    pub(super) fn spill_store_for_test(&self) -> Arc<EncryptedSpillStore> {
+        self.spill_store()
+    }
+
+    #[cfg(test)]
+    pub(super) fn build_session_for_test(&self, objects: &Arc<ManagedObjectStore>, index: &VectorIndexManifestSpec) -> Session {
+        self.build_session(objects, index)
     }
 }
 
@@ -435,14 +466,9 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
             });
         }
         let objects = Arc::new(ManagedObjectStore::new(objects, access, limits));
-        let registry = LanceNumericProofCache::store_registry(&objects, &index);
-        let session = Arc::new(Session::new(0, 0, registry));
         let numeric_proofs = Arc::new(LanceNumericProofCache::default());
-        let uri = format!(
-            "rustfs-vector://{}/{}",
-            resource.storage_bucket_id(),
-            resource.dataset_prefix().trim_end_matches('/')
-        );
+        let session = numeric_proofs.isolated_session(&objects, &index);
+        let uri = Self::dataset_uri(&resource, &index);
         let namespace = Namespace::parse("indexes").map_err(|source| LanceManifestError::Storage {
             operation: "construct Vector namespace",
             source: Box::new(source),
@@ -466,6 +492,16 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                 ann_completions: std::sync::atomic::AtomicUsize::new(0),
             }),
         })
+    }
+
+    pub(super) fn dataset_uri(resource: &CatalogResourceIdentity, index: &VectorIndexManifestSpec) -> String {
+        format!(
+            "rustfs-vector://{}/{}?incarnation={}&encryption={}",
+            resource.storage_bucket_id(),
+            resource.dataset_prefix().trim_end_matches('/'),
+            resource.incarnation(),
+            index.encryption_descriptor_sha256.to_hex(),
+        )
     }
 
     pub(crate) fn index_from_catalog(
@@ -938,6 +974,29 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
         self.inner.objects.delete_attempts()
     }
 
+    #[cfg(test)]
+    pub(super) fn uri_for_test(&self) -> &str {
+        &self.inner.uri
+    }
+
+    #[cfg(test)]
+    pub(super) fn managed_store_for_test(&self) -> &Arc<ManagedObjectStore> {
+        &self.inner.objects
+    }
+
+    #[cfg(test)]
+    pub(super) async fn prepare_candidate_manifest_for_test(
+        &self,
+        request: &ManifestPrepareRequest,
+        manifest: &mut Manifest,
+        indices: Option<Vec<IndexMetadata>>,
+        transaction: Option<Transaction>,
+    ) -> Result<PreparedCatalogCommit, LanceManifestError> {
+        self.inner
+            .prepare_manifest(request, manifest, indices, transaction, None, write_manifest_file_to_path)
+            .await
+    }
+
     pub(super) fn compaction_handler(
         &self,
         request: ManifestPrepareRequest,
@@ -1063,8 +1122,12 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
 
         let snapshot_cache_key: [u8; 32] = {
             let mut digest = Sha256::new();
-            digest.update(b"rustfs.vector.ann-snapshot-proof.v1\0");
+            digest.update(b"rustfs.vector.ann-snapshot-proof.v2\0");
+            digest.update(self.owner.resource.storage_bucket_id().as_bytes());
+            digest.update([0]);
+            digest.update(self.owner.resource.incarnation().as_bytes());
             digest.update(self.owner.resource.table_id().as_str().as_bytes());
+            digest.update([0]);
             digest.update(self.info.index.encryption_descriptor_sha256.as_bytes());
             digest.update(current_index.uuid.as_bytes());
             digest.update(self.info.manifest_version.to_be_bytes());
@@ -1079,8 +1142,12 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
         }
         let base_index_key: [u8; 32] = {
             let mut digest = Sha256::new();
-            digest.update(b"rustfs.vector.ann-base-index-proof.v1\0");
+            digest.update(b"rustfs.vector.ann-base-index-proof.v2\0");
+            digest.update(self.owner.resource.storage_bucket_id().as_bytes());
+            digest.update([0]);
+            digest.update(self.owner.resource.incarnation().as_bytes());
             digest.update(self.owner.resource.table_id().as_str().as_bytes());
+            digest.update([0]);
             digest.update(self.info.index.encryption_descriptor_sha256.as_bytes());
             digest.update(current_index.uuid.as_bytes());
             digest.finalize().into()
@@ -1598,8 +1665,11 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
             },
         };
         // This private reader validates one exact candidate before Catalog publication.
+        // Always use a zero-capacity isolated Session so uncommitted/aborted CAS candidates
+        // never populate or poison process-shared metadata or index cache entries.
+        let candidate_session = self.numeric_proofs.isolated_session(&self.objects, &self.index);
         let dataset = DatasetBuilder::from_uri(&self.uri)
-            .with_session(self.session.clone())
+            .with_session(candidate_session)
             .with_commit_handler(Arc::new(validation_handler))
             .with_serialized_manifest(&manifest_bytes)
             .map_err(|source| LanceManifestError::engine("bind candidate manifest", source))?

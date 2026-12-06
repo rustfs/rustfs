@@ -844,7 +844,6 @@ dependencies = [
  "futures-util",
  "memchr",
  "nkeys",
- "nuid",
  "pin-project",
  "portable-atomic",
  "rand 0.10.4",
@@ -1158,7 +1157,7 @@ dependencies = [
  "hmac 0.13.0",
  "http 1.6.0",
  "http-body",
- "lru 0.18.5",
+ "lru",
  "percent-encoding",
  "regex-lite",
  "sha2 0.11.3",
@@ -2109,15 +2108,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cd17eb909a8c6a894926bfcc3400a4bb0e732f5a57d37b1f14e8b29e329bace8"
 
 [[package]]
-name = "camino"
-version = "1.2.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbbad30e4b4c14a39e3cc8aed085a12a327257c316619c93581e017bc52be591"
-dependencies = [
- "serde_core",
-]
-
-[[package]]
 name = "cap-primitives"
 version = "4.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2145,30 +2135,6 @@ dependencies = [
  "io-extras",
  "io-lifetimes 3.0.2",
  "rustix",
-]
-
-[[package]]
-name = "cargo-platform"
-version = "0.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd0061da739915fae12ea00e16397555ed4371a6bb285431aab930f61b0aa4ba"
-dependencies = [
- "serde",
- "serde_core",
-]
-
-[[package]]
-name = "cargo_metadata"
-version = "0.23.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef987d17b0a113becdd19d3d0022d04d7ef41f9efe4f3fb63ac44ba61df3ade9"
-dependencies = [
- "camino",
- "cargo-platform",
- "semver",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3849,12 +3815,9 @@ dependencies = [
  "http-body-util",
  "libc",
  "log",
- "lru 0.16.4",
  "mime_guess",
- "parking_lot 0.12.5",
  "percent-encoding",
  "pin-project-lite",
- "reflink-copy",
  "tokio",
  "url",
  "uuid",
@@ -4310,12 +4273,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "doc-comment"
-version = "0.3.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "780955b8b195a21ab8e4ac6b60dd1dbdcec1dc6c51c0617964b08c81785e12c9"
-
-[[package]]
 name = "dtoa"
 version = "1.0.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4355,7 +4312,6 @@ dependencies = [
  "futures",
  "hex-simd",
  "hmac 0.13.0",
- "hotpath",
  "http 1.6.0",
  "http-body-util",
  "hyper",
@@ -5404,8 +5360,6 @@ version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100"
 dependencies = [
- "allocator-api2",
- "equivalent",
  "foldhash 0.2.0",
 ]
 
@@ -6528,7 +6482,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "snafu 0.9.2",
+ "snafu",
  "tokio",
  "tokio-stream",
  "tokio-util",
@@ -6629,7 +6583,7 @@ dependencies = [
  "rand 0.9.5",
  "roaring",
  "serde_json",
- "snafu 0.9.2",
+ "snafu",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -6926,7 +6880,7 @@ dependencies = [
  "lance-namespace-reqwest-client",
  "serde",
  "serde_json",
- "snafu 0.9.2",
+ "snafu",
 ]
 
 [[package]]
@@ -6992,7 +6946,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "snafu 0.9.2",
+ "snafu",
  "tokio",
  "tracing",
  "url",
@@ -7217,8 +7171,6 @@ dependencies = [
  "lazy_static",
  "moka",
  "nix 0.31.4",
- "prometheus",
- "proxy-protocol",
  "rustls",
  "rustls-webpki",
  "slog",
@@ -7304,15 +7256,6 @@ dependencies = [
 
 [[package]]
 name = "lru"
-version = "0.16.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f66e8d5d03f609abc3a39e6f08e4164ebf1447a732906d39eb9b99b7919ef39"
-dependencies = [
- "hashbrown 0.16.1",
-]
-
-[[package]]
-name = "lru"
 version = "0.18.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ef9ac18847474e638e3702b76c65d4eb93428471a74778ef0f1be711717f89b5"
@@ -7381,29 +7324,6 @@ dependencies = [
  "thiserror 2.0.21",
  "zerocopy",
  "zerocopy-derive",
-]
-
-[[package]]
-name = "manyhow"
-version = "0.11.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b33efb3ca6d3b07393750d4030418d594ab1139cee518f0dc88db70fec873587"
-dependencies = [
- "manyhow-macros",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "manyhow-macros"
-version = "0.11.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46fce34d199b78b6e6073abf984c9cf5fd3e9330145a93ee0738a7443e371495"
-dependencies = [
- "proc-macro-utils",
- "proc-macro2",
- "quote",
 ]
 
 [[package]]
@@ -7798,24 +7718,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9252111cf132ba0929b6f8e030cac2a24b507f3a4d6db6fb2896f27b354c714b"
 
 [[package]]
-name = "mysql-common-derive"
-version = "0.32.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4db8a44120571277accfaa3f3d91e7d3989d601d817c2fc01a9391b86135666"
-dependencies = [
- "darling 0.23.0",
- "heck 0.5.0",
- "manyhow",
- "num-bigint 0.4.8",
- "proc-macro-crate",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
- "termcolor",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "mysql_async"
 version = "0.37.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7830,7 +7732,7 @@ dependencies = [
  "futures-sink",
  "futures-util",
  "keyed_priority_queue",
- "lru 0.18.5",
+ "lru",
  "mysql_common",
  "percent-encoding",
  "rand 0.10.4",
@@ -7861,7 +7763,6 @@ dependencies = [
  "crc32fast",
  "flate2",
  "getrandom 0.3.4",
- "mysql-common-derive",
  "num-bigint 0.4.8",
  "num-traits",
  "regex",
@@ -8061,15 +7962,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
  "windows-sys 0.60.2",
-]
-
-[[package]]
-name = "nuid"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc895af95856f929163a0aa20c26a78d26bfdc839f51b9d5aa7a5b79e52b7e83"
-dependencies = [
- "rand 0.8.8",
 ]
 
 [[package]]
@@ -8331,17 +8223,6 @@ dependencies = [
  "bitflags 2.13.2",
  "objc2",
  "objc2-core-foundation",
-]
-
-[[package]]
-name = "objc2-open-directory"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb82bed227edf5201dfedf072bba4015a33d3d4a98519837295a90f0a23f676d"
-dependencies = [
- "objc2",
- "objc2-core-foundation",
- "objc2-foundation",
 ]
 
 [[package]]
@@ -9557,17 +9438,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "proc-macro-utils"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eeaf08a13de400bc215877b5bdc088f241b12eb42f0a548d3390dc1c56bb7071"
-dependencies = [
- "proc-macro2",
- "quote",
- "smallvec",
-]
-
-[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9587,20 +9457,6 @@ dependencies = [
  "syn 2.0.119",
  "version_check",
  "yansi",
-]
-
-[[package]]
-name = "prometheus"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ca5326d8d0b950a9acd87e6a3f94745394f62e4dae1b1ee22b2bc0c394af43a"
-dependencies = [
- "cfg-if",
- "fnv",
- "lazy_static",
- "memchr",
- "parking_lot 0.12.5",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -9726,16 +9582,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f29a7c4c7a84cef41a53d338a2d10d4f1b043ea5c3dde26db22ee2c9c1b1c75b"
 dependencies = [
  "prost 0.14.6",
-]
-
-[[package]]
-name = "proxy-protocol"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e50c72c21c738f5c5f350cc33640aee30bf7cd20f9d9da20ed41bce2671d532"
-dependencies = [
- "bytes",
- "snafu 0.6.10",
 ]
 
 [[package]]
@@ -10350,13 +10196,11 @@ dependencies = [
  "futures-channel",
  "futures-util",
  "itoa",
- "num-bigint 0.5.1",
  "percent-encoding",
  "pin-project-lite",
  "rustls",
  "rustls-native-certs",
  "ryu",
- "sha1_smol",
  "socket2",
  "tokio",
  "tokio-rustls",
@@ -10423,18 +10267,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
-]
-
-[[package]]
-name = "reflink-copy"
-version = "0.1.34"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "667833429ba2d8b9127d5055883ca41a217bf65e23defcd552e33919919f3af6"
-dependencies = [
- "cfg-if",
- "libc",
- "rustix",
- "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -10939,7 +10771,6 @@ dependencies = [
  "insta",
  "jiff 1.1.0",
  "lance",
- "lance-arrow",
  "lance-core",
  "lance-file",
  "lance-index",
@@ -11080,7 +10911,6 @@ dependencies = [
  "const-str",
  "futures",
  "hashbrown 0.17.2",
- "hotpath",
  "jiff 1.1.0",
  "metrics 0.25.1",
  "rustfs-config",
@@ -11317,6 +11147,8 @@ dependencies = [
  "rustfs-dst-runtime",
  "rustfs-erasure-codec",
  "rustfs-filemeta",
+ "rustfs-gateway-core",
+ "rustfs-gateway-http",
  "rustfs-gateway-types",
  "rustfs-heal-contracts",
  "rustfs-io-metrics",
@@ -11880,7 +11712,6 @@ name = "rustfs-lifecycle"
 version = "1.1.0"
 dependencies = [
  "async-trait",
- "hotpath",
  "metrics 0.25.1",
  "metrics-util 0.21.0",
  "proptest",
@@ -12009,7 +11840,6 @@ dependencies = [
  "criterion",
  "form_urlencoded",
  "hashbrown 0.17.2",
- "hotpath",
  "jiff 1.1.0",
  "metrics 0.25.1",
  "percent-encoding",
@@ -12081,7 +11911,6 @@ dependencies = [
  "flate2",
  "futures-util",
  "glob",
- "hotpath",
  "jiff 1.1.0",
  "libc",
  "log",
@@ -12177,7 +12006,6 @@ dependencies = [
  "futures-util",
  "hex-simd",
  "hmac 0.13.0",
- "hotpath",
  "http 1.6.0",
  "http-body-util",
  "hyper",
@@ -12437,7 +12265,6 @@ dependencies = [
  "flate2",
  "futures",
  "futures-core",
- "hotpath",
  "http 1.6.0",
  "jiff 1.1.0",
  "lz4",
@@ -12474,7 +12301,6 @@ dependencies = [
  "derive_builder",
  "flate2",
  "futures",
- "hotpath",
  "parking_lot 0.13.0",
  "rustfs-s3select-api",
  "rustfs-test-utils",
@@ -12611,7 +12437,6 @@ name = "rustfs-storage-api"
 version = "1.1.0"
 dependencies = [
  "async-trait",
- "hotpath",
  "insta",
  "rustfs-filemeta",
  "serde",
@@ -12678,7 +12503,6 @@ dependencies = [
 name = "rustfs-test-utils"
 version = "1.1.0"
 dependencies = [
- "hotpath",
  "rustfs-data-usage",
  "rustfs-ecstore",
  "rustfs-storage-api",
@@ -13288,10 +13112,6 @@ name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
-dependencies = [
- "serde",
- "serde_core",
-]
 
 [[package]]
 name = "separator"
@@ -13577,11 +13397,9 @@ version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1dd39b4b2077bd36e60ca28c31d494046e747759cb9b507a7d177bb64787c39e"
 dependencies = [
- "cargo_metadata",
  "const_format",
  "is_debug",
  "jiff 0.2.46",
- "serde_json",
 ]
 
 [[package]]
@@ -13788,32 +13606,11 @@ dependencies = [
 
 [[package]]
 name = "snafu"
-version = "0.6.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eab12d3c261b2308b0d80c26fffb58d17eba81a4be97890101f416b478c79ca7"
-dependencies = [
- "doc-comment",
- "snafu-derive 0.6.10",
-]
-
-[[package]]
-name = "snafu"
 version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e45cb604038abb7b926b679887b3226d8d0f23874b66623625a0454be425a4b7"
 dependencies = [
- "snafu-derive 0.9.2",
-]
-
-[[package]]
-name = "snafu-derive"
-version = "0.6.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1508efa03c362e23817f96cde18abed596a25219a8b2c66e8db33c03543d315b"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 1.0.109",
+ "snafu-derive",
 ]
 
 [[package]]
@@ -14228,7 +14025,6 @@ dependencies = [
  "ntapi",
  "objc2-core-foundation",
  "objc2-io-kit",
- "objc2-open-directory",
  "rayon",
  "windows 0.62.2",
 ]
@@ -16307,27 +16103,22 @@ version = "9.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "07db37dec4a7c468df4723fba4cadb4822d1d0f10dbea367100b6a6881b2a9c9"
 dependencies = [
- "aes 0.9.4",
  "bzip2",
  "constant_time_eq",
  "crc32fast",
  "deflate64",
  "flate2",
  "getrandom 0.4.3",
- "hmac 0.13.0",
  "indexmap 2.14.2",
  "libc",
  "lzma-rust2",
  "memchr",
  "nix 0.32.0",
- "pbkdf2 0.13.0",
  "ppmd-rust",
- "sha1 0.11.0",
  "time",
  "typed-path",
  "windows-sys 0.60.2",
  "zeroize",
- "zopfli",
  "zstd 0.14.5",
 ]
 
@@ -16342,18 +16133,6 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[package]]
-name = "zopfli"
-version = "0.8.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aaf7fc5d30c28483d93805c4a5e12b05bbb52407fa67c5f8bd552374cd01fb11"
-dependencies = [
- "bumpalo",
- "crc32fast",
- "log",
- "simd-adler32",
-]
 
 [[package]]
 name = "zstd"

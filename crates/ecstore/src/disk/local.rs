@@ -590,7 +590,13 @@ fn read_listing_metadata_entry_std(
 }
 
 pub(crate) fn inline_metadata_rollback_dir(version_id: Uuid, meta: &FileMeta) -> Uuid {
-    let used_data_dirs: HashSet<Uuid> = meta.get_data_dirs().unwrap_or_default().into_iter().flatten().collect();
+    let data_dirs = meta.get_data_dirs().unwrap_or_default();
+    let first_candidate = Uuid::from_u128(version_id.as_u128() ^ INLINE_METADATA_ROLLBACK_DIR_XOR);
+    if !first_candidate.is_nil() && !data_dirs.contains(&Some(first_candidate)) {
+        return first_candidate;
+    }
+
+    let used_data_dirs = data_dirs.into_iter().flatten().collect();
     inline_metadata_rollback_dir_with_used_dirs(version_id, &used_data_dirs)
 }
 

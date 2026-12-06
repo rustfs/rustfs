@@ -76,6 +76,9 @@ fuzz_target!(|data: &[u8]| {
             prefix,
             key
         );
+        if prefix.is_none() && !is_dir {
+            assert_eq!(key, path.trim_matches('/'), "normalization must retain the full entry name");
+        }
         if is_dir {
             assert!(
                 key.ends_with('/'),

@@ -539,6 +539,31 @@ mod tests {
     }
 
     #[test]
+    fn zip_with_non_deflate_codecs_is_decoded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let payload = format!("{JSON_LINE}\n");
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, method) in [
+            ("node1/bzip2.log", zip::CompressionMethod::Bzip2),
+            ("node2/zstd.log", zip::CompressionMethod::Zstd),
+            ("node3/xz.log", zip::CompressionMethod::Xz),
+            ("node4/ppmd.log", zip::CompressionMethod::Ppmd),
+        ] {
+            writer
+                .start_file(name, zip::write::SimpleFileOptions::default().compression_method(method))
+                .expect("start_file with non-deflate codec");
+            writer.write_all(payload.as_bytes()).expect("write entry");
+        }
+        let archive = writer.finish().expect("finish zip").into_inner();
+        let path = write_file(dir.path(), "mixed-codecs.zip", &archive);
+
+        let (events, report) = collect(&path, &IngestOptions::default());
+        assert_eq!(events.len(), 4, "expected all non-Deflate ZIP entries to decode");
+        assert_eq!(report.files_parsed, 4);
+        assert!(report.skipped.is_empty(), "unexpected skipped entries: {:?}", report.skipped);
+    }
+
+    #[test]
     fn zstd_and_multi_member_gzip_files() {
         let dir = tempfile::tempdir().expect("tempdir");
         let zst = write_file(dir.path(), "rustfs.log.zst", &zstd_bytes(format!("{JSON_LINE}\n").as_bytes()));

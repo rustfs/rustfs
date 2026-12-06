@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The provider that wraps data keys with a node-local master key when no KMS is configured.
+//! The provider that wraps SSE-S3 data keys with a locally configured master key.
 
 use crate::error::SseError;
 #[cfg(feature = "m-compatible")]
@@ -29,11 +29,11 @@ use rustfs_s3_types::S3ErrorCode;
 use rustfs_utils::get_env_opt_str;
 use serde::{Deserialize, Serialize};
 
-/// Local SSE DEK provider for deployments without a KMS.
+/// Local SSE-S3 DEK provider.
 ///
 /// Uses `RUSTFS_SSE_S3_MASTER_KEY` (base64-encoded 32-byte key) to wrap
 /// data-encryption keys with AES-256-GCM.  This is the production fallback
-/// when no KMS service is configured.
+/// when no running KMS service supplies a configured wrapping key.
 ///
 /// # Environment Variable
 ///
@@ -149,14 +149,14 @@ impl LocalSseDekProvider {
         let cmk_value = std::env::var("__RUSTFS_SSE_SIMPLE_CMK").unwrap_or_default();
         // A missing/invalid key must surface as a request error, never crash the
         // whole server: `LocalSseDekProvider::new` is reached from the SSE request
-        // path (get_sse_dek_provider), so `process::exit(1)` here turned a bad
+        // path, so `process::exit(1)` here turned a bad
         // `__RUSTFS_SSE_SIMPLE_CMK` into a process crash-loop DoS (backlog#806).
         let master_key = parse_simple_sse_cmk(&cmk_value)?;
         tracing::info!("Successfully loaded SSE master key (32 bytes) from __RUSTFS_SSE_SIMPLE_CMK");
         Ok(Self { master_key })
     }
 
-    /// Create a local SSE DEK provider for SSE-S3 when KMS is not configured.
+    /// Create a local SSE DEK provider for SSE-S3.
     /// Requires RUSTFS_SSE_S3_MASTER_KEY to be a valid base64-encoded 32-byte key.
     ///
     /// The failures here are server configuration problems, not internal
@@ -173,18 +173,16 @@ impl LocalSseDekProvider {
 
         let Some(raw_value) = local_master_key_env_value() else {
             return Err(sse_not_configured(
-                "SSE-S3 requires RUSTFS_SSE_S3_MASTER_KEY to be set to a base64-encoded 32-byte key when KMS is not configured",
+                "SSE-S3 requires RUSTFS_SSE_S3_MASTER_KEY to contain a base64-encoded 32-byte key when no KMS wrapping key is available",
             ));
         };
 
-        let decoded = BASE64_STANDARD.decode_to_vec(raw_value.trim()).map_err(|err| {
-            sse_not_configured(format!(
-                "RUSTFS_SSE_S3_MASTER_KEY must be valid base64 for SSE-S3 when KMS is not configured: {err}"
-            ))
-        })?;
-        let master_key: [u8; 32] = decoded.try_into().map_err(|_| {
-            sse_not_configured("RUSTFS_SSE_S3_MASTER_KEY must decode to exactly 32 bytes for SSE-S3 when KMS is not configured")
-        })?;
+        let decoded = BASE64_STANDARD
+            .decode_to_vec(raw_value.trim())
+            .map_err(|err| sse_not_configured(format!("RUSTFS_SSE_S3_MASTER_KEY must be valid base64 for SSE-S3: {err}")))?;
+        let master_key: [u8; 32] = decoded
+            .try_into()
+            .map_err(|_| sse_not_configured("RUSTFS_SSE_S3_MASTER_KEY must decode to exactly 32 bytes for SSE-S3"))?;
 
         Ok(Self { master_key })
     }
