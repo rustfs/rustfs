@@ -321,7 +321,7 @@ impl ParquetSelectTable {
     }
 
     fn partitioned_file(&self) -> PartitionedFile {
-        let file = PartitionedFile::new(self.object_path.clone(), self.object_size).with_arrow_schema(Arc::clone(&self.schema));
+        let file = PartitionedFile::new(self.object_path.clone(), self.object_size);
         if let Some(access_plan) = self.access_plan.as_ref() {
             file.with_extension(access_plan.as_ref().clone())
         } else {
@@ -343,11 +343,11 @@ impl TableProvider for ParquetSelectTable {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&[usize]>,
+        projection: Option<&Vec<usize>>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
-        if state.config_options().execution.batch_size.get() != 1 || state.config_options().execution.coalesce_batches {
+        if state.config_options().execution.batch_size != 1 || state.config_options().execution.coalesce_batches {
             return Err(DataFusionError::Plan(
                 "S3 Select Parquet requires single-row execution without batch coalescing".into(),
             ));
@@ -361,7 +361,7 @@ impl TableProvider for ParquetSelectTable {
         );
         let config = FileScanConfigBuilder::new(self.object_store_url.clone(), file_source)
             .with_file(self.partitioned_file())
-            .with_projection_indices(projection.map(ToOwned::to_owned))?
+            .with_projection_indices(projection.cloned())?
             .with_limit(scan_limit)
             .with_batch_size(Some(1))
             .build();

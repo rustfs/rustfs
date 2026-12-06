@@ -2483,8 +2483,8 @@ mod tests {
                 Arc::new(Int32Array::from(vec![None])) as ArrayRef,
             ),
         ]);
-        let labels =
-            MapArray::from_vec_of_maps::<StringArray, Int32Array, _, _>(vec![Some(vec![("a", Some(1)), ("b", None)])], true);
+        let labels = MapArray::new_from_strings(["a", "b"].into_iter(), &Int32Array::from(vec![Some(1), None]), &[0, 2])
+            .expect("test map array should be valid");
         let mut dictionary = StringDictionaryBuilder::<Int32Type>::new();
         dictionary.append("small").expect("dictionary value should append");
         let dictionary = dictionary.finish();

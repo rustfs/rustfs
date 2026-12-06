@@ -725,7 +725,7 @@ mod tests {
     fn parquet_strings(value: &str, rows: usize, dictionary: bool) -> Vec<u8> {
         let schema = Arc::new(Schema::new_with_metadata(
             vec![Field::new("value", DataType::Utf8, false)],
-            [("custom-key", "preserved")],
+            [("custom-key".to_owned(), "preserved".to_owned())].into_iter().collect(),
         ));
         let values = StringArray::from(vec![value; rows]);
         let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(values)]).unwrap();
@@ -1052,7 +1052,10 @@ mod tests {
     #[test]
     fn compaction_nested_views_keep_field_and_schema_metadata() {
         use datafusion::arrow::array::{ListBuilder, StringBuilder};
-        let child = Arc::new(Field::new("text", DataType::Utf8, false).with_metadata([("PARQUET:field_id", "2")]));
+        let child = Arc::new(
+            Field::new("text", DataType::Utf8, false)
+                .with_metadata([("PARQUET:field_id".to_owned(), "2".to_owned())].into_iter().collect()),
+        );
         let array = StructArray::from(vec![(child.clone(), Arc::new(StringArray::from(vec!["nested"; 4])) as Arc<dyn Array>)]);
         let value = "nested".repeat(32);
         let mut lists = ListBuilder::new(StringBuilder::new());
@@ -1066,7 +1069,7 @@ mod tests {
                 Field::new("outer", DataType::Struct(vec![child].into()), false),
                 Field::new("list", lists.data_type().clone(), false),
             ],
-            [("source", "nested-compaction")],
+            [("source".to_owned(), "nested-compaction".to_owned())].into_iter().collect(),
         ));
         let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(array), Arc::new(lists)]).unwrap();
         let mut writer = ArrowWriter::try_new(Vec::new(), schema.clone(), None).unwrap();

@@ -943,7 +943,6 @@ impl ObjectStore for EcObjectStore {
                 meta,
                 range: result_range,
                 attributes: Attributes::default(),
-                extensions: Default::default(),
             });
         }
 
@@ -1108,7 +1107,6 @@ impl ObjectStore for EcObjectStore {
             meta,
             range: result_range,
             attributes: Attributes::default(),
-            extensions: Default::default(),
         })
     }
 
@@ -2584,10 +2582,14 @@ mod test {
             ) -> BoxFuture<'a, ParquetResult<Arc<ParquetMetaData>>> {
                 Box::pin(async move {
                     let file_size = self.file_size;
-                    let metadata = ParquetMetaDataReader::new()
-                        .with_arrow_reader_options(options)
-                        .load_and_finish(self, file_size)
-                        .await?;
+                    let metadata_options = options.map(|options| options.metadata_options().clone());
+                    let mut metadata_reader = ParquetMetaDataReader::new().with_metadata_options(metadata_options);
+                    if let Some(options) = options {
+                        metadata_reader = metadata_reader
+                            .with_column_index_policy(options.column_index_policy())
+                            .with_offset_index_policy(options.offset_index_policy());
+                    }
+                    let metadata = metadata_reader.load_and_finish(self, file_size).await?;
                     Ok(Arc::new(metadata))
                 })
             }
