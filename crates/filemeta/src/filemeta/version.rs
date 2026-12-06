@@ -2675,6 +2675,7 @@ impl MetaObject {
 
     fn estimated_encoded_len(&self) -> usize {
         256 + self.part_etags.len().saturating_mul(48)
+            + self.part_indices.iter().map(Bytes::len).sum::<usize>()
             + self.meta_sys.iter().map(|(k, v)| k.len() + v.len() + 6).sum::<usize>()
             + self.meta_user.iter().map(|(k, v)| k.len() + v.len() + 6).sum::<usize>()
     }
@@ -4570,6 +4571,19 @@ pub fn read_xl_meta_no_data_sync<R: std::io::Read>(reader: &mut R, size: usize) 
 mod tests {
     use super::*;
     use serde::Serialize;
+
+    #[test]
+    fn object_metadata_reserves_space_for_part_index_payloads() {
+        let object = MetaObject {
+            part_indices: vec![Bytes::from(vec![0x5a; 4096]), Bytes::from_static(b"second index")],
+            ..Default::default()
+        };
+        let encoded = object.marshal_msg().expect("encode object with part indices");
+        assert!(encoded.len() <= object.estimated_encoded_len());
+        let mut decoded = MetaObject::default();
+        decoded.unmarshal_msg(&encoded).expect("decode object with part indices");
+        assert_eq!(decoded.part_indices, object.part_indices);
+    }
 
     #[test]
     fn object_conversion_keeps_user_and_durable_internal_metadata_separate() {
