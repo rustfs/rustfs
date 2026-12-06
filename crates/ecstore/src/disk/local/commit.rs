@@ -1076,10 +1076,11 @@ impl LocalDisk {
                 let version_signature = rename_data_versions_signature(&xlmeta);
                 let new_dst_buf = xlmeta.marshal_msg().map_err(std::io::Error::other)?;
                 let destination_was_absent = old_destination_file.is_none();
-                let mut skip_parent = dst_volume_dir_owned.clone();
-                if old_destination_file.is_some() {
-                    skip_parent = dst_parent_owned.clone();
-                }
+                let skip_parent = if destination_was_absent {
+                    dst_volume_dir_owned.as_path()
+                } else {
+                    dst_parent_owned.as_path()
+                };
 
                 #[cfg(test)]
                 run_owned_file_before_open(&src_file_path_owned);
@@ -1288,7 +1289,7 @@ impl LocalDisk {
                         prepared_metadata_source,
                         &src_file_path_owned,
                         &dst_file_path_owned,
-                        &skip_parent,
+                        skip_parent,
                         &publication_root_owned,
                         &guard,
                     )
@@ -1524,10 +1525,10 @@ impl LocalDisk {
                             dst_meta_unparsable = true;
                         }
                     }
-                    let skip_parent_owned = if destination_was_absent {
-                        dst_volume_dir_owned.clone()
+                    let skip_parent = if destination_was_absent {
+                        dst_volume_dir_owned.as_path()
                     } else {
-                        dst_parent_owned.clone()
+                        dst_parent_owned.as_path()
                     };
                     let version_id = fi_moved.version_id.unwrap_or_default();
                     let (old_current_size, old_current_source_checked, old_current_source) = observe_old_current(
@@ -1660,7 +1661,7 @@ impl LocalDisk {
                             prepared_metadata_source,
                             &src_file_path_owned,
                             &dst_file_path_owned,
-                            &skip_parent_owned,
+                            skip_parent,
                             &publication_root_owned,
                             &directory_guard_owned,
                         )
@@ -1853,12 +1854,11 @@ impl LocalDisk {
                 }
             }
 
-            let mut skip_parent = dst_volume_dir.clone();
-            if has_dst_buf.as_ref().is_some()
-                && let Some(parent) = dst_file_path.parent()
-            {
-                skip_parent = parent.to_path_buf();
-            }
+            let skip_parent = if has_dst_buf.is_some() {
+                dst_file_path.parent().unwrap_or(&dst_volume_dir)
+            } else {
+                dst_volume_dir.as_path()
+            };
 
             let version_id = fi.version_id.unwrap_or_default();
             let (old_current_size, old_current_source_checked, old_current_source) =
@@ -2026,7 +2026,7 @@ impl LocalDisk {
                 if let Err(err) = os::rename_all_with_commit_guard(
                     src_data_path,
                     dst_data_path,
-                    &skip_parent,
+                    skip_parent,
                     commit.publication_root,
                     directory_guard,
                     commit.mutation_lease.clone(),
@@ -2084,7 +2084,7 @@ impl LocalDisk {
             if let Some((old_data_dir, dst_buf)) = recovery_backup {
                 let backup_parent = dst_file_parent.join(old_data_dir.to_string());
                 #[cfg(not(windows))]
-                if let Err(err) = os::make_dir_all(&backup_parent, &skip_parent).await {
+                if let Err(err) = os::make_dir_all(&backup_parent, skip_parent).await {
                     commit.restore_published_data_source().await?;
                     return Err(err);
                 }
@@ -2153,7 +2153,7 @@ impl LocalDisk {
                 prepared_metadata_source,
                 &src_file_path,
                 &dst_file_path,
-                &skip_parent,
+                skip_parent,
                 commit.publication_root,
                 &commit.directory_guard,
                 commit.mutation_lease.clone(),
