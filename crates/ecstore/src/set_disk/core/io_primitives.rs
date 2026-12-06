@@ -12041,6 +12041,34 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn metadata_full_wait_preserves_sparse_disk_slots() {
+        let bucket = "full-wait-sparse-bucket";
+        let object = "full-wait-sparse-object";
+        let (_dirs, mut disks) = call_counter_local_disks(bucket, 4).await;
+        install_metadata_fanout_fileinfo(&disks, bucket, object, None).await;
+        disks[1] = None;
+        let reads = disk_call_counters::observe(object);
+
+        let full_wait = SetDisks::read_all_fileinfo_observed(&disks, bucket, bucket, object, "", false, false, false, false, 2)
+            .await
+            .expect("full-wait metadata read");
+        let late_refresh = SetDisks::read_metadata_for_late_refresh(&disks, bucket, bucket, object, "", false, false, false)
+            .await
+            .expect("late refresh metadata read");
+        assert!(late_refresh.is_complete());
+        for (files, errs, diagnostics) in [full_wait, late_refresh.into_legacy()] {
+            assert_eq!(errs, [None, Some(DiskError::DiskNotFound), None, None]);
+            assert!(files[1].name.is_empty());
+            assert!([0, 2, 3].into_iter().all(|index| files[index].name == object));
+            assert_eq!(diagnostics.total_responses(), 4);
+            assert_eq!(diagnostics.valid_responses(), 3);
+            assert_eq!(diagnostics.ignored_responses(), 1);
+            assert_eq!(diagnostics.first_response_latency(), Some(Duration::ZERO));
+        }
+        assert_eq!(reads.total(disk_call_counters::KIND_READ_VERSION), 6);
+    }
+
     #[cfg(feature = "diagnostic-read-version-caller")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn metadata_full_wait_preserves_external_request_diagnostic_context() {

@@ -1087,8 +1087,15 @@ impl SetDisks {
         let diagnostic_context = crate::cluster::rpc::runtime_sources::ReadVersionDiagnosticContext::capture_entry(
             rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::MetadataRead,
         );
-        let futures = disks.iter().enumerate().map(|(disk_index, disk)| {
-            let disk = disk.clone();
+        let futures = disks.iter().enumerate().filter_map(|(disk_index, disk)| {
+            let Some(disk) = disk.clone() else {
+                let error = DiskError::DiskNotFound;
+                if let Some(observations) = &mut observations {
+                    observations.push(MetadataFanoutObservation::from_error(&error, Duration::ZERO));
+                }
+                slots[disk_index].result = Some(Err(error));
+                return None;
+            };
             let task_opts = opts;
             let org_bucket = org_bucket.clone();
             let bucket = bucket.clone();
@@ -1098,30 +1105,26 @@ impl SetDisks {
             #[cfg(feature = "diagnostic-read-version-caller")]
             #[allow(clippy::redundant_locals)]
             let diagnostic_context = diagnostic_context;
-            AbortOnDropJoinHandle(tokio::spawn(crate::cluster::rpc::with_captured_request_id(async move {
+            let task = AbortOnDropJoinHandle(tokio::spawn(crate::cluster::rpc::with_captured_request_id(async move {
                 let read = async move {
                     let response_start = observe.then(Instant::now);
-                    let result = if let Some(disk) = disk {
-                        Self::record_read_version_call(&object, disk_index);
-                        #[cfg(test)]
-                        Self::read_version_fanout_barrier(&object, disk_index).await;
-                        if let Some(delay) = slowtail_fault.as_ref().and_then(|fault| fault.delay_for_disk(disk_index)) {
-                            Self::record_metadata_slowtail_fault(&object, disk_index);
-                            tokio::time::sleep(delay).await;
-                        }
-                        read_version_via_coalescer(
-                            disk,
-                            org_bucket.as_deref().unwrap_or(&bucket),
-                            &bucket,
-                            &object,
-                            version_id.as_deref().unwrap_or_default(),
-                            &task_opts,
-                            allow_coalescing,
-                        )
-                        .await
-                    } else {
-                        Err(DiskError::DiskNotFound)
-                    };
+                    Self::record_read_version_call(&object, disk_index);
+                    #[cfg(test)]
+                    Self::read_version_fanout_barrier(&object, disk_index).await;
+                    if let Some(delay) = slowtail_fault.as_ref().and_then(|fault| fault.delay_for_disk(disk_index)) {
+                        Self::record_metadata_slowtail_fault(&object, disk_index);
+                        tokio::time::sleep(delay).await;
+                    }
+                    let result = read_version_via_coalescer(
+                        disk,
+                        org_bucket.as_deref().unwrap_or(&bucket),
+                        &bucket,
+                        &object,
+                        version_id.as_deref().unwrap_or_default(),
+                        &task_opts,
+                        allow_coalescing,
+                    )
+                    .await;
                     let elapsed = response_start.map(|start| start.elapsed());
                     (result, elapsed)
                 };
@@ -1134,8 +1137,10 @@ impl SetDisks {
                 .await;
                 #[cfg(not(feature = "diagnostic-read-version-caller"))]
                 read.await
-            })))
+            })));
+            Some((disk_index, task))
         });
+        let futures = futures.map(|(index, task)| async move { (index, task.await) });
 
         // Non-healing metadata reads (e.g. bucket metadata / incarnation checks
         // during PUT) should not stall for the full 5s drive timeout on a hung
@@ -1154,11 +1159,7 @@ impl SetDisks {
                 })
                 .collect();
 
-            let mut pending: FuturesUnordered<_> = futures
-                .into_iter()
-                .enumerate()
-                .map(|(index, handle)| async move { (index, handle.await) })
-                .collect();
+            let mut pending: FuturesUnordered<_> = futures.collect();
             let mut valid_candidate_index: Option<usize> = None;
             let mut matching_votes = 0usize;
             let mut conflicting = false;
@@ -1258,7 +1259,7 @@ impl SetDisks {
             // Wait for all futures to complete
             let results = join_all(futures).await;
 
-            for (index, join_result) in results.into_iter().enumerate() {
+            for (index, join_result) in results {
                 match join_result {
                     Ok((res, elapsed)) => match res {
                         Ok(file_info) => {
