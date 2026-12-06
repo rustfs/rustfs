@@ -650,8 +650,9 @@ pub(crate) mod ecstore_global {
 
 pub(crate) mod ecstore_runtime {
     pub(crate) use rustfs_ecstore::api::runtime::{
-        InstanceContext, ScannerUsageWatchRequest, boot_time, bootstrap_ctx, bucket_monitor, deployment_id, endpoint_pools,
-        global_lock_client, global_lock_clients, global_tier_config_mgr, region, rustfs_port, setup_is_dist_erasure,
+        InstanceContext, ScannerUsageWatchRequest, boot_time, bootstrap_ctx, bucket_monitor, current_ctx, deployment_id,
+        endpoint_pools, global_lock_client, global_lock_clients, global_tier_config_mgr, region, rustfs_port,
+        setup_is_dist_erasure,
     };
 }
 

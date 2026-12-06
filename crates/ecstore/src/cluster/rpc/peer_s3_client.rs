@@ -284,6 +284,39 @@ fn reduce_pool_write_quorum_errs(per_pool_errs: &[Option<Error>]) -> Option<Erro
     reduce_write_quorum_errs(per_pool_errs, BUCKET_OP_IGNORED_ERRS, pool_write_quorum(per_pool_errs.len()))
 }
 
+fn is_transient_startup_heal_bucket_message(message: &str) -> bool {
+    message.contains("pool metadata is unavailable")
+        || message.contains("errServerNotInitialized")
+        || message.contains("ServerNotInitialized")
+}
+
+pub(crate) fn is_transient_startup_heal_bucket_disk_err(err: &DiskError) -> bool {
+    is_transient_startup_heal_bucket_message(&err.to_string())
+}
+
+pub(crate) fn is_transient_startup_heal_bucket_storage_err(err: &crate::error::StorageError) -> bool {
+    crate::error::is_err_not_initialized(err) || is_transient_startup_heal_bucket_message(&err.to_string())
+}
+
+fn is_transient_startup_heal_bucket_pool_failure(
+    pool_err: &Error,
+    per_pool_errs: &[Option<Error>],
+    all_pools_have_participants: bool,
+    all_errs: &[Option<Error>],
+) -> bool {
+    if is_transient_startup_heal_bucket_disk_err(pool_err) {
+        return true;
+    }
+    // A success/not-ready split can miss write quorum without a majority error
+    // while peers finish booting. Downgrade only when every observed failure
+    // across all pools is transient startup-not-ready and every pool has
+    // participants, so real quorum/I/O failures remain at ERROR.
+    *pool_err == Error::ErasureWriteQuorum
+        && all_pools_have_participants
+        && per_pool_errs.iter().flatten().any(is_transient_startup_heal_bucket_disk_err)
+        && all_errs.iter().flatten().all(is_transient_startup_heal_bucket_disk_err)
+}
+
 fn resolve_heal_bucket_mode(opts: &mut HealOpts, pool_errs: &[Option<Error>]) -> Result<()> {
     if opts.recreate {
         return Ok(());
@@ -479,8 +512,29 @@ impl S3PeerSys {
                 } else {
                     pool_err
                 };
-                tracing::error!("heal_bucket per_pool_errs: {per_pool_errs:?}");
-                tracing::error!("heal_bucket reduce_write_quorum_errs: {pool_err}");
+                let startup_deferred =
+                    is_transient_startup_heal_bucket_pool_failure(&pool_err, &per_pool_errs, all_pools_have_participants, &errs);
+                let pool_err = if startup_deferred && pool_err == Error::ErasureWriteQuorum {
+                    per_pool_errs
+                        .iter()
+                        .flatten()
+                        .find(|err| is_transient_startup_heal_bucket_disk_err(err))
+                        .cloned()
+                        .unwrap_or(pool_err)
+                } else {
+                    pool_err
+                };
+                if startup_deferred {
+                    tracing::warn!(
+                        pool_idx,
+                        error = %pool_err,
+                        "heal_bucket deferred: peer pool metadata is still initializing"
+                    );
+                    tracing::debug!("heal_bucket per_pool_errs: {per_pool_errs:?}");
+                } else {
+                    tracing::error!("heal_bucket per_pool_errs: {per_pool_errs:?}");
+                    tracing::error!("heal_bucket reduce_write_quorum_errs: {pool_err}");
+                }
                 return Err(pool_err);
             }
         }
@@ -3184,5 +3238,131 @@ mod tests {
             .expect_err("malformed BucketInfo entry must fail closed");
         let msg = err.to_string();
         assert!(msg.contains("entry 1"), "error must identify failing index: {msg}");
+    }
+
+    #[test]
+    fn transient_startup_heal_bucket_err_classification_distinguishes_boot_from_real_failures() {
+        for transient in [
+            Error::other("bucket heal refused: pool metadata is unavailable for this instance"),
+            Error::other("bucket heal refused: pool metadata is unavailable"),
+            Error::other("errServerNotInitialized"),
+            Error::other("ServerNotInitialized"),
+        ] {
+            assert!(
+                is_transient_startup_heal_bucket_disk_err(&transient),
+                "expected startup-not-ready classification for {transient:?}"
+            );
+        }
+
+        for transient_storage in [
+            crate::error::StorageError::RemoteNotInitialized,
+            crate::error::StorageError::other("bucket heal refused: pool metadata is unavailable for this instance"),
+            crate::error::StorageError::other("errServerNotInitialized"),
+            crate::error::StorageError::other("ServerNotInitialized"),
+        ] {
+            assert!(
+                is_transient_startup_heal_bucket_storage_err(&transient_storage),
+                "expected startup-not-ready classification for {transient_storage:?}"
+            );
+        }
+
+        for real_failure in [
+            Error::ErasureWriteQuorum,
+            Error::FaultyDisk,
+            Error::DiskNotFound,
+            Error::VolumeNotFound,
+            Error::DiskAccessDenied,
+            Error::other("permission denied"),
+        ] {
+            assert!(
+                !is_transient_startup_heal_bucket_disk_err(&real_failure),
+                "real failure must not be classified as startup-not-ready: {real_failure:?}"
+            );
+        }
+
+        for real_storage in [
+            crate::error::StorageError::ErasureWriteQuorum,
+            crate::error::StorageError::FaultyDisk,
+            crate::error::StorageError::DiskNotFound,
+            crate::error::StorageError::other("permission denied"),
+        ] {
+            assert!(
+                !is_transient_startup_heal_bucket_storage_err(&real_storage),
+                "real storage failure must not be classified as startup-not-ready: {real_storage:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn heal_bucket_downgrades_transient_startup_errors_and_keeps_real_quorum_failures_at_error() {
+        use std::sync::{Arc, Mutex as StdMutex};
+        use tracing::{Event, Level, Subscriber, instrument::WithSubscriber as _};
+        use tracing_subscriber::{Layer, Registry, layer::Context as LayerContext, layer::SubscriberExt};
+
+        struct LevelCaptureLayer(Arc<StdMutex<Vec<Level>>>);
+
+        impl<S: Subscriber> Layer<S> for LevelCaptureLayer {
+            fn on_event(&self, event: &Event<'_>, _ctx: LayerContext<'_, S>) {
+                self.0.lock().expect("capture lock").push(*event.metadata().level());
+            }
+        }
+
+        let startup_err = Error::other("bucket heal refused: pool metadata is unavailable for this instance");
+        let opts = HealOpts {
+            recreate: true,
+            ..Default::default()
+        };
+
+        // 2-ok / 2-initializing split in a 4-peer pool: no ERROR log, returns transient startup error.
+        let split_peer_sys = S3PeerSys {
+            clients: vec![
+                test_peer_with_heal_bucket(&[0], Err(startup_err.clone())),
+                test_peer_with_heal_bucket(&[0], Err(startup_err.clone())),
+                test_peer(&[0]),
+                test_peer(&[0]),
+            ],
+            pools_count: 1,
+        };
+        let split_levels = Arc::new(StdMutex::new(Vec::new()));
+        let split_sub = Registry::default().with(LevelCaptureLayer(Arc::clone(&split_levels)));
+        let split_err = split_peer_sys
+            .heal_bucket("bucket", &opts)
+            .with_subscriber(split_sub)
+            .await
+            .expect_err("split startup peers must still fail heal_bucket for retry");
+        assert!(is_transient_startup_heal_bucket_disk_err(&split_err));
+        let recorded_split = split_levels.lock().expect("capture lock").clone();
+        assert!(
+            !recorded_split.contains(&Level::ERROR),
+            "transient startup heal_bucket refusal must not emit ERROR, got {recorded_split:?}"
+        );
+        assert!(
+            recorded_split.contains(&Level::WARN),
+            "transient startup heal_bucket refusal should emit WARN, got {recorded_split:?}"
+        );
+
+        // Mixed startup-not-ready + real FaultyDisk failure must keep ERROR visibility.
+        let mixed_peer_sys = S3PeerSys {
+            clients: vec![
+                test_peer_with_heal_bucket(&[0], Err(startup_err)),
+                test_peer_with_heal_bucket(&[0], Err(Error::FaultyDisk)),
+                test_peer(&[0]),
+                test_peer(&[0]),
+            ],
+            pools_count: 1,
+        };
+        let mixed_levels = Arc::new(StdMutex::new(Vec::new()));
+        let mixed_sub = Registry::default().with(LevelCaptureLayer(Arc::clone(&mixed_levels)));
+        let mixed_err = mixed_peer_sys
+            .heal_bucket("bucket", &opts)
+            .with_subscriber(mixed_sub)
+            .await
+            .expect_err("mixed real failure must fail heal_bucket");
+        assert_eq!(mixed_err, Error::ErasureWriteQuorum);
+        let recorded_mixed = mixed_levels.lock().expect("capture lock");
+        assert!(
+            recorded_mixed.contains(&Level::ERROR),
+            "real quorum failure must still emit ERROR, got {recorded_mixed:?}"
+        );
     }
 }

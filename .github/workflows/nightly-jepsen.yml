@@ -1,0 +1,125 @@
+# Copyright 2026 RustFS Team
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Runs the rustfs/Jepsen live gate against the exact immutable Debian package
+# produced by Nightly GNU Build. Triggered via workflow_run so Jepsen executes
+# in parallel with rustfs-functional-chain.yml on GitHub-hosted ubuntu-24.04
+# without delaying nightly publication or contending for shared VM runners.
+name: Nightly Jepsen Gate
+
+on:
+  workflow_run:
+    workflows: ["Nightly GNU Build"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      build_run_id:
+        description: 'Successful Nightly GNU Build run ID to resolve the immutable .deb candidate from'
+        required: false
+        default: ''
+      build_run_attempt:
+        description: 'Exact Nightly GNU Build attempt (default: 1)'
+        required: false
+        default: '1'
+      candidate_url:
+        description: 'Optional direct HTTPS URL of a Linux RustFS candidate binary or .deb (overrides build_run_id)'
+        required: false
+        default: ''
+      candidate_sha256:
+        description: 'Lowercase 64-char SHA-256 of candidate_url (required when candidate_url is set)'
+        required: false
+        default: ''
+      candidate_kind:
+        description: 'Artifact format when candidate_url is set'
+        type: choice
+        default: deb
+        options: [deb, binary]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: nightly-jepsen-${{ github.event_name }}
+  cancel-in-progress: false
+
+jobs:
+  resolve-candidate:
+    if: >-
+      github.repository == 'rustfs/rustfs' && (
+        github.event_name == 'workflow_dispatch' ||
+        (github.event.workflow_run.event == 'schedule' &&
+         github.event.workflow_run.conclusion == 'success')
+      )
+    name: Resolve nightly candidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      candidate_url: ${{ steps.resolve.outputs.candidate_url }}
+      candidate_sha256: ${{ steps.resolve.outputs.candidate_sha256 }}
+      candidate_kind: ${{ steps.resolve.outputs.candidate_kind }}
+      source_sha: ${{ steps.resolve.outputs.source_sha }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+
+      - name: Resolve pinned candidate URL and SHA-256
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_BUILD_RUN_ID: ${{ inputs.build_run_id }}
+          INPUT_BUILD_RUN_ATTEMPT: ${{ inputs.build_run_attempt }}
+          INPUT_CANDIDATE_URL: ${{ inputs.candidate_url }}
+          INPUT_CANDIDATE_SHA256: ${{ inputs.candidate_sha256 }}
+          INPUT_CANDIDATE_KIND: ${{ inputs.candidate_kind }}
+        run: python3 -B scripts/resolve_nightly_jepsen_candidate.py
+
+  jepsen-expansion-gate:
+    name: Jepsen expansion gate
+    needs: resolve-candidate
+    if: >-
+      needs.resolve-candidate.outputs.candidate_url != '' &&
+      needs.resolve-candidate.outputs.candidate_sha256 != ''
+    uses: rustfs/Jepsen/.github/workflows/expansion-gate.yml@f6d4fcb3a8e92b719b38d0f154b198e96fe48293
+    with:
+      jepsen_ref: f6d4fcb3a8e92b719b38d0f154b198e96fe48293
+      candidate_url: ${{ needs.resolve-candidate.outputs.candidate_url }}
+      candidate_sha256: ${{ needs.resolve-candidate.outputs.candidate_sha256 }}
+      candidate_kind: ${{ needs.resolve-candidate.outputs.candidate_kind }}
+
+  alert-on-failure:
+    name: Alert on scheduled Jepsen failure
+    needs: [resolve-candidate, jepsen-expansion-gate]
+    if: >-
+      github.repository == 'rustfs/rustfs' && always() &&
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.event == 'schedule' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+      - name: Open or update failure-tracking issue
+        uses: ./.github/actions/schedule-failure-issue
+        with:
+          github-token: ${{ secrets.BACKLOG_ISSUE_TOKEN }}

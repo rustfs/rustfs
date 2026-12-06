@@ -545,11 +545,22 @@ fn scanner_startup_delay_policy(
     )
 }
 
+#[cfg(test)]
 async fn wait_for_scanner_runtime_wake(
     ctx: &CancellationToken,
     deadline: Instant,
     runtime_generation: u64,
     maintenance_generation: u64,
+) -> ScannerCycleWakeReason {
+    wait_for_scanner_runtime_wake_with_topology(ctx, deadline, runtime_generation, maintenance_generation, None).await
+}
+
+async fn wait_for_scanner_runtime_wake_with_topology(
+    ctx: &CancellationToken,
+    deadline: Instant,
+    runtime_generation: u64,
+    maintenance_generation: u64,
+    mut topology_watch: Option<(u64, tokio::sync::watch::Receiver<u64>)>,
 ) -> ScannerCycleWakeReason {
     let timer = tokio::time::sleep_until(deadline);
     tokio::pin!(timer);
@@ -563,10 +574,26 @@ async fn wait_for_scanner_runtime_wake(
         if scanner_maintenance_generation() != maintenance_generation {
             return ScannerCycleWakeReason::MaintenanceConfig;
         }
+        if let Some((expected_generation, rx)) = topology_watch.as_ref()
+            && *rx.borrow() > *expected_generation
+        {
+            return ScannerCycleWakeReason::Timer;
+        }
+        let topology_changed = async {
+            match topology_watch.as_mut() {
+                Some((expected_generation, rx)) => {
+                    if rx.wait_for(|&generation| generation > *expected_generation).await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::select! {
             biased;
             _ = ctx.cancelled() => return ScannerCycleWakeReason::Cancelled,
             _ = &mut timer => return ScannerCycleWakeReason::Timer,
+            _ = topology_changed => return ScannerCycleWakeReason::Timer,
             _ = SCANNER_CYCLE_RECOVERY_WAKE.notified() => return ScannerCycleWakeReason::Recovery,
             _ = scanner_runtime_config_changed() => {},
             _ = scanner_maintenance_changed() => {},
@@ -574,13 +601,39 @@ async fn wait_for_scanner_runtime_wake(
     }
 }
 
+#[cfg(test)]
 async fn wait_for_scanner_startup<F, J>(
     startup: ScannerStartupToken,
     ctx: &CancellationToken,
     inspection: F,
     replication_active: bool,
     maintenance_generation: u64,
+    sample_delay: J,
+) -> bool
+where
+    F: Future<Output = (bool, bool)>,
+    J: FnMut(Duration) -> Duration,
+{
+    wait_for_scanner_startup_with_topology(
+        startup,
+        ctx,
+        inspection,
+        replication_active,
+        maintenance_generation,
+        sample_delay,
+        None,
+    )
+    .await
+}
+
+async fn wait_for_scanner_startup_with_topology<F, J>(
+    startup: ScannerStartupToken,
+    ctx: &CancellationToken,
+    inspection: F,
+    replication_active: bool,
+    maintenance_generation: u64,
     mut sample_delay: J,
+    topology_watch: Option<(u64, tokio::sync::watch::Receiver<u64>)>,
 ) -> bool
 where
     F: Future<Output = (bool, bool)>,
@@ -591,6 +644,11 @@ where
         return false;
     }
     if scanner_maintenance_generation() != maintenance_generation {
+        return true;
+    }
+    if let Some((expected_generation, rx)) = topology_watch.as_ref()
+        && *rx.borrow() > *expected_generation
+    {
         return true;
     }
     global_metrics().startup().record_usage_inspection(startup);
@@ -636,7 +694,14 @@ where
         global_metrics().startup().record_wait(startup, deadline);
     }
     loop {
-        let wake = wait_for_scanner_runtime_wake(ctx, deadline, runtime_generation, maintenance_generation).await;
+        let wake = wait_for_scanner_runtime_wake_with_topology(
+            ctx,
+            deadline,
+            runtime_generation,
+            maintenance_generation,
+            topology_watch.clone(),
+        )
+        .await;
         if wake != ScannerCycleWakeReason::RuntimeConfig {
             return wake != ScannerCycleWakeReason::Cancelled;
         }
@@ -1166,8 +1231,8 @@ pub async fn init_scanner_with_recovery(
             init_data_scanner_task_with_store_provider(
                 ctx,
                 move || {
+                    let generation = dynamic_store.topology_generation();
                     let current = dynamic_store.current();
-                    let generation = current.topology_generation();
                     (current, generation)
                 },
                 runtime_guard,
@@ -1258,17 +1323,20 @@ where
     let ctx_clone = ctx;
     tokio::spawn(async move {
         let _runtime_guard = runtime_guard;
-        let initial_usage_state = {
-            let (startup_probe_store, _) = store_provider();
-            async move { initial_scanner_startup_usage_state(&startup_probe_store, replication_active).await }
-        };
-        if !wait_for_scanner_startup(
+        let (startup_probe_store, startup_topology_generation) = store_provider();
+        let startup_topology_watch = startup_probe_store
+            .scanner_topology_generation_watcher()
+            .map(|rx| (startup_topology_generation, rx));
+        let initial_usage_state =
+            async move { initial_scanner_startup_usage_state(&startup_probe_store, replication_active).await };
+        if !wait_for_scanner_startup_with_topology(
             startup,
             &ctx_clone,
             initial_usage_state,
             replication_active,
             startup_maintenance_generation.unwrap_or_else(scanner_maintenance_generation),
             randomized_cycle_delay_for,
+            startup_topology_watch,
         )
         .await
         {
@@ -1289,17 +1357,42 @@ where
                 last_topology_generation = topology_generation;
                 service_continuation = None;
             }
+            let topology_watch = cycle_store
+                .scanner_topology_generation_watcher()
+                .map(|rx| (topology_generation, rx));
             let runtime_generation = scanner_runtime_config_generation();
             let maintenance_generation = scanner_maintenance_generation();
-            let run_result = run_data_scanner_with_maintenance_state(
+            let run_result = run_data_scanner_with_maintenance_state_for_generation(
                 ctx_clone.clone(),
                 cycle_store,
                 startup_features,
                 startup_maintenance_generation,
                 startup,
                 &mut service_continuation,
+                Some(topology_generation),
             )
             .await;
+            let (_, post_run_topology_generation) = store_provider();
+            if post_run_topology_generation != topology_generation {
+                last_topology_generation = post_run_topology_generation;
+                service_continuation = None;
+                transient_backoff.record_retryable_cycle(false);
+                recovery_retry_count = 0;
+                if let Err(e) = &run_result {
+                    debug!(
+                        target: "rustfs::scanner",
+                        event = EVENT_SCANNER_CYCLE_STATE,
+                        component = LOG_COMPONENT_SCANNER,
+                        subsystem = LOG_SUBSYSTEM_RUNTIME,
+                        previous_generation = topology_generation,
+                        new_generation = post_run_topology_generation,
+                        state = "superseded_by_topology_reload",
+                        error = %e,
+                        "Scanner iteration ended during topology hot-reload; rebinding immediately"
+                    );
+                }
+                continue;
+            }
             if let Err(e) = &run_result {
                 error!(
                     target: "rustfs::scanner",
@@ -1328,8 +1421,20 @@ where
                 && matches!(recovery_status.state.as_str(), "blocked" | "recovery-required" | "cleanup-pending")
             {
                 transient_backoff.record_retryable_cycle(false);
+                let mut blocked_topology_watch = topology_watch;
+                let topology_changed = async {
+                    match blocked_topology_watch.as_mut() {
+                        Some((expected_generation, rx)) => {
+                            if rx.wait_for(|&generation| generation > *expected_generation).await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                };
                 tokio::select! {
                     _ = ctx_clone.cancelled() => break,
+                    _ = topology_changed => {},
                     _ = SCANNER_CYCLE_RECOVERY_WAKE.notified() => {},
                     _ = tokio::time::sleep(SCANNER_CYCLE_RECOVERY_BLOCKED_PROBE_INTERVAL) => {},
                 }
@@ -1348,8 +1453,14 @@ where
                 transient_backoff.record_retryable_cycle(false);
                 randomized_cycle_delay()
             };
-            if wait_for_scanner_runtime_wake(&ctx_clone, Instant::now() + retry_delay, runtime_generation, maintenance_generation)
-                .await
+            if wait_for_scanner_runtime_wake_with_topology(
+                &ctx_clone,
+                Instant::now() + retry_delay,
+                runtime_generation,
+                maintenance_generation,
+                topology_watch,
+            )
+            .await
                 == ScannerCycleWakeReason::Cancelled
             {
                 break;
@@ -3251,17 +3362,80 @@ async fn finish_scanner_pause_backlog_cycle<S>(
     notify_scanner_runtime_observed_for_test(storeapi, observation);
 }
 
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 async fn run_data_scanner_with_maintenance_state<S>(
     ctx: CancellationToken,
     storeapi: Arc<S>,
-    mut maintenance_features: ScannerMaintenanceFeatures,
-    mut maintenance_generation_seen: Option<u64>,
+    maintenance_features: ScannerMaintenanceFeatures,
+    maintenance_generation_seen: Option<u64>,
     startup: ScannerStartupToken,
     continuation: &mut Option<ScannerServiceContinuation>,
 ) -> Result<(), ScannerError>
 where
     S: ScannerStorage,
 {
+    run_data_scanner_with_maintenance_state_for_generation(
+        ctx,
+        storeapi,
+        maintenance_features,
+        maintenance_generation_seen,
+        startup,
+        continuation,
+        None,
+    )
+    .await
+}
+
+async fn run_data_scanner_with_maintenance_state_for_generation<S>(
+    ctx: CancellationToken,
+    storeapi: Arc<S>,
+    mut maintenance_features: ScannerMaintenanceFeatures,
+    mut maintenance_generation_seen: Option<u64>,
+    startup: ScannerStartupToken,
+    continuation: &mut Option<ScannerServiceContinuation>,
+    expected_topology_generation: Option<u64>,
+) -> Result<(), ScannerError>
+where
+    S: ScannerStorage,
+{
+    if storeapi.scanner_topology_retired() {
+        return Ok(());
+    }
+    let (ctx, _topology_watch_guard) = match (expected_topology_generation, storeapi.scanner_topology_generation_watcher()) {
+        (Some(expected_generation), Some(mut watcher)) => {
+            if *watcher.borrow() > expected_generation || storeapi.scanner_topology_retired() {
+                return Ok(());
+            }
+            let generation_ctx = ctx.child_token();
+            let cancel = generation_ctx.clone();
+            let handle = tokio::spawn(async move {
+                if watcher.wait_for(|&generation| generation > expected_generation).await.is_ok() {
+                    let observed_generation = *watcher.borrow();
+                    info!(
+                        target: "rustfs::scanner",
+                        event = EVENT_SCANNER_CYCLE_STATE,
+                        component = LOG_COMPONENT_SCANNER,
+                        subsystem = LOG_SUBSYSTEM_RUNTIME,
+                        previous_generation = expected_generation,
+                        new_generation = observed_generation,
+                        state = "topology_reloaded",
+                        "Scanner detected live topology hot-reload; releasing stale store generation"
+                    );
+                    cancel.cancel();
+                }
+            });
+            (generation_ctx, Some(AbortOnDrop(handle)))
+        }
+        _ => (ctx, None),
+    };
+
     let previous = continuation.take();
     reset_scanner_cycle_schedule();
     // Normal scanner entry is an attempt, not evidence of leadership, coverage, or publication.
@@ -3339,6 +3513,10 @@ where
             return Ok(());
         }
     };
+    if ctx.is_cancelled() {
+        global_metrics().set_cycle(None).await;
+        return Ok(());
+    }
     let pause_backlog_now = scanner_pause_backlog_now();
     let mut pause_backlog = match ScannerPauseBacklogController::claim(storeapi.clone(), pause_backlog_now).await {
         Ok(controller) => controller,

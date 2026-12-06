@@ -119,6 +119,13 @@ impl ProofVerificationContext {
         }
     }
 
+    /// Whether replacing `self` with `candidate` switches between native local
+    /// and RPC-only proof authority kinds (e.g., `Erasure`/`ErasureSD` <-> `DistErasure`
+    /// during a committed live topology hot-reload).
+    pub(crate) fn is_authority_kind_transition(&self, candidate: &Self) -> bool {
+        matches!((self, candidate), (Self::Local(_), Self::RpcOnly) | (Self::RpcOnly, Self::Local(_)))
+    }
+
     /// Atomically replace the active local endpoint set on a committed live
     /// topology hot-reload so removed pools' endpoints are pruned cleanly.
     pub(crate) fn replace_topology(&self, candidate: &Self) -> Result<()> {
@@ -127,6 +134,9 @@ impl ProofVerificationContext {
             (Self::Local(existing), Self::Local(next)) => {
                 if !Arc::ptr_eq(existing, next) {
                     let endpoints = next.endpoints.read().clone();
+                    if endpoints.is_empty() || endpoints.iter().any(|ep| !ep.is_local) {
+                        return Err(DiskError::InconsistentDisk);
+                    }
                     *existing.endpoints.write() = endpoints;
                 }
                 Ok(())

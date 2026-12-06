@@ -150,6 +150,8 @@ pub struct CandidateDiskProbe {
     pub free_bytes: u64,
     pub free_inodes: u64,
     pub fs_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_disk_drives_per_set: Option<usize>,
     pub error: Option<String>,
 }
 
@@ -202,6 +204,11 @@ impl DynamicECStoreHandle {
             return live;
         }
         self.cell.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// Return the current topology hot-reload generation for this instance.
+    pub fn topology_generation(&self) -> u64 {
+        self.ctx.topology_generation()
     }
 
     fn require_live(&self) -> Result<Arc<ECStore>> {
@@ -563,7 +570,6 @@ pub fn summarize_endpoint_pools(endpoints: &EndpointServerPools, pool_meta: Opti
             .enumerate()
             .map(|(idx, pool)| {
                 sc.parity_for_pool(crate::config::storageclass::STANDARD, idx, pool.drives_per_set)
-                    .filter(|&p| p > 0)
                     .unwrap_or_else(|| crate::store::init_format::ec_drives_no_config(pool.drives_per_set).unwrap_or(0))
             })
             .collect()
@@ -584,10 +590,39 @@ pub fn summarize_endpoint_pools(endpoints: &EndpointServerPools, pool_meta: Opti
         .collect()
 }
 
+/// Returns true when a single-node local pool 0 (e.g. `/data/rustfs1` or
+/// `/data/rustfs{1...4}`) is being canonically promoted to a single-host URL or
+/// ellipsis pool 0 (e.g. `http://node1:9000/data/rustfs{1...4}`) with identical
+/// local file paths, set count, and stripe width in exact order.
+pub fn is_single_pool_local_promotion(current: &EndpointServerPools, target: &EndpointServerPools) -> bool {
+    if current.as_ref().len() != 1 {
+        return false;
+    }
+    let Some(cur_p0) = current.as_ref().first() else {
+        return false;
+    };
+    let Some(tgt_p0) = target.as_ref().first() else {
+        return false;
+    };
+    if cur_p0.cmd_line == tgt_p0.cmd_line {
+        return false;
+    }
+    if cur_p0.set_count != tgt_p0.set_count || cur_p0.drives_per_set != tgt_p0.drives_per_set {
+        return false;
+    }
+    if cur_p0.endpoints.as_ref().iter().any(|ep| !ep.is_local) || tgt_p0.endpoints.as_ref().iter().any(|ep| !ep.is_local) {
+        return false;
+    }
+    let cur_paths: Vec<String> = cur_p0.endpoints.as_ref().iter().map(|ep| ep.get_file_path()).collect();
+    let tgt_paths: Vec<String> = tgt_p0.endpoints.as_ref().iter().map(|ep| ep.get_file_path()).collect();
+    !cur_paths.is_empty() && cur_paths == tgt_paths
+}
+
 /// Analyze and validate the transition from `current` active topology to `target` candidate topology.
 ///
 /// Enforces distributed storage safety invariants:
 /// - Target topology must be non-empty and satisfy storage class / erasure parity rules.
+/// - All pools must share identical actual stripe width `W` and effective EC parity `M`.
 /// - No duplicate endpoints across pools, no mixed schemes or endpoint types.
 /// - An expansion must preserve all existing pools intact and add at least one new pool.
 /// - A decommission removal must remove only pools with `decommission.complete == true`,
@@ -609,25 +644,65 @@ pub fn analyze_topology_transition(
         errors.push("target configuration contains no storage pools".to_string());
     }
 
-    if let Err(err) = ECStore::validate_storage_class_with_kvs(target, None) {
-        errors.push(format!("storage class / erasure stripe validation failed: {err}"));
+    let current_sc = if !current.as_ref().is_empty() {
+        ECStore::validate_storage_class_with_kvs(current, None).ok()
+    } else {
+        None
+    };
+
+    match ECStore::validate_storage_class_with_kvs(target, None) {
+        Ok(target_sc) => {
+            if let (Some(cur_p0), Some(cur_sc)) = (current.as_ref().first(), current_sc.as_ref()) {
+                let active_width = cur_p0.drives_per_set;
+                let active_std = cur_sc
+                    .parity_for_pool(crate::config::storageclass::STANDARD, 0, active_width)
+                    .unwrap_or_else(|| crate::config::storageclass::default_parity_count(active_width));
+                let active_rrs = cur_sc
+                    .parity_for_pool(crate::config::storageclass::RRS, 0, active_width)
+                    .unwrap_or(if active_width == 1 {
+                        0
+                    } else {
+                        crate::config::storageclass::DEFAULT_RRS_PARITY
+                    });
+                for (pool_idx, pool) in target.as_ref().iter().enumerate() {
+                    if pool.drives_per_set != active_width {
+                        errors.push(format!(
+                            "erasure stripe width mismatch: target pool {pool_idx} (`{}`) has {} drive(s)/set, expected {} matching active pool 0 (`{}`)",
+                            pool.cmd_line, pool.drives_per_set, active_width, cur_p0.cmd_line
+                        ));
+                    }
+                    let tgt_std = target_sc
+                        .parity_for_pool(crate::config::storageclass::STANDARD, pool_idx, pool.drives_per_set)
+                        .unwrap_or_else(|| crate::config::storageclass::default_parity_count(pool.drives_per_set));
+                    if tgt_std != active_std {
+                        errors.push(format!(
+                            "storage class parity mismatch: target pool {pool_idx} (`{}`) resolves STANDARD EC:{tgt_std}, expected EC:{active_std} matching active cluster",
+                            pool.cmd_line
+                        ));
+                    }
+                    let tgt_rrs = target_sc
+                        .parity_for_pool(crate::config::storageclass::RRS, pool_idx, pool.drives_per_set)
+                        .unwrap_or(if pool.drives_per_set == 1 {
+                            0
+                        } else {
+                            crate::config::storageclass::DEFAULT_RRS_PARITY
+                        });
+                    if tgt_rrs != active_rrs {
+                        errors.push(format!(
+                            "storage class parity mismatch: target pool {pool_idx} (`{}`) resolves RRS EC:{tgt_rrs}, expected EC:{active_rrs} matching active cluster",
+                            pool.cmd_line
+                        ));
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            errors.push(format!("storage class / erasure stripe validation failed: {err}"));
+        }
     }
 
-    if !current.as_ref().is_empty() && !target.as_ref().is_empty() {
-        let current_has_remote = current
-            .as_ref()
-            .iter()
-            .any(|p| p.endpoints.as_ref().iter().any(|ep| !ep.is_local));
-        let target_has_remote = target
-            .as_ref()
-            .iter()
-            .any(|p| p.endpoints.as_ref().iter().any(|ep| !ep.is_local));
-        if current_has_remote != target_has_remote {
-            errors.push(
-                "cannot transition between single-node local topology and distributed multi-node RPC topology via live hot-reload; restart the cluster to change deployment mode"
-                    .to_string(),
-            );
-        }
+    if let Err(err) = preflight_startup_rpc_secret(target) {
+        errors.push(format!("internode RPC secret preflight failed: {err}"));
     }
 
     // Check cross-pool endpoint collisions, scheme uniformity, and stripe sanity.
@@ -635,15 +710,13 @@ pub fn analyze_topology_transition(
     let mut global_scheme: Option<String> = None;
     let mut global_type = None;
     for (pool_idx, pool) in target.as_ref().iter().enumerate() {
-        if pool.set_count == 0 || pool.drives_per_set == 0 {
+        if pool.set_count == 0
+            || pool.drives_per_set == 0
+            || pool.drives_per_set > crate::layout::disks_layout::MAX_ERASURE_SET_DRIVE_COUNT
+        {
             errors.push(format!(
                 "pool {pool_idx} (`{}`) has invalid erasure geometry: sets={}, drives_per_set={}",
                 pool.cmd_line, pool.set_count, pool.drives_per_set
-            ));
-        } else if !target.legacy() && pool.drives_per_set < 4 {
-            errors.push(format!(
-                "pool {pool_idx} (`{}`) has {} drive(s) per erasure set; minimum for erasure coding is 4",
-                pool.cmd_line, pool.drives_per_set
             ));
         }
         if pool.endpoints.as_ref().len() != pool.set_count.saturating_mul(pool.drives_per_set) {
@@ -681,6 +754,7 @@ pub fn analyze_topology_transition(
         }
     }
 
+    let promoted_pool0 = is_single_pool_local_promotion(current, target);
     let current_by_cmd: HashMap<&str, &PoolGeometrySummary> = current_pools.iter().map(|p| (p.cmd_line.as_str(), p)).collect();
     let target_by_cmd: HashMap<&str, &PoolGeometrySummary> = target_pools.iter().map(|p| (p.cmd_line.as_str(), p)).collect();
 
@@ -688,16 +762,16 @@ pub fn analyze_topology_transition(
     let mut removed_pools = Vec::new();
     let mut retained_pools = Vec::new();
 
-    for pool in &target_pools {
-        if current_by_cmd.contains_key(pool.cmd_line.as_str()) {
+    for (idx, pool) in target_pools.iter().enumerate() {
+        if current_by_cmd.contains_key(pool.cmd_line.as_str()) || (promoted_pool0 && idx == 0) {
             retained_pools.push(pool.clone());
         } else {
             added_pools.push(pool.clone());
         }
     }
 
-    for pool in &current_pools {
-        if !target_by_cmd.contains_key(pool.cmd_line.as_str()) {
+    for (idx, pool) in current_pools.iter().enumerate() {
+        if !target_by_cmd.contains_key(pool.cmd_line.as_str()) && !(promoted_pool0 && idx == 0) {
             removed_pools.push(pool.clone());
         }
     }
@@ -713,10 +787,27 @@ pub fn analyze_topology_transition(
                 .map(move |ep| (ep.to_string(), pool.cmd_line.as_str()))
         })
         .collect();
+    let current_local_paths: HashMap<String, &str> = current
+        .as_ref()
+        .iter()
+        .flat_map(|pool| {
+            pool.endpoints
+                .as_ref()
+                .iter()
+                .filter(|ep| ep.is_local)
+                .map(move |ep| (ep.get_file_path(), pool.cmd_line.as_str()))
+        })
+        .collect();
     for added in &added_pools {
         if let Some(target_pool) = target.as_ref().get(added.pool_index) {
             for ep in target_pool.endpoints.as_ref() {
-                if let Some(old_cmd) = current_endpoints.get(&ep.to_string()) {
+                if let Some(old_cmd) = current_endpoints.get(&ep.to_string()).or_else(|| {
+                    if ep.is_local {
+                        current_local_paths.get(&ep.get_file_path())
+                    } else {
+                        None
+                    }
+                }) {
                     errors.push(format!(
                         "endpoint `{ep}` already belongs to active pool `{old_cmd}`; in-place modification of an existing pool is forbidden — add a new pool instead"
                     ));
@@ -797,6 +888,9 @@ pub fn analyze_topology_transition(
     // Expansion-specific invariants: existing pools must remain in their original order prefix.
     if kind == TopologyTransitionKind::Expand {
         for (idx, current_pool) in current_pools.iter().enumerate() {
+            if promoted_pool0 && idx == 0 {
+                continue;
+            }
             if target_pools
                 .get(idx)
                 .is_none_or(|target_pool| target_pool.cmd_line != current_pool.cmd_line)
@@ -927,6 +1021,7 @@ fn probe_local_unregistered_disk_sync(
                 free_bytes: 0,
                 free_inodes: 0,
                 fs_type: String::new(),
+                on_disk_drives_per_set: None,
                 error: Some(format!("local drive path `{file_path}` unavailable: {err}")),
             };
         }
@@ -944,6 +1039,7 @@ fn probe_local_unregistered_disk_sync(
             free_bytes: 0,
             free_inodes: 0,
             fs_type: String::new(),
+            on_disk_drives_per_set: None,
             error: Some(format!("local drive path `{file_path}` is not a directory")),
         };
     }
@@ -954,11 +1050,12 @@ fn probe_local_unregistered_disk_sync(
     };
 
     let fmt_path = root.join(RUSTFS_META_BUCKET).join(FORMAT_CONFIG_FILE);
-    let (format_state, dep_id, fmt_err) = match std::fs::read(&fmt_path) {
+    let (format_state, dep_id, on_disk_w, fmt_err) = match std::fs::read(&fmt_path) {
         Ok(raw) => classify_probed_format(&raw, cluster_id, expected_sets, expected_drives_per_set),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (CandidateDiskFormatState::Unformatted, None, None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (CandidateDiskFormatState::Unformatted, None, None, None),
         Err(err) => (
             CandidateDiskFormatState::Offline,
+            None,
             None,
             Some(format!("failed to read disk format: {err}")),
         ),
@@ -976,6 +1073,7 @@ fn probe_local_unregistered_disk_sync(
         free_bytes,
         free_inodes,
         fs_type,
+        on_disk_drives_per_set: on_disk_w,
         error: fmt_err.or(info_err),
     }
 }
@@ -985,37 +1083,71 @@ fn classify_probed_format(
     cluster_id: uuid::Uuid,
     expected_sets: usize,
     expected_drives_per_set: usize,
-) -> (CandidateDiskFormatState, Option<String>, Option<String>) {
+) -> (CandidateDiskFormatState, Option<String>, Option<usize>, Option<String>) {
     match serde_json::from_slice::<FormatV3>(raw) {
         Ok(fmt) => {
+            let observed_w = fmt.erasure.sets.first().map(Vec::len);
             if fmt.id != cluster_id {
                 (
                     CandidateDiskFormatState::ForeignCluster,
                     Some(fmt.id.to_string()),
+                    observed_w,
                     Some(format!(
                         "disk belongs to foreign cluster deployment ID {} (expected {})",
                         fmt.id, cluster_id
                     )),
                 )
-            } else if fmt.erasure.sets.len() != expected_sets
-                || fmt.erasure.sets.first().map_or(0, Vec::len) != expected_drives_per_set
-            {
+            } else if fmt.erasure.sets.len() != expected_sets || observed_w.unwrap_or(0) != expected_drives_per_set {
                 (
                     CandidateDiskFormatState::TopologyMismatch,
                     Some(fmt.id.to_string()),
+                    observed_w,
                     Some(format!(
                         "disk format geometry ({}x{}) does not match target pool ({}x{})",
                         fmt.erasure.sets.len(),
-                        fmt.erasure.sets.first().map_or(0, Vec::len),
+                        observed_w.unwrap_or(0),
                         expected_sets,
                         expected_drives_per_set
                     )),
                 )
             } else {
-                (CandidateDiskFormatState::MatchingCluster, Some(fmt.id.to_string()), None)
+                (CandidateDiskFormatState::MatchingCluster, Some(fmt.id.to_string()), observed_w, None)
             }
         }
-        Err(err) => (CandidateDiskFormatState::Corrupt, None, Some(format!("corrupted format.json: {err}"))),
+        Err(err) => (
+            CandidateDiskFormatState::Corrupt,
+            None,
+            None,
+            Some(format!("corrupted format.json: {err}")),
+        ),
+    }
+}
+
+fn classify_added_pool_disk_probe_error(
+    pool_idx: usize,
+    cmd_line: &str,
+    online_count: usize,
+    total_in_pool: usize,
+    unformatted_count: usize,
+    matching_count: usize,
+    pool_initializing: bool,
+) -> Option<String> {
+    if online_count < total_in_pool {
+        Some(format!(
+            "new pool {pool_idx} (`{cmd_line}`) has only {online_count}/{total_in_pool} reachable drives; all drives must be online before expansion"
+        ))
+    } else if unformatted_count > 0 && matching_count > 0 {
+        if pool_initializing {
+            Some(format!(
+                "new pool {pool_idx} (`{cmd_line}`) is still initializing local disk formats ({matching_count}/{total_in_pool} formatted); wait for standby format completion and retry preflight"
+            ))
+        } else {
+            Some(format!(
+                "new pool {pool_idx} (`{cmd_line}`) mixes {unformatted_count} unformatted drives with {matching_count} formatted drives"
+            ))
+        }
+    } else {
+        None
     }
 }
 
@@ -1102,6 +1234,11 @@ impl ECStore {
         self.ctx.topology_generation()
     }
 
+    /// Subscribe to monotonic topology hot-reload generation updates for this store instance.
+    pub fn subscribe_topology_generation(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.ctx.subscribe_topology_generation()
+    }
+
     /// Advance this instance's topology generation monotonically to at least
     /// `min_generation` (used when a newly joined standby peer converges onto an
     /// active cluster's reload generation).
@@ -1174,6 +1311,21 @@ impl ECStore {
         self: &Arc<Self>,
         target: &EndpointServerPools,
         diff: &TopologyDiff,
+    ) -> CandidateDiskProbeReport {
+        self.probe_candidate_pool_disks_with_initializing_hosts(target, diff, &HashSet::new())
+            .await
+    }
+
+    /// Probe candidate disks and erasure formats while accounting for joining peers
+    /// whose standby format initialization (`startup_formats_ready`) has not yet
+    /// completed, so a mid-write snapshot of freshly created `format.json` files is
+    /// reported as a retryable standby-init error instead of a permanent mixed-format
+    /// layout failure.
+    pub async fn probe_candidate_pool_disks_with_initializing_hosts(
+        self: &Arc<Self>,
+        target: &EndpointServerPools,
+        diff: &TopologyDiff,
+        initializing_hosts: &HashSet<String>,
     ) -> CandidateDiskProbeReport {
         let mut errors = Vec::new();
         let mut warnings = Vec::new();
@@ -1261,16 +1413,17 @@ impl ECStore {
                                 Ok(info) => (info.total, info.free, info.free_inodes, info.fs_type, None),
                                 Err(err) => (0, 0, 0, String::new(), Some(err.to_string())),
                             };
-                            let (format_state, dep_id, fmt_err) =
+                            let (format_state, dep_id, on_disk_w, fmt_err) =
                                 match disk.read_all(RUSTFS_META_BUCKET, FORMAT_CONFIG_FILE).await {
                                     Ok(raw) => {
                                         classify_probed_format(raw.as_ref(), cluster_id, expected_sets, expected_drives_per_set)
                                     }
                                     Err(DiskError::VolumeNotFound | DiskError::FileNotFound | DiskError::UnformattedDisk) => {
-                                        (CandidateDiskFormatState::Unformatted, None, None)
+                                        (CandidateDiskFormatState::Unformatted, None, None, None)
                                     }
                                     Err(err) => (
                                         CandidateDiskFormatState::Offline,
+                                        None,
                                         None,
                                         Some(format!("failed to read disk format: {err}")),
                                     ),
@@ -1287,6 +1440,7 @@ impl ECStore {
                                 free_bytes,
                                 free_inodes,
                                 fs_type,
+                                on_disk_drives_per_set: on_disk_w,
                                 error: fmt_err.or(info_err),
                             };
                         }
@@ -1318,6 +1472,7 @@ impl ECStore {
                                 free_bytes: 0,
                                 free_inodes: 0,
                                 fs_type: String::new(),
+                                on_disk_drives_per_set: None,
                                 error: Some(format!("local disk probe worker panicked: {err}")),
                             },
                         };
@@ -1340,6 +1495,7 @@ impl ECStore {
                                     free_bytes: 0,
                                     free_inodes: 0,
                                     fs_type: String::new(),
+                                    on_disk_drives_per_set: None,
                                     error: Some(err.to_string()),
                                 };
                             }
@@ -1351,13 +1507,17 @@ impl ECStore {
                             Err(err) => (0, 0, 0, String::new(), Some(err.to_string())),
                         };
 
-                        let (format_state, dep_id, fmt_err) = match disk.read_all(RUSTFS_META_BUCKET, FORMAT_CONFIG_FILE).await {
+                        let (format_state, dep_id, on_disk_w, fmt_err) = match disk
+                            .read_all(RUSTFS_META_BUCKET, FORMAT_CONFIG_FILE)
+                            .await
+                        {
                             Ok(raw) => classify_probed_format(raw.as_ref(), cluster_id, expected_sets, expected_drives_per_set),
                             Err(DiskError::VolumeNotFound | DiskError::FileNotFound | DiskError::UnformattedDisk) => {
-                                (CandidateDiskFormatState::Unformatted, None, None)
+                                (CandidateDiskFormatState::Unformatted, None, None, None)
                             }
                             Err(err) => (
                                 CandidateDiskFormatState::Offline,
+                                None,
                                 None,
                                 Some(format!("failed to read disk format: {err}")),
                             ),
@@ -1378,6 +1538,7 @@ impl ECStore {
                             free_bytes,
                             free_inodes,
                             fs_type,
+                            on_disk_drives_per_set: on_disk_w,
                             error: fmt_err.or(info_err),
                         }
                     })
@@ -1457,17 +1618,24 @@ impl ECStore {
             let total_in_pool = pool_probes.len();
             if is_added {
                 // New pool requires ALL endpoints reachable and consistent (either all fresh unformatted
-                // or already formatted with THIS cluster's deployment ID in quorum).
-                if online_count < total_in_pool {
-                    errors.push(format!(
-                        "new pool {pool_idx} (`{}`) has only {online_count}/{total_in_pool} reachable drives; all drives must be online before expansion",
-                        pool_eps.cmd_line
-                    ));
-                } else if unformatted_count > 0 && matching_count > 0 {
-                    errors.push(format!(
-                        "new pool {pool_idx} (`{}`) mixes {unformatted_count} unformatted drives with {matching_count} formatted drives",
-                        pool_eps.cmd_line
-                    ));
+                // or already formatted with THIS cluster's deployment ID in quorum). If any peer in this
+                // added pool has not yet finished standby format initialization, a mid-write snapshot of
+                // `Unformatted` + `MatchingCluster` drives is transient and must stay retryable.
+                let pool_initializing = pool_eps
+                    .endpoints
+                    .as_ref()
+                    .iter()
+                    .any(|ep| initializing_hosts.contains(&ep.host_port()));
+                if let Some(err) = classify_added_pool_disk_probe_error(
+                    pool_idx,
+                    &pool_eps.cmd_line,
+                    online_count,
+                    total_in_pool,
+                    unformatted_count,
+                    matching_count,
+                    pool_initializing,
+                ) {
+                    errors.push(err);
                 }
             } else if pool_eps.drives_per_set > 0 {
                 // Retained/surviving pool must maintain strict write quorum per erasure set:
@@ -1494,6 +1662,24 @@ impl ECStore {
             }
 
             disks.extend(pool_probes);
+        }
+
+        // Cross-check every added pool's stripe width `W` against retained pool 0's
+        // actual on-disk `format.json` width (never trusting in-memory config alone).
+        if diff.kind == TopologyTransitionKind::Expand
+            && let Some(observed_on_disk_width) = disks
+                .iter()
+                .find(|p| p.pool_index == 0 && p.format_state == CandidateDiskFormatState::MatchingCluster)
+                .and_then(|p| p.on_disk_drives_per_set)
+        {
+            for added in &diff.added_pools {
+                if added.drives_per_set != observed_on_disk_width {
+                    errors.push(format!(
+                        "added pool {} (`{}`) stripe width {} does not match active pool 0 on-disk format stripe width {}",
+                        added.pool_index, added.cmd_line, added.drives_per_set, observed_on_disk_width
+                    ));
+                }
+            }
         }
 
         // For decommission removal, also verify pool metadata write gate is healthy.
@@ -1638,8 +1824,13 @@ impl ECStore {
         };
 
         let previous_pool_count = self.pools.len();
+        let promoted_pool0 = is_single_pool_local_promotion(&current_endpoints, &target_endpoints);
         let mut old_to_new_pool = HashMap::new();
         for (new_idx, pool_eps) in target_endpoints.as_ref().iter().enumerate() {
+            if promoted_pool0 && new_idx == 0 {
+                old_to_new_pool.insert(0, 0);
+                continue;
+            }
             if let Some((old_idx, _)) = current_endpoints
                 .as_ref()
                 .iter()
@@ -1652,6 +1843,15 @@ impl ECStore {
 
         // Stage local disks, lock clients, and local peer identity WITHOUT mutating
         // any live registry until atomic cutover.
+        let staged_local_identities: Vec<String> = target_endpoints
+            .as_ref()
+            .iter()
+            .flat_map(|pool| pool.endpoints.as_ref().iter())
+            .filter(|ep| ep.is_local)
+            .map(|ep| ep.host_port())
+            .filter(|hp| !hp.is_empty())
+            .collect();
+        let _staged_local_identities_guard = self.ctx.register_staged_local_identities(staged_local_identities);
         let mut staged_locals =
             runtime_sources::prepare_staged_local_disks_for_reload(&self.ctx, target_endpoints.clone()).await?;
         let staged_lock_clients = build_staged_lock_clients_map(&target_endpoints);
@@ -1677,6 +1877,7 @@ impl ECStore {
             let mut new_pools = Vec::with_capacity(target_endpoints.as_ref().len());
             let mut new_disk_map = HashMap::with_capacity(target_endpoints.as_ref().len());
             let mut pool_meta_bootstrap_authorities = Vec::with_capacity(target_endpoints.as_ref().len());
+            let mut expected_on_disk_width: Option<usize> = None;
 
             for (i, pool_eps) in target_endpoints.as_ref().iter().enumerate() {
                 let is_added_pool = added_cmds.contains(pool_eps.cmd_line.as_str());
@@ -1746,6 +1947,20 @@ impl ECStore {
                 let fm = loaded_format.format;
                 if fm.id != self.id {
                     return Err(Error::InconsistentDisk);
+                }
+                let on_disk_width = fm.erasure.sets.first().map_or(0, Vec::len);
+                if let Some(expected_w) = expected_on_disk_width {
+                    if on_disk_width != expected_w {
+                        return Err(Error::InvalidArgument(
+                            "pool".to_owned(),
+                            "topology".to_owned(),
+                            format!(
+                                "topology reload rejected: pool {i} on-disk format stripe width {on_disk_width} does not match pool 0 stripe width {expected_w}"
+                            ),
+                        ));
+                    }
+                } else {
+                    expected_on_disk_width = Some(on_disk_width);
                 }
                 pool_meta_bootstrap_authorities.push(if is_added_pool {
                     loaded_format.pool_meta_bootstrap_authority
@@ -1887,6 +2102,7 @@ impl ECStore {
                 }
                 runtime_sources::abort_staged_local_disks_for_reload(staged_locals).await;
                 if pool_meta_persisted_by_writer
+                    && !err.to_string().contains("already activated")
                     && let Err(rb_err) = self.rollback_pool_meta_after_failed_reload(&current_pool_meta).await
                 {
                     warn!(
@@ -1942,10 +2158,13 @@ impl ECStore {
             }
         }
         self.ctx.replace_endpoints(target_endpoints.clone());
-        self.ctx.update_erasure_type(target_setup_type).await;
+        self.ctx.update_erasure_type(target_setup_type.clone()).await;
         let node_count = u64::try_from(target_endpoints.get_nodes().len().max(1)).unwrap_or(1);
         self.ctx.replace_bucket_monitor(node_count);
         self.ctx.rebind_bucket_metadata_store_sync(&new_ec);
+        if target_setup_type == SetupType::DistErasure {
+            crate::bucket::metadata_sys::ensure_refresh_buckets_metadata_loop_started(&self.ctx);
+        }
         self.ctx.set_live_store(&new_ec);
         runtime_sources::replace_object_store(new_ec.clone());
         on_cutover(new_ec.clone()).await?;
@@ -2049,6 +2268,7 @@ mod tests {
 
     #[test]
     fn analyze_topology_transition_accepts_valid_expansion() {
+        crate::runtime::sources::ensure_test_rpc_secret();
         let current = EndpointServerPools::from(vec![make_pool(0, "node-a", 4)]);
         let target = EndpointServerPools::from(vec![make_pool(0, "node-a", 4), make_pool(1, "node-b", 4)]);
         let meta = pool_meta_from(&current, &[]);
@@ -2063,6 +2283,7 @@ mod tests {
 
     #[test]
     fn analyze_topology_transition_accepts_completed_decommission_removal() {
+        crate::runtime::sources::ensure_test_rpc_secret();
         let current = EndpointServerPools::from(vec![make_pool(0, "node-a", 4), make_pool(1, "node-b", 4)]);
         let target = EndpointServerPools::from(vec![make_pool(0, "node-b", 4)]);
         let meta = pool_meta_from(&current, &[0]);
@@ -2161,7 +2382,8 @@ mod tests {
     }
 
     #[test]
-    fn analyze_topology_transition_rejects_local_to_distributed_mode_change() {
+    fn analyze_topology_transition_accepts_local_to_distributed_promotion() {
+        crate::runtime::sources::ensure_test_rpc_secret();
         let mut local_pool = make_pool(0, "local-a", 4);
         for ep in local_pool.endpoints.as_mut() {
             ep.is_local = true;
@@ -2172,14 +2394,10 @@ mod tests {
         let meta = pool_meta_from(&current, &[]);
 
         let diff = analyze_topology_transition(&current, &target, &meta, Some(TopologyReloadMode::Expand));
-        assert_eq!(diff.kind, TopologyTransitionKind::Invalid);
-        assert!(
-            diff.errors
-                .iter()
-                .any(|e| e.contains("cannot transition between single-node local topology and distributed")),
-            "expected local <-> distributed transition error, got {:?}",
-            diff.errors
-        );
+        assert_eq!(diff.kind, TopologyTransitionKind::Expand);
+        assert!(diff.errors.is_empty(), "unexpected errors: {:?}", diff.errors);
+        assert_eq!(diff.retained_pools.len(), 1);
+        assert_eq!(diff.added_pools.len(), 1);
     }
 
     #[test]
@@ -2202,7 +2420,7 @@ mod tests {
     }
 
     #[test]
-    fn analyze_topology_transition_rejects_single_drive_erasure_pool() {
+    fn analyze_topology_transition_rejects_mixed_stripe_width_expansion() {
         let current = EndpointServerPools::from(vec![make_pool(0, "node-a", 4)]);
         let target = EndpointServerPools::from(vec![make_pool(0, "node-a", 4), make_pool(1, "node-single", 1)]);
         let meta = pool_meta_from(&current, &[]);
@@ -2210,10 +2428,45 @@ mod tests {
         let diff = analyze_topology_transition(&current, &target, &meta, Some(TopologyReloadMode::Expand));
         assert_eq!(diff.kind, TopologyTransitionKind::Invalid);
         assert!(
-            diff.errors.iter().any(|e| e.contains("minimum for erasure coding is 4")),
-            "expected drives_per_set < 4 error for 1-drive pool, got {:?}",
+            diff.errors.iter().any(|e| e.contains("erasure stripe width mismatch")),
+            "expected stripe width mismatch error for 4-drive + 1-drive pool, got {:?}",
             diff.errors
         );
+
+        let current_w8 = EndpointServerPools::from(vec![make_pool(0, "node-a", 8)]);
+        let target_w8_w4 = EndpointServerPools::from(vec![make_pool(0, "node-a", 8), make_pool(1, "node-b", 4)]);
+        let meta_w8 = pool_meta_from(&current_w8, &[]);
+        let diff_w8 = analyze_topology_transition(&current_w8, &target_w8_w4, &meta_w8, Some(TopologyReloadMode::Expand));
+        assert_eq!(diff_w8.kind, TopologyTransitionKind::Invalid);
+        assert!(
+            diff_w8.errors.iter().any(|e| e.contains("erasure stripe width mismatch")),
+            "expected stripe width mismatch error for W=8 + W=4, got {:?}",
+            diff_w8.errors
+        );
+    }
+
+    #[test]
+    fn analyze_topology_transition_accepts_uniform_1x1_and_multiset_same_width() {
+        crate::runtime::sources::ensure_test_rpc_secret();
+        let current_1x1 = EndpointServerPools::from(vec![make_pool(0, "node-a", 1)]);
+        let target_1x1 = EndpointServerPools::from(vec![make_pool(0, "node-a", 1), make_pool(1, "node-b", 1)]);
+        let meta_1x1 = pool_meta_from(&current_1x1, &[]);
+        let diff_1x1 = analyze_topology_transition(&current_1x1, &target_1x1, &meta_1x1, Some(TopologyReloadMode::Expand));
+        assert_eq!(diff_1x1.kind, TopologyTransitionKind::Expand, "errors: {:?}", diff_1x1.errors);
+        assert!(diff_1x1.errors.is_empty(), "1x1+1x1 should have no errors: {:?}", diff_1x1.errors);
+
+        let mut p0_4x4 = make_pool(0, "pool0-node", 16);
+        p0_4x4.set_count = 1;
+        p0_4x4.drives_per_set = 16;
+        let mut p1_4x8 = make_pool(1, "pool1-node", 32);
+        p1_4x8.set_count = 2;
+        p1_4x8.drives_per_set = 16;
+        let current_4x4 = EndpointServerPools::from(vec![p0_4x4.clone()]);
+        let target_4x4_4x8 = EndpointServerPools::from(vec![p0_4x4, p1_4x8]);
+        let meta_4x4 = pool_meta_from(&current_4x4, &[]);
+        let diff_4x4 = analyze_topology_transition(&current_4x4, &target_4x4_4x8, &meta_4x4, Some(TopologyReloadMode::Expand));
+        assert_eq!(diff_4x4.kind, TopologyTransitionKind::Expand, "errors: {:?}", diff_4x4.errors);
+        assert!(diff_4x4.errors.is_empty(), "4x4+4x8 (1x16 + 2x16) should succeed: {:?}", diff_4x4.errors);
     }
 
     #[test]
@@ -2233,5 +2486,44 @@ mod tests {
             entries.is_empty(),
             "read-only candidate probe MUST NOT leave any probe or reserve files behind: {entries:?}"
         );
+    }
+
+    #[test]
+    fn added_pool_disk_probe_treats_mid_init_partial_format_as_retryable() {
+        let cmd = "http://b6-n{13...24}:9000/data/rustfs{1...4}";
+
+        // While joining peers still have startup_formats_ready == false, probing concurrently
+        // with `write_format_file_all` can see a mix of `Unformatted` and `MatchingCluster`
+        // drives. That snapshot must be reported as retryable standby initialization rather
+        // than a permanent mixed-format layout failure.
+        let initializing_err = classify_added_pool_disk_probe_error(2, cmd, 48, 48, 13, 35, true)
+            .expect("mid-init partial format must still block ready=true");
+        assert!(
+            initializing_err.contains("still initializing local disk formats")
+                && initializing_err.contains("35/48 formatted")
+                && !initializing_err.contains("mixes"),
+            "unexpected error for initializing pool: {initializing_err}"
+        );
+
+        // Once all peers in the added pool report formats_ready == true, a residual mix of
+        // unformatted and formatted drives remains a hard blocking layout error.
+        let settled_err = classify_added_pool_disk_probe_error(2, cmd, 48, 48, 13, 35, false)
+            .expect("settled mixed-format pool must fail preflight");
+        assert!(
+            settled_err.contains("mixes 13 unformatted drives with 35 formatted drives"),
+            "unexpected error for settled mixed pool: {settled_err}"
+        );
+
+        // Unreachable drives always fail with reachability error even during initialization.
+        let offline_err =
+            classify_added_pool_disk_probe_error(2, cmd, 47, 48, 12, 35, true).expect("offline drives must fail preflight");
+        assert!(
+            offline_err.contains("has only 47/48 reachable drives"),
+            "unexpected error for offline drives: {offline_err}"
+        );
+
+        // Uniform all-unformatted or all-matching pools pass pool-level consistency.
+        assert_eq!(classify_added_pool_disk_probe_error(2, cmd, 48, 48, 48, 0, true), None);
+        assert_eq!(classify_added_pool_disk_probe_error(2, cmd, 48, 48, 0, 48, false), None);
     }
 }
