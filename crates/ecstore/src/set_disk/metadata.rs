@@ -953,7 +953,7 @@ impl SetDisks {
             Err(_) => return SubWriteQuorumOverwriteEvidence::UnwitnessedBackup,
         };
 
-        let mut saw_backup_or_receipt = false;
+        let mut saw_backup = false;
         let mut saw_receipt_candidate = false;
 
         for entry in entries {
@@ -979,15 +979,19 @@ impl SetDisks {
             }
             let has_bkp = sub_entries.iter().any(|name| name == crate::disk::STORAGE_FORMAT_FILE_BACKUP);
             let has_receipt = sub_entries.iter().any(|name| name == disk::OVERWRITE_ABORT_RECEIPT);
-            if has_bkp || has_receipt {
-                saw_backup_or_receipt = true;
-                if has_bkp && has_receipt {
+            // Only a directory still holding `xl.meta.bkp` can represent an
+            // un-restored overwrite backup. An orphaned `xl.meta.overwrite-aborted`
+            // left behind if crash/unlink interrupted cleanup after `undo_write`
+            // already consumed `xl.meta.bkp` must not fail closed forever.
+            if has_bkp {
+                saw_backup = true;
+                if has_receipt {
                     saw_receipt_candidate = true;
                 }
             }
         }
 
-        if !saw_backup_or_receipt {
+        if !saw_backup {
             return SubWriteQuorumOverwriteEvidence::None;
         }
         if !saw_receipt_candidate {
@@ -1001,9 +1005,11 @@ impl SetDisks {
 
     /// When `R < W` (such as 1x4 `EC:2` or 3x2 `EC:3`), a read-quorum selection
     /// can pick a sub-write-quorum unversioned generation (`R <= copies < W`).
-    /// Inspect only those sub-write-quorum candidates on disk to distinguish a
-    /// clean split (serve/heal normally) from an aborted or unwitnessed
-    /// overwrite carrying `xl.meta.bkp` or `xl.meta.overwrite-aborted`.
+    /// Inspect those sub-write-quorum candidates on disk to distinguish a clean
+    /// split (serve/heal normally) from an aborted overwrite carrying a valid
+    /// `xl.meta.overwrite-aborted` + `xl.meta.bkp` pair (always fail closed,
+    /// even when other drives in the set are offline or replaced) or an
+    /// unwitnessed `xl.meta.bkp` when the full set proves `< W`.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn inspect_sub_write_quorum_overwrite_evidence(
         &self,
@@ -1015,7 +1021,17 @@ impl SetDisks {
         errs: &[Option<DiskError>],
         selected: &FileInfo,
     ) -> SubWriteQuorumOverwriteEvidence {
-        if !self.may_have_incomplete_null_overwrite(bucket, version_id, disks, parts_metadata, errs) {
+        if crate::bucket::utils::is_meta_bucketname(bucket)
+            || !Self::is_null_version_request(version_id)
+            || disks.len() != self.set_drive_count
+            || disks.is_empty()
+            || parts_metadata.len() != disks.len()
+            || errs.len() != disks.len()
+            || !file_info_is_valid_for_metadata(selected)
+            || selected.version_id.is_some_and(|id| !id.is_nil())
+            || selected.num_versions > 1
+            || selected.deleted
+        {
             return SubWriteQuorumOverwriteEvidence::None;
         }
         let default_write_quorum = self.default_write_quorum();
@@ -1027,13 +1043,19 @@ impl SetDisks {
             return SubWriteQuorumOverwriteEvidence::None;
         }
 
+        let full_set_provably_below_wq = self.may_have_incomplete_null_overwrite(bucket, version_id, disks, parts_metadata, errs);
         let disk_object = rustfs_utils::path::encode_dir_object(object);
         let selected_key = Self::file_info_quorum_key(selected);
         let mut has_witnessed = false;
         let mut has_unwitnessed = false;
 
         for (slot_index, (fi, err)) in parts_metadata.iter().zip(errs.iter()).enumerate() {
-            if err.is_some() || !file_info_is_valid_for_metadata(fi) {
+            if err.is_some()
+                || !file_info_is_valid_for_metadata(fi)
+                || fi.version_id.is_some_and(|id| !id.is_nil())
+                || fi.num_versions > 1
+                || fi.deleted
+            {
                 continue;
             }
             let is_candidate = Self::file_info_quorum_key(fi) == selected_key
@@ -1043,7 +1065,8 @@ impl SetDisks {
                 continue;
             }
             let Some(disk) = disks.get(slot_index).and_then(Option::as_ref) else {
-                return SubWriteQuorumOverwriteEvidence::UnwitnessedBackup;
+                has_unwitnessed = true;
+                continue;
             };
             match Self::inspect_slot_overwrite_evidence(disk, bucket, object, &disk_object, fi).await {
                 SubWriteQuorumOverwriteEvidence::None => {}
@@ -1054,7 +1077,7 @@ impl SetDisks {
 
         if has_witnessed {
             SubWriteQuorumOverwriteEvidence::Witnessed
-        } else if has_unwitnessed {
+        } else if has_unwitnessed && full_set_provably_below_wq {
             SubWriteQuorumOverwriteEvidence::UnwitnessedBackup
         } else {
             SubWriteQuorumOverwriteEvidence::None
@@ -3069,6 +3092,35 @@ mod tests {
         );
         std::fs::remove_dir_all(&dr_dir).expect("remove dr dir");
 
+        // Orphaned xl.meta.overwrite-aborted without xl.meta.bkp (e.g. crash between
+        // undo_write and receipt unlink) must NOT brick GET/HEAD/heal on R < W sets.
+        let orphan_dir = tempdirs[0].path().join(bucket).join(object).join(Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&orphan_dir).expect("orphan receipt dir");
+        std::fs::write(orphan_dir.join(disk::OVERWRITE_ABORT_RECEIPT), [0x5Au8; 64]).expect("orphan receipt");
+        assert_eq!(
+            set.inspect_sub_write_quorum_overwrite_evidence(&disks, bucket, object, "", &p6b_metas, &errs, &p6b_metas[0])
+                .await,
+            SubWriteQuorumOverwriteEvidence::None
+        );
+        let mut degraded_p6b_disks = disks.clone();
+        degraded_p6b_disks[3] = None;
+        let mut degraded_p6b_errs = errs.clone();
+        degraded_p6b_errs[3] = Some(DiskError::DiskNotFound);
+        assert_eq!(
+            set.inspect_sub_write_quorum_overwrite_evidence(
+                &degraded_p6b_disks,
+                bucket,
+                object,
+                "",
+                &p6b_metas,
+                &degraded_p6b_errs,
+                &p6b_metas[0],
+            )
+            .await,
+            SubWriteQuorumOverwriteEvidence::None
+        );
+        std::fs::remove_dir_all(&orphan_dir).expect("remove orphan receipt dir");
+
         // P1b / P1a: 2x V3 + bkp(V2), 1x V2, 1x V1 on 1x4.
         let mut p1_metas = Vec::with_capacity(4);
         let mut receipts = Vec::new();
@@ -3103,21 +3155,33 @@ mod tests {
             }
         }
 
-        // Unwitnessed backup (no receipt) -> UnwitnessedBackup.
+        // Unwitnessed backup (no receipt) -> UnwitnessedBackup when full set proves < W.
         assert_eq!(
             set.inspect_sub_write_quorum_overwrite_evidence(&disks, bucket, object, "", &p1_metas, &errs, &p1_metas[0])
                 .await,
             SubWriteQuorumOverwriteEvidence::UnwitnessedBackup
         );
 
-        // Fast zero-I/O gates: degraded disk, versioned request, and system bucket must return None.
+        // Degraded set with unwitnessed backup only (no abort receipt) returns None so
+        // committed writes whose early-ack backup reclaim has not yet run remain readable.
         let mut degraded_disks = disks.clone();
         degraded_disks[3] = None;
+        let mut degraded_errs = errs.clone();
+        degraded_errs[3] = Some(DiskError::DiskNotFound);
         assert_eq!(
-            set.inspect_sub_write_quorum_overwrite_evidence(&degraded_disks, bucket, object, "", &p1_metas, &errs, &p1_metas[0])
-                .await,
+            set.inspect_sub_write_quorum_overwrite_evidence(
+                &degraded_disks,
+                bucket,
+                object,
+                "",
+                &p1_metas,
+                &degraded_errs,
+                &p1_metas[0],
+            )
+            .await,
             SubWriteQuorumOverwriteEvidence::None
         );
+        // Fast zero-I/O gates: versioned request and system bucket must return None.
         assert_eq!(
             set.inspect_sub_write_quorum_overwrite_evidence(
                 &disks,
@@ -3176,12 +3240,33 @@ mod tests {
             SubWriteQuorumOverwriteEvidence::UnwitnessedBackup
         );
 
-        // Valid 64-byte abort receipts -> Witnessed.
+        // Valid 64-byte abort receipts -> Witnessed on full set, AND STILL Witnessed when
+        // another drive is offline (`DiskNotFound`) or replaced empty (`FileNotFound`, 2+1 >= W).
         for (path, proof) in &receipts {
             std::fs::write(path, proof.receipt()).expect("valid receipt");
         }
         assert_eq!(
             set.inspect_sub_write_quorum_overwrite_evidence(&disks, bucket, object, "", &p1_metas, &errs, &p1_metas[0])
+                .await,
+            SubWriteQuorumOverwriteEvidence::Witnessed
+        );
+        assert_eq!(
+            set.inspect_sub_write_quorum_overwrite_evidence(
+                &degraded_disks,
+                bucket,
+                object,
+                "",
+                &p1_metas,
+                &degraded_errs,
+                &p1_metas[0],
+            )
+            .await,
+            SubWriteQuorumOverwriteEvidence::Witnessed
+        );
+        let mut replaced_errs = errs.clone();
+        replaced_errs[3] = Some(DiskError::FileNotFound);
+        assert_eq!(
+            set.inspect_sub_write_quorum_overwrite_evidence(&disks, bucket, object, "", &p1_metas, &replaced_errs, &p1_metas[0],)
                 .await,
             SubWriteQuorumOverwriteEvidence::Witnessed
         );

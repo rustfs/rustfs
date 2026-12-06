@@ -594,7 +594,9 @@ impl ECStore {
         let object = object.to_owned();
         let version_id = version_id.to_owned();
         self.run_bucket_heal_at_incarnation(bucket, expected, opts, |store, bucket, opts| async move {
-            store.heal_object_with_proof(&bucket, &object, &version_id, &opts).await
+            store
+                .heal_object_with_absence_proof(&bucket, &object, &version_id, &opts, false)
+                .await
         })
         .await
     }
@@ -1306,12 +1308,24 @@ impl ECStore {
     }
 
     pub async fn heal_object_with_proof(
-        &self,
+        self: &Arc<Self>,
         bucket: &str,
         object: &str,
         version_id: &str,
         opts: &HealOpts,
     ) -> Result<HealObjectStorageResult> {
+        if !opts.dry_run
+            && !opts.no_lock
+            && !self.ctx.lock_manager().is_disabled()
+            && !super::utils::is_reserved_or_invalid_bucket(bucket, false)
+            && bucket_heal_scope(bucket).is_none_or(|scope| !std::ptr::eq(scope.store.as_ref(), self.as_ref()))
+            && let Ok(expected) = self.bucket_incarnation_id_from_disk(bucket).await
+            && !expected.is_nil()
+        {
+            return self
+                .heal_object_at_incarnation(bucket, object, version_id, expected, opts)
+                .await;
+        }
         self.heal_object_with_absence_proof(bucket, object, version_id, opts, false)
             .await
     }
@@ -5576,5 +5590,140 @@ mod tests {
             .await
             .expect("completed pools should be reported as a no-op");
         assert!(matches!(err, Some(StorageError::NoHealRequired)));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn delete_local_version_and_path_at_incarnation_preserve_disk_error_variants() {
+        use crate::disk::{
+            DeleteOptions, DiskAPI, OVERWRITE_ABORT_RECEIPT, OverwriteRollbackProof, STORAGE_FORMAT_FILE,
+            STORAGE_FORMAT_FILE_BACKUP,
+        };
+
+        let (temp_dir, store, shutdown) = heal_store_with_pool_count(1).await;
+        let bucket = format!("peer-disk-err-{}", Uuid::new_v4().simple());
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let incarnation = store
+            .bucket_incarnation_id_from_disk(&bucket)
+            .await
+            .expect("bucket incarnation");
+        let object = "cas-mismatch.bin";
+        store
+            .put_object(
+                &bucket,
+                object,
+                &mut PutObjReader::from_vec(b"version-1-payload".to_vec()),
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("put V1");
+
+        let disk_path = temp_dir.path().join("pool0-disk0");
+        let obj_dir = disk_path.join(&bucket).join(object);
+        let v1_bytes = tokio::fs::read(obj_dir.join(STORAGE_FORMAT_FILE))
+            .await
+            .expect("read V1 xl.meta");
+
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        store
+            .put_object(
+                &bucket,
+                object,
+                &mut PutObjReader::from_vec(b"version-2-payload".to_vec()),
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("put V2");
+
+        let v2_bytes = tokio::fs::read(obj_dir.join(STORAGE_FORMAT_FILE))
+            .await
+            .expect("read V2 xl.meta");
+        let rollback_dir = Uuid::new_v4();
+        let backup_dir = obj_dir.join(rollback_dir.to_string());
+        tokio::fs::create_dir_all(&backup_dir).await.expect("create backup dir");
+        tokio::fs::write(backup_dir.join(STORAGE_FORMAT_FILE_BACKUP), &v1_bytes)
+            .await
+            .expect("write xl.meta.bkp");
+        let real_proof = OverwriteRollbackProof::from_metadata(&v2_bytes, &v1_bytes);
+        tokio::fs::write(backup_dir.join(OVERWRITE_ABORT_RECEIPT), real_proof.receipt())
+            .await
+            .expect("write abort receipt");
+
+        let disk_ref = store.pools[0].endpoints.endpoints.as_ref()[0].to_string();
+        let disk = store.pools[0].disk_set[0].disks.read().await[0]
+            .clone()
+            .expect("local disk 0");
+        let fi = disk
+            .read_version("", &bucket, object, "", &crate::disk::ReadOptions::default())
+            .await
+            .expect("read V2 FileInfo");
+
+        // Mismatched expected_overwrite proof must preserve DiskError::DiskOngoingReq (not DiskError::Other).
+        let wrong_proof = OverwriteRollbackProof::from_metadata(b"wrong-live", b"wrong-backup");
+        let mismatch_err = store
+            .delete_local_version_at_incarnation(
+                &disk_ref,
+                (&bucket, object),
+                fi.clone(),
+                false,
+                DeleteOptions {
+                    undo_write: true,
+                    old_data_dir: Some(rollback_dir),
+                    expected_overwrite: Some(wrong_proof.clone()),
+                    ..Default::default()
+                },
+                incarnation,
+            )
+            .await
+            .expect_err("mismatched expected_overwrite must fail");
+        assert_eq!(
+            mismatch_err,
+            DiskError::DiskOngoingReq,
+            "expected DiskError::DiskOngoingReq without variant erasure, got {mismatch_err:?}"
+        );
+
+        // Missing object on undo_write must preserve DiskError::FileNotFound.
+        let missing_version_err = store
+            .delete_local_version_at_incarnation(
+                &disk_ref,
+                (&bucket, "does-not-exist.bin"),
+                fi,
+                false,
+                DeleteOptions {
+                    undo_write: true,
+                    old_data_dir: Some(rollback_dir),
+                    expected_overwrite: Some(wrong_proof),
+                    ..Default::default()
+                },
+                incarnation,
+            )
+            .await
+            .expect_err("missing object must fail");
+        assert_eq!(
+            missing_version_err,
+            DiskError::FileNotFound,
+            "expected DiskError::FileNotFound without variant erasure, got {missing_version_err:?}"
+        );
+
+        // Unknown local disk ref on delete_local_path_at_incarnation must preserve DiskError::DiskNotFound.
+        let missing_disk_err = store
+            .delete_local_path_at_incarnation(
+                "http://127.0.0.1:9999/nonexistent-disk",
+                (&bucket, "missing/subpath"),
+                DeleteOptions::default(),
+                incarnation,
+            )
+            .await
+            .expect_err("unknown local disk must fail");
+        assert_eq!(
+            missing_disk_err,
+            DiskError::DiskNotFound,
+            "expected DiskError::DiskNotFound from delete_local_path_at_incarnation, got {missing_disk_err:?}"
+        );
+
+        shutdown.cancel();
     }
 }

@@ -132,12 +132,18 @@ impl ECStore {
         let disk_ref = disk_ref.to_owned();
         let path = target.1.to_owned();
         self.run_bucket_heal_at_incarnation(target.0, expected, &Default::default(), move |store, volume, _| async move {
-            let (disk, id) = local_disk_candidate(&store.ctx, &disk_ref).await?;
-            let _owner = admit_local_disk(&store.ctx, &disk, id, true, Some(&volume)).await?;
-            disk.write_metadata("", &volume, &path, fi).await.map_err(Into::into)
+            let (disk, id) = match local_disk_candidate(&store.ctx, &disk_ref).await {
+                Ok(candidate) => candidate,
+                Err(err) => return Ok(Err(err)),
+            };
+            let _owner = match admit_local_disk(&store.ctx, &disk, id, true, Some(&volume)).await {
+                Ok(owner) => owner,
+                Err(err) => return Ok(Err(err)),
+            };
+            Ok(disk.write_metadata("", &volume, &path, fi).await)
         })
         .await
-        .map_err(|error| DiskError::other(error.to_string()))
+        .map_err(|error| DiskError::other(error.to_string()))?
     }
 
     pub async fn delete_local_path_at_incarnation(
@@ -153,16 +159,22 @@ impl ECStore {
         let disk_ref = disk_ref.to_owned();
         let path = target.1.to_owned();
         self.run_bucket_heal_at_incarnation(target.0, expected, &Default::default(), move |store, volume, _| async move {
-            let (disk, id) = local_disk_candidate(&store.ctx, &disk_ref).await?;
-            let owner = admit_local_disk(&store.ctx, &disk, id, true, Some(&volume)).await?;
+            let (disk, id) = match local_disk_candidate(&store.ctx, &disk_ref).await {
+                Ok(candidate) => candidate,
+                Err(err) => return Ok(Err(err)),
+            };
+            let owner = match admit_local_disk(&store.ctx, &disk, id, true, Some(&volume)).await {
+                Ok(owner) => owner,
+                Err(err) => return Ok(Err(err)),
+            };
             let scope = super::bucket_heal_scope(&volume).ok_or_else(|| StorageError::other("missing bucket heal scope"))?;
             scope.check()?;
-            disk.delete_with_namespace_owner(&volume, &path, opts, Some(Arc::new((scope, owner))))
-                .await
-                .map_err(Into::into)
+            Ok(disk
+                .delete_with_namespace_owner(&volume, &path, opts, Some(Arc::new((scope, owner))))
+                .await)
         })
         .await
-        .map_err(|error| DiskError::other(error.to_string()))
+        .map_err(|error| DiskError::other(error.to_string()))?
     }
 
     pub async fn delete_local_version_at_incarnation(
@@ -190,17 +202,23 @@ impl ECStore {
             let path = target.1.to_owned();
             return self
                 .run_bucket_heal_at_incarnation(target.0, expected, &Default::default(), move |store, volume, _| async move {
-                    let (disk, id) = local_disk_candidate(&store.ctx, &disk_ref).await?;
-                    let owner = admit_local_disk(&store.ctx, &disk, id, true, Some(&volume)).await?;
+                    let (disk, id) = match local_disk_candidate(&store.ctx, &disk_ref).await {
+                        Ok(candidate) => candidate,
+                        Err(err) => return Ok(Err(err)),
+                    };
+                    let owner = match admit_local_disk(&store.ctx, &disk, id, true, Some(&volume)).await {
+                        Ok(owner) => owner,
+                        Err(err) => return Ok(Err(err)),
+                    };
                     let scope =
                         super::bucket_heal_scope(&volume).ok_or_else(|| StorageError::other("missing overwrite repair scope"))?;
                     scope.check()?;
-                    disk.undo_write_with_namespace_owner(&volume, &path, fi, opts, Some(Arc::new((scope, owner))))
-                        .await
-                        .map_err(Into::into)
+                    Ok(disk
+                        .undo_write_with_namespace_owner(&volume, &path, fi, opts, Some(Arc::new((scope, owner))))
+                        .await)
                 })
                 .await
-                .map_err(|error| DiskError::other(error.to_string()));
+                .map_err(|error| DiskError::other(error.to_string()))?;
         }
         let fence = Arc::new(
             self.acquire_bucket_incarnation_fence(target.0, expected)

@@ -174,13 +174,57 @@ async fn three_by_two_unversioned_overwrite_split_admin_heal_and_linearizability
     let writer = s3_probe_client(&env.cluster.create_s3_client(0)?);
 
     // ------------------------------------------------------------------------
-    // (a) Multi-node incarnation-scoped admin heal on a 3x2 interrupted
-    //     overwrite split (`9892-B2`):
-    //     Node 0 (drives 0..2): V2 (2 live witnesses)
-    //     Node 1 (drives 2..4): uncommitted V3 (< W=4) + preserved V2 xl.meta.bkp
-    //     Node 2 (drives 4..6): stale V1
-    //     GET resolves V2 immediately; admin heal converges all 6 drives to V2
-    //     and consumes all preserved rollback backups across nodes.
+    // (a0) S3 GET ReadRepair cross-node overwrite rollback (NO admin heal):
+    //      Node 0 (drives 0..2): V2 (2 live witnesses)
+    //      Node 1 (drives 2..4): uncommitted V3 (< W=4) + preserved V2 xl.meta.bkp
+    //                            + valid 64-byte xl.meta.overwrite-aborted receipt
+    //      Node 2 (drives 4..6): stale V1
+    //      A single S3 GET sent to Node 2 must serve committed V2 AND trigger
+    //      background ReadRepair (`HealTask::heal_object`) which installs
+    //      `BUCKET_HEAL_SCOPE` so `RemoteDisk::delete_version` with
+    //      `expected_overwrite` rolls back remote Node 1 to V2 without any
+    //      admin heal call.
+    // ------------------------------------------------------------------------
+    let key_rr = "split/read-repair-v2.bin";
+    let rr_v1 = payload_for("rr-v1", 600 * 1024 + 101);
+    let rr_v2 = payload_for("rr-v2", 600 * 1024 + 109);
+    let rr_v3 = payload_for("rr-v3", 600 * 1024 + 127);
+
+    put_object(&writer, &bucket, key_rr, rr_v1).await?;
+    let rr_v1_snaps = snapshot_generation(&drives, &bucket, key_rr)?;
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    put_object(&writer, &bucket, key_rr, rr_v2.clone()).await?;
+    let rr_v2_snaps = snapshot_generation(&drives, &bucket, key_rr)?;
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    put_object(&writer, &bucket, key_rr, rr_v3).await?;
+    let rr_v3_snaps = snapshot_generation(&drives, &bucket, key_rr)?;
+
+    // ------------------------------------------------------------------------
+    // (a1) Non-recursive single-object admin heal (`recursive: false`, no prior GET)
+    //      must also install `BUCKET_HEAL_SCOPE` and roll back remote Node 1 to V2.
+    // ------------------------------------------------------------------------
+    let key_admin_single = "split/admin-single-v2.bin";
+    let s_v1 = payload_for("s-v1", 600 * 1024 + 131);
+    let s_v2 = payload_for("s-v2", 600 * 1024 + 139);
+    let s_v3 = payload_for("s-v3", 600 * 1024 + 149);
+
+    put_object(&writer, &bucket, key_admin_single, s_v1).await?;
+    let s_v1_snaps = snapshot_generation(&drives, &bucket, key_admin_single)?;
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    put_object(&writer, &bucket, key_admin_single, s_v2.clone()).await?;
+    let s_v2_snaps = snapshot_generation(&drives, &bucket, key_admin_single)?;
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    put_object(&writer, &bucket, key_admin_single, s_v3).await?;
+    let s_v3_snaps = snapshot_generation(&drives, &bucket, key_admin_single)?;
+
+    // ------------------------------------------------------------------------
+    // (a2) Multi-node incarnation-scoped recursive admin heal on a 3x2 interrupted
+    //      overwrite split (`9892-B2`, no prior GET so recursive admin heal performs
+    //      the full rollback itself).
     // ------------------------------------------------------------------------
     let key_a = "split/admin-heal-v2.bin";
     // 600 KiB ensures each data shard exceeds the 128 KiB inline block threshold
@@ -202,7 +246,7 @@ async fn three_by_two_unversioned_overwrite_split_admin_heal_and_linearizability
     let a_v3_snaps = snapshot_generation(&drives, &bucket, key_a)?;
 
     // Stage snapshots for subcases (b) and (c) while the cluster is running so
-    // all three splits can be installed cleanly during one coordinated stop/start cycle.
+    // all splits can be installed cleanly during one coordinated stop/start cycle.
     //
     // (b) Clock-skew unwitnessed backup fail-closed (`9892-B1`):
     //     Timestamps satisfy T1 < T_skew < T2.
@@ -258,22 +302,33 @@ async fn three_by_two_unversioned_overwrite_split_admin_heal_and_linearizability
     // Stop all 3 nodes and install exact on-disk split states with cold caches.
     env.stop_all_gracefully().await?;
 
-    // Install (a): witnessed rollback backups with valid 64-byte abort receipts
-    for idx in 0..2 {
-        write_live_snapshot(&drives[idx], &bucket, key_a, &a_v2_snaps[idx])?;
-    }
-    let mut a_backup_paths = Vec::new();
-    let mut a_receipt_paths = Vec::new();
-    for idx in 2..4 {
-        write_live_snapshot(&drives[idx], &bucket, key_a, &a_v3_snaps[idx])?;
-        let (bkp_path, receipt_path) =
-            stage_backup_snapshot(&drives[idx], &bucket, key_a, &a_v2_snaps[idx], Some(&a_v3_snaps[idx].xl_meta))?;
-        a_backup_paths.push(bkp_path);
-        a_receipt_paths.push(receipt_path.expect("witnessed subcase (a) must stage abort receipt"));
-    }
-    for idx in 4..6 {
-        write_live_snapshot(&drives[idx], &bucket, key_a, &a_v1_snaps[idx])?;
-    }
+    let install_witnessed_split = |key: &str,
+                                   v1_snaps: &[DriveGenSnapshot],
+                                   v2_snaps: &[DriveGenSnapshot],
+                                   v3_snaps: &[DriveGenSnapshot]|
+     -> TestResult<(Vec<PathBuf>, Vec<PathBuf>)> {
+        for idx in 0..2 {
+            write_live_snapshot(&drives[idx], &bucket, key, &v2_snaps[idx])?;
+        }
+        let mut backup_paths = Vec::new();
+        let mut receipt_paths = Vec::new();
+        for idx in 2..4 {
+            write_live_snapshot(&drives[idx], &bucket, key, &v3_snaps[idx])?;
+            let (bkp_path, receipt_path) =
+                stage_backup_snapshot(&drives[idx], &bucket, key, &v2_snaps[idx], Some(&v3_snaps[idx].xl_meta))?;
+            backup_paths.push(bkp_path);
+            receipt_paths.push(receipt_path.expect("witnessed split must stage abort receipt"));
+        }
+        for idx in 4..6 {
+            write_live_snapshot(&drives[idx], &bucket, key, &v1_snaps[idx])?;
+        }
+        Ok((backup_paths, receipt_paths))
+    };
+
+    // Install (a0) ReadRepair, (a1) non-recursive admin heal, and (a2) recursive admin heal splits
+    let (rr_backup_paths, rr_receipt_paths) = install_witnessed_split(key_rr, &rr_v1_snaps, &rr_v2_snaps, &rr_v3_snaps)?;
+    let (s_backup_paths, s_receipt_paths) = install_witnessed_split(key_admin_single, &s_v1_snaps, &s_v2_snaps, &s_v3_snaps)?;
+    let (a_backup_paths, a_receipt_paths) = install_witnessed_split(key_a, &a_v1_snaps, &a_v2_snaps, &a_v3_snaps)?;
 
     // Install (b): unwitnessed clock-skew backups (no abort receipts)
     for idx in 0..2 {
@@ -312,11 +367,71 @@ async fn three_by_two_unversioned_overwrite_split_admin_heal_and_linearizability
         .map(|i| env.cluster.create_s3_client(i).map(|c| s3_probe_client(&c)))
         .collect::<Result<_, _>>()?;
 
-    // Verify (a): GET resolves committed V2 across nodes, then incarnation-scoped admin heal
-    // converges all 6 drives to V2 and consumes all rollback backups and abort receipts.
-    let pre_heal_a = get_object_bytes(&clients[2], &bucket, key_a).await?;
-    assert_eq!(pre_heal_a, a_v2, "(a): GET before admin heal must serve committed V2");
+    // Verify (a0): S3 GET on Node 2 triggers ReadRepair alone (no admin heal API call!)
+    // which must install BUCKET_HEAL_SCOPE and roll back remote Node 1 (drives 2..4) to V2.
+    let rr_got = get_object_bytes(&clients[2], &bucket, key_rr).await?;
+    assert_eq!(rr_got, rr_v2, "(a0): S3 GET must immediately serve committed V2");
 
+    wait_until(
+        Duration::from_secs(60),
+        || async {
+            if rr_backup_paths.iter().any(|bkp| bkp.exists()) || rr_receipt_paths.iter().any(|rcpt| rcpt.exists()) {
+                return Ok(false);
+            }
+            for (idx, drive) in drives.iter().enumerate() {
+                let census = census_object_version_on_disk(drive, &bucket, key_rr, None)?;
+                let expected_dir = rr_v2_snaps[idx].data_dir.to_string();
+                if !census.is_complete() || census.data_dir.as_deref() != Some(expected_dir.as_str()) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        },
+        "(a0): S3 GET ReadRepair alone converges all 6 drives across remote nodes to V2 and consumes backups/receipts",
+    )
+    .await?;
+
+    for (node_idx, client) in clients.iter().enumerate() {
+        let got = get_object_bytes(client, &bucket, key_rr).await?;
+        assert_eq!(got, rr_v2, "(a0): node {node_idx} post-ReadRepair GET must serve V2");
+    }
+
+    // Verify (a1): non-recursive single-object admin heal (`recursive: false`, no prior GET)
+    // converges all 6 drives across remote nodes to V2 and consumes backups/receipts.
+    let nonrec_heal_body =
+        r#"{"recursive":false,"dryRun":false,"remove":false,"recreate":false,"scanMode":1,"updateParity":false,"nolock":false}"#;
+    let heal_url_single = format!(
+        "{}/rustfs/admin/v3/heal/{bucket}/{key_admin_single}?forceStart=true",
+        env.cluster.nodes[0].url
+    );
+    start_root_heal_when_control_ready(&heal_url_single, nonrec_heal_body, &env.cluster.access_key, &env.cluster.secret_key)
+        .await?;
+
+    wait_until(
+        Duration::from_secs(60),
+        || async {
+            if s_backup_paths.iter().any(|bkp| bkp.exists()) || s_receipt_paths.iter().any(|rcpt| rcpt.exists()) {
+                return Ok(false);
+            }
+            for (idx, drive) in drives.iter().enumerate() {
+                let census = census_object_version_on_disk(drive, &bucket, key_admin_single, None)?;
+                let expected_dir = s_v2_snaps[idx].data_dir.to_string();
+                if !census.is_complete() || census.data_dir.as_deref() != Some(expected_dir.as_str()) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        },
+        "(a1): non-recursive single-object admin heal converges all 6 drives across remote nodes to V2",
+    )
+    .await?;
+
+    for (node_idx, client) in clients.iter().enumerate() {
+        let got = get_object_bytes(client, &bucket, key_admin_single).await?;
+        assert_eq!(got, s_v2, "(a1): node {node_idx} post-heal GET must serve V2");
+    }
+
+    // Verify (a2): recursive admin heal (no prior GET) converges all 6 drives to V2 and consumes backups/receipts.
     let heal_body =
         r#"{"recursive":true,"dryRun":false,"remove":false,"recreate":false,"scanMode":1,"updateParity":false,"nolock":false}"#;
     let heal_url_a = format!("{}/rustfs/admin/v3/heal/{bucket}/{key_a}?forceStart=true", env.cluster.nodes[0].url);
@@ -337,13 +452,13 @@ async fn three_by_two_unversioned_overwrite_split_admin_heal_and_linearizability
             }
             Ok(true)
         },
-        "(a): multi-node incarnation-scoped admin heal converges all 6 drives to V2 and consumes backups",
+        "(a2): multi-node incarnation-scoped recursive admin heal converges all 6 drives to V2 and consumes backups",
     )
     .await?;
 
     for (node_idx, client) in clients.iter().enumerate() {
         let got = get_object_bytes(client, &bucket, key_a).await?;
-        assert_eq!(got, a_v2, "(a): node {node_idx} post-heal GET must serve V2");
+        assert_eq!(got, a_v2, "(a2): node {node_idx} post-heal GET must serve V2");
     }
 
     // Verify (b): clock-skew unwitnessed backup MUST fail closed (never resurrect stale V1).

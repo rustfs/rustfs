@@ -15187,6 +15187,140 @@ mod shard_identity_tests {
                 .await
                 .expect("P6b heal");
             assert!(heal_p6b_err.is_none(), "{label} P6b: clean split heal error {heal_p6b_err:?}");
+
+            // --- Orphaned xl.meta.overwrite-aborted without xl.meta.bkp must not brick R < W objects ---
+            for slot in 0..2 {
+                install_live(&dirs[slot], &bucket, object, &v2_snaps[slot]).await;
+                let orphan_dir = dirs[slot].path().join(&bucket).join(object).join(Uuid::new_v4().to_string());
+                tokio::fs::create_dir_all(&orphan_dir).await.expect("orphan receipt dir");
+                tokio::fs::write(orphan_dir.join(OVERWRITE_ABORT_RECEIPT), [0x5Au8; 64])
+                    .await
+                    .expect("write orphaned receipt");
+            }
+            for slot in 2..4 {
+                install_live(&dirs[slot], &bucket, object, &v1_snaps[slot]).await;
+            }
+            set.invalidate_get_object_metadata_cache(&bucket, object).await;
+            let mut reader_orphan = set
+                .get_object_reader(&bucket, object, None, Default::default(), &opts)
+                .await
+                .expect("orphaned receipt without bkp must still serve V2");
+            let mut got_orphan = Vec::new();
+            reader_orphan.stream.read_to_end(&mut got_orphan).await.expect("read V2");
+            assert_eq!(got_orphan, v2, "{label} orphan receipt: GET must serve V2");
+            let (_, heal_orphan_err) = set
+                .heal_object(
+                    &bucket,
+                    object,
+                    "",
+                    &HealOpts {
+                        no_lock: false,
+                        scan_mode: HealScanMode::Normal,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("orphan receipt heal");
+            assert!(
+                heal_orphan_err.is_none(),
+                "{label} orphan receipt: heal must succeed, got {heal_orphan_err:?}"
+            );
+
+            // --- Witnessed aborted V3 on 2/4 drives MUST fail closed when drive 3 is replaced empty or offline ---
+            for slot in 0..2 {
+                install_live(&dirs[slot], &bucket, object, &v3_snaps[slot]).await;
+                let _ = install_backup(&dirs[slot], &bucket, object, &v3_snaps[slot], &v2_snaps[slot], true).await;
+            }
+            install_live(&dirs[2], &bucket, object, &v2_snaps[2]).await;
+            let slot3_obj = dirs[3].path().join(&bucket).join(object);
+            if slot3_obj.exists() {
+                tokio::fs::remove_dir_all(&slot3_obj)
+                    .await
+                    .expect("simulate empty replaced drive");
+            }
+            set.invalidate_get_object_metadata_cache(&bucket, object).await;
+
+            assert!(
+                matches!(
+                    set.get_object_info(&bucket, object, &opts).await,
+                    Err(StorageError::ErasureReadQuorum | StorageError::InsufficientReadQuorum(..))
+                ),
+                "{label} replaced empty drive: HEAD must fail closed instead of serving aborted V3"
+            );
+            assert!(
+                matches!(
+                    set.get_object_reader(&bucket, object, None, Default::default(), &opts).await,
+                    Err(StorageError::ErasureReadQuorum | StorageError::InsufficientReadQuorum(..))
+                ),
+                "{label} replaced empty drive: GET must fail closed instead of serving aborted V3"
+            );
+            let (_, heal_replaced_err) = set
+                .heal_object(
+                    &bucket,
+                    object,
+                    "",
+                    &HealOpts {
+                        no_lock: false,
+                        scan_mode: HealScanMode::Normal,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("replaced drive heal");
+            assert_eq!(
+                heal_replaced_err,
+                Some(DiskError::ErasureReadQuorum),
+                "{label} replaced empty drive: heal must fail closed instead of forward-healing V3"
+            );
+            assert!(
+                !slot3_obj.join(STORAGE_FORMAT_FILE).exists(),
+                "{label} replaced empty drive: heal must not forward-heal V3 onto empty drive"
+            );
+            let slot2_xl = tokio::fs::read(dirs[2].path().join(&bucket).join(object).join(STORAGE_FORMAT_FILE))
+                .await
+                .expect("slot 2 xl.meta");
+            assert_eq!(slot2_xl, v2_snaps[2].xl_meta, "{label} replaced empty drive: slot 2 must remain V2");
+
+            // Also fail closed when drive 3 is offline (`None`).
+            let saved_disk3 = set.disks.write().await[3].take();
+            set.invalidate_get_object_metadata_cache(&bucket, object).await;
+            assert!(
+                matches!(
+                    set.get_object_info(&bucket, object, &opts).await,
+                    Err(StorageError::ErasureReadQuorum | StorageError::InsufficientReadQuorum(..))
+                ),
+                "{label} offline drive: HEAD must fail closed instead of serving aborted V3"
+            );
+            assert!(
+                matches!(
+                    set.get_object_reader(&bucket, object, None, Default::default(), &opts).await,
+                    Err(StorageError::ErasureReadQuorum | StorageError::InsufficientReadQuorum(..))
+                ),
+                "{label} offline drive: GET must fail closed instead of serving aborted V3"
+            );
+            let (_, heal_offline_err) = set
+                .heal_object(
+                    &bucket,
+                    object,
+                    "",
+                    &HealOpts {
+                        no_lock: false,
+                        scan_mode: HealScanMode::Normal,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("offline drive heal");
+            assert_eq!(
+                heal_offline_err,
+                Some(DiskError::ErasureReadQuorum),
+                "{label} offline drive: heal must fail closed instead of forward-healing V3"
+            );
+            let slot2_xl = tokio::fs::read(dirs[2].path().join(&bucket).join(object).join(STORAGE_FORMAT_FILE))
+                .await
+                .expect("slot 2 xl.meta after offline heal");
+            assert_eq!(slot2_xl, v2_snaps[2].xl_meta, "{label} offline drive: slot 2 must remain V2");
+            set.disks.write().await[3] = saved_disk3;
         }
     }
 
