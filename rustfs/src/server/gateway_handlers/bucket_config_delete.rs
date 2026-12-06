@@ -14,10 +14,10 @@
 
 //! RustFS configuration-only DELETE operations for bucket notifications and access logging.
 
-use super::{OpRow, Served, access::authorize_bucket_config_mutation, row};
+use super::{GatewayBackend, Served, access::authorize_bucket_config_mutation};
 use crate::app::{RequestEnvelope, bucket_usecase::DefaultBucketUsecase};
 use crate::runtime_sources::AppContext;
-use rustfs_gateway::{Operation, OperationFloor, Req, Resp};
+use rustfs_gateway::{Operation, OperationFloor, Req, Resp, ServiceBuilder};
 use rustfs_gateway_core::codec::{CodecError, EncodedResponse, MetaView, OperationCodec, RequestBody, RequestBodyMode};
 use rustfs_gateway_core::dialect::{Dialect, DialectError, DialectOverlay, DialectRoute, OverlayRow};
 use rustfs_gateway_core::op::{AuthRequirement, ResourceShape};
@@ -151,7 +151,13 @@ config_delete!(
     execute_delete_bucket_logging
 );
 
-pub(super) const ROWS: &[OpRow] = &[row::<DeleteBucketNotificationConfiguration>(), row::<DeleteBucketLogging>()];
+pub(crate) const NAMES: [&str; 2] = [DeleteBucketNotificationConfiguration::NAME, DeleteBucketLogging::NAME];
+
+pub(crate) fn register(builder: ServiceBuilder, backend: &Arc<GatewayBackend>) -> ServiceBuilder {
+    builder
+        .register::<DeleteBucketNotificationConfiguration, _>(Arc::clone(backend))
+        .register::<DeleteBucketLogging, _>(Arc::clone(backend))
+}
 
 pub(crate) fn dialect() -> Result<Dialect, Vec<DialectError>> {
     static OVERLAY: DialectOverlay = DialectOverlay {

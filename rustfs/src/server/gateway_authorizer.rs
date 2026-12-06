@@ -31,7 +31,7 @@ use crate::auth::{get_session_token, keystone_is_owner};
 use crate::runtime_sources::ServerContextSlot;
 use crate::server::gateway_handlers::{
     OperationTable,
-    bucket_config_delete::{DeleteBucketLogging, DeleteBucketNotificationConfiguration},
+    bucket_config_delete::{self, DeleteBucketLogging, DeleteBucketNotificationConfiguration},
     metadata_listing, serves,
 };
 use crate::server::gateway_stack::{AuthorizedReadProof, EarlyAuthHandoff, OwnedKeystoneIdentity};
@@ -120,7 +120,9 @@ impl Authorizer for EarlyAuthorizer {
 impl EarlyAuthorizer {
     async fn decide_route(&self, context: &GatewayRequestContext<'_>, request: &AuthzRequest<'_>) -> Decision {
         let operation = request.operation;
-        let served = serves(self.table, operation) || metadata_listing::NAMES.contains(&operation);
+        let served = serves(self.table, operation)
+            || metadata_listing::NAMES.contains(&operation)
+            || bucket_config_delete::NAMES.contains(&operation);
         if let Some(decision) = decision_before_evaluation(served, operation) {
             return decision;
         }
@@ -1173,6 +1175,7 @@ mod tests {
     fn every_served_operation_has_the_pinned_authorization_class() {
         let mut served: Vec<&str> = rows(OPERATIONS).map(|row| row.name).collect();
         served.extend(metadata_listing::NAMES);
+        served.extend(bucket_config_delete::NAMES);
         let served_set: BTreeSet<&str> = served.iter().copied().collect();
         assert_eq!(served.len(), served_set.len(), "an operation is served twice");
 

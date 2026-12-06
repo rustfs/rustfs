@@ -259,7 +259,9 @@ impl GatewayStack {
             .dialect(&listings)
             .dialect(&config_deletes);
         let backend = Arc::new(GatewayBackend::new(Arc::clone(&assembly.server_ctx)));
-        let builder = metadata_listing::register(register(OPERATIONS, builder, &backend), &assembly.server_ctx);
+        let builder = register(OPERATIONS, builder, &backend);
+        let builder = bucket_config_delete::register(builder, &backend);
+        let builder = metadata_listing::register(builder, &assembly.server_ctx);
         let service = builder.build().map_err(GatewayAssemblyError::Service)?;
         Ok(Self {
             service,
