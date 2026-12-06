@@ -3632,34 +3632,26 @@ impl From<FileInfo> for MetaObject {
             part_indices.push(part.index.unwrap_or_default());
         }
 
-        let mut internal_count = 0usize;
-        let mut user_count = 0usize;
-        for k in value.metadata.keys() {
-            if is_internal_key(k) {
-                if !is_skip_meta_key(k) {
-                    internal_count += 1;
-                }
-            } else {
-                user_count += 1;
-            }
-        }
+        let internal_count = value
+            .metadata
+            .keys()
+            .filter(|key| is_internal_key(key) && !is_skip_meta_key(key))
+            .count();
         let extra_sys = usize::from(has_transition_status) * 4
             + usize::from(!value.transitioned_objname.is_empty()) * 2
             + usize::from(transition_version.is_some()) * 2
             + usize::from(!value.transition_tier.is_empty()) * 2
             + usize::from(value.checksum.is_some()) * 2;
         let mut meta_sys = HashMap::with_capacity(internal_count + extra_sys);
-        let mut meta_user = HashMap::with_capacity(user_count);
-        for (k, v) in value.metadata {
-            if is_internal_key(&k) {
-                if is_skip_meta_key(&k) {
-                    continue;
-                }
-
+        let mut meta_user = value.metadata;
+        for (k, v) in meta_user.extract_if(|key, _| is_internal_key(key)) {
+            if !is_skip_meta_key(&k) {
                 meta_sys.insert(k, v.into_bytes());
-            } else {
-                meta_user.insert(k, v);
             }
+        }
+        // Avoid retaining a large sparse table after removing internal metadata.
+        if meta_user.len() < meta_user.capacity() / 2 {
+            meta_user.shrink_to_fit();
         }
 
         if has_transition_status {
@@ -4578,6 +4570,28 @@ pub fn read_xl_meta_no_data_sync<R: std::io::Read>(reader: &mut R, size: usize) 
 mod tests {
     use super::*;
     use serde::Serialize;
+
+    #[test]
+    fn object_conversion_keeps_user_and_durable_internal_metadata_separate() {
+        let mut info = FileInfo::new("key", 2, 1);
+        info.set_inline_data();
+        info.metadata.insert("Content-Type".to_owned(), "text/plain".to_owned());
+        info.metadata.insert("x-amz-meta-user".to_owned(), "value".to_owned());
+        info.metadata.insert("X-Minio-Internal-healing".to_owned(), "true".to_owned());
+        info.metadata
+            .insert("x-rustfs-internal-healing".to_owned(), "true".to_owned());
+
+        let object = MetaObject::from(info);
+        assert_eq!(
+            object.meta_user,
+            HashMap::from([
+                ("Content-Type".to_owned(), "text/plain".to_owned()),
+                ("x-amz-meta-user".to_owned(), "value".to_owned()),
+            ])
+        );
+        assert_eq!(object.meta_sys.len(), 2);
+        assert_eq!(get_consistent_bytes(&object.meta_sys, SUFFIX_INLINE_DATA), Some(b"true".as_slice()));
+    }
 
     #[test]
     fn object_metadata_sort_is_stable_for_inline_and_heap_scratch() {
