@@ -24,7 +24,7 @@ use rustfs_scanner_metrics::metrics::IlmAction;
 
 use crate::object_lock;
 use crate::{
-    Event, LIFECYCLE_CORRUPT_RULE_ERROR_KIND, Lifecycle, ObjectOpts, expiration_action_has_valid_target,
+    Event, LIFECYCLE_CORRUPT_RULE_ERROR_KIND, Lifecycle, ObjectOpts, TRANSITION_COMPLETE, expiration_action_has_valid_target,
     lifecycle_has_corrupt_retention_count,
 };
 
@@ -76,14 +76,37 @@ impl Evaluator {
         object_lock::is_object_locked(&obj.user_defined, obj.delete_marker, self.lock_retention.as_deref(), obj.mod_time)
     }
 
+    /// Whether every rule this evaluator can run is a transition-only action.
+    fn only_transition_actions(&self) -> bool {
+        self.policy.has_only_transition_actions()
+    }
+
+    /// Whether lifecycle evaluation has nothing to do for `obj`.
+    ///
+    /// Only callers that keep walking a bucket every cycle can skip such an
+    /// object: the remote copy is already transitioned, the bucket carries no
+    /// expiration action, and no restore is pending. A rule change (an added
+    /// expiration, for example) or a restore turns this back into `false`, so
+    /// the object is re-evaluated.
+    pub fn skips_already_transitioned(&self, obj: &ObjectOpts) -> bool {
+        self.only_transition_actions() && already_transitioned_without_pending_action(obj)
+    }
+
     /// eval will return a lifecycle event for each object in objs for a given time.
     async fn eval_inner(&self, objs: &[ObjectOpts], now: OffsetDateTime) -> Vec<Event> {
         let mut events = vec![Event::default(); objs.len()];
         let mut newer_noncurrent_versions = 0;
+        let only_transition_actions = self.only_transition_actions();
 
         'top_loop: {
             for (i, obj) in objs.iter().enumerate() {
-                let mut event = self.policy.eval_inner(obj, now, newer_noncurrent_versions).await;
+                // The version still takes part in the newest-noncurrent
+                // bookkeeping below; only the rule walk is skipped.
+                let mut event = if only_transition_actions && already_transitioned_without_pending_action(obj) {
+                    Event::default()
+                } else {
+                    self.policy.eval_inner(obj, now, newer_noncurrent_versions).await
+                };
                 if !expiration_action_has_valid_target(event.action, obj.version_id, obj.is_latest, obj.delete_marker) {
                     event = Event::default();
                 }
@@ -180,6 +203,13 @@ fn has_pending_version_purge(obj: &ObjectOpts) -> bool {
     obj.version_purge_status.is_pending()
 }
 
+/// A completed transition on its own leaves nothing to evaluate: transition
+/// actions refuse an already-transitioned copy. Restore state must keep the
+/// object on the full path so a restored-copy expiry can still be cleaned up.
+fn already_transitioned_without_pending_action(obj: &ObjectOpts) -> bool {
+    obj.transition_status == TRANSITION_COMPLETE && !obj.restore_ongoing && obj.restore_expires.is_none()
+}
+
 fn has_pending_object_replication(obj: &ObjectOpts) -> bool {
     replication_status_blocks_lifecycle(&obj.replication_status)
 }
@@ -217,7 +247,7 @@ mod tests {
     };
     use rustfs_gateway_types::persistence::{
         PersistedLifecycleConfiguration, PersistedLifecycleExpiration, PersistedLifecycleRule,
-        PersistedNoncurrentVersionExpiration, PersistedTransition,
+        PersistedNoncurrentVersionExpiration, PersistedNoncurrentVersionTransition, PersistedTransition,
     };
     use rustfs_scanner_metrics::metrics::IlmAction;
     use rustfs_storage_api::metadata_keys;
@@ -400,6 +430,28 @@ mod tests {
                     date: None,
                     storage_class: Some("WARM".to_owned()),
                 }]),
+            }],
+        })
+    }
+
+    fn noncurrent_transition_lifecycle() -> Arc<PersistedLifecycleConfiguration> {
+        Arc::new(PersistedLifecycleConfiguration {
+            expiry_updated_at: None,
+            rules: vec![PersistedLifecycleRule {
+                status: "Enabled".to_owned(),
+                expiration: None,
+                abort_incomplete_multipart_upload: None,
+                del_marker_expiration: None,
+                filter: None,
+                id: Some("transition-noncurrent".to_string()),
+                noncurrent_version_expiration: None,
+                noncurrent_version_transitions: Some(vec![PersistedNoncurrentVersionTransition {
+                    newer_noncurrent_versions: Some(1),
+                    noncurrent_days: Some(1),
+                    storage_class: Some("COLD".to_owned()),
+                }]),
+                prefix: None,
+                transitions: None,
             }],
         })
     }
@@ -806,6 +858,119 @@ mod tests {
             .expect("completed replication should allow transition");
 
         assert_eq!(events[0].action, IlmAction::TransitionAction);
+    }
+
+    #[test]
+    fn evaluator_skips_only_settled_transitioned_objects_for_transition_only_rules() {
+        let transition_only = Evaluator::new(latest_transition_lifecycle());
+        let transitioned = |transition_status: &str| ObjectOpts {
+            transition_status: transition_status.to_string(),
+            ..current_object_opts(ReplicationStatusType::Completed)
+        };
+        assert!(transition_only.skips_already_transitioned(&transitioned(TRANSITION_COMPLETE)));
+
+        assert!(!transition_only.skips_already_transitioned(&transitioned(crate::TRANSITION_PENDING)));
+
+        let restoring = ObjectOpts {
+            restore_ongoing: true,
+            ..transitioned(TRANSITION_COMPLETE)
+        };
+        assert!(!transition_only.skips_already_transitioned(&restoring));
+
+        let restored = ObjectOpts {
+            restore_expires: Some(OffsetDateTime::now_utc() + time::Duration::days(1)),
+            ..transitioned(TRANSITION_COMPLETE)
+        };
+        assert!(!transition_only.skips_already_transitioned(&restored));
+
+        assert!(!Evaluator::new(latest_expiration_lifecycle()).skips_already_transitioned(&transitioned(TRANSITION_COMPLETE)));
+        assert!(!Evaluator::new(expired_marker_lifecycle()).skips_already_transitioned(&transitioned(TRANSITION_COMPLETE)));
+
+        let mut disabled_expiration = (*latest_expiration_lifecycle()).clone();
+        disabled_expiration.rules[0].status = "Disabled".to_owned();
+        assert!(
+            Evaluator::new(Arc::new(disabled_expiration)).skips_already_transitioned(&transitioned(TRANSITION_COMPLETE)),
+            "a disabled expiration rule cannot act on the object"
+        );
+    }
+
+    #[tokio::test]
+    async fn evaluator_still_expires_transitioned_objects_under_expiration_rules() {
+        let evaluator = Evaluator::new(latest_expiration_lifecycle());
+        let transitioned = ObjectOpts {
+            transition_status: TRANSITION_COMPLETE.to_string(),
+            ..current_object_opts(ReplicationStatusType::Completed)
+        };
+        assert!(!evaluator.skips_already_transitioned(&transitioned));
+
+        let events = evaluator
+            .eval(std::slice::from_ref(&transitioned))
+            .await
+            .expect("expiration rules must keep evaluating transitioned objects");
+
+        assert_eq!(events[0].action, IlmAction::DeleteAction);
+    }
+
+    #[tokio::test]
+    async fn evaluator_still_cleans_up_expired_restore_for_transitioned_object() {
+        let evaluator = Evaluator::new(latest_transition_lifecycle());
+        let transitioned = ObjectOpts {
+            transition_status: TRANSITION_COMPLETE.to_string(),
+            restore_expires: Some(OffsetDateTime::now_utc() - time::Duration::days(1)),
+            ..current_object_opts(ReplicationStatusType::Completed)
+        };
+        assert!(!evaluator.skips_already_transitioned(&transitioned));
+
+        let events = evaluator
+            .eval(std::slice::from_ref(&transitioned))
+            .await
+            .expect("an expired restored copy must still be cleaned up");
+
+        assert_eq!(events[0].action, IlmAction::DeleteRestoredAction);
+    }
+
+    #[tokio::test]
+    async fn evaluator_counts_a_skipped_transitioned_version_as_a_newer_version() {
+        let evaluator = Evaluator::new(noncurrent_transition_lifecycle());
+        let now = OffsetDateTime::now_utc();
+        let successor_mod_time = now - time::Duration::days(2);
+        let noncurrent = |transition_status: &str| ObjectOpts {
+            name: "logs/object".to_string(),
+            mod_time: Some(successor_mod_time - time::Duration::days(1)),
+            successor_mod_time: Some(successor_mod_time),
+            version_id: Some(Uuid::new_v4()),
+            is_latest: false,
+            num_versions: 3,
+            transition_status: transition_status.to_string(),
+            replication_status: ReplicationStatusType::Completed,
+            ..Default::default()
+        };
+        let latest = ObjectOpts {
+            version_id: Some(Uuid::new_v4()),
+            is_latest: true,
+            num_versions: 3,
+            transition_status: TRANSITION_COMPLETE.to_string(),
+            replication_status: ReplicationStatusType::Completed,
+            ..Default::default()
+        };
+        let skipped_newer = noncurrent(TRANSITION_COMPLETE);
+        let older = noncurrent("");
+        assert!(evaluator.skips_already_transitioned(&latest));
+        assert!(evaluator.skips_already_transitioned(&skipped_newer));
+        assert!(!evaluator.skips_already_transitioned(&older));
+
+        let events = evaluator
+            .eval(&[latest, skipped_newer, older])
+            .await
+            .expect("transition-only rules should still evaluate the older versions");
+
+        assert_eq!(events[0].action, IlmAction::NoneAction);
+        assert_eq!(events[1].action, IlmAction::NoneAction);
+        assert_eq!(
+            events[2].action,
+            IlmAction::TransitionVersionAction,
+            "an already-transitioned newer version still satisfies `NewerNoncurrentVersions`"
+        );
     }
 
     #[tokio::test]

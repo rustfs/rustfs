@@ -956,6 +956,17 @@ async fn test_scanner_ilm_action_accounting_requires_enqueue_success() {
 }
 
 #[test]
+fn test_scanner_lifecycle_source_work_separates_skipped_versions() {
+    let work = super::item_actions::lifecycle_source_work(7, 3);
+    assert_eq!(work.checked, 4);
+    assert_eq!(work.skipped, 3);
+    assert_eq!(work.queued, 0);
+    assert_eq!(work.executed, 0);
+    assert_eq!(work.failed, 0);
+    assert_eq!(work.missed, 0);
+}
+
+#[test]
 fn test_pending_scanner_accounting_requires_enqueue_success() {
     let object = ObjectInfo {
         size: 10,
