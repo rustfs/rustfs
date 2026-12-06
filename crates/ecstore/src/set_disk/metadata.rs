@@ -1361,10 +1361,11 @@ impl SetDisks {
             Self::update_hash_optional_str(hasher, part.error.as_deref());
 
             if let Some(checksums) = &part.checksums {
-                let mut checksum_entries = checksums.iter().collect::<Vec<_>>();
-                checksum_entries.sort_by(|left, right| left.0.cmp(right.0));
+                let mut checksum_entries: SmallVec<[_; 4]> = SmallVec::with_capacity(checksums.len());
+                checksum_entries.extend(checksums.iter());
+                checksum_entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
                 hasher.update(checksum_entries.len().to_le_bytes());
-                for (name, value) in checksum_entries {
+                for &(name, value) in &checksum_entries {
                     Self::update_hash_str(hasher, name);
                     Self::update_hash_str(hasher, value);
                 }
@@ -1965,6 +1966,18 @@ mod tests {
                 SetDisks::update_hash_str(&mut expected, &format!("value-{index:02}"));
             }
             assert_eq!(actual.finalize(), expected.finalize());
+        }
+    }
+
+    #[test]
+    fn part_checksum_quorum_hash_is_independent_of_map_order() {
+        let mut left = metadata_quorum_test_fileinfo(OffsetDateTime::UNIX_EPOCH, 1);
+        let mut right = left.clone();
+        for count in [0, 4, 5, 12] {
+            let pairs = (0..count).map(|index| (format!("algorithm-{index}"), format!("value-{index}")));
+            left.parts[0].checksums = Some(pairs.clone().collect());
+            right.parts[0].checksums = Some(pairs.rev().collect());
+            assert_eq!(SetDisks::file_info_quorum_hash(&left), SetDisks::file_info_quorum_hash(&right));
         }
     }
 
