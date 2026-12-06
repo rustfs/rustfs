@@ -241,6 +241,16 @@ impl InlineData {
         Ok((field, value))
     }
 
+    pub(crate) fn has_only_key(raw: &[u8], expected: &str) -> bool {
+        if raw.is_empty() || !Self::version_ok_slice(raw) {
+            return false;
+        }
+        let buf = &raw[1..];
+        let mut cur = Cursor::new(buf);
+        rmp::decode::read_map_len(&mut cur).is_ok_and(|count| count == 1)
+            && Self::read_entry_slice(buf, &mut cur, true).is_ok_and(|(key, _)| key == expected)
+    }
+
     pub fn find(&self, key: &str) -> Result<Option<Vec<u8>>> {
         Self::find_in_slice(&self.0, key)
     }

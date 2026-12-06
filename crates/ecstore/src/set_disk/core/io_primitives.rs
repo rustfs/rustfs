@@ -4830,14 +4830,14 @@ impl SetDisks {
         write_quorum: usize,
     ) -> Result<(Vec<Option<DiskStore>>, Vec<Option<SnapshotLeaseToken>>)> {
         const QUOTA_FENCE_POST_QUORUM_GRACE: Duration = Duration::from_millis(300);
-        let fence_path = disk::quota_mutation_fence_path(bucket, object);
+        let fence_path = Arc::new(disk::quota_mutation_fence_path(bucket, object));
         let mut results: Vec<Option<(DiskStore, SnapshotLeaseToken)>> = vec![None; disks.len()];
         let mut pending: futures::stream::FuturesUnordered<_> = disks
             .iter()
             .enumerate()
             .filter_map(|(idx, disk)| {
                 let disk = disk.clone()?;
-                let fence_path = fence_path.clone();
+                let fence_path = Arc::clone(&fence_path);
                 Some(async move {
                     let lease = disk
                         .acquire_snapshot_lease(RUSTFS_META_BUCKET, &fence_path)
@@ -4872,7 +4872,7 @@ impl SetDisks {
             }
         }
         if !pending.is_empty() {
-            let cleanup_fence_path = fence_path.clone();
+            let cleanup_fence_path = Arc::clone(&fence_path);
             tokio::spawn(async move {
                 while let Some((_, lease)) = futures::StreamExt::next(&mut pending).await {
                     if let Some((disk, token)) = lease {
@@ -4915,10 +4915,10 @@ impl SetDisks {
     ) -> Result<()> {
         let fence_path = disk::quota_mutation_fence_path(bucket, object);
         let results = join_all(disks.iter().zip(tokens).filter_map(|(disk, token)| {
-            let disk = disk.as_ref()?.clone();
+            let disk = disk.as_ref()?;
             let token = (*token)?;
-            let fence_path = fence_path.clone();
-            Some(async move { disk.release_snapshot_lease(RUSTFS_META_BUCKET, &fence_path, token).await })
+            let fence_path = fence_path.as_str();
+            Some(async move { disk.release_snapshot_lease(RUSTFS_META_BUCKET, fence_path, token).await })
         }))
         .await;
         if results.iter().filter(|result| result.is_ok()).count() < write_quorum {
@@ -4961,7 +4961,8 @@ impl SetDisks {
             .filter(|(_, err)| err.is_none())
             .all(|(idx, _)| old_current_source_checked.get(idx).copied().unwrap_or(false));
         let old_current_source = if old_current_source_quorum_checked {
-            Self::reduce_common_old_current_source(old_current_sources, write_quorum)
+            Self::common_old_current_source_index(old_current_sources, write_quorum)
+                .and_then(|slot| old_current_sources[slot].clone())
         } else {
             None
         };
@@ -6491,7 +6492,8 @@ impl SetDisks {
             .filter(|(_, err)| err.is_none())
             .all(|(idx, _)| old_current_source_checked.get(idx).copied().unwrap_or(false));
         let old_current_source = if old_current_source_quorum_checked {
-            Self::reduce_common_old_current_source(&old_current_sources, write_quorum)
+            Self::common_old_current_source_index(&old_current_sources, write_quorum)
+                .and_then(|slot| old_current_sources[slot].take())
         } else {
             None
         };
@@ -6564,18 +6566,18 @@ impl SetDisks {
         counts.into_values().max().unwrap_or(0)
     }
 
-    pub(in crate::set_disk) fn reduce_common_old_current_source(
-        old_current_sources: &[Option<FileInfo>],
-        write_quorum: usize,
-    ) -> Option<FileInfo> {
-        let sources = old_current_sources.iter().flatten();
+    fn common_old_current_source_index(old_current_sources: &[Option<FileInfo>], write_quorum: usize) -> Option<usize> {
+        let sources = old_current_sources
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, source)| Some((slot, source.as_ref()?)));
         if sources.clone().count() < write_quorum {
             return None;
         }
 
         let mut counts = HashMap::new();
-        for source in sources {
-            let entry = counts.entry(Self::file_info_quorum_hash(source)).or_insert((0, source));
+        for (slot, source) in sources {
+            let entry = counts.entry(Self::file_info_quorum_hash(source)).or_insert((0, slot));
             entry.0 += 1;
         }
 
@@ -6583,7 +6585,7 @@ impl SetDisks {
             .into_values()
             .filter(|(count, _)| *count >= write_quorum)
             .max_by_key(|(count, _)| *count)
-            .map(|(_, source)| source.clone())
+            .map(|(_, slot)| slot)
     }
 
     /// rustfs/backlog#1009: reduce the per-disk observations of the
@@ -6598,28 +6600,21 @@ impl SetDisks {
     ) -> Option<OldCurrentSize> {
         let mut observations = old_current_sizes.iter().flatten().copied();
         let first = observations.next()?;
-        if let Some(count) = observations
-            .clone()
-            .try_fold(1, |count, observation| (observation == first).then_some(count + 1))
-        {
-            return (count >= write_quorum).then_some(first);
-        }
-
-        let mut counts = HashMap::from([(first, 1)]);
-        for observation in observations {
-            *counts.entry(observation).or_insert(0) += 1;
-        }
-
-        let mut max = 0;
-        let mut old_current_size = None;
-        for (observation, count) in counts {
-            if count > max {
-                max = count;
-                old_current_size = Some(observation);
+        // A strict majority of all slots cannot be tied by any remaining vote.
+        let decisive = write_quorum.max(old_current_sizes.len() / 2 + 1);
+        let mut first_count = 1;
+        let dissent = loop {
+            if first_count >= decisive {
+                return Some(first);
             }
-        }
+            match observations.next() {
+                Some(observation) if observation == first => first_count += 1,
+                Some(observation) => break observation,
+                None => return (first_count >= write_quorum).then_some(first),
+            }
+        };
 
-        if max >= write_quorum { old_current_size } else { None }
+        Self::reduce_write_quorum_after_dissent(first, first_count, dissent, observations, write_quorum)
     }
 
     /// Classify a *post-quorum* `rename_data` commit into an explicit
@@ -17449,10 +17444,10 @@ mod tests {
         let mut minority = winner.clone();
         minority.transitioned_objname = "previous/minority".to_owned();
         let sources = [None, Some(winner.clone()), Some(minority), Some(winner)];
-        let selected = SetDisks::reduce_common_old_current_source(&sources, 2).expect("winning source has quorum");
-        assert_eq!(selected.transitioned_objname, "previous/winner");
-        assert!(SetDisks::reduce_common_old_current_source(&sources, 3).is_none());
-        assert!(SetDisks::reduce_common_old_current_source(&sources, 4).is_none());
+        let selected = SetDisks::common_old_current_source_index(&sources, 2).expect("winning source has quorum");
+        assert_eq!(selected, 1);
+        assert!(SetDisks::common_old_current_source_index(&sources, 3).is_none());
+        assert!(SetDisks::common_old_current_source_index(&sources, 4).is_none());
     }
 
     #[test]
