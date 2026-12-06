@@ -144,11 +144,13 @@ impl InlineData {
             return Ok(Some(Self::new()));
         }
 
-        Self::encode_entries(&entries).map(Some)
+        Self::encode_entries(&entries, None).map(Some)
     }
 
-    fn encode_entries(entries: &[(&str, &[u8])]) -> Result<Self> {
-        let capacity = entries.iter().try_fold(6_usize, |size, (key, value)| {
+    fn encode_entries<'a>(entries: &[(&'a str, &'a [u8])], appended: Option<(&'a str, &'a [u8])>) -> Result<Self> {
+        let count = u32::try_from(entries.len() + usize::from(appended.is_some())).map_err(Error::other)?;
+        let items = entries.iter().copied().chain(appended);
+        let capacity = items.clone().try_fold(6_usize, |size, (key, value)| {
             // A string and binary value each need at most five header bytes.
             size.checked_add(key.len())
                 .and_then(|size| size.checked_add(value.len()))
@@ -157,8 +159,8 @@ impl InlineData {
         })?;
         let mut encoded = Vec::with_capacity(capacity);
         encoded.push(INLINE_DATA_VER);
-        rmp::encode::write_map_len(&mut encoded, u32::try_from(entries.len()).map_err(Error::other)?)?;
-        for (key, value) in entries {
+        rmp::encode::write_map_len(&mut encoded, count)?;
+        for (key, value) in items {
             rmp::encode::write_str(&mut encoded, key)?;
             rmp::encode::write_bin(&mut encoded, value)?;
         }
@@ -293,9 +295,6 @@ impl InlineData {
 
     pub(crate) fn with_replaced(&self, key: &str, value: &[u8]) -> Result<Self> {
         let mut entries = self.borrowed_entries()?;
-        if entries.is_empty() {
-            return Self::encode_entries(&[(key, value)]);
-        }
         let mut replaced = false;
         for (entry_key, entry_value) in &mut entries {
             if *entry_key == key {
@@ -303,10 +302,7 @@ impl InlineData {
                 replaced = true;
             }
         }
-        if !replaced {
-            entries.push((key, value));
-        }
-        Self::encode_entries(&entries)
+        Self::encode_entries(&entries, (!replaced).then_some((key, value)))
     }
 
     pub fn remove_key(&mut self, key: &str) -> Result<bool> {
