@@ -1234,6 +1234,29 @@
       "alert_contract": "scheduled-validation"
     },
     {
+      "workflow": ".github/workflows/nightly-jepsen.yml",
+      "name": "Nightly Jepsen Gate",
+      "roles": [
+        "periodic",
+        "manual"
+      ],
+      "events": [
+        "workflow_run",
+        "workflow_dispatch"
+      ],
+      "cadence": "nightly",
+      "timezone": "UTC",
+      "schedule": [],
+      "owner": "@overtrue",
+      "policy": "active",
+      "monitor": "workflow",
+      "max_age_hours": 36,
+      "result_owner": "nightly-jepsen.yml",
+      "disposition": "parallel nightly Jepsen expansion gate triggered by Nightly GNU Build on GitHub-hosted ubuntu-24.04",
+      "failure_owner": "watchdog",
+      "origin": "added"
+    },
+    {
       "workflow": ".github/workflows/nightly-rdma.yml",
       "name": "Nightly RDMA Build",
       "roles": [
