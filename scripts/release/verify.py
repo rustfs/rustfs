@@ -10,12 +10,15 @@ import json
 import hashlib
 import hmac
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
+import shutil
 import socket
 import subprocess
 import tempfile
 import time
+import urllib.error
+from urllib.parse import urlsplit
 import urllib.request
 import zipfile
 
@@ -34,6 +37,134 @@ UPGRADES = {
     "multipart-layout-upgrade": "direct_upgrade_from_previous_release_preserves_multipart_layouts",
     "multipart-layout-baseline": "previous_release_baseline_replicates_multipart_layouts",
 }
+MACOS_ALLOWED_DYLIB_PREFIXES = ("/usr/lib/", "/System/Library/")
+CONSOLE_PERMISSIONS_CHECK_ID = "console-smoke"
+CONSOLE_PERMISSIONS_ACTION = "s3:ListAllMyBuckets"
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def no_proxy_opener():
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+
+
+def parse_macos_otool_output(output, binary=None):
+    """Extract non-self shared library paths from `otool -L` output."""
+    lines = [line for line in output.splitlines() if line.strip()]
+    c.require(bool(lines), "otool -L produced no output")
+    self_paths = set()
+    if binary is not None:
+        path = Path(binary)
+        self_paths.add(str(path))
+        self_paths.add(str(path.resolve()))
+    headers = 0
+    dependencies = []
+    for line in lines:
+        if not line[0].isspace():
+            # `otool -L` exits 0 with "<path>: is not an object file" on non-Mach-O files.
+            c.require(line.rstrip().endswith(":"), f"unexpected otool -L output: {line.strip()}")
+            headers += 1
+            continue
+        c.require(headers > 0, f"otool -L dependency appeared before binary header: {line.strip()}")
+        entry = re.split(r"\s+\(compatibility version\b", line.strip(), maxsplit=1)[0].strip()
+        c.require(bool(entry), f"empty otool -L dependency line: {line!r}")
+        if entry not in self_paths:
+            dependencies.append(entry)
+    c.require(headers > 0 and bool(dependencies), "otool -L found no Mach-O library dependencies")
+    return dependencies
+
+
+def check_macos_linkage_output(output, binary=None):
+    dependencies = parse_macos_otool_output(output, binary=binary)
+    disallowed = [
+        dep for dep in dependencies
+        if not (
+            dep.startswith(MACOS_ALLOWED_DYLIB_PREFIXES)
+            and not dep.endswith("/")
+            and len(PurePosixPath(dep).parts) >= 4
+            and ".." not in dep.split("/")
+            and "." not in dep.split("/")
+        )
+    ]
+    c.require(
+        not disallowed,
+        "macOS binary references disallowed non-system shared libraries: " + ", ".join(disallowed),
+    )
+    return dependencies
+
+
+def parse_musl_readelf_output(output):
+    """Extract DT_NEEDED shared library names from `readelf -d` output."""
+    text = output.strip()
+    c.require(bool(text), "readelf -d produced no output")
+    no_dynamic = "There is no dynamic section in this file" in text
+    has_dynamic = "Dynamic section at offset" in text or "DynamicSection [" in text
+    c.require(no_dynamic or has_dynamic, f"unexpected readelf -d output: {text.splitlines()[0]}")
+    needed = []
+    for line in output.splitlines():
+        match = re.match(r"^\s*0x[0-9a-f]+\s+\(?NEEDED\)?\s+(.*)$", line, re.IGNORECASE)
+        if not match:
+            continue
+        detail = match.group(1).strip()
+        bracket = re.search(r"\[([^\]]+)\]", detail)
+        needed.append(bracket.group(1) if bracket else detail)
+    return needed
+
+
+def check_musl_readelf_output(output):
+    needed = parse_musl_readelf_output(output)
+    c.require(
+        not needed,
+        "musl binary has dynamic NEEDED shared library dependencies: " + ", ".join(needed),
+    )
+    return needed
+
+
+def check_musl_ldd_output(output):
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    c.require(bool(lines), "ldd produced no output")
+    if len(lines) == 1 and lines[0].lower() in ("statically linked", "not a dynamic executable"):
+        return []
+    raise ValueError("musl binary is not statically linked according to ldd: " + "; ".join(lines))
+
+
+def verify_linkage(binary, target):
+    """Enforce dynamic library linkage hygiene for targets requiring self-contained binaries."""
+    env = {**os.environ, "LC_ALL": "C"}
+    if target.startswith("macos-"):
+        c.require(shutil.which("otool") is not None, "otool is required to verify macOS dynamic library linkage")
+        result = subprocess.run(["otool", "-L", str(binary)], capture_output=True, text=True, env=env, timeout=60)
+        c.require(
+            result.returncode == 0,
+            f"otool -L failed (exit {result.returncode}): {(result.stderr or result.stdout).strip()}",
+        )
+        check_macos_linkage_output(result.stdout, binary=binary)
+        return f"== linkage (otool -L) ==\n{result.stdout.strip()}\n"
+    if target.startswith("linux-") and target.endswith("-musl"):
+        if shutil.which("readelf") is not None:
+            result = subprocess.run(
+                ["readelf", "-d", "--wide", str(binary)],
+                capture_output=True, text=True, env=env, timeout=60,
+            )
+            c.require(
+                result.returncode == 0,
+                f"readelf -d failed (exit {result.returncode}): {(result.stderr or result.stdout).strip()}",
+            )
+            check_musl_readelf_output(result.stdout)
+            return f"== linkage (readelf -d --wide) ==\n{result.stdout.strip()}\n"
+        if shutil.which("ldd") is not None:
+            with Path(binary).open("rb") as stream:
+                c.require(stream.read(4) == b"\x7fELF", "musl artifact is not an ELF binary")
+            result = subprocess.run(["ldd", str(binary)], capture_output=True, text=True, env=env, timeout=60)
+            combined = "\n".join(part for part in (result.stdout.strip(), result.stderr.strip()) if part)
+            c.require(result.returncode in (0, 1), f"ldd failed (exit {result.returncode}): {combined}")
+            check_musl_ldd_output(combined)
+            return f"== linkage (ldd) ==\n{combined}\n"
+        raise ValueError("neither readelf nor ldd is available to verify musl static linkage")
+    return ""
 
 
 def now():
@@ -79,13 +210,27 @@ def port():
         return sock.getsockname()[1]
 
 
-def s3_request(opener, endpoint, method, path, access, secret, body=b""):
+def signed_request(opener, endpoint, method, path, access, secret, body=b"", *, content_type=None, expected_statuses=(200, 204)):
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     date = timestamp[:8]
-    host = endpoint.removeprefix("http://")
+    host = urlsplit(endpoint).netloc or endpoint.removeprefix("http://")
     payload = hashlib.sha256(body).hexdigest()
-    headers = f"host:{host}\nx-amz-content-sha256:{payload}\nx-amz-date:{timestamp}\n"
-    signed = "host;x-amz-content-sha256;x-amz-date"
+    sign_headers = {
+        "host": host,
+        "x-amz-content-sha256": payload,
+        "x-amz-date": timestamp,
+    }
+    request_headers = {
+        "Host": host,
+        "X-Amz-Content-Sha256": payload,
+        "X-Amz-Date": timestamp,
+    }
+    if content_type is not None:
+        sign_headers["content-type"] = content_type
+        request_headers["Content-Type"] = content_type
+    sorted_names = sorted(sign_headers)
+    headers = "".join(f"{name}:{sign_headers[name]}\n" for name in sorted_names)
+    signed = ";".join(sorted_names)
     canonical = f"{method}\n{path}\n\n{headers}\n{signed}\n{payload}"
     scope = f"{date}/us-east-1/s3/aws4_request"
     to_sign = f"AWS4-HMAC-SHA256\n{timestamp}\n{scope}\n{hashlib.sha256(canonical.encode()).hexdigest()}"
@@ -93,12 +238,96 @@ def s3_request(opener, endpoint, method, path, access, secret, body=b""):
     for part in (date, "us-east-1", "s3", "aws4_request"):
         key = hmac.digest(key, part.encode(), "sha256")
     signature = hmac.new(key, to_sign.encode(), hashlib.sha256).hexdigest()
-    request = urllib.request.Request(endpoint + path, data=body if method == "PUT" else None, method=method,
-                                     headers={"Host": host, "X-Amz-Content-Sha256": payload, "X-Amz-Date": timestamp,
-                                              "Authorization": f"AWS4-HMAC-SHA256 Credential={access}/{scope}, SignedHeaders={signed}, Signature={signature}"})
-    with opener.open(request, timeout=10) as response:
-        c.require(response.status in (200, 204), "S3 smoke request failed")
-        return response.read(1024 * 1024)
+    request_headers["Authorization"] = f"AWS4-HMAC-SHA256 Credential={access}/{scope}, SignedHeaders={signed}, Signature={signature}"
+    request = urllib.request.Request(
+        endpoint + path,
+        data=body if method in ("PUT", "POST") else None,
+        method=method,
+        headers=request_headers,
+    )
+    try:
+        with opener.open(request, timeout=10) as response:
+            status = response.status
+            response_content_type = response.headers.get("Content-Type", "")
+            data = response.read(1024 * 1024)
+    except urllib.error.HTTPError as error:
+        raise ValueError(f"{method} {path} returned HTTP {error.code} ({error.reason})") from None
+    c.require(status in expected_statuses, f"{method} {path} returned unexpected HTTP {status}")
+    return status, response_content_type, data
+
+
+def s3_request(opener, endpoint, method, path, access, secret, body=b""):
+    _, _, data = signed_request(opener, endpoint, method, path, access, secret, body)
+    return data
+
+
+def _parse_json_response(method, path, content_type, body):
+    c.require("application/json" in content_type.lower(), f"{method} {path} did not return JSON (Content-Type: {content_type!r})")
+    try:
+        return json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"{method} {path} returned invalid JSON: {error}") from None
+
+
+def verify_console_api_contract(opener, console_endpoint, access, secret):
+    """Probe Console backend and Admin v3/v4 API routes served on the Console listener."""
+    version_path = "/rustfs/console/version"
+    try:
+        with opener.open(console_endpoint + version_path, timeout=10) as response:
+            version_status = response.status
+            version_ct = response.headers.get("Content-Type", "")
+            version_body = response.read(1024 * 1024)
+    except urllib.error.HTTPError as error:
+        raise ValueError(f"GET {version_path} returned HTTP {error.code} ({error.reason})") from None
+    c.require(version_status == 200, f"GET {version_path} returned unexpected HTTP {version_status}")
+    version_payload = _parse_json_response("GET", version_path, version_ct, version_body)
+    c.require(isinstance(version_payload, dict), f"GET {version_path} did not return a JSON object")
+    for field in ("version", "version_info", "date"):
+        c.require(
+            isinstance(version_payload.get(field), str) and bool(version_payload[field].strip()),
+            f"GET {version_path} missing non-empty {field!r} field",
+        )
+    version_text = version_body.decode("utf-8", errors="replace")
+    c.require(access not in version_text and secret not in version_text, f"GET {version_path} leaked credentials")
+
+    info_path = "/rustfs/admin/v3/info"
+    info_status, info_ct, info_body = signed_request(
+        opener, console_endpoint, "GET", info_path, access, secret, expected_statuses=(200,),
+    )
+    info_payload = _parse_json_response("GET", info_path, info_ct, info_body)
+    c.require(isinstance(info_payload, dict) and bool(info_payload), f"GET {info_path} did not return a non-empty JSON object")
+
+    permissions_path = "/rustfs/admin/v4/account/permissions"
+    permissions_request = json.dumps(
+        {"checks": [{"id": CONSOLE_PERMISSIONS_CHECK_ID, "action": CONSOLE_PERMISSIONS_ACTION}]},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    perm_status, perm_ct, perm_body = signed_request(
+        opener,
+        console_endpoint,
+        "POST",
+        permissions_path,
+        access,
+        secret,
+        body=permissions_request,
+        content_type="application/json",
+        expected_statuses=(200,),
+    )
+    perm_payload = _parse_json_response("POST", permissions_path, perm_ct, perm_body)
+    results = perm_payload.get("results") if isinstance(perm_payload, dict) else None
+    c.require(
+        isinstance(results, list)
+        and len(results) == 1
+        and isinstance(results[0], dict)
+        and results[0].get("id") == CONSOLE_PERMISSIONS_CHECK_ID
+        and results[0].get("decision") == "allowed",
+        f"POST {permissions_path} returned unexpected permission decision payload",
+    )
+    return (
+        f"GET {version_path} HTTP {version_status} application/json, "
+        f"GET {info_path} HTTP {info_status} application/json, "
+        f"POST {permissions_path} HTTP {perm_status} application/json ({CONSOLE_PERMISSIONS_CHECK_ID}=allowed)"
+    )
 
 
 def native(inputs, archive, target, output):
@@ -111,8 +340,10 @@ def native(inputs, archive, target, output):
         for label, expected in (("build target", TRIPLES[target]), ("git commit", inputs["source_sha"])):
             c.require(re.search(rf"(?m)^{label}\s*:\s*{re.escape(expected)}\s*$", version), f"binary {label} mismatch")
         c.require(re.search(rf"(?m)^rust version\s*:\s*(?:rustc )?{re.escape(inputs['toolchain'])}(?:\s|$)", version), "binary toolchain mismatch")
+        linkage = verify_linkage(binary, target)
         log = output / f"identity-{target}.log"
-        log.write_text(version, encoding="utf-8")
+        identity_log = version if not linkage else version.rstrip("\n") + "\n\n" + linkage
+        log.write_text(identity_log, encoding="utf-8")
         envelope(inputs, record, "identity", "artifact-identity", [log], started, output)
         data = Path(temp) / "data"
         data.mkdir()
@@ -122,7 +353,7 @@ def native(inputs, archive, target, output):
         log = output / f"startup-{target}.log"
         access, secret = "release-" + os.urandom(8).hex(), os.urandom(24).hex()
         env = dict(os.environ, NO_PROXY="127.0.0.1,localhost,::1", no_proxy="127.0.0.1,localhost,::1")
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        opener = no_proxy_opener()
         with log.open("w", encoding="utf-8") as stream:
             process = subprocess.Popen([str(binary), "server", "--address", f"127.0.0.1:{api}", "--console-enable",
                                         "--console-address", f"127.0.0.1:{console}", "--access-key", access,
@@ -142,6 +373,7 @@ def native(inputs, archive, target, output):
                         time.sleep(0.5)
                 else:
                     raise ValueError("candidate did not become ready within 60 seconds")
+                console_api = verify_console_api_contract(opener, f"http://127.0.0.1:{console}", access, secret)
                 bucket = "/release-" + os.urandom(8).hex()
                 endpoint = f"http://127.0.0.1:{api}"
                 content = os.urandom(1024)
@@ -160,7 +392,7 @@ def native(inputs, archive, target, output):
                     process.wait(timeout=15)
         c.require(c.file_digest(binary) == record["binary_sha256"], "server bytes changed during native verification")
         with log.open("a", encoding="utf-8") as stream:
-            stream.write("\nConsole: HTTP 200 text/html; S3: ready, bucket/object CRUD and byte-identical round trip\n")
+            stream.write(f"\nConsole: HTTP 200 text/html; Console API: {console_api}; S3: ready, bucket/object CRUD and byte-identical round trip\n")
         envelope(inputs, record, "identity", "startup", [log], started, output)
 
 
