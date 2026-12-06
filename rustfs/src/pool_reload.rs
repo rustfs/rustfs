@@ -1366,6 +1366,28 @@ fn process_erasure_set_drive_count() -> Option<usize> {
         .and_then(|v| v.parse::<usize>().ok())
 }
 
+/// Returns the cluster's locked erasure stripe width (`W >= 2`) from the active
+/// store's policy lock or Pool 0 geometry, anchoring hot-reload endpoint
+/// parsing even when `RUSTFS_ERASURE_SET_DRIVE_COUNT` is unset in process env
+/// (for example when removing Pool 0 `4x2` while retaining Pool 1 `4x8`).
+fn locked_set_drive_count_for_store(store: &ECStore) -> Option<usize> {
+    store
+        .locked_erasure_policy()
+        .map(|lock| lock.stripe_width)
+        .or_else(|| resolve_active_endpoints(store).as_ref().first().map(|p| p.drives_per_set))
+        .filter(|&w| w >= 2)
+}
+
+fn locked_set_drive_count_for_commit(
+    store: Option<&ECStore>,
+    expected_topologies: &[PeerPoolTopologyFingerprint],
+) -> Option<usize> {
+    store
+        .and_then(locked_set_drive_count_for_store)
+        .or_else(|| expected_topologies.first().map(|t| t.drives_per_set).filter(|&w| w >= 2))
+        .or_else(process_erasure_set_drive_count)
+}
+
 fn process_storage_class_standard() -> Option<String> {
     std::env::var("RUSTFS_STORAGE_CLASS_STANDARD")
         .ok()
@@ -2636,8 +2658,12 @@ async fn resolve_candidate_config(
     runtime: &PoolReloadRuntime,
     volumes: Option<&[String]>,
     volumes_spec: Option<&str>,
+    locked_stripe_width: Option<usize>,
 ) -> Result<ParsedEnvConfig, String> {
     let cfg_path_display = runtime.configured_config_path.display().to_string();
+    let inline_sdc = locked_stripe_width
+        .filter(|&w| w >= 2)
+        .or_else(process_erasure_set_drive_count);
     if let Some(vols) = volumes {
         let mut cleaned = Vec::new();
         for entry in vols {
@@ -2650,6 +2676,7 @@ async fn resolve_candidate_config(
                 config_file_path: Some(cfg_path_display),
                 config_sha256: Some(sha256_hex(cleaned.join(" ").as_bytes())),
                 volumes: cleaned,
+                erasure_set_drive_count: inline_sdc,
                 ..Default::default()
             });
         }
@@ -2665,6 +2692,7 @@ async fn resolve_candidate_config(
             config_file_path: Some(cfg_path_display),
             config_sha256: Some(sha256_hex(spec.as_bytes())),
             volumes: parsed,
+            erasure_set_drive_count: inline_sdc,
             ..Default::default()
         });
     }
@@ -2737,7 +2765,9 @@ async fn evaluate_pool_config_internal(
     let mut warnings = Vec::new();
 
     // 1. Resolve & parse configuration source.
-    let candidate = match resolve_candidate_config(runtime, req.volumes.as_deref(), req.volumes_spec.as_deref()).await {
+    let locked_sdc = locked_set_drive_count_for_store(store);
+    let candidate = match resolve_candidate_config(runtime, req.volumes.as_deref(), req.volumes_spec.as_deref(), locked_sdc).await
+    {
         Ok(cfg) => {
             for w in &cfg.parse_warnings {
                 warnings.push(w.clone());
@@ -2934,7 +2964,15 @@ async fn evaluate_pool_config_internal(
             }
         }
         Err(err) => {
-            let msg = format!("endpoint specification failed validation: {err}");
+            let err_str = err.to_string();
+            let msg = if let Some(expected_w) = candidate
+                .erasure_set_drive_count
+                .filter(|_| err_str.contains("Invalid set drive count"))
+            {
+                format!("erasure stripe width mismatch (locked cluster stripe width W={expected_w}): {err_str}")
+            } else {
+                format!("endpoint specification failed validation: {err_str}")
+            };
             errors.push(msg.clone());
             checks.push(ValidationCheckItem {
                 id: "endpoint_syntax".to_string(),
@@ -4400,10 +4438,14 @@ async fn resume_pending_reload_commit(
     pending: PendingReloadCommit,
     actor: &str,
 ) -> Result<PoolHotReloadResponse, PoolReloadError> {
-    let (target_endpoints, target_setup_type) =
-        EndpointServerPools::from_volumes(&runtime.server_address, pending.target_volumes.clone())
-            .await
-            .map_err(|err| PoolReloadError::InvalidArgument(format!("failed to parse pending target endpoints: {err}")))?;
+    let locked_sdc = locked_set_drive_count_for_commit(Some(initial_store), &pending.expected_topologies);
+    let (target_endpoints, target_setup_type) = EndpointServerPools::from_volumes_with_set_drive_count(
+        &runtime.server_address,
+        pending.target_volumes.clone(),
+        locked_sdc,
+    )
+    .await
+    .map_err(|err| PoolReloadError::InvalidArgument(format!("failed to parse pending target endpoints: {err}")))?;
 
     let expected_topologies = if !pending.expected_topologies.is_empty() {
         pending.expected_topologies.clone()
@@ -4839,7 +4881,13 @@ async fn execute_hot_reload_orchestrated(
     if !maintenance_state.active
         && maintenance_state.last_reload_generation.is_some()
         && (volumes.is_some() || volumes_spec.as_deref().is_some_and(|s| !s.trim().is_empty()))
-        && let Ok(cand) = resolve_candidate_config(runtime, volumes.as_deref(), volumes_spec.as_deref()).await
+        && let Ok(cand) = resolve_candidate_config(
+            runtime,
+            volumes.as_deref(),
+            volumes_spec.as_deref(),
+            locked_set_drive_count_for_store(&store),
+        )
+        .await
     {
         let current_endpoints = resolve_active_endpoints(&store);
         let current_cmds: Vec<String> = current_endpoints.as_ref().iter().map(|p| p.cmd_line.clone()).collect();
@@ -4889,7 +4937,13 @@ async fn execute_hot_reload_orchestrated(
     // target topology via `resume_pending_reload_commit` instead of failing as a local Noop.
     if maintenance_state.active
         && !maintenance_state.locked_volumes.is_empty()
-        && let Ok(cand) = resolve_candidate_config(runtime, volumes.as_deref(), volumes_spec.as_deref()).await
+        && let Ok(cand) = resolve_candidate_config(
+            runtime,
+            volumes.as_deref(),
+            volumes_spec.as_deref(),
+            locked_set_drive_count_for_store(&store),
+        )
+        .await
     {
         let current_endpoints = resolve_active_endpoints(&store);
         let current_cmds: Vec<String> = current_endpoints.as_ref().iter().map(|p| p.cmd_line.clone()).collect();
@@ -5013,8 +5067,9 @@ async fn execute_hot_reload_orchestrated(
         }
     };
 
+    let locked_sdc = locked_set_drive_count_for_store(&store);
     let (target_endpoints, target_setup_type) =
-        EndpointServerPools::from_volumes(&runtime.server_address, candidate_volumes.clone())
+        EndpointServerPools::from_volumes_with_set_drive_count(&runtime.server_address, candidate_volumes.clone(), locked_sdc)
             .await
             .map_err(|err| PoolReloadError::InvalidArgument(format!("failed to parse target endpoints: {err}")))?;
 
@@ -5663,27 +5718,35 @@ pub(crate) async fn handle_peer_pool_reload_signal(
                 set_cutover_write_fence(&runtime, true);
             }
 
-            let (target_endpoints, target_setup_type) =
-                match EndpointServerPools::from_volumes(&runtime.server_address, req.volumes.clone()).await {
-                    Ok(parsed) => parsed,
-                    Err(err) => return err_resp(format!("peer endpoint parse failed: {err}")),
-                };
+            let existing_store = runtime.server_ctx.installed_object_store();
+            let commit_sdc = locked_set_drive_count_for_commit(existing_store.as_deref(), &req.expected_topologies);
+            let (target_endpoints, target_setup_type) = match EndpointServerPools::from_volumes_with_set_drive_count(
+                &runtime.server_address,
+                req.volumes.clone(),
+                commit_sdc,
+            )
+            .await
+            {
+                Ok(parsed) => parsed,
+                Err(err) => return err_resp(format!("peer endpoint parse failed: {err}")),
+            };
             let target_cmds: Vec<String> = target_endpoints.as_ref().iter().map(|p| p.cmd_line.clone()).collect();
 
             // Newly added pool nodes start in `pool_join_standby` with the expanded
             // target volumes already configured. Wake them immediately and wait until
             // object store, AppContext, AND distributed NotificationSys are installed.
-            let store = match runtime.server_ctx.installed_object_store() {
+            let store = match existing_store {
                 Some(s) => s,
                 None => {
                     let configured = runtime.active_volumes.read().clone();
-                    let configured_matches = EndpointServerPools::from_volumes(&runtime.server_address, configured)
-                        .await
-                        .ok()
-                        .is_some_and(|(eps, _)| {
-                            let cmds: Vec<String> = eps.as_ref().iter().map(|p| p.cmd_line.clone()).collect();
-                            cmds == target_cmds
-                        });
+                    let configured_matches =
+                        EndpointServerPools::from_volumes_with_set_drive_count(&runtime.server_address, configured, commit_sdc)
+                            .await
+                            .ok()
+                            .is_some_and(|(eps, _)| {
+                                let cmds: Vec<String> = eps.as_ref().iter().map(|p| p.cmd_line.clone()).collect();
+                                cmds == target_cmds
+                            });
                     if !configured_matches {
                         return err_resp(
                             "joining peer is not yet initialized and its volumes do not match commit target".to_string(),
@@ -6766,5 +6829,233 @@ RUSTFS_REGION="us-west-2"
             restored, original_broken,
             "original env bytes must be restored when read-back verification fails to parse"
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(storage_class_env)]
+    async fn pool0_removal_preserves_locked_stripe_width_without_env_override() {
+        let _fault_guard = ResetPersistFaultGuard;
+        temp_env::async_with_vars(
+            [
+                ("RUSTFS_ERASURE_SET_DRIVE_COUNT", None::<&str>),
+                ("RUSTFS_UNSAFE_BYPASS_DISK_CHECK", Some("true")),
+                (storageclass::STANDARD_ENV, None::<&str>),
+                (storageclass::RRS_ENV, None::<&str>),
+                (storageclass::OPTIMIZE_ENV, None::<&str>),
+                (storageclass::INLINE_BLOCK_ENV, None::<&str>),
+            ],
+            async {
+                let root = tempfile::tempdir().expect("pool0 removal root dir");
+                for i in 1..=8 {
+                    std::fs::create_dir_all(root.path().join(format!("pool0/d{i}"))).expect("create pool0 disk");
+                }
+                for i in 1..=32 {
+                    std::fs::create_dir_all(root.path().join(format!("pool1/d{i}"))).expect("create pool1 disk");
+                }
+
+                // Pool 0 has 8 drives (4x2 scale -> W=8); Pool 1 has 32 drives (4x8 scale -> 4 sets of W=8).
+                let pool0_spec = format!("{}/pool0/d{{1...8}}", root.path().display());
+                let pool1_spec = format!("{}/pool1/d{{1...32}}", root.path().display());
+
+                // Confirm the unanchored hazard: without locked W=8 in process env, 32 drives alone
+                // auto-resolve to W=16 (2 sets of 16) instead of locked W=8 (4 sets of 8).
+                let (unanchored_eps, _) = EndpointServerPools::from_volumes("127.0.0.1:9000", vec![pool1_spec.clone()])
+                    .await
+                    .expect("unanchored pool1 parse");
+                assert_eq!(unanchored_eps.as_ref()[0].drives_per_set, 16);
+                assert_eq!(unanchored_eps.as_ref()[0].set_count, 2);
+
+                // Boot the 2-pool cluster (pool0 + pool1) with RUSTFS_ERASURE_SET_DRIVE_COUNT unset.
+                let initial_vols = vec![pool0_spec.clone(), pool1_spec.clone()];
+                let (initial_eps, _) = EndpointServerPools::from_volumes("127.0.0.1:9000", initial_vols.clone())
+                    .await
+                    .expect("parse 2-pool W=8 topology");
+                assert_eq!(initial_eps.as_ref().len(), 2);
+                assert_eq!(initial_eps.as_ref()[0].drives_per_set, 8);
+                assert_eq!(initial_eps.as_ref()[1].drives_per_set, 8);
+                assert_eq!(initial_eps.as_ref()[1].set_count, 4);
+
+                let instance_ctx = crate::storage_api::startup::storage::new_instance_ctx();
+                instance_ctx.set_endpoints(initial_eps.clone());
+                crate::storage_api::startup::storage::init_local_disks_with_instance_ctx(&instance_ctx, initial_eps.clone())
+                    .await
+                    .expect("init local disks for 2-pool W=8 store");
+                let store = ECStore::new_with_instance_ctx(
+                    "127.0.0.1:9000".parse().expect("addr"),
+                    initial_eps,
+                    CancellationToken::new(),
+                    instance_ctx,
+                )
+                .await
+                .expect("build 2-pool W=8 store");
+
+                let startup_sc = storageclass::lookup_config_for_pools(&rustfs_config::server_config::KVS::new(), &[8, 8])
+                    .expect("resolve W=8 EC:4");
+                let locked = store
+                    .enforce_and_persist_erasure_policy_lock(&startup_sc)
+                    .await
+                    .expect("persist W=8 EC:4 policy lock");
+                assert_eq!(locked.stripe_width, 8);
+
+                // Mark Pool 0 as decommission-complete and persist durable `pool.bin` across Pool 0 and Pool 1
+                // so live topology reload validates the surviving Pool 1 disks against real on-disk `pool.bin`.
+                store
+                    .prepare_scanner_pause_backlog_retirement_for_test(0, 1024)
+                    .await
+                    .expect("start decommission for Pool 0");
+                store
+                    .complete_scanner_pause_backlog_retirement_for_test(0)
+                    .await
+                    .expect("persist decommission-complete pool.bin for Pool 0");
+
+                // Write post-expansion env file containing RUSTFS_ERASURE_SET_DRIVE_COUNT=8.
+                let cfg_dir = tempfile::tempdir().expect("env config dir");
+                let cfg_file = cfg_dir.path().join("rustfs.env");
+                std::fs::write(
+                    &cfg_file,
+                    format!("RUSTFS_VOLUMES=\"{} {}\"\nRUSTFS_ERASURE_SET_DRIVE_COUNT=8\n", pool0_spec, pool1_spec),
+                )
+                .expect("write post-expansion env file");
+
+                let slot = ServerContextSlot::new();
+                let app_ctx = Arc::new(AppContext::new(store.clone(), Arc::new(DummyTestIam), Arc::new(DummyTestKms)));
+                assert!(slot.install(app_ctx), "install test AppContext");
+                let slot_key = Arc::as_ptr(&slot) as usize;
+                let runtime = Arc::new(PoolReloadRuntime {
+                    server_ctx: slot.clone(),
+                    server_addr: "127.0.0.1:9000".parse().expect("addr"),
+                    server_address: "127.0.0.1:9000".to_string(),
+                    configured_config_path: cfg_file.clone(),
+                    shutdown_token: CancellationToken::new(),
+                    hooks: PoolReloadHooks::default(),
+                    active_volumes: SyncRwLock::new(initial_vols),
+                    maintenance: SyncRwLock::new(PoolMaintenanceState::default()),
+                    config_file_lock: SyncMutex::new(None),
+                    staged_config_rollback: SyncMutex::new(None),
+                    reload_gate: AsyncMutex::new(()),
+                    orchestration_in_progress: AtomicBool::new(false),
+                    cutover_write_fence: AtomicBool::new(false),
+                    cutover_fence_notify: tokio::sync::Notify::new(),
+                    startup_peer_drift_error: SyncRwLock::new(None),
+                    bootstrap_endpoints: SyncRwLock::new(None),
+                });
+                {
+                    let mut reg = RUNTIME_REGISTRY.write();
+                    reg.by_slot.insert(slot_key, runtime.clone());
+                }
+
+                // 1. Inline `volumes` and `volumesSpec` config check removing Pool 0 MUST preserve W=8 (4x8).
+                for req in [
+                    PoolConfigCheckRequest {
+                        mode: Some(TopologyReloadMode::Decommission),
+                        volumes: Some(vec![pool1_spec.clone()]),
+                        volumes_spec: None,
+                        config_file_path: None,
+                    },
+                    PoolConfigCheckRequest {
+                        mode: Some(TopologyReloadMode::Decommission),
+                        volumes: None,
+                        volumes_spec: Some(pool1_spec.clone()),
+                        config_file_path: None,
+                    },
+                ] {
+                    let evaluated = evaluate_pool_config_internal(&runtime, &store, &req).await;
+                    assert!(
+                        evaluated.report.valid,
+                        "Pool 0 removal check must pass with locked W=8; errors={:?}",
+                        evaluated.report.errors
+                    );
+                    assert_eq!(evaluated.report.transition_kind, TopologyTransitionKind::Decommission);
+                    let (eps, _) = evaluated.parsed_endpoints.expect("parsed surviving pool1 endpoints");
+                    assert_eq!(eps.as_ref().len(), 1);
+                    assert_eq!(eps.as_ref()[0].drives_per_set, 8);
+                    assert_eq!(eps.as_ref()[0].set_count, 4);
+                }
+
+                // 2. End-to-end orchestrated hot-reload removing Pool 0 via inline `volumes` MUST succeed
+                // with locked W=8 and persist RUSTFS_ERASURE_SET_DRIVE_COUNT=8 without env override.
+                let _entered = enter_maintenance(
+                    Some(&slot),
+                    EnterMaintenanceRequest {
+                        mode: TopologyReloadMode::Decommission,
+                        reason: Some("remove drained pool0 4x2 retaining pool1 4x8".to_string()),
+                        config_file_path: None,
+                    },
+                    "unit-test".to_string(),
+                )
+                .await
+                .expect("enter decommission maintenance");
+
+                let reloaded = execute_hot_reload_orchestrated(
+                    &runtime,
+                    Some(TopologyReloadMode::Decommission),
+                    Some(vec![pool1_spec.clone()]),
+                    None,
+                    None,
+                    true,
+                    "unit-test",
+                )
+                .await
+                .expect("hot-reload removing Pool 0 must succeed with locked W=8");
+                assert!(reloaded.reloaded);
+                assert_eq!(reloaded.new_pool_count, 1);
+                assert_eq!(reloaded.active_pools.len(), 1);
+                assert_eq!(reloaded.active_pools[0].drives_per_set, 8);
+                assert_eq!(reloaded.active_pools[0].set_count, 4);
+
+                let reparsed_env = read_and_parse_config_file_sync(&cfg_file).expect("reparse persisted env");
+                assert_eq!(reparsed_env.volumes, vec![pool1_spec.clone()]);
+                assert_eq!(reparsed_env.erasure_set_drive_count, Some(8));
+
+                // 3. Peer commit signal (`PEER_OP_COMMIT`) and `resume_pending_reload_commit` MUST also
+                // parse surviving Pool 1 (`4x8`) at locked W=8 (NOT unanchored W=16) without env override.
+                let reloaded_store = slot.installed_object_store().expect("reloaded active store");
+                assert_eq!(reloaded_store.locked_erasure_policy(), Some(locked));
+                let expected_topologies =
+                    build_pool_topology_fingerprints(&resolve_active_endpoints(&reloaded_store), None, None)
+                        .expect("build surviving pool1 fingerprints");
+                assert_eq!(expected_topologies.len(), 1);
+                assert_eq!(expected_topologies[0].drives_per_set, 8);
+                assert_eq!(expected_topologies[0].set_count, 4);
+
+                let commit_payload = serde_json::to_string(&PeerCommitRequest {
+                    mode: TopologyReloadMode::Decommission,
+                    volumes: vec![pool1_spec.clone()],
+                    expected_target_generation: Some(reloaded_store.topology_generation()),
+                    commit_epoch: 0,
+                    persist_config: true,
+                    expected_topologies: expected_topologies.clone(),
+                })
+                .expect("serialize peer commit");
+                let peer_resp = handle_peer_pool_reload_signal(Some(&slot), PEER_OP_COMMIT, &commit_payload, false)
+                    .await
+                    .into_inner();
+                assert!(
+                    peer_resp.success,
+                    "PEER_OP_COMMIT for surviving pool1 4x8 must succeed with locked W=8: {:?}",
+                    peer_resp.error_info
+                );
+
+                let resume_state = runtime.maintenance.read().clone();
+                let pending = PendingReloadCommit {
+                    target_generation: reloaded_store.topology_generation(),
+                    target_volumes: vec![pool1_spec.clone()],
+                    mode: TopologyReloadMode::Decommission,
+                    unacknowledged_peers: Vec::new(),
+                    started_at: now_rfc3339(),
+                    persist_config: true,
+                    expected_topologies,
+                };
+                let resumed = resume_pending_reload_commit(&runtime, &reloaded_store, resume_state, pending, "unit-test")
+                    .await
+                    .expect("resume_pending_reload_commit for surviving pool1 4x8 must succeed with locked W=8");
+                assert_eq!(resumed.active_pools.len(), 1);
+                assert_eq!(resumed.active_pools[0].drives_per_set, 8);
+                assert_eq!(resumed.active_pools[0].set_count, 4);
+
+                unregister_runtime(&slot);
+            },
+        )
+        .await;
     }
 }
