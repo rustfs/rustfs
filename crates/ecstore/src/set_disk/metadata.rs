@@ -500,6 +500,10 @@ impl SetDisks {
                 Err(prefix) => prefix,
             };
 
+        if first_count > etags.len() / 2 {
+            return (Some(first), first_count + votes.filter(|etag| *etag == first).count());
+        }
+
         let mut etags_map = HashMap::from([(first, first_count), (dissent, 1)]);
         for etag in votes {
             *etags_map.entry(etag).or_insert(0) += 1;
@@ -2106,6 +2110,21 @@ mod tests {
         let etags = [None, Some(""), None, Some("")];
         assert_eq!(SetDisks::common_etags(&etags), (Some(""), 2));
         assert_eq!(SetDisks::common_etag(&etags, 3), None);
+    }
+
+    #[test]
+    fn mixed_etags_count_later_matches_after_the_first_dissent() {
+        let etags = [
+            Some("first"),
+            None,
+            Some("first"),
+            Some("first"),
+            Some("first"),
+            Some("second"),
+            Some("first"),
+        ];
+        assert_eq!(SetDisks::common_etags(&etags), (Some("first"), 5));
+        assert_eq!(SetDisks::common_etag(&etags, 6), None);
     }
 
     #[test]
