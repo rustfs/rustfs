@@ -74,6 +74,30 @@ const LOG_COMPONENT_ECSTORE: &str = "ecstore";
 const LOG_SUBSYSTEM_BUCKET_METADATA: &str = "bucket_metadata";
 const EVENT_BUCKET_METADATA_LOAD_FAILED: &str = "bucket_metadata_load_failed";
 
+fn log_bucket_metadata_load_failure(bucket: &str, err: &Error) {
+    if crate::cluster::rpc::peer_s3_client::is_transient_startup_heal_bucket_storage_err(err) {
+        warn!(
+            event = EVENT_BUCKET_METADATA_LOAD_FAILED,
+            component = LOG_COMPONENT_ECSTORE,
+            subsystem = LOG_SUBSYSTEM_BUCKET_METADATA,
+            result = "retry_pending",
+            bucket = %bucket,
+            error_code = ?err.code(),
+            "Unable to load bucket metadata while peer initializes; retry scheduled"
+        );
+    } else {
+        error!(
+            event = EVENT_BUCKET_METADATA_LOAD_FAILED,
+            component = LOG_COMPONENT_ECSTORE,
+            subsystem = LOG_SUBSYSTEM_BUCKET_METADATA,
+            result = "retry_pending",
+            bucket = %bucket,
+            error_code = ?err.code(),
+            "Unable to load bucket metadata; retry scheduled"
+        );
+    }
+}
+
 #[cfg(any(test, feature = "test-util"))]
 struct ConfigWriteLockProbeState {
     bucket: String,
@@ -2883,15 +2907,7 @@ impl BucketMetadataSys {
                 Ok(()) => {}
                 Err(e) => {
                     if failed_buckets.insert(bucket.clone()) {
-                        error!(
-                            event = EVENT_BUCKET_METADATA_LOAD_FAILED,
-                            component = LOG_COMPONENT_ECSTORE,
-                            subsystem = LOG_SUBSYSTEM_BUCKET_METADATA,
-                            result = "retry_pending",
-                            bucket = %bucket,
-                            error_code = ?e.code(),
-                            "Unable to load bucket metadata; retry scheduled"
-                        );
+                        log_bucket_metadata_load_failure(bucket, &e);
                     }
                 }
             }
@@ -2924,15 +2940,7 @@ impl BucketMetadataSys {
             if let Err(err) = result
                 && failed_buckets.insert(bucket.clone())
             {
-                error!(
-                    event = EVENT_BUCKET_METADATA_LOAD_FAILED,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_BUCKET_METADATA,
-                    result = "retry_pending",
-                    bucket = %bucket,
-                    error_code = ?err.code(),
-                    "Unable to load bucket metadata; retry scheduled"
-                );
+                log_bucket_metadata_load_failure(bucket, &err);
             }
         }
     }
@@ -8014,5 +8022,34 @@ mod tests {
         }
 
         println!("AUTHORITY_SINGLEFLIGHT_OK");
+    }
+
+    #[test]
+    fn bucket_metadata_load_failure_downgrades_transient_startup_errors_to_warn() {
+        use tracing::{Event, Level, Subscriber};
+        use tracing_subscriber::{Layer, Registry, layer::Context as LayerContext, layer::SubscriberExt};
+
+        struct LevelCaptureLayer(Arc<StdMutex<Vec<Level>>>);
+
+        impl<S: Subscriber> Layer<S> for LevelCaptureLayer {
+            fn on_event(&self, event: &Event<'_>, _ctx: LayerContext<'_, S>) {
+                self.0.lock().expect("capture lock").push(*event.metadata().level());
+            }
+        }
+
+        let captured = Arc::new(StdMutex::new(Vec::new()));
+        let subscriber = Registry::default().with(LevelCaptureLayer(Arc::clone(&captured)));
+
+        tracing::subscriber::with_default(subscriber, || {
+            log_bucket_metadata_load_failure(
+                "boot-bucket",
+                &Error::other("bucket heal refused: pool metadata is unavailable for this instance"),
+            );
+            log_bucket_metadata_load_failure("boot-bucket-2", &Error::RemoteNotInitialized);
+            log_bucket_metadata_load_failure("quorum-bucket", &Error::ErasureWriteQuorum);
+        });
+
+        let levels = captured.lock().expect("capture lock");
+        assert_eq!(*levels, vec![Level::WARN, Level::WARN, Level::ERROR]);
     }
 }

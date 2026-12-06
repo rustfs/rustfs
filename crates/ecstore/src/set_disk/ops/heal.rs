@@ -7635,6 +7635,7 @@ mod heal_result_report_tests {
             &mut PutObjReader::from_vec(expected_payload.clone()),
             &ObjectOptions {
                 shard_integrity_write_mode: Some(mode),
+                write_completion: crate::object_api::WriteCompletion::TailDrained,
                 no_lock: true,
                 ..Default::default()
             },
