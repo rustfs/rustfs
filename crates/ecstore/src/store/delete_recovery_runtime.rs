@@ -546,6 +546,12 @@ struct RecoveryPass {
     scans: VecDeque<DiskScan>,
     scan_generation: Option<Uuid>,
     deferred: VecDeque<(Instant, DiskScan)>,
+    completed_scans: usize,
+}
+
+/// A clean sweep scanned at least one source and left nothing deferred.
+fn clean_sweep_completion(deferred_sources: usize, completed_scans: usize) -> Option<usize> {
+    (deferred_sources == 0 && completed_scans > 0).then_some(completed_scans)
 }
 
 impl RecoveryPass {
@@ -795,6 +801,8 @@ impl RecoveryPass {
         }
         if scan.buckets.as_ref().is_some_and(|buckets| !buckets.is_empty()) {
             self.scans.push_back(scan);
+        } else if scan.buckets.is_some() {
+            self.completed_scans += 1;
         }
     }
 
@@ -820,6 +828,7 @@ impl RecoveryPass {
             }
             if let Some(generation) = hints.rescan() {
                 self.scan_generation = Some(generation);
+                self.completed_scans = 0;
                 // A due retry may already have a live page even though the
                 // previous full sweep completed. Keep it ahead of fresh work.
                 for source in &self.sources {
@@ -859,6 +868,19 @@ impl RecoveryPass {
         {
             hints.ack_rescan(generation);
             self.next_sweep = Some(Instant::now() + ANTI_ENTROPY_INTERVAL);
+            if let Some(completed_scans) = clean_sweep_completion(self.deferred.len(), self.completed_scans) {
+                tracing::info!(
+                    event = EVENT_DELETE_RECOVERY_STATUS,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_DELETE_RECOVERY,
+                    state = "discovery_complete",
+                    deferred_sources = 0,
+                    pending_keys = hints.pending_len(),
+                    completed_scans,
+                    "Delete recovery discovery completed a clean full sweep"
+                );
+            }
+            self.completed_scans = 0;
         }
     }
 
@@ -2712,5 +2734,20 @@ mod tests {
             }),
             "settled delete recovery must mark the affected bucket/object dirty for scanner usage convergence: {events:?}"
         );
+    }
+
+    #[test]
+    fn clean_sweep_completion_requires_a_scanned_source_and_no_deferred_work() {
+        assert_eq!(
+            clean_sweep_completion(0, 0),
+            None,
+            "a sweep that scanned no source must not report completion"
+        );
+        assert_eq!(
+            clean_sweep_completion(1, 2),
+            None,
+            "a sweep with deferred sources must not report completion"
+        );
+        assert_eq!(clean_sweep_completion(0, 2), Some(2), "a clean sweep reports the scans it completed");
     }
 }
