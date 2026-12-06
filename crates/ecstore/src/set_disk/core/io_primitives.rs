@@ -5698,17 +5698,20 @@ impl SetDisks {
                         _ => fanout_panic += 1,
                     }
 
+                    if sent_commit || success_count < write_quorum {
+                        continue;
+                    }
+
                     // Transport tasks may represent multiple disk slots once
                     // ordinary peer batches are enabled. Quorum stability is
                     // defined by unseen disk results, never scheduler tasks.
                     let pending_slots = disk_count.saturating_sub(results_seen);
-                    let checked_count = old_current_source_checked.iter().filter(|checked| **checked).count();
-                    let max_source_votes = Self::max_common_old_current_source_votes(&old_current_sources);
-                    let can_change_old_current_source = (checked_count < write_quorum
-                        && checked_count + pending_slots >= write_quorum)
-                        || (max_source_votes < write_quorum && max_source_votes + pending_slots >= write_quorum);
-
-                    if !sent_commit && success_count >= write_quorum && !can_change_old_current_source {
+                    if !Self::old_current_source_can_change(
+                        &old_current_source_checked,
+                        &old_current_sources,
+                        pending_slots,
+                        write_quorum,
+                    ) {
                         let snapshot_commit = Self::rename_data_commit_from_observations(
                             RenameDataObservations {
                                 disks: &coordinator_disks,
@@ -6534,7 +6537,26 @@ impl SetDisks {
         })
     }
 
-    pub(in crate::set_disk) fn max_common_old_current_source_votes(old_current_sources: &[Option<FileInfo>]) -> usize {
+    fn old_current_source_can_change(
+        old_current_source_checked: &[bool],
+        old_current_sources: &[Option<FileInfo>],
+        pending_slots: usize,
+        write_quorum: usize,
+    ) -> bool {
+        if pending_slots == 0 {
+            return false;
+        }
+
+        let checked_count = old_current_source_checked.iter().filter(|checked| **checked).count();
+        if checked_count < write_quorum && checked_count + pending_slots >= write_quorum {
+            return true;
+        }
+
+        let max_source_votes = Self::max_common_old_current_source_votes(old_current_sources);
+        max_source_votes < write_quorum && max_source_votes + pending_slots >= write_quorum
+    }
+
+    fn max_common_old_current_source_votes(old_current_sources: &[Option<FileInfo>]) -> usize {
         let mut counts: HashMap<[u8; 32], usize> = HashMap::new();
         for source in old_current_sources.iter().flatten() {
             *counts.entry(Self::file_info_quorum_hash(source)).or_insert(0) += 1;
@@ -6572,9 +6594,17 @@ impl SetDisks {
         old_current_sizes: &[Option<OldCurrentSize>],
         write_quorum: usize,
     ) -> Option<OldCurrentSize> {
-        let mut counts: HashMap<OldCurrentSize, usize> = HashMap::new();
+        let mut observations = old_current_sizes.iter().flatten().copied();
+        let first = observations.next()?;
+        if let Some(count) = observations
+            .clone()
+            .try_fold(1, |count, observation| (observation == first).then_some(count + 1))
+        {
+            return (count >= write_quorum).then_some(first);
+        }
 
-        for observation in old_current_sizes.iter().flatten().copied() {
+        let mut counts = HashMap::from([(first, 1)]);
+        for observation in observations {
             *counts.entry(observation).or_insert(0) += 1;
         }
 
@@ -17339,6 +17369,14 @@ mod tests {
         use super::*;
 
         #[test]
+        fn uniform_zero_size_still_needs_definite_votes() {
+            let empty_object = Some(OldCurrentSize::Present(0));
+            let observations = [None, empty_object, None, empty_object];
+            assert_eq!(SetDisks::reduce_common_old_current_size(&observations, 2), empty_object);
+            assert_eq!(SetDisks::reduce_common_old_current_size(&observations, 3), None);
+        }
+
+        #[test]
         fn agreement_at_quorum_wins() {
             let observations = vec![
                 Some(OldCurrentSize::Present(5)),
@@ -17401,6 +17439,29 @@ mod tests {
         fn empty_observations_are_unknown() {
             assert_eq!(SetDisks::reduce_common_old_current_size(&[], 2), None);
         }
+    }
+
+    #[test]
+    fn early_rename_waits_only_for_possible_old_source_quorums() {
+        let source = metadata_test_fileinfo("prior");
+        let mut different = source.clone();
+        different.transitioned_objname = "a-different-remote-object".to_owned();
+        let checked = [true, true, true, false];
+
+        assert!(SetDisks::old_current_source_can_change(&[true, true, false, false], &[], 1, 3));
+        assert!(SetDisks::old_current_source_can_change(
+            &checked,
+            &[Some(source.clone()), Some(source.clone()), None, None],
+            1,
+            3,
+        ));
+        assert!(!SetDisks::old_current_source_can_change(
+            &checked,
+            &[Some(source), Some(different), None, None],
+            1,
+            3,
+        ));
+        assert!(!SetDisks::old_current_source_can_change(&[true, true, false, false], &[], 0, 3));
     }
 
     // A2: not-found normalized to success (parity with MinIO commitRenameDataDir).
