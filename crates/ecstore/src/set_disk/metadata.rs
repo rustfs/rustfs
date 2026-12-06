@@ -372,17 +372,17 @@ impl SetDisks {
         cparity
     }
 
-    pub(super) fn list_object_modtimes(parts_metadata: &[FileInfo], errs: &[Option<DiskError>]) -> Vec<Option<OffsetDateTime>> {
-        let mut times = vec![None; parts_metadata.len()];
-
-        for (i, metadata) in parts_metadata.iter().enumerate() {
-            if errs[i].is_some() {
-                continue;
-            }
-
-            times[i] = metadata.mod_time
-        }
-
+    pub(super) fn list_object_modtimes(
+        parts_metadata: &[FileInfo],
+        errs: &[Option<DiskError>],
+    ) -> SmallVec<[Option<OffsetDateTime>; MAX_ERASURE_SET_DRIVE_COUNT]> {
+        let mut times = SmallVec::with_capacity(parts_metadata.len());
+        times.extend(
+            parts_metadata
+                .iter()
+                .enumerate()
+                .map(|(i, metadata)| if errs[i].is_none() { metadata.mod_time } else { None }),
+        );
         times
     }
 
@@ -400,9 +400,8 @@ impl SetDisks {
         if valid_times.all(|t| {
             count += 1;
             t == first_time
-        }) && first_time.unix_timestamp_nanos() != 0
-        {
-            return (Some(first_time), count);
+        }) {
+            return ((first_time.unix_timestamp_nanos() != 0).then_some(first_time), count);
         }
 
         let mut time_occurrence_map = HashMap::new();
@@ -1914,6 +1913,13 @@ mod tests {
     fn expect_metadata_quorum_error(metas: Vec<FileInfo>, mod_time: OffsetDateTime, message: &str) {
         let err = SetDisks::find_file_info_in_quorum(&metas, &Some(mod_time), &None, 3).expect_err(message);
         assert_eq!(err, DiskError::ErasureReadQuorum);
+    }
+
+    #[test]
+    fn uniform_epoch_modtimes_have_votes_without_a_timestamp() {
+        let times = [Some(OffsetDateTime::UNIX_EPOCH), None, Some(OffsetDateTime::UNIX_EPOCH)];
+        assert_eq!(SetDisks::common_time_and_occurrence(&times), (None, 2));
+        assert_eq!(SetDisks::common_time(&times, 2), None);
     }
 
     #[test]
