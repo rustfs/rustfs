@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! SSE-KMS writes against a node whose KMS is stopped, was never configured,
+//! SSE writes against a node whose KMS is stopped, was never configured,
 //! or runs without a default key.
 //!
 //! `docs/operations/kms-backend-security.md` promises `503` for a configured
@@ -176,13 +176,49 @@ async fn test_bare_sse_kms_write_is_refused_with_400_when_kms_has_no_default_key
         .base_env
         .start_rustfs_server_with_env(
             vec!["--kms-enable", "--kms-backend", "local", "--kms-key-dir", &key_dir],
-            &[("RUSTFS_KMS_ALLOW_INSECURE_DEV_DEFAULTS", "true")],
+            &[
+                ("RUSTFS_KMS_ALLOW_INSECURE_DEV_DEFAULTS", "true"),
+                ("RUSTFS_SSE_S3_MASTER_KEY", "cXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXE="),
+            ],
         )
         .await?;
     kms_env.wait_for_kms_ready().await?;
     let base = &kms_env.base_env;
     let client = base.create_s3_client();
     base.create_test_bucket(TEST_BUCKET).await?;
+
+    let payload = b"local master key with a running KMS";
+    let aes256_key = "aes256-without-kms-default";
+    let aes256 = client
+        .put_object()
+        .bucket(TEST_BUCKET)
+        .key(aes256_key)
+        .body(ByteStream::from_static(payload))
+        .server_side_encryption(ServerSideEncryption::Aes256)
+        .send()
+        .await?;
+    assert_eq!(aes256.server_side_encryption(), Some(&ServerSideEncryption::Aes256));
+    assert_eq!(aes256.ssekms_key_id(), None);
+    let read = client.get_object().bucket(TEST_BUCKET).key(aes256_key).send().await?;
+    assert_eq!(read.server_side_encryption(), Some(&ServerSideEncryption::Aes256));
+    assert_eq!(read.e_tag(), aes256.e_tag());
+    assert_eq!(read.body.collect().await?.into_bytes().as_ref(), payload);
+
+    let multipart = client
+        .create_multipart_upload()
+        .bucket(TEST_BUCKET)
+        .key("multipart-aes256-without-kms-default")
+        .server_side_encryption(ServerSideEncryption::Aes256)
+        .send()
+        .await?;
+    assert_eq!(multipart.server_side_encryption(), Some(&ServerSideEncryption::Aes256));
+    client
+        .abort_multipart_upload()
+        .bucket(TEST_BUCKET)
+        .key("multipart-aes256-without-kms-default")
+        .upload_id(multipart.upload_id().expect("multipart upload ID"))
+        .send()
+        .await?;
 
     let keyed = client
         .put_object()

@@ -66,8 +66,9 @@ impl DefaultBucketUsecase {
                     S3ErrorCode::Custom("NoSuchPublicAccessBlockConfiguration".into()),
                     "Public access block configuration does not exist",
                 );
-                // The legacy edge used the custom code with the server-error status.
-                error.set_status_code(StatusCode::INTERNAL_SERVER_ERROR);
+                // `s3s` has no named variant for `NoSuchPublicAccessBlockConfiguration`, and
+                // `S3ErrorCode::Custom` carries no built-in HTTP status, so set 404 explicitly.
+                error.set_status_code(StatusCode::NOT_FOUND);
                 Err(error)
             }
             Err(err) => Err(ApiError::from(err).into()),
@@ -301,6 +302,41 @@ mod tests {
         let usecase = DefaultBucketUsecase::without_context();
         let err = usecase.execute_get_public_access_block("test-bucket").await.unwrap_err();
         assert_eq!(err.code(), &S3ErrorCode::InternalError);
+    }
+
+    #[test]
+    #[serial]
+    fn execute_get_public_access_block_distinguishes_missing_bucket_and_missing_config_as_404() {
+        run_large_stack_test("public-access-block-get-404", || async {
+            let context = shared_gating_ambient().await;
+            let store = context.object_store();
+            let bucket = format!("pab-unconfigured-{}", uuid::Uuid::new_v4().simple());
+            let missing_bucket = format!("pab-missing-{}", uuid::Uuid::new_v4().simple());
+            store
+                .make_bucket(&bucket, &MakeBucketOptions::default())
+                .await
+                .expect("create bucket");
+
+            let usecase = DefaultBucketUsecase::with_context(Some(context));
+
+            let missing_err = usecase
+                .execute_get_public_access_block(&missing_bucket)
+                .await
+                .expect_err("missing bucket must fail with NoSuchBucket");
+            assert_eq!(missing_err.code(), &S3ErrorCode::NoSuchBucket);
+            assert_eq!(missing_err.code().status_code(), Some(StatusCode::NOT_FOUND));
+
+            let unconfigured_err = usecase
+                .execute_get_public_access_block(&bucket)
+                .await
+                .expect_err("unconfigured bucket must fail with 404 NoSuchPublicAccessBlockConfiguration");
+            assert_eq!(
+                unconfigured_err.code(),
+                &S3ErrorCode::Custom("NoSuchPublicAccessBlockConfiguration".into())
+            );
+            assert_eq!(unconfigured_err.status_code(), Some(StatusCode::NOT_FOUND));
+            assert_eq!(unconfigured_err.message(), Some("Public access block configuration does not exist"));
+        });
     }
 
     #[tokio::test]

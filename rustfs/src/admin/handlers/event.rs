@@ -329,6 +329,9 @@ impl Operation for ListTargetSubscriptions {
             .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("failed to list buckets: {e}")))?;
         let mut subscriptions = Vec::new();
         for bucket in buckets {
+            if crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
+                continue;
+            }
             let Some(config) = get_notification_config(&bucket.name).await.map_err(|e| {
                 S3Error::with_message(S3ErrorCode::InternalError, format!("failed to load notification config: {e}"))
             })?

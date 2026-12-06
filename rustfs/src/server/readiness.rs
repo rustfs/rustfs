@@ -167,7 +167,7 @@ fn is_probe_path(path: &str) -> bool {
 }
 
 fn readiness_gate_blocks_path(path: &str, readiness: &GlobalReadiness) -> bool {
-    !is_probe_path(path) && !readiness.is_ready()
+    !readiness.is_ready() && !is_probe_path(path)
 }
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -235,22 +235,16 @@ where
         let mut inner = std::mem::replace(&mut self.inner, clone);
         let readiness = self.readiness.clone();
         Box::pin(async move {
+            let path = req.uri().path();
+            debug!("ReadinessGateService: Received request for path: {}", path);
             // Control services must reach the authenticated gRPC router while
             // their storage owners are still initializing.
-            let grpc_request = crate::server::hybrid::is_grpc_request(&req);
-            let probe_path = {
-                let path = req.uri().path();
-                debug!("ReadinessGateService: Received request for path: {}", path);
-                is_probe_path(path)
-            };
-            if !grpc_request && readiness_gate_blocks_path(req.uri().path(), &readiness) {
+            if readiness_gate_blocks_path(path, &readiness) && !crate::server::hybrid::is_grpc_request(&req) {
                 readiness.wait_until_ready_or_disarmed().await;
-                if readiness_gate_blocks_path(req.uri().path(), &readiness) {
-                    return Ok(service_not_ready_response(readiness.current_stage()));
+                let stage = readiness.current_stage();
+                if !matches!(stage, rustfs_common::SystemStage::FullReady) {
+                    return Ok(service_not_ready_response(stage));
                 }
-            }
-            if !grpc_request && !probe_path && readiness.is_ready() {
-                mark_get_metadata_read_version_coalescing_service_ready();
             }
             let resp = inner.call(req).await?;
             // System is ready, forward to the actual S3/RPC handlers
@@ -320,9 +314,9 @@ where
     let cross_pool_fence_fleet_proof_warmed = warm_fleet_proof(startup_deadline).await;
 
     let dependency_readiness = local_readiness.unwrap_or_default();
-    readiness.mark_stage(rustfs_common::SystemStage::FullReady);
-    readiness.disarm_startup_hold();
+    // Publish coalescing before FullReady wakes requests that can use it.
     mark_get_metadata_read_version_coalescing_service_ready();
+    readiness.mark_stage(rustfs_common::SystemStage::FullReady);
     if let Some(state_manager) = state_manager {
         state_manager.update(ServiceState::Ready);
     }
@@ -2581,16 +2575,30 @@ mod tests {
         assert!(!readiness_gate_blocks_path("/bucket/object", &readiness));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn grpc_bootstrap_follows_protocol_routing_without_opening_rest() {
         let readiness = Arc::new(GlobalReadiness::new());
+        readiness.arm_startup_hold(Duration::from_secs(5));
+        let started = tokio::time::Instant::now();
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observed = Arc::clone(&calls);
         let inner = tower::service_fn(move |_: HttpRequest<Full<Bytes>>| {
             observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             async { Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::new()))) }
         });
-        let mut service = ReadinessGateLayer::new(readiness).layer(inner);
+        let mut service = ReadinessGateLayer::new(Arc::clone(&readiness)).layer(inner);
+        for path in [crate::server::HEALTH_READY_PATH, "/minio/admin/v3/info"] {
+            let response = service
+                .call(
+                    HttpRequest::builder()
+                        .uri(path)
+                        .body(Full::new(Bytes::new()))
+                        .expect("probe request"),
+                )
+                .await
+                .expect("probe routing");
+            assert_eq!(response.status(), StatusCode::OK, "probes must bypass the armed hold");
+        }
         for path in [
             "/node_service.HealControlService/HealControl",
             "/node_service.ScannerControlService/ScannerScopedDirtyUsageAck",
@@ -2611,7 +2619,9 @@ mod tests {
                 .expect("control routing");
             assert_eq!(response.status(), StatusCode::OK, "gRPC bootstrap must reach the authenticated router");
         }
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 6);
+        assert_eq!(started.elapsed(), Duration::ZERO, "control requests must bypass the armed hold");
+        readiness.disarm_startup_hold();
         for (version, content_type, path) in [
             (
                 http::Version::HTTP_11,
@@ -2644,7 +2654,7 @@ mod tests {
         }
         assert_eq!(
             calls.load(std::sync::atomic::Ordering::SeqCst),
-            4,
+            6,
             "REST requests must remain outside their handlers"
         );
     }
@@ -3485,7 +3495,7 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn armed_startup_hold_waits_for_full_ready_and_returns_503_on_expiry() {
         let readiness = Arc::new(GlobalReadiness::new());
         readiness.arm_startup_hold(Duration::from_secs(5));
@@ -3503,15 +3513,10 @@ mod tests {
                 .body(Full::new(Bytes::new()))
                 .expect("S3 GET request"),
         );
-        let response_task = tokio::spawn(call_fut);
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        assert!(!response_task.is_finished(), "armed gate must hold non-probe S3 GET");
+        tokio::pin!(call_fut);
+        assert!(futures::poll!(call_fut.as_mut()).is_pending(), "armed gate must hold non-probe S3 GET");
         readiness.mark_stage(rustfs_common::SystemStage::FullReady);
-        readiness.disarm_startup_hold();
-        let response = response_task
-            .await
-            .expect("request task join")
-            .expect("inner service response");
+        let response = call_fut.await.expect("inner service response");
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 

@@ -729,6 +729,7 @@ pub(crate) struct StartupShutdownServices {
     pub(crate) table_maintenance: Option<crate::table_catalog::PeriodicMaintenanceRuntime>,
     pub(crate) scanner_cleanup: Option<tokio::task::JoinHandle<()>>,
     pub(crate) store: crate::storage_api::startup::storage::DynamicECStoreHandle,
+    pub(crate) readiness: std::sync::Arc<rustfs_common::GlobalReadiness>,
 }
 
 pub(crate) async fn run_startup_shutdown_sequence(
@@ -748,6 +749,7 @@ pub(crate) async fn run_startup_shutdown_sequence(
         table_maintenance,
         scanner_cleanup,
         store,
+        readiness,
         table_rename_recovery,
     } = background_tasks;
     ctx.cancel();
@@ -767,7 +769,7 @@ pub(crate) async fn run_startup_shutdown_sequence(
         "Shutdown signal received"
     );
     state_manager.update(ServiceState::Stopping);
-    rustfs_common::disarm_all_startup_readiness_holds();
+    readiness.disarm_startup_hold();
 
     if let Some(handle) = &s3_shutdown_handle {
         handle.signal();

@@ -58,6 +58,12 @@ successor has not reached that point, and never collects an uncommitted one.
 An `abandoned` record without a handoff keeps reserving its target slots until
 every slot's `healing.bin` names another generation of the same set.
 
+Recovery status reports a retired generation as `transferred` with the
+successor's task ID in `successorTaskId`; an `abandoned` generation without a
+committed transfer stays `unrecoverable`. A successor that has since been
+collected does not make its predecessor look like unfinished work, because the
+predecessor still names the generation its responsibility moved to.
+
 Discovery blocks one generation at a time, never a whole set. A record whose
 durable copies diverge at the same revision, that cannot be loaded, that binds
 to a different set than the disk it was found on, or that cannot be resolved is

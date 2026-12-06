@@ -1,0 +1,8218 @@
+// Copyright 2024 RustFS Team
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::*;
+use rustfs_madmin::SRSessionPolicy;
+
+#[test]
+fn peer_states_preserve_each_sites_actual_membership_and_metadata() {
+    let local = SRStateInfo {
+        name: "local".to_string(),
+        peers: BTreeMap::from([(
+            "actual-remote".to_string(),
+            PeerInfo {
+                deployment_id: "actual-remote".to_string(),
+                endpoint: "http://remote:9000".to_string(),
+                ..Default::default()
+            },
+        )]),
+        updated_at: Some(OffsetDateTime::UNIX_EPOCH),
+        api_version: Some("1".to_string()),
+    };
+    let remote = SRStateInfo {
+        name: "remote-reported-name".to_string(),
+        peers: BTreeMap::from([(
+            "legacy-placeholder".to_string(),
+            PeerInfo {
+                deployment_id: "legacy-placeholder".to_string(),
+                endpoint: "http://local:9000".to_string(),
+                ..Default::default()
+            },
+        )]),
+        updated_at: Some(OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(10)),
+        api_version: None,
+    };
+    let infos = BTreeMap::from([
+        (
+            "local".to_string(),
+            SRInfo {
+                state: local.clone(),
+                ..Default::default()
+            },
+        ),
+        (
+            "remote".to_string(),
+            SRInfo {
+                state: remote.clone(),
+                ..Default::default()
+            },
+        ),
+    ]);
+    let states = peer_states_from_infos(infos, &HashSet::from(["local".to_string(), "remote".to_string()]));
+    assert_eq!(states.len(), 2);
+    assert_eq!(serde_json::to_value(&states["local"]).unwrap(), serde_json::to_value(local).unwrap());
+    assert_eq!(serde_json::to_value(&states["remote"]).unwrap(), serde_json::to_value(remote).unwrap());
+}
+
+#[test]
+fn peer_states_omit_unreachable_peers_instead_of_defaulting_them() {
+    let infos = BTreeMap::from([
+        ("local".to_string(), SRInfo::default()),
+        ("offline".to_string(), SRInfo::default()),
+    ]);
+    let states = peer_states_from_infos(infos, &HashSet::from(["local".to_string()]));
+    assert_eq!(states.len(), 1);
+    assert!(states.contains_key("local"));
+    assert!(!states.contains_key("offline"));
+}
+
+#[test]
+fn peer_states_preserve_a_reachable_peers_empty_membership() {
+    let states = peer_states_from_infos(
+        BTreeMap::from([(
+            "remote".to_string(),
+            SRInfo {
+                enabled: false,
+                state: SRStateInfo {
+                    name: "remote".to_string(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )]),
+        &HashSet::from(["remote".to_string()]),
+    );
+    assert_eq!(states["remote"].name, "remote");
+    assert!(states["remote"].peers.is_empty());
+    assert!(states["remote"].updated_at.is_none());
+    assert!(states["remote"].api_version.is_none());
+}
+
+/// A peer the status probe could not reach must render as offline.
+///
+/// Regression: `build_metrics_summary` used to hardcode `online: true` and
+/// only ever emitted the local deployment, so a peer outage was invisible
+/// on the status page — `Link: ● online` stayed green through a multi-minute
+/// outage while replication was failing.
+#[test]
+fn peer_metric_entry_reports_unreachable_peer_as_offline() {
+    let heartbeat_last_online = OffsetDateTime::UNIX_EPOCH;
+    let entry = peer_metric_entry(
+        "remote-deployment",
+        "http://remote.example:9000",
+        false,
+        false,
+        (5_000_000_000, Some(heartbeat_last_online)),
+        (4096, 8),
+        TimedErrStats::default(),
+    );
+
+    assert!(!entry.online, "an unreachable peer must not be reported online");
+    assert_eq!(entry.total_downtime_ns, 5_000_000_000);
+    assert_eq!(
+        entry.last_online,
+        Some(heartbeat_last_online),
+        "an offline peer keeps the heartbeat's last-seen instead of being stamped 'now'"
+    );
+}
+
+/// Node-local replication counters must not be copied onto remote entries,
+/// or a two-site cluster would double-count its own traffic.
+#[test]
+fn peer_metric_entry_keeps_replication_counters_on_the_local_entry() {
+    let local = peer_metric_entry(
+        "local",
+        "http://local.example:9000",
+        true,
+        true,
+        (0, None),
+        (4096, 8),
+        TimedErrStats::default(),
+    );
+    let remote = peer_metric_entry(
+        "remote",
+        "http://remote.example:9000",
+        false,
+        true,
+        (0, None),
+        (4096, 8),
+        TimedErrStats::default(),
+    );
+
+    assert_eq!(local.replicated_size, 4096);
+    assert_eq!(local.replicated_count, 8);
+    assert_eq!(remote.replicated_size, 0);
+    assert_eq!(remote.replicated_count, 0);
+    assert!(remote.online, "a reachable remote peer is still online");
+}
+
+#[test]
+fn peer_metric_entry_wires_local_replication_failures() {
+    let source = include_str!("site_replication.rs");
+    let body = source
+        .split("fn peer_metric_entry(")
+        .nth(1)
+        .and_then(|rest| rest.split("async fn build_metrics_summary").next())
+        .expect("peer metric builder");
+
+    assert!(body.contains("failed:"), "the local site metric must expose failed replication totals");
+
+    let failures = TimedErrStats {
+        totals: RStat { count: 3.0, bytes: 900 },
+        ..Default::default()
+    };
+    let local = peer_metric_entry("local", "http://local", true, true, (0, None), (0, 0), failures.clone());
+    let remote = peer_metric_entry("remote", "http://remote", false, true, (0, None), (0, 0), failures);
+    assert_eq!(local.failed.totals.count, 3.0);
+    assert_eq!(local.failed.totals.bytes, 900);
+    assert_eq!(remote.failed.totals.count, 0.0, "node-local failures must not be copied to peers");
+}
+
+#[test]
+fn test_rotation_secret_candidates_try_the_installed_secret_before_the_new_one() {
+    let mut pending = PendingRotation {
+        id: "rotation-id".to_string(),
+        access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+        parent: "root".to_string(),
+        new_secret_key: "new-secret".to_string(),
+        ..Default::default()
+    };
+
+    // Fresh rotation: nothing persisted yet, the installed secret is still
+    // the pre-rotation one the peers hold — it must be tried first.
+    assert_eq!(
+        rotation_secret_candidates(&pending, Some("old-secret".to_string())),
+        ["old-secret", "new-secret"]
+    );
+
+    // Resume after a failed first push: the old secret was persisted by
+    // that attempt, and the installed secret is already the new one.
+    pending.secret_candidates = vec!["old-secret".to_string()];
+    assert_eq!(
+        rotation_secret_candidates(&pending, Some("new-secret".to_string())),
+        ["old-secret", "new-secret"]
+    );
+
+    // An unreadable installed secret must still leave the push a candidate.
+    pending.secret_candidates = Vec::new();
+    assert_eq!(rotation_secret_candidates(&pending, None), ["new-secret"]);
+}
+use axum::{Router, extract::State, routing::any};
+use base64_simd::STANDARD as BASE64_STANDARD;
+use http::Uri;
+use rustfs_madmin::{SRBucketInfo, SRIAMPolicy};
+use rustfs_policy::policy::action::S3Action;
+use rustfs_tls_runtime::GlobalPublishedOutboundTlsState;
+use serial_test::serial;
+use std::sync::{
+    Arc, Mutex as StdMutex,
+    atomic::{AtomicBool, Ordering},
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+#[test]
+fn sts_replication_restores_groups_from_signed_claims() {
+    let claims = HashMap::from([("groups".to_string(), serde_json::json!(["devs", "auditors"]))]);
+
+    assert_eq!(
+        string_list_claim(&claims, "groups"),
+        Some(vec!["devs".to_string(), "auditors".to_string()])
+    );
+}
+
+#[test]
+fn oidc_sts_replication_uses_signed_policy_instead_of_virtual_parent_mapping() {
+    let verified_claims = HashMap::from([(OIDC_VIRTUAL_PARENT_CLAIM.to_string(), Value::String("openid=parent".to_string()))]);
+    let legacy_claims = HashMap::new();
+
+    assert!(sts_replication_compatibility_policy(&verified_claims, "readonly").is_none());
+    assert_eq!(sts_replication_compatibility_policy(&legacy_claims, "readonly"), Some("readonly"));
+}
+
+/// Publish a ready IAM app context so `apply_iam_item` gets past its IAM guard.
+/// Tests using this real storage fixture keep the `durable_iam_state_` prefix so
+/// nextest reserves capacity while their internal races retain production deadlines.
+async fn publish_ready_iam_context() {
+    use crate::admin::runtime_sources::{AppContext, publish_test_app_context};
+    use rustfs_iam::store::{Store as _, object::IAM_CONFIG_PREFIX};
+
+    let _ = rustfs_credentials::init_global_action_credentials(
+        Some("TESTROOTACCESSKEY".to_string()),
+        Some("TESTROOTSECRET123".to_string()),
+    );
+    if current_iam_handle().is_none() {
+        let env = rustfs_test_utils::TestECStoreEnv::builder()
+            .prefix("site_replication_iam_item")
+            .disk_count(1)
+            .init_bucket_metadata(false)
+            .build()
+            .await;
+        rustfs_iam::store::object::ObjectStore::new(Arc::clone(&env.ecstore))
+            .save_iam_config(serde_json::json!({"version": 1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
+            .await
+            .expect("seed IAM format");
+        let iam = rustfs_iam::build_iam_sys(Arc::clone(&env.ecstore))
+            .await
+            .expect("build test IAM");
+        publish_test_app_context(Arc::new(AppContext::with_default_interfaces(
+            env.ecstore,
+            iam,
+            Arc::new(rustfs_kms::KmsServiceManager::new()),
+        )));
+    }
+    assert!(current_iam_handle().is_some(), "test IAM should be published");
+}
+
+fn replicated_sts_item(item_type: &str) -> SRIAMItem {
+    SRIAMItem {
+        r#type: item_type.to_string(),
+        sts_credential: Some(rustfs_madmin::SRSTSCredential {
+            access_key: "REPLICATEDSTSACCESS".to_string(),
+            secret_key: "replicatedStsSecret123".to_string(),
+            session_token: "not-a-valid-session-token".to_string(),
+            parent_user: "replicated-sts-parent".to_string(),
+            parent_policy_mapping: String::new(),
+            api_version: Some(SITE_REPL_API_VERSION.to_string()),
+        }),
+        updated_at: Some(OffsetDateTime::UNIX_EPOCH),
+        api_version: Some(SITE_REPL_API_VERSION.to_string()),
+        ..Default::default()
+    }
+}
+
+// --- Review regressions on rustfs#7195 (backlog#2289 / #2291 / #2292):
+// delivery order and concurrency through the real receiver.
+
+/// Two-peer state so the apply transaction's persist keeps the state
+/// object (a single-peer state is cleared on write) and the deletion
+/// marks it records survive between items.
+async fn seed_two_peer_state_for_iam_apply() {
+    let seed = SiteReplicationState {
+        peers: BTreeMap::from([
+            (
+                "site-a".to_string(),
+                PeerInfo {
+                    deployment_id: "site-a".to_string(),
+                    ..peer("site-a", "https://a.example:9000")
+                },
+            ),
+            (
+                "site-b".to_string(),
+                PeerInfo {
+                    deployment_id: "site-b".to_string(),
+                    ..peer("site-b", "https://b.example:9000")
+                },
+            ),
+        ]),
+        ..Default::default()
+    };
+    save_site_replication_state(&seed).await.expect("seed state");
+}
+
+async fn clear_seeded_state() {
+    save_site_replication_state(&SiteReplicationState::default())
+        .await
+        .expect("clear state");
+}
+
+fn sr_item(item_type: &str, updated_at: OffsetDateTime) -> SRIAMItem {
+    SRIAMItem {
+        r#type: item_type.to_string(),
+        updated_at: Some(updated_at),
+        api_version: Some(SITE_REPL_API_VERSION.to_string()),
+        ..Default::default()
+    }
+}
+
+fn allow_actions_policy(actions: &[&str]) -> serde_json::Value {
+    serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [{"Effect": "Allow", "Action": actions, "Resource": ["arn:aws:s3:::*"]}]
+    })
+}
+
+fn sr_policy_item(name: &str, body: serde_json::Value, updated_at: OffsetDateTime) -> SRIAMItem {
+    let mut item = sr_item("policy", updated_at);
+    item.name = name.to_string();
+    item.policy = Some(body);
+    item
+}
+
+fn sr_mapping_item(user: &str, policy: &str, updated_at: OffsetDateTime) -> SRIAMItem {
+    let mut item = sr_item("policy-mapping", updated_at);
+    item.policy_mapping = Some(SRPolicyMapping {
+        user_or_group: user.to_string(),
+        user_type: 0,
+        is_group: false,
+        policy: policy.to_string(),
+        ..Default::default()
+    });
+    item
+}
+
+fn sr_group_item(group: &str, members: &[&str], is_remove: bool, updated_at: OffsetDateTime) -> SRIAMItem {
+    sr_group_item_with_status(group, members, is_remove, rustfs_madmin::GroupStatus::Enabled, updated_at)
+}
+
+fn sr_group_item_with_status(
+    group: &str,
+    members: &[&str],
+    is_remove: bool,
+    status: rustfs_madmin::GroupStatus,
+    updated_at: OffsetDateTime,
+) -> SRIAMItem {
+    let mut item = sr_item("group-info", updated_at);
+    item.group_info = Some(SRGroupInfo {
+        update_req: rustfs_madmin::GroupAddRemove {
+            group: group.to_string(),
+            members: members.iter().map(|member| member.to_string()).collect(),
+            status,
+            is_remove,
+        },
+        api_version: Some(SITE_REPL_API_VERSION.to_string()),
+    });
+    item
+}
+
+fn sr_user_item(access_key: &str, user_req: Option<rustfs_madmin::AddOrUpdateUserReq>, updated_at: OffsetDateTime) -> SRIAMItem {
+    let mut item = sr_item("iam-user", updated_at);
+    item.iam_user = Some(SRIAMUser {
+        access_key: access_key.to_string(),
+        is_delete_req: user_req.is_none(),
+        user_req,
+        api_version: Some(SITE_REPL_API_VERSION.to_string()),
+    });
+    item
+}
+
+fn user_req(secret_key: &str, status: rustfs_madmin::AccountStatus) -> rustfs_madmin::AddOrUpdateUserReq {
+    rustfs_madmin::AddOrUpdateUserReq {
+        secret_key: secret_key.to_string(),
+        policy: None,
+        status,
+    }
+}
+
+fn sr_service_account_create_item(parent: &str, access_key: &str, status: &str, updated_at: OffsetDateTime) -> SRIAMItem {
+    let mut item = sr_item("service-account", updated_at);
+    item.svc_acc_change = Some(SRSvcAccChange {
+        create: Some(SRSvcAccCreate {
+            parent: parent.to_string(),
+            access_key: access_key.to_string(),
+            secret_key: "replicated-svc-secret-123".to_string(),
+            groups: Vec::new(),
+            claims: HashMap::new(),
+            session_policy: rustfs_madmin::SRSessionPolicy::default(),
+            status: status.to_string(),
+            name: String::new(),
+            description: String::new(),
+            expiration: None,
+            api_version: Some(SITE_REPL_API_VERSION.to_string()),
+        }),
+        ..Default::default()
+    });
+    item
+}
+
+async fn stored_policy_json(name: &str) -> (String, Option<OffsetDateTime>) {
+    let iam = current_iam_handle().expect("test IAM");
+    let doc = iam.get_policy_doc(name).await.expect("policy doc");
+    (serde_json::to_string(&doc.policy).expect("serialize policy"), doc.update_date)
+}
+
+#[tokio::test]
+#[serial]
+async fn durable_iam_state_legacy_bootstrap_user_leaves_grants_to_policy_mappings() {
+    publish_ready_iam_context().await;
+    seed_two_peer_state_for_iam_apply().await;
+    let iam = current_iam_handle().expect("test IAM");
+    let user = "sr-bootstrap-mapped-user";
+    let user_time = OffsetDateTime::now_utc() - time::Duration::hours(2);
+    let mapping_time = user_time - time::Duration::minutes(5);
+    let user_type = rustfs_iam::store::UserType::Reg;
+    let mut request = user_req("bootstrap-user-secret", rustfs_madmin::AccountStatus::Enabled);
+    request.policy = Some("readwrite".to_string());
+    apply_iam_item(sr_user_item(user, Some(request), user_time))
+        .await
+        .expect("legacy user snapshot");
+    assert_eq!(iam.get_user(user).await.expect("user").update_at, Some(user_time));
+    assert!(iam.get_mapped_policy_record(user, user_type, false).await.is_none());
+
+    apply_iam_item(sr_mapping_item(user, "readonly", mapping_time))
+        .await
+        .expect("separate mapping");
+    let mapping = iam.get_mapped_policy_record(user, user_type, false).await.expect("mapping");
+    assert_eq!(mapping.policies, "readonly");
+    assert_eq!(mapping.update_at, mapping_time);
+    clear_seeded_state().await;
+}
+
+/// Review finding on rustfs#7195 (P1): two source edits T1 < T2 that both
+/// predate their delivery. The record T1 writes must carry T1 — not the
+/// later receive time — or T2 is judged stale against it and the newer
+/// revoke is silently dropped. Exercised through the real receiver for
+/// every gated item type.
+#[tokio::test]
+#[serial]
+async fn durable_iam_state_apply_iam_item_applies_delayed_in_order_updates_through_the_receiver() {
+    publish_ready_iam_context().await;
+    seed_two_peer_state_for_iam_apply().await;
+    let iam = current_iam_handle().expect("test IAM");
+    let t1 = OffsetDateTime::now_utc() - time::Duration::hours(2);
+    let t2 = t1 + time::Duration::minutes(5);
+
+    // policy: the grant, then the narrower revision.
+    let policy = "sr-delayed-order-policy";
+    apply_iam_item(sr_policy_item(policy, allow_actions_policy(&["s3:GetObject", "s3:PutObject"]), t1))
+        .await
+        .expect("T1 grant");
+    apply_iam_item(sr_policy_item(policy, allow_actions_policy(&["s3:GetObject"]), t2))
+        .await
+        .expect("T2 narrowed body");
+    let (stored, stamp) = stored_policy_json(policy).await;
+    assert_eq!(stamp, Some(t2), "the stored stamp is the source time of the last applied edit");
+    assert!(
+        !stored.contains("s3:PutObject"),
+        "the narrower T2 body must replace the T1 grant: {stored}"
+    );
+
+    // policy-mapping: attach the wide policy, then the narrow one.
+    for (name, actions) in [
+        ("sr-delayed-order-wide", &["s3:*"][..]),
+        ("sr-delayed-order-narrow", &["s3:GetObject"][..]),
+    ] {
+        let body: rustfs_policy::policy::Policy = serde_json::from_value(allow_actions_policy(actions)).expect("policy body");
+        iam.set_policy(name, body).await.expect("local policy");
+    }
+    let user = "sr-delayed-order-user";
+    apply_iam_item(sr_mapping_item(user, "sr-delayed-order-wide", t1))
+        .await
+        .expect("T1 attach");
+    apply_iam_item(sr_mapping_item(user, "sr-delayed-order-narrow", t2))
+        .await
+        .expect("T2 attach");
+    let mapping = iam
+        .get_mapped_policy_record(user, rustfs_iam::store::UserType::Reg, false)
+        .await
+        .expect("mapping");
+    assert_eq!(mapping.policies, "sr-delayed-order-narrow");
+    assert_eq!(mapping.update_at, t2);
+
+    // group: add the member, then remove it.
+    let member = "sr-delayed-order-member";
+    iam.create_user(member, &user_req("member-secret-key-123", rustfs_madmin::AccountStatus::Enabled))
+        .await
+        .expect("member");
+    let group = "sr-delayed-order-group";
+    apply_iam_item(sr_group_item(group, &[member], false, t1))
+        .await
+        .expect("T1 add");
+    apply_iam_item(sr_group_item(group, &[member], true, t2))
+        .await
+        .expect("T2 remove");
+    let info = iam.get_group_info(group).await.expect("group");
+    assert!(info.members.is_empty(), "the T2 removal must land after the delayed T1 add");
+    assert_eq!(info.update_at, Some(t2));
+
+    // iam-user: create enabled, then the status-only disable.
+    let access_key = "sr-delayed-order-account";
+    apply_iam_item(sr_user_item(
+        access_key,
+        Some(user_req("account-secret-key-123", rustfs_madmin::AccountStatus::Enabled)),
+        t1,
+    ))
+    .await
+    .expect("T1 create");
+    apply_iam_item(sr_user_item(access_key, Some(user_req("", rustfs_madmin::AccountStatus::Disabled)), t2))
+        .await
+        .expect("T2 disable");
+    let identity = iam.get_user(access_key).await.expect("user");
+    assert_eq!(identity.credentials.status, "off", "the T2 disable must land after the delayed T1 create");
+    assert_eq!(identity.update_at, Some(t2));
+
+    clear_seeded_state().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn durable_iam_state_apply_group_member_add_preserves_a_disabled_group_status() {
+    publish_ready_iam_context().await;
+    seed_two_peer_state_for_iam_apply().await;
+    let iam = current_iam_handle().expect("test IAM");
+    let member = "sr-disabled-group-member";
+    let group = "sr-disabled-group";
+    iam.create_user(member, &user_req("member-secret-key-123", rustfs_madmin::AccountStatus::Enabled))
+        .await
+        .expect("member");
+    iam.add_users_to_group(group, Vec::new()).await.expect("group");
+    iam.set_group_status(group, false).await.expect("disable group");
+
+    apply_iam_item(sr_group_item(
+        group,
+        &[member],
+        false,
+        OffsetDateTime::now_utc() + time::Duration::seconds(1),
+    ))
+    .await
+    .expect("replicated member add");
+
+    let info = iam.get_group_info(group).await.expect("group after replicated member add");
+    assert_eq!(info.status, "disabled", "a membership-only update must not enable the group");
+    assert!(info.members.iter().any(|current| current == member));
+    clear_seeded_state().await;
+}
+
+/// A full-IAM snapshot always carries members and the sender's real group
+/// status (`site_replication::hooks`). A peer that does not have the group
+/// yet creates it through `GroupInfo::new`, which is enabled — so dropping
+/// an explicit Disabled here would hand every member of a frozen group
+/// live access on the peer, which is the same escalation the
+/// membership-only guard above exists to prevent.
+#[tokio::test]
+#[serial]
+async fn durable_iam_state_apply_group_snapshot_propagates_a_disabled_status_with_members() {
+    publish_ready_iam_context().await;
+    seed_two_peer_state_for_iam_apply().await;
+    let iam = current_iam_handle().expect("test IAM");
+    let member = "sr-snapshot-group-member";
+    let group = "sr-snapshot-disabled-group";
+    iam.create_user(member, &user_req("member-secret-key-123", rustfs_madmin::AccountStatus::Enabled))
+        .await
+        .expect("member");
+
+    apply_iam_item(sr_group_item_with_status(
+        group,
+        &[member],
+        false,
+        rustfs_madmin::GroupStatus::Disabled,
+        OffsetDateTime::now_utc() + time::Duration::seconds(1),
+    ))
+    .await
+    .expect("replicated group snapshot");
+
+    let info = iam.get_group_info(group).await.expect("group after replicated snapshot");
+    assert_eq!(
+        info.status, "disabled",
+        "a snapshot carrying an explicit disabled status must not create an enabled group"
+    );
+    assert!(info.members.iter().any(|current| current == member));
+    clear_seeded_state().await;
+}
+
+/// Review finding on rustfs#7195: an older grant and a newer revoke for
+/// the same record delivered concurrently must always leave the revoke,
+/// whichever request reaches the transaction first — the verdict and
+/// the write of one cannot interleave with the other's.
+#[tokio::test]
+#[serial]
+async fn durable_iam_state_apply_iam_item_serializes_a_concurrent_older_grant_and_newer_revoke() {
+    publish_ready_iam_context().await;
+    seed_two_peer_state_for_iam_apply().await;
+    let t1 = OffsetDateTime::now_utc() - time::Duration::hours(2);
+    let t2 = t1 + time::Duration::minutes(5);
+
+    for round in 0..6u32 {
+        let policy = format!("sr-race-policy-{round}");
+        let grant = tokio::spawn(apply_iam_item(sr_policy_item(
+            &policy,
+            allow_actions_policy(&["s3:GetObject", "s3:PutObject"]),
+            t1,
+        )));
+        let revoke = tokio::spawn(apply_iam_item(sr_policy_item(&policy, allow_actions_policy(&["s3:GetObject"]), t2)));
+        let (grant, revoke) = if round % 2 == 0 {
+            tokio::join!(grant, revoke)
+        } else {
+            let (revoke, grant) = tokio::join!(revoke, grant);
+            (grant, revoke)
+        };
+        grant.expect("join grant").expect("grant delivery is acknowledged");
+        revoke.expect("join revoke").expect("revoke delivery is acknowledged");
+        let (stored, stamp) = stored_policy_json(&policy).await;
+        assert!(
+            !stored.contains("s3:PutObject"),
+            "round {round}: the grant won over the newer revoke: {stored}"
+        );
+        assert_eq!(stamp, Some(t2), "round {round}");
+    }
+
+    clear_seeded_state().await;
+}
+
+/// Review finding on rustfs#7195: a replicated delete followed by the
+/// delayed delivery of the older create must not resurrect the entity,
+/// and the mark that fences it is committed by the same transaction that
+/// applied the delete; a genuinely newer create still lands.
+#[tokio::test]
+#[serial]
+async fn durable_iam_state_apply_iam_item_rejects_a_stale_recreate_after_a_replicated_delete() {
+    publish_ready_iam_context().await;
+    seed_two_peer_state_for_iam_apply().await;
+    let iam = current_iam_handle().expect("test IAM");
+    let t1 = OffsetDateTime::now_utc() - time::Duration::hours(2);
+    let t3 = t1 + time::Duration::minutes(10);
+    let t4 = t3 + time::Duration::minutes(10);
+    let access_key = "sr-recreate-account";
+    let create = |at| {
+        sr_user_item(
+            access_key,
+            Some(user_req("recreate-secret-key-123", rustfs_madmin::AccountStatus::Enabled)),
+            at,
+        )
+    };
+
+    apply_iam_item(create(t1)).await.expect("T1 create");
+    assert!(iam.get_user(access_key).await.is_some());
+    apply_iam_item(sr_user_item(access_key, None, t3)).await.expect("T3 delete");
+    assert!(iam.get_user(access_key).await.is_none());
+    let state = load_site_replication_state().await.expect("state");
+    assert_eq!(
+        state.iam_deletion_marks.get(&iam_user_deletion_mark_entity(access_key)),
+        Some(&t3),
+        "the delete's mark is committed with the delete"
+    );
+
+    apply_iam_item(create(t1)).await.expect("the stale replay is acknowledged");
+    assert!(
+        iam.get_user(access_key).await.is_none(),
+        "a create older than the recorded deletion must not re-create the user"
+    );
+
+    apply_iam_item(create(t4)).await.expect("T4 create");
+    let identity = iam.get_user(access_key).await.expect("a newer create lands");
+    assert_eq!(identity.update_at, Some(t4));
+
+    clear_seeded_state().await;
+}
+
+/// Review finding on rustfs#7195 (backlog#2289): a replicated disabled
+/// service account is created disabled in one write, never enabled and
+/// then switched off, and carries the source stamp.
+#[tokio::test]
+#[serial]
+async fn durable_iam_state_apply_iam_item_creates_a_replicated_service_account_with_its_status() {
+    publish_ready_iam_context().await;
+    seed_two_peer_state_for_iam_apply().await;
+    let iam = current_iam_handle().expect("test IAM");
+    let t1 = OffsetDateTime::now_utc() - time::Duration::hours(2);
+    let parent = "sr-svc-parent";
+    iam.create_user(parent, &user_req("parent-secret-key-123", rustfs_madmin::AccountStatus::Enabled))
+        .await
+        .expect("parent");
+
+    for (access_key, status, expected) in [
+        ("sr-svc-disabled", "off", "off"),
+        ("sr-svc-enabled", "on", "on"),
+        ("sr-svc-default", "", "on"),
+    ] {
+        apply_iam_item(sr_service_account_create_item(parent, access_key, status, t1))
+            .await
+            .expect("service account create");
+        let (credentials, _) = iam.get_service_account(access_key).await.expect("service account");
+        assert_eq!(credentials.status, expected, "{access_key}");
+        let identity = iam.get_user(access_key).await.expect("identity");
+        assert_eq!(identity.update_at, Some(t1), "{access_key} carries the source stamp");
+    }
+
+    clear_seeded_state().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn durable_iam_state_apply_iam_item_accepts_minio_sts_account_item_type() {
+    publish_ready_iam_context().await;
+
+    // MinIO madmin-go sends `SRIAMItemSTSAcc = "sts-account"`. The bogus session token
+    // must reach token verification — falling into the unknown-type NotImplemented arm
+    // means MinIO-originated STS replication would be rejected.
+    let err = apply_iam_item(replicated_sts_item("sts-account"))
+        .await
+        .expect_err("bogus session token must fail verification");
+    assert_ne!(
+        *err.code(),
+        S3ErrorCode::NotImplemented,
+        "sts-account must be dispatched to the STS credential arm, got: {err:?}"
+    );
+    assert!(
+        err.message().unwrap_or_default().contains("invalid STS session token"),
+        "expected a token verification error, got: {err:?}"
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn durable_iam_state_apply_iam_item_still_accepts_legacy_sts_credential_item_type() {
+    publish_ready_iam_context().await;
+
+    // Older RustFS peers emit `sts-credential`; the alias stays accepted permanently
+    // so mixed-version RustFS sites keep replicating STS credentials.
+    let err = apply_iam_item(replicated_sts_item("sts-credential"))
+        .await
+        .expect_err("bogus session token must fail verification");
+    assert_ne!(
+        *err.code(),
+        S3ErrorCode::NotImplemented,
+        "legacy sts-credential must stay accepted, got: {err:?}"
+    );
+    assert!(
+        err.message().unwrap_or_default().contains("invalid STS session token"),
+        "expected a token verification error, got: {err:?}"
+    );
+}
+
+#[test]
+fn oidc_service_account_envelope_round_trips_actual_policy() {
+    let actual_policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::bucket/*"]}]}"#;
+    let updated_at = OffsetDateTime::UNIX_EPOCH;
+    let claims = HashMap::from([(OIDC_VIRTUAL_PARENT_CLAIM.to_string(), Value::String("openid=verified-parent".to_string()))]);
+    let (wire_policy, envelope) =
+        encode_service_account_replication_policy(&claims, Some(actual_policy)).expect("encode envelope");
+    let create = SRSvcAccCreate {
+        parent: "openid=verified-parent".to_string(),
+        access_key: "OIDCREPLICATEDSERVICE".to_string(),
+        secret_key: "oidcReplicatedSecret123".to_string(),
+        groups: Vec::new(),
+        claims,
+        session_policy: wire_policy,
+        status: String::new(),
+        name: String::new(),
+        description: String::new(),
+        expiration: None,
+        api_version: Some(SITE_REPL_API_VERSION.to_string()),
+    };
+    let old_receiver_policy: Policy = serde_json::from_str(
+        create
+            .session_policy
+            .as_str()
+            .expect("old receiver gets a standard session policy"),
+    )
+    .expect("parse old receiver policy");
+    assert_eq!(
+        serde_json::to_value(old_receiver_policy).expect("serialize old receiver policy"),
+        serde_json::from_str::<Value>(actual_policy).expect("parse expected policy")
+    );
+    assert_eq!(envelope.as_ref().map(|envelope| envelope.version), Some(SERVICE_ACCOUNT_ENVELOPE_VERSION));
+    assert_eq!(create.claims.len(), 1);
+
+    let decoded = decode_service_account_replication_policy(&create, envelope.as_ref(), Some(updated_at), None)
+        .expect("decode envelope")
+        .expect("current envelope");
+    assert!(decoded.is_envelope);
+    let restored = decoded.policy.expect("actual policy");
+
+    assert_eq!(
+        serde_json::to_value(restored).expect("serialize restored policy"),
+        serde_json::from_str::<Value>(actual_policy).expect("parse expected policy")
+    );
+}
+
+#[test]
+fn oidc_service_account_envelope_clears_policy_on_existing_account() {
+    let updated_at = OffsetDateTime::UNIX_EPOCH;
+    let claims = HashMap::from([(OIDC_VIRTUAL_PARENT_CLAIM.to_string(), Value::String("openid=verified-parent".to_string()))]);
+    let (wire_policy, envelope) = encode_service_account_replication_policy(&claims, None).expect("encode inherited envelope");
+    let create = SRSvcAccCreate {
+        parent: "openid=verified-parent".to_string(),
+        access_key: "OIDCREPLICATEDSERVICE".to_string(),
+        secret_key: "oidcReplicatedSecret123".to_string(),
+        groups: Vec::new(),
+        claims,
+        session_policy: wire_policy,
+        status: String::new(),
+        name: String::new(),
+        description: String::new(),
+        expiration: None,
+        api_version: Some(SITE_REPL_API_VERSION.to_string()),
+    };
+    let old_receiver_policy: Policy = serde_json::from_str(
+        create
+            .session_policy
+            .as_str()
+            .expect("old receiver gets an explicit empty policy"),
+    )
+    .expect("parse old receiver policy");
+    assert!(old_receiver_policy.version.is_empty());
+    assert!(old_receiver_policy.statements.is_empty());
+
+    let decoded = decode_service_account_replication_policy(&create, envelope.as_ref(), Some(updated_at), None)
+        .expect("decode inherited envelope")
+        .expect("current envelope");
+
+    assert!(decoded.is_envelope);
+    assert!(decoded.policy.is_none());
+    assert_eq!(decoded.metadata_for_existing_account(String::new()), Some(String::new()));
+    let update_policy = decoded
+        .for_existing_account()
+        .expect("existing account needs an explicit clear");
+    assert!(update_policy.version.is_empty());
+    assert!(update_policy.statements.is_empty());
+}
+
+#[test]
+fn oidc_service_account_envelope_replays_normalized_empty_policy() {
+    let actual_policy = r#"{"ID":"deny-boundary","Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":["s3:*"],"Resource":["arn:aws:s3:::*"]}]}"#;
+    let claims = HashMap::from([(OIDC_VIRTUAL_PARENT_CLAIM.to_string(), Value::String("openid=verified-parent".to_string()))]);
+    let (wire_policy, envelope) =
+        encode_service_account_replication_policy(&claims, Some(actual_policy)).expect("encode envelope");
+    let create = SRSvcAccCreate {
+        parent: "openid=verified-parent".to_string(),
+        access_key: "OIDCREPLICATEDSERVICE".to_string(),
+        secret_key: "oidcReplicatedSecret123".to_string(),
+        groups: Vec::new(),
+        claims,
+        session_policy: wire_policy,
+        status: "on".to_string(),
+        name: String::new(),
+        description: String::new(),
+        expiration: None,
+        api_version: Some(SITE_REPL_API_VERSION.to_string()),
+    };
+
+    let decoded = decode_service_account_replication_policy(&create, envelope.as_ref(), Some(OffsetDateTime::UNIX_EPOCH), None)
+        .expect("decode normalized empty policy")
+        .expect("current envelope");
+    let restored = decoded.policy.as_ref().expect("normalized policy must remain explicit");
+    assert_eq!(
+        serde_json::to_value(restored).expect("serialize restored policy"),
+        serde_json::from_str::<Value>(actual_policy).expect("parse expected policy")
+    );
+    assert!(decoded.for_existing_account().is_some());
+}
+
+#[test]
+fn oidc_service_account_envelope_rejects_missing_policy() {
+    let create = SRSvcAccCreate {
+        parent: "openid=verified-parent".to_string(),
+        access_key: "OIDCREPLICATEDSERVICE".to_string(),
+        secret_key: "oidcReplicatedSecret123".to_string(),
+        groups: Vec::new(),
+        claims: HashMap::from([(OIDC_VIRTUAL_PARENT_CLAIM.to_string(), Value::String("openid=verified-parent".to_string()))]),
+        session_policy: SRSessionPolicy::default(),
+        status: String::new(),
+        name: String::new(),
+        description: String::new(),
+        expiration: None,
+        api_version: Some(SITE_REPL_API_VERSION.to_string()),
+    };
+
+    let envelope = rustfs_madmin::SRSvcAccReplicationEnvelope {
+        version: SERVICE_ACCOUNT_ENVELOPE_VERSION,
+    };
+    let err = decode_service_account_replication_policy(&create, Some(&envelope), Some(OffsetDateTime::UNIX_EPOCH), None)
+        .expect_err("policy-less envelope must fail closed");
+
+    assert_eq!(*err.code(), S3ErrorCode::InvalidRequest);
+}
+
+#[test]
+fn stale_oidc_service_account_envelope_is_ignored_before_decoding() {
+    let create = SRSvcAccCreate {
+        parent: "openid=verified-parent".to_string(),
+        access_key: "OIDCREPLICATEDSERVICE".to_string(),
+        secret_key: "oidcReplicatedSecret123".to_string(),
+        groups: Vec::new(),
+        claims: HashMap::new(),
+        session_policy: SRSessionPolicy::default(),
+        status: String::new(),
+        name: String::new(),
+        description: String::new(),
+        expiration: None,
+        api_version: Some(SITE_REPL_API_VERSION.to_string()),
+    };
+
+    let envelope = rustfs_madmin::SRSvcAccReplicationEnvelope {
+        version: SERVICE_ACCOUNT_ENVELOPE_VERSION + 1,
+    };
+    let decoded = decode_service_account_replication_policy(
+        &create,
+        Some(&envelope),
+        Some(OffsetDateTime::UNIX_EPOCH),
+        Some(OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1)),
+    )
+    .expect("stale envelope must be ignored before validation");
+
+    assert!(decoded.is_none());
+}
+
+#[test]
+fn oidc_service_account_envelope_does_not_survive_a_legacy_hop() {
+    #[derive(serde::Deserialize, serde::Serialize)]
+    struct LegacyServiceAccountChange {
+        #[serde(rename = "crSvcAccCreate", skip_serializing_if = "Option::is_none")]
+        create: Option<SRSvcAccCreate>,
+        #[serde(rename = "apiVersion", skip_serializing_if = "Option::is_none")]
+        api_version: Option<String>,
+    }
+
+    let claims = HashMap::from([(OIDC_VIRTUAL_PARENT_CLAIM.to_string(), Value::String("openid=verified-parent".to_string()))]);
+    let (session_policy, envelope) =
+        encode_service_account_replication_policy(&claims, None).expect("encode envelope for legacy hop");
+    let change = rustfs_madmin::SRSvcAccChange {
+        create: Some(SRSvcAccCreate {
+            parent: "openid=verified-parent".to_string(),
+            access_key: "OIDCREPLICATEDSERVICE".to_string(),
+            secret_key: "oidcReplicatedSecret123".to_string(),
+            groups: Vec::new(),
+            claims,
+            session_policy,
+            status: String::new(),
+            name: String::new(),
+            description: String::new(),
+            expiration: None,
+            api_version: Some(SITE_REPL_API_VERSION.to_string()),
+        }),
+        oidc_service_account_envelope: envelope,
+        api_version: Some(SITE_REPL_API_VERSION.to_string()),
+        ..Default::default()
+    };
+
+    let legacy: LegacyServiceAccountChange =
+        serde_json::from_value(serde_json::to_value(change).expect("serialize new replication payload"))
+            .expect("legacy node must ignore the unknown envelope field");
+    let legacy_claims = legacy
+        .create
+        .as_ref()
+        .expect("legacy payload has a create operation")
+        .claims
+        .clone();
+    assert_eq!(legacy_claims.len(), 1);
+
+    let reemitted: rustfs_madmin::SRSvcAccChange = serde_json::from_value(
+        serde_json::to_value(LegacyServiceAccountChange {
+            create: Some(SRSvcAccCreate {
+                parent: "openid=verified-parent".to_string(),
+                access_key: "OIDCLEGACYCHILD001".to_string(),
+                secret_key: "oidcLegacyChildSecret123".to_string(),
+                groups: Vec::new(),
+                claims: legacy_claims,
+                session_policy: SRSessionPolicy::default(),
+                status: String::new(),
+                name: String::new(),
+                description: String::new(),
+                expiration: None,
+                api_version: Some(SITE_REPL_API_VERSION.to_string()),
+            }),
+            api_version: Some(SITE_REPL_API_VERSION.to_string()),
+        })
+        .expect("serialize legacy child replication payload"),
+    )
+    .expect("new node accepts legacy child replication payload");
+
+    assert!(reemitted.oidc_service_account_envelope.is_none());
+    let create = reemitted.create.expect("reemitted payload has a create operation");
+    let decoded = decode_service_account_replication_policy(&create, None, Some(OffsetDateTime::UNIX_EPOCH), None)
+        .expect("legacy payload must not be parsed as an envelope")
+        .expect("legacy payload should be accepted");
+    assert!(!decoded.is_envelope);
+}
+
+fn valid_test_ca_pem(name: &str) -> String {
+    rcgen::generate_simple_self_signed(vec![name.to_string()])
+        .expect("generate test CA")
+        .cert
+        .pem()
+}
+
+struct TestTlsIdentity {
+    cert_pem: String,
+    cert_der: rustls_pki_types::CertificateDer<'static>,
+    key_der: rustls_pki_types::PrivateKeyDer<'static>,
+}
+
+fn test_tls_identity() -> TestTlsIdentity {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).expect("generate TLS server certificate");
+    TestTlsIdentity {
+        cert_pem: certified.cert.pem(),
+        cert_der: certified.cert.der().clone(),
+        key_der: rustls_pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der())
+            .expect("convert TLS server private key"),
+    }
+}
+
+async fn spawn_recording_tls_server(
+    identity: &TestTlsIdentity,
+    response: &'static [u8],
+) -> (String, tokio::task::JoinHandle<Option<String>>) {
+    let config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![identity.cert_der.clone()], identity.key_der.clone_key())
+        .expect("build recording TLS server config");
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind recording TLS server");
+    let endpoint = format!("https://{}", listener.local_addr().expect("recording TLS server address"));
+    let task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.ok()?;
+        let mut stream = acceptor.accept(stream).await.ok()?;
+        let mut request = Vec::new();
+        let mut buffer = [0_u8; 1024];
+        loop {
+            let read = stream.read(&mut buffer).await.ok()?;
+            if read == 0 {
+                return None;
+            }
+            request.extend_from_slice(&buffer[..read]);
+            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let method = std::str::from_utf8(&request).ok()?.split_whitespace().next()?.to_string();
+        stream.write_all(response).await.ok()?;
+        Some(method)
+    });
+    (endpoint, task)
+}
+
+#[test]
+fn persisted_peer_connection_errors_are_internal_and_refresh_can_use_valid_candidate() {
+    let invalid_peer = PeerInfo {
+        endpoint: "https://peer.example.com/not-an-origin".to_string(),
+        deployment_id: "remote".to_string(),
+        ..Default::default()
+    };
+    let runtime_error = runtime_peer_connection(&invalid_peer).expect_err("invalid persisted peer must fail");
+    assert_eq!(runtime_error.code(), &S3ErrorCode::InternalError);
+
+    let input_site = PeerSite {
+        endpoint: invalid_peer.endpoint.clone(),
+        ..Default::default()
+    };
+    let input_error = PeerConnection::try_from(&input_site).expect_err("invalid input site must fail");
+    assert_eq!(input_error.code(), &S3ErrorCode::InvalidRequest);
+
+    let pending = PendingEndpointRefresh {
+        peer: PeerInfo {
+            endpoint: "https://replacement.example.com".to_string(),
+            deployment_id: "remote".to_string(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let candidates = endpoint_refresh_route_endpoints(&invalid_peer, &pending)
+        .expect("valid replacement endpoint must survive invalid persisted endpoint");
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].endpoint(), "https://replacement.example.com");
+}
+
+#[tokio::test]
+#[serial]
+async fn peer_admin_transport_uses_full_connection_for_get_and_put() {
+    temp_env::async_with_vars([(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))], async {
+        let ca_identity = test_tls_identity();
+        let (ca_endpoint, ca_server) =
+            spawn_recording_tls_server(&ca_identity, b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+                .await;
+        let ca_connection =
+            PeerConnection::new(&ca_endpoint, false, &ca_identity.cert_pem).expect("production custom-CA peer connection");
+        let get_body = PeerAdminRequest::get(&ca_connection, "/rustfs/admin/v3/site-replication/metainfo", "ak")
+            .send_get("sk")
+            .await
+            .expect("production custom-CA GET");
+        assert_eq!(get_body, b"ok");
+        assert_eq!(ca_server.await.expect("custom-CA GET server task").as_deref(), Some("GET"));
+
+        let skip_identity = test_tls_identity();
+        let (skip_endpoint, skip_server) =
+            spawn_recording_tls_server(&skip_identity, b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+                .await;
+        let skip_connection = PeerConnection::new(&skip_endpoint, true, "").expect("production skip-verify peer connection");
+        let (status, put_body) = PeerAdminRequest::put(&skip_connection, "/rustfs/admin/v3/site-replication/peer/edit", "ak")
+            .send_raw("sk", Some(&serde_json::json!({"peer": "test"})))
+            .await
+            .expect("production skip-verify PUT");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(put_body, b"ok");
+        assert_eq!(skip_server.await.expect("skip-verify PUT server task").as_deref(), Some("PUT"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn custom_peer_client_composes_global_and_peer_roots_without_leaking_peer_root() {
+    let global_identity = test_tls_identity();
+    let peer_identity = test_tls_identity();
+    let unrelated_identity = test_tls_identity();
+    let outbound_tls = GlobalPublishedOutboundTlsState {
+        generation: rustfs_tls_runtime::TlsGeneration(1),
+        root_ca_pem: Some(global_identity.cert_pem.as_bytes().to_vec()),
+        mtls_identity: None,
+    };
+
+    let (peer_endpoint, peer_server) =
+        spawn_recording_tls_server(&peer_identity, b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await;
+    let peer_connection =
+        validate_peer_connection_inner(&peer_endpoint, false, &peer_identity.cert_pem, true).expect("peer-root connection");
+    let peer_client = build_custom_site_replication_peer_client(&outbound_tls, &peer_connection).expect("composed peer client");
+    assert_eq!(
+        peer_client
+            .get(&peer_endpoint)
+            .send()
+            .await
+            .expect("peer-root request")
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(peer_server.await.expect("peer-root server task").as_deref(), Some("GET"));
+
+    let (global_endpoint, global_server) =
+        spawn_recording_tls_server(&global_identity, b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await;
+    assert_eq!(
+        peer_client
+            .get(&global_endpoint)
+            .send()
+            .await
+            .expect("global-root request through peer client")
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(global_server.await.expect("global-root server task").as_deref(), Some("GET"));
+
+    let unrelated_connection = validate_peer_connection_inner("https://127.0.0.1:1", false, &unrelated_identity.cert_pem, true)
+        .expect("unrelated peer connection");
+    let unrelated_client =
+        build_custom_site_replication_peer_client(&outbound_tls, &unrelated_connection).expect("unrelated peer client");
+    let (peer_endpoint, peer_server) =
+        spawn_recording_tls_server(&peer_identity, b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await;
+    assert!(unrelated_client.get(&peer_endpoint).send().await.is_err());
+    assert!(peer_server.await.expect("unrelated peer isolation server task").is_none());
+}
+
+fn peer(name: &str, endpoint: &str) -> PeerInfo {
+    PeerInfo {
+        name: name.to_string(),
+        endpoint: endpoint.to_string(),
+        deployment_id: String::new(),
+        sync_state: SyncStatus::Unknown,
+        default_bandwidth: BucketBandwidth::default(),
+        replicate_ilm_expiry: false,
+        object_naming_mode: String::new(),
+        skip_tls_verify: false,
+        ca_cert_pem: String::new(),
+        api_version: Some(SITE_REPL_API_VERSION.to_string()),
+    }
+}
+
+#[test]
+fn test_normalize_peer_site_preserves_tls_settings() {
+    let peer = normalize_peer_site(
+        PeerSite {
+            name: "remote".to_string(),
+            endpoint: "https://remote.example.com".to_string(),
+            skip_tls_verify: true,
+            ca_cert_pem: "custom-ca".to_string(),
+            ..PeerSite::default()
+        },
+        false,
+    );
+
+    assert!(peer.skip_tls_verify);
+    assert_eq!(peer.ca_cert_pem, "custom-ca");
+}
+
+#[test]
+fn test_build_join_peers_applies_local_site_tls_settings() {
+    let local_peer = PeerInfo {
+        deployment_id: "local-deployment".to_string(),
+        ..peer("local", "https://local.example.com")
+    };
+    let peers = build_join_peers(
+        &SiteReplicationState::default(),
+        &local_peer,
+        vec![PeerSite {
+            name: "local".to_string(),
+            endpoint: "https://local.example.com/".to_string(),
+            skip_tls_verify: true,
+            ca_cert_pem: "local-ca".to_string(),
+            ..PeerSite::default()
+        }],
+        false,
+    );
+
+    let local = peers.get("local-deployment").expect("local peer should be present");
+    assert!(local.skip_tls_verify);
+    assert_eq!(local.ca_cert_pem, "local-ca");
+}
+
+#[test]
+fn test_build_join_peers_prefers_explicit_https_for_all_local_peer_tls_modes() {
+    let local_peer = PeerInfo {
+        deployment_id: "local-deployment".to_string(),
+        ..peer("local", "http://local.example.com:9000")
+    };
+    let custom_ca = valid_test_ca_pem("local.example.com");
+
+    for (skip_tls_verify, ca_cert_pem) in [(false, String::new()), (true, String::new()), (false, custom_ca)] {
+        let peers = build_join_peers(
+            &SiteReplicationState::default(),
+            &local_peer,
+            vec![PeerSite {
+                name: "local".to_string(),
+                endpoint: "https://local.example.com:9000".to_string(),
+                skip_tls_verify,
+                ca_cert_pem: ca_cert_pem.clone(),
+                ..PeerSite::default()
+            }],
+            false,
+        );
+
+        let local = peers.get("local-deployment").expect("local peer should be present");
+        assert_eq!(local.endpoint, "https://local.example.com:9000");
+        assert_eq!(local.skip_tls_verify, skip_tls_verify);
+        assert_eq!(local.ca_cert_pem, ca_cert_pem);
+        assert!(validate_join_peer_snapshot(&peers).is_ok());
+    }
+}
+
+#[test]
+fn test_build_join_peers_does_not_downgrade_local_https_tls_modes() {
+    let custom_ca = valid_test_ca_pem("local.example.com");
+
+    for (skip_tls_verify, ca_cert_pem) in [(false, String::new()), (true, String::new()), (false, custom_ca)] {
+        let local_peer = PeerInfo {
+            deployment_id: "local-deployment".to_string(),
+            skip_tls_verify,
+            ca_cert_pem: ca_cert_pem.clone(),
+            ..peer("local", "https://local.example.com:9000")
+        };
+        let peers = build_join_peers(
+            &SiteReplicationState::default(),
+            &local_peer,
+            vec![PeerSite {
+                name: "local".to_string(),
+                endpoint: "http://local.example.com:9000".to_string(),
+                ..PeerSite::default()
+            }],
+            false,
+        );
+
+        let local = peers.get("local-deployment").expect("local peer should be present");
+        assert_eq!(local.endpoint, "https://local.example.com:9000");
+        assert_eq!(local.skip_tls_verify, skip_tls_verify);
+        assert_eq!(local.ca_cert_pem, ca_cert_pem);
+        assert!(validate_join_peer_snapshot(&peers).is_ok());
+    }
+}
+
+#[test]
+fn test_build_join_peers_explicitly_disables_existing_remote_tls_settings() {
+    let local_peer = PeerInfo {
+        deployment_id: "local-deployment".to_string(),
+        ..peer("local", "https://local.example.com")
+    };
+    let existing_remote = PeerInfo {
+        deployment_id: "remote-deployment".to_string(),
+        skip_tls_verify: true,
+        ca_cert_pem: "old-remote-ca".to_string(),
+        ..peer("remote", "https://remote.example.com")
+    };
+    let state = SiteReplicationState {
+        peers: BTreeMap::from([("remote-deployment".to_string(), existing_remote)]),
+        ..SiteReplicationState::default()
+    };
+
+    let peers = build_join_peers(
+        &state,
+        &local_peer,
+        vec![PeerSite {
+            name: "remote".to_string(),
+            endpoint: "https://remote.example.com".to_string(),
+            skip_tls_verify: false,
+            ca_cert_pem: String::new(),
+            ..PeerSite::default()
+        }],
+        false,
+    );
+
+    let remote = peers
+        .get("remote-deployment")
+        .expect("existing remote peer should be present");
+    assert!(!remote.skip_tls_verify);
+    assert_eq!(remote.ca_cert_pem, "");
+}
+
+#[test]
+fn test_public_peer_edit_missing_tls_fields_preserves_existing_settings() {
+    let existing = PeerInfo {
+        deployment_id: "remote-deployment".to_string(),
+        skip_tls_verify: true,
+        ..peer("remote", "https://remote.example.com")
+    };
+    let state = SiteReplicationState {
+        peers: BTreeMap::from([("remote-deployment".to_string(), existing)]),
+        ..Default::default()
+    };
+    let body = br#"{"deploymentID":"remote-deployment","endpoint":"https://remote.example.com","name":"renamed"}"#;
+    let (mut incoming, presence) = parse_public_peer_edit(body).expect("parse public peer edit");
+
+    apply_public_peer_edit_tls_presence(&state, &mut incoming, presence);
+
+    assert!(incoming.skip_tls_verify);
+    assert_eq!(incoming.ca_cert_pem, "");
+}
+
+#[test]
+fn test_public_peer_edit_explicit_default_tls_settings_are_propagated() {
+    let existing = PeerInfo {
+        deployment_id: "remote-deployment".to_string(),
+        skip_tls_verify: true,
+        ca_cert_pem: "old-ca".to_string(),
+        ..peer("remote", "https://remote.example.com")
+    };
+    let state = SiteReplicationState {
+        peers: BTreeMap::from([("remote-deployment".to_string(), existing)]),
+        ..Default::default()
+    };
+    let body =
+        br#"{"deploymentID":"remote-deployment","endpoint":"https://remote.example.com","skipTlsVerify":false,"caCertPem":""}"#;
+    let (mut incoming, presence) = parse_public_peer_edit(body).expect("parse public peer edit");
+
+    apply_public_peer_edit_tls_presence(&state, &mut incoming, presence);
+    let propagated = serde_json::to_value(&incoming).expect("serialize propagated peer edit");
+
+    assert!(!incoming.skip_tls_verify);
+    assert_eq!(incoming.ca_cert_pem, "");
+    assert_eq!(propagated.get("skipTlsVerify"), Some(&serde_json::json!(false)));
+    assert_eq!(propagated.get("caCertPem"), Some(&serde_json::json!("")));
+}
+
+#[test]
+fn test_reconcile_join_response_preserves_requested_tls_trust() {
+    let requested = PeerInfo {
+        deployment_id: "temporary-id".to_string(),
+        skip_tls_verify: true,
+        ..peer("requested-name", "https://remote.example.com")
+    };
+    let state = SiteReplicationState {
+        peers: BTreeMap::from([("temporary-id".to_string(), requested)]),
+        ..Default::default()
+    };
+
+    let reconciled = reconcile_peer_with_actual_identity(
+        state,
+        PeerInfo {
+            deployment_id: "actual-id".to_string(),
+            api_version: Some("2".to_string()),
+            ..peer("actual-name", "https://remote.example.com/")
+        },
+    );
+    let actual = reconciled.peers.get("actual-id").expect("actual peer identity");
+
+    assert_eq!(actual.name, "actual-name");
+    assert_eq!(actual.api_version.as_deref(), Some("2"));
+    assert!(actual.skip_tls_verify);
+    assert_eq!(actual.ca_cert_pem, "");
+}
+
+#[test]
+fn test_internal_join_and_edit_reject_invalid_peer_tls_settings() {
+    let invalid = PeerInfo {
+        deployment_id: "remote".to_string(),
+        skip_tls_verify: true,
+        ..peer("remote", "http://remote.example.com")
+    };
+
+    assert!(validate_proposed_peer(&invalid).is_err());
+    assert!(validate_join_peer_snapshot(&BTreeMap::from([("remote".to_string(), invalid)])).is_err());
+}
+
+#[test]
+fn test_internal_ilm_only_edit_does_not_create_a_pseudo_peer() {
+    let local = PeerInfo {
+        deployment_id: "local".to_string(),
+        ..peer("local", "https://local.example.com")
+    };
+    let remote = PeerInfo {
+        deployment_id: "remote".to_string(),
+        ..peer("remote", "https://remote.example.com")
+    };
+    let original_keys = BTreeSet::from(["local".to_string(), "remote".to_string()]);
+    let state = SiteReplicationState {
+        peers: BTreeMap::from([("local".to_string(), local.clone()), ("remote".to_string(), remote)]),
+        ..Default::default()
+    };
+
+    let updated = apply_internal_peer_edit(state, &local, PeerInfo::default(), Some(true)).expect("ILM-only edit");
+
+    assert_eq!(updated.peers.keys().cloned().collect::<BTreeSet<_>>(), original_keys);
+    assert!(updated.peers.values().all(|peer| peer.replicate_ilm_expiry));
+    assert!(!updated.peers.contains_key(&deployment_id_for_endpoint("")));
+}
+
+#[test]
+fn test_internal_empty_identity_edit_requires_only_an_ilm_override() {
+    let local = PeerInfo {
+        deployment_id: "local".to_string(),
+        ..peer("local", "https://local.example.com")
+    };
+    let state = SiteReplicationState {
+        peers: BTreeMap::from([("local".to_string(), local.clone())]),
+        ..Default::default()
+    };
+
+    assert!(apply_internal_peer_edit(state.clone(), &local, PeerInfo::default(), None).is_err());
+    assert!(
+        apply_internal_peer_edit(
+            state,
+            &local,
+            PeerInfo {
+                skip_tls_verify: true,
+                ..Default::default()
+            },
+            Some(true),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn test_peer_tls_capability_gate_covers_full_topology_only_when_needed() {
+    let default_sites = vec![PeerSite {
+        endpoint: "https://remote.example.com".to_string(),
+        ..Default::default()
+    }];
+    assert!(!add_peer_tls_capability_required(&default_sites));
+
+    let custom_sites = vec![
+        default_sites[0].clone(),
+        PeerSite {
+            endpoint: "https://custom.example.com".to_string(),
+            skip_tls_verify: true,
+            ..Default::default()
+        },
+    ];
+    assert!(add_peer_tls_capability_required(&custom_sites));
+    assert_eq!(peer_tls_capability_probe_sites(&custom_sites).len(), 2);
+
+    let current = peer("remote", "https://remote.example.com");
+    let changed = PeerInfo {
+        skip_tls_verify: true,
+        ..current.clone()
+    };
+    assert!(edit_peer_tls_capability_required(Some(&current), &changed));
+    assert!(!edit_peer_tls_capability_required(Some(&changed), &changed));
+    assert!(!edit_peer_tls_capability_required(Some(&changed), &current));
+}
+
+#[test]
+fn test_tls_only_edit_uses_pending_overlay_without_mutating_committed_peer() {
+    let committed = PeerInfo {
+        deployment_id: "remote".to_string(),
+        ..peer("remote", "https://remote.example.com")
+    };
+    let proposed = PeerInfo {
+        skip_tls_verify: true,
+        ..committed.clone()
+    };
+    let state = SiteReplicationState {
+        peers: BTreeMap::from([("remote".to_string(), committed)]),
+        ..Default::default()
+    };
+    let pending = PendingEndpointRefresh {
+        id: "refresh-tls".to_string(),
+        peer: proposed,
+        ..Default::default()
+    };
+
+    assert!(peer_endpoint_refresh_requested(&state, &pending.peer));
+    let target_state = endpoint_refresh_target_state(&state, &pending);
+    assert!(!state.peers["remote"].skip_tls_verify);
+    assert!(target_state.peers["remote"].skip_tls_verify);
+}
+
+#[test]
+fn test_pending_endpoint_refresh_retry_summary_redacts_pem() {
+    let pem = "-----BEGIN CERTIFICATE-----\nsecret-marker\n-----END CERTIFICATE-----";
+    let mut state = SiteReplicationState::default();
+    set_pending_endpoint_refresh(
+        &mut state,
+        PendingEndpointRefresh {
+            id: "refresh-pem".to_string(),
+            peer: PeerInfo {
+                deployment_id: "remote".to_string(),
+                ca_cert_pem: pem.to_string(),
+                ..peer("remote", "https://remote.example.com")
+            },
+            ..Default::default()
+        },
+    )
+    .expect("set pending endpoint refresh");
+
+    assert_eq!(
+        state
+            .pending_endpoint_refresh
+            .as_ref()
+            .expect("dedicated pending")
+            .peer
+            .ca_cert_pem,
+        pem
+    );
+    assert!(
+        state
+            .retry_queue
+            .iter()
+            .all(|event| !event.last_error.contains("secret-marker"))
+    );
+    state.pending_endpoint_refresh = None;
+    assert!(pending_endpoint_refresh(&state).is_none(), "safe summaries are not pending JSON");
+}
+
+#[test]
+fn test_pending_endpoint_refresh_ack_merge_is_monotonic() {
+    let latest = PendingEndpointRefresh {
+        id: "refresh-acks".to_string(),
+        peer: PeerInfo {
+            deployment_id: "remote".to_string(),
+            ..peer("remote", "https://remote.example.com")
+        },
+        acked_deployment_ids: BTreeSet::from(["peer-a".to_string()]),
+        ..Default::default()
+    };
+    let stale = PendingEndpointRefresh {
+        acked_deployment_ids: BTreeSet::new(),
+        ..latest.clone()
+    };
+    let state = SiteReplicationState {
+        pending_endpoint_refresh: Some(latest),
+        ..Default::default()
+    };
+
+    let merged = merge_pending_endpoint_refresh(&state, &stale, ["peer-b".to_string()]).expect("merge ACKs");
+    assert_eq!(merged.acked_deployment_ids, BTreeSet::from(["peer-a".to_string(), "peer-b".to_string()]));
+}
+
+/// A refresh that cannot finish used to take the whole heavyweight pass
+/// with it, including the retry drain, so an unreachable peer froze IAM
+/// and bucket replay to every healthy peer as well. The bucket reconciler
+/// still waits - it rewrites the topology the refresh is changing - but
+/// the drain must run.
+#[test]
+fn a_pending_endpoint_refresh_still_drains_the_retry_queue() {
+    let source = include_str!("site_replication.rs");
+    let body = source
+        .split("fn reconcile_site_replication_wiring()")
+        .nth(1)
+        .and_then(|rest| rest.split("async fn send_site_replication_bootstrap_plan").next())
+        .expect("reconcile function body");
+    let refresh_arm = body
+        .split("resume_pending_endpoint_refresh(")
+        .nth(1)
+        .and_then(|rest| rest.split("A wedged rotation").next())
+        .expect("endpoint refresh arm");
+
+    assert!(
+        refresh_arm.contains("drain_site_replication_retry_queue().await;"),
+        "a pending endpoint refresh must not stall replay to the healthy peers"
+    );
+    assert!(
+        !refresh_arm.contains("reconcile_site_replication_buckets"),
+        "bucket wiring still waits for the refresh to settle"
+    );
+}
+
+#[test]
+fn reconcile_redrives_a_pending_endpoint_refresh() {
+    let source = include_str!("site_replication.rs");
+    let body = source
+        .split("fn reconcile_site_replication_wiring()")
+        .nth(1)
+        .and_then(|rest| rest.split("async fn send_site_replication_bootstrap_plan").next())
+        .expect("reconcile function body");
+
+    assert!(
+        body.contains("resume_pending_endpoint_refresh"),
+        "the heavyweight reconcile tick must resume a persisted endpoint refresh"
+    );
+}
+
+#[test]
+fn test_internal_endpoint_refresh_retry_is_strictly_idempotent() {
+    let committed = PeerInfo {
+        deployment_id: "remote".to_string(),
+        skip_tls_verify: true,
+        ..peer("remote", "https://remote.example.com")
+    };
+    let state = SiteReplicationState {
+        peers: BTreeMap::from([("remote".to_string(), committed.clone())]),
+        ..Default::default()
+    };
+
+    assert!(internal_endpoint_refresh_already_committed(&state, &committed));
+    assert!(!internal_endpoint_refresh_already_committed(
+        &state,
+        &PeerInfo {
+            deployment_id: "other".to_string(),
+            ..committed.clone()
+        }
+    ));
+    assert!(!internal_endpoint_refresh_already_committed(
+        &state,
+        &PeerInfo {
+            skip_tls_verify: false,
+            ..committed
+        }
+    ));
+}
+
+#[tokio::test]
+async fn test_wrong_proposed_ca_fails_before_committed_state_changes() {
+    temp_env::async_with_vars([(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))], async {
+        let server_identity = test_tls_identity();
+        let wrong_identity = test_tls_identity();
+        let (endpoint, server) = spawn_recording_tls_server(
+            &server_identity,
+            b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 16\r\nconnection: close\r\n\r\n{\"success\":true}",
+        )
+        .await;
+        let committed = PeerInfo {
+            deployment_id: "remote".to_string(),
+            ..peer("remote", &endpoint)
+        };
+        let proposed = PeerInfo {
+            ca_cert_pem: wrong_identity.cert_pem,
+            ..committed.clone()
+        };
+        let state = SiteReplicationState {
+            peers: BTreeMap::from([("remote".to_string(), committed.clone())]),
+            ..Default::default()
+        };
+
+        assert!(probe_proposed_peer_tls_transport(&proposed, "access", "secret").await.is_err());
+        assert_eq!(state.peers["remote"].ca_cert_pem, committed.ca_cert_pem);
+        assert!(state.pending_endpoint_refresh.is_none());
+        assert!(server.await.expect("wrong-CA server task").is_none());
+    })
+    .await;
+}
+
+#[test]
+fn test_peer_tls_capability_query_is_supported_and_legacy_response_fails_closed() {
+    let remote = peer("remote", "https://remote.example.com");
+
+    assert!(peer_edit_capability_supported("peer-tls-settings"));
+    assert!(peer_edit_capability_supported("endpoint-target-refresh"));
+    assert!(peer_edit_capability_supported("derived-rule-contract"));
+    assert!(!peer_edit_capability_supported("unknown"));
+    assert!(peer_capability_response_supported(&remote, StatusCode::OK, br#"{"success":true}"#).expect("supported"));
+    assert!(!peer_capability_response_supported(&remote, StatusCode::NOT_FOUND, b"").expect("legacy peer"));
+}
+
+/// P1-15 PR2: the add's finalize fan-out delivers peer edits after its
+/// state transaction has been released — nothing may hold the state-object
+/// lock across peer traffic. Ordering therefore rests entirely on the
+/// generation allocated in that commit: an unstamped delivery is applied
+/// by the receiver in arrival order, which is what the removed process
+/// guard used to paper over (and never could across two nodes).
+#[test]
+fn add_handler_fans_out_peer_edits_under_the_committed_generation() {
+    let src = include_str!("site_replication.rs");
+    let add = src
+        .split("impl Operation for SiteReplicationAddHandler")
+        .nth(1)
+        .and_then(|rest| rest.split("pub struct SiteReplicationRemoveHandler").next())
+        .expect("add handler block");
+
+    assert!(
+        add.contains("next_peer_edit_generation"),
+        "the add must allocate a fan-out generation (inside the committing transaction)"
+    );
+    assert!(
+        add.contains("peer_edit_path_with_fence"),
+        "the add's finalize fan-out must carry the committed generation fence"
+    );
+    assert!(
+        !add.contains("SITE_REPLICATION_PEER_EDIT_PATH"),
+        "the finalize fan-out must not fall back to the unstamped peer-edit path"
+    );
+}
+
+#[test]
+fn add_admission_starts_before_preflight_and_rejects_bucket_set_changes() {
+    let expected = HashSet::from(["remote-owned".to_string(), "shared".to_string()]);
+    let present = HashSet::from(["shared".to_string()]);
+
+    let err = ensure_add_bucket_set_matches_preflight(&expected, &present)
+        .expect_err("a missing bootstrap bucket must reject the topology commit");
+    assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+
+    let present = HashSet::from([
+        "remote-owned".to_string(),
+        "shared".to_string(),
+        "created-during-add".to_string(),
+    ]);
+    let err = ensure_add_bucket_set_matches_preflight(&expected, &present)
+        .expect_err("a bucket created during add must reject the topology commit");
+    assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+
+    let src = include_str!("site_replication.rs");
+    let add = src
+        .split("impl Operation for SiteReplicationAddHandler")
+        .nth(1)
+        .and_then(|rest| rest.split("pub struct SiteReplicationRemoveHandler").next())
+        .expect("add handler block");
+    let admission = add
+        .find("with_site_replication_bucket_mutation_admission_lock")
+        .expect("distributed mutation admission");
+    let preflight = add.find("add_preflight_infos").expect("bucket preflight");
+    let validation = add
+        .find("ensure_add_bucket_set_matches_preflight")
+        .expect("bucket-set validation");
+    let commit = add.find("adopt_add_commit_state").expect("topology commit");
+    assert!(admission < preflight && preflight < validation && validation < commit);
+}
+
+#[test]
+fn test_tls_capability_gates_run_before_add_or_edit_state_side_effects() {
+    let src = include_str!("site_replication.rs");
+    let add = src
+        .split("impl Operation for SiteReplicationAddHandler")
+        .nth(1)
+        .and_then(|rest| rest.split("pub struct SiteReplicationRemoveHandler").next())
+        .expect("add handler block");
+    let edit = src
+        .split("impl Operation for SiteReplicationEditHandler")
+        .nth(1)
+        .and_then(|rest| rest.split("pub struct SRPeerEditCapabilitiesHandler").next())
+        .expect("edit handler block");
+
+    assert!(
+        add.find("require_add_peer_tls_capability").expect("add capability gate")
+            < add
+                .find("ensure_site_replicator_service_account")
+                .expect("service-account creation"),
+        "add capability gate must run before service-account creation"
+    );
+    assert!(
+        edit.find("require_edit_peer_tls_capability").expect("edit capability gate")
+            < edit.find("set_pending_endpoint_refresh").expect("pending state write"),
+        "edit capability gate must run before pending state is recorded"
+    );
+    assert!(
+        edit.find("require_edit_peer_tls_capability").expect("edit capability gate")
+            < edit.find("update_site_replication_state(").expect("state commit"),
+        "edit capability gate must run before the state is committed"
+    );
+}
+
+#[derive(Clone, Default)]
+struct LegacyPeerTestState {
+    requests: Arc<StdMutex<Vec<String>>>,
+    minio_operation_supported: Arc<AtomicBool>,
+}
+
+async fn legacy_peer_test_handler(State(state): State<LegacyPeerTestState>, method: Method, uri: Uri) -> (StatusCode, String) {
+    state
+        .requests
+        .lock()
+        .expect("legacy peer request log")
+        .push(format!("{method} {}", uri.path_and_query().map_or("/", |value| value.as_str())));
+    match (method, uri.path()) {
+        (Method::GET, "/minio/admin/v3/site-replication/metainfo") => {
+            (StatusCode::OK, r#"{"Buckets":{"photos":{}}}"#.to_string())
+        }
+        (Method::PUT, "/minio/admin/v3/site-replication/peer/edit") => (StatusCode::OK, String::new()),
+        (Method::PUT, "/minio/admin/v3/site-replication/peer/bucket-ops")
+            if !uri
+                .query()
+                .is_some_and(|query| query.contains("operation=ConfigureReplication"))
+                || state.minio_operation_supported.load(Ordering::Relaxed) =>
+        {
+            (StatusCode::OK, String::new())
+        }
+        _ => (StatusCode::NOT_FOUND, String::new()),
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn legacy_endpoint_refresh_executes_peer_edit_and_bucket_repair() {
+    temp_env::async_with_vars(
+        [(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))],
+        legacy_endpoint_refresh_executes_peer_edit_and_bucket_repair_inner(),
+    )
+    .await;
+}
+
+async fn legacy_endpoint_refresh_executes_peer_edit_and_bucket_repair_inner() {
+    let listener = match TcpListener::bind("127.0.0.1:0").await {
+        Ok(listener) => listener,
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return,
+        Err(err) => panic!("bind legacy peer test server: {err}"),
+    };
+    let endpoint = format!("http://{}", listener.local_addr().expect("legacy peer test address"));
+    let state = LegacyPeerTestState::default();
+    state.minio_operation_supported.store(true, Ordering::Relaxed);
+    let requests = state.requests.clone();
+    let minio_operation_supported = state.minio_operation_supported.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, Router::new().fallback(any(legacy_peer_test_handler)).with_state(state))
+            .await
+            .expect("serve legacy peer test requests");
+    });
+
+    let target = PeerInfo {
+        deployment_id: "remote".to_string(),
+        endpoint: endpoint.clone(),
+        ..Default::default()
+    };
+    let pending = PendingEndpointRefresh {
+        id: "refresh-legacy".to_string(),
+        peer: PeerInfo {
+            deployment_id: "remote".to_string(),
+            endpoint,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    refresh_legacy_peer_bucket_targets(&target, &pending, "site-replicator-0", "test-secret")
+        .await
+        .expect("legacy peer endpoint refresh");
+    assert_eq!(
+        *requests.lock().expect("legacy peer request log"),
+        vec![
+            "PUT /minio/admin/v3/site-replication/peer/edit".to_string(),
+            "GET /minio/admin/v3/site-replication/metainfo?buckets=true".to_string(),
+            "PUT /minio/admin/v3/site-replication/peer/bucket-ops?bucket=photos&operation=ConfigureReplication".to_string(),
+        ]
+    );
+
+    requests.lock().expect("legacy peer request log").clear();
+    minio_operation_supported.store(false, Ordering::Relaxed);
+    refresh_legacy_peer_bucket_targets(&target, &pending, "site-replicator-0", "test-secret")
+        .await
+        .expect("legacy RustFS peer endpoint refresh");
+    server.abort();
+    assert_eq!(
+        *requests.lock().expect("legacy peer request log"),
+        vec![
+            "PUT /minio/admin/v3/site-replication/peer/edit".to_string(),
+            "GET /minio/admin/v3/site-replication/metainfo?buckets=true".to_string(),
+            "PUT /minio/admin/v3/site-replication/peer/bucket-ops?bucket=photos&operation=ConfigureReplication".to_string(),
+            "PUT /minio/admin/v3/site-replication/peer/bucket-ops?bucket=photos&operation=configure-replication".to_string(),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn test_site_replicator_service_account_policy_allows_peer_and_object_replication() {
+    let policy = site_replicator_service_account_policy().expect("site replicator policy should parse");
+    let groups: Option<Vec<String>> = None;
+    let claims = HashMap::new();
+    let conditions = HashMap::new();
+
+    let operation_args = rustfs_policy::policy::Args {
+        account: SITE_REPLICATOR_SERVICE_ACCOUNT,
+        groups: &groups,
+        action: Action::AdminAction(AdminAction::SiteReplicationOperationAction),
+        conditions: &conditions,
+        is_owner: false,
+        claims: &claims,
+        deny_only: false,
+        bucket: "",
+        object: "",
+    };
+    assert!(policy.is_allowed(&operation_args).await);
+
+    let info_args = rustfs_policy::policy::Args {
+        action: Action::AdminAction(AdminAction::SiteReplicationInfoAction),
+        ..operation_args
+    };
+    assert!(policy.is_allowed(&info_args).await);
+
+    let replicate_object_args = rustfs_policy::policy::Args {
+        action: Action::S3Action(S3Action::ReplicateObjectAction),
+        bucket: "photos",
+        object: "image.jpg",
+        ..operation_args
+    };
+    assert!(policy.is_allowed(&replicate_object_args).await);
+
+    let put_object_args = rustfs_policy::policy::Args {
+        action: Action::S3Action(S3Action::PutObjectAction),
+        ..replicate_object_args
+    };
+    assert!(policy.is_allowed(&put_object_args).await);
+
+    let get_versioning_args = rustfs_policy::policy::Args {
+        action: Action::S3Action(S3Action::GetBucketVersioningAction),
+        bucket: "photos",
+        object: "",
+        ..operation_args
+    };
+    assert!(policy.is_allowed(&get_versioning_args).await);
+
+    let add_args = rustfs_policy::policy::Args {
+        action: Action::AdminAction(AdminAction::SiteReplicationAddAction),
+        ..operation_args
+    };
+    assert!(policy.is_allowed(&add_args).await);
+
+    let remove_args = rustfs_policy::policy::Args {
+        action: Action::AdminAction(AdminAction::SiteReplicationRemoveAction),
+        ..operation_args
+    };
+    assert!(policy.is_allowed(&remove_args).await);
+
+    let resync_args = rustfs_policy::policy::Args {
+        action: Action::AdminAction(AdminAction::SiteReplicationResyncAction),
+        ..operation_args
+    };
+    assert!(!policy.is_allowed(&resync_args).await);
+
+    let put_policy_args = rustfs_policy::policy::Args {
+        action: Action::S3Action(S3Action::PutBucketPolicyAction),
+        bucket: "photos",
+        object: "",
+        ..operation_args
+    };
+    assert!(!policy.is_allowed(&put_policy_args).await);
+}
+
+// A replicated force-delete (Console folder delete, `x-rustfs-force-delete: true`) is rejected by the
+// peer with AccessDenied unless the replication account names `s3:ForceDeleteObject` explicitly.
+#[tokio::test]
+async fn test_site_replicator_policy_allows_force_delete_replication() {
+    let policy = site_replicator_service_account_policy().expect("site replicator policy should parse");
+    assert!(site_replicator_policy_is_current(Some(&policy)).await);
+}
+
+// Accounts created before the action was added keep their stored policy until the reconciler refreshes it.
+#[tokio::test]
+async fn test_outdated_site_replicator_policy_is_not_treated_as_current() {
+    assert!(!site_replicator_policy_is_current(None).await);
+
+    let outdated: Policy = serde_json::from_value(serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Action": ["s3:DeleteObject", "s3:DeleteObjectVersion", "s3:ReplicateDelete", "s3:*"],
+            "Resource": ["arn:aws:s3:::*/*"]
+        }]
+    }))
+    .expect("outdated policy should parse");
+    assert!(!site_replicator_policy_is_current(Some(&outdated)).await);
+}
+
+// With SSE key-policy enforcement on, the receiving site authorizes a replica PUT of an SSE-KMS object
+// against the key it resolves to, so the replication account needs kms:GenerateDataKey on every key.
+// It must not hold kms:Decrypt: reads proxied to a peer run as this account.
+#[tokio::test]
+async fn test_site_replicator_policy_allows_sse_kms_replica_writes_only() {
+    use rustfs_policy::policy::action::KmsAction;
+
+    let policy = site_replicator_service_account_policy().expect("site replicator policy should parse");
+    let groups: Option<Vec<String>> = None;
+    let claims = HashMap::new();
+    let conditions = HashMap::new();
+    let generate = rustfs_policy::policy::Args {
+        account: SITE_REPLICATOR_SERVICE_ACCOUNT,
+        groups: &groups,
+        action: Action::KmsAction(KmsAction::GenerateDataKeyAction),
+        conditions: &conditions,
+        is_owner: false,
+        claims: &claims,
+        deny_only: false,
+        bucket: "",
+        object: "74e5921e-107a-4584-bfda-a5dadeb3e13e",
+    };
+    assert!(policy.is_allowed(&generate).await);
+
+    for action in [
+        KmsAction::DecryptAction,
+        KmsAction::DisableKeyAction,
+        KmsAction::DeleteKeyAction,
+    ] {
+        let args = rustfs_policy::policy::Args {
+            action: Action::KmsAction(action),
+            ..generate
+        };
+        assert!(!policy.is_allowed(&args).await, "site replicator must not hold {action:?}");
+    }
+}
+
+// An account whose stored policy predates the KMS grant is refreshed by the reconciler.
+#[tokio::test]
+async fn test_site_replicator_policy_without_kms_grant_is_not_current() {
+    let mut value = serde_json::to_value(site_replicator_service_account_policy().expect("policy should parse"))
+        .expect("policy should serialize");
+    let statements = value["Statement"].as_array_mut().expect("statements");
+    let before = statements.len();
+    statements.retain(|statement| !statement["Action"].to_string().contains("kms:"));
+    assert_eq!(statements.len(), before - 1, "exactly the KMS statement is removed");
+    let without_kms: Policy = serde_json::from_value(value).expect("policy without KMS grant should parse");
+    assert!(!site_replicator_policy_is_current(Some(&without_kms)).await);
+}
+
+// The replication service account must be able to carry object-lock metadata to the peer.
+// Without these actions the peer answers AccessDenied for any replicated object that has
+// retention or a legal hold, so a WORM-protected object never reaches the replica at all,
+// and a retention change made after upload never propagates.
+#[tokio::test]
+async fn test_site_replicator_policy_allows_object_lock_replication() {
+    let policy = site_replicator_service_account_policy().expect("site replicator policy should parse");
+    let groups: Option<Vec<String>> = None;
+    let claims = HashMap::new();
+    let conditions = HashMap::new();
+
+    let base_args = rustfs_policy::policy::Args {
+        account: SITE_REPLICATOR_SERVICE_ACCOUNT,
+        groups: &groups,
+        action: Action::S3Action(S3Action::PutObjectRetentionAction),
+        conditions: &conditions,
+        is_owner: false,
+        claims: &claims,
+        deny_only: false,
+        bucket: "photos",
+        object: "image.jpg",
+    };
+
+    for action in [
+        S3Action::PutObjectRetentionAction,
+        S3Action::GetObjectRetentionAction,
+        S3Action::PutObjectLegalHoldAction,
+        S3Action::GetObjectLegalHoldAction,
+    ] {
+        let args = rustfs_policy::policy::Args {
+            action: Action::S3Action(action),
+            ..base_args
+        };
+        assert!(
+            policy.is_allowed(&args).await,
+            "site replicator must be allowed to replicate object-lock metadata: {action:?}"
+        );
+    }
+
+    // Governance bypass stays denied: replication must not be able to erase a retained
+    // version on the peer.
+    let bypass_args = rustfs_policy::policy::Args {
+        action: Action::S3Action(S3Action::BypassGovernanceRetentionAction),
+        ..base_args
+    };
+    assert!(
+        !policy.is_allowed(&bypass_args).await,
+        "site replicator must not be granted governance bypass"
+    );
+}
+
+#[test]
+fn test_sr_peer_edit_handler_uses_site_replication_operation_action() {
+    let src = include_str!("site_replication.rs");
+    let handler_block = src
+        .split("impl Operation for SRPeerEditHandler")
+        .nth(1)
+        .and_then(|rest| rest.split("pub struct SRPeerRemoveHandler").next())
+        .expect("SRPeerEditHandler block should exist");
+
+    assert!(
+        handler_block
+            .contains("validate_site_replication_admin_request(&req, AdminAction::SiteReplicationOperationAction).await?;"),
+        "SRPeerEditHandler should authorize internal peer edits with SiteReplicationOperationAction"
+    );
+    assert!(
+        !handler_block.contains("validate_site_replication_admin_request(&req, AdminAction::SiteReplicationAddAction).await?;"),
+        "SRPeerEditHandler must not require SiteReplicationAddAction for internal peer edits"
+    );
+    // P1-15 review follow-up: the ordering fence is only worth anything if
+    // the handler both rejects a superseded delivery and raises the mark it
+    // rejects against — dropping either half silently restores
+    // last-writer-wins between two nodes of the sending site.
+    assert!(
+        handler_block.contains("peer_edit_delivery_is_stale(state, origin, *generation)"),
+        "SRPeerEditHandler must reject peer edits a newer generation already superseded"
+    );
+    assert!(
+        handler_block.contains("record_applied_peer_edit_generation(state, origin, *generation);"),
+        "SRPeerEditHandler must record the applied generation so later stale deliveries are recognised"
+    );
+    // Fence hardening: origin and generation are self-reported by a
+    // caller the shared service account cannot identify, so the handler
+    // must admit the fence against the same state it gates. An origin
+    // removed while a retry was in flight is acknowledged without
+    // applying the stale body; otherwise it could recreate topology.
+    assert!(
+        handler_block
+            .contains("Some(fence) if peer_edit_fence_is_admissible(state, &local_peer.deployment_id, &fence) => Some(fence)"),
+        "SRPeerEditHandler must admit a fence only through peer_edit_fence_is_admissible inside the state transaction"
+    );
+    assert!(
+        handler_block.contains("Some(_) => return Ok(StateCommit::Unchanged(PeerEditOutcome::Acked))"),
+        "SRPeerEditHandler must not apply a fenced edit after its origin leaves the current topology"
+    );
+    // P1-15 PR2: both halves of the fence and the edit they fence share
+    // ONE transaction. Checking the fence against a state read outside the
+    // lock would let the check pass on one snapshot and the write land on
+    // another — which is the interleaving the fence exists to reject.
+    assert!(
+        handler_block.contains("update_site_replication_state_when_changed(move |state| {"),
+        "SRPeerEditHandler must take the fence decision inside the state transaction"
+    );
+    assert!(
+        !handler_block.contains("save_site_replication_state("),
+        "SRPeerEditHandler must not write the state outside the transaction boundary"
+    );
+
+    let sender_block = src
+        .split("impl Operation for SiteReplicationEditHandler")
+        .nth(1)
+        .and_then(|rest| rest.split("pub struct SRPeerEditCapabilitiesHandler").next())
+        .expect("SiteReplicationEditHandler block should exist");
+    assert!(
+        sender_block.contains("Ok((next_peer_edit_generation(state), peers_to_send))"),
+        "the edit handler must allocate the generation inside the committed state, not outside the lock"
+    );
+}
+
+#[test]
+fn test_peer_routes_accept_only_the_site_replicator_account() {
+    let operator = rustfs_credentials::Credentials {
+        access_key: "sr-operator".to_string(),
+        ..Default::default()
+    };
+    let replicator = rustfs_credentials::Credentials {
+        access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+        ..Default::default()
+    };
+
+    // Disabled site: nobody is accepted, including the replicator account.
+    let unconfigured = SiteReplicationState::default();
+    assert_eq!(
+        require_site_replicator_on_peer_route(&operator, &unconfigured)
+            .expect_err("operator must be refused on an unconfigured site")
+            .code(),
+        &S3ErrorCode::InvalidRequest
+    );
+    assert_eq!(
+        require_site_replicator_on_peer_route(&replicator, &unconfigured)
+            .expect_err("replicator must be refused on an unconfigured site")
+            .code(),
+        &S3ErrorCode::InvalidRequest
+    );
+
+    let enabled_peers = BTreeMap::from([
+        (
+            "local".to_string(),
+            PeerInfo {
+                deployment_id: "local".to_string(),
+                ..peer("local", "http://local:9000")
+            },
+        ),
+        (
+            "remote".to_string(),
+            PeerInfo {
+                deployment_id: "remote".to_string(),
+                ..peer("remote", "http://remote:9000")
+            },
+        ),
+    ]);
+
+    // Enabled peers without a configured service account fail closed.
+    let missing_service_account = SiteReplicationState {
+        peers: enabled_peers.clone(),
+        ..Default::default()
+    };
+    assert_eq!(
+        require_site_replicator_on_peer_route(&replicator, &missing_service_account)
+            .expect_err("empty service account must fail closed")
+            .code(),
+        &S3ErrorCode::InvalidRequest
+    );
+
+    let enabled = SiteReplicationState {
+        service_account_access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+        peers: enabled_peers.clone(),
+        ..Default::default()
+    };
+    assert!(enabled.enabled());
+    assert_eq!(
+        require_site_replicator_on_peer_route(&operator, &enabled)
+            .expect_err("non-replicator user must be refused on an enabled site")
+            .code(),
+        &S3ErrorCode::AccessDenied
+    );
+    require_site_replicator_on_peer_route(&replicator, &enabled).expect("replicator account must be accepted");
+
+    // During a rotation window from a legacy access key, both the current
+    // and pending target replicator keys are accepted, while other callers stay denied.
+    let rotating = SiteReplicationState {
+        service_account_access_key: "legacy-replicator".to_string(),
+        peers: enabled_peers,
+        pending_rotation: Some(PendingRotation {
+            access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let legacy = rustfs_credentials::Credentials {
+        access_key: "legacy-replicator".to_string(),
+        ..Default::default()
+    };
+    require_site_replicator_on_peer_route(&legacy, &rotating).expect("current replicator key stays accepted");
+    require_site_replicator_on_peer_route(&replicator, &rotating).expect("pending rotation target key is accepted");
+    assert_eq!(
+        require_site_replicator_on_peer_route(&operator, &rotating)
+            .expect_err("unrelated operator stays denied during rotation")
+            .code(),
+        &S3ErrorCode::AccessDenied
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn test_peer_bucket_ops_guard_preserves_bootstrap_window_for_replicator_only() {
+    let operator = rustfs_credentials::Credentials {
+        access_key: "sr-operator".to_string(),
+        ..Default::default()
+    };
+    let replicator = rustfs_credentials::Credentials {
+        access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+        ..Default::default()
+    };
+    let disabled = SiteReplicationState::default();
+
+    // Outside an add window, disabled sites refuse everyone.
+    assert_eq!(
+        require_site_replicator_on_peer_bucket_ops(&replicator, &disabled, "photos", "make-with-versioning", None)
+            .expect_err("disabled site outside add window must fail")
+            .code(),
+        &S3ErrorCode::InvalidRequest
+    );
+
+    // During an initial add window, valid bootstrap callbacks are allowed
+    // ONLY for the site replicator account, never for other callers.
+    {
+        let lifecycle = SiteReplicationLifecycleGuard::acquire()
+            .await
+            .expect("acquire lifecycle guard");
+        let guard = SiteReplicationAddInProgressGuard::start(lifecycle, HashSet::from(["legacy-bucket".to_string()]))
+            .expect("start add bootstrap guard");
+        let token = guard.token.to_string();
+
+        assert_eq!(
+            require_site_replicator_on_peer_bucket_ops(&operator, &disabled, "photos", "make-with-versioning", Some(&token))
+                .expect_err("non-replicator caller must be denied even with bootstrap token")
+                .code(),
+            &S3ErrorCode::AccessDenied
+        );
+        assert_eq!(
+            require_site_replicator_on_peer_bucket_ops(&operator, &disabled, "legacy-bucket", "make-with-versioning", None)
+                .expect_err("non-replicator caller must be denied on legacy bootstrap fallback")
+                .code(),
+            &S3ErrorCode::AccessDenied
+        );
+        require_site_replicator_on_peer_bucket_ops(&replicator, &disabled, "photos", "make-with-versioning", Some(&token))
+            .expect("replicator bootstrap callback with valid token must be accepted");
+        require_site_replicator_on_peer_bucket_ops(&replicator, &disabled, "legacy-bucket", "configure-replication", None)
+            .expect("replicator legacy bootstrap callback must be accepted");
+        assert_eq!(
+            require_site_replicator_on_peer_bucket_ops(&replicator, &disabled, "photos", "force-delete-bucket", Some(&token))
+                .expect_err("destructive op must never pass bootstrap window")
+                .code(),
+            &S3ErrorCode::InvalidRequest
+        );
+    }
+
+    // Enabled site rejects non-replicator callers with AccessDenied and accepts replicator.
+    let enabled = SiteReplicationState {
+        service_account_access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+        peers: BTreeMap::from([
+            (
+                "local".to_string(),
+                PeerInfo {
+                    deployment_id: "local".to_string(),
+                    ..peer("local", "http://local:9000")
+                },
+            ),
+            (
+                "remote".to_string(),
+                PeerInfo {
+                    deployment_id: "remote".to_string(),
+                    ..peer("remote", "http://remote:9000")
+                },
+            ),
+        ]),
+        ..Default::default()
+    };
+    assert_eq!(
+        require_site_replicator_on_peer_bucket_ops(&operator, &enabled, "photos", "force-delete-bucket", None)
+            .expect_err("operator must be denied on enabled peer/bucket-ops")
+            .code(),
+        &S3ErrorCode::AccessDenied
+    );
+    require_site_replicator_on_peer_bucket_ops(&replicator, &enabled, "photos", "force-delete-bucket", None)
+        .expect("replicator must be accepted on enabled peer/bucket-ops");
+}
+
+#[test]
+#[serial]
+fn test_peer_handlers_reject_non_replicator_site_replication_operation_holder() {
+    crate::app::gating_test_env::run_large_stack_test("sr-peer-routes-authz", || async {
+        use crate::admin::operation::test_support::TestRequest;
+        use crate::admin::runtime_sources::{AppContext, IamInterface, KmsInterface, publish_test_app_context};
+        use rustfs_iam::store::{Store as _, UserType};
+        use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+        use rustfs_policy::policy::Policy;
+        use std::sync::Arc;
+
+        struct ReadyIam(Arc<rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>>);
+        impl IamInterface for ReadyIam {
+            fn handle(&self) -> Arc<rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>> {
+                Arc::clone(&self.0)
+            }
+            fn is_ready(&self) -> bool {
+                true
+            }
+        }
+        struct TestKms;
+        impl KmsInterface for TestKms {
+            fn handle(&self) -> Arc<rustfs_kms::KmsServiceManager> {
+                Arc::new(rustfs_kms::KmsServiceManager::new())
+            }
+        }
+
+        let previous = crate::runtime_sources::current_app_context();
+        let (_dir, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+        rustfs_iam::store::object::ObjectStore::new(Arc::clone(&store))
+            .save_iam_config(
+                serde_json::json!({"version": 1}),
+                format!("{}/format.json", *rustfs_iam::store::object::IAM_CONFIG_PREFIX),
+            )
+            .await
+            .expect("seed IAM format");
+
+        let iam = rustfs_iam::build_iam_sys(Arc::clone(&store)).await.expect("init IAM");
+        let operator_key = "sr-operator";
+        let operator_secret = "sr-operator-secret";
+        iam.create_user(
+            operator_key,
+            &AddOrUpdateUserReq {
+                secret_key: operator_secret.to_owned(),
+                policy: None,
+                status: AccountStatus::Enabled,
+            },
+        )
+        .await
+        .expect("create operator");
+        iam.set_policy(
+            "sr-op-only",
+            Policy::parse_config(
+                br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["admin:SiteReplicationOperation"]}]}"#,
+            )
+            .expect("parse policy"),
+        )
+        .await
+        .expect("store policy");
+        iam.policy_db_set(operator_key, UserType::Reg, false, "sr-op-only")
+            .await
+            .expect("attach policy");
+
+        let context = Arc::new(AppContext::new(store, Arc::new(ReadyIam(iam)), Arc::new(TestKms)));
+        assert!(context.publish_action_credentials(rustfs_credentials::Credentials {
+            access_key: "sr-test-root".to_owned(),
+            secret_key: "sr-test-root-secret".to_owned(),
+            status: "on".to_owned(),
+            ..Default::default()
+        }));
+        publish_test_app_context(context);
+
+        let make_req = |uri: &str, body: &str| {
+            TestRequest::new(Method::PUT, uri)
+                .credentials(operator_key, operator_secret, None)
+                .body(body.to_owned())
+                .build()
+        };
+
+        let iam_body = r#"{"type":"policy-mapping","policyMapping":{"userOrGroup":"sr-operator","userType":0,"isGroup":false,"policy":"consoleAdmin"}}"#;
+        let bucket_meta_body = r#"{"type":"policy","bucket":"private"}"#;
+        let peer_edit_body = r#"{"name":"remote","endpoint":"http://remote:9000","deploymentID":"remote"}"#;
+
+        // Phase 1: site replication disabled -> all four peer routes reject with InvalidRequest.
+        let err = SRPeerReplicateIAMItemHandler {}
+            .call(make_req("/rustfs/admin/v3/site-replication/peer/iam-item", iam_body), Params::new())
+            .await
+            .expect_err("peer/iam-item must refuse operator when disabled");
+        assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+
+        let err = SRPeerReplicateBucketItemHandler {}
+            .call(
+                make_req("/rustfs/admin/v3/site-replication/peer/bucket-meta", bucket_meta_body),
+                Params::new(),
+            )
+            .await
+            .expect_err("peer/bucket-meta must refuse operator when disabled");
+        assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+
+        let err = SRPeerEditHandler {}
+            .call(make_req("/rustfs/admin/v3/site-replication/peer/edit", peer_edit_body), Params::new())
+            .await
+            .expect_err("peer/edit must refuse operator when disabled");
+        assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+
+        let err = SRPeerBucketOpsHandler {}
+            .call(
+                make_req(
+                    "/rustfs/admin/v3/site-replication/peer/bucket-ops?bucket=private&operation=force-delete-bucket",
+                    "{}",
+                ),
+                Params::new(),
+            )
+            .await
+            .expect_err("peer/bucket-ops must refuse operator when disabled");
+        assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+
+        // Phase 2: site replication enabled with site-replicator-0 -> non-replicator
+        // caller with admin:SiteReplicationOperation is rejected with AccessDenied on all 4 routes.
+        let enabled_state = SiteReplicationState {
+            service_account_access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+            peers: BTreeMap::from([
+                (
+                    "local".to_string(),
+                    PeerInfo {
+                        deployment_id: "local".to_string(),
+                        ..peer("local", "http://local:9000")
+                    },
+                ),
+                (
+                    "remote".to_string(),
+                    PeerInfo {
+                        deployment_id: "remote".to_string(),
+                        ..peer("remote", "http://remote:9000")
+                    },
+                ),
+            ]),
+            ..Default::default()
+        };
+        save_site_replication_state(&enabled_state)
+            .await
+            .expect("persist enabled site replication state");
+
+        let err = SRPeerReplicateIAMItemHandler {}
+            .call(make_req("/rustfs/admin/v3/site-replication/peer/iam-item", iam_body), Params::new())
+            .await
+            .expect_err("peer/iam-item must deny non-replicator when enabled");
+        assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+
+        let err = SRPeerReplicateBucketItemHandler {}
+            .call(
+                make_req("/rustfs/admin/v3/site-replication/peer/bucket-meta", bucket_meta_body),
+                Params::new(),
+            )
+            .await
+            .expect_err("peer/bucket-meta must deny non-replicator when enabled");
+        assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+
+        let err = SRPeerEditHandler {}
+            .call(make_req("/rustfs/admin/v3/site-replication/peer/edit", peer_edit_body), Params::new())
+            .await
+            .expect_err("peer/edit must deny non-replicator when enabled");
+        assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+
+        let err = SRPeerBucketOpsHandler {}
+            .call(
+                make_req(
+                    "/rustfs/admin/v3/site-replication/peer/bucket-ops?bucket=private&operation=force-delete-bucket",
+                    "{}",
+                ),
+                Params::new(),
+            )
+            .await
+            .expect_err("peer/bucket-ops must deny non-replicator when enabled");
+        assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+
+        // Capabilities preflight remains callable by admin/operator identities.
+        let caps_resp = SRPeerEditCapabilitiesHandler {}
+            .call(
+                make_req(
+                    "/rustfs/admin/v3/site-replication/peer/edit-capabilities?capability=endpoint-target-refresh",
+                    "",
+                ),
+                Params::new(),
+            )
+            .await
+            .expect("peer/edit-capabilities must remain accessible for add preflight");
+        assert_eq!(caps_resp.into_parts().0, StatusCode::OK);
+
+        if let Some(previous) = previous {
+            publish_test_app_context(previous);
+        }
+    });
+}
+
+#[test]
+fn test_sr_metainfo_path_preserves_status_query() {
+    let uri: Uri = "/rustfs/admin/v3/site-replication/status?buckets=true&entity=bucket&entityvalue=photos"
+        .parse()
+        .unwrap();
+
+    assert_eq!(
+        sr_metainfo_path(&uri),
+        "/rustfs/admin/v3/site-replication/metainfo?buckets=true&entity=bucket&entityvalue=photos"
+    );
+}
+
+#[test]
+fn test_site_replication_config_status_accepts_peer_specific_targets() {
+    let site_a_config = PersistedReplicationConfiguration {
+        role: String::new(),
+        rules: vec![build_site_replication_rule(
+            "arn:rustfs:replication::site-b:test-replication",
+            1,
+            "site-repl-site-b",
+        )],
+    };
+    let site_b_config = PersistedReplicationConfiguration {
+        role: String::new(),
+        rules: vec![build_site_replication_rule(
+            "arn:rustfs:replication::site-a:test-replication",
+            1,
+            "site-repl-site-a",
+        )],
+    };
+    let site_a_xml = String::from_utf8(serialize(&site_a_config).expect("site replication XML should serialize"))
+        .expect("site replication XML should be UTF-8");
+    let site_b_xml = String::from_utf8(serialize(&site_b_config).expect("site replication XML should serialize"))
+        .expect("site replication XML should be UTF-8");
+
+    assert!(site_replication_rule_complete(&site_a_config.rules[0], "site-a"));
+    assert_eq!(
+        site_replication_config_mismatch(vec![("site-a", Some(&site_a_xml)), ("site-b", Some(&site_b_xml))].into_iter(), 2),
+        (2, false)
+    );
+}
+
+// A site whose rules are well-formed but whose peer endpoint it cannot reach builds no
+// target client, so it replicates nothing while its rule set still reads as correct.
+// Rule-shape checking alone cannot see that, so the reporting site says so directly.
+#[test]
+fn test_merge_bucket_status_reports_offline_targets_as_mismatch() {
+    // Both sites carry a correct, peer-specific rule set: rule-shape checking alone
+    // sees a healthy pair. Only the reported target health distinguishes them.
+    let site_info = |peer: &str, targets_online: Option<bool>| {
+        let xml = String::from_utf8(serialize(&site_repl_config(peer)).unwrap()).unwrap();
+        let mut info = SRInfo::default();
+        info.buckets.insert(
+            "photos".to_string(),
+            SRBucketInfo {
+                bucket: "photos".to_string(),
+                replication_config: Some(xml),
+                replication_targets_online: targets_online,
+                ..Default::default()
+            },
+        );
+        info
+    };
+
+    let mut status = SRStatusInfo::default();
+    let site_infos = BTreeMap::from([
+        ("site-a".to_string(), site_info("site-b", Some(true))),
+        ("site-b".to_string(), site_info("site-a", Some(false))),
+    ]);
+    merge_bucket_status_info(&mut status, &site_infos, &SRStatusOptions::default());
+
+    let summary = status
+        .bucket_stats
+        .get("photos")
+        .and_then(|per_site| per_site.get("site-a"))
+        .expect("bucket stats should carry a per-site summary");
+    assert!(
+        summary.replication_cfg_mismatch,
+        "a peer reporting an offline replication target must not read as in sync"
+    );
+}
+
+// A peer that predates the field reports nothing; that is unknown, not a fault, and must
+// not flip every bucket to out-of-sync during a mixed-version upgrade.
+#[test]
+fn test_merge_bucket_status_treats_absent_target_health_as_unknown() {
+    let site_info = |peer: &str| {
+        let xml = String::from_utf8(serialize(&site_repl_config(peer)).unwrap()).unwrap();
+        let mut info = SRInfo::default();
+        info.buckets.insert(
+            "photos".to_string(),
+            SRBucketInfo {
+                bucket: "photos".to_string(),
+                replication_config: Some(xml),
+                replication_targets_online: None,
+                ..Default::default()
+            },
+        );
+        info
+    };
+
+    let mut status = SRStatusInfo::default();
+    let site_infos = BTreeMap::from([
+        ("site-a".to_string(), site_info("site-b")),
+        ("site-b".to_string(), site_info("site-a")),
+    ]);
+    merge_bucket_status_info(&mut status, &site_infos, &SRStatusOptions::default());
+
+    let summary = status
+        .bucket_stats
+        .get("photos")
+        .and_then(|per_site| per_site.get("site-a"))
+        .expect("bucket stats should carry a per-site summary");
+    assert!(
+        !summary.replication_cfg_mismatch,
+        "peers that do not report target health must not be treated as broken"
+    );
+}
+
+// The one-directional regression: a `replication-config` broadcast overwrote the receiver's
+// rules with the sender's, leaving both sites holding byte-identical XML whose destination
+// ARN names the receiver. Only one site could push, yet the status check counted rules and
+// reported "in sync" — the operator's single health signal agreed with the broken state.
+#[test]
+fn test_site_replication_config_mismatch_rejects_rule_pointing_at_owning_site() {
+    let shared_config = PersistedReplicationConfiguration {
+        role: String::new(),
+        rules: vec![build_site_replication_rule(
+            "arn:rustfs:replication::site-b:test-replication",
+            1,
+            "site-repl-site-b",
+        )],
+    };
+    let shared_xml = String::from_utf8(serialize(&shared_config).expect("site replication XML should serialize"))
+        .expect("site replication XML should be UTF-8");
+
+    assert!(
+        !site_replication_rule_complete(&shared_config.rules[0], "site-b"),
+        "a rule whose destination ARN names its own site can never replicate"
+    );
+    assert_eq!(
+        site_replication_config_mismatch(vec![("site-a", Some(&shared_xml)), ("site-b", Some(&shared_xml))].into_iter(), 2),
+        (2, true),
+        "identical configs mean site-b points at itself and cannot push"
+    );
+}
+
+#[test]
+fn test_status_policy_compare_ignores_string_array_order() {
+    let site_a_policy = serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Action": ["s3:GetBucketQuota", "s3:GetBucketLocation", "s3:GetObject"],
+            "Resource": ["arn:aws:s3:::*"]
+        }]
+    });
+    let site_b_policy = serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Action": ["s3:GetObject", "s3:GetBucketLocation", "s3:GetBucketQuota"],
+            "Resource": ["arn:aws:s3:::*"]
+        }]
+    });
+
+    assert_eq!(
+        value_config_mismatch(vec![Some(&site_a_policy), Some(&site_b_policy)].into_iter(), 2),
+        (2, false)
+    );
+}
+
+#[test]
+fn test_sr_status_options_parse_minio_query_flags() {
+    let uri: Uri = "/rustfs/admin/v3/site-replication/status?buckets=true&policies=true&users=true&groups=true&metrics=true&peer-state=true&ilm-expiry-rules=true&entity=bucket&entityvalue=photos"
+        .parse()
+        .unwrap();
+
+    let opts = sr_status_options(&uri);
+
+    assert!(opts.buckets);
+    assert!(opts.policies);
+    assert!(opts.users);
+    assert!(opts.groups);
+    assert!(opts.metrics);
+    assert!(opts.peer_state);
+    assert!(opts.ilm_expiry_rules);
+    assert_eq!(opts.entity, SREntityType::Bucket);
+    assert_eq!(opts.entity_value, "photos");
+}
+
+#[test]
+fn test_query_flag_parses_lock_enabled() {
+    let uri: Uri =
+        "/rustfs/admin/v3/site-replication/peer/bucket-ops?bucket=photos&operation=make-with-versioning&lockEnabled=true"
+            .parse()
+            .unwrap();
+
+    assert!(query_flag(&uri, "lockEnabled"));
+    assert!(!query_flag(&uri, "missing"));
+}
+
+/// A5 red-light: a `purge-deleted-bucket` replay must report success when
+/// the bucket is already gone, and must propagate every other failure —
+/// the swallowed error answered 200 while the bucket survived.
+#[test]
+fn test_purge_deleted_bucket_result_tolerates_only_missing_bucket() {
+    assert!(purge_deleted_bucket_result(Ok(())).is_ok());
+    assert!(purge_deleted_bucket_result(Err(StorageError::BucketNotFound("photos".to_string()))).is_ok());
+    assert!(purge_deleted_bucket_result(Err(StorageError::VolumeNotFound)).is_ok());
+    let err =
+        purge_deleted_bucket_result(Err(StorageError::StorageFull)).expect_err("non-not-found delete failures must propagate");
+    assert_ne!(*err.code(), S3ErrorCode::NoSuchBucket);
+}
+
+/// C5 red-light: the site-replication devnull drain must accept bodies
+/// beyond the 1MB admin body cap — MinIO's link check streams large
+/// probe bodies and treats a 400 as a broken link.
+#[tokio::test]
+async fn test_site_replication_devnull_drains_body_beyond_admin_cap() {
+    let body = Body::from(vec![0u8; MAX_ADMIN_REQUEST_BODY_SIZE + 1]);
+    drain_site_replication_devnull(body)
+        .await
+        .expect("devnull must drain bodies larger than the admin body cap");
+}
+
+#[tokio::test]
+#[serial]
+async fn test_add_bootstrap_scope_only_allows_expected_bucket_setup_until_guard_drops() {
+    let token;
+    {
+        let lifecycle = SiteReplicationLifecycleGuard::acquire()
+            .await
+            .expect("acquire lifecycle guard");
+        let guard = SiteReplicationAddInProgressGuard::start(lifecycle, HashSet::from(["legacy-bucket".to_string()]))
+            .expect("start site replication add guard");
+        token = guard.token.to_string();
+        assert!(bootstrap_peer_bucket_operation_allowed(
+            "new-bucket",
+            "make-with-versioning",
+            Some(&token)
+        ));
+        assert!(bootstrap_peer_bucket_operation_allowed(
+            "new-bucket",
+            "configure-replication",
+            Some(&token)
+        ));
+        assert!(bootstrap_peer_bucket_operation_allowed("legacy-bucket", "make-with-versioning", None));
+        assert!(!bootstrap_peer_bucket_operation_allowed(
+            "unexpected-bucket",
+            "make-with-versioning",
+            None
+        ));
+        assert!(!bootstrap_peer_bucket_operation_allowed(
+            "legacy-bucket",
+            "force-delete-bucket",
+            Some(&token)
+        ));
+        assert!(!bootstrap_peer_bucket_operation_allowed(
+            "legacy-bucket",
+            "make-with-versioning",
+            Some(&Uuid::new_v4().to_string())
+        ));
+    }
+    assert!(!bootstrap_peer_bucket_operation_allowed(
+        "new-bucket",
+        "make-with-versioning",
+        Some(&token)
+    ));
+}
+
+#[test]
+fn test_add_bootstrap_token_round_trips_from_join_to_bucket_operation() {
+    let token = Uuid::new_v4().to_string();
+    let join_path = with_site_replication_bootstrap_token(SITE_REPLICATION_PEER_JOIN_PATH, &token);
+    let join_uri: Uri = join_path.parse().expect("parse peer join path");
+    let received_token = site_replication_bootstrap_token(&join_uri).expect("peer join bootstrap token");
+    let bucket_path =
+        with_site_replication_bootstrap_token(&bootstrap_bucket_op_path("photos", "configure-replication"), &received_token);
+    let bucket_uri: Uri = bucket_path.parse().expect("parse bucket operation path");
+    let query = query_pairs(&bucket_uri);
+
+    assert_eq!(query.get("bootstrapToken"), Some(&token));
+    assert_eq!(query.get("operation").map(String::as_str), Some("configure-replication"));
+}
+
+#[tokio::test]
+#[serial]
+async fn test_add_lifecycle_allows_callback_before_remove_writer() {
+    let lifecycle = SiteReplicationLifecycleGuard::acquire()
+        .await
+        .expect("acquire lifecycle guard");
+    let add_guard =
+        SiteReplicationAddInProgressGuard::start(lifecycle, HashSet::new()).expect("start site replication add guard");
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (entered_tx, mut entered_rx) = tokio::sync::oneshot::channel();
+    let remove = tokio::spawn(async move {
+        let _ = started_tx.send(());
+        let _lifecycle = SiteReplicationLifecycleGuard::acquire()
+            .await
+            .expect("acquire lifecycle guard");
+        let _bucket_op = SITE_REPLICATION_BUCKET_OP_LOCK.write().await;
+        let _ = entered_tx.send(());
+    });
+    started_rx.await.expect("remove task started");
+
+    let callback = tokio::time::timeout(Duration::from_millis(500), SITE_REPLICATION_BUCKET_OP_LOCK.read())
+        .await
+        .expect("callback read lock should not wait behind remove");
+    assert!(matches!(entered_rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+
+    drop(callback);
+    drop(add_guard);
+    tokio::time::timeout(Duration::from_millis(500), remove)
+        .await
+        .expect("remove should enter after add finishes")
+        .expect("remove task should finish");
+    entered_rx.await.expect("remove entered lifecycle");
+}
+
+/// Deleting either constant (or "simplifying" the client builders to
+/// inline values) removes the only bound on how long a lifecycle
+/// operation can be wedged per unreachable peer (#1889 C1 / #1952 C2).
+#[test]
+fn test_peer_timeout_constants_bound_unreachable_peer_probes() {
+    assert_eq!(SITE_REPLICATION_PEER_REQUEST_TIMEOUT, Duration::from_secs(10));
+    assert_eq!(SITE_REPLICATION_PEER_CONNECT_TIMEOUT, Duration::from_secs(3));
+    assert!(
+        SITE_REPLICATION_LIFECYCLE_LOCK_TIMEOUT >= SITE_REPLICATION_PEER_REQUEST_TIMEOUT,
+        "a waiter must not give up before the holder's single wedged peer probe can finish"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+#[serial]
+async fn test_lifecycle_guard_acquire_times_out_with_retryable_503() {
+    let holder = SiteReplicationLifecycleGuard::acquire().await.expect("first acquire");
+    let err = match tokio::time::timeout(SITE_REPLICATION_LIFECYCLE_LOCK_TIMEOUT * 2, SiteReplicationLifecycleGuard::acquire())
+        .await
+        .expect("bounded acquire must not hang while the lock is held")
+    {
+        Ok(_) => panic!("acquire while the lock is held should time out"),
+        Err(err) => err,
+    };
+    assert_eq!(err.code(), &S3ErrorCode::ServiceUnavailable);
+
+    drop(holder);
+    tokio::time::timeout(Duration::from_secs(1), SiteReplicationLifecycleGuard::acquire())
+        .await
+        .expect("acquire after release must not wait")
+        .expect("acquire after release");
+}
+
+#[derive(Clone)]
+struct PreflightFanoutTestState {
+    metainfo_barrier: Arc<tokio::sync::Barrier>,
+}
+
+async fn preflight_fanout_test_handler(State(state): State<PreflightFanoutTestState>, uri: Uri) -> (StatusCode, String) {
+    if uri.path().ends_with("/site-replication/metainfo") {
+        state.metainfo_barrier.wait().await;
+    }
+    (StatusCode::OK, "{}".to_string())
+}
+
+#[tokio::test]
+#[serial]
+async fn test_add_preflight_probes_sites_concurrently() {
+    temp_env::async_with_vars(
+        [(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))],
+        add_preflight_probes_sites_concurrently_inner(),
+    )
+    .await;
+}
+
+async fn add_preflight_probes_sites_concurrently_inner() {
+    const REMOTE_SITES: usize = 3;
+    let listener = match TcpListener::bind("127.0.0.1:0").await {
+        Ok(listener) => listener,
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return,
+        Err(err) => panic!("bind preflight test server: {err}"),
+    };
+    let endpoint = format!("http://{}", listener.local_addr().expect("preflight test address"));
+    let state = PreflightFanoutTestState {
+        metainfo_barrier: Arc::new(tokio::sync::Barrier::new(REMOTE_SITES)),
+    };
+    let server = tokio::spawn(async move {
+        axum::serve(listener, Router::new().fallback(any(preflight_fanout_test_handler)).with_state(state))
+            .await
+            .expect("serve preflight test requests");
+    });
+
+    let sites: Vec<PeerSite> = (0..REMOTE_SITES)
+        .map(|index| PeerSite {
+            name: format!("site-{index}"),
+            endpoint: endpoint.clone(),
+            access_key: "test-access".to_string(),
+            secret_key: "test-secret".to_string(),
+            ..Default::default()
+        })
+        .collect();
+    let local_peer = PeerInfo {
+        deployment_id: "local".to_string(),
+        endpoint: "http://192.0.2.1:9000".to_string(),
+        ..Default::default()
+    };
+    let current_state = SiteReplicationState::default();
+
+    // Each site's metainfo request parks on a barrier that only releases
+    // once every site's request has arrived: serial probing never sends
+    // the second request and dies on the peer request timeout, so
+    // finishing well inside that timeout proves the probes overlap —
+    // which is what caps k unreachable sites at one timeout, not k.
+    let infos = tokio::time::timeout(
+        SITE_REPLICATION_PEER_REQUEST_TIMEOUT / 2,
+        add_preflight_infos(&sites, &current_state, &local_peer),
+    )
+    .await
+    .expect("preflight probes must fan out concurrently, not serially")
+    .expect("preflight infos");
+    assert_eq!(infos.len(), REMOTE_SITES);
+    server.abort();
+}
+
+#[test]
+fn test_merge_add_sites_propagates_replicate_ilm_expiry() {
+    let state = merge_add_sites(
+        SiteReplicationState::default(),
+        peer("local", "https://local.example.com"),
+        vec![PeerSite {
+            name: "remote".to_string(),
+            endpoint: "https://remote.example.com".to_string(),
+            access_key: "remote-ak".to_string(),
+            secret_key: "remote-sk".to_string(),
+            ..PeerSite::default()
+        }],
+        &[],
+        "svc-ak".to_string(),
+        "root".to_string(),
+        true,
+    );
+
+    assert!(state.peers.values().all(|peer| peer.replicate_ilm_expiry));
+}
+
+#[test]
+fn test_merge_add_sites_deduplicates_local_site_from_input() {
+    let local_peer = PeerInfo {
+        deployment_id: "local-dep".to_string(),
+        ..peer("local", "https://local.example.com")
+    };
+    let state = merge_add_sites(
+        SiteReplicationState::default(),
+        local_peer,
+        vec![
+            PeerSite {
+                name: "local".to_string(),
+                endpoint: "https://local.example.com/".to_string(),
+                access_key: "local-ak".to_string(),
+                secret_key: "local-sk".to_string(),
+                ..PeerSite::default()
+            },
+            PeerSite {
+                name: "remote".to_string(),
+                endpoint: "https://remote.example.com".to_string(),
+                access_key: "remote-ak".to_string(),
+                secret_key: "remote-sk".to_string(),
+                ..PeerSite::default()
+            },
+        ],
+        &[],
+        "svc-ak".to_string(),
+        "root".to_string(),
+        true,
+    );
+
+    assert_eq!(state.peers.len(), 2);
+    assert!(state.peers.contains_key("local-dep"));
+}
+
+#[test]
+fn test_validate_add_sites_rejects_duplicate_endpoints() {
+    let local_peer = peer("local", "https://local.example.com");
+    let sites = vec![
+        PeerSite {
+            endpoint: "https://remote.example.com".to_string(),
+            access_key: "remote-ak".to_string(),
+            secret_key: "remote-sk".to_string(),
+            ..Default::default()
+        },
+        PeerSite {
+            endpoint: "https://remote.example.com/".to_string(),
+            access_key: "remote-ak".to_string(),
+            secret_key: "remote-sk".to_string(),
+            ..Default::default()
+        },
+    ];
+
+    let err = validate_add_sites(&sites, &local_peer).expect_err("duplicate endpoint should fail");
+
+    assert!(err.to_string().contains("duplicate site endpoint"));
+}
+
+#[test]
+fn test_validate_add_sites_requires_remote_credentials() {
+    let local_peer = peer("local", "https://local.example.com");
+    let sites = vec![PeerSite {
+        endpoint: "https://remote.example.com".to_string(),
+        access_key: "remote-ak".to_string(),
+        ..Default::default()
+    }];
+
+    let err = validate_add_sites(&sites, &local_peer).expect_err("missing remote secret should fail");
+
+    assert!(err.to_string().contains("secretKey is required"));
+}
+
+// Console fix: the web UI omits the local deployment from the add payload. ensure_local_site_present
+// injects it so the add preflight (which requires the local deployment) succeeds.
+#[test]
+fn test_ensure_local_site_present_injects_when_missing() {
+    let local_peer = peer("local", "https://local.example.com");
+    let mut sites = vec![PeerSite {
+        name: "remote".to_string(),
+        endpoint: "https://remote.example.com".to_string(),
+        access_key: "remote-ak".to_string(),
+        secret_key: "remote-sk".to_string(),
+        ..Default::default()
+    }];
+
+    ensure_local_site_present(&mut sites, &local_peer);
+
+    assert_eq!(sites.len(), 2, "the local site must be injected when missing");
+    assert!(
+        sites
+            .iter()
+            .any(|s| same_identity_endpoint(&s.endpoint, &local_peer.endpoint)),
+        "an injected site must match the local endpoint"
+    );
+    // The console payload (remote-only) now validates end-to-end at the add-sites stage.
+    validate_add_sites(&sites, &local_peer).expect("add sites must validate after injecting the local site");
+}
+
+#[test]
+fn test_ensure_local_site_present_noop_when_already_included() {
+    let local_peer = peer("local", "https://local.example.com");
+    let mut sites = vec![
+        PeerSite {
+            name: "local".to_string(),
+            endpoint: "https://local.example.com".to_string(),
+            ..Default::default()
+        },
+        PeerSite {
+            name: "remote".to_string(),
+            endpoint: "https://remote.example.com".to_string(),
+            access_key: "remote-ak".to_string(),
+            secret_key: "remote-sk".to_string(),
+            ..Default::default()
+        },
+    ];
+
+    ensure_local_site_present(&mut sites, &local_peer);
+
+    assert_eq!(sites.len(), 2, "the local site must not be duplicated when already present");
+    assert_eq!(
+        sites
+            .iter()
+            .filter(|s| same_identity_endpoint(&s.endpoint, &local_peer.endpoint))
+            .count(),
+        1,
+        "exactly one local site entry"
+    );
+}
+
+fn preflight_site(name: &str, endpoint: &str, deployment_id: &str, bucket_count: usize) -> SiteReplicationAddPreflightInfo {
+    // Site-prefixed names keep the generated buckets disjoint across
+    // sites; tests exercising shared-bucket merges insert their own.
+    let buckets = (0..bucket_count)
+        .map(|i| (format!("{name}-bucket-{i}"), versioned_bucket()))
+        .collect();
+    SiteReplicationAddPreflightInfo {
+        name: name.to_string(),
+        endpoint: endpoint.to_string(),
+        deployment_id: deployment_id.to_string(),
+        enabled: false,
+        buckets,
+        peer_deployment_ids: BTreeSet::new(),
+        idp_settings: serde_json::json!({"provider": "same"}),
+    }
+}
+
+fn versioned_bucket() -> AddPreflightBucketCompat {
+    AddPreflightBucketCompat {
+        versioning_enabled: true,
+        object_lock_enabled: false,
+    }
+}
+
+#[test]
+fn test_validate_add_preflight_topology_accepts_matching_sites() {
+    let local_peer = PeerInfo {
+        deployment_id: "local-dep".to_string(),
+        ..peer("local", "https://local.example.com")
+    };
+    let infos = vec![
+        preflight_site("local", "https://local.example.com", "local-dep", 1),
+        preflight_site("remote", "https://remote.example.com", "remote-dep", 0),
+    ];
+
+    validate_add_preflight_topology(&infos, &local_peer).expect("matching preflight should pass");
+}
+
+#[test]
+fn test_validate_add_preflight_topology_rejects_duplicate_deployment_id() {
+    let local_peer = PeerInfo {
+        deployment_id: "local-dep".to_string(),
+        ..peer("local", "https://local.example.com")
+    };
+    let infos = vec![
+        preflight_site("local", "https://local.example.com", "local-dep", 0),
+        preflight_site("remote", "https://remote.example.com", "local-dep", 0),
+    ];
+
+    let err = validate_add_preflight_topology(&infos, &local_peer).expect_err("duplicate deploymentID should fail");
+
+    assert!(err.to_string().contains("duplicate deploymentID"));
+}
+
+#[test]
+fn test_validate_add_preflight_topology_requires_local_deployment() {
+    let local_peer = PeerInfo {
+        deployment_id: "local-dep".to_string(),
+        ..peer("local", "https://local.example.com")
+    };
+    let infos = vec![preflight_site("remote", "https://remote.example.com", "remote-dep", 0)];
+
+    let err = validate_add_preflight_topology(&infos, &local_peer).expect_err("missing local deployment should fail");
+
+    assert!(err.to_string().contains("must include the local deployment"));
+}
+
+fn openid_provider(client_id: &str) -> OpenIDProviderSettings {
+    OpenIDProviderSettings {
+        claim_name: "groups".to_string(),
+        claim_userinfo_enabled: false,
+        role_policy: "readwrite".to_string(),
+        client_id: client_id.to_string(),
+        hashed_client_secret: "hashed".to_string(),
+    }
+}
+
+fn oidc_snapshot_provider(id: &str, client_id: &str) -> rustfs_iam::oidc::SourcedOidcProviderConfig {
+    rustfs_iam::oidc::SourcedOidcProviderConfig {
+        config: rustfs_iam::oidc::OidcProviderConfig {
+            id: id.to_string(),
+            enabled: true,
+            config_url: format!("https://idp.example.com/{id}/.well-known/openid-configuration"),
+            issuer: None,
+            client_id: client_id.to_string(),
+            client_secret: Some("secret".to_string()),
+            scopes: vec!["openid".to_string()],
+            other_audiences: Vec::new(),
+            redirect_uri: None,
+            redirect_uri_dynamic: true,
+            claim_name: "groups".to_string(),
+            claim_prefix: String::new(),
+            role_policy: "readwrite".to_string(),
+            display_name: id.to_string(),
+            groups_claim: "groups".to_string(),
+            roles_claim: String::new(),
+            email_claim: "email".to_string(),
+            username_claim: "username".to_string(),
+            hide_from_ui: false,
+        },
+        source: rustfs_iam::oidc::OidcProviderConfigSource::Persisted,
+    }
+}
+
+fn ldap_settings_kvs() -> rustfs_config::server_config::KVS {
+    rustfs_config::server_config::KVS(vec![
+        rustfs_config::server_config::KV {
+            key: "enable".to_string(),
+            value: "on".to_string(),
+            hidden_if_empty: false,
+        },
+        rustfs_config::server_config::KV {
+            key: "user_dn_search_base_dn".to_string(),
+            value: "ou=people,dc=example,dc=com".to_string(),
+            hidden_if_empty: false,
+        },
+        rustfs_config::server_config::KV {
+            key: "user_dn_search_filter".to_string(),
+            value: "(uid=%s)".to_string(),
+            hidden_if_empty: false,
+        },
+        rustfs_config::server_config::KV {
+            key: "group_search_base_dn".to_string(),
+            value: "ou=groups,dc=example,dc=com".to_string(),
+            hidden_if_empty: false,
+        },
+        rustfs_config::server_config::KV {
+            key: "group_search_filter".to_string(),
+            value: "(&(objectclass=groupOfNames)(member=%s))".to_string(),
+            hidden_if_empty: false,
+        },
+    ])
+}
+
+// rustfs#7003: the site region is per-site and must not reach the peer
+// IDP comparison while OpenID is unconfigured, or two sites in different
+// regions can never be paired even with an identical (empty) IDP config.
+#[test]
+fn test_open_id_settings_omits_region_without_providers() {
+    let settings = open_id_settings(Vec::new(), "eu-site-1".to_string());
+
+    assert!(!settings.enabled);
+    assert_eq!(settings.region, "");
+    assert!(settings.roles.is_empty());
+    assert_eq!(
+        serde_json::to_value(&settings).expect("serialize OpenID settings"),
+        serde_json::to_value(OpenIDSettings::default()).expect("serialize default OpenID settings"),
+        "a site without OpenID providers must report the same settings in every region"
+    );
+}
+
+#[test]
+fn test_open_id_settings_keeps_region_with_providers() {
+    let settings = open_id_settings(vec![("default".to_string(), openid_provider("client-a"))], "eu-site-1".to_string());
+
+    assert!(settings.enabled);
+    assert_eq!(settings.region, "eu-site-1");
+    assert_eq!(settings.claim_provider.client_id, "client-a");
+}
+
+#[test]
+fn test_open_id_settings_uses_first_named_provider_without_default() {
+    let settings = open_id_settings(
+        vec![
+            ("alpha".to_string(), openid_provider("client-a")),
+            ("corp".to_string(), openid_provider("client-b")),
+        ],
+        "eu-site-1".to_string(),
+    );
+
+    assert_eq!(settings.claim_provider.client_id, "client-a");
+    assert_eq!(settings.roles.get("corp").map(|provider| provider.client_id.as_str()), Some("client-b"));
+}
+
+#[test]
+fn idp_settings_preserve_site_replication_wire_shape() {
+    let (ldap, ldap_configs) = ldap_settings_from_kvs(&ldap_settings_kvs());
+    let settings = IDPSettings {
+        ldap,
+        ldap_configs,
+        open_id: open_id_settings(
+            vec![
+                ("default".to_string(), openid_provider("client-a")),
+                ("corp".to_string(), openid_provider("client-b")),
+            ],
+            "eu-site-1".to_string(),
+        ),
+    };
+
+    assert_eq!(
+        serde_json::to_value(settings).expect("serialize IDP settings"),
+        serde_json::json!({
+            "LDAP": {
+                "IsLDAPEnabled": true,
+                "LDAPUserDNSearchBase": "ou=people,dc=example,dc=com",
+                "LDAPUserDNSearchFilter": "(uid=%s)",
+                "LDAPGroupSearchBase": "ou=groups,dc=example,dc=com",
+                "LDAPGroupSearchFilter": "(&(objectclass=groupOfNames)(member=%s))",
+            },
+            "LDAPConfigs": {
+                "Enabled": true,
+                "Configs": {
+                    "default": {
+                        "UserDNSearchBase": "ou=people,dc=example,dc=com",
+                        "UserDNSearchFilter": "(uid=%s)",
+                        "GroupSearchBase": "ou=groups,dc=example,dc=com",
+                        "GroupSearchFilter": "(&(objectclass=groupOfNames)(member=%s))",
+                    }
+                }
+            },
+            "OpenID": {
+                "Enabled": true,
+                "Region": "eu-site-1",
+                "Roles": {
+                    "corp": {
+                        "ClaimName": "groups",
+                        "ClaimUserinfoEnabled": false,
+                        "RolePolicy": "readwrite",
+                        "ClientID": "client-b",
+                        "HashedClientSecret": "hashed",
+                    }
+                },
+                "ClaimProvider": {
+                    "ClaimName": "groups",
+                    "ClaimUserinfoEnabled": false,
+                    "RolePolicy": "readwrite",
+                    "ClientID": "client-a",
+                    "HashedClientSecret": "hashed",
+                }
+            }
+        })
+    );
+}
+
+#[test]
+fn oidc_config_snapshot_preserves_site_replication_settings() {
+    let snapshot =
+        rustfs_iam::oidc::OidcSiteReplicationSnapshot::from_config_snapshot(&rustfs_iam::oidc::OidcConfigSnapshot::new(vec![
+            oidc_snapshot_provider("corp", "client-b"),
+            oidc_snapshot_provider("default", "client-a"),
+        ]));
+
+    assert_eq!(
+        snapshot
+            .providers()
+            .iter()
+            .map(|provider| provider.provider_id.as_str())
+            .collect::<Vec<_>>(),
+        ["default", "corp"]
+    );
+
+    assert_eq!(
+        serde_json::to_value(open_id_settings_from_snapshot(&snapshot, "eu-site-1".to_string()))
+            .expect("serialize OpenID settings"),
+        serde_json::json!({
+            "Enabled": true,
+            "Region": "eu-site-1",
+            "Roles": {
+                "corp": {
+                    "ClaimName": "groups",
+                    "ClaimUserinfoEnabled": false,
+                    "RolePolicy": "readwrite",
+                    "ClientID": "client-b",
+                    "HashedClientSecret": "K7gNU3sdo-OL0wNhqoVWhr3g6s1xYv72ol_pe_Unols",
+                }
+            },
+            "ClaimProvider": {
+                "ClaimName": "groups",
+                "ClaimUserinfoEnabled": false,
+                "RolePolicy": "readwrite",
+                "ClientID": "client-a",
+                "HashedClientSecret": "K7gNU3sdo-OL0wNhqoVWhr3g6s1xYv72ol_pe_Unols",
+            }
+        })
+    );
+}
+
+// A whole provider object present on one side only must not spill its
+// credential-derived leaves into the rejection message.
+#[test]
+fn test_validate_add_preflight_topology_omits_nested_values_in_idp_diff() {
+    let local_peer = PeerInfo {
+        deployment_id: "local-dep".to_string(),
+        ..peer("local", "https://local.example.com")
+    };
+    let mut local = preflight_site("local", "https://local.example.com", "local-dep", 0);
+    local.idp_settings = serde_json::json!({
+        "OpenID": {"Enabled": true, "ClaimProvider": {"ClientID": "client-a", "HashedClientSecret": "local-hash"}},
+    });
+    let mut remote = preflight_site("remote", "https://remote.example.com", "remote-dep", 0);
+    remote.idp_settings = serde_json::json!({"OpenID": {"Enabled": true}});
+    let infos = vec![local, remote];
+
+    let err = validate_add_preflight_topology(&infos, &local_peer).expect_err("IDP mismatch should fail");
+    let message = err.to_string();
+
+    assert!(message.contains("OpenID.ClaimProvider"), "{message}");
+    assert!(!message.contains("local-hash"), "{message}");
+}
+
+// rustfs#7003: a bare "IDP settings mismatch" leaves the operator with no
+// way to tell which element diverged.
+#[test]
+fn test_validate_add_preflight_topology_reports_differing_idp_field() {
+    let local_peer = PeerInfo {
+        deployment_id: "local-dep".to_string(),
+        ..peer("local", "https://local.example.com")
+    };
+    let mut local = preflight_site("local", "https://local.example.com", "local-dep", 0);
+    local.idp_settings = serde_json::json!({
+        "LDAP": {"IsLDAPEnabled": false},
+        "OpenID": {"Enabled": false, "Region": "eu-site-1"},
+    });
+    let mut remote = preflight_site("remote", "https://remote.example.com", "remote-dep", 0);
+    remote.idp_settings = serde_json::json!({
+        "LDAP": {"IsLDAPEnabled": false},
+        "OpenID": {"Enabled": false, "Region": "eu-site-2"},
+    });
+    let infos = vec![local, remote];
+
+    let err = validate_add_preflight_topology(&infos, &local_peer).expect_err("IDP mismatch should fail");
+    let message = err.to_string();
+
+    assert!(message.contains("OpenID.Region"), "{message}");
+    assert!(message.contains("eu-site-1"), "{message}");
+    assert!(message.contains("eu-site-2"), "{message}");
+}
+
+// Hashed client secrets are still credential-derived material: name the
+// field that diverged, never its value.
+#[test]
+fn test_validate_add_preflight_topology_redacts_secret_values_in_idp_diff() {
+    let local_peer = PeerInfo {
+        deployment_id: "local-dep".to_string(),
+        ..peer("local", "https://local.example.com")
+    };
+    let mut local = preflight_site("local", "https://local.example.com", "local-dep", 0);
+    local.idp_settings = serde_json::json!({
+        "OpenID": {"ClaimProvider": {"HashedClientSecret": "local-hash"}},
+    });
+    let mut remote = preflight_site("remote", "https://remote.example.com", "remote-dep", 0);
+    remote.idp_settings = serde_json::json!({
+        "OpenID": {"ClaimProvider": {"HashedClientSecret": "remote-hash"}},
+    });
+    let infos = vec![local, remote];
+
+    let err = validate_add_preflight_topology(&infos, &local_peer).expect_err("IDP mismatch should fail");
+    let message = err.to_string();
+
+    assert!(message.contains("OpenID.ClaimProvider.HashedClientSecret"), "{message}");
+    assert!(!message.contains("local-hash"), "{message}");
+    assert!(!message.contains("remote-hash"), "{message}");
+}
+
+#[test]
+fn test_validate_add_preflight_topology_rejects_idp_mismatch() {
+    let local_peer = PeerInfo {
+        deployment_id: "local-dep".to_string(),
+        ..peer("local", "https://local.example.com")
+    };
+    let mut remote = preflight_site("remote", "https://remote.example.com", "remote-dep", 0);
+    remote.idp_settings = serde_json::json!({"provider": "different"});
+    let infos = vec![preflight_site("local", "https://local.example.com", "local-dep", 0), remote];
+
+    let err = validate_add_preflight_topology(&infos, &local_peer).expect_err("IDP mismatch should fail");
+
+    assert!(err.to_string().contains("IDP settings mismatch"));
+}
+
+// rustfs/backlog#2070: two sites that both hold data (the DR re-pair
+// case) must be admitted when their bucket sets are merge-safe, instead
+// of the historical unconditional "only one site may hold data" rejection
+// that made `replicate remove` a one-way door.
+#[test]
+fn test_validate_add_preflight_topology_accepts_compatible_non_empty_sites() {
+    let local_peer = PeerInfo {
+        deployment_id: "local-dep".to_string(),
+        ..peer("local", "https://local.example.com")
+    };
+    let mut local = preflight_site("local", "https://local.example.com", "local-dep", 1);
+    let mut remote = preflight_site("remote", "https://remote.example.com", "remote-dep", 1);
+    // The same bucket on both sites, versioning enabled on both: the
+    // exact shape a formerly paired cluster is left in after a remove.
+    local.buckets.insert("shared".to_string(), versioned_bucket());
+    remote.buckets.insert("shared".to_string(), versioned_bucket());
+    let infos = vec![local, remote];
+
+    validate_add_preflight_topology(&infos, &local_peer).expect("compatible non-empty sites should be admitted");
+}
+
+#[test]
+fn test_validate_add_preflight_topology_accepts_disjoint_non_empty_sites() {
+    let local_peer = PeerInfo {
+        deployment_id: "local-dep".to_string(),
+        ..peer("local", "https://local.example.com")
+    };
+    let infos = vec![
+        preflight_site("local", "https://local.example.com", "local-dep", 2),
+        preflight_site("remote", "https://remote.example.com", "remote-dep", 2),
+    ];
+
+    validate_add_preflight_topology(&infos, &local_peer).expect("disjoint non-empty sites should be admitted");
+}
+
+#[test]
+fn test_validate_add_preflight_topology_rejects_shared_bucket_object_lock_mismatch() {
+    let local_peer = PeerInfo {
+        deployment_id: "local-dep".to_string(),
+        ..peer("local", "https://local.example.com")
+    };
+    let mut local = preflight_site("local", "https://local.example.com", "local-dep", 0);
+    let mut remote = preflight_site("remote", "https://remote.example.com", "remote-dep", 0);
+    local.buckets.insert(
+        "shared".to_string(),
+        AddPreflightBucketCompat {
+            versioning_enabled: true,
+            object_lock_enabled: true,
+        },
+    );
+    remote.buckets.insert("shared".to_string(), versioned_bucket());
+    let infos = vec![local, remote];
+
+    let err = validate_add_preflight_topology(&infos, &local_peer).expect_err("object-lock mismatch should fail");
+
+    let message = err.to_string();
+    assert!(
+        message.contains("bucket `shared` has object lock enabled on site `local`"),
+        "got: {message}"
+    );
+    // The rejection must carry the operator recovery steps, not a bare no.
+    assert!(message.contains("re-run `replicate add`"), "got: {message}");
+    assert!(message.contains("`replicate resync`"), "got: {message}");
+}
+
+#[test]
+fn test_validate_add_preflight_topology_rejects_shared_unversioned_bucket() {
+    let local_peer = PeerInfo {
+        deployment_id: "local-dep".to_string(),
+        ..peer("local", "https://local.example.com")
+    };
+    let mut local = preflight_site("local", "https://local.example.com", "local-dep", 0);
+    let mut remote = preflight_site("remote", "https://remote.example.com", "remote-dep", 0);
+    local.buckets.insert("shared".to_string(), versioned_bucket());
+    remote.buckets.insert(
+        "shared".to_string(),
+        AddPreflightBucketCompat {
+            versioning_enabled: false,
+            object_lock_enabled: false,
+        },
+    );
+    let infos = vec![local, remote];
+
+    let err = validate_add_preflight_topology(&infos, &local_peer).expect_err("shared unversioned bucket should fail");
+
+    let message = err.to_string();
+    assert!(
+        message.contains("bucket `shared`") && message.contains("versioning enabled on site `remote`"),
+        "got: {message}"
+    );
+    assert!(message.contains("re-run `replicate add`"), "got: {message}");
+}
+
+// A bucket held by a single site never blocks the add, whatever its
+// configs: the backfill creates it on the peers exactly like the
+// historical one-non-empty-site path.
+#[test]
+fn test_validate_add_preflight_topology_ignores_unshared_bucket_configs() {
+    let local_peer = PeerInfo {
+        deployment_id: "local-dep".to_string(),
+        ..peer("local", "https://local.example.com")
+    };
+    let mut local = preflight_site("local", "https://local.example.com", "local-dep", 1);
+    let remote = preflight_site("remote", "https://remote.example.com", "remote-dep", 1);
+    local.buckets.insert(
+        "local-only".to_string(),
+        AddPreflightBucketCompat {
+            versioning_enabled: false,
+            object_lock_enabled: true,
+        },
+    );
+    let infos = vec![local, remote];
+
+    validate_add_preflight_topology(&infos, &local_peer).expect("unshared buckets should not block the add");
+}
+
+#[test]
+fn test_validate_add_preflight_topology_rejects_existing_peer_set_mismatch() {
+    let local_peer = PeerInfo {
+        deployment_id: "local-dep".to_string(),
+        ..peer("local", "https://local.example.com")
+    };
+    let local = preflight_site("local", "https://local.example.com", "local-dep", 0);
+    let mut remote = preflight_site("remote", "https://remote.example.com", "remote-dep", 0);
+    remote.enabled = true;
+    remote.peer_deployment_ids = BTreeSet::from(["remote-dep".to_string(), "old-dep".to_string()]);
+    let infos = vec![local, remote];
+
+    let err = validate_add_preflight_topology(&infos, &local_peer).expect_err("peer set mismatch should fail");
+
+    assert!(err.to_string().contains("different site replication peer set"));
+}
+
+// add_preflight_bucket_compat reads the build_sr_info wire form:
+// base64-encoded XML for both the versioning and the object-lock config.
+#[test]
+fn test_add_preflight_bucket_compat_parses_wire_configs() {
+    let info = SRBucketInfo {
+        versioning: Some(
+            BASE64_STANDARD.encode_to_string(b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"),
+        ),
+        object_lock_config: Some(BASE64_STANDARD.encode_to_string(
+            b"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>",
+        )),
+        ..Default::default()
+    };
+
+    let compat = add_preflight_bucket_compat("https://a.example.com", "b", &info).expect("wire configs should parse");
+
+    assert!(compat.versioning_enabled);
+    assert!(compat.object_lock_enabled);
+}
+
+#[test]
+fn test_add_preflight_bucket_compat_absent_and_suspended_configs_are_disabled() {
+    let absent =
+        add_preflight_bucket_compat("https://a.example.com", "b", &SRBucketInfo::default()).expect("absent configs should parse");
+    assert!(!absent.versioning_enabled);
+    assert!(!absent.object_lock_enabled);
+
+    let suspended = SRBucketInfo {
+        versioning: Some(
+            BASE64_STANDARD.encode_to_string(b"<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>"),
+        ),
+        ..Default::default()
+    };
+    let compat = add_preflight_bucket_compat("https://a.example.com", "b", &suspended).expect("suspended config should parse");
+    assert!(!compat.versioning_enabled, "suspended versioning is not merge-safe");
+}
+
+// rustfs/backlog#2070: a committed add must supersede this site's own
+// half-finished removal (mirroring the join side, rustfs/rustfs#5963) —
+// otherwise the reconcile tick replays the stale removal against the
+// freshly re-paired peer and dismantles the new pairing.
+#[test]
+fn test_adopt_add_commit_state_clears_pending_remove() {
+    let mut state = SiteReplicationState {
+        pending_remove: Some(PendingRemove {
+            id: "remove-1".to_string(),
+            ..Default::default()
+        }),
+        edit_generation: 7,
+        ..Default::default()
+    };
+    let next_state = SiteReplicationState {
+        name: "local".to_string(),
+        peers: BTreeMap::from([
+            ("local-dep".to_string(), peer("local", "https://local.example.com")),
+            ("remote-dep".to_string(), peer("remote", "https://remote.example.com")),
+        ]),
+        updated_at: Some(OffsetDateTime::now_utc()),
+        sync_state_initialized: true,
+        ..Default::default()
+    };
+
+    adopt_add_commit_state(&mut state, next_state);
+
+    assert!(state.pending_remove.is_none(), "the committed add supersedes the removal");
+    assert_eq!(state.peers.len(), 2, "the add's topology is adopted");
+    assert_eq!(state.edit_generation, 7, "commit-owned fields keep the loaded value");
+}
+
+// Fail closed: a config this site cannot read must fail the preflight
+// instead of defaulting into an unsafe admission.
+#[test]
+fn test_add_preflight_bucket_compat_rejects_undecodable_config() {
+    let info = SRBucketInfo {
+        versioning: Some(BASE64_STANDARD.encode_to_string(b"<VersioningConfiguration")),
+        ..Default::default()
+    };
+
+    let err = add_preflight_bucket_compat("https://a.example.com", "b", &info).expect_err("broken XML should fail");
+
+    assert!(err.to_string().contains("unreadable versioning config"));
+}
+
+/// P1-15 review follow-up: the receiving side of the ordering fence. Two
+/// nodes of the sending site can fan out in the opposite order to their
+/// commits; the receiver decides ordering from the generation the sender
+/// allocated under the distributed state lock.
+#[test]
+fn peer_edit_fence_rejects_a_delivery_the_newer_edit_already_passed() {
+    let mut state = SiteReplicationState::default();
+    let path = peer_edit_path_with_fence(Some("origin-site"), 7);
+    let queries = query_pairs(&path.parse::<Uri>().expect("the fenced path must be a valid request uri"));
+    let (origin, generation) = peer_edit_fence(&queries).expect("the fence must round-trip through the request path");
+    assert_eq!((origin.as_str(), generation), ("origin-site", 7));
+
+    assert!(!peer_edit_delivery_is_stale(&state, &origin, generation));
+    record_applied_peer_edit_generation(&mut state, &origin, generation);
+
+    // The delivery that lost the race carries the older generation.
+    assert!(peer_edit_delivery_is_stale(&state, "origin-site", 6));
+    // The generation already applied is NOT stale: one edit fans out one
+    // delivery per peer record under a single generation (the ILM-expiry
+    // edit), so an equal-generation delivery is the same edit's next body
+    // (or an idempotent replay) and must apply.
+    assert!(!peer_edit_delivery_is_stale(&state, "origin-site", 7));
+    // The next edit from that origin still applies...
+    assert!(!peer_edit_delivery_is_stale(&state, "origin-site", 8));
+    // ...and another origin site is ordered independently.
+    assert!(!peer_edit_delivery_is_stale(&state, "other-site", 1));
+
+    // A sender with no deployment id has nothing to fence against, and a
+    // peer that predates the fence sends no query: both keep the previous
+    // last-writer-wins behaviour rather than being rejected.
+    assert_eq!(peer_edit_path_with_fence(None, 9), SITE_REPLICATION_PEER_EDIT_PATH);
+    assert_eq!(peer_edit_path_with_fence(Some(""), 9), SITE_REPLICATION_PEER_EDIT_PATH);
+    assert!(peer_edit_fence(&HashMap::new()).is_none());
+}
+
+/// P1-15 PR2: an accepted join must PRESERVE the peer-edit high-water
+/// marks of peers that stayed. Join fan-outs are routine (every add and
+/// every service-account rotation delivers `SRPeerJoin` to existing
+/// peers), so a blanket reset here would let any stalled older edit from
+/// a peer that never left land after the join and roll its record back —
+/// exactly the interleaving the fence exists to reject.
+#[test]
+fn peer_join_preserves_live_edit_generation_marks() {
+    let local = PeerInfo {
+        deployment_id: "site-b".to_string(),
+        ..peer("site-b", "https://site-b.example.com")
+    };
+    let remote = PeerInfo {
+        deployment_id: "site-a".to_string(),
+        ..peer("site-a", "https://site-a.example.com")
+    };
+    // `remote` is already a peer and has delivered edits up to generation
+    // 12; the incoming join (say, a rotation fan-out) keeps both sites.
+    let mut state = SiteReplicationState {
+        peers: BTreeMap::from([
+            (local.deployment_id.clone(), local.clone()),
+            (remote.deployment_id.clone(), remote.clone()),
+        ]),
+        applied_edit_generations: BTreeMap::from([(remote.deployment_id.clone(), 12)]),
+        ..Default::default()
+    };
+
+    apply_peer_join(
+        &mut state,
+        &local,
+        SRPeerJoinReq {
+            svc_acct_access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+            svc_acct_secret_key: "svc-secret".to_string(),
+            svc_acct_parent: "root".to_string(),
+            peers: BTreeMap::from([
+                (local.deployment_id.clone(), local.clone()),
+                (remote.deployment_id.clone(), remote.clone()),
+            ]),
+            updated_at: Some(OffsetDateTime::now_utc()),
+        },
+        true,
+    );
+
+    assert_eq!(
+        state.applied_edit_generations.get(&remote.deployment_id),
+        Some(&12),
+        "the join must keep the live mark for a peer that stayed: {:?}",
+        state.applied_edit_generations
+    );
+    assert!(
+        peer_edit_delivery_is_stale(&state, &remote.deployment_id, 11),
+        "a stalled pre-join delivery must still be fenced out after the join"
+    );
+    assert_eq!(state.peers.len(), 2, "the join snapshot replaces the local topology");
+}
+
+/// One edit fans out one delivery per peer record under a single
+/// generation (the ILM-expiry edit sends every peer's record). The
+/// receiver's fenced sequence — staleness check, apply, raise the
+/// high-water mark — must therefore accept every body of that fan-out,
+/// not just the first, while a strictly older delivery stays rejected.
+#[test]
+fn peer_edit_fence_admits_every_body_of_one_edits_fan_out() {
+    let local = PeerInfo {
+        deployment_id: "site-a".to_string(),
+        ..peer("site-a", "https://site-a.example.com")
+    };
+    let mut state = SiteReplicationState {
+        peers: BTreeMap::from([
+            ("site-a".to_string(), local.clone()),
+            (
+                "site-b".to_string(),
+                PeerInfo {
+                    deployment_id: "site-b".to_string(),
+                    ..peer("site-b", "https://site-b.example.com")
+                },
+            ),
+            (
+                "site-c".to_string(),
+                PeerInfo {
+                    deployment_id: "site-c".to_string(),
+                    ..peer("site-c", "https://site-c.example.com")
+                },
+            ),
+        ]),
+        ..Default::default()
+    };
+    let origin = "origin-site";
+    let generation = 2;
+
+    let bodies: Vec<PeerInfo> = state
+        .peers
+        .values()
+        .map(|peer| PeerInfo {
+            replicate_ilm_expiry: true,
+            ..peer.clone()
+        })
+        .collect();
+    for body in bodies {
+        assert!(
+            !peer_edit_delivery_is_stale(&state, origin, generation),
+            "a same-generation fan-out body must not be fenced out"
+        );
+        state = apply_internal_peer_edit(state, &local, body, None).expect("fan-out body applies");
+        record_applied_peer_edit_generation(&mut state, origin, generation);
+    }
+
+    assert!(
+        state.peers.values().all(|peer| peer.replicate_ilm_expiry),
+        "every peer record from the fan-out must be applied: {:?}",
+        state.peers
+    );
+    assert!(peer_edit_delivery_is_stale(&state, origin, generation - 1));
+}
+
+/// A fence is self-reported: every site authenticates peer traffic with
+/// the same site-replicator credential, so a compromised peer can stamp
+/// ANY origin with ANY generation. An origin the receiver does not
+/// replicate with — or the receiver itself — is inadmissible and plants
+/// no mark; the handler acknowledges such a request without applying its
+/// body. A mark a compromised peer plants for a CURRENT origin cannot
+/// silence that origin, because the staleness window refuses to fence on
+/// a mark implausibly far above the genuine deliveries.
+#[test]
+fn forged_peer_edit_fences_cannot_poison_the_high_water_marks() {
+    let mut state = SiteReplicationState {
+        peers: BTreeMap::from([
+            (
+                "site-local".to_string(),
+                PeerInfo {
+                    deployment_id: "site-local".to_string(),
+                    ..peer("local", "https://local.example:9000")
+                },
+            ),
+            (
+                "site-victim".to_string(),
+                PeerInfo {
+                    deployment_id: "site-victim".to_string(),
+                    ..peer("victim", "https://victim.example:9000")
+                },
+            ),
+        ]),
+        ..Default::default()
+    };
+    // An origin outside the current membership is refused outright...
+    let unknown = ("site-unknown".to_string(), 4u64);
+    assert!(!peer_edit_fence_is_admissible(&state, "site-local", &unknown));
+
+    // No site delivers edits to itself: a fence claiming the receiver as
+    // its origin is forged by construction, current peer or not.
+    let own = ("site-local".to_string(), 4u64);
+    assert!(!peer_edit_fence_is_admissible(&state, "site-local", &own));
+
+    // A current remote peer's fence is admitted and works end to end.
+    let genuine = ("site-victim".to_string(), 1u64);
+    assert!(peer_edit_fence_is_admissible(&state, "site-local", &genuine));
+    assert!(!peer_edit_delivery_is_stale(&state, &genuine.0, genuine.1));
+    record_applied_peer_edit_generation(&mut state, &genuine.0, genuine.1);
+    assert_eq!(state.applied_edit_generations.get("site-victim"), Some(&1));
+
+    // A forged u64::MAX-scale mark CAN be recorded — the shared service
+    // account means the receiver cannot tell the stamp was forged — but
+    // it is inert: the victim's genuine hybrid-clock deliveries sit far
+    // more than the staleness window below it, so they keep applying
+    // instead of being silently acked-and-dropped.
+    record_applied_peer_edit_generation(&mut state, "site-victim", u64::MAX);
+    assert!(!peer_edit_delivery_is_stale(&state, "site-victim", edit_generation_wall_clock()));
+}
+
+/// The staleness window bounds the fence by DISTANCE from the mark, not
+/// by an absolute clock ceiling, so ordering must hold wherever the
+/// origin's hybrid clock actually operates. The regression that matters:
+/// a temporary wall-clock excursion far in the future is persisted by
+/// `next_peer_edit_generation` (`max(now, prev + 1)` never comes back
+/// down), and two later edits g+1 then g can arrive in reverse order —
+/// g must still be fenced, even though both generations dwarf the
+/// receiver's clock. Conversely a mark further above a delivery than any
+/// genuine race can explain must not fence it.
+#[test]
+fn peer_edit_fence_orders_a_persisted_future_clock_and_defuses_distant_marks() {
+    let mut state = SiteReplicationState {
+        peers: BTreeMap::from([(
+            "site-origin".to_string(),
+            PeerInfo {
+                deployment_id: "site-origin".to_string(),
+                ..peer("origin", "https://origin.example:9000")
+            },
+        )]),
+        ..Default::default()
+    };
+
+    // The origin's clock once jumped ten years ahead; the hybrid clock
+    // keeps allocating from there long after the clock was corrected.
+    let excursion = edit_generation_wall_clock() + 10 * 365 * 24 * 60 * 60 * 1_000_000_000;
+    let fence = ("site-origin".to_string(), excursion + 1);
+    assert!(peer_edit_fence_is_admissible(&state, "site-local", &fence));
+    record_applied_peer_edit_generation(&mut state, &fence.0, fence.1);
+
+    // The reverse delivery of the race: g arrives after g+1 landed.
+    // Without the fence it would commit last and roll g+1 back.
+    assert!(peer_edit_delivery_is_stale(&state, "site-origin", excursion));
+    // Equal generation (same edit's fan-out or a replay) still applies,
+    // as does the next edit.
+    assert!(!peer_edit_delivery_is_stale(&state, "site-origin", excursion + 1));
+    assert!(!peer_edit_delivery_is_stale(&state, "site-origin", excursion + 2));
+
+    // The window's exact boundary: a delivery trailing the mark by the
+    // full window is still fenced; one nanosecond further is not — that
+    // distance is no longer explicable by a genuine race, only by a
+    // forged mark or an excursion the origin has left behind.
+    let mark = fence.1;
+    // A straggler trailing by a concrete hour must still be fenced —
+    // pins the window's real magnitude, not just its symbolic boundary.
+    assert!(peer_edit_delivery_is_stale(&state, "site-origin", mark - 60 * 60 * 1_000_000_000));
+    assert!(peer_edit_delivery_is_stale(
+        &state,
+        "site-origin",
+        mark - PEER_EDIT_FENCE_STALENESS_WINDOW_NANOS
+    ));
+    assert!(!peer_edit_delivery_is_stale(
+        &state,
+        "site-origin",
+        mark - PEER_EDIT_FENCE_STALENESS_WINDOW_NANOS - 1
+    ));
+
+    // A pre-hybrid plain-counter origin trails such a mark by eons: it
+    // is not fenced (the rc.2-era downgrade case), it just runs
+    // unfenced until its counter regime catches up.
+    assert!(!peer_edit_delivery_is_stale(&state, "site-origin", 3));
+}
+
+/// P1-15 review follow-up: a site that leaves the mesh drops below two
+/// peers, which clears its state object and restarts its generation
+/// counter at zero. A mark left over from its previous membership would
+/// make every edit it sends after rejoining look stale — i.e. the fence
+/// would silently swallow that site's edits forever.
+#[test]
+fn peer_edit_marks_do_not_outlive_the_peer_that_earned_them() {
+    let mut state = SiteReplicationState::default();
+    state.peers.insert(
+        "origin-site".to_string(),
+        PeerInfo {
+            deployment_id: "origin-site".to_string(),
+            ..peer("origin", "https://origin.example:9000")
+        },
+    );
+    record_applied_peer_edit_generation(&mut state, "origin-site", 12);
+    let retained = serde_json::to_vec(&state).expect("serialize state with a live peer");
+    assert_eq!(
+        parse_site_replication_state(&retained)
+            .expect("reload")
+            .applied_edit_generations
+            .get("origin-site"),
+        Some(&12),
+        "the mark for a current peer must survive a reload"
+    );
+
+    state.peers.remove("origin-site");
+    let departed = serde_json::to_vec(&state).expect("serialize state after the peer left");
+    let reloaded = parse_site_replication_state(&departed).expect("reload");
+    assert!(
+        reloaded.applied_edit_generations.is_empty(),
+        "a departed peer's mark must not fence its edits after it rejoins: {:?}",
+        reloaded.applied_edit_generations
+    );
+    assert!(!peer_edit_delivery_is_stale(&reloaded, "origin-site", 1));
+}
+
+/// The unilateral-removal rejoin gap the hybrid clock closes. The origin
+/// was removed while unreachable, but THIS site never dropped it from
+/// its peer map, so the load-time mark pruning never fired and the mark
+/// from the previous membership survives. The origin's recreated state
+/// object restarts its counter, and with a plain `previous + 1` counter
+/// every delivery it sent — generations 1, 2, … below the stale mark —
+/// would be silently acked-and-dropped until the counter caught up. The
+/// wall-clock floor in `next_peer_edit_generation` lifts the restarted
+/// counter over every value the deleted lifetime handed out. Reverting
+/// the allocation to the plain counter (dropping the wall-clock max)
+/// turns the not-stale assertion red.
+#[test]
+fn hybrid_generation_unfences_a_rejoined_origin_whose_counter_restarted() {
+    // First lifetime of the origin's state object: two allocations, both
+    // capped by the wall clock at their own allocation.
+    let mut first_life = SiteReplicationState::default();
+    let straggler = next_peer_edit_generation(&mut first_life);
+    let last_applied = next_peer_edit_generation(&mut first_life);
+    assert!(last_applied > straggler, "allocations must be strictly increasing");
+
+    // The receiver applied up to `last_applied` and keeps the origin in
+    // its peer map across the unilateral removal — reloading must keep
+    // the mark, which is exactly why pruning cannot cover this case.
+    let mut receiver = SiteReplicationState::default();
+    receiver.peers.insert(
+        "origin-site".to_string(),
+        PeerInfo {
+            deployment_id: "origin-site".to_string(),
+            ..peer("origin", "https://origin.example:9000")
+        },
+    );
+    record_applied_peer_edit_generation(&mut receiver, "origin-site", last_applied);
+    let mut receiver = parse_site_replication_state(&serde_json::to_vec(&receiver).expect("serialize")).expect("reload");
+    assert_eq!(receiver.applied_edit_generations.get("origin-site"), Some(&last_applied));
+
+    // The origin rejoins with a RECREATED state object: counter back at
+    // zero. The wall-clock floor must lift its first allocation over the
+    // previous lifetime's mark…
+    let mut second_life = SiteReplicationState::default();
+    let restarted = next_peer_edit_generation(&mut second_life);
+    assert!(
+        !peer_edit_delivery_is_stale(&receiver, "origin-site", restarted),
+        "the recreated lifetime's first allocation ({restarted}) must not be fenced by the previous lifetime's mark ({last_applied})"
+    );
+    record_applied_peer_edit_generation(&mut receiver, "origin-site", restarted);
+
+    // …while a pre-removal delivery still in flight stays below the new
+    // floor and remains correctly fenced — the rollback the fence exists
+    // to reject.
+    assert!(
+        peer_edit_delivery_is_stale(&receiver, "origin-site", straggler),
+        "a pre-removal in-flight delivery ({straggler}) must stay fenced after the rejoin"
+    );
+}
+
+/// Marks recorded before the hybrid clock existed are small plain-counter
+/// values, far below any wall-clock allocation: a restarted origin passes
+/// them as soon as the SENDER runs the hybrid clock — nothing changes on
+/// the wire or in the receiver, so pre-hybrid receivers get the fix too.
+/// The other direction is unchanged: among plain-counter values the
+/// generation order still fences the delivery that lost the race.
+#[test]
+fn hybrid_generation_passes_marks_recorded_by_plain_counter_receivers() {
+    let mut receiver = SiteReplicationState::default();
+    record_applied_peer_edit_generation(&mut receiver, "origin-site", 57);
+    assert!(peer_edit_delivery_is_stale(&receiver, "origin-site", 56));
+    assert!(!peer_edit_delivery_is_stale(&receiver, "origin-site", 57));
+
+    let mut rejoined = SiteReplicationState::default();
+    let restarted = next_peer_edit_generation(&mut rejoined);
+    assert!(
+        !peer_edit_delivery_is_stale(&receiver, "origin-site", restarted),
+        "a wall-clock allocation ({restarted}) must clear a plain-counter mark (57)"
+    );
+}
+
+#[test]
+fn test_remove_sites_prunes_retry_queue_for_removed_peer() {
+    let state = SiteReplicationState {
+        name: "local".to_string(),
+        peers: BTreeMap::from([(
+            "remote-dep".to_string(),
+            PeerInfo {
+                deployment_id: "remote-dep".to_string(),
+                name: "remote".to_string(),
+                endpoint: "https://remote.example.com".to_string(),
+                ..Default::default()
+            },
+        )]),
+        retry_queue: vec![SiteReplicationRetryEvent {
+            peer_deployment_id: "remote-dep".to_string(),
+            peer_endpoint: "https://remote.example.com".to_string(),
+            path: "/rustfs/admin/v3/site-replication/peer/iam-item".to_string(),
+            ..Default::default()
+        }],
+        iam_deletion_replays: vec![SiteReplicationIamDeletionReplay {
+            id: "record-1".to_string(),
+            peer_deployment_id: "remote-dep".to_string(),
+            peer_endpoint: "https://remote.example.com".to_string(),
+            entity: "iam-user:alice".to_string(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let state = remove_sites(
+        state,
+        SRRemoveReq {
+            site_names: vec!["remote".to_string()],
+            ..Default::default()
+        },
+    );
+
+    assert!(state.retry_queue.is_empty());
+    assert!(
+        state.iam_deletion_replays.is_empty(),
+        "a departed peer's recorded deletions can never be replayed"
+    );
+}
+
+#[test]
+fn test_removed_deployment_ids_for_remove_req_uses_pre_remove_state() {
+    let state = SiteReplicationState {
+        name: "site-c".to_string(),
+        peers: BTreeMap::from([
+            (
+                "site-a-dep".to_string(),
+                PeerInfo {
+                    deployment_id: "site-a-dep".to_string(),
+                    name: "site-a".to_string(),
+                    ..peer("site-a", "https://site-a.example.com")
+                },
+            ),
+            (
+                "site-b-dep".to_string(),
+                PeerInfo {
+                    deployment_id: "site-b-dep".to_string(),
+                    name: "site-b".to_string(),
+                    ..peer("site-b", "https://site-b.example.com")
+                },
+            ),
+            (
+                "site-c-dep".to_string(),
+                PeerInfo {
+                    deployment_id: "site-c-dep".to_string(),
+                    name: "site-c".to_string(),
+                    ..peer("site-c", "https://site-c.example.com")
+                },
+            ),
+        ]),
+        ..Default::default()
+    };
+
+    let removed = removed_deployment_ids_for_remove_req(
+        &state,
+        &SRRemoveReq {
+            site_names: vec!["site-b".to_string()],
+            ..Default::default()
+        },
+    );
+    assert_eq!(removed, HashSet::from(["site-b-dep".to_string()]));
+
+    let removed_local = removed_deployment_ids_for_remove_req(
+        &state,
+        &SRRemoveReq {
+            site_names: vec!["site-c".to_string()],
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        removed_local,
+        HashSet::from(["site-a-dep".to_string(), "site-b-dep".to_string(), "site-c-dep".to_string()])
+    );
+}
+
+fn endpoint_refresh_remove_fixture() -> (SiteReplicationState, PendingEndpointRefresh, PeerInfo) {
+    let local = PeerInfo {
+        deployment_id: "site-a-dep".to_string(),
+        name: "site-a".to_string(),
+        ..peer("site-a", "https://site-a.example.com")
+    };
+    let edited = PeerInfo {
+        deployment_id: "site-b-dep".to_string(),
+        name: "site-b".to_string(),
+        ..peer("site-b", "https://new-site-b.example.com")
+    };
+    let unavailable = PeerInfo {
+        deployment_id: "site-c-dep".to_string(),
+        name: "site-c".to_string(),
+        ..peer("site-c", "https://site-c.example.com")
+    };
+    let peers = BTreeMap::from([
+        (local.deployment_id.clone(), local.clone()),
+        (edited.deployment_id.clone(), edited.clone()),
+        (unavailable.deployment_id.clone(), unavailable),
+    ]);
+    let pending = PendingEndpointRefresh {
+        id: "refresh-1".to_string(),
+        peer: edited,
+        remote_peers: peers.clone(),
+        acked_deployment_ids: BTreeSet::from(["site-b-dep".to_string()]),
+        ..Default::default()
+    };
+    let state = SiteReplicationState {
+        name: local.name.clone(),
+        peers,
+        pending_endpoint_refresh: Some(pending.clone()),
+        ..Default::default()
+    };
+    (state, pending, local)
+}
+
+#[test]
+fn pending_endpoint_refresh_allows_removing_every_unacked_peer() {
+    let (state, pending, local) = endpoint_refresh_remove_fixture();
+    let remove_unacked = SRRemoveReq {
+        site_names: vec!["site-c".to_string()],
+        ..Default::default()
+    };
+    let remove_acked_only = SRRemoveReq {
+        site_names: vec!["site-b".to_string()],
+        ..Default::default()
+    };
+
+    assert!(pending_endpoint_refresh_allows_remove(&state, &pending, &local, &remove_unacked));
+    assert!(!pending_endpoint_refresh_allows_remove(&state, &pending, &local, &remove_acked_only));
+    assert!(pending_endpoint_refresh_allows_remove(
+        &state,
+        &pending,
+        &local,
+        &SRRemoveReq {
+            remove_all: true,
+            ..Default::default()
+        }
+    ));
+}
+
+/// The peer-side edit handler journals a refresh with no `remote_peers`
+/// and commits it inside the same request. That journal reads as complete
+/// on sight, so the reconcile tick must not adopt it: committing it here
+/// would use `edit_state` (no local-name sync) and would clear the journal
+/// under the request that owns it, whose own commit then reports the
+/// refresh as changed and denies the coordinator its acknowledgement.
+/// Needs a live store to exercise, so pin the shape instead: the undo
+/// must cover every bucket the pass already rewrote, not only the one
+/// holding the lock when the removal was noticed.
+#[test]
+fn an_interrupted_endpoint_refresh_undoes_every_bucket_it_rewrote() {
+    let body = include_str!("site_replication.rs")
+        .split("async fn refresh_bucket_targets_after_endpoint_edit")
+        .nth(1)
+        .and_then(|rest| rest.split("async fn site_bucket_resync_manifest_entry").next())
+        .expect("refresh body");
+
+    assert!(body.contains("rewritten.push(bucket.name.clone());"));
+    assert!(
+        body.contains("for name in "),
+        "the removal undo must walk every bucket rewritten in this pass"
+    );
+}
+
+#[test]
+fn a_pending_endpoint_refresh_pins_its_ilm_expiry_override() {
+    let (_, pending, _) = endpoint_refresh_remove_fixture();
+    let with_override = PendingEndpointRefresh {
+        ilm_expiry_override: Some(true),
+        ..pending.clone()
+    };
+
+    assert!(
+        !endpoint_refresh_ilm_override_conflicts(&with_override, None),
+        "re-running the edit without the flag redrives the pinned refresh"
+    );
+    assert!(!endpoint_refresh_ilm_override_conflicts(&with_override, Some(true)));
+    assert!(
+        endpoint_refresh_ilm_override_conflicts(&with_override, Some(false)),
+        "a different requested value must be rejected, not silently ignored"
+    );
+    assert!(
+        endpoint_refresh_ilm_override_conflicts(&pending, Some(false)),
+        "the journal pins an unset override too"
+    );
+}
+
+#[test]
+fn a_peer_side_endpoint_refresh_journal_is_not_resumed_locally() {
+    let (state, coordinator_pending, local) = endpoint_refresh_remove_fixture();
+    let peer_side = PendingEndpointRefresh {
+        remote_peers: BTreeMap::new(),
+        acked_deployment_ids: BTreeSet::new(),
+        ..coordinator_pending.clone()
+    };
+
+    assert!(pending_endpoint_refresh_is_locally_driven(&coordinator_pending));
+    assert!(!pending_endpoint_refresh_is_locally_driven(&peer_side));
+    assert!(
+        pending_endpoint_refresh_is_complete(&state, &peer_side, &local),
+        "a peer-side journal has no required peers, so only the driver guard keeps the tick off it"
+    );
+    assert!(
+        include_str!("site_replication.rs")
+            .split("async fn resume_pending_endpoint_refresh")
+            .nth(1)
+            .and_then(|rest| rest.split("async fn pending_remove_ready_to_finalize").next())
+            .expect("resume body")
+            .contains("pending_endpoint_refresh_is_locally_driven"),
+        "the resume path must refuse a journal it does not own"
+    );
+}
+
+#[test]
+fn pending_endpoint_refresh_completion_ignores_a_peer_removed_from_the_topology() {
+    let (mut state, pending, local) = endpoint_refresh_remove_fixture();
+    assert!(!pending_endpoint_refresh_is_complete(&state, &pending, &local));
+
+    state.peers.remove("site-c-dep");
+    assert!(pending_endpoint_refresh_is_complete(&state, &pending, &local));
+}
+
+#[test]
+fn removing_the_edited_peer_discards_its_pending_endpoint_refresh() {
+    let (state, pending, _) = endpoint_refresh_remove_fixture();
+    assert_eq!(
+        endpoint_refresh_postwrite_state(&state, &pending.id, &pending.peer.deployment_id),
+        EndpointRefreshPostwriteState::Current
+    );
+    let mut state = remove_sites(
+        state,
+        SRRemoveReq {
+            site_names: vec!["site-b".to_string(), "site-c".to_string()],
+            ..Default::default()
+        },
+    );
+
+    discard_endpoint_refresh_if_target_was_removed(&mut state);
+
+    assert!(pending_endpoint_refresh(&state).is_none());
+    assert!(
+        state
+            .retry_queue
+            .iter()
+            .all(|event| event.path != SITE_REPLICATION_ENDPOINT_REFRESH_RETRY_PATH)
+    );
+    assert_eq!(
+        endpoint_refresh_postwrite_state(&state, &pending.id, &pending.peer.deployment_id),
+        EndpointRefreshPostwriteState::TargetRemoved,
+        "a refresh write racing this removal must clean the stale target it may have restored"
+    );
+
+    let mut completed = endpoint_refresh_remove_fixture().0;
+    completed.pending_endpoint_refresh = None;
+    assert_eq!(
+        endpoint_refresh_postwrite_state(&completed, &pending.id, &pending.peer.deployment_id),
+        EndpointRefreshPostwriteState::Superseded
+    );
+}
+
+#[test]
+fn test_normalize_join_peers_rewrites_local_endpoint_to_real_deployment_id() {
+    let local_peer = PeerInfo {
+        deployment_id: "real-local".to_string(),
+        ..peer("local", "https://local.example.com")
+    };
+    let peers = BTreeMap::from([
+        (
+            "hash-local".to_string(),
+            PeerInfo {
+                deployment_id: "hash-local".to_string(),
+                ..peer("local", "https://local.example.com/")
+            },
+        ),
+        (
+            "hash-remote".to_string(),
+            PeerInfo {
+                deployment_id: "hash-remote".to_string(),
+                ..peer("remote", "https://remote.example.com")
+            },
+        ),
+    ]);
+
+    let normalized = normalize_join_peers_for_local(&local_peer, peers);
+
+    assert!(normalized.contains_key("real-local"));
+    assert!(!normalized.contains_key("hash-local"));
+    assert!(normalized.contains_key("hash-remote"));
+}
+
+#[test]
+fn test_peer_identity_join_snapshot_uses_verified_ids() {
+    let actual = ["site-a", "site-b", "site-c"].map(|name| PeerInfo {
+        deployment_id: format!("{name}-deployment"),
+        ..peer(name, &format!("https://{name}.example.com:9000"))
+    });
+    let preflight = actual
+        .iter()
+        .map(|peer| preflight_site("reported-name", &peer.endpoint, &peer.deployment_id, 0))
+        .collect::<Vec<_>>();
+    let sites = actual
+        .iter()
+        .map(|peer| PeerSite {
+            name: peer.name.clone(),
+            endpoint: peer.endpoint.clone(),
+            skip_tls_verify: true,
+            ca_cert_pem: "requested-ca".to_string(),
+            ..Default::default()
+        })
+        .collect();
+    let state = merge_add_sites(
+        SiteReplicationState::default(),
+        actual[0].clone(),
+        sites,
+        &preflight,
+        "svc-ak".to_string(),
+        "root".to_string(),
+        false,
+    );
+    assert_eq!(state.peers.len(), actual.len());
+    for expected in &actual {
+        let stored = state
+            .peers
+            .get(&expected.deployment_id)
+            .expect("verified ID in initial join map");
+        assert_eq!(stored.name, expected.name);
+        assert_eq!(stored.endpoint, expected.endpoint);
+        assert!(stored.skip_tls_verify);
+        assert_eq!(stored.ca_cert_pem, "requested-ca");
+    }
+    for local in &actual[1..] {
+        let mut joined = SiteReplicationState::default();
+        apply_peer_join(
+            &mut joined,
+            local,
+            SRPeerJoinReq {
+                peers: state.peers.clone(),
+                ..Default::default()
+            },
+            true,
+        );
+        assert_eq!(joined.peers.keys().collect::<Vec<_>>(), state.peers.keys().collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn test_peer_identity_legacy_edit_does_not_restore_placeholder() {
+    let actual = PeerInfo {
+        deployment_id: "actual-remote".to_string(),
+        ..peer("remote", "http://remote.example.com:9000")
+    };
+    for name in ["remote", ""] {
+        let state = SiteReplicationState {
+            peers: BTreeMap::from([(actual.deployment_id.clone(), actual.clone())]),
+            ..Default::default()
+        };
+        let mut incoming = PeerInfo {
+            deployment_id: deployment_id_for_endpoint("https://REMOTE.example.com:9000/"),
+            sync_state: SyncStatus::Enable,
+            ..peer(name, "https://REMOTE.example.com:9000/")
+        };
+        align_peer_edit_deployment_id(&state, &mut incoming);
+        let state = update_peer(state, incoming, None);
+        assert_eq!(state.peers.len(), 1);
+        assert_eq!(state.peers[&actual.deployment_id].sync_state, SyncStatus::Enable);
+    }
+}
+
+#[test]
+fn test_peer_identity_finalization_repairs_legacy_three_site_join() {
+    let actual = ["site-a", "site-b", "site-c"].map(|name| PeerInfo {
+        deployment_id: format!("{name}-deployment"),
+        ..peer(name, &format!("http://{name}.example.com:9000"))
+    });
+    let sites = actual
+        .iter()
+        .map(|peer| PeerSite {
+            name: peer.name.clone(),
+            endpoint: peer.endpoint.clone(),
+            ..Default::default()
+        })
+        .collect();
+    let mut coordinator = merge_add_sites(
+        SiteReplicationState::default(),
+        actual[0].clone(),
+        sites,
+        &[],
+        "svc-ak".to_string(),
+        "root".to_string(),
+        true,
+    );
+    let join = SRPeerJoinReq {
+        peers: coordinator.peers.clone(),
+        ..Default::default()
+    };
+    for remote in &actual[1..] {
+        coordinator = reconcile_peer_with_actual_identity(coordinator, remote.clone());
+    }
+    mark_unknown_peer_sync_enabled(&mut coordinator.peers);
+
+    for local in &actual[1..] {
+        let mut state = SiteReplicationState::default();
+        apply_peer_join(&mut state, local, join.clone(), true);
+        for mut incoming in coordinator.peers.values().cloned() {
+            align_peer_edit_deployment_id(&state, &mut incoming);
+            state = apply_internal_peer_edit(state, local, incoming, None).expect("finalize peer identity");
+        }
+        assert_eq!(state.peers.len(), actual.len(), "finalization must not retain placeholder peers");
+        for expected in &actual {
+            let stored = existing_peer_for_endpoint(&state, &expected.endpoint).expect("peer remains configured");
+            assert_eq!(stored.deployment_id, expected.deployment_id, "observer: {}", local.name);
+            assert_eq!(stored.sync_state, SyncStatus::Enable);
+        }
+    }
+}
+
+#[test]
+fn test_peer_identity_edit_replaces_placeholder_for_canonical_endpoint() {
+    let local = PeerInfo {
+        deployment_id: "local-deployment".to_string(),
+        ..peer("local", "https://local.example.com:9000")
+    };
+    let endpoint = "http://remote.example.com:9000";
+    let placeholder = PeerInfo {
+        deployment_id: deployment_id_for_endpoint(endpoint),
+        ..peer("remote", endpoint)
+    };
+    for deployment_id in ["00000000-0000-4000-8000-000000000001", "ffffffff-ffff-4fff-bfff-ffffffffffff"] {
+        for name in ["remote", ""] {
+            for already_present in [false, true] {
+                let mut incoming = PeerInfo {
+                    deployment_id: deployment_id.to_string(),
+                    sync_state: SyncStatus::Enable,
+                    ..peer(name, "https://REMOTE.example.com:9000/")
+                };
+                let mut state = SiteReplicationState {
+                    peers: BTreeMap::from([
+                        (local.deployment_id.clone(), local.clone()),
+                        (placeholder.deployment_id.clone(), placeholder.clone()),
+                    ]),
+                    ..Default::default()
+                };
+                if already_present {
+                    state.peers.insert(incoming.deployment_id.clone(), incoming.clone());
+                }
+                align_peer_edit_deployment_id(&state, &mut incoming);
+                let state = apply_internal_peer_edit(state, &local, incoming, None).expect("repair peer identity");
+                assert_eq!(state.peers.len(), 2, "repair must replace, not duplicate, the placeholder");
+                assert!(!state.peers.contains_key(&placeholder.deployment_id));
+                assert!(state.peers.contains_key(deployment_id));
+                let normalized = normalize_peer_map_by_identity(state.peers);
+                assert!(normalized.contains_key(deployment_id), "normalization must retain the actual ID");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_reconcile_peer_with_actual_identity_replaces_endpoint_hash_key() {
+    let mut state = SiteReplicationState::default();
+    state.peers.insert(
+        "local".to_string(),
+        PeerInfo {
+            deployment_id: "local".to_string(),
+            ..peer("local", "https://local.example.com")
+        },
+    );
+    state.peers.insert(
+        "hash-remote".to_string(),
+        PeerInfo {
+            deployment_id: "hash-remote".to_string(),
+            ..peer("remote", "https://remote.example.com")
+        },
+    );
+
+    let reconciled = reconcile_peer_with_actual_identity(
+        state,
+        PeerInfo {
+            deployment_id: "real-remote".to_string(),
+            ..peer("remote", "https://remote.example.com/")
+        },
+    );
+
+    assert!(reconciled.peers.contains_key("local"));
+    assert!(reconciled.peers.contains_key("real-remote"));
+    assert!(!reconciled.peers.contains_key("hash-remote"));
+}
+
+#[test]
+fn test_sync_state_name_for_local_peer_updates_top_level_name() {
+    let mut state = SiteReplicationState {
+        name: "old-local".to_string(),
+        ..Default::default()
+    };
+    let local_peer = PeerInfo {
+        deployment_id: "local".to_string(),
+        ..peer("old-local", "https://local.example.com")
+    };
+    let incoming = PeerInfo {
+        deployment_id: "local".to_string(),
+        ..peer("new-local", "https://local.example.com/")
+    };
+
+    state = sync_state_name_for_local_peer(state, &local_peer, &incoming);
+
+    assert_eq!(state.name, "new-local");
+}
+
+#[test]
+fn test_validate_remove_sites_req_rejects_empty_and_unknown_sites() {
+    let mut state = SiteReplicationState {
+        name: "local".to_string(),
+        ..Default::default()
+    };
+    state.peers.insert(
+        "remote".to_string(),
+        PeerInfo {
+            deployment_id: "remote".to_string(),
+            ..peer("remote", "https://remote.example.com")
+        },
+    );
+
+    assert!(validate_remove_sites_req(&state, &SRRemoveReq::default()).is_err());
+    assert!(
+        validate_remove_sites_req(
+            &state,
+            &SRRemoveReq {
+                remove_all: true,
+                site_names: vec!["remote".to_string()],
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        validate_remove_sites_req(
+            &state,
+            &SRRemoveReq {
+                site_names: vec!["missing".to_string()],
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        validate_remove_sites_req(
+            &state,
+            &SRRemoveReq {
+                site_names: vec!["remote".to_string()],
+                ..Default::default()
+            }
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn test_remove_sites_keeps_local_success_with_peer_errors() {
+    let mut state = SiteReplicationState::default();
+    state.peers.insert(
+        "local".to_string(),
+        PeerInfo {
+            deployment_id: "local".to_string(),
+            ..peer("local", "https://local.example.com")
+        },
+    );
+    state.peers.insert(
+        "remote".to_string(),
+        PeerInfo {
+            deployment_id: "remote".to_string(),
+            ..peer("remote", "https://remote.example.com")
+        },
+    );
+
+    let state = remove_sites(
+        state,
+        SRRemoveReq {
+            remove_all: true,
+            ..Default::default()
+        },
+    );
+    let status =
+        site_replication_remove_status(&["peer request to https://remote.example.com failed with 403 Forbidden".to_string()]);
+
+    assert!(state.peers.is_empty());
+    assert_eq!(
+        status.status, SITE_REPL_REMOVE_PARTIAL,
+        "a removal whose peer could not be notified must not report unqualified success"
+    );
+    assert!(status.err_detail.contains("failed to notify 1 peer"));
+    assert!(status.err_detail.contains("403 Forbidden"));
+
+    // The fully-notified path stays byte-identical for existing clients.
+    let clean = site_replication_remove_status(&[]);
+    assert_eq!(clean.status, SITE_REPL_REMOVE_SUCCESS);
+    assert!(clean.err_detail.is_empty());
+}
+
+#[test]
+fn test_remove_sites_drops_resync_status_for_removed_peer() {
+    let mut state = SiteReplicationState {
+        name: "local".to_string(),
+        ..Default::default()
+    };
+    state.peers.insert(
+        "local-deployment".to_string(),
+        PeerInfo {
+            deployment_id: "local-deployment".to_string(),
+            ..peer("local", "https://local.example.com")
+        },
+    );
+    state.peers.insert(
+        "remote-a-deployment".to_string(),
+        PeerInfo {
+            deployment_id: "remote-a-deployment".to_string(),
+            ..peer("remote-a", "https://remote-a.example.com")
+        },
+    );
+    state.peers.insert(
+        "remote-b-deployment".to_string(),
+        PeerInfo {
+            deployment_id: "remote-b-deployment".to_string(),
+            ..peer("remote-b", "https://remote-b.example.com")
+        },
+    );
+    state.resync_status.insert(
+        "remote-a-deployment".to_string(),
+        SRResyncOpStatus {
+            resync_id: "stale-a".to_string(),
+            status: "success".to_string(),
+            ..Default::default()
+        },
+    );
+    state.resync_status.insert(
+        "remote-a-legacy-key".to_string(),
+        SRResyncOpStatus {
+            resync_id: "stale-a-legacy".to_string(),
+            status: "success".to_string(),
+            ..Default::default()
+        },
+    );
+    state.resync_status.insert(
+        "remote-b-deployment".to_string(),
+        SRResyncOpStatus {
+            resync_id: "active-b".to_string(),
+            status: "success".to_string(),
+            ..Default::default()
+        },
+    );
+
+    let state = remove_sites(
+        state,
+        SRRemoveReq {
+            site_names: vec!["remote-a".to_string()],
+            ..Default::default()
+        },
+    );
+
+    assert!(state.peers.contains_key("local-deployment"));
+    assert!(!state.peers.contains_key("remote-a-deployment"));
+    assert!(state.peers.contains_key("remote-b-deployment"));
+    assert!(!state.resync_status.contains_key("remote-a-deployment"));
+    assert!(!state.resync_status.contains_key("remote-a-legacy-key"));
+    assert!(state.resync_status.contains_key("remote-b-deployment"));
+}
+
+#[test]
+fn test_remove_sites_prunes_orphan_resync_status_without_matching_site() {
+    let mut state = SiteReplicationState {
+        name: "local".to_string(),
+        ..Default::default()
+    };
+    state.peers.insert(
+        "remote-a-deployment".to_string(),
+        PeerInfo {
+            deployment_id: "remote-a-deployment".to_string(),
+            ..peer("remote-a", "https://remote-a.example.com")
+        },
+    );
+    state.peers.insert(
+        "remote-b-deployment".to_string(),
+        PeerInfo {
+            deployment_id: "remote-b-deployment".to_string(),
+            ..peer("remote-b", "https://remote-b.example.com")
+        },
+    );
+    state.resync_status.insert(
+        "remote-a-deployment".to_string(),
+        SRResyncOpStatus {
+            resync_id: "active-a".to_string(),
+            status: "success".to_string(),
+            ..Default::default()
+        },
+    );
+    state.resync_status.insert(
+        "removed-deployment".to_string(),
+        SRResyncOpStatus {
+            resync_id: "orphaned".to_string(),
+            status: "success".to_string(),
+            ..Default::default()
+        },
+    );
+
+    let state = remove_sites(
+        state,
+        SRRemoveReq {
+            site_names: vec!["missing-site".to_string()],
+            ..Default::default()
+        },
+    );
+
+    assert!(state.peers.contains_key("remote-a-deployment"));
+    assert!(state.peers.contains_key("remote-b-deployment"));
+    assert!(state.resync_status.contains_key("remote-a-deployment"));
+    assert!(!state.resync_status.contains_key("removed-deployment"));
+}
+
+#[test]
+fn test_remove_sites_clears_state_when_local_site_is_removed() {
+    let mut state = SiteReplicationState {
+        name: "local".to_string(),
+        ..Default::default()
+    };
+    state.peers.insert(
+        "local-deployment".to_string(),
+        PeerInfo {
+            deployment_id: "local-deployment".to_string(),
+            ..peer("local", "https://local.example.com")
+        },
+    );
+    state.peers.insert(
+        "remote-a-deployment".to_string(),
+        PeerInfo {
+            deployment_id: "remote-a-deployment".to_string(),
+            ..peer("remote-a", "https://remote-a.example.com")
+        },
+    );
+    state.peers.insert(
+        "remote-b-deployment".to_string(),
+        PeerInfo {
+            deployment_id: "remote-b-deployment".to_string(),
+            ..peer("remote-b", "https://remote-b.example.com")
+        },
+    );
+    state.resync_status.insert(
+        "remote-a-deployment".to_string(),
+        SRResyncOpStatus {
+            resync_id: "active-a".to_string(),
+            status: "success".to_string(),
+            ..Default::default()
+        },
+    );
+
+    let state = remove_sites(
+        state,
+        SRRemoveReq {
+            site_names: vec!["local".to_string()],
+            ..Default::default()
+        },
+    );
+
+    assert!(state.peers.is_empty());
+    assert!(state.resync_status.is_empty());
+}
+
+#[test]
+fn test_site_replication_remove_status_truncates_peer_error_detail() {
+    let long_peer_body = "peer response body ".repeat(40);
+    let status = site_replication_remove_status(&[format!(
+        "https://remote.example.com: peer request failed with 403 Forbidden: {long_peer_body}"
+    )]);
+
+    assert!(status.err_detail.contains("403 Forbidden"));
+    assert!(status.err_detail.contains("truncated"));
+    assert!(!status.err_detail.contains(&long_peer_body));
+}
+
+#[test]
+fn test_site_replication_remove_status_caps_final_error_detail() {
+    let peer_errors: Vec<String> = (0..8)
+        .map(|idx| format!("https://remote-{idx}.example.com: {}", "peer response body ".repeat(40)))
+        .collect();
+    let status = site_replication_remove_status(&peer_errors);
+
+    assert!(status.err_detail.chars().count() <= SITE_REPLICATION_PEER_ERROR_DETAIL_LIMIT);
+    assert!(status.err_detail.contains("truncated"));
+}
+
+#[test]
+fn test_update_peer_respects_ilm_expiry_override() {
+    let peer = peer("remote", "https://remote.example.com");
+
+    let state = update_peer(SiteReplicationState::default(), peer, Some(true));
+
+    assert!(state.peers.values().next().unwrap().replicate_ilm_expiry);
+}
+
+#[test]
+fn test_edit_state_updates_ilm_expiry_for_all_peers() {
+    let mut state = SiteReplicationState::default();
+    state.peers.insert(
+        "local".to_string(),
+        PeerInfo {
+            deployment_id: "local".to_string(),
+            ..peer("local", "https://local.example.com")
+        },
+    );
+    state.peers.insert(
+        "remote".to_string(),
+        PeerInfo {
+            deployment_id: "remote".to_string(),
+            ..peer("remote", "https://remote.example.com")
+        },
+    );
+
+    let edited = edit_state(state, PeerInfo::default(), Some(true));
+
+    assert!(edited.peers.values().all(|peer| peer.replicate_ilm_expiry));
+}
+
+fn endpoint_only_edit_fixture() -> (SiteReplicationState, PeerInfo, PeerInfo) {
+    let local = PeerInfo {
+        deployment_id: "local".to_string(),
+        ..peer("sr3-a", "https://site-a.example.com")
+    };
+    let edited = PeerInfo {
+        deployment_id: "edited".to_string(),
+        ..peer("sr3-c", "https://site-c.example.com")
+    };
+    let state = SiteReplicationState {
+        name: "sr3-a".to_string(),
+        peers: BTreeMap::from([("local".to_string(), local.clone()), ("edited".to_string(), edited)]),
+        ..Default::default()
+    };
+    // What `mc admin replicate update --deployment-id <ID> --endpoint <URL>`
+    // sends: the deployment ID and the new endpoint, no name.
+    let incoming = PeerInfo {
+        deployment_id: "edited".to_string(),
+        ..peer("", "https://moved-c.example.com")
+    };
+    (state, local, incoming)
+}
+
+#[test]
+fn test_endpoint_only_edit_keeps_stored_peer_name_on_editing_site() {
+    let (state, _, incoming) = endpoint_only_edit_fixture();
+
+    let edited = edit_state(state, incoming, None);
+
+    let peer = &edited.peers["edited"];
+    assert_eq!(peer.name, "sr3-c");
+    assert_eq!(peer.endpoint, "https://moved-c.example.com");
+    assert_eq!(edited.name, "sr3-a");
+    assert_eq!(edited.peers.len(), 2);
+}
+
+#[test]
+fn test_endpoint_only_edit_keeps_stored_peer_name_on_receivers() {
+    let (state, local, incoming) = endpoint_only_edit_fixture();
+
+    let updated = apply_internal_peer_edit(state, &local, incoming, None).expect("endpoint-only edit");
+
+    assert_eq!(updated.peers["edited"].name, "sr3-c");
+    assert_eq!(updated.peers["edited"].endpoint, "https://moved-c.example.com");
+    assert_eq!(updated.name, "sr3-a");
+}
+
+#[test]
+fn test_endpoint_only_edit_keeps_name_on_the_edited_site_itself() {
+    let (mut state, _, incoming) = endpoint_only_edit_fixture();
+    state.name = "sr3-c".to_string();
+    let edited_local = PeerInfo {
+        deployment_id: "edited".to_string(),
+        ..peer("sr3-c", "https://moved-c.example.com")
+    };
+
+    let updated = apply_internal_peer_edit(state, &edited_local, incoming, None).expect("endpoint-only edit");
+
+    assert_eq!(updated.peers["edited"].name, "sr3-c");
+    assert_eq!(updated.name, "sr3-c");
+}
+
+#[test]
+fn test_public_endpoint_only_edit_carries_stored_name_to_peers() {
+    let (state, _, mut incoming) = endpoint_only_edit_fixture();
+
+    fill_omitted_peer_edit_name(&state, &mut incoming);
+
+    assert_eq!(incoming.name, "sr3-c");
+    assert_eq!(normalize_peer_info(incoming).name, "sr3-c");
+}
+
+#[test]
+fn test_peer_edit_name_rules_for_renames_and_unknown_peers() {
+    let (state, local, mut incoming) = endpoint_only_edit_fixture();
+    incoming.name = "renamed".to_string();
+    let renamed = apply_internal_peer_edit(state.clone(), &local, incoming, None).expect("rename");
+    assert_eq!(renamed.peers["edited"].name, "renamed");
+
+    // A peer this site does not know yet still gets its name inferred
+    // from the endpoint, as add and join have always done.
+    let mut unknown = PeerInfo {
+        deployment_id: "new".to_string(),
+        ..peer("", "http://new-site.example.com:9000")
+    };
+    fill_omitted_peer_edit_name(&state, &mut unknown);
+    assert!(unknown.name.is_empty());
+    let added = update_peer(state, unknown, None);
+    assert_eq!(added.peers["new"].name, "new-site.example.com");
+}
+
+#[test]
+fn test_peer_deployment_id_for_endpoint_matches_normalized_endpoint() {
+    let mut state = SiteReplicationState::default();
+    let mut remote = peer("remote", "https://remote.example.com");
+    remote.deployment_id = "remote-dep".to_string();
+    state.peers.insert(remote.deployment_id.clone(), remote);
+
+    let deployment_id = peer_deployment_id_for_endpoint(&state, "https://remote.example.com/");
+
+    assert_eq!(deployment_id.as_deref(), Some("remote-dep"));
+}
+
+fn site_repl_config(peer: &str) -> PersistedReplicationConfiguration {
+    PersistedReplicationConfiguration {
+        role: String::new(),
+        rules: vec![build_site_replication_rule(
+            &format!("arn:rustfs:replication::{peer}:photos"),
+            1,
+            &format!("site-repl-{peer}"),
+        )],
+    }
+}
+
+fn replication_target(deployment_id: &str, endpoint: &str, secret: &str) -> BucketTarget {
+    BucketTarget {
+        source_bucket: "photos".to_string(),
+        target_bucket: "photos".to_string(),
+        endpoint: endpoint.to_string(),
+        deployment_id: deployment_id.to_string(),
+        arn: format!("arn:rustfs:replication::{deployment_id}:photos"),
+        target_type: BucketTargetType::ReplicationService,
+        credentials: Some(crate::admin::storage_api::bucket::target::Credentials {
+            access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+            secret_key: secret.to_string(),
+            session_token: None,
+            expiration: None,
+        }),
+        ..Default::default()
+    }
+}
+
+fn state_with_peer(deployment_id: &str, endpoint: &str) -> SiteReplicationState {
+    let mut state = SiteReplicationState::default();
+    state.peers.insert(
+        deployment_id.to_string(),
+        PeerInfo {
+            deployment_id: deployment_id.to_string(),
+            ..peer(deployment_id, endpoint)
+        },
+    );
+    state
+}
+
+// Bucket targets are writable by anyone holding `admin:SetBucketTarget`. Recovering a
+// secret from a target that merely carries the site-replicator access key would let such
+// a principal choose the secret for the broadly privileged replication account.
+#[test]
+fn test_secret_recovery_rejects_target_outside_the_peer_topology() {
+    let state = state_with_peer("remote", "http://remote.example.com:9000");
+
+    assert!(
+        bucket_target_matches_configured_peer(&replication_target("remote", "remote.example.com:9000", "shared-secret"), &state),
+        "a target naming a configured peer at its recorded endpoint is ours"
+    );
+    assert!(
+        !bucket_target_matches_configured_peer(
+            &replication_target("attacker", "attacker.example.com:9000", "planted-secret"),
+            &state
+        ),
+        "a target naming an unknown deployment must never seed the replication account"
+    );
+    assert!(
+        !bucket_target_matches_configured_peer(
+            &replication_target("remote", "attacker.example.com:9000", "planted-secret"),
+            &state
+        ),
+        "a target reusing a peer id but pointing elsewhere must not seed the account"
+    );
+}
+
+// A transient store failure must not be read as "the account is gone" and trigger a
+// reseed that overwrites a live account.
+#[test]
+fn test_only_missing_account_errors_allow_reseeding() {
+    use rustfs_iam::error::Error as IamError;
+
+    assert!(is_missing_service_account_error(&IamError::NoSuchAccount("x".into())));
+    assert!(is_missing_service_account_error(&IamError::NoSuchServiceAccount("x".into())));
+    assert!(is_missing_service_account_error(&IamError::ConfigNotFound));
+    assert!(
+        !is_missing_service_account_error(&IamError::IAMActionNotAllowed),
+        "a permission failure is not evidence that the account is absent"
+    );
+}
+
+fn lc_rule(
+    id: &str,
+    expiry_days: Option<i32>,
+    transition_days: Option<i32>,
+) -> rustfs_gateway_types::persistence::PersistedLifecycleRule {
+    rustfs_gateway_types::persistence::PersistedLifecycleRule {
+        id: Some(id.to_string()),
+        status: "Enabled".to_owned(),
+        prefix: Some(String::new()),
+        expiration: expiry_days.map(|days| rustfs_gateway_types::persistence::PersistedLifecycleExpiration {
+            days: Some(days),
+            ..Default::default()
+        }),
+        transitions: transition_days.map(|days| {
+            vec![rustfs_gateway_types::persistence::PersistedTransition {
+                days: Some(days),
+                storage_class: Some("GLACIER".to_owned()),
+                date: None,
+            }]
+        }),
+        abort_incomplete_multipart_upload: None,
+        del_marker_expiration: None,
+        filter: None,
+        noncurrent_version_expiration: None,
+        noncurrent_version_transitions: None,
+    }
+}
+
+fn lc_config(
+    rules: Vec<rustfs_gateway_types::persistence::PersistedLifecycleRule>,
+) -> rustfs_gateway_types::persistence::PersistedLifecycleConfiguration {
+    rustfs_gateway_types::persistence::PersistedLifecycleConfiguration {
+        rules,
+        expiry_updated_at: None,
+    }
+}
+
+fn rule_ids(config: &rustfs_gateway_types::persistence::PersistedLifecycleConfiguration) -> Vec<&str> {
+    config.rules.iter().filter_map(|rule| rule.id.as_deref()).collect()
+}
+
+/// P1-1 red-light: an incoming expiry-only document must not erase the
+/// receiver's local transition/tiering rules (today the receiver
+/// overwrites the whole lifecycle config).
+#[test]
+fn test_merge_incoming_lifecycle_preserves_local_transition_rule() {
+    let merged = merge_incoming_lifecycle_config(
+        Some(lc_config(vec![lc_rule("e1", Some(7), None)])),
+        Some(lc_config(vec![lc_rule("t1", None, Some(30))])),
+        None,
+    )
+    .expect("expiry timestamp must remain encodable")
+    .expect("merge should keep rules");
+
+    let mut ids = rule_ids(&merged);
+    ids.sort_unstable();
+    assert_eq!(ids, vec!["e1", "t1"]);
+    let t1 = merged.rules.iter().find(|rule| rule.id.as_deref() == Some("t1")).unwrap();
+    assert!(t1.transitions.as_ref().is_some_and(|t| !t.is_empty()), "local transition must survive");
+}
+
+/// Same-id incoming rule updates the expiry side but the local transition
+/// side is authoritative (MinIO `CloneNonTransition` + restore).
+#[test]
+fn test_merge_incoming_lifecycle_same_id_keeps_local_transition() {
+    let merged = merge_incoming_lifecycle_config(
+        Some(lc_config(vec![lc_rule("r1", Some(7), None)])),
+        Some(lc_config(vec![lc_rule("r1", Some(1), Some(30))])),
+        None,
+    )
+    .expect("expiry timestamp must remain encodable")
+    .expect("merge should keep rules");
+
+    assert_eq!(merged.rules.len(), 1);
+    let r1 = &merged.rules[0];
+    assert_eq!(r1.expiration.as_ref().and_then(|e| e.days), Some(7), "incoming expiry wins");
+    assert!(
+        r1.transitions.as_ref().is_some_and(|t| !t.is_empty()),
+        "local transition is authoritative"
+    );
+}
+
+/// Trust boundary: whatever the peer sends, its transition fields never
+/// land here — a new incoming rule is stripped to its expiry parts.
+#[test]
+fn test_merge_incoming_lifecycle_strips_incoming_transitions() {
+    let merged = merge_incoming_lifecycle_config(
+        Some(lc_config(vec![lc_rule("r1", Some(7), Some(1))])),
+        Some(lc_config(vec![lc_rule("t1", None, Some(30))])),
+        None,
+    )
+    .expect("expiry timestamp must remain encodable")
+    .expect("merge should keep rules");
+
+    let r1 = merged.rules.iter().find(|rule| rule.id.as_deref() == Some("r1")).unwrap();
+    assert!(
+        r1.transitions.as_ref().is_none_or(|t| t.is_empty()),
+        "incoming transition fields must be discarded"
+    );
+}
+
+/// A local rule whose expiry part was dropped upstream loses only the
+/// expiry fields; a pure-expiry rule disappears entirely.
+#[test]
+fn test_merge_incoming_lifecycle_dropped_rule_strips_expiry_keeps_transition() {
+    let merged = merge_incoming_lifecycle_config(
+        Some(lc_config(vec![lc_rule("other", Some(3), None)])),
+        Some(lc_config(vec![
+            lc_rule("mixed", Some(1), Some(30)),
+            lc_rule("pure-expiry", Some(2), None),
+        ])),
+        None,
+    )
+    .expect("expiry timestamp must remain encodable")
+    .expect("merge should keep rules");
+
+    let mut ids = rule_ids(&merged);
+    ids.sort_unstable();
+    assert_eq!(ids, vec!["mixed", "other"], "pure-expiry rule not in the incoming set is removed");
+    let mixed = merged.rules.iter().find(|rule| rule.id.as_deref() == Some("mixed")).unwrap();
+    assert!(mixed.expiration.is_none(), "expiry side cleared");
+    assert!(mixed.transitions.as_ref().is_some_and(|t| !t.is_empty()), "transition side kept");
+}
+
+/// Peer lifecycle delete merges with the empty set: local transition rules
+/// survive with their expiry parts cleared; only when nothing remains does
+/// the whole config disappear.
+#[test]
+fn test_merge_incoming_lifecycle_delete_merges_with_empty() {
+    let merged = merge_incoming_lifecycle_config(
+        None,
+        Some(lc_config(vec![
+            lc_rule("mixed", Some(1), Some(30)),
+            lc_rule("pure-expiry", Some(2), None),
+        ])),
+        None,
+    )
+    .expect("expiry timestamp must remain encodable")
+    .expect("transition rules must survive a peer lifecycle delete");
+    assert_eq!(rule_ids(&merged), vec!["mixed"]);
+    assert!(merged.rules[0].expiration.is_none());
+
+    assert!(
+        merge_incoming_lifecycle_config(None, Some(lc_config(vec![lc_rule("pure-expiry", Some(2), None)])), None)
+            .expect("expiry timestamp must remain encodable")
+            .is_none(),
+        "an all-expiry config deletes cleanly"
+    );
+}
+
+/// Disabled rules must survive the merge like enabled ones — the merge
+/// must not reuse ENABLED-filtered helpers.
+#[test]
+fn test_merge_incoming_lifecycle_keeps_disabled_transition_rule() {
+    let mut disabled = lc_rule("t-disabled", None, Some(30));
+    disabled.status = "Disabled".to_owned();
+
+    let merged = merge_incoming_lifecycle_config(
+        Some(lc_config(vec![lc_rule("e1", Some(7), None)])),
+        Some(lc_config(vec![disabled])),
+        None,
+    )
+    .expect("expiry timestamp must remain encodable")
+    .expect("merge should keep rules");
+
+    let mut ids = rule_ids(&merged);
+    ids.sort_unstable();
+    assert_eq!(ids, vec!["e1", "t-disabled"]);
+}
+
+/// Abort-multipart-only rules carry no expiry semantics: local ones stay
+/// untouched, incoming ones are not installed (they are site-local, like
+/// MinIO's sender-side filter).
+#[test]
+fn test_merge_incoming_lifecycle_abort_mpu_rules_stay_local() {
+    let abort_only = |id: &str| rustfs_gateway_types::persistence::PersistedLifecycleRule {
+        id: Some(id.to_string()),
+        status: "Enabled".to_owned(),
+        prefix: Some(String::new()),
+        abort_incomplete_multipart_upload: Some(rustfs_gateway_types::persistence::PersistedAbortIncompleteMultipartUpload {
+            days_after_initiation: Some(3),
+        }),
+        del_marker_expiration: None,
+        expiration: None,
+        filter: None,
+        noncurrent_version_expiration: None,
+        noncurrent_version_transitions: None,
+        transitions: None,
+    };
+
+    let merged = merge_incoming_lifecycle_config(
+        Some(lc_config(vec![abort_only("incoming-abort"), lc_rule("e1", Some(7), None)])),
+        Some(lc_config(vec![abort_only("local-abort")])),
+        None,
+    )
+    .expect("expiry timestamp must remain encodable")
+    .expect("merge should keep rules");
+
+    let mut ids = rule_ids(&merged);
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        vec!["e1", "local-abort"],
+        "incoming abort-mpu rule is not installed; local one survives"
+    );
+}
+
+/// Repeated delivery of the same document must be byte-stable (rule order
+/// deterministic), or every broadcast rewrites bucket metadata.
+#[test]
+fn test_merge_incoming_lifecycle_is_idempotent() {
+    let incoming = || Some(lc_config(vec![lc_rule("e1", Some(7), None), lc_rule("e2", Some(9), None)]));
+    let local = Some(lc_config(vec![lc_rule("t1", None, Some(30))]));
+
+    let once = merge_incoming_lifecycle_config(incoming(), local, None)
+        .expect("expiry timestamp must remain encodable")
+        .expect("first merge");
+    let twice = merge_incoming_lifecycle_config(incoming(), Some(once.clone()), None)
+        .expect("expiry timestamp must remain encodable")
+        .expect("second merge");
+
+    assert_eq!(
+        serialize(&once).expect("serialize once"),
+        serialize(&twice).expect("serialize twice"),
+        "merge must be idempotent for identical input"
+    );
+}
+
+/// The merged config records the expiry axis timestamp so the staleness
+/// guard compares expiry updates against expiry updates (a local
+/// transition-only edit must not shadow newer peer expiry updates).
+#[test]
+fn test_merge_incoming_lifecycle_stamps_expiry_updated_at() {
+    let updated_at = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("timestamp");
+    let merged = merge_incoming_lifecycle_config(Some(lc_config(vec![lc_rule("e1", Some(7), None)])), None, Some(updated_at))
+        .expect("expiry timestamp must remain encodable")
+        .expect("merge should keep rules");
+
+    let stamped = merged.expiry_updated_at.expect("expiry_updated_at must be stamped");
+    assert_eq!(
+        parse_lifecycle_date(&stamped)
+            .expect("read stamped expiry axis")
+            .unix_timestamp(),
+        updated_at.unix_timestamp()
+    );
+}
+
+/// MinIO's sender never emits del-marker-expiration rules
+/// (CloneNonTransition drops them), so a MinIO expiry broadcast must not
+/// delete this site's del-marker-only rules, and the local del-marker
+/// side of a same-id rule is authoritative.
+#[test]
+fn test_merge_incoming_lifecycle_del_marker_rules_stay_local() {
+    let del_marker_only = |id: &str| {
+        let mut rule = lc_rule(id, None, None);
+        rule.del_marker_expiration = Some(rustfs_gateway_types::persistence::PersistedDelMarkerExpiration { days: Some(3) });
+        rule
+    };
+
+    // A local del-marker-only rule survives an incoming expiry document
+    // that does not mention it.
+    let merged = merge_incoming_lifecycle_config(
+        Some(lc_config(vec![lc_rule("e1", Some(7), None)])),
+        Some(lc_config(vec![del_marker_only("dm-local")])),
+        None,
+    )
+    .expect("expiry timestamp must remain encodable")
+    .expect("merge should keep rules");
+    let mut ids = rule_ids(&merged);
+    ids.sort_unstable();
+    assert_eq!(ids, vec!["dm-local", "e1"]);
+
+    // Same-id: the incoming expiry side wins, the local del-marker /
+    // abort-mpu side is authoritative and an incoming del-marker field is
+    // discarded at the trust boundary.
+    let mut local_mixed = lc_rule("r1", Some(1), None);
+    local_mixed.del_marker_expiration = Some(rustfs_gateway_types::persistence::PersistedDelMarkerExpiration { days: Some(3) });
+    local_mixed.abort_incomplete_multipart_upload =
+        Some(rustfs_gateway_types::persistence::PersistedAbortIncompleteMultipartUpload {
+            days_after_initiation: Some(5),
+        });
+    let mut incoming_mixed = lc_rule("r1", Some(7), None);
+    incoming_mixed.del_marker_expiration =
+        Some(rustfs_gateway_types::persistence::PersistedDelMarkerExpiration { days: Some(9) });
+
+    let merged = merge_incoming_lifecycle_config(Some(lc_config(vec![incoming_mixed])), Some(lc_config(vec![local_mixed])), None)
+        .expect("expiry timestamp must remain encodable")
+        .expect("merge should keep rules");
+    let r1 = &merged.rules[0];
+    assert_eq!(r1.expiration.as_ref().and_then(|e| e.days), Some(7));
+    assert_eq!(r1.del_marker_expiration.as_ref().and_then(|d| d.days), Some(3), "local del-marker wins");
+    assert_eq!(
+        r1.abort_incomplete_multipart_upload
+            .as_ref()
+            .and_then(|a| a.days_after_initiation),
+        Some(5),
+        "local abort-mpu wins"
+    );
+}
+
+/// Only a well-delimited zero-rule `<LifecycleConfiguration>` document is
+/// the delete statement; truncated or foreign payloads must be rejected,
+/// not treated as a delete that erases local expiry rules.
+#[test]
+fn test_zero_rule_lifecycle_tombstone_recognition() {
+    assert!(is_zero_rule_lifecycle_tombstone(
+        b"<LifecycleConfiguration><ExpiryUpdatedAt>2026-01-01T00:00:00Z</ExpiryUpdatedAt></LifecycleConfiguration>"
+    ));
+    assert!(is_zero_rule_lifecycle_tombstone(
+        b"<LifecycleConfiguration><ExpiryUpdatedAt>2026-01-01T00:00:00.123456Z</ExpiryUpdatedAt></LifecycleConfiguration>"
+    ));
+    assert!(is_zero_rule_lifecycle_tombstone(
+        b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<LifecycleConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"></LifecycleConfiguration>"
+    ));
+    assert!(is_zero_rule_lifecycle_tombstone(b"<LifecycleConfiguration/>"));
+
+    // Documents with rules are not tombstones (they must parse strictly).
+    assert!(!is_zero_rule_lifecycle_tombstone(
+        b"<LifecycleConfiguration><Rule><ID>x</ID></Rule></LifecycleConfiguration>"
+    ));
+    // Truncated / malformed / foreign payloads are rejected.
+    assert!(!is_zero_rule_lifecycle_tombstone(b"<LifecycleConfiguration><ExpiryUpdatedAt>"));
+    assert!(!is_zero_rule_lifecycle_tombstone(b"<LifecycleConfiguration><Rule></Broken>"));
+    assert!(!is_zero_rule_lifecycle_tombstone(b"garbage"));
+    assert!(!is_zero_rule_lifecycle_tombstone(b"<SomethingElse></SomethingElse>"));
+    assert!(!is_zero_rule_lifecycle_tombstone(b""));
+    // Malformed children inside a well-delimited root are still rejected
+    // (second review round): a dangling open tag, stray text, an
+    // unclosed child, or nested markup is not a tombstone.
+    assert!(!is_zero_rule_lifecycle_tombstone(
+        b"<LifecycleConfiguration><ExpiryUpdatedAt></LifecycleConfiguration>"
+    ));
+    assert!(!is_zero_rule_lifecycle_tombstone(
+        b"<LifecycleConfiguration>stray text</LifecycleConfiguration>"
+    ));
+    assert!(!is_zero_rule_lifecycle_tombstone(
+        b"<LifecycleConfiguration><A><Rule/></A></LifecycleConfiguration>"
+    ));
+    assert!(!is_zero_rule_lifecycle_tombstone(
+        b"<LifecycleConfiguration><Marker/></LifecycleConfiguration>"
+    ));
+    assert!(!is_zero_rule_lifecycle_tombstone(
+        b"<LifecycleConfiguration><ExpiryUpdatedAt>&bogus;</ExpiryUpdatedAt></LifecycleConfiguration>"
+    ));
+    assert!(!is_zero_rule_lifecycle_tombstone(
+        b"<LifecycleConfiguration><ExpiryUpdatedAt>not-a-date</ExpiryUpdatedAt></LifecycleConfiguration>"
+    ));
+    assert!(!is_zero_rule_lifecycle_tombstone(b"<evil:LifecycleConfiguration/>"));
+    assert!(!is_zero_rule_lifecycle_tombstone(
+        b"<LifecycleConfiguration><ExpiryUpdatedAt>2026-01-01T00:00:00Z</ExpiryUpdatedAt></LifecycleConfiguration><Marker/>"
+    ));
+    assert!(!is_zero_rule_lifecycle_tombstone(b"<LifecycleConfiguration/>&bogus;"));
+}
+
+#[test]
+fn test_lifecycle_merge_holds_metadata_transaction_across_read_and_write() {
+    let source = include_str!("site_replication.rs");
+    let apply = source
+        .split("async fn apply_bucket_meta_item")
+        .nth(1)
+        .and_then(|rest| rest.split("fn group_info_requires_upsert").next())
+        .expect("apply_bucket_meta_item source");
+    let acquire = apply
+        .find("acquire_bucket_metadata_transaction_lock_for_incarnation")
+        .expect("lifecycle merge transaction acquisition");
+    let read = apply.find("get_config_from_disk").expect("fresh lifecycle config read");
+    let write = apply
+        .find("update_under_transaction_lock")
+        .expect("lifecycle config write under transaction");
+
+    assert!(
+        acquire < read && read < write,
+        "the transaction must span the lifecycle read, merge, and write"
+    );
+}
+
+/// The staleness axis an incoming lc-config item must beat: the expiry
+/// axis when present; the whole-config write time only for deleted or
+/// legacy-with-expiry state; epoch for a transition-only config (its
+/// whole-config time moves on transition edits and must not shadow
+/// independent peer expiry updates — review finding).
+#[test]
+fn test_local_lifecycle_staleness_axis_selection() {
+    let whole = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("timestamp");
+    let axis_ts = OffsetDateTime::from_unix_timestamp(1_600_000_000).expect("timestamp");
+
+    let mut with_axis = lc_config(vec![lc_rule("e1", Some(7), None)]);
+    with_axis.expiry_updated_at = Some(format_lifecycle_date(axis_ts).expect("format expiry axis"));
+    assert_eq!(
+        local_lifecycle_staleness_axis(Some(&with_axis), whole).expect("expiry axis must remain readable"),
+        axis_ts
+    );
+
+    let legacy_with_expiry = lc_config(vec![lc_rule("e1", Some(7), None)]);
+    assert_eq!(
+        local_lifecycle_staleness_axis(Some(&legacy_with_expiry), whole).expect("expiry axis must remain readable"),
+        whole
+    );
+
+    let transition_only = lc_config(vec![lc_rule("t1", None, Some(30))]);
+    assert_eq!(
+        local_lifecycle_staleness_axis(Some(&transition_only), whole).expect("expiry axis must remain readable"),
+        OffsetDateTime::UNIX_EPOCH,
+        "a transition-only config has no expiry state to protect"
+    );
+
+    assert_eq!(
+        local_lifecycle_staleness_axis(None, whole).expect("expiry axis must remain readable"),
+        whole,
+        "deletion lower bound"
+    );
+}
+
+#[test]
+fn test_lifecycle_staleness_preserves_legacy_submillisecond_axis() {
+    let raw = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../crates/ecstore/tests/fixtures/bucket-config-goldens/lifecycle/minio.in.xml"
+    ));
+    // Answer of s3s 5761ddfe (`Timestamp::parse(DateTime)` on this document's
+    // ExpiryUpdatedAt). The owned axis must keep that instant.
+    let legacy_axis =
+        parse_lifecycle_date("2026-07-07T15:58:57.337315Z").expect("the legacy expiry axis is the minio.in.xml value");
+    let new = deserialize(raw).expect("read the persisted lifecycle expiry axis");
+    let new_axis =
+        local_lifecycle_staleness_axis(Some(&new), OffsetDateTime::UNIX_EPOCH).expect("the parsed lifecycle axis is readable");
+    let incoming = parse_lifecycle_date("2026-07-07T15:58:57.337100Z").expect("the incoming expiry axis is valid");
+    assert_eq!(new_axis, legacy_axis, "the parsed axis must keep the legacy submillisecond instant");
+    assert_eq!(
+        is_stale_update(new_axis, Some(incoming)),
+        is_stale_update(legacy_axis, Some(incoming)),
+        "a peer update older than the full-precision local axis must remain stale"
+    );
+}
+
+#[test]
+fn test_reconcile_site_replication_bucket_targets_upserts_remote_peer_targets() {
+    let mut state = SiteReplicationState {
+        service_account_access_key: "site-replicator-0".to_string(),
+        service_account_secret_key: "stale-state-secret".to_string(),
+        ..Default::default()
+    };
+    state.peers.insert(
+        "local".to_string(),
+        PeerInfo {
+            deployment_id: "local".to_string(),
+            ..peer("local", "https://local.example.com")
+        },
+    );
+    state.peers.insert(
+        "remote".to_string(),
+        PeerInfo {
+            deployment_id: "remote".to_string(),
+            ..peer("remote", "http://remote.example.com:9000")
+        },
+    );
+
+    let targets = reconcile_site_replication_bucket_targets(
+        BucketTargets::default(),
+        "photos",
+        &state,
+        &PeerInfo {
+            deployment_id: "local".to_string(),
+            ..peer("local", "https://local.example.com")
+        },
+        None,
+        "runtime-iam-secret",
+    )
+    .expect("reconcile bucket targets");
+
+    assert_eq!(targets.targets.len(), 1);
+    let target = &targets.targets[0];
+    assert_eq!(target.target_type, BucketTargetType::ReplicationService);
+    assert_eq!(target.endpoint, "remote.example.com:9000");
+    assert!(!target.secure);
+    assert_eq!(target.target_bucket, "photos");
+    assert_eq!(target.deployment_id, "remote");
+    // Freshly minted ARNs use the `minio` partition so madmin-go tooling
+    // can parse them; legacy `arn:rustfs:` targets are preserved as-is
+    // (see the MinIO-era preservation test below).
+    assert_eq!(target.arn, "arn:minio:replication::remote:photos");
+    assert_eq!(target.region, "us-east-1");
+    let credentials = target
+        .credentials
+        .as_ref()
+        .expect("site replication target should carry credentials");
+    assert_eq!(credentials.access_key, "site-replicator-0");
+    assert_eq!(credentials.secret_key, "runtime-iam-secret");
+
+    let regional_arn = "arn:rustfs:replication:eu-west-1:remote:photos";
+    let config = PersistedReplicationConfiguration {
+        role: String::new(),
+        rules: vec![build_site_replication_rule(regional_arn, 1, "site-repl-remote")],
+    };
+    state.peers.get_mut("remote").expect("remote peer should exist").endpoint = "http://moved.example.com:9001".to_string();
+    let targets = reconcile_site_replication_bucket_targets(
+        targets,
+        "photos",
+        &state,
+        &PeerInfo {
+            deployment_id: "local".to_string(),
+            ..peer("local", "https://local.example.com")
+        },
+        Some(&config),
+        "runtime-iam-secret",
+    )
+    .expect("reconcile moved peer target");
+
+    assert_eq!(targets.targets.len(), 1);
+    assert_eq!(targets.targets[0].endpoint, "moved.example.com:9001");
+    assert_eq!(targets.targets[0].arn, regional_arn);
+    assert_eq!(
+        replication_target_arn_deployment_id("arn:minio:replication:eu-west-1:remote:photos").as_deref(),
+        Some("remote")
+    );
+
+    let retry = PeerInfo {
+        deployment_id: "remote".to_string(),
+        endpoint: "https://moved.example.com:9001".to_string(),
+        ..Default::default()
+    };
+    assert!(peer_endpoint_edit_requested(&state, &retry));
+    state.peers.get_mut("remote").expect("remote peer should exist").endpoint = retry.endpoint;
+    let targets = reconcile_site_replication_bucket_targets(
+        targets,
+        "photos",
+        &state,
+        &PeerInfo {
+            deployment_id: "local".to_string(),
+            ..peer("local", "https://local.example.com")
+        },
+        Some(&config),
+        "runtime-iam-secret",
+    )
+    .expect("reconcile secure peer target");
+
+    assert_eq!(targets.targets.len(), 1);
+    assert_eq!(targets.targets[0].endpoint, "moved.example.com:9001");
+    assert_eq!(targets.targets[0].arn, regional_arn);
+    assert!(targets.targets[0].secure);
+
+    let mut mismatched = PeerInfo {
+        deployment_id: "source-view-remote".to_string(),
+        name: "remote".to_string(),
+        endpoint: "https://moved.example.com:9001".to_string(),
+        ..Default::default()
+    };
+    align_peer_edit_deployment_id(&state, &mut mismatched);
+    assert_eq!(mismatched.deployment_id, "remote");
+
+    let retry_peer = PeerInfo {
+        deployment_id: "remote".to_string(),
+        endpoint: "https://moved.example.com:9001".to_string(),
+        ..Default::default()
+    };
+    assert!(!peer_endpoint_refresh_requested(&state, &retry_peer));
+
+    let mut ambiguous_state = state.clone();
+    ambiguous_state.peers.insert(
+        "remote-duplicate".to_string(),
+        PeerInfo {
+            deployment_id: "remote-duplicate".to_string(),
+            name: "remote".to_string(),
+            endpoint: "https://duplicate.example.com:9001".to_string(),
+            ..Default::default()
+        },
+    );
+    let mut ambiguous = mismatched.clone();
+    ambiguous.deployment_id = "source-view-remote".to_string();
+    align_peer_edit_deployment_id(&ambiguous_state, &mut ambiguous);
+    assert_eq!(ambiguous.deployment_id, "source-view-remote");
+
+    let remote_peers = state.peers.clone();
+    set_pending_endpoint_refresh(
+        &mut state,
+        PendingEndpointRefresh {
+            id: "refresh-1".to_string(),
+            peer: retry_peer.clone(),
+            ilm_expiry_override: None,
+            remote_peers,
+            acked_deployment_ids: BTreeSet::new(),
+        },
+    )
+    .expect("set pending endpoint refresh");
+    assert!(peer_endpoint_refresh_requested(&state, &retry_peer));
+    state.pending_endpoint_refresh = None;
+    assert!(pending_endpoint_refresh(&state).is_none());
+    clear_pending_endpoint_refresh(&mut state);
+    assert!(pending_endpoint_refresh(&state).is_none());
+    assert!(!peer_endpoint_refresh_requested(&state, &retry_peer));
+    assert!(parse_endpoint_refresh_status(&mismatched, b"").is_err());
+    assert!(parse_endpoint_refresh_status(&mismatched, br#"{"success":false,"errorDetail":"refresh failed"}"#).is_err());
+    assert!(parse_endpoint_refresh_status(&mismatched, br#"{"success":true}"#).is_ok());
+    assert!(
+        endpoint_refresh_capability_supported(&mismatched, StatusCode::OK, br#"{"success":true}"#)
+            .expect("current peer capability response")
+    );
+    assert!(!endpoint_refresh_capability_supported(&mismatched, StatusCode::OK, b"").expect("legacy empty response"));
+    assert!(
+        !endpoint_refresh_capability_supported(&mismatched, StatusCode::BAD_REQUEST, b"unsupported")
+            .expect("legacy bad request response")
+    );
+    assert!(endpoint_refresh_capability_supported(&mismatched, StatusCode::UNAUTHORIZED, b"denied").is_err());
+
+    let old_target = PeerInfo {
+        deployment_id: "remote".to_string(),
+        endpoint: "http://old.example.com:9000".to_string(),
+        ..Default::default()
+    };
+    let pending = PendingEndpointRefresh {
+        id: "refresh-2".to_string(),
+        peer: PeerInfo {
+            deployment_id: "remote".to_string(),
+            endpoint: "https://new.example.com:9001".to_string(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let route_endpoints = endpoint_refresh_route_endpoints(&old_target, &pending)
+        .expect("endpoint refresh routes")
+        .into_iter()
+        .map(|connection| connection.endpoint().to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        route_endpoints,
+        vec![
+            "http://old.example.com:9000".to_string(),
+            "https://new.example.com:9001".to_string()
+        ]
+    );
+
+    let tls_changed = PendingEndpointRefresh {
+        peer: PeerInfo {
+            deployment_id: "remote".to_string(),
+            endpoint: "https://same.example.com".to_string(),
+            skip_tls_verify: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let old_tls_target = PeerInfo {
+        deployment_id: "remote".to_string(),
+        endpoint: "https://same.example.com".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(
+        endpoint_refresh_route_endpoints(&old_tls_target, &tls_changed)
+            .expect("TLS-only endpoint refresh routes")
+            .len(),
+        2
+    );
+    let routing_peers = BTreeMap::from([
+        (
+            "local".to_string(),
+            PeerInfo {
+                deployment_id: "local".to_string(),
+                ..Default::default()
+            },
+        ),
+        ("remote".to_string(), old_target),
+    ]);
+    let mut acked_pending = pending.clone();
+    acked_pending.acked_deployment_ids.insert("remote".to_string());
+    assert!(endpoint_refresh_remote_targets(&routing_peers, Some(&acked_pending), Some("local")).is_empty());
+
+    let mut request = serde_json::to_value(EndpointRefreshRequest {
+        id: pending.id,
+        peer: pending.peer,
+    })
+    .expect("serialize endpoint refresh request");
+    request
+        .as_object_mut()
+        .expect("endpoint refresh request object")
+        .insert("unexpected".to_string(), Value::Bool(true));
+    assert!(serde_json::from_value::<EndpointRefreshRequest>(request).is_err());
+    assert_eq!(
+        peer_bucket_names_from_metainfo("https://minio.example.com", br#"{"Buckets":{"archive":{},"photos":{}}}"#)
+            .expect("MinIO metainfo bucket inventory"),
+        vec!["archive".to_string(), "photos".to_string()]
+    );
+    assert_eq!(
+        peer_bucket_names_from_metainfo("https://rustfs.example.com", br#"{"buckets":{"photos":{}}}"#)
+            .expect("RustFS metainfo bucket inventory"),
+        vec!["photos".to_string()]
+    );
+}
+
+#[test]
+fn test_prune_removed_site_replication_bucket_targets_keeps_unrelated_targets() {
+    let removed_deployment_ids = HashSet::from(["removed-dep".to_string()]);
+    let targets = BucketTargets {
+        targets: vec![
+            BucketTarget {
+                arn: "arn:rustfs:replication::removed-dep:photos".to_string(),
+                deployment_id: "removed-dep".to_string(),
+                target_bucket: "photos".to_string(),
+                target_type: BucketTargetType::ReplicationService,
+                ..Default::default()
+            },
+            BucketTarget {
+                arn: "arn:rustfs:replication::kept-dep:photos".to_string(),
+                deployment_id: "kept-dep".to_string(),
+                target_bucket: "photos".to_string(),
+                target_type: BucketTargetType::ReplicationService,
+                ..Default::default()
+            },
+            BucketTarget {
+                arn: "arn:rustfs:ilm::removed-dep:photos".to_string(),
+                deployment_id: "removed-dep".to_string(),
+                target_type: BucketTargetType::IlmService,
+                ..Default::default()
+            },
+        ],
+    };
+
+    let (updated, removed) =
+        prune_removed_site_replication_bucket_targets(targets, "photos", &removed_deployment_ids, &HashSet::new());
+
+    assert_eq!(removed, 1);
+    assert_eq!(updated.targets.len(), 2);
+    assert!(updated.targets.iter().any(|target| target.deployment_id == "kept-dep"));
+    assert!(
+        updated
+            .targets
+            .iter()
+            .any(|target| target.target_type == BucketTargetType::IlmService)
+    );
+}
+
+/// rustfs/backlog#2489: removing a peer drops the targets the site derived
+/// for it — by pruned-rule ARN or same-name shape — and leaves an
+/// operator's bucket-level target to that peer alone even though it
+/// carries the peer's deployment id.
+#[test]
+fn test_prune_removed_site_replication_bucket_targets_keeps_operator_target_to_removed_peer() {
+    let removed_deployment_ids = HashSet::from(["removed-dep".to_string()]);
+    let config = PersistedReplicationConfiguration {
+        role: String::new(),
+        rules: vec![
+            build_site_replication_rule("arn:rustfs:replication:eu-west-1:removed-dep:photos", 1, "site-repl-removed-dep"),
+            build_site_replication_rule("arn:minio:replication::removed-dep:photos-dst", 9, "operator-rule"),
+        ],
+    };
+    let removed_rule_arns = removed_site_replication_rule_arns(Some(&config), &removed_deployment_ids);
+    assert_eq!(
+        removed_rule_arns,
+        HashSet::from(["arn:rustfs:replication:eu-west-1:removed-dep:photos".to_string()]),
+        "only the derived rule's ARN is the site's"
+    );
+
+    let targets = BucketTargets {
+        targets: vec![
+            BucketTarget {
+                arn: "arn:rustfs:replication:eu-west-1:removed-dep:photos".to_string(),
+                deployment_id: "removed-dep".to_string(),
+                target_bucket: "photos".to_string(),
+                target_type: BucketTargetType::ReplicationService,
+                ..Default::default()
+            },
+            BucketTarget {
+                arn: "arn:minio:replication::removed-dep:photos-dst".to_string(),
+                deployment_id: "removed-dep".to_string(),
+                target_bucket: "photos-dst".to_string(),
+                target_type: BucketTargetType::ReplicationService,
+                ..Default::default()
+            },
+        ],
+    };
+    let (updated, removed) =
+        prune_removed_site_replication_bucket_targets(targets, "photos", &removed_deployment_ids, &removed_rule_arns);
+
+    assert_eq!(removed, 1);
+    assert_eq!(updated.targets.len(), 1);
+    assert_eq!(
+        updated.targets[0].target_bucket, "photos-dst",
+        "the operator target survives the peer removal"
+    );
+}
+
+/// rustfs/backlog#2489: the resync manifest picks the derived rule's
+/// target, never an operator target to the same peer; without a derived
+/// rule it falls back to the same-name shape.
+#[test]
+fn test_site_bucket_resync_target_for_peer_ignores_operator_target() {
+    let peer = PeerInfo {
+        deployment_id: "remote".to_string(),
+        ..peer("remote", "http://remote.example.com:9000")
+    };
+    let targets = BucketTargets {
+        targets: vec![
+            BucketTarget {
+                arn: "arn:minio:replication::7c0c5a1e-operator:photos-dst".to_string(),
+                deployment_id: "remote".to_string(),
+                target_bucket: "photos-dst".to_string(),
+                endpoint: "remote.example.com:9000".to_string(),
+                target_type: BucketTargetType::ReplicationService,
+                ..Default::default()
+            },
+            BucketTarget {
+                arn: "arn:minio:replication::remote:photos".to_string(),
+                deployment_id: "remote".to_string(),
+                target_bucket: "photos".to_string(),
+                endpoint: "remote.example.com:9000".to_string(),
+                target_type: BucketTargetType::ReplicationService,
+                ..Default::default()
+            },
+        ],
+    };
+    let config = PersistedReplicationConfiguration {
+        role: String::new(),
+        rules: vec![
+            build_site_replication_rule("arn:minio:replication::7c0c5a1e-operator:photos-dst", 9, "operator-rule"),
+            build_site_replication_rule("arn:minio:replication::remote:photos", 1, "site-repl-remote"),
+        ],
+    };
+    let picked = site_bucket_resync_target_for_peer("photos", &config, &targets, &peer).expect("site target");
+    assert_eq!(picked.arn, "arn:minio:replication::remote:photos");
+
+    let without_rule = PersistedReplicationConfiguration {
+        role: String::new(),
+        rules: vec![build_site_replication_rule(
+            "arn:minio:replication::7c0c5a1e-operator:photos-dst",
+            9,
+            "operator-rule",
+        )],
+    };
+    let picked = site_bucket_resync_target_for_peer("photos", &without_rule, &targets, &peer).expect("shape fallback");
+    assert_eq!(picked.arn, "arn:minio:replication::remote:photos");
+}
+
+#[test]
+fn test_prune_removed_site_replication_rules_removes_site_rule_and_keeps_operator_priority() {
+    let removed_deployment_ids = HashSet::from(["removed-dep".to_string()]);
+    let kept_rule = build_site_replication_rule("arn:rustfs:replication::kept-dep:photos", 3, "site-repl-kept-dep");
+    let removed_rule = build_site_replication_rule("arn:rustfs:replication::removed-dep:photos", 1, "site-repl-removed-dep");
+    let user_rule = build_site_replication_rule("arn:rustfs:replication::removed-dep:photos", 9, "user-managed-rule");
+    let config = PersistedReplicationConfiguration {
+        role: "arn:rustfs:replication::removed-dep:photos".to_string(),
+        rules: vec![removed_rule, user_rule, kept_rule],
+    };
+
+    let (updated, removed) = prune_removed_site_replication_rules(config, &removed_deployment_ids);
+    let updated = updated.expect("config should keep non-removed rules");
+
+    assert_eq!(removed, 2, "the removed legacy role and derived rule are both persisted changes");
+    assert!(updated.role.is_empty());
+    assert_eq!(updated.rules.len(), 2);
+    assert_eq!(updated.rules[0].id.as_deref(), Some("user-managed-rule"));
+    assert_eq!(updated.rules[0].priority, Some(9), "the operator's priority is policy and stays");
+    assert_eq!(updated.rules[1].id.as_deref(), Some("site-repl-kept-dep"));
+    assert_eq!(updated.rules[1].priority, Some(1), "the derived rule moves to the lowest free slot");
+}
+
+// Issue #1948 review: an owner's `site-repl-user` rule on an operator ARN
+// is outside the derived shape, so neither the prune nor the reconciler
+// treats it as theirs; a leftover in the derived shape still is.
+#[test]
+fn test_derived_shape_excludes_owner_site_repl_user_rule() {
+    let owner_rule = build_site_replication_rule("arn:minio:replication:us-east-1:2f1c-remote:photos", 9, "site-repl-user");
+    assert!(!is_derived_site_replication_rule(&owner_rule));
+    assert!(is_derived_site_replication_rule(&build_site_replication_rule(
+        "arn:rustfs:replication::gone-dep:photos",
+        1,
+        "site-repl-gone-dep"
+    )));
+
+    let config = PersistedReplicationConfiguration {
+        role: String::new(),
+        rules: vec![
+            build_site_replication_rule("arn:rustfs:replication::removed-dep:photos", 1, "site-repl-removed-dep"),
+            owner_rule,
+            build_site_replication_rule("arn:rustfs:replication::kept-dep:photos", 2, "site-repl-kept-dep"),
+        ],
+    };
+    let (updated, removed) = prune_removed_site_replication_rules(config, &HashSet::from(["removed-dep".to_string()]));
+    let updated = updated.expect("rules remain");
+    assert_eq!(removed, 1);
+    let rules: Vec<_> = updated
+        .rules
+        .iter()
+        .map(|rule| (rule.id.as_deref().unwrap(), rule.priority))
+        .collect();
+    assert_eq!(rules, vec![("site-repl-user", Some(9)), ("site-repl-kept-dep", Some(1))]);
+}
+
+#[test]
+fn test_pending_remote_peer_ack_completion_ignores_local_peer() {
+    let local = PeerInfo {
+        deployment_id: "local".to_string(),
+        ..peer("local", "https://local.example.com")
+    };
+    let remote = PeerInfo {
+        deployment_id: "remote".to_string(),
+        ..peer("remote", "https://remote.example.com")
+    };
+    let peers = BTreeMap::from([
+        (local.deployment_id.clone(), local.clone()),
+        (remote.deployment_id.clone(), remote),
+    ]);
+
+    assert!(!pending_all_remote_peers_acked(&peers, &local, &BTreeSet::new()));
+    assert!(pending_all_remote_peers_acked(&peers, &local, &BTreeSet::from(["remote".to_string()])));
+}
+
+#[test]
+fn test_pending_operation_for_state_reports_remove_progress() {
+    let local = PeerInfo {
+        deployment_id: "local".to_string(),
+        ..peer("local", "https://local.example.com")
+    };
+    let remote_a = PeerInfo {
+        deployment_id: "remote-a".to_string(),
+        ..peer("remote-a", "https://remote-a.example.com")
+    };
+    let remote_b = PeerInfo {
+        deployment_id: "remote-b".to_string(),
+        ..peer("remote-b", "https://remote-b.example.com")
+    };
+    let state = SiteReplicationState {
+        pending_remove: Some(PendingRemove {
+            id: "remove-id".to_string(),
+            original_peers: BTreeMap::from([
+                (local.deployment_id.clone(), local.clone()),
+                (remote_a.deployment_id.clone(), remote_a),
+                (remote_b.deployment_id.clone(), remote_b),
+            ]),
+            acked_deployment_ids: BTreeSet::from(["remote-a".to_string()]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let operation = pending_operation_for_state(&state, &local).expect("pending remove operation");
+
+    assert_eq!(operation.operation, "remove");
+    assert_eq!(operation.id, "remove-id");
+    assert_eq!(operation.acked_peers, vec!["remote-a".to_string()]);
+    assert_eq!(operation.pending_peers, vec!["remote-b".to_string()]);
+}
+
+#[test]
+fn test_pending_operation_for_state_reports_endpoint_refresh_progress() {
+    let local = PeerInfo {
+        deployment_id: "local".to_string(),
+        ..peer("local", "https://local.example.com")
+    };
+    let remote_a = PeerInfo {
+        deployment_id: "remote-a".to_string(),
+        ..peer("remote-a", "https://remote-a.example.com")
+    };
+    let remote_b = PeerInfo {
+        deployment_id: "remote-b".to_string(),
+        ..peer("remote-b", "https://remote-b.example.com")
+    };
+    let state = SiteReplicationState {
+        peers: BTreeMap::from([
+            (local.deployment_id.clone(), local.clone()),
+            (remote_a.deployment_id.clone(), remote_a.clone()),
+            (remote_b.deployment_id.clone(), remote_b.clone()),
+        ]),
+        pending_endpoint_refresh: Some(PendingEndpointRefresh {
+            id: "refresh-id".to_string(),
+            peer: PeerInfo {
+                endpoint: "https://remote-a-new.example.com".to_string(),
+                ..remote_a.clone()
+            },
+            remote_peers: BTreeMap::from([
+                (remote_a.deployment_id.clone(), remote_a),
+                (remote_b.deployment_id.clone(), remote_b),
+                (local.deployment_id.clone(), local.clone()),
+            ]),
+            acked_deployment_ids: BTreeSet::from(["remote-b".to_string()]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let operation = pending_operation_for_state(&state, &local).expect("pending endpoint refresh operation");
+
+    assert_eq!(operation.operation, "endpoint-refresh");
+    assert_eq!(operation.id, "refresh-id");
+    assert_eq!(operation.acked_peers, vec!["remote-b".to_string()]);
+    assert_eq!(operation.pending_peers, vec!["remote-a".to_string()]);
+}
+
+#[test]
+fn test_status_peer_error_summarizes_details() {
+    let remote = PeerInfo {
+        deployment_id: "remote".to_string(),
+        ..peer("remote", "https://remote.example.com")
+    };
+    let detail = format!("HEAD{}TAIL", "x".repeat(SITE_REPLICATION_PEER_ERROR_DETAIL_LIMIT + 32));
+
+    let error = status_peer_error(&remote, detail);
+
+    assert_eq!(error.name, "remote");
+    assert_eq!(error.endpoint, "https://remote.example.com");
+    assert!(error.error.contains("(truncated)"));
+    assert!(error.error.starts_with("HEAD"));
+    assert!(error.error.ends_with("TAIL"));
+    assert!(error.error.chars().count() <= SITE_REPLICATION_PEER_ERROR_DETAIL_LIMIT);
+}
+
+#[test]
+fn test_site_replication_peer_wire_path_matches_minio_routes() {
+    assert_eq!(
+        site_replication_peer_wire_path(SITE_REPLICATION_PEER_JOIN_PATH),
+        "/minio/admin/v3/site-replication/peer/join"
+    );
+    assert_eq!(
+        site_replication_peer_wire_path("/rustfs/admin/v3/site-replication/peer/bucket-meta"),
+        "/minio/admin/v3/site-replication/peer/bucket-meta"
+    );
+    assert_eq!(
+        site_replication_peer_wire_path("/rustfs/admin/v3/site-replication/peer/bucket-ops?bucket=photos"),
+        "/minio/admin/v3/site-replication/peer/bucket-ops?bucket=photos"
+    );
+}
+
+#[test]
+fn test_parse_peer_join_response_tolerates_empty_minio_success_body() {
+    let fallback = PeerInfo {
+        deployment_id: "remote-deployment".to_string(),
+        ..peer("remote", "https://remote.example.com")
+    };
+
+    for body in [&b""[..], b" \r\n\t "] {
+        let response = parse_peer_join_response(body, fallback.clone()).expect("empty join body is a MinIO success");
+        assert_eq!(response.peer.deployment_id, "remote-deployment");
+        assert_eq!(response.peer.endpoint, "https://remote.example.com");
+        assert!(response.initial_sync_error_message.is_empty());
+        assert!(!response.initial_sync_deferred);
+        assert_eq!(
+            response.applied, None,
+            "a MinIO empty-body success reports nothing; it must not read as a no-op join"
+        );
+    }
+
+    let json = serde_json::to_vec(&SRPeerJoinResponse {
+        peer: peer("actual", "https://actual.example.com"),
+        initial_sync_error_message: "sync failed".to_string(),
+        initial_sync_deferred: false,
+        applied: Some(true),
+    })
+    .expect("serialize join response");
+    let response = parse_peer_join_response(&json, fallback.clone()).expect("parse join response body");
+    assert_eq!(response.peer.endpoint, "https://actual.example.com");
+    assert_eq!(response.initial_sync_error_message, "sync failed");
+    assert_eq!(response.applied, Some(true));
+
+    assert!(parse_peer_join_response(b"not-json", fallback).is_err());
+}
+
+#[test]
+fn test_stale_update_detects_older_incoming_timestamp() {
+    let local = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(20);
+    let stale = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(10);
+    let fresh = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(30);
+
+    assert!(is_stale_update(local, Some(stale)));
+    assert!(!is_stale_update(local, Some(local)));
+    assert!(!is_stale_update(local, Some(fresh)));
+    assert!(!is_stale_update(local, None));
+}
+
+/// Minimal model of one replicated IAM record (a policy document body, a
+/// user/group mapping, or a group's member set) as the apply paths treat
+/// it: `None` is "absent", `Some((content, stamp))` is the local record
+/// with the timestamp of the change that last wrote it. Applying an item
+/// goes through `judge_iam_item_staleness` exactly like the three apply
+/// functions do; a delete (`incoming == None`) on an absent record is the
+/// idempotent no-op of backlog#2071.
+fn apply_iam_item_to_model(
+    record: &mut Option<(&'static str, OffsetDateTime)>,
+    incoming: Option<&'static str>,
+    incoming_updated_at: Option<OffsetDateTime>,
+) -> IamItemVerdict {
+    let verdict = judge_iam_item_staleness(record.map(|(_, stamp)| stamp), incoming_updated_at);
+    if verdict == IamItemVerdict::Apply {
+        *record = incoming.map(|content| (content, incoming_updated_at.unwrap_or(OffsetDateTime::UNIX_EPOCH)));
+    }
+    verdict
+}
+
+fn at(seconds: i64) -> OffsetDateTime {
+    OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(seconds)
+}
+
+/// backlog#2291: a revoke (narrowed policy body, detached mapping, member
+/// removed from the group) followed by the delayed delivery of the older
+/// grant must leave the revoke in place.
+#[test]
+fn test_iam_item_stale_grant_after_revoke_is_not_applied() {
+    let mut record = None;
+    assert_eq!(apply_iam_item_to_model(&mut record, Some("grant"), Some(at(10))), IamItemVerdict::Apply);
+    assert_eq!(apply_iam_item_to_model(&mut record, Some("revoke"), Some(at(20))), IamItemVerdict::Apply);
+
+    // The older grant is redelivered (retry drain, slow peer) after the revoke.
+    assert_eq!(
+        apply_iam_item_to_model(&mut record, Some("grant"), Some(at(10))),
+        IamItemVerdict::SkipStale,
+        "a grant older than the local revoke must be acknowledged without being applied"
+    );
+    assert_eq!(record, Some(("revoke", at(20))), "the revoke must survive the stale grant");
+}
+
+/// backlog#2291: the mirror image — a grant followed by the delayed delivery
+/// of an older revoke (older body, older detach, older member removal, or
+/// an older delete) must leave the grant in place.
+#[test]
+fn test_iam_item_stale_revoke_after_grant_is_not_applied() {
+    let mut record = None;
+    assert_eq!(apply_iam_item_to_model(&mut record, Some("revoke"), Some(at(10))), IamItemVerdict::Apply);
+    assert_eq!(apply_iam_item_to_model(&mut record, Some("grant"), Some(at(20))), IamItemVerdict::Apply);
+
+    assert_eq!(
+        apply_iam_item_to_model(&mut record, Some("revoke"), Some(at(10))),
+        IamItemVerdict::SkipStale,
+        "a revoke older than the local grant must not be applied"
+    );
+    assert_eq!(
+        apply_iam_item_to_model(&mut record, None, Some(at(15))),
+        IamItemVerdict::SkipStale,
+        "a delete older than the local record must not remove it"
+    );
+    assert_eq!(record, Some(("grant", at(20))));
+}
+
+/// backlog#2291: an item at least as new as the local record is applied,
+/// including a newer delete; equal timestamps are not stale (same rule as
+/// `iam-user`).
+#[test]
+fn test_iam_item_newer_than_local_record_is_applied() {
+    let mut record = Some(("grant", at(20)));
+    assert_eq!(apply_iam_item_to_model(&mut record, Some("revoke"), Some(at(20))), IamItemVerdict::Apply);
+    assert_eq!(record, Some(("revoke", at(20))));
+
+    assert_eq!(apply_iam_item_to_model(&mut record, Some("grant"), Some(at(30))), IamItemVerdict::Apply);
+    assert_eq!(record, Some(("grant", at(30))));
+
+    assert_eq!(apply_iam_item_to_model(&mut record, None, Some(at(40))), IamItemVerdict::Apply);
+    assert_eq!(record, None, "a newer delete removes the record");
+}
+
+/// backlog#2291: peers that predate item timestamps keep today's
+/// last-writer-wins behaviour — an item without `updatedAt` is applied even
+/// over a newer local record.
+#[test]
+fn test_iam_item_without_source_timestamp_is_applied() {
+    let mut record = Some(("grant", at(20)));
+    assert_eq!(apply_iam_item_to_model(&mut record, Some("revoke"), None), IamItemVerdict::Apply);
+    assert_eq!(record.map(|(content, _)| content), Some("revoke"));
+
+    assert_eq!(judge_iam_item_staleness(Some(at(20)), None), IamItemVerdict::Apply);
+    assert_eq!(judge_iam_item_staleness(None, None), IamItemVerdict::Apply);
+}
+
+/// backlog#2291: nothing is stale relative to an absent record. A create
+/// with any timestamp is applied, and a delete falls through to the
+/// idempotent no-op paths (backlog#2071) instead of being judged.
+#[test]
+fn test_iam_item_targeting_absent_record_is_applied() {
+    assert_eq!(judge_iam_item_staleness(None, Some(at(1))), IamItemVerdict::Apply);
+
+    let mut record = None;
+    assert_eq!(apply_iam_item_to_model(&mut record, None, Some(at(1))), IamItemVerdict::Apply);
+    assert_eq!(record, None);
+    assert_eq!(apply_iam_item_to_model(&mut record, Some("grant"), Some(at(1))), IamItemVerdict::Apply);
+    assert_eq!(record, Some(("grant", at(1))));
+
+    // A record that predates timestamps is reported as UNIX_EPOCH by the
+    // apply paths and therefore never rejects an item.
+    assert_eq!(
+        judge_iam_item_staleness(Some(OffsetDateTime::UNIX_EPOCH), Some(at(1))),
+        IamItemVerdict::Apply
+    );
+}
+
+/// The apply paths once the record is gone: the local timestamp the gate
+/// sees is the deletion mark (or `None` when no deletion was recorded),
+/// and a committed deletion records its source timestamp as the mark —
+/// the same sequence `apply_iam_item` runs.
+fn apply_iam_item_to_deleted_record_model(
+    marks: &mut SiteReplicationState,
+    entity: &str,
+    incoming_is_delete: bool,
+    incoming_updated_at: Option<OffsetDateTime>,
+) -> IamItemVerdict {
+    let entities = vec![entity.to_string()];
+    let verdict = judge_iam_item_staleness(iam_deletion_mark(marks, &entities), incoming_updated_at);
+    if verdict == IamItemVerdict::Apply
+        && incoming_is_delete
+        && let Some(deleted_at) = incoming_updated_at
+    {
+        // Pruning is judged from the deletion's own clock in the model.
+        record_iam_deletion_marks_at(marks, &entities, deleted_at, deleted_at);
+    }
+    verdict
+}
+
+/// backlog#2291 (real-VM case R6.3a of backlog#2080): a detach deletes the
+/// mapping outright, so the older grant that arrives afterwards finds no
+/// record — the deletion mark must stand in for it and reject the grant.
+/// The same holds for a deleted policy document, user or group.
+#[test]
+fn test_iam_item_stale_grant_after_record_deletion_is_not_applied() {
+    let mut marks = SiteReplicationState::default();
+    let entity = "policy-mapping:alice:0:false";
+
+    // The revoke (detach) is applied first: the record is gone, the mark stays.
+    assert_eq!(
+        apply_iam_item_to_deleted_record_model(&mut marks, entity, true, Some(at(20))),
+        IamItemVerdict::Apply
+    );
+    assert_eq!(marks.iam_deletion_marks.get(entity), Some(&at(20)));
+
+    // The older grant is delivered after the revoke.
+    assert_eq!(
+        apply_iam_item_to_deleted_record_model(&mut marks, entity, false, Some(at(10))),
+        IamItemVerdict::SkipStale,
+        "a grant older than the recorded deletion must not re-create the record"
+    );
+    // A replayed copy of the same revoke stays a no-op and keeps the mark.
+    assert_eq!(
+        apply_iam_item_to_deleted_record_model(&mut marks, entity, true, Some(at(20))),
+        IamItemVerdict::Apply
+    );
+    assert_eq!(marks.iam_deletion_marks.get(entity), Some(&at(20)));
+    // An older replayed revoke is stale against the newer one.
+    assert_eq!(
+        apply_iam_item_to_deleted_record_model(&mut marks, entity, true, Some(at(5))),
+        IamItemVerdict::SkipStale
+    );
+    assert_eq!(
+        marks.iam_deletion_marks.get(entity),
+        Some(&at(20)),
+        "an older deletion never lowers the mark"
+    );
+}
+
+/// backlog#2291: a mark only fences items older than the deletion. A grant
+/// newer than (or as new as) the recorded deletion re-creates the record,
+/// an unmarked entity and an item without a source timestamp keep today's
+/// behaviour.
+#[test]
+fn test_iam_item_newer_than_deletion_mark_is_applied() {
+    let mut marks = SiteReplicationState::default();
+    let entity = "policy:readonly";
+    assert_eq!(
+        apply_iam_item_to_deleted_record_model(&mut marks, entity, true, Some(at(20))),
+        IamItemVerdict::Apply
+    );
+
+    assert_eq!(
+        apply_iam_item_to_deleted_record_model(&mut marks, entity, false, Some(at(20))),
+        IamItemVerdict::Apply,
+        "a grant as new as the deletion is not stale"
+    );
+    assert_eq!(
+        apply_iam_item_to_deleted_record_model(&mut marks, entity, false, Some(at(30))),
+        IamItemVerdict::Apply
+    );
+    assert_eq!(
+        apply_iam_item_to_deleted_record_model(&mut marks, entity, false, None),
+        IamItemVerdict::Apply,
+        "an item from a peer without timestamps keeps last-writer-wins"
+    );
+    assert_eq!(
+        apply_iam_item_to_deleted_record_model(&mut marks, "policy:other", false, Some(at(1))),
+        IamItemVerdict::Apply,
+        "no mark, no record: nothing to be stale against"
+    );
+    assert_eq!(
+        judge_iam_item_staleness(iam_deletion_mark(&marks, &[]), Some(at(1))),
+        IamItemVerdict::Apply
+    );
+}
+
+/// backlog#2291: a group's removal marks are per member (plus the group
+/// itself for a group delete), so with the group gone a stale add is
+/// judged against the newest mark among the group and the members it
+/// would add.
+#[test]
+fn test_iam_group_item_after_deletion_is_judged_against_member_marks() {
+    let mut marks = SiteReplicationState::default();
+    let bob = iam_group_member_deletion_mark_entity("devs", "bob");
+    let group = iam_group_deletion_mark_entity("devs");
+    record_iam_deletion_marks_at(&mut marks, std::slice::from_ref(&bob), at(20), at(20));
+    record_iam_deletion_marks_at(&mut marks, std::slice::from_ref(&group), at(30), at(30));
+
+    // The gate for an add of `bob` to the (deleted) group.
+    let add_bob = [group.clone(), bob.clone()];
+    assert_eq!(iam_deletion_mark(&marks, &add_bob), Some(at(30)));
+    assert_eq!(
+        judge_iam_item_staleness(iam_deletion_mark(&marks, &add_bob), Some(at(25))),
+        IamItemVerdict::SkipStale
+    );
+    assert_eq!(
+        judge_iam_item_staleness(iam_deletion_mark(&marks, &add_bob), Some(at(30))),
+        IamItemVerdict::Apply
+    );
+
+    // An add of `carol` to a group that was only ever partially emptied
+    // (no group delete) is judged against carol's own mark only.
+    marks.iam_deletion_marks.remove(&group);
+    let add_carol = [group.clone(), iam_group_member_deletion_mark_entity("devs", "carol")];
+    assert_eq!(iam_deletion_mark(&marks, &add_carol), None);
+    assert_eq!(
+        judge_iam_item_staleness(iam_deletion_mark(&marks, &add_carol), Some(at(1))),
+        IamItemVerdict::Apply
+    );
+    let add_bob = [group, bob];
+    assert_eq!(
+        judge_iam_item_staleness(iam_deletion_mark(&marks, &add_bob), Some(at(10))),
+        IamItemVerdict::SkipStale
+    );
+}
+
+/// Cheap wiring guard for backlog#2291: every one of the `policy`,
+/// `policy-mapping`, `group-info`, `iam-user` and `service-account` apply
+/// paths must judge the item against the local record (falling back to
+/// the deletion marks of the transaction's state when the record is
+/// absent) before it writes or deletes anything, must stamp every write
+/// with the item's source time, and `apply_iam_item` must run verdict,
+/// write and mark commit inside one state transaction. The ordering rule
+/// itself is covered by the `test_iam_item_*` model tests above and the
+/// `apply_iam_item_*` receiver tests; this only pins that no path bypasses
+/// it again.
+#[test]
+fn test_iam_policy_mapping_and_group_items_gate_on_incoming_updated_at() {
+    let source = include_str!("site_replication.rs");
+    let locally_stamped_writes = [
+        ".set_policy(",
+        ".policy_db_set(",
+        ".add_users_to_group(",
+        ".remove_users_from_group(",
+        ".set_group_status(",
+        ".create_user(",
+        ".set_user_status(",
+        ".new_service_account(",
+        ".update_service_account(",
+    ];
+    for (start, end, judged_by_shared_verdict) in [
+        ("async fn apply_iam_policy_item(", "async fn apply_iam_policy_mapping_item(", true),
+        ("async fn apply_iam_policy_mapping_item(", "async fn apply_iam_group_info_item(", true),
+        ("async fn apply_iam_group_info_item(", "async fn apply_iam_sts_account_item(", true),
+        ("async fn apply_iam_user_item(", "async fn apply_iam_service_account_item(", true),
+        ("async fn apply_iam_service_account_item(", "fn claims_unix_timestamp(", false),
+    ] {
+        let body = source
+            .split(start)
+            .nth(1)
+            .and_then(|rest| rest.split(end).next())
+            .expect(start);
+        if judged_by_shared_verdict {
+            assert!(
+                body.contains("judge_iam_item_staleness(local_updated_at, incoming_updated_at)"),
+                "{start} must judge the item against the local record before applying it"
+            );
+        } else {
+            assert!(
+                body.contains("is_stale_update(local_updated_at, incoming_updated_at)"),
+                "{start} must judge the item against the local record before applying it"
+            );
+        }
+        assert!(
+            body.contains("iam_deletion_mark("),
+            "{start} must fall back to the deletion marks of the transaction's state when the record is absent"
+        );
+        assert!(
+            body.contains("replicated_write_stamp(incoming_updated_at)"),
+            "{start} must stamp its writes with the item's source time"
+        );
+        for write in locally_stamped_writes {
+            assert!(
+                !body.contains(write),
+                "{start} must not stamp a replicated write with the local clock ({write})"
+            );
+        }
+    }
+    let dispatch = source
+        .split("async fn apply_iam_item(")
+        .nth(1)
+        .and_then(|rest| rest.split("fn replicated_write_stamp(").next())
+        .expect("apply_iam_item");
+    assert!(
+        dispatch.contains("with_site_replication_state_transaction(move |mut state| async move {"),
+        "apply_iam_item must run verdict, write and mark commit in one state transaction"
+    );
+    assert!(
+        dispatch.contains("record_iam_deletion_marks(&mut state, &deletion_mark_entities, deleted_at)"),
+        "apply_iam_item must record the mark of a deletion it committed in the same transaction"
+    );
+    assert!(
+        !dispatch.contains("commit_iam_deletion_marks("),
+        "the mark must not be committed in a second transaction"
+    );
+    // backlog#2289: a replicated service account is created with its
+    // status; a second status write could fail and leave it enabled.
+    let create_branch = source
+        .split("Err(err) if is_err_no_such_service_account(&err) => {")
+        .nth(1)
+        .and_then(|rest| rest.split("Err(err) => return Err(ApiError::from(err).into()),").next())
+        .expect("service account create branch");
+    assert!(
+        create_branch.contains("status: (!create.status.is_empty()).then_some(create.status),"),
+        "the service account must be created with the source status"
+    );
+    assert!(
+        !create_branch.contains("update_service_account"),
+        "the created service account's status must not depend on a second write"
+    );
+}
+
+#[test]
+fn test_apply_state_edit_req_only_updates_ilm_expiry_flags() {
+    let mut state = SiteReplicationState::default();
+    let mut remote = peer("remote", "https://remote.example.com");
+    remote.deployment_id = "remote".to_string();
+    remote.object_naming_mode = "uuid".to_string();
+    state.peers.insert(remote.deployment_id.clone(), remote);
+    state.updated_at = Some(OffsetDateTime::UNIX_EPOCH);
+
+    let edited = apply_state_edit_req(
+        state,
+        SRStateEditReq {
+            peers: BTreeMap::from([(
+                "remote".to_string(),
+                PeerInfo {
+                    deployment_id: "remote".to_string(),
+                    replicate_ilm_expiry: true,
+                    object_naming_mode: "should-not-overwrite".to_string(),
+                    ..peer("remote", "https://remote.example.com")
+                },
+            )]),
+            updated_at: Some(OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(10)),
+        },
+    );
+
+    assert!(edited.peers["remote"].replicate_ilm_expiry);
+    assert_eq!(edited.peers["remote"].object_naming_mode, "uuid");
+}
+
+#[test]
+fn test_apply_state_edit_req_ignores_stale_updates() {
+    let mut state = SiteReplicationState::default();
+    let mut remote = peer("remote", "https://remote.example.com");
+    remote.deployment_id = "remote".to_string();
+    state.peers.insert(remote.deployment_id.clone(), remote);
+    state.updated_at = Some(OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(20));
+
+    let edited = apply_state_edit_req(
+        state.clone(),
+        SRStateEditReq {
+            peers: BTreeMap::from([(
+                "remote".to_string(),
+                PeerInfo {
+                    deployment_id: "remote".to_string(),
+                    replicate_ilm_expiry: true,
+                    ..peer("remote", "https://remote.example.com")
+                },
+            )]),
+            updated_at: Some(OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(10)),
+        },
+    );
+
+    assert_eq!(edited.updated_at, state.updated_at);
+    assert!(!edited.peers["remote"].replicate_ilm_expiry);
+}
+
+#[test]
+fn test_apply_state_edit_req_ignores_missing_updated_at() {
+    let mut state = SiteReplicationState::default();
+    let mut remote = peer("remote", "https://remote.example.com");
+    remote.deployment_id = "remote".to_string();
+    state.peers.insert(remote.deployment_id.clone(), remote);
+    state.updated_at = Some(OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(20));
+
+    let edited = apply_state_edit_req(
+        state.clone(),
+        SRStateEditReq {
+            peers: BTreeMap::from([(
+                "remote".to_string(),
+                PeerInfo {
+                    deployment_id: "remote".to_string(),
+                    replicate_ilm_expiry: true,
+                    ..peer("remote", "https://remote.example.com")
+                },
+            )]),
+            updated_at: None,
+        },
+    );
+
+    assert_eq!(edited.updated_at, state.updated_at);
+    assert!(!edited.peers["remote"].replicate_ilm_expiry);
+}
+
+#[test]
+fn test_filter_sr_info_keeps_only_requested_entity() {
+    let mut info = SRInfo::default();
+    info.buckets.insert("photos".to_string(), SRBucketInfo::default());
+    info.buckets.insert("logs".to_string(), SRBucketInfo::default());
+    info.policies.insert("readonly".to_string(), SRIAMPolicy::default());
+
+    let filtered = filter_sr_info(
+        info,
+        &SRStatusOptions {
+            entity: SREntityType::Bucket,
+            entity_value: "photos".to_string(),
+            ..Default::default()
+        },
+    );
+
+    assert!(filtered.buckets.contains_key("photos"));
+    assert!(!filtered.buckets.contains_key("logs"));
+    assert!(filtered.policies.is_empty());
+}
+
+#[test]
+fn test_ldap_settings_from_kvs_reads_minio_style_keys() {
+    let kvs = ldap_settings_kvs();
+
+    let (ldap, ldap_configs) = ldap_settings_from_kvs(&kvs);
+
+    assert!(ldap.is_ldap_enabled);
+    assert_eq!(ldap.ldap_user_dn_search_base, "ou=people,dc=example,dc=com");
+    assert_eq!(ldap.ldap_user_dn_search_filter, "(uid=%s)");
+    assert_eq!(ldap.ldap_group_search_base, "ou=groups,dc=example,dc=com");
+    assert_eq!(ldap.ldap_group_search_filter, "(&(objectclass=groupOfNames)(member=%s))");
+    assert!(ldap_configs.enabled);
+    assert!(ldap_configs.configs.contains_key("default"));
+}
+
+#[test]
+fn test_site_repl_netperf_reports_unsupported_without_measurements() {
+    let result = unsupported_site_netperf_result("https://peer.example.com".to_string());
+
+    assert_eq!(result.endpoint, "https://peer.example.com");
+    assert_eq!(result.tx, 0);
+    assert_eq!(result.rx, 0);
+    assert_eq!(result.total_conn, 0);
+    assert!(result.error.contains("unsupported"));
+}
+
+#[test]
+fn test_gob_site_netperf_node_result_matches_go_encoding() {
+    let data = encode_go_gob_site_netperf_node_result(&SiteNetPerfNodeResult {
+        endpoint: "https://peer.example.com".to_string(),
+        tx: 123,
+        tx_total_duration_ns: 456,
+        rx: 789,
+        rx_total_duration_ns: 321,
+        total_conn: 3,
+        error: String::new(),
+    });
+
+    let expected: &[u8] = &[
+        0x7d, 0x7f, 0x03, 0x01, 0x01, 0x15, 0x53, 0x69, 0x74, 0x65, 0x4e, 0x65, 0x74, 0x50, 0x65, 0x72, 0x66, 0x4e, 0x6f, 0x64,
+        0x65, 0x52, 0x65, 0x73, 0x75, 0x6c, 0x74, 0x01, 0xff, 0x80, 0x00, 0x01, 0x07, 0x01, 0x08, 0x45, 0x6e, 0x64, 0x70, 0x6f,
+        0x69, 0x6e, 0x74, 0x01, 0x0c, 0x00, 0x01, 0x02, 0x54, 0x58, 0x01, 0x06, 0x00, 0x01, 0x0f, 0x54, 0x58, 0x54, 0x6f, 0x74,
+        0x61, 0x6c, 0x44, 0x75, 0x72, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x01, 0x04, 0x00, 0x01, 0x02, 0x52, 0x58, 0x01, 0x06, 0x00,
+        0x01, 0x0f, 0x52, 0x58, 0x54, 0x6f, 0x74, 0x61, 0x6c, 0x44, 0x75, 0x72, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x01, 0x04, 0x00,
+        0x01, 0x09, 0x54, 0x6f, 0x74, 0x61, 0x6c, 0x43, 0x6f, 0x6e, 0x6e, 0x01, 0x06, 0x00, 0x01, 0x05, 0x45, 0x72, 0x72, 0x6f,
+        0x72, 0x01, 0x0c, 0x00, 0x00, 0x00, 0x2d, 0xff, 0x80, 0x01, 0x18, 0x68, 0x74, 0x74, 0x70, 0x73, 0x3a, 0x2f, 0x2f, 0x70,
+        0x65, 0x65, 0x72, 0x2e, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x2e, 0x63, 0x6f, 0x6d, 0x01, 0x7b, 0x01, 0xfe, 0x03,
+        0x90, 0x01, 0xfe, 0x03, 0x15, 0x01, 0xfe, 0x02, 0x82, 0x01, 0x03, 0x00,
+    ];
+
+    assert_eq!(data, expected);
+}
+
+#[test]
+fn test_gob_site_netperf_unsupported_error_matches_go_encoding() {
+    let data = encode_go_gob_site_netperf_node_result(&unsupported_site_netperf_result("https://peer.example.com".to_string()));
+
+    // Generated independently with Go's encoding/gob Encoder from the
+    // MinIO-compatible SiteNetPerfNodeResult shape. This specifically
+    // covers the field delta from Endpoint to Error when all counters are zero.
+    let expected: &[u8] = &[
+        0x7d, 0x7f, 0x03, 0x01, 0x01, 0x15, 0x53, 0x69, 0x74, 0x65, 0x4e, 0x65, 0x74, 0x50, 0x65, 0x72, 0x66, 0x4e, 0x6f, 0x64,
+        0x65, 0x52, 0x65, 0x73, 0x75, 0x6c, 0x74, 0x01, 0xff, 0x80, 0x00, 0x01, 0x07, 0x01, 0x08, 0x45, 0x6e, 0x64, 0x70, 0x6f,
+        0x69, 0x6e, 0x74, 0x01, 0x0c, 0x00, 0x01, 0x02, 0x54, 0x58, 0x01, 0x06, 0x00, 0x01, 0x0f, 0x54, 0x58, 0x54, 0x6f, 0x74,
+        0x61, 0x6c, 0x44, 0x75, 0x72, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x01, 0x04, 0x00, 0x01, 0x02, 0x52, 0x58, 0x01, 0x06, 0x00,
+        0x01, 0x0f, 0x52, 0x58, 0x54, 0x6f, 0x74, 0x61, 0x6c, 0x44, 0x75, 0x72, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x01, 0x04, 0x00,
+        0x01, 0x09, 0x54, 0x6f, 0x74, 0x61, 0x6c, 0x43, 0x6f, 0x6e, 0x6e, 0x01, 0x06, 0x00, 0x01, 0x05, 0x45, 0x72, 0x72, 0x6f,
+        0x72, 0x01, 0x0c, 0x00, 0x00, 0x00, 0x73, 0xff, 0x80, 0x01, 0x18, 0x68, 0x74, 0x74, 0x70, 0x73, 0x3a, 0x2f, 0x2f, 0x70,
+        0x65, 0x65, 0x72, 0x2e, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x2e, 0x63, 0x6f, 0x6d, 0x06, 0x54, 0x73, 0x69, 0x74,
+        0x65, 0x2d, 0x72, 0x65, 0x70, 0x6c, 0x69, 0x63, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x20, 0x6e, 0x65, 0x74, 0x70, 0x65, 0x72,
+        0x66, 0x20, 0x69, 0x73, 0x20, 0x75, 0x6e, 0x73, 0x75, 0x70, 0x70, 0x6f, 0x72, 0x74, 0x65, 0x64, 0x20, 0x62, 0x65, 0x63,
+        0x61, 0x75, 0x73, 0x65, 0x20, 0x52, 0x75, 0x73, 0x74, 0x46, 0x53, 0x20, 0x64, 0x6f, 0x65, 0x73, 0x20, 0x6e, 0x6f, 0x74,
+        0x20, 0x70, 0x65, 0x72, 0x66, 0x6f, 0x72, 0x6d, 0x20, 0x70, 0x65, 0x65, 0x72, 0x20, 0x74, 0x72, 0x61, 0x66, 0x66, 0x69,
+        0x63, 0x00,
+    ];
+
+    assert_eq!(data, expected);
+}
+
+#[test]
+fn test_group_info_with_empty_members_still_requires_group_upsert() {
+    let update = rustfs_madmin::GroupAddRemove {
+        group: "empty-group".to_string(),
+        members: vec![],
+        status: GroupStatus::Enabled,
+        is_remove: false,
+    };
+
+    assert!(group_info_requires_upsert(&update));
+}
+
+// Fix 3: replication_cfg_mismatch must not be set for deployments that simply have no
+// replication config. Setting it globally caused mc to count N mismatch entries for a
+// single bucket (one per deployment), while max_buckets=1, producing -1/N in sync.
+#[test]
+fn test_replication_cfg_mismatch_only_set_for_deployments_with_config() {
+    use rustfs_madmin::{SRBucketInfo, SRInfo};
+
+    let repl_xml = {
+        let config = PersistedReplicationConfiguration {
+            role: String::new(),
+            rules: vec![build_site_replication_rule(
+                "arn:rustfs:replication::site-b:photos",
+                1,
+                "site-repl-site-b",
+            )],
+        };
+        String::from_utf8(serialize(&config).unwrap()).unwrap()
+    };
+
+    let mut site_a_info = SRInfo::default();
+    site_a_info.buckets.insert(
+        "photos".to_string(),
+        SRBucketInfo {
+            bucket: "photos".to_string(),
+            replication_config: Some(repl_xml),
+            ..Default::default()
+        },
+    );
+
+    // Site B has the bucket but NO replication config yet (partial setup)
+    let mut site_b_info = SRInfo::default();
+    site_b_info.buckets.insert(
+        "photos".to_string(),
+        SRBucketInfo {
+            bucket: "photos".to_string(),
+            replication_config: None,
+            ..Default::default()
+        },
+    );
+
+    let site_infos: BTreeMap<String, SRInfo> = [("dep-a".to_string(), site_a_info), ("dep-b".to_string(), site_b_info)]
+        .into_iter()
+        .collect();
+
+    let mut status = SRStatusInfo {
+        sites: site_infos
+            .keys()
+            .map(|k| {
+                (
+                    k.clone(),
+                    PeerInfo {
+                        deployment_id: k.clone(),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect(),
+        ..Default::default()
+    };
+    for k in site_infos.keys() {
+        status.stats_summary.insert(
+            k.clone(),
+            SRSiteSummary {
+                api_version: Some(SITE_REPL_API_VERSION.to_string()),
+                ..Default::default()
+            },
+        );
+    }
+
+    let opts = SRStatusOptions {
+        buckets: true,
+        ..Default::default()
+    };
+    merge_bucket_status_info(&mut status, &site_infos, &opts);
+
+    let bucket_stats = status.bucket_stats.get("photos").expect("photos bucket stats");
+    let dep_a = bucket_stats.get("dep-a").expect("dep-a stats");
+    let dep_b = bucket_stats.get("dep-b").expect("dep-b stats");
+
+    // dep-a has a config but it doesn't cover all peers → mismatch
+    assert!(dep_a.replication_cfg_mismatch, "dep-a has config but it is incomplete");
+    // dep-b has NO config → must NOT be flagged as mismatch (only has_replication_cfg=false)
+    assert!(
+        !dep_b.replication_cfg_mismatch,
+        "dep-b has no config, mismatch must not be set to avoid -1 in mc output"
+    );
+    assert!(!dep_b.has_replication_cfg, "dep-b should show has_replication_cfg=false");
+}
+
+// Fix 4: status operation must return a well-formed SRResyncOpStatus (not an empty body)
+#[test]
+fn test_resync_status_returns_not_found_when_no_resync_in_progress() {
+    let state = SiteReplicationState::default();
+    let status = state
+        .resync_status
+        .get("nonexistent-peer")
+        .cloned()
+        .unwrap_or_else(|| SRResyncOpStatus {
+            op_type: SITE_REPL_RESYNC_STATUS.to_string(),
+            status: "not-found".to_string(),
+            ..Default::default()
+        });
+    assert_eq!(status.status, "not-found");
+    assert_eq!(status.op_type, SITE_REPL_RESYNC_STATUS);
+}
+
+#[test]
+fn test_resync_status_returns_existing_status_for_known_peer() {
+    let mut state = SiteReplicationState::default();
+    state.resync_status.insert(
+        "peer-dep".to_string(),
+        SRResyncOpStatus {
+            op_type: SITE_REPL_RESYNC_START.to_string(),
+            resync_id: "abc-123".to_string(),
+            status: "success".to_string(),
+            ..Default::default()
+        },
+    );
+    let status = state
+        .resync_status
+        .get("peer-dep")
+        .cloned()
+        .unwrap_or_else(|| SRResyncOpStatus {
+            op_type: SITE_REPL_RESYNC_STATUS.to_string(),
+            status: "not-found".to_string(),
+            ..Default::default()
+        });
+    assert_eq!(status.op_type, SITE_REPL_RESYNC_START);
+    assert_eq!(status.resync_id, "abc-123");
+}
+
+// Fix 2: sync_state must derive from real health signals, not always Unknown
+#[test]
+fn test_derive_sync_state_from_replication_completeness() {
+    // A peer that is reachable and has complete replication rules for all other peers
+    // should be Enable; one that is reachable but has an incomplete config should be Disable.
+    let site_config_xml = |peer: &str| {
+        let config = PersistedReplicationConfiguration {
+            role: String::new(),
+            rules: vec![build_site_replication_rule(
+                &format!("arn:rustfs:replication::{peer}:bucket"),
+                1,
+                &format!("site-repl-{peer}"),
+            )],
+        };
+        String::from_utf8(serialize(&config).unwrap()).unwrap()
+    };
+    let dep_a_xml = site_config_xml("dep-b");
+    let dep_b_xml = site_config_xml("dep-a");
+
+    // Peer that has complete config for 2-site setup
+    assert!(site_replication_rule_complete(
+        &build_site_replication_rule("arn:rustfs:replication::dep-b:bucket", 1, "site-repl-dep-b"),
+        "dep-a"
+    ));
+    assert_eq!(
+        site_replication_config_mismatch(vec![("dep-a", Some(&dep_a_xml)), ("dep-b", Some(&dep_b_xml))].into_iter(), 2),
+        (2, false),
+        "complete rules on both sites → no mismatch"
+    );
+    assert_eq!(
+        site_replication_config_mismatch(vec![("dep-a", Some(&dep_a_xml)), ("dep-b", None)].into_iter(), 2),
+        (1, true),
+        "config only on one of two sites → mismatch"
+    );
+}
+
+// Status miscount regression: build_sr_info stores replication_config as base64-encoded XML
+// (the wire form). site_replication_config_mismatch must decode it before XML-parsing; before
+// the fix it parsed the base64 text directly, always failed, and reported every replicated
+// bucket as out-of-sync ("0/N Buckets in sync"). This test feeds the real base64 wire form.
+#[test]
+fn test_site_replication_config_mismatch_accepts_base64_wire_form() {
+    let site_config_xml = |peer: &str| {
+        let config = PersistedReplicationConfiguration {
+            role: String::new(),
+            rules: vec![build_site_replication_rule(
+                &format!("arn:rustfs:replication::{peer}:bucket"),
+                1,
+                &format!("site-repl-{peer}"),
+            )],
+        };
+        String::from_utf8(serialize(&config).unwrap()).unwrap()
+    };
+    let dep_a_xml = site_config_xml("dep-b");
+    let dep_b_xml = site_config_xml("dep-a");
+    let dep_a_b64 = BASE64_STANDARD.encode_to_string(dep_a_xml.as_bytes());
+    let dep_b_b64 = BASE64_STANDARD.encode_to_string(dep_b_xml.as_bytes());
+
+    // Both sites present the complete config in base64 wire form → NOT a mismatch.
+    assert_eq!(
+        site_replication_config_mismatch(vec![("dep-a", Some(&dep_a_b64)), ("dep-b", Some(&dep_b_b64))].into_iter(), 2),
+        (2, false),
+        "base64-encoded complete configs on both sites must not be reported as a mismatch"
+    );
+    // The tolerant decode keeps plain-XML callers working too.
+    assert_eq!(
+        site_replication_config_mismatch(vec![("dep-a", Some(&dep_a_xml)), ("dep-b", Some(&dep_b_xml))].into_iter(), 2),
+        (2, false),
+        "raw-XML wire form still parses via the base64 fallback"
+    );
+    // A base64 config present on only one of two sites is still a mismatch.
+    assert_eq!(
+        site_replication_config_mismatch(vec![("dep-a", Some(&dep_a_b64)), ("dep-b", None)].into_iter(), 2),
+        (1, true),
+        "config present on only one site is a mismatch regardless of encoding"
+    );
+}
+
+// BUG1: peers persisted on add/join must carry a real sync_state (Enable), not Unknown,
+// so `mc admin replicate info` and the console show the correct state for healthy peers.
+#[test]
+fn test_added_peers_persist_enable_sync_state() {
+    let local = peer("local", "https://local.example.com");
+    let sites = vec![PeerSite {
+        name: "remote".to_string(),
+        endpoint: "https://remote.example.com".to_string(),
+        ..Default::default()
+    }];
+    let mut peers = build_join_peers(&SiteReplicationState::default(), &local, sites, false);
+    // Construction defaults every peer to Unknown — the pre-fix behavior that made
+    // `replicate info` render a blank/Unknown Sync column.
+    assert!(
+        peers.values().all(|p| p.sync_state == SyncStatus::Unknown),
+        "freshly constructed peers default to Unknown"
+    );
+    mark_unknown_peer_sync_enabled(&mut peers);
+    assert!(
+        !peers.is_empty() && peers.values().all(|p| p.sync_state == SyncStatus::Enable),
+        "add/join must persist Enable so the info endpoint reports a real sync state"
+    );
+}
+
+#[test]
+fn test_join_peer_sync_state_waits_for_deferred_commit() {
+    let mut peers = BTreeMap::from([("a".to_string(), peer("a", "https://a.example.com"))]);
+
+    initialize_join_peer_sync_state(&mut peers, true);
+    assert_eq!(peers["a"].sync_state, SyncStatus::Unknown);
+
+    initialize_join_peer_sync_state(&mut peers, false);
+    assert_eq!(peers["a"].sync_state, SyncStatus::Enable);
+}
+
+#[test]
+fn test_join_deferred_sync_state_flag_is_wire_compatible() {
+    let legacy: SRPeerJoinEnvelope = serde_json::from_value(serde_json::json!({})).expect("parse legacy peer join request");
+    assert!(!legacy.defer_sync_state_enable);
+
+    let value = serde_json::to_value(SRPeerJoinEnvelope {
+        defer_sync_state_enable: true,
+        ..Default::default()
+    })
+    .expect("serialize peer join request");
+    assert_eq!(value.get("deferSyncStateEnable"), Some(&Value::Bool(true)));
+}
+
+#[test]
+fn test_initial_sync_join_requires_the_committed_snapshot() {
+    let now = OffsetDateTime::now_utc();
+    let mut state = SiteReplicationState {
+        updated_at: Some(now),
+        service_account_access_key: "replicator".to_string(),
+        peers: BTreeMap::from([
+            ("a".to_string(), peer("a", "https://a.example.com")),
+            ("b".to_string(), peer("b", "https://b.example.com")),
+        ]),
+        ..Default::default()
+    };
+    let mut request = SRPeerJoinReq {
+        updated_at: Some(now),
+        svc_acct_access_key: "replicator".to_string(),
+        ..Default::default()
+    };
+    ensure_initial_sync_join_current(&state, &request).expect("same committed join");
+    for timestamp in [None, Some(now - time::Duration::SECOND), Some(now + time::Duration::SECOND)] {
+        request.updated_at = timestamp;
+        assert!(ensure_initial_sync_join_current(&state, &request).is_err());
+    }
+    request.updated_at = Some(now);
+    request.svc_acct_access_key = "another-replicator".to_string();
+    assert!(ensure_initial_sync_join_current(&state, &request).is_err());
+    request.svc_acct_access_key.clone_from(&state.service_account_access_key);
+    state.pending_remove = Some(PendingRemove::default());
+    assert!(ensure_initial_sync_join_current(&state, &request).is_err());
+    state.pending_remove = None;
+    state.pending_rotation = Some(PendingRotation::default());
+    assert!(ensure_initial_sync_join_current(&state, &request).is_err());
+    state.pending_rotation = None;
+    state.pending_endpoint_refresh = Some(PendingEndpointRefresh::default());
+    assert!(ensure_initial_sync_join_current(&state, &request).is_err());
+    state.pending_endpoint_refresh = None;
+    state.service_account_access_key.clear();
+    request.svc_acct_access_key.clear();
+    assert!(ensure_initial_sync_join_current(&state, &request).is_err());
+    state.service_account_access_key = "replicator".to_string();
+    request.svc_acct_access_key.clone_from(&state.service_account_access_key);
+    state.peers.clear();
+    assert!(ensure_initial_sync_join_current(&state, &request).is_err());
+}
+
+#[test]
+fn test_join_initial_sync_deferral_preserves_legacy_requests() {
+    let legacy: SRPeerJoinEnvelope = serde_json::from_str("{}").expect("legacy join");
+    assert!(!legacy.defer_initial_sync);
+    assert!(serde_json::to_value(&legacy).unwrap().get("deferInitialSync").is_none());
+    let deferred: SRPeerJoinEnvelope = serde_json::from_str(r#"{"deferInitialSync":true}"#).expect("deferred join");
+    assert!(deferred.defer_initial_sync);
+    assert_eq!(serde_json::to_value(deferred).unwrap()["deferInitialSync"], true);
+    let mut response = applied_join_response(peer("b", "https://b.example.com"), String::new());
+    assert!(serde_json::to_value(&response).unwrap().get("initialSyncDeferred").is_none());
+    response.initial_sync_deferred = true;
+    let wire = serde_json::to_vec(&response).unwrap();
+    assert!(
+        parse_peer_join_response(&wire, PeerInfo::default())
+            .unwrap()
+            .initial_sync_deferred
+    );
+}
+
+// BUG2: pre-existing-bucket back-fill failures must be surfaced in the add response's
+// initial_sync_error_message, not swallowed behind an unqualified success.
+#[test]
+fn test_initial_sync_error_message_surfaces_backfill_failures() {
+    let bootstrap_errors = vec!["peer-x: metadata sync failed".to_string()];
+    let backfill_errors = vec![
+        "test78787: replication setup skipped (site replication runtime unavailable)".to_string(),
+        "test78787 -> https://peer.example.com: resync kick failed: timeout".to_string(),
+    ];
+    let mut errors = SiteReplicationErrorSummary::default();
+    for error in bootstrap_errors.into_iter().chain(backfill_errors) {
+        errors.push(error);
+    }
+    let msg = errors.render();
+    assert!(msg.contains("peer-x: metadata sync failed"), "bootstrap errors must be surfaced");
+    assert!(
+        msg.contains("test78787: replication setup skipped"),
+        "a back-fill setup-skip must be surfaced so a dropped bucket is visible"
+    );
+    assert!(msg.contains("resync kick failed"), "resync kick failures must be surfaced");
+}
+
+#[test]
+fn test_initial_sync_error_summary_is_bounded() {
+    let mut errors = SiteReplicationErrorSummary::default();
+    for index in 0..(SITE_REPLICATION_INITIAL_SYNC_ERROR_LIMIT + 5) {
+        errors.push(format!("bucket-{index}: {}", "x".repeat(SITE_REPLICATION_PEER_ERROR_DETAIL_LIMIT + 32)));
+    }
+
+    let message = errors.render();
+
+    assert_eq!(errors.reported(), SITE_REPLICATION_INITIAL_SYNC_ERROR_LIMIT);
+    assert!(message.contains("5 additional error(s) omitted"));
+    assert!(message.chars().count() <= SITE_REPLICATION_INITIAL_SYNC_ERROR_LIMIT * 258 + 64);
+}
+
+#[test]
+fn test_peer_join_response_error_summary_is_wire_compatible() {
+    let response: SRPeerJoinResponse = serde_json::from_value(serde_json::json!({
+        "peer": peer("remote", "https://remote.example.com")
+    }))
+    .expect("parse legacy peer join response");
+
+    assert!(response.initial_sync_error_message.is_empty());
+    assert_eq!(
+        response.applied, None,
+        "a peer older than the field says nothing about whether it applied the join"
+    );
+
+    let value = serde_json::to_value(SRPeerJoinResponse {
+        peer: peer("remote", "https://remote.example.com"),
+        initial_sync_error_message: "bucket setup failed".to_string(),
+        initial_sync_deferred: false,
+        applied: Some(true),
+    })
+    .expect("serialize peer join response");
+    assert_eq!(value.get("initialSyncErrorMessage").and_then(Value::as_str), Some("bucket setup failed"));
+    assert_eq!(value.get("applied").and_then(Value::as_bool), Some(true));
+
+    // An unset verdict must not appear on the wire, so a peer that never
+    // learned the field keeps deserializing byte-identical payloads.
+    let value = serde_json::to_value(SRPeerJoinResponse {
+        peer: peer("remote", "https://remote.example.com"),
+        initial_sync_error_message: String::new(),
+        initial_sync_deferred: false,
+        applied: None,
+    })
+    .expect("serialize peer join response");
+    assert!(value.get("applied").is_none(), "an unset verdict must be omitted: {value}");
+}
+
+/// rustfs/rustfs#5963: a removal that could not notify its peers leaves
+/// `pending_remove` set, and that field alone makes `SRPeerBucketOpsHandler`
+/// reject every peer operation — before it ever consults `enabled()`. A
+/// later join restored the topology but left the marker, so a "successful"
+/// re-add produced a cluster that reported Enabled/2-sites on both sides
+/// while replication stayed dead. The join must clear it.
+#[test]
+fn peer_join_clears_a_stuck_pending_remove() {
+    let local = PeerInfo {
+        deployment_id: "site-b".to_string(),
+        ..peer("site-b", "https://site-b.example.com")
+    };
+    let remote = PeerInfo {
+        deployment_id: "site-a".to_string(),
+        ..peer("site-a", "https://site-a.example.com")
+    };
+    let mut state = SiteReplicationState {
+        peers: BTreeMap::from([(local.deployment_id.clone(), local.clone())]),
+        pending_remove: Some(PendingRemove {
+            id: "stuck-remove".to_string(),
+            req: SRRemoveReq {
+                remove_all: true,
+                ..Default::default()
+            },
+            service_account_access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+            secret_candidates: Vec::new(),
+            original_peers: BTreeMap::from([
+                (local.deployment_id.clone(), local.clone()),
+                (remote.deployment_id.clone(), remote.clone()),
+            ]),
+            acked_deployment_ids: BTreeSet::new(),
+            updated_at: Some(OffsetDateTime::now_utc()),
+        }),
+        ..Default::default()
+    };
+
+    apply_peer_join(
+        &mut state,
+        &local,
+        SRPeerJoinReq {
+            svc_acct_access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+            svc_acct_secret_key: "svc-secret".to_string(),
+            svc_acct_parent: "root".to_string(),
+            peers: BTreeMap::from([
+                (local.deployment_id.clone(), local.clone()),
+                (remote.deployment_id.clone(), remote),
+            ]),
+            updated_at: Some(OffsetDateTime::now_utc()),
+        },
+        false,
+    );
+
+    assert!(
+        state.pending_remove.is_none(),
+        "an accepted join supersedes the half-finished removal it lands on"
+    );
+    assert!(state.enabled(), "the join restores the two-site topology");
+    // The guard `SRPeerBucketOpsHandler` evaluates, asserted directly: with
+    // the marker cleared and the topology back, peer bucket-ops are
+    // admitted again.
+    assert!(
+        state.pending_remove.is_none() && state.enabled(),
+        "the bucket-ops admission predicate must now pass"
+    );
+}
+
+/// The fence marks are lifecycle-independent and must survive the clearing
+/// above — wiping them would reopen the rollback window the fence closes.
+#[test]
+fn peer_join_clearing_pending_remove_keeps_edit_generation_marks() {
+    let local = PeerInfo {
+        deployment_id: "site-b".to_string(),
+        ..peer("site-b", "https://site-b.example.com")
+    };
+    let remote = PeerInfo {
+        deployment_id: "site-a".to_string(),
+        ..peer("site-a", "https://site-a.example.com")
+    };
+    let mut state = SiteReplicationState {
+        peers: BTreeMap::from([(local.deployment_id.clone(), local.clone())]),
+        applied_edit_generations: BTreeMap::from([(remote.deployment_id.clone(), 7)]),
+        pending_remove: Some(PendingRemove {
+            id: "stuck-remove".to_string(),
+            req: SRRemoveReq {
+                remove_all: true,
+                ..Default::default()
+            },
+            service_account_access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+            secret_candidates: Vec::new(),
+            original_peers: BTreeMap::from([
+                (local.deployment_id.clone(), local.clone()),
+                (remote.deployment_id.clone(), remote.clone()),
+            ]),
+            acked_deployment_ids: BTreeSet::new(),
+            updated_at: Some(OffsetDateTime::now_utc()),
+        }),
+        ..Default::default()
+    };
+
+    apply_peer_join(
+        &mut state,
+        &local,
+        SRPeerJoinReq {
+            svc_acct_access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+            svc_acct_secret_key: "svc-secret".to_string(),
+            svc_acct_parent: "root".to_string(),
+            peers: BTreeMap::from([
+                (local.deployment_id.clone(), local.clone()),
+                (remote.deployment_id.clone(), remote.clone()),
+            ]),
+            updated_at: Some(OffsetDateTime::now_utc()),
+        },
+        false,
+    );
+
+    assert!(state.pending_remove.is_none());
+    assert_eq!(
+        state.applied_edit_generations.get(&remote.deployment_id),
+        Some(&7),
+        "clearing the lifecycle marker must not touch the ordering fence"
+    );
+}
+
+/// rustfs/rustfs#5963: the two join verdicts must be distinguishable on the
+/// wire. `Some(true)`/`Some(false)` is what lets the initiator tell a real
+/// configuration from a 200 that wrote nothing; flipping either one back to
+/// an unset verdict re-hides the no-op.
+#[test]
+fn join_verdicts_are_distinguishable_on_the_wire() {
+    let remote = peer("remote", "https://remote.example.com");
+
+    let superseded = superseded_join_response(remote.clone());
+    assert_eq!(
+        superseded.applied,
+        Some(false),
+        "a join this site refused to apply must say so explicitly"
+    );
+    assert!(superseded.initial_sync_error_message.is_empty());
+
+    let applied = applied_join_response(remote, "bucket setup failed".to_string());
+    assert_eq!(applied.applied, Some(true));
+    assert_eq!(applied.initial_sync_error_message, "bucket setup failed");
+
+    // Round-tripping through the wire keeps the two apart — the initiator
+    // only ever sees the serialized form.
+    let decoded: SRPeerJoinResponse =
+        serde_json::from_slice(&serde_json::to_vec(&superseded_join_response(peer("r", "https://r.example.com"))).unwrap())
+            .expect("round-trip superseded verdict");
+    assert_eq!(decoded.applied, Some(false));
+}
+
+/// rustfs/rustfs#5963: a stuck removal must be visible on the endpoint
+/// operators actually run. `replicate info` used to report only
+/// `enabled: false`, which reads as "never configured" rather than "a
+/// removal is wedged here and this site rejects every peer operation".
+#[test]
+fn site_replication_info_reports_a_wedged_removal() {
+    let local = PeerInfo {
+        deployment_id: "site-b".to_string(),
+        ..peer("site-b", "https://site-b.example.com")
+    };
+    let remote = PeerInfo {
+        deployment_id: "site-a".to_string(),
+        ..peer("site-a", "https://site-a.example.com")
+    };
+    let state = SiteReplicationState {
+        name: "site-b".to_string(),
+        peers: BTreeMap::from([(local.deployment_id.clone(), local.clone())]),
+        pending_remove: Some(PendingRemove {
+            id: "stuck-remove".to_string(),
+            req: SRRemoveReq {
+                remove_all: true,
+                ..Default::default()
+            },
+            service_account_access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+            secret_candidates: Vec::new(),
+            original_peers: BTreeMap::from([
+                (local.deployment_id.clone(), local.clone()),
+                (remote.deployment_id.clone(), remote.clone()),
+            ]),
+            acked_deployment_ids: BTreeSet::new(),
+            updated_at: Some(OffsetDateTime::now_utc()),
+        }),
+        ..Default::default()
+    };
+
+    let info = site_replication_info_for(&state, &local);
+    assert!(!info.enabled, "the peer set is already torn down");
+    let pending = info
+        .pending_operation
+        .as_ref()
+        .expect("a wedged removal must surface as a pending operation");
+    assert_eq!(pending.operation, "remove");
+    assert!(
+        pending.pending_peers.contains(&remote.deployment_id),
+        "the peer that was never notified must be named: {pending:?}"
+    );
+}
+
+/// The source side of the same failure: peer operations are being rejected,
+/// the topology still looks like a healthy two-site cluster, and `info` has
+/// to say the deliveries are failing.
+#[test]
+fn site_replication_info_reports_failing_peer_deliveries() {
+    let local = PeerInfo {
+        deployment_id: "site-a".to_string(),
+        ..peer("site-a", "https://site-a.example.com")
+    };
+    let remote = PeerInfo {
+        deployment_id: "site-b".to_string(),
+        ..peer("site-b", "https://site-b.example.com")
+    };
+    let state = SiteReplicationState {
+        name: "site-a".to_string(),
+        peers: BTreeMap::from([
+            (local.deployment_id.clone(), local.clone()),
+            (remote.deployment_id.clone(), remote.clone()),
+        ]),
+        retry_queue: vec![SiteReplicationRetryEvent {
+            id: "evt".to_string(),
+            peer_deployment_id: remote.deployment_id.clone(),
+            peer_endpoint: remote.endpoint,
+            path: "/rustfs/admin/v3/site-replication/peer/bucket-ops?bucket=demo&operation=make-with-versioning".to_string(),
+            retry_count: 9,
+            failed: true,
+            last_error: "site replication is not enabled".to_string(),
+            updated_at: Some(OffsetDateTime::now_utc()),
+            edit_generation: None,
+            peer_unreachable: false,
+            deletions_recorded: false,
+        }],
+        ..Default::default()
+    };
+
+    let info = site_replication_info_for(&state, &local);
+    assert!(info.enabled, "the topology still reports two sites — that was the trap");
+    let stats = info
+        .retry_stats
+        .as_ref()
+        .expect("a peer rejecting every delivery must be visible in `info`");
+    assert_eq!(stats.failed, 1);
+    assert_eq!(stats.last_error, "site replication is not enabled");
+
+    // A healthy site must stay wire-identical to before the field existed.
+    let healthy = SiteReplicationState {
+        retry_queue: Vec::new(),
+        ..state
+    };
+    let info = site_replication_info_for(&healthy, &local);
+    assert!(info.retry_stats.is_none());
+    assert!(info.pending_operation.is_none());
+}
+
+// Fix 5: remove --all must purge local state unconditionally even when peer errors occur
+#[test]
+fn test_remove_all_purges_local_state_unconditionally() {
+    let mut state = SiteReplicationState {
+        name: "local".to_string(),
+        service_account_access_key: "site-replicator-0".to_string(),
+        service_account_secret_key: "some-secret".to_string(),
+        ..Default::default()
+    };
+    state.peers.insert(
+        "local-dep".to_string(),
+        PeerInfo {
+            deployment_id: "local-dep".to_string(),
+            ..peer("local", "https://local.example.com")
+        },
+    );
+    state.peers.insert(
+        "remote-dep".to_string(),
+        PeerInfo {
+            deployment_id: "remote-dep".to_string(),
+            ..peer("remote", "https://remote.example.com")
+        },
+    );
+    state.resync_status.insert(
+        "remote-dep".to_string(),
+        SRResyncOpStatus {
+            resync_id: "r1".to_string(),
+            status: "success".to_string(),
+            ..Default::default()
+        },
+    );
+
+    // Simulate remove --all
+    let state = remove_sites(
+        state,
+        SRRemoveReq {
+            remove_all: true,
+            ..Default::default()
+        },
+    );
+
+    // Local state must be cleared regardless of whether peer notifications succeed
+    assert!(state.peers.is_empty(), "peers must be cleared on remove --all");
+    assert!(state.resync_status.is_empty(), "resync_status must be cleared on remove --all");
+
+    // The local side is torn down either way, but a peer that returned 403
+    // (desynced account) leaves the cluster diverged — the response must
+    // say so instead of reporting unqualified success (rustfs/rustfs#5963).
+    let status = site_replication_remove_status(&["https://remote.example.com: peer/remove returned 403 Forbidden".to_string()]);
+    assert_eq!(
+        status.status, SITE_REPL_REMOVE_PARTIAL,
+        "local remove must report a partial result when peer notifications fail"
+    );
+    assert!(
+        status.err_detail.contains("403 Forbidden"),
+        "peer errors are included in err_detail for diagnostics"
+    );
+}
+
+#[test]
+fn site_resync_summary_reports_partial_failure_and_clamps_counters() {
+    let now = OffsetDateTime::now_utc();
+    let mut running = ResyncBucketStatus {
+        bucket: "b".to_string(),
+        target_arn: "arn-b".to_string(),
+        ..Default::default()
+    };
+    apply_site_resync_target_status(
+        &mut running,
+        &replication::TargetReplicationResyncStatus {
+            resync_status: replication::ResyncStatusType::ResyncStarted,
+            resync_id: "run-1".to_string(),
+            replicated_count: 4,
+            replicated_size: 16,
+            failed_count: -1,
+            failed_size: -2,
+            ..Default::default()
+        },
+    );
+    let failed = ResyncBucketStatus {
+        bucket: "a".to_string(),
+        target_arn: "arn-a".to_string(),
+        status: "conflict".to_string(),
+        err_detail: "durable failure".to_string(),
+        ..Default::default()
+    };
+    let mut status = SRResyncOpStatus {
+        op_type: SITE_REPL_RESYNC_START.to_string(),
+        resync_id: "run-1".to_string(),
+        buckets: vec![running, failed],
+        ..Default::default()
+    };
+
+    summarize_site_resync_status(&mut status, now);
+
+    assert_eq!(status.status, "failed");
+    assert_eq!(status.state, "running");
+    assert_eq!(status.running_buckets, 1);
+    assert_eq!(status.failed_buckets, 1);
+    assert_eq!(status.replicated_objects, 4);
+    assert_eq!(status.replicated_bytes, 16);
+    assert_eq!(status.failed_objects, 0);
+    assert_eq!(status.failed_bytes, 0);
+    assert_eq!(status.completed_at, None);
+    assert!(site_resync_is_active(&status));
+    assert!(site_resync_cancel_is_idempotent(&SRResyncOpStatus {
+        state: "canceled".to_string(),
+        ..Default::default()
+    }));
+    assert!(site_bucket_resync_is_active(replication::ResyncStatusType::ResyncPending));
+    assert!(site_bucket_resync_is_active(replication::ResyncStatusType::ResyncStarted));
+    assert!(!site_bucket_resync_is_active(replication::ResyncStatusType::ResyncCompleted));
+}
+
+#[test]
+fn site_resync_pagination_is_sorted_and_rejects_stale_cursor() {
+    let status = SRResyncOpStatus {
+        resync_id: "run-1".to_string(),
+        generation: 3,
+        buckets: ["a", "b", "c"]
+            .into_iter()
+            .map(|bucket| ResyncBucketStatus {
+                bucket: bucket.to_string(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let first = site_resync_page(&status, 2, 0).expect("first page should be valid");
+    assert!(first.truncated);
+    assert_eq!(first.buckets.iter().map(|bucket| bucket.bucket.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+
+    let query = HashMap::from([
+        ("limit".to_string(), "2".to_string()),
+        ("continuationToken".to_string(), first.next_continuation_token),
+    ]);
+    let (_, offset) = parse_site_resync_page(&query, &status).expect("cursor should match operation");
+    assert_eq!(offset, 2);
+    let mut newer = status;
+    newer.generation += 1;
+    assert!(parse_site_resync_page(&query, &newer).is_err());
+}
+
+/// P1-15 PR2: the persist-or-skip side of the transaction. A miss
+/// (`StateCommit::Unchanged`) must not write at all: the shared persist
+/// helper clears the whole object once a state has ≤1 peer and no pending
+/// rotation/removal, so a no-op ack or clear that "harmlessly" persisted
+/// would delete the retry queue and every other field along with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn durable_iam_state_test_missed_pending_clear_must_not_rewrite_the_state_object() {
+    publish_ready_iam_context().await;
+
+    // One peer, no pending records: exactly the shape the persist helper's clear
+    // branch fires on. Only the test-only seeder can write it.
+    let seed = SiteReplicationState {
+        peers: BTreeMap::from([(
+            "site-solo".to_string(),
+            PeerInfo {
+                deployment_id: "site-solo".to_string(),
+                ..peer("site-solo", "https://solo.example:9000")
+            },
+        )]),
+        retry_queue: vec![SiteReplicationRetryEvent {
+            id: "evt-1".to_string(),
+            peer_deployment_id: "site-gone".to_string(),
+            peer_endpoint: "https://gone.example:9000".to_string(),
+            path: "/rustfs/admin/v3/site-replication/peer/iam-item".to_string(),
+            retry_count: 2,
+            failed: false,
+            last_error: "peer offline".to_string(),
+            updated_at: Some(OffsetDateTime::now_utc()),
+            edit_generation: None,
+            peer_unreachable: false,
+            deletions_recorded: false,
+        }],
+        ..Default::default()
+    };
+    save_site_replication_state(&seed).await.expect("seed state");
+
+    clear_pending_remove("no-such-remove").await.expect("no-op clear");
+    mark_pending_rotation_peer_acked("no-such-rotation", "site-x")
+        .await
+        .expect("no-op ack");
+    record_pending_remove_secret_candidate("no-such-remove", "secret".to_string())
+        .await
+        .expect("no-op candidate");
+
+    let reloaded = load_site_replication_state().await.expect("reload");
+    assert_eq!(
+        reloaded.retry_queue.len(),
+        1,
+        "a missed pending lookup persisted (and therefore cleared) the state object"
+    );
+    assert_eq!(reloaded.peers.len(), 1, "the peer record must survive the no-op calls");
+}
+
+/// Review follow-up on P1-15 PR2 (overtrue): two joins accepted by the
+/// same node must not interleave their IAM writes with each other's
+/// commits. Join A loads a stale snapshot and pauses before its IAM
+/// write; join B (newer) applies secret B and commits; A resumes, its
+/// IAM write would overwrite secret B, and its commit is then refused as
+/// superseded — the persisted state advertises B's contract while IAM
+/// holds A's secret. `admit_peer_join` closes this by serializing the
+/// whole admission under the lifecycle guard and re-checking staleness
+/// BEFORE the IAM step: with the guard, B cannot even start while A is
+/// gated mid-IAM. Remove the guard (or move the IAM step ahead of the
+/// fresh staleness check) and this test deadlocks or records B's IAM
+/// write before A finishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn durable_iam_state_test_peer_join_admission_serializes_iam_apply_against_a_newer_join() {
+    publish_ready_iam_context().await;
+
+    // Whole-second timestamps so the RFC3339 round trip through the state
+    // object cannot lose sub-second precision under the equality asserts.
+    let now = OffsetDateTime::now_utc().replace_nanosecond(0).expect("truncate nanos");
+    let local = PeerInfo {
+        deployment_id: "site-local".to_string(),
+        ..peer("site-local", "https://local.example:9000")
+    };
+    let remote = PeerInfo {
+        deployment_id: "site-remote".to_string(),
+        ..peer("site-remote", "https://remote.example:9000")
+    };
+    let seed = SiteReplicationState {
+        peers: BTreeMap::from([
+            (local.deployment_id.clone(), local.clone()),
+            (remote.deployment_id.clone(), remote.clone()),
+        ]),
+        updated_at: Some(now - Duration::from_secs(60)),
+        ..Default::default()
+    };
+    save_site_replication_state(&seed).await.expect("seed state");
+
+    let join_peers = BTreeMap::from([
+        (local.deployment_id.clone(), local.clone()),
+        (remote.deployment_id.clone(), remote.clone()),
+    ]);
+    let join_req = |updated_at: OffsetDateTime, secret: &str| SRPeerJoinReq {
+        svc_acct_access_key: "svc-join".to_string(),
+        svc_acct_secret_key: secret.to_string(),
+        svc_acct_parent: "root".to_string(),
+        peers: join_peers.clone(),
+        updated_at: Some(updated_at),
+    };
+
+    let iam_log: Arc<StdMutex<Vec<&'static str>>> = Arc::new(StdMutex::new(Vec::new()));
+    let (a_entered_tx, a_entered_rx) = tokio::sync::oneshot::channel();
+    let (a_gate_tx, a_gate_rx) = tokio::sync::oneshot::channel::<()>();
+
+    // Join A (older, T1): pauses inside its IAM step.
+    let log_a = iam_log.clone();
+    let endpoint_a = "https://local.example:9000".to_string();
+    let req_a = join_req(now - Duration::from_secs(30), "secret-a");
+    let join_a = tokio::spawn(async move {
+        admit_peer_join(endpoint_a, req_a, true, move |_req| async move {
+            let _ = a_entered_tx.send(());
+            let _ = a_gate_rx.await;
+            log_a.lock().expect("iam log").push("iam-a");
+            Ok(())
+        })
+        .await
+    });
+    a_entered_rx.await.expect("join A reached its IAM step");
+
+    // Join B (newer, T2) arrives while A is gated mid-IAM. The lifecycle
+    // guard must hold it at the door.
+    let log_b = iam_log.clone();
+    let endpoint_b = "https://local.example:9000".to_string();
+    let req_b = join_req(now, "secret-b");
+    let join_b = tokio::spawn(async move {
+        admit_peer_join(endpoint_b, req_b, true, move |_req| async move {
+            log_b.lock().expect("iam log").push("iam-b");
+            Ok(())
+        })
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        iam_log.lock().expect("iam log").is_empty(),
+        "join B ran its IAM step while join A was still mid-admission: {:?}",
+        iam_log.lock().expect("iam log")
+    );
+
+    a_gate_tx.send(()).expect("release join A");
+    let outcome_a = join_a.await.expect("join A task").expect("join A admission");
+    let outcome_b = join_b.await.expect("join B task").expect("join B admission");
+    assert!(matches!(outcome_a, PeerJoinOutcome::Applied(..)), "join A must commit first");
+    assert!(
+        matches!(outcome_b, PeerJoinOutcome::Applied(..)),
+        "the newer join B must still apply after A"
+    );
+    assert_eq!(
+        *iam_log.lock().expect("iam log"),
+        vec!["iam-a", "iam-b"],
+        "IAM writes must land in admission order, ending on the committed join's secret"
+    );
+    assert_eq!(
+        load_site_replication_state().await.expect("reload").updated_at,
+        Some(now),
+        "the persisted state must end on join B, matching the last IAM write"
+    );
+}
+
+/// Review follow-up on P1-15 PR2 (overtrue, round 2): the same
+/// interleaving driven by two SEPARATE NODES, which the process-local
+/// lifecycle guard cannot reach. Both admissions run
+/// `admit_peer_join_across_nodes` — the production path minus the
+/// process-local guard, exactly what a second node executes — so only
+/// the distributed join-admission lock keeps join B out while join A is
+/// gated mid-IAM. Remove that lock and B's IAM write lands during A's
+/// admission: the assertion on the empty IAM log turns red.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn durable_iam_state_test_peer_join_admission_serializes_across_separate_nodes() {
+    publish_ready_iam_context().await;
+
+    let now = OffsetDateTime::now_utc().replace_nanosecond(0).expect("truncate nanos");
+    let local = PeerInfo {
+        deployment_id: "site-local".to_string(),
+        ..peer("site-local", "https://local.example:9000")
+    };
+    let remote = PeerInfo {
+        deployment_id: "site-remote".to_string(),
+        ..peer("site-remote", "https://remote.example:9000")
+    };
+    let seed = SiteReplicationState {
+        peers: BTreeMap::from([
+            (local.deployment_id.clone(), local.clone()),
+            (remote.deployment_id.clone(), remote.clone()),
+        ]),
+        updated_at: Some(now - Duration::from_secs(60)),
+        ..Default::default()
+    };
+    save_site_replication_state(&seed).await.expect("seed state");
+
+    let join_peers = BTreeMap::from([
+        (local.deployment_id.clone(), local.clone()),
+        (remote.deployment_id.clone(), remote.clone()),
+    ]);
+    let join_req = |updated_at: OffsetDateTime, secret: &str| SRPeerJoinReq {
+        svc_acct_access_key: "svc-join".to_string(),
+        svc_acct_secret_key: secret.to_string(),
+        svc_acct_parent: "root".to_string(),
+        peers: join_peers.clone(),
+        updated_at: Some(updated_at),
+    };
+
+    let iam_log: Arc<StdMutex<Vec<&'static str>>> = Arc::new(StdMutex::new(Vec::new()));
+    let (a_entered_tx, a_entered_rx) = tokio::sync::oneshot::channel();
+    let (a_gate_tx, a_gate_rx) = tokio::sync::oneshot::channel::<()>();
+
+    // Node A (older join, T1) pauses inside its IAM step while holding
+    // only the distributed admission lock.
+    let log_a = iam_log.clone();
+    let req_a = join_req(now - Duration::from_secs(30), "secret-a");
+    let join_a = tokio::spawn(async move {
+        admit_peer_join_across_nodes("https://local.example:9000".to_string(), req_a, true, move |_req| async move {
+            let _ = a_entered_tx.send(());
+            let _ = a_gate_rx.await;
+            log_a.lock().expect("iam log").push("iam-a");
+            Ok(())
+        })
+        .await
+    });
+    a_entered_rx.await.expect("node A reached its IAM step");
+
+    // Node B (newer join, T2) arrives on "another node": no process-local
+    // guard applies. The distributed admission lock must hold it.
+    let log_b = iam_log.clone();
+    let req_b = join_req(now, "secret-b");
+    let join_b = tokio::spawn(async move {
+        admit_peer_join_across_nodes("https://local.example:9000".to_string(), req_b, true, move |_req| async move {
+            log_b.lock().expect("iam log").push("iam-b");
+            Ok(())
+        })
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        iam_log.lock().expect("iam log").is_empty(),
+        "node B ran its IAM step while node A was still mid-admission: {:?}",
+        iam_log.lock().expect("iam log")
+    );
+
+    a_gate_tx.send(()).expect("release node A");
+    let outcome_a = join_a.await.expect("node A task").expect("node A admission");
+    let outcome_b = join_b.await.expect("node B task").expect("node B admission");
+    assert!(matches!(outcome_a, PeerJoinOutcome::Applied(..)), "node A must commit first");
+    assert!(
+        matches!(outcome_b, PeerJoinOutcome::Applied(..)),
+        "the newer join B must still apply after A"
+    );
+    assert_eq!(
+        *iam_log.lock().expect("iam log"),
+        vec!["iam-a", "iam-b"],
+        "IAM writes must land in admission order, ending on the committed join's secret"
+    );
+    assert_eq!(
+        load_site_replication_state().await.expect("reload").updated_at,
+        Some(now),
+        "the persisted state must end on join B, matching the last IAM write"
+    );
+}
+
+/// P1-15 PR2: the three-way contract of `finalize_pending_rotation_if_complete`
+/// — no pending means "already finalized" (true, nothing written), a
+/// different or incomplete rotation is left alone (false), and a fully
+/// acked rotation is cleared in the same transaction that reports true.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn durable_iam_state_test_finalize_pending_rotation_three_way_contract() {
+    publish_ready_iam_context().await;
+
+    let local_peer = PeerInfo {
+        deployment_id: "site-local".to_string(),
+        ..peer("site-local", "https://local.example:9000")
+    };
+    let remote_peer = PeerInfo {
+        deployment_id: "site-remote".to_string(),
+        ..peer("site-remote", "https://remote.example:9000")
+    };
+    let seed = SiteReplicationState {
+        peers: BTreeMap::from([
+            (local_peer.deployment_id.clone(), local_peer.clone()),
+            (remote_peer.deployment_id.clone(), remote_peer.clone()),
+        ]),
+        pending_rotation: Some(PendingRotation {
+            id: "rot-final".to_string(),
+            access_key: "svc-account".to_string(),
+            peers: BTreeMap::from([
+                (local_peer.deployment_id.clone(), local_peer.clone()),
+                (remote_peer.deployment_id.clone(), remote_peer.clone()),
+            ]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    save_site_replication_state(&seed).await.expect("seed state");
+
+    assert!(
+        !finalize_pending_rotation_if_complete("other-rotation", &local_peer)
+            .await
+            .expect("mismatched id"),
+        "a different rotation id must not finalize"
+    );
+    assert!(
+        !finalize_pending_rotation_if_complete("rot-final", &local_peer)
+            .await
+            .expect("incomplete acks"),
+        "an un-acked remote peer must block finalization"
+    );
+    assert!(
+        load_site_replication_state()
+            .await
+            .expect("reload")
+            .pending_rotation
+            .is_some(),
+        "the pending rotation must survive both refusals"
+    );
+
+    mark_pending_rotation_peer_acked("rot-final", &remote_peer.deployment_id)
+        .await
+        .expect("ack remote");
+    assert!(
+        finalize_pending_rotation_if_complete("rot-final", &local_peer)
+            .await
+            .expect("finalize"),
+        "a fully acked rotation must finalize"
+    );
+    assert!(
+        load_site_replication_state()
+            .await
+            .expect("reload")
+            .pending_rotation
+            .is_none(),
+        "finalization must clear the pending rotation"
+    );
+    assert!(
+        finalize_pending_rotation_if_complete("rot-final", &local_peer)
+            .await
+            .expect("idempotent"),
+        "no pending rotation means already finalized"
+    );
+}
+
+/// P1-15 review follow-up: isolates the DISTRIBUTED guard, which is now
+/// the whole boundary. Two "nodes" run the production transaction
+/// concurrently; only the state-object write lock keeps their
+/// read-modify-write sequences apart — drop it and this test loses an
+/// update.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn durable_iam_state_test_state_object_lock_serializes_writers_from_separate_nodes() {
+    publish_ready_iam_context().await;
+
+    let seed = SiteReplicationState {
+        pending_rotation: Some(PendingRotation {
+            id: "rot-nodes".to_string(),
+            access_key: "svc-account".to_string(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    save_site_replication_state(&seed).await.expect("seed state");
+
+    // Each "node" runs the production transaction; the distributed
+    // state-object lock is the only thing keeping them apart.
+    fn node_local_update(candidate: String) -> impl std::future::Future<Output = S3Result<()>> {
+        update_site_replication_state(move |state| {
+            if let Some(pending) = state.pending_rotation.as_mut() {
+                pending.secret_candidates.push(candidate);
+            }
+            Ok(())
+        })
+    }
+
+    const ROUNDS: usize = 8;
+    for round in 0..ROUNDS {
+        let node_a = tokio::spawn(node_local_update(format!("node-a-{round}")));
+        let node_b = tokio::spawn(node_local_update(format!("node-b-{round}")));
+        node_a.await.expect("node a task").expect("node a update");
+        node_b.await.expect("node b task").expect("node b update");
+    }
+
+    let final_state = load_site_replication_state().await.expect("reload");
+    let pending = final_state.pending_rotation.expect("pending rotation survives");
+    for round in 0..ROUNDS {
+        for node in ["node-a", "node-b"] {
+            assert!(
+                pending.secret_candidates.contains(&format!("{node}-{round}")),
+                "{node} update {round} was lost across nodes; candidates: {:?}",
+                pending.secret_candidates
+            );
+        }
+    }
+}
+
+/// P1-15 review follow-up: the sending side of the peer-edit ordering
+/// fence, driven by two separate nodes. The generation is unique only
+/// because it is allocated inside the state transaction, under the
+/// distributed state-object lock. Two nodes sharing a generation would
+/// leave the receiver unable to tell which edit is newer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn durable_iam_state_test_peer_edit_generations_are_unique_across_nodes() {
+    publish_ready_iam_context().await;
+    // A configured site: `persist_site_replication_state_no_lock` clears
+    // the object once a site drops below two peers, and a cleared object
+    // would reset the counter between allocations.
+    let seed = SiteReplicationState {
+        peers: ["site-a", "site-b"]
+            .into_iter()
+            .map(|name| (name.to_string(), peer(name, &format!("https://{name}.example:9000"))))
+            .collect(),
+        ..Default::default()
+    };
+    save_site_replication_state(&seed).await.expect("seed state");
+
+    fn node_local_allocate() -> impl std::future::Future<Output = S3Result<u64>> {
+        update_site_replication_state(|state| Ok(next_peer_edit_generation(state)))
+    }
+
+    const ROUNDS: usize = 8;
+    let mut generations = Vec::new();
+    for _ in 0..ROUNDS {
+        let node_a = tokio::spawn(node_local_allocate());
+        let node_b = tokio::spawn(node_local_allocate());
+        generations.push(node_a.await.expect("node a task").expect("node a allocation"));
+        generations.push(node_b.await.expect("node b task").expect("node b allocation"));
+    }
+
+    let unique: BTreeSet<u64> = generations.iter().copied().collect();
+    assert_eq!(
+        unique.len(),
+        generations.len(),
+        "two nodes took the same edit generation, so their deliveries cannot be ordered: {generations:?}"
+    );
+    // The hybrid clock allocates `max(wall nanos, previous + 1)` — the
+    // persisted counter is the largest allocation, and the `+ 1` half
+    // keeps allocations distinct even inside one clock tick.
+    assert_eq!(
+        Some(&load_site_replication_state().await.expect("reload").edit_generation),
+        unique.last(),
+        "the persisted counter must be the largest allocation handed out"
+    );
+}
+
+/// The unilateral-removal rejoin, end to end across the state object's
+/// real lifecycle: dropping below two peers clears the object (the
+/// counter dies with it), and the recreated object's first allocation —
+/// raced by two nodes — must clear the previous lifetime's values via
+/// the wall-clock floor, so a receiver still holding the old mark
+/// accepts the restarted counter instead of fencing it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn durable_iam_state_test_recreated_state_object_allocates_over_the_previous_lifetimes_mark() {
+    publish_ready_iam_context().await;
+    let seed = || SiteReplicationState {
+        peers: ["site-a", "site-b"]
+            .into_iter()
+            .map(|name| (name.to_string(), peer(name, &format!("https://{name}.example:9000"))))
+            .collect(),
+        ..Default::default()
+    };
+
+    save_site_replication_state(&seed()).await.expect("seed state");
+    let straggler = update_site_replication_state(|state| Ok(next_peer_edit_generation(state)))
+        .await
+        .expect("first-life allocation");
+    let last_applied = update_site_replication_state(|state| Ok(next_peer_edit_generation(state)))
+        .await
+        .expect("first-life allocation");
+    // A receiver that never dropped this site from its peer map holds
+    // this mark across the removal.
+    let mut receiver = SiteReplicationState::default();
+    record_applied_peer_edit_generation(&mut receiver, "origin-site", last_applied);
+
+    // Unilateral removal: the site drops below two peers, which clears
+    // its state object and the counter with it.
+    let mut departed = seed();
+    departed.peers.remove("site-b");
+    save_site_replication_state(&departed).await.expect("clear state");
+    assert_eq!(
+        load_site_replication_state().await.expect("reload").edit_generation,
+        0,
+        "clearing the state object must take the counter with it"
+    );
+
+    // Rejoin recreates the state object; two nodes race the first
+    // allocation of the new life.
+    save_site_replication_state(&seed()).await.expect("recreate state");
+    let node_a = tokio::spawn(update_site_replication_state(|state| Ok(next_peer_edit_generation(state))));
+    let node_b = tokio::spawn(update_site_replication_state(|state| Ok(next_peer_edit_generation(state))));
+    let generation_a = node_a.await.expect("node a task").expect("node a allocation");
+    let generation_b = node_b.await.expect("node b task").expect("node b allocation");
+    assert_ne!(generation_a, generation_b, "racing allocations must stay distinct");
+
+    // The receiver's stale mark must not fence the restarted counter…
+    let restarted = generation_a.min(generation_b);
+    assert!(
+        !peer_edit_delivery_is_stale(&receiver, "origin-site", restarted),
+        "the recreated life's first allocation ({restarted}) must clear the previous life's mark ({last_applied})"
+    );
+    record_applied_peer_edit_generation(&mut receiver, "origin-site", restarted);
+    // …while the cleared life's in-flight leftovers stay fenced.
+    assert!(
+        peer_edit_delivery_is_stale(&receiver, "origin-site", straggler),
+        "a pre-removal in-flight delivery ({straggler}) must stay fenced after the rejoin"
+    );
+}
+
+/// P1-15 (rustfs/backlog#1675 B2): every state RMW — including the
+/// retry-event writers that hang off the hook broadcast paths — now runs
+/// through `update_site_replication_state`, which holds the process
+/// mutex plus the distributed state-object write lock for the whole
+/// load -> mutate -> persist. Before the fix the retry writers took no
+/// lock at all: this concurrent mix deterministically lost one side
+/// (the red-light commit pinned the exact interleaving).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn durable_iam_state_test_retry_event_persist_must_not_wipe_concurrent_locked_rmw() {
+    publish_ready_iam_context().await;
+
+    const ROUNDS: usize = 8;
+    let seed = SiteReplicationState {
+        pending_rotation: Some(PendingRotation {
+            id: "rot-1".to_string(),
+            access_key: "svc-account".to_string(),
+            ..Default::default()
+        }),
+        // Retry events are only recorded for current peers; seed them so
+        // the concurrency assertion below exercises the persist path.
+        peers: (0..ROUNDS)
+            .map(|round| {
+                let deployment_id = format!("peer-{round}-deployment");
+                (
+                    deployment_id.clone(),
+                    PeerInfo {
+                        endpoint: format!("https://peer-{round}.example:9000"),
+                        deployment_id,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect(),
+        ..Default::default()
+    };
+    save_site_replication_state(&seed).await.expect("seed state");
+    for round in 0..ROUNDS {
+        let peer = PeerInfo {
+            endpoint: format!("https://peer-{round}.example:9000"),
+            deployment_id: format!("peer-{round}-deployment"),
+            ..Default::default()
+        };
+        let enqueue = tokio::spawn(async move {
+            let error = S3Error::with_message(S3ErrorCode::InternalError, "peer offline".to_string());
+            enqueue_site_replication_retry_event(&peer, "bucket-meta", &error).await;
+        });
+        let ack_id = format!("ack-{round}-deployment");
+        let ack = tokio::spawn(async move {
+            mark_pending_rotation_peer_acked("rot-1", &ack_id)
+                .await
+                .expect("locked writer must succeed");
+        });
+        enqueue.await.expect("enqueue task");
+        ack.await.expect("ack task");
+    }
+
+    let final_state = load_site_replication_state().await.expect("reload final state");
+    assert_eq!(
+        final_state.retry_queue.len(),
+        ROUNDS,
+        "every concurrently-enqueued retry event must survive"
+    );
+    let acked = &final_state
+        .pending_rotation
+        .as_ref()
+        .expect("pending rotation must survive")
+        .acked_deployment_ids;
+    for round in 0..ROUNDS {
+        assert!(
+            acked.contains(&format!("ack-{round}-deployment")),
+            "rotation ack {round} must survive the concurrent retry-event writers; acked: {acked:?}"
+        );
+    }
+}
+
+/// backlog#2292: the receiver persists the SOURCE `updated_at` of an
+/// applied bucket config and judges the next item's source time against
+/// it. Stamping the local apply time instead rejected a source edit that
+/// was newer than the applied one but delivered after the local stamp
+/// (two quick source edits under delivery delay; a peer clock ahead of
+/// ours) and acknowledged it with 200.
+#[test]
+fn test_bucket_meta_staleness_is_judged_against_the_applied_source_timestamp() {
+    let apply_wall_clock = OffsetDateTime::now_utc();
+    let source_edit_t1 = apply_wall_clock - time::Duration::seconds(30);
+    let source_edit_t2 = source_edit_t1 + time::Duration::seconds(2);
+    let source_edit_t0 = source_edit_t1 - time::Duration::seconds(2);
+    assert!(
+        source_edit_t2 < apply_wall_clock,
+        "T2 is newer at the source yet older than the local apply clock"
+    );
+
+    // Edit T1 arrives first and is applied the way apply_bucket_meta_item
+    // persists a replicated config: stamped with its source time.
+    let mut meta = crate::admin::storage_api::bucket::metadata::BucketMetadata::new("photos");
+    meta.update_config_at(
+        BUCKET_POLICY_CONFIG,
+        br#"{"Version":"2012-10-17","Statement":[]}"#.to_vec(),
+        source_edit_t1,
+    )
+    .expect("apply edit T1");
+    let local_updated_at = bucket_meta_local_updated_at(&meta, BUCKET_POLICY_CONFIG);
+    assert_eq!(
+        local_updated_at, source_edit_t1,
+        "the stored stamp is the source time, not the apply clock"
+    );
+
+    // Edit T2 is newer at the source but delivered late: it must apply.
+    assert!(
+        !is_stale_update(local_updated_at, Some(source_edit_t2)),
+        "edit T2 ({source_edit_t2}) is newer than applied edit T1 ({source_edit_t1}) but is rejected against local stamp {local_updated_at}"
+    );
+    // Edit T0 predates the applied edit: it stays rejected.
+    assert!(
+        is_stale_update(local_updated_at, Some(source_edit_t0)),
+        "edit T0 ({source_edit_t0}) is older than applied edit T1 ({source_edit_t1}) and must be rejected"
+    );
+    // An item without a source time is never judged stale (unchanged).
+    assert!(!is_stale_update(local_updated_at, None));
+}
+
+/// backlog#2292: the replicated-config write in `apply_bucket_meta_item`
+/// must go through the source-stamped entries; a plain
+/// `update_if_incarnation` there would reintroduce local stamping.
+#[test]
+fn test_apply_bucket_meta_item_writes_through_the_source_stamped_entries() {
+    let source = include_str!("site_replication.rs");
+    let apply = source
+        .split("async fn apply_bucket_meta_item")
+        .nth(1)
+        .and_then(|rest| rest.split("fn group_info_requires_upsert").next())
+        .expect("apply_bucket_meta_item source");
+    assert!(
+        apply.contains("update_quota_if_incarnation_at("),
+        "durable quota must carry the source stamp"
+    );
+    assert!(apply.contains("update_if_incarnation_at("), "bucket configs must carry the source stamp");
+    assert!(
+        apply.contains("delete_if_incarnation_at("),
+        "bucket config deletes must carry the source stamp too, or a newer re-create is judged stale"
+    );
+    assert!(
+        !apply.contains("metadata_sys::update_if_incarnation(&item.bucket"),
+        "no replicated config write may bypass the source stamp"
+    );
+}
+
+/// backlog#2367 A-4: `remove --all` notified "the peer" at the site's own
+/// registered endpoint. The tick-driven local peer carries the node's
+/// listen address, so an endpoint-only self check let the loop dial the
+/// site itself and report `Partial: failed to notify 1 peer(s)`.
+#[test]
+fn pending_notifications_skip_the_local_site_by_deployment_id() {
+    let local_registered = PeerInfo {
+        deployment_id: "site-b".to_string(),
+        ..peer("site-b", "http://site-b.example.com:9000")
+    };
+    let remote = PeerInfo {
+        deployment_id: "site-a".to_string(),
+        ..peer("site-a", "http://site-a.example.com:9000")
+    };
+    let acked = PeerInfo {
+        deployment_id: "site-c".to_string(),
+        ..peer("site-c", "http://site-c.example.com:9000")
+    };
+    let peers = BTreeMap::from([
+        (local_registered.deployment_id.clone(), local_registered.clone()),
+        (remote.deployment_id.clone(), remote),
+        (acked.deployment_id.clone(), acked.clone()),
+    ]);
+    let acked_ids = BTreeSet::from([acked.deployment_id]);
+
+    // The tick resolves the local peer from its own listen address.
+    let local_from_tick = PeerInfo {
+        deployment_id: "site-b".to_string(),
+        ..peer("site-b", "http://127.0.0.1:9000")
+    };
+    let to_notify: Vec<&str> = pending_peers_awaiting_notification(&peers, &local_from_tick, &acked_ids)
+        .iter()
+        .map(|peer| peer.deployment_id.as_str())
+        .collect();
+    assert_eq!(to_notify, vec!["site-a"], "the local site and the acked peer are never dialed");
+
+    // Identity stays consistent with what finalization waits for.
+    assert_eq!(
+        pending_remote_peer_ids(&peers, &local_from_tick),
+        BTreeSet::from(["site-a".to_string(), "site-c".to_string()])
+    );
+
+    // A handler-resolved local peer (registered endpoint) agrees.
+    let to_notify: Vec<&str> = pending_peers_awaiting_notification(&peers, &local_registered, &acked_ids)
+        .iter()
+        .map(|peer| peer.deployment_id.as_str())
+        .collect();
+    assert_eq!(to_notify, vec!["site-a"]);
+}
