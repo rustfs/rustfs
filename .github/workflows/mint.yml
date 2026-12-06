@@ -142,6 +142,7 @@ jobs:
           cache-save-if: 'false'
           install-build-packaging-tools: 'false'
           install-test-tools: 'false'
+          install-fast-linker: 'true'
 
       - name: Build debug binary
         run: python3 scripts/e2e_binary.py build --bins --features e2e-test-hooks

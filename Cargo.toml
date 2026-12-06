@@ -463,13 +463,26 @@ debug = true
 [profile.release]
 opt-level = 3
 lto = "thin"
-codegen-units = 1
+# Parallelize LLVM codegen and ThinLTO across multi-core CPUs for nightly, CI,
+# and local `--release` builds across all workspace crates and dependencies.
+codegen-units = 16
 debug = 0
 strip = "symbols"
 split-debuginfo = "off"
+# Keep the default `panic = "unwind"`; do not enable `panic = "abort"`, as
+# production HTTP/console `CatchPanicLayer` and runtime `catch_unwind`
+# boundaries rely on unwinding for fault isolation.
 
+# Used for official release candidates and tags: maximizes runtime optimization
+# while retaining DWARF line tables and symbol tables so release workflows can
+# extract separate debug symbol archives (`.debug`/`.dSYM`/`.pdb`) and preserve
+# flamegraph and core dump diagnostics.
 [profile.production]
 inherits = "release"
+lto = "fat"
+codegen-units = 1
+debug = "line-tables-only"
+strip = "none"
 
 [profile.profiling]
 inherits = "release"
