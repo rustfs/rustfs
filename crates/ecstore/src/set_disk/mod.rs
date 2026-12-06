@@ -14944,6 +14944,8 @@ mod tests {
         let data_dirs = vec![Some(uuid1), Some(uuid1), None, None];
         let result = SetDisks::reduce_common_data_dir(&data_dirs, 2);
         assert_eq!(result, Some(uuid1)); // Ignore None votes; uuid1 should still meet quorum
+        assert_eq!(SetDisks::reduce_common_data_dir(&data_dirs, 3), None);
+        assert_eq!(SetDisks::reduce_common_data_dir(&[None; 4], 2), None);
     }
 
     fn rename_versions_signature(first_key: u8, version_count: usize) -> Vec<u8> {
