@@ -356,6 +356,29 @@ impl SetDisks {
             return first_parity;
         }
 
+        if parities.len() <= MAX_ERASURE_SET_DRIVE_COUNT {
+            let mut counts = [0; MAX_ERASURE_SET_DRIVE_COUNT / 2 + 1];
+            let supported_counts = &mut counts[..=parities.len() / 2];
+            let in_range = parities.iter().copied().filter(|&parity| parity != -1).all(|parity| {
+                if let Ok(index) = usize::try_from(parity)
+                    && let Some(count) = supported_counts.get_mut(index)
+                {
+                    *count += 1;
+                    true
+                } else {
+                    false
+                }
+            });
+            if in_range {
+                // At most one parity up to n/2 can meet its read quorum: the
+                // quorums for any two distinct values add up to more than n.
+                return (0..=n / 2)
+                    .zip(supported_counts.iter().copied())
+                    .find_map(|(parity, count)| (count >= read_quorum(parity)).then_some(parity))
+                    .unwrap_or(-1);
+            }
+        }
+
         let mut occ_map: HashMap<i32, i32> = HashMap::new();
         for &p in parities {
             *occ_map.entry(p).or_insert(0) += 1;
