@@ -599,9 +599,7 @@ impl FileMeta {
     }
 
     fn add_version_inner(&mut self, mut fi: FileInfo) -> Result<()> {
-        if contains_key_str(&fi.metadata, rustfs_utils::http::SUFFIX_TIER_FV_ID) {
-            rustfs_utils::http::remove_str(&mut fi.metadata, rustfs_utils::http::SUFFIX_TIER_FV_ID);
-        }
+        rustfs_utils::http::remove_str(&mut fi.metadata, rustfs_utils::http::SUFFIX_TIER_FV_ID);
         // empty version_id means "null" (versioning disabled/suspended)
         if fi.version_id.is_none() {
             fi.version_id = Some(Uuid::nil());
@@ -1908,6 +1906,26 @@ mod test {
                 );
             }
         }
+    }
+
+    #[test]
+    fn versioned_put_strips_transient_tier_aliases_without_dropping_other_metadata() {
+        let mut info = FileInfo::new("test", 2, 1);
+        info.version_id = Some(Uuid::from_u128(7));
+        info.mod_time = Some(OffsetDateTime::now_utc());
+        info.metadata
+            .insert("X-Minio-Internal-Tier-Free-VersionID".to_owned(), "transient".to_owned());
+        info.metadata
+            .insert("x-rustfs-internal-tier-free-versionID".to_owned(), "transient".to_owned());
+        info.metadata.insert("etag".to_owned(), "kept".to_owned());
+
+        let mut meta = FileMeta::new();
+        meta.add_version(info).expect("write an explicit object version");
+        let read = meta
+            .into_fileinfo("bucket", "test", "", false, false, true)
+            .expect("read back the stored metadata");
+        assert_eq!(read.get_etag().as_deref(), Some("kept"));
+        assert!(!contains_key_str(&read.metadata, rustfs_utils::http::SUFFIX_TIER_FV_ID));
     }
 
     #[test]
