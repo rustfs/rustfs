@@ -18,6 +18,8 @@
 #[cfg(feature = "core")]
 mod core;
 #[cfg(feature = "core")]
+mod extract_quota;
+#[cfg(feature = "core")]
 mod filemeta_version_history;
 #[cfg(feature = "core")]
 mod lifecycle_version_selection;
@@ -32,6 +34,8 @@ pub use core::{
     fuzz_bitrot_framing, fuzz_bucket_config_clear, fuzz_filemeta_decode, fuzz_iam_policy_eval, fuzz_kms_envelope,
     fuzz_s3_sigv4_and_xml, validate_xml_envelope_bounds,
 };
+#[cfg(feature = "core")]
+pub use extract_quota::fuzz_extract_quota;
 #[cfg(feature = "core")]
 pub use filemeta_version_history::fuzz_filemeta_version_history;
 #[cfg(feature = "core")]

@@ -42,21 +42,44 @@ const EXTRACT_ARCHIVE_MAX_SPARSE_CONTINUATION_BLOCKS: u64 = 256;
 const EXTRACT_EARLY_ERROR_DRAIN_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const EXTRACT_EARLY_ERROR_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
-fn ensure_legacy_archive_size_within_quota(result: &QuotaCheckResult, total_unpacked_size: u64) -> S3Result<()> {
+fn quota_exceeded_extract_error(current_usage: u64, quota_limit: u64) -> S3Error {
+    let mut error = S3Error::with_message(
+        S3ErrorCode::InvalidRequest,
+        format!("Bucket quota exceeded. Current usage: {current_usage} bytes, limit: {quota_limit} bytes"),
+    );
+    error.set_source(Box::new(StorageError::QuotaExceeded {
+        current: current_usage,
+        limit: quota_limit,
+    }));
+    error
+}
+
+fn ensure_extract_member_within_quota(
+    result: &QuotaCheckResult,
+    member_size: u64,
+    cumulative_unpacked_size: u64,
+) -> S3Result<()> {
+    let Some(quota_limit) = result.quota_limit else {
+        return Ok(());
+    };
+    // A single extracted member larger than the bucket's total quota limit can
+    // never fit, even when overwriting an existing object. Reject it before
+    // staging or writing any bytes to erasure disks under both durable and
+    // legacy snapshot quotas.
+    if member_size > quota_limit {
+        return Err(quota_exceeded_extract_error(result.current_usage.unwrap_or(0), quota_limit));
+    }
     if result.uses_durable_reservations {
         return Ok(());
     }
-    let (Some(current_usage), Some(quota_limit)) = (result.current_usage, result.quota_limit) else {
+    let Some(current_usage) = result.current_usage else {
         return Ok(());
     };
     let expected_usage = current_usage
-        .checked_add(total_unpacked_size)
+        .checked_add(cumulative_unpacked_size)
         .ok_or_else(|| s3_error!(InvalidArgument, "Archive total size overflowed quota accounting"))?;
     if expected_usage > quota_limit {
-        return Err(S3Error::with_message(
-            S3ErrorCode::InvalidRequest,
-            format!("Bucket quota exceeded. Current usage: {current_usage} bytes, limit: {quota_limit} bytes"),
-        ));
+        return Err(quota_exceeded_extract_error(current_usage, quota_limit));
     }
     Ok(())
 }
@@ -142,21 +165,31 @@ fn extract_archive_incomplete_body(remaining: u64) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::UnexpectedEof, rustfs_rio::IncompleteBody { remaining })
 }
 
+struct RecoveredUploadChunks {
+    chunks: super::request_body::UploadChunks,
+    polled: bool,
+    bytes_consumed: u64,
+}
+
 /// Retains ownership of the raw upload chunk stream so early archive validation
 /// failures can drop the decoder stack, recover the remaining transport stream,
 /// and drain it to EOF within a bounded budget.
 struct RecoverableUploadChunks {
     inner: Option<super::request_body::UploadChunks>,
-    slot: Arc<Mutex<Option<super::request_body::UploadChunks>>>,
+    polled: bool,
+    bytes_consumed: u64,
+    slot: Arc<Mutex<Option<RecoveredUploadChunks>>>,
 }
 
 impl RecoverableUploadChunks {
     fn wrap(
         inner: super::request_body::UploadChunks,
-    ) -> (super::request_body::UploadChunks, Arc<Mutex<Option<super::request_body::UploadChunks>>>) {
+    ) -> (super::request_body::UploadChunks, Arc<Mutex<Option<RecoveredUploadChunks>>>) {
         let slot = Arc::new(Mutex::new(None));
         let wrapper = Self {
             inner: Some(inner),
+            polled: false,
+            bytes_consumed: 0,
             slot: Arc::clone(&slot),
         };
         (Box::new(wrapper), slot)
@@ -166,13 +199,21 @@ impl RecoverableUploadChunks {
 impl Stream for RecoverableUploadChunks {
     type Item = Result<Bytes, rustfs_s3_types::StdError>;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let Some(inner) = self.inner.as_mut() else {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let Some(inner) = this.inner.as_mut() else {
             return Poll::Ready(None);
         };
+        this.polled = true;
         let poll = Pin::new(inner).poll_next(cx);
-        if matches!(poll, Poll::Ready(None)) {
-            self.inner = None;
+        match &poll {
+            Poll::Ready(Some(Ok(bytes))) => {
+                this.bytes_consumed = this.bytes_consumed.saturating_add(bytes.len() as u64);
+            }
+            Poll::Ready(None) => {
+                this.inner = None;
+            }
+            _ => {}
         }
         poll
     }
@@ -184,10 +225,14 @@ impl Stream for RecoverableUploadChunks {
 
 impl Drop for RecoverableUploadChunks {
     fn drop(&mut self) {
-        if let Some(inner) = self.inner.take()
+        if let Some(chunks) = self.inner.take()
             && let Ok(mut guard) = self.slot.lock()
         {
-            *guard = Some(inner);
+            *guard = Some(RecoveredUploadChunks {
+                chunks,
+                polled: self.polled,
+                bytes_consumed: self.bytes_consumed,
+            });
         }
     }
 }
@@ -199,8 +244,8 @@ fn is_extract_body_or_digest_error(err: &S3Error) -> bool {
     ) || err.code().as_str() == "XAmzContentSHA256Mismatch"
 }
 
-fn should_drain_extract_body_on_early_error(err: &S3Error, expected_archive_length: u64) -> bool {
-    expected_archive_length <= EXTRACT_EARLY_ERROR_DRAIN_MAX_BYTES && !is_extract_body_or_digest_error(err)
+fn should_drain_extract_body_on_early_error(err: &S3Error, polled: bool, remaining_archive_bytes: u64) -> bool {
+    polled && remaining_archive_bytes <= EXTRACT_EARLY_ERROR_DRAIN_MAX_BYTES && !is_extract_body_or_digest_error(err)
 }
 
 async fn drain_extract_upload_chunks(mut chunks: super::request_body::UploadChunks) {
@@ -406,8 +451,12 @@ fn track_extract_member_read_errors(reader: HashReader) -> std::io::Result<(Hash
     Ok((tracked, failed))
 }
 
-fn classify_extract_member_write_error(error: S3Error, member_read_failed: &AtomicBool) -> ExtractCommitError {
-    if member_read_failed.load(Ordering::Acquire) {
+fn classify_extract_member_write_error(
+    error: S3Error,
+    member_read_failed: &AtomicBool,
+    is_quota_exceeded: bool,
+) -> ExtractCommitError {
+    if is_quota_exceeded || member_read_failed.load(Ordering::Acquire) {
         ExtractCommitError::Fatal(error)
     } else {
         ExtractCommitError::StorageWrite(error)
@@ -926,8 +975,9 @@ where
     {
         Ok(result) => result,
         Err(error) => {
+            let is_quota_exceeded = matches!(error, StorageError::QuotaExceeded { .. });
             let error: S3Error = ApiError::from(error).into();
-            return Err(classify_extract_member_write_error(error, &member_read_failed));
+            return Err(classify_extract_member_write_error(error, &member_read_failed, is_quota_exceeded));
         }
     };
     drop(reader);
@@ -2333,13 +2383,7 @@ impl DefaultObjectUsecase {
         let size = resolve_extract_authoritative_size(envelope.headers(), content_length)?;
         validate_new_object_key(&key, "PUT")?;
         validate_table_catalog_object_mutation(&bucket, &key).await?;
-        let _ = self
-            .check_bucket_quota(
-                &bucket,
-                QuotaOperation::PutObject,
-                u64::try_from(size).map_err(|_| S3Error::new(S3ErrorCode::UnexpectedContent))?,
-            )
-            .await?;
+        let extract_quota_check = self.check_bucket_quota(&bucket, QuotaOperation::PutObject, 0).await?;
         match get_concurrency_manager()
             .admit_put_object(size)
             .await
@@ -2417,14 +2461,6 @@ impl DefaultObjectUsecase {
             return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
         };
 
-        let extract_quota_check = if let Some(metadata_sys) = self.bucket_metadata_sys() {
-            let quota_checker = QuotaChecker::new(metadata_sys);
-            let check_result =
-                map_quota_check_outcome(&bucket, quota_checker.check_quota(&bucket, QuotaOperation::PutObject, 0).await)?;
-            Some(check_result)
-        } else {
-            None
-        };
         let extract_quota_enabled = extract_quota_check
             .as_ref()
             .is_some_and(|result| result.quota_limit.is_some());
@@ -2643,20 +2679,23 @@ impl DefaultObjectUsecase {
             );
             extract_try!(validate_extract_expanded_pax_metadata_total(total_expanded_pax_metadata,));
             if let Some(quota_check) = extract_quota_check.as_ref() {
-                let next_legacy_quota_growth = extract_try!(
-                    legacy_quota_growth
-                        .checked_add(extract_entry_quota_growth(
-                            if is_dir { ExtractEntryKind::Directory } else { entry_kind },
-                            entry_size,
-                        ))
-                        .ok_or_else(|| {
-                            S3Error::with_message(
-                                S3ErrorCode::InvalidArgument,
-                                "Archive quota growth overflowed while processing entries",
-                            )
-                        })
+                let member_quota_growth = extract_entry_quota_growth(
+                    if is_dir { ExtractEntryKind::Directory } else { entry_kind },
+                    entry_size,
                 );
-                extract_try!(ensure_legacy_archive_size_within_quota(quota_check, next_legacy_quota_growth,));
+                let next_legacy_quota_growth = extract_try!(legacy_quota_growth.checked_add(member_quota_growth).ok_or_else(
+                    || {
+                        S3Error::with_message(
+                            S3ErrorCode::InvalidArgument,
+                            "Archive quota growth overflowed while processing entries",
+                        )
+                    }
+                ));
+                extract_try!(ensure_extract_member_within_quota(
+                    quota_check,
+                    member_quota_growth,
+                    next_legacy_quota_growth,
+                ));
                 legacy_quota_growth = next_legacy_quota_growth;
             }
             // POST authorization reads the form projection, so PAX overrides
@@ -2988,10 +3027,11 @@ impl DefaultObjectUsecase {
         let output = match extract_result {
             Ok(output) => output,
             Err(err) => {
-                if should_drain_extract_body_on_early_error(&err, expected_archive_length)
-                    && let Some(raw_chunks) = recovered_chunks.lock().ok().and_then(|mut guard| guard.take())
-                {
-                    drain_extract_upload_chunks(raw_chunks).await;
+                if let Some(recovered) = recovered_chunks.lock().ok().and_then(|mut guard| guard.take()) {
+                    let remaining_archive_bytes = expected_archive_length.saturating_sub(recovered.bytes_consumed);
+                    if should_drain_extract_body_on_early_error(&err, recovered.polled, remaining_archive_bytes) {
+                        drain_extract_upload_chunks(recovered.chunks).await;
+                    }
                 }
                 return Err(err);
             }

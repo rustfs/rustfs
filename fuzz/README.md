@@ -67,6 +67,8 @@ Crash reproducers are written under `fuzz/artifacts/<target>/`.
   - Exercises concatenated compressed multipart streams, short reads, backpressure, and a persistent read error after the last frame is truncated.
 - `fuzz_erasure_range_decode`
   - Exercises erasure-coded range reads, fail-closed quorum loss, and the verified prefix emitted before a late bitrot error.
+- `fuzz_extract_quota`
+  - Exercises `BucketQuota` wire round-trips, single-member and overflowing quota bounds for Snowball extraction, and path containment.
 - `fuzz_filemeta_version_history`
   - Exercises `xl.meta` version identity, order, delete markers, and reclaim of a shared data directory after the last owner is deleted.
 - `fuzz_lifecycle_version_selection`
@@ -154,5 +156,6 @@ The `corpus_smoke` integration test replays each of these targets' checked-in se
 | `fuzz_multipart_read_ranges` | Closed, open-ended and suffix ranges select the expected bytes and map their endpoints to the correct parts. |
 | `fuzz_multipart_checksum` | The record written by multipart completion returns the expected FULL_OBJECT or COMPOSITE digest and the checksum of each numbered part. |
 | `fuzz_compression_stream` | Short reads and backpressure preserve all bytes across compressed multipart streams. Truncating the last frame yields a persistent read error. |
+| `fuzz_extract_quota` | Bucket quota wire round-trips preserve protocol and limits; single archive members above the bucket limit and overflowing cumulative sizes are never admitted alongside path containment invariants. |
 | `fuzz_filemeta_version_history` | Writes, markers and exact-version deletes preserve version identity and ordering after reload. A shared data directory can be reclaimed only after the last owner is deleted. |
 | `fuzz_lifecycle_version_selection` | Noncurrent expiry respects retention, filters, replication, and legal hold. Changing or removing the rule invalidates its previously issued expiry decision. |
