@@ -366,6 +366,11 @@ jobs:
           retention-days: 1
 
       - name: Run documentation tests
+        env:
+          # The dev frontend wrapper caps --jobs-frontend at CARGO_BUILD_JOBS.
+          # Leave this unset and a 4-core pod uses one rustc frontend thread
+          # per CPU on top of Cargo's default process parallelism (#5394).
+          CARGO_BUILD_JOBS: "2"
         run: |
           mkdir -p artifacts/workspace
           set +e
@@ -736,6 +741,9 @@ jobs:
           install-build-packaging-tools: 'false'
 
       - name: Build debug binary
+        env:
+          # Bound both Cargo jobs and the dev frontend wrapper on sm-standard-4.
+          CARGO_BUILD_JOBS: "2"
         run: |
           python3 - <<'PYBUILD'
           import hashlib
@@ -800,6 +808,9 @@ jobs:
         run: python3 scripts/ci_test_artifact.py build --configuration e2e --archive "$RUNNER_TEMP/e2e-tests.tar.zst"
 
       - name: Run E2E documentation tests
+        env:
+          # Same frontend/job bound as the debug binary step on this runner.
+          CARGO_BUILD_JOBS: "2"
         run: cargo test --locked -p e2e_test --doc
 
       - name: Upload E2E test binaries

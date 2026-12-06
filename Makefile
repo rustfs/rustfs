@@ -16,6 +16,12 @@
 
 NUM_CORES := $(shell nproc 2>/dev/null || sysctl -n hw.ncpu)
 
+# Unix-only. Do not put this shell wrapper in .cargo/config.toml: Windows
+# cargo.exe cannot CreateProcess it. See scripts/rustc-workspace-frontend.sh.
+ifneq ($(OS),Windows_NT)
+export CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER := $(CURDIR)/scripts/rustc-workspace-frontend.sh
+endif
+
 MAKEFLAGS += -j$(NUM_CORES) -l$(NUM_CORES)
 MAKEFLAGS += --silent
 

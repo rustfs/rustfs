@@ -5,6 +5,19 @@
 
 set -e
 
+# Unix-only dev frontend parallelism. Windows cargo.exe cannot run the shell
+# wrapper, so it stays out of .cargo/config.toml. Release opt-level=3 passes
+# through unchanged inside the wrapper.
+if [ -z "${CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER:-}" ]; then
+    case "$(uname -s 2>/dev/null || true)" in
+        MINGW* | MSYS* | CYGWIN*) ;;
+        *)
+            _rustfs_root=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+            export CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER="$_rustfs_root/scripts/rustc-workspace-frontend.sh"
+            ;;
+    esac
+fi
+
 # Colors for output
 RED='\033[0;31m'
 GREEN='\033[0;32m'
