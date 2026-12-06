@@ -590,7 +590,14 @@ fn read_listing_metadata_entry_std(
 }
 
 pub(crate) fn inline_metadata_rollback_dir(version_id: Uuid, meta: &FileMeta) -> Uuid {
-    let data_dirs = meta.get_data_dirs().unwrap_or_default();
+    let mut data_dirs = smallvec::SmallVec::<[_; 4]>::with_capacity(meta.versions.len());
+    if meta
+        .iter_data_dirs()
+        .try_for_each(|dir| dir.map(|dir| data_dirs.push(dir)))
+        .is_err()
+    {
+        data_dirs.clear();
+    }
     let first_candidate = Uuid::from_u128(version_id.as_u128() ^ INLINE_METADATA_ROLLBACK_DIR_XOR);
     if !first_candidate.is_nil() && !data_dirs.contains(&Some(first_candidate)) {
         return first_candidate;

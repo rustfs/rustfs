@@ -1245,6 +1245,16 @@ fn inline_metadata_rollback_dir_avoids_real_data_dir_collision() {
         inline_metadata_rollback_dir(Uuid::from_u128(INLINE_METADATA_ROLLBACK_DIR_XOR), &meta),
         Uuid::from_u128(1)
     );
+
+    for salt in 1..=5 {
+        let occupied_dir = Uuid::from_u128(colliding_dir.as_u128() ^ salt);
+        meta.add_version(test_file_info("object", Uuid::from_u128(salt), Some(occupied_dir), None))
+            .expect("version history should cross the inline directory capacity");
+    }
+    assert_eq!(
+        inline_metadata_rollback_dir(target_version, &meta),
+        Uuid::from_u128(colliding_dir.as_u128() ^ 6)
+    );
 }
 
 #[tokio::test]
