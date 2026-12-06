@@ -311,3 +311,11 @@ path = "fuzz_targets/peer_ip_snapshot.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_extract_quota"
+path = "fuzz_targets/fuzz_extract_quota.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
