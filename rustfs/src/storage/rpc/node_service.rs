@@ -5293,6 +5293,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delete_recovery_prepared_receipts_require_one_key_per_request() {
+        #[derive(Clone, serde::Serialize)]
+        struct Item {
+            object: &'static str,
+            transaction: Uuid,
+        }
+        #[derive(serde::Serialize)]
+        enum Operation {
+            TryPublishPreparedBatch { items: Vec<Item>, max_entries: Option<u32> },
+        }
+
+        let service = make_server();
+        let valid = Item {
+            object: "object",
+            transaction: Uuid::new_v4(),
+        };
+        for items in [
+            vec![],
+            vec![valid.clone(), valid.clone()],
+            vec![Item {
+                object: "/object",
+                ..valid
+            }],
+            vec![Item {
+                transaction: Uuid::nil(),
+                ..valid
+            }],
+        ] {
+            let operation = Operation::TryPublishPreparedBatch {
+                items,
+                max_entries: Some(1),
+            };
+            let mut request = Request::new(RecoverDeleteTransactionRequest {
+                disk: "unknown".into(),
+                volume: "bucket".into(),
+                protocol_version: 1,
+                operation: rmp_serde::to_vec_named(&operation).expect("encode request").into(),
+            });
+            let digest =
+                rustfs_protos::canonical_recover_delete_transaction_request_body(request.get_ref()).expect("encode body");
+            set_tonic_canonical_body_digest(&mut request, &digest).expect("sign body");
+            mark_v2_authenticated(&mut request);
+            let error = service
+                .recover_delete_transaction(request)
+                .await
+                .expect_err("reject invalid item");
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+            assert_eq!(error.message(), "invalid single prepared delete publication");
+        }
+    }
+
+    #[tokio::test]
     async fn delete_recovery_apply_rejects_excessive_batch_cardinality_before_lookup() {
         use crate::storage::storage_api::{DeleteOptions, DeleteRecoveryRpcOperation, FileInfoVersions};
         let service = make_server();

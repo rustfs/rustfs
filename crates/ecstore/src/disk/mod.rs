@@ -513,6 +513,14 @@ impl Disk {
         }
     }
 
+    pub(crate) fn supports_prepared_delete_fast_path(&self) -> bool {
+        match self {
+            Self::Local(_) | Self::Remote(_) => true,
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => false,
+        }
+    }
+
     pub(crate) async fn try_publish_prepared_delete_local(
         &self,
         volume: &str,
@@ -533,7 +541,10 @@ impl Disk {
                 disk.try_publish_prepared_delete_local(volume, object, transaction, namespace_owner, work_budget)
                     .await
             }
-            Self::Remote(_) => Ok(None),
+            Self::Remote(disk) => disk
+                .try_publish_prepared_delete(volume, object, transaction, work_budget.as_deref())
+                .await
+                .map(|entry| entry.map(|entry| (entry.journal, entry.sole, entry.satisfied, None))),
             #[cfg(feature = "dst")]
             Self::Sim(_) => Ok(None),
         }
@@ -563,10 +574,91 @@ impl Disk {
                 )
                 .await
             }
-            Self::Remote(_) => Ok(false),
+            Self::Remote(disk) => {
+                drop(published_state);
+                disk.try_finalize_prepared_delete(volume, object, transaction, journal, work_budget.as_deref())
+                    .await
+            }
             #[cfg(feature = "dst")]
             Self::Sim(_) => Ok(false),
         }
+    }
+
+    /// Publish the prepared receipt for one peer request.
+    ///
+    /// # Errors
+    /// Returns the disk error when publication fails.
+    pub async fn publish_one_prepared_delete_for_rpc(
+        &self,
+        volume: &str,
+        item: PreparedDeleteBatchItem,
+        max_entries: Option<u32>,
+    ) -> Result<DeleteRecoveryRpcReply> {
+        let budget = max_entries.map(|limit| Arc::new(crate::object_api::DeleteRecoveryWorkBudget::new(limit)));
+        let result = self
+            .try_publish_prepared_delete_local(volume, &item.object, item.transaction, None, budget.clone())
+            .await;
+        let (result, work_limit_exceeded) = match result {
+            Ok(entry) => (
+                entry.map(|(journal, sole, satisfied, state)| {
+                    // The next RPC consumes the receipt cached when this state drops.
+                    drop(state);
+                    TryPublishedPreparedBatchEntry {
+                        journal,
+                        sole,
+                        satisfied,
+                    }
+                }),
+                false,
+            ),
+            Err(DiskError::DeleteRecoveryWorkLimit) => (None, true),
+            Err(error) => return Err(error),
+        };
+        let visited = max_entries
+            .zip(budget)
+            .map_or(0, |(limit, budget)| limit.saturating_sub(budget.remaining()));
+        Ok(DeleteRecoveryRpcReply::TryPublishedPreparedBatch {
+            results: vec![result],
+            visited,
+            work_limit_exceeded,
+        })
+    }
+
+    /// Finalize the prepared receipt for one peer request.
+    ///
+    /// # Errors
+    /// Returns the disk error when finalization fails.
+    pub async fn finalize_one_prepared_delete_for_rpc(
+        &self,
+        volume: &str,
+        item: FinishPreparedDeleteBatchItem,
+        max_entries: Option<u32>,
+    ) -> Result<DeleteRecoveryRpcReply> {
+        let budget = max_entries.map(|limit| Arc::new(crate::object_api::DeleteRecoveryWorkBudget::new(limit)));
+        let result = self
+            .try_finish_and_finalize_prepared_delete_local(
+                volume,
+                &item.object,
+                item.transaction,
+                &item.journal,
+                None,
+                budget.clone(),
+                None,
+            )
+            .await;
+        let (result, work_limit_exceeded) = match result {
+            Ok(finalized) => (finalized, false),
+            Err(DiskError::DeleteRecoveryWorkLimit) => (false, true),
+            Err(error) => return Err(error),
+        };
+        let visited = max_entries
+            .zip(budget)
+            .map_or(0, |(limit, budget)| limit.saturating_sub(budget.remaining()));
+        Ok(DeleteRecoveryRpcReply::TryFinishedAndFinalizedPreparedBatch {
+            results: vec![result],
+            visited,
+            work_limit_exceeded,
+        })
     }
 
     pub(crate) async fn delete_version_recoverable_with_namespace_owner(
@@ -3138,6 +3230,30 @@ pub struct BoundedDeleteRecoveryInspection {
     pub visited: u32,
 }
 
+// The release fast path sends one item using the peer batch wire format.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreparedDeleteBatchItem {
+    pub object: String,
+    pub transaction: Uuid,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FinishPreparedDeleteBatchItem {
+    pub object: String,
+    pub transaction: Uuid,
+    pub journal: DeleteRecoveryJournal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TryPublishedPreparedBatchEntry {
+    pub journal: DeleteRecoveryJournal,
+    pub sole: bool,
+    pub satisfied: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum DeleteRecoveryRpcOperation {
@@ -3182,6 +3298,14 @@ pub enum DeleteRecoveryRpcOperation {
     Exists {
         object: String,
     },
+    TryPublishPreparedBatch {
+        items: Vec<PreparedDeleteBatchItem>,
+        max_entries: Option<u32>,
+    },
+    TryFinishAndFinalizePreparedBatch {
+        items: Vec<FinishPreparedDeleteBatchItem>,
+        max_entries: Option<u32>,
+    },
 }
 
 impl DeleteRecoveryRpcOperation {
@@ -3194,6 +3318,7 @@ impl DeleteRecoveryRpcOperation {
             })
             | Self::ApplyVersion { .. }
             | Self::ApplyVersions { .. }
+            | Self::TryFinishAndFinalizePreparedBatch { .. }
             | Self::Settle {
                 action: DeleteRecoveryAction::AdoptCommit { .. },
                 ..
@@ -3206,7 +3331,9 @@ impl DeleteRecoveryRpcOperation {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum DeleteRecoveryRpcReply {
-    OrphanDataDir { plain: bool },
+    OrphanDataDir {
+        plain: bool,
+    },
     Discovered(DeleteRecoveryPage),
     DiscoveredBounded(BoundedDeleteRecoveryDiscovery),
     Inspected(DeleteRecoveryInspection),
@@ -3215,7 +3342,19 @@ pub enum DeleteRecoveryRpcReply {
     SettledBounded(BoundedDeleteRecoverySettlementReply),
     AppliedVersion,
     AppliedVersions(Vec<Option<u32>>),
-    Evidence { present: bool },
+    Evidence {
+        present: bool,
+    },
+    TryPublishedPreparedBatch {
+        results: Vec<Option<TryPublishedPreparedBatchEntry>>,
+        visited: u32,
+        work_limit_exceeded: bool,
+    },
+    TryFinishedAndFinalizedPreparedBatch {
+        results: Vec<bool>,
+        visited: u32,
+        work_limit_exceeded: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

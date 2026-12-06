@@ -796,8 +796,10 @@ impl SetDisks {
             .unwrap_or_else(|| self.ctx.begin_namespace_commit_for_bucket(bucket));
         context.namespace_owner = Some(Arc::new((owner, Arc::clone(&transaction_guard))));
         let can_commit = context.can_commit;
-        let can_try_local_fast_path = disks.len() == self.set_drive_count
-            && disks.iter().all(|d| d.as_ref().is_some_and(|d| d.is_local()))
+        let can_try_fast_path = disks.len() == self.set_drive_count
+            && disks
+                .iter()
+                .all(|disk| disk.as_ref().is_some_and(|disk| disk.supports_prepared_delete_fast_path()))
             && !crate::disk::local::has_delete_version_test_failpoints()
             && {
                 #[cfg(test)]
@@ -810,7 +812,7 @@ impl SetDisks {
                 }
             };
         let mut fast_receipt_quorum = false;
-        if can_try_local_fast_path && can_commit() {
+        if can_try_fast_path && can_commit() {
             let mut fast_published = join_all(disks.iter().map(|disk| async {
                 if !can_commit() {
                     return Err(DiskError::other("delete recovery namespace fence was lost"));

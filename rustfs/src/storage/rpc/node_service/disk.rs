@@ -2567,6 +2567,24 @@ impl NodeService {
             {
                 return Err(Status::invalid_argument("delete transaction must be a non-nil UUID"));
             }
+            DeleteRecoveryRpcOperation::TryPublishPreparedBatch { items, max_entries }
+                if !matches!(items.as_slice(), [item] if !item.transaction.is_nil()
+                    && !item.object.is_empty() && !item.object.starts_with('/'))
+                    || max_entries.is_some_and(|limit| limit > DELETE_RECOVERY_MAX_INSPECTION_ENTRIES) =>
+            {
+                return Err(Status::invalid_argument("invalid single prepared delete publication"));
+            }
+            DeleteRecoveryRpcOperation::TryFinishAndFinalizePreparedBatch { items, max_entries }
+                if !matches!(items.as_slice(), [item] if !item.transaction.is_nil()
+                    && !item.object.is_empty() && !item.object.starts_with('/')
+                    && item.journal.transaction == item.transaction
+                    && item.journal.volume == request.volume
+                    && item.journal.object == item.object
+                    && item.journal.protocol_version == DELETE_RECOVERY_PROTOCOL_VERSION)
+                    || max_entries.is_some_and(|limit| limit > DELETE_RECOVERY_MAX_INSPECTION_ENTRIES) =>
+            {
+                return Err(Status::invalid_argument("invalid single prepared delete finalization"));
+            }
             DeleteRecoveryRpcOperation::ApplyVersion { opts, .. } | DeleteRecoveryRpcOperation::ApplyVersions { opts, .. }
                 if opts.old_data_dir.is_none_or(|transaction| transaction.is_nil())
                     || opts.undo_delete
@@ -2603,6 +2621,20 @@ impl NodeService {
                     .is_plain_orphan_data_dir(&request.volume, &path)
                     .await
                     .map(|plain| DeleteRecoveryRpcReply::OrphanDataDir { plain }),
+                DeleteRecoveryRpcOperation::TryPublishPreparedBatch { mut items, max_entries } => {
+                    let item = items
+                        .pop()
+                        .ok_or_else(|| Status::invalid_argument("missing prepared delete item"))?;
+                    disk.publish_one_prepared_delete_for_rpc(&request.volume, item, max_entries)
+                        .await
+                }
+                DeleteRecoveryRpcOperation::TryFinishAndFinalizePreparedBatch { mut items, max_entries } => {
+                    let item = items
+                        .pop()
+                        .ok_or_else(|| Status::invalid_argument("missing prepared delete item"))?;
+                    disk.finalize_one_prepared_delete_for_rpc(&request.volume, item, max_entries)
+                        .await
+                }
                 DeleteRecoveryRpcOperation::ApplyVersion {
                     object,
                     file_info,

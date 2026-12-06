@@ -247,6 +247,29 @@ fn log_delete_recovery_batch_result(
     }
 }
 
+fn is_prepared_delete_fallback(error: &Error) -> bool {
+    matches!(error, Error::MethodNotAllowed | Error::UnsupportedDisk)
+        || matches!(error, Error::Io(source) if crate::cluster::rpc::client::embedded_tonic_status(source)
+        .is_some_and(|status| matches!(
+            status.code(), Code::Unimplemented | Code::InvalidArgument | Code::ResourceExhausted
+        )))
+}
+
+fn one_prepared_delete_result<T>(
+    mut results: Vec<T>,
+    visited: u32,
+    max_entries: Option<u32>,
+    budget: Option<&crate::object_api::DeleteRecoveryWorkBudget>,
+) -> Result<T> {
+    if results.len() != 1 || visited > max_entries.unwrap_or(0) {
+        return Err(Error::FileCorrupt);
+    }
+    if let Some(budget) = budget {
+        budget.charge(visited);
+    }
+    results.pop().ok_or(Error::FileCorrupt)
+}
+
 fn validate_delete_recovery_inspection(
     volume: &str,
     object: &str,
@@ -1935,6 +1958,83 @@ impl RemoteDisk {
         }
     }
 
+    pub(crate) async fn try_publish_prepared_delete(
+        &self,
+        volume: &str,
+        object: &str,
+        transaction: Uuid,
+        budget: Option<&crate::object_api::DeleteRecoveryWorkBudget>,
+    ) -> Result<Option<crate::disk::TryPublishedPreparedBatchEntry>> {
+        let max_entries = budget.map(|budget| budget.remaining().min(crate::disk::DELETE_RECOVERY_MAX_INSPECTION_ENTRIES));
+        let operation = DeleteRecoveryRpcOperation::TryPublishPreparedBatch {
+            items: vec![crate::disk::PreparedDeleteBatchItem {
+                object: object.to_owned(),
+                transaction,
+            }],
+            max_entries,
+        };
+        match self.recover_delete_transaction(volume, operation).await {
+            Ok(DeleteRecoveryRpcReply::TryPublishedPreparedBatch {
+                results,
+                visited,
+                work_limit_exceeded,
+            }) => {
+                let result = one_prepared_delete_result(results, visited, max_entries, budget)?;
+                if result.as_ref().is_some_and(|entry| {
+                    entry.journal.protocol_version != DELETE_RECOVERY_PROTOCOL_VERSION
+                        || entry.journal.volume != volume
+                        || entry.journal.object != object
+                        || entry.journal.transaction != transaction
+                }) {
+                    return Err(Error::FileCorrupt);
+                }
+                if result.is_none() && work_limit_exceeded {
+                    return Err(Error::DeleteRecoveryWorkLimit);
+                }
+                Ok(result)
+            }
+            Ok(_) => Err(Error::FileCorrupt),
+            // An older receiver rejects the additive operation before mutating disk state.
+            Err(error) if is_prepared_delete_fallback(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) async fn try_finalize_prepared_delete(
+        &self,
+        volume: &str,
+        object: &str,
+        transaction: Uuid,
+        journal: &crate::disk::DeleteRecoveryJournal,
+        budget: Option<&crate::object_api::DeleteRecoveryWorkBudget>,
+    ) -> Result<bool> {
+        let max_entries = budget.map(|budget| budget.remaining().min(crate::disk::DELETE_RECOVERY_MAX_INSPECTION_ENTRIES));
+        let operation = DeleteRecoveryRpcOperation::TryFinishAndFinalizePreparedBatch {
+            items: vec![crate::disk::FinishPreparedDeleteBatchItem {
+                object: object.to_owned(),
+                transaction,
+                journal: journal.clone(),
+            }],
+            max_entries,
+        };
+        match self.recover_delete_transaction(volume, operation).await {
+            Ok(DeleteRecoveryRpcReply::TryFinishedAndFinalizedPreparedBatch {
+                results,
+                visited,
+                work_limit_exceeded,
+            }) => {
+                let finalized = one_prepared_delete_result(results, visited, max_entries, budget)?;
+                if !finalized && work_limit_exceeded {
+                    return Err(Error::DeleteRecoveryWorkLimit);
+                }
+                Ok(finalized)
+            }
+            Ok(_) => Err(Error::FileCorrupt),
+            Err(error) if is_prepared_delete_fallback(&error) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     async fn recover_delete_transaction(
         &self,
         volume: &str,
@@ -1958,6 +2058,8 @@ impl RemoteDisk {
             DeleteRecoveryRpcOperation::ApplyVersions { .. }
                 | DeleteRecoveryRpcOperation::Settle { .. }
                 | DeleteRecoveryRpcOperation::SettleBounded(_)
+                | DeleteRecoveryRpcOperation::TryPublishPreparedBatch { .. }
+                | DeleteRecoveryRpcOperation::TryFinishAndFinalizePreparedBatch { .. }
         ) {
             Some(crate::disk::get_delete_recovery_timeout()?)
         } else {
@@ -7789,6 +7891,23 @@ mod tests {
         expected[999] = Some(DiskError::FileNotFound);
         assert_eq!(results, expected, "the batch retains each group's result");
         peer.stop().await;
+    }
+
+    #[test]
+    fn prepared_delete_single_reply_preserves_budget_and_old_peer_fallback() {
+        let budget = crate::object_api::DeleteRecoveryWorkBudget::new(5);
+        assert!(one_prepared_delete_result(vec![true], 2, Some(5), Some(&budget)).expect("valid reply"));
+        assert_eq!(budget.remaining(), 3);
+        assert!(one_prepared_delete_result(vec![true, false], 2, Some(3), Some(&budget)).is_err());
+        assert!(one_prepared_delete_result(vec![true], 4, Some(3), Some(&budget)).is_err());
+        assert!(one_prepared_delete_result(vec![true], 1, None, None).is_err());
+        assert_eq!(budget.remaining(), 3);
+        assert!(is_prepared_delete_fallback(&Error::UnsupportedDisk));
+        assert!(is_prepared_delete_fallback(&tonic::Status::invalid_argument("unknown operation").into()));
+        assert!(!is_prepared_delete_fallback(
+            &tonic::Status::permission_denied("body authentication failed").into()
+        ));
+        assert!(!is_prepared_delete_fallback(&Error::FileCorrupt));
     }
 
     #[test]
