@@ -381,41 +381,63 @@ fn gateway_post_declared_file_length_does_not_replace_complete_form() {
 #[serial_test::serial]
 fn gateway_post_uses_verified_form_session_policy() {
     stack::with_stack(stack::GATEWAY, |server| async move {
-        use rustfs_iam::sys::SESSION_POLICY_NAME;
         use rustfs_policy::auth::get_new_credentials_with_metadata;
         use serde_json::json;
         use std::collections::HashMap;
+
+        fn xml_tag<'a>(xml: &'a str, tag: &str) -> &'a str {
+            let open = format!("<{tag}>");
+            let close = format!("</{tag}>");
+            let rest = xml.split_once(&open).expect("opening STS XML tag").1;
+            rest.split_once(&close).expect("closing STS XML tag").0
+        }
+
+        async fn assume_role(caller: &WireClient<'_>, policy: Option<&str>) -> (String, String, String) {
+            let mut form = url::form_urlencoded::Serializer::new(String::new());
+            form.append_pair("Action", "AssumeRole")
+                .append_pair("Version", "2011-06-15")
+                .append_pair("RoleArn", "arn:aws:iam::000000000000:role/probe")
+                .append_pair("RoleSessionName", "probe");
+            if let Some(policy) = policy {
+                form.append_pair("Policy", policy);
+            }
+            let body = form.finish();
+            let answer = caller
+                .request_service(
+                    "sts",
+                    "POST",
+                    "/",
+                    body.as_bytes(),
+                    &[("content-type", "application/x-www-form-urlencoded")],
+                    Some(body.len()),
+                )
+                .await;
+            assert_eq!(answer.status, 200, "AssumeRole failed: {}", answer.body);
+            (
+                xml_tag(&answer.body, "AccessKeyId").to_owned(),
+                xml_tag(&answer.body, "SecretAccessKey").to_owned(),
+                xml_tag(&answer.body, "SessionToken").to_owned(),
+            )
+        }
 
         const BUCKET: &str = "browser-post-session";
         const PARENT: &str = "postsessionparent";
         stack::create_bucket_in_the_store(BUCKET).await;
         stack::create_user_allowed_on_one_bucket(PARENT, "s3:PutObject", &format!("{BUCKET}/*")).await;
+
         let iam = stack::get_global_app_context()
             .expect("embedded server context")
             .iam()
             .handle();
-        let policy = json!({
-            "Version": "2012-10-17",
-            "Statement": [{"Effect":"Allow", "Action":["s3:PutObject"], "Resource":[format!("arn:aws:s3:::{BUCKET}/allowed")]}],
-        });
-        let metadata = HashMap::from([
-            (
-                "exp".to_owned(),
-                json!((time::OffsetDateTime::now_utc() + time::Duration::hours(1)).unix_timestamp()),
-            ),
-            ("parent".to_owned(), json!(PARENT)),
-            (
-                SESSION_POLICY_NAME.to_owned(),
-                json!(base64_simd::URL_SAFE_NO_PAD.encode_to_string(policy.to_string().as_bytes())),
-            ),
-        ]);
-        let mut credential =
-            get_new_credentials_with_metadata(&metadata, server.secret_key()).expect("locally issued STS credential");
-        credential.parent_user = PARENT.to_owned();
+        let expiry_unix = time::OffsetDateTime::now_utc().unix_timestamp() + 2;
+        let expired_metadata = HashMap::from([("exp".to_owned(), json!(expiry_unix)), ("parent".to_owned(), json!(PARENT))]);
+        let mut expired =
+            get_new_credentials_with_metadata(&expired_metadata, server.secret_key()).expect("short-lived STS credential");
+        expired.parent_user = PARENT.to_owned();
         let parent = iam.get_user(PARENT).await.expect("parent user").credentials;
-        iam.set_temp_user_from_parent(&credential, &parent)
+        iam.set_temp_user_from_parent(&expired, &parent)
             .await
-            .expect("publish STS user");
+            .expect("publish short-lived STS user");
 
         let endpoint = server.endpoint();
         let root = WireClient {
@@ -428,25 +450,59 @@ fn gateway_post_uses_verified_form_session_policy() {
             access_key: PARENT,
             secret_key: stack::USER_SECRET_KEY,
         };
+
+        // Root AssumeRole -> form-only PostObject (#9730 exact reproduction path).
+        let (root_sts_ak, root_sts_sk, root_sts_token) = assume_role(&root, None).await;
+        let root_sts = WireClient {
+            endpoint: &endpoint,
+            access_key: &root_sts_ak,
+            secret_key: &root_sts_sk,
+        };
+        let root_post = root_sts
+            .post_form(
+                BUCKET,
+                &[("key", "root-assumed"), ("x-amz-security-token", root_sts_token.as_str())],
+                &[],
+                true,
+                true,
+            )
+            .await;
+        assert_eq!(root_post.status, 204, "{}", root_post.body);
+        let root_get = root
+            .request("GET", &format!("/{BUCKET}/root-assumed"), b"", &[], Some(0))
+            .await;
+        assert_eq!(root_get.status, 200);
+        assert_eq!(root_get.body, "hello");
+
+        // Scoped IAM user AssumeRole with session policy over HTTP.
+        let policy = json!({
+            "Version": "2012-10-17",
+            "Statement": [{"Effect":"Allow", "Action":["s3:PutObject"], "Resource":[format!("arn:aws:s3:::{BUCKET}/allowed*")]}],
+        })
+        .to_string();
+        let (sts_ak, sts_sk, sts_token) = assume_role(&long_term, Some(&policy)).await;
         let temporary = WireClient {
             endpoint: &endpoint,
-            access_key: &credential.access_key,
-            secret_key: &credential.secret_key,
+            access_key: &sts_ak,
+            secret_key: &sts_sk,
         };
-        let token = credential.session_token.as_str();
+        let token = sts_token.as_str();
         for (key, form_token, wire_token, status) in [
-            ("allowed", Some(token), Some("wrong-wire-token"), 204),
-            ("denied", Some(token), None, 403),
-            ("wrong", Some("wrong-form-token"), Some(token), 403),
+            ("allowed", Some(("x-amz-security-token", token)), Some("wrong-wire-token"), 204),
+            ("allowed-mixed", Some(("X-Amz-Security-Token", token)), None, 204),
+            ("denied", Some(("x-amz-security-token", token)), None, 403),
+            ("wrong", Some(("x-amz-security-token", "wrong-form-token")), Some(token), 403),
             ("missing", None, Some(token), 403),
         ] {
             let mut fields = vec![("key", key)];
-            fields.extend(form_token.map(|value| ("x-amz-security-token", value)));
+            fields.extend(form_token);
             let headers: Vec<_> = wire_token.map(|value| ("x-amz-security-token", value)).into_iter().collect();
             let answer = temporary.post_form(BUCKET, &fields, &headers, true, true).await;
-            assert_eq!(answer.status, status, "{key}");
+            assert_eq!(answer.status, status, "{key}: {}", answer.body);
             if key == "denied" {
-                assert!(answer.body.contains("<Code>AccessDenied</Code>"));
+                assert!(answer.body.contains("<Code>AccessDenied</Code>"), "{key}: {}", answer.body);
+            } else if status == 403 {
+                assert!(answer.body.contains("<Code>InvalidAccessKeyId</Code>"), "{key}: {}", answer.body);
             }
             let get = root.request("GET", &format!("/{BUCKET}/{key}"), b"", &[], Some(0)).await;
             assert_eq!(get.status, if status == 204 { 200 } else { 404 }, "{key}");
@@ -454,6 +510,30 @@ fn gateway_post_uses_verified_form_session_policy() {
                 assert_eq!(get.body, "hello");
             }
         }
+
+        // Expired STS session with valid signature and form token returns 400 ExpiredToken.
+        while time::OffsetDateTime::now_utc().unix_timestamp() <= expiry_unix {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let expired_client = WireClient {
+            endpoint: &endpoint,
+            access_key: &expired.access_key,
+            secret_key: &expired.secret_key,
+        };
+        let expired_answer = expired_client
+            .post_form(
+                BUCKET,
+                &[("key", "expired"), ("x-amz-security-token", expired.session_token.as_str())],
+                &[],
+                true,
+                true,
+            )
+            .await;
+        assert_eq!(expired_answer.status, 400, "{}", expired_answer.body);
+        assert!(expired_answer.body.contains("<Code>ExpiredToken</Code>"), "{}", expired_answer.body);
+        let expired_get = root.request("GET", &format!("/{BUCKET}/expired"), b"", &[], Some(0)).await;
+        assert_eq!(expired_get.status, 404);
+
         let control = long_term.post_form(BUCKET, &[("key", "denied")], &[], true, true).await;
         assert_eq!(control.status, 204, "the base IAM policy allows the denied key");
         server.shutdown().await;
