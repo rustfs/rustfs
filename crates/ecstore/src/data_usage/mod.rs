@@ -6050,6 +6050,7 @@ mod tests {
 
     #[test]
     fn quota_exempt_sessions_require_the_vector_storage_bucket_and_session_key() {
+        let canonical = "rustfs-v-0123456789abcdef0123456789abcdef";
         let table = uuid::Uuid::new_v4();
         let session = "b".repeat(64);
         let key = format!(".rustfs-table/{table}/query-results/{session}.session");
@@ -6062,10 +6063,11 @@ mod tests {
             })
             .expect("quota size")
         };
-        assert_eq!(size("rustfs-v-abc", &key), 0);
+        assert_eq!(size(canonical, &key), 0);
+        assert_eq!(size("rustfs-v-abc", &key), 17);
         assert_eq!(size("general-bucket", &key), 17);
-        assert_eq!(size("rustfs-v-abc", &key.replace("/query-results/", "/dataset/")), 17);
-        assert_eq!(size("rustfs-v-abc", &key.replace(&session, "other")), 17);
+        assert_eq!(size(canonical, &key.replace("/query-results/", "/dataset/")), 17);
+        assert_eq!(size(canonical, &key.replace(&session, "other")), 17);
     }
 
     #[test]

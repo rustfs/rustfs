@@ -14,7 +14,7 @@
 
 //! Proxy validator for verifying proxy chains and extracting client information.
 
-use axum::http::HeaderMap;
+use http::HeaderMap;
 use std::borrow::Cow;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;

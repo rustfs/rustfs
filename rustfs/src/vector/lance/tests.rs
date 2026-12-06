@@ -6505,3 +6505,723 @@ async fn relaxed_validators_accept_btree_and_sq_indices_and_fragment_metadata_wh
     missing_files.files = None;
     assert!(super::files::validate_indices(&[missing_files], &manifest, &spec).is_err());
 }
+
+#[tokio::test]
+async fn tg_p0_1_aborted_cas_candidate_never_poisons_shared_session_caches_or_spilled_txn_reads() {
+    use crate::table_catalog::*;
+    use lance::dataset::write::DeleteBuilder;
+    use lance_table::{
+        format::pb,
+        io::commit::{CommitError, CommitHandler, ManifestNamingScheme},
+    };
+    use std::num::NonZeroUsize;
+
+    let shared_cache = Arc::new(super::LanceNumericProofCache::default());
+    let (fixture, adapter, access) = maintenance_adapter(super::VectorDistanceMetric::Euclidean, 4).await;
+    let adapter = adapter.with_numeric_proof_cache(shared_cache.clone()).unwrap();
+    let resource =
+        CatalogResourceIdentity::try_new(access.bucket().clone(), access.table_id().clone(), CatalogFormat::Lance).unwrap();
+    let index = adapter.open_current(&access, &resource).await.unwrap().info().index.clone();
+
+    // Seed V = 2 with three vectors ("k1", "k2", "k3") under the shared Session cache.
+    let seed_records = vec![
+        super::VectorRecord {
+            key: "k1".into(),
+            data: vec![1.0, 0.0, 0.0, 0.0],
+            metadata: None,
+        },
+        super::VectorRecord {
+            key: "k2".into(),
+            data: vec![0.0, 1.0, 0.0, 0.0],
+            metadata: None,
+        },
+        super::VectorRecord {
+            key: "k3".into(),
+            data: vec![0.0, 0.0, 1.0, 0.0],
+            metadata: None,
+        },
+    ];
+    let seed_req = maintenance_request(&fixture, &access, &index, 100_001).await;
+    let seeded = adapter.put_vectors(&access, seed_req, &seed_records).await.unwrap();
+    assert_eq!(seeded.info().manifest_version, 2);
+
+    // Two concurrent writers race to publish V + 1 = 3 from the same V = 2 expected head,
+    // both sharing `Arc<LanceNumericProofCache>`.
+    let req_writer_a = maintenance_request(&fixture, &access, &index, 100_002).await;
+    let req_writer_b = maintenance_request(&fixture, &access, &index, 100_003).await;
+    assert_eq!(req_writer_a.parts.expected_head, req_writer_b.parts.expected_head);
+
+    let (writer_a, access_a) = reopen_maintenance_adapter(&fixture).await;
+    let writer_a = writer_a.with_numeric_proof_cache(shared_cache.clone()).unwrap();
+    let (writer_b, access_b) = reopen_maintenance_adapter(&fixture).await;
+    let writer_b = writer_b.with_numeric_proof_cache(shared_cache.clone()).unwrap();
+
+    let base_a = writer_a.write_base(&access_a, &req_writer_a).await.unwrap();
+    let base_b = writer_b.write_base(&access_b, &req_writer_b).await.unwrap();
+    assert_eq!(base_a.info().manifest_version, 2);
+    assert_eq!(base_b.info().manifest_version, 2);
+
+    // Stage uncommitted deletion vectors for Writer A (deletes "k1") and Writer B (deletes "k2").
+    let uncommitted_a = DeleteBuilder::new(base_a.dataset.clone(), "key = 'k1'")
+        .conflict_retries(0)
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    assert_eq!(uncommitted_a.num_deleted_rows, 1);
+    let uncommitted_b = DeleteBuilder::new(base_b.dataset.clone(), "key = 'k2'")
+        .conflict_retries(0)
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    assert_eq!(uncommitted_b.num_deleted_rows, 1);
+
+    let build_cfg = lance_table::format::ManifestBuildConfig {
+        auto_set_feature_flags: true,
+        timestamp_nanos: 0,
+        use_stable_row_ids: false,
+        use_legacy_format: None,
+        storage_format: None,
+        disable_transaction_file: false,
+        migration_next_row_id: None,
+        activate_non_reusable_field_ids: false,
+        spilled_row_lineage: Default::default(),
+    };
+    let (mut manifest_a, indices_a) = uncommitted_a
+        .transaction
+        .build_manifest(Some(base_a.dataset.manifest()), Vec::new(), "", &build_cfg)
+        .unwrap();
+    manifest_a.version = 3;
+
+    // Writer B spills its transaction externally to `_transactions/*.txn` (`transaction_section = None`),
+    // so opening Writer B's manifest will NOT overwrite a poisoned inline `TransactionKey { version: 3 }`.
+    let mut tx_b_pb = pb::Transaction::try_from(&uncommitted_b.transaction).unwrap();
+    let winner_tx_uuid = uuid::Uuid::from_u128(100_999).to_string();
+    tx_b_pb.uuid = winner_tx_uuid.clone();
+    let tx_b_name = format!("2-{winner_tx_uuid}.txn");
+    let tx_b_path = Path::from(format!("{}_transactions/{tx_b_name}", resource.dataset_prefix()));
+    base_b
+        .dataset
+        .object_store(None)
+        .await
+        .unwrap()
+        .inner
+        .put(&tx_b_path, Bytes::from(tx_b_pb.encode_to_vec()).into())
+        .await
+        .unwrap();
+    let (mut manifest_b, indices_b) = uncommitted_b
+        .transaction
+        .build_manifest(Some(base_b.dataset.manifest()), Vec::new(), &tx_b_name, &build_cfg)
+        .unwrap();
+    manifest_b.version = 3;
+    manifest_b.transaction_section = None;
+
+    // Also clear ETags on candidate A's prepared metadata in backend if needed? Even better: measure
+    // exact shared cache entry counts before and after Writer A validates its V = 3 candidate!
+    let cache_counts_before_candidate_a = shared_cache.session_cache_entry_counts().await;
+
+    // 1. Writer A validates candidate V = 3 FIRST (`DeleteVectors(["k1"])`) before CAS.
+    let prepared_a = writer_a
+        .prepare_candidate_manifest_for_test(
+            &req_writer_a,
+            &mut manifest_a,
+            (!indices_a.is_empty()).then_some(indices_a),
+            Some(lance_table::format::Transaction::from(
+                pb::Transaction::try_from(&uncommitted_a.transaction).unwrap(),
+            )),
+        )
+        .await
+        .expect("Writer A candidate pre-CAS validation must succeed");
+    let cache_counts_after_candidate_a = shared_cache.session_cache_entry_counts().await;
+    assert_eq!(
+        cache_counts_after_candidate_a, cache_counts_before_candidate_a,
+        "pre-CAS candidate validation must use an isolated zero-capacity Session and never populate shared caches"
+    );
+
+    // 2. Writer B wins Catalog CAS for V = 3 (`DeleteVectors(["k2"])` + spilled `.txn`).
+    let base_path = Path::from(resource.dataset_prefix().trim_end_matches('/'));
+    let handler_b = writer_b.handler(Some(req_writer_b));
+    let committed_b = handler_b
+        .commit(
+            &mut manifest_b,
+            (!indices_b.is_empty()).then_some(indices_b),
+            &base_path,
+            &ObjectStore::memory(),
+            write_manifest_file_to_path,
+            ManifestNamingScheme::V1,
+            None,
+        )
+        .await
+        .expect("Writer B must win V = 3 Catalog CAS with spilled external .txn");
+    assert_eq!(committed_b.version, 3);
+
+    // 3. Writer A loses Catalog CAS on both direct prepared commit and full handler commit.
+    let cas_err = fixture.store.commit_prepared(prepared_a).await.unwrap_err();
+    assert!(
+        matches!(cas_err, TableCatalogStoreError::Conflict(_)),
+        "losing Writer A prepared commit must fail CAS with Conflict, got {cas_err:?}"
+    );
+    let stale_req_a2 = super::ManifestPrepareRequest {
+        parts: CatalogCommitParts {
+            resource_identity: req_writer_a.parts.resource_identity.clone(),
+            namespace: req_writer_a.parts.namespace.clone(),
+            name: req_writer_a.parts.name.clone(),
+            expected_head: req_writer_a.parts.expected_head.clone(),
+            commit_id: CatalogCommitId::try_new(uuid::Uuid::from_u128(100_004).to_string()).unwrap(),
+            operation: "delete-vectors".into(),
+            idempotency_key: None,
+            writer: None,
+        },
+        index: index.clone(),
+    };
+    let handler_a2 = writer_a.handler(Some(stale_req_a2));
+    let conflict_a2 = handler_a2
+        .commit(
+            &mut manifest_a,
+            None,
+            &base_path,
+            &ObjectStore::memory(),
+            write_manifest_file_to_path,
+            ManifestNamingScheme::V1,
+            Some(lance_table::format::Transaction::from(
+                pb::Transaction::try_from(&uncommitted_a.transaction).unwrap(),
+            )),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(conflict_a2, CommitError::CommitConflict));
+
+    // 4. Subsequent reads via a fresh adapter sharing `Arc<LanceNumericProofCache>` must observe
+    // Writer B's exact authoritative V = 3 state ("k1" & "k3" live, "k2" deleted, and B's spilled .txn).
+    let (reader, reader_access) = reopen_maintenance_adapter(&fixture).await;
+    let reader = reader.with_numeric_proof_cache(shared_cache).unwrap();
+    let authoritative = reader.open_current(&reader_access, &resource).await.unwrap();
+    assert_eq!(authoritative.info().manifest_version, 3);
+
+    let got = authoritative
+        .get(&["k1".into(), "k2".into(), "k3".into()], all_vector_fields())
+        .await
+        .unwrap();
+    let mut live_keys: Vec<String> = got.into_iter().map(|v| v.key).collect();
+    live_keys.sort();
+    assert_eq!(live_keys, vec!["k1".to_string(), "k3".to_string()]);
+
+    let listed = authoritative
+        .list_batch(0, NonZeroUsize::new(10).unwrap(), all_vector_fields())
+        .await
+        .unwrap();
+    let mut listed_keys: Vec<String> = listed.into_iter().map(|v| v.key).collect();
+    listed_keys.sort();
+    assert_eq!(listed_keys, vec!["k1".to_string(), "k3".to_string()]);
+
+    let queried = authoritative
+        .query_matches(&[1.0, 0.0, 0.0, 0.0], NonZeroUsize::new(10).unwrap(), None)
+        .await
+        .unwrap();
+    let mut queried_keys: Vec<String> = queried.into_iter().map(|m| m.key).collect();
+    queried_keys.sort();
+    assert_eq!(queried_keys, vec!["k1".to_string(), "k3".to_string()]);
+
+    let loaded_txn = authoritative
+        .dataset
+        .read_transaction()
+        .await
+        .unwrap()
+        .expect("spilled external V = 3 transaction must load cleanly");
+    assert_eq!(
+        loaded_txn.uuid, winner_tx_uuid,
+        "shared metadata_cache must return Winner B's spilled .txn rather than Loser A's candidate"
+    );
+}
+
+#[tokio::test]
+async fn tg_p0_2_session_uri_isolates_encryption_and_incarnation_namespaces_on_shared_cache() {
+    use crate::storage_api::vector::*;
+    use crate::table_catalog::*;
+    use lance::dataset::builder::DatasetBuilder;
+    use lance_io::object_store::{ObjectStoreParams, ObjectStoreProvider};
+    use lance_table::io::commit::{CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme, ManifestWriter};
+    use std::num::NonZeroUsize;
+    use url::Url;
+
+    #[derive(Debug)]
+    struct FixedLocationHandler {
+        location: ManifestLocation,
+    }
+
+    #[async_trait::async_trait]
+    impl CommitHandler for FixedLocationHandler {
+        async fn resolve_latest_location(
+            &self,
+            _base: &Path,
+            _store: &lance_io::object_store::ObjectStore,
+        ) -> lance_core::Result<ManifestLocation> {
+            Ok(self.location.clone())
+        }
+
+        async fn resolve_version_location(
+            &self,
+            _base: &Path,
+            version: u64,
+            _store: &dyn object_store_lance::ObjectStore,
+        ) -> lance_core::Result<ManifestLocation> {
+            assert_eq!(version, self.location.version);
+            Ok(self.location.clone())
+        }
+
+        async fn commit(
+            &self,
+            _manifest: &mut Manifest,
+            _indices: Option<Vec<lance_table::format::IndexMetadata>>,
+            _base: &Path,
+            _store: &lance_io::object_store::ObjectStore,
+            _writer: ManifestWriter,
+            _scheme: ManifestNamingScheme,
+            _transaction: Option<lance_table::format::Transaction>,
+        ) -> Result<ManifestLocation, CommitError> {
+            Err(CommitError::OtherError(lance_core::Error::not_supported("read-only test handler")))
+        }
+    }
+
+    struct FailingManagedObjects;
+
+    #[async_trait::async_trait]
+    impl super::ManagedManifestObjects for FailingManagedObjects {
+        async fn create_only(
+            &self,
+            _access: &ManagedObjectAccess,
+            _key: &CatalogObjectKey,
+            _content: Bytes,
+        ) -> Result<TableCatalogObjectMetadata, LanceManifestError> {
+            Err(LanceManifestError::Storage {
+                operation: "forbidden create_only",
+                source: "storage intentionally unreachable".into(),
+            })
+        }
+
+        async fn create_multipart(
+            &self,
+            _access: &ManagedObjectAccess,
+            _key: &CatalogObjectKey,
+        ) -> Result<Arc<dyn super::ManagedDatasetMultipart>, LanceManifestError> {
+            Err(LanceManifestError::Storage {
+                operation: "forbidden create_multipart",
+                source: "storage intentionally unreachable".into(),
+            })
+        }
+
+        async fn get(
+            &self,
+            _access: &ManagedObjectAccess,
+            _key: &CatalogObjectKey,
+            _range: Option<std::ops::Range<u64>>,
+            _expected_body_revision: Option<uuid::Uuid>,
+        ) -> Result<TableCatalogObject, LanceManifestError> {
+            Err(LanceManifestError::Storage {
+                operation: "forbidden get",
+                source: "storage intentionally unreachable".into(),
+            })
+        }
+
+        async fn head(
+            &self,
+            _access: &ManagedObjectAccess,
+            _key: &CatalogObjectKey,
+        ) -> Result<TableCatalogObjectMetadata, LanceManifestError> {
+            Err(LanceManifestError::Storage {
+                operation: "forbidden head",
+                source: "storage intentionally unreachable".into(),
+            })
+        }
+    }
+
+    let shared_cache = Arc::new(super::LanceNumericProofCache::default());
+    let (fixture, adapter_a, access_a) = maintenance_adapter(super::VectorDistanceMetric::Euclidean, 8).await;
+    let adapter_a = adapter_a.with_numeric_proof_cache(shared_cache.clone()).unwrap();
+    let resource_a =
+        CatalogResourceIdentity::try_new(access_a.bucket().clone(), access_a.table_id().clone(), CatalogFormat::Lance).unwrap();
+    let index_a = adapter_a
+        .open_current(&access_a, &resource_a)
+        .await
+        .unwrap()
+        .info()
+        .index
+        .clone();
+
+    // Populate ANN IVF index + metadata & index caches under `(bucket_id, incarnation_1, table_id, encryption_A)`.
+    let records = ann_records(1024, 8);
+    let put_req = maintenance_request(&fixture, &access_a, &index_a, 101_001).await;
+    adapter_a.put_vectors(&access_a, put_req, &records).await.unwrap();
+    let ann_req = maintenance_request(&fixture, &access_a, &index_a, 101_002).await;
+    let base = adapter_a.maintenance_base(&access_a, &ann_req).await.unwrap();
+    let handler = Arc::new(adapter_a.handler(Some(ann_req)));
+    let built = super::dataset::build_ann(base.dataset.clone(), &index_a, handler.clone(), &maintenance_control())
+        .await
+        .unwrap()
+        .expect("ANN built for 1024x8");
+    let indexed = adapter_a.committed_snapshot(built, &handler).unwrap();
+    let matches = indexed
+        .query_matches(&records[11].data, NonZeroUsize::new(5).unwrap(), None)
+        .await
+        .unwrap();
+    assert_eq!(matches[0].key, records[11].key);
+    assert_eq!(indexed.ann_completions(), 1);
+
+    let (idx_entries, meta_entries) = shared_cache.session_cache_entry_counts().await;
+    assert!(idx_entries > 0, "index cache must hold ANN entries");
+    assert!(meta_entries > 0, "metadata cache must hold manifest/file entries");
+
+    let uri_a = adapter_a.uri_for_test().to_string();
+    assert!(uri_a.contains(&format!("incarnation={}", resource_a.incarnation())));
+    assert!(uri_a.contains(&format!("encryption={}", index_a.encryption_descriptor_sha256.to_hex())));
+
+    let exact_location = indexed.dataset.manifest_location().clone();
+
+    // Control check: identical `(bucket_id, incarnation_1, table_id, encryption_A)` with unreachable storage
+    // HITS the warm `ManifestKey` in `shared_cache` on `DatasetBuilder::load`!
+    let control_objects = Arc::new(super::object_store::ManagedObjectStore::new(
+        Arc::new(FailingManagedObjects),
+        access_a.clone(),
+        io_limits(),
+    ));
+    control_objects.bind_reference(&indexed.info().reference).unwrap();
+    let control_session = Arc::new(shared_cache.build_session_for_test(&control_objects, &index_a));
+    let control_loaded = DatasetBuilder::from_uri(&uri_a)
+        .with_session(control_session)
+        .with_commit_handler(Arc::new(FixedLocationHandler {
+            location: exact_location.clone(),
+        }))
+        .with_version(exact_location.version)
+        .load()
+        .await
+        .expect("identical URI + encryption + incarnation must hit warm ManifestKey without contacting storage");
+    assert_eq!(control_loaded.version().version, exact_location.version);
+
+    // 1. Distinct `encryption_descriptor_sha256` on the SAME `(storage_bucket_id, incarnation_1, table_id)`
+    // MUST miss `encryption_A`'s cached entries and fail closed on unreachable storage!
+    let mut index_b = index_a.clone();
+    index_b.encryption_descriptor_sha256 = CatalogContentSha256::digest(b"distinct-kms-key-b");
+    let adapter_enc_b = super::LanceManifestAdapter::new(
+        fixture.store.clone(),
+        Arc::new(FailingManagedObjects),
+        access_a.clone(),
+        CatalogName::parse("service-index").unwrap(),
+        index_b.clone(),
+        io_limits(),
+    )
+    .unwrap()
+    .with_numeric_proof_cache(shared_cache.clone())
+    .unwrap();
+    adapter_enc_b
+        .managed_store_for_test()
+        .bind_reference(&indexed.info().reference)
+        .unwrap();
+    assert_ne!(adapter_enc_b.uri_for_test(), uri_a);
+    let session_enc_b = Arc::new(shared_cache.build_session_for_test(adapter_enc_b.managed_store_for_test(), &index_b));
+    let miss_enc_b = DatasetBuilder::from_uri(adapter_enc_b.uri_for_test())
+        .with_session(session_enc_b)
+        .with_commit_handler(Arc::new(FixedLocationHandler {
+            location: exact_location.clone(),
+        }))
+        .with_version(exact_location.version)
+        .load()
+        .await;
+    assert!(
+        miss_enc_b.is_err(),
+        "distinct encryption_descriptor_sha256 must strictly miss prior Session cache entries"
+    );
+
+    // 2. Distinct `BucketIncarnation` on the SAME `(storage_bucket_id, table_id, encryption_A)`
+    // MUST miss `incarnation_1`'s cached entries and fail closed on unreachable storage!
+    let bucket_inc_2 = BucketHandle::try_from_parts(
+        BucketKind::Vector,
+        access_a.bucket().account_namespace_id().clone(),
+        access_a.bucket().region().to_string(),
+        access_a.bucket().public_name().clone(),
+        access_a.bucket().storage_bucket_id().clone(),
+        BucketIncarnation::try_new(uuid::Uuid::from_u128(999_999)).unwrap(),
+    )
+    .unwrap();
+    let access_inc_2 = ManagedObjectAccess::try_from_parts(
+        bucket_inc_2,
+        access_a.table_id().clone(),
+        access_a.allowed_prefix().to_string(),
+        [
+            ManagedObjectOperation::CreateOnly,
+            ManagedObjectOperation::Get,
+            ManagedObjectOperation::Head,
+            ManagedObjectOperation::Range,
+        ]
+        .into(),
+    )
+    .unwrap();
+    let adapter_inc_2 = super::LanceManifestAdapter::new(
+        fixture.store.clone(),
+        Arc::new(FailingManagedObjects),
+        access_inc_2,
+        CatalogName::parse("service-index").unwrap(),
+        index_a.clone(),
+        io_limits(),
+    )
+    .unwrap()
+    .with_numeric_proof_cache(shared_cache.clone())
+    .unwrap();
+    adapter_inc_2
+        .managed_store_for_test()
+        .bind_reference(&indexed.info().reference)
+        .unwrap();
+    assert_ne!(adapter_inc_2.uri_for_test(), uri_a);
+    let session_inc_2 = Arc::new(shared_cache.build_session_for_test(adapter_inc_2.managed_store_for_test(), &index_a));
+    let miss_inc_2 = DatasetBuilder::from_uri(adapter_inc_2.uri_for_test())
+        .with_session(session_inc_2)
+        .with_commit_handler(Arc::new(FixedLocationHandler {
+            location: exact_location,
+        }))
+        .with_version(indexed.info().manifest_version)
+        .load()
+        .await;
+    assert!(
+        miss_inc_2.is_err(),
+        "distinct BucketIncarnation must strictly miss prior Session cache entries"
+    );
+
+    // 3. ManagedStoreProvider strictly rejects mismatched encryption, incarnation, path, or bare legacy URLs.
+    let provider = super::object_store::ManagedStoreProvider {
+        store: adapter_a.managed_store_for_test().clone(),
+        encryption_descriptor_sha256: index_a.encryption_descriptor_sha256.to_hex(),
+    };
+    assert!(
+        provider
+            .new_store(Url::parse(&uri_a).unwrap(), &ObjectStoreParams::default())
+            .await
+            .is_ok()
+    );
+    for rejected_uri in [
+        adapter_enc_b.uri_for_test().to_string(),
+        adapter_inc_2.uri_for_test().to_string(),
+        format!(
+            "rustfs-vector://{}/{}",
+            resource_a.storage_bucket_id(),
+            resource_a.dataset_prefix().trim_end_matches('/')
+        ),
+        format!("{uri_a}&extra=1"),
+        format!(
+            "rustfs-vector://{}/.rustfs-table/{}/dataset?incarnation={}&encryption={}",
+            resource_a.storage_bucket_id(),
+            uuid::Uuid::from_u128(424242),
+            resource_a.incarnation(),
+            index_a.encryption_descriptor_sha256.to_hex()
+        ),
+    ] {
+        let err = provider
+            .new_store(Url::parse(&rejected_uri).unwrap(), &ObjectStoreParams::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, lance_core::Error::InvalidInput { .. }),
+            "ManagedStoreProvider must reject {rejected_uri}, got {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tg_p0_2_encrypted_spill_store_zero_plaintext_roundtrip_quota_and_lance_ivf_spill() {
+    use crate::table_catalog::*;
+    use futures::TryStreamExt;
+    use lance::index::DatasetIndexInternalExt;
+    use lance_io::{spill::SpillStore, traits::Writer};
+    use tokio::io::AsyncWriteExt;
+
+    // 1. Lazy temp directory initialization.
+    let store = super::spill::EncryptedSpillStore::with_cap(512 * 1024);
+    assert!(
+        store.temp_dir_path().is_none(),
+        "EncryptedSpillStore must not create a temp directory until first spill"
+    );
+
+    // 2. Multi-frame (160 KiB = 2.5 frames) AEAD round-trip, zero plaintext on disk, and random-access range reads.
+    let sentinel = b"SECRET-VEC-DATA!";
+    let logical_len = 160 * 1024;
+    let mut plaintext = Vec::with_capacity(logical_len);
+    for chunk_idx in 0..(logical_len / 32) {
+        plaintext.extend_from_slice(sentinel);
+        plaintext.extend_from_slice(&(chunk_idx as u128).to_le_bytes());
+    }
+    assert_eq!(plaintext.len(), logical_len);
+
+    let (mut writer, spill) = store.new_spill().await.unwrap();
+    let temp_dir = store.temp_dir_path().expect("new_spill initializes temp dir");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(std::fs::metadata(&temp_dir).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+
+    writer.write_all(&plaintext[..70_000]).await.unwrap();
+    assert_eq!(writer.tell().await.unwrap(), 70_000);
+    assert!(
+        matches!(spill.reader().await, Err(lance_core::Error::InvalidInput { .. })),
+        "reader() before writer shutdown must fail closed"
+    );
+    writer.write_all(&plaintext[70_000..]).await.unwrap();
+    let write_res = Writer::shutdown(writer.as_mut()).await.unwrap();
+    assert_eq!(write_res.size, logical_len);
+    drop(writer);
+
+    let spill_file = temp_dir.join("spill_000000.enc");
+    assert!(spill_file.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(std::fs::metadata(&spill_file).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    let raw_on_disk = std::fs::read(&spill_file).unwrap();
+    assert_eq!(raw_on_disk.len(), logical_len + 3 * super::spill::GCM_TAG_BYTES);
+    assert!(
+        !raw_on_disk.windows(sentinel.len()).any(|window| window == sentinel),
+        "raw spill file on disk must contain ZERO plaintext sentinel bytes"
+    );
+
+    let reader = spill.reader().await.unwrap();
+    assert_eq!(reader.size().await.unwrap(), logical_len);
+    assert_eq!(reader.get_all().await.unwrap().as_ref(), plaintext.as_slice());
+    // Cross-frame range spanning frames 0, 1, and 2.
+    assert_eq!(reader.get_range(65_500..131_100).await.unwrap().as_ref(), &plaintext[65_500..131_100]);
+    assert_eq!(
+        reader.get_range(logical_len - 17..logical_len).await.unwrap().as_ref(),
+        &plaintext[logical_len - 17..logical_len]
+    );
+    assert!(reader.get_range(500..500).await.unwrap().is_empty());
+    let streamed: Vec<Bytes> = reader.get_stream().await.unwrap().try_collect().await.unwrap();
+    let streamed_flat: Vec<u8> = streamed.iter().flat_map(|b| b.as_ref().iter().copied()).collect();
+    assert_eq!(streamed_flat, plaintext);
+
+    // Dropping spill + reader unlinks file and releases 100% of reserved bytes.
+    drop(reader);
+    drop(spill);
+    assert!(!spill_file.exists(), "spill file must be unlinked immediately on drop");
+    assert_eq!(store.reserved_bytes(), 0);
+
+    // 3. AEAD tamper detection: flipping a single bit on disk must fail authentication.
+    let (mut tamper_writer, tamper_spill) = store.new_spill().await.unwrap();
+    tamper_writer.write_all(sentinel).await.unwrap();
+    Writer::shutdown(tamper_writer.as_mut()).await.unwrap();
+    drop(tamper_writer);
+    let tamper_path = temp_dir.join("spill_000001.enc");
+    let mut tampered = std::fs::read(&tamper_path).unwrap();
+    tampered[0] ^= 0x01;
+    std::fs::write(&tamper_path, &tampered).unwrap();
+    let tamper_reader = tamper_spill.reader().await.unwrap();
+    assert!(
+        tamper_reader.get_all().await.is_err(),
+        "corrupted ciphertext on disk must fail AES-256-GCM tag verification"
+    );
+    drop(tamper_reader);
+    drop(tamper_spill);
+    assert!(!tamper_path.exists());
+
+    // 4. Strict byte-cap enforcement returning `lance_core::Error::IO` + clean quota release on abort.
+    let capped = super::spill::EncryptedSpillStore::with_cap(4_096);
+    let (mut w1, s1) = capped.new_spill().await.unwrap();
+    let (mut w2, s2) = capped.new_spill().await.unwrap();
+    w1.write_all(&[0xAB; 2_048]).await.unwrap();
+    Writer::shutdown(w1.as_mut()).await.unwrap();
+    drop(w1);
+    assert_eq!(capped.reserved_bytes(), 2_048 + super::spill::GCM_TAG_BYTES as u64);
+
+    let io_err = w2.write_all(&[0xCD; 2_048]).await.unwrap_err();
+    let lance_err: lance_core::Error = io_err.into();
+    assert!(
+        matches!(lance_err, lance_core::Error::IO { .. }),
+        "exceeding encrypted spill byte cap must return lance_core::Error::IO, got {lance_err:?}"
+    );
+    drop(w2);
+    drop(s2);
+    drop(s1);
+    assert_eq!(capped.reserved_bytes(), 0);
+    assert_eq!(
+        std::fs::read_dir(capped.temp_dir_path().unwrap()).unwrap().count(),
+        0,
+        "all spill files (including aborted writes) must be cleaned up on drop"
+    );
+
+    // 5. End-to-end Lance IVF partition spill via `Session::spill_store()` writes zero plaintext vector bytes.
+    let shared_cache = Arc::new(super::LanceNumericProofCache::default());
+    let (fixture, adapter, access) = maintenance_adapter(super::VectorDistanceMetric::Euclidean, 4).await;
+    let adapter = adapter.with_numeric_proof_cache(shared_cache.clone()).unwrap();
+    let resource =
+        CatalogResourceIdentity::try_new(access.bucket().clone(), access.table_id().clone(), CatalogFormat::Lance).unwrap();
+    let index = adapter.open_current(&access, &resource).await.unwrap().info().index.clone();
+
+    let vec_sentinel = *b"VEC?SEN?TIN?EL!?";
+    let sentinel_floats = [
+        f32::from_le_bytes(*b"VEC?"),
+        f32::from_le_bytes(*b"SEN?"),
+        f32::from_le_bytes(*b"TIN?"),
+        f32::from_le_bytes(*b"EL!?"),
+    ];
+    assert!(sentinel_floats.iter().all(|v| v.is_finite() && v.abs() <= 1_048_576.0));
+    let ivf_records: Vec<_> = (0..1_024)
+        .map(|row| super::VectorRecord {
+            key: format!("ivf-{row:04}"),
+            data: sentinel_floats.to_vec(),
+            metadata: None,
+        })
+        .collect();
+    let put_req = maintenance_request(&fixture, &access, &index, 102_001).await;
+    adapter.put_vectors(&access, put_req, &ivf_records).await.unwrap();
+    let ann_req = maintenance_request(&fixture, &access, &index, 102_002).await;
+    let base = adapter.maintenance_base(&access, &ann_req).await.unwrap();
+    let handler = Arc::new(adapter.handler(Some(ann_req)));
+    let built = super::dataset::build_ann(base.dataset.clone(), &index, handler.clone(), &maintenance_control())
+        .await
+        .unwrap()
+        .expect("ANN IVF built for sentinel vectors");
+    let indexed = adapter.committed_snapshot(built, &handler).unwrap();
+
+    let indices = lance::index::DatasetIndexExt::load_indices(indexed.dataset.as_ref())
+        .await
+        .unwrap();
+    let ann_meta = indices.iter().find(|idx| idx.name == super::files::ANN_INDEX_NAME).unwrap();
+    let vector_index = indexed
+        .dataset
+        .open_vector_index("vector", &ann_meta.uuid, &lance_index::metrics::NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let total_parts = vector_index.total_partitions();
+    let non_empty_part = (0..total_parts)
+        .find(|&part| vector_index.partition_size(part) > 0)
+        .expect("at least one IVF partition has rows");
+
+    let spilled_part = vector_index
+        .prepare_pairwise_partition(non_empty_part, 64, 0, indexed.dataset.session().spill_store())
+        .await
+        .unwrap();
+    assert!(spilled_part.is_spilled());
+
+    let session_spill_dir = shared_cache
+        .spill_store_for_test()
+        .temp_dir_path()
+        .expect("IVF spill must use shared_cache's EncryptedSpillStore");
+    let live_files: Vec<_> = std::fs::read_dir(&session_spill_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert!(!live_files.is_empty(), "active spilled IVF partition must reside in EncryptedSpillStore");
+    for path in &live_files {
+        let disk_bytes = std::fs::read(path).unwrap();
+        assert!(
+            !disk_bytes.windows(vec_sentinel.len()).any(|w| w == vec_sentinel),
+            "spilled IVF partition file {path:?} must contain ZERO plaintext vector bytes"
+        );
+    }
+    let decoded_batch = spilled_part.read_vectors(0).await.unwrap();
+    assert!(!decoded_batch.row_ids.is_empty());
+
+    drop(spilled_part);
+    assert_eq!(
+        std::fs::read_dir(&session_spill_dir).unwrap().count(),
+        0,
+        "dropping spilled IVF partition must unlink all temp files"
+    );
+    assert_eq!(shared_cache.spill_store_for_test().reserved_bytes(), 0);
+}

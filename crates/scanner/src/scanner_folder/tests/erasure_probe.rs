@@ -14,8 +14,20 @@ enum DirectoryOrder {
 
 pub(in crate::scanner_folder) type OrderedEntries = VecDeque<std::io::Result<native_io::DirEntry>>;
 static ORDERED_DIRECTORIES: LazyLock<Mutex<HashMap<String, DirectoryOrder>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static FAIL_OPEN_HITS: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub(in crate::scanner_folder) struct OrderedDirectory(String);
+
+/// How many times the walker opened `path` through a `FailOpen` injection.
+pub(super) fn fail_open_hits(path: &std::path::Path) -> usize {
+    let path = rustfs_utils::path::path_join_buf(&[&path.to_string_lossy()]);
+    FAIL_OPEN_HITS
+        .lock()
+        .expect("fail-open hit counter")
+        .get(&path)
+        .copied()
+        .unwrap_or(0)
+}
 
 /// The failed-object key the scanner records for `relative` under `root`.
 /// Production builds it with `path_join_buf`, which uses `/` separators on
@@ -43,7 +55,7 @@ impl OrderedDirectory {
             .insert(guard.0.clone(), DirectoryOrder::FailAfter(entries, kind));
         guard
     }
-    fn fail_open(path: &std::path::Path, kind: std::io::ErrorKind) -> Self {
+    pub(super) fn fail_open(path: &std::path::Path, kind: std::io::ErrorKind) -> Self {
         let guard = Self::new(path);
         ORDERED_DIRECTORIES
             .lock()
@@ -70,6 +82,11 @@ pub(in crate::scanner_folder) async fn ordered_entries(
         .copied();
     let Some(order) = order else { return Ok(None) };
     if let DirectoryOrder::FailOpen(kind) = order {
+        *FAIL_OPEN_HITS
+            .lock()
+            .expect("fail-open hit counter")
+            .entry(path.to_string())
+            .or_default() += 1;
         return Err(std::io::Error::from(kind));
     }
     let mut entries = Vec::new();

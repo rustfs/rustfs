@@ -40,6 +40,7 @@ mod crash_inject;
 mod data_movement;
 mod data_usage;
 mod diagnostics;
+pub use diagnostics::admin_server_info::set_build_commit_id;
 mod disk;
 mod erasure;
 mod error;
@@ -95,7 +96,9 @@ pub fn mark_get_metadata_read_version_coalescing_service_ready() {
 pub mod fuzz_exports {
     pub use crate::erasure::coding::{BitrotReader, BitrotWriter, ShardChunkRead, ShardSource, bitrot_verify};
     pub use crate::set_disk::multipart_object_checksum_record;
-    pub use rustfs_gateway_types::{cors_tagging, persistence};
+    pub use rustfs_gateway_core::{CodecError, DocumentReading, MetaView, OperationCodec, RequestBody, TargetKind};
+    pub use rustfs_gateway_http::{Limits, WireRequest};
+    pub use rustfs_gateway_types::{ErrorCode, cors_tagging, dto, persistence};
 }
 
 #[cfg(test)]
