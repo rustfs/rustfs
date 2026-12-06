@@ -52,9 +52,7 @@ const LOG_SUBSYSTEM_DIAGNOSTICS: &str = "diagnostics";
 
 mod inventory;
 
-use shadow_rs::shadow;
-
-shadow!(build);
+static BUILD_COMMIT_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 const SERVER_PING_TIMEOUT: Duration = Duration::from_secs(1);
 const DATA_USAGE_UNAVAILABLE_ERROR: &str = "data usage snapshot unavailable";
@@ -756,17 +754,17 @@ fn apply_erasure_set_usage(cache: &rustfs_data_usage::DataUsageCache, erasure_se
     erasure_set.usage_error = None;
 }
 
-#[allow(clippy::const_is_empty)]
-pub fn get_commit_id() -> String {
-    let ver = if !build::TAG.is_empty() {
-        build::TAG.to_string()
-    } else if !build::SHORT_COMMIT.is_empty() {
-        build::SHORT_COMMIT.to_string()
-    } else {
-        build::PKG_VERSION.to_string()
-    };
+/// Register the build commit identifier produced by the top-level binary.
+/// Subsequent calls are ignored once initialized.
+pub fn set_build_commit_id(commit_id: impl Into<String>) {
+    let _ = BUILD_COMMIT_ID.set(commit_id.into());
+}
 
-    format!("{}@{}", build::COMMIT_DATE_3339, ver)
+pub fn get_commit_id() -> String {
+    BUILD_COMMIT_ID
+        .get()
+        .cloned()
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
 }
 
 #[cfg(test)]
