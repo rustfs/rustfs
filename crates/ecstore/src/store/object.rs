@@ -13440,7 +13440,12 @@ mod tests {
             .heal_object_with_proof(bucket, object, &marker.to_string(), &heal)
             .await
             .unwrap();
-        assert!(incomplete.error.as_ref().is_some_and(Error::is_retired_marker_deferred));
+        assert!(
+            incomplete.error.as_ref().is_some_and(Error::is_retired_marker_deferred),
+            "offline cleanup result: storage_code={:?}, absence_proof={}",
+            incomplete.error.as_ref().map(Error::code),
+            incomplete.absence.is_some()
+        );
         assert!(incomplete.absence.is_none(), "offline targets cannot be omitted from a cleanup receipt");
         offline.reset_health_for_store_init_retry();
         let failure =

@@ -6,7 +6,7 @@ permissions:
 jobs:
   retired-marker:
     if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-9991-retired-marker'
-    name: Retired marker recovery on the optimization merge base
+    name: Report the retired marker recovery error type
     # Match the Linux ARC checkout and disk capacity used by the workspace archive builder.
     runs-on: sm-standard-4
     timeout-minutes: 60
@@ -18,10 +18,16 @@ jobs:
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
-          ref: 8ec888ab0729fc8a37153b6dc8e8160044d96b6c
+          ref: ${{ github.sha }}
+          fetch-depth: 4
           persist-credentials: false
-      - name: Verify exact merge-base source
-        run: test "$(git rev-parse HEAD)" = 8ec888ab0729fc8a37153b6dc8e8160044d96b6c
+      - name: Verify optimization source and diagnostic scope
+        run: |
+          set -euo pipefail
+          base=db6b5e84f71772d0fd49ef171bc834fac7595d2b
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^^^)" = "$base"
+          test "$(git diff --name-only "$base" -- crates)" = crates/ecstore/src/store/object.rs
       - uses: ./.github/actions/setup
         with:
           rust-version: stable
@@ -37,7 +43,7 @@ jobs:
           cargo nextest list --locked --profile ci -p rustfs-ecstore --lib -E "$filter" > "$RUNNER_TEMP/retired-marker-selection.txt"
           grep -Fq retired_marker_converges_after_bucket_recreation_on_sixteen_disks "$RUNNER_TEMP/retired-marker-selection.txt"
           status=0
-          for trial in 1 2 3 4 5; do
+          for trial in 1 2; do
             rc=0
             cargo nextest run --locked --profile ci -p rustfs-ecstore --lib -E "$filter" --no-tests fail --retries 0 || rc=$?
             printf '%s\t%s\n' "$trial" "$rc" >> "$results"
