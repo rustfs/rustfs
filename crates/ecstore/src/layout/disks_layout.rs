@@ -1188,4 +1188,90 @@ mod test {
             assert!(!err.to_string().contains("secret"), "layout error leaked endpoint credentials: {err}");
         }
     }
+
+    #[test]
+    fn stripe_width_8_anchor_supports_4x2_to_4x8_8x2_and_16x24_expansions_with_fixed_width() {
+        let layout = DisksLayout::from_volumes_with_set_drive_count(
+            &[
+                "http://n{1...4}:9000/data/d{1...2}",
+                "http://n{5...8}:9000/data/d{1...8}",
+                "http://n{9...16}:9000/data/d{1...2}",
+                "http://n{17...32}:9000/data/d{1...24}",
+            ],
+            0,
+        )
+        .expect("4x2 -> +4x8 -> +8x2 -> +16x24 must all anchor to W=8");
+
+        assert_eq!(layout.pools.len(), 4);
+        assert_eq!((layout.get_set_count(0), layout.get_drives_per_set(0)), (1, 8));
+        assert_eq!((layout.get_set_count(1), layout.get_drives_per_set(1)), (4, 8));
+        assert_eq!((layout.get_set_count(2), layout.get_drives_per_set(2)), (2, 8));
+        assert_eq!((layout.get_set_count(3), layout.get_drives_per_set(3)), (48, 8));
+
+        // Verify host distribution inside each W=8 erasure set:
+        // Pool 1 (4x8): every set spans all 4 hosts (2 drives/host).
+        for set in layout.pools[1].iter() {
+            assert_eq!(set.len(), 8);
+            let distinct_hosts: HashSet<&str> = set
+                .iter()
+                .map(|ep| ep.split("://").nth(1).unwrap().split(':').next().unwrap())
+                .collect();
+            assert_eq!(distinct_hosts.len(), 4, "4x8 set should span all 4 hosts: {set:?}");
+        }
+        // Pool 2 (8x2) and Pool 3 (16x24): every W=8 set spans 8 distinct hosts (1 drive/host).
+        for pool_idx in [2, 3] {
+            for set in layout.pools[pool_idx].iter() {
+                assert_eq!(set.len(), 8);
+                let distinct_hosts: HashSet<&str> = set
+                    .iter()
+                    .map(|ep| ep.split("://").nth(1).unwrap().split(':').next().unwrap())
+                    .collect();
+                assert_eq!(distinct_hosts.len(), 8, "pool {pool_idx} W=8 set should span 8 distinct hosts: {set:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn all_supported_stripe_widths_1_to_16_anchor_multi_pool_expansions() {
+        for width in 1usize..=MAX_ERASURE_SET_DRIVE_COUNT {
+            let (volumes, explicit_w, expected_p1_sets) = if width == 1 {
+                (
+                    vec![
+                        "http://p0-n1:9000/data/d{1...1}".to_string(),
+                        "http://p1-n1:9000/data/d{1...1}".to_string(),
+                    ],
+                    0,
+                    1,
+                )
+            } else {
+                (
+                    vec![
+                        format!("http://p0-n1:9000/data/d{{1...{width}}}"),
+                        format!("http://p1-n1:9000/data/d{{1...{}}}", width * 2),
+                        format!("http://p2-n{{1...3}}:9000/data/d{{1...{width}}}"),
+                    ],
+                    width,
+                    2,
+                )
+            };
+
+            // Both explicit W (via RUSTFS_ERASURE_SET_DRIVE_COUNT) and automatic Pool-0 anchoring
+            // must yield identical fixed width W across every pool.
+            let explicit = DisksLayout::from_volumes_with_set_drive_count(&volumes, explicit_w)
+                .unwrap_or_else(|err| panic!("W={width} explicit layout failed: {err}"));
+            let auto = DisksLayout::from_volumes_with_set_drive_count(&volumes, 0)
+                .unwrap_or_else(|err| panic!("W={width} auto-anchored layout failed: {err}"));
+
+            for (label, lay) in [("explicit", &explicit), ("auto", &auto)] {
+                assert_eq!(lay.get_set_count(0), 1, "W={width} ({label}) pool 0 sets");
+                assert_eq!(lay.get_drives_per_set(0), width, "W={width} ({label}) pool 0 width");
+                assert_eq!(lay.get_set_count(1), expected_p1_sets, "W={width} ({label}) pool 1 sets");
+                assert_eq!(lay.get_drives_per_set(1), width, "W={width} ({label}) pool 1 width");
+                if width >= 2 {
+                    assert_eq!(lay.get_set_count(2), 3, "W={width} ({label}) pool 2 sets");
+                    assert_eq!(lay.get_drives_per_set(2), width, "W={width} ({label}) pool 2 width");
+                }
+            }
+        }
+    }
 }

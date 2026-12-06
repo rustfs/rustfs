@@ -900,6 +900,16 @@ jobs:
           candidate.write_json('record-' + os.environ['TARGET_ID'] + '.json', record)
           PYRECORD
 
+      - name: Upload debug symbols to GitHub artifacts
+        if: steps.reuse.outputs.reused != 'true' && (needs.build-check.outputs.build_type == 'candidate' || needs.build-check.outputs.build_type == 'release' || needs.build-check.outputs.build_type == 'prerelease')
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: debug-symbols-${{ matrix.target_id }}-${{ needs.build-check.outputs.version }}
+          path: rustfs-debug-symbols-*
+          overwrite: true
+          if-no-files-found: ${{ matrix.platform == 'windows' && 'warn' || 'error' }}
+          retention-days: 30
+
       - name: Upload to GitHub artifacts
         if: steps.reuse.outputs.reused != 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -913,15 +923,6 @@ jobs:
             startup-${{ matrix.target_id }}.log
           if-no-files-found: error
           retention-days: ${{ (startsWith(github.ref, 'refs/tags/') || needs.build-check.outputs.build_type == 'candidate') && 30 || 7 }}
-
-      - name: Upload debug symbols to GitHub artifacts
-        if: steps.reuse.outputs.reused != 'true' && (needs.build-check.outputs.build_type == 'candidate' || needs.build-check.outputs.build_type == 'release' || needs.build-check.outputs.build_type == 'prerelease')
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: debug-symbols-${{ matrix.target_id }}-${{ needs.build-check.outputs.version }}
-          path: rustfs-debug-symbols-*
-          if-no-files-found: ${{ matrix.platform == 'windows' && 'warn' || 'error' }}
-          retention-days: 30
 
       - name: Upload to Cloudflare R2
         if: steps.reuse.outputs.reused != 'true' && (needs.build-check.outputs.should_publish == 'true' && env.R2_ACCESS_KEY_ID != '' && (needs.build-check.outputs.build_type == 'release' || needs.build-check.outputs.build_type == 'prerelease' || needs.build-check.outputs.build_type == 'development'))

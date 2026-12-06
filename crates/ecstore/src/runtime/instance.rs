@@ -358,6 +358,9 @@ pub struct InstanceContext {
     /// Receiver-verified local `host:port` identities explicitly staged during a
     /// live Path->URL promotion or topology reload window (ref-counted for RAII).
     staged_local_identities: Arc<parking_lot::RwLock<HashMap<String, usize>>>,
+    /// Cluster-wide immutable erasure stripe width (`W`) and storage-class EC
+    /// parities (`STANDARD`, `RRS`), latched at startup and persisted on disk.
+    locked_erasure_policy: std::sync::RwLock<Option<crate::config::storageclass::ClusterErasurePolicyLock>>,
     /// This instance's bucket metadata system (backlog#1052 S3).
     ///
     /// Set once when storage startup initializes bucket metadata for this
@@ -554,6 +557,7 @@ impl InstanceContext {
             local_disk_id_map: Arc::new(RwLock::new(HashMap::new())),
             local_disk_set_drives: Arc::new(RwLock::new(Vec::new())),
             staged_local_identities: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            locked_erasure_policy: std::sync::RwLock::new(None),
             bucket_metadata_sys: std::sync::Mutex::new(None),
             bucket_metadata_store_cell: std::sync::Mutex::new(None),
             background_cancel_token: OnceLock::new(),
@@ -597,6 +601,25 @@ impl InstanceContext {
     /// This instance's namespace lock manager.
     pub fn lock_manager(&self) -> Arc<GlobalLockManager> {
         self.lock_manager.clone()
+    }
+
+    /// Returns the startup-locked cluster erasure policy (`W`, `STANDARD` EC,
+    /// `RRS` EC) once established for this instance.
+    pub fn locked_erasure_policy(&self) -> Option<crate::config::storageclass::ClusterErasurePolicyLock> {
+        *self
+            .locked_erasure_policy
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Records the startup-locked cluster erasure policy (`W`, `STANDARD` EC,
+    /// `RRS` EC) for this instance.
+    pub fn set_locked_erasure_policy(&self, policy: crate::config::storageclass::ClusterErasurePolicyLock) {
+        let mut guard = self
+            .locked_erasure_policy
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(policy);
     }
 
     /// Run a multi-step mutation on its own task and wait for its output.

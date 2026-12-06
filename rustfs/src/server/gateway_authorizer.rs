@@ -29,7 +29,11 @@ use super::stack::{OriginalS3Authority, OriginalS3Path};
 use crate::app::{RequestCredentials, RequestEnvelope, RequestHead};
 use crate::auth::{get_session_token, keystone_is_owner};
 use crate::runtime_sources::ServerContextSlot;
-use crate::server::gateway_handlers::{OperationTable, metadata_listing, serves};
+use crate::server::gateway_handlers::{
+    OperationTable,
+    bucket_config_delete::{self, DeleteBucketLogging, DeleteBucketNotificationConfiguration},
+    metadata_listing, serves,
+};
 use crate::server::gateway_stack::{AuthorizedReadProof, EarlyAuthHandoff, OwnedKeystoneIdentity};
 use crate::shared_types::{NativeTlsTransport, RemoteAddr};
 use crate::storage_api::server::http::access::access_owned::bucket_core::authorize_delete_bucket;
@@ -116,7 +120,9 @@ impl Authorizer for EarlyAuthorizer {
 impl EarlyAuthorizer {
     async fn decide_route(&self, context: &GatewayRequestContext<'_>, request: &AuthzRequest<'_>) -> Decision {
         let operation = request.operation;
-        let served = serves(self.table, operation) || metadata_listing::NAMES.contains(&operation);
+        let served = serves(self.table, operation)
+            || metadata_listing::NAMES.contains(&operation)
+            || bucket_config_delete::NAMES.contains(&operation);
         if let Some(decision) = decision_before_evaluation(served, operation) {
             return decision;
         }
@@ -916,7 +922,7 @@ fn authorization_row(operation: &str) -> Option<Row> {
             Row::Full(Eval::Bucket(S3Action::GetBucketPolicyAction))
         }
         dto::GetBucketLogging::NAME => Row::Full(Eval::Bucket(S3Action::GetBucketLoggingAction)),
-        dto::PutBucketLogging::NAME => Row::Full(Eval::Bucket(S3Action::PutBucketLoggingAction)),
+        dto::PutBucketLogging::NAME | DeleteBucketLogging::NAME => Row::Full(Eval::Bucket(S3Action::PutBucketLoggingAction)),
         dto::PutBucketAccelerateConfiguration::NAME
         | dto::PutBucketRequestPayment::NAME
         | dto::PutBucketWebsite::NAME
@@ -931,7 +937,9 @@ fn authorization_row(operation: &str) -> Option<Row> {
         dto::GetBucketAcl::NAME => Row::Full(Eval::Bucket(S3Action::GetBucketAclAction)),
         dto::PutBucketAcl::NAME => Row::Full(Eval::Bucket(S3Action::PutBucketAclAction)),
         dto::GetBucketNotificationConfiguration::NAME => Row::Full(Eval::Bucket(S3Action::GetBucketNotificationAction)),
-        dto::PutBucketNotificationConfiguration::NAME => Row::Full(Eval::Bucket(S3Action::PutBucketNotificationAction)),
+        dto::PutBucketNotificationConfiguration::NAME | DeleteBucketNotificationConfiguration::NAME => {
+            Row::Full(Eval::Bucket(S3Action::PutBucketNotificationAction))
+        }
         dto::GetBucketCors::NAME => Row::Full(Eval::Bucket(S3Action::GetBucketCorsAction)),
         dto::PutBucketCors::NAME => Row::Full(Eval::Bucket(S3Action::PutBucketCorsAction)),
         dto::DeleteBucketCors::NAME => Row::Full(Eval::Bucket(S3Action::DeleteBucketCorsAction)),
@@ -1167,6 +1175,7 @@ mod tests {
     fn every_served_operation_has_the_pinned_authorization_class() {
         let mut served: Vec<&str> = rows(OPERATIONS).map(|row| row.name).collect();
         served.extend(metadata_listing::NAMES);
+        served.extend(bucket_config_delete::NAMES);
         let served_set: BTreeSet<&str> = served.iter().copied().collect();
         assert_eq!(served.len(), served_set.len(), "an operation is served twice");
 

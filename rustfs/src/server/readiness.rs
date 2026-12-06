@@ -321,7 +321,6 @@ where
 
     let dependency_readiness = local_readiness.unwrap_or_default();
     readiness.mark_stage(rustfs_common::SystemStage::FullReady);
-    readiness.disarm_startup_hold();
     mark_get_metadata_read_version_coalescing_service_ready();
     if let Some(state_manager) = state_manager {
         state_manager.update(ServiceState::Ready);

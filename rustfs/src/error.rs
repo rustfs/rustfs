@@ -1138,6 +1138,12 @@ impl ApiError {
         if let Some(message) = unreadable_config_refusal(err).map(ToString::to_string) {
             return (S3ErrorCode::ServiceUnavailable, message);
         }
+        if let Some(header) = err.multipart_part_required_checksum_header() {
+            return (
+                S3ErrorCode::InvalidRequest,
+                format!("This multipart upload requires a checksum in {header}."),
+            );
+        }
         if let StorageError::Io(io_err) = err
             && let Some(inner) = io_err.get_ref()
         {

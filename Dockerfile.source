@@ -130,7 +130,7 @@ ENV CARGO_NET_GIT_FETCH_WITH_CLI=true \
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/usr/src/rustfs/target/docker-build \
-    cargo run --bin gproto
+    cargo run -p rustfs-protos --features codegen --bin gproto
 
 # Build RustFS (target depends on TARGETPLATFORM)
 RUN --mount=type=cache,target=/usr/local/cargo/registry \

@@ -1,6 +1,6 @@
 # Object data cache: fill on PUT (`RUSTFS_OBJECT_DATA_CACHE_FILL_ON_PUT`)
 
-The object data cache (`RUSTFS_OBJECT_DATA_CACHE_*`) fills on GET: the first
+The [object data cache](object-data-cache.md) (`RUSTFS_OBJECT_DATA_CACHE_*`) fills on GET: the first
 reader of an object pays the erasure read and the fill, later readers hit.
 For write-once data that is read right after it is written, such as KV-cache
 chunks pushed after prefill, the first read is the one that matters.

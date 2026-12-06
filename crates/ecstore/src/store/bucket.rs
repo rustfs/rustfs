@@ -362,17 +362,17 @@ fn bucket_deleted_marker_volume(bucket: &str) -> String {
 // nested select futures multiplies poll-frame temporaries along DELETE -> quota
 // cleanup -> metadata GET. This boundary must not inline back into that chain.
 #[inline(never)]
-pub(crate) fn await_bucket_namespace_operation<'a, T: 'a, F>(
+pub(crate) fn await_bucket_namespace_operation<'a, T: Send + 'a, F>(
     guard: Option<&'a rustfs_lock::NamespaceLockGuard>,
     bucket: &'a str,
     operation: &'static str,
     future: F,
-) -> impl Future<Output = Result<T>> + 'a
+) -> std::pin::Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>
 where
-    F: Future<Output = Result<T>> + 'a,
+    F: Future<Output = Result<T>> + Send + 'a,
 {
-    let future = Box::pin(future);
-    async move {
+    let future: std::pin::Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>> = Box::pin(future);
+    Box::pin(async move {
         let Some(guard) = guard else {
             return future.await;
         };
@@ -388,18 +388,18 @@ where
             ))),
             result = future => result,
         }
-    }
+    })
 }
 
-fn await_bucket_lifecycle_operation<'a, T: 'a, F>(
+fn await_bucket_lifecycle_operation<'a, T: Send + 'a, F>(
     lifecycle_guard: Option<&'a rustfs_lock::NamespaceLockGuard>,
     namespace_guard: Option<&'a rustfs_lock::NamespaceLockGuard>,
     bucket: &'a str,
     operation: &'static str,
     future: F,
-) -> impl Future<Output = Result<T>> + 'a
+) -> std::pin::Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>
 where
-    F: Future<Output = Result<T>> + 'a,
+    F: Future<Output = Result<T>> + Send + 'a,
 {
     await_bucket_namespace_operation(
         lifecycle_guard,
@@ -457,14 +457,14 @@ where
 
 async fn run_bucket_usage_cleanup<F>(guard: Option<&rustfs_lock::NamespaceLockGuard>, bucket: &str, future: F) -> Result<()>
 where
-    F: Future<Output = Result<()>>,
+    F: Future<Output = Result<()>> + Send,
 {
     await_bucket_namespace_operation(guard, bucket, "bucket usage cleanup", future).await
 }
 
 async fn run_physical_bucket_deletion<F>(guard: Option<&rustfs_lock::NamespaceLockGuard>, bucket: &str, future: F) -> Result<()>
 where
-    F: Future<Output = Result<()>>,
+    F: Future<Output = Result<()>> + Send,
 {
     // Fence before polling deletion: the physical namespace may become
     // invisible at any await point inside the storage operation.
@@ -1021,6 +1021,7 @@ impl ECStore {
     where
         P: FnOnce(&BucketMetadata) -> PFut + Send,
         PFut: Future<Output = std::result::Result<(), E>> + Send,
+        E: Send,
     {
         metadata_sys::mutate_managed_bucket_config_in_with_precheck(&self.ctx, self.id, identity, mutation, precheck).await
     }
@@ -1077,6 +1078,7 @@ impl ECStore {
     where
         P: FnOnce(&BucketMetadata) -> PFut + Send,
         PFut: Future<Output = std::result::Result<(), E>> + Send,
+        E: Send,
         F: FnOnce(Arc<super::BucketIncarnationFenceGuard>) -> Fut + Send,
         Fut: Future<Output = Result<()>> + Send,
     {
@@ -1155,6 +1157,7 @@ impl ECStore {
     where
         P: FnOnce(&BucketMetadata) -> PFut + Send,
         PFut: Future<Output = std::result::Result<(), E>> + Send,
+        E: Send,
         F: FnOnce(Arc<super::BucketIncarnationFenceGuard>) -> Fut + Send,
         Fut: Future<Output = Result<()>> + Send,
     {
