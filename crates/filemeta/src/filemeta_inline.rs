@@ -119,7 +119,18 @@ impl InlineData {
         self.remove_keys_by(|key| keys.contains(key))
     }
 
-    fn remove_keys_by<F>(&mut self, mut should_remove: F) -> Result<bool>
+    fn remove_keys_by<F>(&mut self, should_remove: F) -> Result<bool>
+    where
+        F: FnMut(&[u8]) -> bool,
+    {
+        let Some(updated) = self.without_keys_by(should_remove)? else {
+            return Ok(false);
+        };
+        *self = updated;
+        Ok(true)
+    }
+
+    fn without_keys_by<F>(&self, mut should_remove: F) -> Result<Option<Self>>
     where
         F: FnMut(&[u8]) -> bool,
     {
@@ -127,15 +138,13 @@ impl InlineData {
         let original_count = entries.len();
         entries.retain(|(key, _)| !should_remove(key.as_bytes()));
         if entries.len() == original_count {
-            return Ok(false);
+            return Ok(None);
         }
         if entries.is_empty() {
-            self.0.clear();
-            return Ok(true);
+            return Ok(Some(Self::new()));
         }
 
-        *self = Self::encode_entries(&entries)?;
-        Ok(true)
+        Self::encode_entries(&entries).map(Some)
     }
 
     fn encode_entries(entries: &[(&str, &[u8])]) -> Result<Self> {
@@ -301,11 +310,19 @@ impl InlineData {
     }
 
     pub fn remove_key(&mut self, key: &str) -> Result<bool> {
+        let Some(updated) = self.without_key(key)? else {
+            return Ok(false);
+        };
+        *self = updated;
+        Ok(true)
+    }
+
+    pub(crate) fn without_key(&self, key: &str) -> Result<Option<Self>> {
         let key_bytes = key.as_bytes();
         if !self.contains_key_by(|candidate| candidate == key_bytes)? {
-            return Ok(false);
+            return Ok(None);
         }
-        self.remove_keys_by(|candidate| candidate == key_bytes)
+        self.without_keys_by(|candidate| candidate == key_bytes)
     }
 
     pub fn remove(&mut self, remove_keys: Vec<Uuid>) -> Result<bool> {

@@ -615,18 +615,16 @@ impl FileMeta {
         let mut key_buffer = [0; uuid::fmt::Hyphenated::LENGTH];
         let version_key = data_key_for_version(fi.version_id, &mut key_buffer);
         let next_data = match fi.data.as_ref() {
-            Some(data) => self.data.with_replaced(version_key, data)?,
-            None => {
-                let mut next_data = self.data.clone();
-                let _ = next_data.remove_key(version_key)?;
-                next_data
-            }
+            Some(data) => Some(self.data.with_replaced(version_key, data)?),
+            None => self.data.without_key(version_key)?,
         };
 
         let version = FileMetaVersion::from(fi);
 
         self.add_version_filemata(version)?;
-        self.data = next_data;
+        if let Some(next_data) = next_data {
+            self.data = next_data;
+        }
 
         Ok(())
     }
@@ -3982,6 +3980,29 @@ mod test {
         assert_eq!(data_key_for_version(Some(id), &mut key_buffer), "aabbccdd-eeff-1020-3040-5060aabbccdd");
         assert_eq!(data_key_for_version(Some(Uuid::nil()), &mut key_buffer), NULL_VERSION_ID);
         assert_eq!(data_key_for_version(None, &mut key_buffer), NULL_VERSION_ID);
+    }
+
+    #[test]
+    fn appending_non_inline_version_reuses_existing_inline_bytes() {
+        let mut meta = FileMeta::new();
+        let mut inline = FileInfo::new("test", 2, 1);
+        inline.mod_time = Some(OffsetDateTime::now_utc());
+        inline.set_inline_data();
+        inline.data = Some(Bytes::from_static(b"inline"));
+        meta.add_version(inline).expect("commit original inline version");
+        let original = meta.data.as_slice().as_ptr();
+
+        let mut physical = FileInfo::new("test", 2, 1);
+        physical.mod_time = Some(OffsetDateTime::now_utc() + time::Duration::seconds(1));
+        physical.version_id = Some(Uuid::from_u128(1));
+        physical.size = 1024;
+        meta.add_version(physical).expect("append non-inline version");
+
+        assert_eq!(meta.data.as_slice().as_ptr(), original);
+        assert_eq!(
+            meta.data.find(NULL_VERSION_ID).expect("read original inline version"),
+            Some(b"inline".to_vec())
+        );
     }
 
     #[test]
