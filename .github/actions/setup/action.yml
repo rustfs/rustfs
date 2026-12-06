@@ -62,6 +62,10 @@ inputs:
       and audit lanes, which run no tests and no lints.
     required: false
     default: "true"
+  install-fast-linker:
+    description: "Install lld and configure RUSTFLAGS for parallel Linux CI linking"
+    required: false
+    default: "false"
 
 outputs:
   cache-hit:
@@ -91,6 +95,22 @@ runs:
       if: runner.os == 'Linux' && inputs.install-build-packaging-tools == 'true'
       shell: bash
       run: sudo apt-get install -y musl-tools zip unzip
+
+    # lld with bounded linker threads avoids the GNU ld link-storm bottleneck
+    # (#5394) while keeping peak memory bounded on 28 GB sm-standard-4 pods.
+    - name: Install fast linker (lld) and configure RUSTFLAGS (Ubuntu)
+      if: runner.os == 'Linux' && inputs.install-fast-linker == 'true'
+      shell: bash
+      run: |
+        sudo apt-get install -y lld
+        lld_flags="-C link-arg=-fuse-ld=lld -C link-arg=-Wl,--threads=2"
+        existing_rustflags="${RUSTFLAGS:-}"
+        existing_rustflags="${existing_rustflags#"${existing_rustflags%%[![:space:]]*}"}"
+        if [[ -n "$existing_rustflags" ]]; then
+          echo "RUSTFLAGS=${existing_rustflags} ${lld_flags}" >> "$GITHUB_ENV"
+        else
+          echo "RUSTFLAGS=${lld_flags}" >> "$GITHUB_ENV"
+        fi
 
     - name: Install pinned code generators through GitHub API (Linux x64)
       if: runner.os == 'Linux' && runner.arch == 'X64'
@@ -164,5 +184,5 @@ runs:
         # normalises, so cargo fingerprints stay valid.
         cache-all-crates: false
         cache-on-failure: true
-        shared-key: ${{ inputs.cache-shared-key }}${{ inputs.install-cross-tools == 'true' && format('-zig-{0}-zigbuild-{1}', inputs.zig-version, inputs.cargo-zigbuild-version) || '' }}
+        shared-key: ${{ inputs.cache-shared-key }}${{ inputs.install-cross-tools == 'true' && format('-zig-{0}-zigbuild-{1}', inputs.zig-version, inputs.cargo-zigbuild-version) || '' }}${{ runner.os == 'Linux' && inputs.install-fast-linker == 'true' && '-lld' || '' }}
         save-if: ${{ inputs.cache-save-if }}

@@ -183,6 +183,29 @@ impl DefaultBucketUsecase {
         })
     }
 
+    pub(crate) async fn execute_delete_bucket_notification_configuration(
+        &self,
+        envelope: RequestEnvelope,
+        bucket: &str,
+    ) -> S3Result<()> {
+        RequestEnvelope::audit_only_operation(
+            envelope,
+            S3Operation::DeleteBucketNotificationConfiguration,
+            StatusCode::NO_CONTENT,
+            |envelope| async move {
+                let incarnation = bucket_config_mutation_incarnation(&envelope, bucket)?;
+                let request_context = envelope.request_context().cloned();
+                self.ensure_config_bucket(bucket).await?;
+                delete_bucket_config_for_incarnation(bucket, BUCKET_NOTIFICATION_CONFIG, incarnation)
+                    .await
+                    .map_err(ApiError::from)?;
+                notify_bucket_metadata_reload(bucket.to_owned(), "delete bucket notification", request_context, false).await;
+                Ok(())
+            },
+        )
+        .await
+    }
+
     /// Persists notification configuration and publishes the committed metadata snapshot.
     pub(crate) async fn execute_put_bucket_notification_configuration(
         &self,

@@ -44,7 +44,7 @@ Crash reproducers are written under `fuzz/artifacts/<target>/`.
 - `heal_admission`
   - Exercises the production best-effort repair queue with saturation, abandoned receipts, FIFO dequeue, and receiptless cleanup submissions.
 - `local_metadata`
-  - Exercises `rustfs-filemeta` metadata decoding and `rustfs-utils` block decompression.
+  - Exercises `rustfs-filemeta` decoding, `rustfs-utils` block decompression, and bucket configuration clears across a metadata round trip. Clearing one field must preserve the other field and the bucket incarnation.
 - `policy_ingress`
   - Exercises RustFS-owned bucket policy and policy-doc JSON ingress behavior, including strict-vs-tolerant unknown-field expectations.
 - `sigv4_request`
