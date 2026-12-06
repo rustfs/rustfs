@@ -614,12 +614,11 @@ pub(crate) mod ecstore_disk {
         ReadMultipleReq, ReadMultipleResp, ReadOptions, RemoteBackgroundIo, RenameDataResp, SnapshotLeaseToken,
         UpdateMetadataOpts, VolumeInfo, WalkDirOptions, get_object_disk_read_timeout, is_quota_mutation_fence_path,
         require_source_condition, validate_batch_read_version_item_count, validate_format_control_path,
-        with_remote_background_io,
+        with_background_resource_unit, with_remote_background_io,
     };
     #[cfg(test)]
     pub(crate) use rustfs_ecstore::api::disk::{
         CurrentDeleteGeneration, DiskOption, capture_source_condition, new_disk, strip_native_controls,
-        with_background_resource_unit,
     };
     pub(crate) use rustfs_ecstore::api::disk::{
         MULTIPART_INDEX_RPC_MAX_BYTES, MULTIPART_INDEX_RPC_MAX_REQUEST_BYTES, MultipartIndexPage, MultipartIndexRpcReply,
@@ -649,8 +648,9 @@ pub(crate) mod ecstore_global {
 
 pub(crate) mod ecstore_runtime {
     pub(crate) use rustfs_ecstore::api::runtime::{
-        InstanceContext, ScannerUsageWatchRequest, boot_time, bootstrap_ctx, bucket_monitor, deployment_id, endpoint_pools,
-        global_lock_client, global_lock_clients, global_tier_config_mgr, region, rustfs_port, setup_is_dist_erasure,
+        InstanceContext, ScannerUsageWatchRequest, boot_time, bootstrap_ctx, bucket_monitor, current_ctx, deployment_id,
+        endpoint_pools, global_lock_client, global_lock_clients, global_tier_config_mgr, region, rustfs_port,
+        setup_is_dist_erasure,
     };
 }
 
@@ -667,8 +667,9 @@ pub(crate) mod ecstore_metrics {
 pub(crate) mod ecstore_notification {
     pub(crate) use rustfs_ecstore::api::notification::{
         ClusterTierDailyStats, CrossPoolFenceFleetProofToken, NotificationPeerErr, NotificationSys,
-        acquire_cross_pool_fence_fleet_proof, configured_fleet_topology_fingerprint, cross_pool_fence_fleet_proof_matches,
-        get_global_notification_sys, has_decommission_target_fence_fleet_proof, ilm_recovery_export_local_process_epoch,
+        acquire_cross_pool_fence_fleet_proof, acquire_or_probe_cross_pool_fence_fleet_proof,
+        configured_fleet_topology_fingerprint, cross_pool_fence_fleet_proof_matches, get_global_notification_sys,
+        has_decommission_target_fence_fleet_proof, ilm_recovery_export_local_process_epoch,
         mrf_lifecycle_reader_local_process_epoch, new_global_notification_sys, replace_remote_version_state_probe_topology,
         start_remote_version_state_fleet_probe, trigger_fleet_capability_probe_refresh,
     };

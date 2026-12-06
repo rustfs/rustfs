@@ -43,6 +43,22 @@ use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
+const REBALANCE_ENTRY_CONCURRENCY_ENV: &str = "RUSTFS_REBALANCE_ENTRY_CONCURRENCY";
+#[cfg(not(test))]
+const REBALANCE_ENTRY_CONCURRENCY_DEFAULT_CAP: usize = 16;
+const REBALANCE_ENTRY_CONCURRENCY_HARD_CAP: usize = 64;
+
+fn rebalance_entry_concurrency_limit(set_count: usize) -> usize {
+    let min_workers = set_count.max(1);
+    #[cfg(test)]
+    let default_limit = min_workers;
+    #[cfg(not(test))]
+    let default_limit = num_cpus::get()
+        .clamp(4, REBALANCE_ENTRY_CONCURRENCY_DEFAULT_CAP)
+        .max(min_workers);
+    rustfs_utils::get_env_usize(REBALANCE_ENTRY_CONCURRENCY_ENV, default_limit).clamp(1, REBALANCE_ENTRY_CONCURRENCY_HARD_CAP)
+}
+
 fn ensure_rebalance_entry_active(cancel: &CancellationToken) -> Result<()> {
     if cancel.is_cancelled() {
         return Err(Error::OperationCanceled);
@@ -517,6 +533,12 @@ impl ECStore {
             if result.moved && !result.superseded && version.transition_status == rustfs_filemeta::TRANSITION_COMPLETE {
                 cleanup_transferred_tier_versions.push(data_movement::source_cleanup_version_identity(version));
             }
+            if !cfg!(any(test, feature = "test-util")) && result.moved && self.ctx.is_dist_erasure().await {
+                tokio::select! {
+                    _ = cancel.cancelled() => return Err(Error::OperationCanceled),
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+                }
+            }
         }
 
         if should_cleanup_rebalance_source_entry(rebalanced, fivs.versions.len(), expired) {
@@ -676,6 +698,14 @@ impl ECStore {
         rebalance_id: Arc<str>,
     ) -> Result<RebalanceBucketOutcome> {
         ensure_valid_rebalance_pool_index(self.pools.len(), pool_index)?;
+        let objects_before_bucket = self
+            .rebalance_meta
+            .read()
+            .await
+            .as_ref()
+            .and_then(|meta| meta.pool_stats.get(pool_index))
+            .map(|stat| stat.num_objects)
+            .unwrap_or(0);
 
         // Placeholder for actual bucket rebalance logic
         debug!(
@@ -693,7 +723,7 @@ impl ECStore {
 
         let mut jobs = Vec::new();
         let entry_error = Arc::new(tokio::sync::Mutex::new(None::<Error>));
-        let entry_workers = Arc::new(tokio::sync::Semaphore::new(pool.disk_set.len().max(1)));
+        let entry_workers = Arc::new(tokio::sync::Semaphore::new(rebalance_entry_concurrency_limit(pool.disk_set.len())));
 
         for (set_idx, set) in pool.disk_set.iter().enumerate() {
             let entry_tasks = Arc::new(tokio::sync::Mutex::new(Vec::<RebalanceEntryTask>::new()));
@@ -856,6 +886,23 @@ impl ECStore {
         resolve_rebalance_bucket_error(entry_error, worker_error)?;
         if let Some(last_error) = deferred_error {
             return Ok(RebalanceBucketOutcome::Deferred { last_error });
+        }
+
+        if !cfg!(any(test, feature = "test-util")) && self.ctx.is_dist_erasure().await {
+            let objects_after_bucket = self
+                .rebalance_meta
+                .read()
+                .await
+                .as_ref()
+                .and_then(|meta| meta.pool_stats.get(pool_index))
+                .map(|stat| stat.num_objects)
+                .unwrap_or(0);
+            if objects_after_bucket > objects_before_bucket {
+                tokio::select! {
+                    _ = rx.cancelled() => return Err(Error::OperationCanceled),
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                }
+            }
         }
 
         debug!(

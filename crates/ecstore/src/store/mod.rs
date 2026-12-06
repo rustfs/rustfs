@@ -1550,7 +1550,7 @@ impl ECStore {
         data: &mut PutObjReader,
         opts: &ObjectOptions,
     ) -> Result<(ObjectInfo, Option<crate::disk::OldCurrentSize>)> {
-        let result = self.handle_put_object(bucket, object, data, opts).await;
+        let result = box_store_handler(move || self.handle_put_object(bucket, object, data, opts)).await;
         if result.is_ok() {
             list_objects::observe_scanner_namespace_mutations(bucket, 1);
         }
@@ -1568,7 +1568,7 @@ impl ECStore {
         src_opts: &ObjectOptions,
         dst_opts: &ObjectOptions,
     ) -> Result<(ObjectInfo, Option<crate::disk::OldCurrentSize>)> {
-        let (oi, old_current_size) = box_copy_object_handler(move || {
+        let (oi, old_current_size) = box_store_handler(move || {
             self.handle_copy_object(src_bucket, src_object, dst_bucket, dst_object, src_info, src_opts, dst_opts)
         })
         .await?;
@@ -1599,7 +1599,7 @@ impl BucketOperations for ECStore {
 
     #[instrument(level = "trace", skip(self))]
     async fn make_bucket(&self, bucket: &str, opts: &MakeBucketOptions) -> Result<()> {
-        Box::pin(self.handle_make_bucket(bucket, opts)).await
+        box_store_handler(move || self.handle_make_bucket(bucket, opts)).await
     }
 
     #[instrument(level = "trace", skip(self))]
@@ -1612,15 +1612,17 @@ impl BucketOperations for ECStore {
     }
     #[instrument(level = "trace", skip(self))]
     async fn delete_bucket(&self, bucket: &str, opts: &DeleteBucketOptions) -> Result<()> {
-        Box::pin(self.handle_delete_bucket(bucket, opts)).await
+        box_store_handler(move || self.handle_delete_bucket(bucket, opts)).await
     }
 }
 
-// Keep the large inherent COPY future out of the trait wrapper's polling frame.
+// Keep large inherent store futures out of wrapper polling frames.
 #[inline(never)]
-fn box_copy_object_handler<F>(make_future: impl FnOnce() -> F) -> std::pin::Pin<Box<F>>
+fn box_store_handler<'a, F>(
+    make_future: impl FnOnce() -> F,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = F::Output> + Send + 'a>>
 where
-    F: std::future::Future,
+    F: std::future::Future + Send + 'a,
 {
     Box::pin(make_future())
 }
@@ -1876,8 +1878,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for ECStore {
         data: &mut PutObjReader,
         opts: &ObjectOptions,
     ) -> Result<PartInfo> {
-        self.handle_put_object_part(bucket, object, upload_id, part_id, data, opts)
-            .await
+        box_store_handler(move || self.handle_put_object_part(bucket, object, upload_id, part_id, data, opts)).await
     }
 
     #[instrument(level = "trace", skip(self))]

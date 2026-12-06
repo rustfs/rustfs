@@ -211,6 +211,86 @@ async fn inspect_slots(
     .await
 }
 
+pub(in crate::set_disk) fn is_offline_or_unreachable_disk_error(err: &DiskError) -> bool {
+    matches!(
+        err,
+        DiskError::DiskNotFound | DiskError::FaultyDisk | DiskError::FaultyRemoteDisk | DiskError::RemoteClientUnavailable(_)
+    ) || crate::cluster::rpc::client::is_network_like_disk_error(err)
+}
+
+/// Called after a committed abort marker and the target read establish the outcome.
+/// A disk that prepared the abort can still await physical cleanup after rejoin.
+pub(in crate::set_disk) async fn verify_aborted_replay_sources(
+    disks: &[Option<DiskStore>],
+    scope: (&str, &str, &str),
+    authority: &ProofVerificationContext,
+    all_targets_readable: bool,
+) -> Result<()> {
+    let (bucket, object, path) = scope;
+    bind_multipart_proof_snapshot(disks, authority)?;
+    let inspections = inspect_slots(disks, path, None).await;
+    let mut cohort_ids = None;
+    for (index, (disk, inspected)) in disks.iter().zip(&inspections).enumerate() {
+        if disk.is_none() {
+            continue;
+        }
+        let slot = match inspected {
+            Ok(slot) => slot,
+            Err(DiskError::UnsupportedDisk) if all_targets_readable => continue,
+            Err(DiskError::FileCorrupt) => return Err(DiskError::FileCorrupt),
+            Err(err) if is_offline_or_unreachable_disk_error(err) => continue,
+            Err(_) => return Err(DiskError::ErasureWriteQuorum),
+        };
+        let Some(snapshot) = slot.snapshot.as_ref() else {
+            if slot.original.is_some() || slot.recovery.is_some() {
+                return Err(DiskError::ErasureWriteQuorum);
+            }
+            continue;
+        };
+        if snapshot.lineage.bucket != bucket || snapshot.lineage.object != object || snapshot.lineage.path != path {
+            return Err(DiskError::ErasureWriteQuorum);
+        }
+        if snapshot.phase == MultipartSourcePhase::Active {
+            continue;
+        }
+        if snapshot.phase != MultipartSourcePhase::Aborting {
+            return Err(DiskError::ErasureWriteQuorum);
+        }
+        let ids = match &cohort_ids {
+            Some(ids) => ids,
+            None => cohort_ids.insert(disk_ids(disks).await),
+        };
+        if !slot.has_any_abort_certificate() {
+            let round = slot.abort_round.as_ref().ok_or(DiskError::ErasureWriteQuorum)?;
+            round.validate()?;
+            if ids[index] != Some(slot.disk_id)
+                || snapshot.disk_id != slot.disk_id
+                || snapshot.physical_slot != index
+                || round.lineage != snapshot.lineage
+                || round.generation != snapshot.generation
+                || snapshot.head_sha256.is_some()
+                || snapshot.capability_sha256.is_some()
+            {
+                return Err(DiskError::ErasureWriteQuorum);
+            }
+            // PrepareAbort fenced this source. The committed marker proves
+            // that the abort succeeded on the set.
+            continue;
+        }
+        let certificate =
+            existing_abort_certificate(std::slice::from_ref(inspected), ids, authority)?.ok_or(DiskError::ErasureWriteQuorum)?;
+        if certificate.round().lineage != snapshot.lineage
+            || !matches!(
+                classify_slot_for_abort_certificate(&certificate, index, slot, snapshot),
+                SlotAbortClosureStatus::ClosedInRound
+            )
+        {
+            return Err(DiskError::ErasureWriteQuorum);
+        }
+    }
+    Ok(())
+}
+
 async fn disk_ids(disks: &[Option<DiskStore>]) -> Vec<Option<Uuid>> {
     join_all(disks.iter().map(|disk| async {
         match disk {
@@ -528,7 +608,13 @@ pub(in crate::set_disk) enum SourceCleanupAuthority {
     Native {
         certificate: Box<NativeAbortCertificate>,
         snapshots: Vec<Option<crate::disk::multipart_source::MultipartSourceSnapshot>>,
+        confirmed_missing_slots: Vec<bool>,
     },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::set_disk) struct DeleteMultipartSourceOutcome {
+    pub all_disks_clean: bool,
 }
 
 fn abort_slot(
@@ -1443,6 +1529,7 @@ pub(in crate::set_disk) async fn prepare_source_cleanup(
     let digest = certificate.digest()?;
     let mut present = 0;
     let mut missing_roots = 0;
+    let mut confirmed_missing_slots = vec![false; disks.len()];
     for (slot, inspected) in inspections.iter().enumerate() {
         let inspection = match inspected {
             Ok(inspection) => inspection,
@@ -1455,6 +1542,7 @@ pub(in crate::set_disk) async fn prepare_source_cleanup(
         }
         if inspection.root_missing && inspection.snapshot.is_none() {
             missing_roots += 1;
+            confirmed_missing_slots[slot] = true;
             continue;
         }
         let snapshot = inspection.snapshot.as_ref().ok_or(DiskError::ErasureWriteQuorum)?;
@@ -1585,6 +1673,7 @@ pub(in crate::set_disk) async fn prepare_source_cleanup(
     Ok(SourceCleanupAuthority::Native {
         certificate: Box::new(certificate),
         snapshots,
+        confirmed_missing_slots,
     })
 }
 
@@ -1593,13 +1682,14 @@ pub(in crate::set_disk) async fn delete_closed_source(
     path: &str,
     certificate: &NativeAbortCertificate,
     snapshots: Vec<Option<crate::disk::multipart_source::MultipartSourceSnapshot>>,
+    confirmed_missing_slots: &[bool],
     authority: &ProofVerificationContext,
     quorum: usize,
-) -> Result<()> {
+) -> Result<DeleteMultipartSourceOutcome> {
     let q = certificate.round().lineage.geometry.write_quorum().max(quorum);
     let ids = disk_ids(disks).await;
     abort_certificate_cohort(certificate, &ids, authority)?;
-    if snapshots.len() != disks.len() {
+    if snapshots.len() != disks.len() || confirmed_missing_slots.len() != disks.len() {
         return Err(DiskError::FileCorrupt);
     }
     let digest = certificate.digest()?;
@@ -1666,12 +1756,14 @@ pub(in crate::set_disk) async fn delete_closed_source(
     .await;
     let mut count = 0;
     let mut failed = false;
-    for result in deleted {
+    let mut deleted_slots = vec![false; disks.len()];
+    for (slot, result) in deleted.into_iter().enumerate() {
         match result {
             Ok(Some((proof_round, proof_challenge))) => {
                 if &proof_round != certificate.round() || proof_challenge != certificate.round().round {
                     return Err(DiskError::FileCorrupt);
                 }
+                deleted_slots[slot] = true;
                 count += 1;
             }
             Ok(None) => {}
@@ -1680,12 +1772,15 @@ pub(in crate::set_disk) async fn delete_closed_source(
         }
     }
     if count >= q {
-        return Ok(());
+        let all_disks_clean =
+            !disks.is_empty() && (0..disks.len()).all(|slot| deleted_slots[slot] || confirmed_missing_slots[slot]);
+        return Ok(DeleteMultipartSourceOutcome { all_disks_clean });
     }
     if !failed || count > 0 {
         let after = inspect_slots(disks, path, None).await;
         let expected_ids = certificate.disk_ids();
         let mut absent = 0;
+        let mut absent_slots = vec![false; disks.len()];
         for (slot, inspected) in after.iter().enumerate() {
             match inspected {
                 Ok(inspection) => {
@@ -1694,6 +1789,7 @@ pub(in crate::set_disk) async fn delete_closed_source(
                     }
                     if inspection.root_missing && inspection.snapshot.is_none() {
                         absent += 1;
+                        absent_slots[slot] = true;
                     }
                 }
                 Err(DiskError::FileCorrupt) => return Err(DiskError::FileCorrupt),
@@ -1701,7 +1797,8 @@ pub(in crate::set_disk) async fn delete_closed_source(
             }
         }
         if absent >= q {
-            return Ok(());
+            let all_disks_clean = !disks.is_empty() && (0..disks.len()).all(|slot| deleted_slots[slot] || absent_slots[slot]);
+            return Ok(DeleteMultipartSourceOutcome { all_disks_clean });
         }
     }
     Err(DiskError::ErasureWriteQuorum)

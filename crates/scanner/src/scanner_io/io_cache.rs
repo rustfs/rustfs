@@ -19,6 +19,8 @@ use rustfs_scanner_metrics::scan_observation::{ScannerBucketReuseKind, ScannerSc
 mod walker_slots;
 use walker_slots::AvailableWalkers;
 
+pub(super) use crate::workload_admission::pace_scanner_cache_save_for_foreground;
+
 pub(super) async fn collect_completed_bucket_results(
     ctx: CancellationToken,
     mut cache: DataUsageCache,
@@ -486,14 +488,23 @@ impl ScannerIOCache for SetDisks {
                 None
             }
         };
-        let persisted_bucket_service = old_cache
-            .info
-            .scan_bucket_service
-            .take()
-            .filter(|_| old_cache.info.source == Some(source));
         // Captured before `prepare_for_scan` clears the mark: only a complete
         // snapshot may stand in for a bucket whose walk stops early.
         let old_cache_certified = old_cache.info.snapshot_complete && old_cache.info.last_update.is_some();
+        // Snapshot each bucket's last completed cycle before `prepare_for_scan`
+        // clears `scan_bucket_value_origins`. Mixing this completed-cycle salt
+        // into walker selection rotates fresh full sweeps across disks while an
+        // interrupted/checkpointed sweep keeps its prior completed cycle (and
+        // stable disk endpoint) across turns and leader failovers.
+        let bucket_rotation_cycles: Arc<HashMap<String, u64>> = Arc::new(
+            old_cache
+                .info
+                .scan_bucket_value_origins
+                .iter()
+                .filter(|(_, origin)| origin.cycle > 0)
+                .map(|(bucket, origin)| (bucket.clone(), origin.cycle))
+                .collect(),
+        );
         let expected_incarnations = continuation
             .as_ref()
             .map_or(&old_cache.info.scan_bucket_incarnations, |previous| {
@@ -560,6 +571,16 @@ impl ScannerIOCache for SetDisks {
                 );
             }
         }
+        let persisted_bucket_service = continuation
+            .as_ref()
+            .and_then(|previous| previous.cache.info.scan_bucket_service.clone())
+            .or_else(|| {
+                old_cache
+                    .info
+                    .scan_bucket_service
+                    .take()
+                    .filter(|_| old_cache.info.source == Some(source))
+            });
         let bucket_observations = Arc::new(Mutex::new(source_turn_bucket_observations(
             &old_cache,
             continuation.as_ref(),
@@ -652,13 +673,16 @@ impl ScannerIOCache for SetDisks {
                 cache.replace(DATA_USAGE_ROOT, "", DataUsageEntry::default());
             }
             reset_disk_bucket_scan_gauges(&pool_label, &set_label);
-            return persist_and_publish_cache_snapshot(
-                self,
-                &updates,
-                cache,
-                initial_revisions.as_ref(),
-                cache_cycle_floor.as_ref(),
-                expected_publication_epoch,
+            return pace_scanner_cache_save_for_foreground(
+                &owner_ctx,
+                persist_and_publish_cache_snapshot(
+                    self,
+                    &updates,
+                    cache,
+                    initial_revisions.as_ref(),
+                    cache_cycle_floor.as_ref(),
+                    expected_publication_epoch,
+                ),
             )
             .await
             .map(|_| ScannerSourceTurnReceipt::default())
@@ -1063,6 +1087,7 @@ impl ScannerIOCache for SetDisks {
         }));
         for _ in 0..walker_count {
             let available_walkers = available_walkers.clone();
+            let bucket_rotation_cycles_clone = bucket_rotation_cycles.clone();
             let service_cohort_clone = service_cohort.clone();
             let usage_watch_cohort_clone = usage_watch_cohort.clone();
             let usage_watch_store_clone = usage_watch_store.clone();
@@ -1129,7 +1154,8 @@ impl ScannerIOCache for SetDisks {
                             // Select while still owning FIFO admission, so the oldest bucket
                             // gets its preferred disk before later waiters can borrow it.
                             let parked = crate::scanner_folder::parked_bucket_disks(&bucket.name);
-                            let slot = available_walkers.take_for_bucket(&bucket.name, |disk| {
+                            let rotation_cycle = bucket_rotation_cycles_clone.get(&bucket.name).copied();
+                            let slot = available_walkers.take_for_bucket_for_cycle(&bucket.name, rotation_cycle, |disk| {
                                 parked.iter().any(|owner| owner.ptr_eq(&Arc::downgrade(disk)))
                             });
                             Some((bucket, slot))
@@ -1280,7 +1306,7 @@ impl ScannerIOCache for SetDisks {
                         None
                     };
                     let checkpoint_work_digest = bucket_usage_watch.as_ref().map_or(bucket_checkpoint_work_digest, |proof| {
-                        scanner_bucket_work_digest(proof.digest(), scan_mode, requires_full_scan)
+                        scanner_bucket_work_digest(proof.structure, scan_mode, requires_full_scan)
                     });
                     let reuse_work_digest = bucket_usage_watch.as_ref().map_or(bucket_work_digest, |proof| {
                         let mut hash = Sha256::new();
@@ -1786,7 +1812,12 @@ impl ScannerIOCache for SetDisks {
                         DataUsageCachePrepareOutcome::Reused | DataUsageCachePrepareOutcome::Reset => {}
                     }
                     cache.info.skip_healing = healing;
-                    bind_usage_watch_to_checkpoint(&mut cache, bucket_usage_watch.as_ref(), bucket_checkpoint_plan_digest);
+                    // Preserve the starting usage-watch proof on a resumed sweep so a later
+                    // watch installed after a mutation or peer restart cannot mask the
+                    // original proof checked at EOF certification.
+                    if !cache.has_scan_position() {
+                        bind_usage_watch_to_checkpoint(&mut cache, bucket_usage_watch.as_ref(), bucket_checkpoint_plan_digest);
+                    }
 
                     debug!(
                         target: "rustfs::scanner::io",
@@ -2086,21 +2117,28 @@ impl ScannerIOCache for SetDisks {
 
                     let (cache, partial) = match scan_outcome {
                         ScannerDiskScanOutcome::Complete(mut completed_cache) => {
-                            if resumed_watch_sweep && let Some(proof) = completed_cache.info.scan_usage_watch.as_ref()
-                                && !match &watch_store { Some(store) => proof.verify_with_store(store).await, None => false }
-                            {
+                            let watch_invalidated = resumed_watch_sweep
+                                && match (completed_cache.info.scan_usage_watch.as_ref(), bucket_usage_watch.as_ref()) {
+                                    (Some(proof), _) => !match &watch_store {
+                                        Some(store) => proof.verify_with_store(store).await,
+                                        None => false,
+                                    },
+                                    (None, Some(_)) => true,
+                                    (None, None) => false,
+                                };
+                            if watch_invalidated {
                                 invalidate_completed_usage_watch_cache(&mut completed_cache, bucket_checkpoint_plan_digest);
                                 (completed_cache, true)
                             } else {
-                            // The sweep finished under its coverage plan; the
-                            // complete cache is current under the reuse plan,
-                            // while its coverage plan remains available until
-                            // the coordinated aggregate is published.
-                            if completed_cache.info.snapshot_complete {
-                                completed_cache.info.scan_plan_digest = Some(bucket_scan_plan_digest);
-                                completed_cache.info.scan_coverage_digest = Some(bucket_checkpoint_plan_digest);
-                            }
-                            (completed_cache, false)
+                                // The sweep finished under its coverage plan; the
+                                // complete cache is current under the reuse plan,
+                                // while its coverage plan remains available until
+                                // the coordinated aggregate is published.
+                                if completed_cache.info.snapshot_complete {
+                                    completed_cache.info.scan_plan_digest = Some(bucket_scan_plan_digest);
+                                    completed_cache.info.scan_coverage_digest = Some(bucket_checkpoint_plan_digest);
+                                }
+                                (completed_cache, false)
                             }
                         }
                         ScannerDiskScanOutcome::Partial(partial_cache) => {
@@ -2145,19 +2183,36 @@ impl ScannerIOCache for SetDisks {
                     }
                     if partial {
                         let done_save = Metrics::time(Metric::SaveUsage);
-                        let partial_saved = if owner_ctx_clone.is_cancelled() || cache_guard.is_lock_lost() {
+                        let shutdown_checkpoint_save = owner_ctx_clone.is_cancelled()
+                            && !cache_guard.is_lock_lost()
+                            && cache.has_scan_position()
+                            && (!resumed_watch_sweep || cache.durable_scan_progress().advanced_from(&scan_position_before));
+                        let partial_saved = if cache_guard.is_lock_lost()
+                            || (owner_ctx_clone.is_cancelled() && !shutdown_checkpoint_save)
+                        {
                             false
                         } else {
-                            match cache
-                                .save_with_revisions_for_epoch(
+                            let save_fut = Box::pin(pace_scanner_cache_save_for_foreground(
+                                &owner_ctx_clone,
+                                cache.save_with_revisions_for_epoch(
                                     store_clone_clone.clone(),
                                     cache_name.as_str(),
                                     &revisions,
                                     expected_publication_epoch_clone,
                                     CancellationToken::new(),
-                                )
-                                .await
-                            {
+                                ),
+                            ));
+                            let save_result = if shutdown_checkpoint_save {
+                                match tokio::time::timeout_at(bucket_budget.shutdown_deadline(), save_fut).await {
+                                    Ok(result) => result,
+                                    Err(_) => Err(StorageError::other(
+                                        "scanner partial bucket cache save timed out during shutdown",
+                                    )),
+                                }
+                            } else {
+                                save_fut.await
+                            };
+                            match save_result {
                                 Ok(_) => true,
                                 Err(e) => {
                                     if scanner_bucket_generation_is_retired(
@@ -2291,15 +2346,17 @@ impl ScannerIOCache for SetDisks {
                     }
 
                     let done_save = Metrics::time(Metric::SaveUsage);
-                    if let Err(e) = cache
-                        .save_with_revisions_for_epoch(
+                    if let Err(e) = pace_scanner_cache_save_for_foreground(
+                        &owner_ctx_clone,
+                        cache.save_with_revisions_for_epoch(
                             store_clone_clone.clone(),
                             &cache_name,
                             &revisions,
                             expected_publication_epoch_clone,
                             CancellationToken::new(),
-                        )
-                        .await
+                        ),
+                    )
+                    .await
                     {
                         done_save();
                         if scanner_bucket_generation_is_retired(
@@ -2471,15 +2528,19 @@ impl ScannerIOCache for SetDisks {
         }
         // A new turn under this same frozen registry cannot certify the missing root.
         let registry_changed = !bucket_failures.registry_replan.lock().await.mismatched_buckets.is_empty();
-        let continuation = (!registry_changed
+        let service_ledger = {
+            let failed = bucket_failures.hard.lock().await;
+            let partial = bucket_failures.partial.lock().await;
+            service_round.settle(&completed_buckets, &failed, &partial)
+        };
+        if let Some(ledger) = &service_ledger {
+            record_bucket_failure_debt(source, want_cycle, ledger);
+        }
+        let will_continue = !registry_changed
             && source_turn_ended
             && budget.can_requeue_source_turn()
             && !owner_ctx.is_cancelled()
-            && completed_buckets.len() < buckets.len())
-        .then(|| ScannerSourceTurnContinuation {
-            cache: clone_cache_value(&cache),
-            completed_buckets: completed_buckets.clone(),
-        });
+            && completed_buckets.len() < buckets.len();
 
         // Record only actual worker completions, before adding carried values.
         // The root's cold entries cannot certify a newly observed peer tuple.
@@ -2495,6 +2556,29 @@ impl ScannerIOCache for SetDisks {
                 })
                 .collect();
             completions.lock().await.insert(source, completed_incarnations);
+        }
+
+        if will_continue {
+            let completed_count = completed_buckets.len();
+            cache.info.scan_bucket_service = service_ledger.or(persisted_bucket_service);
+            let continuation = Some(ScannerSourceTurnContinuation {
+                cache,
+                completed_buckets,
+            });
+            debug!(
+                target: "rustfs::scanner::io",
+                event = EVENT_SCANNER_DISK_BUCKET_STATE,
+                component = LOG_COMPONENT_SCANNER,
+                subsystem = LOG_SUBSYSTEM_IO,
+                state = "set_source_turn_continuing",
+                pool = source.pool_index,
+                set = source.set_index,
+                cycle = want_cycle,
+                completed_buckets = completed_count,
+                total_buckets = buckets.len(),
+                "Scanner source turn yielded with continuation; deferring set snapshot publish"
+            );
+            return Ok(ScannerSourceTurnReceipt { continuation });
         }
 
         let carried_buckets = carry_partial_bucket_values(
@@ -2527,14 +2611,6 @@ impl ScannerIOCache for SetDisks {
                 .await
                 .extend(carried_buckets.iter().cloned());
         }
-        let service_ledger = {
-            let failed = bucket_failures.hard.lock().await;
-            let partial = bucket_failures.partial.lock().await;
-            service_round.settle(&completed_buckets, &failed, &partial)
-        };
-        if let Some(ledger) = &service_ledger {
-            record_bucket_failure_debt(source, want_cycle, ledger);
-        }
         let completed_count = completed_buckets.len();
         let covered_count = completed_count.saturating_add(carried_buckets.len());
         let coverage_complete =
@@ -2563,13 +2639,16 @@ impl ScannerIOCache for SetDisks {
                 cold_zero_walk_reuse_observed.store(true, Ordering::Release);
             }
             cache.info.scan_bucket_service = service_ledger.or(persisted_bucket_service);
-            let _ = persist_and_publish_cache_snapshot(
-                self.clone(),
-                &updates,
-                cache,
-                initial_revisions.as_ref(),
-                cache_cycle_floor.as_ref(),
-                expected_publication_epoch,
+            let _ = pace_scanner_cache_save_for_foreground(
+                &owner_ctx,
+                persist_and_publish_cache_snapshot(
+                    self.clone(),
+                    &updates,
+                    cache,
+                    initial_revisions.as_ref(),
+                    cache_cycle_floor.as_ref(),
+                    expected_publication_epoch,
+                ),
             )
             .await;
         } else {
@@ -2659,6 +2738,6 @@ impl ScannerIOCache for SetDisks {
             "Scanner set workers finished"
         );
 
-        Ok(ScannerSourceTurnReceipt { continuation })
+        Ok(ScannerSourceTurnReceipt { continuation: None })
     }
 }

@@ -181,14 +181,12 @@ mod tests {
     async fn replacement_bucket_pass_retires_deleted_identity_and_restarts_recreated_bucket() {
         // Keep the concrete storage futures off the test executor stack.
         let (directories, store) = Box::pin(isolated_store_over_temp_disks()).await;
-        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        Box::pin(init_bucket_metadata_sys(store.clone(), Vec::new())).await;
         let bucket = "replacement-pass-bucket";
-        store
-            .make_bucket(bucket, &MakeBucketOptions::default())
+        Box::pin(store.make_bucket(bucket, &MakeBucketOptions::default()))
             .await
             .expect("create original generation");
-        let old = store
-            .bucket_incarnation_id_from_disk(bucket)
+        let old = Box::pin(store.bucket_incarnation_id_from_disk(bucket))
             .await
             .expect("original identity");
         let storage = ECStoreHealStorage::new(store.clone());
@@ -263,8 +261,7 @@ mod tests {
             .expect("old dedup entry");
         checkpoint.complete_page(0, 7).await.expect("persist old position and dedup");
 
-        store
-            .delete_bucket(bucket, &DeleteBucketOptions::default())
+        Box::pin(store.delete_bucket(bucket, &DeleteBucketOptions::default()))
             .await
             .expect("delete original generation");
         assert!(matches!(
@@ -330,11 +327,12 @@ mod tests {
         tokio::fs::remove_dir(directories[0].path().join(bucket))
             .await
             .expect("remove stale test volume");
-        store
-            .make_bucket(bucket, &MakeBucketOptions::default())
+        Box::pin(store.make_bucket(bucket, &MakeBucketOptions::default()))
             .await
             .expect("recreate same name");
-        let new = store.bucket_incarnation_id_from_disk(bucket).await.expect("new identity");
+        let new = Box::pin(store.bucket_incarnation_id_from_disk(bucket))
+            .await
+            .expect("new identity");
         assert_ne!(new, old);
         Box::pin(store.put_object(
             bucket,
@@ -413,8 +411,7 @@ mod tests {
         assert_eq!(reader.read_all().await.expect("read new payload"), b"new payload");
         drop(reader);
         assert_eq!(
-            store
-                .bucket_incarnation_id_from_disk(bucket)
+            Box::pin(store.bucket_incarnation_id_from_disk(bucket))
                 .await
                 .expect("new identity remains"),
             new
@@ -462,10 +459,9 @@ mod tests {
     #[serial_test::serial]
     async fn replacement_bucket_pass_keeps_progress_when_a_bucket_is_created_mid_pass() {
         let (_directories, store) = Box::pin(isolated_store_over_temp_disks()).await;
-        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        Box::pin(init_bucket_metadata_sys(store.clone(), Vec::new())).await;
         let recorded = "pass-recorded";
-        store
-            .make_bucket(recorded, &MakeBucketOptions::default())
+        Box::pin(store.make_bucket(recorded, &MakeBucketOptions::default()))
             .await
             .expect("create the recorded bucket");
         let storage = ECStoreHealStorage::new(store.clone());
@@ -506,12 +502,10 @@ mod tests {
         // The new name sorts before the recorded one, so a sorted rebuild would
         // move the recorded bucket away from the checkpoint's index.
         let created = "pass-created";
-        store
-            .make_bucket(created, &MakeBucketOptions::default())
+        Box::pin(store.make_bucket(created, &MakeBucketOptions::default()))
             .await
             .expect("create a bucket during the pass");
-        let created_identity = store
-            .bucket_incarnation_id_from_disk(created)
+        let created_identity = Box::pin(store.bucket_incarnation_id_from_disk(created))
             .await
             .expect("created identity");
 
@@ -569,8 +563,7 @@ mod tests {
         assert_eq!(restarted.get_state().await.resume_cursor.as_deref(), Some("mid-pass-cursor"));
 
         // Deleting the created bucket is still a namespace change for the pass.
-        store
-            .delete_bucket(created, &DeleteBucketOptions::default())
+        Box::pin(store.delete_bucket(created, &DeleteBucketOptions::default()))
             .await
             .expect("delete the created bucket");
         assert!(matches!(

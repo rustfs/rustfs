@@ -37,7 +37,9 @@ http = "1.6.0"
 jiff = { version = "1.0.2", features = ["serde"] }
 libfuzzer-sys = "0.4"
 quick-xml = { version = "0.42.0", features = ["serialize", "serde-types", "encoding"] }
+rustfs-concurrency = { path = "../crates/concurrency" }
 rustfs-ecstore = { path = "../crates/ecstore", features = ["fuzzing"], optional = true }
+rustfs-heal-contracts = { path = "../crates/heal-contracts" }
 rustfs-filemeta = { path = "../crates/filemeta", optional = true }
 rustfs-kms = { path = "../crates/kms", default-features = false, features = ["fuzzing"], optional = true }
 rustfs-lifecycle = { path = "../crates/lifecycle", optional = true }
@@ -54,7 +56,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11.1"
 time = { version = "0.3.55", features = ["macros"] }
-tokio = { version = "1.54.1", features = ["rt", "io-util", "macros"] }
+tokio = { version = "1.54.1", features = ["rt", "io-util", "macros", "time"] }
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 
 [patch.crates-io]
@@ -130,6 +132,13 @@ debug = "line-tables-only"
 [profile.release.package.rustfs-utils]
 opt-level = 3
 debug = "line-tables-only"
+
+[[bin]]
+name = "admission_permit"
+path = "fuzz_targets/admission_permit.rs"
+test = false
+doc = false
+bench = false
 
 [[bin]]
 name = "bucket_validation"
@@ -238,3 +247,10 @@ bench = false
 [[test]]
 name = "corpus_smoke"
 required-features = ["core", "s3-select"]
+
+[[bin]]
+name = "heal_admission"
+path = "fuzz_targets/heal_admission.rs"
+test = false
+doc = false
+bench = false

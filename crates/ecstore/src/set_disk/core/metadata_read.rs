@@ -733,9 +733,9 @@ const BOUNDED_FANOUT_MULTI_PENDING_HEDGE_DELAY: Duration = Duration::from_millis
 /// conflict-free read quorum has already been observed. Prevents hung drives
 /// from pinning GET latency to the full 5s drive metadata timeout.
 const METADATA_POST_QUORUM_STRAGGLER_GRACE: Duration = Duration::from_millis(250);
-/// Post-quorum straggler grace for non-healing remote full-wait metadata reads
+/// Post-quorum straggler grace for non-healing full-wait metadata reads
 /// once a verified, conflict-free write/read quorum has already replied.
-const FULL_WAIT_REMOTE_POST_QUORUM_STRAGGLER_GRACE: Duration = Duration::from_millis(350);
+const FULL_WAIT_POST_QUORUM_STRAGGLER_GRACE: Duration = Duration::from_millis(350);
 
 fn data_read_inline_missing_shards_are_pending(
     candidate: &FileInfo,
@@ -931,6 +931,35 @@ impl SetDisks {
         .await
     }
 
+    /// Full-wait metadata refresh used after a quorum-selected partial layout
+    /// failed data-read quorum and must recover through omitted slower disks.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::set_disk) async fn read_metadata_for_late_refresh(
+        disks: &[Option<DiskStore>],
+        org_bucket: &str,
+        bucket: &str,
+        object: &str,
+        version_id: &str,
+        read_data: bool,
+        healing: bool,
+        incl_free_versions: bool,
+    ) -> disk::error::Result<MetadataReadResult> {
+        Self::read_metadata_full_wait(
+            disks,
+            org_bucket,
+            bucket,
+            object,
+            version_id,
+            read_data,
+            healing,
+            incl_free_versions,
+            true,
+            false,
+            false,
+        )
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(in crate::set_disk) async fn read_metadata_inner(
         disks: &[Option<DiskStore>],
@@ -991,6 +1020,7 @@ impl SetDisks {
             incl_free_versions,
             observe,
             allow_coalescing,
+            true,
         )
         .await
     }
@@ -1007,6 +1037,7 @@ impl SetDisks {
         incl_free_versions: bool,
         observe: bool,
         allow_coalescing: bool,
+        allow_straggler_cutoff: bool,
     ) -> disk::error::Result<MetadataReadResult> {
         let fanout_start = observe.then(Instant::now);
         let mut slots = MetadataReadResult::pending(disks.len());
@@ -1068,12 +1099,13 @@ impl SetDisks {
             })))
         });
 
-        // Non-healing distributed metadata reads (e.g. bucket metadata /
-        // incarnation checks during PUT) should not stall for the full 5s
-        // drive timeout on a SIGSTOP'd peer once a clean, conflict-free quorum
-        // has already replied.
-        let bound_remote_stragglers = !healing && !incl_free_versions && disks.iter().flatten().any(|disk| !disk.is_local());
-        if bound_remote_stragglers {
+        // Non-healing metadata reads (e.g. bucket metadata / incarnation checks
+        // during PUT) should not stall for the full 5s drive timeout on a hung
+        // local or remote drive once a clean, conflict-free quorum has already
+        // replied. Late-refresh recovery explicitly opts out so omitted slower
+        // disks can still be discovered after a partial layout fails data quorum.
+        let bound_stragglers = !healing && !incl_free_versions && allow_straggler_cutoff;
+        if bound_stragglers {
             use futures::stream::{FuturesUnordered, StreamExt};
 
             let fanout_host_progress: smallvec::SmallVec<[u64; MAX_ERASURE_SET_DRIVE_COUNT]> = disks
@@ -1156,10 +1188,10 @@ impl SetDisks {
                     && !pending.is_empty()
                     && required_quorum.is_some_and(|quorum| matching_votes >= quorum)
                 {
-                    grace_deadline = Some(tokio::time::Instant::now() + FULL_WAIT_REMOTE_POST_QUORUM_STRAGGLER_GRACE);
+                    grace_deadline = Some(tokio::time::Instant::now() + FULL_WAIT_POST_QUORUM_STRAGGLER_GRACE);
                 }
             }
-            // Dropping remaining `AbortOnDropJoinHandle`s aborts hung remote tasks.
+            // Dropping remaining `AbortOnDropJoinHandle`s aborts hung tasks.
             drop(pending);
             for slot in &mut slots {
                 if slot.result.is_none() {

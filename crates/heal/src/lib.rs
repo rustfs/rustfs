@@ -366,9 +366,9 @@ pub async fn init_heal_manager_with_workload_provider(
         let channel_receiver = if force_channel_failure {
             Err("forced heal channel initialization failure")
         } else {
-            rustfs_heal_contracts::heal_channel::init_heal_channels()
+            rustfs_heal_contracts::heal_channel::init_heal_channels_with_best_effort()
         };
-        let (receiver, receipt_receiver) = match channel_receiver {
+        let (receiver, receipt_receiver, best_effort_receiver) = match channel_receiver {
             Ok(receivers) => receivers,
             Err(err) => {
                 stop_initializing_manager(&heal_manager).await?;
@@ -386,7 +386,7 @@ pub async fn init_heal_manager_with_workload_provider(
         let channel_task = ConsumerJoin::from_result(tokio::spawn(async move {
             let mut processor = processor.lock().await;
             let result = processor
-                .start_with_shutdown(receiver, receipt_receiver, processor_stop)
+                .start_with_shutdown(receiver, receipt_receiver, Some(best_effort_receiver), processor_stop)
                 .await;
             if let Err(e) = &result {
                 error!(

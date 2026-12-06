@@ -202,6 +202,10 @@ pub const ENV_BUCKET_CONFIG_PARSE_MODE: &str = "RUSTFS_BUCKET_CONFIG_PARSE_MODE"
 /// Default bucket config parse mode.
 pub const DEFAULT_BUCKET_CONFIG_PARSE_MODE: &str = "permissive";
 
+/// Maximum concurrent S3 retention updates per server. Zero disables the limit.
+pub const ENV_OBJECT_RETENTION_MAX_IN_FLIGHT: &str = "RUSTFS_OBJECT_RETENTION_MAX_IN_FLIGHT";
+pub const DEFAULT_OBJECT_RETENTION_MAX_IN_FLIGHT: u16 = 0;
+
 /// Request writing the complete remote-tier version state into object metadata.
 ///
 /// This remains ineffective until
@@ -797,7 +801,7 @@ pub const DEFAULT_OBJECT_LOCK_RPC_DETACHED_LIMIT: usize = 256;
 pub const ENV_OBJECT_LOCK_RPC_REQUEST_LIMIT: &str = "RUSTFS_OBJECT_LOCK_RPC_REQUEST_LIMIT";
 
 /// Default per-peer in-flight lock acquisition RPC admission limit.
-pub const DEFAULT_OBJECT_LOCK_RPC_REQUEST_LIMIT: usize = 128;
+pub const DEFAULT_OBJECT_LOCK_RPC_REQUEST_LIMIT: usize = 256;
 
 /// Environment variable to enable object namespace lock diagnostics.
 ///

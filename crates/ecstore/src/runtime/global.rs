@@ -51,7 +51,7 @@ pub(crate) fn get_metadata_read_version_coalescing_service_ready() -> bool {
     GET_METADATA_READ_VERSION_COALESCING_SERVICE_READY.load(Ordering::Acquire)
 }
 
-// Global singletons for backward compatibility with MinIO port.
+// Shared storage state for callers that use the global accessors.
 // These should be migrated to AppContext over time.
 // See issue #730 for migration plan.
 //
@@ -202,7 +202,7 @@ pub fn resolve_object_store_handle() -> Option<Arc<ECStore>> {
 /// to the process-level [`bootstrap_ctx`]. Because `ECStore::new` adopts the
 /// bootstrap `Arc`, single-instance callers always observe one and the same
 /// context — behavior is unchanged from the previous process-global bools.
-pub(crate) fn current_ctx() -> Arc<InstanceContext> {
+pub fn current_ctx() -> Arc<InstanceContext> {
     resolve_object_store_handle()
         .map(|store| store.ctx.clone())
         .unwrap_or_else(bootstrap_ctx)

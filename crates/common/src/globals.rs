@@ -14,9 +14,9 @@
 
 use arc_swap::ArcSwap;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
-use tokio::sync::RwLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Weak};
+use tokio::sync::{RwLock, watch};
 use tonic::transport::Channel;
 
 pub static GLOBAL_LOCAL_NODE_NAME: LazyLock<RwLock<String>> = LazyLock::new(|| RwLock::new("".to_string()));
@@ -420,6 +420,171 @@ impl std::fmt::Debug for MtlsIdentityPem {
     }
 }
 
+/// Environment variable configuring the startup HTTP readiness hold budget in milliseconds.
+pub const ENV_STARTUP_READINESS_HOLD_MS: &str = "RUSTFS_STARTUP_READINESS_HOLD_MS";
+/// Default startup HTTP readiness hold window (30 seconds) so S3 clients hitting a restarting
+/// node wait for `FullReady` instead of receiving transient HTTP `503` responses.
+pub const DEFAULT_STARTUP_READINESS_HOLD_MS: u64 = 30_000;
+
+struct StartupReadinessHoldEntry {
+    weak: Weak<crate::GlobalReadiness>,
+    ptr: usize,
+    deadline: tokio::time::Instant,
+    disarmed_tx: watch::Sender<bool>,
+}
+
+static ACTIVE_STARTUP_READINESS_HOLDS: AtomicUsize = AtomicUsize::new(0);
+static STARTUP_READINESS_HOLDS: LazyLock<std::sync::Mutex<Vec<StartupReadinessHoldEntry>>> =
+    LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+
+/// Resolve the startup HTTP readiness hold duration from `RUSTFS_STARTUP_READINESS_HOLD_MS`.
+pub fn default_startup_readiness_hold_duration() -> std::time::Duration {
+    let ms = std::env::var(ENV_STARTUP_READINESS_HOLD_MS)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_STARTUP_READINESS_HOLD_MS);
+    std::time::Duration::from_millis(ms)
+}
+
+/// Disarm all active startup readiness holds across the process (used during shutdown).
+pub fn disarm_all_startup_readiness_holds() {
+    let drained = {
+        let mut holds = STARTUP_READINESS_HOLDS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let drained = std::mem::take(&mut *holds);
+        ACTIVE_STARTUP_READINESS_HOLDS.store(0, Ordering::Release);
+        drained
+    };
+    for entry in drained {
+        let _ = entry.disarmed_tx.send(true);
+    }
+}
+
+impl crate::GlobalReadiness {
+    /// Arm a bounded startup hold window for non-probe HTTP requests until `FullReady`
+    /// is reached, `disarm_startup_hold` is called, or `duration` elapses.
+    ///
+    /// Standalone `GlobalReadiness::new()` instances remain unarmed by default.
+    pub fn arm_startup_hold(self: &Arc<Self>, duration: std::time::Duration) {
+        if duration.is_zero() || self.is_ready() {
+            self.disarm_startup_hold();
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        let deadline = now.checked_add(duration).unwrap_or(now);
+        let ptr = Arc::as_ptr(self) as usize;
+        let weak = Arc::downgrade(self);
+        let (disarmed_tx, _) = watch::channel(false);
+        let mut replaced = Vec::new();
+        {
+            let mut holds = STARTUP_READINESS_HOLDS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            holds.retain(|entry| {
+                let alive = entry.weak.strong_count() > 0;
+                let same = alive && entry.ptr == ptr && Weak::ptr_eq(&entry.weak, &weak);
+                if !alive || same {
+                    replaced.push(entry.disarmed_tx.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            holds.push(StartupReadinessHoldEntry {
+                weak,
+                ptr,
+                deadline,
+                disarmed_tx,
+            });
+            ACTIVE_STARTUP_READINESS_HOLDS.store(holds.len(), Ordering::Release);
+        }
+        for tx in replaced {
+            let _ = tx.send(true);
+        }
+    }
+
+    /// Disarm any active startup hold for this `GlobalReadiness` instance and wake waiters.
+    pub fn disarm_startup_hold(&self) {
+        if ACTIVE_STARTUP_READINESS_HOLDS.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let ptr = std::ptr::from_ref(self) as usize;
+        let mut removed = Vec::new();
+        {
+            let mut holds = STARTUP_READINESS_HOLDS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            holds.retain(|entry| {
+                let Some(upgraded) = entry.weak.upgrade() else {
+                    removed.push(entry.disarmed_tx.clone());
+                    return false;
+                };
+                if entry.ptr == ptr && std::ptr::eq(upgraded.as_ref(), self) {
+                    removed.push(entry.disarmed_tx.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            ACTIVE_STARTUP_READINESS_HOLDS.store(holds.len(), Ordering::Release);
+        }
+        for tx in removed {
+            let _ = tx.send(true);
+        }
+    }
+
+    /// If a startup hold is armed for this instance, wait until `FullReady` is reached,
+    /// the hold is disarmed, or its deadline expires. Returns immediately if unarmed.
+    pub async fn wait_until_ready_or_disarmed(&self) {
+        if self.is_ready() || ACTIVE_STARTUP_READINESS_HOLDS.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let ptr = std::ptr::from_ref(self) as usize;
+        let armed = {
+            let mut holds = STARTUP_READINESS_HOLDS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut found = None;
+            holds.retain(|entry| {
+                let Some(upgraded) = entry.weak.upgrade() else {
+                    return false;
+                };
+                if entry.ptr == ptr && std::ptr::eq(upgraded.as_ref(), self) {
+                    found = Some((entry.disarmed_tx.subscribe(), entry.deadline));
+                }
+                true
+            });
+            ACTIVE_STARTUP_READINESS_HOLDS.store(holds.len(), Ordering::Release);
+            found
+        };
+        let Some((mut rx, deadline)) = armed else {
+            return;
+        };
+        loop {
+            let now = tokio::time::Instant::now();
+            if self.is_ready() || *rx.borrow_and_update() || now >= deadline {
+                self.disarm_startup_hold();
+                return;
+            }
+            let tick = now
+                .checked_add(std::time::Duration::from_millis(10))
+                .unwrap_or(deadline)
+                .min(deadline);
+            tokio::select! {
+                biased;
+                changed = rx.changed() => {
+                    if changed.is_err() || *rx.borrow_and_update() || self.is_ready() {
+                        self.disarm_startup_hold();
+                        return;
+                    }
+                }
+                _ = tokio::time::sleep_until(tick) => {}
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tls_snapshot_tests {
     use super::*;
@@ -519,5 +684,39 @@ mod tls_snapshot_tests {
 
         assert!(remove_connection_with_log_level(key, ConnectionEvictionLogLevel::Debug).await);
         assert!(cached_connection_with_state(key).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn startup_readiness_hold_stays_unarmed_by_default_and_wakes_on_ready_or_disarm() {
+        let unarmed = Arc::new(crate::GlobalReadiness::new());
+        let started = tokio::time::Instant::now();
+        unarmed.wait_until_ready_or_disarmed().await;
+        assert!(started.elapsed() < std::time::Duration::from_millis(20));
+
+        let armed = Arc::new(crate::GlobalReadiness::new());
+        armed.arm_startup_hold(std::time::Duration::from_secs(5));
+        let waiter_readiness = Arc::clone(&armed);
+        let waiter = tokio::spawn(async move {
+            waiter_readiness.wait_until_ready_or_disarmed().await;
+            waiter_readiness.is_ready()
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished(), "armed hold should keep waiter pending before FullReady");
+        armed.mark_stage(crate::SystemStage::FullReady);
+        armed.disarm_startup_hold();
+        assert!(waiter.await.expect("waiter completes"));
+
+        let shutdown_armed = Arc::new(crate::GlobalReadiness::new());
+        shutdown_armed.arm_startup_hold(std::time::Duration::from_secs(5));
+        let shutdown_waiter_ref = Arc::clone(&shutdown_armed);
+        let shutdown_waiter = tokio::spawn(async move {
+            shutdown_waiter_ref.wait_until_ready_or_disarmed().await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        disarm_all_startup_readiness_holds();
+        tokio::time::timeout(std::time::Duration::from_millis(200), shutdown_waiter)
+            .await
+            .expect("disarm_all_startup_readiness_holds must wake waiters promptly")
+            .expect("shutdown waiter task succeeds");
     }
 }

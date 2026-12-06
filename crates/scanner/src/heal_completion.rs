@@ -300,7 +300,7 @@ impl Settlement {
                 HealScanMode::Deep => rustfs_scanner_metrics::metrics::ScannerWorkSource::Bitrot,
                 HealScanMode::Unknown | HealScanMode::Normal => rustfs_scanner_metrics::metrics::ScannerWorkSource::Heal,
             };
-            if self.execution == "completed" {
+            if matches!(self.execution, "completed" | "completed_with_errors") {
                 rustfs_scanner_metrics::metrics::global_metrics().record_scanner_source_executed(source, self.candidates);
             } else if self.execution == "failed" {
                 rustfs_scanner_metrics::metrics::global_metrics().record_scanner_source_failed(source, self.candidates);

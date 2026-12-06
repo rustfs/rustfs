@@ -31,7 +31,8 @@ use super::progress::stable_generation;
 pub use super::replacement_execution::ReplacementExecution;
 use super::storage_api::owner::{
     EcstoreDynamicStoreHandle, EcstoreHealLifecycleExpiryContext, PhysicalResourcePlan,
-    ecstore_load_admin_data_usage_from_backend_cached, ecstore_with_background_resource_set,
+    ecstore_load_admin_data_usage_from_backend_cached, ecstore_with_background_disk_io, ecstore_with_background_resource_set,
+    ecstore_with_rpc_background_request,
 };
 use super::storage_api::storage::{
     BucketInfo, BucketOperations, DiskSetSelector, EcstoreHealObjectStorageResult, HealOperations as _, ListOperations as _,
@@ -860,9 +861,6 @@ pub(super) async fn run_local_metadata<T>(
     if !plan.is_current() {
         return Err(Error::transient_skip("local metadata physical resource discovery expired"));
     }
-    use super::storage_api::owner::{
-        ecstore_with_background_disk_io, ecstore_with_background_resource_set, ecstore_with_rpc_background_request,
-    };
     let mut operation = std::pin::pin!(ecstore_with_rpc_background_request(
         false,
         ecstore_with_background_disk_io(
@@ -948,7 +946,14 @@ async fn run_background_object_inner<T>(
     if let Some(cancel) = task_cancel {
         return await_admitted_object(permit, opts, cancel, completed, operation).await;
     }
-    let result = ecstore_with_background_resource_set(permit.resources().clone(), operation).await;
+    let result = ecstore_with_rpc_background_request(
+        true,
+        ecstore_with_background_disk_io(
+            CancellationToken::new(),
+            ecstore_with_background_resource_set(permit.resources().clone(), operation),
+        ),
+    )
+    .await;
     if !opts.dry_run && result.as_ref().is_ok_and(completed) {
         permit.complete();
     }
@@ -964,7 +969,13 @@ async fn await_admitted_object<T>(
     completed: impl FnOnce(&T) -> bool,
     operation: impl std::future::Future<Output = Result<T>>,
 ) -> Result<T> {
-    let mut operation = std::pin::pin!(ecstore_with_background_resource_set(permit.resources().clone(), operation));
+    let mut operation = std::pin::pin!(ecstore_with_rpc_background_request(
+        true,
+        ecstore_with_background_disk_io(
+            task_cancel.clone(),
+            ecstore_with_background_resource_set(permit.resources().clone(), operation),
+        ),
+    ));
     let mut started = false;
     let selected = {
         tokio::select! {
