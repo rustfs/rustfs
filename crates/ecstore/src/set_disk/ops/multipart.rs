@@ -4024,6 +4024,7 @@ impl SetDisks {
                         false,
                     )
                     .await?;
+                    let metadata_read_quorum = multipart_metadata_read_quorum(disks.len(), self.default_parity_count);
                     match classify_multipart_listing_candidate(
                         disks.len(),
                         self.default_parity_count,
@@ -4070,8 +4071,18 @@ impl SetDisks {
                         MultipartListingCandidateDisposition::ReadQuorumCandidate => {}
                     }
                     let decoded: disk::error::Result<Option<(FileInfo, String)>> = (|| {
-                        let (read_quorum, _) = Self::object_quorum_from_meta(&parts_metadata, &errs, self.default_parity_count)?;
-                        let read_quorum = usize::try_from(read_quorum).map_err(|_| DiskError::ErasureReadQuorum)?;
+                        // Upload `xl.meta` is replicated zero-size metadata whose listing
+                        // read quorum is `multipart_metadata_read_quorum` (`ceil(N / 2)`
+                        // when parity > 0). Validate parity consistency across healthy
+                        // replies via `object_quorum_from_meta`, but do not fail a
+                        // healthy mid-create/abort/complete candidate whose live copies
+                        // sit between `metadata_read_quorum` and `data_blocks` (e.g.
+                        // `8..=14` heads on a 16-drive `EC:1` set).
+                        match Self::object_quorum_from_meta(&parts_metadata, &errs, self.default_parity_count) {
+                            Ok(_) | Err(DiskError::ErasureReadQuorum) => {}
+                            Err(err) => return Err(err),
+                        }
+                        let read_quorum = metadata_read_quorum;
                         if let Some(err) = reduce_read_quorum_errs(&errs, OBJECT_OP_IGNORED_ERRS, read_quorum) {
                             return Err(err);
                         }

@@ -1084,7 +1084,7 @@ fn listing_heads_quorum_retired(
 /// when parity is enabled). A native upload with retirement proof from its own geometry
 /// is omitted without synthesizing an upload ID. When replies prove neither readability
 /// nor omission, the listing fails with a retryable read-quorum error. Stale cleanup,
-/// Abort/Complete `NoSuchUpload` and `DeleteBucket` require write-quorum retirement proof.
+/// Abort/Complete `NoSuchUpload`, and `DeleteBucket` require write-quorum retirement proof.
 pub(in crate::set_disk) fn classify_multipart_listing_candidate(
     drives_per_set: usize,
     default_parity_count: usize,

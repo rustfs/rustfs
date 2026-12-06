@@ -15,12 +15,25 @@
 pub mod local;
 // pub mod remote;
 
-use crate::{LockError, LockId, LockInfo, LockLeaseInfo, LockRequest, LockResponse, LockStats, Result};
+use crate::{
+    LockError, LockId, LockInfo, LockLeaseInfo, LockRequest, LockResponse, LockStats, ObjectKey, ObjectLockInfo, Result,
+};
 use async_trait::async_trait;
 use futures::future::join_all;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::time::Instant;
+
+/// Format a best-effort local lock holder snapshot for timeout diagnostic logs.
+pub(crate) fn format_lock_holder_diagnostic(info: Option<&ObjectLockInfo>) -> String {
+    let Some(info) = info else {
+        return "none".to_string();
+    };
+    let held_ms = SystemTime::now()
+        .duration_since(info.acquired_at)
+        .map_or(0, |duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX));
+    format!("mode={:?} owner={} held_ms={}", info.mode, info.owner, held_ms)
+}
 
 /// A batch peer's result for one request, in the original request order.
 #[derive(Clone, Debug)]
@@ -186,6 +199,13 @@ pub trait LockClient: Send + Sync + std::fmt::Debug {
 
     /// Check if client is local
     async fn is_local(&self) -> bool;
+
+    /// Return a best-effort local snapshot of the current lock holder for timeout diagnostics.
+    ///
+    /// Implementations must never perform network I/O; remote clients inherit the default `None`.
+    fn local_holder_snapshot(&self, _resource: &ObjectKey) -> Option<ObjectLockInfo> {
+        None
+    }
 }
 
 /// Client factory

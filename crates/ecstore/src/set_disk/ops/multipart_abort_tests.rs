@@ -2571,6 +2571,62 @@ mod native_abort_closure_tests {
     }
 
     #[tokio::test]
+    async fn list_multipart_uploads_decodes_read_quorum_candidates_below_data_blocks_on_low_parity_sets() {
+        // 8-drive EC:1 set: data_blocks = 7, metadata_read_quorum = ceil(8 / 2) = 4.
+        // A concurrent mid-create/abort/complete sibling upload with 5 surviving heads and 3
+        // FileNotFound replies satisfies metadata_read_quorum (5 >= 4) while sitting below
+        // data_blocks (5 < 7). Listing must decode it cleanly instead of failing with 503.
+        let (dirs, disks, set) = hermetic_set_disks_for_pool_with_default_parity_isolated(8, 0, 1).await;
+        let bucket = "multipart-list-low-parity-churn";
+        let target_key = "registry/target/data";
+        let churn_key = "registry/churn/data";
+        make_bucket_on_all(&disks, bucket).await;
+
+        let target = set
+            .new_multipart_upload(bucket, target_key, &ObjectOptions::default())
+            .await
+            .expect("create target upload");
+        let churn = set
+            .new_multipart_upload(bucket, churn_key, &ObjectOptions::default())
+            .await
+            .expect("create concurrent churn upload");
+
+        let churn_source = SetDisks::get_upload_id_dir(bucket, churn_key, &churn.upload_id);
+        for dir in &dirs[..3] {
+            tokio::fs::remove_file(dir.path().join(RUSTFS_META_MULTIPART_BUCKET).join(&churn_source).join("xl.meta"))
+                .await
+                .expect("remove churn metadata on 3 disks to leave 5 heads (< data_blocks=7, >= metadata_read_quorum=4)");
+        }
+
+        let target_only = set
+            .list_multipart_uploads_for_incarnation(bucket, target_key, None, None, None, 100, None)
+            .await
+            .expect("mid-churn sibling upload must not cause 503 ErasureReadQuorum on prefix listing");
+        assert_eq!(target_only.uploads.len(), 1);
+        assert_eq!(target_only.uploads[0].upload_id, target.upload_id);
+
+        let all_listed = set
+            .list_multipart_uploads_for_incarnation(bucket, "", None, None, None, 100, None)
+            .await
+            .expect("bucket-wide listing must decode 5-head candidate at metadata_read_quorum=4");
+        assert_eq!(all_listed.uploads.len(), 2);
+
+        // Once 2 more disks drop xl.meta (3 heads, 5 missing >= metadata_read_quorum=4), the
+        // churn upload is cleanly omitted while the target upload stays listed.
+        for dir in &dirs[3..5] {
+            tokio::fs::remove_file(dir.path().join(RUSTFS_META_MULTIPART_BUCKET).join(&churn_source).join("xl.meta"))
+                .await
+                .expect("remove churn metadata on 2 more disks to cross absence quorum");
+        }
+        let after_absence = set
+            .list_multipart_uploads_for_incarnation(bucket, "", None, None, None, 100, None)
+            .await
+            .expect("listing must omit absent churn upload once missing >= metadata_read_quorum");
+        assert_eq!(after_absence.uploads.len(), 1);
+        assert_eq!(after_absence.uploads[0].upload_id, target.upload_id);
+    }
+
+    #[tokio::test]
     async fn prepared_abort_without_committed_evidence_keeps_complete_retryable() {
         let (_dirs, disks, set) = hermetic_set_disks(4).await;
         let bucket = "prepared-abort-without-commit";

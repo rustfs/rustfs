@@ -112,6 +112,52 @@ impl Served for dto::CreateBucket {
     }
 }
 
+/// Returns `true` when `key` is a transport, SDK routing, or presigned-auth query parameter
+/// permitted on an ordinary `DeleteBucket` request.
+fn is_allowed_delete_bucket_query_param(key: &str) -> bool {
+    key == "x-id"
+        || key.eq_ignore_ascii_case("X-Amz-Algorithm")
+        || key.eq_ignore_ascii_case("X-Amz-Credential")
+        || key.eq_ignore_ascii_case("X-Amz-Date")
+        || key.eq_ignore_ascii_case("X-Amz-Expires")
+        || key.eq_ignore_ascii_case("X-Amz-SignedHeaders")
+        || key.eq_ignore_ascii_case("X-Amz-Signature")
+        || key.eq_ignore_ascii_case("X-Amz-Security-Token")
+        || key.eq_ignore_ascii_case("X-Amz-Content-Sha256")
+        || key.eq_ignore_ascii_case("X-Amz-Region-Set")
+        || key.eq_ignore_ascii_case("X-Amz-S3session-Token")
+        || key.eq_ignore_ascii_case("X-Amz-Expected-Bucket-Owner")
+        || matches!(key, "AWSAccessKeyId" | "Expires" | "Signature" | "security-token")
+}
+
+/// Rejects any unsupported bucket-DELETE query subresource before `DeleteBucket` runs.
+///
+/// The pinned `rustfs-gateway` legacy selector (`DELETE_BUCKET` in
+/// `crates/core/src/route/legacy_rustfs.rs`) falls back to `DeleteBucket` whenever a
+/// bucket `DELETE` carries a query parameter outside its explicit `DeleteBucket*`
+/// candidates (and outside the configuration-only `?notification` / `?logging` overlays).
+/// Allowing that fallback would delete an empty bucket (or return `409 BucketNotEmpty` on a
+/// non-empty bucket) for unsupported subresources such as `?requestPayment`, `?accelerate`,
+/// `?notification&logging`, `?versioning`, `?acl`, `?location`, `?object-lock`, or unknown keys.
+fn reject_unsupported_delete_bucket_query(raw_query: &str) -> S3Result<()> {
+    let mut unsupported_subresource = false;
+    for (key, value) in url::form_urlencoded::parse(raw_query.as_bytes()) {
+        if key.is_empty() && value.is_empty() {
+            continue;
+        }
+        if matches!(key.as_ref(), "notification" | "logging" | "requestPayment" | "accelerate") {
+            return Err(s3_error!(NotImplemented, "Use PUT to update this bucket configuration"));
+        }
+        if !is_allowed_delete_bucket_query_param(key.as_ref()) {
+            unsupported_subresource = true;
+        }
+    }
+    if unsupported_subresource {
+        return Err(s3_error!(NotImplemented, "DELETE is not implemented for this bucket subresource"));
+    }
+    Ok(())
+}
+
 impl Served for dto::DeleteBucket {
     const METRIC: S3Operation = S3Operation::DeleteBucket;
 
@@ -120,12 +166,7 @@ impl Served for dto::DeleteBucket {
     }
 
     async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
-        // The legacy gateway selector can fall back to DeleteBucket for unsupported subresources.
-        if url::form_urlencoded::parse(request.context().raw_query().as_bytes())
-            .any(|(key, _)| matches!(key.as_ref(), "notification" | "logging" | "requestPayment" | "accelerate"))
-        {
-            return Err(s3_error!(NotImplemented, "Use PUT to update this bucket configuration"));
-        }
+        reject_unsupported_delete_bucket_query(request.context().raw_query())?;
         let output = DefaultBucketUsecase::with_context(context)
             .execute_delete_bucket(envelope, request.into_input())
             .await?;
@@ -326,5 +367,66 @@ impl Served for dto::DeleteBucketWebsite {
             .execute_delete_bucket_website(envelope, input.bucket.as_str())
             .await?;
         Ok(Resp::new(dto::DeleteBucketWebsiteOutput::default()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reject_unsupported_delete_bucket_query;
+    use rustfs_s3_types::S3ErrorCode;
+
+    #[test]
+    fn delete_bucket_query_guard_permits_plain_sdk_and_presigned_queries() {
+        for query in [
+            "",
+            "x-id=DeleteBucket",
+            "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=ak%2F20261205%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261205T000000Z&X-Amz-Expires=60&X-Amz-SignedHeaders=host&X-Amz-Signature=deadbeef",
+            "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Security-Token=tok&X-Amz-Expected-Bucket-Owner=owner&x-id=DeleteBucket",
+            "AWSAccessKeyId=ak&Expires=1900000000&Signature=sig",
+        ] {
+            assert!(
+                reject_unsupported_delete_bucket_query(query).is_ok(),
+                "expected allowed DeleteBucket query: {query}"
+            );
+        }
+    }
+
+    #[test]
+    fn delete_bucket_query_guard_rejects_unsupported_bucket_subresources() {
+        for query in [
+            "notification",
+            "notification=",
+            "logging",
+            "logging=",
+            "notification&logging",
+            "requestPayment",
+            "accelerate",
+            "x-id=DeleteBucket&notification",
+            "%6e%6f%74%69%66%69%63%61%74%69%6f%6e",
+        ] {
+            let err = reject_unsupported_delete_bucket_query(query).expect_err(query);
+            assert_eq!(*err.code(), S3ErrorCode::NotImplemented, "{query}");
+            assert_eq!(err.message(), Some("Use PUT to update this bucket configuration"), "{query}");
+        }
+
+        for query in [
+            "versioning",
+            "acl",
+            "location",
+            "object-lock",
+            "policyStatus",
+            "abac",
+            "uploads",
+            "versions",
+            "events",
+            "session",
+            "delete",
+            "unknown-subresource",
+            "x-id=DeleteBucket&versioning",
+            "=value",
+        ] {
+            let err = reject_unsupported_delete_bucket_query(query).expect_err(query);
+            assert_eq!(*err.code(), S3ErrorCode::NotImplemented, "{query}");
+        }
     }
 }
