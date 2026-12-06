@@ -1049,17 +1049,20 @@ async fn wait_for_replication_status_and_single_version(
                         && (record.key.as_deref() == Some(key) || record.prefix.as_deref() == Some(key))
                 })
                 .map(|record| {
-                    (
-                        record.operation,
-                        record.version_id.as_deref().or(record.source_version_id.as_deref()),
-                        record
-                            .prepared_response
-                            .as_ref()
-                            .map(|response| (response.status, response.version_id.as_deref())),
-                    )
+                    let version = |id: Option<&str>| id.and_then(|id| uuid::Uuid::parse_str(id).ok()).map(|id| id.to_string());
+                    let response = record.prepared_response.as_ref();
+                    serde_json::json!({
+                        "operation": format!("{:?}", record.operation),
+                        "requested_version": version(record.version_id.as_deref().or(record.source_version_id.as_deref())),
+                        "status": response.map(|response| response.status),
+                        "assigned_version": version(response.and_then(|response| response.version_id.as_deref())),
+                    })
                 })
                 .collect();
-            return Err(format!("{key}: expected one live target version, got {versions:?}; request history: {events:?}").into());
+            if let Some(trace) = std::env::var_os("RUSTFS_E2E_REPLAY_TRACE") {
+                std::fs::write(trace, serde_json::to_vec_pretty(&events)?)?;
+            }
+            return Err(format!("{key}: expected one live target version, got {}", versions.len()).into());
         }
         sleep(Duration::from_millis(500)).await;
     }
