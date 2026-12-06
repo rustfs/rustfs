@@ -68,7 +68,12 @@ impl<'a> ExtParser<'a> {
         validate_projection_width(&tokens)?;
         rewrite_source_object_wildcards(&mut tokens);
         Ok(ExtParser {
-            parser: Parser::new(dialect).with_tokens(tokens),
+            // sqlparser 0.62 parses PartiQL dot chains recursively against its default
+            // limit of 50; give it enough headroom to reach `MAX_SELECT_FIELD_ACCESS_DEPTH`
+            // (64) while `validate_compound_identifier_depth` enforces the exact cap.
+            parser: Parser::new(dialect)
+                .with_tokens(tokens)
+                .with_recursion_limit(rustfs_s3select_api::query::parser::MAX_SELECT_FIELD_ACCESS_DEPTH + 16),
         })
     }
 
