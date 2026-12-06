@@ -1519,16 +1519,13 @@ impl SetDisks {
         };
         let matches_time_or_etag = |meta: &FileInfo| mod_time == &meta.mod_time || matches_etag(meta);
 
-        if let Some(first) = metas
+        let mut candidates = metas
             .iter()
-            .find(|meta| file_info_is_valid_for_metadata(meta) && matches_time_or_etag(meta))
-        {
-            let mut total_valid = 0usize;
-            let mut same_count = 0usize;
-            for meta in metas {
-                if !file_info_is_valid_for_metadata(meta) || !matches_time_or_etag(meta) {
-                    continue;
-                }
+            .filter(|meta| file_info_is_valid_for_metadata(meta) && matches_time_or_etag(meta));
+        if let Some(first) = candidates.next() {
+            let mut total_valid = 1usize;
+            let mut same_count = 1usize;
+            for meta in candidates {
                 total_valid += 1;
                 if super::core::metadata_quorum::metadata_early_stop_candidate_matches(first, meta) {
                     same_count += 1;
@@ -1917,6 +1914,19 @@ mod tests {
     fn expect_metadata_quorum_error(metas: Vec<FileInfo>, mod_time: OffsetDateTime, message: &str) {
         let err = SetDisks::find_file_info_in_quorum(&metas, &Some(mod_time), &None, 3).expect_err(message);
         assert_eq!(err, DiskError::ErasureReadQuorum);
+    }
+
+    #[test]
+    fn metadata_quorum_counts_first_valid_candidate_after_rejected_slots() {
+        let time = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("valid timestamp");
+        let good = metadata_quorum_test_fileinfo(time, 1);
+        let mut stale = good.clone();
+        stale.mod_time = Some(time - time::Duration::seconds(1));
+        let metas = [FileInfo::default(), stale, good.clone(), good.clone()];
+        let (winner, count) = SetDisks::find_file_info_in_quorum_counted(&metas, &Some(time), &None, 2)
+            .expect("only the matching copies should vote");
+        assert_eq!(winner.mod_time, good.mod_time);
+        assert_eq!(count, 2);
     }
 
     #[test]
