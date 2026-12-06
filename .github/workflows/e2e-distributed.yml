@@ -6,8 +6,8 @@ permissions:
   actions: read
 jobs:
   upgrade-artifact:
-    if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-3445-upgrade-1-0-7'
-    name: Isolated 1.0.5 rolling upgrade to optimized release backport
+    if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-110-105-ordered-upgrade'
+    name: Ordered 1.0.5 upgrades to optimized release backport
     runs-on: ubuntu-latest
     timeout-minutes: 150
     env:
@@ -101,10 +101,11 @@ jobs:
                   reported = subprocess.check_output([str(old), '--version'], text=True, timeout=30).splitlines()
                   c.require(any(line.startswith(f'rustfs {version}') for line in reported), 'unexpected previous server version')
                   env['RUSTFS_UPGRADE_SOURCE_BINARY'] = str(old)
-                  for case in ('mixed-version-upgrade',):
+                  trials = ('direct-upgrade', 'mixed-version-upgrade', 'mixed-version-upgrade', 'mixed-version-upgrade')
+                  for trial, case in enumerate(trials, start=1):
                       test = verify.UPGRADES[case]
-                      log = directory / f'{case}.log'
-                      env['RUSTFS_E2E_LOG_DIR'] = str(directory / f'server-{case}')
+                      log = directory / f'{trial}-{case}.log'
+                      env['RUSTFS_E2E_LOG_DIR'] = str(directory / f'server-{trial}-{case}')
                       cmd = ['cargo', 'test', '--locked', '-p', 'e2e_test', f'upgrade_compatibility_test::{test}',
                              '--', '--ignored', '--exact', '--nocapture']
                       try:
@@ -116,7 +117,7 @@ jobs:
                       except subprocess.TimeoutExpired:
                           passed, status = False, 'timed_out'
                       c.require(c.file_digest(product) == binary_sha, 'binary changed during upgrade fixture')
-                      results.append({'previous': version, 'previous_archive_sha256': checksum, 'case': case, 'passed': passed,
+                      results.append({'previous': version, 'previous_archive_sha256': checksum, 'case': case, 'trial': trial, 'passed': passed,
                                       'status': status, 'binary_sha256': binary_sha, 'source': source, 'harness': harness})
                       if not passed:
                           text = log.read_text(errors='replace')
@@ -138,8 +139,8 @@ jobs:
                               if type(value.get('writer_node')) is int:
                                   results[-1]['multipart_writer_node'] = value['writer_node']
                       out.write_text(json.dumps(results, indent=2) + '\n')
-                      print(f'{version} {case} {status}', flush=True)
-          c.require(len(results) == 1 and all(row['passed'] for row in results),
+                      print(f'{version} {trial} {case} {status}', flush=True)
+          c.require(len(results) == len(trials) and all(row['passed'] for row in results),
                     'one or more upgrade fixtures did not pass')
           PY
       - name: Retain upgrade summary
