@@ -24,6 +24,7 @@ use rand::RngExt as _;
 pub(crate) use rustfs_ecstore::api::disk::BackgroundMemoryBudget;
 #[cfg(any(target_os = "linux", all(test, unix)))]
 pub(crate) use rustfs_ecstore::api::disk::{PhysicalDiskSample, PhysicalDiskSampler};
+pub(crate) use rustfs_ecstore::set_build_commit_id;
 use rustfs_storage_api as storage_contracts;
 
 pub(crate) mod ecstore_integrity {
