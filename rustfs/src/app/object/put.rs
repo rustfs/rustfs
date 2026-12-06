@@ -1368,7 +1368,7 @@ impl DefaultObjectUsecase {
         envelope: RequestEnvelope,
         input: PutObjectWriteInput,
     ) -> rustfs_s3_types::S3Result<PutObjectWriteOutput> {
-        Box::pin(self.execute_put_object_inner(envelope, input)).await
+        (Box::pin(self.execute_put_object_inner(envelope, input)) as futures::future::BoxFuture<'_, _>).await
     }
 
     async fn replication_put_may_bypass_governance(envelope: &mut RequestEnvelope) -> S3Result<bool> {

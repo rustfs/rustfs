@@ -713,6 +713,7 @@ impl DefaultBucketUsecase {
     where
         P: FnOnce(&managed::BucketMetadata) -> PFut + Send,
         PFut: Future<Output = Result<(), E>> + Send,
+        E: Send,
     {
         let store = self
             .checked_vector_store(identity)

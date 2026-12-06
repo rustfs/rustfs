@@ -291,6 +291,7 @@ impl DefaultVectorUsecase {
     where
         P: FnOnce(&BucketMetadata) -> PFut + Send,
         PFut: std::future::Future<Output = Result<(), E>> + Send,
+        E: Send,
     {
         use crate::app::storage_api::vector_usecase::StorageError;
 
