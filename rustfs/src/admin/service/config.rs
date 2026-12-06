@@ -945,7 +945,7 @@ mod tests {
     #[tokio::test]
     async fn checked_scanner_reload_reports_unreachable_peer() {
         let temp_dir = TempDir::new().expect("scanner reload temp dir");
-        let store = build_isolated_heterogeneous_store(temp_dir.path()).await;
+        let store = build_isolated_two_pool_store(temp_dir.path()).await;
         let mut notification_system = NotificationSys::new(EndpointServerPools::default()).await;
         notification_system.peer_clients.push(None);
         let context = AppContext::new(
@@ -1077,9 +1077,10 @@ mod tests {
         config
     }
 
-    async fn build_isolated_heterogeneous_store(temp_dir: &Path) -> Arc<ECStore> {
+    async fn build_isolated_two_pool_store(temp_dir: &Path) -> Arc<ECStore> {
+        let drives_per_set = 4;
         let mut pools = Vec::new();
-        for (pool_index, drives_per_set) in [4, 2].into_iter().enumerate() {
+        for pool_index in 0..2 {
             let mut endpoints = Vec::new();
             for disk_index in 0..drives_per_set {
                 let disk_path = temp_dir.join(format!("pool{pool_index}/disk{disk_index}"));
@@ -1114,15 +1115,15 @@ mod tests {
             instance_ctx,
         )
         .await
-        .expect("build isolated heterogeneous store")
+        .expect("build isolated two-pool store")
     }
 
     async fn runtime_config_reload_fixture() -> RuntimeConfigReloadFixture {
         let temp_dir = TempDir::new().expect("runtime config reload temp dir");
-        let store = build_isolated_heterogeneous_store(temp_dir.path()).await;
-        assert_eq!(StorageAdminApi::set_drive_counts(store.as_ref()), vec![4, 2]);
+        let store = build_isolated_two_pool_store(temp_dir.path()).await;
+        assert_eq!(StorageAdminApi::set_drive_counts(store.as_ref()), vec![4, 4]);
 
-        let rejected_server = storage_class_server_config("EC:2");
+        let rejected_server = storage_class_server_config("EC:3");
         save_admin_server_config(store.clone(), &rejected_server)
             .await
             .expect("persist rejected storage class config");
@@ -1131,7 +1132,7 @@ mod tests {
         let baseline_kvs = baseline_server
             .get_value(STORAGE_CLASS_SUB_SYS, DEFAULT_DELIMITER)
             .expect("baseline storage class KVS");
-        let baseline_storage_class = Arc::new(prepare_storage_class_kvs(&baseline_kvs, &[4, 2]).expect("baseline storage class"));
+        let baseline_storage_class = Arc::new(prepare_storage_class_kvs(&baseline_kvs, &[4, 4]).expect("baseline storage class"));
         let server_snapshot = Arc::new(Mutex::new(Some(baseline_server.clone())));
         let storage_class_snapshot = Arc::new(Mutex::new(baseline_storage_class.clone()));
         let server_set_calls = Arc::new(AtomicUsize::new(0));
@@ -1169,7 +1170,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_real_store_config_rmw_preserves_notify_and_oidc_updates() {
         let temp_dir = TempDir::new().expect("server config RMW temp dir");
-        let store = build_isolated_heterogeneous_store(temp_dir.path()).await;
+        let store = build_isolated_two_pool_store(temp_dir.path()).await;
         save_admin_server_config(store.clone(), &ServerConfig::new())
             .await
             .expect("persist baseline server config");
@@ -1301,7 +1302,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial(storage_class_env)]
-    async fn peer_dynamic_reload_rejects_later_pool_without_publishing() {
+    async fn peer_dynamic_reload_rejects_invalid_parity_without_publishing() {
         temp_env::async_with_vars(
             [
                 (storageclass::STANDARD_ENV, None::<&str>),
@@ -1313,11 +1314,11 @@ mod tests {
                 let fixture = runtime_config_reload_fixture().await;
                 let err = reload_dynamic_config_runtime_state_for_context(Some(&fixture.context), STORAGE_CLASS_SUB_SYS)
                     .await
-                    .expect_err("later pool parity must reject peer dynamic reload");
+                    .expect_err("invalid parity must reject peer dynamic reload");
 
                 assert!(
                     err.message()
-                        .is_some_and(|message| message.contains("storage class validation failed for pool 1")),
+                        .is_some_and(|message| message.contains("storage class validation failed for pool 0 (4 drives)")),
                     "unexpected dynamic reload error: {err:?}"
                 );
                 fixture.assert_snapshots_unchanged();
@@ -1355,7 +1356,7 @@ mod tests {
                     "dynamic reload must not replace the server-config snapshot"
                 );
                 let storage_class = fixture.storage_class_snapshot.lock().expect("storage class result lock");
-                assert_eq!(storage_class.parities_for_sc(storageclass::STANDARD), Some(vec![2, 1]));
+                assert_eq!(storage_class.parities_for_sc(storageclass::STANDARD), Some(vec![2, 2]));
                 assert_eq!(storage_class.parities_for_sc(storageclass::RRS), Some(vec![1, 1]));
             },
         )
@@ -1583,7 +1584,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial(storage_class_env)]
-    async fn peer_full_reload_rejects_later_pool_without_publishing() {
+    async fn peer_full_reload_rejects_invalid_parity_without_publishing() {
         temp_env::async_with_vars(
             [
                 (storageclass::STANDARD_ENV, None::<&str>),
@@ -1595,7 +1596,7 @@ mod tests {
                 let fixture = runtime_config_reload_fixture().await;
                 let err = reload_runtime_config_snapshot_for_context(Some(&fixture.context))
                     .await
-                    .expect_err("later pool parity must reject peer full reload");
+                    .expect_err("invalid parity must reject peer full reload");
 
                 assert_eq!(err.message(), Some("failed to prepare server config"));
                 fixture.assert_snapshots_unchanged();

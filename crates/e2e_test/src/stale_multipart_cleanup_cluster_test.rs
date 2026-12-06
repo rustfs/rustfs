@@ -24,6 +24,7 @@ use tracing::info;
 use uuid::Uuid;
 
 const CLEANUP_BUCKET: &str = "stale-multipart-cleanup-cluster";
+const UPLOAD_METADATA_FILE: &str = "xl.meta";
 
 async fn list_parts_reports_missing_upload(
     client: &aws_sdk_s3::Client,
@@ -152,15 +153,17 @@ async fn assert_low_quorum_residuals_are_diagnosed_and_preserved(
             .collect::<Vec<_>>();
         assert_eq!(roots.len(), 4);
         let mut preserved = Vec::new();
-        for root in &roots {
-            assert!(
-                root.join("xl.meta").is_file(),
-                "all four original metadata files must exist before injection"
-            );
-            preserved.push(physical_tree(root)?);
-        }
-        for root in roots.iter().skip(copies) {
-            std::fs::remove_dir_all(root)?;
+        for (slot, root) in roots.iter().enumerate() {
+            let metadata_path = root.join(UPLOAD_METADATA_FILE);
+            assert!(metadata_path.is_file(), "all four original metadata files must exist before injection");
+            let mut expected = physical_tree(root)?;
+            if slot >= copies {
+                // Missing upload roots can prove retirement. Keep the staging
+                // roots and parts to model an upload with incomplete metadata.
+                std::fs::remove_file(metadata_path)?;
+                expected.remove(Path::new(UPLOAD_METADATA_FILE));
+            }
+            preserved.push(expected);
         }
         residuals.push((relative, roots, preserved, copies));
     }
@@ -186,15 +189,15 @@ async fn assert_low_quorum_residuals_are_diagnosed_and_preserved(
         sleep(Duration::from_millis(200)).await;
     }
     for (path, roots, preserved, copies) in &residuals {
-        for slot in 0..*copies {
-            assert_eq!(
-                physical_tree(&roots[slot])?,
-                preserved[slot],
-                "retained source evidence changed: {path}, slot {slot}"
-            );
-        }
-        for root in roots.iter().skip(*copies) {
-            assert!(!root.exists(), "cleanup must not recreate missing source roots: {path}");
+        for (slot, (root, expected)) in roots.iter().zip(preserved).enumerate() {
+            assert!(root.is_dir(), "upload root disappeared: {path}, slot {slot}");
+            if slot >= *copies {
+                assert!(
+                    !root.join(UPLOAD_METADATA_FILE).exists(),
+                    "cleanup recreated missing metadata: {path}, slot {slot}"
+                );
+            }
+            assert_eq!(&physical_tree(root)?, expected, "retained source evidence changed: {path}, slot {slot}");
         }
     }
     for path in log_paths {
