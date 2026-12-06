@@ -205,6 +205,12 @@ fn heal_format_fence_lost_error() -> Error {
     StorageError::SlowDown
 }
 
+/// A read-only residue inspection may run while movement is in progress; only
+/// the destructive discard needs the pool to be settled.
+fn residue_discard_blocked_by_pool_state(expected: Option<&str>, suspended: bool, rebalancing: bool) -> bool {
+    expected.is_some() && (suspended || rebalancing)
+}
+
 impl ECStore {
     pub async fn purge_delete_marker_with_proof(
         self: &Arc<Self>,
@@ -382,7 +388,15 @@ impl ECStore {
                         "selected set does not own the key".to_owned(),
                     )
                 })?;
-            if store.is_suspended(pool_index).await || store.is_pool_rebalancing(pool_index).await {
+            // A read-only inspection must stay available while the pool is
+            // decommissioning, rebalancing or failed: that is when operators
+            // need the evidence. The destructive discard still requires a
+            // settled pool so it cannot race movement.
+            if residue_discard_blocked_by_pool_state(
+                expected.as_deref(),
+                store.is_suspended(pool_index).await,
+                store.is_pool_rebalancing(pool_index).await,
+            ) {
                 return Err(StorageError::SlowDown);
             }
             let (config_guard, allows_discard) =
@@ -1884,6 +1898,46 @@ mod tests {
         for (path, contents) in other_pool_metadata {
             assert_eq!(std::fs::read(path).expect("other pool remains live"), contents);
         }
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn delete_residue_inspection_survives_a_decommissioning_pool() {
+        let (_root, store, shutdown) = multi_pool_heal_store().await;
+        let bucket = "residue-decommission-inspection";
+        let key = "object";
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let options = ObjectOptions {
+            write_completion: crate::object_api::WriteCompletion::TailDrained,
+            ..Default::default()
+        };
+        store.pools[0]
+            .put_object(bucket, key, &mut PutObjReader::from_vec(vec![9; 512 * 1024]), &options)
+            .await
+            .expect("put the key to inspect");
+        store.pool_meta.write().await.pools[0].decommission = Some(PoolDecommissionInfo {
+            start_time: Some(OffsetDateTime::UNIX_EPOCH),
+            ..Default::default()
+        });
+
+        let inspection = store
+            .inspect_delete_residue(bucket, key, 0, 0)
+            .await
+            .expect("a read-only inspection must not be refused by decommission state");
+        assert_eq!(inspection.object, key);
+
+        let error = store
+            .discard_delete_residue(bucket, key, 0, 0, &"0".repeat(64))
+            .await
+            .expect_err("a discard must still require a settled pool");
+        assert!(
+            matches!(error, StorageError::SlowDown),
+            "discard must keep deferring while the pool is decommissioning: {error:?}"
+        );
         shutdown.cancel();
     }
 
