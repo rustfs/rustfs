@@ -28,6 +28,7 @@ use crate::disk::error::DiskError;
 use crate::disk::error_reduce::OBJECT_OP_IGNORED_ERRS;
 use crate::set_disk::file_info_is_valid_for_metadata;
 use rustfs_filemeta::FileInfo;
+use uuid::Uuid;
 
 /// One disk's observation. Pending is neither a successful vote nor an offline
 /// disk: the scheduler may not have issued this slot or may still be waiting.
@@ -75,7 +76,8 @@ pub(in crate::set_disk) struct MetadataQuorumAccumulator {
     pub(in crate::set_disk) delete_marker_seen: bool,
     pub(in crate::set_disk) delete_marker_candidates: Vec<(FileInfo, usize)>,
     pub(in crate::set_disk) delete_marker_votes: usize,
-    pub(in crate::set_disk) requested_version_id: String,
+    explicit_version_requested: bool,
+    canonical_requested_version_id: Option<Uuid>,
     pub(in crate::set_disk) matching_version_votes: usize,
 }
 
@@ -105,13 +107,17 @@ impl MetadataQuorumAccumulator {
             delete_marker_seen: false,
             delete_marker_candidates: Vec::new(),
             delete_marker_votes: 0,
-            requested_version_id: String::new(),
+            explicit_version_requested: false,
+            canonical_requested_version_id: None,
             matching_version_votes: 0,
         }
     }
 
     pub(in crate::set_disk) fn with_requested_version_id(mut self, version_id: &str) -> Self {
-        self.requested_version_id = version_id.to_string();
+        self.explicit_version_requested = !version_id.is_empty();
+        self.canonical_requested_version_id = Uuid::try_parse(version_id)
+            .ok()
+            .filter(|id| id.hyphenated().encode_lower(&mut Uuid::encode_buffer()) == version_id);
         self
     }
 
@@ -133,10 +139,7 @@ impl MetadataQuorumAccumulator {
         self.valid_responses = self.valid_responses.saturating_add(1);
 
         // Track version match for versioned requests
-        if !self.requested_version_id.is_empty()
-            && let Some(ref vid) = file_info.version_id
-            && vid.to_string() == self.requested_version_id
-        {
+        if self.canonical_requested_version_id.is_some() && self.canonical_requested_version_id == file_info.version_id {
             self.matching_version_votes = self.matching_version_votes.saturating_add(1);
         }
 
@@ -261,7 +264,7 @@ impl MetadataQuorumAccumulator {
         if !self.allow_early_stop {
             return None;
         }
-        if self.requested_version_id.is_empty() {
+        if !self.explicit_version_requested {
             return None;
         }
         if self.conflicting_metadata
@@ -295,7 +298,7 @@ impl MetadataQuorumAccumulator {
         {
             return false;
         }
-        if !self.requested_version_id.is_empty()
+        if self.explicit_version_requested
             && self.matching_version_votes.saturating_add(pending) >= self.read_quorum_for_version()
         {
             return true;
@@ -419,7 +422,6 @@ mod tests {
     use super::*;
     use crate::set_disk::SetDisks;
     use time::OffsetDateTime;
-    use uuid::Uuid;
 
     fn payload(disk_index: usize) -> FileInfo {
         let mut metadata = FileInfo::new("object", 2, 2);
@@ -651,6 +653,34 @@ mod tests {
             !accumulator.candidate_has_read_reserve(),
             "copied erasure indexes cannot supply independent data shards"
         );
+    }
+
+    #[test]
+    fn metadata_observation_explicit_version_votes_preserve_canonical_spelling() {
+        let version = Uuid::from_u128(0xAABB);
+        let mut metadata = payload(0);
+        metadata.version_id = Some(version);
+        for (requested, votes) in [
+            (version.to_string(), 1),
+            (version.to_string().to_ascii_uppercase(), 0),
+            (version.simple().to_string(), 0),
+            (format!("urn:uuid:{version}"), 0),
+            ("not-a-version".to_string(), 0),
+            (Uuid::nil().to_string(), 0),
+        ] {
+            let mut accumulator = MetadataQuorumAccumulator::new(4, 2, true).with_requested_version_id(&requested);
+            assert!(accumulator.can_still_reach_early_stop_with_pending(2));
+            accumulator.observe_file_info_at(0, &metadata);
+            assert_eq!(accumulator.matching_version_votes, votes);
+        }
+
+        let nil = Uuid::nil();
+        let mut accumulator = MetadataQuorumAccumulator::new(4, 2, true).with_requested_version_id(&nil.to_string());
+        accumulator.observe_file_info_at(0, &metadata);
+        assert_eq!(accumulator.matching_version_votes, 0);
+        metadata.version_id = Some(nil);
+        accumulator.observe_file_info_at(1, &metadata);
+        assert_eq!(accumulator.matching_version_votes, 1);
     }
 
     #[test]

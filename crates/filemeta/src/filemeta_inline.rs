@@ -232,7 +232,8 @@ impl InlineData {
         Self::find_in_slice(&self.0, key)
     }
 
-    pub(crate) fn find_slice_in_raw<'a>(raw: &'a [u8], key: &str) -> Result<Option<&'a [u8]>> {
+    #[inline]
+    pub(crate) fn find_slice_in_raw<'a>(raw: &'a [u8], key: &str, fallback_key: Option<&str>) -> Result<Option<&'a [u8]>> {
         if raw.is_empty() || raw[0] == 0 || raw[0] > INLINE_DATA_VER {
             return Ok(None);
         }
@@ -240,6 +241,7 @@ impl InlineData {
         let buf = &raw[1..];
         let mut cur = Cursor::new(buf);
         let mut fields_len = rmp::decode::read_map_len(&mut cur)?;
+        let mut fallback = None;
 
         while fields_len > 0 {
             fields_len -= 1;
@@ -247,13 +249,16 @@ impl InlineData {
             if field == key {
                 return Ok(Some(value));
             }
+            if fallback.is_none() && fallback_key == Some(field) {
+                fallback = Some(value);
+            }
         }
 
-        Ok(None)
+        Ok(fallback)
     }
 
     pub(crate) fn find_in_slice(raw: &[u8], key: &str) -> Result<Option<Vec<u8>>> {
-        Ok(Self::find_slice_in_raw(raw, key)?.map(<[u8]>::to_vec))
+        Ok(Self::find_slice_in_raw(raw, key, None)?.map(<[u8]>::to_vec))
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -330,6 +335,14 @@ impl InlineData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_lookup_prefers_primary_and_only_uses_fallback_after_a_valid_scan() {
+        let raw = b"\x01\x83\xa1a\xc4\x01A\xa1a\xc4\x01B\xa1n\xc4\x01N";
+        assert_eq!(InlineData::find_slice_in_raw(raw, "n", Some("a")).unwrap(), Some(b"N".as_slice()));
+        assert_eq!(InlineData::find_slice_in_raw(raw, "x", Some("a")).unwrap(), Some(b"A".as_slice()));
+        assert!(InlineData::find_slice_in_raw(&raw[..raw.len() - 1], "x", Some("a")).is_err());
+    }
 
     #[test]
     fn inline_replace_preserves_order_duplicate_keys_and_wire_bytes() {

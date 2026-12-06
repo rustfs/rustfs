@@ -13282,8 +13282,8 @@ mod tests {
     #[test]
     fn test_common_etag() {
         // Test common etag calculation
-        let etags = vec![Some("etag1".to_string()), Some("etag1".to_string()), None];
-        assert_eq!(SetDisks::common_etag(&etags, 2), Some("etag1".to_string()));
+        let etags = [Some("etag1"), Some("etag1"), None];
+        assert_eq!(SetDisks::common_etag(&etags, 2), Some("etag1"));
 
         let etags = vec![None, None, None];
         assert_eq!(SetDisks::common_etag(&etags, 2), None);
@@ -13292,9 +13292,9 @@ mod tests {
     #[test]
     fn test_common_etags() {
         // Test common etags with occurrence count
-        let etags = vec![Some("etag1".to_string()), Some("etag1".to_string()), None];
+        let etags = [Some("etag1"), Some("etag1"), None];
         let (etag, count) = SetDisks::common_etags(&etags);
-        assert_eq!(etag, Some("etag1".to_string()));
+        assert_eq!(etag, Some("etag1"));
         assert_eq!(count, 2);
     }
 
@@ -13329,7 +13329,9 @@ mod tests {
 
         let etags = SetDisks::list_object_etags(&parts_metadata, &errs);
         assert_eq!(etags.len(), 1);
-        assert_eq!(etags[0], Some("test-etag".to_string()));
+        let etag = etags[0].expect("present ETag");
+        assert_eq!(etag, "test-etag");
+        assert_eq!(etag.as_ptr(), parts_metadata[0].metadata["etag"].as_ptr());
     }
 
     fn quorum_test_fileinfo(mod_time: OffsetDateTime, data_dir: Uuid, part_etag: &str, erasure_index: usize) -> FileInfo {
@@ -14050,7 +14052,7 @@ mod tests {
 
         assert!(parts_metadata.iter().all(file_info_is_valid_for_metadata));
         assert!(parts_metadata.iter().all(|metadata| !metadata.is_valid()));
-        assert_eq!(SetDisks::list_object_parities(&parts_metadata, &errs), vec![2; 4]);
+        assert_eq!(SetDisks::list_object_parities(&parts_metadata, &errs).as_slice(), &[2; 4]);
         assert_eq!(
             SetDisks::object_quorum_from_meta(&parts_metadata, &errs, 2)
                 .expect("four matching delete markers must reach metadata quorum"),
@@ -14124,7 +14126,7 @@ mod tests {
 
         assert!(parts_metadata.iter().all(file_info_is_valid_for_metadata));
         assert!(parts_metadata.iter().all(|metadata| !metadata.is_canonical_delete_marker()));
-        assert_eq!(SetDisks::list_object_parities(&parts_metadata, &errs), vec![1; 6]);
+        assert_eq!(SetDisks::list_object_parities(&parts_metadata, &errs).as_slice(), &[1; 6]);
         assert_eq!(
             SetDisks::object_quorum_from_meta(&parts_metadata, &errs, 3)
                 .expect("purge-pending payload should retain its EC:1 quorum"),
