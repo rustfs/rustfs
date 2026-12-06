@@ -6681,14 +6681,18 @@ impl ECStore {
             }
         }
         if pending_markers != 0 {
+            const BATCH_DELETE_MARKER_LOOKUP_CONCURRENCY: usize = 64;
             let lookups = indices
                 .iter()
                 .copied()
                 .filter(|&idx| matches!(routes[idx], BatchDeleteRoute::PendingMarker))
-                // Bound join_all's size hint by the unresolved markers.
+                // Bound stream size hint by the unresolved markers.
                 .take(pending_markers)
                 .map(|idx| async move { (idx, self.get_pool_idx_no_lock(bucket, &objects[idx].object_name, 0).await) });
-            let lookup_results = join_all(lookups).await;
+            let lookup_results = futures::stream::iter(lookups)
+                .buffer_unordered(BATCH_DELETE_MARKER_LOOKUP_CONCURRENCY)
+                .collect::<Vec<_>>()
+                .await;
             for (idx, result) in lookup_results {
                 routes[idx] = match result {
                     Ok(pool_idx) => BatchDeleteRoute::Marker(pool_idx),
