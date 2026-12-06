@@ -20,12 +20,12 @@ jobs:
       - name: Checkout exact diagnostic source
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
-          ref: a4c925a085f06b27277ab7111e1438d67dd7d260
+          ref: 75665d328d62457edea307ae3c53661860bdd58f
           persist-credentials: false
       - name: Verify source SHA
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = a4c925a085f06b27277ab7111e1438d67dd7d260
+          test "$(git rev-parse HEAD)" = 75665d328d62457edea307ae3c53661860bdd58f
       - name: Setup Rust environment
         uses: ./.github/actions/setup
         with:
@@ -43,13 +43,35 @@ jobs:
           python3 scripts/e2e_binary.py run -- cargo nextest run --locked \
             --profile e2e-repl-nightly -p e2e_test \
             -E 'test(=replication_target_matrix_test::matrix_mint_own_version_ids_redrive_does_not_duplicate)' \
-            --no-tests fail --retries 0 --success-output final
+            --no-tests fail --retries 0 --success-output never --failure-output never
+      - name: Extract replay request history
+        if: always()
+        run: |
+          python3 - <<'PYTHON'
+          import json
+          import re
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          junit = Path('target/nextest/e2e-repl-nightly/junit.xml')
+          cases = []
+          if junit.exists():
+              for case in ET.parse(junit).iter('testcase'):
+                  error = case.find('failure')
+                  trace = ()
+                  if error is not None:
+                      messages = '\n'.join(''.join(node.itertext()) for node in case)
+                      section = re.search(r'request history: (\[[^\n]{1,3000}?\])', messages)
+                      if section:
+                          item = r'\((HeadObject|PutObject|ListObjectVersions), (None|Some\("[0-9a-f-]{36}"\)), (None|Some\(\([0-9]{3}, (?:None|Some\("[0-9a-f-]{36}"\))\)\))\)'
+                          trace = re.findall(item, section.group(1))
+                  cases.append({'failed': error is not None, 'seconds': case.attrib.get('time'), 'requests': trace})
+          Path('replay-3440-result.json').write_text(json.dumps(cases, indent=2) + '\n')
+          PYTHON
       - name: Upload test evidence
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: mrf-replay-version-evidence
-          path: |
-            target/nextest/e2e-repl-nightly/junit.xml
-            ${{ runner.temp }}/mrf-version-evidence/
+          path: replay-3440-result.json
           if-no-files-found: warn
