@@ -1012,9 +1012,7 @@ impl SetDisks {
         let can_commit = context.can_commit;
         let can_try_fast_path = !skip_fast_path
             && disks.len() == self.set_drive_count
-            && disks
-                .iter()
-                .all(|d| d.as_ref().is_some_and(|d| d.supports_prepared_delete_fast_path()))
+            && disks.iter().all(|d| d.as_ref().is_some_and(|d| d.is_local()))
             && !crate::disk::local::has_delete_version_test_failpoints()
             && {
                 #[cfg(test)]
