@@ -27,6 +27,7 @@ use crate::disk::new_disk;
 use rustfs_filemeta::metadata_keys;
 use rustfs_utils::http;
 use sha2::Digest;
+use smallvec::SmallVec;
 
 const MAX_INCOMPLETE_OVERWRITE_ROLLBACK_STEPS: usize = 4;
 
@@ -1258,13 +1259,13 @@ impl SetDisks {
     }
 
     fn update_hash_quorum_metadata_map(hasher: &mut Sha256, entries: &HashMap<String, String>) {
-        let mut entries = entries
+        let mut entries: SmallVec<[_; 8]> = entries
             .iter()
             .filter(|(name, _)| !Self::is_replication_quorum_metadata_key(name))
-            .collect::<Vec<_>>();
-        entries.sort_by(|left, right| left.0.cmp(right.0));
+            .collect();
+        entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
         hasher.update(entries.len().to_le_bytes());
-        for (name, value) in entries {
+        for &(name, value) in &entries {
             Self::update_hash_str(hasher, name);
             Self::update_hash_str(hasher, value);
         }
@@ -1941,6 +1942,30 @@ mod tests {
         // A full set of healthy replies whose metadata cannot be reconciled is
         // corrupt (heal-actionable), not a retryable quorum outage (rustfs#5801).
         assert_eq!(err, DiskError::FileCorrupt);
+    }
+
+    #[test]
+    fn metadata_quorum_map_digest_matches_sorted_entries_across_scratch_capacity() {
+        for count in [0_usize, 8, 9, 40] {
+            let mut entries: HashMap<_, _> = (0..count)
+                .rev()
+                .map(|index| (format!("x-amz-meta-{index:02}"), format!("value-{index:02}")))
+                .collect();
+            entries.insert(
+                format!("{}{}", http::MINIO_INTERNAL_PREFIX, http::SUFFIX_REPLICATION_STATUS),
+                "noise".to_owned(),
+            );
+            let mut actual = Sha256::new();
+            SetDisks::update_hash_quorum_metadata_map(&mut actual, &entries);
+
+            let mut expected = Sha256::new();
+            expected.update(count.to_le_bytes());
+            for index in 0..count {
+                SetDisks::update_hash_str(&mut expected, &format!("x-amz-meta-{index:02}"));
+                SetDisks::update_hash_str(&mut expected, &format!("value-{index:02}"));
+            }
+            assert_eq!(actual.finalize(), expected.finalize());
+        }
     }
 
     #[test]
