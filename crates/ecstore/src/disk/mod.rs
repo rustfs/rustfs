@@ -3690,7 +3690,18 @@ pub fn conv_part_err_to_int(err: &Option<Error>) -> usize {
         Some(DiskError::FileNotFound) | Some(DiskError::FileVersionNotFound) => CHECK_PART_FILE_NOT_FOUND,
         Some(DiskError::FileCorrupt) => CHECK_PART_FILE_CORRUPT,
         Some(DiskError::VolumeNotFound) => CHECK_PART_VOLUME_NOT_FOUND,
-        Some(DiskError::DiskNotFound) => CHECK_PART_DISK_NOT_FOUND,
+        // Transient unreachable/offline drive errors map to the existing wire-compatible
+        // `CHECK_PART_DISK_NOT_FOUND` code so partitioned or stalled peers are treated as
+        // offline (non-actionable for dangling cleanup, excluded as reconstruction sources,
+        // and counted as offline) without emitting unclassified-error warning storms.
+        Some(
+            DiskError::DiskNotFound
+            | DiskError::Timeout
+            | DiskError::FaultyDisk
+            | DiskError::FaultyRemoteDisk
+            | DiskError::DiskOngoingReq
+            | DiskError::RemoteClientUnavailable(_),
+        ) => CHECK_PART_DISK_NOT_FOUND,
         None => CHECK_PART_SUCCESS,
         _ => {
             tracing::warn!(
@@ -4080,10 +4091,20 @@ mod tests {
     #[test]
     fn test_conv_part_err_to_int() {
         assert_eq!(conv_part_err_to_int(&None), CHECK_PART_SUCCESS);
-        assert_eq!(
-            conv_part_err_to_int(&Some(Error::from(DiskError::DiskNotFound))),
-            CHECK_PART_DISK_NOT_FOUND
-        );
+        for offline_err in [
+            DiskError::DiskNotFound,
+            DiskError::Timeout,
+            DiskError::FaultyDisk,
+            DiskError::FaultyRemoteDisk,
+            DiskError::DiskOngoingReq,
+            DiskError::RemoteClientUnavailable("peer partitioned".to_owned()),
+        ] {
+            assert_eq!(
+                conv_part_err_to_int(&Some(offline_err.clone())),
+                CHECK_PART_DISK_NOT_FOUND,
+                "unreachable drive error {offline_err:?} should classify as CHECK_PART_DISK_NOT_FOUND"
+            );
+        }
         assert_eq!(
             conv_part_err_to_int(&Some(Error::from(DiskError::VolumeNotFound))),
             CHECK_PART_VOLUME_NOT_FOUND
@@ -4092,8 +4113,65 @@ mod tests {
             conv_part_err_to_int(&Some(Error::from(DiskError::FileNotFound))),
             CHECK_PART_FILE_NOT_FOUND
         );
+        assert_eq!(
+            conv_part_err_to_int(&Some(Error::from(DiskError::FileVersionNotFound))),
+            CHECK_PART_FILE_NOT_FOUND
+        );
         assert_eq!(conv_part_err_to_int(&Some(Error::from(DiskError::FileCorrupt))), CHECK_PART_FILE_CORRUPT);
         assert_eq!(conv_part_err_to_int(&Some(Error::from(DiskError::Unexpected))), CHECK_PART_UNKNOWN);
+    }
+
+    #[test]
+    fn conv_part_err_to_int_timeout_does_not_emit_unclassified_warning() {
+        use std::sync::{Arc, Mutex};
+        use tracing::{Event, Level, Subscriber, field::Visit};
+        use tracing_subscriber::{Layer, Registry, layer::Context as LayerContext, layer::SubscriberExt};
+
+        #[derive(Debug, Default)]
+        struct RecordedEvent {
+            level: Option<Level>,
+            event: Option<String>,
+        }
+
+        impl Visit for RecordedEvent {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                if field.name() == "event" {
+                    self.event = Some(value.to_owned());
+                }
+            }
+
+            fn record_debug(&mut self, _field: &tracing::field::Field, _value: &dyn std::fmt::Debug) {}
+        }
+
+        struct CaptureLayer(Arc<Mutex<Vec<RecordedEvent>>>);
+
+        impl<S: Subscriber> Layer<S> for CaptureLayer {
+            fn on_event(&self, event: &Event<'_>, _ctx: LayerContext<'_, S>) {
+                let mut record = RecordedEvent {
+                    level: Some(*event.metadata().level()),
+                    ..Default::default()
+                };
+                event.record(&mut record);
+                self.0.lock().expect("capture lock").push(record);
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = Registry::default().with(CaptureLayer(Arc::clone(&captured)));
+
+        tracing::subscriber::with_default(subscriber, || {
+            assert_eq!(conv_part_err_to_int(&Some(DiskError::Timeout)), CHECK_PART_DISK_NOT_FOUND);
+            assert_eq!(
+                conv_part_err_to_int(&Some(DiskError::RemoteClientUnavailable("peer offline".to_owned()))),
+                CHECK_PART_DISK_NOT_FOUND
+            );
+            assert_eq!(conv_part_err_to_int(&Some(DiskError::Unexpected)), CHECK_PART_UNKNOWN);
+        });
+
+        let events = captured.lock().expect("capture lock");
+        assert_eq!(events.len(), 1, "only unclassified DiskError::Unexpected should emit a warning");
+        assert_eq!(events[0].level, Some(Level::WARN));
+        assert_eq!(events[0].event.as_deref(), Some(EVENT_DISK_PART_ERR_UNCLASSIFIED));
     }
 
     /// Test has_part_err function
