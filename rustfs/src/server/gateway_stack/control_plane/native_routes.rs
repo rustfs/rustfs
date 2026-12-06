@@ -62,6 +62,7 @@ native_routes!(
     get_v3_bucket_etag_by_bucket::GetV3BucketEtagByBucket,
     get_v3_pools_maintenance_status::GetV3PoolsMaintenanceStatus,
     get_v3_site_replication_remove_v2_capabilities::GetV3SiteReplicationRemoveV2Capabilities,
+    get_v3_version_check::GetV3VersionCheck,
     get_v4_buckets_by_bucket_lifecycle_hourly::GetV4BucketsByBucketLifecycleHourly,
     get_v4_heal_mrf_cluster::GetV4HealMrfCluster,
     get_v4_heal_mrf_cluster_responsibilities::GetV4HealMrfClusterResponsibilities,
@@ -107,9 +108,9 @@ mod tests {
             .collect();
         let deferred: Vec<_> = added.iter().copied().filter(|record| !contains(record.operation)).collect();
 
-        assert_eq!(added.iter().filter(|record| record.method == "GET").count(), 7);
+        assert_eq!(added.iter().filter(|record| record.method == "GET").count(), 8);
         assert_eq!(added.iter().filter(|record| record.method != "GET").count(), 13);
-        assert_eq!(added.len(), 20);
+        assert_eq!(added.len(), 21);
         assert!(deferred.is_empty(), "deferred native routes remain: {deferred:?}");
         assert_eq!(ROWS.len(), added.len());
 

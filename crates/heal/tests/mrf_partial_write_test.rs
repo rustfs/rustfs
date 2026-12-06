@@ -528,8 +528,28 @@ async fn committed_delete_generation_conflict_parks_partial_write_until_recheck(
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn committed_delete_adopts_strictly_older_superseded_null_generation_after_partition() {
+#[test]
+fn committed_delete_adopts_strictly_older_superseded_null_generation_after_partition() {
+    // Setup and recovery across nine drives exercise deep futures on the test thread and workers.
+    const STACK_SIZE: usize = 8 * 1024 * 1024;
+    std::thread::Builder::new()
+        .name("mrf-superseded-null".to_owned())
+        .stack_size(STACK_SIZE)
+        .spawn(|| {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(STACK_SIZE)
+                .enable_all()
+                .build()
+                .expect("superseded null generation runtime should build");
+            runtime.block_on(committed_delete_adopts_superseded_null_after_partition());
+        })
+        .expect("superseded null generation test thread should spawn")
+        .join()
+        .expect("superseded null generation test thread should finish");
+}
+
+async fn committed_delete_adopts_superseded_null_after_partition() {
     use rustfs_common::mrf_channel::{MrfScope, persist_partial_write_intent_with_incarnation};
     use storage_api::integration::{DeleteOptions, DeleteRecoveryAction, DeleteRecoveryState, lookup_config_for_pools};
 

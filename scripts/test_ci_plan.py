@@ -406,10 +406,11 @@ shift 2
         script = self.repo.root / 'trusted.py'
         script.write_text(Path(gate.__file__).read_text())
         output = self.repo.root / 'outputs'
-        event_path = self.repo.root / 'event.json'
-        event_path.write_text(json.dumps({'pull_request': {'draft': False}}))
-        env = dict(os.environ, GITHUB_EVENT_NAME='pull_request', GITHUB_REF='refs/heads/main', GITHUB_SHA=head,
-                   CI_BASE_SHA=self.repo.base, GITHUB_OUTPUT=str(output), GITHUB_EVENT_PATH=str(event_path))
+        event_path = self.repo.root / 'ready-event.json'
+        self.repo.write(event_path.name, json.dumps({'action': 'opened', 'pull_request': {'draft': False, 'base': {'sha': self.repo.base}}}))
+        env = dict(os.environ, GITHUB_EVENT_NAME='pull_request', GITHUB_EVENT_PATH=str(event_path),
+                   GITHUB_REF='refs/heads/main', GITHUB_SHA=head, CI_BASE_SHA=self.repo.base,
+                   CI_EVENT_ACTION='opened', GITHUB_OUTPUT=str(output), GITHUB_STEP_SUMMARY='')
         result = subprocess.run([sys.executable, '-I', str(script), 'select'], cwd=self.repo.root, env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         values = dict(line.split('=', 1) for line in output.read_text().splitlines())
@@ -575,7 +576,7 @@ class GateTests(unittest.TestCase):
             elif job in gate.NIGHTLY_JOBS:
                 expression = "needs.classify-changes.outputs.mode == 'full' && contains(fromJSON('[\"schedule\",\"workflow_dispatch\"]'), github.event_name)"
             elif job == 'e2e-full':
-                expression = "needs.classify-changes.outputs.mode == 'full' && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))"
+                expression = "needs.classify-changes.outputs.mode == 'full' && (github.event_name == 'merge_group' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))"
             elif job in gate.E2E_JOBS:
                 expression = "contains(fromJSON('[\"full\",\"e2e\"]'), needs.classify-changes.outputs.mode)"
             else:
@@ -729,6 +730,7 @@ class GateTests(unittest.TestCase):
         for event in ("push", "pull_request"):
             self.assertEqual(triggers[event]["branches"], ["main"])
         for event, ref, required in (
+            ("schedule", "refs/heads/main", "success"),
             ("push", "refs/heads/main", "success"),
             ("push", "refs/heads/gateway/integration", "skipped"),
             ("push", "refs/heads/release", "skipped"),

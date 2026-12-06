@@ -163,17 +163,17 @@ rustfs-dst-runtime = { path = "vendor/rustfs-dst-runtime", default-features = fa
 rustfs-dst-faults = { path = "vendor/rustfs-dst-faults", default-features = false }
 
 # Pin the gateway and its protocol crates to the same revision.
-rustfs-gateway-types = { git = "https://github.com/rustfs/gateway.git", rev = "7429762d8e5543d6a1891b69d969e96e6b913629", version = "0.44.0", default-features = false }
-rustfs-gateway-stream = { git = "https://github.com/rustfs/gateway.git", rev = "7429762d8e5543d6a1891b69d969e96e6b913629", version = "0.2.0", default-features = false }
+rustfs-gateway-types = { git = "https://github.com/rustfs/gateway.git", rev = "4b679c6c6400b84542f1bce628ee8fa7635448ef", version = "0.44.0", default-features = false }
+rustfs-gateway-stream = { git = "https://github.com/rustfs/gateway.git", rev = "4b679c6c6400b84542f1bce628ee8fa7635448ef", version = "0.2.0", default-features = false }
 # The gateway framework itself, consumed for its extension traits by the ring-2
 # adapter. `default-features = false` keeps the `server` feature, and with it the
 # server crate, out of the build.
-rustfs-gateway = { git = "https://github.com/rustfs/gateway.git", rev = "7429762d8e5543d6a1891b69d969e96e6b913629", version = "0.70.0", default-features = false }
+rustfs-gateway = { git = "https://github.com/rustfs/gateway.git", rev = "4b679c6c6400b84542f1bce628ee8fa7635448ef", version = "0.70.0", default-features = false }
 # Test-only: builds the `EffectiveHost` a host-resolution test queries with.
-rustfs-gateway-http = { git = "https://github.com/rustfs/gateway.git", rev = "7429762d8e5543d6a1891b69d969e96e6b913629", default-features = false }
-rustfs-gateway-core = { git = "https://github.com/rustfs/gateway.git", rev = "7429762d8e5543d6a1891b69d969e96e6b913629", version = "0.67.0", default-features = false }
-rustfs-gateway-corpus-recorder = { git = "https://github.com/rustfs/gateway.git", rev = "7429762d8e5543d6a1891b69d969e96e6b913629", version = "0.1.0", default-features = false }
-rustfs-gateway-dialect-rustfs-admin = { git = "https://github.com/rustfs/gateway.git", rev = "7429762d8e5543d6a1891b69d969e96e6b913629", version = "0.15.0", default-features = false }
+rustfs-gateway-http = { git = "https://github.com/rustfs/gateway.git", rev = "4b679c6c6400b84542f1bce628ee8fa7635448ef", default-features = false }
+rustfs-gateway-core = { git = "https://github.com/rustfs/gateway.git", rev = "4b679c6c6400b84542f1bce628ee8fa7635448ef", version = "0.67.0", default-features = false }
+rustfs-gateway-corpus-recorder = { git = "https://github.com/rustfs/gateway.git", rev = "4b679c6c6400b84542f1bce628ee8fa7635448ef", version = "0.1.0", default-features = false }
+rustfs-gateway-dialect-rustfs-admin = { git = "https://github.com/rustfs/gateway.git", rev = "4b679c6c6400b84542f1bce628ee8fa7635448ef", version = "0.15.0", default-features = false }
 
 # Async Runtime and Networking
 async-channel = "2.5.0"
@@ -185,7 +185,7 @@ async-nats = { version = "0.53.0", default-features = false }
 axum = "0.8.9"
 futures = "0.3.34"
 futures-core = "0.3.34"
-futures-lite = "2.6.1"
+futures-lite = "2.7.0"
 futures-util = "0.3.34"
 pollster = "1.0.3"
 pulsar = { default-features = false, version = "=6.9.0" }
@@ -258,7 +258,7 @@ openidconnect = { default-features = false, version = "4.1.0" }
 pbkdf2 = "0.13.0"
 p256 = { version = "0.14.0", features = ["ecdsa", "pkcs8"] }
 rsa = { version = "0.10.0", features = ["pkcs1v15"] }
-rustls = { default-features = false, version = "0.23.46" }
+rustls = { default-features = false, version = "0.23.48" }
 rustls-native-certs = "0.8"
 rustls-pki-types = "1.16.0"
 x509-parser = "0.18.1"
@@ -275,8 +275,8 @@ jiff = { version = "1.1.0" }
 time = { version = "0.3.55" }
 
 # Database
-deadpool-postgres = { version = "0.14" }
-tokio-postgres = { default-features = false, version = "0.7.18" }
+deadpool-postgres = { version = "0.15" }
+tokio-postgres = { default-features = false, version = "0.7.19" }
 tokio-postgres-rustls = "0.14.0"
 
 # Utilities and Tools
@@ -284,8 +284,8 @@ anyhow = "1.0.105"
 arc-swap = "1.9.5"
 rustfs-tokio-tar = { version = "0.7.1" }
 # Candidate Snowball parser versions exercised by rustfs-zip compatibility fixtures.
-tar-codec = "0.0.18"
-tar-framing = "0.0.18"
+tar-codec = "0.0.20"
+tar-framing = "0.0.20"
 atoi = "3.1.1"
 atomic_enum = "0.3.0"
 aws-config = { version = "1.13.4" }
@@ -299,7 +299,7 @@ aws-smithy-http-client = { default-features = false, version = "1.5.3" }
 aws-smithy-runtime-api = { version = "1.22.1" }
 aws-smithy-types = { version = "1.9.5" }
 base64-simd = "0.8.0"
-brotli = "9.1.3"
+brotli = "9.1.5"
 clap = { version = "4.6.10" }
 const-str = { version = "1.1.0" }
 convert_case = "0.12.0"
@@ -359,7 +359,7 @@ percent-encoding = "2.3.2"
 # Server-side QR rendering for TOTP enrollment, so neither the console nor the
 # CLI needs its own QR encoder. No default features: the image/render backends
 # pull in an image stack this only needs SVG and text output from.
-qrcode-rs = { version = "2.2.1", default-features = false, features = ["std", "svg"] }
+qrcode-rs = { version = "2.2.2", default-features = false, features = ["std", "svg"] }
 pin-project-lite = "0.2.19"
 pretty_assertions = "1.4.1"
 rand = { version = "0.10.4" }
@@ -373,7 +373,7 @@ redis = { version = "1.8.3" }
 rustify = { version = "0.7", default-features = false }
 rustix = { version = "1.1.6" }
 rust-embed = { version = "8.14.0" }
-rustc-hash = { version = "2.1.3" }
+rustc-hash = { version = "2.1.4" }
 serial_test = "4.0.1"
 shadow-rs = { default-features = false, version = "2.0.0" }
 siphasher = "1.0.4"
@@ -382,7 +382,7 @@ compact_str = "0.10.0"
 snap = "1.1.2"
 starshard = { version = "2.4.2" }
 strum = { version = "0.28.0" }
-sync_wrapper = "1.0.2"
+sync_wrapper = "1.0.3"
 sysinfo = "0.40.5"
 temp-env = "0.3.6"
 tempfile = "3.27.0"
@@ -425,15 +425,16 @@ pyroscope = { version = "2.1.5" }
 libunftp = { version = "0.25.1" }
 unftp-core = "0.1.1"
 suppaftp = { version = "13.1.0" }
-rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
-russh = { version = "0.65.4" }
+# Connect and OIDC fixtures require the P-256 default used by this release.
+rcgen = { version = "=0.14.10", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
+russh = { version = "0.66.0" }
 russh-sftp = "4.0.0"
 
 # WebDAV
 dav-server = "0.12.0"
 
 # Performance Analysis and Memory Profiling
-rustfs-mimalloc = { version = "0.7.6" }
+rustfs-mimalloc = { version = "0.8.0" }
 # Hotpath 0.33 infers type-qualified names for methods without explicit labels or impl_type.
 hotpath = { version = "=0.33.1", default-features = false }
 # Snapshot testing for output format regression detection

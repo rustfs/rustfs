@@ -1203,9 +1203,14 @@ impl InstanceContext {
         self.pool_join_wakeup.notified().await;
     }
 
+    /// Pin this instance's published endpoint topology, if it has been set.
+    pub fn endpoint_snapshot(&self) -> Option<Arc<EndpointServerPools>> {
+        self.endpoints.load_full()
+    }
+
     /// This instance's endpoint topology, if it has been set.
     pub fn endpoints(&self) -> Option<EndpointServerPools> {
-        self.endpoints.load_full().map(|eps| eps.as_ref().clone())
+        self.endpoint_snapshot().map(|eps| eps.as_ref().clone())
     }
 
     /// Keep one authority identity across complete local registry reinitializations.
