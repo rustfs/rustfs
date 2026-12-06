@@ -15,7 +15,7 @@
 //! Fuzz target for bucket quota wire decoding and archive-extract quota boundary invariants.
 
 use arbitrary::{Arbitrary, Unstructured};
-use rustfs_ecstore::api::bucket::quota::BucketQuota;
+use rustfs_ecstore::api::bucket as ecstore_bucket;
 use rustfs_utils::path::{normalize_extract_entry_key, validate_extract_relative_path};
 
 #[derive(Debug, Arbitrary)]
@@ -36,9 +36,9 @@ struct ExtractQuotaFuzzInput {
 /// containment invariants.
 pub fn fuzz_extract_quota(data: &[u8]) {
     // 1. Raw wire JSON decoding must never panic and valid configs must round-trip.
-    if let Ok(decoded) = BucketQuota::unmarshal(data) {
+    if let Ok(decoded) = ecstore_bucket::quota::BucketQuota::unmarshal(data) {
         if let Ok(encoded) = decoded.marshal_msg() {
-            let reparsed = BucketQuota::unmarshal(&encoded).expect("marshaled BucketQuota must unmarshal");
+            let reparsed = ecstore_bucket::quota::BucketQuota::unmarshal(&encoded).expect("marshaled BucketQuota must unmarshal");
             assert_eq!(reparsed.quota, decoded.quota);
             assert_eq!(reparsed.reservation_protocol, decoded.reservation_protocol);
             assert_eq!(reparsed.uses_durable_reservations(), decoded.uses_durable_reservations());
@@ -50,16 +50,16 @@ pub fn fuzz_extract_quota(data: &[u8]) {
         return;
     };
 
-    if let Ok(decoded) = BucketQuota::unmarshal(&input.wire_json) {
+    if let Ok(decoded) = ecstore_bucket::quota::BucketQuota::unmarshal(&input.wire_json) {
         let _ = decoded.check_operation_allowed(input.current_usage, input.member_size);
         let _ = decoded.get_remaining_quota(input.current_usage);
     }
 
     // 2. Construct valid V1/V2 durable quota and verify single-member > limit is never allowed.
     let quota = match (input.quota_limit, input.sharded) {
-        (Some(limit), true) => BucketQuota::new_sharded(limit),
-        (limit, false) => BucketQuota::new(limit),
-        (None, true) => BucketQuota::new(None),
+        (Some(limit), true) => ecstore_bucket::quota::BucketQuota::new_sharded(limit),
+        (limit, false) => ecstore_bucket::quota::BucketQuota::new(limit),
+        (None, true) => ecstore_bucket::quota::BucketQuota::new(None),
     };
     if let Some(limit) = quota.get_quota_limit() {
         if input.member_size > limit {
