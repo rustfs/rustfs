@@ -80,8 +80,9 @@ jobs:
               c.download_artifact(run, package, root)
               product = extract(root / f'{package}.zip', root, archive_sha)
               c.require(c.file_digest(product) == binary_sha, 'unexpected optimized binary')
-              identity = subprocess.check_output([str(product), '--version'], text=True, timeout=30).splitlines()
-              c.require(f'git commit: {source}' in identity and 'build profile: release' in identity, 'invalid optimized build identity')
+              version_lines = subprocess.check_output([str(product), '--version'], text=True, timeout=30).splitlines()
+              identity = {key.strip(): value.strip() for line in version_lines for key, separator, value in [line.partition(':')] if separator}
+              c.require(identity.get('git commit') == source and identity.get('build profile') == 'release', 'invalid optimized build identity')
               record = product.stat()
               receipt = root / 'receipt.json'
               receipt.write_text(json.dumps({'schema': 1, 'workspace': str(workspace), 'binary': str(product),
