@@ -2805,6 +2805,57 @@ impl LocalDiskWrapper {
         .await
     }
 
+    pub(crate) async fn try_publish_prepared_delete_batch(
+        &self,
+        volume: &str,
+        items: &[crate::disk::PreparedDeleteBatchItem],
+        namespace_owner: Option<Arc<dyn Send + Sync>>,
+        work_budget: Option<Arc<crate::object_api::DeleteRecoveryWorkBudget>>,
+    ) -> Result<super::local::delete_recovery::PreparedDeleteBatchPublishOutcome> {
+        self.track_disk_health_mutation(
+            "settle_delete_transaction",
+            DiskMetricMutation::Delete,
+            || {
+                Box::pin(async {
+                    self.disk
+                        .try_publish_prepared_delete_batch_local_with_budget(volume, items, namespace_owner, work_budget)
+                        .await
+                })
+            },
+            crate::disk::get_delete_recovery_timeout()?,
+        )
+        .await
+    }
+
+    pub(crate) async fn try_finish_and_finalize_prepared_delete_batch(
+        &self,
+        volume: &str,
+        items: &[crate::disk::FinishPreparedDeleteBatchItem],
+        namespace_owner: Option<Arc<dyn Send + Sync>>,
+        work_budget: Option<Arc<crate::object_api::DeleteRecoveryWorkBudget>>,
+        published_states: Vec<Option<super::local::delete_recovery::LocalPublishedDeleteState>>,
+    ) -> Result<super::local::delete_recovery::PreparedDeleteBatchFinalizeOutcome> {
+        self.track_disk_health_mutation(
+            "settle_delete_transaction",
+            DiskMetricMutation::Delete,
+            || {
+                Box::pin(async {
+                    self.disk
+                        .try_finish_and_finalize_prepared_delete_batch_local_with_budget(
+                            volume,
+                            items,
+                            namespace_owner,
+                            work_budget,
+                            published_states,
+                        )
+                        .await
+                })
+            },
+            crate::disk::get_delete_recovery_timeout()?,
+        )
+        .await
+    }
+
     /// Track disk health for an operation.
     /// This method should wrap disk operations to ensure health checking.
     pub async fn track_disk_health<T, F, Fut>(&self, operation: F, timeout_duration: Duration) -> Result<T>

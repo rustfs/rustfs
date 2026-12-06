@@ -1459,6 +1459,47 @@ struct PublishedDeleteReceiptEntry {
     receipt_namespace_lock: os::NamespaceMutationLockHandle,
 }
 
+pub(crate) type PreparedDeletePublishEntry = (DeleteRecoveryJournal, bool, bool, Option<LocalPublishedDeleteState>);
+
+pub(crate) struct PreparedDeleteBatchPublishOutcome {
+    pub results: Vec<Option<PreparedDeletePublishEntry>>,
+    pub work_limit_exceeded: bool,
+}
+
+pub(crate) struct PreparedDeleteBatchFinalizeOutcome {
+    pub results: Vec<bool>,
+    pub work_limit_exceeded: bool,
+}
+
+const PREPARED_DELETE_BATCH_CONCURRENCY: usize = 8;
+
+fn prepared_delete_batch_concurrency<'a>(objects: impl ExactSizeIterator<Item = &'a str>) -> usize {
+    if !cfg!(any(target_os = "linux", target_os = "macos")) || objects.len() < 2 {
+        return 1;
+    }
+    let mut names = HashSet::with_capacity(objects.len());
+    for name in objects {
+        #[cfg(target_os = "macos")]
+        if !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'/' | b'.' | b'-' | b'_'))
+        {
+            return 1;
+        }
+        if name.split('/').any(|segment| matches!(segment, "" | "." | "..")) || !names.insert(name) {
+            return 1;
+        }
+    }
+    for name in &names {
+        for (separator, _) in name.match_indices('/') {
+            if names.contains(&name[..separator]) {
+                return 1;
+            }
+        }
+    }
+    PREPARED_DELETE_BATCH_CONCURRENCY
+}
+
 /// Holds the per-disk Stage 2 published receipt entry across the Stage 2 -> Stage 3
 /// quorum check in `SetDisks::publish_delete_commit` so Stage 3 can consume it directly
 /// without inserting/removing from `PUBLISHED_DELETE_RECEIPTS` or recomputing paths.
@@ -4343,6 +4384,156 @@ impl LocalDisk {
             let _ = os::run_blocking_namespace_operation_with_sync(lease, true, move || reserve.replenish()).await;
         }
         res.map(|()| true).map_err(|err| to_file_error(err).into())
+    }
+
+    pub(crate) async fn try_publish_prepared_delete_batch_local_with_budget(
+        &self,
+        volume: &str,
+        items: &[crate::disk::PreparedDeleteBatchItem],
+        namespace_owner: Option<Arc<dyn Send + Sync>>,
+        work_budget: Option<Arc<crate::object_api::DeleteRecoveryWorkBudget>>,
+    ) -> Result<PreparedDeleteBatchPublishOutcome> {
+        use futures::stream::StreamExt as _;
+
+        if items.is_empty() {
+            return Ok(PreparedDeleteBatchPublishOutcome {
+                results: Vec::new(),
+                work_limit_exceeded: false,
+            });
+        }
+        let concurrency = prepared_delete_batch_concurrency(items.iter().map(|item| item.object.as_str()));
+        let mut results: Vec<Option<PreparedDeletePublishEntry>> = (0..items.len()).map(|_| None).collect();
+        let mut work_limit_exceeded = false;
+        let outcomes: Vec<_> = if concurrency > 1 {
+            futures::stream::iter((0..items.len()).map(|idx: usize| {
+                let item = &items[idx];
+                let namespace_owner = namespace_owner.clone();
+                let work_budget = work_budget.clone();
+                async move {
+                    let res = self
+                        .try_publish_prepared_delete_local_with_budget(
+                            volume,
+                            &item.object,
+                            item.transaction,
+                            namespace_owner,
+                            work_budget,
+                        )
+                        .await;
+                    (idx, res)
+                }
+            }))
+            .buffer_unordered(concurrency)
+            .collect()
+            .await
+        } else {
+            let mut sequential = Vec::with_capacity(items.len());
+            for (idx, item) in items.iter().enumerate() {
+                let res = self
+                    .try_publish_prepared_delete_local_with_budget(
+                        volume,
+                        &item.object,
+                        item.transaction,
+                        namespace_owner.clone(),
+                        work_budget.clone(),
+                    )
+                    .await;
+                sequential.push((idx, res));
+            }
+            sequential
+        };
+        for (idx, outcome) in outcomes {
+            match outcome {
+                Ok(entry) => results[idx] = entry,
+                Err(DiskError::InvalidPath) => return Err(DiskError::InvalidPath),
+                Err(DiskError::DeleteRecoveryWorkLimit) => work_limit_exceeded = true,
+                Err(_) => {}
+            }
+        }
+        Ok(PreparedDeleteBatchPublishOutcome {
+            results,
+            work_limit_exceeded,
+        })
+    }
+
+    pub(crate) async fn try_finish_and_finalize_prepared_delete_batch_local_with_budget(
+        &self,
+        volume: &str,
+        items: &[crate::disk::FinishPreparedDeleteBatchItem],
+        namespace_owner: Option<Arc<dyn Send + Sync>>,
+        work_budget: Option<Arc<crate::object_api::DeleteRecoveryWorkBudget>>,
+        published_states: Vec<Option<LocalPublishedDeleteState>>,
+    ) -> Result<PreparedDeleteBatchFinalizeOutcome> {
+        use futures::stream::StreamExt as _;
+
+        if items.is_empty() {
+            return Ok(PreparedDeleteBatchFinalizeOutcome {
+                results: Vec::new(),
+                work_limit_exceeded: false,
+            });
+        }
+        let concurrency = prepared_delete_batch_concurrency(items.iter().map(|item| item.object.as_str()));
+        let mut results = vec![false; items.len()];
+        let mut work_limit_exceeded = false;
+        let mut state_iter = published_states.into_iter();
+        let indexed_states: Vec<(usize, Option<LocalPublishedDeleteState>)> =
+            (0..items.len()).map(|idx| (idx, state_iter.next().flatten())).collect();
+        let outcomes: Vec<_> =
+            if concurrency > 1 {
+                futures::stream::iter(indexed_states.into_iter().map(
+                    |(idx, state): (usize, Option<LocalPublishedDeleteState>)| {
+                        let item = &items[idx];
+                        let namespace_owner = namespace_owner.clone();
+                        let work_budget = work_budget.clone();
+                        async move {
+                            let res = self
+                                .try_finish_and_finalize_prepared_delete_local_with_budget(
+                                    volume,
+                                    &item.object,
+                                    item.transaction,
+                                    &item.journal,
+                                    namespace_owner,
+                                    work_budget,
+                                    state,
+                                )
+                                .await;
+                            (idx, res)
+                        }
+                    },
+                ))
+                .buffer_unordered(concurrency)
+                .collect()
+                .await
+            } else {
+                let mut sequential = Vec::with_capacity(items.len());
+                for (idx, state) in indexed_states {
+                    let item = &items[idx];
+                    let res = self
+                        .try_finish_and_finalize_prepared_delete_local_with_budget(
+                            volume,
+                            &item.object,
+                            item.transaction,
+                            &item.journal,
+                            namespace_owner.clone(),
+                            work_budget.clone(),
+                            state,
+                        )
+                        .await;
+                    sequential.push((idx, res));
+                }
+                sequential
+            };
+        for (idx, outcome) in outcomes {
+            match outcome {
+                Ok(done) => results[idx] = done,
+                Err(DiskError::InvalidPath) => return Err(DiskError::InvalidPath),
+                Err(DiskError::DeleteRecoveryWorkLimit) => work_limit_exceeded = true,
+                Err(_) => {}
+            }
+        }
+        Ok(PreparedDeleteBatchFinalizeOutcome {
+            results,
+            work_limit_exceeded,
+        })
     }
 }
 
@@ -10607,6 +10798,124 @@ mod tests {
                 .await
                 .expect("finalize tx2 from PUBLISHED_DELETE_RECEIPTS after drop")
         );
+    }
+
+    #[tokio::test]
+    async fn batched_prepared_delete_local_publishes_finalizes_enforces_budget_and_serializes_overlaps() {
+        use crate::disk::{FinishPreparedDeleteBatchItem, PreparedDeleteBatchItem};
+        use crate::object_api::DeleteRecoveryWorkBudget;
+
+        assert_eq!(
+            prepared_delete_batch_concurrency(["a/1", "a/2", "b/1"].into_iter()),
+            if cfg!(any(target_os = "linux", target_os = "macos")) {
+                PREPARED_DELETE_BATCH_CONCURRENCY
+            } else {
+                1
+            }
+        );
+        assert_eq!(prepared_delete_batch_concurrency(["dup", "dup"].into_iter()), 1);
+        assert_eq!(prepared_delete_batch_concurrency(["dir", "dir/child"].into_iter()), 1);
+
+        let (_temp, disk, info, bytes) = fixture().await;
+        let opts = DeleteOptions {
+            recoverable_delete: true,
+            ..Default::default()
+        };
+        let tx = Uuid::new_v4();
+        let keys = ["batch/k0", "batch/k1", "batch/k2", "batch/k3"];
+        for key in keys {
+            let root = disk.io_get_object_path("recovery", key).expect("object path");
+            fs::create_dir_all(&root).await.expect("create object dir");
+            fs::write(root.join(STORAGE_FORMAT_FILE), &bytes).await.expect("seed xl.meta");
+            assert_eq!(
+                disk.try_fused_recoverable_delete_version("recovery", key, &info, &opts, tx, None)
+                    .await
+                    .expect("prepare batch key"),
+                Some(())
+            );
+        }
+
+        let pub_items: Vec<_> = keys
+            .iter()
+            .map(|key| PreparedDeleteBatchItem {
+                object: (*key).to_owned(),
+                transaction: tx,
+            })
+            .collect();
+        let budget = Arc::new(DeleteRecoveryWorkBudget::new(1024));
+        let pub_outcome = disk
+            .try_publish_prepared_delete_batch_local_with_budget("recovery", &pub_items, None, Some(Arc::clone(&budget)))
+            .await
+            .expect("batch publish");
+        assert!(!pub_outcome.work_limit_exceeded);
+        assert_eq!(pub_outcome.results.len(), keys.len());
+
+        let mut finish_items = Vec::with_capacity(keys.len());
+        let mut states = Vec::with_capacity(keys.len());
+        for (key, entry) in keys.iter().zip(pub_outcome.results) {
+            let (journal, sole, satisfied, state) = entry.expect("published entry");
+            assert!(sole && satisfied);
+            finish_items.push(FinishPreparedDeleteBatchItem {
+                object: (*key).to_owned(),
+                transaction: tx,
+                journal,
+            });
+            states.push(state);
+        }
+        let fin_outcome = disk
+            .try_finish_and_finalize_prepared_delete_batch_local_with_budget(
+                "recovery",
+                &finish_items,
+                None,
+                Some(Arc::clone(&budget)),
+                states,
+            )
+            .await
+            .expect("batch finalize");
+        assert!(!fin_outcome.work_limit_exceeded);
+        assert_eq!(fin_outcome.results, vec![true; keys.len()]);
+
+        // Verify uncached directory scan enforces DeleteRecoveryWorkBudget and sets work_limit_exceeded.
+        let uncached_key = "batch/uncached";
+        let root = disk.io_get_object_path("recovery", uncached_key).expect("uncached path");
+        fs::create_dir_all(&root).await.expect("create uncached dir");
+        fs::write(root.join(STORAGE_FORMAT_FILE), &bytes)
+            .await
+            .expect("seed uncached xl.meta");
+        let tx_uncached = Uuid::new_v4();
+        assert_eq!(
+            disk.try_fused_recoverable_delete_version("recovery", uncached_key, &info, &opts, tx_uncached, None)
+                .await
+                .expect("prepare uncached key"),
+            Some(())
+        );
+        // Evict in-memory prepared receipt cache so publish must scan root with recovery_entries.
+        let open_path = disk
+            .io_get_object_open_path("recovery", uncached_key)
+            .expect("open path")
+            .join(tx_uncached.to_string());
+        let _ = take_prepared_delete_receipt(&open_path);
+        for i in 0..4 {
+            fs::create_dir_all(root.join(format!("extra-entry-{i}")))
+                .await
+                .expect("extra dir entry");
+        }
+        let tight_budget = Arc::new(DeleteRecoveryWorkBudget::new(1));
+        let tight_outcome = disk
+            .try_publish_prepared_delete_batch_local_with_budget(
+                "recovery",
+                &[PreparedDeleteBatchItem {
+                    object: uncached_key.to_owned(),
+                    transaction: tx_uncached,
+                }],
+                None,
+                Some(Arc::clone(&tight_budget)),
+            )
+            .await
+            .expect("tight budget outcome");
+        assert!(tight_outcome.work_limit_exceeded);
+        assert!(tight_outcome.results[0].is_none());
+        assert_eq!(tight_budget.remaining(), 0);
     }
 }
 

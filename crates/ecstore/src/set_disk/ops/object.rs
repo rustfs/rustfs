@@ -20,7 +20,9 @@
 //! SetDisks core (io_primitives) via inherent calls.
 
 use crate::core::pools::DecommissionCapacityAdmission;
+use crate::disk::CurrentDeleteGeneration;
 use crate::disk::cleanup_runtime::{self, OLD_DATA_CLEANUP_RECEIPT_FILE};
+use crate::object_api::{BULK_DELETE_JOURNAL_PUBLICATIONS, BULK_DELETE_SOURCE_READS};
 use rustfs_common::mrf_channel::MrfDeleteMarkerPurge;
 use rustfs_filemeta::metadata_keys;
 
@@ -10434,22 +10436,32 @@ impl SetDisks {
         object: &'a str,
         latest: &'a ObjectInfo,
         opts: &'a ObjectOptions,
-    ) -> impl Future<Output = Result<bool>> + Send + 'a {
-        Box::pin(self.check_null_version_object_lock_delete_inner(bucket, object, latest, opts))
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<bool>> + Send + 'a>> {
+        Box::pin(self.check_null_version_object_lock_delete_inner(bucket, object, latest.version_id, opts))
+    }
+
+    fn check_null_version_object_lock_delete_by_version<'a>(
+        &'a self,
+        bucket: &'a str,
+        object: &'a str,
+        latest_version_id: Option<Uuid>,
+        opts: &'a ObjectOptions,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<bool>> + Send + 'a>> {
+        Box::pin(self.check_null_version_object_lock_delete_inner(bucket, object, latest_version_id, opts))
     }
 
     async fn check_null_version_object_lock_delete_inner(
         &self,
         bucket: &str,
         object: &str,
-        latest: &ObjectInfo,
+        latest_version_id: Option<Uuid>,
         opts: &ObjectOptions,
     ) -> Result<bool> {
         if is_meta_bucketname(bucket)
             || opts.version_id.is_some()
             || set_disk_delete_creates_delete_marker(opts)
             || opts.transition.expire_restored
-            || latest.version_id.is_none_or(|version| version.is_nil())
+            || latest_version_id.is_none_or(|version| version.is_nil())
         {
             return Ok(false);
         }
@@ -10657,6 +10669,72 @@ where
     futures::future::try_join_all(probes).await.map(|_| ()).map_err(Error::from)
 }
 
+/// Resolve the preflight generation of one physical delete group using its
+/// original input slots. Different expectations for one disk key cannot both
+/// authorize its mutation.
+fn batch_delete_group_generation<'a>(
+    group: &FileInfoVersions,
+    objects: &[ObjectToDelete],
+    generations: &'a HashMap<String, CurrentDeleteGeneration>,
+) -> Result<Option<&'a CurrentDeleteGeneration>> {
+    let mut observed = group
+        .versions
+        .iter()
+        .filter_map(|version| generations.get(&objects[version.idx].object_name));
+    let expected = observed.next();
+    if let Some(expected) = expected
+        && observed.any(|generation| generation != expected)
+    {
+        return Err(StorageError::PreconditionFailed);
+    }
+    Ok(expected)
+}
+
+async fn bulk_delete_io_permit(limit: Option<&tokio::sync::Semaphore>) -> Option<tokio::sync::SemaphorePermit<'_>> {
+    match limit {
+        // This request owns the semaphore for the lifetime of every window and never closes it.
+        Some(limit) => limit.acquire().await.ok(),
+        None => None,
+    }
+}
+
+async fn bulk_delete_io_permits(
+    limit: Option<&tokio::sync::Semaphore>,
+    permits: u32,
+) -> Option<tokio::sync::SemaphorePermit<'_>> {
+    match limit {
+        // This request owns the semaphore for the lifetime of every window and never closes it.
+        Some(limit) => limit.acquire_many(permits).await.ok(),
+        None => None,
+    }
+}
+
+fn project_coalesced_marker_results(
+    deleted: &mut [DeletedObject],
+    errors: &mut [Option<Error>],
+    accounting: &mut [Option<DeleteAccounting>],
+    coalesced_slots: &[(usize, usize)],
+) {
+    for &(slot, representative) in coalesced_slots {
+        if errors[slot].is_some() {
+            continue;
+        }
+        if let Some(error) = errors[representative].clone() {
+            deleted[slot].found = false;
+            errors[slot] = Some(error);
+            accounting[slot] = None;
+            continue;
+        }
+        let mut committed = deleted[representative].clone();
+        if committed.coalesced_delete_marker_key.is_none() {
+            committed.coalesced_delete_marker_key = Some(decode_dir_object(&committed.object_name));
+        }
+        committed.object_name = std::mem::take(&mut deleted[slot].object_name);
+        deleted[slot] = committed;
+        accounting[slot] = None;
+    }
+}
+
 /// Per-key source-read inputs for the bulk-delete admission loop. The bounded
 /// metadata pre-fetch and the loop itself must resolve these identically, so
 /// both sides derive them here.
@@ -10741,6 +10819,7 @@ struct BatchDeletePrefetchRead {
     err: Option<Error>,
     confirmed_no_recovery: bool,
     clean_object_absence: bool,
+    prefetched_null_lock_check: Option<Result<bool>>,
 }
 
 #[derive(Clone, Copy)]
@@ -11113,7 +11192,35 @@ impl SetDisks {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn prefetch_batch_delete_source_read(
+        &self,
+        bucket: &str,
+        object: &str,
+        check_opts: &ObjectOptions,
+        recovery_prefetch: BatchDeleteRecoveryPrefetch,
+        recovery_work_budget: Option<&crate::object_api::DeleteRecoveryWorkBudget>,
+        prefetch_null_lock_check: bool,
+    ) -> BatchDeletePrefetchRead {
+        let mut read = self
+            .prefetch_batch_delete_source_read_metadata(bucket, object, check_opts, recovery_prefetch, recovery_work_budget)
+            .await;
+        if prefetch_null_lock_check
+            && read.goi.version_id.is_some_and(|version| !version.is_nil())
+            && read
+                .err
+                .as_ref()
+                .is_none_or(|err| is_err_object_not_found(err) || is_err_version_not_found(err))
+        {
+            read.prefetched_null_lock_check = Some(
+                self.check_null_version_object_lock_delete_by_version(bucket, object, read.goi.version_id, check_opts)
+                    .await,
+            );
+        }
+        read
+    }
+
+    async fn prefetch_batch_delete_source_read_metadata(
         &self,
         bucket: &str,
         object: &str,
@@ -11166,6 +11273,7 @@ impl SetDisks {
                         err: Some(to_object_err(DiskError::FileNotFound.into(), vec![bucket, object])),
                         confirmed_no_recovery,
                         clean_object_absence: true,
+                        prefetched_null_lock_check: None,
                     };
                 }
                 if !errs.is_empty()
@@ -11191,6 +11299,7 @@ impl SetDisks {
                         err,
                         confirmed_no_recovery: false,
                         clean_object_absence: false,
+                        prefetched_null_lock_check: None,
                     };
                 }
             }
@@ -11210,6 +11319,7 @@ impl SetDisks {
             err,
             confirmed_no_recovery,
             clean_object_absence: false,
+            prefetched_null_lock_check: None,
         }
     }
 }
@@ -11627,9 +11737,13 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             .clone()
             .unwrap_or_else(|| Arc::new(DeleteReplicationConfigSnapshot::default()));
 
+        let mut invalidated_names = HashSet::new();
         for object in &objects {
-            self.invalidate_get_object_metadata_cache(bucket, &object.object_name).await;
+            if invalidated_names.insert(object.object_name.as_str()) {
+                self.invalidate_get_object_metadata_cache(bucket, &object.object_name).await;
+            }
         }
+        invalidated_names.clear();
 
         let mut del_errs = objects
             .iter()
@@ -11754,23 +11868,49 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 },
             }
         };
-        // Per-key read inputs are resolved exactly once; the pre-lock absence
-        // probe, the post-lock pre-fetch, and the admission loop below consume
-        // this table so they cannot disagree on eligibility or read options.
+        // Identical, unguarded current-marker requests share one physical
+        // commit and one source lookup. Keep their wire slots for projection
+        // after the commit. Leave distinct versions and replication inputs
+        // in the normal admission path.
+        let mut marker_representatives = HashMap::new();
+        let mut duplicate_markers = Vec::new();
         let mut source_inputs: Vec<Option<BatchDeleteSourceInputs>> = Vec::with_capacity(objects.len());
-        for dobj in &objects {
+        for (index, dobj) in objects.iter().enumerate() {
+            if del_errs[index].is_some() {
+                source_inputs.push(None);
+                continue;
+            }
             let guarded = current_generations.is_some_and(|generations| generations.contains_key(&dobj.object_name));
-            source_inputs.push(Some(batch_delete_source_inputs(
-                bucket,
-                dobj,
-                &opts,
-                &delete_config_snapshot,
-                &object_lock_config,
-                guarded,
-            )));
+            let source = batch_delete_source_inputs(bucket, dobj, &opts, &delete_config_snapshot, &object_lock_config, guarded);
+            if set_disk_delete_creates_delete_marker(&source.check_opts)
+                && !guarded
+                && !dobj.synthetic_version_id
+                && dobj.expected_identity.is_none()
+                && !source.replicate_delete
+                && dobj.delete_marker_replication_status.is_none()
+                && dobj.version_purge_status.is_none()
+                && dobj.version_purge_statuses.is_none()
+                && dobj.replicate_decision_str.is_none()
+                && !opts.replication_request
+                && !opts.data_movement
+                && opts.http_preconditions.is_none()
+            {
+                let representative = *marker_representatives.entry(dobj.object_name.as_str()).or_insert(index);
+                if representative != index {
+                    duplicate_markers.push((index, representative));
+                    del_objects[index].object_name.clone_from(&dobj.object_name);
+                    source_inputs.push(None);
+                    continue;
+                }
+            }
+            source_inputs.push(Some(source));
         }
 
-        const DELETE_OBJECTS_SOURCE_READ_CONCURRENCY: usize = 64;
+        let set_io = opts
+            .bulk_delete_io_budget
+            .as_ref()
+            .map(|budget| budget.for_set(self.pool_index, self.set_index));
+        let source_limit = set_io.as_ref().map(|io| &io.source_reads);
         let outer_namespace_lock_fence = opts.namespace_lock_fence.clone();
         let mut prelock_clean_absent_keys: HashSet<String> = HashSet::new();
         let mut transaction_guards = std::collections::BTreeMap::new();
@@ -11838,6 +11978,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     let outer_fence_ref = outer_namespace_lock_fence.as_ref();
                     let probed = futures::stream::iter(probe_targets.into_iter().map(
                         |(lock_name, object_name, incl_free_versions, repeated_in_batch)| async move {
+                            let _permit = bulk_delete_io_permit(source_limit).await;
                             let clean_absent = self
                                 .probe_batch_delete_prelock_clean_absence(
                                     bucket,
@@ -11851,7 +11992,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                             (lock_name, clean_absent)
                         },
                     ))
-                    .buffer_unordered(DELETE_OBJECTS_SOURCE_READ_CONCURRENCY)
+                    .buffer_unordered(BULK_DELETE_SOURCE_READS)
                     .collect::<Vec<_>>()
                     .await;
                     for (lock_name, clean_absent) in probed {
@@ -11903,11 +12044,10 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         // needs below. These reads are pure quorum lookups under the locks
         // already held; sequencing one metadata fan-out per key made a
         // 1000-key batch pay a full round of drive reads at a time.
-        let mut source_reads: HashMap<usize, BatchDeletePrefetchRead> =
-            HashMap::with_capacity(DELETE_OBJECTS_SOURCE_READ_CONCURRENCY);
+        let mut source_reads: HashMap<usize, BatchDeletePrefetchRead> = HashMap::with_capacity(BULK_DELETE_SOURCE_READS);
         let recovery_prefetch_allowed =
             !is_meta_bucketname(bucket) && !opts.data_movement && !opts.replication_request && opts.http_preconditions.is_none();
-        let mut vers_map: HashMap<&String, FileInfoVersions> = HashMap::new();
+        let mut vers_map: HashMap<&str, FileInfoVersions> = HashMap::new();
         let mut skipped_clean_missing = vec![false; objects.len()];
         let mut tier_reference_leases: Vec<(usize, String, Option<TierDestinationId>)> = Vec::new();
         let mut tier_free_version_receipt_candidates: HashMap<usize, TierFreeVersionReceiptCandidate> = HashMap::new();
@@ -11916,16 +12056,11 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         let mut deferred_recovery_indices = Vec::new();
 
         for (i, dobj) in objects.iter().enumerate() {
-            if i.is_multiple_of(DELETE_OBJECTS_SOURCE_READ_CONCURRENCY) {
+            if i.is_multiple_of(BULK_DELETE_SOURCE_READS) {
                 source_reads.clear();
                 let recovery_work_budget = opts.delete_recovery_work_budget.as_deref();
                 let mut pending = Vec::new();
-                for (i, source) in source_inputs
-                    .iter()
-                    .enumerate()
-                    .skip(i)
-                    .take(DELETE_OBJECTS_SOURCE_READ_CONCURRENCY)
-                {
+                for (i, source) in source_inputs.iter().enumerate().skip(i).take(BULK_DELETE_SOURCE_READS) {
                     if del_errs[i].is_some() || prelock_clean_absent_keys.contains(lock_names[i].as_ref()) {
                         continue;
                     }
@@ -11957,7 +12092,13 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     };
                     let object_name = objects[i].object_name.clone();
                     let check_opts = &source.check_opts;
+                    let prefetch_null_lock_check = source.object_lock_check_required
+                        && !is_meta_bucketname(bucket)
+                        && check_opts.version_id.is_none()
+                        && !set_disk_delete_creates_delete_marker(check_opts)
+                        && !check_opts.transition.expire_restored;
                     pending.push(async move {
+                        let _permit = bulk_delete_io_permit(source_limit).await;
                         let read = self
                             .prefetch_batch_delete_source_read(
                                 bucket,
@@ -11965,13 +12106,14 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                                 check_opts,
                                 recovery_prefetch,
                                 recovery_work_budget,
+                                prefetch_null_lock_check,
                             )
                             .await;
                         (i, read)
                     });
                 }
                 let reads = futures::stream::iter(pending)
-                    .buffer_unordered(DELETE_OBJECTS_SOURCE_READ_CONCURRENCY)
+                    .buffer_unordered(BULK_DELETE_SOURCE_READS)
                     .collect::<Vec<_>>()
                     .await;
                 source_reads.extend(reads);
@@ -12009,6 +12151,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 err: mut gerr,
                 confirmed_no_recovery,
                 clean_object_absence,
+                mut prefetched_null_lock_check,
             } = if prelock_clean_absent_keys.contains(lock_names[i].as_ref()) {
                 BatchDeletePrefetchRead {
                     goi: ObjectInfo::default(),
@@ -12016,11 +12159,13 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     err: Some(to_object_err(DiskError::FileNotFound.into(), vec![bucket, &dobj.object_name])),
                     confirmed_no_recovery: true,
                     clean_object_absence: true,
+                    prefetched_null_lock_check: None,
                 }
             } else if needs_source_read {
                 match source_reads.remove(&i) {
                     Some(read) => read,
                     None => {
+                        let _permit = bulk_delete_io_permit(source_limit).await;
                         let (goi, file_info, _write_quorum, err) = self
                             .get_object_info_fileinfo_and_quorum(bucket, &dobj.object_name, &check_opts)
                             .await;
@@ -12030,6 +12175,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                             err,
                             confirmed_no_recovery: false,
                             clean_object_absence: false,
+                            prefetched_null_lock_check: None,
                         }
                     }
                 }
@@ -12040,6 +12186,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     err: None,
                     confirmed_no_recovery: false,
                     clean_object_absence: false,
+                    prefetched_null_lock_check: None,
                 }
             };
             // A quorum-resolved marker returns not-found with a populated name.
@@ -12062,7 +12209,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 // duplicate of the same name would still report the stale
                 // miss and skip its object-lock check — bypassing retention —
                 // so evict those entries and let the loop re-read them live.
-                source_reads.retain(|index, _| objects[*index].object_name != dobj.object_name);
+                source_reads.retain(|index, _| lock_names[*index] != lock_names[i]);
                 let recovery = self
                     .recover_delete_key(
                         bucket,
@@ -12095,12 +12242,14 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                         continue;
                     }
                     Ok(recovery) if recovery.rolled_back > 0 || recovery.committed > 0 => {
+                        let _permit = bulk_delete_io_permit(source_limit).await;
                         let (fresh, info, _, error) = self
                             .get_object_info_fileinfo_and_quorum(bucket, &dobj.object_name, &check_opts)
                             .await;
                         goi = fresh;
                         authoritative_file_info = info;
                         gerr = error;
+                        prefetched_null_lock_check = None;
                     }
                     Ok(_) => {}
                     Err(error) => {
@@ -12185,10 +12334,14 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             // latest-version lookup reports the key as missing while the null
             // version below it may still be retained.
             let older_null_delete_marker = if object_lock_check_required {
-                match self
-                    .check_null_version_object_lock_delete(bucket, &dobj.object_name, &goi, &check_opts)
-                    .await
-                {
+                let null_lock_check = match prefetched_null_lock_check.take() {
+                    Some(result) => result,
+                    None => {
+                        self.check_null_version_object_lock_delete(bucket, &dobj.object_name, &goi, &check_opts)
+                            .await
+                    }
+                };
+                match null_lock_check {
                     Ok(is_null_marker) => is_null_marker,
                     Err(err) => {
                         del_errs[i] = Some(err);
@@ -12362,7 +12515,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 older_null_delete_marker,
             });
 
-            // Only add to vers_map if we hold the lock
+            // One raw and transaction lock protect one disk identity.
             if locked_objects.contains(lock_names[i].as_ref()) {
                 if skip_vers_map_clean_miss {
                     skipped_clean_missing[i] = true;
@@ -12374,7 +12527,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                         opts.data_movement,
                         &vr,
                     );
-                    let group = vers_map.entry(&dobj.object_name).or_insert_with(|| FileInfoVersions {
+                    let group = vers_map.entry(lock_names[i].as_ref()).or_insert_with(|| FileInfoVersions {
                         name: vr.name.clone(),
                         ..Default::default()
                     });
@@ -12397,12 +12550,46 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         }
 
         let mut vers = Vec::with_capacity(vers_map.len());
+        let mut group_generations = HashMap::new();
+        let mut coalesced_markers = Vec::new();
 
-        for (_, mut fi_vers) in vers_map {
-            // Apply explicit removals before creating markers. Every versioned
-            // marker has its own response ID and must reach the disk quorum.
+        for (identity, mut fi_vers) in vers_map {
+            // Use one canonical journal for distinct wire spellings that share
+            // xl.meta. Preserve the existing physical request when they all
+            // use the same spelling, and keep wire names in del_objects.
+            let has_aliases = fi_vers.versions.iter().any(|version| version.name != fi_vers.name);
+            if has_aliases {
+                fi_vers.name = identity.to_owned();
+                for version in &mut fi_vers.versions {
+                    version.name.clone_from(&fi_vers.name);
+                }
+            }
+            if let Some(generations) = current_generations {
+                match batch_delete_group_generation(&fi_vers, &objects, generations) {
+                    Ok(Some(generation)) => {
+                        group_generations.insert(fi_vers.name.clone(), generation);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        for version in &fi_vers.versions {
+                            del_errs[version.idx] = Some(error.clone());
+                        }
+                        continue;
+                    }
+                }
+            }
             fi_vers.versions.sort_by_key(|a| a.deleted);
             fi_vers.versions.retain(|fi| del_errs[fi.idx].is_none());
+
+            if let Some(index) = fi_vers.versions.iter().position(|fi| fi.deleted) {
+                let representative = fi_vers.versions[index].idx;
+                coalesced_markers.extend(
+                    fi_vers.versions[index + 1..]
+                        .iter()
+                        .map(|version| (version.idx, representative)),
+                );
+                fi_vers.versions.truncate(index + 1);
+            }
 
             if !fi_vers.versions.is_empty() {
                 vers.push(fi_vers);
@@ -12527,6 +12714,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         for (disk_index, disk) in disks.iter().enumerate() {
             let disk_namespace_owner = namespace_owner.clone();
             let group_inputs = &vers;
+            let group_generations = &group_generations;
             let vers = vers.clone();
             let namespace_lock_fence = opts.namespace_lock_fence.clone();
             let lock_lost_during_commit = Arc::clone(&lock_lost_during_commit);
@@ -12547,16 +12735,14 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                         requires_bounded_delete_recovery,
                         ..Default::default()
                     };
-                    if current_generations
-                        .is_some_and(|generations| vers.iter().any(|group| generations.contains_key(&group.name)))
-                    {
+                    if !group_generations.is_empty() && vers.iter().any(|group| group_generations.contains_key(&group.name)) {
                         let mut guarded = Vec::new();
                         let mut ordinary = Vec::new();
                         let mut guarded_indices = Vec::new();
                         let mut ordinary_indices = Vec::new();
                         let count = vers.len();
                         for (index, group) in vers.into_iter().enumerate() {
-                            if let Some(generation) = current_generations.and_then(|generations| generations.get(&group.name)) {
+                            if let Some(&generation) = group_generations.get(&group.name) {
                                 guarded_indices.push(index);
                                 guarded.push(crate::disk::GuardedFileInfoVersions {
                                     group,
@@ -12693,7 +12879,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         }
 
         for obj_idx in 0..objects.len() {
-            if skipped_clean_missing[obj_idx] {
+            if del_errs[obj_idx].is_some() || skipped_clean_missing[obj_idx] {
                 continue;
             }
             let mut has_err = match group_by_object[obj_idx] {
@@ -12769,49 +12955,118 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 groups.len(),
             );
             published_groups.extend(groups.iter().map(|index| vers[*index].name.clone()));
-            // Journal publish fans out per object per drive; keep enough
-            // publications in flight to feed the drives' durable-mutation
-            // lanes (8 workers each) across a 16-drive set.
-            const DELETE_JOURNAL_PUBLISH_CONCURRENCY: usize = 32;
-            let publications = futures::stream::iter(groups.into_iter().map(|index: usize| {
-                let group = &vers[index];
-                let recovery_ticket = recovery_tickets[index].clone();
-                let namespace_owner = namespace_owner.clone();
-                let transaction_guard = transaction_guards
-                    .get(object_name_disk_identity(&group.name).as_ref())
-                    .cloned();
-                let disks = &disks;
-                let opts = &opts;
-                async move {
-                    let can_commit = || {
-                        ensure_delete_commit_locks_held(None, bucket, &group.name, opts).is_ok()
-                            && opts
-                                .scanner_publication_commit_scope
-                                .as_ref()
-                                .is_none_or(|scope| scope.can_commit())
+            // Journal publish batches Stage 2 + Stage 3 per drive across the window
+            // (carrying the shared recovery work budget), falling back per key only
+            // for incomplete or non-sole groups.
+            let publication_limit = set_io.as_ref().map(|io| &io.journal_publications);
+            let write_quorum = self.set_drive_count / 2 + 1;
+            let commit_groups: Vec<_> = groups
+                .iter()
+                .map(|&index| {
+                    let group = &vers[index];
+                    super::delete_recovery::BatchDeleteCommitGroup {
+                        object: group.name.clone(),
+                        recovery_ticket: recovery_tickets[index].clone(),
+                        transaction_guard: transaction_guards
+                            .get(object_name_disk_identity(&group.name).as_ref())
+                            .cloned(),
+                    }
+                })
+                .collect();
+            let fast_states = if commit_groups.len() >= 2 {
+                // Cap permits at BULK_DELETE_JOURNAL_PUBLICATIONS / 4 (= 8) so up to 4
+                // concurrent bulk-delete windows never deadlock on the shared semaphore.
+                let batch_permits = u32::try_from(commit_groups.len().min((BULK_DELETE_JOURNAL_PUBLICATIONS / 4).max(1)))
+                    .unwrap_or(1)
+                    .max(1);
+                let _batch_permit = bulk_delete_io_permits(publication_limit, batch_permits).await;
+                let opts_ref = &opts;
+                let batch_can_commit = || {
+                    ensure_delete_commit_locks_held(None, "", "", opts_ref).is_ok()
+                        && opts_ref
+                            .scanner_publication_commit_scope
+                            .as_ref()
+                            .is_none_or(|scope| scope.can_commit())
+                };
+                self.try_publish_delete_commits_batch_fast_path(
+                    bucket,
+                    rollback_dir,
+                    &disks,
+                    write_quorum,
+                    &commit_groups,
+                    opts.delete_recovery_work_budget.clone(),
+                    namespace_owner.clone(),
+                    &batch_can_commit,
+                )
+                .await
+            } else {
+                vec![
+                    super::delete_recovery::BatchDeleteFastCommitState::Fallback {
+                        fast_receipt_quorum: false,
+                        tried_fast_path: false,
                     };
-                    let result = self
-                        .publish_delete_commit(
-                            bucket,
-                            &group.name,
-                            rollback_dir,
-                            disks,
-                            self.set_drive_count / 2 + 1,
-                            DeleteRecoveryContext {
-                                work_budget: opts.delete_recovery_work_budget.clone(),
-                                recovery_ticket,
-                                namespace_owner,
-                                transaction_guard,
-                                ..DeleteRecoveryContext::new(opts.expected_bucket_incarnation_id, &can_commit)
-                            },
-                        )
-                        .await;
-                    (index, result)
-                }
-            }))
-            .buffer_unordered(DELETE_JOURNAL_PUBLISH_CONCURRENCY)
-            .collect::<Vec<_>>()
-            .await;
+                    commit_groups.len()
+                ]
+            };
+            let fallback_groups: Vec<(usize, bool, bool)> = groups
+                .into_iter()
+                .zip(fast_states)
+                .filter_map(|(index, state)| match state {
+                    super::delete_recovery::BatchDeleteFastCommitState::Done => None,
+                    super::delete_recovery::BatchDeleteFastCommitState::Fallback {
+                        fast_receipt_quorum,
+                        tried_fast_path,
+                    } => Some((index, fast_receipt_quorum, tried_fast_path)),
+                })
+                .collect();
+            let publications = if fallback_groups.is_empty() {
+                Vec::new()
+            } else {
+                futures::stream::iter(fallback_groups.into_iter().map(
+                    |(index, fast_receipt_quorum, tried_fast_path): (usize, bool, bool)| {
+                        let group = &vers[index];
+                        let recovery_ticket = recovery_tickets[index].clone();
+                        let namespace_owner = namespace_owner.clone();
+                        let transaction_guard = transaction_guards
+                            .get(object_name_disk_identity(&group.name).as_ref())
+                            .cloned();
+                        let disks = &disks;
+                        let opts = &opts;
+                        async move {
+                            let _permit = bulk_delete_io_permit(publication_limit).await;
+                            let can_commit = || {
+                                ensure_delete_commit_locks_held(None, bucket, &group.name, opts).is_ok()
+                                    && opts
+                                        .scanner_publication_commit_scope
+                                        .as_ref()
+                                        .is_none_or(|scope| scope.can_commit())
+                            };
+                            let result = self
+                                .publish_delete_commit(
+                                    bucket,
+                                    &group.name,
+                                    rollback_dir,
+                                    disks,
+                                    write_quorum,
+                                    DeleteRecoveryContext {
+                                        work_budget: opts.delete_recovery_work_budget.clone(),
+                                        recovery_ticket,
+                                        namespace_owner,
+                                        transaction_guard,
+                                        skip_fast_path: tried_fast_path,
+                                        initial_fast_receipt_quorum: fast_receipt_quorum,
+                                        ..DeleteRecoveryContext::new(opts.expected_bucket_incarnation_id, &can_commit)
+                                    },
+                                )
+                                .await;
+                            (index, result)
+                        }
+                    },
+                ))
+                .buffer_unordered(BULK_DELETE_JOURNAL_PUBLICATIONS)
+                .collect::<Vec<_>>()
+                .await
+            };
             for (index, result) in publications {
                 let group = &vers[index];
                 if let Err(error) = result {
@@ -13043,8 +13298,12 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             });
         let _ = join_all(purge_submissions).await;
 
+        // Resolve physical groups before projecting slots skipped during
+        // admission, since their representative can itself share a marker.
+        project_coalesced_marker_results(&mut del_objects, &mut del_errs, &mut accounting, &coalesced_markers);
+        project_coalesced_marker_results(&mut del_objects, &mut del_errs, &mut accounting, &duplicate_markers);
         for (object, err) in objects.iter().zip(del_errs.iter()) {
-            if err.is_none() {
+            if err.is_none() && invalidated_names.insert(object.object_name.as_str()) {
                 self.invalidate_get_object_metadata_cache(bucket, &object.object_name).await;
             }
         }
@@ -31406,6 +31665,352 @@ mod batch_delete_marker_tests {
     use crate::storage_api_contracts::bucket::{BucketOperations, DeleteBucketOptions, MakeBucketOptions};
     use crate::storage_api_contracts::list::ListOperations;
 
+    #[test]
+    fn alias_delete_group_rejects_conflicting_conditional_generations() {
+        let objects = ["nested/object", r"nested\object"].map(|name| ObjectToDelete {
+            object_name: name.to_owned(),
+            ..Default::default()
+        });
+        let group = FileInfoVersions {
+            name: "nested/object".to_owned(),
+            versions: (0..objects.len())
+                .map(|idx| FileInfo {
+                    idx,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let present = CurrentDeleteGeneration::Present {
+            version_id: Some(Uuid::from_u128(1)),
+            data_dir: Some(Uuid::from_u128(2)),
+            mod_time: OffsetDateTime::UNIX_EPOCH,
+            delete_marker: false,
+            etag: "historical-object".to_owned(),
+            transition: None,
+        };
+        let mut generations = HashMap::from([
+            (objects[0].object_name.clone(), CurrentDeleteGeneration::Absent),
+            (objects[1].object_name.clone(), present.clone()),
+        ]);
+        assert_eq!(
+            batch_delete_group_generation(&group, &objects, &generations),
+            Err(StorageError::PreconditionFailed)
+        );
+        generations.insert(objects[0].object_name.clone(), present.clone());
+        assert_eq!(batch_delete_group_generation(&group, &objects, &generations).unwrap(), Some(&present));
+    }
+
+    #[test]
+    fn coalesced_marker_slots_follow_the_commit_and_keep_their_own_errors() {
+        let mut deleted = [
+            "nested/object",
+            r"nested\object",
+            r"nested\object",
+            "other/key",
+            r"other\key",
+            r"nested\object",
+        ]
+        .map(|name| DeletedObject {
+            object_name: name.to_owned(),
+            ..Default::default()
+        });
+        let committed_version = Uuid::from_u128(1);
+        deleted[0].delete_marker = true;
+        deleted[0].delete_marker_version_id = Some(committed_version);
+        deleted[0].delete_marker_mtime = Some(OffsetDateTime::UNIX_EPOCH);
+        deleted[0].found = true;
+        let mut errors = [
+            None,
+            None,
+            Some(StorageError::PreconditionFailed),
+            Some(StorageError::ErasureWriteQuorum),
+            None,
+            None,
+        ];
+        let mut accounting = [None, Some(DeleteAccounting::default()), None, None, None, None];
+
+        project_coalesced_marker_results(&mut deleted, &mut errors, &mut accounting, &[(1, 0), (2, 0), (4, 3)]);
+        project_coalesced_marker_results(&mut deleted, &mut errors, &mut accounting, &[(5, 1)]);
+
+        assert_eq!(deleted[1].object_name, r"nested\object");
+        assert_eq!(deleted[1].coalesced_delete_marker_key.as_deref(), Some("nested/object"));
+        assert!(deleted[1].delete_marker && deleted[1].found);
+        assert_eq!(deleted[1].delete_marker_version_id, Some(committed_version));
+        assert_eq!(deleted[1].delete_marker_mtime, deleted[0].delete_marker_mtime);
+        assert!(accounting[1].is_none());
+        assert_eq!(errors[2], Some(StorageError::PreconditionFailed));
+        assert!(!deleted[2].found);
+        assert_eq!(errors[4], Some(StorageError::ErasureWriteQuorum));
+        assert!(!deleted[4].found);
+        assert_eq!(deleted[5].coalesced_delete_marker_key.as_deref(), Some("nested/object"));
+        assert_eq!(deleted[5].delete_marker_version_id, Some(committed_version));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(metadata_cache_invalidation_probe)]
+    async fn repeated_versionless_bulk_deletes_report_only_the_persisted_marker() {
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "batch-repeated-marker-slots";
+        let key = "target/key";
+        store
+            .make_bucket(
+                bucket,
+                &MakeBucketOptions {
+                    versioning_enabled: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create versioned bucket");
+        let put_opts = ObjectOptions {
+            versioned: true,
+            write_completion: crate::object_api::WriteCompletion::TailDrained,
+            ..Default::default()
+        };
+        let mut versions = Vec::new();
+        for body in [b"remove this version".as_slice(), b"retain this version".as_slice()] {
+            let object = store
+                .put_object(bucket, key, &mut PutObjReader::from_vec(body.to_vec()), &put_opts)
+                .await
+                .expect("seed version");
+            versions.push(object.version_id.expect("version ID"));
+        }
+
+        let marker_request = ObjectToDelete {
+            object_name: key.to_owned(),
+            ..Default::default()
+        };
+        let mut requested = vec![marker_request; 16];
+        requested.insert(
+            1,
+            ObjectToDelete {
+                object_name: key.to_owned(),
+                version_id: Some(versions[0]),
+                ..Default::default()
+            },
+        );
+        let cache_probe = MetadataCacheInvalidationProbe::install(bucket, key);
+        let (deleted, errors, _) = store
+            .delete_objects_with_tier_delete_journal_and_accounting(bucket, requested, ObjectOptions::default())
+            .await;
+        assert_eq!(cache_probe.count(), 2, "one cache invalidation before and one after the batch");
+        assert_eq!(errors, vec![None; 17]);
+        assert_eq!(deleted.len(), 17);
+        assert_eq!(deleted[1].version_id, Some(versions[0]));
+        assert!(!deleted[1].delete_marker);
+        let marker = deleted[0].delete_marker_version_id.expect("committed marker ID");
+        assert!(!marker.is_nil());
+        for (slot, receipt) in deleted.iter().enumerate().filter(|(slot, _)| *slot != 1) {
+            assert_eq!(receipt.object_name, key);
+            assert!(receipt.delete_marker && receipt.found);
+            assert_eq!(receipt.delete_marker_version_id, Some(marker));
+            assert_eq!(receipt.coalesced_delete_marker_key.as_deref(), (slot != 0).then_some(key));
+        }
+
+        let listed = store
+            .clone()
+            .list_object_versions(bucket, "", None, None, None, 100)
+            .await
+            .expect("list committed versions");
+        assert!(!listed.is_truncated);
+        assert_eq!(listed.objects.len(), 2);
+        assert!(listed.objects.iter().all(|version| version.name == key));
+        assert!(
+            listed
+                .objects
+                .iter()
+                .any(|version| version.delete_marker && version.version_id == Some(marker))
+        );
+        assert!(
+            listed
+                .objects
+                .iter()
+                .any(|version| !version.delete_marker && version.version_id == Some(versions[1]))
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_batch_delete_mixed_marker_aliases_return_the_listed_marker() {
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "batch-alias-marker-slots";
+        let key = "nested/object";
+        store
+            .make_bucket(
+                bucket,
+                &MakeBucketOptions {
+                    versioning_enabled: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create versioned bucket");
+        let uploaded = store
+            .put_object(
+                bucket,
+                key,
+                &mut PutObjReader::from_vec(b"retained data version".to_vec()),
+                &ObjectOptions {
+                    versioned: true,
+                    write_completion: crate::object_api::WriteCompletion::TailDrained,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("seed a version behind the marker");
+        let data_version = uploaded.version_id.expect("versioned PUT returns an ID");
+
+        let requested = [key, r"nested\object", key];
+        let (deleted, errors, accounting) = store
+            .delete_objects_with_tier_delete_journal_and_accounting(
+                bucket,
+                requested
+                    .iter()
+                    .map(|&name| ObjectToDelete {
+                        object_name: name.to_owned(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ObjectOptions::default(),
+            )
+            .await;
+        assert_eq!(errors, [None, None, None]);
+        assert_eq!(deleted.len(), requested.len());
+        assert_eq!(accounting, [None, None, None]);
+        let marker = deleted[0].delete_marker_version_id.expect("committed marker ID");
+        assert!(!marker.is_nil());
+        for (slot, (result, requested_key)) in deleted.iter().zip(requested).enumerate() {
+            assert_eq!(result.object_name, requested_key);
+            assert_eq!(result.coalesced_delete_marker_key.as_deref(), (slot != 0).then_some(key));
+            assert!(result.delete_marker && result.found);
+            assert_eq!(result.delete_marker_version_id, Some(marker));
+            assert_eq!(result.delete_marker_mtime, deleted[0].delete_marker_mtime);
+        }
+
+        let listed = store
+            .clone()
+            .list_object_versions(bucket, "", None, None, None, 100)
+            .await
+            .expect("list committed versions");
+        assert!(!listed.is_truncated);
+        assert_eq!(listed.objects.len(), 2);
+        assert!(listed.objects.iter().all(|version| version.name == key));
+        assert!(
+            listed
+                .objects
+                .iter()
+                .any(|version| version.delete_marker && version.version_id == Some(marker))
+        );
+        assert!(
+            listed
+                .objects
+                .iter()
+                .any(|version| !version.delete_marker && version.version_id == Some(data_version))
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_batch_delete_aliases_remove_two_historical_versions_in_original_slots() {
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "batch-alias-historical-versions";
+        let canonical = "nested/object";
+        let alias = r"nested\object";
+        store
+            .make_bucket(
+                bucket,
+                &MakeBucketOptions {
+                    versioning_enabled: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create versioned bucket");
+        let mut ids = Vec::new();
+        for (key, body) in [
+            (canonical, b"first".as_slice()),
+            (canonical, b"second".as_slice()),
+            (canonical, b"retained current".as_slice()),
+            ("unaffected", b"other key".as_slice()),
+        ] {
+            let uploaded = store
+                .put_object(
+                    bucket,
+                    key,
+                    &mut PutObjReader::from_vec(body.to_vec()),
+                    &ObjectOptions {
+                        versioned: true,
+                        write_completion: crate::object_api::WriteCompletion::TailDrained,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("seed version");
+            ids.push(uploaded.version_id.expect("version ID"));
+        }
+        assert_ne!(ids[0], ids[1]);
+        let requested = [(canonical, ids[1]), (alias, ids[0])];
+        for (name, version) in requested {
+            let info = store
+                .get_object_info_for_delete(
+                    bucket,
+                    name,
+                    &ObjectOptions {
+                        version_id: Some(version.to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("both wire spellings can address stored versions");
+            assert_eq!(info.version_id, Some(version));
+        }
+        let (deleted, errors, accounting) = store
+            .delete_objects_with_tier_delete_journal_and_accounting(
+                bucket,
+                requested
+                    .iter()
+                    .map(|&(name, version)| ObjectToDelete {
+                        object_name: name.to_owned(),
+                        version_id: Some(version),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ObjectOptions::default(),
+            )
+            .await;
+        assert_eq!(errors, [None, None], "two historical aliases must delete in the same batch");
+        assert_eq!(deleted.len(), requested.len());
+        assert_eq!(accounting.len(), requested.len());
+        for (slot, (name, version)) in requested.into_iter().enumerate() {
+            assert_eq!(deleted[slot].object_name, name);
+            assert_eq!(deleted[slot].version_id, Some(version));
+            assert_eq!(accounting[slot].as_ref().and_then(|receipt| receipt.version_id), Some(version));
+            let error = store
+                .get_object_info_for_delete(
+                    bucket,
+                    name,
+                    &ObjectOptions {
+                        version_id: Some(version.to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect_err("the requested version must be absent");
+            assert!(is_err_version_not_found(&error) || is_err_object_not_found(&error), "{error}");
+        }
+        for (name, version) in [(canonical, ids[2]), ("unaffected", ids[3])] {
+            let info = store
+                .get_object_info(bucket, name, &ObjectOptions::default())
+                .await
+                .expect("unaffected version");
+            assert_eq!(info.version_id, Some(version));
+        }
+    }
+
     async fn marker_history(store: &Arc<ECStore>, bucket: &str) -> (Vec<Uuid>, Vec<Uuid>) {
         crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
         store
@@ -32385,11 +32990,20 @@ mod degraded_missing_delete_tests {
             .await;
         assert!(errors.iter().all(Option::is_none), "versioned missing batch must succeed: {errors:?}");
         assert_eq!(deleted.len(), names.len());
-        let mut markers = std::collections::HashSet::new();
+        let mut markers_by_name: HashMap<&str, Uuid> = HashMap::new();
+        let mut distinct_markers = std::collections::HashSet::new();
         for (result, name) in deleted.iter().zip(names) {
             assert!(result.delete_marker);
+            assert!(result.found);
             let version = result.delete_marker_version_id.expect("marker identity must be reported");
-            assert!(markers.insert(version), "each versioned deletion creates its own marker");
+            if let Some(&expected) = markers_by_name.get(name) {
+                assert_eq!(version, expected, "repeated slots for {name} share the committed marker");
+                assert_eq!(result.coalesced_delete_marker_key.as_deref(), Some(name));
+            } else {
+                assert!(distinct_markers.insert(version), "distinct keys create distinct markers");
+                assert!(result.coalesced_delete_marker_key.is_none());
+                markers_by_name.insert(name, version);
+            }
             for disk in disks.iter().skip(1) {
                 let persisted = disk
                     .read_version("", bucket, name, &version.to_string(), &crate::disk::ReadOptions::default())
@@ -32399,6 +33013,7 @@ mod degraded_missing_delete_tests {
                 assert_eq!(persisted.version_id, Some(version));
             }
         }
+        assert_eq!(markers_by_name.len(), 3);
         for disk in disks.iter().skip(1) {
             let data = disk
                 .read_version("", bucket, "existing", &original.to_string(), &crate::disk::ReadOptions::default())
@@ -34013,5 +34628,170 @@ mod batch_delete_clean_miss_tests {
             "lost outer fence must reject clean miss with NamespaceLockQuorumUnavailable, got {:?}",
             fence_errors[0]
         );
+    }
+
+    #[tokio::test]
+    async fn suspended_batch_delete_parallel_null_lock_check_preserves_marker_replacement_and_worm_denial() {
+        use rustfs_gateway_types::persistence::PersistedVersioningConfiguration;
+
+        let (_dirs, disks, set) = hermetic_set_disks_isolated(3).await;
+        let bucket = "suspended-parallel-null-lock-check";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create fixture bucket");
+        }
+
+        let t0 = OffsetDateTime::now_utc() - time::Duration::seconds(20);
+        let t1 = t0 + time::Duration::seconds(1);
+        let t2 = t1 + time::Duration::seconds(1);
+
+        // Build 24 keys (> BULK_DELETE_SOURCE_READS=16 so multiple prefetch waves run):
+        // - 0..10: v1 -> suspended null delete marker -> newer non-null v2 (must replace older null marker)
+        // - 11: retained null version (LEGAL_HOLD=ON) -> newer non-null v2 (must fail with PrefixAccessDenied)
+        // - 12..24: non-null v1 only (no null version; must succeed cleanly)
+        let total = 24usize;
+        for i in 0..total {
+            let key = format!("key-{i:02}");
+            if i < 11 {
+                set.put_object(
+                    bucket,
+                    &key,
+                    &mut PutObjReader::from_vec(b"v1".to_vec()),
+                    &ObjectOptions {
+                        versioned: true,
+                        mod_time: Some(t0),
+                        write_completion: crate::object_api::WriteCompletion::TailDrained,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("put v1");
+                set.delete_object(
+                    bucket,
+                    &key,
+                    ObjectOptions {
+                        version_suspended: true,
+                        mod_time: Some(t1),
+                        ..confirmed_absent_delete_opts()
+                    },
+                )
+                .await
+                .expect("create older null delete marker");
+                set.put_object(
+                    bucket,
+                    &key,
+                    &mut PutObjReader::from_vec(b"v2".to_vec()),
+                    &ObjectOptions {
+                        versioned: true,
+                        mod_time: Some(t2),
+                        write_completion: crate::object_api::WriteCompletion::TailDrained,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("put newer non-null v2");
+            } else if i == 11 {
+                let mut user_defined = HashMap::new();
+                user_defined.insert(metadata_keys::OBJECT_LOCK_LEGAL_HOLD.to_string(), "ON".to_string());
+                set.put_object(
+                    bucket,
+                    &key,
+                    &mut PutObjReader::from_vec(b"protected-null".to_vec()),
+                    &ObjectOptions {
+                        version_suspended: true,
+                        mod_time: Some(t0),
+                        user_defined,
+                        write_completion: crate::object_api::WriteCompletion::TailDrained,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("put legal-hold null version");
+                set.put_object(
+                    bucket,
+                    &key,
+                    &mut PutObjReader::from_vec(b"v2-on-top".to_vec()),
+                    &ObjectOptions {
+                        versioned: true,
+                        mod_time: Some(t2),
+                        write_completion: crate::object_api::WriteCompletion::TailDrained,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("put newer non-null version above protected null");
+            } else {
+                set.put_object(
+                    bucket,
+                    &key,
+                    &mut PutObjReader::from_vec(b"non-null-only".to_vec()),
+                    &ObjectOptions {
+                        versioned: true,
+                        mod_time: Some(t2),
+                        write_completion: crate::object_api::WriteCompletion::TailDrained,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("put non-null version");
+            }
+        }
+
+        let snapshot = Arc::new(DeleteReplicationConfigSnapshot::from_configs_for_test(
+            PersistedVersioningConfiguration {
+                status: Some("Suspended".to_owned()),
+                ..Default::default()
+            },
+            None,
+        ));
+        let batch: Vec<_> = (0..total)
+            .map(|i| ObjectToDelete {
+                object_name: format!("key-{i:02}"),
+                ..Default::default()
+            })
+            .collect();
+        let (deleted, errors) = set
+            .delete_objects(
+                bucket,
+                batch,
+                ObjectOptions {
+                    version_suspended: true,
+                    delete_replication_config_snapshot: Some(snapshot),
+                    ..confirmed_absent_delete_opts()
+                },
+            )
+            .await;
+
+        assert_eq!(deleted.len(), total);
+        assert_eq!(errors.len(), total);
+        for i in 0..total {
+            let key = format!("key-{i:02}");
+            if i == 11 {
+                assert!(
+                    matches!(errors[i], Some(StorageError::PrefixAccessDenied(_, _))),
+                    "{key} with WORM-protected null version below v2 must fail with PrefixAccessDenied, got {:?}",
+                    errors[i]
+                );
+                let null_info = set
+                    .get_object_info(
+                        bucket,
+                        &key,
+                        &ObjectOptions {
+                            version_id: Some(Uuid::nil().to_string()),
+                            version_suspended: true,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("protected null version must survive failed suspended delete");
+                assert!(!null_info.delete_marker);
+            } else {
+                assert!(errors[i].is_none(), "{key} unexpected error: {:?}", errors[i]);
+                assert!(deleted[i].delete_marker, "{key} must record suspended delete marker");
+                if i < 11 {
+                    let mtime = deleted[i].delete_marker_mtime.expect("replacement marker mtime");
+                    assert!(mtime > t2, "{key} replacement null delete marker must supersede v2");
+                }
+            }
+        }
     }
 }

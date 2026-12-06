@@ -2567,6 +2567,26 @@ impl NodeService {
             {
                 return Err(Status::invalid_argument("delete transaction must be a non-nil UUID"));
             }
+            DeleteRecoveryRpcOperation::TryPublishPreparedBatch { items, max_entries }
+                if items.is_empty()
+                    || items.len() > 1000
+                    || max_entries.is_some_and(|limit| limit > DELETE_RECOVERY_MAX_INSPECTION_ENTRIES)
+                    || items
+                        .iter()
+                        .any(|item| item.transaction.is_nil() || item.object.starts_with('/')) =>
+            {
+                return Err(Status::invalid_argument("invalid batched prepared delete publication"));
+            }
+            DeleteRecoveryRpcOperation::TryFinishAndFinalizePreparedBatch { items, max_entries }
+                if items.is_empty()
+                    || items.len() > 1000
+                    || max_entries.is_some_and(|limit| limit > DELETE_RECOVERY_MAX_INSPECTION_ENTRIES)
+                    || items
+                        .iter()
+                        .any(|item| item.transaction.is_nil() || item.object.starts_with('/')) =>
+            {
+                return Err(Status::invalid_argument("invalid batched prepared delete finalization"));
+            }
             DeleteRecoveryRpcOperation::ApplyVersion { opts, .. } | DeleteRecoveryRpcOperation::ApplyVersions { opts, .. }
                 if opts.old_data_dir.is_none_or(|transaction| transaction.is_nil())
                     || opts.undo_delete
@@ -2651,6 +2671,14 @@ impl NodeService {
                     .settle_delete_transaction(&request.volume, &object, transaction, expected_fingerprint, action)
                     .await
                     .map(DeleteRecoveryRpcReply::Settled),
+                DeleteRecoveryRpcOperation::TryPublishPreparedBatch { items, max_entries } => {
+                    disk.try_publish_prepared_delete_batch_for_rpc(&request.volume, items, max_entries)
+                        .await
+                }
+                DeleteRecoveryRpcOperation::TryFinishAndFinalizePreparedBatch { items, max_entries } => {
+                    disk.try_finish_and_finalize_prepared_delete_batch_for_rpc(&request.volume, items, max_entries)
+                        .await
+                }
             }
         } else {
             Err(DiskError::DiskNotFound)
@@ -4239,5 +4267,159 @@ mod multipart_index_tests {
                 .code(),
             tonic::Code::InvalidArgument
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn recover_delete_transaction_batched_prepared_validation_and_budget_enforcement() {
+        use super::{DELETE_RECOVERY_MAX_INSPECTION_ENTRIES, DeleteOptions, RecoverDeleteTransactionRequest};
+        use crate::storage::storage_api::{DELETE_RECOVERY_PROTOCOL_VERSION, DeleteRecoveryRpcOperation, DeleteRecoveryRpcReply};
+
+        let _ = rustfs_credentials::set_global_rpc_secret("batched-prepared-rpc-test-secret".to_owned());
+
+        let make_signed = |disk: &str, volume: &str, op: &DeleteRecoveryRpcOperation| {
+            let mut request = Request::new(RecoverDeleteTransactionRequest {
+                disk: disk.to_owned(),
+                volume: volume.to_owned(),
+                protocol_version: DELETE_RECOVERY_PROTOCOL_VERSION,
+                operation: rmp_serde::to_vec_named(op).expect("encode batch op").into(),
+            });
+            let body =
+                rustfs_protos::canonical_recover_delete_transaction_request_body(request.get_ref()).expect("canonical body");
+            set_tonic_canonical_body_digest(&mut request, &body).expect("body digest");
+            request
+                .metadata_mut()
+                .insert("x-rustfs-rpc-auth-version", "2".parse().expect("version metadata"));
+            request
+        };
+
+        // 1. Validation rejections (empty, nil tx, leading '/', max_entries > cap).
+        let service = super::super::make_server();
+        let valid_tx = Uuid::new_v4();
+        let invalid_ops = vec![
+            DeleteRecoveryRpcOperation::try_publish_prepared_batch(Vec::new(), Some(16)),
+            DeleteRecoveryRpcOperation::try_publish_prepared_batch(vec![("/abs".into(), valid_tx)], Some(16)),
+            DeleteRecoveryRpcOperation::try_publish_prepared_batch(vec![("rel".into(), Uuid::nil())], Some(16)),
+            DeleteRecoveryRpcOperation::try_publish_prepared_batch(
+                vec![("rel".into(), valid_tx)],
+                Some(DELETE_RECOVERY_MAX_INSPECTION_ENTRIES + 1),
+            ),
+            DeleteRecoveryRpcOperation::try_finish_and_finalize_prepared_batch(Vec::new(), Some(16)),
+        ];
+        for op in invalid_ops {
+            let err = service
+                .handle_recover_delete_transaction(make_signed("unknown", "bucket", &op))
+                .await
+                .expect_err("invalid batched prepared op must fail validation");
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        }
+
+        // 2. Real local disk end-to-end RPC execution: prepare 2 objects, publish via
+        //    TryPublishPreparedBatch with max_entries=Some(0) (cached fast path), then
+        //    finalize via TryFinishAndFinalizePreparedBatch with max_entries=Some(128).
+        let root = tempfile::tempdir().expect("RPC batch delete root");
+        let env = Box::pin(
+            rustfs_test_utils::TestECStoreEnv::builder()
+                .base_dir(root.path())
+                .init_bucket_metadata(false)
+                .build(),
+        )
+        .await;
+        let service = super::super::make_server();
+        let target = env.endpoint_pools.as_ref()[0].endpoints.as_ref()[0].to_string();
+        let disk = service.find_disk(&target).await.expect("disk lookup").expect("local disk");
+        let bucket = "batched-prepared-rpc-bucket";
+        disk.make_volume(bucket).await.expect("create bucket");
+        let keys = ["obj-a", "obj-b"];
+        for key in keys {
+            let mut info = FileInfo::new(key, 1, 0);
+            info.volume = bucket.to_owned();
+            info.name = key.to_owned();
+            info.version_id = Some(Uuid::nil());
+            info.erasure.index = 1;
+            info.size = 4;
+            info.parts = vec![rustfs_filemeta::ObjectPartInfo {
+                number: 1,
+                size: 4,
+                actual_size: 4,
+                ..Default::default()
+            }];
+            info.data = Some(bytes::Bytes::from_static(b"data"));
+            info.set_inline_data();
+            info.mod_time = Some(time::OffsetDateTime::now_utc());
+            info.fresh = true;
+            disk.write_metadata(bucket, bucket, key, info).await.expect("write metadata");
+        }
+        let tx = Uuid::new_v4();
+        for key in keys {
+            disk.delete_version_recoverable(
+                bucket,
+                key,
+                FileInfo::default(),
+                false,
+                DeleteOptions {
+                    old_data_dir: Some(tx),
+                    recoverable_delete: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("prepare recoverable delete");
+        }
+
+        let pub_op = DeleteRecoveryRpcOperation::try_publish_prepared_batch(
+            keys.iter().map(|key| ((*key).to_owned(), tx)).collect(),
+            Some(0),
+        );
+        let pub_resp = service
+            .handle_recover_delete_transaction(make_signed(&target, bucket, &pub_op))
+            .await
+            .expect("batch publish RPC")
+            .into_inner();
+        assert!(pub_resp.success, "batch publish must succeed: {:?}", pub_resp.error);
+        let pub_reply: DeleteRecoveryRpcReply =
+            rustfs_protos::decode_delete_recovery_payload(&pub_resp.result).expect("decode batch publish reply");
+        let finish_items = match pub_reply {
+            DeleteRecoveryRpcReply::TryPublishedPreparedBatch {
+                results,
+                visited,
+                work_limit_exceeded,
+            } => {
+                assert_eq!(results.len(), keys.len());
+                assert_eq!(visited, 0, "cached prepared publish should scan zero entries");
+                assert!(!work_limit_exceeded);
+                keys.iter()
+                    .zip(results)
+                    .map(|(key, entry)| {
+                        let entry = entry.expect("published entry");
+                        assert!(entry.sole && entry.satisfied);
+                        ((*key).to_owned(), tx, entry.journal)
+                    })
+                    .collect::<Vec<_>>()
+            }
+            other => panic!("unexpected publish batch reply: {other:?}"),
+        };
+
+        let fin_op = DeleteRecoveryRpcOperation::try_finish_and_finalize_prepared_batch(finish_items, Some(128));
+        let fin_resp = service
+            .handle_recover_delete_transaction(make_signed(&target, bucket, &fin_op))
+            .await
+            .expect("batch finalize RPC")
+            .into_inner();
+        assert!(fin_resp.success, "batch finalize must succeed: {:?}", fin_resp.error);
+        let fin_reply: DeleteRecoveryRpcReply =
+            rustfs_protos::decode_delete_recovery_payload(&fin_resp.result).expect("decode batch finalize reply");
+        match fin_reply {
+            DeleteRecoveryRpcReply::TryFinishedAndFinalizedPreparedBatch {
+                results,
+                visited,
+                work_limit_exceeded,
+            } => {
+                assert_eq!(results, vec![true, true]);
+                assert!(visited <= 128);
+                assert!(!work_limit_exceeded);
+            }
+            other => panic!("unexpected finalize batch reply: {other:?}"),
+        }
     }
 }

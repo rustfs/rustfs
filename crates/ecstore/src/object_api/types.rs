@@ -971,6 +971,37 @@ pub enum ShardIntegrityWriteMode {
     Protected,
 }
 
+/// Bulk-delete windows share the original per-set I/O limits. Independent
+/// erasure sets have separate disk queues and retain their own allowance.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct BulkDeleteIoBudget {
+    sets: parking_lot::Mutex<HashMap<(usize, usize), Arc<BulkDeleteSetIo>>>,
+}
+
+impl BulkDeleteIoBudget {
+    pub(crate) fn for_set(&self, pool: usize, set: usize) -> Arc<BulkDeleteSetIo> {
+        Arc::clone(self.sets.lock().entry((pool, set)).or_default())
+    }
+}
+
+pub(crate) const BULK_DELETE_SOURCE_READS: usize = 16;
+pub(crate) const BULK_DELETE_JOURNAL_PUBLICATIONS: usize = 32;
+
+pub(crate) struct BulkDeleteSetIo {
+    pub(crate) source_reads: tokio::sync::Semaphore,
+    pub(crate) journal_publications: tokio::sync::Semaphore,
+}
+
+impl Default for BulkDeleteSetIo {
+    fn default() -> Self {
+        Self {
+            source_reads: tokio::sync::Semaphore::new(BULK_DELETE_SOURCE_READS),
+            journal_publications: tokio::sync::Semaphore::new(BULK_DELETE_JOURNAL_PUBLICATIONS),
+        }
+    }
+}
+
 /// Shared foreground recovery allowance. Clones of ObjectOptions retain one request budget.
 /// Credits cover directory entries (including a minimum charge for an empty probe) and
 /// transaction inspections. Each bounded call is admitted while credits remain and is
@@ -1245,6 +1276,9 @@ pub struct ObjectOptions {
     pub multipart_copy_source_locked: bool,
     #[doc(hidden)]
     pub delete_recovery_work_budget: Option<Arc<DeleteRecoveryWorkBudget>>,
+    /// Shared only by the windows of one bulk-delete request.
+    #[doc(hidden)]
+    pub bulk_delete_io_budget: Option<Arc<BulkDeleteIoBudget>>,
     /// Caller-provided destination for a GET body: when set, the legacy
     /// duplex read pipeline writes the decoded bytes straight into this sink
     /// instead of a pipe the caller drains, and the returned reader only
@@ -2871,6 +2905,44 @@ mod tests {
     mod m_compatible;
     #[cfg(not(feature = "m-compatible"))]
     mod native;
+
+    #[test]
+    fn bulk_delete_windows_share_io_permits_only_for_the_same_erasure_set_and_request() {
+        let first_window = ObjectOptions {
+            bulk_delete_io_budget: Some(Arc::default()),
+            ..Default::default()
+        };
+        let second_window = first_window.clone();
+        let first_set = first_window
+            .bulk_delete_io_budget
+            .as_ref()
+            .expect("window I/O budget")
+            .for_set(0, 1);
+        let same_set = second_window
+            .bulk_delete_io_budget
+            .as_ref()
+            .expect("window I/O budget")
+            .for_set(0, 1);
+        let _reads = first_set
+            .source_reads
+            .try_acquire_many(BULK_DELETE_SOURCE_READS as u32)
+            .expect("reserve all permits for this set");
+        let _journals = first_set
+            .journal_publications
+            .try_acquire_many(BULK_DELETE_JOURNAL_PUBLICATIONS as u32)
+            .expect("reserve all permits for this set");
+        assert!(same_set.source_reads.try_acquire().is_err());
+        assert!(same_set.journal_publications.try_acquire().is_err());
+        let options = second_window.bulk_delete_io_budget.expect("second window I/O budget");
+        for independent in [
+            options.for_set(0, 2),
+            options.for_set(1, 1),
+            BulkDeleteIoBudget::default().for_set(0, 1),
+        ] {
+            assert!(independent.source_reads.try_acquire().is_ok());
+            assert!(independent.journal_publications.try_acquire().is_ok());
+        }
+    }
 
     #[test]
     fn replication_status_writeback_condition_remains_indirected() {
