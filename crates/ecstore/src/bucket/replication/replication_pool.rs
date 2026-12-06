@@ -963,7 +963,7 @@ async fn replay_mrf_object_entry<S: ReplicationStorage>(
         })
     } else {
         let roi = admitted_mrf_replicate_object(oi, entry, entry.op.replication_type());
-        if replicate_object_with_outcome(&roi, storage.clone())
+        if replicate_object_with_outcome(&roi, storage.clone(), true)
             .await
             .1
             .consumes_mrf_entry()
@@ -2604,7 +2604,7 @@ async fn process_replication_operation<S: ReplicationStorage>(
         ReplicationOperation::Object(obj_info) => {
             let _backlog = ReplicationBacklogGuard::for_object(stats, obj_info.as_ref());
             let _in_flight = ReplicationInFlightGuard::new(in_flight, obj_info.as_ref());
-            let (_, disposition) = replicate_object_with_outcome(&obj_info, storage).await;
+            let (_, disposition) = replicate_object_with_outcome(&obj_info, storage, false).await;
             if !disposition.consumes_mrf_entry() {
                 queue_mrf_save_entry(mrf_save_tx, obj_info.to_mrf_entry(), "object_retry").await;
             }

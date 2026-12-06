@@ -6,7 +6,7 @@ permissions:
   contents: read
 jobs:
   resync-restart:
-    if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-3440-current-release-runtime'
+    if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-3440-overlapping-target-generation'
     name: Replica replay on current release runtime
     # Match the replication lane's native Linux build and dual-server capacity.
     runs-on: sm-standard-4
@@ -27,7 +27,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = dbea26d2aea20d58e7f46ac1587302eef2c12a46
+          test "$(git rev-parse HEAD^)" = d1a98ce09ccb4d1710f49730eadadce3362be1e0
       - name: Setup Rust environment
         uses: ./.github/actions/setup
         with:
@@ -59,6 +59,16 @@ jobs:
             if [[ "$rc" != 0 ]]; then status=1; fi
           done
           exit "$status"
+      - name: Run outbound replication target matrix
+        env:
+          RUSTFS_E2E_LOG_DIR: ${{ runner.temp }}/replication-target-matrix
+        run: |
+          set -euo pipefail
+          python3 scripts/e2e_binary.py run -- cargo nextest run --locked \
+            --profile e2e-repl-nightly -p e2e_test \
+            -E 'test(replication_target_matrix_test::)' \
+            --no-tests fail --retries 0 --success-output never --failure-output never
+
       - name: Upload version request history
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

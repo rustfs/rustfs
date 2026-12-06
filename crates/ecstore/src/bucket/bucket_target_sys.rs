@@ -187,6 +187,34 @@ const FIND_VERSION_BY_ETAG_MAX_PAGES: usize = 8;
 /// Candidate cap for [`TargetClient::replica_candidates`]: more than this
 /// many matching versions of one key is ambiguity by any measure.
 const FIND_VERSION_BY_ETAG_MAX_MATCHES: usize = 16;
+// S3 targets that allocate their own version IDs need a durable identifier
+// that is part of the remote write itself, including when its reply is lost.
+const REPLICA_SOURCE_VERSION_META: &str = "rustfs-replication-source-version";
+const REPLICA_SOURCE_VERSION_HEADER: &str = "x-amz-meta-rustfs-replication-source-version";
+const S3_USER_METADATA_LIMIT: usize = 2 * 1024;
+const REPLICA_ORIGIN_MAX_HEADS: usize = 32;
+
+fn insert_replica_source_version(headers: &mut HeaderMap, version: Uuid) {
+    let marker = version.hyphenated().to_string();
+    let size: usize = headers
+        .iter()
+        .filter(|(name, _)| name.as_str().starts_with("x-amz-meta-"))
+        .map(|(name, value)| name.as_str().len() + value.as_bytes().len())
+        .sum();
+    if !headers.contains_key(REPLICA_SOURCE_VERSION_HEADER)
+        && size + REPLICA_SOURCE_VERSION_HEADER.len() + marker.len() <= S3_USER_METADATA_LIMIT
+        && let Ok(value) = HeaderValue::from_str(&marker)
+    {
+        headers.insert(REPLICA_SOURCE_VERSION_HEADER, value);
+    }
+}
+
+fn replica_origin_lookup_incomplete() -> HeadObjectSdkError {
+    Box::new(SdkError::construction_failure(std::io::Error::other(
+        "replica source-version lookup exceeded its bounded history",
+    )))
+}
+
 pub type GetObjectSdkError = Box<SdkError<GetObjectError>>;
 pub type GetObjectTaggingSdkError = Box<SdkError<GetObjectTaggingError>>;
 pub type PutObjectTaggingSdkError = Box<SdkError<PutObjectTaggingError>>;
@@ -2155,6 +2183,116 @@ impl TargetClient {
         Ok(output)
     }
 
+    pub(super) fn uses_replica_source_version_marker(&self) -> bool {
+        !self.is_site_replication_peer() && self.version_identity_capability() != VersionIdentityCapability::Adopts
+    }
+
+    fn mark_replica_source_version(&self, headers: &mut HeaderMap, opts: &PutObjectOptions) {
+        if opts.internal.replication_request
+            && self.uses_replica_source_version_marker()
+            && let Ok(version) = Uuid::parse_str(&opts.internal.source_version_id)
+            && !version.is_nil()
+        {
+            insert_replica_source_version(headers, version);
+        }
+    }
+
+    pub(super) async fn replica_with_source_version(
+        &self,
+        object: &str,
+        source_version: Uuid,
+    ) -> Result<Option<(String, HeadObjectOutput)>, HeadObjectSdkError> {
+        let marker = source_version.hyphenated().to_string();
+        let matches_marker = |head: &HeadObjectOutput| {
+            head.metadata()
+                .and_then(|meta| meta.get(REPLICA_SOURCE_VERSION_META))
+                .is_some_and(|value| value == &marker)
+        };
+        let mut found = None;
+        let current = match self.head_object(&self.bucket, object, None).await {
+            Ok(head) => {
+                let assigned = head
+                    .version_id()
+                    .filter(|id| !id.is_empty() && *id != "null")
+                    .map(str::to_string);
+                if matches_marker(&head)
+                    && let Some(id) = &assigned
+                {
+                    found = Some((id.clone(), head));
+                }
+                assigned
+            }
+            // The current-version HEAD can require a different permission
+            // from an explicit version, so still try the version listing.
+            Err(error)
+                if error
+                    .raw_response()
+                    .is_some_and(|response| matches!(response.status().as_u16(), 403 | 404)) =>
+            {
+                None
+            }
+            Err(error) => return Err(error),
+        };
+
+        let mut key_marker = None;
+        let mut version_marker = None;
+        let mut remaining_heads = REPLICA_ORIGIN_MAX_HEADS;
+        for _ in 0..FIND_VERSION_BY_ETAG_MAX_PAGES {
+            let page = self
+                .client
+                .list_object_versions()
+                .bucket(&self.bucket)
+                .prefix(object)
+                .max_keys(FIND_VERSION_BY_ETAG_PAGE_SIZE)
+                .set_key_marker(key_marker.take())
+                .set_version_id_marker(version_marker.take())
+                .send()
+                .await
+                .map_err(|error| Box::new(SdkError::construction_failure(error)))?;
+
+            for version in page.versions() {
+                if version.key().is_some_and(|key| key > object) {
+                    return Ok(found);
+                }
+                let Some(id) = version.version_id().filter(|id| !id.is_empty() && *id != "null") else {
+                    continue;
+                };
+                if version.key() != Some(object) || current.as_deref() == Some(id) {
+                    continue;
+                }
+                let Some(next) = remaining_heads.checked_sub(1) else {
+                    return Err(replica_origin_lookup_incomplete());
+                };
+                remaining_heads = next;
+                match self.head_object(&self.bucket, object, Some(id.to_string())).await {
+                    Ok(head) if matches_marker(&head) => {
+                        if found.is_some() {
+                            return Err(Box::new(SdkError::construction_failure(std::io::Error::other(
+                                "more than one target version carries this replication source version",
+                            ))));
+                        }
+                        found = Some((id.to_string(), head));
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.raw_response().is_some_and(|response| response.status().as_u16() == 404) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            if !page.is_truncated().unwrap_or(false) {
+                return Ok(found);
+            }
+            key_marker = page.next_key_marker().map(str::to_string);
+            version_marker = page.next_version_id_marker().map(str::to_string);
+            if key_marker.as_deref().is_some_and(|key| key > object) {
+                return Ok(found);
+            }
+            if key_marker.is_none() {
+                return Err(replica_origin_lookup_incomplete());
+            }
+        }
+        Err(replica_origin_lookup_incomplete())
+    }
+
     /// Candidate replicas by content identity on a target that mints its own
     /// version ids: page `ListObjectVersions` under the exact key and report
     /// the live versions that match `identity`, newest first. Delete markers
@@ -2426,6 +2564,7 @@ impl TargetClient {
         opts: &PutObjectOptions,
     ) -> Result<RemotePutObjectResponse, S3ClientError> {
         let mut headers = opts.header();
+        self.mark_replica_source_version(&mut headers, opts);
 
         let mut builder = self.client.put_object();
 
@@ -2549,7 +2688,8 @@ impl TargetClient {
         // Object metadata belongs to CreateMultipartUpload in S3 semantics;
         // building only the source-version headers here used to drop user
         // metadata, content-type, and the SSE intent for multipart replicas.
-        let headers = opts.header();
+        let mut headers = opts.header();
+        self.mark_replica_source_version(&mut headers, opts);
         let version_id = opts.internal.source_version_id.clone();
         // The remote version of a multipart replication is decided at initiate
         // time; CompleteMultipartUpload does not read a versionId.
@@ -2983,6 +3123,26 @@ impl Error for BucketTargetError {}
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn replica_source_version_metadata_respects_destination_user_metadata() {
+        let version = uuid::Uuid::new_v4();
+        let mut headers = http::HeaderMap::new();
+        let key = super::REPLICA_SOURCE_VERSION_HEADER;
+        let payload_size = super::S3_USER_METADATA_LIMIT - key.len() - 36 - "x-amz-meta-existing".len();
+        headers.insert("x-amz-meta-existing", http::HeaderValue::from_str(&"a".repeat(payload_size)).unwrap());
+        super::insert_replica_source_version(&mut headers, version);
+        assert_eq!(headers[key].to_str().unwrap(), version.hyphenated().to_string());
+
+        headers.insert(key, http::HeaderValue::from_static("existing-user-value"));
+        super::insert_replica_source_version(&mut headers, version);
+        assert_eq!(headers[key], "existing-user-value");
+
+        headers.remove(key);
+        headers.insert("x-amz-meta-existing", http::HeaderValue::from_str(&"a".repeat(payload_size + 1)).unwrap());
+        super::insert_replica_source_version(&mut headers, version);
+        assert!(!headers.contains_key(key));
+    }
+
     use super::*;
     use crate::bucket::remote_s3_client::{
         EXPIRED_REMOTE_TARGET_CREDENTIALS, RemoteS3RetryPolicy, RemoteTargetCredentialsProvider,

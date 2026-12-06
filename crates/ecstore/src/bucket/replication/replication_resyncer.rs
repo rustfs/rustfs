@@ -515,6 +515,8 @@ struct LocatedReplica {
 enum LocatedBy {
     /// The target version the source ledger recorded for this version.
     Ledger,
+    /// The target version carries the exact source version from its write.
+    SourceVersion,
     /// The one candidate content identity left (`ListObjectVersions`).
     ContentIdentity,
     /// Whatever version is current under the key (AWS-style fallback):
@@ -558,6 +560,11 @@ fn located_replica_matches(identity: Option<&ReplicaIdentity<'_>>, located: &Loc
         return false;
     };
     let head = &located.head;
+    if located.by == LocatedBy::SourceVersion
+        && let ReplicaIdentity::Encrypted { shape, .. } = identity
+    {
+        return head.content_length() == Some(shape.size);
+    }
     match identity.evidence(head.e_tag(), head.content_length(), head.last_modified()) {
         Some(ReplicaEvidence::Etag) => true,
         Some(ReplicaEvidence::Shape) => located.by != LocatedBy::CurrentVersion,
@@ -676,6 +683,7 @@ struct ReplicaSource<'a> {
     version_id: Option<Uuid>,
     identity: Option<ReplicaIdentity<'a>>,
     ledger_version_id: Option<&'a str>,
+    check_source_version: bool,
 }
 
 async fn replica_head_fallback(
@@ -690,6 +698,7 @@ async fn replica_head_fallback(
         version_id: source_version_id,
         identity,
         ledger_version_id,
+        check_source_version,
     } = source;
     let format_mismatch = is_version_id_format_mismatch(err);
     if !format_mismatch && !head_object_not_found(err) {
@@ -711,6 +720,43 @@ async fn replica_head_fallback(
             // before concluding that the replica is missing.
             Err(e) if head_object_not_found(&e) || is_version_id_format_mismatch(&e) => {}
             Err(e) => return Some(Err(e)),
+        }
+    }
+    if tgt_client.uses_replica_source_version_marker()
+        && let Some(version) = source_version_id.filter(|id| !id.is_nil())
+    {
+        if check_source_version {
+            return Some(
+                tgt_client
+                    .replica_with_source_version(object, version)
+                    .await
+                    .and_then(|result| {
+                        result
+                            .map(|(assigned, head)| {
+                                let located = LocatedReplica {
+                                    head,
+                                    version_id: Some(assigned),
+                                    by: LocatedBy::SourceVersion,
+                                };
+                                if !located_replica_matches(identity.as_ref(), &located) {
+                                    return Err(Box::new(SdkError::construction_failure(std::io::Error::other(
+                                        "target replica with this source version has unexpected content",
+                                    ))));
+                                }
+                                Ok(located)
+                            })
+                            .transpose()
+                    }),
+            );
+        }
+        // An initial object transfer already knows it has not sent this
+        // version. A current-version HEAD by content can find a sibling.
+        if content_identity.is_none() {
+            return Some(if format_mismatch {
+                head_object_fallback(tgt_client, object).await.map(|_| None)
+            } else {
+                Ok(None)
+            });
         }
     }
     let encrypted = matches!(identity, Some(ReplicaIdentity::Encrypted { .. }));
@@ -2078,6 +2124,7 @@ async fn verify_resync_head_result(
                     version_id: roi.version_id,
                     identity,
                     ledger_version_id: ledger_version_id.as_deref(),
+                    check_source_version: false,
                 },
                 Some(&NoSiblingLedger),
                 &err,
@@ -2156,7 +2203,7 @@ async fn resync_worker_replicate_object<S: ReplicationStorage>(
 
     roi.op_type = ReplicationType::ExistingObject;
     roi.event_type = REPLICATE_EXISTING.to_string();
-    let (_, disposition) = replicate_object_with_outcome(roi, storage.clone()).await;
+    let (_, disposition) = replicate_object_with_outcome(roi, storage.clone(), false).await;
     disposition == ReplicationAttemptDisposition::LockBusy && roi.version_id.is_some_and(|id| !id.is_nil())
 }
 
@@ -4173,7 +4220,7 @@ async fn replicate_delete_to_target(
 }
 
 pub async fn replicate_object<S: ReplicationStorage>(roi: ReplicateObjectInfo, storage: Arc<S>) -> ReplicationState {
-    replicate_object_with_outcome(&roi, storage).await.0
+    replicate_object_with_outcome(&roi, storage, false).await.0
 }
 
 enum ReplicationStatePersistOutcome {
@@ -4326,6 +4373,7 @@ async fn persist_replication_state_if_current<S: ReplicationStorage>(
 pub(crate) async fn replicate_object_with_outcome<S: ReplicationStorage>(
     roi: &ReplicateObjectInfo,
     storage: Arc<S>,
+    from_mrf: bool,
 ) -> (ReplicationState, ReplicationAttemptDisposition) {
     // Conflicting compatibility aliases, empty opaque timestamps, and invalid
     // mutation UUIDs are corruption, not evidence that another generation
@@ -4432,7 +4480,7 @@ pub(crate) async fn replicate_object_with_outcome<S: ReplicationStorage>(
         let is_site_peer = tgt_client.is_site_replication_peer();
         join_set.spawn(async move {
             let tgt_info = if roi_clone.op_type == ReplicationType::Object {
-                roi_clone.replicate_object(storage_clone, tgt_client).await
+                roi_clone.replicate_object(storage_clone, tgt_client, from_mrf).await
             } else {
                 roi_clone.replicate_all(storage_clone, tgt_client).await
             };
@@ -4717,6 +4765,7 @@ trait ReplicateObjectInfoExt {
         &self,
         storage: Arc<S>,
         tgt_client: Arc<TargetClient>,
+        from_mrf: bool,
     ) -> ReplicatedTargetInfo;
     async fn replicate_all<S: ReplicationStorage>(&self, storage: Arc<S>, tgt_client: Arc<TargetClient>) -> ReplicatedTargetInfo;
     fn to_object_info(&self) -> ObjectInfo;
@@ -4727,6 +4776,7 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
         &self,
         storage: Arc<S>,
         tgt_client: Arc<TargetClient>,
+        from_mrf: bool,
     ) -> ReplicatedTargetInfo {
         let bucket = self.bucket.clone();
         let object = self.name.clone();
@@ -4911,8 +4961,8 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
                 let ledger_version_id = ledger_target_version_id(&object_info.user_defined, &tgt_client.arn);
                 // A fresh write has no replica to find by content: an older
                 // generation with the same bytes would be mistaken for one.
-                // Only the ledger (a lost response of this very version) and
-                // the AWS-style format fallback apply here.
+                // A replay can re-use the target version only when its
+                // source marker or the source ledger identifies it.
                 let identity = replica_identity(&object_info);
                 if let Some(fallback) = replica_head_fallback(
                     &tgt_client,
@@ -4922,6 +4972,7 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
                         version_id: self.version_id,
                         identity,
                         ledger_version_id: ledger_version_id.as_deref(),
+                        check_source_version: from_mrf || rinfo.prev_replication_status == ReplicationStatusType::Failed,
                     },
                     None,
                     &e,
@@ -5589,6 +5640,8 @@ async fn resolve_replicate_all_action(
                     version_id: roi.version_id,
                     identity,
                     ledger_version_id: ledger_version_id.as_deref(),
+                    check_source_version: roi.op_type == ReplicationType::Heal
+                        || rinfo.prev_replication_status == ReplicationStatusType::Failed,
                 },
                 Some(siblings),
                 &e,

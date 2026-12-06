@@ -433,12 +433,18 @@ async fn run_redrive_does_not_duplicate(objects: RedriveObjects) -> TestResult {
     }
     verify_uncommitted_write_preserves_target_version(&source_client, source_bucket, &target, &target_bucket, encrypted).await?;
 
-    // Shape 1: the PUT is stored, its response is lost, and recovery replays it.
+    // Shape 1: the target already holds an independent version with the
+    // same bytes. It then stores the replica but drops the PUT response.
     let heal_key = "redrive/heal.bin";
+    let seed_etag = target.put_seed_object(&target_bucket, heal_key, payload(8 * 1024, 0x02), &SeedMetadata::new());
+    let seed_version = single_target_version(&target, &target_bucket, heal_key)?;
     target.inject_for_key(FakeTargetOperation::PutObject, heal_key, FakeTargetFault::DisconnectAfterResponse, 1);
     let healed = put(heal_key, 0x02, 8 * 1024).await?;
     let healed_version = healed.version_id().ok_or("source PUT returned no version id")?.to_string();
-    wait_for_replication_status_and_single_version(&source_client, source_bucket, &target, &target_bucket, heal_key).await?;
+    if !encrypted {
+        assert_eq!(healed.e_tag().map(|etag| etag.trim_matches('"')), Some(seed_etag.as_str()));
+    }
+    wait_for_replication_status_and_version_count(&source_client, source_bucket, &target, &target_bucket, heal_key, 2).await?;
     let target_requests = target.requests();
     let writes: Vec<_> = target_requests
         .iter()
@@ -453,12 +459,17 @@ async fn run_redrive_does_not_duplicate(objects: RedriveObjects) -> TestResult {
         .as_ref()
         .ok_or("target did not prepare the first response")?;
     assert_eq!(initial_response.status, 200);
-    let replica = single_target_version(&target, &target_bucket, heal_key)?;
-    assert_eq!(
-        initial_response.version_id.as_deref(),
-        Some(replica.as_str()),
+    let committed = initial_response
+        .version_id
+        .as_deref()
+        .ok_or("first PUT assigned no target version")?;
+    assert!(
+        target
+            .stored_versions(&target_bucket, heal_key)
+            .contains(&(committed.to_string(), false)),
         "the replay must preserve the version the lost response identified"
     );
+    assert_ne!(committed, seed_version);
 
     // Shape 2: an existing-object resync re-drives a COMPLETED object.
     let resync_key = "redrive/resync.bin";
@@ -484,11 +495,11 @@ async fn run_redrive_does_not_duplicate(objects: RedriveObjects) -> TestResult {
         .await
         .map_err(|_| "existing-object resync did not complete within 90 seconds")??;
     assert!(replicated >= 3, "resync must count the located replicas as replicated, got {replicated}");
-    for key in [probe_key, heal_key, resync_key] {
+    for (key, expected_count) in [(probe_key, 1), (heal_key, 2), (resync_key, 1)] {
         let versions = target.stored_versions(&target_bucket, key);
         assert_eq!(
             versions.len(),
-            1,
+            expected_count,
             "{key}: a re-drive against a target that mints its own version ids must not mint another one: {versions:?}"
         );
     }
@@ -502,8 +513,8 @@ async fn run_redrive_does_not_duplicate(objects: RedriveObjects) -> TestResult {
         .version_id(&healed_version)
         .send()
         .await?;
-    wait_until("permanent delete of the healed replica", || async {
-        Ok(target.stored_versions(&target_bucket, heal_key).is_empty())
+    wait_until("permanent delete of only the healed replica", || async {
+        Ok(target.stored_versions(&target_bucket, heal_key) == [(seed_version.clone(), false)])
     })
     .await?;
 
@@ -1030,12 +1041,13 @@ where
 
 /// Wait until `key` is COMPLETED on the source and, for the observation
 /// window after that, the target still holds exactly one live version of it.
-async fn wait_for_replication_status_and_single_version(
+async fn wait_for_replication_status_and_version_count(
     source_client: &Client,
     source_bucket: &str,
     target: &FakeS3Target,
     target_bucket: &str,
     key: &str,
+    expected_count: usize,
 ) -> TestResult {
     // A lost PUT response first settles the object FAILED. Wait for the
     // recovery path to resolve the existing replica and publish COMPLETED.
@@ -1048,39 +1060,46 @@ async fn wait_for_replication_status_and_single_version(
             sleep(Duration::from_millis(250)).await;
         }
     };
-    timeout(Duration::from_secs(90), converged)
-        .await
-        .map_err(|_| format!("{key}: heal re-drive did not converge to COMPLETED within 90 seconds"))??;
+    let outcome = timeout(Duration::from_secs(90), converged).await;
+    if !matches!(outcome, Ok(Ok(()))) {
+        record_replay_trace(target, target_bucket, key)?;
+        return outcome.map_err(|_| format!("{key}: heal re-drive did not converge to COMPLETED within 90 seconds"))?;
+    }
     // Observe the target through several recovery intervals. A duplicate
-    // would show up here as a second stored version.
+    // would show up here as an extra stored version.
     for _ in 0..12 {
         let versions = target.stored_versions(target_bucket, key);
-        if versions.len() != 1 {
-            let requests = target.requests();
-            let events: Vec<_> = requests
-                .iter()
-                .filter(|record| {
-                    record.bucket == target_bucket
-                        && (record.key.as_deref() == Some(key) || record.prefix.as_deref() == Some(key))
-                })
-                .map(|record| {
-                    let version = |id: Option<&str>| id.and_then(|id| uuid::Uuid::parse_str(id).ok()).map(|id| id.to_string());
-                    let response = record.prepared_response.as_ref();
-                    serde_json::json!({
-                        "operation": format!("{:?}", record.operation),
-                        "requested_version": version(record.version_id.as_deref().or(record.source_version_id.as_deref())),
-                        "status": response.map(|response| response.status),
-                        "assigned_version": version(response.and_then(|response| response.version_id.as_deref())),
-                    })
-                })
-                .collect();
-            if let Some(trace) = std::env::var_os("RUSTFS_E2E_REPLAY_TRACE") {
-                std::fs::write(trace, serde_json::to_vec_pretty(&events)?)?;
-            }
-            return Err(format!("{key}: expected one live target version, got {}", versions.len()).into());
+        if versions.len() != expected_count {
+            record_replay_trace(target, target_bucket, key)?;
+            return Err(format!("{key}: expected {expected_count} live target versions, got {}", versions.len()).into());
         }
         sleep(Duration::from_millis(500)).await;
     }
+    record_replay_trace(target, target_bucket, key)
+}
+
+fn record_replay_trace(target: &FakeS3Target, target_bucket: &str, key: &str) -> TestResult {
+    let Some(trace) = std::env::var_os("RUSTFS_E2E_REPLAY_TRACE") else {
+        return Ok(());
+    };
+    let requests = target.requests();
+    let events: Vec<_> = requests
+        .iter()
+        .filter(|record| {
+            record.bucket == target_bucket && (record.key.as_deref() == Some(key) || record.prefix.as_deref() == Some(key))
+        })
+        .map(|record| {
+            let version = |id: Option<&str>| id.and_then(|id| uuid::Uuid::parse_str(id).ok()).map(|id| id.to_string());
+            let response = record.prepared_response.as_ref();
+            serde_json::json!({
+                "operation": format!("{:?}", record.operation),
+                "requested_version": version(record.version_id.as_deref().or(record.source_version_id.as_deref())),
+                "status": response.map(|response| response.status),
+                "assigned_version": version(response.and_then(|response| response.version_id.as_deref())),
+            })
+        })
+        .collect();
+    std::fs::write(trace, serde_json::to_vec_pretty(&events)?)?;
     Ok(())
 }
 
