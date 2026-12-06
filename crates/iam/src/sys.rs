@@ -160,6 +160,8 @@ struct ResourcePolicyAuth {
     owner: bool,
     direct_owner: bool,
     parent_account: Option<String>,
+    resource_deny_parent: Option<String>,
+    resource_allow_parent: Option<String>,
     boundaries: Vec<Policy>,
     groups: Option<Vec<String>>,
 }
@@ -2885,10 +2887,20 @@ where
             conditions: effective_args.conditions,
             is_owner: true,
         };
-        if let Some(policy) = resource_policy
-            && !policy.is_allowed(&bucket_args).await
-        {
-            return Ok(false);
+        if let Some(policy) = resource_policy {
+            if !policy.is_allowed(&bucket_args).await {
+                return Ok(false);
+            }
+            if let Some(parent) = auth.resource_deny_parent.as_deref()
+                && !policy
+                    .is_allowed(&BucketPolicyArgs {
+                        account: parent,
+                        ..bucket_args
+                    })
+                    .await
+            {
+                return Ok(false);
+            }
         }
         for boundary in &auth.boundaries {
             if !boundary.is_allowed(&effective_args).await {
@@ -2935,12 +2947,25 @@ where
         }
         let resource_allowed = match resource_policy {
             Some(policy) => {
-                policy
+                if policy
                     .is_allowed(&BucketPolicyArgs {
                         is_owner: false,
                         ..bucket_args
                     })
                     .await
+                {
+                    true
+                } else if let Some(parent) = auth.resource_allow_parent.as_deref() {
+                    policy
+                        .is_allowed(&BucketPolicyArgs {
+                            account: parent,
+                            is_owner: false,
+                            ..bucket_args
+                        })
+                        .await
+                } else {
+                    false
+                }
             }
             None => false,
         };
@@ -2962,6 +2987,8 @@ where
                 owner: true,
                 direct_owner: true,
                 parent_account: None,
+                resource_deny_parent: None,
+                resource_allow_parent: None,
                 boundaries: Vec::new(),
                 groups: self.resource_policy_groups(args.groups, args.account),
             });
@@ -2994,6 +3021,8 @@ where
                 owner: false,
                 direct_owner: false,
                 parent_account: None,
+                resource_deny_parent: None,
+                resource_allow_parent: None,
                 boundaries: Vec::new(),
                 groups,
             });
@@ -3070,6 +3099,7 @@ where
             Some(_) => return Err(IamError::InvalidArgument),
             None => None,
         };
+        let role_arn_present = role_arn.is_some();
         let identity_policy = if !resolve_identity || owner || bypass_parent_policy {
             Policy::default()
         } else {
@@ -3094,11 +3124,14 @@ where
             };
             self.store.merge_policies_checked(&names).await?
         };
+        let distinct_parent = (!parent_user.is_empty() && parent_user != args.account).then(|| parent_user.to_owned());
         Ok(ResourcePolicyAuth {
             identity_policy,
             owner: owner || bypass_parent_policy,
             direct_owner: false,
             parent_account: service_account.then(|| parent_user.to_owned()),
+            resource_deny_parent: distinct_parent.clone(),
+            resource_allow_parent: (!federated && !role_arn_present).then_some(distinct_parent).flatten(),
             boundaries,
             groups,
         })
@@ -4505,6 +4538,70 @@ mod tests {
                     "OPA allow must retain resource deny: {denied_resource:?}"
                 );
                 assert!(matches!(allowed, Ok(true)), "OPA remains the identity authority: {allowed:?}");
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn derived_service_accounts_and_sts_sessions_bind_parent_resource_deny_and_allow() {
+            fixture(|iam| async move {
+                let conditions = conditions();
+                for service in [false, true] {
+                    attach(&iam, ACCOUNT, Some(policy("Allow", "s3vectors:*")));
+                    let unrestricted = issue_credential(
+                        &iam,
+                        ACCOUNT,
+                        Some(policy("Allow", "s3vectors:*")),
+                        service,
+                        HashMap::new(),
+                    )
+                    .await;
+                    let request = args(
+                        &unrestricted.access_key,
+                        unrestricted.claims.as_ref().expect("verified claims"),
+                        &conditions,
+                    );
+                    assert!(
+                        matches!(
+                            iam.is_allowed_with_resource_policy(&request, Some(&resource_policy(ACCOUNT, "Deny")))
+                                .await,
+                            Ok(false)
+                        ),
+                        "service={service}: explicit resource-policy Deny on parent must bind derived credentials"
+                    );
+
+                    attach(&iam, ACCOUNT, None);
+                    let allowed = iam
+                        .is_allowed_with_resource_policy(&request, Some(&resource_policy(ACCOUNT, "Allow")))
+                        .await;
+                    assert!(
+                        matches!(allowed, Ok(true)),
+                        "service={service}: resource-policy Allow on parent must authorize session-allowed derived credentials, got {allowed:?}"
+                    );
+
+                    let narrowed = issue_credential(
+                        &iam,
+                        ACCOUNT,
+                        Some(policy("Allow", "s3vectors:GetIndex")),
+                        service,
+                        HashMap::new(),
+                    )
+                    .await;
+                    let narrowed_request = args(
+                        &narrowed.access_key,
+                        narrowed.claims.as_ref().expect("verified narrowed claims"),
+                        &conditions,
+                    );
+                    assert!(
+                        matches!(
+                            iam.is_allowed_with_resource_policy(&narrowed_request, Some(&resource_policy(ACCOUNT, "Allow")))
+                                .await,
+                            Ok(false)
+                        ),
+                        "service={service}: session policy boundary must intersect parent resource-policy Allow"
+                    );
+                }
             })
             .await;
         }
