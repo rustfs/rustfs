@@ -157,13 +157,14 @@ async fn upload_part_contract(server: super::super::RustFSServer, gateway: bool)
                 "IncompleteBody",
                 "You did not provide the number of bytes specified by the Content-Length HTTP header.",
             ),
-            "bad-checksum" | "wrong-width" | "bad-trailer" | "missing-trailer" | "bad-replacement" => {
-                (400, "BadDigest", "The Content-Md5 you specified did not match what we received.")
+            "bad-checksum" | "bad-trailer" | "missing-trailer" | "bad-replacement" => {
+                (400, "BadDigest", "The CRC32 you specified did not match the calculated checksum.")
             }
+            "wrong-width" => (400, "BadDigest", "The CRC32 checksum you specified is invalid."),
             _ => panic!("unexpected case {label}"),
         };
         assert_eq!((reply.status, xml_field(reply, "Code")), (status, Some(code)), "{label}: {responses:?}");
-        if !gateway {
+        if !gateway || matches!(*label, "bad-checksum" | "bad-replacement") {
             assert_eq!(xml_field(reply, "Message"), Some(message), "{label}");
         }
         for header in ["etag", "x-amz-checksum-crc32", "x-amz-checksum-sha256"] {
