@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2024 RustFS Team
 #
-# Verify that the gateway-backed inbound S3 SigV4 path resolves the same
-# cryptographic backend as the rest of the FIPS build.
+# Verify that the gateway-backed inbound S3 SigV4 path and its host adapter
+# resolve the same cryptographic backend as the rest of the FIPS build.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -13,32 +13,38 @@ case "$mode" in
     *) echo "usage: check-gateway.sh <default|fips>" >&2; exit 2 ;;
 esac
 
-gateway_tree() {
-    if [[ "$mode" == fips ]]; then
-        cargo tree --locked -p rustfs --features fips -e features -i "$1"
-    else
-        cargo tree --locked -p rustfs -e features -i "$1"
+args=()
+if [[ "$mode" == fips ]]; then
+    args+=(--features fips)
+fi
+
+assert_resolved_fips() {
+    local root_pkg=$1
+    local target_pkg=$2
+    local resolved features
+    if ! resolved=$(cargo tree --locked -p "$root_pkg" "${args[@]}" -e normal -i "$target_pkg" --depth 0 --format '{p} [{f}]'); then
+        echo "error: cargo tree failed for $target_pkg under $root_pkg in the $mode build" >&2
+        exit 1
+    fi
+    if [[ "$resolved" != "$target_pkg v"* || "$resolved" == *$'\n'* ]]; then
+        echo "error: expected a single resolved $target_pkg instance under $root_pkg, got: $resolved" >&2
+        exit 1
+    fi
+    features=${resolved##*\[}
+    features=${features%\]}
+    if [[ "$mode" == fips && ",$features," != *,fips,* ]]; then
+        echo "error: $target_pkg/fips is not enabled under $root_pkg in the RustFS FIPS build ($resolved)" >&2
+        exit 1
+    fi
+    if [[ "$mode" == default && ",$features," == *,fips,* ]]; then
+        echo "error: $target_pkg/fips is enabled under $root_pkg in the default build ($resolved)" >&2
+        exit 1
     fi
 }
 
-for package in rustfs-gateway rustfs-gateway-http rustfs-gateway-sig; do
-    if ! tree=$(gateway_tree "$package"); then
-        echo "error: cargo tree failed for $package in the $mode build" >&2
-        exit 1
-    fi
-    if grep -qF -- "$package feature \"fips\"" <<<"$tree"; then
-        enabled=yes
-    else
-        enabled=no
-    fi
-    if [[ "$mode" == fips && "$enabled" != yes ]]; then
-        echo "error: $package/fips is not enabled in the RustFS FIPS build" >&2
-        exit 1
-    fi
-    if [[ "$mode" == default && "$enabled" == yes ]]; then
-        echo "error: $package/fips is enabled in the default build" >&2
-        exit 1
-    fi
+for package in rustfs-gateway-adapter rustfs-gateway rustfs-gateway-http rustfs-gateway-sig; do
+    assert_resolved_fips rustfs "$package"
 done
+assert_resolved_fips rustfs-gateway-adapter rustfs-gateway
 
 echo "gateway SigV4 verifier backend: $mode"
