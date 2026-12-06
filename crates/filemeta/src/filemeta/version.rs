@@ -548,11 +548,10 @@ fn set_transition_version_state(
     apply_transition_version_state(meta_sys, state, has_state_key);
 }
 
-fn transitioned_version_bytes(fi: &FileInfo) -> Option<Vec<u8>> {
-    fi.transition_version
-        .as_ref()
-        .map(|version| version.as_bytes().to_vec())
-        .or_else(|| fi.transition_version_id.map(|version_id| version_id.as_bytes().to_vec()))
+fn transitioned_version_bytes(version: Option<impl Into<Vec<u8>>>, version_id: Option<Uuid>) -> Option<Vec<u8>> {
+    version
+        .map(Into::into)
+        .or_else(|| version_id.map(|id| id.as_bytes().to_vec()))
 }
 
 fn parse_legacy_erasure_algo(value: &str) -> ErasureAlgo {
@@ -3504,7 +3503,7 @@ impl MetaObject {
             SUFFIX_TRANSITIONED_OBJECTNAME,
             fi.transitioned_objname.as_bytes().to_vec(),
         );
-        if let Some(transition_version) = transitioned_version_bytes(fi) {
+        if let Some(transition_version) = transitioned_version_bytes(fi.transition_version.as_deref(), fi.transition_version_id) {
             insert_bytes(&mut self.meta_sys, SUFFIX_TRANSITIONED_VERSION_ID, transition_version);
         } else {
             remove_bytes(&mut self.meta_sys, SUFFIX_TRANSITIONED_VERSION_ID);
@@ -3614,7 +3613,7 @@ impl MetaObject {
 
 impl From<FileInfo> for MetaObject {
     fn from(value: FileInfo) -> Self {
-        let transition_version = transitioned_version_bytes(&value);
+        let transition_version = transitioned_version_bytes(value.transition_version, value.transition_version_id);
         let has_transition_status = !value.transition_status.is_empty();
         let has_transition_version_state_key = has_transition_status
             && rustfs_utils::http::metadata_compat::contains_key_str(&value.metadata, SUFFIX_TRANSITIONED_VERSION_STATE);
@@ -4046,7 +4045,9 @@ impl From<FileInfo> for MetaDeleteMarker {
                 value.transitioned_objname.as_bytes().to_vec(),
             );
         }
-        if let Some(transition_version) = transitioned_version_bytes(&value) {
+        if let Some(transition_version) =
+            transitioned_version_bytes(value.transition_version.as_deref(), value.transition_version_id)
+        {
             insert_bytes(&mut meta_sys, SUFFIX_TRANSITIONED_VERSION_ID, transition_version);
         }
         if !value.transition_status.is_empty() || value.tier_free_version() {
@@ -5533,6 +5534,24 @@ mod tests {
             rustfs_utils::http::metadata_compat::get_consistent_str(&decoded.metadata, SUFFIX_TRANSITIONED_VERSION_STATE,),
             Some("unknown")
         );
+    }
+
+    #[test]
+    fn object_conversion_reuses_owned_transition_version_bytes() {
+        let version = "opaque-remote-generation".to_owned();
+        let storage = version.as_ptr();
+        let info = FileInfo {
+            transition_version: Some(version),
+            transition_version_id: Some(Uuid::from_u128(7)),
+            ..Default::default()
+        };
+
+        let object = MetaObject::from(info);
+        assert_eq!(
+            get_consistent_bytes(&object.meta_sys, SUFFIX_TRANSITIONED_VERSION_ID),
+            Some(b"opaque-remote-generation".as_slice()),
+        );
+        assert!(object.meta_sys.values().any(|value| value.as_ptr() == storage));
     }
 
     #[test]
