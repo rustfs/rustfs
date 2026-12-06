@@ -408,28 +408,50 @@ pub(super) fn map_batch_read_version_responses(
     expected_items: &[ExpectedBatchReadVersionItem],
     responses: Vec<BatchReadVersionResp>,
 ) -> impl Iterator<Item = crate::disk::error::Result<FileInfo>> {
-    let mut results = Vec::new();
-    results.resize_with(expected_items.len(), || None);
-    for response in responses {
-        let Some(expected) = expected_items.get(response.index) else {
-            continue;
-        };
-        let Some(slot) = results.get_mut(response.index) else {
-            continue;
-        };
-        *slot = Some(if slot.is_some() {
-            Err(DiskError::other("coalesced read_version response duplicate index"))
-        } else if response.path != expected.path || response.version_id != expected.version_id {
-            Err(DiskError::other("coalesced read_version response identity mismatch"))
-        } else if response.success {
-            Ok(response.file_info)
-        } else {
-            Err(batch_read_version_response_error(response.error_code, response.error))
-        });
+    let (ordered, indexed) = if responses.len() == expected_items.len()
+        && responses
+            .iter()
+            .zip(expected_items)
+            .enumerate()
+            .all(|(index, (response, expected))| {
+                response.index == index && batch_read_version_identity_matches(expected, response)
+            }) {
+        (responses, Vec::new())
+    } else {
+        let mut results = Vec::new();
+        results.resize_with(expected_items.len(), || None);
+        for response in responses {
+            let Some(expected) = expected_items.get(response.index) else {
+                continue;
+            };
+            let slot = &mut results[response.index];
+            *slot = Some(if slot.is_some() {
+                Err(DiskError::other("coalesced read_version response duplicate index"))
+            } else if !batch_read_version_identity_matches(expected, &response) {
+                Err(DiskError::other("coalesced read_version response identity mismatch"))
+            } else {
+                map_batch_read_version_item(response)
+            });
+        }
+        (Vec::new(), results)
+    };
+    ordered.into_iter().map(map_batch_read_version_item).chain(
+        indexed
+            .into_iter()
+            .map(|slot| slot.unwrap_or_else(|| Err(DiskError::other("coalesced read_version response missing")))),
+    )
+}
+
+fn batch_read_version_identity_matches(expected: &ExpectedBatchReadVersionItem, response: &BatchReadVersionResp) -> bool {
+    response.path == expected.path && response.version_id == expected.version_id
+}
+
+fn map_batch_read_version_item(response: BatchReadVersionResp) -> crate::disk::error::Result<FileInfo> {
+    if response.success {
+        Ok(response.file_info)
+    } else {
+        Err(batch_read_version_response_error(response.error_code, response.error))
     }
-    results
-        .into_iter()
-        .map(|slot| slot.unwrap_or_else(|| Err(DiskError::other("coalesced read_version response missing"))))
 }
 
 fn batch_read_version_response_error(error_code: u32, error: String) -> DiskError {
