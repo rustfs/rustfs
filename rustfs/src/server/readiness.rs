@@ -577,17 +577,14 @@ fn pool_erasure_layout(info: &StorageInfo, pool_idx: usize, set_drive_count: usi
     Some((data_drives, parity_drives))
 }
 
-fn pool_write_quorum(info: &StorageInfo, pool_idx: usize, set_drive_count: usize) -> Option<usize> {
+fn pool_quorum_thresholds(info: &StorageInfo, pool_idx: usize, set_drive_count: usize) -> Option<(usize, usize)> {
     let (data_drives, parity_drives) = pool_erasure_layout(info, pool_idx, set_drive_count)?;
-    if data_drives == parity_drives {
-        data_drives.checked_add(1)
+    let write_quorum = if data_drives == parity_drives {
+        data_drives.checked_add(1)?
     } else {
-        Some(data_drives)
-    }
-}
-
-fn pool_read_quorum(info: &StorageInfo, pool_idx: usize, set_drive_count: usize) -> Option<usize> {
-    pool_erasure_layout(info, pool_idx, set_drive_count).map(|(data_drives, _)| data_drives)
+        data_drives
+    };
+    Some((data_drives, write_quorum))
 }
 
 /// Exclusive namespace locks use a strict majority of lock clients.
@@ -616,19 +613,17 @@ fn configured_readiness_topology(info: &StorageInfo) -> Option<(&[usize], &[usiz
     Some((&info.backend.total_sets, &info.backend.drives_per_set))
 }
 
-fn storage_ready_from_runtime_state_with_quorum<F>(info: &StorageInfo, quorum_for_set: F) -> bool
-where
-    F: Fn(&StorageInfo, usize, usize) -> Option<usize>,
-{
-    if info.disks.is_empty() {
-        return false;
-    }
+#[derive(Debug, Default, PartialEq, Eq)]
+struct StorageQuorums {
+    read_ready: bool,
+    write_ready: bool,
+}
 
+fn storage_quorums_from_runtime_state(info: &StorageInfo) -> StorageQuorums {
     let configured_topology_present = !info.backend.total_sets.is_empty() || !info.backend.drives_per_set.is_empty();
-    let mut total_online = 0usize;
     let mut set_online_counts: HashMap<(usize, usize), usize> = HashMap::new();
     let mut observed_set_drive_counts: HashMap<(usize, usize), usize> = HashMap::new();
-    let mut seen_disks: HashSet<(String, String, i32, i32, i32)> = HashSet::new();
+    let mut seen_disks = HashSet::new();
 
     for disk in &info.disks {
         if disk.pool_index < 0 || disk.set_index < 0 {
@@ -636,8 +631,8 @@ where
         }
 
         let dedup_key = (
-            disk.endpoint.clone(),
-            disk.drive_path.clone(),
+            disk.endpoint.as_str(),
+            disk.drive_path.as_str(),
             disk.pool_index,
             disk.set_index,
             disk.disk_index,
@@ -646,68 +641,51 @@ where
             continue;
         }
 
-        let pool_idx = disk.pool_index as usize;
-        let set_idx = disk.set_index as usize;
-        let key = (pool_idx, set_idx);
+        let key = (disk.pool_index as usize, disk.set_index as usize);
         if !configured_topology_present {
             *observed_set_drive_counts.entry(key).or_default() += 1;
         }
-
         if disk_is_online_for_readiness(disk) {
-            total_online += 1;
             *set_online_counts.entry(key).or_default() += 1;
         }
     }
 
-    if total_online == 0 {
-        return false;
+    if set_online_counts.is_empty() {
+        return StorageQuorums::default();
     }
 
-    if configured_topology_present {
-        let Some((total_sets, drives_per_set)) = configured_readiness_topology(info) else {
+    let mut write_ready = true;
+    let mut set_has_read_quorum = |pool_idx, set_idx, drive_count| {
+        let Some((read_quorum, write_quorum)) = pool_quorum_thresholds(info, pool_idx, drive_count) else {
             return false;
         };
-
-        return total_sets
+        let online = set_online_counts.get(&(pool_idx, set_idx)).copied().unwrap_or_default();
+        write_ready &= online >= write_quorum;
+        online >= read_quorum
+    };
+    let read_ready = if configured_topology_present {
+        let Some((total_sets, drives_per_set)) = configured_readiness_topology(info) else {
+            return StorageQuorums::default();
+        };
+        total_sets
             .iter()
             .zip(drives_per_set)
             .enumerate()
-            .all(|(pool_idx, (&set_count, &configured_drive_count))| {
-                (0..set_count).all(|set_idx| {
-                    let online = set_online_counts.get(&(pool_idx, set_idx)).copied().unwrap_or_default();
-                    quorum_for_set(info, pool_idx, configured_drive_count).is_some_and(|quorum| online >= quorum)
-                })
-            });
+            .all(|(pool_idx, (&set_count, &drive_count))| {
+                (0..set_count).all(|set_idx| set_has_read_quorum(pool_idx, set_idx, drive_count))
+            })
+    } else {
+        observed_set_drive_counts
+            .into_iter()
+            .all(|((pool_idx, set_idx), drive_count)| set_has_read_quorum(pool_idx, set_idx, drive_count))
+    };
+
+    // The write threshold is never lower than the read threshold, so a read
+    // failure can stop the traversal and rules out write readiness as well.
+    StorageQuorums {
+        read_ready,
+        write_ready: read_ready && write_ready,
     }
-
-    if observed_set_drive_counts.is_empty() {
-        return false;
-    }
-
-    observed_set_drive_counts
-        .into_iter()
-        .all(|((pool_idx, set_idx), observed_drive_count)| {
-            let online = set_online_counts.get(&(pool_idx, set_idx)).copied().unwrap_or_default();
-            let layout_drive_count = info
-                .backend
-                .drives_per_set
-                .get(pool_idx)
-                .copied()
-                .unwrap_or(observed_drive_count);
-            quorum_for_set(info, pool_idx, layout_drive_count).is_some_and(|quorum| online >= quorum)
-        })
-}
-
-fn storage_ready_from_runtime_state(info: &StorageInfo) -> bool {
-    storage_ready_from_runtime_state_with_pool_meta(info, true)
-}
-
-fn storage_ready_from_runtime_state_with_pool_meta(info: &StorageInfo, pool_meta_ready: bool) -> bool {
-    pool_meta_ready && storage_ready_from_runtime_state_with_quorum(info, pool_write_quorum)
-}
-
-fn storage_read_ready_from_runtime_state(info: &StorageInfo) -> bool {
-    storage_ready_from_runtime_state_with_quorum(info, pool_read_quorum)
 }
 
 fn peer_health_ready_check_enabled() -> bool {
@@ -877,8 +855,9 @@ pub async fn collect_node_readiness_report() -> DependencyReadinessReport {
             Ok((info, unavailable_drives, missing_drives)) => {
                 details.unavailable_drives = unavailable_drives;
                 details.missing_drives = missing_drives;
-                details.read_quorum_ready = storage_read_ready_from_runtime_state(&info);
-                details.write_quorum_ready = storage_ready_from_runtime_state(&info);
+                let quorums = storage_quorums_from_runtime_state(&info);
+                details.read_quorum_ready = quorums.read_ready;
+                details.write_quorum_ready = quorums.write_ready;
             }
             Err(StorageError::Timeout) => storage_check_timed_out = true,
             Err(_) => {}
@@ -1125,7 +1104,7 @@ async fn collect_storage_write_readiness_uncached() -> StorageWriteReadinessStat
         }
         let storage_info = StorageAdminApi::storage_info(store.as_ref()).await;
         StorageWriteReadinessStatus {
-            ready: storage_ready_from_runtime_state(&storage_info),
+            ready: storage_quorums_from_runtime_state(&storage_info).write_ready,
             pool_metadata_reason: None,
         }
     } else {
@@ -1349,6 +1328,14 @@ mod tests {
     use std::future;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use temp_env::{async_with_vars, with_var};
+
+    fn storage_ready_from_runtime_state(info: &StorageInfo) -> bool {
+        storage_quorums_from_runtime_state(info).write_ready
+    }
+
+    fn storage_read_ready_from_runtime_state(info: &StorageInfo) -> bool {
+        storage_quorums_from_runtime_state(info).read_ready
+    }
 
     #[derive(Debug, Default)]
     struct RuntimeInventory {
@@ -2609,10 +2596,8 @@ mod tests {
 
         assert_eq!(pool_erasure_layout(&info, 0, 4), Some((2, 2)));
         assert_eq!(pool_erasure_layout(&info, 1, 2), Some((1, 1)));
-        assert_eq!(pool_write_quorum(&info, 0, 4), Some(3));
-        assert_eq!(pool_write_quorum(&info, 1, 2), Some(2));
-        assert_eq!(pool_read_quorum(&info, 0, 4), Some(2));
-        assert_eq!(pool_read_quorum(&info, 1, 2), Some(1));
+        assert_eq!(pool_quorum_thresholds(&info, 0, 4), Some((2, 3)));
+        assert_eq!(pool_quorum_thresholds(&info, 1, 2), Some((1, 2)));
     }
 
     #[test]
@@ -2628,7 +2613,7 @@ mod tests {
             ..Default::default()
         };
 
-        assert_eq!(pool_write_quorum(&info, 0, 8), Some(6));
+        assert_eq!(pool_quorum_thresholds(&info, 0, 8).map(|(_, write)| write), Some(6));
     }
 
     #[test]
@@ -2684,8 +2669,7 @@ mod tests {
         };
 
         assert_eq!(pool_erasure_layout(&info, 0, 4), Some((3, 1)));
-        assert_eq!(pool_write_quorum(&info, 0, 4), Some(3));
-        assert_eq!(pool_read_quorum(&info, 0, 4), Some(3));
+        assert_eq!(pool_quorum_thresholds(&info, 0, 4), Some((3, 3)));
     }
 
     #[test]
@@ -2849,7 +2833,6 @@ mod tests {
         };
 
         assert!(storage_ready_from_runtime_state(&info));
-        assert!(!storage_ready_from_runtime_state_with_pool_meta(&info, false));
     }
 
     #[test]
@@ -2910,8 +2893,7 @@ mod tests {
         }
         assert!(storage_read_ready_from_runtime_state(&info));
         assert!(!storage_ready_from_runtime_state(&info));
-        assert_eq!(pool_read_quorum(&info, 0, 4), Some(2));
-        assert_eq!(pool_write_quorum(&info, 0, 4), Some(3));
+        assert_eq!(pool_quorum_thresholds(&info, 0, 4), Some((2, 3)));
         assert!(info.disks.iter().all(|disk| disk.state != rustfs_madmin::ITEM_OFFLINE));
     }
 
@@ -2938,7 +2920,14 @@ mod tests {
             ..Default::default()
         };
 
-        assert!(!storage_ready_from_runtime_state(&info), "duplicate rows must not satisfy write quorum");
+        assert_eq!(
+            storage_quorums_from_runtime_state(&info),
+            StorageQuorums {
+                read_ready: true,
+                write_ready: false,
+            },
+            "the duplicate row supplies a single vote to both thresholds"
+        );
     }
 
     #[test]
