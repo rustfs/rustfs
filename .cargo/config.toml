@@ -42,3 +42,14 @@
 # `crates/protos/build.rs` and `crates/obs/build.rs` fail fast if the feature and
 # cfg drift apart. Do not move this cfg into global rustflags: doing so would
 # recompile every dependency under an unstable, non-semver build contract.
+
+# Dev/test builds of workspace crates spend most of their wall time in rustc's
+# single-threaded frontend (trait solving), not in LLVM or the linker. rustc
+# 1.100 already passes `-fuse-ld=lld`. `--jobs-frontend` is still unstable, so
+# `scripts/rustc-workspace-frontend.sh` enables it only when the compile is not
+# opt-level=3. Release, production, profiling, and bench binaries keep the
+# single-threaded frontend together with thin LTO and codegen-units=1.
+# The wrapper is not a global rustflags entry: an environment RUSTFLAGS
+# replaces those and would drop the flag on the builds that set one.
+[build]
+rustc-workspace-wrapper = "scripts/rustc-workspace-frontend.sh"
