@@ -51,6 +51,8 @@ Crash reproducers are written under `fuzz/artifacts/<target>/`.
   - Exercises public SigV4 request canonicalization and signing APIs (`try_sign_v4`, `try_pre_sign_v4`) using bounded `Arbitrary` requests and raw corpus fixtures with fixed test credentials and timestamp. No-panic client signing is paired with separate server-side presigned header rejection tests and rejection-branch mutation verification.
 - `notify_xml`
   - Exercises `NotificationConfiguration::from_reader` and `NotificationConfiguration::validate` on raw XML bytes and bounded `Arbitrary` XML variants, asserting deterministic rejection of duplicate queues, invalid filters, and unsupported topic/lambda configurations.
+- `fuzz_s3_sigv4_and_xml`
+  - Exercises SigV4 sign/presign and key-domain separation, S3 XML DOCTYPE/XXE/depth bounds, lifecycle negative retention, and SHA256/CRC32 UploadPart reader acceptance and rejection.
 
 ## Usage
 

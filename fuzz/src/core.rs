@@ -19,7 +19,7 @@ use std::io::Cursor;
 
 use arbitrary::{Arbitrary, Unstructured};
 use bytes::Bytes;
-use http::{HeaderName, HeaderValue, Method, Request, Uri};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Uri};
 use quick_xml::events::Event as XmlEvent;
 use rustfs_ecstore::fuzz_exports::{
     BitrotReader, BitrotWriter, bitrot_verify,
@@ -42,7 +42,7 @@ use rustfs_policy::policy::{
     resource::Resource,
     statement::BPStatement,
 };
-use rustfs_rio::{DecryptReader, EncryptReader};
+use rustfs_rio::{Checksum, ChecksumMismatch, ChecksumType, DecryptReader, EncryptReader, HashReader};
 use rustfs_signer::{
     request_signature_v4::{get_signature, get_signing_key},
     try_pre_sign_v4, try_sign_v4,
@@ -998,12 +998,49 @@ struct FuzzSigV4XmlSpec {
     parts: Vec<(u16, u32)>,
 }
 
+// Exercise the production reader used by UploadPart after checksum header selection.
+async fn check_upload_part_checksum(data: &[u8]) {
+    let mut payload = vec![0];
+    payload.extend_from_slice(&data[..data.len().min(4096)]);
+    let mut damaged = payload.clone();
+    damaged[0] = 1;
+    let size = i64::try_from(payload.len()).expect("bounded body");
+    let mut headers = HeaderMap::new();
+    let reader_without_checksum =
+        HashReader::from_stream(Cursor::new(payload.clone()), size, size, None, None, false).expect("valid sizes");
+    assert_eq!(reader_without_checksum.content_crc_type(), None);
+
+    for algorithm in [ChecksumType::SHA256, ChecksumType::CRC32] {
+        let checksum = Checksum::new_from_data(algorithm, &payload).expect("supported algorithm");
+        let name = algorithm.key().expect("known header");
+        headers.insert(name, HeaderValue::from_str(&checksum.encoded).expect("ASCII digest"));
+        for (body, valid) in [(&payload, true), (&damaged, false)] {
+            let mut reader =
+                HashReader::from_stream(Cursor::new(body.clone()), size, size, None, None, false).expect("valid sizes");
+            reader.add_checksum(&headers, None, false).expect("valid checksum header");
+            assert_eq!(reader.content_crc_type(), Some(algorithm));
+            let mut received = Vec::new();
+            let result = reader.read_to_end(&mut received).await;
+            if valid {
+                result.expect("matching digest must succeed");
+                assert_eq!(received, payload);
+                assert_eq!(reader.checksum().expect("checksum retained").encoded, checksum.encoded);
+            } else {
+                let error = result.expect_err("body change must fail the digest");
+                assert!(error.get_ref().is_some_and(|cause| cause.is::<ChecksumMismatch>()));
+            }
+        }
+        headers.remove(name);
+    }
+}
+
 pub fn fuzz_s3_sigv4_and_xml(data: &[u8]) {
     if data.len() > 64 * 1024 {
         return;
     }
 
     shared_runtime().block_on(async {
+        check_upload_part_checksum(data).await;
         // 1. Untrusted XML security gate + production S3 control-plane XML decoders
         if validate_xml_envelope_bounds(data).is_ok() {
             let _ = parse_lifecycle_legacy_dates(data);
