@@ -278,6 +278,7 @@ jobs:
           cache-shared-key: ci-dev-ea7eec74fe14
           cache-save-if: 'false'
           install-build-packaging-tools: 'false'
+          install-fast-linker: 'true'
 
       # Clippy gates every event, pull requests included. When it ran only after
       # merge, a lint regression merged freely and then failed every main run
@@ -332,6 +333,7 @@ jobs:
           cache-shared-key: ci-dev-ea7eec74fe14
           cache-save-if: 'false'
           install-build-packaging-tools: 'false'
+          install-fast-linker: 'true'
 
       - name: Protect Connect test home
         run: chmod go-w "$(realpath "$HOME")"
@@ -348,8 +350,9 @@ jobs:
 
       - name: Archive workspace test binaries
         env:
-          # Workspace test compilation has high per-process memory use.
-          CARGO_BUILD_JOBS: "2"
+          # lld with --threads=2 avoids the GNU ld link-storm bottleneck (#5394)
+          # while keeping peak memory bounded on 28 GB sm-standard-4 pods.
+          CARGO_BUILD_JOBS: "6"
         run: |
           ./scripts/ci/resource_sampler.sh start workspace-archive
           trap './scripts/ci/resource_sampler.sh stop' EXIT
@@ -543,13 +546,16 @@ jobs:
           cache-save-if: 'false'
           install-build-packaging-tools: 'false'
           install-test-tools: 'false'
+          install-fast-linker: 'true'
 
       - name: Protect Connect test home
         run: chmod go-w "$(realpath "$HOME")"
 
       - name: Run short credential behavior tests
         env:
-          CARGO_BUILD_JOBS: "2"
+          # lld with --threads=2 avoids the GNU ld link-storm bottleneck (#5394)
+          # while keeping peak memory bounded on 28 GB sm-standard-4 pods.
+          CARGO_BUILD_JOBS: "6"
         run: |
           cargo test --locked -p rustfs --test connect_registration \
             --features connect-e2e-short-credentials -- --exact --test-threads=1 \
@@ -597,6 +603,7 @@ jobs:
           cache-shared-key: ci-dev-ea7eec74fe14
           cache-save-if: 'false'
           install-build-packaging-tools: 'false'
+          install-fast-linker: 'true'
 
       - name: Install FIPS build tools
         if: matrix.mode == 'fips'
@@ -609,7 +616,9 @@ jobs:
       - name: Verify provider installation
         shell: bash
         env:
-          CARGO_BUILD_JOBS: "2"
+          # lld with --threads=2 avoids the GNU ld link-storm bottleneck (#5394)
+          # while keeping peak memory bounded on 28 GB sm-standard-4 pods.
+          CARGO_BUILD_JOBS: "6"
         run: |
           args=()
           if [[ '${{ matrix.mode }}' == 'fips' ]]; then
@@ -671,6 +680,7 @@ jobs:
           cache-shared-key: ci-feat-proto
           cache-save-if: 'false'
           install-build-packaging-tools: 'false'
+          install-fast-linker: 'true'
 
       - name: Prepare protocol test state
         run: |
@@ -687,9 +697,10 @@ jobs:
         id: protocol-tests
         shell: bash
         env:
-          # Keep feature-test linking under the same bounded concurrency as the
-          # main nextest lane; Clippy is metadata-only and needs no such limit.
-          CARGO_BUILD_JOBS: "2"
+          # lld with --threads=2 avoids the GNU ld link-storm bottleneck (#5394)
+          # while keeping peak memory bounded on 28 GB sm-standard-4 pods; Clippy
+          # is metadata-only and needs no such limit.
+          CARGO_BUILD_JOBS: "6"
           SAMPLER_INTERVAL_SECS: "15"
         run: |
           # --profile ci so the quarantine list (and its junit flaky markers)
@@ -734,6 +745,7 @@ jobs:
           cache-shared-key: ci-dev-ea7eec74fe14
           cache-save-if: 'false'
           install-build-packaging-tools: 'false'
+          install-fast-linker: 'true'
 
       - name: Build debug binary
         run: |
@@ -796,7 +808,9 @@ jobs:
 
       - name: Archive E2E test binaries
         env:
-          CARGO_BUILD_JOBS: "2"
+          # lld with --threads=2 avoids the GNU ld link-storm bottleneck (#5394)
+          # while keeping peak memory bounded on 28 GB sm-standard-4 pods.
+          CARGO_BUILD_JOBS: "6"
         run: python3 scripts/ci_test_artifact.py build --configuration e2e --archive "$RUNNER_TEMP/e2e-tests.tar.zst"
 
       - name: Run E2E documentation tests
