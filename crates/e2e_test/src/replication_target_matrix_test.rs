@@ -33,7 +33,9 @@
 
 use crate::common::{init_logging, replication_fast_env};
 use crate::fake_s3_target::{BucketMode, FAKE_ACCESS_KEY, FAKE_SECRET_KEY};
-use crate::fake_s3_target::{FakeS3Target, FaultAction as FakeTargetFault, Operation as FakeTargetOperation, RequestRecord};
+use crate::fake_s3_target::{
+    FakeS3Target, FaultAction as FakeTargetFault, Operation as FakeTargetOperation, RequestRecord, SeedMetadata,
+};
 use crate::on_demand_migration::common::{OdmEnvOptions, OdmTestEnv, fake_source_client};
 use crate::replication_extension_test::{
     LOOPBACK_REPLICATION_TARGET_ENV, ReplicationTargetOptions, delete_bucket_replication, enable_bucket_versioning,
@@ -428,6 +430,7 @@ async fn run_redrive_does_not_duplicate(objects: RedriveObjects) -> TestResult {
             )
             .into());
         }
+        verify_uncommitted_write_preserves_target_version(&source_client, source_bucket, &target, &target_bucket).await?;
     }
 
     // Shape 1: the PUT is stored, its response is lost, and recovery replays it.
@@ -505,6 +508,83 @@ async fn run_redrive_does_not_duplicate(objects: RedriveObjects) -> TestResult {
     .await?;
 
     target.shutdown().await;
+    Ok(())
+}
+
+async fn verify_uncommitted_write_preserves_target_version(
+    source_client: &Client,
+    source_bucket: &str,
+    target: &FakeS3Target,
+    target_bucket: &str,
+) -> TestResult {
+    let key = "redrive/unrelated-target-version.bin";
+    let old_body = payload(8 * 1024, 0x07);
+    let new_body = payload(8 * 1024, 0x08);
+    // The target clock is ahead. Size and a recent mtime can match an
+    // unrelated version even when the first replication PUT never committed.
+    let seed = SeedMetadata::new().last_modified(SystemTime::now() + Duration::from_secs(3600));
+    target.put_seed_object(target_bucket, key, old_body.clone(), &seed);
+    let old_version = single_target_version(target, target_bucket, key)?;
+
+    let fault = FakeTargetFault::DisconnectAfterBytes(1);
+    target.inject_for_key(FakeTargetOperation::PutObject, key, fault.clone(), 1);
+    let put = source_client
+        .put_object()
+        .bucket(source_bucket)
+        .key(key)
+        .server_side_encryption(ServerSideEncryption::AwsKms)
+        .body(ByteStream::from(new_body.clone()))
+        .send()
+        .await?;
+    let source_version = put.version_id().ok_or("source PUT returned no version id")?;
+    wait_until("replication after a target PUT disconnected before commit", || async {
+        let head = source_client
+            .head_object()
+            .bucket(source_bucket)
+            .key(key)
+            .version_id(source_version)
+            .send()
+            .await?;
+        Ok(head.replication_status().is_some_and(|status| status.as_str() == "COMPLETED"))
+    })
+    .await?;
+
+    assert!(
+        target.requests().iter().any(|record| {
+            record.operation == FakeTargetOperation::PutObject
+                && record.key.as_deref() == Some(key)
+                && record.fault.as_ref() == Some(&fault)
+                && record.consumed_bytes == Some(1)
+        }),
+        "the target must disconnect the first write before committing it"
+    );
+    let versions = target.stored_versions(target_bucket, key);
+    assert_eq!(versions.len(), 2, "the uncommitted PUT must be retried as a distinct version");
+    assert_eq!(versions[0], (old_version.clone(), false));
+    assert!(
+        target
+            .stored_object(target_bucket, key)
+            .is_some_and(|(body, _)| body == new_body),
+        "the retried replica must contain the source body"
+    );
+
+    source_client
+        .delete_object()
+        .bucket(source_bucket)
+        .key(key)
+        .version_id(source_version)
+        .send()
+        .await?;
+    wait_until("purge of only the replicated target version", || async {
+        Ok(target.stored_versions(target_bucket, key) == [(old_version.clone(), false)])
+    })
+    .await?;
+    assert!(
+        target
+            .stored_object(target_bucket, key)
+            .is_some_and(|(body, _)| body == old_body),
+        "the unrelated target version must retain its body"
+    );
     Ok(())
 }
 
