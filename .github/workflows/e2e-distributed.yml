@@ -20,12 +20,12 @@ jobs:
       - name: Checkout exact diagnostic source
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
-          ref: 75665d328d62457edea307ae3c53661860bdd58f
+          ref: b8e797c555f8d4394f3ba4311c43323ac45cb6c1
           persist-credentials: false
       - name: Verify source SHA
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 75665d328d62457edea307ae3c53661860bdd58f
+          test "$(git rev-parse HEAD)" = b8e797c555f8d4394f3ba4311c43323ac45cb6c1
       - name: Setup Rust environment
         uses: ./.github/actions/setup
         with:
@@ -42,7 +42,7 @@ jobs:
           set -euo pipefail
           python3 scripts/e2e_binary.py run -- cargo nextest run --locked \
             --profile e2e-repl-nightly -p e2e_test \
-            -E 'test(=replication_target_matrix_test::matrix_mint_own_version_ids_redrive_does_not_duplicate)' \
+            -E 'test(=replication_target_matrix_test::matrix_mint_own_version_ids_encrypted_redrive_does_not_duplicate)' \
             --no-tests fail --retries 0 --success-output never --failure-output never
       - name: Extract replay request history
         if: always()
@@ -59,13 +59,25 @@ jobs:
               for case in ET.parse(junit).iter('testcase'):
                   error = case.find('failure')
                   trace = ()
+                  phase = None
                   if error is not None:
                       messages = '\n'.join(''.join(node.itertext()) for node in case)
                       section = re.search(r'request history: (\[[^\n]{1,3000}?\])', messages)
+                      before_commit = (
+                          'replication after a target PUT disconnected before commit',
+                          'the target must disconnect the first write before committing it',
+                          'the uncommitted PUT must be retried as a distinct version',
+                          'the retried replica must contain the source body',
+                          'purge of only the replicated target version',
+                          'the unrelated target version must retain its body',
+                      )
+                      if any(marker in messages for marker in before_commit):
+                          phase = 'before_commit'
                       if section:
+                          phase = 'lost_response'
                           item = r'\((HeadObject|PutObject|ListObjectVersions), (None|Some\("[0-9a-f-]{36}"\)), (None|Some\(\([0-9]{3}, (?:None|Some\("[0-9a-f-]{36}"\))\)\))\)'
                           trace = re.findall(item, section.group(1))
-                  cases.append({'failed': error is not None, 'seconds': case.attrib.get('time'), 'requests': trace})
+                  cases.append({'failed': error is not None, 'seconds': case.attrib.get('time'), 'requests': trace, 'phase': phase})
           Path('replay-3440-result.json').write_text(json.dumps(cases, indent=2) + '\n')
           PYTHON
       - name: Upload test evidence
