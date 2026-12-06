@@ -1,35 +1,38 @@
-# One-off replication replay diagnostic on the verification branch only.
+# Copyright 2024 RustFS Team
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 name: e2e-distributed
-on:
-  workflow_dispatch:
+on: workflow_dispatch
 permissions:
   contents: read
 jobs:
-  resync-restart:
-    if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-3440-replay-hosted'
-    name: Replica replay on current release runtime
+  release-multipart-listing:
+    if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-3429-release-multipart-listing'
+    name: Verify release multipart listing quorum evidence
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 75
     env:
       CARGO_BUILD_JOBS: '2'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
-      NO_PROXY: 127.0.0.1,localhost
-      HTTP_PROXY: ''
-      HTTPS_PROXY: ''
-      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
     steps:
-      - name: Checkout exact diagnostic source
+      - name: Checkout the exact release backport
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
-          ref: fa8dd5982a386ce561078f1cb6fb9d249616d991
+          ref: aa0eb32ee92c5385e53cd68ff25d7220410669fe
           fetch-depth: 2
           persist-credentials: false
-      - name: Verify source SHA
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = fa8dd5982a386ce561078f1cb6fb9d249616d991
-          test "$(git rev-parse HEAD^)" = aecf51b9e59cfc79e02f6e57e0f7be367bc87cea
       - name: Setup Rust environment
         uses: ./.github/actions/setup
         with:
@@ -37,56 +40,67 @@ jobs:
           cache-shared-key: ci-e2e-distributed-hosted
           cache-save-if: 'false'
           install-build-packaging-tools: 'false'
-      - name: Build exact-source test binary
-        run: python3 scripts/e2e_binary.py build --bins --features e2e-test-hooks
-      - name: Run the isolated replay cases
-        env:
-          RUSTFS_E2E_LOG_DIR: ${{ runner.temp }}/mrf-version-evidence
+      - name: Check listing, low quorum, recovery, and native Abort
+        shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/replay-results"
-          status=0
-          for mode in plain encrypted missing-origin restart; do
-            case "$mode" in
-              plain) test=matrix_mint_own_version_ids_redrive_does_not_duplicate ;;
-              encrypted) test=matrix_mint_own_version_ids_encrypted_redrive_does_not_duplicate ;;
-              missing-origin) test=matrix_mint_own_version_ids_redrive_without_origin_marker_does_not_duplicate ;;
-              restart) test=matrix_mint_own_version_ids_redrive_after_source_restart_preserves_target_history ;;
-            esac
-            export RUSTFS_E2E_REPLAY_TRACE="$RUNNER_TEMP/replay-results/$mode-requests.json"
-            rc=0
-            python3 scripts/e2e_binary.py run --features e2e-test-hooks -- cargo nextest run --locked \
-              --profile e2e-repl-nightly -p e2e_test \
-              -E "test(=replication_target_matrix_test::$test)" \
-              --no-tests fail --retries 0 --success-output never --failure-output never || rc=$?
-            printf '%s\n' "$rc" > "$RUNNER_TEMP/replay-results/$mode-exit.txt"
-            if [[ "$rc" != 0 ]]; then status=1; fi
-          done
-          exit "$status"
-      - name: Run outbound replication target matrix
-        env:
-          RUSTFS_E2E_LOG_DIR: ${{ runner.temp }}/replication-target-matrix
+          test "$(git rev-parse HEAD)" = aa0eb32ee92c5385e53cd68ff25d7220410669fe
+          test "$(git rev-parse HEAD^)" = aecf51b9e59cfc79e02f6e57e0f7be367bc87cea
+          export multipart_evidence="$RUNNER_TEMP/multipart-listing-results"
+          mkdir -p "$multipart_evidence"
+          filter='test(list_multipart_uploads) | test(listing_candidate_visibility_stays_on_read_quorum) | test(native_abort_multi_geometry_matrix_preserves_listing)'
+          cargo nextest run --locked -p rustfs-ecstore --lib --profile ci --retries 0 --no-tests=fail -E "$filter"
+          cp target/nextest/ci/junit.xml "$multipart_evidence/fixed.xml"
+          python3 - "$multipart_evidence/fixed.xml" <<'PY_CHECK'
+          import sys
+          import xml.etree.ElementTree as ET
+          cases = [case for case in ET.parse(sys.argv[1]).iter('testcase')
+                   if not case.get('classname', '').startswith('@setup-script:')]
+          required = {
+              'list_multipart_uploads_requires_quorum_before_reporting_missing_metadata',
+              'listing_candidate_visibility_stays_on_read_quorum_and_only_narrows_omission_to_write_quorum_retired_natives',
+              'native_abort_multi_geometry_matrix_preserves_listing_bucket_delete_and_explicit_geometry_retirement',
+          }
+          assert required <= {case.get('name', '').rsplit('::', 1)[-1] for case in cases}
+          assert not any(child.tag in {'error', 'failure', 'skipped'} for case in cases for child in case)
+          print(f'{len(cases)} multipart listing tests passed')
+          PY_CHECK
+      - name: Lint the affected Rust package
+        run: cargo clippy --locked -p rustfs-ecstore --all-targets -- -D warnings
+      - name: Verify the regression fails on the prior listing result path
+        shell: bash
         run: |
           set -euo pipefail
-          python3 scripts/e2e_binary.py run --features e2e-test-hooks -- cargo nextest run --locked \
-            --profile e2e-repl-nightly -p e2e_test \
-            -E 'test(replication_target_matrix_test::)' \
-            --no-tests fail --retries 0 --success-output never --failure-output never
-
-      - name: Lint the replication implementation
-        run: cargo clippy --locked -p rustfs-ecstore --all-targets --features e2e-test-hooks -- -D warnings
-
-      - name: Verify the unresolved-origin journal disposition
-        run: |
-          set -euo pipefail
-          fixture='bucket::replication::replication_resyncer::tests::persisted_target_needs_retry_retains_mrf_entry_for_offline_and_ambiguous_targets'
-          cargo nextest run --locked -p rustfs-ecstore --lib --features e2e-test-hooks --profile ci --retries 0 --no-tests=fail -E "test(=$fixture)"
-          cp target/nextest/ci/junit.xml "$RUNNER_TEMP/replay-results/origin-disposition.xml"
-
-      - name: Upload version request history
+          python3 - <<'PY_CONTROL'
+          from pathlib import Path
+          path = Path('crates/ecstore/src/set_disk/ops/multipart.rs')
+          source = path.read_text()
+          indent = ' ' * 24
+          fixed = '\n'.join([indent + 'MultipartListingCandidateDisposition::InsufficientReadQuorum => {',
+                             indent + '    return Err(DiskError::ErasureReadQuorum);', indent + '}'])
+          assert source.count(fixed) == 1
+          path.write_text(source.replace(fixed, indent + 'MultipartListingCandidateDisposition::InsufficientReadQuorum => {}'))
+          PY_CONTROL
+          fixture='list_multipart_uploads_requires_quorum_before_reporting_missing_metadata'
+          if cargo nextest run --locked -p rustfs-ecstore --lib --profile ci --retries 0 --no-tests=fail -E "test($fixture)"; then
+            echo 'The regression unexpectedly passed using the prior listing path.'
+            exit 1
+          fi
+          cp target/nextest/ci/junit.xml "$RUNNER_TEMP/multipart-listing-results/negative-control.xml"
+          python3 - "$RUNNER_TEMP/multipart-listing-results/negative-control.xml" "$fixture" <<'PY_CHECK'
+          import sys
+          import xml.etree.ElementTree as ET
+          case, = (case for case in ET.parse(sys.argv[1]).iter('testcase')
+                   if not case.get('classname', '').startswith('@setup-script:'))
+          assert case.get('name', '').rsplit('::', 1)[-1] == sys.argv[2]
+          assert case.find('failure') is not None
+          assert 'FileNotFound' in ET.tostring(case, encoding='unicode')
+          PY_CHECK
+      - name: Retain both test reports
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: mrf-replay-version-evidence
-          path: ${{ runner.temp }}/replay-results/
+          name: release-multipart-listing-results
+          path: ${{ runner.temp }}/multipart-listing-results/*.xml
+          retention-days: 7
           if-no-files-found: warn
