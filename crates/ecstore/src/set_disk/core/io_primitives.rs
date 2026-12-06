@@ -6646,38 +6646,20 @@ impl SetDisks {
             return RenameConvergence::PartialCommit;
         }
 
-        // Every disk committed. Compare their reported version signatures.
-        let mut seen: Option<&Vec<u8>> = None;
-        let mut signed_count = 0usize;
-        let mut divergent = false;
-        for signature in disk_versions.iter() {
-            let Some(sig) = signature.as_ref() else {
-                continue;
-            };
-            signed_count += 1;
-            match seen {
-                None => seen = Some(sig),
-                Some(prev) if prev != sig => divergent = true,
-                Some(_) => {}
-            }
-        }
-
-        if divergent {
-            return RenameConvergence::SignatureDivergent;
-        }
-        if signed_count == 0 {
-            // No disk produced a signature (all observed >10 versions): a
-            // latent divergence cannot be proven or ruled out here, so it is
-            // left to the scanner backstop rather than enqueued for heal.
+        let Some((first, remaining)) = disk_versions.split_first() else {
             return RenameConvergence::Unknown;
-        }
-        if signed_count < disk_versions.len() {
-            // A mix of signed (<=10 versions) and unsigned (>10 versions) disks
-            // is itself a version-count divergence between committed replicas:
-            // reconcile it via heal.
+        };
+        // A signed replica and an unsigned replica also disagree on the
+        // version count because only short histories return a signature.
+        if remaining.iter().any(|signature| signature != first) {
             return RenameConvergence::SignatureDivergent;
         }
-        RenameConvergence::AllSuccessIdentical
+        if first.is_some() {
+            RenameConvergence::AllSuccessIdentical
+        } else {
+            // Uniformly unsigned histories are left to the scanner backstop.
+            RenameConvergence::Unknown
+        }
     }
 
     /// Reclaim the old (now dereferenced) `object/<old_data_dir>` on the disks
@@ -17441,6 +17423,23 @@ mod tests {
         fn empty_observations_are_unknown() {
             assert_eq!(SetDisks::reduce_common_old_current_size(&[], 2), None);
         }
+    }
+
+    #[test]
+    fn rename_convergence_distinguishes_empty_and_missing_signatures() {
+        let empty = Some(Vec::new());
+        assert_eq!(
+            SetDisks::classify_rename_convergence(&[None, empty.clone()], &[None, None]),
+            RenameConvergence::SignatureDivergent
+        );
+        assert_eq!(
+            SetDisks::classify_rename_convergence(&[empty.clone(), empty], &[None, None]),
+            RenameConvergence::AllSuccessIdentical
+        );
+        assert_eq!(
+            SetDisks::classify_rename_convergence(&[None, None], &[None, None]),
+            RenameConvergence::Unknown
+        );
     }
 
     #[test]
