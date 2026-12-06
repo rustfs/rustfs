@@ -4064,6 +4064,9 @@ impl SetDisks {
                             );
                             return Ok(None);
                         }
+                        MultipartListingCandidateDisposition::InsufficientReadQuorum => {
+                            return Err(DiskError::ErasureReadQuorum);
+                        }
                         MultipartListingCandidateDisposition::ReadQuorumCandidate => {}
                     }
                     let decoded: disk::error::Result<Option<(FileInfo, String)>> = (|| {
