@@ -29,13 +29,14 @@ impl FakeBackend {
             .map_err(|_| s3_error!(ServiceUnavailable, "fake target body limiter closed"))?;
         let headers = req.headers;
         let input = req.input;
-        let (assign_own, drop_unlisted, require_checksum, ignore_source_etags, limits, versioned) = {
+        let (assign_own, drop_unlisted, require_checksum, ignore_source_etags, drop_replica_marker, limits, versioned) = {
             let state = lock(&self.store);
             (
                 state.assign_own_version_ids,
                 state.drop_unlisted_replication_headers,
                 state.require_checksum_for_object_lock,
                 state.ignore_source_etags,
+                state.drop_replica_source_version_marker,
                 state.limits,
                 bucket_versioned(&state, input.bucket.as_str()),
             )
@@ -67,7 +68,12 @@ impl FakeBackend {
                 return Err(s3_error!(BadDigest, "The Content-MD5 you specified did not match what we received."));
             }
         }
-        let metadata = (!input.metadata.is_empty()).then(|| input.metadata.into_iter().collect());
+        let metadata: HashMap<_, _> = input
+            .metadata
+            .into_iter()
+            .filter(|(name, _)| !drop_replica_marker || !name.eq_ignore_ascii_case("rustfs-replication-source-version"))
+            .collect();
+        let metadata = (!metadata.is_empty()).then_some(metadata);
         validate_stored_metadata(&input.content_type, &metadata)?;
         let standard_headers = StandardHeaders {
             cache_control: input.cache_control,
