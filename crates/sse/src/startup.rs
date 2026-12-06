@@ -45,7 +45,7 @@ const EVENT_SSE_LOCAL_MASTER_KEY: &str = "sse_local_master_key";
 pub enum LocalMasterKeyStatus {
     /// Configured and usable; SSE-S3 works without a KMS.
     Loaded,
-    /// Not configured; SSE-S3 requires a running KMS.
+    /// Not configured; SSE-S3 requires a wrapping key from KMS.
     NotSet,
     /// Configured but unusable; SSE-S3 requests that need it are rejected.
     Invalid,
@@ -153,7 +153,7 @@ fn log_local_master_key(outcome: &Result<LocalMasterKeyStatus, SseError>) {
             component = LOG_COMPONENT_STORAGE,
             subsystem = LOG_SUBSYSTEM_SSE,
             state = status.as_str(),
-            "{ENV_SSE_S3_MASTER_KEY} is loaded; SSE-S3 uses it whenever no KMS is running"
+            "{ENV_SSE_S3_MASTER_KEY} is loaded; SSE-S3 uses it when no KMS default key is configured or KMS is stopped"
         ),
         Ok(status) => tracing::info!(
             event = EVENT_SSE_LOCAL_MASTER_KEY,
@@ -168,7 +168,7 @@ fn log_local_master_key(outcome: &Result<LocalMasterKeyStatus, SseError>) {
             subsystem = LOG_SUBSYSTEM_SSE,
             state = LocalMasterKeyStatus::Invalid.as_str(),
             reason = %error.message,
-            "{ENV_SSE_S3_MASTER_KEY} is set but unusable; SSE-S3 requests are rejected while no KMS is running"
+            "{ENV_SSE_S3_MASTER_KEY} is set but unusable; SSE-S3 requires a wrapping key from KMS"
         ),
     }
 }

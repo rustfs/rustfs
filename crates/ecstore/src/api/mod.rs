@@ -433,12 +433,13 @@ pub mod config {
 
     pub mod storageclass {
         pub use crate::config::storageclass::{
-            CAPABILITY_CONTRACT_VERSION, CLASS_RRS, CLASS_STANDARD, Config, DEEP_ARCHIVE, DEFAULT_INLINE_BLOCK, DEFAULT_KVS,
-            DEFAULT_RRS_PARITY, EXPRESS_ONEZONE, GLACIER, GLACIER_IR, INLINE_BLOCK, INLINE_BLOCK_ENV, INTELLIGENT_TIERING,
-            LEGACY_LABEL_BEHAVIOR, MIN_PARITY_DRIVES, ONEZONE_IA, OPTIMIZE, OPTIMIZE_ENV, OUTPOSTS, RRS, RRS_ENV, SCHEME_PREFIX,
-            SNOW, STANDARD, STANDARD_ENV, STANDARD_IA, SUPPORTED_WRITE_CLASSES, StorageClass, UNSUPPORTED_WRITE_ERROR,
-            default_parity_count, effective_class, is_supported_write_class, lookup_config, lookup_config_for_pools,
-            parse_storage_class, validate_parity, validate_parity_inner,
+            CAPABILITY_CONTRACT_VERSION, CLASS_RRS, CLASS_STANDARD, CLUSTER_ERASURE_POLICY_LOCK_FILE, ClusterErasurePolicyLock,
+            Config, DEEP_ARCHIVE, DEFAULT_INLINE_BLOCK, DEFAULT_KVS, DEFAULT_RRS_PARITY, DEFAULT_RRS_STORAGE_CLASS,
+            EXPRESS_ONEZONE, GLACIER, GLACIER_IR, INLINE_BLOCK, INLINE_BLOCK_ENV, INTELLIGENT_TIERING, LEGACY_LABEL_BEHAVIOR,
+            MIN_PARITY_DRIVES, ONEZONE_IA, OPTIMIZE, OPTIMIZE_ENV, OUTPOSTS, RRS, RRS_ENV, SCHEME_PREFIX, SNOW, STANDARD,
+            STANDARD_ENV, STANDARD_IA, SUPPORTED_WRITE_CLASSES, StorageClass, UNSUPPORTED_WRITE_ERROR, default_parity_count,
+            effective_class, is_supported_write_class, lookup_config, lookup_config_for_pools, parse_storage_class,
+            resolve_persisted_rrs_parity, resolve_persisted_standard_parity, validate_parity, validate_parity_inner,
         };
     }
 

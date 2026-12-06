@@ -236,13 +236,24 @@ impl Operation for GatewayKeyInventoryHandler {
             current_object_store_handle().ok_or_else(|| s3::error(S3ErrorCode::InternalError, "object store not initialized"))?;
 
         let buckets = match query.bucket {
-            Some(bucket) => vec![bucket],
+            Some(bucket) => {
+                if crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket) {
+                    return Err(s3::error(
+                        S3ErrorCode::InvalidRequest,
+                        "vector storage buckets are excluded from S3 gateway key inventory",
+                    ));
+                }
+                vec![bucket]
+            }
             None => store
                 .list_bucket(&BucketOptions::default())
                 .await
                 .map_err(ApiError::from)?
                 .into_iter()
                 .map(|bucket| bucket.name)
+                .filter(|name| {
+                    !crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(name)
+                })
                 .collect(),
         };
 

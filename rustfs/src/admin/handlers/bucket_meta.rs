@@ -399,6 +399,12 @@ impl Operation for ExportBucketMetadata {
                 .await
                 .map_err(|e| s3_error!(InternalError, "failed to list buckets: {e}"))?
         } else {
+            if BucketMetadata::is_canonical_vector_storage_bucket_id(&query.bucket) {
+                return Err(s3_error!(
+                    InvalidRequest,
+                    "vector storage buckets are not managed via S3 bucket metadata export"
+                ));
+            }
             let bucket = store
                 .get_bucket_info(&query.bucket, &BucketOptions::default())
                 .await
@@ -410,6 +416,9 @@ impl Operation for ExportBucketMetadata {
         let mut errors = Vec::new();
 
         for bucket in buckets {
+            if BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
+                continue;
+            }
             for &conf in BUCKET_METADATA_CONFIG_FILES {
                 let conf_path = path_join_buf(&[bucket.name.as_str(), conf]);
                 let config = match exported_bucket_config(&bucket.name, conf).await {
@@ -568,6 +577,9 @@ impl Operation for ImportBucketMetadata {
             }
 
             let bucket_name = file_path_split[0].to_string();
+            if BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket_name) {
+                continue;
+            }
             if !bucket_names.contains(&bucket_name) {
                 bucket_names.push(bucket_name);
             }
@@ -631,6 +643,9 @@ impl Operation for ImportBucketMetadata {
             }
 
             let bucket_name = file_path_split[0];
+            if BucketMetadata::is_canonical_vector_storage_bucket_id(bucket_name) {
+                continue;
+            }
             let conf_name = file_path_split[1];
 
             // create bucket if not exists
@@ -907,9 +922,12 @@ fn imported_quota_requires_fleet_proof(file_contents: &[(String, Vec<u8>)]) -> S
     let mut durable = false;
     for (file_path, content) in file_contents {
         let mut parts = file_path.split(SLASH_SEPARATOR);
-        let Some(_bucket) = parts.next() else {
+        let Some(bucket) = parts.next() else {
             continue;
         };
+        if BucketMetadata::is_canonical_vector_storage_bucket_id(bucket) {
+            continue;
+        }
         if parts.next() != Some(BUCKET_QUOTA_CONFIG_FILE) {
             continue;
         }
@@ -1650,6 +1668,15 @@ mod import_persist_tests {
             serde_json::to_vec(&BucketQuota::new(Some(1024))).expect("durable quota should encode"),
         )];
         assert!(imported_quota_requires_fleet_proof(&durable).expect("durable quota should pass preflight"));
+
+        let skipped_vector = vec![(
+            format!("rustfs-v-0123456789abcdef0123456789abcdef/{BUCKET_QUOTA_CONFIG_FILE}"),
+            serde_json::to_vec(&BucketQuota::new_sharded(1024)).expect("sharded vector quota should encode"),
+        )];
+        assert!(
+            !imported_quota_requires_fleet_proof(&skipped_vector)
+                .expect("canonical vector storage buckets are skipped during S3 bucket-meta import")
+        );
     }
 }
 

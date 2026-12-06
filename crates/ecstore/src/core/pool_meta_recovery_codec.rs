@@ -17,7 +17,7 @@
 
 use crate::disk::RUSTFS_META_BUCKET;
 use crate::erasure::coding::encode::IntegrityEncodeMode;
-use crate::erasure::coding::{BitrotReader, BitrotWriterWrapper, Erasure, calc_shard_size};
+use crate::erasure::coding::{BitrotReader, BitrotWriterWrapper, CustomWriter, Erasure, calc_shard_size};
 use crate::io_support::shard_integrity::{PartProofReader, ShardVerifier};
 use bytes::Bytes;
 use rustfs_filemeta::{
@@ -65,6 +65,10 @@ type Result<T> = std::result::Result<T, PoolMetaCodecError>;
 
 /// Rejects layouts outside the narrow, current inline pool metadata writer.
 pub(super) fn parse_inline_info(raw: &Bytes) -> Result<FileInfo> {
+    parse_inline_info_for_layout(raw, false)
+}
+
+fn parse_inline_info_for_layout(raw: &Bytes, allow_odd_max_parity: bool) -> Result<FileInfo> {
     if FileMeta::read_format_versions(raw)? != (1, 3, 3, 3) {
         return Err(PoolMetaCodecError::UnsupportedLayout);
     }
@@ -93,6 +97,8 @@ pub(super) fn parse_inline_info(raw: &Bytes) -> Result<FileInfo> {
     let size = usize::try_from(info.size).map_err(|_| PoolMetaCodecError::UnsupportedLayout)?;
     let erasure = &info.erasure;
     let shards = erasure.data_blocks.checked_add(erasure.parity_blocks);
+    let valid_parity = erasure.data_blocks == erasure.parity_blocks
+        || (allow_odd_max_parity && erasure.parity_blocks.checked_add(1) == Some(erasure.data_blocks));
     if !info.is_valid()
         || info.deleted
         || info.mark_deleted
@@ -105,7 +111,7 @@ pub(super) fn parse_inline_info(raw: &Bytes) -> Result<FileInfo> {
         || erasure.algorithm != ERASURE_ALGORITHM
         || erasure.block_size != BLOCK_SIZE_V2
         || erasure.data_blocks == 0
-        || erasure.data_blocks != erasure.parity_blocks
+        || !valid_parity
         || shards.is_none_or(|count| !(2..=MAX_SHARDS).contains(&count))
         || size == 0
         || size > BLOCK_SIZE_V2
@@ -139,6 +145,7 @@ pub(super) fn parse_inline_info(raw: &Bytes) -> Result<FileInfo> {
 fn validate_placement(info: &FileInfo, physical_index: usize, disk_count: usize) -> Result<()> {
     if info.erasure.distribution.len() != disk_count
         || info.erasure.data_blocks + info.erasure.parity_blocks != disk_count
+        || !(1..=disk_count).contains(&info.erasure.index)
         || info.erasure.distribution.get(physical_index).copied() != Some(info.erasure.index)
     {
         return Err(PoolMetaCodecError::ShardPlacement);
@@ -351,8 +358,10 @@ pub(super) async fn encode_inline_pool_meta_replicas(
         let mut info = base.clone();
         info.erasure.index = original.erasure.index;
         info.data = Some(
-            shards
-                .get(info.erasure.index - 1)
+            info.erasure
+                .index
+                .checked_sub(1)
+                .and_then(|index| shards.get(index))
                 .ok_or(PoolMetaCodecError::ShardPlacement)?
                 .clone(),
         );
@@ -361,6 +370,95 @@ pub(super) async fn encode_inline_pool_meta_replicas(
         replacement.push(Bytes::from(meta.marshal_msg()?));
     }
     Ok(replacement)
+}
+
+async fn build_replacement_slot_metadata<S: AsRef<[u8]>>(
+    base: &FileInfo,
+    codec: &Erasure,
+    encoded: &[S],
+    slot: usize,
+) -> Result<Bytes> {
+    let mut replacement = base.clone();
+    let shard_index = base
+        .erasure
+        .distribution
+        .get(slot)
+        .copied()
+        .ok_or(PoolMetaCodecError::ShardPlacement)?;
+    let shard = shard_index
+        .checked_sub(1)
+        .and_then(|index| encoded.get(index))
+        .ok_or(PoolMetaCodecError::ShardPlacement)?
+        .as_ref();
+    replacement.erasure.index = shard_index;
+    let mut writer =
+        BitrotWriterWrapper::new(CustomWriter::new_inline_buffer(), codec.shard_size(), HashAlgorithm::HighwayHash256S);
+    if writer.write(shard).await? != shard.len() {
+        return Err(PoolMetaCodecError::PayloadMismatch);
+    }
+    writer.shutdown().await?;
+    replacement.data = Some(writer.into_inline_data().ok_or(PoolMetaCodecError::UnsupportedLayout)?);
+    let mut metadata = FileMeta::new();
+    metadata.add_version(replacement)?;
+    Ok(Bytes::from(metadata.marshal_msg()?))
+}
+
+/// Rebuilds absent slots at the existing committed generation. The caller
+/// owns the topology and metadata fences and supplies the authoritative read.
+pub(super) async fn rebuild_missing_committed_slots(
+    raw: &[Option<Bytes>],
+    canonical: &[u8],
+    authority: &crate::object_api::ObjectInfo,
+    slots: &[usize],
+) -> Result<Vec<Bytes>> {
+    if slots.iter().any(|&slot| !raw.get(slot).is_some_and(Option::is_none)) {
+        return Err(PoolMetaCodecError::ShardPlacement);
+    }
+    let present = raw
+        .iter()
+        .enumerate()
+        .filter_map(|(physical, raw)| raw.as_ref().map(|raw| (physical, raw)));
+    let disk_count = raw.len();
+    let donors = present
+        .map(|(physical, raw)| {
+            let info = parse_inline_info_for_layout(raw, true)?;
+            validate_placement(&info, physical, disk_count)?;
+            Ok(info)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let base = donors.first().ok_or(PoolMetaCodecError::UnsupportedLayout)?;
+    if base.data_dir != authority.data_dir
+        || base.mod_time != authority.mod_time
+        || base.version_id.filter(|id| !id.is_nil()) != authority.version_id.filter(|id| !id.is_nil())
+        || donors.len() < base.erasure.data_blocks
+        || usize::try_from(base.size).ok() != Some(canonical.len())
+        || base.metadata.get("etag") != Some(&md5(canonical))
+    {
+        return Err(PoolMetaCodecError::InconsistentMetadata);
+    }
+    let key = generation_key(base);
+    let codec = erasure(base)?;
+    let encoded = codec.encode_data(canonical)?;
+    for donor in &donors {
+        if generation_key(donor) != key {
+            return Err(PoolMetaCodecError::InconsistentMetadata);
+        }
+        let expected_shard = donor
+            .erasure
+            .index
+            .checked_sub(1)
+            .and_then(|index| encoded.get(index))
+            .ok_or(PoolMetaCodecError::ShardPlacement)?;
+        if verified_shard(donor).await?.as_slice() != expected_shard.as_ref() {
+            return Err(PoolMetaCodecError::PayloadMismatch);
+        }
+    }
+
+    let mut replacements = Vec::with_capacity(slots.len());
+    for &slot in slots {
+        replacements.push(build_replacement_slot_metadata(base, &codec, &encoded, slot).await?);
+    }
+    Ok(replacements)
 }
 
 #[cfg(test)]
@@ -566,5 +664,58 @@ mod tests {
         info.data = None;
         raw[0] = metadata(info);
         assert!(matches!(parse_inline_info(&raw[0]), Err(PoolMetaCodecError::UnsupportedLayout)));
+    }
+
+    #[tokio::test]
+    async fn rebuild_missing_committed_slots_rejects_zero_or_oob_distribution() {
+        let payload = b"commit";
+        let raw = fixtures(payload, time(10)).await;
+        let base_info = parse_inline_info(&raw[0]).expect("fixture should parse");
+        let codec = erasure(&base_info).expect("fixture erasure should construct");
+        let encoded = codec.encode_data(payload).expect("fixture payload should encode");
+        let authority = crate::object_api::ObjectInfo {
+            data_dir: base_info.data_dir,
+            mod_time: base_info.mod_time,
+            version_id: base_info.version_id,
+            ..Default::default()
+        };
+
+        for invalid_index in [0usize, raw.len() + 1] {
+            let mut invalid_base = base_info.clone();
+            invalid_base.erasure.distribution[0] = invalid_index;
+            let err = build_replacement_slot_metadata(&invalid_base, &codec, &encoded, 0)
+                .await
+                .expect_err("invalid distribution entry for missing slot must fail closed");
+            assert!(
+                matches!(err, PoolMetaCodecError::ShardPlacement),
+                "expected ShardPlacement for invalid index {invalid_index}, got {err:?}"
+            );
+        }
+
+        let err = build_replacement_slot_metadata(&base_info, &codec, &encoded, raw.len())
+            .await
+            .expect_err("out-of-bounds distribution slot must fail closed");
+        assert!(matches!(err, PoolMetaCodecError::ShardPlacement));
+
+        let mut valid_with_missing: Vec<Option<Bytes>> = raw.iter().cloned().map(Some).collect();
+        valid_with_missing[0] = None;
+        let err = rebuild_missing_committed_slots(&valid_with_missing, payload, &authority, &[raw.len()])
+            .await
+            .expect_err("out-of-bounds target slot must fail closed");
+        assert!(matches!(err, PoolMetaCodecError::ShardPlacement));
+
+        let mut corrupted_raw: Vec<Option<Bytes>> = raw.iter().cloned().map(Some).collect();
+        corrupted_raw[0] = None;
+        for entry in corrupted_raw.iter_mut().flatten() {
+            let mut info = parse_inline_info(entry).expect("fixture should parse");
+            info.erasure.distribution[0] = 0;
+            *entry = metadata(info);
+        }
+        assert!(
+            rebuild_missing_committed_slots(&corrupted_raw, payload, &authority, &[0])
+                .await
+                .is_err(),
+            "zero distribution entry in serialized metadata must fail closed"
+        );
     }
 }

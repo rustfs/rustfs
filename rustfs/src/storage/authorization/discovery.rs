@@ -137,7 +137,15 @@ pub(crate) async fn query_list_buckets_permission<R: AuthorizationRequest + ?Siz
     }
     let mut unknown = !all_known;
     let store = request_object_store(req)?;
-    let buckets = store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?;
+    let buckets = store
+        .list_bucket(&BucketOptions::default())
+        .await
+        .map_err(ApiError::from)?
+        .into_iter()
+        .filter(|bucket| {
+            !crate::storage::storage_api::managed::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name)
+        })
+        .collect::<Vec<_>>();
     if buckets.is_empty() && !unknown && authorization.has_bucket_discovery_potential().await {
         return Ok(());
     }
@@ -254,7 +262,9 @@ pub(crate) async fn s3_action_potential<R: AuthorizationRequest + ?Sized>(req: &
         .as_ref()
         .ok_or_else(|| rustfs_s3_types::s3_error!(AccessDenied, "authentication required"))?;
     let bucket = info.bucket.as_deref().unwrap_or_default();
-    if is_reserved_meta_bucket(bucket) {
+    if is_reserved_meta_bucket(bucket)
+        || crate::storage::storage_api::managed::BucketMetadata::is_canonical_vector_storage_bucket_id(bucket)
+    {
         return Ok(false);
     }
     let root = request_root_access_key(req.server_context());
