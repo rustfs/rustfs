@@ -263,9 +263,17 @@ impl SetDisks {
     }
 
     pub(super) fn reduce_common_data_dir(data_dirs: &[Option<Uuid>], write_quorum: usize) -> Option<Uuid> {
-        let mut data_dirs_count = HashMap::new();
+        let mut votes = data_dirs.iter().flatten().copied();
+        let first = votes.next()?;
+        if let Some(count) = votes
+            .clone()
+            .try_fold(1, |count, data_dir| (data_dir == first).then_some(count + 1))
+        {
+            return (count >= write_quorum).then_some(first);
+        }
 
-        for ddir in data_dirs.iter().flatten().copied() {
+        let mut data_dirs_count = HashMap::from([(first, 1)]);
+        for ddir in votes {
             *data_dirs_count.entry(ddir).or_insert(0) += 1;
         }
 

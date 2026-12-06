@@ -15,6 +15,7 @@
 use crate::error::{Error, Result};
 use crate::filemeta::msgp_decode::{MAX_MSGP_ELEMENT_SIZE, prealloc_hint};
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 use std::collections::HashSet;
 use std::io::Cursor;
 use uuid::Uuid;
@@ -23,6 +24,7 @@ use uuid::Uuid;
 pub struct InlineData(Vec<u8>);
 
 const INLINE_DATA_VER: u8 = 1;
+type InlineEntries<'a> = SmallVec<[(&'a str, &'a [u8]); 4]>;
 
 impl InlineData {
     fn contains_key_by<F>(&self, mut should_remove: F) -> Result<bool>
@@ -64,14 +66,14 @@ impl InlineData {
         Ok(false)
     }
 
-    fn borrowed_entries(&self) -> Result<Vec<(&str, &[u8])>> {
+    fn borrowed_entries(&self) -> Result<InlineEntries<'_>> {
         let buf = self.after_version();
         if buf.is_empty() {
-            return Ok(Vec::new());
+            return Ok(SmallVec::new());
         }
         let mut cur = Cursor::new(buf);
         let count = usize::try_from(rmp::decode::read_map_len(&mut cur)?).map_err(Error::other)?;
-        let mut entries = Vec::with_capacity(prealloc_hint(count));
+        let mut entries = SmallVec::with_capacity(prealloc_hint(count));
         for _ in 0..count {
             let key_len = usize::try_from(rmp::decode::read_str_len(&mut cur)?).map_err(Error::other)?;
             if key_len > MAX_MSGP_ELEMENT_SIZE {
@@ -119,7 +121,18 @@ impl InlineData {
         self.remove_keys_by(|key| keys.contains(key))
     }
 
-    fn remove_keys_by<F>(&mut self, mut should_remove: F) -> Result<bool>
+    fn remove_keys_by<F>(&mut self, should_remove: F) -> Result<bool>
+    where
+        F: FnMut(&[u8]) -> bool,
+    {
+        let Some(updated) = self.without_keys_by(should_remove)? else {
+            return Ok(false);
+        };
+        *self = updated;
+        Ok(true)
+    }
+
+    fn without_keys_by<F>(&self, mut should_remove: F) -> Result<Option<Self>>
     where
         F: FnMut(&[u8]) -> bool,
     {
@@ -127,19 +140,19 @@ impl InlineData {
         let original_count = entries.len();
         entries.retain(|(key, _)| !should_remove(key.as_bytes()));
         if entries.len() == original_count {
-            return Ok(false);
+            return Ok(None);
         }
         if entries.is_empty() {
-            self.0.clear();
-            return Ok(true);
+            return Ok(Some(Self::new()));
         }
 
-        *self = Self::encode_entries(&entries)?;
-        Ok(true)
+        Self::encode_entries(&entries, None).map(Some)
     }
 
-    fn encode_entries(entries: &[(&str, &[u8])]) -> Result<Self> {
-        let capacity = entries.iter().try_fold(6_usize, |size, (key, value)| {
+    fn encode_entries<'a>(entries: &[(&'a str, &'a [u8])], appended: Option<(&'a str, &'a [u8])>) -> Result<Self> {
+        let count = u32::try_from(entries.len() + usize::from(appended.is_some())).map_err(Error::other)?;
+        let items = entries.iter().copied().chain(appended);
+        let capacity = items.clone().try_fold(6_usize, |size, (key, value)| {
             // A string and binary value each need at most five header bytes.
             size.checked_add(key.len())
                 .and_then(|size| size.checked_add(value.len()))
@@ -148,8 +161,8 @@ impl InlineData {
         })?;
         let mut encoded = Vec::with_capacity(capacity);
         encoded.push(INLINE_DATA_VER);
-        rmp::encode::write_map_len(&mut encoded, u32::try_from(entries.len()).map_err(Error::other)?)?;
-        for (key, value) in entries {
+        rmp::encode::write_map_len(&mut encoded, count)?;
+        for (key, value) in items {
             rmp::encode::write_str(&mut encoded, key)?;
             rmp::encode::write_bin(&mut encoded, value)?;
         }
@@ -289,9 +302,6 @@ impl InlineData {
 
     pub(crate) fn with_replaced(&self, key: &str, value: &[u8]) -> Result<Self> {
         let mut entries = self.borrowed_entries()?;
-        if entries.is_empty() {
-            return Self::encode_entries(&[(key, value)]);
-        }
         let mut replaced = false;
         for (entry_key, entry_value) in &mut entries {
             if *entry_key == key {
@@ -299,18 +309,23 @@ impl InlineData {
                 replaced = true;
             }
         }
-        if !replaced {
-            entries.push((key, value));
-        }
-        Self::encode_entries(&entries)
+        Self::encode_entries(&entries, (!replaced).then_some((key, value)))
     }
 
     pub fn remove_key(&mut self, key: &str) -> Result<bool> {
+        let Some(updated) = self.without_key(key)? else {
+            return Ok(false);
+        };
+        *self = updated;
+        Ok(true)
+    }
+
+    pub(crate) fn without_key(&self, key: &str) -> Result<Option<Self>> {
         let key_bytes = key.as_bytes();
         if !self.contains_key_by(|candidate| candidate == key_bytes)? {
-            return Ok(false);
+            return Ok(None);
         }
-        self.remove_keys_by(|candidate| candidate == key_bytes)
+        self.without_keys_by(|candidate| candidate == key_bytes)
     }
 
     pub fn remove(&mut self, remove_keys: Vec<Uuid>) -> Result<bool> {
