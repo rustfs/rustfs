@@ -72,7 +72,7 @@ rustfs-tls-runtime.workspace = true
 rustfs-utils.workspace = true
 flatbuffers = { workspace = true }
 prost = { workspace = true }
-tonic = { workspace = true, features = ["transport", "tls-native-roots", "tls-aws-lc", "gzip", "deflate"] }
+tonic = { workspace = true, features = ["codegen", "transport", "tls-native-roots", "tls-aws-lc", "gzip", "deflate"] }
 tonic-prost = { workspace = true }
 tonic-prost-build = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true, features = ["tracing"] }
@@ -92,4 +92,5 @@ serde_json = { workspace = true }
 temp-env = { workspace = true, features = ["async_closure"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros"] }
+tonic = { workspace = true, features = ["router"] }
 tracing-subscriber = { workspace = true }

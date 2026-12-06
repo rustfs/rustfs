@@ -95,12 +95,22 @@ impl FileMeta {
 
     pub fn get_data_dirs(&self) -> Result<Vec<Option<Uuid>>> {
         let mut data_dirs = Vec::with_capacity(self.versions.len());
-        for version in &self.versions {
-            if version.header.version_type == VersionType::Object {
-                data_dirs.push(FileMetaVersion::decode_data_dir_from_meta(&version.meta)?);
-            }
+        for data_dir in self.iter_data_dirs() {
+            data_dirs.push(data_dir?);
         }
         Ok(data_dirs)
+    }
+
+    /// Iterate over the stored data directory of each object version in metadata order.
+    ///
+    /// # Errors
+    ///
+    /// An item returns an error if its metadata cannot be decoded.
+    pub fn iter_data_dirs(&self) -> impl Iterator<Item = Result<Option<Uuid>>> {
+        self.versions
+            .iter()
+            .filter(|version| version.header.version_type == VersionType::Object)
+            .map(|version| FileMetaVersion::decode_data_dir_from_meta(&version.meta))
     }
 
     /// Count shared data directories

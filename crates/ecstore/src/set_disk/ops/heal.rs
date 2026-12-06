@@ -1777,7 +1777,7 @@ impl SetDisks {
                 );
 
                 let filter_by_etag = quorum_etag.is_some();
-                match Self::pick_valid_fileinfo(&parts_metadata, quorum_mod_time, quorum_etag.clone(), read_quorum as usize) {
+                match Self::pick_valid_fileinfo(&parts_metadata, quorum_mod_time, quorum_etag, read_quorum as usize) {
                     Ok(mut latest_meta) => {
                         match self
                             .inspect_sub_write_quorum_overwrite_evidence(
@@ -2052,7 +2052,7 @@ impl SetDisks {
                         }
 
                         let mut cannot_heal = !latest_meta.deleted && meta_to_heal_count > latest_meta.erasure.parity_blocks;
-                        if cannot_heal && quorum_etag.is_some() {
+                        if cannot_heal && filter_by_etag {
                             cannot_heal = false;
                         }
 

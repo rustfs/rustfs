@@ -679,53 +679,69 @@ impl LocalDiskWrapper {
             namespace_owner,
             ..
         } = guards;
+        let Some(external_guard) = external_guard else {
+            return self
+                .track_rename_observation(
+                    (src_volume, src_path),
+                    fi.clone(),
+                    (dst_volume, dst_path),
+                    namespace_owner,
+                    get_max_timeout_duration(),
+                )
+                .await;
+        };
+
         let operation = self.clone();
         let src_volume = src_volume.to_owned();
         let src_path = src_path.to_owned();
         let fi = fi.clone();
         let dst_volume = dst_volume.to_owned();
         let dst_path = dst_path.to_owned();
-        let timeout_duration = if external_guard.is_some() {
-            // A fenced mutation owns the publication guard until the storage
-            // operation returns. Timing out this waiter would cancel the
-            // LocalDisk future while a spawn_blocking namespace syscall could
-            // still be committing, reopening the movement window. The caller
-            // may drop its waiter; the owned task drains the mutation.
-            Duration::ZERO
-        } else {
-            get_max_timeout_duration()
-        };
-        let observed = run_owned_mutation(external_guard, move || async move {
-            let mut rejected_before_publication = false;
-            let result = operation
-                .track_disk_health_mutation(
-                    "rename_data",
-                    DiskMetricMutation::Write,
-                    || async {
-                        // Preserve the former DiskAPI future's single boxing boundary.
-                        let observed = Box::pin(operation.disk.rename_data_observed(
-                            &src_volume,
-                            &src_path,
-                            &fi,
-                            &dst_volume,
-                            &dst_path,
-                            namespace_owner,
-                        ))
-                        .await;
-                        rejected_before_publication = observed.rejected_before_publication();
-                        observed.result
-                    },
-                    timeout_duration,
-                )
-                .await;
-            // Health tracking must observe the real disk error, not an Ok tuple.
-            Ok(super::RenameDataObservation {
-                result,
-                rejected_before_publication,
-            })
+        // The owned operation must keep the movement guard until physical I/O returns.
+        let observed = run_owned_mutation(Some(external_guard), move || async move {
+            Ok(operation
+                .track_rename_observation((&src_volume, &src_path), fi, (&dst_volume, &dst_path), namespace_owner, Duration::ZERO)
+                .await)
         })
         .await;
         observed.unwrap_or_else(|error| super::RenameDataObservation::unknown(Err(error)))
+    }
+
+    async fn track_rename_observation(
+        &self,
+        source: (&str, &str),
+        fi: FileInfo,
+        destination: (&str, &str),
+        namespace_owner: Option<Arc<dyn Send + Sync>>,
+        timeout_duration: Duration,
+    ) -> super::RenameDataObservation {
+        let mut rejected_before_publication = false;
+        let result = self
+            .track_disk_health_mutation(
+                "rename_data",
+                DiskMetricMutation::Write,
+                || async {
+                    // Preserve the former DiskAPI future's single boxing boundary.
+                    let observed = Box::pin(self.disk.rename_data_observed(
+                        source.0,
+                        source.1,
+                        fi,
+                        destination.0,
+                        destination.1,
+                        namespace_owner,
+                    ))
+                    .await;
+                    rejected_before_publication = observed.rejected_before_publication();
+                    observed.result
+                },
+                timeout_duration,
+            )
+            .await;
+        // Health tracking must observe the real disk error, not an Ok tuple.
+        super::RenameDataObservation {
+            result,
+            rejected_before_publication,
+        }
     }
 }
 

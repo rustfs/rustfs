@@ -590,7 +590,14 @@ fn read_listing_metadata_entry_std(
 }
 
 pub(crate) fn inline_metadata_rollback_dir(version_id: Uuid, meta: &FileMeta) -> Uuid {
-    let data_dirs = meta.get_data_dirs().unwrap_or_default();
+    let mut data_dirs = smallvec::SmallVec::<[_; 4]>::with_capacity(meta.versions.len());
+    if meta
+        .iter_data_dirs()
+        .try_for_each(|dir| dir.map(|dir| data_dirs.push(dir)))
+        .is_err()
+    {
+        data_dirs.clear();
+    }
     let first_candidate = Uuid::from_u128(version_id.as_u128() ^ INLINE_METADATA_ROLLBACK_DIR_XOR);
     if !first_candidate.is_nil() && !data_dirs.contains(&Some(first_candidate)) {
         return first_candidate;
@@ -14607,12 +14614,16 @@ fn observe_old_current(
     if xlmeta.versions.is_empty() {
         return (Some(OldCurrentSize::Present(0)), false, None);
     }
-    match xlmeta.into_fileinfo(volume, path, "", false, false, true) {
-        Ok(old_current) => {
+    match xlmeta.into_fileinfo("", "", "", false, false, true) {
+        Ok(mut old_current) => {
             let size = Some(OldCurrentSize::Present(old_current.size));
             let source = (old_current.version_id.unwrap_or_default() == version_id
                 && old_current.transition_status == rustfs_filemeta::TRANSITION_COMPLETE)
-                .then_some(old_current);
+                .then(|| {
+                    old_current.volume = volume.to_owned();
+                    old_current.name = path.to_owned();
+                    old_current
+                });
             (size, true, source)
         }
         Err(rustfs_filemeta::Error::FileNotFound) => (Some(OldCurrentSize::Absent), false, None),

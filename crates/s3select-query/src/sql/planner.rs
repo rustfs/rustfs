@@ -117,14 +117,13 @@ pub(crate) fn validate_expanded_projection_width(statement: &ExtStatement, sourc
 }
 
 fn classify_planner_error(error: datafusion::common::DataFusionError) -> QueryError {
-    if matches!(
-        &error,
-        datafusion::common::DataFusionError::Plan(message)
-            if message.starts_with("Failed to coerce arguments to satisfy a call to")
-                || (message.starts_with("Function '")
-                    && message.contains("' failed to match any signature, errors:"))
-    ) {
-        return SelectError::IncorrectSqlFunctionArgumentType.into();
+    if let datafusion::common::DataFusionError::Plan(message) = &error {
+        let stripped = message.strip_prefix("Internal error: ").unwrap_or(message);
+        if stripped.starts_with("Failed to coerce arguments to satisfy a call to")
+            || (stripped.starts_with("Function '") && stripped.contains("' failed to match any signature, errors:"))
+        {
+            return SelectError::IncorrectSqlFunctionArgumentType.into();
+        }
     }
 
     error.into()

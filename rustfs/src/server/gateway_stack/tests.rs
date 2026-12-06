@@ -24,7 +24,9 @@ mod ssec;
 
 use super::*;
 use crate::server::gateway_handlers::rows;
-use crate::server::gateway_handlers::test_support::{CLIENT, PEER, REQUEST_ID, Signed, request_context, signed_request};
+use crate::server::gateway_handlers::test_support::{
+    CLIENT, PEER, REQUEST_ID, Signed, request_context, signed_body_request, signed_request,
+};
 use bytes::Bytes;
 use http::{HeaderMap, Method, StatusCode};
 use http_body_util::{BodyExt, Empty};
@@ -116,6 +118,40 @@ fn stack_over(iam: ScriptedIam) -> GatewayStack {
         .expect("the stack assembles")
 }
 
+/// The stack with production authenticator and limits, allowing authenticated principals onto the
+/// probe handlers registered by `register`.
+fn authenticated_probe_stack(
+    register: impl FnOnce(rustfs_gateway::ServiceBuilder) -> rustfs_gateway::ServiceBuilder,
+) -> GatewayStack {
+    let assembly = assembly();
+    let builder = GatewayStack::configured_builder(
+        &assembly,
+        Arc::new(ScriptedIam { ready: true }),
+        root().source(),
+        decide_with(|request| {
+            if request.identity.is_some() {
+                Decision::Allow
+            } else {
+                Decision::Deny
+            }
+        }),
+        std::convert::identity,
+    )
+    .expect("the production builder assembles");
+    GatewayStack {
+        service: register(builder).build().expect("probe registration"),
+        keystone_auth: None,
+        control_plane: false,
+        object_lambda_fallback: None,
+    }
+}
+
+fn flip_trailing_hex(value: &str) -> String {
+    let last = value.as_bytes().last().copied().expect("non-empty signature string");
+    let flipped = if last == b'0' { '1' } else { '0' };
+    format!("{}{flipped}", &value[..value.len() - 1])
+}
+
 fn request(method: Method, target: &str) -> http::request::Builder {
     Request::builder().method(method).uri(target).header("host", "localhost")
 }
@@ -142,6 +178,15 @@ async fn answer(stack: &GatewayStack, builder: http::request::Builder) -> (Statu
 }
 
 async fn answer_request(stack: &GatewayStack, request: Request<Empty<Bytes>>) -> (StatusCode, HeaderMap, String) {
+    answer_body_request(stack, request).await
+}
+
+async fn answer_body_request<B>(stack: &GatewayStack, request: Request<B>) -> (StatusCode, HeaderMap, String)
+where
+    B: http_body::Body + Send + 'static,
+    B::Data: Send,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     let response = stack.call(request).await;
     let (parts, body) = response.into_parts();
     let body = body.collect().await.expect("the answer is read").to_bytes();
@@ -1600,4 +1645,116 @@ async fn live_root_caches_arc_and_invalidates_on_credential_rotation() {
         "credential rotation must invalidate cached Arc<RootCredentials>"
     );
     assert_eq!(rotated.access_key(), "cachedroottwo");
+}
+
+/// Verifies that `GatewayStack`'s `SigV4Authenticator` selects the build's expected crypto backend
+/// (`rustcrypto` by default, `aws-lc-fips` under `--features fips`) and enforces header SigV4,
+/// presigned SigV4, signed payload SHA-256 digests, and legacy SigV2 authentication end to end.
+#[tokio::test]
+async fn inbound_authenticator_verifies_sigv4_sigv2_and_selects_expected_crypto_backend() {
+    use http_body_util::Full;
+    use rustfs_gateway::{
+        Handler, HandlerError, HandlerResult, Req, Resp,
+        dto::{ListBuckets, PutObject, PutObjectOutput},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const PAYLOAD: &[u8] = b"inbound-sigv4-payload";
+    const TAMPERED_PAYLOAD: &[u8] = b"tampered-body-21bytes";
+
+    struct BodyDigestPutProbe(AtomicUsize);
+
+    impl Handler<PutObject> for BodyDigestPutProbe {
+        async fn call(&self, request: Req<PutObject>) -> HandlerResult<PutObject> {
+            assert_eq!(
+                request.context().principal().map(|principal| principal.access_key_id()),
+                Some(ROOT_ACCESS_KEY)
+            );
+            let body = request
+                .into_input()
+                .body
+                .expect("request body")
+                .into_body()
+                .collect()
+                .await
+                .map_err(|_| HandlerError::internal_error("body stream failed"))?
+                .to_bytes();
+            assert_eq!(body.as_ref(), PAYLOAD);
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(Resp::new(PutObjectOutput::default()))
+        }
+    }
+
+    let expected_backend = if cfg!(feature = "fips") { "aws-lc-fips" } else { "rustcrypto" };
+    assert_eq!(rustfs_gateway_http::crypto::BACKEND, expected_backend);
+    assert_eq!(rustfs_gateway_http::crypto::fips_mode_active(), cfg!(feature = "fips"));
+
+    let list_probe = Arc::new(SigV4aProbe(AtomicUsize::new(0)));
+    let put_probe = Arc::new(BodyDigestPutProbe(AtomicUsize::new(0)));
+    let stack = authenticated_probe_stack(|builder| {
+        builder
+            .register::<ListBuckets, _>(Arc::clone(&list_probe))
+            .register::<PutObject, _>(Arc::clone(&put_probe))
+    });
+
+    // 1. Header-signed and presigned SigV4 requests verify through `SigV4Authenticator`, and
+    // tampered signatures are refused before reaching the handler.
+    for (label, form) in [("header", Signed::Header), ("presigned", Signed::Query)] {
+        let ok_req = signed_request(form, Method::GET, "/", "", ROOT_ACCESS_KEY, ROOT_SECRET_KEY);
+        let (status, _, body) = answer_request(&stack, ok_req).await;
+        assert_eq!(status, StatusCode::OK, "{label} SigV4 must verify: {body}");
+    }
+    let bad_header = signed_with_a_wrong_signature(request(Method::GET, "/"), ROOT_ACCESS_KEY);
+    let (status, _, body) = answer(&stack, bad_header).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("<Code>SignatureDoesNotMatch</Code>"), "{body}");
+
+    let mut bad_presigned = signed_request(Signed::Query, Method::GET, "/", "", ROOT_ACCESS_KEY, ROOT_SECRET_KEY);
+    *bad_presigned.uri_mut() = flip_trailing_hex(&bad_presigned.uri().to_string())
+        .parse()
+        .expect("tampered presigned URI");
+    let (status, _, body) = answer_request(&stack, bad_presigned).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("<Code>SignatureDoesNotMatch</Code>"), "{body}");
+
+    // 2. Signed payload SHA-256 (`wire_read` `BodyDigestObligation::Sha256`) verifies matching
+    // bytes and aborts tampered bytes before the handler completes.
+    assert_eq!(TAMPERED_PAYLOAD.len(), PAYLOAD.len());
+    let signed_put = || {
+        signed_body_request(
+            Method::PUT,
+            "/probe-bucket/probe-key",
+            "",
+            ROOT_ACCESS_KEY,
+            ROOT_SECRET_KEY,
+            Bytes::from_static(PAYLOAD),
+        )
+    };
+    let (status, _, body) = answer_body_request(&stack, signed_put()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(put_probe.0.load(Ordering::SeqCst), 1);
+
+    let mut tampered_put = signed_put();
+    *tampered_put.body_mut() = Full::new(Bytes::from_static(TAMPERED_PAYLOAD));
+    let (status, _, body) = answer_body_request(&stack, tampered_put).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("<Code>XAmzContentSHA256Mismatch</Code>"), "{body}");
+    assert_eq!(put_probe.0.load(Ordering::SeqCst), 1);
+
+    // 3. Legacy SigV2 header (`HMAC-SHA1`) continues to verify and reject wrong signatures.
+    let date = chrono::Utc::now().format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+    let sign_v2 = |secret_key: &str| {
+        let req = request(Method::GET, "/")
+            .header("date", date.as_str())
+            .body(Empty::new())
+            .expect("SigV2 request");
+        rustfs_signer::try_sign_v2(req, 0, ROOT_ACCESS_KEY, secret_key, false).expect("SigV2 signature")
+    };
+    let (status, _, body) = answer_request(&stack, sign_v2(ROOT_SECRET_KEY)).await;
+    assert_eq!(status, StatusCode::OK, "SigV2 GET / must verify: {body}");
+
+    let (status, _, body) = answer_request(&stack, sign_v2("wrong-sigv2-secret-key")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("<Code>SignatureDoesNotMatch</Code>"), "{body}");
+    assert_eq!(list_probe.0.load(Ordering::SeqCst), 3);
 }
