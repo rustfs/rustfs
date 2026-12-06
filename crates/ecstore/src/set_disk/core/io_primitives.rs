@@ -5641,7 +5641,7 @@ impl SetDisks {
                 let mut cleanup_data_dirs = vec![None; disk_count];
                 let mut old_current_sizes = vec![None; disk_count];
                 let mut old_current_source_checked_count = 0usize;
-                let mut old_current_sources = vec![None; disk_count];
+                let mut old_current_sources = Vec::new();
                 let mut capacity_scope_generation = None;
                 let mut cleanup_at_snapshot = Vec::new();
 
@@ -5679,7 +5679,10 @@ impl SetDisks {
                                     disk_versions[idx] = res.sign;
                                     old_current_sizes[idx] = res.old_current_size;
                                     old_current_source_checked_count += usize::from(res.old_current_source_checked);
-                                    old_current_sources[idx] = res.old_current_source;
+                                    if let Some(source) = res.old_current_source {
+                                        old_current_sources.resize_with(disk_count, || None);
+                                        old_current_sources[idx] = Some(source);
+                                    }
                                     errs[idx] = None;
                                     success_count += 1;
                                 }
@@ -6224,7 +6227,7 @@ impl SetDisks {
         let mut cleanup_data_dirs = vec![None; disk_count];
         let mut old_current_sizes = vec![None; disk_count];
         let mut old_current_source_checked = vec![false; disk_count];
-        let mut old_current_sources = vec![None; disk_count];
+        let mut old_current_sources = Vec::new();
 
         let quorum_wait_started = rustfs_io_metrics::put_stage_timer();
         let sync_full_fanout_started = rustfs_io_metrics::put_stage_timer();
@@ -6323,7 +6326,10 @@ impl SetDisks {
                     disk_versions[idx] = res.sign;
                     old_current_sizes[idx] = res.old_current_size;
                     old_current_source_checked[idx] = res.old_current_source_checked;
-                    old_current_sources[idx] = res.old_current_source;
+                    if let Some(source) = res.old_current_source {
+                        old_current_sources.resize_with(disk_count, || None);
+                        old_current_sources[idx] = Some(source);
+                    }
                     errs[idx] = None;
                 }
                 Ok(Err(e)) => {
@@ -14339,6 +14345,58 @@ mod tests {
             }
 
             drop(dirs);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(capacity_dirty_scope)]
+    async fn rename_data_preserves_transitioned_source_votes_in_both_commit_paths() {
+        temp_env::async_with_vars([(ENV_RUSTFS_PUT_RENAME_EARLY_ACK_ENABLE, Some("true"))], async {
+            const DISKS: usize = 4;
+            let bucket = "rename-transitioned-source-bucket";
+            let (dirs, disks) = call_counter_local_disks(bucket, DISKS).await;
+            for (early_ack, object) in [(false, "full-transitioned-source"), (true, "early-transitioned-source")] {
+                prepare_rename_source_dirs(&dirs, &disks, object).await;
+                let mut old = metadata_test_fileinfo(object);
+                old.volume = bucket.to_owned();
+                old.mod_time = Some(OffsetDateTime::now_utc() - time::Duration::seconds(1));
+                old.transition_status = rustfs_filemeta::TRANSITION_COMPLETE.to_owned();
+                old.transition_tier = "WARM".to_owned();
+                old.transitioned_objname = "remote/prior".to_owned();
+                for (index, disk) in disks.iter().enumerate() {
+                    old.erasure.index = index + 1;
+                    disk.as_ref()
+                        .expect("fixture disk")
+                        .write_metadata(bucket, bucket, object, old.clone())
+                        .await
+                        .expect("persist the transitioned current version");
+                }
+
+                let file_infos = rename_commit_fileinfos(object, DISKS, "new-etag");
+                let commit = SetDisks::rename_data_owned(
+                    &disks,
+                    (RUSTFS_META_TMP_BUCKET, object),
+                    file_infos,
+                    (bucket, object),
+                    3,
+                    early_ack,
+                )
+                .await
+                .expect("overwrite must commit");
+                assert!(commit.old_current_source_checked);
+                let prior = commit
+                    .old_current_source
+                    .expect("transitioned source must reach write quorum");
+                assert_eq!(prior.transitioned_objname, "remote/prior");
+                assert_eq!(prior.name, object);
+                assert_eq!(commit.tail_drain.is_some(), early_ack);
+                if let Some(tail) = commit.tail_drain {
+                    tail.await
+                        .expect("background tail joins")
+                        .expect("committed tail reports convergence");
+                }
+            }
         })
         .await;
     }
