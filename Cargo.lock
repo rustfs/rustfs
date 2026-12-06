@@ -73,7 +73,6 @@ checksum = "df3ca8d1551af9c10613a1d38022524dc2ea76206f87b36e9d273bbe8e3e8d05"
 dependencies = [
  "cfg-if",
  "const-random",
- "getrandom 0.3.4",
  "getrandom 0.4.3",
  "once_cell",
  "serde",
@@ -1849,7 +1848,7 @@ dependencies = [
  "cexpr",
  "clang-sys",
  "log",
- "prettyplease 0.3.0",
+ "prettyplease 0.2.37",
  "proc-macro2",
  "quote",
  "regex",
@@ -2243,7 +2242,7 @@ dependencies = [
  "maybe-owned",
  "rustix",
  "rustix-linux-procfs",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
  "winx",
 ]
 
@@ -5342,7 +5341,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -8805,7 +8804,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -10761,7 +10760,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -12136,7 +12135,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway"
 version = "0.70.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=d42d1022d8d943d2ac572576d5676d10a72f9cc9#d42d1022d8d943d2ac572576d5676d10a72f9cc9"
+source = "git+https://github.com/rustfs/gateway.git?rev=ccead0d4c0d595a5ae84ac8d685f8326e8c69974#ccead0d4c0d595a5ae84ac8d685f8326e8c69974"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -12156,7 +12155,6 @@ dependencies = [
  "rustfs-gateway-stream",
  "rustfs-gateway-types",
  "rustfs-gateway-xml",
- "sha2 0.11.3",
  "tokio",
  "tower",
  "tracing",
@@ -12183,7 +12181,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-core"
 version = "0.67.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=d42d1022d8d943d2ac572576d5676d10a72f9cc9#d42d1022d8d943d2ac572576d5676d10a72f9cc9"
+source = "git+https://github.com/rustfs/gateway.git?rev=ccead0d4c0d595a5ae84ac8d685f8326e8c69974#ccead0d4c0d595a5ae84ac8d685f8326e8c69974"
 dependencies = [
  "bytes",
  "futures-core",
@@ -12204,7 +12202,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-corpus"
 version = "0.2.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=d42d1022d8d943d2ac572576d5676d10a72f9cc9#d42d1022d8d943d2ac572576d5676d10a72f9cc9"
+source = "git+https://github.com/rustfs/gateway.git?rev=ccead0d4c0d595a5ae84ac8d685f8326e8c69974#ccead0d4c0d595a5ae84ac8d685f8326e8c69974"
 dependencies = [
  "serde",
  "serde_json",
@@ -12214,7 +12212,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-corpus-recorder"
 version = "0.1.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=d42d1022d8d943d2ac572576d5676d10a72f9cc9#d42d1022d8d943d2ac572576d5676d10a72f9cc9"
+source = "git+https://github.com/rustfs/gateway.git?rev=ccead0d4c0d595a5ae84ac8d685f8326e8c69974#ccead0d4c0d595a5ae84ac8d685f8326e8c69974"
 dependencies = [
  "bytes",
  "http 1.6.0",
@@ -12229,7 +12227,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-dialect-rustfs-admin"
 version = "0.15.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=d42d1022d8d943d2ac572576d5676d10a72f9cc9#d42d1022d8d943d2ac572576d5676d10a72f9cc9"
+source = "git+https://github.com/rustfs/gateway.git?rev=ccead0d4c0d595a5ae84ac8d685f8326e8c69974#ccead0d4c0d595a5ae84ac8d685f8326e8c69974"
 dependencies = [
  "bytes",
  "form_urlencoded",
@@ -12243,8 +12241,9 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-http"
 version = "0.1.4"
-source = "git+https://github.com/rustfs/gateway.git?rev=d42d1022d8d943d2ac572576d5676d10a72f9cc9#d42d1022d8d943d2ac572576d5676d10a72f9cc9"
+source = "git+https://github.com/rustfs/gateway.git?rev=ccead0d4c0d595a5ae84ac8d685f8326e8c69974#ccead0d4c0d595a5ae84ac8d685f8326e8c69974"
 dependencies = [
+ "aws-lc-rs",
  "hmac 0.13.0",
  "http 1.6.0",
  "httparse",
@@ -12253,6 +12252,7 @@ dependencies = [
  "phf 0.14.0",
  "rustfs-gateway-stream",
  "rustfs-gateway-types",
+ "sha1 0.11.0",
  "sha2 0.11.3",
  "smallvec",
  "subtle",
@@ -12262,7 +12262,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-macros"
 version = "0.1.4"
-source = "git+https://github.com/rustfs/gateway.git?rev=d42d1022d8d943d2ac572576d5676d10a72f9cc9#d42d1022d8d943d2ac572576d5676d10a72f9cc9"
+source = "git+https://github.com/rustfs/gateway.git?rev=ccead0d4c0d595a5ae84ac8d685f8326e8c69974#ccead0d4c0d595a5ae84ac8d685f8326e8c69974"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -12272,14 +12272,10 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-sig"
 version = "0.18.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=d42d1022d8d943d2ac572576d5676d10a72f9cc9#d42d1022d8d943d2ac572576d5676d10a72f9cc9"
+source = "git+https://github.com/rustfs/gateway.git?rev=ccead0d4c0d595a5ae84ac8d685f8326e8c69974#ccead0d4c0d595a5ae84ac8d685f8326e8c69974"
 dependencies = [
- "hmac 0.13.0",
  "http 1.6.0",
- "p256",
  "rustfs-gateway-http",
- "sha1 0.11.0",
- "sha2 0.11.3",
  "smallvec",
  "subtle",
  "zeroize",
@@ -12288,7 +12284,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-stream"
 version = "0.2.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=d42d1022d8d943d2ac572576d5676d10a72f9cc9#d42d1022d8d943d2ac572576d5676d10a72f9cc9"
+source = "git+https://github.com/rustfs/gateway.git?rev=ccead0d4c0d595a5ae84ac8d685f8326e8c69974#ccead0d4c0d595a5ae84ac8d685f8326e8c69974"
 dependencies = [
  "bitflags 2.13.2",
  "bytes",
@@ -12299,7 +12295,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-types"
 version = "0.44.0+aws.2026-10-02"
-source = "git+https://github.com/rustfs/gateway.git?rev=d42d1022d8d943d2ac572576d5676d10a72f9cc9#d42d1022d8d943d2ac572576d5676d10a72f9cc9"
+source = "git+https://github.com/rustfs/gateway.git?rev=ccead0d4c0d595a5ae84ac8d685f8326e8c69974#ccead0d4c0d595a5ae84ac8d685f8326e8c69974"
 dependencies = [
  "bytes",
  "crc-fast",
@@ -12321,7 +12317,7 @@ dependencies = [
 [[package]]
 name = "rustfs-gateway-xml"
 version = "0.4.0"
-source = "git+https://github.com/rustfs/gateway.git?rev=d42d1022d8d943d2ac572576d5676d10a72f9cc9#d42d1022d8d943d2ac572576d5676d10a72f9cc9"
+source = "git+https://github.com/rustfs/gateway.git?rev=ccead0d4c0d595a5ae84ac8d685f8326e8c69974#ccead0d4c0d595a5ae84ac8d685f8326e8c69974"
 dependencies = [
  "quick-xml 0.41.0",
 ]
@@ -13591,7 +13587,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -13674,7 +13670,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -14552,7 +14548,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -14728,7 +14724,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "psm",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -15074,10 +15070,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -15783,7 +15779,7 @@ version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 dependencies = [
- "rand 0.9.5",
+ "rand 0.10.4",
 ]
 
 [[package]]
@@ -16237,7 +16233,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -17045,7 +17041,7 @@ dependencies = [
  "sha1 0.11.0",
  "time",
  "typed-path",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
  "zeroize",
  "zopfli",
  "zstd 0.14.5",
