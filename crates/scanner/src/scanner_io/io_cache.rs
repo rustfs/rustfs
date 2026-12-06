@@ -21,7 +21,7 @@ use walker_slots::AvailableWalkers;
 
 /// Bound the bucket reloads caused by a periodic checkpoint CAS conflict or an
 /// unconfirmed revision so a persistent conflict cannot spin on one bucket.
-const MAX_CHECKPOINT_RELOAD_ATTEMPTS: u32 = 3;
+pub(super) const MAX_CHECKPOINT_RELOAD_ATTEMPTS: u32 = 3;
 
 pub(super) use crate::workload_admission::pace_scanner_cache_save_for_foreground;
 
@@ -1885,13 +1885,6 @@ impl ScannerIOCache for SetDisks {
                     let mut checkpoint_channel_closed = false;
                     let mut checkpoint_retry = None;
                     let scan_result = loop {
-                        #[cfg(test)]
-                        if super::tests::checkpoint_retry::take(&bucket.name) {
-                            scan_ctx.cancel();
-                            await_scanner_disk_shutdown(scan.as_mut()).await;
-                            checkpoint_retry = Some("forced test checkpoint retry".to_owned());
-                            break Err(StorageError::PreconditionFailed);
-                        }
                         tokio::select! {
                             result = &mut scan => break result,
                             request = async {
@@ -2024,7 +2017,7 @@ impl ScannerIOCache for SetDisks {
                         );
                         break;
                     }
-                    if let Some(message) = checkpoint_retry.filter(|_| local_handle_ready && disk.is_local()) {
+                    if let Some(message) = checkpoint_retry.filter(|_| local_handle_ready) {
                         drop(cache_guard);
                         drop(_local_admission);
                         drop(_active_guard);
