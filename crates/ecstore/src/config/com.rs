@@ -528,11 +528,33 @@ pub(crate) async fn read_config_no_lock_preserve_empty_with_metadata<S>(api: Arc
 where
     S: EcstoreObjectIO,
 {
+    read_config_no_lock_preserve_empty_with_metadata_inner(api, file, false).await
+}
+
+pub(crate) async fn read_config_no_lock_preserve_empty_with_metadata_no_repair<S>(
+    api: Arc<S>,
+    file: &str,
+) -> Result<(Vec<u8>, ObjectInfo)>
+where
+    S: EcstoreObjectIO,
+{
+    read_config_no_lock_preserve_empty_with_metadata_inner(api, file, true).await
+}
+
+async fn read_config_no_lock_preserve_empty_with_metadata_inner<S>(
+    api: Arc<S>,
+    file: &str,
+    suppress_read_repair: bool,
+) -> Result<(Vec<u8>, ObjectInfo)>
+where
+    S: EcstoreObjectIO,
+{
     read_config_with_metadata_inner(
         api,
         file,
         &ObjectOptions {
             no_lock: true,
+            suppress_read_repair,
             ..Default::default()
         },
         true,
