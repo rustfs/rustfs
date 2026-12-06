@@ -1180,7 +1180,8 @@ impl SetDisks {
                             if let (Some(observations), Some(elapsed)) = (&mut observations, elapsed) {
                                 observations.push(MetadataFanoutObservation::from_file_info(&file_info, elapsed));
                             }
-                            if file_info_is_valid_for_metadata(&file_info) {
+                            // Votes only determine whether to arm the grace timer.
+                            if grace_deadline.is_none() && !conflicting && file_info_is_valid_for_metadata(&file_info) {
                                 if let Some(candidate) = valid_candidate_index.and_then(|slot| slots[slot].file_info()) {
                                     if metadata_early_stop_candidate_matches(candidate, &file_info) {
                                         matching_votes = matching_votes.saturating_add(1);
