@@ -32,7 +32,7 @@ use crate::error::SseError;
 use crate::host::SseHost;
 use crate::kms::local::is_local_sse_dek;
 #[cfg(feature = "m-compatible")]
-use crate::kms::local::is_rustfs_managed_data_key;
+use crate::kms::local::is_local_sse_dek_envelope;
 #[cfg(feature = "m-compatible")]
 use crate::kms::provider::decrypt_unenveloped_sealed_dek;
 use crate::kms::provider::{SseDekProvider, bare_data_key_kms_provider, kms_sse_dek_provider_for_operation};
@@ -230,8 +230,9 @@ async fn unwrap_stored_data_key(
     } else {
         None
     };
-    let object_context = build_object_encryption_context(bucket, key, kms_context.as_ref());
+    let object_context = build_object_encryption_context(bucket, key, kms_context);
     let wrapped = record.wrapped.as_slice();
+    let kms_envelope = is_data_key_envelope(wrapped);
 
     // Persisted wrapping format is the read-side source of truth. The
     // advertised SSE scheme and current KMS availability are write policy
@@ -241,7 +242,7 @@ async fn unwrap_stored_data_key(
     // stored without an envelope. It is offered to the KMS only when the
     // local provider could not have written those bytes and the active
     // backend is one whose released versions persisted them that way.
-    let bare_kms = if is_data_key_envelope(wrapped) || is_local_sse_dek(wrapped) {
+    let bare_kms = if kms_envelope || is_local_sse_dek(wrapped) {
         None
     } else {
         bare_data_key_kms_provider(host, bound).await
@@ -255,12 +256,12 @@ async fn unwrap_stored_data_key(
     // recognizing RustFS positively — and treating only the remainder as MinIO —
     // keeps a RustFS envelope from ever reaching MinIO's decoder.
     #[cfg(feature = "m-compatible")]
-    if matches!(record.mode, StoredKeyMode::Object { .. }) && !is_rustfs_managed_data_key(wrapped) {
+    if matches!(record.mode, StoredKeyMode::Object { .. }) && !kms_envelope && !is_local_sse_dek_envelope(wrapped) {
         return decrypt_unenveloped_sealed_dek(bare_kms, host.local_sse_dek_provider(), wrapped, kms_key_id, &object_context)
             .await;
     }
 
-    let provider: Arc<dyn SseDekProvider> = if is_data_key_envelope(wrapped) {
+    let provider: Arc<dyn SseDekProvider> = if kms_envelope {
         kms_sse_dek_provider_for_operation(host, bound).await?
     } else if let Some(kms_provider) = bare_kms {
         kms_provider

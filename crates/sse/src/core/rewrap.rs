@@ -100,7 +100,7 @@ pub async fn rewrap_object_encryption_metadata(
     } else {
         None
     };
-    let object_context = build_object_encryption_context(bucket, key, kms_context.as_ref());
+    let object_context = build_object_encryption_context(bucket, key, kms_context);
 
     // The same provider selection as the managed decrypt path.
     let provider = kms_sse_dek_provider(host).await?;
