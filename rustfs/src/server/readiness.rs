@@ -1343,7 +1343,8 @@ async fn collect_lock_quorum_observation_uncached() -> LockQuorumObservation {
     )
     .await
     .into_iter()
-    .filter_map(|(host, online)| online.then(|| host.to_owned()))
+    .filter(|(_, online)| *online)
+    .map(|(host, _)| host.to_owned())
     .collect::<HashSet<_>>();
 
     LockQuorumObservation {
