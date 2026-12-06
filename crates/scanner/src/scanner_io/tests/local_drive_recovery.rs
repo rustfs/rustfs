@@ -12,6 +12,8 @@ struct Probe {
     eof: bool,
     attempts: AtomicUsize,
     reads: AtomicUsize,
+    /// Counts bucket attempts without applying any retirement or fault injection.
+    count_only: bool,
 }
 
 static PROBES: std::sync::LazyLock<StdMutex<HashMap<String, Arc<Probe>>>> =
@@ -52,6 +54,9 @@ async fn retire(probe: &Probe, disk: &Arc<Disk>) {
 pub(crate) async fn before_attempt(bucket: &str, disk: &Arc<Disk>) {
     let Some(probe) = probe(bucket) else { return };
     let attempt = probe.attempts.fetch_add(1, Ordering::SeqCst);
+    if probe.count_only {
+        return;
+    }
     if probe.before && !probe.faulty && attempt == 0 {
         retire(&probe, disk).await;
     }
@@ -59,6 +64,9 @@ pub(crate) async fn before_attempt(bucket: &str, disk: &Arc<Disk>) {
 
 pub(crate) async fn after_metadata_read(bucket: &str) -> bool {
     let Some(probe) = probe(bucket) else { return false };
+    if probe.count_only {
+        return false;
+    }
     if probe.faulty {
         return probe.reads.fetch_add(1, Ordering::SeqCst) == 0;
     }
@@ -75,6 +83,9 @@ pub(crate) async fn after_metadata_read(bucket: &str) -> bool {
 
 pub(crate) async fn after_walk(bucket: &str, disk: &Arc<Disk>) {
     let Some(probe) = probe(bucket) else { return };
+    if probe.count_only {
+        return;
+    }
     if probe.eof && probe.reads.fetch_add(1, Ordering::SeqCst) == 0 {
         retire(&probe, disk).await;
     }
@@ -117,6 +128,7 @@ async fn recovery_fixture(bucket: &str, before: bool, replace: bool, faulty: boo
         eof,
         attempts: AtomicUsize::new(0),
         reads: AtomicUsize::new(0),
+        count_only: false,
     });
     PROBES
         .lock()
@@ -190,6 +202,175 @@ async fn issue_9469_persistent_retirement_is_bounded() {
 #[serial]
 async fn issue_9469_faulty_metadata_stops_and_retries_without_losing_object() {
     let _ = recovery_fixture("recovery-faulty", false, false, true, false).await;
+}
+
+// A checkpoint retry keeps two scan lifetimes and their checkpoint state live
+// across attempts; run the cases on a dedicated stack so libtest's default
+// thread does not abort before the assertions execute.
+fn run_checkpoint_retry_test<F, Fut>(thread_name: &'static str, test_fn: F)
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + 'static,
+{
+    let handle = std::thread::Builder::new()
+        .name(thread_name.to_string())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("checkpoint retry runtime should build");
+            runtime.block_on(test_fn());
+        })
+        .expect("checkpoint retry test thread should spawn");
+    if let Err(payload) = handle.join() {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+#[test]
+#[serial]
+fn checkpoint_retry_requeues_without_hard_failure() {
+    run_checkpoint_retry_test("scanner-checkpoint-retry-requeue", checkpoint_retry_requeues_without_hard_failure_case);
+}
+
+async fn checkpoint_retry_requeues_without_hard_failure_case() {
+    let bucket = "checkpoint-retry";
+    let (dir, store) = setup_local_scanner_store(1, 1).await;
+    clear_dirty_usage_buckets_for_tests();
+    store
+        .make_bucket(bucket, &MakeBucketOptions::default())
+        .await
+        .expect("create checkpoint retry bucket");
+    for path in ["a", "b", "c"] {
+        store
+            .put_object(
+                bucket,
+                path,
+                &mut ScannerPutObjReader::from_vec(b"payload".to_vec()),
+                &ScannerObjectOptions::default(),
+            )
+            .await
+            .expect("write checkpoint retry object");
+    }
+    wait_for_namespace_commit_tails(store.as_ref()).await;
+    let set = store.pools[0].disk_set[0].clone();
+    let probe = Arc::new(Probe {
+        set: set.clone(),
+        before: false,
+        replace: false,
+        faulty: false,
+        eof: false,
+        attempts: AtomicUsize::new(0),
+        reads: AtomicUsize::new(0),
+        count_only: true,
+    });
+    PROBES
+        .lock()
+        .expect("probe registry")
+        .insert(bucket.to_string(), probe.clone());
+    let registered = RegisteredProbe(bucket.to_string());
+    let _forced = super::checkpoint_retry::force(bucket, 1);
+
+    let (result, _) = run_full_cycle(&store, 1).await;
+    assert_eq!(result.status, ScannerCycleStatus::Complete, "{result:?}");
+    assert!(
+        !result.failed_dirty_usage,
+        "a checkpoint retry must not record a hard bucket failure: {result:?}"
+    );
+    let attempts = probe.attempts.load(Ordering::SeqCst);
+    assert_eq!(attempts, 2, "the bucket must be attempted again after the real checkpoint retry");
+    let mut cache = DataUsageCache::default();
+    cache
+        .load(set, &path_join_buf(&[bucket, DATA_USAGE_CACHE_NAME]))
+        .await
+        .expect("reload the retried bucket's durable cache");
+    assert!(cache.info.snapshot_complete, "the retried scan must finish a full snapshot");
+    let total = cache.checked_flatten(bucket).expect("complete retried statistics");
+    assert_eq!(total.objects, 3, "the retried scan must account every object");
+    assert_eq!(total.size, 21, "the retried scan must account every byte");
+    println!(
+        "usage_assertion: {}",
+        serde_json::json!({"case_id":"USAGE-10","assertion_id":"USAGE-10-A03","status":"PASS","evidence":{"attempts":attempts,"failed_dirty_usage":result.failed_dirty_usage}})
+    );
+    println!("usage_cleanup: {}", serde_json::json!({"case_id":"USAGE-10","status":"PASS"}));
+
+    clear_dirty_usage_buckets_for_tests();
+    drop(registered);
+    drop(probe);
+    drop(store);
+    dir.close().expect("remove checkpoint retry fixture");
+}
+
+#[test]
+#[serial]
+fn checkpoint_retry_exhaustion_records_a_hard_failure() {
+    run_checkpoint_retry_test(
+        "scanner-checkpoint-retry-exhausted",
+        checkpoint_retry_exhaustion_records_a_hard_failure_case,
+    );
+}
+
+async fn checkpoint_retry_exhaustion_records_a_hard_failure_case() {
+    let bucket = "checkpoint-retry-exhausted";
+    let (dir, store) = setup_local_scanner_store(1, 1).await;
+    clear_dirty_usage_buckets_for_tests();
+    store
+        .make_bucket(bucket, &MakeBucketOptions::default())
+        .await
+        .expect("create exhausted checkpoint retry bucket");
+    for path in ["a", "b", "c"] {
+        store
+            .put_object(
+                bucket,
+                path,
+                &mut ScannerPutObjReader::from_vec(b"payload".to_vec()),
+                &ScannerObjectOptions::default(),
+            )
+            .await
+            .expect("write exhausted checkpoint retry object");
+    }
+    wait_for_namespace_commit_tails(store.as_ref()).await;
+    let set = store.pools[0].disk_set[0].clone();
+    let probe = Arc::new(Probe {
+        set: set.clone(),
+        before: false,
+        replace: false,
+        faulty: false,
+        eof: false,
+        attempts: AtomicUsize::new(0),
+        reads: AtomicUsize::new(0),
+        count_only: true,
+    });
+    PROBES
+        .lock()
+        .expect("probe registry")
+        .insert(bucket.to_string(), probe.clone());
+    let registered = RegisteredProbe(bucket.to_string());
+    let max_attempts = super::super::io_cache::MAX_CHECKPOINT_RELOAD_ATTEMPTS as usize;
+    let _forced = super::checkpoint_retry::force(bucket, max_attempts + 1);
+
+    let (result, _) = run_full_cycle(&store, 1).await;
+    assert_eq!(
+        probe.attempts.load(Ordering::SeqCst),
+        max_attempts + 1,
+        "the initial scan plus one scan per retry, then the exhausted attempt"
+    );
+    assert!(
+        result.failed_dirty_usage,
+        "an exhausted checkpoint reload budget must record a hard bucket failure: {result:?}"
+    );
+    println!(
+        "usage_assertion: {}",
+        serde_json::json!({"case_id":"USAGE-10","assertion_id":"USAGE-10-A04","status":"PASS","evidence":{"attempts":max_attempts+1,"failed_dirty_usage":result.failed_dirty_usage}})
+    );
+    println!("usage_cleanup: {}", serde_json::json!({"case_id":"USAGE-10","status":"PASS"}));
+
+    clear_dirty_usage_buckets_for_tests();
+    drop(registered);
+    drop(probe);
+    drop(store);
+    dir.close().expect("remove exhausted checkpoint retry fixture");
 }
 
 #[tokio::test]
