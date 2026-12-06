@@ -563,7 +563,7 @@ async fn verify_uncommitted_write_preserves_target_version(
         );
     }
     let source_version = put.version_id().ok_or("source PUT returned no version id")?;
-    wait_until("replication after a target PUT disconnected before commit", || async {
+    let replicated = wait_until("replication after a target PUT disconnected before commit", || async {
         let head = source_client
             .head_object()
             .bucket(source_bucket)
@@ -573,7 +573,9 @@ async fn verify_uncommitted_write_preserves_target_version(
             .await?;
         Ok(head.replication_status().is_some_and(|status| status.as_str() == "COMPLETED"))
     })
-    .await?;
+    .await;
+    record_replay_trace(target, target_bucket, key)?;
+    replicated?;
 
     assert!(
         target.requests().iter().any(|record| {

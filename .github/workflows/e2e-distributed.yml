@@ -21,13 +21,14 @@ jobs:
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - name: Verify source SHA
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = d1a98ce09ccb4d1710f49730eadadce3362be1e0
+          test "$(git rev-parse HEAD^)" = 19e2fcf7f00e074f4f3638f0e477d026cde8c04d
+          test "$(git rev-parse HEAD^^)" = d1a98ce09ccb4d1710f49730eadadce3362be1e0
       - name: Setup Rust environment
         uses: ./.github/actions/setup
         with:
