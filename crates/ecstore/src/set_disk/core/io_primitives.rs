@@ -6706,43 +6706,47 @@ impl SetDisks {
         let object_for_fault = Arc::new(object.to_string());
 
         let futures = disks.iter().enumerate().map(|(idx, disk)| {
-            let destination = Arc::clone(&destination);
-            let disk = disk.clone();
-            #[cfg(test)]
-            let object_for_fault = Arc::clone(&object_for_fault);
-            #[cfg(not(test))]
-            let _ = idx;
-            tokio::spawn(async move {
-                let Some(disk) = disk else {
-                    // `None` slot: ignored placeholder. It is not `attempted`, so
-                    // classification excludes it from residue regardless.
-                    return (false, Some(DiskError::DiskNotFound));
-                };
+            let task = disk.as_ref().map(|disk| {
+                let destination = Arc::clone(&destination);
+                let disk = disk.clone();
                 #[cfg(test)]
-                let _fanout_task_guard = Self::rename_fanout_task_guard(&object_for_fault);
-                #[cfg(test)]
-                {
-                    Self::rename_fanout_barrier(&object_for_fault, idx, rename_fanout_barrier_phase::CLEANUP).await;
-                    if let Some(err) = Self::cleanup_injected_error(&object_for_fault, idx) {
-                        return (false, Some(err));
+                let object_for_fault = Arc::clone(&object_for_fault);
+                #[cfg(not(test))]
+                let _ = idx;
+                tokio::spawn(async move {
+                    #[cfg(test)]
+                    let _fanout_task_guard = Self::rename_fanout_task_guard(&object_for_fault);
+                    #[cfg(test)]
+                    {
+                        Self::rename_fanout_barrier(&object_for_fault, idx, rename_fanout_barrier_phase::CLEANUP).await;
+                        if let Some(err) = Self::cleanup_injected_error(&object_for_fault, idx) {
+                            return (false, Some(err));
+                        }
                     }
+                    match disk
+                        .delete_data_dir(
+                            &destination.0,
+                            &destination.1,
+                            DeleteOptions {
+                                recursive: true,
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                    {
+                        Ok(DataDirDeleteStatus::Deleted) => (false, None),
+                        Ok(DataDirDeleteStatus::Deferred) => (true, None),
+                        Err(err) => (false, Some(err)),
+                    }
+                })
+            });
+            async move {
+                match task {
+                    Some(task) => task.await,
+                    // Preserve the missing slot in the quorum result without spawning a task.
+                    None => Ok((false, Some(DiskError::DiskNotFound))),
                 }
-                match disk
-                    .delete_data_dir(
-                        &destination.0,
-                        &destination.1,
-                        DeleteOptions {
-                            recursive: true,
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                {
-                    Ok(DataDirDeleteStatus::Deleted) => (false, None),
-                    Ok(DataDirDeleteStatus::Deferred) => (true, None),
-                    Err(err) => (false, Some(err)),
-                }
-            })
+            }
         });
         let mut deferred = 0usize;
         let errs: Vec<Option<DiskError>> = join_all(futures)
@@ -16679,14 +16683,14 @@ mod tests {
         use rustfs_object_capacity::capacity_scope::drain_global_dirty_scopes;
 
         let bucket = "commit-rename-bucket";
-        let object = "object";
+        let object = "commit-rename-sparse-object";
         let old_data_dir = "11111111-1111-1111-1111-111111111111";
         let committed_data_dir = "22222222-2222-2222-2222-222222222222";
         let path = format!("{object}/{old_data_dir}/part.1");
         let (_dir1, disk1) = read_multiple_test_disk(bucket, &[(&path, b"one".as_slice())]).await;
         let (_dir2, disk2) = read_multiple_test_disk(bucket, &[(&path, b"two".as_slice())]).await;
-        let set = io_primitives_test_set(vec![Some(disk1.clone()), Some(disk2.clone())], 1).await;
-        let disks = [Some(disk1.clone()), Some(disk2.clone())];
+        let disks = [Some(disk1.clone()), None, Some(disk2.clone())];
+        let set = io_primitives_test_set(disks.to_vec(), 1).await;
         let expected = capacity_scope_from_disks(&disks).disks.into_iter().collect::<HashSet<_>>();
         let _ = drain_global_dirty_scopes();
 
@@ -16704,6 +16708,17 @@ mod tests {
             expected.is_subset(&marked),
             "old-data cleanup must mark capacity before callers can await residue reporting"
         );
+
+        {
+            let _fault = cleanup_fault_injection::fail_cleanup_on(object, &[2]);
+            let residue = set
+                .commit_rename_data_dir(&disks, bucket, object, old_data_dir, committed_data_dir, 2)
+                .await;
+            assert_eq!(residue.attempted, 2);
+            assert_eq!(residue.reclaimed, 1);
+            assert_eq!(residue.unreclaimed_disks, vec![2]);
+            assert!(residue.below_quorum);
+        }
 
         let missing = set
             .commit_rename_data_dir(&[None, None], bucket, object, old_data_dir, committed_data_dir, 1)
