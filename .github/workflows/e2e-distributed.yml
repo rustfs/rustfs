@@ -20,12 +20,12 @@ jobs:
       - name: Checkout exact diagnostic source
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
-          ref: b8e797c555f8d4394f3ba4311c43323ac45cb6c1
+          ref: 45b18e19b6a7965aecafc601f3dc9072b0bcc9ba
           persist-credentials: false
       - name: Verify source SHA
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = b8e797c555f8d4394f3ba4311c43323ac45cb6c1
+          test "$(git rev-parse HEAD)" = 45b18e19b6a7965aecafc601f3dc9072b0bcc9ba
       - name: Setup Rust environment
         uses: ./.github/actions/setup
         with:
@@ -35,55 +35,32 @@ jobs:
           install-build-packaging-tools: 'false'
       - name: Build exact-source test binary
         run: python3 scripts/e2e_binary.py build --bins
-      - name: Run the isolated replay case
+      - name: Run both isolated replay cases
         env:
           RUSTFS_E2E_LOG_DIR: ${{ runner.temp }}/mrf-version-evidence
         run: |
           set -euo pipefail
-          python3 scripts/e2e_binary.py run -- cargo nextest run --locked \
-            --profile e2e-repl-nightly -p e2e_test \
-            -E 'test(=replication_target_matrix_test::matrix_mint_own_version_ids_encrypted_redrive_does_not_duplicate)' \
-            --no-tests fail --retries 0 --success-output never --failure-output never
-      - name: Extract replay request history
-        if: always()
-        run: |
-          python3 - <<'PYTHON'
-          import json
-          import re
-          import xml.etree.ElementTree as ET
-          from pathlib import Path
-
-          junit = Path('target/nextest/e2e-repl-nightly/junit.xml')
-          cases = []
-          if junit.exists():
-              for case in ET.parse(junit).iter('testcase'):
-                  error = case.find('failure')
-                  trace = ()
-                  phase = None
-                  if error is not None:
-                      messages = '\n'.join(''.join(node.itertext()) for node in case)
-                      section = re.search(r'request history: (\[[^\n]{1,3000}?\])', messages)
-                      before_commit = (
-                          'replication after a target PUT disconnected before commit',
-                          'the target must disconnect the first write before committing it',
-                          'the uncommitted PUT must be retried as a distinct version',
-                          'the retried replica must contain the source body',
-                          'purge of only the replicated target version',
-                          'the unrelated target version must retain its body',
-                      )
-                      if any(marker in messages for marker in before_commit):
-                          phase = 'before_commit'
-                      if section:
-                          phase = 'lost_response'
-                          item = r'\((HeadObject|PutObject|ListObjectVersions), (None|Some\("[0-9a-f-]{36}"\)), (None|Some\(\([0-9]{3}, (?:None|Some\("[0-9a-f-]{36}"\))\)\))\)'
-                          trace = re.findall(item, section.group(1))
-                  cases.append({'failed': error is not None, 'seconds': case.attrib.get('time'), 'requests': trace, 'phase': phase})
-          Path('replay-3440-result.json').write_text(json.dumps(cases, indent=2) + '\n')
-          PYTHON
-      - name: Upload test evidence
+          mkdir -p "$RUNNER_TEMP/replay-results"
+          status=0
+          for mode in plain encrypted; do
+            test=matrix_mint_own_version_ids_redrive_does_not_duplicate
+            if [[ "$mode" == encrypted ]]; then
+              test=matrix_mint_own_version_ids_encrypted_redrive_does_not_duplicate
+            fi
+            export RUSTFS_E2E_REPLAY_TRACE="$RUNNER_TEMP/replay-results/$mode-requests.json"
+            rc=0
+            python3 scripts/e2e_binary.py run -- cargo nextest run --locked \
+              --profile e2e-repl-nightly -p e2e_test \
+              -E "test(=replication_target_matrix_test::$test)" \
+              --no-tests fail --retries 0 --success-output never --failure-output never || rc=$?
+            printf '%s\n' "$rc" > "$RUNNER_TEMP/replay-results/$mode-exit.txt"
+            if [[ "$rc" != 0 ]]; then status=1; fi
+          done
+          exit "$status"
+      - name: Upload version request history
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: mrf-replay-version-evidence
-          path: replay-3440-result.json
+          path: ${{ runner.temp }}/replay-results/
           if-no-files-found: warn
