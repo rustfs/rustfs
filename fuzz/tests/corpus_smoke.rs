@@ -105,6 +105,7 @@ fn smoke_fuzz_iam_policy_eval() {
 #[test]
 fn smoke_fuzz_kms_envelope() {
     let mut corpus = synthetic_corpus(0x4B4D_5300_0004, 48);
+    corpus.push(vec![0; 128]); // Structured local SSE-S3 wrapping case.
     // Bound v1 envelope
     corpus.push(
         serde_json::to_vec(&json!({
