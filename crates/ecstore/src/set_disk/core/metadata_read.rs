@@ -1302,7 +1302,8 @@ impl SetDisks {
         let stage_metrics_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
         let fanout_start = stage_metrics_enabled.then(Instant::now);
         let mut slots = MetadataReadResult::pending(disks.len());
-        let mut tasks = vec![None; disks.len()];
+        let mut tasks = smallvec::SmallVec::<[_; MAX_ERASURE_SET_DRIVE_COUNT]>::with_capacity(disks.len());
+        tasks.resize(disks.len(), None);
         let mut observations = Vec::with_capacity(disks.len());
         let mut accumulator =
             MetadataQuorumAccumulator::new(disks.len(), default_parity_count, true).with_requested_version_id(version_id);
