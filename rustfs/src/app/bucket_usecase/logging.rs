@@ -16,7 +16,7 @@
 
 use super::{
     ApiError, DefaultBucketUsecase, S3Operation, StatusCode, StorageError, bucket_config_mutation_incarnation,
-    delete_bucket_config_for_incarnation, metadata_sys, update_bucket_config_for_incarnation,
+    delete_bucket_config_for_incarnation, metadata_sys, notify_bucket_metadata_reload, update_bucket_config_for_incarnation,
 };
 use crate::app::RequestEnvelope;
 use crate::app::storage_api::bucket_usecase::bucket::metadata::BUCKET_LOGGING_CONFIG;
@@ -31,10 +31,12 @@ impl DefaultBucketUsecase {
             StatusCode::NO_CONTENT,
             |envelope| async move {
                 let incarnation = bucket_config_mutation_incarnation(&envelope, bucket)?;
+                let request_context = envelope.request_context().cloned();
                 self.ensure_config_bucket(bucket).await?;
                 delete_bucket_config_for_incarnation(bucket, BUCKET_LOGGING_CONFIG, incarnation)
                     .await
                     .map_err(ApiError::from)?;
+                notify_bucket_metadata_reload(bucket.to_owned(), "delete bucket logging", request_context, false).await;
                 Ok(())
             },
         )
