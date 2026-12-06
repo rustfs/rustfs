@@ -17,6 +17,8 @@
 const _: Option<&str> = option_env!("RUSTFS_E2E_BUILD_HEAD");
 
 fn main() -> shadow_rs::SdResult<()> {
-    shadow_rs::ShadowBuilder::builder().build()?;
+    let mut deny = shadow_rs::default_deny();
+    deny.insert(shadow_rs::CARGO_TREE);
+    shadow_rs::ShadowBuilder::builder().deny_const(deny).build()?;
     Ok(())
 }

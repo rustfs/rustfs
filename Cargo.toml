@@ -326,7 +326,6 @@ highway = { version = "1.3.0" }
 hostname = "0.4.2"
 ipnetwork = { version = "0.21.1" }
 lance = { version = "=14.0.2", default-features = false }
-lance-arrow = { version = "=14.0.2", default-features = false }
 lance-core = { version = "=14.0.2", default-features = false }
 lance-file = { version = "=14.0.2", default-features = false }
 lance-index = { version = "=14.0.2", default-features = false }
@@ -369,7 +368,7 @@ rustfs-erasure-codec = { version = "9.1.0" }
 reed-solomon-simd = "3.1.0"
 regex = { version = "1.13.2" }
 rumqttc = { package = "rumqttc-next", version = "0.34.0" }
-redis = { version = "1.8.3" }
+redis = { version = "1.8.3", default-features = false }
 rustify = { version = "0.7", default-features = false }
 rustix = { version = "1.1.6" }
 rust-embed = { version = "8.14.0" }
@@ -383,7 +382,7 @@ snap = "1.1.2"
 starshard = { version = "2.4.2" }
 strum = { version = "0.28.0" }
 sync_wrapper = "1.0.3"
-sysinfo = "0.40.5"
+sysinfo = { version = "0.40.5", default-features = false }
 temp-env = "0.3.6"
 tempfile = "3.27.0"
 test-case = "3.4.1"
@@ -405,7 +404,7 @@ winapi-util = "0.1.11"
 windows = { version = "0.101.0" }
 windows-sys = "0.101.0"
 xxhash-rust = { version = "0.8.21" }
-zip = "9.9.0"
+zip = { version = "9.9.0", default-features = false, features = ["bzip2", "deflate-flate2-zlib-rs", "deflate64", "lzma", "ppmd", "time", "xz", "zstd"] }
 zstd = "0.14.5"
 
 # Observability and Metrics
@@ -422,7 +421,7 @@ opentelemetry-stdout = { version = "0.33.2" }
 pyroscope = { version = "2.1.5" }
 
 # FTP and SFTP
-libunftp = { version = "0.25.1" }
+libunftp = { version = "0.25.1", default-features = false }
 unftp-core = "0.1.1"
 suppaftp = { version = "13.1.0" }
 # Connect and OIDC fixtures require the P-256 default used by this release.
@@ -431,7 +430,7 @@ russh = { version = "0.66.0" }
 russh-sftp = "4.0.0"
 
 # WebDAV
-dav-server = "0.12.0"
+dav-server = { version = "0.12.0", default-features = false }
 
 # Performance Analysis and Memory Profiling
 rustfs-mimalloc = { version = "0.8.0" }

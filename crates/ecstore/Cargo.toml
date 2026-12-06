@@ -283,7 +283,7 @@ rustfs-crypto = { workspace = true }
 tonic-prost = { workspace = true }
 
 [build-dependencies]
-shadow-rs = { workspace = true, default-features = false, features = ["build", "metadata"] }
+shadow-rs = { workspace = true, default-features = false, features = ["build"] }
 
 [[bench]]
 name = "erasure_benchmark"

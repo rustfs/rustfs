@@ -1238,6 +1238,9 @@ def check_ilm_build_budget(root: Path) -> list[str]:
         if 'status=${PIPESTATUS[0]}' not in command or 'exit "${status}"' not in command or "|| true" in command.split('status=${PIPESTATUS[0]}')[0]:
             return ["ILM integration must retain the actual test exit status"]
         producer_steps = jobs.get("workspace-lint-and-build", {}).get("steps", [])
+        setups = [item for item in producer_steps if item.get("uses") == "./.github/actions/setup"]
+        if len(setups) != 1 or str(setups[0].get("with", {}).get("install-fast-linker", "")).lower() != "true":
+            return ["workspace archive must enable install-fast-linker for the six-worker Cargo build budget"]
         builds = [item for item in producer_steps if "ci_test_artifact.py build --configuration workspace" in item.get("run", "")]
         if len(builds) != 1:
             return ["ILM integration requires one workspace archive producer"]
@@ -6218,6 +6221,7 @@ class SelfTests(unittest.TestCase):
                     "CARGO_BUILD_JOBS: ${{ (github.event_name == 'push' "
                     "|| github.event_name == 'workflow_dispatch') && '8' || '6' }}",
                 ),
+                ("install-fast-linker: 'true'", "install-fast-linker: 'false'"),
                 ("outputs.mode == 'full'", "outputs.mode == 'docs'"),
                 ("--profile default -j1", "--profile ci -j1"),
                 ("-j1 --run-ignored", "-j2 --run-ignored"),
