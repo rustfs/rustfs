@@ -3254,6 +3254,7 @@ pub(in crate::set_disk) struct RenameDataCommit {
     early_ack_capacity_disks: Option<Vec<Option<DiskStore>>>,
     pub(in crate::set_disk) convergence: RenameConvergence,
     pub(in crate::set_disk) data_dir: Option<Uuid>,
+    /// Empty without an old-data directory quorum. Otherwise indexed by disk slot.
     pub(in crate::set_disk) cleanup_disks: Vec<Option<DiskStore>>,
     pub(in crate::set_disk) old_current_size: Option<OldCurrentSize>,
     pub(in crate::set_disk) old_current_source_checked: bool,
@@ -4981,7 +4982,7 @@ impl SetDisks {
                 })
                 .collect()
         } else {
-            vec![None; disks.len()]
+            Vec::new()
         };
 
         Ok(RenameDataCommit {
@@ -5643,7 +5644,7 @@ impl SetDisks {
                 let mut old_current_source_checked = vec![false; disk_count];
                 let mut old_current_sources = vec![None; disk_count];
                 let mut capacity_scope_generation = None;
-                let mut cleanup_at_snapshot = vec![false; disk_count];
+                let mut cleanup_at_snapshot = Vec::new();
 
                 let mut tail_after_quorum_started = None;
                 let mut post_quorum_tail_deadline: Option<tokio::time::Instant> = None;
@@ -5801,23 +5802,25 @@ impl SetDisks {
 
                 let final_convergence = Self::classify_rename_convergence(&disk_versions, &errs);
                 let final_data_dir = Self::reduce_common_data_dir(&cleanup_data_dirs, write_quorum);
-                let tail_cleanup = coordinator_disks
-                    .iter()
-                    .zip(errs.iter())
-                    .zip(cleanup_data_dirs.iter())
-                    .zip(cleanup_at_snapshot.iter())
-                    .enumerate()
-                    .filter_map(|(disk_index, (((disk, err), old_data_dir), cleanup_at_snapshot))| {
-                        if *cleanup_at_snapshot || err.is_some() || *old_data_dir != final_data_dir {
-                            return None;
-                        }
-                        Some(RenameTailCleanup {
-                            disk_index,
-                            disk: disk.clone()?,
-                            old_data_dir: (*old_data_dir)?,
+                let cleanup_was_scheduled = |index| cleanup_at_snapshot.get(index).copied().unwrap_or(false);
+                let tail_cleanup = final_data_dir.map_or_else(Vec::new, |old_data_dir| {
+                    coordinator_disks
+                        .iter()
+                        .zip(errs.iter())
+                        .zip(cleanup_data_dirs.iter())
+                        .enumerate()
+                        .filter_map(|(disk_index, ((disk, err), disk_old_dir))| {
+                            if cleanup_was_scheduled(disk_index) || err.is_some() || *disk_old_dir != Some(old_data_dir) {
+                                return None;
+                            }
+                            Some(RenameTailCleanup {
+                                disk_index,
+                                disk: disk.clone()?,
+                                old_data_dir,
+                            })
                         })
-                    })
-                    .collect();
+                        .collect()
+                });
 
                 let mut backup_reclaims = Vec::new();
                 for (idx, disk) in coordinator_disks.iter().enumerate() {
@@ -5828,7 +5831,7 @@ impl SetDisks {
                         continue;
                     };
                     if cleanup_data_dirs[idx] == Some(rollback_dir)
-                        && (cleanup_at_snapshot[idx] || final_data_dir == Some(rollback_dir))
+                        && (cleanup_was_scheduled(idx) || final_data_dir == Some(rollback_dir))
                     {
                         continue;
                     }
@@ -6513,7 +6516,7 @@ impl SetDisks {
                 })
                 .collect()
         } else {
-            vec![None; disks.len()]
+            Vec::new()
         };
 
         Ok(RenameDataCommit {
@@ -14242,9 +14245,11 @@ mod tests {
             );
 
             barrier.release();
-            rename
+            let (_, _, data_dir, cleanup_disks, _) = rename
                 .await
                 .expect("tail success must complete the rename after the barrier is released");
+            assert_eq!(data_dir, None);
+            assert_eq!(cleanup_disks.capacity(), 0, "a fresh joined rename needs no cleanup table");
 
             for (idx, dir) in dirs.iter().enumerate() {
                 let reopened = reopen_local_disk(dir).await;
@@ -14297,6 +14302,8 @@ mod tests {
             let commit = rename
                 .await
                 .expect("early ACK must return once the other three disks satisfy write quorum");
+            assert_eq!(commit.data_dir, None);
+            assert_eq!(commit.cleanup_disks.capacity(), 0, "a fresh quorum snapshot needs no cleanup table");
             assert!(commit.online_disks[0].is_none(), "the paused slot has no observed success yet");
             assert!(commit.capacity_disks()[0].is_some(), "capacity scope retains the unresolved candidate");
             assert!(
@@ -14320,6 +14327,7 @@ mod tests {
                 .expect("background tail disk must drain after release")
                 .expect("background tail task must join")
                 .expect("a committed early-ACK tail must return final convergence");
+            assert!(tail_outcome.cleanup.is_empty(), "a fresh tail has no old data directory to reclaim");
             let final_convergence = tail_outcome.convergence;
             assert_eq!(
                 final_convergence,
@@ -14390,8 +14398,9 @@ mod tests {
 
             let commit = rename.await.expect("the first three disks must satisfy write quorum");
             assert_eq!(commit.data_dir, None, "two matching old dirs are not a write quorum");
-            assert!(
-                commit.cleanup_disks.iter().all(Option::is_none),
+            assert_eq!(
+                commit.cleanup_disks.capacity(),
+                0,
                 "the quorum snapshot must not schedule cleanup without an old-dir quorum"
             );
             let tail_drain = commit.tail_drain.expect("early ACK must return a tail drain");
