@@ -1112,6 +1112,7 @@ struct MemoryConfigStore {
     revisions: Mutex<HashMap<String, u64>>,
     insert_after_gets: Mutex<HashMap<String, Vec<u8>>>,
     read_errors: Mutex<HashMap<String, EcstoreError>>,
+    read_error_queue: Mutex<HashMap<String, std::collections::VecDeque<EcstoreError>>>,
     delayed_gets: Mutex<HashMap<String, Duration>>,
     checkpoint_page_delay_ms: AtomicUsize,
     non_regular_objects: Mutex<HashSet<String>>,
@@ -1182,6 +1183,15 @@ impl crate::storage_api::scanner_io::ObjectIO for MemoryConfigStore {
             if delay != 0 {
                 tokio::time::sleep(Duration::from_millis(delay as u64)).await;
             }
+        }
+        if let Some(error) = self
+            .read_error_queue
+            .lock()
+            .await
+            .get_mut(&key)
+            .and_then(std::collections::VecDeque::pop_front)
+        {
+            return Err(error);
         }
         if let Some(error) = self.read_errors.lock().await.get(&key).cloned() {
             return Err(error);
@@ -12176,4 +12186,123 @@ fn test_retain_recent_cycle_completions_keeps_last_entries() {
     assert_eq!(completed.len(), keep);
     assert_eq!(completed.first().copied(), Some(base + jiff::SignedDuration::from_secs(2)));
     assert_eq!(completed.last().copied(), Some(base + jiff::SignedDuration::from_secs((keep + 1) as i64)));
+}
+
+#[tokio::test]
+#[serial]
+async fn fence_scanner_usage_epoch_invalidates_admin_usage_snapshot_cache_and_clears_pre_fence_observed() {
+    let (_temp_dir, store) = setup_scanner_cycle_store().await;
+    crate::storage_api::ecstore_invalidate_data_usage_snapshot_cache().await;
+
+    let mut authoritative = complete_usage_with_bucket_count(Some(std::time::SystemTime::now()), 0);
+    authoritative.scanner_epoch = Some(2);
+    authoritative.scanner_cycle = Some(10);
+    authoritative.usage_snapshot_converged = Some(true);
+    save_config(
+        store.clone(),
+        DATA_USAGE_OBJ_NAME_PATH.as_str(),
+        serde_json::to_vec(&authoritative).expect("authoritative usage snapshot should encode"),
+    )
+    .await
+    .expect("authoritative usage snapshot should persist");
+
+    let mut observed = complete_usage_with_bucket_count(Some(std::time::SystemTime::now()), 0);
+    observed.scanner_epoch = Some(2);
+    observed.scanner_cycle = Some(11);
+    observed.usage_snapshot_observational = true;
+    observed.usage_snapshot_converged = Some(false);
+    observed.usage_snapshot_authoritative_baseline = Some(authoritative.snapshot_identity());
+    save_config(
+        store.clone(),
+        DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str(),
+        serde_json::to_vec(&observed).expect("observed usage snapshot should encode"),
+    )
+    .await
+    .expect("observed usage snapshot should persist");
+
+    let cached_before = crate::storage_api::scanner_io::load_admin_data_usage_from_backend_cached(store.clone())
+        .await
+        .expect("admin cache should load pre-fence usage snapshot");
+    assert_eq!(cached_before.scanner_epoch, Some(2));
+
+    fence_scanner_usage_epoch_with_expected_epoch(&CancellationToken::new(), store.clone(), 3, None, false, || true)
+        .await
+        .expect("usage epoch fencing should succeed");
+
+    let cached_after = crate::storage_api::scanner_io::load_admin_data_usage_from_backend_cached(store.clone())
+        .await
+        .expect("admin cache should immediately observe the fenced epoch");
+    assert_eq!(
+        cached_after.scanner_epoch,
+        Some(3),
+        "epoch fencing must invalidate admin_data_usage_snapshot_cache immediately"
+    );
+    assert!(
+        matches!(
+            read_config(store.clone(), DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str()).await,
+            Err(EcstoreError::ConfigNotFound)
+        ),
+        "epoch fencing should remove stale pre-fence observed usage snapshot"
+    );
+
+    crate::storage_api::ecstore_invalidate_data_usage_snapshot_cache().await;
+}
+
+#[tokio::test]
+async fn reload_cycle_state_under_same_epoch_retries_transient_read_errors_and_rejects_fence_loss() {
+    let store = Arc::new(MemoryConfigStore::default());
+    let key = memory_config_key(RUSTFS_META_BUCKET, DATA_USAGE_BLOOM_NAME_PATH.as_str());
+    let durable = CurrentCycle {
+        next: 19,
+        ..Default::default()
+    };
+    let encoded = encode_scanner_cycle_state(&durable, 3).expect("cycle state should encode");
+    store.objects.lock().await.insert(key.clone(), encoded);
+    store.revisions.lock().await.insert(key.clone(), 7);
+    store.read_error_queue.lock().await.insert(
+        key.clone(),
+        std::collections::VecDeque::from([EcstoreError::ErasureReadQuorum, EcstoreError::ErasureReadQuorum]),
+    );
+
+    let ctx = CancellationToken::new();
+    let mut cycle_info = CurrentCycle {
+        next: 20,
+        ..Default::default()
+    };
+    let mut cycle_revision = DataUsageCacheRevision::Etag("stale".to_string());
+    let outcome =
+        reload_cycle_state_under_same_epoch(&ctx, &store, &mut cycle_info, &mut cycle_revision, 3, std::future::pending()).await;
+    assert_eq!(outcome, ReloadCycleStateOutcome::Reloaded);
+    assert_eq!(cycle_info.next, 19);
+    assert_eq!(cycle_revision, DataUsageCacheRevision::Etag("memory-7".to_string()));
+
+    store
+        .read_errors
+        .lock()
+        .await
+        .insert(key.clone(), EcstoreError::ErasureReadQuorum);
+    let transient =
+        reload_cycle_state_under_same_epoch(&ctx, &store, &mut cycle_info, &mut cycle_revision, 3, std::future::pending()).await;
+    assert!(
+        matches!(transient, ReloadCycleStateOutcome::TransientUnavailable(_)),
+        "persistent transient quorum error should defer under the same epoch: {transient:?}"
+    );
+
+    store.read_errors.lock().await.insert(key.clone(), EcstoreError::FileCorrupt);
+    let corrupt =
+        reload_cycle_state_under_same_epoch(&ctx, &store, &mut cycle_info, &mut cycle_revision, 3, std::future::pending()).await;
+    assert!(
+        matches!(corrupt, ReloadCycleStateOutcome::FenceLost(_)),
+        "corrupt durable state must fail closed and drop the leader iteration: {corrupt:?}"
+    );
+
+    store.read_errors.lock().await.remove(&key);
+    let newer_encoded = encode_scanner_cycle_state(&durable, 4).expect("newer epoch state should encode");
+    store.objects.lock().await.insert(key, newer_encoded);
+    let fenced =
+        reload_cycle_state_under_same_epoch(&ctx, &store, &mut cycle_info, &mut cycle_revision, 3, std::future::pending()).await;
+    assert!(
+        matches!(fenced, ReloadCycleStateOutcome::FenceLost(_)),
+        "a newer persisted epoch must fail closed and drop the leader iteration: {fenced:?}"
+    );
 }

@@ -48,7 +48,7 @@ Checks (all must pass):
 cmp <local-file> "$SCRATCH/out"
 "$RC_BIN" cp -r <local-dir>/ "$PREVIEW_ALIAS/rel-check/dir/"
 "$RC_BIN" find "$PREVIEW_ALIAS/rel-check" --name "*"
-"$RC_BIN" share download "$PREVIEW_ALIAS/rel-check/<file>" --expire 1h
+"$RC_BIN" object share "$PREVIEW_ALIAS/rel-check/<file>" --expire 1h
 # Fetch the presigned URL with curl --noproxy '*' and compare its body.
 "$RC_BIN" rm "$PREVIEW_ALIAS/rel-check/<file>"
 "$RC_BIN" rm -r --force "$PREVIEW_ALIAS/rel-check/dir"

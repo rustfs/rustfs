@@ -121,6 +121,10 @@ use bytesize::ByteSize;
 use futures::future::join_all;
 use http::HeaderMap;
 use md5::{Digest as Md5Digest, Md5};
+use rustfs_common::mrf_channel::{
+    MrfDurableAdmissionError, MrfDurableAdmissionReceipt, MrfScope, enqueue_partial_write_intent_with_incarnation,
+    mrf_delivery_enabled,
+};
 use rustfs_config::MI_B;
 use rustfs_filemeta::metadata_keys;
 use rustfs_filemeta::{
@@ -5619,37 +5623,40 @@ impl SetDisks {
         }
     }
 
-    pub(in crate::set_disk) async fn persist_partial_write(
+    fn enqueue_partial_write(
         &self,
         bucket: &str,
         object: &str,
         version_id: Option<&str>,
         source_bucket_incarnation_id: Option<Uuid>,
-    ) -> bool {
-        use rustfs_common::mrf_channel::{
-            MrfDurableAdmissionError, MrfScope, mrf_delivery_enabled, persist_partial_write_intent_with_incarnation,
-        };
-
+    ) -> std::result::Result<MrfDurableAdmissionReceipt, MrfDurableAdmissionError> {
         if !mrf_delivery_enabled() {
-            return false;
+            return Err(MrfDurableAdmissionError::Disabled);
         }
-        let identity = (|| {
-            let version = version_id
-                .filter(|value| !value.is_empty())
-                .map(Uuid::parse_str)
-                .transpose()
-                .map_err(|_| MrfDurableAdmissionError::InvalidIdentity)?;
-            let scope = MrfScope {
-                pool_index: u32::try_from(self.pool_index).map_err(|_| MrfDurableAdmissionError::InvalidIdentity)?,
-                set_index: u32::try_from(self.set_index).map_err(|_| MrfDurableAdmissionError::InvalidIdentity)?,
-            };
-            Ok::<_, MrfDurableAdmissionError>((version, scope))
-        })();
-        let result = match identity {
-            Ok((version, scope)) => {
-                persist_partial_write_intent_with_incarnation(bucket, object, version, scope, source_bucket_incarnation_id).await
-            }
-            Err(err) => Err(err),
+        let version = version_id
+            .filter(|value| !value.is_empty())
+            .map(Uuid::parse_str)
+            .transpose()
+            .map_err(|_| MrfDurableAdmissionError::InvalidIdentity)?;
+        let scope = MrfScope {
+            pool_index: u32::try_from(self.pool_index).map_err(|_| MrfDurableAdmissionError::InvalidIdentity)?,
+            set_index: u32::try_from(self.set_index).map_err(|_| MrfDurableAdmissionError::InvalidIdentity)?,
+        };
+        enqueue_partial_write_intent_with_incarnation(bucket, object, version, scope, source_bucket_incarnation_id)
+    }
+
+    async fn await_partial_write_admission(
+        admission: std::result::Result<MrfDurableAdmissionReceipt, MrfDurableAdmissionError>,
+        bucket: &str,
+        object: &str,
+        version_id: Option<&str>,
+        (pool_index, set_index): (usize, usize),
+        tmp_dir: Option<Uuid>,
+    ) -> bool {
+        let result = match admission {
+            Ok(receipt) => receipt.wait().await,
+            Err(MrfDurableAdmissionError::Disabled) => return false,
+            Err(error) => Err(error),
         };
         match result {
             Ok(()) => {
@@ -5661,8 +5668,9 @@ impl SetDisks {
                     bucket,
                     object,
                     version_id,
-                    pool_index = self.pool_index,
-                    set_index = self.set_index,
+                    pool_index,
+                    set_index,
+                    tmp_dir = tmp_dir.map(tracing::field::display),
                     "Partial write repair responsibility persisted"
                 );
                 true
@@ -5673,7 +5681,7 @@ impl SetDisks {
                     component = LOG_COMPONENT_ECSTORE,
                     subsystem = LOG_SUBSYSTEM_SET_DISK,
                     state = "mrf_durable_admission_failed",
-                    bucket, object, version_id, pool_index = self.pool_index, set_index = self.set_index,
+                    bucket, object, version_id, pool_index, set_index, tmp_dir = tmp_dir.map(tracing::field::display),
                     error = %error,
                     "Partial write repair responsibility could not be persisted"
                 );
@@ -5682,62 +5690,117 @@ impl SetDisks {
         }
     }
 
-    pub(in crate::set_disk) async fn submit_rename_tail_heal(
+    pub(in crate::set_disk) async fn persist_partial_write(
+        &self,
+        bucket: &str,
+        object: &str,
+        version_id: Option<&str>,
+        source_bucket_incarnation_id: Option<Uuid>,
+    ) -> bool {
+        Self::await_partial_write_admission(
+            self.enqueue_partial_write(bucket, object, version_id, source_bucket_incarnation_id),
+            bucket,
+            object,
+            version_id,
+            (self.pool_index, self.set_index),
+            None,
+        )
+        .await
+    }
+
+    // Enqueue under the write fence. The caller can then release its guards
+    // and await the receipt without allowing a later overwrite to enqueue first.
+    pub(in crate::set_disk) fn enqueue_rename_tail_repair(
         &self,
         mut request: rustfs_heal_contracts::heal_channel::HealChannelRequest,
         completion: crate::object_api::WriteCompletion,
-    ) -> Result<()> {
-        // System metadata repair remains with the writer's deployment and
-        // transaction fence; a user-bucket MRF authority cannot authorize it.
-        if crate::bucket::utils::is_meta_bucketname(&request.bucket) {
-            return if completion == crate::object_api::WriteCompletion::TailDrainedWithOwnerRepair {
-                Err(Error::other(SystemMetadataRepairRequired))
-            } else {
-                Ok(())
-            };
-        }
-        if let Some(object) = request.object_prefix.as_deref()
-            && self
-                .persist_partial_write(
+        tmp_dir: Uuid,
+    ) -> impl std::future::Future<Output = Result<()>> + use<> {
+        let system_metadata = crate::bucket::utils::is_meta_bucketname(&request.bucket);
+        let scope = (self.pool_index, self.set_index);
+        let admission = request.object_prefix.as_deref().filter(|_| !system_metadata).map(|object| {
+            self.enqueue_partial_write(
+                &request.bucket,
+                object,
+                request.object_version_id.as_deref(),
+                request.expected_bucket_incarnation_id,
+            )
+        });
+        #[cfg(test)]
+        let capture = self
+            .rename_tail_heal_capture
+            .lock()
+            .expect("rename tail heal capture mutex should not poison")
+            .clone();
+
+        async move {
+            // System metadata repair remains with the writer's deployment and
+            // transaction fence; a user-bucket MRF authority cannot authorize it.
+            if system_metadata {
+                return if completion == crate::object_api::WriteCompletion::TailDrainedWithOwnerRepair {
+                    Err(Error::other(SystemMetadataRepairRequired))
+                } else {
+                    Ok(())
+                };
+            }
+
+            let object = request.object_prefix.as_deref();
+            if let (Some(object), Some(admission)) = (object, admission)
+                && Self::await_partial_write_admission(
+                    admission,
                     &request.bucket,
                     object,
                     request.object_version_id.as_deref(),
-                    request.expected_bucket_incarnation_id,
+                    scope,
+                    Some(tmp_dir),
                 )
                 .await
-        {
-            return Ok(());
-        }
-        if request.expected_bucket_incarnation_id.is_none() {
-            return Ok(());
-        }
-        #[cfg(feature = "e2e-test-hooks")]
-        if let Some(object) = request.object_prefix.as_deref()
-            && skip_e2e_mrf_fallback(&request.bucket, object).await
-        {
-            return Ok(());
-        }
-        request.source = rustfs_heal_contracts::heal_channel::HealRequestSource::Mrf;
-        #[cfg(test)]
-        {
-            let capture = self
-                .rename_tail_heal_capture
-                .lock()
-                .expect("rename tail heal capture mutex should not poison")
-                .clone();
+            {
+                return Ok(());
+            }
+            if request.expected_bucket_incarnation_id.is_none() {
+                return Ok(());
+            }
+            #[cfg(feature = "e2e-test-hooks")]
+            if let Some(object) = object
+                && skip_e2e_mrf_fallback(&request.bucket, object).await
+            {
+                return Ok(());
+            }
+            request.source = rustfs_heal_contracts::heal_channel::HealRequestSource::Mrf;
+            #[cfg(test)]
             if let Some(capture) = capture {
                 let _ = capture.send(request);
                 return Ok(());
             }
-        }
+            #[cfg(feature = "e2e-test-hooks")]
+            if rename_tail_heal_suppressed_for_e2e(&request.bucket, object) {
+                return Ok(());
+            }
 
-        #[cfg(feature = "e2e-test-hooks")]
-        if rename_tail_heal_suppressed_for_e2e(&request.bucket, request.object_prefix.as_deref()) {
-            return Ok(());
+            let bucket = request.bucket.clone();
+            let object = object.map(str::to_owned);
+            let admission = rustfs_heal_contracts::heal_channel::send_best_effort_heal_request(request).await;
+            let error = match admission {
+                Ok(admission) if admission.is_admitted() => return Ok(()),
+                Ok(admission) => format!("{} ({})", admission.result_label(), admission.reason_label()),
+                Err(error) => error.to_string(),
+            };
+            warn!(
+                event = EVENT_SET_DISK_HEAL,
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_SET_DISK,
+                state = "mrf_fallback_admission_failed",
+                bucket,
+                object,
+                pool_index = scope.0,
+                set_index = scope.1,
+                tmp_dir = %tmp_dir,
+                error = %error,
+                "Best-effort partial-write repair admission did not complete"
+            );
+            Ok(())
         }
-
-        let _ = rustfs_heal_contracts::heal_channel::send_heal_request(request).await;
-        Ok(())
     }
 
     #[cfg(test)]
@@ -8611,9 +8674,307 @@ async fn disks_with_all_parts(
         }
     }
 
+    if scan_mode == HealScanMode::Deep
+        && !latest_meta.deleted
+        && !latest_meta.is_remote()
+        && latest_meta.data.is_none()
+        && latest_meta.size > 0
+        && latest_meta.erasure.parity_blocks > 0
+        && latest_meta.parts.iter().any(|part| part.integrity.is_none())
+    {
+        verify_deep_unsealed_erasure_parts(parts_metadata, online_disks, latest_meta, bucket, object, &mut data_errs_by_part)
+            .await?;
+    }
+
     populate_data_errs_by_disk(&mut data_errs_by_disk, &data_errs_by_part);
 
     Ok((data_errs_by_disk, data_errs_by_part))
+}
+
+fn parse_plain_part_md5_hex(etag: &str) -> Option<[u8; 16]> {
+    let trimmed = etag.trim().trim_matches('"');
+    if trimmed.len() != 32 || trimmed.contains('-') {
+        return None;
+    }
+    let decoded = hex_simd::decode_to_vec(trimmed.as_bytes()).ok()?;
+    decoded.try_into().ok()
+}
+
+async fn verify_deep_unsealed_erasure_parts(
+    parts_metadata: &[FileInfo],
+    online_disks: &[Option<DiskStore>],
+    latest_meta: &FileInfo,
+    bucket: &str,
+    object: &str,
+    data_errs_by_part: &mut HashMap<usize, Vec<usize>>,
+) -> std::result::Result<(), DiskError> {
+    let erasure = coding::Erasure::try_new_with_options(
+        latest_meta.erasure.data_blocks,
+        latest_meta.erasure.parity_blocks,
+        latest_meta.erasure.block_size,
+        latest_meta.uses_legacy_checksum,
+    )
+    .map_err(DiskError::from)?;
+    let total_shards = erasure.total_shard_count();
+    if latest_meta.erasure.distribution.len() != online_disks.len() || total_shards != online_disks.len() {
+        return Ok(());
+    }
+
+    let frame_size = crate::object_api::persisted_ec_read_quantum(
+        &latest_meta.metadata,
+        erasure.block_size,
+        erasure.data_shards,
+        erasure.shard_size(),
+    )
+    .map_err(|_| DiskError::FileCorrupt)?
+    .unwrap_or_else(|| erasure.shard_size());
+    let read_timeout = crate::disk::disk_store::get_object_disk_read_timeout();
+    let plain_untransformed =
+        !latest_meta.is_compressed() && !latest_meta.metadata.keys().any(|key| is_object_encryption_marker(key));
+
+    for (part_index, part) in latest_meta.parts.iter().enumerate() {
+        if part.integrity.is_some() || part.size == 0 {
+            continue;
+        }
+        let Some(part_status) = data_errs_by_part.get_mut(&part_index) else {
+            continue;
+        };
+        if part_status.len() < total_shards {
+            continue;
+        }
+
+        let shard_file_len = usize::try_from(erasure.shard_file_size(part.size as i64)).map_err(|_| DiskError::FileCorrupt)?;
+        if shard_file_len == 0 {
+            continue;
+        }
+
+        let mut coding_to_disk: Vec<Option<usize>> = vec![None; total_shards];
+        for (disk_idx, &dist_entry) in latest_meta.erasure.distribution.iter().enumerate() {
+            if let Some(coding_idx) = dist_entry.checked_sub(1)
+                && coding_idx < total_shards
+            {
+                coding_to_disk[coding_idx] = Some(disk_idx);
+            }
+        }
+
+        let healthy_initial = coding_to_disk
+            .iter()
+            .filter(|slot| {
+                slot.is_some_and(|disk_idx| part_status[disk_idx] == CHECK_PART_SUCCESS && online_disks[disk_idx].is_some())
+            })
+            .count();
+        if healthy_initial < erasure.data_shards {
+            continue;
+        }
+
+        let mut readers: Vec<Option<InlineBitrotReader>> = (0..total_shards).map(|_| None).collect();
+        for (coding_idx, disk_idx_opt) in coding_to_disk.iter().copied().enumerate() {
+            let Some(disk_idx) = disk_idx_opt else {
+                continue;
+            };
+            if part_status[disk_idx] != CHECK_PART_SUCCESS || online_disks[disk_idx].is_none() {
+                continue;
+            }
+            let file = &parts_metadata[disk_idx];
+            let checksum_algo = part_checksum_algorithm(file, part.number);
+            let data_dir = file.data_dir.or(latest_meta.data_dir).unwrap_or_default();
+            let path = format!("{object}/{data_dir}/part.{}", part.number);
+            let open_res = crate::io_support::bitrot::create_bitrot_reader_from_bytes_with_frame_size_and_stage_metrics(
+                file.data.clone(),
+                online_disks[disk_idx].as_ref(),
+                bucket,
+                &path,
+                0,
+                shard_file_len,
+                erasure.shard_size(),
+                frame_size,
+                checksum_algo,
+                false,
+                false,
+                None,
+            )
+            .await;
+            match open_res {
+                Ok(Some(reader)) => {
+                    readers[coding_idx] = Some(reader);
+                }
+                Ok(None) => {
+                    part_status[disk_idx] = CHECK_PART_FILE_CORRUPT;
+                }
+                Err(err) => {
+                    if !matches!(err, DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::FileCorrupt) {
+                        return Err(err);
+                    }
+                    part_status[disk_idx] = conv_part_err_to_int(&Some(err));
+                }
+            }
+        }
+
+        let expected_md5 = plain_untransformed.then(|| parse_plain_part_md5_hex(&part.etag)).flatten();
+        let mut md5_hasher = expected_md5.map(|_| Md5::new());
+        let mut saw_exact_quorum = false;
+        let mut remaining_shard = shard_file_len;
+        let mut remaining_logical = part.size;
+        let mut unrecoverable_corruption = false;
+
+        while remaining_shard > 0 {
+            let want = remaining_shard.min(erasure.shard_size());
+            let read_results = futures::future::join_all(readers.iter_mut().map(|reader_opt| async move {
+                let Some(reader) = reader_opt.as_mut() else {
+                    return Ok(None);
+                };
+                let mut buf = vec![0u8; want];
+                let read_res = if read_timeout.is_zero() {
+                    reader.read(&mut buf).await
+                } else {
+                    match tokio::time::timeout(read_timeout, reader.read(&mut buf)).await {
+                        Ok(res) => res,
+                        Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "deep heal shard read timed out")),
+                    }
+                };
+                match read_res {
+                    Ok(n) if n == want => Ok(Some(buf)),
+                    Ok(_) => Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "short shard in deep heal")),
+                    Err(err) => Err(err),
+                }
+            }))
+            .await;
+
+            let mut stripe_shards: Vec<Option<Vec<u8>>> = vec![None; total_shards];
+            for (coding_idx, res) in read_results.into_iter().enumerate() {
+                match res {
+                    Ok(Some(buf)) => {
+                        stripe_shards[coding_idx] = Some(buf);
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        readers[coding_idx] = None;
+                        if let Some(disk_idx) = coding_to_disk[coding_idx] {
+                            part_status[disk_idx] = CHECK_PART_FILE_CORRUPT;
+                        }
+                    }
+                }
+            }
+
+            let present_count = stripe_shards.iter().filter(|slot| slot.is_some()).count();
+            if present_count < erasure.data_shards {
+                break;
+            }
+
+            if present_count > erasure.data_shards {
+                match erasure.verify_and_localize_corrupt_shard_buffers(&mut stripe_shards, want) {
+                    Ok(bad_coding_indices) => {
+                        for bad_coding_idx in bad_coding_indices {
+                            readers[bad_coding_idx] = None;
+                            if let Some(disk_idx) = coding_to_disk[bad_coding_idx] {
+                                part_status[disk_idx] = CHECK_PART_FILE_CORRUPT;
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        // Single-stripe s = k + 1 MD5 tie-breaker when m - 1 drives are offline and 1 shard is swapped.
+                        let mut resolved_via_md5 = None;
+                        if present_count == erasure.data_shards + 1
+                            && shard_file_len == want
+                            && let Some(expected_digest) = expected_md5
+                        {
+                            let present_indices: Vec<usize> = stripe_shards
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(idx, slot)| slot.is_some().then_some(idx))
+                                .collect();
+                            for &drop_idx in &present_indices {
+                                let mut candidate = stripe_shards.clone();
+                                candidate[drop_idx] = None;
+                                if erasure.decode_data(&mut candidate).is_ok() {
+                                    let mut hasher = Md5::new();
+                                    let mut left = part.size;
+                                    for shard in candidate.iter().take(erasure.data_shards).flatten() {
+                                        let take = shard.len().min(left);
+                                        hasher.update(&shard[..take]);
+                                        left -= take;
+                                        if left == 0 {
+                                            break;
+                                        }
+                                    }
+                                    let digest: [u8; 16] = hasher.finalize().into();
+                                    if digest == expected_digest {
+                                        if resolved_via_md5.is_some() {
+                                            resolved_via_md5 = None;
+                                            break;
+                                        }
+                                        resolved_via_md5 = Some(drop_idx);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(bad_coding_idx) = resolved_via_md5 {
+                            readers[bad_coding_idx] = None;
+                            stripe_shards[bad_coding_idx] = None;
+                            if let Some(disk_idx) = coding_to_disk[bad_coding_idx] {
+                                part_status[disk_idx] = CHECK_PART_FILE_CORRUPT;
+                            }
+                        } else {
+                            unrecoverable_corruption = true;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                saw_exact_quorum = true;
+            }
+
+            if let Some(hasher) = md5_hasher.as_mut() {
+                if stripe_shards.iter().take(erasure.data_shards).any(Option::is_none)
+                    && erasure.decode_data(&mut stripe_shards).is_err()
+                {
+                    unrecoverable_corruption = true;
+                    break;
+                }
+                let stripe_logical = erasure.block_size.min(remaining_logical);
+                let mut left = stripe_logical;
+                for shard in stripe_shards.iter().take(erasure.data_shards) {
+                    if left == 0 {
+                        break;
+                    }
+                    let Some(shard) = shard.as_ref() else {
+                        unrecoverable_corruption = true;
+                        break;
+                    };
+                    let take = shard.len().min(left);
+                    hasher.update(&shard[..take]);
+                    left -= take;
+                }
+                if unrecoverable_corruption {
+                    break;
+                }
+            }
+
+            remaining_shard -= want;
+            remaining_logical = remaining_logical.saturating_sub(erasure.block_size);
+        }
+
+        if !unrecoverable_corruption
+            && remaining_shard == 0
+            && saw_exact_quorum
+            && let (Some(hasher), Some(expected_digest)) = (md5_hasher, expected_md5)
+        {
+            let actual_digest: [u8; 16] = hasher.finalize().into();
+            if actual_digest != expected_digest {
+                unrecoverable_corruption = true;
+            }
+        }
+
+        if unrecoverable_corruption {
+            for disk_idx in coding_to_disk.into_iter().flatten() {
+                if part_status[disk_idx] == CHECK_PART_SUCCESS {
+                    part_status[disk_idx] = CHECK_PART_FILE_CORRUPT;
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn populate_data_errs_by_disk(
@@ -13164,7 +13525,7 @@ mod tests {
         targets[2] = None;
         targets[3] = None;
         let err = set
-            .update_object_meta(bucket, object, update, &targets)
+            .update_object_meta(bucket, object, &update, &targets)
             .await
             .expect_err("two of four disks cannot reach write quorum");
 

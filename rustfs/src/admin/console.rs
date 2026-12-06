@@ -89,17 +89,21 @@ async fn static_handler(uri: Uri) -> impl IntoResponse {
             .unwrap();
     }
 
-    // For directory paths (trailing slash), try <path>index.html
-    if path.ends_with('/') {
-        let index_path = format!("{path}index.html");
-        if let Some(file) = StaticFiles::get(&index_path) {
-            let mime_type = from_path(&index_path).first_or_octet_stream();
-            return Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", mime_type.to_string())
-                .body(Body::from(rewrite_console_asset(&index_path, file.data, crate::server::console_prefix())))
-                .unwrap();
-        }
+    // For directory paths (with or without a trailing slash), try <path>/index.html
+    // so Next.js static export routes like `/pool-decommission` and `/pool-decommission/`
+    // both resolve to their exported page instead of falling back to root `index.html`.
+    let index_path = if path.ends_with('/') {
+        format!("{path}index.html")
+    } else {
+        format!("{path}/index.html")
+    };
+    if let Some(file) = StaticFiles::get(&index_path) {
+        let mime_type = from_path(&index_path).first_or_octet_stream();
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header("Content-Type", mime_type.to_string())
+            .body(Body::from(rewrite_console_asset(&index_path, file.data, crate::server::console_prefix())))
+            .unwrap();
     }
 
     // SPA fallback: serve root index.html for client-side routing

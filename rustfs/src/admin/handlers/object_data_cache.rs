@@ -41,6 +41,8 @@ struct ObjectDataCacheStatsResponse {
     mode: &'static str,
     disabled: bool,
     entries: u64,
+    peak_entries: u64,
+    max_entries: u64,
     lookups: u64,
     hits: u64,
     fills: u64,
@@ -109,10 +111,13 @@ impl Operation for ObjectDataCacheStatsHandler {
         let response = match current_object_data_cache() {
             Some(adapter) => {
                 let snapshot = adapter.stats();
+                let max_entries = adapter.max_entries();
                 ObjectDataCacheStatsResponse {
                     mode: adapter.mode().as_str(),
                     disabled: adapter.is_disabled(),
                     entries: snapshot.entries,
+                    peak_entries: snapshot.peak_entries,
+                    max_entries,
                     lookups: snapshot.lookups,
                     hits: snapshot.hits,
                     fills: snapshot.fills,
@@ -126,6 +131,8 @@ impl Operation for ObjectDataCacheStatsHandler {
                 mode: "disabled",
                 disabled: true,
                 entries: 0,
+                peak_entries: 0,
+                max_entries: 0,
                 lookups: 0,
                 hits: 0,
                 fills: 0,

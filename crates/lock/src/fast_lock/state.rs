@@ -41,6 +41,8 @@ const WRITERS_WAITING_MASK: u64 = 0xFFFF << WRITERS_WAITING_SHIFT;
 // Fast path check masks
 const NO_WRITER_AND_NO_WAITING_WRITERS: u64 = WRITER_FLAG_MASK | WRITERS_WAITING_MASK;
 const COMPLETELY_UNLOCKED: u64 = 0;
+// Ownership and waiter masks
+const OWNERSHIP_AND_WAITERS_MASK: u64 = WRITER_FLAG_MASK | READERS_MASK | READERS_WAITING_MASK | WRITERS_WAITING_MASK;
 
 /// Fast atomic lock state for single version
 #[derive(Debug)]
@@ -366,7 +368,7 @@ impl AtomicLockState {
     /// Check if lock is completely free
     pub fn is_free(&self) -> bool {
         let state = self.state.load(Ordering::Acquire);
-        state == 0
+        (state & OWNERSHIP_AND_WAITERS_MASK) == 0
     }
 
     /// Check if anyone is waiting
@@ -499,6 +501,10 @@ impl ObjectLockState {
         }
         self.record_shared_owner(owner, lock_timeout);
         true
+    }
+
+    pub(super) fn try_acquire_admitted_exclusive(&self, owner: &Arc<str>, lock_timeout: Duration) -> bool {
+        self.try_acquire_exclusive_fast(owner, lock_timeout)
     }
 
     fn record_shared_owner(&self, owner: &Arc<str>, lock_timeout: Duration) {

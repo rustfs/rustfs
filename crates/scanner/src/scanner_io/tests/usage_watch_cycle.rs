@@ -373,3 +373,399 @@ async fn cold_prefix_advances_durably_while_another_prefix_is_being_overwritten(
         serde_json::json!({"case_id":"USAGE-04","status":"PASS","fixture_removed":true})
     );
 }
+
+#[tokio::test]
+#[serial]
+async fn graceful_owner_cancel_saves_partial_checkpoint_and_resumes_under_next_leader_epoch() {
+    use crate::storage_api::owner::{EcstoreLocalPublicationPause, EcstoreLocalPublicationStage};
+
+    let (dir, store) = setup_local_scanner_store(1, 1).await;
+    clear_dirty_usage_buckets_for_tests();
+    store
+        .make_bucket(BUCKET, &MakeBucketOptions::default())
+        .await
+        .expect("long bucket");
+    for index in 0..8 {
+        put(&store, BUCKET, &format!("prefix-{index:02}/object"), 16).await;
+    }
+
+    let set = store.pools[0].disk_set[0].clone();
+    let disk = scanner_set_disk_inventory(&set).await.pop().expect("local scanner disk");
+    let mut pause = EcstoreLocalPublicationPause::install(
+        &disk,
+        BUCKET,
+        &format!("prefix-02/object/{STORAGE_FORMAT_FILE}"),
+        EcstoreLocalPublicationStage::MetadataReadAfterOpen,
+    )
+    .expect("pause mid-walk after scanning prefix-00 and prefix-01");
+
+    let cohort_epoch_11 = Arc::new(StdMutex::new(ScannerServiceCohort::default()));
+    let owner = CancellationToken::new();
+    let budget_1 = ScannerCycleBudget::new_with_progress_tracking(&owner, ScannerCycleBudgetConfig::default());
+    budget_1.use_production_drain_grace_for_tests();
+    let (updates_1, mut receiver_1) = mpsc::channel(1);
+    let store_1 = Arc::clone(&store);
+    let owner_1 = owner.clone();
+    let budget_1_task = Arc::clone(&budget_1);
+    let scan_task = AbortOnDropHandle::new(tokio::spawn(async move {
+        nsscanner_with_storage_status_scoped(
+            store_1.as_ref(),
+            ScannerCycleRequest {
+                owner_ctx: owner_1,
+                ctx: budget_1_task.token(),
+                budget: budget_1_task,
+                updates: updates_1,
+                want_cycle: 1,
+                leader_epoch: 11,
+                scan_mode: HealScanMode::Normal,
+                scan_scope: ScannerBucketScanScope::default(),
+                persisted_usage_baseline: None,
+                completed_bucket_baseline: Ok(None),
+                observed_usage_candidate: None,
+                requires_full_scan: true,
+                service_cohort: Some(cohort_epoch_11),
+                resolved_scope_observer: None,
+                post_walk_hook: None,
+                post_walk_gate: None,
+                peer_observations: None,
+            },
+        )
+        .await
+    }));
+
+    tokio::time::timeout(Duration::from_secs(30), pause.entered())
+        .await
+        .expect("scanner must reach prefix-02 after forward progress")
+        .expect("pause barrier must stay installed");
+    assert!(
+        budget_1.progress().0 >= 2,
+        "prefix-00 and prefix-01 must be scanned before graceful cancellation"
+    );
+
+    // Simulate rolling leader restart (SIGTERM cancels owner_ctx while bucket lock is still held).
+    owner.cancel();
+    drop(pause);
+
+    tokio::time::timeout(Duration::from_secs(60), scan_task)
+        .await
+        .expect("graceful cancel must finish within drain grace")
+        .expect("cycle 1 task must not panic")
+        .expect("cycle 1 must return status");
+    while receiver_1.recv().await.is_some() {}
+
+    let cache_name = path_join_buf(&[BUCKET, DATA_USAGE_CACHE_NAME]);
+    let mut first = DataUsageCache::default();
+    first
+        .load(set.clone(), &cache_name)
+        .await
+        .expect("graceful cancel must persist the partial bucket checkpoint");
+    assert!(!first.info.snapshot_complete);
+    assert!(
+        first.has_scan_position(),
+        "graceful owner cancel with forward progress must retain a durable cursor"
+    );
+    assert_eq!(first.info.leader_epoch, 11);
+    let first_watch = first
+        .info
+        .scan_usage_watch
+        .clone()
+        .expect("starting usage watch must be saved in the partial checkpoint");
+    let first_plan = first.info.scan_progress.expect("durable starting plan").started_plan;
+
+    // Leader failover to epoch 12 with a brand-new cohort (minting a fresh watch_id/token).
+    let cohort_epoch_12 = Arc::new(StdMutex::new(ScannerServiceCohort::default()));
+    let owner_2 = CancellationToken::new();
+    let budget_2 = ScannerCycleBudget::new_with_progress_tracking(
+        &owner_2,
+        ScannerCycleBudgetConfig {
+            max_objects: Some(2),
+            ..Default::default()
+        },
+    );
+    budget_2.use_production_drain_grace_for_tests();
+    let (updates_2, mut receiver_2) = mpsc::channel(1);
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        nsscanner_with_storage_status_scoped(
+            store.as_ref(),
+            ScannerCycleRequest {
+                owner_ctx: owner_2,
+                ctx: budget_2.token(),
+                budget: Arc::clone(&budget_2),
+                updates: updates_2,
+                want_cycle: 2,
+                leader_epoch: 12,
+                scan_mode: HealScanMode::Normal,
+                scan_scope: ScannerBucketScanScope::default(),
+                persisted_usage_baseline: None,
+                completed_bucket_baseline: Ok(None),
+                observed_usage_candidate: None,
+                requires_full_scan: true,
+                service_cohort: Some(Arc::clone(&cohort_epoch_12)),
+                resolved_scope_observer: None,
+                post_walk_hook: None,
+                post_walk_gate: None,
+                peer_observations: None,
+            },
+        ),
+    )
+    .await
+    .expect("cycle 2 must finish")
+    .expect("cycle 2 must succeed");
+    while receiver_2.recv().await.is_some() {}
+
+    let mut continued = DataUsageCache::default();
+    continued.load(set.clone(), &cache_name).await.expect("cycle 2 checkpoint");
+    assert!(!continued.info.snapshot_complete);
+    assert!(continued.has_scan_position());
+    assert_eq!(continued.info.leader_epoch, 12);
+    let progress = continued.info.scan_progress.expect("continued plan");
+    assert_eq!(progress.started_plan, first_plan);
+    assert_eq!(
+        progress.requested_plan, first_plan,
+        "a fresh leader watch token must keep the stable coverage plan without mixed_coverage"
+    );
+    assert_eq!(
+        continued.info.scan_usage_watch.as_ref().map(|proof| proof.digest()),
+        Some(first_watch.digest()),
+        "resumed sweep must retain its original starting usage-watch proof"
+    );
+
+    let owner_3 = CancellationToken::new();
+    let budget_3 = ScannerCycleBudget::new_with_progress_tracking(&owner_3, ScannerCycleBudgetConfig::default());
+    budget_3.use_production_drain_grace_for_tests();
+    let (updates_3, mut receiver_3) = mpsc::channel(1);
+    let result_3 = tokio::time::timeout(
+        Duration::from_secs(60),
+        nsscanner_with_storage_status_scoped(
+            store.as_ref(),
+            ScannerCycleRequest {
+                owner_ctx: owner_3,
+                ctx: budget_3.token(),
+                budget: Arc::clone(&budget_3),
+                updates: updates_3,
+                want_cycle: 3,
+                leader_epoch: 12,
+                scan_mode: HealScanMode::Normal,
+                scan_scope: ScannerBucketScanScope::default(),
+                persisted_usage_baseline: None,
+                completed_bucket_baseline: Ok(None),
+                observed_usage_candidate: None,
+                requires_full_scan: true,
+                service_cohort: Some(cohort_epoch_12),
+                resolved_scope_observer: None,
+                post_walk_hook: None,
+                post_walk_gate: None,
+                peer_observations: None,
+            },
+        ),
+    )
+    .await
+    .expect("cycle 3 must finish")
+    .expect("cycle 3 must succeed");
+    let usage_3 = receiver_3.recv().await.expect("cycle 3 must publish complete usage");
+    assert!(receiver_3.recv().await.is_none());
+    assert_eq!(result_3.status, ScannerCycleStatus::Complete);
+    assert_eq!(usage_3.buckets_usage[BUCKET].objects_count, 8);
+    assert_eq!(usage_3.buckets_usage[BUCKET].size, 8 * 16);
+    assert!(
+        budget_2.progress().0 + budget_3.progress().0 < 8,
+        "resumed sweep under leader_epoch + 1 must skip objects scanned before shutdown: cycle2={}, cycle3={}",
+        budget_2.progress().0,
+        budget_3.progress().0
+    );
+
+    clear_dirty_usage_buckets_for_tests();
+    drop(disk);
+    drop(set);
+    drop(store);
+    let path = dir.path().to_path_buf();
+    dir.close().expect("remove graceful cancel checkpoint fixture");
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+#[serial]
+async fn peer_watch_token_rotation_keeps_stable_coverage_plan_and_resumes_cursor() {
+    let (dir, store) = setup_local_scanner_store(1, 1).await;
+    clear_dirty_usage_buckets_for_tests();
+    store
+        .make_bucket(BUCKET, &MakeBucketOptions::default())
+        .await
+        .expect("long bucket");
+    for index in 0..6 {
+        put(&store, BUCKET, &format!("prefix-{index:02}/object"), 16).await;
+    }
+
+    let set = store.pools[0].disk_set[0].clone();
+    let cache_name = path_join_buf(&[BUCKET, DATA_USAGE_CACHE_NAME]);
+    let cohort_epoch_11 = Arc::new(StdMutex::new(ScannerServiceCohort::default()));
+    let (_, _, first) = run(&store, cohort_epoch_11, 1, Some(2)).await;
+    assert!(!first.info.snapshot_complete);
+    assert!(first.has_scan_position());
+    let first_watch = first
+        .info
+        .scan_usage_watch
+        .clone()
+        .expect("starting usage watch must be saved in the partial checkpoint");
+    let first_plan = first.info.scan_progress.expect("durable starting plan").started_plan;
+
+    // Simulate a peer restart rotating the producer watch session/token while bucket
+    // structure and policy remain unchanged.
+    store.invalidate_scanner_usage_watches();
+    assert!(!first_watch.verify_with_store(store.as_ref()).await);
+
+    let cohort_epoch_12 = Arc::new(StdMutex::new(ScannerServiceCohort::default()));
+    let owner_2 = CancellationToken::new();
+    let budget_2 = ScannerCycleBudget::new_with_progress_tracking(
+        &owner_2,
+        ScannerCycleBudgetConfig {
+            max_objects: Some(2),
+            ..Default::default()
+        },
+    );
+    budget_2.use_production_drain_grace_for_tests();
+    let (updates_2, mut receiver_2) = mpsc::channel(1);
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        nsscanner_with_storage_status_scoped(
+            store.as_ref(),
+            ScannerCycleRequest {
+                owner_ctx: owner_2,
+                ctx: budget_2.token(),
+                budget: Arc::clone(&budget_2),
+                updates: updates_2,
+                want_cycle: 2,
+                leader_epoch: 12,
+                scan_mode: HealScanMode::Normal,
+                scan_scope: ScannerBucketScanScope::default(),
+                persisted_usage_baseline: None,
+                completed_bucket_baseline: Ok(None),
+                observed_usage_candidate: None,
+                requires_full_scan: true,
+                service_cohort: Some(Arc::clone(&cohort_epoch_12)),
+                resolved_scope_observer: None,
+                post_walk_hook: None,
+                post_walk_gate: None,
+                peer_observations: None,
+            },
+        ),
+    )
+    .await
+    .expect("cycle 2 must finish")
+    .expect("cycle 2 must succeed");
+    while receiver_2.recv().await.is_some() {}
+
+    let mut continued = DataUsageCache::default();
+    continued.load(set.clone(), &cache_name).await.expect("cycle 2 checkpoint");
+    assert!(!continued.info.snapshot_complete);
+    assert!(continued.has_scan_position());
+    assert_eq!(continued.info.leader_epoch, 12);
+    let progress = continued.info.scan_progress.expect("continued plan");
+    assert_eq!(progress.started_plan, first_plan);
+    assert_eq!(
+        progress.requested_plan, first_plan,
+        "rotating ephemeral watch_id/coverage_epoch must not mark the resumed sweep mixed_coverage"
+    );
+    assert_eq!(
+        continued.info.scan_usage_watch.as_ref().map(|proof| proof.digest()),
+        Some(first_watch.digest()),
+        "resumed sweep must retain its original starting usage-watch proof for EOF verification"
+    );
+    assert!(
+        continued.checked_flatten(&format!("{BUCKET}/prefix-02")).is_some(),
+        "resumed sweep must advance past prefixes already scanned before watch rotation"
+    );
+
+    // Reaching EOF with an invalidated starting watch must record an observation rather than
+    // falsely certifying a sweep that bridged a peer restart.
+    let owner_3 = CancellationToken::new();
+    let budget_3 = ScannerCycleBudget::new_with_progress_tracking(&owner_3, ScannerCycleBudgetConfig::default());
+    budget_3.use_production_drain_grace_for_tests();
+    let (updates_3, mut receiver_3) = mpsc::channel(1);
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        nsscanner_with_storage_status_scoped(
+            store.as_ref(),
+            ScannerCycleRequest {
+                owner_ctx: owner_3,
+                ctx: budget_3.token(),
+                budget: Arc::clone(&budget_3),
+                updates: updates_3,
+                want_cycle: 3,
+                leader_epoch: 12,
+                scan_mode: HealScanMode::Normal,
+                scan_scope: ScannerBucketScanScope::default(),
+                persisted_usage_baseline: None,
+                completed_bucket_baseline: Ok(None),
+                observed_usage_candidate: None,
+                requires_full_scan: true,
+                service_cohort: Some(Arc::clone(&cohort_epoch_12)),
+                resolved_scope_observer: None,
+                post_walk_hook: None,
+                post_walk_gate: None,
+                peer_observations: None,
+            },
+        ),
+    )
+    .await
+    .expect("cycle 3 must finish")
+    .expect("cycle 3 must succeed");
+    while receiver_3.recv().await.is_some() {}
+
+    let mut observed = DataUsageCache::default();
+    observed.load(set.clone(), &cache_name).await.expect("cycle 3 observation");
+    assert!(!observed.info.snapshot_complete);
+    assert!(!observed.has_scan_position());
+    let observation = observed
+        .completed_bucket_observation()
+        .expect("resumed EOF after peer restart must retain a completed bucket observation");
+    assert_eq!(observation.entry.objects, 6);
+    assert_eq!(observation.entry.size, 6 * 16);
+
+    // The next fresh sweep certifies under the new unbroken watch.
+    let owner_4 = CancellationToken::new();
+    let budget_4 = ScannerCycleBudget::new_with_progress_tracking(&owner_4, ScannerCycleBudgetConfig::default());
+    budget_4.use_production_drain_grace_for_tests();
+    let (updates_4, mut receiver_4) = mpsc::channel(1);
+    let result_4 = tokio::time::timeout(
+        Duration::from_secs(60),
+        nsscanner_with_storage_status_scoped(
+            store.as_ref(),
+            ScannerCycleRequest {
+                owner_ctx: owner_4,
+                ctx: budget_4.token(),
+                budget: Arc::clone(&budget_4),
+                updates: updates_4,
+                want_cycle: 4,
+                leader_epoch: 12,
+                scan_mode: HealScanMode::Normal,
+                scan_scope: ScannerBucketScanScope::default(),
+                persisted_usage_baseline: None,
+                completed_bucket_baseline: Ok(None),
+                observed_usage_candidate: None,
+                requires_full_scan: true,
+                service_cohort: Some(cohort_epoch_12),
+                resolved_scope_observer: None,
+                post_walk_hook: None,
+                post_walk_gate: None,
+                peer_observations: None,
+            },
+        ),
+    )
+    .await
+    .expect("cycle 4 must finish")
+    .expect("cycle 4 must succeed");
+    let usage_4 = receiver_4.recv().await.expect("cycle 4 must publish complete usage");
+    assert!(receiver_4.recv().await.is_none());
+    assert_eq!(result_4.status, ScannerCycleStatus::Complete);
+    assert_eq!(usage_4.buckets_usage[BUCKET].objects_count, 6);
+    assert_eq!(usage_4.buckets_usage[BUCKET].size, 6 * 16);
+
+    clear_dirty_usage_buckets_for_tests();
+    drop(set);
+    drop(store);
+    let path = dir.path().to_path_buf();
+    dir.close().expect("remove watch rotation fixture");
+    assert!(!path.exists());
+}
