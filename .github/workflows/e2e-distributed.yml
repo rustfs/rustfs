@@ -19,14 +19,14 @@ jobs:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 6
+          fetch-depth: 7
           persist-credentials: false
       - name: Verify optimization source and repair scope
         run: |
           set -euo pipefail
           base=db6b5e84f71772d0fd49ef171bc834fac7595d2b
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD~5)" = "$base"
+          test "$(git rev-parse HEAD~6)" = "$base"
           expected=$(printf '%s\n' crates/ecstore/src/set_disk/ops/heal.rs crates/ecstore/src/store/object.rs)
           test "$(git diff --name-only "$base" -- crates)" = "$expected"
       - uses: ./.github/actions/setup

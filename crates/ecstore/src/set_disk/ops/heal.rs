@@ -3174,6 +3174,19 @@ impl SetDisks {
             return false;
         };
         let (metadata, errors, _) = read.into_legacy();
+        if errors.iter().flatten().any(|error| {
+            !matches!(
+                error,
+                DiskError::FileNotFound
+                    | DiskError::FileVersionNotFound
+                    | DiskError::VolumeNotFound
+                    | DiskError::DiskNotFound
+                    | DiskError::FaultyDisk
+                    | DiskError::Timeout
+            )
+        }) {
+            return false;
+        }
         let mut readable = metadata
             .iter()
             .zip(errors)
@@ -5016,6 +5029,7 @@ impl SetDisks {
                         && self
                             .confirms_delete_marker_for_deferred_recovery(bucket, object, version_id)
                             .await
+                        && scope.check().is_ok()
                         && !locks_lost()
                     {
                         return Err(DiskError::retired_marker_deferred("delete recovery could not inspect every target").into());
