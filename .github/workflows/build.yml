@@ -84,7 +84,7 @@ jobs:
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
           persist-credentials: false
-          ref: ${{ inputs.candidate_manifest != '' && fromJson(inputs.candidate_manifest).source_sha || github.sha }}
+          ref: ${{ inputs.candidate_manifest != '' && fromJson(inputs.candidate_manifest).source_sha || (github.ref == 'refs/heads/overtrue/verify-9991-unbatched-cloud' && 'e8494c80f28651c0644f382cd45853df2e9fd944') || github.sha }}
 
       - name: Validate frozen candidate
         if: inputs.candidate_manifest != ''
@@ -182,7 +182,7 @@ jobs:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
           persist-credentials: false
-          ref: ${{ inputs.candidate_manifest != '' && fromJson(inputs.candidate_manifest).source_sha || github.sha }}
+          ref: ${{ inputs.candidate_manifest != '' && fromJson(inputs.candidate_manifest).source_sha || (github.ref == 'refs/heads/overtrue/verify-9991-unbatched-cloud' && 'e8494c80f28651c0644f382cd45853df2e9fd944') || github.sha }}
       - name: Resolve one Console and toolchain identity
         id: inputs
         env:
@@ -323,7 +323,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-          ref: ${{ inputs.candidate_manifest != '' && fromJson(inputs.candidate_manifest).source_sha || github.sha }}
+          ref: ${{ inputs.candidate_manifest != '' && fromJson(inputs.candidate_manifest).source_sha || (github.ref == 'refs/heads/overtrue/verify-9991-unbatched-cloud' && 'e8494c80f28651c0644f382cd45853df2e9fd944') || github.sha }}
 
       - name: Ensure Python for artifact verification
         if: runner.os == 'Linux'
@@ -422,6 +422,7 @@ jobs:
             # The in-process profiler resolves names from the final executable.
             # Retain function symbols without enabling DWARF source information.
             PROFILE_ARGS=(--config 'profile.release.strip="none"')
+            export CARGO_PROFILE_RELEASE_STRIP=none
           fi
           if [[ "${{ matrix.cross }}" == "true" ]]; then
             cargo zigbuild --release --locked --target "$TARGET_ARG" "${FEATURE_ARGS[@]}" "${PROFILE_ARGS[@]}" -p rustfs --bin rustfs
@@ -457,6 +458,31 @@ jobs:
             exit 1
           fi
           "$binary" --version
+
+      - name: Verify optimized cloud test binary identity
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/overtrue/verify-9991-unbatched-cloud' && inputs.publish != true && matrix.target_id == 'linux-x86_64-gnu'
+        shell: bash
+        env:
+          EXPECTED_SOURCE: e8494c80f28651c0644f382cd45853df2e9fd944
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE"
+          cd target/x86_64-unknown-linux-gnu/release
+          ./rustfs --version > rustfs-cloud-version.txt
+          grep -Eq "^git commit[[:space:]]*: $EXPECTED_SOURCE$" rustfs-cloud-version.txt
+          grep -Fxq 'build profile: release' rustfs-cloud-version.txt
+          sha256sum rustfs > rustfs-cloud-sha256.txt
+
+      - name: Upload verified binary for cloud tests
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/overtrue/verify-9991-unbatched-cloud' && inputs.publish != true && matrix.target_id == 'linux-x86_64-gnu'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: rustfs-cloud-unbatched-e8494c8
+          path: |
+            target/x86_64-unknown-linux-gnu/release/rustfs
+            target/x86_64-unknown-linux-gnu/release/rustfs-cloud-version.txt
+            target/x86_64-unknown-linux-gnu/release/rustfs-cloud-sha256.txt
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Generate the CPU symbol catalog
         if: steps.reuse.outputs.reused != 'true' && (endsWith(matrix.target, '-linux-gnu') && matrix.features == 'pyroscope')
