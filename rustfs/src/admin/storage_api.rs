@@ -18,7 +18,7 @@ use std::sync::Arc;
 use rustfs_storage_api as storage_contracts;
 
 pub(crate) mod managed {
-    pub(crate) use crate::storage::storage_api::managed::BucketHandle;
+    pub(crate) use crate::storage::storage_api::managed::{BUCKET_VECTOR_STORAGE_PREFIX, BucketHandle};
 }
 
 pub(crate) mod integrity {

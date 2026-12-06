@@ -59,6 +59,7 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 mod config;
+pub(crate) mod control_plane;
 mod credentials;
 mod maintenance;
 mod namespace;
