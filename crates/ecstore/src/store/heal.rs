@@ -1778,6 +1778,14 @@ impl ECStore {
                 })
             };
             if let Some(complete) = suspended_complete {
+                if opts.dry_run && !complete {
+                    // A dry run only classifies what it reads. It must remain
+                    // able to diagnose a pool whose decommission has not
+                    // completed, which is when operators need the evidence;
+                    // mutating heals keep deferring until the pool settles.
+                    heal_pools.push(Arc::clone(pool));
+                    continue;
+                }
                 if opts.pool.is_some() {
                     let _ = pool.get_disks_for_heal_object(&object, opts)?;
                     let err = if complete {
@@ -5496,6 +5504,72 @@ mod tests {
 
             assert!(matches!(err, Some(StorageError::SlowDown)));
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn scoped_heal_object_dry_run_inspects_pool_suspended_by_decommission() {
+        let (_dirs, store, _peer) = test_two_pool_stores(None).await;
+        let bucket = "dry-run-decommission-diagnosis";
+        let object = "probe";
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create the bucket the dry run must inspect");
+        store.pools[1]
+            .get_disks(0)
+            .put_object(
+                bucket,
+                object,
+                &mut PutObjReader::from_vec(vec![7; 512 * 1024]),
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("write the object the dry run must find");
+        store.pool_meta.write().await.pools[1].decommission = Some(PoolDecommissionInfo {
+            start_time: Some(OffsetDateTime::UNIX_EPOCH),
+            ..Default::default()
+        });
+
+        let (item, error) = store
+            .handle_heal_object(
+                bucket,
+                object,
+                "",
+                &HealOpts {
+                    pool: Some(1),
+                    set: Some(0),
+                    dry_run: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("a dry run must not be deferred by a decommissioning pool");
+
+        assert!(
+            error.is_none(),
+            "dry-run diagnosis should read the decommissioning pool instead of returning SlowDown: {error:?}"
+        );
+        assert_eq!(item.object, object);
+
+        let (_, error) = store
+            .handle_heal_object(
+                bucket,
+                object,
+                "",
+                &HealOpts {
+                    pool: Some(1),
+                    set: Some(0),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("a mutating heal must still return the deferred result");
+
+        assert!(
+            matches!(error, Some(StorageError::SlowDown)),
+            "mutating heal must keep deferring while the pool is decommissioning: {error:?}"
+        );
     }
 
     #[tokio::test]
