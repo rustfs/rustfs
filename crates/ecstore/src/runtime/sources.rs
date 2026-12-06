@@ -715,11 +715,12 @@ pub(crate) async fn prepare_staged_local_disks_for_reload(
                 continue;
             }
             let ep_key = ep.to_string();
-            let existing = existing_by_endpoint
-                .get(&ep_key)
-                .cloned()
-                .flatten()
-                .or_else(|| existing_by_path.get(&canonical_local_disk_path(ep)).cloned());
+            let existing = existing_by_endpoint.get(&ep_key).cloned().flatten().or_else(|| {
+                existing_by_path
+                    .get(&canonical_local_disk_path(ep))
+                    .filter(|d| d.endpoint().to_string() == ep_key)
+                    .cloned()
+            });
             let disk = if let Some(live_disk) = existing {
                 retained_ptrs.insert(Arc::as_ptr(&live_disk) as usize);
                 if live_disk.endpoint().pool_idx != ep.pool_idx {
@@ -843,7 +844,7 @@ pub(crate) async fn commit_staged_local_disks_for_reload(
         let Some(disk) = maybe_disk else { continue };
         if let crate::disk::Disk::Local(wrapper) = disk.as_ref() {
             wrapper.get_disk().usage_watch_binding.bind(&instance_ctx.usage_watches);
-            wrapper.get_disk().bind_multipart_proof_authority(&multipart_authority)?;
+            wrapper.get_disk().replace_multipart_proof_authority(&multipart_authority)?;
         }
         if let Ok(Some(disk_id)) = disk.get_disk_id().await {
             active_disk_ids.insert(disk_id, ep_key.clone());

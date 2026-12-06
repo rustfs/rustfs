@@ -46,13 +46,9 @@ cleanup()
 trap cleanup EXIT
 trap 'exit 130' HUP INT TERM
 
-# The binaries land in the workspace target directory so CI reuses its restored
-# dependency cache. The E2E root is isolated by the feature gate and the
-# dedicated binary name, not by where the build happens; only the challenge,
-# response and key files are task-local.
+# The integration test builds both CLI targets with the requested feature.
 target_dir="${CARGO_TARGET_DIR:-${repo_root}/target}"
 feature=offline-enrollment-e2e-root
-cargo build --locked -p rustfs --bin rustfs-cli-e2e --bin rustfs-cli --features "${feature}"
 cargo test --locked -p rustfs --test connect_offline_enrollment --features "${feature}" e2e_
 
 "${target_dir}/debug/rustfs-cli-e2e" connect offline enroll \
