@@ -5,7 +5,7 @@ use super::harness::{TestResult, wait_until};
 use super::scanner_peer_bucket_fixture::{CYCLE_TIMEOUT, PeerBucketRun};
 use crate::common::init_logging;
 use crate::rpc_fault_proxy::ScopedAckFault;
-use rustfs_data_usage::DataUsageInfo;
+use rustfs_data_usage::{BucketUsageValueState, DataUsageInfo};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1824,20 +1824,21 @@ async fn hot_window_with_old_followers(
     {
         return Err(format!("root observation lacks a verified durable publication receipt: {root}").into());
     }
-    let mixed_physical_root = if mixed {
-        let physical = run.authoritative_root()?;
-        assert_physical_root(&root, &physical)?;
-        let usage: DataUsageInfo = serde_json::from_value(physical["usage"].clone())?;
-        if usage.usage_snapshot_converged != Some(false)
-            || usage.usage_snapshot_pending_buckets != vec![hot.clone()]
-            || !run.usage_matches(&usage, &[&cold_a, &cold_b])
-        {
-            return Err("mixed-version physical root did not certify cold and retain only hot".into());
-        }
-        physical
-    } else {
-        Value::Null
-    };
+    let physical = run.authoritative_root()?;
+    assert_physical_root(&root, &physical)?;
+    let persisted: DataUsageInfo = serde_json::from_value(physical["usage"].clone())?;
+    if !persisted.is_complete_bucket_usage_snapshot()
+        || persisted.usage_snapshot_converged != Some(false)
+        || persisted.usage_snapshot_observational
+        || persisted.usage_snapshot_partial
+        || persisted.usage_snapshot_bootstrap_pending
+        || persisted.usage_snapshot_pending_buckets != vec![hot.clone()]
+        || persisted.usage_snapshot_pending_bucket_count != 1
+        || !run.usage_matches(&persisted, &[&cold_a, &cold_b])
+    {
+        return Err("physical root did not certify cold and retain only hot".into());
+    }
+    let mixed_physical_root = if mixed { physical } else { Value::Null };
     let completed_at_root = hot_writer.completed();
     hot_writer.wait_for_completed(completed_at_root + producers.len()).await?;
     let hot_stream = hot_writer.finish().await?;
@@ -2132,16 +2133,29 @@ async fn hot_window_with_old_followers(
     )
     .await?;
     let usage: DataUsageInfo = serde_json::from_value(run.admin_json(leader, "/rustfs/admin/v3/datausageinfo").await?)?;
-    if !usage.is_complete_bucket_usage_snapshot()
+    let valid_admin_view = if usage.usage_snapshot_admin_projection {
+        usage.usage_snapshot_observational
+            && usage.usage_snapshot_partial
+            && !usage.usage_snapshot_complete
+            && [&cold_a, &cold_b].into_iter().all(|bucket| {
+                usage.buckets_usage.get(bucket).is_some_and(|value| {
+                    value.usage_value_state == Some(BucketUsageValueState::Certified)
+                        && value
+                            .usage_certification
+                            .is_some_and(|certificate| (certificate.epoch, certificate.cycle) == cycle)
+                })
+            })
+    } else {
+        usage.is_complete_bucket_usage_snapshot() && !usage.usage_snapshot_partial && !usage.usage_snapshot_observational
+    };
+    if !valid_admin_view
         || usage.usage_snapshot_converged != Some(false)
-        || usage.usage_snapshot_observational
-        || usage.usage_snapshot_partial
         || usage.usage_snapshot_bootstrap_pending
         || usage.usage_snapshot_pending_buckets != vec![hot.clone()]
         || usage.usage_snapshot_pending_bucket_count != 1
         || !run.usage_matches(&usage, &[&cold_a, &cold_b])
     {
-        return Err(format!("admin root did not retain exact cold usage and only-hot pending: {usage:?}").into());
+        return Err(format!("admin response did not retain certified cold usage and only-hot pending: {usage:?}").into());
     }
     run.barrier.arm("root_durable", leader_pid, Some(next_cycle))?;
     run.barrier.release("before_start_snapshot", leader_pid)?;
