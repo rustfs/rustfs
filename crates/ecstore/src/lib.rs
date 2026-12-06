@@ -94,6 +94,16 @@ pub fn mark_get_metadata_read_version_coalescing_service_ready() {
 
 #[cfg(feature = "fuzzing")]
 pub mod fuzz_exports {
+    pub use crate::cluster::fleet_capabilities::{
+        BootstrapOrigin, CLUSTER_CAPABILITIES_SCHEMA_VERSION, CapabilityActivationTrigger, CapabilityBits,
+        CapabilityHistoryEntry, ClusterCapabilityManifest, FleetCapabilityError, FleetCapabilityRuntime, TriStateOverride,
+        required_reader_floor_for_format_bits, resolve_effective,
+    };
+    pub use crate::cluster::rpc::http_auth::{
+        AuthenticatedPeerCapabilityBitset, CapabilityBitsetAdvertisement, PeerCapabilityBitsetObservation,
+        RPC_CAPABILITY_BITSET_HEADER, RPC_CAPABILITY_BITSET_PROOF_HEADER, RPC_CAPABILITY_BITSET_VERSION_V1,
+        fuzz_generate_capability_bitset_headers, fuzz_parse_capability_bitset_header, fuzz_verify_capability_bitset_headers,
+    };
     pub use crate::disk::DeleteOptions;
     pub use crate::erasure::coding::{BitrotReader, BitrotWriter, ShardChunkRead, ShardSource, bitrot_verify};
     pub use crate::set_disk::multipart_object_checksum_record;

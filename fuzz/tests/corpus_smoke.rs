@@ -71,6 +71,17 @@ fn smoke_fuzz_filemeta_version_history() {
 }
 
 #[test]
+fn smoke_fuzz_fleet_capability_protocol() {
+    let committed = committed_corpus("fuzz_fleet_capability_protocol");
+    for (_, input) in &committed {
+        rustfs_fuzz::fuzz_fleet_capability_protocol(input);
+    }
+    for input in synthetic_corpus(0x9973_F1EE_7CA9, 64) {
+        rustfs_fuzz::fuzz_fleet_capability_protocol(&input);
+    }
+}
+
+#[test]
 fn smoke_fuzz_lifecycle_version_selection() {
     replay_checked_in_corpus("fuzz_lifecycle_version_selection", rustfs_fuzz::fuzz_lifecycle_version_selection);
 }
