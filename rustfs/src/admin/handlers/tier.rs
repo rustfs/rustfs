@@ -740,10 +740,19 @@ impl Operation for VerifyTier {
             .await
             .map_err(map_tier_verify_error)?;
 
+        let tier_config = {
+            let tier_config_mgr = tier_config_mgr_handle.read().await;
+            tier_config_mgr
+                .get(&tier)
+                .ok_or_else(|| S3Error::with_message(S3ErrorCode::Custom("TierNotFound".into()), "tier not found!"))?
+        };
+        let data = serde_json::to_vec(&tier_config)
+            .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("marshal tier err {e}")))?;
+
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
-        header.insert(CONTENT_LENGTH, "0".parse().expect("valid header value"));
-        Ok(AdminResponse::with_headers(StatusCode::OK, Body::empty(), header))
+        header.insert(http::header::CACHE_CONTROL, http::HeaderValue::from_static("no-store"));
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(data), header))
     }
 }
 

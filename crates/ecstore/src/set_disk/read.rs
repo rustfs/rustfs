@@ -58,6 +58,82 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 pub(super) const GET_OBJECT_PATH_MID_SIZE_STREAMING: &str = "mid_size_streaming";
 
+fn parse_plain_md5_hex(etag: &str) -> Option<[u8; 16]> {
+    let trimmed = etag.trim().trim_matches('"');
+    if trimmed.len() != 32 || trimmed.contains('-') {
+        return None;
+    }
+    let decoded = hex_simd::decode_to_vec(trimmed.as_bytes()).ok()?;
+    decoded.try_into().ok()
+}
+
+struct DegradedPartMd5Writer<'a, W> {
+    inner: &'a mut W,
+    hasher: md5::Md5,
+}
+
+impl<'a, W> DegradedPartMd5Writer<'a, W> {
+    fn new(inner: &'a mut W) -> Self {
+        use md5::Digest as _;
+        Self {
+            inner,
+            hasher: md5::Md5::new(),
+        }
+    }
+
+    fn finish_digest(self) -> [u8; 16] {
+        use md5::Digest as _;
+        self.hasher.finalize().into()
+    }
+}
+
+impl<W> AsyncWrite for DegradedPartMd5Writer<'_, W>
+where
+    W: AsyncWrite + Unpin + Send + Sync,
+{
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        use md5::Digest as _;
+        let poll = Pin::new(&mut *self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &poll
+            && *n > 0
+        {
+            self.hasher.update(&buf[..*n]);
+        }
+        poll
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[IoSlice<'_>]) -> Poll<std::io::Result<usize>> {
+        use md5::Digest as _;
+        let poll = Pin::new(&mut *self.inner).poll_write_vectored(cx, bufs);
+        if let Poll::Ready(Ok(n)) = &poll
+            && *n > 0
+        {
+            let mut left = *n;
+            for slice in bufs {
+                if left == 0 {
+                    break;
+                }
+                let take = slice.len().min(left);
+                self.hasher.update(&slice[..take]);
+                left -= take;
+            }
+        }
+        poll
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
 #[derive(Clone)]
 struct MetadataCacheAuthority {
     proof: Arc<rustfs_lock::CacheFenceProof>,
@@ -1629,6 +1705,14 @@ impl SetDisks {
             return Ok(None);
         }
 
+        if fi.data.is_none()
+            && fi.erasure.parity_blocks > 0
+            && fi.parts.iter().any(|part| part.integrity.is_none())
+            && !coding::decode::is_lockstep_data_shards_only_explicitly_enabled()
+        {
+            return Ok(None);
+        }
+
         let object_size = usize::try_from(fi.size)
             .map_err(|_| to_object_err(Error::other("direct-memory GET object size is invalid"), vec![bucket, object]))?;
         let Some(part) = fi.parts.first() else {
@@ -2312,30 +2396,104 @@ impl SetDisks {
             // );
             let decode_stage_start = Instant::now();
             let unattempted_data_shards = !reader_setup.data_shards_attempted(erasure.data_shards);
+            let total_readable_shards = available_shards.saturating_add(reader_setup.deferred_shards());
             let readers = reader_setup.readers;
             let deferred_stripe_handles = reader_setup.deferred_stripe_handles;
             let deferred_reopeners = reader_setup.deferred_reopeners;
             #[cfg(test)]
             crate::set_disk::disk_call_counters::record(object, crate::set_disk::disk_call_counters::KIND_BODY_DECODE, 0);
+            let expected_part_md5 = (erasure.parity_shards > 0
+                && fi.parts[current_part].integrity.is_none()
+                && part_offset == 0
+                && part_length == part_size
+                && !fi.is_compressed()
+                && !fi
+                    .metadata
+                    .keys()
+                    .any(|key| rustfs_utils::http::is_object_encryption_marker(key))
+                && !crate::erasure::codec::shard_emit::shard_emitter_offered())
+            .then(|| parse_plain_md5_hex(&fi.parts[current_part].etag))
+            .flatten();
+
             let coding::decode::DecodeOutcome {
                 written,
                 error: err,
                 exact_quorum,
                 repair,
                 ..
-            } = erasure
-                .clone()
-                .decode_with_stripe_handles_and_reopeners_with_diagnostics(
-                    writer,
-                    readers,
-                    part_offset,
-                    part_length,
-                    part_size,
-                    read_costs,
-                    deferred_stripe_handles,
-                    deferred_reopeners,
-                )
-                .await;
+            } = if let Some(expected_digest) = expected_part_md5
+                && total_readable_shards == erasure.data_shards
+                && part_length <= 8 * 1024 * 1024
+            {
+                use md5::{Digest as _, Md5};
+                use tokio::io::AsyncWriteExt as _;
+
+                let mut staged = Vec::with_capacity(part_length);
+                let mut outcome = erasure
+                    .clone()
+                    .decode_with_stripe_handles_and_reopeners_with_diagnostics(
+                        &mut staged,
+                        readers,
+                        part_offset,
+                        part_length,
+                        part_size,
+                        read_costs,
+                        deferred_stripe_handles,
+                        deferred_reopeners,
+                    )
+                    .await;
+                if outcome.error.is_none() && outcome.written == part_length {
+                    let actual_digest: [u8; 16] = Md5::digest(&staged).into();
+                    if outcome.exact_quorum && actual_digest != expected_digest {
+                        outcome.written = 0;
+                        outcome.error =
+                            Some(std::io::Error::new(std::io::ErrorKind::InvalidData, "inconsistent read source shards"));
+                    } else if let Err(write_err) = writer.write_all(&staged).await {
+                        outcome.written = 0;
+                        outcome.error = Some(write_err);
+                    }
+                }
+                outcome
+            } else if let Some(expected_digest) = expected_part_md5 {
+                let mut hashing_writer = DegradedPartMd5Writer::new(&mut *writer);
+                let mut outcome = erasure
+                    .clone()
+                    .decode_with_stripe_handles_and_reopeners_with_diagnostics(
+                        &mut hashing_writer,
+                        readers,
+                        part_offset,
+                        part_length,
+                        part_size,
+                        read_costs,
+                        deferred_stripe_handles,
+                        deferred_reopeners,
+                    )
+                    .await;
+                let actual_digest = hashing_writer.finish_digest();
+                if outcome.exact_quorum
+                    && outcome.error.is_none()
+                    && outcome.written == part_length
+                    && actual_digest != expected_digest
+                {
+                    outcome.error = Some(std::io::Error::new(std::io::ErrorKind::InvalidData, "inconsistent read source shards"));
+                    outcome.written = 0;
+                }
+                outcome
+            } else {
+                erasure
+                    .clone()
+                    .decode_with_stripe_handles_and_reopeners_with_diagnostics(
+                        writer,
+                        readers,
+                        part_offset,
+                        part_length,
+                        part_size,
+                        read_costs,
+                        deferred_stripe_handles,
+                        deferred_reopeners,
+                    )
+                    .await
+            };
             let mut repair_needed = repair.needed(!unattempted_data_shards);
             let decode_elapsed = decode_stage_start.elapsed();
             rustfs_io_metrics::record_get_object_decode_duration(decode_elapsed.as_secs_f64());
@@ -3508,19 +3666,8 @@ impl SetDisks {
         expected: &LateMetadataIdentity,
         metrics_path: &'static str,
     ) -> Result<(FileInfo, Vec<FileInfo>, Vec<Option<DiskStore>>)> {
-        let metadata_read = SetDisks::read_metadata_observed(
-            fallback_disks,
-            "",
-            bucket,
-            object,
-            "",
-            true,
-            false,
-            false,
-            false,
-            expected.parity_blocks,
-        )
-        .await?;
+        let metadata_read =
+            SetDisks::read_metadata_for_late_refresh(fallback_disks, "", bucket, object, "", true, false, false).await?;
         let (mut parts_metadata, errs, diagnostics) = metadata_read.into_legacy();
         diagnostics.record(metrics_path);
 

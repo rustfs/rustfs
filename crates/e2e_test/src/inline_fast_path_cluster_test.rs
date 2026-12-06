@@ -794,10 +794,10 @@ fn metric_attribute(key: &str, value: &str) -> KeyValue {
 fn boundary_cases(state: VersionState) -> Vec<BoundaryCase> {
     let storage_limit = match state {
         VersionState::Enabled => 32 * KIB,
-        VersionState::Unversioned => 256 * KIB,
+        VersionState::Unversioned => 128 * KIB,
         // A suspended bucket stores its null version using the unversioned
-        // shard threshold, while ObjectInfo keeps version-aware GET semantics.
-        VersionState::Suspended => 256 * KIB,
+        // default whole-object threshold, while ObjectInfo keeps version-aware GET semantics.
+        VersionState::Suspended => 128 * KIB,
     };
     let mut sizes = vec![0, 16 * KIB - 1, 16 * KIB, 16 * KIB + 1, 32 * KIB - 1, 32 * KIB, 32 * KIB + 1];
     if !matches!(state, VersionState::Enabled) {
@@ -2556,7 +2556,8 @@ async fn four_node_mixed_msgpack_compat_mode_preserves_fallback_controls_during_
     .await?;
     assert_msgpack_decode_observed(&collector, &decode_before).await?;
 
-    let encrypted_key = "transition/encrypted-sse.bin";
+    // Keep the local fallback controls outside the lifecycle rule prefix.
+    let encrypted_key = "control/encrypted-sse.bin";
     let encrypted_body = payload(16 * KIB, 0xAB);
     let encrypted_put = hot_client
         .put_object()
@@ -2583,7 +2584,7 @@ async fn four_node_mixed_msgpack_compat_mode_preserves_fallback_controls_during_
     )
     .await?;
 
-    let compressed_key = "transition/compressed-repeated.txt";
+    let compressed_key = "control/compressed-repeated.txt";
     let compressed_body = compressible_payload(64 * KIB);
     let compressed_put = hot_client
         .put_object()

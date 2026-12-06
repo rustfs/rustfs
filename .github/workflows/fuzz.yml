@@ -129,6 +129,30 @@ jobs:
             git cat-file -e "${CALLER_BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$CALLER_BASE_SHA" || true
           fi
           mkdir -p artifacts/security-input-gate
+          # Draft PRs skip paid fuzz/mutant builds before the selector diff
+          # bypass; CALLER_CI_MODE comes from the trusted base planner and
+          # cannot be spoofed by the PR.
+          if [[ "$CALLER_EVENT" == pull_request && "$CALLER_CI_MODE" == draft ]]; then
+            python3 -I - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+
+          budget = int(os.environ["CALLER_BUDGET"])
+          mode = os.environ["CALLER_MODE"]
+          if not 1 <= budget <= 3600 or mode not in ("smoke", "nightly"):
+              raise SystemExit("Invalid fuzz execution parameters")
+          selection = dict(schema_version=1, applicable=False, reason="na_draft_pull_request", event_name="pull_request",
+                           mode=mode, max_total_time=budget, targets=[], run_mutants=False, changed_files_count=None,
+                           base_sha=os.environ["CALLER_BASE_SHA"], head_sha=os.environ["CALLER_HEAD_SHA"])
+          selection["manifest_sha256"] = hashlib.sha256(json.dumps(selection, sort_keys=True).encode()).hexdigest()
+          Path("artifacts/security-input-gate/selection-manifest.json").write_text(json.dumps(selection, indent=2) + "\n")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("applicable=false", "reason=na_draft_pull_request", f"mode={mode}", f"max_total_time={budget}",
+                    "targets_json=[]", "targets_csv=", "has_targets=false",
+                    "run_mutants=false", sep="\n", file=output)
+          PY
+            exit 0
+          fi
           # A PR may change the selector itself. In that case derive the full matrix
           # from the manifest as data, without running the candidate's policy.
           if [[ "$CALLER_EVENT" == pull_request ]] && ! git diff --quiet "$CALLER_BASE_SHA" HEAD -- scripts/fuzz/select_targets.py fuzz/Cargo.toml; then
@@ -246,9 +270,8 @@ jobs:
           binary_root="fuzz/prebuilt/${CARGO_BUILD_TARGET}/release"
           mkdir -p "${binary_root}"
           # Keep this list in sync with fuzz/Cargo.toml, scripts/fuzz/run.sh,
-          # scripts/fuzz/select_targets.py, and the nightly matrix below (all 13
-          # buildable bins). The *_storage_api.rs files are `mod` submodules.
-          for target in archive_extract bucket_validation fuzz_bitrot_framing fuzz_filemeta_decode fuzz_iam_policy_eval fuzz_kms_envelope fuzz_s3_select_sql fuzz_s3_sigv4_and_xml local_metadata notify_xml path_containment policy_ingress sigv4_request; do
+          # scripts/fuzz/select_targets.py, and the nightly matrix below.
+          for target in admission_permit archive_extract bucket_validation fuzz_bitrot_framing fuzz_compression_stream fuzz_erasure_range_decode fuzz_filemeta_decode fuzz_filemeta_version_history fuzz_iam_policy_eval fuzz_kms_envelope fuzz_lifecycle_version_selection fuzz_multipart_checksum fuzz_multipart_read_ranges fuzz_s3_select_sql fuzz_s3_sigv4_and_xml heal_admission local_metadata notify_xml path_containment policy_ingress sigv4_request; do
             case ",${SELECTED_TARGETS_CSV}," in
               *",${target},"*)
                 install -Dm755 "fuzz/target/${CARGO_BUILD_TARGET}/release/${target}" "${binary_root}/${target}"
@@ -379,7 +402,7 @@ jobs:
           retention-days: 7
 
   # ──────────────────────────────────────────────────────────────
-  # Phase 2 (Nightly): Run all 13 targets in parallel via matrix.
+  # Phase 2 (Nightly): Run all registered targets in parallel via matrix.
   # ──────────────────────────────────────────────────────────────
   nightly-fuzz-corpus:
     name: "Nightly / ${{ matrix.target }}"
@@ -395,7 +418,28 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [archive_extract, bucket_validation, fuzz_bitrot_framing, fuzz_filemeta_decode, fuzz_iam_policy_eval, fuzz_kms_envelope, fuzz_s3_select_sql, fuzz_s3_sigv4_and_xml, local_metadata, notify_xml, path_containment, policy_ingress, sigv4_request]
+        target:
+          - admission_permit
+          - archive_extract
+          - bucket_validation
+          - fuzz_bitrot_framing
+          - fuzz_compression_stream
+          - fuzz_erasure_range_decode
+          - fuzz_filemeta_decode
+          - fuzz_filemeta_version_history
+          - fuzz_iam_policy_eval
+          - fuzz_kms_envelope
+          - fuzz_lifecycle_version_selection
+          - fuzz_multipart_checksum
+          - fuzz_multipart_read_ranges
+          - fuzz_s3_select_sql
+          - fuzz_s3_sigv4_and_xml
+          - heal_admission
+          - local_metadata
+          - notify_xml
+          - path_containment
+          - policy_ingress
+          - sigv4_request
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
       CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu

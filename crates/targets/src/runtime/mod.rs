@@ -64,6 +64,19 @@ pub(crate) fn replay_backoff_term(shift: u32) -> Duration {
     REPLAY_BASE_RETRY_DELAY.saturating_mul(1u32 << shift)
 }
 
+/// Backoff cap for transient transport/5xx replay failures (`1s, 2s, 2s, 4s`, capped at `4s`)
+/// so queued webhook/HTTP events drain promptly once a sink outage heals without changing
+/// JetStream's duplicate-window backoff schedule (`replay_backoff_term`).
+const TRANSIENT_REPLAY_BACKOFF_CAP: Duration = Duration::from_secs(4);
+
+fn transient_replay_backoff_term(retry_count: usize) -> Duration {
+    match retry_count {
+        0 | 1 => Duration::from_secs(1),
+        2 | 3 => Duration::from_secs(2),
+        _ => TRANSIENT_REPLAY_BACKOFF_CAP,
+    }
+}
+
 /// Sum of the backoff sleeps that run between `attempts` replay sends. The retry at shift k is
 /// preceded by replay_backoff_term(k) for k in 1..attempts, so attempts minus one terms contribute
 /// and no sleep follows the final attempt. retry_lifetime derives its worst-case span from the same
@@ -960,10 +973,22 @@ where
                     success = true;
                 }
                 Err(err) => match err {
-                    TargetError::NotConnected
-                    | TargetError::Timeout(_)
-                    | TargetError::RetryableWebhookStatus(_)
-                    | TargetError::JetStreamPublish { retryable: true, .. } => {
+                    TargetError::NotConnected | TargetError::Timeout(_) | TargetError::RetryableWebhookStatus(_) => {
+                        retry_count += 1;
+                        last_retryable_detail = err.to_string();
+                        hook(ReplayEvent::RetryableError {
+                            error: err,
+                            key: key.clone(),
+                            retry_count,
+                            target: target.clone(),
+                        })
+                        .await;
+                        if retry_count < MAX_RETRIES && transient_replay_backoff_sleep(key, retry_count, cancel_rx).await {
+                            cancelled = true;
+                            break 'keys;
+                        }
+                    }
+                    TargetError::JetStreamPublish { retryable: true, .. } => {
                         retry_count += 1;
                         last_retryable_detail = err.to_string();
                         hook(ReplayEvent::RetryableError {
@@ -1067,6 +1092,11 @@ async fn replay_backoff_sleep(key: &Key, retry_count: usize, cancel_rx: &mut mps
     sleep_or_cancelled(replay_backoff_term(retry_count as u32) + jitter, cancel_rx).await
 }
 
+async fn transient_replay_backoff_sleep(key: &Key, retry_count: usize, cancel_rx: &mut mpsc::Receiver<()>) -> bool {
+    let jitter = Duration::from_millis(key.to_string().len() as u64 % 500);
+    sleep_or_cancelled(transient_replay_backoff_term(retry_count) + jitter, cancel_rx).await
+}
+
 /// Reacts to a terminal classification by delegating to the target's terminal-failure handling and
 /// reports whether the entry was handled. The target moves the entry to its failed-events store and
 /// reports true, or declines and reports false so the caller keeps the entry live and skips the
@@ -1152,6 +1182,28 @@ mod tests {
             super::replay_backoff_term(retry_count as u32) + jitter,
             "the sleep is the term for this retry count plus the key-derived jitter"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transient_replay_backoff_is_bounded_at_four_seconds() {
+        assert_eq!(super::transient_replay_backoff_term(1), std::time::Duration::from_secs(1));
+        assert_eq!(super::transient_replay_backoff_term(2), std::time::Duration::from_secs(2));
+        assert_eq!(super::transient_replay_backoff_term(3), std::time::Duration::from_secs(2));
+        assert_eq!(super::transient_replay_backoff_term(4), std::time::Duration::from_secs(4));
+        assert_eq!(super::transient_replay_backoff_term(8), std::time::Duration::from_secs(4));
+
+        let key = Key {
+            name: "0198c0de-0000-7000-8000-000000000000".to_string(),
+            extension: ".event".to_string(),
+            item_count: 1,
+            compress: false,
+        };
+        let jitter = std::time::Duration::from_millis(key.to_string().len() as u64 % 500);
+        let (_cancel_tx, mut cancel_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let start = tokio::time::Instant::now();
+        let cancelled = super::transient_replay_backoff_sleep(&key, 4, &mut cancel_rx).await;
+        assert!(!cancelled);
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(4) + jitter);
     }
 
     #[tokio::test]

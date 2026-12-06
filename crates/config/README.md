@@ -208,6 +208,8 @@ server-side multipart `UploadPartCopy` requests share one per-process permit
 pool that bounds concurrent body ingest and storage writes. Small direct PUTs
 stay on the legacy path.
 
+`RUSTFS_OBJECT_RETENTION_MAX_IN_FLIGHT` limits concurrent S3 `PutObjectRetention` updates per server independently of the PUT and multipart pool. The default is `0` (disabled). Set a value from `1` to `65535` to enable it. A saturated limit returns `503 SlowDown` with `Retry-After: 1` before acquiring the object's write lock. An admitted local metadata write retains its slot until the blocking work finishes, even if the caller disconnects.
+
 - `RUSTFS_PUT_LARGE_FOREGROUND_ADMISSION_ENABLE`
   - enables the default-on pool; `false` keeps only the soft request counter.
   - default is `true`.

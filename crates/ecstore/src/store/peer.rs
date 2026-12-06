@@ -379,13 +379,45 @@ enum RpcDiskAdmission {
     ScannerPreflight,
 }
 
+fn bare_local_path_for_promoted_disk_ref(ctx: &InstanceContext, disk_ref: &str) -> Option<String> {
+    if !(disk_ref.starts_with("http://") || disk_ref.starts_with("https://")) {
+        return None;
+    }
+    let parsed = url::Url::parse(disk_ref).ok()?;
+    let local_port = runtime_sources::rustfs_port();
+    let port = parsed.port_or_known_default()?;
+    if port != local_port {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if !ctx.matches_verified_local_authority(host, port, local_port) {
+        return None;
+    }
+    let bare_path = parsed.path();
+    if bare_path.is_empty() || bare_path == "/" {
+        return None;
+    }
+    Some(bare_path.to_string())
+}
+
 async fn local_disk_candidate_with_admission(
     ctx: &Arc<InstanceContext>,
     disk_ref: &str,
     admission: RpcDiskAdmission,
 ) -> DiskResult<(DiskStore, Option<Uuid>)> {
     let map = ctx.local_disk_map();
-    let path_disk = map.read().await.get(disk_ref).and_then(Option::as_ref).cloned();
+    let path_disk = {
+        let guard = map.read().await;
+        guard.get(disk_ref).and_then(Option::as_ref).cloned().or_else(|| {
+            bare_local_path_for_promoted_disk_ref(ctx, disk_ref).and_then(|bare_path| {
+                guard
+                    .get(&bare_path)
+                    .and_then(Option::as_ref)
+                    .filter(|disk| disk.endpoint().get_type() == EndpointType::Path)
+                    .cloned()
+            })
+        })
+    };
     if let Some(disk) = path_disk {
         admit_rpc_disk(&disk, admission).await?;
         return Ok((disk, None));
@@ -589,6 +621,15 @@ pub async fn find_local_disk(disk_path: &str) -> Option<DiskStore> {
 
 pub async fn find_local_disk_by_ref(disk_ref: &str) -> Option<DiskStore> {
     if let Some(disk) = find_local_disk(disk_ref).await {
+        let _ = remember_local_disk_id(&disk).await;
+        return Some(disk);
+    }
+
+    let current_ctx = crate::runtime::global::current_ctx();
+    if let Some(bare_path) = bare_local_path_for_promoted_disk_ref(&current_ctx, disk_ref)
+        && let Some(disk) = find_local_disk(&bare_path).await
+        && disk.endpoint().get_type() == EndpointType::Path
+    {
         let _ = remember_local_disk_id(&disk).await;
         return Some(disk);
     }
@@ -811,7 +852,12 @@ pub(super) fn resolve_local_peer_name(endpoint_pools: &EndpointServerPools, host
     }
 
     if !host.is_empty() {
-        return format!("{host}:{port}");
+        let formatted_host = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            host.to_string()
+        };
+        return format!("{formatted_host}:{port}");
     }
 
     format!("127.0.0.1:{port}")
@@ -822,18 +868,30 @@ pub(super) async fn init_local_peer(endpoint_pools: &EndpointServerPools, host: 
     runtime_sources::set_local_node_name(resolved).await;
 }
 
-pub async fn get_disk_infos(disks: &[Option<DiskStore>]) -> Vec<Option<DiskInfo>> {
-    let opts = &DiskInfoOptions::default();
-    let mut res = vec![None; disks.len()];
-    for (idx, disk_op) in disks.iter().enumerate() {
-        if let Some(disk) = disk_op
-            && let Ok(info) = disk.disk_info(opts).await
-        {
-            res[idx] = Some(info);
-        }
+async fn get_disk_infos_with<'a, D, F, Fut>(disks: &'a [Option<D>], mut fetch: F) -> Vec<Option<DiskInfo>>
+where
+    F: FnMut(&'a D) -> Fut,
+    Fut: std::future::Future<Output = DiskResult<DiskInfo>>,
+{
+    let mut futures = Vec::with_capacity(disks.len());
+    for disk_op in disks {
+        let fut = disk_op.as_ref().map(&mut fetch);
+        futures.push(async move {
+            match fut {
+                Some(fut) => fut.await.ok(),
+                None => None,
+            }
+        });
     }
+    join_all(futures).await
+}
 
-    res
+pub async fn get_disk_infos(disks: &[Option<DiskStore>]) -> Vec<Option<DiskInfo>> {
+    get_disk_infos_with(disks, |disk| async move {
+        let opts = DiskInfoOptions::default();
+        disk.disk_info(&opts).await
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -2503,5 +2561,103 @@ mod tests {
         assert!(Arc::ptr_eq(&active, &replacement));
         assert!(record_local_disk_id_if_active(&instance_ctx, &replacement, disk_id).await);
         assert_eq!(instance_ctx.local_disk_id_map().read().await.get(&disk_id), Some(&endpoint));
+    }
+
+    #[tokio::test]
+    async fn get_disk_infos_queries_disks_in_parallel() {
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+        let disks = vec![Some(0usize), None, Some(1usize), Some(2usize), Some(3usize)];
+        let infos = tokio::time::timeout(
+            Duration::from_secs(2),
+            get_disk_infos_with(&disks, |idx| {
+                let idx = *idx;
+                let barrier = Arc::clone(&barrier);
+                async move {
+                    if idx == 3 {
+                        return Err(DiskError::DiskNotFound);
+                    }
+                    barrier.wait().await;
+                    Ok(DiskInfo {
+                        endpoint: format!("disk-{idx}"),
+                        ..Default::default()
+                    })
+                }
+            }),
+        )
+        .await
+        .expect("get_disk_infos must query disks concurrently rather than sequentially");
+
+        assert_eq!(infos.len(), 5);
+        assert_eq!(infos[0].as_ref().map(|info| info.endpoint.as_str()), Some("disk-0"));
+        assert!(infos[1].is_none());
+        assert_eq!(infos[2].as_ref().map(|info| info.endpoint.as_str()), Some("disk-1"));
+        assert_eq!(infos[3].as_ref().map(|info| info.endpoint.as_str()), Some("disk-2"));
+        assert!(infos[4].is_none());
+    }
+
+    #[tokio::test]
+    async fn bare_local_path_promotion_rejects_foreign_host_and_admits_verified_local_identity() {
+        let temp_dir = tempfile::tempdir().expect("create temp disk dir");
+        let endpoint_pools = single_local_disk_pools(temp_dir.path());
+        let instance_ctx = Arc::new(InstanceContext::new());
+        init_local_disks_with_instance_ctx(&instance_ctx, endpoint_pools)
+            .await
+            .expect("local disk should be registered");
+        let bare_path = temp_dir.path().to_str().expect("utf-8 temp path");
+        let local_port = runtime_sources::rustfs_port();
+
+        // A same-path URL owned by a foreign peer hostname or non-local IP must NEVER
+        // resolve to this node's local Path disk, even when the port matches `rustfs_port()`.
+        let foreign_host_url = format!("http://foreign-peer.example:{local_port}{bare_path}");
+        assert!(
+            bare_local_path_for_promoted_disk_ref(&instance_ctx, &foreign_host_url).is_none(),
+            "foreign peer hostname must not fall back to local Path disk"
+        );
+        assert!(
+            matches!(local_disk_candidate(&instance_ctx, &foreign_host_url).await, Err(DiskError::DiskNotFound)),
+            "local_disk_candidate must reject same-path URL for foreign peer host"
+        );
+
+        let foreign_ip_url = format!("http://198.51.100.42:{local_port}{bare_path}");
+        assert!(
+            bare_local_path_for_promoted_disk_ref(&instance_ctx, &foreign_ip_url).is_none(),
+            "foreign non-local IP must not fall back to local Path disk"
+        );
+
+        let wrong_port = if local_port == 9000 { 9001 } else { 9000 };
+        let wrong_port_url = format!("http://127.0.0.1:{wrong_port}{bare_path}");
+        assert!(
+            bare_local_path_for_promoted_disk_ref(&instance_ctx, &wrong_port_url).is_none(),
+            "mismatched port must not fall back to local Path disk"
+        );
+
+        // Once this node's promoted hostname is explicitly staged during Path->URL reload,
+        // the exact staged host+port resolves to the local Path disk; dropping the guard
+        // revokes that alias immediately.
+        let staged_host = "promoted-node1.internal";
+        let staged_url = format!("http://{staged_host}:{local_port}{bare_path}");
+        assert!(bare_local_path_for_promoted_disk_ref(&instance_ctx, &staged_url).is_none());
+        let staged_guard = instance_ctx.register_staged_local_identities([format!("{staged_host}:{local_port}")]);
+        assert_eq!(
+            bare_local_path_for_promoted_disk_ref(&instance_ctx, &staged_url).as_deref(),
+            Some(bare_path)
+        );
+        let (admitted_disk, _) = local_disk_candidate(&instance_ctx, &staged_url)
+            .await
+            .expect("staged local promotion identity must admit local Path disk");
+        assert_eq!(admitted_disk.endpoint().get_type(), EndpointType::Path);
+        assert_eq!(admitted_disk.endpoint().get_file_path(), bare_path);
+        drop(staged_guard);
+        assert!(
+            bare_local_path_for_promoted_disk_ref(&instance_ctx, &staged_url).is_none(),
+            "dropping staged promotion guard must revoke staged alias"
+        );
+
+        // A verified local loopback IP matching `local_port` is also admitted while in Path mode.
+        let loopback_url = format!("http://127.0.0.1:{local_port}{bare_path}");
+        assert_eq!(
+            bare_local_path_for_promoted_disk_ref(&instance_ctx, &loopback_url).as_deref(),
+            Some(bare_path)
+        );
     }
 }

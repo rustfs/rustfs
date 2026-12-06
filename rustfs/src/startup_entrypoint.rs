@@ -2121,6 +2121,18 @@ async fn run_server(
         },
     );
 
+    if let Err(err) = crate::pool_reload::verify_startup_peer_topology_agreement_pre_store(
+        &server_ctx,
+        &endpoint_pools,
+        &instance_ctx,
+        &storage_shutdown_token,
+    )
+    .await
+    {
+        crate::pool_reload::unregister_runtime(&server_ctx);
+        return Err(err);
+    }
+
     let StartupStorageRuntime {
         store,
         shutdown_token: ctx,
@@ -2133,6 +2145,8 @@ async fn run_server(
             return Err(err);
         }
     };
+
+    crate::pool_reload::reconcile_startup_maintenance_state(&server_ctx, &store).await;
 
     #[cfg(feature = "e2e-test-hooks")]
     if let Ok(nonce) = std::env::var("RUSTFS_E2E_STARTUP_CAS_NONCE") {

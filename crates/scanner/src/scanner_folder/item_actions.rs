@@ -1116,7 +1116,7 @@ impl ScannerItem {
             return actual_size;
         }
         if self.heal_enabled {
-            self.enqueue_heal(oi).await;
+            self.enqueue_heal(oi, cancellation).await;
         }
 
         if !cancellation.is_some_and(CancellationToken::is_cancelled) {
@@ -1214,7 +1214,50 @@ impl ScannerItem {
         !oi.delete_marker && oi.version_purge_status.is_empty()
     }
 
-    pub(super) async fn enqueue_heal(&mut self, oi: &ObjectInfo) {
+    fn has_external_erasure_shards(oi: &ObjectInfo) -> bool {
+        !oi.inlined
+            && !oi.delete_marker
+            && oi.size > 0
+            && oi.data_dir.is_some_and(|id| !id.is_nil())
+            && oi.transitioned_object.status != crate::TRANSITION_COMPLETE
+    }
+
+    fn should_skip_inline_structural_heal(
+        has_recent_foreground: bool,
+        mod_time: Option<OffsetDateTime>,
+        now: OffsetDateTime,
+        heal_bitrot: bool,
+        has_heal_scope: bool,
+        last_inline_heal_unix_secs: &std::sync::atomic::AtomicU64,
+    ) -> bool {
+        if !has_recent_foreground {
+            return false;
+        }
+        let recently_modified = mod_time.is_some_and(|mod_time| mod_time > now - time::Duration::seconds(30));
+        if recently_modified {
+            return true;
+        }
+        if heal_bitrot && has_heal_scope {
+            let now_secs = u64::try_from(now.unix_timestamp().max(0)).unwrap_or(0);
+            let prev = last_inline_heal_unix_secs.load(std::sync::atomic::Ordering::Relaxed);
+            if now_secs < prev.saturating_add(8)
+                || last_inline_heal_unix_secs
+                    .compare_exchange(prev, now_secs, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed)
+                    .is_err()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) async fn enqueue_heal(&mut self, oi: &ObjectInfo, cancellation: Option<&CancellationToken>) {
+        static LAST_INLINE_STRUCTURAL_HEAL_UNIX_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return;
+        }
+
         let done_heal = Metrics::time(Metric::HealAbandonedObject);
         let object = if oi.name.is_empty() {
             self.object_path()
@@ -1234,9 +1277,28 @@ impl ScannerItem {
         );
 
         let now = OffsetDateTime::now_utc();
-        let scan_mode = effective_object_heal_scan_mode(self.heal_bitrot, oi.mod_time, now);
+        let has_external_shards = Self::has_external_erasure_shards(oi);
+        let scan_mode = if has_external_shards {
+            effective_object_heal_scan_mode(self.heal_bitrot, oi.mod_time, now)
+        } else {
+            HealScanMode::Normal
+        };
         global_metrics().record_scanner_source_checked(scanner_heal_source(scan_mode), 1);
-        if self.heal_bitrot && scan_mode != HealScanMode::Deep {
+
+        if !has_external_shards {
+            let has_recent_foreground =
+                crate::workload_admission::has_recent_foreground_activity(crate::workload_admission::FOREGROUND_ACTIVITY_WINDOW);
+            if Self::should_skip_inline_structural_heal(
+                has_recent_foreground,
+                oi.mod_time,
+                now,
+                self.heal_bitrot,
+                self.heal_scope.is_some(),
+                &LAST_INLINE_STRUCTURAL_HEAL_UNIX_SECS,
+            ) {
+                return;
+            }
+        } else if self.heal_bitrot && scan_mode != HealScanMode::Deep {
             let cooldown = deep_verify_cooldown();
             let age_secs = oi.mod_time.map(|mod_time| {
                 let age = now - mod_time;
@@ -1259,13 +1321,16 @@ impl ScannerItem {
             );
         }
 
-        let result = send_scanner_heal_request(
+        let version_id_opt = oi
+            .version_id
+            .and_then(|v| if v.is_nil() { None } else { Some(v.to_string()) });
+        #[cfg_attr(test, allow(unused_mut))]
+        let mut result = send_scanner_heal_request(
             "object",
             build_object_heal_request(
                 self.bucket.clone(),
                 object.clone(),
-                oi.version_id
-                    .and_then(|v| if v.is_nil() { None } else { Some(v.to_string()) }),
+                version_id_opt.clone(),
                 scan_mode,
                 HealChannelPriority::Low,
             ),
@@ -1273,11 +1338,78 @@ impl ScannerItem {
             self.heal_scope,
         )
         .await;
+        #[cfg(not(test))]
+        for _ in 0..4 {
+            if !matches!(
+                result,
+                Ok(HealAdmissionResult::Full | HealAdmissionResult::Dropped(HealAdmissionDropReason::QueueFull))
+            ) {
+                break;
+            }
+            if let Some(token) = cancellation {
+                if token.is_cancelled() {
+                    break;
+                }
+                tokio::select! {
+                    _ = token.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                }
+            } else {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            result = send_scanner_heal_request(
+                "object",
+                build_object_heal_request(
+                    self.bucket.clone(),
+                    object.clone(),
+                    version_id_opt.clone(),
+                    scan_mode,
+                    HealChannelPriority::Low,
+                ),
+                oi.data_dir,
+                self.heal_scope,
+            )
+            .await;
+        }
 
+        let cancelled_or_stopping = cancellation.is_some_and(CancellationToken::is_cancelled)
+            || result.as_ref().err().is_some_and(is_heal_channel_shutdown_error);
         let admission = result.as_ref().copied().map_err(|_| ());
-        let admitted = record_scanner_heal_admission(global_metrics(), scan_mode, admission);
+        let admitted = record_scanner_heal_admission_with_shutdown(global_metrics(), scan_mode, admission, cancelled_or_stopping);
         match result {
             Ok(HealAdmissionResult::Accepted | HealAdmissionResult::Merged) => {}
+            Ok(
+                result @ HealAdmissionResult::Dropped(
+                    HealAdmissionDropReason::PolicyDropped
+                    | HealAdmissionDropReason::AlreadyRunning
+                    | HealAdmissionDropReason::OverlappingPaths,
+                ),
+            ) => {
+                debug!(
+                    target: "rustfs::scanner::folder",
+                    event = EVENT_SCANNER_HEAL_ADMISSION,
+                    component = LOG_COMPONENT_SCANNER,
+                    subsystem = LOG_SUBSYSTEM_HEAL,
+                    bucket = %self.bucket,
+                    object = %object,
+                    admission = %describe_heal_admission(result),
+                    state = "skipped_by_policy",
+                    "Scanner heal admission skipped already-covered low-priority request"
+                );
+            }
+            Ok(result @ (HealAdmissionResult::Full | HealAdmissionResult::Dropped(_))) if cancelled_or_stopping => {
+                debug!(
+                    target: "rustfs::scanner::folder",
+                    event = EVENT_SCANNER_HEAL_ADMISSION,
+                    component = LOG_COMPONENT_SCANNER,
+                    subsystem = LOG_SUBSYSTEM_HEAL,
+                    bucket = %self.bucket,
+                    object = %object,
+                    admission = %describe_heal_admission(result),
+                    state = "skipped_on_shutdown",
+                    "Scanner heal admission skipped during shutdown"
+                );
+            }
             Ok(result @ (HealAdmissionResult::Full | HealAdmissionResult::Dropped(_))) => {
                 warn!(
                     target: "rustfs::scanner::folder",
@@ -1291,6 +1423,17 @@ impl ScannerItem {
                     "Scanner heal admission rejected low-priority request"
                 );
             }
+            Err(e) if cancelled_or_stopping => debug!(
+                target: "rustfs::scanner::folder",
+                event = EVENT_SCANNER_HEAL_ADMISSION,
+                component = LOG_COMPONENT_SCANNER,
+                subsystem = LOG_SUBSYSTEM_HEAL,
+                bucket = %self.bucket,
+                object = %object,
+                state = "skipped_on_shutdown",
+                error = %e,
+                "Scanner heal admission skipped during shutdown"
+            ),
             Err(e) => warn!(
                 target: "rustfs::scanner::folder",
                 event = EVENT_SCANNER_HEAL_ADMISSION,
@@ -1899,5 +2042,43 @@ mod tests {
         assert_eq!(summary.size_reconciliation[0].object, bounded_object);
         assert_eq!(summary.versions, 1);
         assert_eq!(summary.total_size, 0);
+    }
+
+    #[test]
+    fn inline_structural_heal_gating_protects_active_foreground_and_stays_unthrottled_when_idle() {
+        let now = OffsetDateTime::from_unix_timestamp(1_700_000_100).expect("valid unix timestamp");
+        let recent = Some(now - time::Duration::seconds(10));
+        let older = Some(now - time::Duration::seconds(60));
+        let throttle = std::sync::atomic::AtomicU64::new(0);
+
+        // Idle cluster: neither recent objects nor repeated inline heals are throttled.
+        assert!(!ScannerItem::should_skip_inline_structural_heal(
+            false, recent, now, true, true, &throttle
+        ));
+        assert!(!ScannerItem::should_skip_inline_structural_heal(
+            false, recent, now, true, true, &throttle
+        ));
+        assert_eq!(throttle.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        // Active foreground traffic: skip recently modified inline keys (<30s).
+        assert!(ScannerItem::should_skip_inline_structural_heal(true, recent, now, true, true, &throttle));
+        // Older inline keys are eligible and then throttled to an 8s interval.
+        assert!(!ScannerItem::should_skip_inline_structural_heal(true, older, now, true, true, &throttle));
+        assert!(ScannerItem::should_skip_inline_structural_heal(
+            true,
+            older,
+            now + time::Duration::seconds(7),
+            true,
+            true,
+            &throttle
+        ));
+        assert!(!ScannerItem::should_skip_inline_structural_heal(
+            true,
+            older,
+            now + time::Duration::seconds(8),
+            true,
+            true,
+            &throttle
+        ));
     }
 }

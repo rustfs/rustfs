@@ -91,6 +91,7 @@ pub fn init_update_check() {
         // Add timeout to prevent hanging network calls
         match tokio::time::timeout(std::time::Duration::from_secs(30), check_updates()).await {
             Ok(Ok(result)) => {
+                crate::update::store_update_check_result(result.clone());
                 if result.update_available {
                     if let Some(latest) = &result.latest_version {
                         info!(
