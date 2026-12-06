@@ -393,6 +393,7 @@ mod tests {
             or_chain(4096),
             is_null_chain(4096),
             union_chain(10_000),
+            format!("SELECT {}1{} FROM S3Object", "(".repeat(96), ")".repeat(96)),
         ] {
             assert!(sql.len() <= MAX_SQL_EXPRESSION_BYTES, "test SQL must exercise parser, not byte cap");
             let result = std::thread::Builder::new()

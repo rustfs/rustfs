@@ -1681,6 +1681,7 @@ mod tests {
                 NullArray, RunArray, StringArray, StringDictionaryBuilder, StringViewArray, StructArray,
                 builder::{BooleanBuilder, FixedSizeListBuilder, Int32Builder, ListBuilder},
             },
+            buffer::OffsetBuffer,
             datatypes::{DataType, Field, Int32Type, Schema},
             error::ArrowError,
             json::writer::{LineDelimited, WriterBuilder},
@@ -2483,8 +2484,24 @@ mod tests {
                 Arc::new(Int32Array::from(vec![None])) as ArrayRef,
             ),
         ]);
-        let labels =
-            MapArray::from_vec_of_maps::<StringArray, Int32Array, _, _>(vec![Some(vec![("a", Some(1)), ("b", None)])], true);
+        let entries = StructArray::from(vec![
+            (
+                Arc::new(Field::new("keys", DataType::Utf8, false)),
+                Arc::new(StringArray::from(vec!["a", "b"])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("values", DataType::Int32, true)),
+                Arc::new(Int32Array::from(vec![Some(1), None])) as ArrayRef,
+            ),
+        ]);
+        let labels = MapArray::try_new(
+            Arc::new(Field::new("entries", entries.data_type().clone(), false)),
+            OffsetBuffer::from_lengths([2]),
+            entries,
+            None,
+            true,
+        )
+        .expect("test map should be valid");
         let mut dictionary = StringDictionaryBuilder::<Int32Type>::new();
         dictionary.append("small").expect("dictionary value should append");
         let dictionary = dictionary.finish();
