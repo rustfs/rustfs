@@ -13282,8 +13282,8 @@ mod tests {
     #[test]
     fn test_common_etag() {
         // Test common etag calculation
-        let etags = vec![Some("etag1".to_string()), Some("etag1".to_string()), None];
-        assert_eq!(SetDisks::common_etag(&etags, 2), Some("etag1".to_string()));
+        let etags = [Some("etag1"), Some("etag1"), None];
+        assert_eq!(SetDisks::common_etag(&etags, 2), Some("etag1"));
 
         let etags = vec![None, None, None];
         assert_eq!(SetDisks::common_etag(&etags, 2), None);
@@ -13292,9 +13292,9 @@ mod tests {
     #[test]
     fn test_common_etags() {
         // Test common etags with occurrence count
-        let etags = vec![Some("etag1".to_string()), Some("etag1".to_string()), None];
+        let etags = [Some("etag1"), Some("etag1"), None];
         let (etag, count) = SetDisks::common_etags(&etags);
-        assert_eq!(etag, Some("etag1".to_string()));
+        assert_eq!(etag, Some("etag1"));
         assert_eq!(count, 2);
     }
 
@@ -13329,7 +13329,9 @@ mod tests {
 
         let etags = SetDisks::list_object_etags(&parts_metadata, &errs);
         assert_eq!(etags.len(), 1);
-        assert_eq!(etags[0], Some("test-etag".to_string()));
+        let etag = etags[0].expect("present ETag");
+        assert_eq!(etag, "test-etag");
+        assert_eq!(etag.as_ptr(), parts_metadata[0].metadata["etag"].as_ptr());
     }
 
     fn quorum_test_fileinfo(mod_time: OffsetDateTime, data_dir: Uuid, part_etag: &str, erasure_index: usize) -> FileInfo {

@@ -440,15 +440,15 @@ impl SetDisks {
         }
     }
 
-    pub(super) fn common_etag(etags: &[Option<String>], quorum: usize) -> Option<String> {
+    pub(super) fn common_etag<'a>(etags: &[Option<&'a str>], quorum: usize) -> Option<&'a str> {
         let (etag, count) = Self::common_etags(etags);
         if count >= quorum { etag } else { None }
     }
 
-    pub(super) fn common_etags(etags: &[Option<String>]) -> (Option<String>, usize) {
+    pub(super) fn common_etags<'a>(etags: &[Option<&'a str>]) -> (Option<&'a str>, usize) {
         let mut etags_map = HashMap::new();
 
-        for etag in etags.iter().flatten() {
+        for etag in etags.iter().flatten().copied() {
             *etags_map.entry(etag).or_insert(0) += 1;
         }
 
@@ -463,27 +463,28 @@ impl SetDisks {
             // We are at or above maxima
             if count > maxima {
                 maxima = count;
-                latest = Some(etag.clone());
+                latest = Some(etag);
             }
         }
 
         (latest, maxima)
     }
 
-    pub(super) fn list_object_etags(parts_metadata: &[FileInfo], errs: &[Option<DiskError>]) -> Vec<Option<String>> {
-        let mut etags = vec![None; parts_metadata.len()];
-
-        for (i, metadata) in parts_metadata.iter().enumerate() {
-            if errs[i].is_some() {
-                continue;
-            }
-
-            if let Some(etag) = metadata.metadata.get("etag") {
-                etags[i] = Some(etag.clone())
-            }
-        }
-
-        etags
+    pub(super) fn list_object_etags<'a>(
+        parts_metadata: &'a [FileInfo],
+        errs: &[Option<DiskError>],
+    ) -> SmallVec<[Option<&'a str>; MAX_ERASURE_SET_DRIVE_COUNT]> {
+        parts_metadata
+            .iter()
+            .enumerate()
+            .map(|(i, metadata)| {
+                if errs[i].is_some() {
+                    None
+                } else {
+                    metadata.metadata.get("etag").map(String::as_str)
+                }
+            })
+            .collect()
     }
 
     pub(super) fn list_object_parities(parts_metadata: &[FileInfo], errs: &[Option<DiskError>]) -> Vec<i32> {
@@ -628,7 +629,7 @@ impl SetDisks {
                     }
                 }
 
-                return (new_disk, None, Some(etag));
+                return (new_disk, None, Some(etag.to_owned()));
             }
         }
 
@@ -1507,10 +1508,13 @@ impl SetDisks {
             return Err(DiskError::ErasureReadQuorum);
         }
 
-        let matches_time_or_etag = |meta: &FileInfo| {
-            mod_time == &meta.mod_time
-                || (mod_time.is_none() && etag.as_deref().is_some_and(|e| meta.get_etag().as_deref() == Some(e)))
+        let matches_etag = |meta: &FileInfo| {
+            mod_time.is_none()
+                && etag
+                    .as_ref()
+                    .is_some_and(|expected| meta.metadata.get("etag") == Some(expected))
         };
+        let matches_time_or_etag = |meta: &FileInfo| mod_time == &meta.mod_time || matches_etag(meta);
 
         if let Some(first) = metas
             .iter()
@@ -1559,11 +1563,7 @@ impl SetDisks {
                 "find_file_info_in_quorum: inspecting meta"
             );
 
-            let etag_only = mod_time.is_none()
-                && etag.is_some()
-                && meta
-                    .get_etag()
-                    .is_some_and(|v| &v == etag.as_ref().expect("operation should succeed"));
+            let etag_only = matches_etag(meta);
             let mod_valid = mod_time == &meta.mod_time;
 
             if etag_only || mod_valid {
