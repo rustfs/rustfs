@@ -33,7 +33,9 @@
 
 use crate::common::{init_logging, replication_fast_env};
 use crate::fake_s3_target::{BucketMode, FAKE_ACCESS_KEY, FAKE_SECRET_KEY};
-use crate::fake_s3_target::{FakeS3Target, FaultAction as FakeTargetFault, Operation as FakeTargetOperation, RequestRecord};
+use crate::fake_s3_target::{
+    FakeS3Target, FaultAction as FakeTargetFault, Operation as FakeTargetOperation, RequestRecord, SeedMetadata,
+};
 use crate::on_demand_migration::common::{OdmEnvOptions, OdmTestEnv, fake_source_client};
 use crate::replication_extension_test::{
     LOOPBACK_REPLICATION_TARGET_ENV, ReplicationTargetOptions, delete_bucket_replication, enable_bucket_versioning,
@@ -304,12 +306,12 @@ fn expectation(mode: TargetMode, shape: ObjectShape) -> Expectation {
 /// read as "replica missing" and re-drive the PUT — one more target version
 /// per heal, MRF retry or resync. Two re-drive shapes, both must converge on
 /// the single version the first PUT created:
-/// - the first PUT lands but its response is lost, so the object is FAILED
-///   and the scanner heal pass re-drives it;
+/// - the first PUT lands but its response is lost, so the MRF journal
+///   re-drives it with the scanner disabled;
 /// - an existing-object resync re-drives a COMPLETED object unconditionally.
 ///
 /// A permanent delete of the healed version then has to remove exactly the
-/// replica the heal pass located.
+/// replica the replay located.
 #[tokio::test]
 async fn matrix_mint_own_version_ids_redrive_does_not_duplicate() -> TestResult {
     run_redrive_does_not_duplicate(RedriveObjects::Plaintext).await
@@ -319,8 +321,8 @@ async fn matrix_mint_own_version_ids_redrive_does_not_duplicate() -> TestResult 
 /// its own ETags (AWS S3). The source ETag is a keyed fingerprint
 /// (docs/operations/encrypted-etags.md) while the replica reports the MD5 of
 /// the plaintext it received, so no exact-ETag lookup can ever find the
-/// replica: the lost-response heal, the resync and the purge must locate it
-/// without comparing ETags.
+/// replica: the lost-response replay, the resync and the purge must locate
+/// it without comparing ETags. This variant also runs the scanner.
 #[tokio::test]
 async fn matrix_mint_own_version_ids_encrypted_redrive_does_not_duplicate() -> TestResult {
     run_redrive_does_not_duplicate(RedriveObjects::SseKmsOnEtagComputingTarget).await
@@ -344,14 +346,14 @@ async fn run_redrive_does_not_duplicate(objects: RedriveObjects) -> TestResult {
 
     let mut env_vars = replication_fast_env();
     env_vars.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
-    env_vars.extend_from_slice(&[
-        ("NO_PROXY", "127.0.0.1,localhost"),
-        ("HTTP_PROXY", ""),
-        ("HTTPS_PROXY", ""),
-        // The scanner heal pass is what re-drives a FAILED object.
-        ("RUSTFS_SCANNER_CYCLE", "1"),
-        ("RUSTFS_SCANNER_START_DELAY_SECS", "1"),
-    ]);
+    env_vars.extend_from_slice(&[("NO_PROXY", "127.0.0.1,localhost"), ("HTTP_PROXY", ""), ("HTTPS_PROXY", "")]);
+    if encrypted {
+        env_vars.extend_from_slice(&[("RUSTFS_SCANNER_CYCLE", "1"), ("RUSTFS_SCANNER_START_DELAY_SECS", "1")]);
+    } else {
+        // Isolate the journal replay so a scanner pass cannot settle the
+        // lost response before the MRF worker has to reconcile it.
+        env_vars.push(("RUSTFS_SCANNER_ENABLED", "false"));
+    }
     let env = OdmTestEnv::start_with(OdmEnvOptions {
         env: env_vars,
         local_kms: encrypted,
@@ -429,13 +431,34 @@ async fn run_redrive_does_not_duplicate(objects: RedriveObjects) -> TestResult {
             .into());
         }
     }
+    verify_uncommitted_write_preserves_target_version(&source_client, source_bucket, &target, &target_bucket, encrypted).await?;
 
-    // Shape 1: the PUT is stored, its response never arrives, heal re-drives.
+    // Shape 1: the PUT is stored, its response is lost, and recovery replays it.
     let heal_key = "redrive/heal.bin";
     target.inject_for_key(FakeTargetOperation::PutObject, heal_key, FakeTargetFault::DisconnectAfterResponse, 1);
     let healed = put(heal_key, 0x02, 8 * 1024).await?;
     let healed_version = healed.version_id().ok_or("source PUT returned no version id")?.to_string();
     wait_for_replication_status_and_single_version(&source_client, source_bucket, &target, &target_bucket, heal_key).await?;
+    let target_requests = target.requests();
+    let writes: Vec<_> = target_requests
+        .iter()
+        .filter(|record| record.operation == FakeTargetOperation::PutObject && record.key.as_deref() == Some(heal_key))
+        .collect();
+    let [initial_write] = writes.as_slice() else {
+        return Err(format!("{heal_key}: expected exactly one target PUT, got {writes:?}").into());
+    };
+    assert_eq!(initial_write.source_version_id.as_deref(), Some(healed_version.as_str()));
+    let initial_response = initial_write
+        .prepared_response
+        .as_ref()
+        .ok_or("target did not prepare the first response")?;
+    assert_eq!(initial_response.status, 200);
+    let replica = single_target_version(&target, &target_bucket, heal_key)?;
+    assert_eq!(
+        initial_response.version_id.as_deref(),
+        Some(replica.as_str()),
+        "the replay must preserve the version the lost response identified"
+    );
 
     // Shape 2: an existing-object resync re-drives a COMPLETED object.
     let resync_key = "redrive/resync.bin";
@@ -470,7 +493,7 @@ async fn run_redrive_does_not_duplicate(objects: RedriveObjects) -> TestResult {
         );
     }
 
-    // The heal pass recorded the replica it located; a permanent delete of
+    // The replay recorded the replica it located; a permanent delete of
     // that version must remove exactly it.
     source_client
         .delete_object()
@@ -485,6 +508,98 @@ async fn run_redrive_does_not_duplicate(objects: RedriveObjects) -> TestResult {
     .await?;
 
     target.shutdown().await;
+    Ok(())
+}
+
+async fn verify_uncommitted_write_preserves_target_version(
+    source_client: &Client,
+    source_bucket: &str,
+    target: &FakeS3Target,
+    target_bucket: &str,
+    encrypted: bool,
+) -> TestResult {
+    let key = "redrive/unrelated-target-version.bin";
+    let old_body = payload(8 * 1024, 0x07);
+    let new_body = if encrypted {
+        payload(8 * 1024, 0x08)
+    } else {
+        old_body.clone()
+    };
+    // The target clock is ahead. An unrelated version can have the same
+    // size and a recent mtime, or even the same plaintext and ETag.
+    let seed = SeedMetadata::new().last_modified(SystemTime::now() + Duration::from_secs(3600));
+    let old_etag = target.put_seed_object(target_bucket, key, old_body.clone(), &seed);
+    let old_version = single_target_version(target, target_bucket, key)?;
+
+    let fault = FakeTargetFault::DisconnectAfterBytes(1);
+    target.inject_for_key(FakeTargetOperation::PutObject, key, fault.clone(), 1);
+    let request = source_client
+        .put_object()
+        .bucket(source_bucket)
+        .key(key)
+        .body(ByteStream::from(new_body.clone()));
+    let request = if encrypted {
+        request.server_side_encryption(ServerSideEncryption::AwsKms)
+    } else {
+        request
+    };
+    let put = request.send().await?;
+    if !encrypted {
+        assert_eq!(
+            put.e_tag().map(|etag| etag.trim_matches('"')),
+            Some(old_etag.as_str()),
+            "the pre-existing target and the unrelated source version must have the same ETag"
+        );
+    }
+    let source_version = put.version_id().ok_or("source PUT returned no version id")?;
+    wait_until("replication after a target PUT disconnected before commit", || async {
+        let head = source_client
+            .head_object()
+            .bucket(source_bucket)
+            .key(key)
+            .version_id(source_version)
+            .send()
+            .await?;
+        Ok(head.replication_status().is_some_and(|status| status.as_str() == "COMPLETED"))
+    })
+    .await?;
+
+    assert!(
+        target.requests().iter().any(|record| {
+            record.operation == FakeTargetOperation::PutObject
+                && record.key.as_deref() == Some(key)
+                && record.fault.as_ref() == Some(&fault)
+                && record.consumed_bytes == Some(1)
+        }),
+        "the target must disconnect the first write before committing it"
+    );
+    let versions = target.stored_versions(target_bucket, key);
+    assert_eq!(versions.len(), 2, "the uncommitted PUT must be retried as a distinct version");
+    assert_eq!(versions[0], (old_version.clone(), false));
+    assert!(
+        target
+            .stored_object(target_bucket, key)
+            .is_some_and(|(body, _)| body == new_body),
+        "the retried replica must contain the source body"
+    );
+
+    source_client
+        .delete_object()
+        .bucket(source_bucket)
+        .key(key)
+        .version_id(source_version)
+        .send()
+        .await?;
+    wait_until("purge of only the replicated target version", || async {
+        Ok(target.stored_versions(target_bucket, key) == [(old_version.clone(), false)])
+    })
+    .await?;
+    assert!(
+        target
+            .stored_object(target_bucket, key)
+            .is_some_and(|(body, _)| body == old_body),
+        "the unrelated target version must retain its body"
+    );
     Ok(())
 }
 
@@ -922,9 +1037,8 @@ async fn wait_for_replication_status_and_single_version(
     target_bucket: &str,
     key: &str,
 ) -> TestResult {
-    // The lost PUT response first settles the object FAILED; only the next
-    // scanner heal pass can turn that into COMPLETED, so FAILED is transient
-    // here and the wait is for COMPLETED alone.
+    // A lost PUT response first settles the object FAILED. Wait for the
+    // recovery path to resolve the existing replica and publish COMPLETED.
     let converged = async {
         loop {
             let head = source_client.head_object().bucket(source_bucket).key(key).send().await?;
@@ -937,11 +1051,34 @@ async fn wait_for_replication_status_and_single_version(
     timeout(Duration::from_secs(90), converged)
         .await
         .map_err(|_| format!("{key}: heal re-drive did not converge to COMPLETED within 90 seconds"))??;
-    // The heal pass keeps visiting the key for a few scanner cycles; a
-    // duplicate would show up here as a second stored version.
+    // Observe the target through several recovery intervals. A duplicate
+    // would show up here as a second stored version.
     for _ in 0..12 {
         let versions = target.stored_versions(target_bucket, key);
-        assert_eq!(versions.len(), 1, "{key}: target minted another version on re-drive: {versions:?}");
+        if versions.len() != 1 {
+            let requests = target.requests();
+            let events: Vec<_> = requests
+                .iter()
+                .filter(|record| {
+                    record.bucket == target_bucket
+                        && (record.key.as_deref() == Some(key) || record.prefix.as_deref() == Some(key))
+                })
+                .map(|record| {
+                    let version = |id: Option<&str>| id.and_then(|id| uuid::Uuid::parse_str(id).ok()).map(|id| id.to_string());
+                    let response = record.prepared_response.as_ref();
+                    serde_json::json!({
+                        "operation": format!("{:?}", record.operation),
+                        "requested_version": version(record.version_id.as_deref().or(record.source_version_id.as_deref())),
+                        "status": response.map(|response| response.status),
+                        "assigned_version": version(response.and_then(|response| response.version_id.as_deref())),
+                    })
+                })
+                .collect();
+            if let Some(trace) = std::env::var_os("RUSTFS_E2E_REPLAY_TRACE") {
+                std::fs::write(trace, serde_json::to_vec_pretty(&events)?)?;
+            }
+            return Err(format!("{key}: expected one live target version, got {}", versions.len()).into());
+        }
         sleep(Duration::from_millis(500)).await;
     }
     Ok(())
