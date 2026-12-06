@@ -27,6 +27,8 @@ jobs:
       HTTP_PROXY: ''
       HTTPS_PROXY: ''
       CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
       - name: Checkout the pinned release backport
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
@@ -56,15 +58,25 @@ jobs:
           rev = '925dc939cbfa46acd078a4e7cd515025310ec3d7'
           assert sources == {f'git+https://github.com/rustfs/gateway.git?rev={rev}#{rev}'}, sources
           PY_CHECK
-      - name: Run the original wire contract and checksum regression tests
+      - name: Run the original UploadPart wire contract and regression
         shell: bash
         run: |
           set -euo pipefail
-          filter='test(=object_write::upload_part::gateway_upload_part_wire_contract) | test(=object_write::upload_part::gateway_upload_part_requires_declared_checksum) | test(upload_part_checksum_errors_name_the_correct_stage_and_digest) | test(upload_part_checksum_requires_the_session_algorithm_and_verifies_the_body)'
-          cargo nextest run --locked -p rustfs --lib --test embedded_gateway_stack_test --profile ci --test-threads 1 --retries 0 --no-tests=fail -E "$filter"
-          python3 - <<'PY_CHECK'
+          filter='test(=object_write::upload_part::gateway_upload_part_wire_contract) | test(=object_write::upload_part::gateway_upload_part_requires_declared_checksum)'
+          cargo nextest run --locked -p rustfs --test embedded_gateway_stack_test --profile ci --test-threads 1 --retries 0 --no-tests=fail -E "$filter"
+          cp target/nextest/ci/junit.xml "$RUNNER_TEMP/wire-junit.xml"
+      - name: Run checksum mapping and backend validation unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          filter='test(upload_part_checksum_errors_name_the_correct_stage_and_digest) | test(upload_part_checksum_requires_the_session_algorithm_and_verifies_the_body)'
+          cargo nextest run --locked -p rustfs --lib --profile ci --test-threads 1 --retries 0 --no-tests=fail -E "$filter"
+          cp target/nextest/ci/junit.xml "$RUNNER_TEMP/unit-junit.xml"
+          python3 - "$RUNNER_TEMP/wire-junit.xml" "$RUNNER_TEMP/unit-junit.xml" <<'PY_CHECK'
+          import sys
           import xml.etree.ElementTree as ET
-          cases = list(ET.parse('target/nextest/ci/junit.xml').iter('testcase'))
+          cases = [case for path in sys.argv[1:] for case in ET.parse(path).iter('testcase')
+                   if not case.get('classname', '').startswith('@setup-script:')]
           expect = {
               'gateway_upload_part_wire_contract',
               'gateway_upload_part_requires_declared_checksum',
@@ -75,7 +87,9 @@ jobs:
           assert not any(child.tag in {'failure', 'error', 'skipped'} for case in cases for child in case)
           PY_CHECK
       - name: Lint the touched Rust packages
-        run: cargo clippy --locked -p rustfs -p rustfs-ecstore -p rustfs-rio --lib --test embedded_gateway_stack_test -- -D warnings
+        run: |
+          cargo clippy --locked -p rustfs-ecstore -p rustfs-rio --lib -- -D warnings
+          cargo clippy --locked -p rustfs --lib --test embedded_gateway_stack_test -- -D warnings
       - name: Validate the fuzz suite
         run: |
           python3 scripts/fuzz/select_targets.py --self-test
@@ -85,6 +99,9 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: release-uploadpart-checksum
-          path: target/nextest/ci/junit.xml
+          path: |
+            target/nextest/ci/junit.xml
+            ${{ runner.temp }}/wire-junit.xml
+            ${{ runner.temp }}/unit-junit.xml
           retention-days: 7
           if-no-files-found: warn
