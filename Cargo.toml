@@ -404,7 +404,7 @@ winapi-util = "0.1.11"
 windows = { version = "0.101.0" }
 windows-sys = "0.101.0"
 xxhash-rust = { version = "0.8.21" }
-zip = { version = "9.9.0", default-features = false, features = ["bzip2", "deflate-flate2-zlib-rs", "deflate64", "lzma", "ppmd", "xz", "zstd"] }
+zip = { version = "9.9.0", default-features = false, features = ["bzip2", "deflate-flate2-zlib-rs", "deflate64", "lzma", "ppmd", "time", "xz", "zstd"] }
 zstd = "0.14.5"
 
 # Observability and Metrics

@@ -14987,6 +14987,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cdb87b95ec50ddfa440816d227a17b2ccbdda963a316a727fda0fc4334f7d134"
 dependencies = [
  "deranged",
+ "js-sys",
  "libc",
  "num-conv",
  "num_threads",
@@ -16838,6 +16839,7 @@ dependencies = [
  "memchr",
  "nix 0.32.0",
  "ppmd-rust",
+ "time",
  "typed-path",
  "windows-sys 0.60.2",
  "zeroize",
