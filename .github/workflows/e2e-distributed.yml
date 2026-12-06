@@ -6,8 +6,8 @@ permissions:
   actions: read
 jobs:
   upgrade-artifact:
-    if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-110-105-ordered-upgrade'
-    name: Ordered 1.0.5 upgrades to the current release test build
+    if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-110-106-107-upgrade'
+    name: 1.0.6 and 1.0.7 upgrades to the current release test build
     runs-on: ubuntu-latest
     timeout-minutes: 150
     env:
@@ -52,7 +52,8 @@ jobs:
           archive_sha = '876688bc7eee9b05e486803671cc471f2c6d413e53d7862893f9d25adb8784a4'
           binary_sha = '31fe379bfdaec54ecefe7b67743a393c099099cf15e879c7f4b1df96c73f8aa2'
           previous = {
-              '1.0.5': '5addae2f74756bf80104d0975e6347cda843bc2daffdfcd1f0cb80118b95cbd0',
+              '1.0.6': '4f0bf3fecbe861467427ff506aee22c302cfd5ac8b7dcbde71714f8e5e680dea',
+              '1.0.7': '4cd2ee55b75f7cb7c935eeb20f8c22f17e1453009cf1af1ff8b42f7986cba201',
           }
           c.require(subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip() == harness,
                     'upgrade harness source changed')
@@ -101,7 +102,7 @@ jobs:
                   reported = subprocess.check_output([str(old), '--version'], text=True, timeout=30).splitlines()
                   c.require(any(line.startswith(f'rustfs {version}') for line in reported), 'unexpected previous server version')
                   env['RUSTFS_UPGRADE_SOURCE_BINARY'] = str(old)
-                  trials = ('direct-upgrade', 'mixed-version-upgrade', 'mixed-version-upgrade', 'mixed-version-upgrade')
+                  trials = tuple(verify.UPGRADES)
                   for trial, case in enumerate(trials, start=1):
                       test = verify.UPGRADES[case]
                       log = directory / f'{trial}-{case}.log'
@@ -140,7 +141,7 @@ jobs:
                                   results[-1]['multipart_writer_node'] = value['writer_node']
                       out.write_text(json.dumps(results, indent=2) + '\n')
                       print(f'{version} {trial} {case} {status}', flush=True)
-          c.require(len(results) == len(trials) and all(row['passed'] for row in results),
+          c.require(len(results) == len(previous) * len(verify.UPGRADES) and all(row['passed'] for row in results),
                     'one or more upgrade fixtures did not pass')
           PY
       - name: Retain upgrade summary
