@@ -960,7 +960,27 @@ async fn wait_for_replication_status_and_single_version(
     // would show up here as a second stored version.
     for _ in 0..12 {
         let versions = target.stored_versions(target_bucket, key);
-        assert_eq!(versions.len(), 1, "{key}: target minted another version on re-drive: {versions:?}");
+        if versions.len() != 1 {
+            let requests = target.requests();
+            let events: Vec<_> = requests
+                .iter()
+                .filter(|record| {
+                    record.bucket == target_bucket
+                        && (record.key.as_deref() == Some(key) || record.prefix.as_deref() == Some(key))
+                })
+                .map(|record| {
+                    (
+                        record.operation,
+                        record.version_id.as_deref().or(record.source_version_id.as_deref()),
+                        record
+                            .prepared_response
+                            .as_ref()
+                            .map(|response| (response.status, response.version_id.as_deref())),
+                    )
+                })
+                .collect();
+            return Err(format!("{key}: expected one live target version, got {versions:?}; request history: {events:?}").into());
+        }
         sleep(Duration::from_millis(500)).await;
     }
     Ok(())
