@@ -4029,6 +4029,39 @@ mod test {
     }
 
     #[test]
+    fn inline_replacement_load_skips_only_the_canonical_replaced_entry() {
+        let time = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("valid timestamp");
+        let mut original = FileInfo::new("bucket/object", 2, 2);
+        original.mod_time = Some(time);
+        original.data = Some(Bytes::from_static(b"old"));
+        original.set_inline_data();
+        let mut replacement = original.clone();
+        replacement.mod_time = Some(time + time::Duration::seconds(1));
+        replacement.data = Some(Bytes::from_static(b"new"));
+
+        let mut source = FileMeta::new();
+        source.add_version(original).expect("seed inline object");
+        for preserve_other_key in [false, true] {
+            let mut source = source.clone();
+            if preserve_other_key {
+                source
+                    .data
+                    .replace("other-version", b"keep".to_vec())
+                    .expect("seed other inline key");
+            }
+            let raw = source.marshal_msg().expect("encode old inline object");
+            let mut old = FileMeta::load(&raw).expect("load owned inline data");
+            let mut next = FileMeta::load_for_inline_replacement(&raw, &replacement).expect("load replacement predecessor");
+            assert_eq!(next.data.as_slice().is_empty(), !preserve_other_key);
+
+            old.add_version(replacement.clone()).expect("replace from owned data");
+            next.add_version(replacement.clone())
+                .expect("replace from borrowed predecessor");
+            assert_eq!(next, old);
+        }
+    }
+
+    #[test]
     fn inline_version_key_preserves_null_and_canonical_uuid_spelling() {
         let id = Uuid::from_u128(0xAABBCCDD_EEFF_1020_3040_5060AABBCCDD);
         let mut key_buffer = [0; uuid::fmt::Hyphenated::LENGTH];

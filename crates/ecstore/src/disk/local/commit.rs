@@ -2423,7 +2423,7 @@ impl LocalDisk {
                 let mut dst_meta_unparsable = false;
                 if let Some(ref buf) = has_dst_buf {
                     if FileMeta::is_xl2_v1_format(buf)
-                        && let Ok(nmeta) = FileMeta::load(buf)
+                        && let Ok(nmeta) = FileMeta::load_for_inline_replacement(buf, &fi)
                     {
                         xlmeta = nmeta
                     } else {
