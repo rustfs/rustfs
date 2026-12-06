@@ -7175,6 +7175,14 @@ async fn inline_frame_decoder_handles_legacy_padding_hashes_and_unhashed_parts()
             let refs = [&files[0], &files[1]];
             let body = try_decode_inline_data_shards("golden", &info, &refs, false).expect("decode every golden frame");
             assert_eq!(body.as_ref(), payload);
+            if payload.len() == 1 {
+                let raw = files[0].data.as_ref().expect("first data shard");
+                assert_eq!(
+                    body.as_ptr(),
+                    raw[algorithm.size()..].as_ptr(),
+                    "one-frame reads share the verified payload"
+                );
+            }
             if algorithm.size() > 0 {
                 for file in &files {
                     verify_inline_part_bitrot(file).expect("deep verification covers both padded frames");
@@ -7215,6 +7223,29 @@ async fn inline_frame_decoder_handles_legacy_padding_hashes_and_unhashed_parts()
             }
         }
     }
+}
+
+#[test]
+fn inline_frame_decoder_shares_single_shard_payload_after_metadata_drop() {
+    let payload = vec![0x5a; 32 * 1024];
+    let mut info = FileInfo::new("bucket/single-data-shard", 1, 1);
+    info.size = i64::try_from(payload.len()).expect("test size fits i64");
+    info.erasure.block_size = payload.len();
+    info.add_object_part(1, "etag".to_owned(), payload.len(), None, info.size, None, None);
+    info.erasure.checksums = vec![rustfs_filemeta::ChecksumInfo {
+        part_number: 1,
+        algorithm: HashAlgorithm::HighwayHash256S,
+        ..Default::default()
+    }];
+    let checksum = part_checksum_algorithm(&info, 1);
+    let mut encoded = checksum.hash_encode(&payload).as_ref().to_vec();
+    encoded.extend_from_slice(&payload);
+    info.data = Some(Bytes::from(encoded));
+    let raw = info.data.as_ref().expect("encoded inline shard");
+    let body = try_decode_inline_data_shards("single-data-shard", &info, &[&info], false).expect("verified inline shard");
+    assert_eq!(body.as_ptr(), raw[checksum.size()..].as_ptr());
+    drop(info);
+    assert_eq!(body.as_ref(), payload);
 }
 
 #[tokio::test]
