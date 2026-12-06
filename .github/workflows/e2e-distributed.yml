@@ -20,12 +20,12 @@ jobs:
       - name: Checkout exact diagnostic source
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
-          ref: 45b18e19b6a7965aecafc601f3dc9072b0bcc9ba
+          ref: 543340adbaf5ac0e6444277fcd57d3e7ad5b3248
           persist-credentials: false
       - name: Verify source SHA
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 45b18e19b6a7965aecafc601f3dc9072b0bcc9ba
+          test "$(git rev-parse HEAD)" = 543340adbaf5ac0e6444277fcd57d3e7ad5b3248
       - name: Setup Rust environment
         uses: ./.github/actions/setup
         with:
