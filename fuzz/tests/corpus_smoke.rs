@@ -42,6 +42,11 @@ fn smoke_fuzz_compression_stream() {
 }
 
 #[test]
+fn smoke_fuzz_bucket_config_clear() {
+    replay_checked_in_corpus("local_metadata", rustfs_fuzz::fuzz_bucket_config_clear);
+}
+
+#[test]
 fn smoke_fuzz_erasure_range_decode() {
     replay_checked_in_corpus("fuzz_erasure_range_decode", rustfs_fuzz::fuzz_erasure_range_decode);
 }

@@ -44,7 +44,7 @@ Crash reproducers are written under `fuzz/artifacts/<target>/`.
 - `heal_admission`
   - Exercises the production best-effort repair queue with saturation, abandoned receipts, FIFO dequeue, and receiptless cleanup submissions.
 - `local_metadata`
-  - Exercises `rustfs-filemeta` metadata decoding and `rustfs-utils` block decompression.
+  - Exercises `rustfs-filemeta` decoding, `rustfs-utils` block decompression, and bucket configuration clears across a metadata round trip. Clearing one field must preserve the other field and the bucket incarnation.
 - `policy_ingress`
   - Exercises RustFS-owned bucket policy and policy-doc JSON ingress behavior, including strict-vs-tolerant unknown-field expectations.
 - `sigv4_request`
@@ -60,7 +60,7 @@ Crash reproducers are written under `fuzz/artifacts/<target>/`.
 - `fuzz_kms_envelope`
   - Exercises KMS `DataKeyEnvelope` AAD and bindings, SSE metadata case conflicts, and `rio` `EncryptReader`/`DecryptReader` v1/v2/multipart `0x03` AEAD round-trip and tamper detection.
 - `fuzz_s3_sigv4_and_xml`
-  - Exercises SigV4 sign/presign and key-domain separation, S3 XML DOCTYPE/XXE/depth bounds, and lifecycle negative retention.
+  - Exercises SigV4 sign/presign and key-domain separation, S3 XML DOCTYPE/XXE/depth bounds, lifecycle negative retention, and SHA256/CRC32 UploadPart reader acceptance and rejection.
 - `fuzz_s3_select_sql`
   - Exercises `DefaultParser` versus `ExtParser`, the 256 KiB / 1024-column DoS guards, CSV normalization, and DataFusion execution.
 - `fuzz_compression_stream`
