@@ -6598,14 +6598,21 @@ impl SetDisks {
     ) -> Option<OldCurrentSize> {
         let mut observations = old_current_sizes.iter().flatten().copied();
         let first = observations.next()?;
-        if let Some(count) = observations
-            .clone()
-            .try_fold(1, |count, observation| (observation == first).then_some(count + 1))
-        {
-            return (count >= write_quorum).then_some(first);
-        }
+        // A strict majority of all slots cannot be tied by any remaining vote.
+        let decisive = write_quorum.max(old_current_sizes.len() / 2 + 1);
+        let mut first_count = 1;
+        let dissent = loop {
+            if first_count >= decisive {
+                return Some(first);
+            }
+            match observations.next() {
+                Some(observation) if observation == first => first_count += 1,
+                Some(observation) => break observation,
+                None => return (first_count >= write_quorum).then_some(first),
+            }
+        };
 
-        let mut counts = HashMap::from([(first, 1)]);
+        let mut counts = HashMap::from([(first, first_count), (dissent, 1)]);
         for observation in observations {
             *counts.entry(observation).or_insert(0) += 1;
         }
