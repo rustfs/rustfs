@@ -662,12 +662,12 @@ impl SetDisks {
     }
 
     #[tracing::instrument(level = "debug", skip(disks, parts_metadata))]
-    pub(super) fn list_online_disks(
+    pub(super) fn list_online_disks<'a>(
         disks: &[Option<DiskStore>],
-        parts_metadata: &[FileInfo],
+        parts_metadata: &'a [FileInfo],
         errs: &[Option<DiskError>],
         quorum: usize,
-    ) -> (Vec<Option<DiskStore>>, Option<OffsetDateTime>, Option<String>) {
+    ) -> (Vec<Option<DiskStore>>, Option<OffsetDateTime>, Option<&'a str>) {
         let mod_times = Self::list_object_modtimes(parts_metadata, errs);
 
         let mod_time = Self::common_time(&mod_times, quorum);
@@ -686,7 +686,7 @@ impl SetDisks {
                     }
                 }
 
-                return (new_disk, None, Some(etag.to_owned()));
+                return (new_disk, None, Some(etag));
             }
         }
 
@@ -850,7 +850,7 @@ impl SetDisks {
         read_quorum: usize,
     ) -> disk::error::Result<(Vec<Option<DiskStore>>, FileInfo)> {
         let (online_disks, mod_time, etag) = Self::list_online_disks(disks, parts_metadata, errs, read_quorum);
-        let (fi, copies) = Self::find_file_info_in_quorum_counted(parts_metadata, &mod_time, &etag, read_quorum)?;
+        let (fi, copies) = Self::find_file_info_in_quorum_counted(parts_metadata, &mod_time, etag, read_quorum)?;
         if !fi.deleted && !fi.is_remote() && fi.size > 0 && copies < fi.erasure.data_blocks {
             // The shortcut counts byte-identical copies only. Check whether
             // the content identity has enough copies to decode.
@@ -871,10 +871,10 @@ impl SetDisks {
     pub(super) fn pick_valid_fileinfo(
         metas: &[FileInfo],
         mod_time: Option<OffsetDateTime>,
-        etag: Option<String>,
+        etag: Option<&str>,
         quorum: usize,
     ) -> disk::error::Result<FileInfo> {
-        Self::find_file_info_in_quorum(metas, &mod_time, &etag, quorum)
+        Self::find_file_info_in_quorum(metas, &mod_time, etag, quorum)
     }
 
     pub(super) fn is_null_version_request(version_id: &str) -> bool {
@@ -1547,7 +1547,7 @@ impl SetDisks {
     pub(super) fn find_file_info_in_quorum(
         metas: &[FileInfo],
         mod_time: &Option<OffsetDateTime>,
-        etag: &Option<String>,
+        etag: Option<&str>,
         quorum: usize,
     ) -> disk::error::Result<FileInfo> {
         Self::find_file_info_in_quorum_counted(metas, mod_time, etag, quorum).map(|(fi, _)| fi)
@@ -1564,7 +1564,7 @@ impl SetDisks {
     fn find_file_info_in_quorum_counted(
         metas: &[FileInfo],
         mod_time: &Option<OffsetDateTime>,
-        etag: &Option<String>,
+        etag: Option<&str>,
         quorum: usize,
     ) -> disk::error::Result<(FileInfo, usize)> {
         if quorum < 1 {
@@ -1573,10 +1573,7 @@ impl SetDisks {
         }
 
         let matches_etag = |meta: &FileInfo| {
-            mod_time.is_none()
-                && etag
-                    .as_ref()
-                    .is_some_and(|expected| meta.metadata.get("etag") == Some(expected))
+            mod_time.is_none() && etag.is_some_and(|expected| meta.metadata.get("etag").map(String::as_str) == Some(expected))
         };
         let matches_time_or_etag = |meta: &FileInfo| mod_time == &meta.mod_time || matches_etag(meta);
 
@@ -1995,7 +1992,7 @@ mod tests {
     }
 
     fn expect_metadata_quorum_error(metas: Vec<FileInfo>, mod_time: OffsetDateTime, message: &str) {
-        let err = SetDisks::find_file_info_in_quorum(&metas, &Some(mod_time), &None, 3).expect_err(message);
+        let err = SetDisks::find_file_info_in_quorum(&metas, &Some(mod_time), None, 3).expect_err(message);
         assert_eq!(err, DiskError::ErasureReadQuorum);
     }
 
@@ -2006,7 +2003,7 @@ mod tests {
         let mut stale = good.clone();
         stale.mod_time = Some(time - time::Duration::seconds(1));
         let metas = [FileInfo::default(), stale, good.clone(), good.clone()];
-        let (winner, count) = SetDisks::find_file_info_in_quorum_counted(&metas, &Some(time), &None, 2)
+        let (winner, count) = SetDisks::find_file_info_in_quorum_counted(&metas, &Some(time), None, 2)
             .expect("only the matching copies should vote");
         assert_eq!(winner.mod_time, good.mod_time);
         assert_eq!(count, 2);
@@ -2080,7 +2077,7 @@ mod tests {
         other.num_versions = 2;
         other.successor_mod_time = Some(time + time::Duration::seconds(1));
 
-        let selected = SetDisks::find_file_info_in_quorum(&[first, other.clone(), other], &Some(time), &None, 2)
+        let selected = SetDisks::find_file_info_in_quorum(&[first, other.clone(), other], &Some(time), None, 2)
             .expect("version-stack shape with quorum");
         assert_eq!(selected.num_versions, 2);
         assert_eq!(selected.successor_mod_time, Some(time + time::Duration::seconds(1)));
@@ -2098,7 +2095,7 @@ mod tests {
             let metas: Vec<_> = (0..disks)
                 .map(|slot| if slot % 2 == 0 { first.clone() } else { second.clone() })
                 .collect();
-            let selected = SetDisks::find_file_info_in_quorum(&metas, &Some(mod_time), &None, disks / 2)
+            let selected = SetDisks::find_file_info_in_quorum(&metas, &Some(mod_time), None, disks / 2)
                 .expect("each identity has read quorum");
             assert_eq!(selected.get_etag().as_deref(), Some("first"));
         }
@@ -2128,7 +2125,7 @@ mod tests {
 
         let (_online, mod_time, etag) = SetDisks::list_online_disks(&disks, &parts_metadata, &errs, 2);
         assert!(mod_time.is_none());
-        assert_eq!(etag.as_deref(), Some("object-etag"));
+        assert_eq!(etag, Some("object-etag"));
 
         let zero_parity = SetDisks::object_quorum_from_meta(&parts_metadata, &errs, 0)
             .expect("zero default parity should require all metadata shards");
@@ -2238,10 +2235,10 @@ mod tests {
         );
 
         same_layout[2] = different_layout;
-        let selected = SetDisks::find_file_info_in_quorum(&same_layout, &Some(mod_time), &None, 2)
+        let selected = SetDisks::find_file_info_in_quorum(&same_layout, &Some(mod_time), None, 2)
             .expect("the two matching geometries should form a quorum");
         assert_eq!(selected.erasure.block_size, 64 * 1024);
-        let err = SetDisks::find_file_info_in_quorum(&same_layout, &Some(mod_time), &None, 3)
+        let err = SetDisks::find_file_info_in_quorum(&same_layout, &Some(mod_time), None, 3)
             .expect_err("mixed block sizes must never be combined into a quorum");
         assert_eq!(err, DiskError::ErasureReadQuorum);
     }
@@ -2277,7 +2274,7 @@ mod tests {
                 .expect("five honest EC:1 payload copies should determine object quorum"),
             (5, 5)
         );
-        let selected = SetDisks::find_file_info_in_quorum(&parts_metadata, &Some(mod_time), &None, 5)
+        let selected = SetDisks::find_file_info_in_quorum(&parts_metadata, &Some(mod_time), None, 5)
             .expect("the five matching EC:1 payload copies should determine metadata identity");
         assert_eq!(selected.erasure.data_blocks, 5);
         assert_eq!(selected.erasure.parity_blocks, 1);
@@ -2285,7 +2282,7 @@ mod tests {
 
     #[test]
     fn quorum_helpers_reject_zero_quorum_and_shuffle_check_parts_by_distribution() {
-        let err = SetDisks::find_file_info_in_quorum(&[], &None, &None, 0).expect_err("zero quorum cannot select metadata");
+        let err = SetDisks::find_file_info_in_quorum(&[], &None, None, 0).expect_err("zero quorum cannot select metadata");
         assert_eq!(err, DiskError::ErasureReadQuorum);
 
         assert_eq!(SetDisks::shuffle_check_parts(&[2, 1, 0], &[]), vec![2, 1, 0]);

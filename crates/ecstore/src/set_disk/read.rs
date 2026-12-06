@@ -8119,7 +8119,7 @@ mod tests {
         let read_quorum = usize::try_from(read_quorum).expect("read quorum should be non-negative");
         let (_, latest) = SetDisks::select_valid_fileinfo(&vec![None; parts_metadata.len()], &parts_metadata, &errs, read_quorum)
             .expect("partial early-stop metadata should select the candidate");
-        let selected = SetDisks::pick_valid_fileinfo(&parts_metadata, None, Some("etag-1".to_string()), read_quorum)
+        let selected = SetDisks::pick_valid_fileinfo(&parts_metadata, None, Some("etag-1"), read_quorum)
             .expect("partial early-stop metadata should preserve selected FileInfo");
 
         assert_eq!(read_quorum, 2);

@@ -3962,7 +3962,7 @@ fn test_find_file_info_in_quorum_uses_part_identity() {
         quorum_test_fileinfo(mod_time, data_dir, "part-etag-b", 4),
     ];
 
-    let fi = SetDisks::find_file_info_in_quorum(&metas, &Some(mod_time), &None, 3)
+    let fi = SetDisks::find_file_info_in_quorum(&metas, &Some(mod_time), None, 3)
         .expect("three matching part identities should reach quorum");
 
     assert_eq!(fi.parts[0].etag, "part-etag-a");
@@ -3979,7 +3979,7 @@ fn test_find_file_info_in_quorum_rejects_split_part_identity() {
         quorum_test_fileinfo(mod_time, data_dir, "part-etag-b", 4),
     ];
 
-    let err = SetDisks::find_file_info_in_quorum(&metas, &Some(mod_time), &None, 3)
+    let err = SetDisks::find_file_info_in_quorum(&metas, &Some(mod_time), None, 3)
         .expect_err("split part identities must not reach write quorum");
 
     assert_eq!(err, DiskError::ErasureReadQuorum);
@@ -4006,7 +4006,7 @@ fn test_latest_fileinfo_selection_breaks_same_time_tie_in_disk_order() {
             let (_, selected) = SetDisks::select_valid_fileinfo(&vec![None; metas.len()], &metas, &errs, 2)
                 .expect("a same-time half split serves the side on the lowest-index disk");
             let healed =
-                SetDisks::find_file_info_in_quorum(&metas, &Some(mod_time), &None, 2).expect("heal resolves the same split");
+                SetDisks::find_file_info_in_quorum(&metas, &Some(mod_time), None, 2).expect("heal resolves the same split");
 
             assert_eq!(selected.metadata.get("x-amz-tagging").map(String::as_str), Some(expected));
             assert_eq!(healed.metadata.get("x-amz-tagging").map(String::as_str), Some(expected));
@@ -4386,7 +4386,7 @@ fn test_latest_fileinfo_selection_uses_successor_mod_time_quorum_for_latest_flag
 
     let metas = vec![stale_stack_meta, latest_meta_a, latest_meta_b];
 
-    let selected = SetDisks::find_file_info_in_quorum(&metas, &Some(mod_time), &None, 2)
+    let selected = SetDisks::find_file_info_in_quorum(&metas, &Some(mod_time), None, 2)
         .expect("latest flag should be derived from successor mod time quorum");
 
     assert!(selected.is_latest);
