@@ -755,12 +755,12 @@ impl FileMeta {
 
         rmp::encode::write_sint(&mut wr, self.versions.len() as i64)?;
 
-        let mut hbuf = [0u8; 48];
         for ver in self.versions.iter() {
-            let mut hcur = Cursor::new(&mut hbuf[..]);
-            ver.header.encode_to(&mut hcur)?;
-            let hlen = hcur.position() as usize;
-            rmp::encode::write_bin(&mut wr, &hbuf[..hlen])?;
+            // A shallow header fits in Bin8. Backfill its length after encoding.
+            rmp::encode::write_bin_len(&mut wr, 0)?;
+            let header_start = wr.len();
+            ver.header.encode_to(&mut wr)?;
+            wr[header_start - 1] = u8::try_from(wr.len() - header_start).map_err(Error::other)?;
 
             rmp::encode::write_bin(&mut wr, &ver.meta)?;
         }
