@@ -34,6 +34,9 @@ ring = 2
 [lints]
 workspace = true
 
+[features]
+fips = ["rustfs-gateway/fips"]
+
 [dependencies]
 http = { workspace = true }
 rustfs-gateway = { workspace = true }
