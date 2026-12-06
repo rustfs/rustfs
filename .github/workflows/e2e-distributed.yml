@@ -22,6 +22,10 @@ jobs:
     name: Repeat release heal enumeration and metadata quorum tests
     runs-on: ubuntu-latest
     timeout-minutes: 75
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
     steps:
       - name: Checkout release source
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
@@ -40,27 +44,31 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = aecf51b9e59cfc79e02f6e57e0f7be367bc87cea
-          filter='test(=serial_tests::test_enumeration_includes_all_versions_and_delete_marker_real_fixture) | test(=set_disk::core::io_primitives::tests::metadata_slowtail_fault_delays_early_stop_metadata_task)'
           evidence="$RUNNER_TEMP/release-heal-and-slowtail"
           mkdir -p "$evidence"
           failed=0
-          for attempt in 1 2 3 4 5; do
-            rm -f target/nextest/ci/junit.xml
-            if ! cargo nextest run -p rustfs-ecstore -p rustfs-heal --profile ci --retries 0 --no-tests=fail -E "$filter"; then
-              failed=1
+          for variant in slowtail heal; do
+            if [[ "$variant" == slowtail ]]; then
+              targets=(-p rustfs-ecstore --lib)
+              fixture=set_disk::core::io_primitives::tests::metadata_slowtail_fault_delays_early_stop_metadata_task
+            else
+              targets=(-p rustfs-heal --test heal_b5_versioned_regression_test)
+              fixture=serial_tests::test_enumeration_includes_all_versions_and_delete_marker_real_fixture
             fi
-            cp target/nextest/ci/junit.xml "$evidence/attempt-$attempt.xml"
-            python3 - "$evidence/attempt-$attempt.xml" <<'PY_CHECK'
+            for attempt in 1 2 3 4 5; do
+              rm -f target/nextest/ci/junit.xml
+              if ! cargo nextest run --locked "${targets[@]}" --profile ci --retries 0 --no-tests=fail -E "test(=$fixture)"; then
+                failed=1
+              fi
+              result="$evidence/$variant-$attempt.xml"
+              cp target/nextest/ci/junit.xml "$result"
+              python3 - "$result" "$fixture" <<'PY_CHECK'
           import sys
           import xml.etree.ElementTree as ET
           cases = list(ET.parse(sys.argv[1]).iter('testcase'))
-          expected = {
-              'test_enumeration_includes_all_versions_and_delete_marker_real_fixture',
-              'metadata_slowtail_fault_delays_early_stop_metadata_task',
-          }
-          assert len(cases) == len(expected)
-          assert {case.get('name', '').rsplit('::', 1)[-1] for case in cases} == expected
+          assert len(cases) == 1 and cases[0].get('name') == sys.argv[2]
           PY_CHECK
+            done
           done
           exit "$failed"
       - name: Retain all individual test reports
