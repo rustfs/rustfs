@@ -4830,14 +4830,14 @@ impl SetDisks {
         write_quorum: usize,
     ) -> Result<(Vec<Option<DiskStore>>, Vec<Option<SnapshotLeaseToken>>)> {
         const QUOTA_FENCE_POST_QUORUM_GRACE: Duration = Duration::from_millis(300);
-        let fence_path = disk::quota_mutation_fence_path(bucket, object);
+        let fence_path = Arc::new(disk::quota_mutation_fence_path(bucket, object));
         let mut results: Vec<Option<(DiskStore, SnapshotLeaseToken)>> = vec![None; disks.len()];
         let mut pending: futures::stream::FuturesUnordered<_> = disks
             .iter()
             .enumerate()
             .filter_map(|(idx, disk)| {
                 let disk = disk.clone()?;
-                let fence_path = fence_path.clone();
+                let fence_path = Arc::clone(&fence_path);
                 Some(async move {
                     let lease = disk
                         .acquire_snapshot_lease(RUSTFS_META_BUCKET, &fence_path)
@@ -4872,7 +4872,7 @@ impl SetDisks {
             }
         }
         if !pending.is_empty() {
-            let cleanup_fence_path = fence_path.clone();
+            let cleanup_fence_path = Arc::clone(&fence_path);
             tokio::spawn(async move {
                 while let Some((_, lease)) = futures::StreamExt::next(&mut pending).await {
                     if let Some((disk, token)) = lease {
@@ -4915,10 +4915,10 @@ impl SetDisks {
     ) -> Result<()> {
         let fence_path = disk::quota_mutation_fence_path(bucket, object);
         let results = join_all(disks.iter().zip(tokens).filter_map(|(disk, token)| {
-            let disk = disk.as_ref()?.clone();
+            let disk = disk.as_ref()?;
             let token = (*token)?;
-            let fence_path = fence_path.clone();
-            Some(async move { disk.release_snapshot_lease(RUSTFS_META_BUCKET, &fence_path, token).await })
+            let fence_path = fence_path.as_str();
+            Some(async move { disk.release_snapshot_lease(RUSTFS_META_BUCKET, fence_path, token).await })
         }))
         .await;
         if results.iter().filter(|result| result.is_ok()).count() < write_quorum {
