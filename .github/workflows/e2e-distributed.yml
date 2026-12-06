@@ -6,7 +6,7 @@ permissions:
 jobs:
   retired-marker:
     if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-9991-retired-marker'
-    name: Retired marker recovery on the exact optimization source
+    name: Retired marker recovery on the optimization merge base
     # Match the Linux ARC checkout and disk capacity used by the workspace archive builder.
     runs-on: sm-standard-4
     timeout-minutes: 60
@@ -18,10 +18,10 @@ jobs:
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
-          ref: db6b5e84f71772d0fd49ef171bc834fac7595d2b
+          ref: 8ec888ab0729fc8a37153b6dc8e8160044d96b6c
           persist-credentials: false
-      - name: Verify exact optimization source
-        run: test "$(git rev-parse HEAD)" = db6b5e84f71772d0fd49ef171bc834fac7595d2b
+      - name: Verify exact merge-base source
+        run: test "$(git rev-parse HEAD)" = 8ec888ab0729fc8a37153b6dc8e8160044d96b6c
       - uses: ./.github/actions/setup
         with:
           rust-version: stable
