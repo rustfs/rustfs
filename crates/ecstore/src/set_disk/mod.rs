@@ -7131,6 +7131,13 @@ fn try_decode_inline_data_shards(
         }
         disk_call_counters::record(_object, disk_call_counters::KIND_BODY_DECODE, 0);
     }
+    // A complete object in the first frame can share its verified payload.
+    if frame_size == shard_size && object_size <= fi.erasure.block_size && object_size <= part_size && part_size <= shard_size {
+        let raw = data_files.first()?.data.as_ref()?;
+        let verified = coding::verified_bitrot_frame(&checksum_algo, skip_verify_bitrot, raw).ok()?;
+        return Some(raw.slice_ref(verified.get(..object_size)?));
+    }
+
     let mut body = Vec::with_capacity(object_size);
     if frame_size == shard_size {
         for (frame, offset) in (0..object_size).step_by(fi.erasure.block_size).enumerate() {

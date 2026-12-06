@@ -3792,6 +3792,12 @@ fn test_common_parity() {
     // Test with -1 values (ignored)
     let parities_with_invalid = vec![-1, 2, 2, -1];
     assert_eq!(SetDisks::common_parity(&parities_with_invalid, 1), 2);
+
+    assert_eq!(SetDisks::common_parity(&[4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 2, 2, 2, 2], 4), 4);
+    assert_eq!(SetDisks::common_parity(&[1, 1, 1, 1, 1, 6, 6, 6], 2), 6);
+    assert_eq!(SetDisks::common_parity(&[2, 4, 2, 4, 2, 4, 2, 4], 2), 4);
+    assert_eq!(SetDisks::common_parity(&[2, 6, 2, 6, 2, 6, -1, -1], 2), 6);
+    assert!([4, 5].contains(&SetDisks::common_parity(&[4, 5, 4, 5, 4, 5, 4, 5], 2)));
 }
 
 #[test]
@@ -3956,7 +3962,7 @@ fn test_find_file_info_in_quorum_uses_part_identity() {
         quorum_test_fileinfo(mod_time, data_dir, "part-etag-b", 4),
     ];
 
-    let fi = SetDisks::find_file_info_in_quorum(&metas, &Some(mod_time), &None, 3)
+    let fi = SetDisks::find_file_info_in_quorum(&metas, &Some(mod_time), None, 3)
         .expect("three matching part identities should reach quorum");
 
     assert_eq!(fi.parts[0].etag, "part-etag-a");
@@ -3973,7 +3979,7 @@ fn test_find_file_info_in_quorum_rejects_split_part_identity() {
         quorum_test_fileinfo(mod_time, data_dir, "part-etag-b", 4),
     ];
 
-    let err = SetDisks::find_file_info_in_quorum(&metas, &Some(mod_time), &None, 3)
+    let err = SetDisks::find_file_info_in_quorum(&metas, &Some(mod_time), None, 3)
         .expect_err("split part identities must not reach write quorum");
 
     assert_eq!(err, DiskError::ErasureReadQuorum);
@@ -4000,7 +4006,7 @@ fn test_latest_fileinfo_selection_breaks_same_time_tie_in_disk_order() {
             let (_, selected) = SetDisks::select_valid_fileinfo(&vec![None; metas.len()], &metas, &errs, 2)
                 .expect("a same-time half split serves the side on the lowest-index disk");
             let healed =
-                SetDisks::find_file_info_in_quorum(&metas, &Some(mod_time), &None, 2).expect("heal resolves the same split");
+                SetDisks::find_file_info_in_quorum(&metas, &Some(mod_time), None, 2).expect("heal resolves the same split");
 
             assert_eq!(selected.metadata.get("x-amz-tagging").map(String::as_str), Some(expected));
             assert_eq!(healed.metadata.get("x-amz-tagging").map(String::as_str), Some(expected));
@@ -4380,7 +4386,7 @@ fn test_latest_fileinfo_selection_uses_successor_mod_time_quorum_for_latest_flag
 
     let metas = vec![stale_stack_meta, latest_meta_a, latest_meta_b];
 
-    let selected = SetDisks::find_file_info_in_quorum(&metas, &Some(mod_time), &None, 2)
+    let selected = SetDisks::find_file_info_in_quorum(&metas, &Some(mod_time), None, 2)
         .expect("latest flag should be derived from successor mod time quorum");
 
     assert!(selected.is_latest);
@@ -7169,6 +7175,14 @@ async fn inline_frame_decoder_handles_legacy_padding_hashes_and_unhashed_parts()
             let refs = [&files[0], &files[1]];
             let body = try_decode_inline_data_shards("golden", &info, &refs, false).expect("decode every golden frame");
             assert_eq!(body.as_ref(), payload);
+            if payload.len() == 1 {
+                let raw = files[0].data.as_ref().expect("first data shard");
+                assert_eq!(
+                    body.as_ptr(),
+                    raw[algorithm.size()..].as_ptr(),
+                    "one-frame reads share the verified payload"
+                );
+            }
             if algorithm.size() > 0 {
                 for file in &files {
                     verify_inline_part_bitrot(file).expect("deep verification covers both padded frames");
@@ -7209,6 +7223,29 @@ async fn inline_frame_decoder_handles_legacy_padding_hashes_and_unhashed_parts()
             }
         }
     }
+}
+
+#[test]
+fn inline_frame_decoder_shares_single_shard_payload_after_metadata_drop() {
+    let payload = vec![0x5a; 32 * 1024];
+    let mut info = FileInfo::new("bucket/single-data-shard", 1, 1);
+    info.size = i64::try_from(payload.len()).expect("test size fits i64");
+    info.erasure.block_size = payload.len();
+    info.add_object_part(1, "etag".to_owned(), payload.len(), None, info.size, None, None);
+    info.erasure.checksums = vec![rustfs_filemeta::ChecksumInfo {
+        part_number: 1,
+        algorithm: HashAlgorithm::HighwayHash256S,
+        ..Default::default()
+    }];
+    let checksum = part_checksum_algorithm(&info, 1);
+    let mut encoded = checksum.hash_encode(&payload).as_ref().to_vec();
+    encoded.extend_from_slice(&payload);
+    info.data = Some(Bytes::from(encoded));
+    let raw = info.data.as_ref().expect("encoded inline shard");
+    let body = try_decode_inline_data_shards("single-data-shard", &info, &[&info], false).expect("verified inline shard");
+    assert_eq!(body.as_ptr(), raw[checksum.size()..].as_ptr());
+    drop(info);
+    assert_eq!(body.as_ref(), payload);
 }
 
 #[tokio::test]

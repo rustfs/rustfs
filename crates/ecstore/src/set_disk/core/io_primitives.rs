@@ -12062,6 +12062,48 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn metadata_full_wait_preserves_sparse_disk_slots() {
+        let bucket = "full-wait-sparse-bucket";
+        let object = "full-wait-sparse-object";
+        let (_dirs, mut disks) = call_counter_local_disks(bucket, 4).await;
+        install_metadata_fanout_fileinfo(&disks, bucket, object, None).await;
+        disks[1] = None;
+        let reads = disk_call_counters::observe(object);
+
+        let previous_gate = rustfs_io_metrics::get_stage_metrics_enabled();
+        for timing_enabled in [false, true] {
+            rustfs_io_metrics::set_get_stage_metrics_enabled(timing_enabled);
+            let full_wait =
+                SetDisks::read_all_fileinfo_observed(&disks, bucket, bucket, object, "", false, false, false, false, 2).await;
+            let late_refresh =
+                SetDisks::read_metadata_for_late_refresh(&disks, bucket, bucket, object, "", false, false, false).await;
+            rustfs_io_metrics::set_get_stage_metrics_enabled(previous_gate);
+
+            let full_wait = full_wait.expect("full-wait metadata read");
+            let late_refresh = late_refresh.expect("late refresh metadata read");
+            assert!(late_refresh.is_complete());
+            for (files, errs, diagnostics) in [full_wait, late_refresh.into_legacy()] {
+                assert_eq!(errs, [None, Some(DiskError::DiskNotFound), None, None]);
+                assert!(files[1].name.is_empty());
+                assert!([0, 2, 3].into_iter().all(|index| files[index].name == object));
+                assert_eq!(diagnostics.total_responses(), 4);
+                assert_eq!(diagnostics.valid_responses(), 3);
+                assert_eq!(diagnostics.ignored_responses(), 1);
+                assert_eq!(diagnostics.first_response_latency(), Some(Duration::ZERO));
+                assert_eq!(!diagnostics.fanout_duration.is_zero(), timing_enabled);
+                assert_eq!(
+                    diagnostics
+                        .slowest_response_latency()
+                        .is_some_and(|elapsed| !elapsed.is_zero()),
+                    timing_enabled
+                );
+            }
+        }
+        assert_eq!(reads.total(disk_call_counters::KIND_READ_VERSION), 12);
+    }
+
     #[cfg(feature = "diagnostic-read-version-caller")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn metadata_full_wait_preserves_external_request_diagnostic_context() {
@@ -12251,7 +12293,7 @@ mod tests {
         ];
 
         let expected_items = expected_batch_read_version_items(&expected_items);
-        let mut results = map_batch_read_version_responses(&expected_items, responses).into_iter();
+        let mut results = map_batch_read_version_responses(&expected_items, responses);
         let first = results
             .next()
             .expect("slot 0 should exist")
@@ -12292,7 +12334,7 @@ mod tests {
             },
         ];
         let expected_items = expected_batch_read_version_items(&expected_items);
-        let results = map_batch_read_version_responses(
+        let mut results = map_batch_read_version_responses(
             &expected_items,
             vec![
                 BatchReadVersionResp {
@@ -12316,9 +12358,9 @@ mod tests {
             ],
         );
 
-        assert!(matches!(results.first().expect("slot 0 should exist"), Err(DiskError::FileNotFound)));
+        assert!(matches!(results.next().expect("slot 0 should exist"), Err(DiskError::FileNotFound)));
         assert!(matches!(
-            results.get(1).expect("slot 1 should exist"),
+            results.next().expect("slot 1 should exist"),
             Err(DiskError::FileVersionNotFound)
         ));
     }
@@ -12347,7 +12389,7 @@ mod tests {
                 error_code: 0,
             }],
         )
-        .pop()
+        .next()
         .expect("slot 0 should exist")
         .expect_err("identity mismatch should fail closed");
         assert!(
@@ -12384,7 +12426,7 @@ mod tests {
                 },
             ],
         )
-        .pop()
+        .next()
         .expect("slot 0 should exist")
         .expect_err("duplicate response index should fail closed");
         assert!(
@@ -12668,6 +12710,43 @@ mod tests {
         *bounded_metadata_fanout_order(bucket, object, total_disks, parity_shards)
             .get(initial_fanout)
             .expect("test geometry should leave one bounded spare disk")
+    }
+
+    #[test]
+    fn bounded_metadata_fanout_order_keeps_physical_parity_order_across_wrap() {
+        let bucket = "bounded-order-bucket";
+        for total_disks in [0, 1, 4, 16, 18] {
+            for parity in 0..=total_disks {
+                for key in 0..64 {
+                    let object = format!("object-{key}");
+                    let expected: Vec<_> = if parity == 0 || parity >= total_disks {
+                        (0..total_disks).collect()
+                    } else {
+                        let data_blocks = total_disks - parity;
+                        let distribution = FileInfo::new(&format!("{bucket}/{object}"), data_blocks, parity)
+                            .erasure
+                            .distribution;
+                        let data = (1..=data_blocks).map(|block| {
+                            distribution
+                                .iter()
+                                .position(|&value| value == block)
+                                .expect("data block has a disk")
+                        });
+                        let parity = distribution
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(disk, &block)| (block > data_blocks).then_some(disk));
+                        data.chain(parity).collect()
+                    };
+                    let order = bounded_metadata_fanout_order(bucket, &object, total_disks, parity);
+                    assert_eq!(
+                        order.as_slice(),
+                        expected.as_slice(),
+                        "{total_disks} disks, parity {parity}, key {object}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
