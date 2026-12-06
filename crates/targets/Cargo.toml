@@ -57,7 +57,7 @@ rustfs-s3-types = { workspace = true }
 rustfs-utils = { workspace = true, features = ["egress"] }
 async-trait = { workspace = true }
 futures-util = { workspace = true }
-async-nats = { workspace = true, features = ["aws-lc-rs", "jetstream", "nkeys"] }
+async-nats = { workspace = true, features = ["aws-lc-rs", "jetstream", "nkeys", "websockets"] }
 deadpool-postgres = { workspace = true }
 hyper = { workspace = true, features = ["http2", "http1", "server"] }
 hyper-rustls = { workspace = true, default-features = false, features = ["native-tokio", "tls12", "logging", "aws-lc-rs"] }
