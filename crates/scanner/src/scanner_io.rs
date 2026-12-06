@@ -2291,7 +2291,7 @@ mod peer_certification;
 mod usage_watch;
 #[cfg(test)]
 use io_cache::{ScannerSetCacheGeneration, prepare_scoped_set_scan};
-pub(crate) use io_cycle::{ScannerCycleRequest, nsscanner_with_storage_status_scoped};
+pub(crate) use io_cycle::{ScannerCycleRequest, nsscanner_checkpoint_only, nsscanner_with_storage_status_scoped};
 pub(crate) use peer_certification::ScannerRemoteDirtyUsageCertification;
 use peer_certification::{ScannerBucketCompletions, ScannerRemoteDirtyUsageWindow};
 pub use usage_watch::ScannerUsageWatchProof;

@@ -4056,6 +4056,16 @@ fn resolve_bootstrap_backup_slot(
     ))
 }
 
+fn scanner_usage_floor_read_error(path: &str, source: EcstoreError) -> ScannerError {
+    match source {
+        EcstoreError::ErasureReadQuorum | EcstoreError::InsufficientReadQuorum(..) => ScannerError::UsageFloorQuorum {
+            path: path.to_owned(),
+            source: Box::new(source),
+        },
+        _ => ScannerError::Other(format!("failed to read scanner usage epoch floor from {path}: {source}")),
+    }
+}
+
 pub(super) async fn persisted_usage_floor_for_startup(
     storeapi: Arc<impl ScannerObjectIO + ScannerConfigObjectDelete>,
     allow_missing_for_bootstrap: bool,
@@ -4169,11 +4179,7 @@ pub(super) async fn persisted_usage_floor_for_startup(
                 unrecoverable_baseline_path.get_or_insert_with(|| primary_path.to_string());
                 None
             }
-            Err(err) => {
-                return Err(ScannerError::Other(format!(
-                    "failed to read scanner usage epoch floor from {primary_path}: {err}"
-                )));
-            }
+            Err(err) => return Err(scanner_usage_floor_read_error(primary_path, err)),
         };
         let mut any_found = primary_epoch.is_some();
         match read_config_with_revision(storeapi.clone(), &backup_path).await {
@@ -4242,11 +4248,7 @@ pub(super) async fn persisted_usage_floor_for_startup(
                 }
             }
             Ok((None, _)) => {}
-            Err(err) => {
-                return Err(ScannerError::Other(format!(
-                    "failed to read scanner usage epoch floor from {backup_path}: {err}"
-                )));
-            }
+            Err(err) => return Err(scanner_usage_floor_read_error(&backup_path, err)),
         }
         if let Some(primary_read_error) = primary_read_error
             && !any_found

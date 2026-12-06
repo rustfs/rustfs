@@ -259,6 +259,7 @@ const SCANNER_RETRY_BASE_INTERVAL: Duration = Duration::from_secs(5);
 const SCANNER_RETRY_MAX_INTERVAL: Duration = Duration::from_secs(30 * 60);
 // Bound elections independently of the configured scan cadence.
 const SCANNER_LEADERSHIP_RETRY_INTERVAL: Duration = Duration::from_secs(10);
+const SCANNER_CHECKPOINT_ONLY_MAX_DURATION: Duration = Duration::from_secs(120);
 /// Probe cadence while data movement pauses the scanner. Recovery retries use
 /// the bounded backoff in `cycle_state` instead of a flat pause.
 const SCANNER_CYCLE_RECOVERY_PAUSED_INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -454,6 +455,7 @@ fn record_scanner_leader_lock_state(state: &'static str) {
 enum ScannerIterationOutcome {
     Stopped,
     LeadershipUnavailable,
+    CheckpointOnly,
 }
 
 impl ScannerIterationOutcome {
@@ -1356,7 +1358,10 @@ where
                     .unwrap_or(SCANNER_RETRY_BASE_INTERVAL)
             } else {
                 transient_backoff.record_retryable_cycle(false);
-                if matches!(run_result, Ok(ScannerIterationOutcome::LeadershipUnavailable)) {
+                if matches!(
+                    run_result,
+                    Ok(ScannerIterationOutcome::LeadershipUnavailable | ScannerIterationOutcome::CheckpointOnly)
+                ) {
                     randomized_cycle_delay_for(scanner_cycle_interval().min(SCANNER_LEADERSHIP_RETRY_INTERVAL))
                 } else {
                     randomized_cycle_delay()
@@ -3239,6 +3244,103 @@ async fn finish_scanner_pause_backlog_cycle<S>(
     notify_scanner_runtime_observed_for_test(storeapi, observation);
 }
 
+async fn claim_scanner_checkpoint_epoch(
+    ctx: &CancellationToken,
+    store: Arc<impl ScannerObjectIO + ScannerConfigObjectDelete>,
+    cycle: &mut CurrentCycle,
+    revision: &mut DataUsageCacheRevision,
+    epoch: u64,
+) -> Option<u64> {
+    // Inventory progress needs a durable owner. A missing or quarantined
+    // cycle record cannot establish that owner without the usage floor.
+    if epoch == 0 || !matches!(revision, DataUsageCacheRevision::Etag(_)) {
+        return None;
+    }
+    let epoch = epoch.checked_add(1).filter(|epoch| *epoch < u64::MAX)?;
+    let saved = persist_scanner_cycle_state_for_epoch(ctx, store, cycle, revision, epoch, None).await;
+    (saved == ScannerCycleStatePersistOutcome::Saved).then_some(epoch)
+}
+
+async fn run_scanner_checkpoint_only<S: ScannerStorage>(
+    ctx: &CancellationToken,
+    store: &Arc<S>,
+    guard: &NamespaceLockGuard,
+    cycle: &mut CurrentCycle,
+    revision: &mut DataUsageCacheRevision,
+    epoch: u64,
+    error: String,
+) -> ScannerIterationOutcome {
+    let claim_ctx = ctx.child_token();
+    let claim = claim_scanner_checkpoint_epoch(&claim_ctx, store.clone(), cycle, revision, epoch);
+    let epoch = tokio::select! {
+        biased;
+        _ = guard.lock_lost_notified() => None,
+        _ = ctx.cancelled() => None,
+        result = tokio::time::timeout(SCANNER_CYCLE_EPOCH_FENCE_TIMEOUT, claim) => result.ok().flatten(),
+    };
+    claim_ctx.cancel();
+    if let Some(epoch) = epoch {
+        let _epoch = ActiveScannerLeaderEpoch::publish(epoch);
+        let _activity = ScannerActivityGuard::new();
+        let cycle_ctx = ctx.child_token();
+        let mut config = scanner_cycle_budget_config();
+        config.max_duration = Some(config.max_duration.map_or(SCANNER_CHECKPOINT_ONLY_MAX_DURATION, |limit| {
+            limit.min(SCANNER_CHECKPOINT_ONLY_MAX_DURATION)
+        }));
+        let budget = ScannerCycleBudget::new_with_runtime_progress_tracking(&cycle_ctx, config);
+        cycle.current = cycle.next;
+        cycle.started = Timestamp::now();
+        let mut metrics = ScannerCycleMetricsGuard::new(cycle.clone(), epoch, budget.remote_scan_progress()).await;
+        record_scanner_cycle_attempt(None);
+        global_metrics().record_scanner_usage_deferred("usage_floor_read_quorum");
+        await_observed_scanner_cycle(
+            global_metrics(),
+            epoch,
+            cycle.current,
+            &cycle_ctx,
+            &budget,
+            async {
+                let mut scan_mode = HealScanMode::Normal;
+                if let Some(bitrot_cycle) = scanner_bitrot_cycle() {
+                    let read = read_background_heal_info_with_epoch(store.clone()).await;
+                    let (heal_info, _) = resolve_background_heal_info_for_cycle(&read);
+                    let policy = ScannerBitrotPolicy::new(
+                        Some(bitrot_cycle),
+                        !store.setup_is_erasure_sd().await,
+                        heal_object_select_prob() as u64,
+                    );
+                    scan_mode =
+                        get_cycle_scan_mode(cycle.current, scanner_bitrot_start_for_cycle(&heal_info, cycle.started), policy);
+                }
+                let _scan_mode = ScannerScanModeGuard::new(scan_mode);
+                match crate::scanner_io::nsscanner_checkpoint_only(
+                    store.as_ref(),
+                    cycle_ctx.clone(),
+                    budget.clone(),
+                    cycle.current,
+                    epoch,
+                    scan_mode,
+                )
+                .await
+                {
+                    Ok(result) if result.has_partial_bucket_progress() => ScannerCycleOutcome::Partial,
+                    Ok(_) => ScannerCycleOutcome::Deferred(ScannerCycleDeferReason::ActivityBaselineUnavailable),
+                    Err(_) => ScannerCycleOutcome::Failed,
+                }
+            },
+            guard.lock_lost_notified(),
+        )
+        .await;
+        mark_scan_cycle_idle(cycle, &mut metrics).await;
+    }
+    if guard.is_lock_lost() {
+        record_scanner_leader_lock_lost("Scanner leader lock lost during checkpoint-only work").await;
+    }
+    global_metrics().set_cycle(None).await;
+    finish_scanner_leader_iteration(guard.is_lock_lost(), "usage_floor_read_quorum", error).await;
+    ScannerIterationOutcome::CheckpointOnly
+}
+
 async fn run_data_scanner_with_maintenance_state<S>(
     ctx: CancellationToken,
     storeapi: Arc<S>,
@@ -3410,6 +3512,20 @@ where
             }
         };
     let mut usage_floor_result = persisted_usage_floor_for_startup(storeapi.clone(), true).await;
+    if let Err(err @ ScannerError::UsageFloorQuorum { .. }) = &usage_floor_result
+        && !rebuild_from_quarantine
+    {
+        return Ok(run_scanner_checkpoint_only(
+            &ctx,
+            &storeapi,
+            &guard,
+            &mut cycle_info,
+            &mut cycle_revision,
+            leader_epoch,
+            err.to_string(),
+        )
+        .await);
+    }
     if usage_floor_result.is_err() {
         match recover_dual_corrupt_scanner_state(storeapi.clone(), &cycle_revision, || {
             !ctx.is_cancelled() && !guard.is_lock_lost()
