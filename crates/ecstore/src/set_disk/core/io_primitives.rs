@@ -3243,7 +3243,8 @@ struct RenameDataObservations<'a> {
     errs: &'a [Option<DiskError>],
     cleanup_data_dirs: &'a [Option<Uuid>],
     old_current_sizes: &'a [Option<OldCurrentSize>],
-    old_current_source_checked: &'a [bool],
+    old_current_source_checked_count: usize,
+    old_current_source_all_successful_checked: bool,
     old_current_sources: &'a [Option<FileInfo>],
 }
 
@@ -4949,19 +4950,14 @@ impl SetDisks {
             errs,
             cleanup_data_dirs,
             old_current_sizes,
-            old_current_source_checked,
+            old_current_source_checked_count,
+            old_current_source_all_successful_checked,
             old_current_sources,
         } = observations;
         let data_dir = Self::reduce_common_data_dir(cleanup_data_dirs, write_quorum);
         let convergence = Self::classify_rename_convergence(disk_versions, errs);
         let old_current_size = Self::reduce_common_old_current_size(old_current_sizes, write_quorum);
-        let old_current_source_quorum_checked =
-            old_current_source_checked.iter().filter(|checked| **checked).count() >= write_quorum;
-        let old_current_source_all_successful_checked = errs
-            .iter()
-            .enumerate()
-            .filter(|(_, err)| err.is_none())
-            .all(|(idx, _)| old_current_source_checked.get(idx).copied().unwrap_or(false));
+        let old_current_source_quorum_checked = old_current_source_checked_count >= write_quorum;
         let old_current_source = if old_current_source_quorum_checked {
             Self::common_old_current_source_index(old_current_sources, write_quorum)
                 .and_then(|slot| old_current_sources[slot].clone())
@@ -5644,7 +5640,7 @@ impl SetDisks {
                 let mut data_dirs = vec![None; disk_count];
                 let mut cleanup_data_dirs = vec![None; disk_count];
                 let mut old_current_sizes = vec![None; disk_count];
-                let mut old_current_source_checked = vec![false; disk_count];
+                let mut old_current_source_checked_count = 0usize;
                 let mut old_current_sources = vec![None; disk_count];
                 let mut capacity_scope_generation = None;
                 let mut cleanup_at_snapshot = Vec::new();
@@ -5682,7 +5678,7 @@ impl SetDisks {
                                     cleanup_data_dirs[idx] = res.cleanup_data_dir;
                                     disk_versions[idx] = res.sign;
                                     old_current_sizes[idx] = res.old_current_size;
-                                    old_current_source_checked[idx] = res.old_current_source_checked;
+                                    old_current_source_checked_count += usize::from(res.old_current_source_checked);
                                     old_current_sources[idx] = res.old_current_source;
                                     errs[idx] = None;
                                     success_count += 1;
@@ -5710,7 +5706,7 @@ impl SetDisks {
                     // defined by unseen disk results, never scheduler tasks.
                     let pending_slots = disk_count.saturating_sub(results_seen);
                     if !Self::old_current_source_can_change(
-                        &old_current_source_checked,
+                        old_current_source_checked_count,
                         &old_current_sources,
                         pending_slots,
                         write_quorum,
@@ -5723,7 +5719,8 @@ impl SetDisks {
                                 errs: &errs,
                                 cleanup_data_dirs: &cleanup_data_dirs,
                                 old_current_sizes: &old_current_sizes,
-                                old_current_source_checked: &old_current_source_checked,
+                                old_current_source_checked_count,
+                                old_current_source_all_successful_checked: old_current_source_checked_count == success_count,
                                 old_current_sources: &old_current_sources,
                             },
                             write_quorum,
@@ -5772,7 +5769,7 @@ impl SetDisks {
                 #[cfg(test)]
                 rollback_fault_injection::after_fanout(&paths.dst_object);
                 if rustfs_io_metrics::put_stage_metrics_enabled() {
-                    let fanout_success = errs.iter().filter(|err| err.is_none()).count();
+                    let fanout_success = success_count;
                     let fanout_error = errs.len().saturating_sub(fanout_success + fanout_panic);
                     rustfs_io_metrics::record_put_rename_quorum_wait_fanout(
                         disk_count,
@@ -5884,11 +5881,7 @@ impl SetDisks {
                     }
                 }
 
-                let old_current_source_all_successful_checked = errs
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, err)| err.is_none())
-                    .all(|(idx, _)| old_current_source_checked.get(idx).copied().unwrap_or(false));
+                let old_current_source_all_successful_checked = old_current_source_checked_count == success_count;
                 let all_online_local_succeeded = coordinator_disks.iter().zip(errs.iter()).all(|(disk, err)| match disk {
                     Some(d) => d.is_local() && err.is_none(),
                     None => true,
@@ -6546,7 +6539,7 @@ impl SetDisks {
     }
 
     fn old_current_source_can_change(
-        old_current_source_checked: &[bool],
+        checked_count: usize,
         old_current_sources: &[Option<FileInfo>],
         pending_slots: usize,
         write_quorum: usize,
@@ -6555,7 +6548,6 @@ impl SetDisks {
             return false;
         }
 
-        let checked_count = old_current_source_checked.iter().filter(|checked| **checked).count();
         if checked_count < write_quorum && checked_count + pending_slots >= write_quorum {
             return true;
         }
@@ -14385,6 +14377,9 @@ mod tests {
                 .await
                 .expect("early ACK must return once the other three disks satisfy write quorum");
             assert_eq!(commit.data_dir, None);
+            assert!(commit.old_current_source_checked);
+            assert!(commit.old_current_source_all_successful_checked);
+            assert!(commit.old_current_source.is_none(), "fresh writes confirm absence of an old source");
             assert_eq!(commit.cleanup_disks.capacity(), 0, "a fresh quorum snapshot needs no cleanup table");
             assert!(commit.online_disks[0].is_none(), "the paused slot has no observed success yet");
             assert!(commit.capacity_disks()[0].is_some(), "capacity scope retains the unresolved candidate");
@@ -14418,6 +14413,7 @@ mod tests {
                 .expect("background tail task must join")
                 .expect("a committed early-ACK tail must return final convergence");
             assert!(tail_outcome.cleanup.is_empty(), "a fresh tail has no old data directory to reclaim");
+            assert!(tail_outcome.old_current_source_all_successful_checked);
             let final_convergence = tail_outcome.convergence;
             assert_eq!(
                 final_convergence,
@@ -17562,22 +17558,21 @@ mod tests {
         let source = metadata_test_fileinfo("prior");
         let mut different = source.clone();
         different.transitioned_objname = "a-different-remote-object".to_owned();
-        let checked = [true, true, true, false];
 
-        assert!(SetDisks::old_current_source_can_change(&[true, true, false, false], &[], 1, 3));
+        assert!(SetDisks::old_current_source_can_change(2, &[], 1, 3));
         assert!(SetDisks::old_current_source_can_change(
-            &checked,
+            3,
             &[Some(source.clone()), Some(source.clone()), None, None],
             1,
             3,
         ));
         assert!(!SetDisks::old_current_source_can_change(
-            &checked,
+            3,
             &[Some(source), Some(different), None, None],
             1,
             3,
         ));
-        assert!(!SetDisks::old_current_source_can_change(&[true, true, false, false], &[], 0, 3));
+        assert!(!SetDisks::old_current_source_can_change(2, &[], 0, 3));
     }
 
     // A2: not-found normalized to success (parity with MinIO commitRenameDataDir).
