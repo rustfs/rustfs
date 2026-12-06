@@ -14,7 +14,8 @@
 
 use super::{clamp_utf8, shared_runtime};
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::sync::OnceLock;
 
@@ -24,16 +25,16 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Uri};
 use quick_xml::events::Event as XmlEvent;
 use rustfs_ecstore::api::bucket as ecstore_bucket;
 use rustfs_ecstore::fuzz_exports::{
-    BitrotReader, BitrotWriter, CodecError, DocumentReading, Limits, MetaView, OperationCodec, RequestBody, TargetKind,
-    WireRequest, bitrot_verify,
+    BitrotReader, BitrotWriter, CodecError, DeleteOptions, DocumentReading, Limits, MetaView, OperationCodec, RequestBody,
+    TargetKind, WireRequest, bitrot_verify,
     cors_tagging::{parse_cors, parse_tagging},
-    dto,
+    decode_delete_options_msgpack, dto, encode_delete_options_msgpack,
     persistence::{
         PersistedLifecycleExpiration, PersistedObjectLockConfiguration, parse_bucket_encryption, parse_lifecycle_legacy_dates,
         parse_object_lock, parse_public_access_block, parse_replication, parse_versioning, serialize_lifecycle_legacy_dates,
     },
 };
-use rustfs_filemeta::{ErasureAlgo, ErasureInfo, FileInfo, FileInfoOpts, FileMeta, InlineData, get_file_info};
+use rustfs_filemeta::{ErasureAlgo, ErasureInfo, FileInfo, FileInfoOpts, FileMeta, InlineData, MetaDeleteMarker, get_file_info};
 use rustfs_kms::fuzz_exports::{
     AesCipher, AesDekCrypto, CONTEXT_BINDING_AAD_V1, ChaCha20Cipher, DataKeyEnvelope, DekCrypto, ObjectCipher, context_aad,
     desired_context_binding, envelope_wrap_aad, is_data_key_envelope,
@@ -1326,4 +1327,631 @@ pub fn fuzz_s3_sigv4_and_xml(data: &[u8]) {
         assert_ne!(k_s3, k_sts);
         assert_ne!(get_signature(k_s3, &uri_str), get_signature(k_sts, &uri_str));
     });
+}
+
+// ============================================================================
+// Target 6: `fuzz_delete_options_and_bulk_paths`
+//   - `DeleteOptions` JSON & named-map MessagePack round-trip fidelity
+//   - `object_name_disk_identity` / `fold_object_name_path_separators`
+//   - `encode_dir_object` / `decode_dir_object` / path-segment independence
+// ============================================================================
+
+#[derive(Arbitrary, Debug)]
+struct FuzzDeleteOptionsSpec {
+    recursive: bool,
+    immediate: bool,
+    undo_write: bool,
+    undo_delete: bool,
+    old_data_dir: Option<[u8; 16]>,
+    has_expected_marker: bool,
+    marker_version: Option<[u8; 16]>,
+    marker_secs_offset: i32,
+    marker_nanos: u32,
+    marker_meta_sys: Vec<(String, Vec<u8>)>,
+    incarnation: Option<[u8; 16]>,
+    recoverable_delete: bool,
+    requires_bounded_delete_recovery: bool,
+    orphan_data_dir: bool,
+    original_overwrite_mode: u8,
+    expected_overwrite: Option<([u8; 32], [u8; 32])>,
+    path_keys: Vec<String>,
+    seg_a: String,
+    seg_b: String,
+}
+
+fn assert_delete_options_wire_eq(expected: &DeleteOptions, actual: &DeleteOptions, codec: &str) {
+    assert_eq!(actual.recursive, expected.recursive, "{codec}: recursive mismatch");
+    assert_eq!(actual.immediate, expected.immediate, "{codec}: immediate mismatch");
+    assert_eq!(actual.undo_write, expected.undo_write, "{codec}: undo_write mismatch");
+    assert_eq!(actual.undo_delete, expected.undo_delete, "{codec}: undo_delete mismatch");
+    assert_eq!(actual.old_data_dir, expected.old_data_dir, "{codec}: old_data_dir mismatch");
+    assert_eq!(
+        actual.expected_delete_marker, expected.expected_delete_marker,
+        "{codec}: expected_delete_marker mismatch"
+    );
+    assert_eq!(
+        actual.delete_recovery_bucket_incarnation, expected.delete_recovery_bucket_incarnation,
+        "{codec}: delete_recovery_bucket_incarnation mismatch"
+    );
+    assert_eq!(
+        actual.recoverable_delete, expected.recoverable_delete,
+        "{codec}: recoverable_delete mismatch"
+    );
+    assert!(
+        !actual.requires_bounded_delete_recovery,
+        "{codec}: skipped field requires_bounded_delete_recovery must always decode as false"
+    );
+    assert_eq!(actual.orphan_data_dir, expected.orphan_data_dir, "{codec}: orphan_data_dir mismatch");
+    assert_eq!(
+        actual.original_overwrite, expected.original_overwrite,
+        "{codec}: original_overwrite mismatch"
+    );
+    assert_eq!(
+        actual.expected_overwrite, expected.expected_overwrite,
+        "{codec}: expected_overwrite mismatch"
+    );
+}
+
+fn check_bulk_path_invariants(raw_key: &str) {
+    use rustfs_utils::path::{
+        GLOBAL_DIR_SUFFIX, clean, decode_dir_object, encode_dir_object, encode_dir_object_ref, fold_object_name_path_separators,
+        is_dir_object, object_name_disk_identity, path_join_buf,
+    };
+
+    let key = clamp_utf8(raw_key, 256);
+
+    let encoded_ref = encode_dir_object_ref(key);
+    let encoded_owned = encode_dir_object(key);
+    assert_eq!(encoded_ref.as_ref(), encoded_owned.as_str());
+
+    if !key.ends_with('/') {
+        assert!(
+            matches!(encoded_ref, Cow::Borrowed(_)),
+            "non-directory key must borrow verbatim from encode_dir_object_ref: {key:?}"
+        );
+        assert_eq!(encoded_owned, key);
+    } else if !key.ends_with("//") && !key.contains(GLOBAL_DIR_SUFFIX) {
+        assert!(encoded_owned.ends_with(GLOBAL_DIR_SUFFIX));
+        assert!(is_dir_object(&encoded_owned));
+        assert_eq!(
+            decode_dir_object(&encoded_owned),
+            key,
+            "directory object encode/decode round-trip must be lossless: {key:?}"
+        );
+    }
+
+    // Unix mode (`backslash_is_separator = false`) must always preserve keys verbatim.
+    let unix_id = fold_object_name_path_separators(key, false);
+    assert!(
+        matches!(unix_id, Cow::Borrowed(_)) && unix_id.as_ref() == key,
+        "non-Windows disk identity must preserve backslashes, case, spaces, and UTF-8 verbatim"
+    );
+
+    // Windows mode (`backslash_is_separator = true`) must be idempotent and eliminate all `\`.
+    let win_id = fold_object_name_path_separators(key, true);
+    assert!(!win_id.contains('\\'), "Windows folded disk identity must not retain backslashes");
+    let win_id_again = fold_object_name_path_separators(win_id.as_ref(), true);
+    assert_eq!(win_id_again.as_ref(), win_id.as_ref(), "Windows folding must be idempotent");
+
+    let platform_id = object_name_disk_identity(key);
+    let expected_platform_id = fold_object_name_path_separators(key, cfg!(target_os = "windows"));
+    assert_eq!(platform_id.as_ref(), expected_platform_id.as_ref());
+
+    // Exercise path cleaning and joining without panics on adversarial `.`, `..`, `//`, `\`, UTF-8.
+    let _ = clean(key);
+    let _ = path_join_buf(&["fuzz-bucket", key]);
+    let _ = path_join_buf(&["fuzz-bucket", encoded_owned.as_str()]);
+}
+
+pub fn fuzz_delete_options_and_bulk_paths(data: &[u8]) {
+    if data.len() > 64 * 1024 {
+        return;
+    }
+
+    // 1. Untrusted JSON and MessagePack `DeleteOptions` parsing + round-trip checks
+    if let Ok(decoded) = serde_json::from_slice::<DeleteOptions>(data) {
+        let re_json = serde_json::to_vec(&decoded).expect("decoded DeleteOptions must serialize to JSON");
+        let back_json: DeleteOptions = serde_json::from_slice(&re_json).expect("JSON DeleteOptions must round-trip");
+        assert_delete_options_wire_eq(&decoded, &back_json, "raw-json");
+
+        let re_mp = encode_delete_options_msgpack(&decoded).expect("decoded DeleteOptions must serialize to MessagePack");
+        let back_mp = decode_delete_options_msgpack(&re_mp).expect("MessagePack DeleteOptions must round-trip");
+        assert_delete_options_wire_eq(&decoded, &back_mp, "raw-json->msgpack");
+    }
+
+    if let Ok(decoded) = decode_delete_options_msgpack(data) {
+        let re_mp = encode_delete_options_msgpack(&decoded).expect("decoded MessagePack DeleteOptions must re-encode");
+        let back_mp = decode_delete_options_msgpack(&re_mp).expect("re-encoded MessagePack DeleteOptions must decode");
+        assert_delete_options_wire_eq(&decoded, &back_mp, "raw-msgpack");
+
+        let re_json = serde_json::to_vec(&decoded).expect("decoded MessagePack DeleteOptions must serialize to JSON");
+        let back_json: DeleteOptions = serde_json::from_slice(&re_json).expect("JSON round-trip from MessagePack");
+        assert_delete_options_wire_eq(&decoded, &back_json, "raw-msgpack->json");
+    }
+
+    // Legacy JSON payload carrying only the original required bool fields must decode cleanly
+    // to default DeleteOptions (all newer #[serde(default)] fields default to false / None).
+    let legacy_default: DeleteOptions = serde_json::from_slice(br#"{"recursive":false,"immediate":false,"undo_write":false}"#)
+        .expect("legacy minimal DeleteOptions JSON must decode");
+    assert_delete_options_wire_eq(&DeleteOptions::default(), &legacy_default, "legacy-json-default");
+    assert!(
+        serde_json::from_slice::<DeleteOptions>(b"{}").is_err(),
+        "empty JSON object missing required legacy flags must fail decode cleanly"
+    );
+
+    // 2. Raw UTF-8 path probing
+    if let Ok(raw_text) = std::str::from_utf8(data) {
+        check_bulk_path_invariants(raw_text);
+    }
+
+    // 3. Structured `DeleteOptions` round-trip + adversarial path-segment matrix
+    let Ok(spec) = FuzzDeleteOptionsSpec::arbitrary(&mut Unstructured::new(data)) else {
+        return;
+    };
+
+    let base_time = datetime!(2026-06-01 00:00:00 UTC);
+    let expected_delete_marker = spec.has_expected_marker.then(|| {
+        let mut meta_sys = HashMap::new();
+        for (k, v) in spec.marker_meta_sys.iter().take(4) {
+            let ck = clamp_utf8(k, 24);
+            if !ck.is_empty() {
+                meta_sys.insert(ck.to_string(), v.iter().copied().take(32).collect());
+            }
+        }
+        let nanos = i64::from(spec.marker_nanos % 1_000_000_000);
+        MetaDeleteMarker {
+            version_id: spec.marker_version.map(Uuid::from_bytes),
+            mod_time: Some(
+                base_time + TimeDuration::seconds(i64::from(spec.marker_secs_offset)) + TimeDuration::nanoseconds(nanos),
+            ),
+            meta_sys,
+        }
+    });
+
+    let original_overwrite = match spec.original_overwrite_mode % 3 {
+        0 => None,
+        1 => {
+            serde_json::from_value::<DeleteOptions>(json!({
+                "recursive": false,
+                "immediate": false,
+                "undo_write": false,
+                "original_overwrite": "check_generation"
+            }))
+            .expect("check_generation original_overwrite variant must decode")
+            .original_overwrite
+        }
+        _ => {
+            serde_json::from_value::<DeleteOptions>(json!({
+                "recursive": false,
+                "immediate": false,
+                "undo_write": false,
+                "original_overwrite": "record_abort"
+            }))
+            .expect("record_abort original_overwrite variant must decode")
+            .original_overwrite
+        }
+    };
+    let expected_overwrite = spec.expected_overwrite.map(|(live, backup)| {
+        serde_json::from_value::<DeleteOptions>(json!({
+            "recursive": false,
+            "immediate": false,
+            "undo_write": false,
+            "expected_overwrite": {
+                "live": live.as_slice(),
+                "backup": backup.as_slice()
+            }
+        }))
+        .expect("expected_overwrite proof must decode")
+        .expected_overwrite
+        .expect("expected_overwrite field must be populated")
+    });
+
+    let opts = DeleteOptions {
+        recursive: spec.recursive,
+        immediate: spec.immediate,
+        undo_write: spec.undo_write,
+        undo_delete: spec.undo_delete,
+        old_data_dir: spec.old_data_dir.map(Uuid::from_bytes),
+        expected_delete_marker,
+        delete_recovery_bucket_incarnation: spec.incarnation.map(Uuid::from_bytes),
+        recoverable_delete: spec.recoverable_delete,
+        requires_bounded_delete_recovery: spec.requires_bounded_delete_recovery,
+        orphan_data_dir: spec.orphan_data_dir,
+        original_overwrite,
+        expected_overwrite,
+    };
+
+    let json_bytes = serde_json::to_vec(&opts).expect("structured DeleteOptions must serialize to JSON");
+    let json_back: DeleteOptions = serde_json::from_slice(&json_bytes).expect("structured JSON must decode");
+    assert_delete_options_wire_eq(&opts, &json_back, "structured-json");
+
+    let mp_bytes = encode_delete_options_msgpack(&opts).expect("structured DeleteOptions must serialize to MessagePack");
+    let mp_back = decode_delete_options_msgpack(&mp_bytes).expect("structured MessagePack must decode");
+    assert_delete_options_wire_eq(&opts, &mp_back, "structured-msgpack");
+
+    // Structured adversarial keys: A-Z, UTF-8, spaces, dir/, /, \, ., .., //
+    for key in spec.path_keys.iter().take(12) {
+        check_bulk_path_invariants(key);
+    }
+
+    let clean_a: String = spec
+        .seg_a
+        .chars()
+        .filter(|c| !matches!(c, '/' | '\\' | '\0'))
+        .take(24)
+        .collect();
+    let clean_b: String = spec
+        .seg_b
+        .chars()
+        .filter(|c| !matches!(c, '/' | '\\' | '\0'))
+        .take(24)
+        .collect();
+    if !clean_a.is_empty() && !clean_b.is_empty() {
+        let slash = format!("{clean_a}/{clean_b}");
+        let backslash = format!("{clean_a}\\{clean_b}");
+        let double_bs = format!("{clean_a}\\\\{clean_b}");
+        let wrapped_bs = format!("\\{clean_a}\\{clean_b}\\");
+        let dir_key = format!("{clean_a}/{clean_b}/");
+        for sample in [&slash, &backslash, &double_bs, &wrapped_bs, &dir_key] {
+            check_bulk_path_invariants(sample);
+        }
+
+        // Non-Windows keeps `/` and `\` distinct; Windows folds all backslash aliases onto `a/b`.
+        assert_ne!(
+            rustfs_utils::path::fold_object_name_path_separators(&slash, false),
+            rustfs_utils::path::fold_object_name_path_separators(&backslash, false)
+        );
+        let folded_slash = rustfs_utils::path::fold_object_name_path_separators(&slash, true);
+        assert_eq!(rustfs_utils::path::fold_object_name_path_separators(&backslash, true), folded_slash);
+        assert_eq!(rustfs_utils::path::fold_object_name_path_separators(&double_bs, true), folded_slash);
+        assert_eq!(rustfs_utils::path::fold_object_name_path_separators(&wrapped_bs, true), folded_slash);
+    }
+}
+
+// ============================================================================
+// Target 7: `fuzz_filemeta_version_and_null_marker`
+//   - `FileMeta` multi-version + `null` delete-marker ordering & `sorts_before`
+//     irreflexivity, anti-symmetry, and transitivity
+//   - Suspended null-marker replacement uniqueness
+//   - `delete_objects` duplicate/mixed `(key, None)` + `(key, v1)` + `("dir/", None/null)`
+//     marker-dedup and cache-invalidation `HashSet` invariants
+// ============================================================================
+
+#[derive(Arbitrary, Debug, Clone)]
+enum FuzzVersionKind {
+    UuidData([u8; 16]),
+    NullData,
+    UuidDeleteMarker([u8; 16]),
+    NullDeleteMarker,
+}
+
+#[derive(Arbitrary, Debug)]
+struct FuzzNullMarkerStep {
+    kind: FuzzVersionKind,
+    mod_secs_bucket: u8,
+    mod_nanos_bucket: u8,
+    data_dir: [u8; 16],
+    replace_older_null: bool,
+}
+
+#[derive(Arbitrary, Debug, Clone)]
+enum FuzzBulkRowKind {
+    Versionless,
+    ExplicitUuid([u8; 16]),
+    ExplicitNull,
+    DirSyntheticNone,
+    DirExplicitNull,
+}
+
+#[derive(Arbitrary, Debug, Clone)]
+struct FuzzBulkRow {
+    key_slot: u8,
+    kind: FuzzBulkRowKind,
+}
+
+#[derive(Arbitrary, Debug)]
+struct FuzzFileMetaNullAndBulkCase {
+    steps: Vec<FuzzNullMarkerStep>,
+    bulk_rows: Vec<FuzzBulkRow>,
+    custom_keys: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct BulkDeleteActionKey {
+    encoded_name: String,
+    version_id: Option<Uuid>,
+    synthetic_version_id: bool,
+}
+
+fn canonicalize_bulk_batch(
+    rows: &[(String, Option<Uuid>, bool)],
+) -> (Vec<usize>, HashSet<BulkDeleteActionKey>, HashSet<String>, HashSet<String>) {
+    let mut representatives = vec![0usize; rows.len()];
+    let mut action_reps: HashMap<BulkDeleteActionKey, usize> = HashMap::with_capacity(rows.len());
+    let mut unique_actions = HashSet::with_capacity(rows.len());
+    let mut lock_identities = HashSet::with_capacity(rows.len());
+    let mut cache_invalidations = HashSet::with_capacity(rows.len());
+
+    for (idx, (key, version_id, synthetic_version_id)) in rows.iter().enumerate() {
+        let encoded_name = rustfs_utils::path::encode_dir_object(key);
+        let lock_id = rustfs_utils::path::object_name_disk_identity(&encoded_name).into_owned();
+        lock_identities.insert(lock_id);
+        cache_invalidations.insert(encoded_name.clone());
+
+        let action = BulkDeleteActionKey {
+            encoded_name,
+            version_id: *version_id,
+            synthetic_version_id: *synthetic_version_id,
+        };
+        let rep = *action_reps.entry(action.clone()).or_insert(idx);
+        representatives[idx] = rep;
+        unique_actions.insert(action);
+    }
+
+    (representatives, unique_actions, lock_identities, cache_invalidations)
+}
+
+pub fn fuzz_filemeta_version_and_null_marker(data: &[u8]) {
+    if data.len() > 64 * 1024 {
+        return;
+    }
+
+    let Ok(case) = FuzzFileMetaNullAndBulkCase::arbitrary(&mut Unstructured::new(data)) else {
+        return;
+    };
+
+    // Part 1: `FileMeta` multi-version + `null` delete-marker ordering & replacement laws
+    let mut fm = FileMeta::new();
+    // Deliberately use a small timestamp grid so equal-mod_time ties occur frequently.
+    let base_time = datetime!(2026-07-01 00:00:00 UTC);
+
+    for step in case.steps.iter().take(16) {
+        let mod_time = base_time
+            + TimeDuration::seconds(i64::from(step.mod_secs_bucket % 5))
+            + TimeDuration::nanoseconds(i64::from(step.mod_nanos_bucket % 4));
+        let ddir = {
+            let raw = Uuid::from_bytes(step.data_dir);
+            if raw.is_nil() { Uuid::from_u128(1) } else { raw }
+        };
+
+        let fi = match step.kind {
+            FuzzVersionKind::UuidData(bytes) => {
+                let vid = Uuid::from_bytes(bytes);
+                let mut metadata = HashMap::new();
+                metadata.insert("etag".to_string(), "11112222333344445555666677778888".to_string());
+                let mut info = FileInfo {
+                    volume: "fuzz-ver".to_string(),
+                    name: "null-order-obj".to_string(),
+                    version_id: (!vid.is_nil()).then_some(vid),
+                    is_latest: true,
+                    deleted: false,
+                    data_dir: Some(ddir),
+                    mod_time: Some(mod_time),
+                    size: 16,
+                    data: Some(Bytes::from_static(b"0123456789abcdef")),
+                    metadata,
+                    erasure: ErasureInfo {
+                        algorithm: ErasureAlgo::ReedSolomon.to_string(),
+                        data_blocks: 2,
+                        parity_blocks: 2,
+                        block_size: 1024 * 1024,
+                        index: 1,
+                        distribution: vec![1, 2, 3, 4],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                info.set_inline_data();
+                info
+            }
+            FuzzVersionKind::NullData => {
+                let mut metadata = HashMap::new();
+                metadata.insert("etag".to_string(), "aaaabbbbccccddddeeeeffff00001111".to_string());
+                let mut info = FileInfo {
+                    volume: "fuzz-ver".to_string(),
+                    name: "null-order-obj".to_string(),
+                    version_id: None,
+                    is_latest: true,
+                    deleted: false,
+                    data_dir: Some(ddir),
+                    mod_time: Some(mod_time),
+                    size: 12,
+                    data: Some(Bytes::from_static(b"null-payload")),
+                    metadata,
+                    erasure: ErasureInfo {
+                        algorithm: ErasureAlgo::ReedSolomon.to_string(),
+                        data_blocks: 2,
+                        parity_blocks: 2,
+                        block_size: 1024 * 1024,
+                        index: 1,
+                        distribution: vec![1, 2, 3, 4],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                info.set_inline_data();
+                info
+            }
+            FuzzVersionKind::UuidDeleteMarker(bytes) => {
+                let vid = Uuid::from_bytes(bytes);
+                FileInfo {
+                    volume: "fuzz-ver".to_string(),
+                    name: "null-order-obj".to_string(),
+                    version_id: (!vid.is_nil()).then_some(vid),
+                    is_latest: true,
+                    deleted: true,
+                    mark_deleted: true,
+                    mod_time: Some(mod_time),
+                    ..Default::default()
+                }
+            }
+            FuzzVersionKind::NullDeleteMarker => FileInfo {
+                volume: "fuzz-ver".to_string(),
+                name: "null-order-obj".to_string(),
+                version_id: None,
+                is_latest: true,
+                deleted: true,
+                mark_deleted: true,
+                mod_time: Some(mod_time),
+                ..Default::default()
+            },
+        };
+
+        // Simulate Suspended-bucket older null version / null marker replacement before adding a new null entry.
+        if step.replace_older_null && fi.version_id.is_none() {
+            let null_removal = FileInfo {
+                volume: "fuzz-ver".to_string(),
+                name: "null-order-obj".to_string(),
+                version_id: None,
+                deleted: false,
+                ..Default::default()
+            };
+            let _ = fm.delete_version(&null_removal);
+        }
+
+        let _ = fm.add_version(fi);
+
+        // Enforce strict total-order laws on `sorts_before` after every step.
+        assert_sorts_before_total_order(&fm);
+        for pair in fm.versions.windows(2) {
+            assert!(
+                !pair[1].header.sorts_before(&pair[0].header),
+                "FileMeta versions must remain sorted under sorts_before"
+            );
+        }
+
+        if step.replace_older_null {
+            let null_count = fm
+                .versions
+                .iter()
+                .filter(|v| v.header.version_id.is_none_or(|id| id.is_nil()))
+                .count();
+            assert!(
+                null_count <= 1,
+                "Suspended older-null replacement must retain at most 1 null entry, got {null_count}"
+            );
+        }
+    }
+
+    if !fm.versions.is_empty() {
+        let encoded = fm.marshal_msg().expect("multi-version null FileMeta must marshal");
+        let reloaded = FileMeta::load(&encoded).expect("marshaled multi-version FileMeta must reload");
+        assert_eq!(reloaded.versions.len(), fm.versions.len());
+        assert_sorts_before_total_order(&reloaded);
+        for (orig, round) in fm.versions.iter().zip(reloaded.versions.iter()) {
+            assert_eq!(orig.header, round.header, "version header ordering must survive marshal_msg round-trip");
+        }
+        let _ = get_file_info(
+            &encoded,
+            "fuzz-ver",
+            "null-order-obj",
+            "",
+            FileInfoOpts {
+                data: true,
+                include_free_versions: false,
+                include_part_checksums: true,
+            },
+        );
+        let _ = get_file_info(
+            &encoded,
+            "fuzz-ver",
+            "null-order-obj",
+            "null",
+            FileInfoOpts {
+                data: true,
+                include_free_versions: false,
+                include_part_checksums: true,
+            },
+        );
+    }
+
+    // Part 2: `delete_objects` duplicate/mixed `(key, None)` + `(key, v1)` + `("dir/", None/null)`
+    // marker-dedup & cache-invalidation `HashSet` invariants.
+    let mut key_pool: Vec<String> = vec![
+        "HotKey/Repeated.txt".to_string(),
+        "UPPER/CASE-KEY.BIN".to_string(),
+        "utf8/日本語-key.dat".to_string(),
+        "nested/object".to_string(),
+        "nested\\object".to_string(),
+        "dir/".to_string(),
+    ];
+    for extra in case.custom_keys.iter().take(4) {
+        let clamped = clamp_utf8(extra, 64);
+        if !clamped.is_empty() && !clamped.contains('\0') {
+            key_pool.push(clamped.to_string());
+        }
+    }
+
+    let mut rows: Vec<(String, Option<Uuid>, bool)> = Vec::with_capacity(case.bulk_rows.len().min(32));
+    for row in case.bulk_rows.iter().take(32) {
+        let base_key = &key_pool[usize::from(row.key_slot) % key_pool.len()];
+        match row.kind {
+            FuzzBulkRowKind::Versionless => {
+                let synthetic = rustfs_utils::path::is_dir_object(base_key);
+                let vid = synthetic.then(Uuid::nil);
+                rows.push((base_key.clone(), vid, synthetic));
+            }
+            FuzzBulkRowKind::ExplicitUuid(bytes) => {
+                let vid = Uuid::from_bytes(bytes);
+                rows.push((base_key.clone(), Some(vid), false));
+            }
+            FuzzBulkRowKind::ExplicitNull => {
+                rows.push((base_key.clone(), Some(Uuid::nil()), false));
+            }
+            FuzzBulkRowKind::DirSyntheticNone => {
+                rows.push(("dir/".to_string(), Some(Uuid::nil()), true));
+            }
+            FuzzBulkRowKind::DirExplicitNull => {
+                rows.push(("dir/".to_string(), Some(Uuid::nil()), false));
+            }
+        }
+    }
+
+    let (reps, unique_actions, lock_set, cache_set) = canonicalize_bulk_batch(&rows);
+    assert!(lock_set.len() <= rows.len());
+    assert!(cache_set.len() <= rows.len());
+    assert!(unique_actions.len() <= rows.len());
+
+    // Every batch row maps to a valid representative with the exact same action key,
+    // and is covered by both lock and cache invalidation HashSets.
+    for (idx, (key, vid, synthetic)) in rows.iter().enumerate() {
+        let rep = reps[idx];
+        assert!(rep <= idx);
+        let (rep_key, rep_vid, rep_synthetic) = &rows[rep];
+        assert_eq!(rustfs_utils::path::encode_dir_object(key), rustfs_utils::path::encode_dir_object(rep_key));
+        assert_eq!(vid, rep_vid);
+        assert_eq!(
+            synthetic, rep_synthetic,
+            "synthetic directory None and explicit null must never collapse into the same representative"
+        );
+
+        let encoded = rustfs_utils::path::encode_dir_object(key);
+        let lock_id = rustfs_utils::path::object_name_disk_identity(&encoded).into_owned();
+        assert!(lock_set.contains(&lock_id), "lock HashSet must cover every row");
+        assert!(cache_set.contains(&encoded), "cache-invalidation HashSet must cover every row");
+    }
+
+    // Order invariance: reversing the batch must yield identical unique action, lock, and cache sets!
+    let mut reversed_rows = rows.clone();
+    reversed_rows.reverse();
+    let (_, rev_actions, rev_locks, rev_cache) = canonicalize_bulk_batch(&reversed_rows);
+    assert_eq!(unique_actions, rev_actions, "deduplicated action set must be order-independent");
+    assert_eq!(lock_set, rev_locks, "lock HashSet must be order-independent");
+    assert_eq!(cache_set, rev_cache, "cache-invalidation HashSet must be order-independent");
+
+    // Explicit hot-key probe: 16x(k, None) + (k, Some(v1)) always collapses to exactly 2 distinct actions
+    // (1 single marker creation + 1 explicit v1 removal) and 1 unique cache invalidation key.
+    let v1 = Uuid::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
+    let mut hotkey_batch: Vec<(String, Option<Uuid>, bool)> =
+        (0..16).map(|_| ("HotKey/Repeated.txt".to_string(), None, false)).collect();
+    hotkey_batch.push(("HotKey/Repeated.txt".to_string(), Some(v1), false));
+    let (hk_reps, hk_actions, hk_locks, hk_cache) = canonicalize_bulk_batch(&hotkey_batch);
+    assert_eq!(hk_actions.len(), 2, "16x(k, None) + (k, v1) must produce exactly 2 persisted actions");
+    assert!(
+        hk_reps[..16].iter().all(|&r| r == 0),
+        "all 16 versionless rows must share representative 0"
+    );
+    assert_eq!(hk_reps[16], 16, "explicit v1 row must keep its own representative");
+    assert_eq!(hk_locks.len(), 1);
+    assert_eq!(hk_cache.len(), 1);
 }

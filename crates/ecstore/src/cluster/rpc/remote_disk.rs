@@ -247,6 +247,80 @@ fn log_delete_recovery_batch_result(
     }
 }
 
+const PREPARED_DELETE_BATCH_MAX_ITEMS: usize = 32;
+
+fn is_prepared_delete_batch_fallback_error(error: &Error) -> bool {
+    matches!(error, Error::MethodNotAllowed | Error::UnsupportedDisk)
+        || matches!(error, Error::Io(source) if crate::cluster::rpc::client::embedded_tonic_status(source)
+        .is_some_and(|status| matches!(
+            status.code(),
+            tonic::Code::Unimplemented | tonic::Code::InvalidArgument | tonic::Code::ResourceExhausted
+        )))
+}
+
+fn estimate_finish_prepared_delete_item_bytes(item: &crate::disk::FinishPreparedDeleteBatchItem) -> usize {
+    let journal = &item.journal;
+    item.object
+        .len()
+        .saturating_add(journal.volume.len())
+        .saturating_add(journal.object.len())
+        .saturating_add(512)
+        .saturating_add(journal.data_dirs.len().saturating_mul(64))
+        .saturating_add(journal.deleted_versions.len().saturating_mul(64))
+        .saturating_add(journal.predecessors.len().saturating_mul(64))
+        .saturating_add(journal.original_versions.len().saturating_mul(256))
+        .saturating_add(journal.requests.len().saturating_mul(2048))
+}
+
+fn next_finish_prepared_delete_chunk_len(
+    items: &[crate::disk::FinishPreparedDeleteBatchItem],
+    max_entries: Option<u32>,
+) -> Option<usize> {
+    let mut len = items.len().min(PREPARED_DELETE_BATCH_MAX_ITEMS);
+    if len == 0 {
+        return None;
+    }
+    let soft_limit = rustfs_protos::DELETE_RECOVERY_MAX_PAYLOAD_BYTES / 2;
+    let estimated_bytes = items[..len]
+        .iter()
+        .fold(0usize, |acc, item| acc.saturating_add(estimate_finish_prepared_delete_item_bytes(item)));
+    if estimated_bytes < soft_limit / 4 {
+        return Some(len);
+    }
+    loop {
+        let operation = DeleteRecoveryRpcOperation::TryFinishAndFinalizePreparedBatch {
+            items: items[..len].to_vec(),
+            max_entries,
+        };
+        let encoded_len = rmp_serde::to_vec_named(&operation).map(|buf| buf.len()).unwrap_or(usize::MAX);
+        if encoded_len <= soft_limit || (len == 1 && encoded_len <= rustfs_protos::DELETE_RECOVERY_MAX_PAYLOAD_BYTES) {
+            return Some(len);
+        }
+        if len == 1 {
+            return None;
+        }
+        len /= 2;
+    }
+}
+
+fn validate_and_charge_prepared_batch_reply<T>(
+    results: Vec<T>,
+    expected_len: usize,
+    visited: u32,
+    max_entries: Option<u32>,
+    work_budget: Option<&crate::object_api::DeleteRecoveryWorkBudget>,
+) -> Result<Vec<T>> {
+    if results.len() != expected_len || max_entries.is_some_and(|admitted| visited > admitted) {
+        return Err(Error::FileCorrupt);
+    }
+    if let Some(budget) = work_budget
+        && visited > 0
+    {
+        budget.charge(visited);
+    }
+    Ok(results)
+}
+
 fn validate_delete_recovery_inspection(
     volume: &str,
     object: &str,
@@ -2012,66 +2086,116 @@ impl RemoteDisk {
         }
     }
 
-    pub(crate) async fn try_publish_prepared_delete(
+    pub(crate) async fn try_publish_prepared_delete_batch(
         &self,
         volume: &str,
-        object: &str,
-        transaction: Uuid,
-    ) -> Result<Option<(crate::disk::DeleteRecoveryJournal, bool, bool)>> {
-        match self
-            .recover_delete_transaction(
-                volume,
-                DeleteRecoveryRpcOperation::TryPublishPrepared {
-                    object: object.to_owned(),
-                    transaction,
-                },
-            )
-            .await
-        {
-            Ok(DeleteRecoveryRpcReply::TryPublishedPrepared(result)) => {
-                Ok(result.map(|(journal, sole, satisfied)| (*journal, sole, satisfied)))
-            }
-            Ok(_) => Err(Error::FileCorrupt),
-            Err(error)
-                if matches!(error, Error::MethodNotAllowed | Error::UnsupportedDisk)
-                    || matches!(&error, Error::Io(source) if crate::cluster::rpc::client::embedded_tonic_status(source)
-                    .is_some_and(|status| matches!(status.code(), tonic::Code::Unimplemented | tonic::Code::InvalidArgument))) =>
-            {
-                Ok(None)
-            }
-            Err(error) => Err(error),
+        items: &[crate::disk::PreparedDeleteBatchItem],
+        work_budget: Option<&crate::object_api::DeleteRecoveryWorkBudget>,
+    ) -> Result<(Vec<Option<crate::disk::TryPublishedPreparedBatchEntry>>, bool)> {
+        if items.is_empty() {
+            return Ok((Vec::new(), false));
         }
+        let mut results = Vec::with_capacity(items.len());
+        let mut any_work_limit_exceeded = false;
+        for chunk in items.chunks(PREPARED_DELETE_BATCH_MAX_ITEMS) {
+            let max_entries =
+                work_budget.map(|budget| budget.remaining().min(crate::disk::DELETE_RECOVERY_MAX_INSPECTION_ENTRIES));
+            match self
+                .recover_delete_transaction(
+                    volume,
+                    DeleteRecoveryRpcOperation::TryPublishPreparedBatch {
+                        items: chunk.to_vec(),
+                        max_entries,
+                    },
+                )
+                .await
+            {
+                Ok(DeleteRecoveryRpcReply::TryPublishedPreparedBatch {
+                    results: chunk_results,
+                    visited,
+                    work_limit_exceeded,
+                }) => {
+                    let chunk_results =
+                        validate_and_charge_prepared_batch_reply(chunk_results, chunk.len(), visited, max_entries, work_budget)?;
+                    any_work_limit_exceeded |= work_limit_exceeded;
+                    results.extend(chunk_results);
+                }
+                Ok(_) => return Err(Error::FileCorrupt),
+                Err(error) if is_prepared_delete_batch_fallback_error(&error) => {
+                    results.resize_with(items.len(), || None);
+                    return Ok((results, any_work_limit_exceeded));
+                }
+                Err(error) => {
+                    if results.is_empty() {
+                        return Err(error);
+                    }
+                    results.resize_with(items.len(), || None);
+                    return Ok((results, any_work_limit_exceeded));
+                }
+            }
+        }
+        Ok((results, any_work_limit_exceeded))
     }
 
-    pub(crate) async fn try_finish_and_finalize_prepared_delete(
+    pub(crate) async fn try_finish_and_finalize_prepared_delete_batch(
         &self,
         volume: &str,
-        object: &str,
-        transaction: Uuid,
-        journal: &crate::disk::DeleteRecoveryJournal,
-    ) -> Result<bool> {
-        match self
-            .recover_delete_transaction(
-                volume,
-                DeleteRecoveryRpcOperation::TryFinishAndFinalizePrepared {
-                    object: object.to_owned(),
-                    transaction,
-                    journal: Box::new(journal.clone()),
-                },
-            )
-            .await
-        {
-            Ok(DeleteRecoveryRpcReply::TryFinishedAndFinalizedPrepared(done)) => Ok(done),
-            Ok(_) => Err(Error::FileCorrupt),
-            Err(error)
-                if matches!(error, Error::MethodNotAllowed | Error::UnsupportedDisk)
-                    || matches!(&error, Error::Io(source) if crate::cluster::rpc::client::embedded_tonic_status(source)
-                    .is_some_and(|status| matches!(status.code(), tonic::Code::Unimplemented | tonic::Code::InvalidArgument))) =>
-            {
-                Ok(false)
-            }
-            Err(error) => Err(error),
+        items: &[crate::disk::FinishPreparedDeleteBatchItem],
+        work_budget: Option<&crate::object_api::DeleteRecoveryWorkBudget>,
+    ) -> Result<(Vec<bool>, bool)> {
+        if items.is_empty() {
+            return Ok((Vec::new(), false));
         }
+        let mut results = Vec::with_capacity(items.len());
+        let mut any_work_limit_exceeded = false;
+        let mut offset = 0usize;
+        while offset < items.len() {
+            let max_entries =
+                work_budget.map(|budget| budget.remaining().min(crate::disk::DELETE_RECOVERY_MAX_INSPECTION_ENTRIES));
+            let remaining_slice = &items[offset..];
+            let Some(chunk_len) = next_finish_prepared_delete_chunk_len(remaining_slice, max_entries) else {
+                // Single item exceeds RPC payload budget; fall back to inspect/settle for it.
+                results.push(false);
+                offset += 1;
+                continue;
+            };
+            let chunk = &remaining_slice[..chunk_len];
+            match self
+                .recover_delete_transaction(
+                    volume,
+                    DeleteRecoveryRpcOperation::TryFinishAndFinalizePreparedBatch {
+                        items: chunk.to_vec(),
+                        max_entries,
+                    },
+                )
+                .await
+            {
+                Ok(DeleteRecoveryRpcReply::TryFinishedAndFinalizedPreparedBatch {
+                    results: chunk_results,
+                    visited,
+                    work_limit_exceeded,
+                }) => {
+                    let chunk_results =
+                        validate_and_charge_prepared_batch_reply(chunk_results, chunk.len(), visited, max_entries, work_budget)?;
+                    any_work_limit_exceeded |= work_limit_exceeded;
+                    results.extend(chunk_results);
+                    offset += chunk_len;
+                }
+                Ok(_) => return Err(Error::FileCorrupt),
+                Err(error) if is_prepared_delete_batch_fallback_error(&error) => {
+                    results.resize(items.len(), false);
+                    return Ok((results, any_work_limit_exceeded));
+                }
+                Err(error) => {
+                    if results.is_empty() {
+                        return Err(error);
+                    }
+                    results.resize(items.len(), false);
+                    return Ok((results, any_work_limit_exceeded));
+                }
+            }
+        }
+        Ok((results, any_work_limit_exceeded))
     }
 
     async fn recover_delete_transaction(
@@ -2099,6 +2223,8 @@ impl RemoteDisk {
                 | DeleteRecoveryRpcOperation::SettleBounded(_)
                 | DeleteRecoveryRpcOperation::TryPublishPrepared { .. }
                 | DeleteRecoveryRpcOperation::TryFinishAndFinalizePrepared { .. }
+                | DeleteRecoveryRpcOperation::TryPublishPreparedBatch { .. }
+                | DeleteRecoveryRpcOperation::TryFinishAndFinalizePreparedBatch { .. }
         ) {
             Some(crate::disk::get_delete_recovery_timeout()?)
         } else {
@@ -5181,6 +5307,13 @@ impl DiskAPI for RemoteDisk {
                 {
                     return Err(DiskError::UnsupportedDisk);
                 }
+                // Older servers reject all incarnation-bound undo operations.
+                // Sending a guarded repair over legacy DeleteVersion would lose its CAS.
+                if opts.expected_overwrite.is_some() && crate::store::bucket_heal_scope(volume).is_none() {
+                    return Err(DiskError::UnsupportedDisk);
+                }
+                let original_overwrite_undo = opts.original_overwrite.is_some();
+                let requires_rollback_proof = original_overwrite_undo || opts.expected_overwrite.is_some();
                 let file_info = serde_json::to_string(&fi)?;
                 let opts = serde_json::to_string(&opts)?;
 
@@ -5200,7 +5333,7 @@ impl DiskAPI for RemoteDisk {
                 });
                 let canonical_body = rustfs_protos::canonical_delete_version_request_body(request.get_ref());
                 let incarnation_bound = !request.get_ref().bucket_incarnation_id.is_empty();
-                if incarnation_bound || pool_meta_undo {
+                if incarnation_bound || pool_meta_undo || requires_rollback_proof {
                     let body = canonical_body.map_err(|_| Error::other("delete-version body length cannot be represented"))?;
                     crate::cluster::rpc::set_tonic_canonical_body_digest(&mut request, &body).map_err(Error::other)?;
                 } else {
@@ -5211,6 +5344,16 @@ impl DiskAPI for RemoteDisk {
                 // also binds any incarnation, so neither precondition can be lost.
                 let response = if pool_meta_undo {
                     client.undo_pool_meta_write(request).await.map_err(|status| {
+                        if status.code() == Code::Unimplemented {
+                            DiskError::UnsupportedDisk
+                        } else {
+                            status.into()
+                        }
+                    })?
+                } else if original_overwrite_undo {
+                    // Older targets do not check the failed writer's generation.
+                    // Never retry this operation through generic DeleteVersion.
+                    client.undo_failed_overwrite(request).await.map_err(|status| {
                         if status.code() == Code::Unimplemented {
                             DiskError::UnsupportedDisk
                         } else {
@@ -7851,6 +7994,36 @@ mod tests {
             },
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn failed_overwrite_receipt_old_peer_rejects_without_legacy_fallback() {
+        runtime_sources::ensure_test_rpc_secret();
+        let peer = TestGrpcPeer::spawn(Bytes::new(), Bytes::new()).await.expect("bind old peer");
+        let remote = remote_disk_for_addr(&peer.addr).await;
+        use crate::disk::OriginalOverwriteUndo::{CheckGeneration, RecordAbort};
+        for mode in [CheckGeneration, RecordAbort] {
+            let result = remote
+                .delete_version(
+                    "bucket",
+                    "object",
+                    FileInfo::default(),
+                    false,
+                    DeleteOptions {
+                        undo_write: true,
+                        original_overwrite: Some(mode),
+                        old_data_dir: Some(Uuid::new_v4()),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            assert_eq!(result, Err(DiskError::UnsupportedDisk));
+        }
+        assert_eq!(
+            *peer.peer.unsupported_methods.lock().expect("observed RPC methods"),
+            ["/node_service.NodeService/UndoFailedOverwrite"; 2]
+        );
+        peer.stop().await;
     }
 
     #[tokio::test]
@@ -16912,5 +17085,77 @@ mod tests {
             !disk.is_deprioritized_for_read_setup(),
             "slow-peer deprioritization must expire after TTL"
         );
+    }
+
+    #[test]
+    fn prepared_delete_batch_reply_validation_budget_charging_and_rolling_upgrade_fallback() {
+        use crate::object_api::DeleteRecoveryWorkBudget;
+
+        // 1. Happy-path reply charges exact `visited` count and preserves 0-visit fast path.
+        let budget = DeleteRecoveryWorkBudget::new(100);
+        let zero = validate_and_charge_prepared_batch_reply(vec![true, true], 2, 0, Some(100), Some(&budget))
+            .expect("zero-visit cached reply");
+        assert_eq!(zero, vec![true, true]);
+        assert_eq!(budget.remaining(), 100);
+
+        let charged = validate_and_charge_prepared_batch_reply(vec![true, false], 2, 17, Some(100), Some(&budget))
+            .expect("visited reply charges budget");
+        assert_eq!(charged, vec![true, false]);
+        assert_eq!(budget.remaining(), 83);
+
+        // 2. Forged visited > admitted or mismatched result length fails with FileCorrupt without charging.
+        let err = validate_and_charge_prepared_batch_reply(vec![true], 1, 84, Some(83), Some(&budget))
+            .expect_err("visited above admitted allowance must be rejected");
+        assert!(matches!(err, Error::FileCorrupt), "got {err:?}");
+        assert_eq!(budget.remaining(), 83);
+
+        let len_err = validate_and_charge_prepared_batch_reply(vec![true], 2, 1, Some(83), Some(&budget))
+            .expect_err("length mismatch must be rejected");
+        assert!(matches!(len_err, Error::FileCorrupt), "got {len_err:?}");
+        assert_eq!(budget.remaining(), 83);
+
+        // 3. Rolling-upgrade fallback classification.
+        assert!(is_prepared_delete_batch_fallback_error(&Error::MethodNotAllowed));
+        assert!(is_prepared_delete_batch_fallback_error(&Error::UnsupportedDisk));
+        assert!(is_prepared_delete_batch_fallback_error(&Error::from(tonic::Status::unimplemented(
+            "old peer"
+        ))));
+        assert!(is_prepared_delete_batch_fallback_error(&Error::from(tonic::Status::invalid_argument(
+            "unknown variant"
+        ))));
+        assert!(is_prepared_delete_batch_fallback_error(&Error::from(tonic::Status::resource_exhausted(
+            "oversized batch reply"
+        ))));
+        assert!(!is_prepared_delete_batch_fallback_error(&Error::from(tonic::Status::unavailable(
+            "network down"
+        ))));
+        assert!(!is_prepared_delete_batch_fallback_error(&Error::DiskNotFound));
+
+        // 4. Chunking caps at PREPARED_DELETE_BATCH_MAX_ITEMS.
+        let tx = Uuid::new_v4();
+        let make_item = |i: usize| crate::disk::FinishPreparedDeleteBatchItem {
+            object: format!("k-{i}"),
+            transaction: tx,
+            journal: crate::disk::DeleteRecoveryJournal {
+                protocol_version: DELETE_RECOVERY_PROTOCOL_VERSION,
+                volume: "bucket".into(),
+                object: format!("k-{i}"),
+                transaction: tx,
+                bucket_incarnation: None,
+                original_digest: None,
+                target_digest: None,
+                data_dirs: Vec::new(),
+                deleted_versions: Vec::new(),
+                requests: Vec::new(),
+                original_versions: Vec::new(),
+                predecessors: Vec::new(),
+            },
+        };
+        let many: Vec<_> = (0..40).map(make_item).collect();
+        assert_eq!(
+            next_finish_prepared_delete_chunk_len(&many, Some(1024)),
+            Some(PREPARED_DELETE_BATCH_MAX_ITEMS)
+        );
+        assert_eq!(next_finish_prepared_delete_chunk_len(&many[..5], Some(1024)), Some(5));
     }
 }

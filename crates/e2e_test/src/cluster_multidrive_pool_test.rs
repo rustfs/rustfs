@@ -247,3 +247,218 @@ async fn cluster_volume_fault_proxy_pass_smoke() -> TestResult {
     proxy.shutdown().await;
     result
 }
+
+/// On a two-pool cluster (`pool_idx` 0 and 1), non-marker bulk deletes
+/// (both unversioned batches and explicit-version batches) must not acquire
+/// a blocking cross-pool capacity/mutation fence that starves concurrent PUTs
+/// arriving on the peer pool.
+#[tokio::test]
+async fn cluster_two_pool_non_marker_bulk_delete_does_not_starve_peer_pool_puts() -> TestResult {
+    use aws_sdk_s3::types::{BucketVersioningStatus, Delete, ObjectIdentifier, VersioningConfiguration};
+    use futures::stream::{self, StreamExt, TryStreamExt};
+
+    crate::common::init_logging();
+
+    let mut cluster =
+        RustFSTestClusterEnvironment::with_topology(ClusterTopology::per_node_pools(2, vec![vec![0], vec![1]])).await?;
+    assert_eq!(cluster.nodes[0].pool_idx, 0);
+    assert_eq!(cluster.nodes[1].pool_idx, 1);
+
+    cluster.start().await?;
+
+    let unv_bucket = "twopool-non-marker-bulk-unv";
+    let ver_bucket = "twopool-non-marker-bulk-ver";
+    cluster.create_test_bucket(unv_bucket).await?;
+    cluster.create_test_bucket(ver_bucket).await?;
+
+    let pool0 = cluster.create_s3_client(0)?;
+    let pool1 = cluster.create_s3_client(1)?;
+
+    // Phase 1: Unversioned bulk delete (64 live keys + 32 clean-absent keys) on pool 0
+    // concurrently with 24 PUTs on peer pool 1.
+    let unv_live_keys: Vec<String> = (0..64).map(|i| format!("bulk-unv/live-{i:03}.bin")).collect();
+    let seed_payload = vec![0x42u8; 32 * 1024];
+    stream::iter(unv_live_keys.iter().cloned())
+        .map(|key| {
+            let client = pool0.clone();
+            let payload = seed_payload.clone();
+            async move {
+                client
+                    .put_object()
+                    .bucket(unv_bucket)
+                    .key(&key)
+                    .body(payload.into())
+                    .send()
+                    .await?;
+                Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+            }
+        })
+        .buffer_unordered(8)
+        .try_collect::<Vec<_>>()
+        .await?;
+
+    let mut unv_delete_ids = Vec::with_capacity(96);
+    for key in &unv_live_keys {
+        unv_delete_ids.push(ObjectIdentifier::builder().key(key).build()?);
+    }
+    for i in 0..32 {
+        unv_delete_ids.push(
+            ObjectIdentifier::builder()
+                .key(format!("bulk-unv/absent-{i:03}.bin"))
+                .build()?,
+        );
+    }
+
+    let peer_unv_keys: Vec<(String, Vec<u8>)> = (0..24)
+        .map(|i| (format!("peer-put-unv/obj-{i:02}.bin"), vec![(i as u8).wrapping_add(1); 32 * 1024]))
+        .collect();
+
+    let unv_del_fut = timeout(
+        Duration::from_secs(30),
+        pool0
+            .delete_objects()
+            .bucket(unv_bucket)
+            .delete(Delete::builder().set_objects(Some(unv_delete_ids)).build()?)
+            .send(),
+    );
+    let peer_unv_put_fut = timeout(Duration::from_secs(30), async {
+        for (key, body) in &peer_unv_keys {
+            pool1
+                .put_object()
+                .bucket(unv_bucket)
+                .key(key)
+                .body(bytes::Bytes::copy_from_slice(body).into())
+                .send()
+                .await?;
+        }
+        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+    });
+
+    let (unv_del_res, peer_unv_put_res) = tokio::join!(unv_del_fut, peer_unv_put_fut);
+    let unv_del_out = unv_del_res.map_err(|_| "unversioned two-pool DeleteObjects timed out")??;
+    peer_unv_put_res.map_err(|_| "concurrent peer-pool PUTs starved during unversioned bulk delete")??;
+    assert!(
+        unv_del_out.errors().is_empty(),
+        "unversioned two-pool bulk delete returned errors: {:?}",
+        unv_del_out.errors()
+    );
+    assert_eq!(unv_del_out.deleted().len(), 96);
+
+    for (key, expected_body) in &peer_unv_keys {
+        for (idx, client) in [&pool0, &pool1].iter().enumerate() {
+            let got = client.get_object().bucket(unv_bucket).key(key).send().await?;
+            assert_eq!(
+                got.body.collect().await?.into_bytes().as_ref(),
+                expected_body.as_slice(),
+                "node {idx}: peer-pool unversioned PUT {key} corrupted"
+            );
+        }
+    }
+    for key in unv_live_keys.iter().take(8) {
+        assert!(
+            pool1.head_object().bucket(unv_bucket).key(key).send().await.is_err(),
+            "deleted unversioned key {key} must be absent on peer pool"
+        );
+    }
+
+    // Phase 2: Explicit-version (non-marker) bulk delete (48 explicit versions) on pool 0
+    // concurrently with 24 versioned PUTs on peer pool 1.
+    pool0
+        .put_bucket_versioning()
+        .bucket(ver_bucket)
+        .versioning_configuration(
+            VersioningConfiguration::builder()
+                .status(BucketVersioningStatus::Enabled)
+                .build(),
+        )
+        .send()
+        .await?;
+
+    let ver_targets: Vec<(String, String)> = stream::iter(0..48usize)
+        .map(|i| {
+            let client = pool0.clone();
+            let payload = seed_payload.clone();
+            async move {
+                let key = format!("bulk-ver/obj-{i:03}.bin");
+                let put = client
+                    .put_object()
+                    .bucket(ver_bucket)
+                    .key(&key)
+                    .body(payload.into())
+                    .send()
+                    .await?;
+                let vid = put.version_id().ok_or("versioned PUT omitted version_id")?.to_string();
+                Ok::<(String, String), Box<dyn std::error::Error + Send + Sync>>((key, vid))
+            }
+        })
+        .buffer_unordered(8)
+        .try_collect()
+        .await?;
+
+    let ver_delete_ids: Vec<ObjectIdentifier> = ver_targets
+        .iter()
+        .map(|(k, vid)| ObjectIdentifier::builder().key(k).version_id(vid).build())
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let peer_ver_keys: Vec<(String, Vec<u8>)> = (0..24)
+        .map(|i| (format!("peer-put-ver/obj-{i:02}.bin"), vec![(i as u8).wrapping_add(0x80); 32 * 1024]))
+        .collect();
+
+    let ver_del_fut = timeout(
+        Duration::from_secs(30),
+        pool0
+            .delete_objects()
+            .bucket(ver_bucket)
+            .delete(Delete::builder().set_objects(Some(ver_delete_ids)).build()?)
+            .send(),
+    );
+    let peer_ver_put_fut = timeout(Duration::from_secs(30), async {
+        for (key, body) in &peer_ver_keys {
+            pool1
+                .put_object()
+                .bucket(ver_bucket)
+                .key(key)
+                .body(bytes::Bytes::copy_from_slice(body).into())
+                .send()
+                .await?;
+        }
+        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+    });
+
+    let (ver_del_res, peer_ver_put_res) = tokio::join!(ver_del_fut, peer_ver_put_fut);
+    let ver_del_out = ver_del_res.map_err(|_| "explicit-version two-pool DeleteObjects timed out")??;
+    peer_ver_put_res.map_err(|_| "concurrent peer-pool PUTs starved during explicit-version bulk delete")??;
+    assert!(
+        ver_del_out.errors().is_empty(),
+        "explicit-version two-pool bulk delete returned errors: {:?}",
+        ver_del_out.errors()
+    );
+    assert_eq!(ver_del_out.deleted().len(), 48);
+    assert!(
+        ver_del_out.deleted().iter().all(|d| d.delete_marker() != Some(true)),
+        "explicit-version deletes must not create delete markers"
+    );
+
+    let remaining_bulk = pool1
+        .list_object_versions()
+        .bucket(ver_bucket)
+        .prefix("bulk-ver/")
+        .send()
+        .await?;
+    assert!(
+        remaining_bulk.versions().is_empty() && remaining_bulk.delete_markers().is_empty(),
+        "all 48 explicit versions must be purged cleanly: {remaining_bulk:?}"
+    );
+
+    for (key, expected_body) in &peer_ver_keys {
+        let got = pool0.get_object().bucket(ver_bucket).key(key).send().await?;
+        assert_eq!(
+            got.body.collect().await?.into_bytes().as_ref(),
+            expected_body.as_slice(),
+            "peer-pool versioned PUT {key} corrupted"
+        );
+    }
+
+    cluster.stop();
+    Ok(())
+}

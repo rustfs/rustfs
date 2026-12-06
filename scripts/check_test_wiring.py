@@ -7315,7 +7315,7 @@ class SelfTests(unittest.TestCase):
     def test_production_dst_wiring_and_evidence_contract(self) -> None:
         self.assertEqual(check_production_dst_wiring(ROOT), [])
         live_names = production_dst_test_names(ROOT)
-        self.assertEqual(len(live_names), 5)
+        self.assertEqual(len(live_names), 7)
         with mock.patch(__name__ + ".check_production_dst_wiring", return_value=["Production DST test wiring: synthetic failure"]):
             self.assertIn("Production DST test wiring: synthetic failure", validate(ROOT))
 

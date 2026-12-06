@@ -1701,6 +1701,7 @@ struct MockStorage {
     listing_tokens: Mutex<Vec<Option<String>>>,
     healed_objects: Mutex<Vec<String>>,
     heal_object_calls: Mutex<Vec<String>>,
+    heal_object_at_incarnation_calls: Mutex<Vec<(String, Uuid)>>,
     heal_object_version_ids: Mutex<Vec<Option<String>>>,
     bucket_heal_opts: Mutex<Vec<HealOpts>>,
     object_heal_opts: Mutex<Vec<HealOpts>>,
@@ -2141,6 +2142,70 @@ async fn object_dry_run_does_not_adopt_bucket_incarnation() {
 }
 
 #[tokio::test]
+async fn non_recursive_object_and_read_repair_heal_uses_bucket_incarnation_scope() {
+    let incarnation = Uuid::new_v4();
+
+    // ReadRepair single-object heal must dispatch through heal_object_at_incarnation so
+    // BUCKET_HEAL_SCOPE is installed for remote guarded overwrite rollbacks.
+    let rr_storage = Arc::new(MockStorage {
+        bucket_incarnation_id: Mutex::new(Some(incarnation)),
+        ..Default::default()
+    });
+    let mut rr_request = HealRequest::object("bucket-a".to_owned(), "rr-obj".to_owned(), None);
+    rr_request.source = HealRequestSource::ReadRepair;
+    HealTask::from_request(rr_request, rr_storage.clone())
+        .execute()
+        .await
+        .expect("read-repair object heal");
+    assert_eq!(
+        rr_storage.heal_object_at_incarnation_calls.lock().unwrap().as_slice(),
+        [("rr-obj".to_string(), incarnation)]
+    );
+
+    // Non-recursive admin/internal single-object heal also dispatches through heal_object_at_incarnation.
+    let obj_storage = Arc::new(MockStorage {
+        bucket_incarnation_id: Mutex::new(Some(incarnation)),
+        ..Default::default()
+    });
+    HealTask::from_request(
+        HealRequest::object("bucket-a".to_owned(), "single-obj".to_owned(), None),
+        obj_storage.clone(),
+    )
+    .execute()
+    .await
+    .expect("non-recursive object heal");
+    assert_eq!(
+        obj_storage.heal_object_at_incarnation_calls.lock().unwrap().as_slice(),
+        [("single-obj".to_string(), incarnation)]
+    );
+
+    // dry_run and no_lock must not acquire an incarnation-bound scope.
+    let dry_storage = Arc::new(MockStorage {
+        bucket_incarnation_id: Mutex::new(Some(incarnation)),
+        ..Default::default()
+    });
+    let mut dry_req = HealRequest::object("bucket-a".to_owned(), "dry-obj".to_owned(), None);
+    dry_req.options.dry_run = true;
+    HealTask::from_request(dry_req, dry_storage.clone())
+        .execute()
+        .await
+        .expect("dry-run object heal");
+    assert!(dry_storage.heal_object_at_incarnation_calls.lock().unwrap().is_empty());
+
+    let nolock_storage = Arc::new(MockStorage {
+        bucket_incarnation_id: Mutex::new(Some(incarnation)),
+        ..Default::default()
+    });
+    let mut nolock_req = HealRequest::object("bucket-a".to_owned(), "nolock-obj".to_owned(), None);
+    nolock_req.options.no_lock = true;
+    HealTask::from_request(nolock_req, nolock_storage.clone())
+        .execute()
+        .await
+        .expect("no-lock object heal");
+    assert!(nolock_storage.heal_object_at_incarnation_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn transient_quorum_object_heal_rejects_matching_positive_storage_receipt() {
     let incarnation = Uuid::new_v4();
     let storage = Arc::new(MockStorage {
@@ -2485,6 +2550,10 @@ impl HealStorageAPI for MockStorage {
         opts: &HealOpts,
     ) -> Result<HealStorageObjectResult> {
         self.validate_bucket_incarnation(bucket, Some(expected)).await?;
+        self.heal_object_at_incarnation_calls
+            .lock()
+            .unwrap()
+            .push((object.to_string(), expected));
         self.heal_object_with_receipt(bucket, object, version_id, opts).await
     }
 

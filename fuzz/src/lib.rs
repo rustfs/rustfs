@@ -30,7 +30,8 @@ mod stream_integrity;
 #[cfg(feature = "core")]
 pub use core::{
     decode_complete_multipart_upload_xml, decode_delete_objects_xml, fuzz_bitrot_framing, fuzz_bucket_config_clear,
-    fuzz_filemeta_decode, fuzz_iam_policy_eval, fuzz_kms_envelope, fuzz_s3_sigv4_and_xml, validate_xml_envelope_bounds,
+    fuzz_delete_options_and_bulk_paths, fuzz_filemeta_decode, fuzz_filemeta_version_and_null_marker, fuzz_iam_policy_eval,
+    fuzz_kms_envelope, fuzz_s3_sigv4_and_xml, validate_xml_envelope_bounds,
 };
 #[cfg(feature = "core")]
 pub use filemeta_version_history::fuzz_filemeta_version_history;

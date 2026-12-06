@@ -16487,6 +16487,7 @@ async fn test_local_disk_file_operations() {
         recoverable_delete: false,
         requires_bounded_delete_recovery: false,
         orphan_data_dir: false,
+        ..Default::default()
     };
     disk.delete("test-volume", "test-file.txt", delete_opts)
         .await
