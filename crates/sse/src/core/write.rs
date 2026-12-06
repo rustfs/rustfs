@@ -27,9 +27,8 @@ use crate::core::s3::scheme::{
     DEFAULT_SSE_ALGORITHM, WriteScheme, WriteSchemeHeaders, is_managed_sse, managed_sse_type, resolve_write_scheme,
 };
 use crate::core::s3::ssec::{SsecParams, ssec_invalid_request, validate_ssec_params, verify_ssec_key_match};
-use crate::error::{SseError, sse_kms_unavailable_error};
+use crate::error::{SseError, kms_operation_error, sse_kms_unavailable_error};
 use crate::host::SseHost;
-use crate::kms::provider::get_sse_dek_provider;
 use base64_simd::STANDARD as BASE64_STANDARD;
 use rustfs_policy::policy::action::KmsAction;
 use rustfs_s3_types::S3ErrorCode;
@@ -429,42 +428,16 @@ pub(crate) async fn apply_managed_encryption_material_inner(
         )));
     }
 
-    let encryption_type = match server_side_encryption.as_str() {
-        "AES256" => SSEType::SseS3,
-        "aws:kms" => SSEType::SseKms,
-        _ => SSEType::SseS3,
-    };
+    let encryption_type = managed_sse_type(&server_side_encryption);
+    // Resolve the default and generate the DEK with the same service snapshot.
+    let service = host.encryption_service().await;
+    let kms_key_id = kms_key_id.or_else(|| service.as_ref()?.get_default_key_id().cloned());
 
-    // Determine KMS key ID to use for internal key wrapping.
-    let mut kms_key_candidate = kms_key_id.clone();
-    if kms_key_candidate.is_none() {
-        // Try to get default key from KMS service (if available)
-        if let Some(service) = host.encryption_service().await {
-            kms_key_candidate = service.get_default_key_id().cloned();
-            tracing::debug!(
-                default_key_id = ?kms_key_candidate,
-                "SSE-S3: KMS service available, default_key_id from config"
-            );
+    if encryption_type == SSEType::SseKms {
+        if let Some(key_id) = kms_key_id.as_deref() {
+            authorize_sse_kms_key(host, principal, encryption_type, KmsAction::GenerateDataKeyAction, key_id).await?;
         } else {
-            tracing::debug!("SSE-S3: KMS encryption service not available");
-        }
-    }
-
-    let kms_key_to_use = match (encryption_type, kms_key_candidate.clone()) {
-        (SSEType::SseS3, Some(kms_key_id)) => kms_key_id,
-        (SSEType::SseS3, None) => {
-            tracing::debug!("SSE-S3: no KMS key configured, falling back to \"default\" key ID");
-            "default".to_string()
-        }
-        (SSEType::SseKms, Some(kms_key_id)) => kms_key_id,
-        (SSEType::SseKms, None) => {
-            // Neither the request nor the bucket default named a key and no
-            // service default filled in. Without a service this is the same
-            // outage/misconfiguration the provider check below reports, so it
-            // must carry the same 503/400 split rather than an untyped
-            // internal error; with a running service that has no default key
-            // the caller simply has to name one.
-            if host.encryption_service().await.is_none() {
+            if service.is_none() {
                 return Err(sse_kms_unavailable_error(host.kms_configured_but_unavailable().await));
             }
             return Err(SseError {
@@ -474,42 +447,53 @@ pub(crate) async fn apply_managed_encryption_material_inner(
                 source: None,
             });
         }
-        _ => unreachable!("managed SSE branch only supports SSE-S3 or SSE-KMS"),
-    };
+    }
 
-    // The key is fully resolved here (request header, then bucket default, then the KMS
-    // service default), so this is the first point at which the caller can be held to the
-    // key it will actually be encrypted under.
-    authorize_sse_kms_key(host, principal, encryption_type, KmsAction::GenerateDataKeyAction, &kms_key_to_use).await?;
-
-    // A node-local master key is the explicit SSE-S3 fallback. Letting it serve
-    // an SSE-KMS request would persist an `aws:kms` marker and a KMS key id
-    // that never wrapped the data key, so refuse rather than downgrade.
-    //
-    // The refusal sits after the authorization gate so an unauthorized caller
-    // still sees AccessDenied whatever the KMS runtime state is, and it asks
-    // the resolved provider rather than a parallel availability signal,
-    // because the provider is what actually wraps the DEK.
-    let provider = match get_sse_dek_provider(host).await {
-        Ok(provider) => {
-            if matches!(encryption_type, SSEType::SseKms) && provider.wraps_dek_with_local_master_key() {
-                return Err(sse_kms_unavailable_error(host.kms_configured_but_unavailable().await));
-            }
-            provider
-        }
-        // With no master key set the local fallback fails with an SSE-S3-worded
-        // configuration error. An SSE-KMS request never asked for that provider,
-        // so it gets the SSE-KMS refusal instead of a message naming the wrong
-        // scheme.
-        Err(err) => {
-            if matches!(encryption_type, SSEType::SseKms) && host.encryption_service().await.is_none() {
-                return Err(sse_kms_unavailable_error(host.kms_configured_but_unavailable().await));
-            }
-            return Err(err);
-        }
-    };
     let object_context = build_object_encryption_context(bucket, key, ssekms_context.as_ref());
-    let (data_key, encrypted_data_key) = provider.generate_sse_dek(&object_context, &kms_key_to_use).await?;
+    let (kms_key_id, (data_key, encrypted_data_key)) = match (service, kms_key_id) {
+        (Some(service), key_id @ Some(_)) => {
+            let key = service
+                .create_data_key(&key_id, &object_context)
+                .await
+                .map_err(kms_operation_error)?;
+            (key_id, key)
+        }
+        #[cfg(any(test, feature = "test-util"))]
+        (None, Some(key_id)) if encryption_type == SSEType::SseKms => {
+            // The existing injected provider can stand in for a KMS in tests.
+            let Some(provider) = host
+                .local_sse_dek_provider()
+                .ok()
+                .filter(|provider| !provider.wraps_dek_with_local_master_key())
+            else {
+                return Err(sse_kms_unavailable_error(host.kms_configured_but_unavailable().await));
+            };
+            let key = provider.generate_sse_dek(&object_context, &key_id).await?;
+            (Some(key_id), key)
+        }
+        (None, _) if encryption_type == SSEType::SseKms => {
+            return Err(sse_kms_unavailable_error(host.kms_configured_but_unavailable().await));
+        }
+        (service, key_id) => match host.local_sse_dek_provider() {
+            Ok(provider) => {
+                let key_id = key_id.unwrap_or_else(|| "default".to_owned());
+                let key = provider.generate_sse_dek(&object_context, &key_id).await?;
+                (Some(key_id), key)
+            }
+            Err(local_error) => {
+                // Older deployments may have provisioned this KMS key without setting a default.
+                let Some(service) = service.filter(|_| local_error.code == S3ErrorCode::InvalidRequest) else {
+                    return Err(local_error);
+                };
+                let legacy_key_id = Some("default".to_owned());
+                let key = match service.create_data_key(&legacy_key_id, &object_context).await {
+                    Err(rustfs_kms::KmsError::KeyNotFound { .. }) => return Err(local_error),
+                    result => result.map_err(kms_operation_error)?,
+                };
+                (legacy_key_id, key)
+            }
+        },
+    };
 
     let algorithm = server_side_encryption.as_str().to_string();
     let object_key = new_key_under_data_key(&data_key, encryption_type, bucket, key)?;
@@ -517,7 +501,7 @@ pub(crate) async fn apply_managed_encryption_material_inner(
     Ok(EncryptionMaterial {
         sse_type: encryption_type,
         server_side_encryption,
-        kms_key_id: Some(kms_key_to_use),
+        kms_key_id,
         algorithm,
         key_bytes: object_key.key_bytes,
         base_nonce: object_key.base_nonce,
