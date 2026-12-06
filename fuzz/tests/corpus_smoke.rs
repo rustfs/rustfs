@@ -835,3 +835,56 @@ fn smoke_fuzz_filemeta_version_and_null_marker() {
         rustfs_fuzz::fuzz_filemeta_version_and_null_marker(input);
     }
 }
+
+#[test]
+fn smoke_ephyra_range_checksum_wildcard_regressions() {
+    use rustfs_rio::{ChecksumType, read_checksums, read_part_checksums, try_read_checksums, try_read_part_checksums};
+    use rustfs_storage_api::HTTPRangeSpec;
+    use rustfs_utils::string::match_as_pattern_prefix;
+
+    // BUG-1A / BUG-1B: 0-byte suffix, zero suffix, negative start, inverted range, i64::MIN overflow
+    for (is_suffix_length, start, end, res_size) in [
+        (true, -1, -1, 0),
+        (true, 35, -1, 0),
+        (true, 0, -1, 20),
+        (true, i64::MIN, -1, 20),
+        (false, i64::MIN, 158, 0),
+        (false, i64::MIN + 1, -1, 1),
+        (false, 84, 37, 85),
+        (false, 1, 0, 151),
+        (false, -183, 15, 0),
+    ] {
+        let spec = HTTPRangeSpec {
+            is_suffix_length,
+            start,
+            end,
+        };
+        assert!(spec.get_length(res_size).is_err());
+        assert!(spec.get_offset_length(res_size).is_err());
+    }
+
+    // BUG-2 / BUG-3: crafted varint parts_count must never panic or OOM
+    let mut overflow_buf = vec![];
+    // CRC32C (1) | MULTIPART (1<<16) | INCLUDES_MULTIPART (1<<18) = 0x50001 -> varint [0x81, 0x80, 0x14]
+    overflow_buf.extend_from_slice(&[0x81, 0x80, 0x14, 0x11, 0x22, 0x33, 0x44]);
+    // varint for u64::MAX (10 bytes)
+    overflow_buf.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01]);
+    assert!(read_checksums(&overflow_buf, 0).0.is_empty());
+    assert!(read_part_checksums(&overflow_buf).is_empty());
+    assert!(try_read_checksums(&overflow_buf, 1).is_err());
+    assert!(try_read_part_checksums(&overflow_buf).is_err());
+
+    // Synthetic malformed buffers into read_checksums / read_part_checksums must never panic
+    for input in synthetic_corpus(0xC4EC_5000_0007, 128) {
+        let _ = read_checksums(&input, 0);
+        let _ = read_checksums(&input, 1);
+        let _ = read_checksums(&input, i32::MIN);
+        let _ = read_part_checksums(&input);
+    }
+
+    // BUG-4: single-char '?' wildcard must not skip subsequent byte
+    assert!(!match_as_pattern_prefix("?a", "ab"));
+    assert!(!match_as_pattern_prefix("a?c", "aXd"));
+    assert!(match_as_pattern_prefix("a?*", "aXcd"));
+    let _ = ChecksumType::CRC32C;
+}
