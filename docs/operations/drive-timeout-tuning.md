@@ -84,7 +84,32 @@ Explicit per-operation overrides always win over the profile, so you can select
 | `RUSTFS_GET_DISK_READ_IDLE_TIMEOUT_SECS` | `120` | `30` floor | How long a GET body may make no downstream progress before its disk-read admission is released and the stream fails; a client that resumes within the window is unaffected. The effective value is never below 30 seconds or twice `RUSTFS_OBJECT_DISK_READ_TIMEOUT`. |
 | `RUSTFS_CAPACITY_STAT_TIMEOUT` | `3` | `60` | Base cooperative budget for an object-capacity disk scan. |
 | `RUSTFS_CAPACITY_MAX_TIMEOUT` | `15` | `60` | Upper bound for the dynamically adjusted object-capacity scan budget. |
-| `RUSTFS_DRIVE_MAX_TIMEOUT_DURATION` | `30` | — | Deprecated global fallback for every per-operation knob without an explicit override. Prefer the per-operation knobs. |
+| `RUSTFS_DRIVE_MAX_TIMEOUT_DURATION` | `30` | — | Direct ceiling for operations that have no per-operation knob (see [Operations bound by the max-duration ceiling](#operations-bound-by-the-max-duration-ceiling)), and the deprecated fallback for every per-operation knob without an explicit override. The high-latency profile does not raise it. |
+
+## Operations bound by the max-duration ceiling
+
+Several foreground operations have no `RUSTFS_DRIVE_*_TIMEOUT_SECS` knob of
+their own. They take `RUSTFS_DRIVE_MAX_TIMEOUT_DURATION` directly, so the
+default ceiling is **30 seconds** and `RUSTFS_DRIVE_TIMEOUT_PROFILE` does not
+widen it:
+
+| Operation | Covered calls |
+|---|---|
+| Version and XL metadata reads | `read_version`, `read_xl` |
+| Delete and delete-version | `delete`, including the namespace-owner and delete-version paths |
+| Rename and format materialization | `rename_data` (and its pool-meta CAS path), `rename_file_durable` |
+| Multipart part transactions | `prepare_part_transaction`, `settle_part_transaction` |
+| Raw file I/O | `read_multiple`, `write_all`, `read_all`, `write_format_control`, `compare_and_update_file` |
+| Remote-disk RPCs | The peer counterparts of the operations above, including `read_parts`, `check_parts`, and the peer S3 client's object and multipart calls |
+
+This is why widening `RUSTFS_DRIVE_METADATA_TIMEOUT_SECS` or selecting
+`high_latency` does not change how long a stuck `read_version` or `delete` may
+park: those operations are reading the max-duration value, not the metadata or
+profile value. To widen them, set `RUSTFS_DRIVE_MAX_TIMEOUT_DURATION`; the same
+value also remains the fallback for any per-operation knob that has no explicit
+override. A larger ceiling delays drive-fault detection for these operations,
+so raise it only after the walk-profile knobs above are ruled out as the cause
+of the observed stalls.
 
 The health-transition and probe knobs (`RUSTFS_DRIVE_TIMEOUT_HEALTH_ACTION`,
 `RUSTFS_DRIVE_ACTIVE_CHECK_*`, `RUSTFS_DRIVE_SUSPECT_FAILURE_THRESHOLD`, and the
