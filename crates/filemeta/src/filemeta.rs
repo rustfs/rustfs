@@ -679,7 +679,10 @@ impl FileMeta {
         // by `sorts_before`. Re-sort so an insert leaves the list canonical either
         // way, matching what `set_idx` already does on the replace path. Cheap: after
         // a correctly placed insert the slice is a single sorted run.
-        self.sort_by_mod_time();
+        // A one-entry history was already ordered before the insert.
+        if self.versions.len() > 2 {
+            self.sort_by_mod_time();
+        }
         Ok(())
 
         // if !ver.valid() {
