@@ -99,6 +99,7 @@ const DELETED_BUCKETS_PREFIX: &str = ".deleted";
 const SCANNER_BUCKET_LIST_SET_CONCURRENCY: usize = 4;
 const EVENT_BUCKET_DELETE_BLOCKED: &str = "bucket_delete_blocked";
 const EVENT_BUCKET_DELETE_ROLLBACK_FAILED: &str = "bucket_delete_rollback_failed";
+const EVENT_BUCKET_LIFECYCLE_READ_LOCK: &str = "bucket_lifecycle_read_lock";
 
 #[cfg(any(test, feature = "test-util"))]
 static FAIL_BEFORE_BUCKET_PUBLICATION: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
@@ -1260,20 +1261,54 @@ impl ECStore {
 
     /// The object commit path acquires this sentinel before bucket metadata and
     /// exact-object namespace locks.
-    pub(crate) async fn acquire_bucket_lifecycle_read_lock(&self, bucket: &str) -> Result<rustfs_lock::NamespaceLockGuard> {
-        let lock = self.new_ns_lock(bucket, BUCKET_LIFECYCLE_LOCK_OBJECT).await?;
-        lock.get_read_lock(get_lock_acquire_timeout()).await.map_err(|err| match err {
-            rustfs_lock::error::LockError::QuorumNotReached { required, achieved } => {
-                StorageError::NamespaceLockQuorumUnavailable {
-                    mode: "bucket_lifecycle_read",
-                    bucket: bucket.to_string(),
-                    object: BUCKET_LIFECYCLE_LOCK_OBJECT.to_string(),
-                    required,
-                    achieved,
-                }
+    #[track_caller]
+    pub(crate) fn acquire_bucket_lifecycle_read_lock<'a>(
+        &'a self,
+        bucket: &'a str,
+    ) -> impl Future<Output = Result<rustfs_lock::NamespaceLockGuard>> + 'a {
+        let caller = std::panic::Location::caller();
+        async move {
+            let lock = self.new_ns_lock(bucket, BUCKET_LIFECYCLE_LOCK_OBJECT).await?;
+            let guard = lock
+                .get_read_lock(get_lock_acquire_timeout())
+                .await
+                .map_err(|err| match err {
+                    rustfs_lock::error::LockError::QuorumNotReached { required, achieved } => {
+                        StorageError::NamespaceLockQuorumUnavailable {
+                            mode: "bucket_lifecycle_read",
+                            bucket: bucket.to_string(),
+                            object: BUCKET_LIFECYCLE_LOCK_OBJECT.to_string(),
+                            required,
+                            achieved,
+                        }
+                    }
+                    other => StorageError::Lock(other),
+                })?;
+            if crate::set_disk::is_object_lock_diag_enabled() {
+                let (physical_guard_id, peer_lock_ids) = match &guard {
+                    rustfs_lock::NamespaceLockGuard::Fast(guard) => (Some(guard.guard_id()), Vec::new()),
+                    rustfs_lock::NamespaceLockGuard::Standard(guard) => {
+                        (None, guard.granted_lock_ids().map(ToString::to_string).collect())
+                    }
+                };
+                let lock_id = guard.lock_id().map(ToString::to_string);
+                tracing::trace!(
+                    target: "rustfs_ecstore::object_lock_diag",
+                    event = EVENT_BUCKET_LIFECYCLE_READ_LOCK,
+                    component = "ecstore",
+                    subsystem = "bucket",
+                    state = "acquired",
+                    bucket,
+                    source_file = caller.file(),
+                    source_line = caller.line(),
+                    lock_id,
+                    physical_guard_id,
+                    peer_lock_ids = ?peer_lock_ids,
+                    "Bucket lifecycle read lock acquired"
+                );
             }
-            other => StorageError::Lock(other),
-        })
+            Ok(guard)
+        }
     }
 
     /// Acquire the bucket lifecycle read lock and validate the bucket
