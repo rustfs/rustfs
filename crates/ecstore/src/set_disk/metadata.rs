@@ -1762,6 +1762,20 @@ impl SetDisks {
             }
         }
 
+        // Writers normally assign a rotation of 1..=N. When every shard is
+        // eligible, rotate both owned buffers to the logical shard order.
+        if inconsistent == 0
+            && disks.len() == parts_metadata.len()
+            && distribution.len() == disks.len()
+            && let Some(offset) = distribution.first().and_then(|&slot| slot.checked_sub(1))
+            && offset < disks.len()
+            && distribution.iter().copied().eq((offset + 1..=disks.len()).chain(1..=offset))
+        {
+            disks.rotate_right(offset);
+            parts_metadata.rotate_right(offset);
+            return (disks, parts_metadata);
+        }
+
         let use_by_index = inconsistent < fi.erasure.parity_blocks;
         let init = fi.mod_time.is_none();
 
@@ -2439,11 +2453,21 @@ mod tests {
     #[tokio::test]
     async fn owned_shuffle_matches_borrowing_variant_when_consistent() {
         let tempdir = tempfile::tempdir().expect("tempdir should be created");
-        let (fi, parts) = shuffle_fixture(true);
+        let (mut fi, mut parts) = shuffle_fixture(true);
+        fi.erasure.distribution = vec![3, 1, 2];
+        for (part, &slot) in parts.iter_mut().zip(&fi.erasure.distribution) {
+            part.erasure.distribution.clone_from(&fi.erasure.distribution);
+            part.erasure.index = slot;
+        }
         let disks = shuffle_test_disks(&tempdir, parts.len()).await;
+        let disk_storage = disks.as_ptr();
+        let metadata_storage = parts.as_ptr();
 
         let (expected_disks, expected_parts) = SetDisks::shuffle_disks_and_parts_metadata_by_index(&disks, &parts, &fi);
         let (owned_disks, owned_parts) = SetDisks::shuffle_disks_and_parts_metadata_by_index_owned(disks, parts, &fi);
+
+        assert_eq!(owned_disks.as_ptr(), disk_storage, "reuse the physical disk slot buffer");
+        assert_eq!(owned_parts.as_ptr(), metadata_storage, "reuse the metadata slot buffer");
 
         assert_eq!(owned_parts, expected_parts, "owned shuffle must place identical metadata");
         let expected_slots: Vec<bool> = expected_disks.iter().map(Option::is_some).collect();
