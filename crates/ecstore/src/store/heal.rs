@@ -6240,4 +6240,138 @@ mod tests {
 
         shutdown.cancel();
     }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn degraded_set_object_heal_proceeds_when_quorum_has_no_delete_tx_and_fails_closed_when_tx_present() {
+        use crate::disk::DeleteOptions;
+
+        let (temp_dir, store, shutdown) = heal_store_with_pool_count(1).await;
+        let bucket = format!("degraded-heal-quorum-{}", Uuid::new_v4().simple());
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let object = "payload.bin";
+        let body = vec![0x6b; 64 * 1024];
+        store
+            .put_object(&bucket, object, &mut PutObjReader::from_vec(body), &ObjectOptions::default())
+            .await
+            .expect("put object");
+
+        let set = &store.pools[0].disk_set[0];
+        let orig_disks = set.disks.read().await.clone();
+        let disk2 = orig_disks[2].clone().expect("disk 2");
+
+        // Take disk 3 offline (3 of 4 online > N/2 -> strict majority confirms no delete tx).
+        set.disks.write().await[3] = None;
+
+        // 1. Shared-lock degraded heal (remove=false) repairs damaged online disk 2 instead of SlowDown.
+        disk2
+            .delete(
+                &bucket,
+                object,
+                DeleteOptions {
+                    recursive: true,
+                    immediate: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("delete disk 2 shard");
+        let shared_opts = HealOpts {
+            remove: false,
+            scan_mode: rustfs_heal_contracts::heal_channel::HealScanMode::Deep,
+            ..Default::default()
+        };
+        let shared_res = store
+            .heal_object_with_proof(&bucket, object, "", &shared_opts)
+            .await
+            .expect("degraded shared-lock heal must not return SlowDown when quorum has no delete tx");
+        assert!(shared_res.error.is_none(), "shared-lock heal error: {:?}", shared_res.error);
+        assert!(
+            disk2.read_xl(&bucket, object, false).await.is_ok(),
+            "disk 2 must be repaired while disk 3 is offline"
+        );
+
+        // 2. Exclusive write-lock degraded heal (remove=true) also repairs damaged online disk 2.
+        disk2
+            .delete(
+                &bucket,
+                object,
+                DeleteOptions {
+                    recursive: true,
+                    immediate: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("delete disk 2 shard again");
+        let remove_opts = HealOpts {
+            remove: true,
+            scan_mode: rustfs_heal_contracts::heal_channel::HealScanMode::Deep,
+            ..Default::default()
+        };
+        let remove_res = store
+            .heal_object_with_proof(&bucket, object, "", &remove_opts)
+            .await
+            .expect("degraded write-lock heal must not return SlowDown when quorum has no delete tx");
+        assert!(remove_res.error.is_none(), "write-lock heal error: {:?}", remove_res.error);
+        assert!(
+            disk2.read_xl(&bucket, object, false).await.is_ok(),
+            "disk 2 must be repaired under remove=true while disk 3 is offline"
+        );
+
+        // 3. When an active delete-transaction marker exists on an online drive while disk 3 is offline,
+        //    BOTH shared-lock and write-lock heals must still fail closed with SlowDown.
+        let tx_dir = temp_dir
+            .path()
+            .join("pool0-disk0")
+            .join(&bucket)
+            .join(object)
+            .join(Uuid::new_v4().to_string());
+        tokio::fs::create_dir_all(&tx_dir).await.expect("create tx dir");
+        tokio::fs::write(tx_dir.join("delete-prepared"), b"pending-tx")
+            .await
+            .expect("write delete-prepared marker");
+
+        let assert_slowdown = |res: Result<HealObjectStorageResult>, label: &str| match res {
+            Ok(out) => {
+                assert!(
+                    matches!(out.error, Some(StorageError::SlowDown)),
+                    "{label}: expected Some(SlowDown), got {:?}",
+                    out.error
+                );
+                assert!(out.absence.is_none(), "{label}: must not return absence proof on SlowDown");
+            }
+            Err(err) => {
+                assert!(matches!(err, StorageError::SlowDown), "{label}: expected Err(SlowDown), got {err:?}");
+            }
+        };
+
+        assert_slowdown(
+            store.heal_object_with_proof(&bucket, object, "", &shared_opts).await,
+            "shared-lock heal with active delete tx",
+        );
+        assert_slowdown(
+            store.heal_object_with_proof(&bucket, object, "", &remove_opts).await,
+            "write-lock heal with active delete tx",
+        );
+
+        tokio::fs::remove_dir_all(&tx_dir).await.expect("remove tx dir");
+
+        // 4. When <= N/2 drives are online (2 of 4 offline -> no strict majority), both paths fail closed.
+        set.disks.write().await[2] = None;
+        assert_slowdown(
+            store.heal_object_with_proof(&bucket, object, "", &shared_opts).await,
+            "shared-lock heal without strict majority",
+        );
+        assert_slowdown(
+            store.heal_object_with_proof(&bucket, object, "", &remove_opts).await,
+            "write-lock heal without strict majority",
+        );
+
+        *set.disks.write().await = orig_disks;
+        shutdown.cancel();
+    }
 }

@@ -1309,21 +1309,34 @@ impl SetDisks {
         .await;
 
         let mut found_transactions = false;
+        let mut inspected = 0usize;
         let mut unavailable = !complete_inventory;
+        let mut unsupported = false;
         for result in results {
             match result {
-                Ok(true) => found_transactions = true,
-                Ok(false) => {}
+                Ok(true) => {
+                    inspected += 1;
+                    found_transactions = true;
+                }
+                Ok(false) => {
+                    inspected += 1;
+                }
                 Err(ref error) if is_delete_recovery_probe_unavailable(error) => {
                     unavailable = true;
+                    unsupported |= super::delete_recovery::unsupported_recovery(error);
                 }
                 Err(_) => return SharedHealDeleteRecoveryProbe::NeedsExclusiveRecovery,
             }
         }
-        if unavailable {
+        let no_transactions_at_quorum = !found_transactions && !unsupported && inspected > self.set_drive_count / 2;
+        if found_transactions {
+            if unavailable {
+                SharedHealDeleteRecoveryProbe::Unavailable
+            } else {
+                SharedHealDeleteRecoveryProbe::NeedsExclusiveRecovery
+            }
+        } else if unavailable && !no_transactions_at_quorum {
             SharedHealDeleteRecoveryProbe::Unavailable
-        } else if found_transactions {
-            SharedHealDeleteRecoveryProbe::NeedsExclusiveRecovery
         } else {
             SharedHealDeleteRecoveryProbe::Clean
         }
@@ -4976,10 +4989,21 @@ impl SetDisks {
                 ));
             }
             if let Some(error) = recovery.unresolved_heal_error(bucket, object) {
-                if !recovery.blocked_only_by_superseded_write_backups() {
+                let degraded_clean_quorum = recovery.pending > 0
+                    && recovery.discovered == 0
+                    && recovery.blocked == 0
+                    && recovery.legacy_ambiguous == 0
+                    && recovery.conflicting_transaction.is_none()
+                    && recovery.no_transactions_at_quorum;
+                if degraded_clean_quorum {
+                    // A strict majority of drives confirmed zero delete transactions for this key,
+                    // so no committed delete transaction can exist on the offline drive(s). Allow
+                    // degraded-set object healing and retired-marker deferral to proceed.
+                } else if !recovery.blocked_only_by_superseded_write_backups() {
                     return Err(error);
+                } else {
+                    superseded_write_backups = true;
                 }
-                superseded_write_backups = true;
             }
         }
 
