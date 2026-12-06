@@ -33,7 +33,7 @@ use bytes::{Buf as _, Bytes};
 use datafusion::{
     arrow::{csv, datatypes::SchemaRef, error::ArrowError, json, record_batch::RecordBatch},
     catalog::Session,
-    common::{DataFusionError, Result as DFResult, config::CsvOptions, tree_node::TreeNodeRecursion},
+    common::{DataFusionError, Result as DFResult, config::CsvOptions},
     datasource::{
         TableProvider,
         listing::PartitionedFile,
@@ -49,7 +49,7 @@ use datafusion::{
     logical_expr::{Expr, TableType},
     object_store::{GetOptions, ObjectStore, ObjectStoreExt as _, path::Path},
     physical_expr::projection::ProjectionExprs,
-    physical_plan::{DisplayFormatType, ExecutionPlan, PhysicalExpr, apply_expression_roots, metrics::ExecutionPlanMetricsSet},
+    physical_plan::{DisplayFormatType, ExecutionPlan, metrics::ExecutionPlanMetricsSet},
 };
 use futures::{Stream, StreamExt as _, TryStreamExt as _, stream::BoxStream};
 use rustfs_s3select_api::QueryResult;
@@ -134,7 +134,7 @@ impl TableProvider for DelimitedSelectTable {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&[usize]>,
+        projection: Option<&Vec<usize>>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
@@ -146,7 +146,7 @@ impl TableProvider for DelimitedSelectTable {
         ));
         let config = FileScanConfigBuilder::new(self.object_store_url.clone(), file_source)
             .with_file(PartitionedFile::new(self.object_path.clone(), self.object_size))
-            .with_projection_indices(projection.map(ToOwned::to_owned))?
+            .with_projection_indices(projection.cloned())?
             .with_limit(scan_limit)
             .build();
         let plan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(config);
@@ -245,13 +245,6 @@ impl FileSource for DelimitedSource {
             }
             _ => Ok(()),
         }
-    }
-
-    fn apply_expressions(
-        &self,
-        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DFResult<TreeNodeRecursion>,
-    ) -> DFResult<TreeNodeRecursion> {
-        apply_expression_roots(self.projection.source.iter(), f)
     }
 }
 

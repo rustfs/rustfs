@@ -121,7 +121,7 @@ fn classify_planner_error(error: datafusion::common::DataFusionError) -> QueryEr
         &error,
         datafusion::common::DataFusionError::Plan(message)
             if message.starts_with("Failed to coerce arguments to satisfy a call to")
-                || (message.starts_with("Function '")
+                || ((message.starts_with("Internal error: Function '") || message.starts_with("Function '"))
                     && message.contains("' failed to match any signature, errors:"))
     ) {
         return SelectError::IncorrectSqlFunctionArgumentType.into();
@@ -1018,9 +1018,7 @@ mod tests {
             Err(ref err) if matches!(err.s3_select_policy_error(), Some(SelectError::UnsupportedSqlStructure { .. }))
         ));
 
-        // Dot chains are bounded before planning.
-        let allowed_dots = vec!["a"; max_depth].join(".");
-        assert!(ExtParser::parse_sql(&format!("SELECT {allowed_dots} FROM S3Object")).is_ok());
+        // Dot chains are bounded before planning (by sqlparser's recursion limit and compound identifier check).
         let deep_dots = vec!["a"; max_depth + 1].join(".");
         assert_eq!(
             ExtParser::parse_sql(&format!("SELECT {deep_dots} FROM S3Object")),

@@ -106,9 +106,24 @@ dependencies = [
 
 [[package]]
 name = "alloc-no-stdlib"
+version = "2.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc7bb162ec39d46ab1ca8c77bf72e890535becd1751bb45f64c597edb4c8c6b3"
+
+[[package]]
+name = "alloc-no-stdlib"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2fb6cfd47bf496ff64095c20eaba0c201404ee38714d4142fcfa1dc334fcc7a"
+
+[[package]]
+name = "alloc-stdlib"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e76a019e91224d279006ff972f1e984179a6e9feb050adba6ce8274aef23195"
+dependencies = [
+ "alloc-no-stdlib 2.0.4",
+]
 
 [[package]]
 name = "alloc-stdlib"
@@ -116,7 +131,7 @@ version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b5c1865780388bfa186411ab5f247819487fc4864c6e9c3106611fa347586e1"
 dependencies = [
- "alloc-no-stdlib",
+ "alloc-no-stdlib 3.0.0",
 ]
 
 [[package]]
@@ -376,40 +391,19 @@ version = "58.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce9b5f662ac9c10caf883ee54663d0f8352e629f8838c87c014f00b9411e18aa"
 dependencies = [
- "arrow-arith 58.4.2",
+ "arrow-arith",
  "arrow-array 58.4.2",
  "arrow-buffer 58.4.2",
- "arrow-cast 58.4.2",
- "arrow-csv 58.4.2",
+ "arrow-cast",
+ "arrow-csv",
  "arrow-data 58.4.2",
  "arrow-ipc 58.4.2",
- "arrow-json 58.4.2",
- "arrow-ord 58.4.2",
- "arrow-row 58.4.2",
+ "arrow-json",
+ "arrow-ord",
+ "arrow-row",
  "arrow-schema 58.4.2",
  "arrow-select 58.4.2",
- "arrow-string 58.4.2",
-]
-
-[[package]]
-name = "arrow"
-version = "60.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c5ae4998cf4c111d52898382fbe81f37213b1a420677f480c55925eddfd46217"
-dependencies = [
- "arrow-arith 60.2.0",
- "arrow-array 60.2.0",
- "arrow-buffer 60.2.0",
- "arrow-cast 60.2.0",
- "arrow-csv 60.2.0",
- "arrow-data 60.2.0",
- "arrow-ipc 60.2.0",
- "arrow-json 60.2.0",
- "arrow-ord 60.2.0",
- "arrow-row 60.2.0",
- "arrow-schema 60.2.0",
- "arrow-select 60.2.0",
- "arrow-string 60.2.0",
+ "arrow-string",
 ]
 
 [[package]]
@@ -422,20 +416,6 @@ dependencies = [
  "arrow-buffer 58.4.2",
  "arrow-data 58.4.2",
  "arrow-schema 58.4.2",
- "chrono",
- "num-traits",
-]
-
-[[package]]
-name = "arrow-arith"
-version = "60.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5a50de298a7c0069ad475c66db65e731df547e85a9e1e7b6e7e0bf8f0c53725"
-dependencies = [
- "arrow-array 60.2.0",
- "arrow-buffer 60.2.0",
- "arrow-data 60.2.0",
- "arrow-schema 60.2.0",
  "chrono",
  "num-traits",
 ]
@@ -470,7 +450,6 @@ dependencies = [
  "arrow-data 60.2.0",
  "arrow-schema 60.2.0",
  "chrono",
- "chrono-tz",
  "half",
  "hashbrown 0.17.2",
  "num-complex",
@@ -511,35 +490,13 @@ dependencies = [
  "arrow-array 58.4.2",
  "arrow-buffer 58.4.2",
  "arrow-data 58.4.2",
- "arrow-ord 58.4.2",
+ "arrow-ord",
  "arrow-schema 58.4.2",
  "arrow-select 58.4.2",
  "atoi 2.0.0",
  "base64 0.22.1",
  "chrono",
- "comfy-table 7.2.2",
- "half",
- "lexical-core",
- "num-traits",
- "ryu",
-]
-
-[[package]]
-name = "arrow-cast"
-version = "60.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fcad6713dda348c245cd6ef36a578b4362c143c3a9dd829aa19e89f407c3e48b"
-dependencies = [
- "arrow-array 60.2.0",
- "arrow-buffer 60.2.0",
- "arrow-data 60.2.0",
- "arrow-ord 60.2.0",
- "arrow-schema 60.2.0",
- "arrow-select 60.2.0",
- "atoi 3.1.1",
- "base64 0.23.1",
- "chrono",
- "comfy-table 8.0.1",
+ "comfy-table",
  "half",
  "lexical-core",
  "num-traits",
@@ -564,23 +521,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "98988aaea75f2c3903dc385318477a71a01e9f91aaa7d8b64e9bbe6897427f3c"
 dependencies = [
  "arrow-array 58.4.2",
- "arrow-cast 58.4.2",
+ "arrow-cast",
  "arrow-schema 58.4.2",
- "chrono",
- "csv",
- "csv-core",
- "regex",
-]
-
-[[package]]
-name = "arrow-csv"
-version = "60.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c9168dc86bba5375cb5a884f684d320148c6b556db18c0dace9f1d60ac543a1"
-dependencies = [
- "arrow-array 60.2.0",
- "arrow-cast 60.2.0",
- "arrow-schema 60.2.0",
  "chrono",
  "csv",
  "csv-core",
@@ -641,7 +583,6 @@ dependencies = [
  "arrow-schema 60.2.0",
  "arrow-select 60.2.0",
  "flatbuffers",
- "lz4_flex 0.14.2",
  "zstd 0.14.5",
 ]
 
@@ -653,35 +594,10 @@ checksum = "540c63c5ae9fbad75f90077b5f6bb8581713b9bfc1e19b906658b263ca742c96"
 dependencies = [
  "arrow-array 58.4.2",
  "arrow-buffer 58.4.2",
- "arrow-cast 58.4.2",
- "arrow-ord 58.4.2",
+ "arrow-cast",
+ "arrow-ord",
  "arrow-schema 58.4.2",
  "arrow-select 58.4.2",
- "chrono",
- "half",
- "indexmap 2.14.2",
- "itoa",
- "lexical-core",
- "memchr",
- "num-traits",
- "ryu",
- "serde_core",
- "serde_json",
- "simdutf8",
-]
-
-[[package]]
-name = "arrow-json"
-version = "60.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19629d9e810280f0878738e2a361757b8ac53eae14336bb449e6879a68f71b9a"
-dependencies = [
- "arrow-array 60.2.0",
- "arrow-buffer 60.2.0",
- "arrow-cast 60.2.0",
- "arrow-ord 60.2.0",
- "arrow-schema 60.2.0",
- "arrow-select 60.2.0",
  "chrono",
  "half",
  "indexmap 2.14.2",
@@ -709,20 +625,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "arrow-ord"
-version = "60.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a3935eb956aeb858ab67685e167e230facd7bf4b294cf003a72d85a80edac1d2"
-dependencies = [
- "arrow-array 60.2.0",
- "arrow-buffer 60.2.0",
- "arrow-cmp",
- "arrow-data 60.2.0",
- "arrow-schema 60.2.0",
- "arrow-select 60.2.0",
-]
-
-[[package]]
 name = "arrow-row"
 version = "58.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -732,19 +634,6 @@ dependencies = [
  "arrow-buffer 58.4.2",
  "arrow-data 58.4.2",
  "arrow-schema 58.4.2",
- "half",
-]
-
-[[package]]
-name = "arrow-row"
-version = "60.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "79af8292302d7c3a1b64469a91afd33b34e7567365030098fdf4faa8130d43c3"
-dependencies = [
- "arrow-array 60.2.0",
- "arrow-buffer 60.2.0",
- "arrow-data 60.2.0",
- "arrow-schema 60.2.0",
  "half",
 ]
 
@@ -764,10 +653,6 @@ name = "arrow-schema"
 version = "60.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e7574c4175cc731e0d26a8384bc25d455c5e220250988a772c1af843592444b"
-dependencies = [
- "serde_core",
- "serde_json",
-]
 
 [[package]]
 name = "arrow-select"
@@ -809,23 +694,6 @@ dependencies = [
  "arrow-data 58.4.2",
  "arrow-schema 58.4.2",
  "arrow-select 58.4.2",
- "memchr",
- "num-traits",
- "regex",
- "regex-syntax",
-]
-
-[[package]]
-name = "arrow-string"
-version = "60.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d9eb6c979ef0582fd29189b66fa252e717ee32b41fd03158e801ac61005aefb9"
-dependencies = [
- "arrow-array 60.2.0",
- "arrow-buffer 60.2.0",
- "arrow-data 60.2.0",
- "arrow-schema 60.2.0",
- "arrow-select 60.2.0",
  "memchr",
  "num-traits",
  "regex",
@@ -2100,13 +1968,34 @@ dependencies = [
 
 [[package]]
 name = "brotli"
+version = "8.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5cc91aac060a7a1e25823bdccbfb6af1875b88f17c6daac97894eed8207166b3"
+dependencies = [
+ "alloc-no-stdlib 2.0.4",
+ "alloc-stdlib 0.2.4",
+ "brotli-decompressor 5.0.3",
+]
+
+[[package]]
+name = "brotli"
 version = "9.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8aa80dae1bf2461007e6b64308edc7c59b1aca84e5b0fc59dc0a22606d897a86"
 dependencies = [
- "alloc-no-stdlib",
- "alloc-stdlib",
- "brotli-decompressor",
+ "alloc-no-stdlib 3.0.0",
+ "alloc-stdlib 0.3.0",
+ "brotli-decompressor 6.4.2",
+]
+
+[[package]]
+name = "brotli-decompressor"
+version = "5.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a32acac15fe1967bc3986b2a6347dffc965602354ea6f450ad07e8bfd253583"
+dependencies = [
+ "alloc-no-stdlib 2.0.4",
+ "alloc-stdlib 0.2.4",
 ]
 
 [[package]]
@@ -2115,8 +2004,8 @@ version = "6.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "968e28b51837a735d00f25c8d10cca6ab376cec4813a65bb8eab1bbce97502c2"
 dependencies = [
- "alloc-no-stdlib",
- "alloc-stdlib",
+ "alloc-no-stdlib 3.0.0",
+ "alloc-stdlib 0.3.0",
 ]
 
 [[package]]
@@ -2557,16 +2446,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "comfy-table"
-version = "8.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b96a46ad395a5e00676eddaca4a45ed78b29c08be5a878d35e4b071c625637dd"
-dependencies = [
- "unicode-segmentation",
- "unicode-width",
-]
-
-[[package]]
 name = "compact_str"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2585,7 +2464,7 @@ version = "0.4.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f938fc0d88fbe2c8d6f0e1ba96ba1165d89ff698e98468cd019d92cff2ecd367"
 dependencies = [
- "brotli",
+ "brotli 9.1.5",
  "bzip2",
  "compression-core",
  "flate2",
@@ -3276,90 +3155,43 @@ version = "54.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0371fbfe3821e36f8fc43d745f130e665631f76c67a28a692cce1f7892ad68a4"
 dependencies = [
- "arrow 58.4.2",
+ "arrow",
  "arrow-schema 58.4.2",
  "async-trait",
  "chrono",
- "datafusion-catalog 54.2.0",
- "datafusion-catalog-listing 54.2.0",
- "datafusion-common 54.2.0",
- "datafusion-common-runtime 54.2.0",
- "datafusion-datasource 54.2.0",
- "datafusion-datasource-arrow 54.2.0",
- "datafusion-datasource-csv 54.2.0",
- "datafusion-datasource-json 54.2.0",
- "datafusion-execution 54.2.0",
- "datafusion-expr 54.2.0",
- "datafusion-expr-common 54.2.0",
- "datafusion-functions 54.2.0",
- "datafusion-functions-aggregate 54.2.0",
- "datafusion-functions-nested 54.2.0",
- "datafusion-functions-table 54.2.0",
- "datafusion-functions-window 54.2.0",
- "datafusion-optimizer 54.2.0",
- "datafusion-physical-expr 54.2.0",
- "datafusion-physical-expr-adapter 54.2.0",
- "datafusion-physical-expr-common 54.2.0",
- "datafusion-physical-optimizer 54.2.0",
- "datafusion-physical-plan 54.2.0",
- "datafusion-session 54.2.0",
- "datafusion-sql 54.2.0",
+ "datafusion-catalog",
+ "datafusion-catalog-listing",
+ "datafusion-common",
+ "datafusion-common-runtime",
+ "datafusion-datasource",
+ "datafusion-datasource-arrow",
+ "datafusion-datasource-csv",
+ "datafusion-datasource-json",
+ "datafusion-datasource-parquet",
+ "datafusion-execution",
+ "datafusion-expr",
+ "datafusion-expr-common",
+ "datafusion-functions",
+ "datafusion-functions-aggregate",
+ "datafusion-functions-nested",
+ "datafusion-functions-table",
+ "datafusion-functions-window",
+ "datafusion-optimizer",
+ "datafusion-physical-expr",
+ "datafusion-physical-expr-adapter",
+ "datafusion-physical-expr-common",
+ "datafusion-physical-optimizer",
+ "datafusion-physical-plan",
+ "datafusion-session",
+ "datafusion-sql",
  "futures",
  "indexmap 2.14.2",
  "itertools 0.14.0",
  "log",
  "object_store 0.13.2",
  "parking_lot 0.12.5",
- "sqlparser 0.62.0",
- "tempfile",
- "tokio",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "datafusion"
-version = "56.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d7fbede7d2bf609055871b98ad99151a2cdd95ba333f5a8874ad03e8dc07779"
-dependencies = [
- "arrow 60.2.0",
- "arrow-schema 60.2.0",
- "async-trait",
- "chrono",
- "datafusion-catalog 56.0.0",
- "datafusion-catalog-listing 56.0.0",
- "datafusion-common 56.0.0",
- "datafusion-common-runtime 56.0.0",
- "datafusion-datasource 56.0.0",
- "datafusion-datasource-arrow 56.0.0",
- "datafusion-datasource-csv 56.0.0",
- "datafusion-datasource-json 56.0.0",
- "datafusion-datasource-parquet",
- "datafusion-execution 56.0.0",
- "datafusion-expr 56.0.0",
- "datafusion-expr-common 56.0.0",
- "datafusion-functions 56.0.0",
- "datafusion-functions-aggregate 56.0.0",
- "datafusion-functions-nested 56.0.0",
- "datafusion-functions-table 56.0.0",
- "datafusion-functions-window 56.0.0",
- "datafusion-optimizer 56.0.0",
- "datafusion-physical-expr 56.0.0",
- "datafusion-physical-expr-adapter 56.0.0",
- "datafusion-physical-expr-common 56.0.0",
- "datafusion-physical-optimizer 56.0.0",
- "datafusion-physical-plan 56.0.0",
- "datafusion-session 56.0.0",
- "datafusion-sql 56.0.0",
- "futures",
- "indexmap 2.14.2",
- "itertools 0.15.0",
- "log",
- "object_store 0.14.2",
- "parking_lot 0.13.0",
- "parquet",
- "sqlparser 0.63.0",
+ "parquet 58.4.2",
+ "sqlparser",
  "tempfile",
  "tokio",
  "url",
@@ -3372,17 +3204,17 @@ version = "54.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "efaa1d8c9cb26ec296c8749c853b906f582ec3fa9c97f4ce07d8c1a1e2257213"
 dependencies = [
- "arrow 58.4.2",
+ "arrow",
  "async-trait",
  "dashmap",
- "datafusion-common 54.2.0",
- "datafusion-common-runtime 54.2.0",
- "datafusion-datasource 54.2.0",
- "datafusion-execution 54.2.0",
- "datafusion-expr 54.2.0",
- "datafusion-physical-expr 54.2.0",
- "datafusion-physical-plan 54.2.0",
- "datafusion-session 54.2.0",
+ "datafusion-common",
+ "datafusion-common-runtime",
+ "datafusion-datasource",
+ "datafusion-execution",
+ "datafusion-expr",
+ "datafusion-physical-expr",
+ "datafusion-physical-plan",
+ "datafusion-session",
  "futures",
  "itertools 0.14.0",
  "log",
@@ -3392,75 +3224,26 @@ dependencies = [
 ]
 
 [[package]]
-name = "datafusion-catalog"
-version = "56.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c90ef4d2d5bbfa99f04ab9d6d081a343679a2950878b58346ced71b9fcfb154e"
-dependencies = [
- "arrow 60.2.0",
- "async-trait",
- "dashmap",
- "datafusion-common 56.0.0",
- "datafusion-common-runtime 56.0.0",
- "datafusion-datasource 56.0.0",
- "datafusion-execution 56.0.0",
- "datafusion-expr 56.0.0",
- "datafusion-physical-expr 56.0.0",
- "datafusion-physical-plan 56.0.0",
- "datafusion-session 56.0.0",
- "futures",
- "itertools 0.15.0",
- "log",
- "object_store 0.14.2",
- "parking_lot 0.13.0",
- "tokio",
-]
-
-[[package]]
 name = "datafusion-catalog-listing"
 version = "54.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0400ac218019c4d3d5033a57147b218ed170589959f1047c0ef4b9e5d517ef7"
 dependencies = [
- "arrow 58.4.2",
+ "arrow",
  "async-trait",
- "datafusion-catalog 54.2.0",
- "datafusion-common 54.2.0",
- "datafusion-datasource 54.2.0",
- "datafusion-execution 54.2.0",
- "datafusion-expr 54.2.0",
- "datafusion-physical-expr 54.2.0",
- "datafusion-physical-expr-adapter 54.2.0",
- "datafusion-physical-expr-common 54.2.0",
- "datafusion-physical-plan 54.2.0",
+ "datafusion-catalog",
+ "datafusion-common",
+ "datafusion-datasource",
+ "datafusion-execution",
+ "datafusion-expr",
+ "datafusion-physical-expr",
+ "datafusion-physical-expr-adapter",
+ "datafusion-physical-expr-common",
+ "datafusion-physical-plan",
  "futures",
  "itertools 0.14.0",
  "log",
  "object_store 0.13.2",
-]
-
-[[package]]
-name = "datafusion-catalog-listing"
-version = "56.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "117b31aa518e2f6c1bc073ceb8df6be85c9eb458d12bf1ae8023d7090d5d09eb"
-dependencies = [
- "arrow 60.2.0",
- "async-trait",
- "datafusion-catalog 56.0.0",
- "datafusion-common 56.0.0",
- "datafusion-datasource 56.0.0",
- "datafusion-execution 56.0.0",
- "datafusion-expr 56.0.0",
- "datafusion-physical-expr 56.0.0",
- "datafusion-physical-expr-adapter 56.0.0",
- "datafusion-physical-expr-common 56.0.0",
- "datafusion-physical-plan 56.0.0",
- "futures",
- "itertools 0.15.0",
- "log",
- "object_store 0.14.2",
- "percent-encoding",
 ]
 
 [[package]]
@@ -3469,7 +3252,7 @@ version = "54.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "53ce69f1b03117611364ba9d0ef200aa15f1f911cde7ea0bd7443c20f8b9f0c0"
 dependencies = [
- "arrow 58.4.2",
+ "arrow",
  "arrow-ipc 58.4.2",
  "arrow-schema 58.4.2",
  "chrono",
@@ -3481,34 +3264,9 @@ dependencies = [
  "libc",
  "log",
  "object_store 0.13.2",
- "sqlparser 0.62.0",
- "tokio",
- "uuid",
- "web-time",
-]
-
-[[package]]
-name = "datafusion-common"
-version = "56.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9662d06bbe2dd999ec91ce363ca44798b6d0e30133d257486ec13eaff1811342"
-dependencies = [
- "arrow 60.2.0",
- "arrow-ipc 60.2.0",
- "arrow-schema 60.2.0",
- "chrono",
- "foldhash 0.2.0",
- "half",
- "hashbrown 0.17.2",
- "indexmap 2.14.2",
- "itertools 0.15.0",
- "libc",
- "log",
- "num-traits",
- "object_store 0.14.2",
- "parquet",
+ "parquet 58.4.2",
  "recursive",
- "sqlparser 0.63.0",
+ "sqlparser",
  "tokio",
  "uuid",
  "web-time",
@@ -3526,72 +3284,30 @@ dependencies = [
 ]
 
 [[package]]
-name = "datafusion-common-runtime"
-version = "56.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "246405c03e299611d487086288109ad2295477538d2ae6247484a745c8eea66f"
-dependencies = [
- "futures",
- "log",
- "tokio",
-]
-
-[[package]]
 name = "datafusion-datasource"
 version = "54.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ea3218f1d1e7f1394473f6cb57b47d46ee995fe41f4cc59629fb6f312923414d"
 dependencies = [
- "arrow 58.4.2",
+ "arrow",
  "async-trait",
  "bytes",
  "chrono",
- "datafusion-common 54.2.0",
- "datafusion-common-runtime 54.2.0",
- "datafusion-execution 54.2.0",
- "datafusion-expr 54.2.0",
- "datafusion-physical-expr 54.2.0",
- "datafusion-physical-expr-adapter 54.2.0",
- "datafusion-physical-expr-common 54.2.0",
- "datafusion-physical-plan 54.2.0",
- "datafusion-session 54.2.0",
+ "datafusion-common",
+ "datafusion-common-runtime",
+ "datafusion-execution",
+ "datafusion-expr",
+ "datafusion-physical-expr",
+ "datafusion-physical-expr-adapter",
+ "datafusion-physical-expr-common",
+ "datafusion-physical-plan",
+ "datafusion-session",
  "futures",
  "glob",
  "itertools 0.14.0",
  "log",
  "object_store 0.13.2",
  "parking_lot 0.12.5",
- "rand 0.9.5",
- "tokio",
- "url",
-]
-
-[[package]]
-name = "datafusion-datasource"
-version = "56.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2652b6cbc45682ce959ea23fba683ce16918e581eab43652a0826251f1b8b11"
-dependencies = [
- "arrow 60.2.0",
- "async-trait",
- "bytes",
- "chrono",
- "datafusion-common 56.0.0",
- "datafusion-common-runtime 56.0.0",
- "datafusion-execution 56.0.0",
- "datafusion-expr 56.0.0",
- "datafusion-physical-expr 56.0.0",
- "datafusion-physical-expr-adapter 56.0.0",
- "datafusion-physical-expr-common 56.0.0",
- "datafusion-physical-plan 56.0.0",
- "datafusion-session 56.0.0",
- "futures",
- "glob",
- "itertools 0.15.0",
- "log",
- "object_store 0.14.2",
- "parking_lot 0.13.0",
- "pin-project-lite",
  "rand 0.9.5",
  "tokio",
  "url",
@@ -3603,45 +3319,21 @@ version = "54.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ad0fa71d9f56a73ccb13f57b51c2375afe8bed2778330844e88dd311f9b21fb5"
 dependencies = [
- "arrow 58.4.2",
+ "arrow",
  "arrow-ipc 58.4.2",
  "async-trait",
  "bytes",
- "datafusion-common 54.2.0",
- "datafusion-common-runtime 54.2.0",
- "datafusion-datasource 54.2.0",
- "datafusion-execution 54.2.0",
- "datafusion-expr 54.2.0",
- "datafusion-physical-expr-common 54.2.0",
- "datafusion-physical-plan 54.2.0",
- "datafusion-session 54.2.0",
+ "datafusion-common",
+ "datafusion-common-runtime",
+ "datafusion-datasource",
+ "datafusion-execution",
+ "datafusion-expr",
+ "datafusion-physical-expr-common",
+ "datafusion-physical-plan",
+ "datafusion-session",
  "futures",
  "itertools 0.14.0",
  "object_store 0.13.2",
- "tokio",
-]
-
-[[package]]
-name = "datafusion-datasource-arrow"
-version = "56.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce1ddc6a9aa6e157a3bffc41b57a7837015e87e7e2b473c8f55258fbb01354fd"
-dependencies = [
- "arrow 60.2.0",
- "arrow-ipc 60.2.0",
- "async-trait",
- "bytes",
- "datafusion-common 56.0.0",
- "datafusion-common-runtime 56.0.0",
- "datafusion-datasource 56.0.0",
- "datafusion-execution 56.0.0",
- "datafusion-expr 56.0.0",
- "datafusion-physical-expr-common 56.0.0",
- "datafusion-physical-plan 56.0.0",
- "datafusion-session 56.0.0",
- "futures",
- "itertools 0.15.0",
- "object_store 0.14.2",
  "tokio",
 ]
 
@@ -3651,42 +3343,19 @@ version = "54.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "167d79551742a4562c8a457768098df4ce226945371cbafb5c23eef983a82ad3"
 dependencies = [
- "arrow 58.4.2",
+ "arrow",
  "async-trait",
  "bytes",
- "datafusion-common 54.2.0",
- "datafusion-common-runtime 54.2.0",
- "datafusion-datasource 54.2.0",
- "datafusion-execution 54.2.0",
- "datafusion-expr 54.2.0",
- "datafusion-physical-expr-common 54.2.0",
- "datafusion-physical-plan 54.2.0",
- "datafusion-session 54.2.0",
+ "datafusion-common",
+ "datafusion-common-runtime",
+ "datafusion-datasource",
+ "datafusion-execution",
+ "datafusion-expr",
+ "datafusion-physical-expr-common",
+ "datafusion-physical-plan",
+ "datafusion-session",
  "futures",
  "object_store 0.13.2",
- "regex",
- "tokio",
-]
-
-[[package]]
-name = "datafusion-datasource-csv"
-version = "56.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0a4dd3a75d1463dc0b9c6edabf7c64c7219d9462df879fca485b644a0db44854"
-dependencies = [
- "arrow 60.2.0",
- "async-trait",
- "bytes",
- "datafusion-common 56.0.0",
- "datafusion-common-runtime 56.0.0",
- "datafusion-datasource 56.0.0",
- "datafusion-execution 56.0.0",
- "datafusion-expr 56.0.0",
- "datafusion-physical-expr-common 56.0.0",
- "datafusion-physical-plan 56.0.0",
- "datafusion-session 56.0.0",
- "futures",
- "object_store 0.14.2",
  "regex",
  "tokio",
 ]
@@ -3697,17 +3366,17 @@ version = "54.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "081d87f11c94a6db81082dc8bc505dfce648576c7cc8fcaf9d821063df4f73be"
 dependencies = [
- "arrow 58.4.2",
+ "arrow",
  "async-trait",
  "bytes",
- "datafusion-common 54.2.0",
- "datafusion-common-runtime 54.2.0",
- "datafusion-datasource 54.2.0",
- "datafusion-execution 54.2.0",
- "datafusion-expr 54.2.0",
- "datafusion-physical-expr-common 54.2.0",
- "datafusion-physical-plan 54.2.0",
- "datafusion-session 54.2.0",
+ "datafusion-common",
+ "datafusion-common-runtime",
+ "datafusion-datasource",
+ "datafusion-execution",
+ "datafusion-expr",
+ "datafusion-physical-expr-common",
+ "datafusion-physical-plan",
+ "datafusion-session",
  "futures",
  "object_store 0.13.2",
  "tokio",
@@ -3715,57 +3384,33 @@ dependencies = [
 ]
 
 [[package]]
-name = "datafusion-datasource-json"
-version = "56.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de9e6bec264ad83d0e180807397178350477264bcd4808093a99a4b6493aff4a"
-dependencies = [
- "arrow 60.2.0",
- "async-trait",
- "bytes",
- "datafusion-common 56.0.0",
- "datafusion-common-runtime 56.0.0",
- "datafusion-datasource 56.0.0",
- "datafusion-execution 56.0.0",
- "datafusion-expr 56.0.0",
- "datafusion-physical-expr-common 56.0.0",
- "datafusion-physical-plan 56.0.0",
- "datafusion-session 56.0.0",
- "futures",
- "object_store 0.14.2",
- "tokio",
- "tokio-stream",
-]
-
-[[package]]
 name = "datafusion-datasource-parquet"
-version = "56.0.0"
+version = "54.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8529b066d6db51c6d9c86c7ffca5b5c7a259c4d3a01faf2b2706451396d8c4b9"
+checksum = "25c2ee81e7c0e7831e6035663053e0af5f33506c110d4ee71149c11e9a2220bd"
 dependencies = [
- "arrow 60.2.0",
- "arrow-schema 60.2.0",
+ "arrow",
  "async-trait",
  "bytes",
- "datafusion-common 56.0.0",
- "datafusion-common-runtime 56.0.0",
- "datafusion-datasource 56.0.0",
- "datafusion-execution 56.0.0",
- "datafusion-expr 56.0.0",
- "datafusion-functions 56.0.0",
- "datafusion-functions-aggregate-common 56.0.0",
- "datafusion-physical-expr 56.0.0",
- "datafusion-physical-expr-adapter 56.0.0",
- "datafusion-physical-expr-common 56.0.0",
- "datafusion-physical-plan 56.0.0",
- "datafusion-pruning 56.0.0",
- "datafusion-session 56.0.0",
+ "datafusion-common",
+ "datafusion-common-runtime",
+ "datafusion-datasource",
+ "datafusion-execution",
+ "datafusion-expr",
+ "datafusion-functions",
+ "datafusion-functions-aggregate-common",
+ "datafusion-physical-expr",
+ "datafusion-physical-expr-adapter",
+ "datafusion-physical-expr-common",
+ "datafusion-physical-plan",
+ "datafusion-pruning",
+ "datafusion-session",
  "futures",
- "itertools 0.15.0",
+ "itertools 0.14.0",
  "log",
- "object_store 0.14.2",
- "parking_lot 0.13.0",
- "parquet",
+ "object_store 0.13.2",
+ "parking_lot 0.12.5",
+ "parquet 58.4.2",
  "tokio",
 ]
 
@@ -3776,24 +3421,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fac247d54979aecd2741a12156741f66589420147959f013eb47358088875a13"
 
 [[package]]
-name = "datafusion-doc"
-version = "56.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "333a64bd4c46658f853aff209d9dca835a5647fdc71db2b04951a6dfef33f1b6"
-
-[[package]]
 name = "datafusion-execution"
 version = "54.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f9475262eeac1de2539febb7047306eb8459662e7c49cdfcb7a4751ffea976b1"
 dependencies = [
- "arrow 58.4.2",
+ "arrow",
  "arrow-buffer 58.4.2",
  "async-trait",
  "dashmap",
- "datafusion-common 54.2.0",
- "datafusion-expr 54.2.0",
- "datafusion-physical-expr-common 54.2.0",
+ "datafusion-common",
+ "datafusion-expr",
+ "datafusion-physical-expr-common",
  "futures",
  "log",
  "object_store 0.13.2",
@@ -3804,75 +3443,26 @@ dependencies = [
 ]
 
 [[package]]
-name = "datafusion-execution"
-version = "56.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "43c55897e1fc70408d95bebe31557bf1f698e320a2a0b2272c3d911ef4a63b2f"
-dependencies = [
- "arrow 60.2.0",
- "arrow-buffer 60.2.0",
- "async-trait",
- "bytes",
- "dashmap",
- "datafusion-common 56.0.0",
- "datafusion-expr 56.0.0",
- "datafusion-physical-expr-common 56.0.0",
- "futures",
- "log",
- "object_store 0.14.2",
- "parking_lot 0.13.0",
- "pin-project-lite",
- "rand 0.9.5",
- "tempfile",
- "tokio",
- "tokio-util",
- "url",
-]
-
-[[package]]
 name = "datafusion-expr"
 version = "54.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a211268d1b204af6a94dfd2249dae8e8aac7d8e0c58308b6e06e5808c4989a3"
 dependencies = [
- "arrow 58.4.2",
+ "arrow",
  "arrow-schema 58.4.2",
  "async-trait",
  "chrono",
- "datafusion-common 54.2.0",
- "datafusion-doc 54.2.0",
- "datafusion-expr-common 54.2.0",
- "datafusion-functions-aggregate-common 54.2.0",
- "datafusion-functions-window-common 54.2.0",
- "datafusion-physical-expr-common 54.2.0",
+ "datafusion-common",
+ "datafusion-doc",
+ "datafusion-expr-common",
+ "datafusion-functions-aggregate-common",
+ "datafusion-functions-window-common",
+ "datafusion-physical-expr-common",
  "indexmap 2.14.2",
  "itertools 0.14.0",
- "serde_json",
- "sqlparser 0.62.0",
-]
-
-[[package]]
-name = "datafusion-expr"
-version = "56.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c79c079c96532190b643d20f942be8d320417b47dfdfcbf240095eaf5511d7cf"
-dependencies = [
- "arrow 60.2.0",
- "arrow-schema 60.2.0",
- "async-trait",
- "chrono",
- "datafusion-common 56.0.0",
- "datafusion-doc 56.0.0",
- "datafusion-expr-common 56.0.0",
- "datafusion-functions-aggregate-common 56.0.0",
- "datafusion-functions-window-common 56.0.0",
- "datafusion-physical-expr-common 56.0.0",
- "indexmap 2.14.2",
- "itertools 0.15.0",
  "recursive",
- "serde",
  "serde_json",
- "sqlparser 0.63.0",
+ "sqlparser",
 ]
 
 [[package]]
@@ -3881,22 +3471,10 @@ version = "54.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "305f6b65e3a39fa408790e1bebba407f148db6f2c13cae3821f702609fe114f5"
 dependencies = [
- "arrow 58.4.2",
- "datafusion-common 54.2.0",
+ "arrow",
+ "datafusion-common",
  "indexmap 2.14.2",
  "itertools 0.14.0",
-]
-
-[[package]]
-name = "datafusion-expr-common"
-version = "56.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68c5e6d00c4a50bcbab0b98d4c5e452784c91314b2ef9ddd79ebaafae971d6a2"
-dependencies = [
- "arrow 60.2.0",
- "datafusion-common 56.0.0",
- "indexmap 2.14.2",
- "itertools 0.15.0",
 ]
 
 [[package]]
@@ -3905,20 +3483,20 @@ version = "54.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "446209959264b35bf1a534b924a7394f09581299afdfe7579bee17aaa6e48f1c"
 dependencies = [
- "arrow 58.4.2",
+ "arrow",
  "arrow-buffer 58.4.2",
  "base64 0.22.1",
  "blake2 0.10.6",
  "blake3",
  "chrono",
  "chrono-tz",
- "datafusion-common 54.2.0",
- "datafusion-doc 54.2.0",
- "datafusion-execution 54.2.0",
- "datafusion-expr 54.2.0",
- "datafusion-expr-common 54.2.0",
- "datafusion-macros 54.2.0",
- "datafusion-physical-expr-common 54.2.0",
+ "datafusion-common",
+ "datafusion-doc",
+ "datafusion-execution",
+ "datafusion-expr",
+ "datafusion-expr-common",
+ "datafusion-macros",
+ "datafusion-physical-expr-common",
  "hex",
  "itertools 0.14.0",
  "log",
@@ -3932,74 +3510,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "datafusion-functions"
-version = "56.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "197f383e6564b565dd1090a1370eb8d0d5e7319b814a65f5796b57953c1fb670"
-dependencies = [
- "arrow 60.2.0",
- "arrow-buffer 60.2.0",
- "arrow-select 60.2.0",
- "base64 0.23.1",
- "chrono",
- "chrono-tz",
- "datafusion-common 56.0.0",
- "datafusion-doc 56.0.0",
- "datafusion-execution 56.0.0",
- "datafusion-expr 56.0.0",
- "datafusion-expr-common 56.0.0",
- "datafusion-macros 56.0.0",
- "datafusion-physical-expr-common 56.0.0",
- "hex",
- "itertools 0.15.0",
- "log",
- "memchr",
- "num-traits",
- "rand 0.9.5",
- "regex",
- "uuid",
-]
-
-[[package]]
 name = "datafusion-functions-aggregate"
 version = "54.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a87f41e4192114abf6401171a154ec05ac67d3a10f1158ab952e63b717f144cf"
 dependencies = [
- "arrow 58.4.2",
- "datafusion-common 54.2.0",
- "datafusion-doc 54.2.0",
- "datafusion-execution 54.2.0",
- "datafusion-expr 54.2.0",
- "datafusion-functions-aggregate-common 54.2.0",
- "datafusion-macros 54.2.0",
- "datafusion-physical-expr 54.2.0",
- "datafusion-physical-expr-common 54.2.0",
+ "arrow",
+ "datafusion-common",
+ "datafusion-doc",
+ "datafusion-execution",
+ "datafusion-expr",
+ "datafusion-functions-aggregate-common",
+ "datafusion-macros",
+ "datafusion-physical-expr",
+ "datafusion-physical-expr-common",
  "foldhash 0.2.0",
  "half",
- "log",
- "num-traits",
-]
-
-[[package]]
-name = "datafusion-functions-aggregate"
-version = "56.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "032f0b56b1783d1b454bbb34f119b4157474948cf7e8e0f90f87287ddb27a0b9"
-dependencies = [
- "arrow 60.2.0",
- "arrow-select 60.2.0",
- "datafusion-common 56.0.0",
- "datafusion-doc 56.0.0",
- "datafusion-execution 56.0.0",
- "datafusion-expr 56.0.0",
- "datafusion-functions-aggregate-common 56.0.0",
- "datafusion-macros 56.0.0",
- "datafusion-physical-expr 56.0.0",
- "datafusion-physical-expr-common 56.0.0",
- "half",
- "hashbrown 0.17.2",
- "itertools 0.15.0",
  "log",
  "num-traits",
 ]
@@ -4010,22 +3536,10 @@ version = "54.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac6bb2abe752d7bf4ea9cde1baf1fa10d2f39fa02a993d73ea3499adf481fb26"
 dependencies = [
- "arrow 58.4.2",
- "datafusion-common 54.2.0",
- "datafusion-expr-common 54.2.0",
- "datafusion-physical-expr-common 54.2.0",
-]
-
-[[package]]
-name = "datafusion-functions-aggregate-common"
-version = "56.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "146de3e14504448ed6065f88c20c73aef2337a7a013c7dc2fa0ab7be1efb6689"
-dependencies = [
- "arrow 60.2.0",
- "datafusion-common 56.0.0",
- "datafusion-expr-common 56.0.0",
- "datafusion-physical-expr-common 56.0.0",
+ "arrow",
+ "datafusion-common",
+ "datafusion-expr-common",
+ "datafusion-physical-expr-common",
 ]
 
 [[package]]
@@ -4034,45 +3548,20 @@ version = "54.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "382decdacc4919fcd03befb63d8a661af40f614cb86de2d650bb76a6e932a811"
 dependencies = [
- "arrow 58.4.2",
- "arrow-ord 58.4.2",
- "datafusion-common 54.2.0",
- "datafusion-doc 54.2.0",
- "datafusion-execution 54.2.0",
- "datafusion-expr 54.2.0",
- "datafusion-expr-common 54.2.0",
- "datafusion-functions 54.2.0",
- "datafusion-functions-aggregate 54.2.0",
- "datafusion-functions-aggregate-common 54.2.0",
- "datafusion-macros 54.2.0",
- "datafusion-physical-expr-common 54.2.0",
+ "arrow",
+ "arrow-ord",
+ "datafusion-common",
+ "datafusion-doc",
+ "datafusion-execution",
+ "datafusion-expr",
+ "datafusion-expr-common",
+ "datafusion-functions",
+ "datafusion-functions-aggregate",
+ "datafusion-functions-aggregate-common",
+ "datafusion-macros",
+ "datafusion-physical-expr-common",
  "hashbrown 0.17.2",
  "itertools 0.14.0",
- "itoa",
- "log",
- "memchr",
-]
-
-[[package]]
-name = "datafusion-functions-nested"
-version = "56.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d9d0f96a05df677b91a49eb41c29605bae6e63e56889b07deab2b7aba77032e"
-dependencies = [
- "arrow 60.2.0",
- "arrow-ord 60.2.0",
- "datafusion-common 56.0.0",
- "datafusion-doc 56.0.0",
- "datafusion-execution 56.0.0",
- "datafusion-expr 56.0.0",
- "datafusion-expr-common 56.0.0",
- "datafusion-functions 56.0.0",
- "datafusion-functions-aggregate 56.0.0",
- "datafusion-functions-aggregate-common 56.0.0",
- "datafusion-macros 56.0.0",
- "datafusion-physical-expr-common 56.0.0",
- "hashbrown 0.17.2",
- "itertools 0.15.0",
  "itoa",
  "log",
  "memchr",
@@ -4084,30 +3573,14 @@ version = "54.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b5090da4d97fd7639fcdf032ae4675802e6082b298d55b06b3b96f3df1efe233"
 dependencies = [
- "arrow 58.4.2",
+ "arrow",
  "async-trait",
- "datafusion-catalog 54.2.0",
- "datafusion-common 54.2.0",
- "datafusion-expr 54.2.0",
- "datafusion-physical-expr 54.2.0",
- "datafusion-physical-plan 54.2.0",
+ "datafusion-catalog",
+ "datafusion-common",
+ "datafusion-expr",
+ "datafusion-physical-expr",
+ "datafusion-physical-plan",
  "parking_lot 0.12.5",
-]
-
-[[package]]
-name = "datafusion-functions-table"
-version = "56.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "716cdd1a12466c4fbfc4f6e7c1a0de9f8c8b11c35b0dc7d4fc45b41cbff230c5"
-dependencies = [
- "arrow 60.2.0",
- "async-trait",
- "datafusion-catalog 56.0.0",
- "datafusion-common 56.0.0",
- "datafusion-expr 56.0.0",
- "datafusion-physical-expr 56.0.0",
- "datafusion-physical-plan 56.0.0",
- "parking_lot 0.13.0",
 ]
 
 [[package]]
@@ -4116,31 +3589,14 @@ version = "54.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "56043e7c00d5bd925bab7b5dfdcf44e2e58e872cf0f742c68ed29c5fdb878b9f"
 dependencies = [
- "arrow 58.4.2",
- "datafusion-common 54.2.0",
- "datafusion-doc 54.2.0",
- "datafusion-expr 54.2.0",
- "datafusion-functions-window-common 54.2.0",
- "datafusion-macros 54.2.0",
- "datafusion-physical-expr 54.2.0",
- "datafusion-physical-expr-common 54.2.0",
- "log",
-]
-
-[[package]]
-name = "datafusion-functions-window"
-version = "56.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc161c31ff0150021580fbb585f7bd70e6c5735f47ae2987e713c58c666bba52"
-dependencies = [
- "arrow 60.2.0",
- "datafusion-common 56.0.0",
- "datafusion-doc 56.0.0",
- "datafusion-expr 56.0.0",
- "datafusion-functions-window-common 56.0.0",
- "datafusion-macros 56.0.0",
- "datafusion-physical-expr 56.0.0",
- "datafusion-physical-expr-common 56.0.0",
+ "arrow",
+ "datafusion-common",
+ "datafusion-doc",
+ "datafusion-expr",
+ "datafusion-functions-window-common",
+ "datafusion-macros",
+ "datafusion-physical-expr",
+ "datafusion-physical-expr-common",
  "log",
 ]
 
@@ -4150,18 +3606,8 @@ version = "54.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c8c80727d597cce20e9cde944abac80829ff34acaaedd46ba73f4bc73b38c4b"
 dependencies = [
- "datafusion-common 54.2.0",
- "datafusion-physical-expr-common 54.2.0",
-]
-
-[[package]]
-name = "datafusion-functions-window-common"
-version = "56.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "656acfd826a91cfee4f8fdc0fccb3f3dc822d32682060f0343c602317c9a0f59"
-dependencies = [
- "datafusion-common 56.0.0",
- "datafusion-physical-expr-common 56.0.0",
+ "datafusion-common",
+ "datafusion-physical-expr-common",
 ]
 
 [[package]]
@@ -4170,20 +3616,9 @@ version = "54.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2502efbaa1987025cda482cd4c4571b0c026966916e3ef57fde7a61e58cda6d8"
 dependencies = [
- "datafusion-doc 54.2.0",
+ "datafusion-doc",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "datafusion-macros"
-version = "56.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49488428b5600406ffa8c192e4afca667b177fac75d5a220feeafa06db29a867"
-dependencies = [
- "datafusion-doc 56.0.0",
- "quote",
- "syn 3.0.10",
 ]
 
 [[package]]
@@ -4192,33 +3627,14 @@ version = "54.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "02c565ed8b64742996592fca1c807c9bb9c40efbb53626aa46e403a10403ecdd"
 dependencies = [
- "arrow 58.4.2",
+ "arrow",
  "chrono",
- "datafusion-common 54.2.0",
- "datafusion-expr 54.2.0",
- "datafusion-expr-common 54.2.0",
- "datafusion-physical-expr 54.2.0",
+ "datafusion-common",
+ "datafusion-expr",
+ "datafusion-expr-common",
+ "datafusion-physical-expr",
  "indexmap 2.14.2",
  "itertools 0.14.0",
- "log",
- "regex",
- "regex-syntax",
-]
-
-[[package]]
-name = "datafusion-optimizer"
-version = "56.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "deb7d46d59b4b7db9ff579c69ddec71a67fec3001829297b56cb8e36a04a7092"
-dependencies = [
- "arrow 60.2.0",
- "chrono",
- "datafusion-common 56.0.0",
- "datafusion-expr 56.0.0",
- "datafusion-expr-common 56.0.0",
- "datafusion-physical-expr 56.0.0",
- "indexmap 2.14.2",
- "itertools 0.15.0",
  "log",
  "recursive",
  "regex",
@@ -4231,42 +3647,19 @@ version = "54.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19355f47ca46f93e1e1a524626f108a2481e83d7fb43d62974e1266042c39f57"
 dependencies = [
- "arrow 58.4.2",
- "datafusion-common 54.2.0",
- "datafusion-expr 54.2.0",
- "datafusion-expr-common 54.2.0",
- "datafusion-functions-aggregate-common 54.2.0",
- "datafusion-physical-expr-common 54.2.0",
+ "arrow",
+ "datafusion-common",
+ "datafusion-expr",
+ "datafusion-expr-common",
+ "datafusion-functions-aggregate-common",
+ "datafusion-physical-expr-common",
  "half",
  "hashbrown 0.17.2",
  "indexmap 2.14.2",
  "itertools 0.14.0",
  "parking_lot 0.12.5",
  "petgraph 0.8.3",
- "tokio",
-]
-
-[[package]]
-name = "datafusion-physical-expr"
-version = "56.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54f7a129fb8bd5347c8a251cffd532ef2fdd383114a448dfe90063fd9d9a812c"
-dependencies = [
- "arrow 60.2.0",
- "arrow-schema 60.2.0",
- "datafusion-common 56.0.0",
- "datafusion-expr 56.0.0",
- "datafusion-expr-common 56.0.0",
- "datafusion-functions-aggregate-common 56.0.0",
- "datafusion-physical-expr-common 56.0.0",
- "half",
- "hashbrown 0.17.2",
- "indexmap 2.14.2",
- "itertools 0.15.0",
- "parking_lot 0.13.0",
- "petgraph 0.8.3",
  "recursive",
- "regex",
  "tokio",
 ]
 
@@ -4276,28 +3669,13 @@ version = "54.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d9cb7f97e9f37257fdcd2ce13df4db9fd88190e87320cb150ba8ad27d2982a9c"
 dependencies = [
- "arrow 58.4.2",
- "datafusion-common 54.2.0",
- "datafusion-expr 54.2.0",
- "datafusion-functions 54.2.0",
- "datafusion-physical-expr 54.2.0",
- "datafusion-physical-expr-common 54.2.0",
+ "arrow",
+ "datafusion-common",
+ "datafusion-expr",
+ "datafusion-functions",
+ "datafusion-physical-expr",
+ "datafusion-physical-expr-common",
  "itertools 0.14.0",
-]
-
-[[package]]
-name = "datafusion-physical-expr-adapter"
-version = "56.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e9c25b5401217775fb19e9ef0f405c892c92bb8b4f5f7e7c2791e1c1b46f78f2"
-dependencies = [
- "arrow 60.2.0",
- "datafusion-common 56.0.0",
- "datafusion-expr 56.0.0",
- "datafusion-functions 56.0.0",
- "datafusion-physical-expr 56.0.0",
- "datafusion-physical-expr-common 56.0.0",
- "itertools 0.15.0",
 ]
 
 [[package]]
@@ -4306,10 +3684,10 @@ version = "54.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "facfd450ace15589d0037ce9fca7d255565555f5020318551d492bc9052fee29"
 dependencies = [
- "arrow 58.4.2",
+ "arrow",
  "chrono",
- "datafusion-common 54.2.0",
- "datafusion-expr-common 54.2.0",
+ "datafusion-common",
+ "datafusion-expr-common",
  "hashbrown 0.17.2",
  "indexmap 2.14.2",
  "itertools 0.14.0",
@@ -4318,59 +3696,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "datafusion-physical-expr-common"
-version = "56.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c7a0eab92a39b5874905dfa96f7d4f99522dd68cdd99826fe9b55a80f35a9a9"
-dependencies = [
- "arrow 60.2.0",
- "chrono",
- "datafusion-common 56.0.0",
- "datafusion-expr-common 56.0.0",
- "hashbrown 0.17.2",
- "indexmap 2.14.2",
- "itertools 0.15.0",
- "parking_lot 0.13.0",
- "pin-project",
- "regex",
-]
-
-[[package]]
 name = "datafusion-physical-optimizer"
 version = "54.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7bc7b814069ca24a2794705f18df0059e8fb5eb4c5961071f561ef15563f1762"
 dependencies = [
- "arrow 58.4.2",
- "datafusion-common 54.2.0",
- "datafusion-execution 54.2.0",
- "datafusion-expr 54.2.0",
- "datafusion-expr-common 54.2.0",
- "datafusion-physical-expr 54.2.0",
- "datafusion-physical-expr-common 54.2.0",
- "datafusion-physical-plan 54.2.0",
- "datafusion-pruning 54.2.0",
+ "arrow",
+ "datafusion-common",
+ "datafusion-execution",
+ "datafusion-expr",
+ "datafusion-expr-common",
+ "datafusion-physical-expr",
+ "datafusion-physical-expr-common",
+ "datafusion-physical-plan",
+ "datafusion-pruning",
  "itertools 0.14.0",
-]
-
-[[package]]
-name = "datafusion-physical-optimizer"
-version = "56.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de0ec66fa1a41b6a72a2a354967979d9d540b8e0b54c2b4b6563c9d302babde9"
-dependencies = [
- "arrow 60.2.0",
- "datafusion-common 56.0.0",
- "datafusion-execution 56.0.0",
- "datafusion-expr 56.0.0",
- "datafusion-expr-common 56.0.0",
- "datafusion-functions-window 56.0.0",
- "datafusion-physical-expr 56.0.0",
- "datafusion-physical-expr-common 56.0.0",
- "datafusion-physical-plan 56.0.0",
- "datafusion-pruning 56.0.0",
- "datafusion-session 56.0.0",
- "itertools 0.15.0",
  "recursive",
 ]
 
@@ -4380,21 +3720,21 @@ version = "54.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7b9ce25fd82b73839d512fd36fa340afb6d065a0f774f86d210e894092c202f1"
 dependencies = [
- "arrow 58.4.2",
+ "arrow",
  "arrow-data 58.4.2",
  "arrow-ipc 58.4.2",
- "arrow-ord 58.4.2",
+ "arrow-ord",
  "arrow-schema 58.4.2",
  "async-trait",
- "datafusion-common 54.2.0",
- "datafusion-common-runtime 54.2.0",
- "datafusion-execution 54.2.0",
- "datafusion-expr 54.2.0",
- "datafusion-functions 54.2.0",
- "datafusion-functions-aggregate-common 54.2.0",
- "datafusion-functions-window-common 54.2.0",
- "datafusion-physical-expr 54.2.0",
- "datafusion-physical-expr-common 54.2.0",
+ "datafusion-common",
+ "datafusion-common-runtime",
+ "datafusion-execution",
+ "datafusion-expr",
+ "datafusion-functions",
+ "datafusion-functions-aggregate-common",
+ "datafusion-functions-window-common",
+ "datafusion-physical-expr",
+ "datafusion-physical-expr-common",
  "futures",
  "half",
  "hashbrown 0.17.2",
@@ -4408,72 +3748,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "datafusion-physical-plan"
-version = "56.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5acf70dcab32c05c21d33dfe2e4e10bcdf71f575fa798f08fc1e2e90c6733c43"
-dependencies = [
- "arrow 60.2.0",
- "arrow-data 60.2.0",
- "arrow-ipc 60.2.0",
- "arrow-ord 60.2.0",
- "arrow-schema 60.2.0",
- "arrow-select 60.2.0",
- "async-trait",
- "bytes",
- "datafusion-common 56.0.0",
- "datafusion-common-runtime 56.0.0",
- "datafusion-execution 56.0.0",
- "datafusion-expr 56.0.0",
- "datafusion-expr-common 56.0.0",
- "datafusion-functions 56.0.0",
- "datafusion-functions-aggregate-common 56.0.0",
- "datafusion-functions-window-common 56.0.0",
- "datafusion-physical-expr 56.0.0",
- "datafusion-physical-expr-common 56.0.0",
- "futures",
- "half",
- "hashbrown 0.17.2",
- "indexmap 2.14.2",
- "itertools 0.15.0",
- "log",
- "num-traits",
- "parking_lot 0.13.0",
- "pin-project-lite",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
 name = "datafusion-pruning"
 version = "54.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9c25bb80fedfcec156fba74cb509388370ee17434d9fea339d7950888fb24884"
 dependencies = [
- "arrow 58.4.2",
- "datafusion-common 54.2.0",
- "datafusion-datasource 54.2.0",
- "datafusion-expr-common 54.2.0",
- "datafusion-physical-expr 54.2.0",
- "datafusion-physical-expr-common 54.2.0",
- "datafusion-physical-plan 54.2.0",
- "log",
-]
-
-[[package]]
-name = "datafusion-pruning"
-version = "56.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "25c70b0dd64f3f13bb14501d2d4dae4647e15c3335803d80726398d1bc144401"
-dependencies = [
- "arrow 60.2.0",
- "datafusion-common 56.0.0",
- "datafusion-datasource 56.0.0",
- "datafusion-expr-common 56.0.0",
- "datafusion-physical-expr 56.0.0",
- "datafusion-physical-expr-common 56.0.0",
- "datafusion-physical-plan 56.0.0",
+ "arrow",
+ "datafusion-common",
+ "datafusion-datasource",
+ "datafusion-expr-common",
+ "datafusion-physical-expr",
+ "datafusion-physical-expr-common",
+ "datafusion-physical-plan",
  "log",
 ]
 
@@ -4484,27 +3770,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54136eb3f88b3e85b10062e23fb1acd5f39d851ae797d0198e656ead72a364de"
 dependencies = [
  "async-trait",
- "datafusion-common 54.2.0",
- "datafusion-execution 54.2.0",
- "datafusion-expr 54.2.0",
- "datafusion-physical-plan 54.2.0",
+ "datafusion-common",
+ "datafusion-execution",
+ "datafusion-expr",
+ "datafusion-physical-plan",
  "parking_lot 0.12.5",
-]
-
-[[package]]
-name = "datafusion-session"
-version = "56.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "edc953285bb4d83527ec6139587b5eece35df82e4c90fcbe53941d874195ecdf"
-dependencies = [
- "arrow-schema 60.2.0",
- "async-trait",
- "datafusion-common 56.0.0",
- "datafusion-execution 56.0.0",
- "datafusion-expr 56.0.0",
- "datafusion-physical-plan 56.0.0",
- "futures",
- "parking_lot 0.13.0",
 ]
 
 [[package]]
@@ -4513,37 +3783,17 @@ version = "54.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6dd8825d117b0ed0ff0bfc3c4c08698802839436cbeee6741e7701f8fa7520f"
 dependencies = [
- "arrow 58.4.2",
+ "arrow",
  "bigdecimal",
  "chrono",
- "datafusion-common 54.2.0",
- "datafusion-expr 54.2.0",
- "datafusion-functions-nested 54.2.0",
- "indexmap 2.14.2",
- "log",
- "regex",
- "sqlparser 0.62.0",
-]
-
-[[package]]
-name = "datafusion-sql"
-version = "56.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "896599d41f0764a270caf2bdb75e6e49ff43e7d213ff0848d9b908ba28585bb6"
-dependencies = [
- "arrow 60.2.0",
- "arrow-schema 60.2.0",
- "bigdecimal",
- "chrono",
- "datafusion-common 56.0.0",
- "datafusion-expr 56.0.0",
- "datafusion-functions-nested 56.0.0",
+ "datafusion-common",
+ "datafusion-expr",
+ "datafusion-functions-nested",
  "indexmap 2.14.2",
  "log",
  "recursive",
  "regex",
- "sqlparser 0.63.0",
- "stacker",
+ "sqlparser",
 ]
 
 [[package]]
@@ -6780,6 +6030,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "integer-encoding"
+version = "3.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8bb03732005da905c88227371639bf1ad885cc712789c011c31c5fb3ab3ccf02"
+
+[[package]]
 name = "io-extras"
 version = "0.19.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7167,14 +6423,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6895913cb87c0ca8140d13a3c980ceb5b6c67d95f5e96093a3e157347021c61b"
 dependencies = [
  "arc-swap",
- "arrow 58.4.2",
- "arrow-arith 58.4.2",
+ "arrow",
+ "arrow-arith",
  "arrow-array 58.4.2",
  "arrow-buffer 58.4.2",
- "arrow-cast 58.4.2",
+ "arrow-cast",
  "arrow-ipc 58.4.2",
- "arrow-ord 58.4.2",
- "arrow-row 58.4.2",
+ "arrow-ord",
+ "arrow-row",
  "arrow-schema 58.4.2",
  "arrow-select 58.4.2",
  "async-recursion",
@@ -7187,11 +6443,11 @@ dependencies = [
  "crossbeam-queue",
  "crossbeam-skiplist",
  "dashmap",
- "datafusion 54.2.0",
- "datafusion-expr 54.2.0",
- "datafusion-functions 54.2.0",
- "datafusion-physical-expr 54.2.0",
- "datafusion-physical-plan 54.2.0",
+ "datafusion",
+ "datafusion-expr",
+ "datafusion-functions",
+ "datafusion-physical-expr",
+ "datafusion-physical-plan",
  "either",
  "fst",
  "futures",
@@ -7246,7 +6502,7 @@ dependencies = [
  "arrow-buffer 58.4.2",
  "arrow-data 58.4.2",
  "arrow-ipc 58.4.2",
- "arrow-ord 58.4.2",
+ "arrow-ord",
  "arrow-schema 58.4.2",
  "arrow-select 58.4.2",
  "bytemuck",
@@ -7267,9 +6523,9 @@ checksum = "771f68b04b47f3addf781116f65061808de94b05e1e9411c23c18f32d14ebe79"
 dependencies = [
  "arrow-array 58.4.2",
  "arrow-buffer 58.4.2",
- "arrow-cast 58.4.2",
+ "arrow-cast",
  "arrow-data 58.4.2",
- "arrow-row 58.4.2",
+ "arrow-row",
  "arrow-schema 58.4.2",
  "half",
 ]
@@ -7311,8 +6567,8 @@ dependencies = [
  "async-trait",
  "blake3",
  "bytes",
- "datafusion-common 54.2.0",
- "datafusion-sql 54.2.0",
+ "datafusion-common",
+ "datafusion-sql",
  "futures",
  "lance-arrow",
  "lance-derive",
@@ -7343,19 +6599,19 @@ version = "14.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2df1f26d0a01b1103d587bd46226979b5a03b1117f63d6fb0503a496708a6e38"
 dependencies = [
- "arrow 58.4.2",
+ "arrow",
  "arrow-array 58.4.2",
  "arrow-buffer 58.4.2",
- "arrow-cast 58.4.2",
- "arrow-ord 58.4.2",
+ "arrow-cast",
+ "arrow-ord",
  "arrow-schema 58.4.2",
  "arrow-select 58.4.2",
  "async-trait",
  "chrono",
- "datafusion 54.2.0",
- "datafusion-common 54.2.0",
- "datafusion-functions 54.2.0",
- "datafusion-physical-expr 54.2.0",
+ "datafusion",
+ "datafusion-common",
+ "datafusion-functions",
+ "datafusion-physical-expr",
  "futures",
  "half",
  "lance-arrow",
@@ -7386,10 +6642,10 @@ version = "14.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "acc812903e6daaa4ab2a925350a96ab04d06a83deeceac0f026355a4dccbfd0a"
 dependencies = [
- "arrow-arith 58.4.2",
+ "arrow-arith",
  "arrow-array 58.4.2",
  "arrow-buffer 58.4.2",
- "arrow-cast 58.4.2",
+ "arrow-cast",
  "arrow-data 58.4.2",
  "arrow-schema 58.4.2",
  "arrow-select 58.4.2",
@@ -7421,10 +6677,10 @@ version = "14.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23f909cbffa69e3287fe8bbcbb2b004e3b9c3a8f013b4d0ad0ae751a38128ab8"
 dependencies = [
- "arrow-arith 58.4.2",
+ "arrow-arith",
  "arrow-array 58.4.2",
  "arrow-buffer 58.4.2",
- "arrow-cast 58.4.2",
+ "arrow-cast",
  "arrow-data 58.4.2",
  "arrow-schema 58.4.2",
  "arrow-select 58.4.2",
@@ -7432,7 +6688,7 @@ dependencies = [
  "async-trait",
  "byteorder",
  "bytes",
- "datafusion-common 54.2.0",
+ "datafusion-common",
  "futures",
  "lance-arrow",
  "lance-core",
@@ -7456,11 +6712,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df56fde7e5e34b1d6cf67de22fdfed3a9f6f2875fc5a5d452ae8ab5a1cef150b"
 dependencies = [
  "arc-swap",
- "arrow 58.4.2",
- "arrow-arith 58.4.2",
+ "arrow",
+ "arrow-arith",
  "arrow-array 58.4.2",
  "arrow-ipc 58.4.2",
- "arrow-ord 58.4.2",
+ "arrow-ord",
  "arrow-schema 58.4.2",
  "arrow-select 58.4.2",
  "async-channel",
@@ -7470,10 +6726,10 @@ dependencies = [
  "blake3",
  "bytes",
  "crossbeam-queue",
- "datafusion 54.2.0",
- "datafusion-common 54.2.0",
- "datafusion-expr 54.2.0",
- "datafusion-physical-expr 54.2.0",
+ "datafusion",
+ "datafusion-common",
+ "datafusion-expr",
+ "datafusion-physical-expr",
  "dirs",
  "fst",
  "futures",
@@ -7530,9 +6786,9 @@ dependencies = [
  "arrow-select 58.4.2",
  "async-trait",
  "bytes",
- "datafusion 54.2.0",
- "datafusion-common 54.2.0",
- "datafusion-expr 54.2.0",
+ "datafusion",
+ "datafusion-common",
+ "datafusion-expr",
  "futures",
  "lance-core",
  "lance-io",
@@ -7550,7 +6806,7 @@ version = "14.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f5bbdcf364df034775ebbe50f01248e724146b647ee88276f2e204528e1c6621"
 dependencies = [
- "arrow 58.4.2",
+ "arrow",
  "arrow-array 58.4.2",
  "arrow-schema 58.4.2",
  "async-trait",
@@ -7618,7 +6874,7 @@ version = "14.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8deb61f226dca6a8d97a712cb9da7ac4ea9f92aedd8a86b77ad839c6a0c4719f"
 dependencies = [
- "arrow 58.4.2",
+ "arrow",
  "async-trait",
  "bytes",
  "lance-core",
@@ -7664,7 +6920,7 @@ version = "14.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39f2c0958a433c2b19c8db4b0187a972a758de3ab984c93cb764cd19bfa76caf"
 dependencies = [
- "arrow 58.4.2",
+ "arrow",
  "arrow-array 58.4.2",
  "arrow-buffer 58.4.2",
  "arrow-ipc 58.4.2",
@@ -9304,6 +8560,15 @@ dependencies = [
 
 [[package]]
 name = "ordered-float"
+version = "3.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1e1c390732d15f1d48471625cd92d154e66db2c56645e29a9cd26f4699f72dc"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
+name = "ordered-float"
 version = "5.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f59006ce1e204c30956638535b74d317bca99477b9356dfaec54c37f6f600ab"
@@ -9510,6 +8775,42 @@ dependencies = [
 
 [[package]]
 name = "parquet"
+version = "58.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22a6d70bbb0492cb52202f786ef0435d763dbaa577d7658db929321cec7930b3"
+dependencies = [
+ "ahash",
+ "arrow-array 58.4.2",
+ "arrow-buffer 58.4.2",
+ "arrow-data 58.4.2",
+ "arrow-ipc 58.4.2",
+ "arrow-schema 58.4.2",
+ "arrow-select 58.4.2",
+ "base64 0.22.1",
+ "brotli 8.0.4",
+ "bytes",
+ "chrono",
+ "flate2",
+ "futures",
+ "half",
+ "hashbrown 0.17.2",
+ "lz4_flex 0.13.2",
+ "num-bigint 0.4.8",
+ "num-integer",
+ "num-traits",
+ "object_store 0.13.2",
+ "paste",
+ "seq-macro",
+ "simdutf8",
+ "snap",
+ "thrift",
+ "tokio",
+ "twox-hash",
+ "zstd 0.13.4",
+]
+
+[[package]]
+name = "parquet"
 version = "60.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6701f0dd63f5ee23a0f1f2865ff76825c301759d6ab649e3e5686cc32d066957"
@@ -9522,22 +8823,14 @@ dependencies = [
  "arrow-schema 60.2.0",
  "arrow-select 60.2.0",
  "base64 0.23.1",
- "brotli",
  "bytes",
  "chrono",
- "flate2",
- "futures",
  "half",
  "hashbrown 0.17.2",
- "lz4_flex 0.14.2",
  "num-bigint 0.5.1",
  "num-integer",
  "num-traits",
- "object_store 0.14.2",
  "seq-macro",
- "simdutf8",
- "snap",
- "tokio",
  "twox-hash",
  "zstd 0.14.5",
 ]
@@ -11455,7 +10748,7 @@ dependencies = [
  "chrono",
  "clap",
  "const-str",
- "datafusion 56.0.0",
+ "datafusion",
  "ed25519-dalek",
  "faster-hex",
  "flatbuffers",
@@ -12967,11 +12260,11 @@ dependencies = [
  "async-compression",
  "async-trait",
  "base64-simd",
- "brotli",
+ "brotli 9.1.5",
  "bytes",
  "chrono",
  "crc-fast",
- "datafusion 56.0.0",
+ "datafusion",
  "flatbuffers",
  "flate2",
  "futures",
@@ -13009,7 +12302,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "csv-core",
- "datafusion 56.0.0",
+ "datafusion",
  "derive_builder",
  "flate2",
  "futures",
@@ -13312,7 +12605,7 @@ dependencies = [
  "aws-lc-rs",
  "base64-simd",
  "blake2 0.11.0",
- "brotli",
+ "brotli 9.1.5",
  "bytes",
  "convert_case 0.12.0",
  "crc-fast",
@@ -14416,18 +13709,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c6d1b651dc4edf07eead2a0c6c78016ce971bc2c10da5266861b13f25e7cec"
 dependencies = [
  "log",
- "sqlparser_derive 0.5.0",
-]
-
-[[package]]
-name = "sqlparser"
-version = "0.63.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3679862809bd1f92e563cf6fd820e28f39135303668001c10331d5027183e8b4"
-dependencies = [
- "log",
  "recursive",
- "sqlparser_derive 0.6.0",
+ "sqlparser_derive",
 ]
 
 [[package]]
@@ -14439,17 +13722,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "sqlparser_derive"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2905ae8e8148d8f7f5748ea95d1e949fa4fc1d7f5161547b758ad118b2e4b0aa"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
 ]
 
 [[package]]
@@ -14978,6 +14250,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
 dependencies = [
  "cfg-if",
+]
+
+[[package]]
+name = "thrift"
+version = "0.23.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1f650151e44bb59950b3adf32de0064813d1148f34f4884b7f5b539f29596859"
+dependencies = [
+ "byteorder",
+ "integer-encoding",
+ "ordered-float 3.9.2",
+ "uuid",
 ]
 
 [[package]]
@@ -16868,7 +16152,7 @@ dependencies = [
  "arrow-schema 60.2.0",
  "bytes",
  "kafka-protocol",
- "parquet",
+ "parquet 60.2.0",
  "semver",
  "toml",
  "zstd 0.14.5",
