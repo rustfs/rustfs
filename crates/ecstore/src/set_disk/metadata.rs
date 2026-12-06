@@ -405,11 +405,22 @@ impl SetDisks {
             return (None, 0);
         };
         let mut count = 1usize;
-        if valid_times.all(|t| {
+        if valid_times.by_ref().all(|t| {
             count += 1;
             t == first_time
         }) {
             return ((first_time.unix_timestamp_nanos() != 0).then_some(first_time), count);
+        }
+
+        // The first mismatch consumed one slot without voting for first_time.
+        let first_count = count - 1;
+        if first_count > times.len() / 2 {
+            let count = first_count + valid_times.filter(|time| *time == first_time).count();
+            let nanos = first_time.unix_timestamp_nanos();
+            let winner = (nanos != 0)
+                .then(|| OffsetDateTime::from_unix_timestamp_nanos(nanos).ok())
+                .flatten();
+            return (winner, count);
         }
 
         let mut time_occurrence_map = HashMap::new();
@@ -1942,6 +1953,24 @@ mod tests {
             .expect("only the matching copies should vote");
         assert_eq!(winner.mod_time, good.mod_time);
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn mixed_modtimes_keep_utc_representation_and_count_all_majority_votes() {
+        let utc = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(5);
+        let offset = time::UtcOffset::from_hms(1, 0, 0).expect("valid fixed offset");
+        let same_instant = utc.to_offset(offset);
+        let other = utc + time::Duration::seconds(1);
+        let times = [Some(same_instant), Some(utc), Some(utc), Some(other), Some(utc)];
+        let (winner, count) = SetDisks::common_time_and_occurrence(&times);
+        let winner = winner.expect("a majority timestamp");
+        assert_eq!(winner, utc);
+        assert_eq!(winner.offset(), time::UtcOffset::UTC);
+        assert_eq!(count, 4);
+
+        let epoch = OffsetDateTime::UNIX_EPOCH;
+        let times = [Some(epoch), Some(epoch), Some(epoch), Some(other), None];
+        assert_eq!(SetDisks::common_time_and_occurrence(&times), (None, 3));
     }
 
     #[test]
