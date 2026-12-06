@@ -1389,14 +1389,15 @@ impl SetDisks {
         }
     }
 
-    fn latest_fileinfo_identity_groups(parts_metadata: &[FileInfo], errs: &[Option<DiskError>]) -> Vec<FileInfoIdentityGroup> {
+    fn latest_fileinfo_identity_groups(
+        parts_metadata: &[FileInfo],
+        identities: &[Option<FileInfoQuorumKey>],
+    ) -> Vec<FileInfoIdentityGroup> {
         let mut groups: Vec<FileInfoIdentityGroup> = Vec::with_capacity(parts_metadata.len());
-        for (meta, err) in parts_metadata.iter().zip(errs.iter()) {
-            if err.is_some() || !file_info_is_valid_for_metadata(meta) {
+        for (meta, identity) in parts_metadata.iter().zip(identities.iter()) {
+            let Some(key) = *identity else {
                 continue;
-            }
-
-            let key = Self::file_info_quorum_key(meta);
+            };
             if let Some(group) = groups.iter_mut().find(|group| group.key == key) {
                 group.count += 1;
                 continue;
@@ -1415,7 +1416,7 @@ impl SetDisks {
     fn pick_fileinfo_identity(
         disks: &[Option<DiskStore>],
         parts_metadata: &[FileInfo],
-        errs: &[Option<DiskError>],
+        identities: &[Option<FileInfoQuorumKey>],
         key: FileInfoQuorumKey,
         quorum: usize,
     ) -> disk::error::Result<(Vec<Option<DiskStore>>, FileInfo)> {
@@ -1423,8 +1424,8 @@ impl SetDisks {
         let mut selected = None;
         let mut count = 0;
 
-        for (i, ((meta, err), disk)) in parts_metadata.iter().zip(errs.iter()).zip(disks.iter()).enumerate() {
-            if err.is_some() || !file_info_is_valid_for_metadata(meta) || Self::file_info_quorum_key(meta) != key {
+        for (i, ((meta, identity), disk)) in parts_metadata.iter().zip(identities.iter()).zip(disks.iter()).enumerate() {
+            if *identity != Some(key) {
                 continue;
             }
 
@@ -1454,7 +1455,12 @@ impl SetDisks {
         read_quorum: usize,
         write_quorum: usize,
     ) -> disk::error::Result<(Vec<Option<DiskStore>>, FileInfo)> {
-        let mut groups = Self::latest_fileinfo_identity_groups(parts_metadata, errs);
+        let mut identities: SmallVec<[_; MAX_ERASURE_SET_DRIVE_COUNT]> =
+            SmallVec::with_capacity(parts_metadata.len().min(errs.len()));
+        identities.extend(parts_metadata.iter().zip(errs.iter()).map(|(meta, err)| {
+            (err.is_none() && file_info_is_valid_for_metadata(meta)).then(|| Self::file_info_quorum_key(meta))
+        }));
+        let mut groups = Self::latest_fileinfo_identity_groups(parts_metadata, &identities);
         if groups.is_empty() {
             return Err(DiskError::ErasureReadQuorum);
         }
@@ -1465,7 +1471,7 @@ impl SetDisks {
         let mut older_start = 0;
         while older_start < groups.len() && groups[older_start].mod_time == latest_mod_time {
             if groups[older_start].count >= write_quorum {
-                return Self::pick_fileinfo_identity(disks, parts_metadata, errs, groups[older_start].key, write_quorum);
+                return Self::pick_fileinfo_identity(disks, parts_metadata, &identities, groups[older_start].key, write_quorum);
             }
             older_start += 1;
         }
@@ -1476,7 +1482,7 @@ impl SetDisks {
 
         for group in groups.iter().skip(older_start) {
             if group.count >= read_quorum {
-                return Self::pick_fileinfo_identity(disks, parts_metadata, errs, group.key, read_quorum);
+                return Self::pick_fileinfo_identity(disks, parts_metadata, &identities, group.key, read_quorum);
             }
         }
 
@@ -1926,6 +1932,28 @@ mod tests {
         let times = [Some(OffsetDateTime::UNIX_EPOCH), None, Some(OffsetDateTime::UNIX_EPOCH)];
         assert_eq!(SetDisks::common_time_and_occurrence(&times), (None, 2));
         assert_eq!(SetDisks::common_time(&times, 2), None);
+    }
+
+    #[test]
+    fn degraded_metadata_quorum_counts_only_replies_that_have_an_identity() {
+        let newer = OffsetDateTime::from_unix_timestamp(1_700_000_002).expect("valid timestamp");
+        let older = newer - time::Duration::seconds(1);
+        let newer_meta = metadata_quorum_test_fileinfo(newer, 1);
+        let older_meta = metadata_quorum_test_fileinfo(older, 2);
+        let mut metas = [
+            newer_meta.clone(),
+            older_meta.clone(),
+            newer_meta.clone(),
+            older_meta,
+            newer_meta,
+        ];
+        for (slot, metadata) in metas.iter_mut().take(4).enumerate() {
+            metadata.erasure.index = slot + 1;
+        }
+        let errors = [None, None, None, None, Some(DiskError::DiskNotFound)];
+        let (_, selected) = SetDisks::pick_degraded_latest_fileinfo(&vec![None; 5], &metas, &errors, 2, 3)
+            .expect("older metadata has read quorum and newer metadata lacks write quorum");
+        assert_eq!(selected.mod_time, Some(older));
     }
 
     #[test]
