@@ -478,4 +478,129 @@ mod tests {
         );
         Ok(())
     }
+
+    fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> Result<(), Box<dyn Error + Send + Sync>> {
+        std::fs::create_dir_all(dst)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            let src_path = entry.path();
+            let dst_path = dst.join(entry.file_name());
+            if entry.file_type()?.is_dir() {
+                copy_dir_recursive(&src_path, &dst_path)?;
+            } else {
+                std::fs::copy(&src_path, &dst_path)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// On a 4-disk EC:2 set (`data=2, parity=2`), a 2+2 generation split
+    /// (`disk0,disk1 = V1`, `disk2,disk3 = V2`) with disk 3 delayed by
+    /// `RUSTFS_GET_METADATA_SLOWTAIL_FAULT_DELAY_MS=200` must wait for the
+    /// slowtail 4th drive rather than early-stopping on the 2 fast V1 drives,
+    /// returning the newer committed generation `V2`.
+    #[tokio::test]
+    async fn test_ec2_split_generation_waits_for_slowtail_fourth_drive() -> Result<(), Box<dyn Error + Send + Sync>> {
+        init_logging();
+        info!("Reliability: EC:2 2+2 split generation waits for slowtail 4th drive");
+
+        let bucket = "reliability-ec2-split-slowtail";
+        let prefix = "split/";
+        let inline_key = "split/inline.bin";
+        let erasure_key = "split/erasure.bin";
+
+        let mut harness = DiskFaultHarness::new(4).await?;
+        harness.set_env("RUSTFS_HEAL_AUTO_HEAL_ENABLE", "false");
+        harness.set_env("RUSTFS_HEAL_MRF_ENABLE", "false");
+        harness.set_env("RUSTFS_SCANNER_ENABLED", "false");
+        harness.set_env("RUSTFS_GET_METADATA_EARLY_STOP_ENABLE", "true");
+        harness.set_env("RUSTFS_GET_METADATA_DATA_READ_EARLY_STOP_ENABLE", "true");
+        harness.set_env("RUSTFS_GET_METADATA_EARLY_STOP_BOUNDED_FANOUT", "false");
+        harness.set_env("RUSTFS_GET_METADATA_SLOWTAIL_FAULT_DELAY_MS", "200");
+        harness.set_env("RUSTFS_GET_METADATA_SLOWTAIL_FAULT_DISKS", "3");
+        harness.set_env("RUSTFS_GET_METADATA_SLOWTAIL_FAULT_BUCKET", bucket);
+        harness.set_env("RUSTFS_GET_METADATA_SLOWTAIL_FAULT_OBJECT_PREFIX", prefix);
+        harness.start_server().await?;
+
+        let client = harness.env.create_s3_client();
+        client.create_bucket().bucket(bucket).send().await?;
+
+        let inline_v1 = payload(8 * 1024, 51);
+        let erasure_v1 = payload(256 * 1024, 52);
+        let inline_v2 = payload(8 * 1024 + 37, 61);
+        let erasure_v2 = payload(256 * 1024 + 91, 62);
+
+        // 1. Write V1 across all 4 drives, then stop and snapshot V1 trees from disks 0 and 1.
+        for (key, body) in [(inline_key, &inline_v1), (erasure_key, &erasure_v1)] {
+            client
+                .put_object()
+                .bucket(bucket)
+                .key(key)
+                .body(ByteStream::from(body.clone()))
+                .send()
+                .await?;
+        }
+
+        harness.kill_server();
+        let backup_root = std::path::PathBuf::from(&harness.env.temp_dir).join("v1-snapshot");
+        for disk_idx in [0usize, 1usize] {
+            for key in [inline_key, erasure_key] {
+                let src = harness.disk_path(disk_idx).join(bucket).join(key);
+                let dst = backup_root.join(format!("disk{disk_idx}")).join(key);
+                copy_dir_recursive(&src, &dst)?;
+            }
+        }
+
+        // 2. Restart, ensure a strictly newer timestamp, and overwrite with V2 across all 4 drives.
+        harness.restart_server().await?;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let client = harness.env.create_s3_client();
+        for (key, body) in [(inline_key, &inline_v2), (erasure_key, &erasure_v2)] {
+            client
+                .put_object()
+                .bucket(bucket)
+                .key(key)
+                .body(ByteStream::from(body.clone()))
+                .send()
+                .await?;
+        }
+
+        // 3. Stop, restore V1 on disks 0..2 while keeping V2 on disks 2..4 (exact 2+2 split),
+        //    and restart with cold metadata caches and 200ms slowtail delay on disk 3.
+        harness.kill_server();
+        for disk_idx in [0usize, 1usize] {
+            for key in [inline_key, erasure_key] {
+                let target = harness.disk_path(disk_idx).join(bucket).join(key);
+                if target.exists() {
+                    std::fs::remove_dir_all(&target)?;
+                }
+                let src = backup_root.join(format!("disk{disk_idx}")).join(key);
+                copy_dir_recursive(&src, &target)?;
+            }
+        }
+        harness.restart_server().await?;
+
+        let client = harness.env.create_s3_client();
+        for (label, key, expected_v2) in [("inline", inline_key, &inline_v2), ("non-inline", erasure_key, &erasure_v2)] {
+            let started = Instant::now();
+            let response = timeout(GET_TIMEOUT, client.get_object().bucket(bucket).key(key).send())
+                .await
+                .map_err(|_| format!("GET {key} timed out waiting for slowtail 4th drive"))??;
+            let body = response.body.collect().await?.into_bytes();
+            let elapsed = started.elapsed();
+
+            assert!(
+                elapsed >= Duration::from_millis(150),
+                "{label} EC:2 2+2 split returned in {elapsed:?} without waiting for the 200ms slowtail 4th drive"
+            );
+            assert_eq!(
+                body.as_ref(),
+                expected_v2.as_slice(),
+                "{label} EC:2 2+2 split must serve newer generation V2 from drives 2+3, not stale V1"
+            );
+        }
+
+        harness.kill_server();
+        Ok(())
+    }
 }

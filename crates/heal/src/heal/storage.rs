@@ -1059,14 +1059,20 @@ impl ECStoreHealStorage {
                 );
 
                 let version_id_str = version_id.unwrap_or("");
+                let store = self.live_ecstore();
+                let backend_result = if !opts.dry_run
+                    && !opts.no_lock
+                    && !crate::heal::storage_api::owner::ecstore_is_reserved_or_invalid_bucket(bucket, false)
+                {
+                    store
+                        .heal_object_with_proof(bucket, object, version_id_str, opts)
+                        .await
+                        .map(|result| (result.item, result.error))
+                } else {
+                    store.heal_object(bucket, object, version_id_str, opts).await
+                };
 
-                Self::adapt_object_heal_result(
-                    bucket,
-                    object,
-                    version_id,
-                    opts,
-                    self.live_ecstore().heal_object(bucket, object, version_id_str, opts).await,
-                )
+                Self::adapt_object_heal_result(bucket, object, version_id, opts, backend_result)
             }),
         )
         .await
