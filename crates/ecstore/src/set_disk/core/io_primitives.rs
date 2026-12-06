@@ -6568,12 +6568,14 @@ impl SetDisks {
         old_current_sources: &[Option<FileInfo>],
         write_quorum: usize,
     ) -> Option<FileInfo> {
-        let mut counts: HashMap<[u8; 32], (usize, FileInfo)> = HashMap::new();
+        let sources = old_current_sources.iter().flatten();
+        if sources.clone().count() < write_quorum {
+            return None;
+        }
 
-        for source in old_current_sources.iter().flatten() {
-            let entry = counts
-                .entry(Self::file_info_quorum_hash(source))
-                .or_insert_with(|| (0, source.clone()));
+        let mut counts = HashMap::new();
+        for source in sources {
+            let entry = counts.entry(Self::file_info_quorum_hash(source)).or_insert((0, source));
             entry.0 += 1;
         }
 
@@ -6581,7 +6583,7 @@ impl SetDisks {
             .into_values()
             .filter(|(count, _)| *count >= write_quorum)
             .max_by_key(|(count, _)| *count)
-            .map(|(_, source)| source)
+            .map(|(_, source)| source.clone())
     }
 
     /// rustfs/backlog#1009: reduce the per-disk observations of the
@@ -17439,6 +17441,19 @@ mod tests {
         fn empty_observations_are_unknown() {
             assert_eq!(SetDisks::reduce_common_old_current_size(&[], 2), None);
         }
+    }
+
+    #[test]
+    fn old_current_source_votes_return_only_the_winning_metadata() {
+        let mut winner = metadata_test_fileinfo("prior");
+        winner.transitioned_objname = "previous/winner".to_owned();
+        let mut minority = winner.clone();
+        minority.transitioned_objname = "previous/minority".to_owned();
+        let sources = [None, Some(winner.clone()), Some(minority), Some(winner)];
+        let selected = SetDisks::reduce_common_old_current_source(&sources, 2).expect("winning source has quorum");
+        assert_eq!(selected.transitioned_objname, "previous/winner");
+        assert!(SetDisks::reduce_common_old_current_source(&sources, 3).is_none());
+        assert!(SetDisks::reduce_common_old_current_source(&sources, 4).is_none());
     }
 
     #[test]
