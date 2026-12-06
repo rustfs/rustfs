@@ -27,8 +27,8 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = 4b4f5270ffc0780e4a923c13582aea7f0f54c9c3
-          test "$(git rev-parse HEAD^^)" = 1a696996c3597298fa25c1f2a104d35e90504062
+          test "$(git rev-parse HEAD^)" = 55a6d6f86c021463936fe5516b76bfdd46df74e1
+          test "$(git rev-parse HEAD^^)" = 4b4f5270ffc0780e4a923c13582aea7f0f54c9c3
       - name: Setup Rust environment
         uses: ./.github/actions/setup
         with:
@@ -45,11 +45,12 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/replay-results"
           status=0
-          for mode in plain encrypted missing-origin; do
+          for mode in plain encrypted missing-origin restart; do
             case "$mode" in
               plain) test=matrix_mint_own_version_ids_redrive_does_not_duplicate ;;
               encrypted) test=matrix_mint_own_version_ids_encrypted_redrive_does_not_duplicate ;;
               missing-origin) test=matrix_mint_own_version_ids_redrive_without_origin_marker_does_not_duplicate ;;
+              restart) test=matrix_mint_own_version_ids_redrive_after_source_restart_preserves_target_history ;;
             esac
             export RUSTFS_E2E_REPLAY_TRACE="$RUNNER_TEMP/replay-results/$mode-requests.json"
             rc=0

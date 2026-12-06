@@ -31,12 +31,12 @@
 //! Adding a target behavior the fleet has shown: add the mode to the fake
 //! target, add a row here, and record any cell that is red before the fix.
 
-use crate::common::{init_logging, replication_fast_env};
+use crate::common::{RustFSTestEnvironment, init_logging, replication_fast_env};
 use crate::fake_s3_target::{BucketMode, FAKE_ACCESS_KEY, FAKE_SECRET_KEY};
 use crate::fake_s3_target::{
     FakeS3Target, FaultAction as FakeTargetFault, Operation as FakeTargetOperation, RequestRecord, SeedMetadata,
 };
-use crate::on_demand_migration::common::{OdmEnvOptions, OdmTestEnv, fake_source_client};
+use crate::on_demand_migration::common::{ODM_SERVER_ENV, OdmEnvOptions, OdmTestEnv, fake_source_client};
 use crate::replication_extension_test::{
     LOOPBACK_REPLICATION_TARGET_ENV, ReplicationTargetOptions, delete_bucket_replication, enable_bucket_versioning,
     get_replication_reset_status, put_bucket_replication, put_bucket_replication_with_delete_statuses,
@@ -333,9 +333,15 @@ async fn matrix_mint_own_version_ids_redrive_without_origin_marker_does_not_dupl
     run_redrive_does_not_duplicate(RedriveObjects::PlaintextWithoutOriginMarker).await
 }
 
+#[tokio::test]
+async fn matrix_mint_own_version_ids_redrive_after_source_restart_preserves_target_history() -> TestResult {
+    run_redrive_does_not_duplicate(RedriveObjects::PlaintextBeforeCommitRestart).await
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RedriveObjects {
     Plaintext,
+    PlaintextBeforeCommitRestart,
     PlaintextWithoutOriginMarker,
     SseKmsOnEtagComputingTarget,
 }
@@ -343,6 +349,7 @@ enum RedriveObjects {
 async fn run_redrive_does_not_duplicate(objects: RedriveObjects) -> TestResult {
     init_logging();
     let encrypted = objects == RedriveObjects::SseKmsOnEtagComputingTarget;
+    let restart_before_replay = objects == RedriveObjects::PlaintextBeforeCommitRestart;
 
     let target = FakeS3Target::start().await?;
     let target_bucket = "matrix-mint-own-redrive-dst".to_string();
@@ -367,8 +374,11 @@ async fn run_redrive_does_not_duplicate(objects: RedriveObjects) -> TestResult {
             ("RUSTFS_E2E_REPL_MRF_REPLAY_INTERVAL_MS", "500"),
         ]);
     }
-    let env = OdmTestEnv::start_with(OdmEnvOptions {
-        env: env_vars,
+    if restart_before_replay {
+        env_vars.push(("RUSTFS_REPL_MRF_FLUSH_INTERVAL_MS", "50"));
+    }
+    let mut env = OdmTestEnv::start_with(OdmEnvOptions {
+        env: env_vars.clone(),
         local_kms: encrypted,
         ..OdmEnvOptions::default()
     })
@@ -444,9 +454,29 @@ async fn run_redrive_does_not_duplicate(objects: RedriveObjects) -> TestResult {
             .into());
         }
     }
+    if restart_before_replay {
+        verify_uncommitted_write_preserves_target_version(
+            &source_client,
+            source_bucket,
+            &target,
+            &target_bucket,
+            false,
+            Some((&mut env.rustfs, &env_vars)),
+        )
+        .await?;
+        target.shutdown().await;
+        return Ok(());
+    }
     if !drops_origin_marker {
-        verify_uncommitted_write_preserves_target_version(&source_client, source_bucket, &target, &target_bucket, encrypted)
-            .await?;
+        verify_uncommitted_write_preserves_target_version(
+            &source_client,
+            source_bucket,
+            &target,
+            &target_bucket,
+            encrypted,
+            None,
+        )
+        .await?;
     }
 
     // Shape 1: the target already holds an independent version with the
@@ -582,6 +612,7 @@ async fn verify_uncommitted_write_preserves_target_version(
     target: &FakeS3Target,
     target_bucket: &str,
     encrypted: bool,
+    restart: Option<(&mut RustFSTestEnvironment, &[(&str, &str)])>,
 ) -> TestResult {
     let key = "redrive/unrelated-target-version.bin";
     let old_body = payload(8 * 1024, 0x07);
@@ -597,7 +628,12 @@ async fn verify_uncommitted_write_preserves_target_version(
     let old_version = single_target_version(target, target_bucket, key)?;
 
     let fault = FakeTargetFault::DisconnectAfterBytes(1);
-    target.inject_for_key(FakeTargetOperation::PutObject, key, fault.clone(), 1);
+    target.inject_for_key(
+        FakeTargetOperation::PutObject,
+        key,
+        fault.clone(),
+        if restart.is_some() { 128 } else { 1 },
+    );
     let request = source_client
         .put_object()
         .bucket(source_bucket)
@@ -617,6 +653,31 @@ async fn verify_uncommitted_write_preserves_target_version(
         );
     }
     let source_version = put.version_id().ok_or("source PUT returned no version id")?;
+    if let Some((source, env)) = restart {
+        wait_until("durable replay sampled before the source restart", || async {
+            let records = target.requests();
+            let mut puts = records.iter().enumerate().filter(|(_, record)| {
+                record.operation == FakeTargetOperation::PutObject
+                    && record.key.as_deref() == Some(key)
+                    && record.consumed_bytes == Some(1)
+            });
+            let Some((first, _)) = puts.next() else {
+                return Ok(false);
+            };
+            Ok(puts.any(|(later, _)| {
+                records[first + 1..later].iter().any(|record| {
+                    record.operation == FakeTargetOperation::ListObjectVersions && record.prefix.as_deref() == Some(key)
+                })
+            }))
+        })
+        .await?;
+        source.stop_server();
+        assert_eq!(target.stored_versions(target_bucket, key), [(old_version.clone(), false)]);
+        target.clear_faults();
+        let mut restart_env = ODM_SERVER_ENV.to_vec();
+        restart_env.extend_from_slice(env);
+        source.restart_server_preserving_data(vec![], &restart_env).await?;
+    }
     let replicated = wait_until("replication after a target PUT disconnected before commit", || async {
         let head = source_client
             .head_object()
