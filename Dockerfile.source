@@ -47,7 +47,9 @@ ARG RC_RELEASE
 RUN echo "Build info -> BUILDPLATFORM=${BUILDPLATFORM}, TARGETPLATFORM=${TARGETPLATFORM}"
 
 # Install build toolchain and headers
-# Use distro packages for protoc/flatc to avoid host-arch mismatch
+# Use distro packages for protoc/flatc to avoid host-arch mismatch.
+# libprotobuf-dev carries the well-known types (google/protobuf/*.proto) that
+# lance-encoding's build script imports; --no-install-recommends drops them otherwise.
 RUN set -eux; \
     export DEBIAN_FRONTEND=noninteractive; \
     apt-get update; \
@@ -61,6 +63,7 @@ RUN set -eux; \
     libssl-dev \
     lld \
     protobuf-compiler \
+    libprotobuf-dev \
     flatbuffers-compiler \
     gcc-aarch64-linux-gnu \
     gcc-x86-64-linux-gnu; \
