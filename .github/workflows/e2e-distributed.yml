@@ -9,8 +9,11 @@ jobs:
     if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-3440-replay-hosted'
     name: Replica replay on current release runtime
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
       NO_PROXY: 127.0.0.1,localhost
       HTTP_PROXY: ''
       HTTPS_PROXY: ''
@@ -19,15 +22,14 @@ jobs:
       - name: Checkout exact diagnostic source
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
-          ref: 2a0d0e257e8c848d7ccecfdfbac1adae82b2ba0a
-          fetch-depth: 3
+          ref: fa8dd5982a386ce561078f1cb6fb9d249616d991
+          fetch-depth: 2
           persist-credentials: false
       - name: Verify source SHA
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 2a0d0e257e8c848d7ccecfdfbac1adae82b2ba0a
-          test "$(git rev-parse HEAD^)" = 46fb6dca33fe7283788478396514aa47a43e4bea
-          test "$(git rev-parse HEAD^^)" = 55a6d6f86c021463936fe5516b76bfdd46df74e1
+          test "$(git rev-parse HEAD)" = fa8dd5982a386ce561078f1cb6fb9d249616d991
+          test "$(git rev-parse HEAD^)" = aecf51b9e59cfc79e02f6e57e0f7be367bc87cea
       - name: Setup Rust environment
         uses: ./.github/actions/setup
         with:
@@ -73,6 +75,13 @@ jobs:
 
       - name: Lint the replication implementation
         run: cargo clippy --locked -p rustfs-ecstore --all-targets --features e2e-test-hooks -- -D warnings
+
+      - name: Verify the unresolved-origin journal disposition
+        run: |
+          set -euo pipefail
+          fixture='bucket::replication::replication_resyncer::tests::persisted_target_needs_retry_retains_mrf_entry_for_offline_and_ambiguous_targets'
+          cargo nextest run --locked -p rustfs-ecstore --lib --features e2e-test-hooks --profile ci --retries 0 --no-tests=fail -E "test(=$fixture)"
+          cp target/nextest/ci/junit.xml "$RUNNER_TEMP/replay-results/origin-disposition.xml"
 
       - name: Upload version request history
         if: always()
