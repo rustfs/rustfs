@@ -6086,7 +6086,6 @@ dependencies = [
 name = "rustfs-data-usage"
 version = "1.1.0"
 dependencies = [
- "hotpath",
  "rmp-serde",
  "rustfs-filemeta",
  "serde",
@@ -6447,7 +6446,6 @@ name = "rustfs-lifecycle"
 version = "1.1.0"
 dependencies = [
  "async-trait",
- "hotpath",
  "metrics",
  "rustfs-config",
  "rustfs-gateway-types",
@@ -6508,7 +6506,6 @@ dependencies = [
  "async-trait",
  "form_urlencoded",
  "hashbrown 0.17.2",
- "hotpath",
  "jiff 1.1.0",
  "metrics",
  "percent-encoding",
@@ -6736,7 +6733,6 @@ dependencies = [
  "flate2",
  "futures",
  "futures-core",
- "hotpath",
  "http",
  "jiff 1.1.0",
  "lz4",
@@ -6770,7 +6766,6 @@ dependencies = [
  "datafusion",
  "derive_builder",
  "futures",
- "hotpath",
  "parking_lot 0.13.0",
  "rustfs-s3select-api",
  "serde",
@@ -6839,7 +6834,6 @@ name = "rustfs-storage-api"
 version = "1.1.0"
 dependencies = [
  "async-trait",
- "hotpath",
  "rustfs-filemeta",
  "serde",
  "time",

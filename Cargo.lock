@@ -5062,7 +5062,6 @@ dependencies = [
  "futures",
  "hex-simd",
  "hmac 0.13.0",
- "hotpath",
  "http 1.6.0",
  "http-body-util",
  "hyper",
@@ -11619,7 +11618,6 @@ dependencies = [
  "const-str",
  "futures",
  "hashbrown 0.17.2",
- "hotpath",
  "jiff 1.1.0",
  "metrics 0.25.1",
  "rustfs-config",
@@ -12419,7 +12417,6 @@ name = "rustfs-lifecycle"
 version = "1.1.0"
 dependencies = [
  "async-trait",
- "hotpath",
  "metrics 0.25.1",
  "metrics-util 0.21.0",
  "proptest",
@@ -12548,7 +12545,6 @@ dependencies = [
  "criterion",
  "form_urlencoded",
  "hashbrown 0.17.2",
- "hotpath",
  "jiff 1.1.0",
  "metrics 0.25.1",
  "percent-encoding",
@@ -12620,7 +12616,6 @@ dependencies = [
  "flate2",
  "futures-util",
  "glob",
- "hotpath",
  "jiff 1.1.0",
  "libc",
  "log",
@@ -12716,7 +12711,6 @@ dependencies = [
  "futures-util",
  "hex-simd",
  "hmac 0.13.0",
- "hotpath",
  "http 1.6.0",
  "http-body-util",
  "hyper",
@@ -12976,7 +12970,6 @@ dependencies = [
  "flate2",
  "futures",
  "futures-core",
- "hotpath",
  "http 1.6.0",
  "jiff 1.1.0",
  "lz4",
@@ -13013,7 +13006,6 @@ dependencies = [
  "derive_builder",
  "flate2",
  "futures",
- "hotpath",
  "parking_lot 0.13.0",
  "rustfs-s3select-api",
  "rustfs-test-utils",
@@ -13150,7 +13142,6 @@ name = "rustfs-storage-api"
 version = "1.1.0"
 dependencies = [
  "async-trait",
- "hotpath",
  "insta",
  "rustfs-filemeta",
  "serde",
@@ -13217,7 +13208,6 @@ dependencies = [
 name = "rustfs-test-utils"
 version = "1.1.0"
 dependencies = [
- "hotpath",
  "rustfs-data-usage",
  "rustfs-ecstore",
  "rustfs-storage-api",
