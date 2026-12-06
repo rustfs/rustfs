@@ -7,7 +7,7 @@ permissions:
 jobs:
   upgrade-artifact:
     if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-110-105-ordered-upgrade'
-    name: Ordered 1.0.5 upgrades to optimized release backport
+    name: Ordered 1.0.5 upgrades to the current release test build
     runs-on: ubuntu-latest
     timeout-minutes: 150
     env:
@@ -48,15 +48,15 @@ jobs:
 
           workspace = Path.cwd().resolve()
           harness = '2139c83d676996c0ecfe3e5570234952c8af9878'
-          source = '75b25655a5df0c9e5f6c3ec659e32094f7e4537d'
-          archive_sha = '0e26be438fd187c02a32a16155267bec62800fc6c45aff38a6036322491033a3'
-          binary_sha = '5447dd380c669f3cd0d6222352bd0bcc3d27e16b60df495d103f850a55ec85c8'
+          source = 'dbea26d2aea20d58e7f46ac1587302eef2c12a46'
+          archive_sha = '876688bc7eee9b05e486803671cc471f2c6d413e53d7862893f9d25adb8784a4'
+          binary_sha = '31fe379bfdaec54ecefe7b67743a393c099099cf15e879c7f4b1df96c73f8aa2'
           previous = {
               '1.0.5': '5addae2f74756bf80104d0975e6347cda843bc2daffdfcd1f0cb80118b95cbd0',
           }
           c.require(subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip() == harness,
                     'upgrade harness source changed')
-          run = c.github('repos/rustfs/rustfs/actions/runs/47589113120')
+          run = c.github('repos/rustfs/rustfs/actions/runs/47642503723')
           c.require(run['conclusion'] == 'success' and run['head_sha'] == source and run['path'] == '.github/workflows/build.yml',
                     'unexpected source build')
           out = Path(os.environ['RUNNER_TEMP']) / 'optimized-upgrade-summary.json'
@@ -74,7 +74,7 @@ jobs:
 
           with tempfile.TemporaryDirectory(prefix='optimized-upgrade-') as scratch:
               root = Path(scratch)
-              package = 'rustfs-linux-x86_64-gnu-dev-75b2565'
+              package = 'rustfs-linux-x86_64-gnu-dev-dbea26d'
               c.download_artifact(run, package, root)
               product = extract(root / f'{package}.zip', root, archive_sha)
               c.require(c.file_digest(product) == binary_sha, 'unexpected optimized binary')
