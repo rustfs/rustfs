@@ -27,6 +27,44 @@ pub(super) const RUSTFS_EXPECTED_CURRENT_VERSION_ID: &str = "x-rustfs-expected-c
 
 pub(super) type S3StdError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
+pub(super) async fn object_metadata_action_allowed(req: &RequestEnvelope, action: S3Action) -> S3Result<bool> {
+    // Metadata permissions still bind the owner when a policy explicitly denies them.
+    let mut probe = req.fork_for_authorization();
+    let Some(info) = probe.req_info_mut() else {
+        return Ok(false);
+    };
+    info.suppress_denial_log = true;
+    info.suppress_denial_audit = true;
+    match authorize_request(&mut probe, Action::S3Action(action)).await {
+        Ok(()) => Ok(true),
+        Err(err) if err.code() == &S3ErrorCode::AccessDenied => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+pub(super) async fn readable_object_tag_count(
+    req: &RequestEnvelope,
+    user_tags: &str,
+    version_requested: bool,
+    replication_check: bool,
+) -> S3Result<Option<i32>> {
+    if user_tags.is_empty() {
+        return Ok(None);
+    }
+    let count = decode_tags(user_tags).len();
+    let action = if version_requested {
+        S3Action::GetObjectVersionTaggingAction
+    } else {
+        S3Action::GetObjectTaggingAction
+    };
+    if count == 0 || !(replication_check || object_metadata_action_allowed(req, action).await?) {
+        return Ok(None);
+    }
+    i32::try_from(count)
+        .map(Some)
+        .map_err(|_| s3_error!(InternalError, "Stored object tag count exceeds the response limit"))
+}
+
 pub(super) async fn read_answer<T>(
     bucket: &str,
     method: &http::Method,
@@ -740,7 +778,7 @@ fn build_put_object_expiration_header(event: &lifecycle::Event) -> Option<String
     // parser, which rejects `2026-10-02T00:00:00Z` and drops the metadata.
     let expiry_date = format_http_date(&expire_time).ok()?;
     let value = format!("expiry-date=\"{}\", rule-id=\"{}\"", expiry_date, event.rule_id);
-    http::HeaderValue::from_str(&value).is_ok().then_some(value)
+    http::HeaderValue::from_bytes(value.as_bytes()).is_ok().then_some(value)
 }
 
 pub(super) fn internal_object_info_lookup_opts(mut opts: ObjectOptions) -> ObjectOptions {
@@ -950,7 +988,11 @@ pub(crate) fn validate_existing_object_lock_for_write(
     existing_obj_info: &ObjectInfo,
     opts: &ObjectOptions,
 ) -> S3Result<()> {
-    if put_like_write_creates_new_version(opts) || existing_obj_info.delete_marker {
+    // A suspended PUT replaces only the null version. The locked commit checks
+    // that slot when the visible head is a named version.
+    let preserves_named_version =
+        opts.version_suspended && opts.version_id.is_none() && existing_obj_info.version_id.is_some_and(|id| !id.is_nil());
+    if put_like_write_creates_new_version(opts) || preserves_named_version || existing_obj_info.delete_marker {
         return Ok(());
     }
     // An authorized replication write may update metadata on a locked version
@@ -1010,13 +1052,27 @@ pub(crate) fn validate_existing_object_lock_for_write(
 }
 
 pub(super) async fn resolve_put_object_expiration(bucket: &str, obj_info: &ObjectInfo) -> Option<String> {
-    let Ok((lifecycle_config, _)) = metadata_sys::get_lifecycle_config(bucket).await else {
-        debug!(bucket, state = "config_missing", "PUT object expiration config missing");
-        return None;
+    let standard = match metadata_sys::get_lifecycle_config(bucket).await {
+        Ok((config, _)) => Some(config),
+        Err(StorageError::ConfigNotFound) => None,
+        Err(_) => return None,
     };
-
-    let obj_opts = lifecycle::object_opts_from_object_info(obj_info);
-    let event = predict_lifecycle_expiration(&lifecycle_config, &obj_opts).await;
+    let hourly = metadata_sys::get_hourly_lifecycle_config(bucket).await.ok();
+    if standard.is_none() && hourly.as_ref().is_none_or(|config| config.rules.is_empty()) {
+        return None;
+    }
+    let mut obj_opts = lifecycle::object_opts_from_object_info(obj_info);
+    if hourly.as_ref().is_some_and(|config| !config.rules.is_empty()) {
+        obj_opts.hourly_logical_size = obj_info.get_actual_size().ok();
+    }
+    let event = match standard {
+        Some(config) => predict_lifecycle_expiration(&config, &obj_opts).await,
+        None => lifecycle::Event::default(),
+    };
+    let event = match hourly {
+        Some(config) => config.predict_expiration(&obj_opts, event),
+        None => event,
+    };
     debug!(
         bucket,
         action = ?event.action,
@@ -1977,6 +2033,18 @@ mod tests {
     }
 
     #[test]
+    fn validate_existing_object_lock_preserves_named_version_on_suspended_put() {
+        let mut current = compliance_retained_object_info();
+        current.version_id = Some(Uuid::new_v4());
+        let opts = ObjectOptions {
+            version_suspended: true,
+            ..Default::default()
+        };
+        validate_existing_object_lock_for_write(&NO_BUCKET_LOCK, &current, &opts)
+            .expect("a suspended PUT keeps the named version and its retention");
+    }
+
+    #[test]
     fn validate_existing_object_lock_blocks_explicit_version_compliance_overwrite() {
         let opts = ObjectOptions {
             versioned: true,
@@ -2278,7 +2346,7 @@ mod tests {
         }
         event.rule_id = "保留策略".to_owned();
         let header = build_put_object_expiration_header(&event).expect("valid UTF-8 IDs remain supported");
-        assert!(http::HeaderValue::from_str(&header).is_ok());
+        assert!(http::HeaderValue::from_bytes(header.as_bytes()).is_ok());
         assert!(header.contains("保留策略"));
     }
 

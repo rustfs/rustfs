@@ -2720,6 +2720,7 @@ pub(crate) fn disk_file_sync_limiter(root: &Path) -> Arc<Semaphore> {
 // coalesce in the filesystem journal (`jbd2`/`xfs` group commit).
 const MAX_NAMESPACE_WORKERS_PER_DISK: usize = 1;
 pub(crate) const MAX_FSYNC_WORKERS_PER_DISK: usize = 8;
+pub(crate) const MAX_METADATA_READ_WORKERS_PER_DISK: usize = 8;
 // Return busy workers to the shared pool so other disks can acquire a slot.
 const MAX_BLOCKING_JOBS_PER_WORKER: usize = 64;
 const WORKER_IDLE_SPIN_ITERS: usize = 256;
@@ -2728,18 +2729,25 @@ const DEFAULT_FSYNC_WORKER_IDLE_SPIN_ITERS: usize = 256;
 const MAX_FSYNC_WORKER_IDLE_SPIN_ITERS: usize = 1024;
 const FALLBACK_NAMESPACE_QUEUE_SHARDS: usize = 8;
 
+const ENV_FSYNC_WORKERS_PER_DISK: &str = "RUSTFS_EXPERIMENTAL_FSYNC_WORKERS_PER_DISK";
 const ENV_FSYNC_WORKER_IDLE_SPIN_ITERS: &str = "RUSTFS_EXPERIMENTAL_FSYNC_WORKER_IDLE_SPIN_ITERS";
 const ENV_FSYNC_WORKER_KEEP_MULTIPLE_IDLE: &str = "RUSTFS_EXPERIMENTAL_FSYNC_WORKER_KEEP_MULTIPLE_IDLE";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FsyncWorkerIdlePolicy {
+struct FsyncWorkerPolicy {
+    max_workers: usize,
     spin_iters: usize,
     keep_multiple_idle: bool,
 }
 
-impl FsyncWorkerIdlePolicy {
+impl FsyncWorkerPolicy {
     fn from_env() -> Self {
+        let max_workers = match rustfs_utils::get_env_usize(ENV_FSYNC_WORKERS_PER_DISK, MAX_FSYNC_WORKERS_PER_DISK) {
+            4 => 4,
+            _ => MAX_FSYNC_WORKERS_PER_DISK,
+        };
         Self {
+            max_workers,
             spin_iters: rustfs_utils::get_env_usize(ENV_FSYNC_WORKER_IDLE_SPIN_ITERS, DEFAULT_FSYNC_WORKER_IDLE_SPIN_ITERS)
                 .min(MAX_FSYNC_WORKER_IDLE_SPIN_ITERS),
             keep_multiple_idle: rustfs_utils::get_env_bool(ENV_FSYNC_WORKER_KEEP_MULTIPLE_IDLE, true),
@@ -2748,13 +2756,14 @@ impl FsyncWorkerIdlePolicy {
 }
 
 // Resolve once so each queue uses one policy throughout worker retirement and respawn.
-static FSYNC_WORKER_IDLE_POLICY: LazyLock<FsyncWorkerIdlePolicy> = LazyLock::new(FsyncWorkerIdlePolicy::from_env);
+static FSYNC_WORKER_POLICY: LazyLock<FsyncWorkerPolicy> = LazyLock::new(FsyncWorkerPolicy::from_env);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DiskBlockingLane {
     Foreground,
     Isolated,
     Fsync,
+    MetadataRead,
 }
 
 impl DiskBlockingLane {
@@ -2764,6 +2773,7 @@ impl DiskBlockingLane {
             Self::Foreground => 0,
             Self::Isolated => 1,
             Self::Fsync => 2,
+            Self::MetadataRead => 3,
         }
     }
 }
@@ -2787,8 +2797,8 @@ struct DiskBlockingQueueLane {
 }
 
 pub(crate) struct DiskBlockingQueue {
-    lanes: [DiskBlockingQueueLane; 3],
-    fsync_idle_policy: FsyncWorkerIdlePolicy,
+    lanes: [DiskBlockingQueueLane; 4],
+    fsync_worker_policy: FsyncWorkerPolicy,
     #[cfg(test)]
     before_idle_spin: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
@@ -2857,13 +2867,13 @@ impl Drop for DiskBlockingWorkerGuard {
 
 impl DiskBlockingQueue {
     fn new() -> Arc<Self> {
-        Self::with_fsync_idle_policy(*FSYNC_WORKER_IDLE_POLICY)
+        Self::with_fsync_worker_policy(*FSYNC_WORKER_POLICY)
     }
 
-    fn with_fsync_idle_policy(fsync_idle_policy: FsyncWorkerIdlePolicy) -> Arc<Self> {
+    fn with_fsync_worker_policy(fsync_worker_policy: FsyncWorkerPolicy) -> Arc<Self> {
         Arc::new(Self {
             lanes: std::array::from_fn(|_| DiskBlockingQueueLane::default()),
-            fsync_idle_policy,
+            fsync_worker_policy,
             #[cfg(test)]
             before_idle_spin: Mutex::new(None),
         })
@@ -2878,7 +2888,8 @@ impl DiskBlockingQueue {
     fn lane_max_workers(&self, lane: DiskBlockingLane) -> usize {
         match lane {
             DiskBlockingLane::Foreground | DiskBlockingLane::Isolated => MAX_NAMESPACE_WORKERS_PER_DISK,
-            DiskBlockingLane::Fsync => MAX_FSYNC_WORKERS_PER_DISK,
+            DiskBlockingLane::Fsync => self.fsync_worker_policy.max_workers,
+            DiskBlockingLane::MetadataRead => MAX_METADATA_READ_WORKERS_PER_DISK,
         }
     }
 
@@ -2945,6 +2956,15 @@ impl DiskBlockingQueue {
         }
     }
 
+    #[inline]
+    fn metadata_read_lane() -> DiskBlockingLane {
+        if is_isolated_io_thread() {
+            DiskBlockingLane::Isolated
+        } else {
+            DiskBlockingLane::MetadataRead
+        }
+    }
+
     fn spawn_worker(queue: Arc<Self>, lane: DiskBlockingLane) {
         // Own the guard before submission: Tokio can reject a task without
         // ever invoking its closure while the runtime is shutting down.
@@ -2985,7 +3005,7 @@ impl DiskBlockingQueue {
                         .ready
                         .store(!state.jobs.is_empty(), std::sync::atomic::Ordering::Relaxed);
                     if job.is_none() {
-                        if (lane != DiskBlockingLane::Fsync || !queue.fsync_idle_policy.keep_multiple_idle)
+                        if (lane != DiskBlockingLane::Fsync || !queue.fsync_worker_policy.keep_multiple_idle)
                             && state.idle_workers > 0
                         {
                             state.active_workers = state.active_workers.saturating_sub(1);
@@ -3013,7 +3033,7 @@ impl DiskBlockingQueue {
                         }
                     }
                     let spin_iters = if lane == DiskBlockingLane::Fsync {
-                        queue.fsync_idle_policy.spin_iters
+                        queue.fsync_worker_policy.spin_iters
                     } else {
                         WORKER_IDLE_SPIN_ITERS
                     };
@@ -3114,12 +3134,27 @@ impl DiskBlockingQueue {
         .await
     }
 
+    pub(crate) async fn run_metadata_read_cancellable<T: Send + 'static>(
+        self: &Arc<Self>,
+        operation: impl FnOnce(&dyn Fn() -> bool) -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        self.run_on_lane(
+            Self::metadata_read_lane(),
+            "blocking metadata read operation failed",
+            ("disk_metadata_read_worker_dispatch_wait", "disk_metadata_read_worker_execute"),
+            operation,
+        )
+        .await
+    }
+
     #[cfg(test)]
     fn test_stages_for_lane(lane: DiskBlockingLane) -> (&'static str, &'static str) {
-        if lane == DiskBlockingLane::Fsync {
-            ("disk_fsync_worker_dispatch_wait", "disk_fsync_worker_execute")
-        } else {
-            ("disk_namespace_worker_dispatch_wait", "disk_namespace_worker_execute")
+        match lane {
+            DiskBlockingLane::Fsync => ("disk_fsync_worker_dispatch_wait", "disk_fsync_worker_execute"),
+            DiskBlockingLane::MetadataRead => ("disk_metadata_read_worker_dispatch_wait", "disk_metadata_read_worker_execute"),
+            DiskBlockingLane::Foreground | DiskBlockingLane::Isolated => {
+                ("disk_namespace_worker_dispatch_wait", "disk_namespace_worker_execute")
+            }
         }
     }
 }
@@ -4620,7 +4655,7 @@ fn open_anchored_metadata(path: &Path, publication_root: &PublicationRoot) -> io
 }
 
 #[cfg(unix)]
-fn same_inode(first: &std::fs::File, second: &std::fs::File) -> io::Result<bool> {
+pub(in crate::disk) fn same_inode(first: &std::fs::File, second: &std::fs::File) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
     let first = first.metadata()?;
     let second = second.metadata()?;
@@ -6252,7 +6287,7 @@ fn rename_into_existing_parent(
     // its header, the complete UTF-16 name, and trailing zeroed storage.
     // `dst_parent` and `source` remain live until the synchronous call returns.
     unsafe {
-        (*rename_info).Anonymous = FILE_RENAME_INFORMATION_0 { ReplaceIfExists: true };
+        (*rename_info).Anonymous = FILE_RENAME_INFORMATION_0 { ReplaceIfExists: 1 };
         (*rename_info).RootDirectory = dst_parent.as_raw_handle();
         (*rename_info).FileNameLength = file_name_length;
         std::ptr::copy_nonoverlapping(
@@ -6583,7 +6618,7 @@ fn linux_relative_path_has_invalid_component(relative: &Path) -> bool {
 /// Open the actual IO handle with the same containment policy as path validation.
 /// Older kernels retain fd-relative traversal; only ENOSYS enables the fallback.
 #[cfg(target_os = "linux")]
-fn open_linux_relative(
+pub(in crate::disk) fn open_linux_relative(
     directory: &std::fs::File,
     relative: &Path,
     flags: rustix::fs::OFlags,
@@ -7753,7 +7788,9 @@ fn set_windows_file_delete_on_close(file: &winapi_util::Handle, delete_file: boo
         Win32::{Foundation::RtlNtStatusToDosError, System::IO::IO_STATUS_BLOCK},
     };
 
-    let mut disposition = FILE_DISPOSITION_INFORMATION { DeleteFile: delete_file };
+    let mut disposition = FILE_DISPOSITION_INFORMATION {
+        DeleteFile: u8::from(delete_file),
+    };
     let length = u32::try_from(size_of::<FILE_DISPOSITION_INFORMATION>())
         .map_err(|_| io::Error::other("Windows file disposition size exceeds u32"))?;
     let mut io_status = IO_STATUS_BLOCK::default();
@@ -14067,6 +14104,7 @@ mod tests {
                 Some(DiskBlockingLane::Foreground),
                 Some(DiskBlockingLane::Isolated),
                 Some(DiskBlockingLane::Fsync),
+                Some(DiskBlockingLane::MetadataRead),
             ] {
                 let (unit, gates) = test_resource_units(physical_count);
                 let (started_tx, started_rx) = oneshot::channel();
@@ -14116,6 +14154,8 @@ mod tests {
                 vec![1],
                 vec![1],
                 vec![1],
+                vec![1],
+                vec![1, 1],
                 vec![1, 1],
                 vec![1, 1],
                 vec![1, 1],
@@ -14327,9 +14367,10 @@ mod tests {
         assert_eq!(completed, 257, "yielding must not discard hot-disk jobs");
     }
 
-    fn fsync_idle_test_policies() -> impl Iterator<Item = FsyncWorkerIdlePolicy> {
+    fn fsync_idle_test_policies() -> impl Iterator<Item = FsyncWorkerPolicy> {
         [0, 256, 1024].into_iter().flat_map(|spin_iters| {
-            [false, true].map(|keep_multiple_idle| FsyncWorkerIdlePolicy {
+            [false, true].map(|keep_multiple_idle| FsyncWorkerPolicy {
+                max_workers: MAX_FSYNC_WORKERS_PER_DISK,
                 spin_iters,
                 keep_multiple_idle,
             })
@@ -14350,13 +14391,15 @@ mod tests {
         ] {
             temp_env::with_vars(
                 [
+                    (ENV_FSYNC_WORKERS_PER_DISK, None),
                     (ENV_FSYNC_WORKER_IDLE_SPIN_ITERS, spin_value),
                     (ENV_FSYNC_WORKER_KEEP_MULTIPLE_IDLE, multiple_value),
                 ],
                 || {
                     assert_eq!(
-                        FsyncWorkerIdlePolicy::from_env(),
-                        FsyncWorkerIdlePolicy {
+                        FsyncWorkerPolicy::from_env(),
+                        FsyncWorkerPolicy {
+                            max_workers: MAX_FSYNC_WORKERS_PER_DISK,
                             spin_iters: expected_spins,
                             keep_multiple_idle: expected_multiple,
                         },
@@ -14367,12 +14410,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn disk_blocking_queue_fsync_worker_limit_accepts_only_experiment_values() {
+        for (input, expected) in [
+            (None, 8),
+            (Some("4"), 4),
+            (Some("8"), 8),
+            (Some("0"), 8),
+            (Some("16"), 8),
+            (Some("invalid"), 8),
+        ] {
+            temp_env::with_var(ENV_FSYNC_WORKERS_PER_DISK, input, || {
+                let queue = DiskBlockingQueue::with_fsync_worker_policy(FsyncWorkerPolicy::from_env());
+                assert_eq!(queue.lane_max_workers(DiskBlockingLane::Fsync), expected, "input={input:?}");
+                assert_eq!(queue.lane_max_workers(DiskBlockingLane::Foreground), MAX_NAMESPACE_WORKERS_PER_DISK);
+                assert_eq!(queue.lane_max_workers(DiskBlockingLane::Isolated), MAX_NAMESPACE_WORKERS_PER_DISK);
+                assert_eq!(queue.lane_max_workers(DiskBlockingLane::MetadataRead), MAX_METADATA_READ_WORKERS_PER_DISK);
+            });
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn disk_blocking_queue_drains_bursts_across_worker_retirement() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         for policy in fsync_idle_test_policies() {
-            for lane in [DiskBlockingLane::Foreground, DiskBlockingLane::Fsync] {
-                let queue = DiskBlockingQueue::with_fsync_idle_policy(policy);
+            for lane in [
+                DiskBlockingLane::Foreground,
+                DiskBlockingLane::Fsync,
+                DiskBlockingLane::MetadataRead,
+            ] {
+                let queue = DiskBlockingQueue::with_fsync_worker_policy(policy);
                 let completed = Arc::new(AtomicUsize::new(0));
                 for _ in 0..8 {
                     let mut producers = tokio::task::JoinSet::new();
@@ -14497,7 +14564,8 @@ mod tests {
 
         for keep_multiple_idle in [false, true] {
             tokio::time::timeout(Duration::from_secs(5), async {
-                let queue = DiskBlockingQueue::with_fsync_idle_policy(FsyncWorkerIdlePolicy {
+                let queue = DiskBlockingQueue::with_fsync_worker_policy(FsyncWorkerPolicy {
+                    max_workers: MAX_FSYNC_WORKERS_PER_DISK,
                     spin_iters: 256,
                     keep_multiple_idle,
                 });
@@ -14619,8 +14687,14 @@ mod tests {
     async fn disk_blocking_queue_fsync_lane_scales_workers_and_retires_idle() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        for policy in fsync_idle_test_policies() {
-            let queue = DiskBlockingQueue::with_fsync_idle_policy(policy);
+        for policy in fsync_idle_test_policies().flat_map(|idle_policy| {
+            [4, MAX_FSYNC_WORKERS_PER_DISK].map(|max_workers| FsyncWorkerPolicy {
+                max_workers,
+                ..idle_policy
+            })
+        }) {
+            let max_workers = policy.max_workers;
+            let queue = DiskBlockingQueue::with_fsync_worker_policy(policy);
             let active = Arc::new(AtomicUsize::new(0));
             let max_seen = Arc::new(AtomicUsize::new(0));
             let entered = Arc::new(AtomicUsize::new(0));
@@ -14629,7 +14703,7 @@ mod tests {
             let (release_tx, _) = tokio::sync::broadcast::channel::<()>(1);
 
             let mut handles = Vec::new();
-            for i in 0..(MAX_FSYNC_WORKERS_PER_DISK + 4) {
+            for i in 0..(max_workers + 4) {
                 let q = Arc::clone(&queue);
                 let active = Arc::clone(&active);
                 let max_seen = Arc::clone(&max_seen);
@@ -14646,12 +14720,12 @@ mod tests {
                             let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
                             max_seen.fetch_max(cur, Ordering::SeqCst);
                             let ord = entered.fetch_add(1, Ordering::SeqCst) + 1;
-                            if ord == MAX_FSYNC_WORKERS_PER_DISK
+                            if ord == max_workers
                                 && let Some(tx) = all_entered_tx.lock().expect("lock completion sender").take()
                             {
                                 let _ = tx.send(());
                             }
-                            if ord <= MAX_FSYNC_WORKERS_PER_DISK {
+                            if ord <= max_workers {
                                 let _ = release_rx.blocking_recv();
                             }
                             active.fetch_sub(1, Ordering::SeqCst);
@@ -14666,13 +14740,27 @@ mod tests {
                 .await
                 .expect("all fsync workers should enter within timeout")
                 .expect("all_entered channel");
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    {
+                        let state = queue.lane(DiskBlockingLane::Fsync).state.lock();
+                        assert_eq!(state.active_workers, max_workers);
+                        if state.jobs.len() == 4 {
+                            break;
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("all excess jobs must queue while the fsync workers are busy");
             let _ = release_tx.send(());
             for (i, handle) in handles.into_iter().enumerate() {
                 assert_eq!(handle.await.expect("task join").expect("fsync job"), i);
             }
             assert_eq!(
                 max_seen.load(Ordering::SeqCst),
-                MAX_FSYNC_WORKERS_PER_DISK,
+                max_workers,
                 "fsync lane must run MAX_FSYNC_WORKERS_PER_DISK concurrent workers up to its configured bound"
             );
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -14690,6 +14778,108 @@ mod tests {
             .await
             .expect("all fsync workers must retire with zero idle count");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn disk_blocking_queue_metadata_read_lane_does_not_block_behind_foreground_and_scales() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let queue = DiskBlockingQueue::new();
+        let (fg_entered_tx, fg_entered_rx) = oneshot::channel();
+        let (fg_release_tx, fg_release_rx) = std::sync::mpsc::channel::<()>();
+        let q_fg = Arc::clone(&queue);
+        let fg_handle = tokio::spawn(async move {
+            q_fg.run_cancellable(move |_| {
+                let _ = fg_entered_tx.send(());
+                let _ = fg_release_rx.recv();
+                Ok(())
+            })
+            .await
+        });
+        fg_entered_rx.await.expect("foreground worker entered");
+
+        // While the single foreground namespace worker is occupied, metadata reads
+        // must proceed concurrently up to MAX_METADATA_READ_WORKERS_PER_DISK.
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(AtomicUsize::new(0));
+        let (all_entered_tx, all_entered_rx) = oneshot::channel();
+        let all_entered_tx = Arc::new(Mutex::new(Some(all_entered_tx)));
+        let (release_tx, _) = tokio::sync::broadcast::channel::<()>(1);
+
+        let mut handles = Vec::new();
+        for i in 0..(MAX_METADATA_READ_WORKERS_PER_DISK + 4) {
+            let q = Arc::clone(&queue);
+            let active = Arc::clone(&active);
+            let max_seen = Arc::clone(&max_seen);
+            let entered = Arc::clone(&entered);
+            let all_entered_tx = Arc::clone(&all_entered_tx);
+            let mut release_rx = release_tx.subscribe();
+            handles.push(tokio::spawn(async move {
+                q.run_metadata_read_cancellable(move |_| {
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_seen.fetch_max(cur, Ordering::SeqCst);
+                    let ord = entered.fetch_add(1, Ordering::SeqCst) + 1;
+                    if ord == MAX_METADATA_READ_WORKERS_PER_DISK
+                        && let Some(tx) = all_entered_tx.lock().expect("lock completion sender").take()
+                    {
+                        let _ = tx.send(());
+                    }
+                    if ord <= MAX_METADATA_READ_WORKERS_PER_DISK {
+                        let _ = release_rx.blocking_recv();
+                    }
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Ok(i)
+                })
+                .await
+            }));
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), all_entered_rx)
+            .await
+            .expect("metadata read lane must scale while foreground lane is blocked")
+            .expect("all_entered channel");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                {
+                    let state = queue.lane(DiskBlockingLane::MetadataRead).state.lock();
+                    assert_eq!(state.active_workers, MAX_METADATA_READ_WORKERS_PER_DISK);
+                    if state.jobs.len() == 4 {
+                        break;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("excess metadata reads must queue once MAX_METADATA_READ_WORKERS_PER_DISK are busy");
+
+        let _ = release_tx.send(());
+        for (i, handle) in handles.into_iter().enumerate() {
+            assert_eq!(handle.await.expect("task join").expect("metadata read job"), i);
+        }
+        assert_eq!(
+            max_seen.load(Ordering::SeqCst),
+            MAX_METADATA_READ_WORKERS_PER_DISK,
+            "metadata read lane must run up to MAX_METADATA_READ_WORKERS_PER_DISK workers concurrently"
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                {
+                    let state = queue.lane(DiskBlockingLane::MetadataRead).state.lock();
+                    if state.active_workers == 0 && state.idle_workers == 0 {
+                        assert!(state.jobs.is_empty());
+                        break;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("all metadata read workers must retire when idle");
+
+        fg_release_tx.send(()).expect("release foreground worker");
+        fg_handle.await.expect("foreground join").expect("foreground ok");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

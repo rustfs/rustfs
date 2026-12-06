@@ -73,6 +73,7 @@ trap 'exit 143' TERM
 
 # Only validated device names are placed in the SSH command. The sampler uses
 # monotonic uptime and the weighted I/O milliseconds from /proc/diskstats.
+# Write completions and write milliseconds describe the same sampling window.
 sample=$(cat <<'REMOTE'
 set -eu
 export LC_ALL=C
@@ -81,8 +82,8 @@ snapshot() {
     BEGIN { n=split(devices,d," "); for(i=1;i<=n;i++) want[d[i]]=1 }
     FNR==NR { t=$1; next }
     $3 in want {
-      if (NF<14 || $14 !~ /^[0-9]+$/) exit 2
-      print $3,t,$14
+      if (NF<14 || $8 !~ /^[0-9]+$/ || $11 !~ /^[0-9]+$/ || $14 !~ /^[0-9]+$/) exit 2
+      print $3,t,$14,$8,$11
       got++
     }
     END { if (got!=n) exit 2 }
@@ -93,10 +94,36 @@ sleep 5
 after=$(snapshot)
 printf '%s\n--\n%s\n' "$before" "$after" | awk '
   $0=="--" { second=1; next }
-  !second { if ($1 in t) bad=1; t[$1]=$2; w[$1]=$3; count++; next }
-  { if (!($1 in t) || seen[$1]++ || $2<=t[$1] || $3<w[$1]) { bad=1; next }
-    q=($3-w[$1])/(1000*($2-t[$1])); sum+=q; if(q>peak)peak=q; got++ }
-  END { if (bad||!count||got!=count) exit 2; printf "%.6f %.6f\n",sum/count,peak }
+  !second {
+    if ($1 in t) bad=1
+    t[$1]=$2; w[$1]=$3; writes[$1]=$4; write_ms[$1]=$5
+    count++
+    next
+  }
+  {
+    if (!($1 in t) || seen[$1]++ || $2<=t[$1] || $3<w[$1] || $4<writes[$1] || $5<write_ms[$1]) {
+      bad=1
+      next
+    }
+    q=($3-w[$1])/(1000*($2-t[$1]))
+    sum+=q
+    if (q>peak) peak=q
+    completed=$4-writes[$1]
+    if (completed>0) {
+      elapsed_ms=$5-write_ms[$1]
+      total_completed+=completed
+      total_write_ms+=elapsed_ms
+      await_ms=elapsed_ms/completed
+      if (await_ms>peak_write_ms) peak_write_ms=await_ms
+    }
+    got++
+  }
+  END {
+    if (bad||!count||got!=count) exit 2
+    printf "%.6f %.6f %.0f",sum/count,peak,total_completed
+    if (total_completed>0) printf " %.6f %.6f\n",total_write_ms/total_completed,peak_write_ms
+    else printf " NA NA\n"
+  }
 '
 REMOTE
 )
@@ -104,7 +131,7 @@ REMOTE
 end=$((SECONDS+budget))
 streak=0
 sample_number=0
-printf 'sample\tnode\tmean_queue\tpeak_queue\n'
+printf 'sample\tnode\tmean_queue\tpeak_queue\tcompleted_writes\twrite_ms_per_op\tpeak_write_ms_per_op\n'
 while ((end-SECONDS >= 5)); do
   sample_number=$((sample_number+1))
   remaining=$((end-SECONDS))
@@ -125,12 +152,13 @@ while ((end-SECONDS >= 5)); do
   quiet=true
   for i in "${!targets[@]}"; do
     result=$(cat "$artifacts/$i")
-    if [[ ! "$result" =~ ^([0-9]+\.[0-9]+)\ ([0-9]+\.[0-9]+)$ ]]; then
+    if [[ ! "$result" =~ ^([0-9]+\.[0-9]+)\ ([0-9]+\.[0-9]+)\ ([0-9]+)\ (NA|[0-9]+\.[0-9]+)\ (NA|[0-9]+\.[0-9]+)$ ]]; then
       echo "invalid disk queue sample from ${targets[i]%%=*}" >&2; exit 1
     fi
     mean="${BASH_REMATCH[1]}"
     peak="${BASH_REMATCH[2]}"
-    printf '%s\t%s\t%s\t%s\n' "$sample_number" "${targets[i]%%=*}" "$mean" "$peak"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$sample_number" "${targets[i]%%=*}" "$mean" "$peak" \
+      "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}" "${BASH_REMATCH[5]}"
     if ! awk -v mean="$mean" -v peak="$peak" 'BEGIN {exit !(mean<=0.25 && peak<=0.75)}'; then quiet=false; fi
   done
   if [[ "$quiet" == true ]]; then

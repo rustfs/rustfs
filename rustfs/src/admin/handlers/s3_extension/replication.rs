@@ -405,17 +405,18 @@ fn collect_resettable_replication_target_arns(config: &PersistedReplicationConfi
             continue;
         }
 
-        let arn = if config.role.trim().is_empty() {
-            rule.destination.bucket.trim().to_string()
+        let legacy_role = replication::effective_role_target_arn(config);
+        let arn = if let Some(role) = legacy_role {
+            role.to_string()
         } else {
-            config.role.trim().to_string()
+            rule.destination.bucket.trim().to_string()
         };
 
         if seen.insert(arn.clone()) {
             arns.push(arn);
         }
 
-        if !config.role.trim().is_empty() {
+        if legacy_role.is_some() {
             break;
         }
     }

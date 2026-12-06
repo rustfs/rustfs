@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#![recursion_limit = "256"]
-
 /// Scope-based hotpath measurement for `#[async_trait]` methods, where
 /// `#[hotpath::measure]` would only time the boxed-future construction.
 /// The guard records wall time from this statement until the enclosing
@@ -96,6 +94,7 @@ pub fn mark_get_metadata_read_version_coalescing_service_ready() {
 #[cfg(feature = "fuzzing")]
 pub mod fuzz_exports {
     pub use crate::erasure::coding::{BitrotReader, BitrotWriter, ShardChunkRead, ShardSource, bitrot_verify};
+    pub use crate::set_disk::multipart_object_checksum_record;
     pub use rustfs_gateway_types::{cors_tagging, persistence};
 }
 

@@ -36,7 +36,7 @@ pub const RUSTFS_MULTIPART_CHECKSUM_TYPE: &str = "x-rustfs-multipart-checksum-ty
 /// and must never be renumbered. Canonical per-algorithm metadata (wire
 /// names, headers, digest lengths, checksum-type capabilities) lives in
 /// `rustfs_checksums::ChecksumAlgorithm` (crates/checksums/src/lib.rs), which
-/// the MinIO-port client's `ChecksumMode`
+/// the S3 client's `ChecksumMode`
 /// (crates/s3-client/src/checksum.rs) consumes through its `algorithm()`
 /// bridge (backlog#1844).
 ///
@@ -656,6 +656,12 @@ pub fn get_content_checksum(headers: &HeaderMap) -> Result<Option<Checksum>, std
         ));
     }
     Ok(checksum)
+}
+
+/// Returns the algorithm of a direct checksum header even if its value is malformed.
+pub fn direct_content_checksum_algorithm(headers: &HeaderMap) -> Option<ChecksumType> {
+    let (algorithm, _) = get_content_checksum_direct(headers);
+    algorithm.is_set().then_some(algorithm)
 }
 
 /// Get content checksum type and value directly from headers without allocating an intermediate String

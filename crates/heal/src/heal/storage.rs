@@ -31,7 +31,8 @@ use super::progress::stable_generation;
 pub use super::replacement_execution::ReplacementExecution;
 use super::storage_api::owner::{
     EcstoreDynamicStoreHandle, EcstoreHealLifecycleExpiryContext, PhysicalResourcePlan,
-    ecstore_load_admin_data_usage_from_backend_cached, ecstore_with_background_resource_set,
+    ecstore_load_admin_data_usage_from_backend_cached, ecstore_with_background_disk_io, ecstore_with_background_resource_set,
+    ecstore_with_rpc_background_request,
 };
 use super::storage_api::storage::{
     BucketInfo, BucketOperations, DiskSetSelector, EcstoreHealObjectStorageResult, HealOperations as _, ListOperations as _,
@@ -582,6 +583,10 @@ pub trait HealStorageAPI: Send + Sync {
             .await
     }
 
+    async fn probe_mrf_unversioned_absence(&self, _anchor: &rustfs_common::mrf_channel::MrfDurableRepairAnchor) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Heal object using ecstore
     async fn heal_object(
         &self,
@@ -684,6 +689,16 @@ pub trait HealStorageAPI: Send + Sync {
         Err(Error::other("replacement pool metadata placement is unsupported"))
     }
 
+    /// Inspect locally admitted pool metadata shards without repairing them.
+    async fn unclean_pool_metadata_needs_repair(&self, _pool: usize, _set: usize, _disks: &[(String, Uuid)]) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Verify and restore absent pool metadata after an unclean set rejoin.
+    async fn repair_unclean_pool_metadata(&self, _pool: usize, _set: usize, _disks: Vec<(String, Uuid)>) -> Result<()> {
+        Err(Error::Storage(StorageError::PreconditionFailed))
+    }
+
     /// Heal and physically verify bucket configuration on its replacement targets.
     async fn heal_replacement_bucket_metadata(&self, _bucket: &str, _opts: &HealOpts, _targets: &[String]) -> Result<()> {
         Err(Error::Storage(StorageError::PreconditionFailed))
@@ -736,6 +751,12 @@ pub trait HealStorageAPI: Send + Sync {
     /// `Some(Vec::new())` means the selected topology currently has no live set.
     async fn heal_erasure_set_scopes(&self, _opts: &HealOpts) -> Result<Option<Vec<(usize, usize)>>> {
         Ok(None)
+    }
+
+    /// Return online formatted drive counts per `(pool_index, set_index)` so
+    /// MRF backoff timers can wake immediately when an offline drive recovers.
+    async fn online_drive_counts_by_set(&self) -> Vec<((u32, u32), usize)> {
+        Vec::new()
     }
 
     /// List versions for healing via a per-erasure-set DISK-WALK union enumerator
@@ -850,9 +871,6 @@ pub(super) async fn run_local_metadata<T>(
     if !plan.is_current() {
         return Err(Error::transient_skip("local metadata physical resource discovery expired"));
     }
-    use super::storage_api::owner::{
-        ecstore_with_background_disk_io, ecstore_with_background_resource_set, ecstore_with_rpc_background_request,
-    };
     let mut operation = std::pin::pin!(ecstore_with_rpc_background_request(
         false,
         ecstore_with_background_disk_io(
@@ -938,7 +956,14 @@ async fn run_background_object_inner<T>(
     if let Some(cancel) = task_cancel {
         return await_admitted_object(permit, opts, cancel, completed, operation).await;
     }
-    let result = ecstore_with_background_resource_set(permit.resources().clone(), operation).await;
+    let result = ecstore_with_rpc_background_request(
+        true,
+        ecstore_with_background_disk_io(
+            CancellationToken::new(),
+            ecstore_with_background_resource_set(permit.resources().clone(), operation),
+        ),
+    )
+    .await;
     if !opts.dry_run && result.as_ref().is_ok_and(completed) {
         permit.complete();
     }
@@ -954,7 +979,13 @@ async fn await_admitted_object<T>(
     completed: impl FnOnce(&T) -> bool,
     operation: impl std::future::Future<Output = Result<T>>,
 ) -> Result<T> {
-    let mut operation = std::pin::pin!(ecstore_with_background_resource_set(permit.resources().clone(), operation));
+    let mut operation = std::pin::pin!(ecstore_with_rpc_background_request(
+        true,
+        ecstore_with_background_disk_io(
+            task_cancel.clone(),
+            ecstore_with_background_resource_set(permit.resources().clone(), operation),
+        ),
+    ));
     let mut started = false;
     let selected = {
         tokio::select! {
@@ -1411,6 +1442,26 @@ impl HealStorageAPI for ECStoreHealStorage {
                     .object_result_with_receipt(bucket, object, version_id, opts, result, Some(expected))
                     .await)
             }),
+        )
+        .await
+    }
+
+    async fn probe_mrf_unversioned_absence(&self, anchor: &rustfs_common::mrf_channel::MrfDurableRepairAnchor) -> Result<bool> {
+        let Some(scope) = anchor.scope else {
+            return Ok(false);
+        };
+        let opts = HealOpts {
+            pool: Some(scope.pool_index as usize),
+            set: Some(scope.set_index as usize),
+            ..Default::default()
+        };
+        let store = self.live_ecstore();
+        run_background_object(
+            self.admission.as_ref(),
+            || store.physical_heal_plan(&anchor.object, &opts).map_err(Error::Storage),
+            &opts,
+            |_| true,
+            boxed_object_operation(|| async { store.probe_mrf_unversioned_absence(anchor).await.map_err(Error::Storage) }),
         )
         .await
     }
@@ -2033,6 +2084,20 @@ impl HealStorageAPI for ECStoreHealStorage {
             .map_err(Error::Storage)
     }
 
+    async fn unclean_pool_metadata_needs_repair(&self, pool: usize, set: usize, disks: &[(String, Uuid)]) -> Result<bool> {
+        self.live_ecstore()
+            .unclean_pool_metadata_needs_repair(pool, set, disks)
+            .await
+            .map_err(Error::Storage)
+    }
+
+    async fn repair_unclean_pool_metadata(&self, pool: usize, set: usize, disks: Vec<(String, Uuid)>) -> Result<()> {
+        self.live_ecstore()
+            .repair_unclean_pool_metadata(pool, set, disks)
+            .await
+            .map_err(Error::Storage)
+    }
+
     async fn heal_replacement_bucket_metadata(&self, bucket: &str, opts: &HealOpts, targets: &[String]) -> Result<()> {
         self.live_ecstore()
             .heal_replacement_bucket_metadata(bucket, opts, targets)
@@ -2187,6 +2252,10 @@ impl HealStorageAPI for ECStoreHealStorage {
             .await
             .map(Some)
             .map_err(Error::Storage)
+    }
+
+    async fn online_drive_counts_by_set(&self) -> Vec<((u32, u32), usize)> {
+        self.live_ecstore().online_drive_counts_by_set().await
     }
 
     async fn list_versions_for_heal_page_disk_walk(

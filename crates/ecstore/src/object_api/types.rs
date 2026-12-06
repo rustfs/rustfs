@@ -26,6 +26,10 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use tokio::sync::{Mutex, Notify, OwnedRwLockReadGuard};
 use tokio_util::sync::CancellationToken;
 
+/// Internal metadata suffix preserving an object's initial logical body revision
+/// across pool data movement (`rebalance` / `decommission`).
+pub const LOGICAL_BODY_REVISION_SUFFIX: &str = "logical-body-revision-v1";
+
 #[derive(Clone)]
 pub struct NamespaceLockFence {
     signals: Arc<Vec<Arc<rustfs_lock::distributed_lock::LockLostSignal>>>,
@@ -334,6 +338,49 @@ impl ObjectLockConfigSnapshot {
 pub struct QuotaAdmission {
     current_usage: u64,
     quota_limit: u64,
+}
+
+/// The object identity and filter inputs observed by an hourly rule.
+/// Never serialized or logged. The worker compares these under the write lock.
+#[doc(hidden)]
+pub struct HourlyExpiryTarget {
+    version_id: Option<Uuid>,
+    data_dir: Option<Uuid>,
+    mod_time: Option<OffsetDateTime>,
+    etag: Option<String>,
+    user_tags: Arc<String>,
+    logical_size: Option<i64>,
+    tier: TransitionedObject,
+}
+
+impl From<&ObjectInfo> for HourlyExpiryTarget {
+    fn from(object: &ObjectInfo) -> Self {
+        Self {
+            version_id: object.version_id.filter(|id| !id.is_nil()),
+            data_dir: object.data_dir,
+            mod_time: object.mod_time,
+            etag: object.etag.clone(),
+            user_tags: Arc::clone(&object.user_tags),
+            logical_size: object.get_actual_size().ok(),
+            tier: object.transitioned_object.clone(),
+        }
+    }
+}
+
+impl HourlyExpiryTarget {
+    pub(crate) fn matches(&self, current: &ObjectInfo) -> bool {
+        !current.delete_marker
+            && current.version_id.filter(|id| !id.is_nil()) == self.version_id
+            && current.data_dir == self.data_dir
+            && current.mod_time == self.mod_time
+            && current.etag == self.etag
+            && current.user_tags == self.user_tags
+            && current.get_actual_size().ok() == self.logical_size
+            && current.transitioned_object.status == self.tier.status
+            && current.transitioned_object.tier == self.tier.tier
+            && current.transitioned_object.name == self.tier.name
+            && current.transitioned_object.version_id == self.tier.version_id
+    }
 }
 
 #[doc(hidden)]
@@ -1266,6 +1313,9 @@ pub struct ObjectOptions {
     /// transaction lock before logical deletion. Not persisted or sent over RPC.
     #[doc(hidden)]
     pub lifecycle_expiry_policy: Option<rustfs_lifecycle::ExpiryPolicySnapshot>,
+    /// Object and matching attributes observed when hourly expiry was scheduled.
+    #[doc(hidden)]
+    pub hourly_expiry_target: Option<Arc<HourlyExpiryTarget>>,
     #[doc(hidden)]
     pub lifecycle_delete_all_journal: Option<Arc<parking_lot::Mutex<LifecycleDeleteAllJournalState>>>,
     /// Whole-operation authorization created only by consuming a validated
@@ -1643,6 +1693,14 @@ impl ObjectOptions {
         self.version_id.is_some() || !self.versioned || self.version_suspended
     }
 
+    /// Version slot replaced by a PUT. A fresh named version has no predecessor.
+    pub(crate) fn replaced_version_id(&self) -> crate::error::Result<Option<Uuid>> {
+        if let Some(id) = self.version_id.as_deref() {
+            return Ok(Some(Uuid::parse_str(id)?));
+        }
+        Ok(self.overwrites_existing_version().then(Uuid::nil))
+    }
+
     #[doc(hidden)]
     pub fn add_namespace_lock_lost_signal(&mut self, signal: Arc<rustfs_lock::distributed_lock::LockLostSignal>) {
         #[cfg(test)]
@@ -1743,6 +1801,10 @@ impl ObjectOptions {
             .as_ref()
             .map(|v| v.composite_replication_status())
             .unwrap_or(ReplicationStatusType::Empty)
+    }
+
+    pub(crate) fn is_inbound_multipart_replica(&self) -> bool {
+        self.replication_request || self.delete_marker_replication_status() == ReplicationStatusType::Replica
     }
 
     pub fn put_replication_state(&self) -> ReplicationState {
@@ -1883,6 +1945,8 @@ pub struct ObjectInfo {
     /// published by the same upload. Callers must not repeat quota, replication,
     /// lifecycle, or object-created side effects for that response.
     pub multipart_completion_replayed: bool,
+    /// Logical usage observed under the object locks for this PUT.
+    pub put_usage: Option<crate::data_usage::PutUsageReceipt>,
     /// Previous current version's size observed during `rename_data` commit.
     pub backfilled_old_current_size: Option<crate::disk::OldCurrentSize>,
     /// Persisted EC block size of a local version, projected from its erasure
@@ -1933,6 +1997,7 @@ impl Default for ObjectInfo {
             replication_decision: String::new(),
             checksum: None,
             multipart_completion_replayed: false,
+            put_usage: None,
             backfilled_old_current_size: None,
             ec_block_size: None,
         }
@@ -1978,6 +2043,7 @@ impl Clone for ObjectInfo {
             replication_decision: self.replication_decision.clone(),
             checksum: self.checksum.clone(),
             multipart_completion_replayed: self.multipart_completion_replayed,
+            put_usage: self.put_usage,
             backfilled_old_current_size: self.backfilled_old_current_size,
             ec_block_size: self.ec_block_size,
             expires: self.expires,
@@ -2296,6 +2362,16 @@ impl ObjectInfo {
         self.get_actual_size()
             .map(|size| if size >= 0 { size } else { self.size.max(0) })
             .unwrap_or_else(|_| self.size.max(0))
+    }
+
+    /// Logical body revision preserved across pool data movement (`rebalance` /
+    /// `decommission`), falling back to physical `data_dir` when no internal
+    /// logical revision marker is present.
+    pub fn logical_body_revision(&self) -> Option<Uuid> {
+        rustfs_utils::http::get_consistent_str(&self.user_defined, LOGICAL_BODY_REVISION_SUFFIX)
+            .and_then(|value| Uuid::parse_str(value.trim()).ok())
+            .filter(|id| !id.is_nil())
+            .or_else(|| self.data_dir.filter(|id| !id.is_nil()))
     }
 
     pub fn from_file_info(fi: &FileInfo, bucket: &str, object: &str, versioned: bool) -> ObjectInfo {
@@ -2841,6 +2917,20 @@ mod tests {
     mod m_compatible;
     #[cfg(not(feature = "m-compatible"))]
     mod native;
+
+    #[test]
+    fn hourly_expiry_recognizes_both_null_version_representations() {
+        let mut current = ObjectInfo {
+            mod_time: Some(OffsetDateTime::now_utc()),
+            version_id: Some(Uuid::nil()),
+            ..Default::default()
+        };
+        let expected = HourlyExpiryTarget::from(&current);
+        current.version_id = None;
+        assert!(expected.matches(&current));
+        current.version_id = Some(Uuid::new_v4());
+        assert!(!expected.matches(&current));
+    }
 
     #[test]
     fn replication_status_writeback_condition_remains_indirected() {

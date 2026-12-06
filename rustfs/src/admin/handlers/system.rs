@@ -14,8 +14,8 @@
 
 use super::{cluster_snapshot, realtime};
 use crate::admin::auth::{
-    AdminResourceScope, authorize_admin_envelope, authorize_admin_envelope_with_context_and_scope,
-    resolve_admin_object_read_sse_kms_principal,
+    AdminResourceScope, DATA_USAGE_INFO_ACTIONS, authorize_admin_envelope, authorize_admin_envelope_with_context_and_scope,
+    resolve_admin_object_read_sse_kms_principal, usage_snapshot_access,
 };
 use crate::admin::handlers::account::{ACCOUNT_INFO_ROUTE, ACCOUNT_PASSWORD_ROUTE};
 use crate::admin::handlers::mfa::{ACCOUNT_MFA_ROUTE, MFA_CHALLENGE_ROUTE, USER_MFA_ROUTE};
@@ -34,7 +34,10 @@ use crate::admin::storage_api::bucket::replication::{
 };
 use crate::admin::storage_api::cluster::{
     CapabilityState, CapabilityStatus, ObservabilitySnapshotProvider, TopologySnapshot, TopologySnapshotProvider,
+    get_online_offline_disks_stats,
 };
+use crate::admin::storage_api::contract::bucket::{BucketOperations as _, BucketOptions};
+use crate::admin::storage_api::data_usage::load_admin_usage_snapshot;
 use crate::admin::storage_api::storageclass as storage_class_contract;
 use crate::admin::utils::is_compat_admin_request;
 use crate::runtime_capabilities::{EndpointTopologySnapshotProvider, RustFsObservabilitySnapshotProvider};
@@ -46,7 +49,7 @@ use hyper::{Method, StatusCode};
 use matchit::Params;
 use rustfs_concurrency::WorkloadAdmissionRegistrySnapshot;
 use rustfs_madmin::{InfoMessage, StorageInfo};
-use rustfs_policy::policy::action::{Action, AdminAction, S3Action};
+use rustfs_policy::policy::action::{Action, AdminAction};
 use rustfs_s3_types::{Body, S3Error, S3ErrorCode, S3Result, s3_error};
 use rustfs_security_governance::{AdminRouteSpec, HttpMethod};
 use serde::{Deserialize, Serialize};
@@ -432,6 +435,34 @@ struct ServerInfoResponse {
 struct StorageInfoResponse {
     info: StorageInfo,
     admin_discovery: SystemAdminDiscovery,
+    backend: rustfs_madmin::ErasureBackend,
+}
+
+impl StorageInfoResponse {
+    fn new(mut info: StorageInfo, admin_discovery: SystemAdminDiscovery) -> Self {
+        let (online, offline, unknown) = get_online_offline_disks_stats(&info.disks);
+        let backend_type = match info.backend.backend_type {
+            rustfs_madmin::BackendByte::FS => rustfs_madmin::BackendType::FsType,
+            rustfs_madmin::BackendByte::Erasure | rustfs_madmin::BackendByte::Unknown => rustfs_madmin::BackendType::ErasureType,
+        };
+        let backend = rustfs_madmin::ErasureBackend {
+            backend_type,
+            online_disks: online.sum(),
+            offline_disks: offline.sum(),
+            unknown_disks: unknown.sum(),
+            standard_sc_parity: info.backend.standard_sc_parity,
+            rr_sc_parity: info.backend.rr_sc_parity,
+            total_sets: info.backend.total_sets.clone(),
+            drives_per_set: info.backend.drives_per_set.clone(),
+        };
+        info.backend.online_disks = online;
+        info.backend.offline_disks = offline;
+        Self {
+            info,
+            admin_discovery,
+            backend,
+        }
+    }
 }
 
 /// madmin clients (`mc admin info`, `mc admin replicate resync`) reach these
@@ -453,7 +484,8 @@ fn server_info_inventory_requested(uri: &http::Uri) -> bool {
 }
 
 /// Same split as [`encode_server_info_response`]: madmin decodes `StorageInfo`
-/// from the bare body.
+/// from the bare body, while `/rustfs/admin/v3/storageinfo` exposes the envelope
+/// alongside a top-level `backend` summary for direct health probes.
 fn encode_storage_info_response(path: &str, response: &StorageInfoResponse) -> serde_json::Result<Vec<u8>> {
     if is_compat_admin_request(path) {
         serde_json::to_vec(&response.info)
@@ -656,10 +688,7 @@ impl Operation for StorageInfoHandler {
 
         let usecase = default_admin_usecase();
         let info = usecase.execute_query_storage_info().await.map_err(S3Error::from)?;
-        let response = StorageInfoResponse {
-            info,
-            admin_discovery: system_admin_discovery(&usecase),
-        };
+        let response = StorageInfoResponse::new(info, system_admin_discovery(&usecase));
 
         let data = encode_storage_info_response(req.uri().path(), &response).map_err(|e| {
             log_system_request_failed!("query_storage_info", "serialize_storage_info_failed", e);
@@ -1261,10 +1290,7 @@ impl Operation for RuntimeCapabilitiesHandler {
 /// dedicated admin action OR the bucket listing action. Pinned by a unit test
 /// so the gate cannot silently narrow or widen (rustfs/backlog#1306).
 pub(crate) fn data_usage_info_gate_actions() -> Vec<Action> {
-    vec![
-        Action::AdminAction(AdminAction::DataUsageInfoAdminAction),
-        Action::S3Action(S3Action::ListBucketAction),
-    ]
+    DATA_USAGE_INFO_ACTIONS.to_vec()
 }
 
 #[async_trait::async_trait]
@@ -1275,12 +1301,37 @@ impl Operation for DataUsageInfoHandler {
             return Err(s3_error!(InvalidRequest, "get cred failed"));
         }
 
-        authorize_admin_envelope(req.envelope(), data_usage_info_gate_actions()).await?;
-
-        let usecase = default_admin_usecase();
-        let info = usecase.execute_query_data_usage_info().await.map_err(S3Error::from)?;
-
-        let data = serde_json::to_vec(&info).map_err(|e| {
+        let data = if super::account_info::requests_usage_snapshot(req.uri()) {
+            let visible = usage_snapshot_access(&req).await?;
+            let store = object_store_from_envelope(req.envelope())
+                .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "Object store unavailable"))?;
+            let buckets = store
+                .list_bucket(&BucketOptions {
+                    cached: true,
+                    no_metadata: true,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "Usage snapshot unavailable"))?;
+            let mut names = Vec::with_capacity(buckets.len());
+            for bucket in buckets {
+                if visible.allows(&req, &bucket.name).await {
+                    names.push(bucket.name);
+                }
+            }
+            let view = load_admin_usage_snapshot(store, &names)
+                .await
+                .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "Usage snapshot unavailable"))?;
+            serde_json::to_vec(&view)
+        } else {
+            authorize_admin_envelope(req.envelope(), data_usage_info_gate_actions()).await?;
+            let info = default_admin_usecase()
+                .execute_query_data_usage_info()
+                .await
+                .map_err(S3Error::from)?;
+            serde_json::to_vec(&info)
+        }
+        .map_err(|e| {
             log_system_request_failed!("query_data_usage_info", "serialize_data_usage_info_failed", e);
             S3Error::with_message(S3ErrorCode::InternalError, "parse DataUsageInfo failed")
         })?;
@@ -1864,10 +1915,7 @@ mod tests {
     #[test]
     fn storage_info_response_exposes_admin_discovery_paths() {
         let usecase = DefaultAdminUsecase::without_context();
-        let response = super::StorageInfoResponse {
-            info: StorageInfo::default(),
-            admin_discovery: system_admin_discovery(&usecase),
-        };
+        let response = super::StorageInfoResponse::new(StorageInfo::default(), system_admin_discovery(&usecase));
 
         let value = serde_json::to_value(response).expect("storage info response should serialize");
         assert_eq!(value["admin_discovery"]["runtimeCapabilities"], "/rustfs/admin/v4/runtime/capabilities");
@@ -1962,22 +2010,67 @@ mod tests {
 
     #[test]
     fn storage_info_wire_shape_depends_on_admin_prefix() {
-        let response = super::StorageInfoResponse {
-            info: StorageInfo::default(),
-            admin_discovery: system_admin_discovery(&DefaultAdminUsecase::without_context()),
+        let mut info = StorageInfo {
+            disks: [
+                ("online", "ok"),
+                ("offline", rustfs_madmin::ITEM_OFFLINE),
+                ("unreachable", rustfs_madmin::ITEM_UNKNOWN),
+            ]
+            .into_iter()
+            .map(|(endpoint, state)| rustfs_madmin::Disk {
+                endpoint: endpoint.to_string(),
+                state: state.to_string(),
+                ..Default::default()
+            })
+            .collect(),
+            backend: rustfs_madmin::BackendInfo {
+                backend_type: rustfs_madmin::BackendByte::Erasure,
+                standard_sc_parity: Some(2),
+                rr_sc_parity: Some(2),
+                total_sets: vec![1],
+                drives_per_set: vec![4],
+                ..Default::default()
+            },
+            ..Default::default()
         };
+        let discovery = || system_admin_discovery(&DefaultAdminUsecase::without_context());
+        let response = super::StorageInfoResponse::new(info.clone(), discovery());
 
         let body =
             super::encode_storage_info_response("/minio/admin/v3/storageinfo", &response).expect("storage info should encode");
         let value: serde_json::Value = serde_json::from_slice(&body).expect("storage info must be json");
         assert!(value["disks"].is_array(), "madmin body must be a bare StorageInfo: {value}");
         assert!(value.get("info").is_none() && value.get("admin_discovery").is_none());
+        assert_eq!(value["backend"]["OfflineDisks"]["offline"], 1);
+        assert_eq!(value["backend"]["OfflineDisks"]["unreachable"], 0);
 
         let body =
             super::encode_storage_info_response("/rustfs/admin/v3/storageinfo", &response).expect("storage info should encode");
         let value: serde_json::Value = serde_json::from_slice(&body).expect("storage info must be json");
         assert!(value["info"]["disks"].is_array(), "RustFS body must keep the envelope: {value}");
         assert_eq!(value["admin_discovery"]["clusterSnapshot"], "/rustfs/admin/v4/cluster/snapshot");
+        assert_eq!(value["backend"]["backendType"], "Erasure");
+        assert_eq!(value["backend"]["onlineDisks"], 1);
+        assert_eq!(value["backend"]["offlineDisks"], 1);
+        assert_eq!(value["backend"]["unknownDisks"], 1);
+
+        info.disks[1].state = info.disks[0].state.clone();
+        let healed = super::StorageInfoResponse::new(info.clone(), discovery());
+        let body = super::encode_storage_info_response("/rustfs/admin/v3/storageinfo", &healed)
+            .expect("recovered storage info should encode");
+        let value: serde_json::Value = serde_json::from_slice(&body).expect("storage info must be json");
+        assert_eq!(value["backend"]["onlineDisks"], 2);
+        assert_eq!(value["backend"]["offlineDisks"], 0);
+        assert_eq!(value["backend"]["unknownDisks"], 1);
+
+        info.disks[2].state = info.disks[0].state.clone();
+        let fully_recovered = super::StorageInfoResponse::new(info, discovery());
+        let body = super::encode_storage_info_response("/rustfs/admin/v3/storageinfo", &fully_recovered)
+            .expect("fully recovered storage info should encode");
+        let value: serde_json::Value = serde_json::from_slice(&body).expect("storage info must be json");
+        assert_eq!(value["backend"]["onlineDisks"], 3);
+        assert_eq!(value["backend"]["offlineDisks"], 0);
+        assert_eq!(value["backend"]["unknownDisks"], 0);
     }
 
     #[test]

@@ -10,6 +10,8 @@ use rustfs_gateway::{
     sig::{SigFamily, SigLocation},
 };
 use rustfs_policy::policy::action::Action;
+use sha2::{Digest as _, Sha256};
+use std::sync::OnceLock;
 use time::OffsetDateTime;
 
 pub(super) struct VerifiedVectorRequest {
@@ -17,6 +19,28 @@ pub(super) struct VerifiedVectorRequest {
     envelope: RequestEnvelope,
     request: Request,
     region: String,
+    pagination_principal: OnceLock<[u8; 32]>,
+}
+
+fn compute_pagination_principal(
+    cred: &rustfs_credentials::Credentials,
+    request_session_token: Option<&str>,
+    sts_generation: Option<[u8; 16]>,
+) -> Result<[u8; 32], ProtocolError> {
+    let secret_key_digest: [u8; 32] = Sha256::digest(cred.secret_key.as_bytes()).into();
+    let session_token = request_session_token
+        .filter(|token| !token.is_empty())
+        .unwrap_or(cred.session_token.as_str());
+    crate::vector::pagination::digest(&(
+        "vector-pagination-principal-v2",
+        cred.access_key.as_str(),
+        cred.parent_user.as_str(),
+        secret_key_digest,
+        session_token,
+        sts_generation,
+        &cred.claims,
+    ))
+    .map_err(|_| unavailable())
 }
 
 impl VerifiedVectorRequest {
@@ -55,6 +79,7 @@ impl VerifiedVectorRequest {
             envelope,
             request: request.clone(),
             region: region.to_owned(),
+            pagination_principal: OnceLock::new(),
         })
     }
 
@@ -63,9 +88,7 @@ impl VerifiedVectorRequest {
     }
 
     pub(super) fn pagination_principal(&self) -> Result<[u8; 32], ProtocolError> {
-        let credentials = self.envelope.credentials().ok_or_else(denied)?;
-        crate::vector::pagination::digest(&("vector-pagination-principal-v1", credentials.access_key()))
-            .map_err(|_| unavailable())
+        self.pagination_principal.get().copied().ok_or_else(unavailable)
     }
 
     #[cfg(test)]
@@ -112,6 +135,28 @@ impl VerifiedVectorRequest {
         )
         .await
         .map_err(s3_error)?;
+        if matches!(
+            self.request.operation(),
+            Operation::ListVectorBuckets | Operation::ListIndexes | Operation::ListVectors | Operation::QueryVectors
+        ) {
+            let cred = info.cred.as_ref().ok_or_else(denied)?;
+            let account = if cred.is_temp() || cred.is_service_account() {
+                &cred.parent_user
+            } else {
+                &cred.access_key
+            };
+            let generation = if account.is_empty() {
+                None
+            } else {
+                let app = self.server.installed_app_context().ok_or_else(unavailable)?;
+                let (user, _) = app.iam().handle().check_key(account).await.map_err(|_| unavailable())?;
+                user.and_then(|identity| identity.sts_generation)
+            };
+            let principal = compute_pagination_principal(cred, credential.session_token(), generation)?;
+            if self.pagination_principal.get_or_init(|| principal) != &principal {
+                return Err(denied());
+            }
+        }
         match RequestTarget::resolve(&self.request, &self.region)? {
             RequestTarget::Service => {}
             RequestTarget::NewBucket(bucket) | RequestTarget::Bucket(bucket) => info.bucket = Some(bucket),
@@ -125,7 +170,12 @@ impl VerifiedVectorRequest {
         Ok(envelope)
     }
 
-    pub(super) async fn authorize(&self, request: &Request, target: &VectorTarget<'_>) -> Result<RequestEnvelope, ProtocolError> {
+    pub(super) async fn authorize_with_envelope(
+        &self,
+        envelope: &RequestEnvelope,
+        request: &Request,
+        target: &VectorTarget<'_>,
+    ) -> Result<(), ProtocolError> {
         if request != &self.request {
             return Err(denied());
         }
@@ -133,15 +183,19 @@ impl VerifiedVectorRequest {
         if !app.iam().is_ready() {
             return Err(unavailable());
         }
-        let envelope = self.current_envelope().await?;
         let info = envelope.req_info().ok_or_else(denied)?;
         let credentials = info.cred.as_ref().ok_or_else(denied)?;
         let (conditions, root_or_parent) =
-            authorization_conditions(&app, &envelope, Action::S3VectorsAction(primary_action(request.operation())))?;
+            authorization_conditions(&app, envelope, Action::S3VectorsAction(primary_action(request.operation())))?;
         let iam = app.iam().handle();
         authorize_with_iam(iam.as_ref(), credentials, root_or_parent, request, target, &self.region, conditions)
             .await
-            .map_err(access_error)?;
+            .map_err(access_error)
+    }
+
+    pub(super) async fn authorize(&self, request: &Request, target: &VectorTarget<'_>) -> Result<RequestEnvelope, ProtocolError> {
+        let envelope = self.current_envelope().await?;
+        self.authorize_with_envelope(&envelope, request, target).await?;
         Ok(envelope)
     }
 
@@ -152,6 +206,7 @@ impl VerifiedVectorRequest {
             envelope,
             request,
             region,
+            pagination_principal: OnceLock::new(),
         }
     }
 }
@@ -212,4 +267,44 @@ pub(super) fn authorization_conditions(
             rustfs_iam::sys::is_rustfs_oidc_claims(claims) || claims.contains_key("x-rustfs-internal-federated-policy")
         });
     Ok((conditions, root_or_parent))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    #[test]
+    fn pagination_principal_binds_secret_parent_session_generation_and_canonical_claims() {
+        let base = rustfs_credentials::Credentials {
+            access_key: "alice".into(),
+            secret_key: "secret-v1".into(),
+            parent_user: "parent-a".into(),
+            session_token: "token-1".into(),
+            claims: Some(HashMap::from([("a".into(), json!(1)), ("b".into(), json!("two"))])),
+            ..Default::default()
+        };
+        let baseline = compute_pagination_principal(&base, None, Some([7; 16])).unwrap();
+
+        let mut reordered_claims = base.clone();
+        reordered_claims.claims = Some(HashMap::from([("b".into(), json!("two")), ("a".into(), json!(1))]));
+        assert_eq!(baseline, compute_pagination_principal(&reordered_claims, None, Some([7; 16])).unwrap());
+
+        let mut rotated_secret = base.clone();
+        rotated_secret.secret_key = "secret-v2".into();
+        assert_ne!(baseline, compute_pagination_principal(&rotated_secret, None, Some([7; 16])).unwrap());
+
+        let mut changed_parent = base.clone();
+        changed_parent.parent_user = "parent-b".into();
+        assert_ne!(baseline, compute_pagination_principal(&changed_parent, None, Some([7; 16])).unwrap());
+
+        assert_ne!(baseline, compute_pagination_principal(&base, Some("token-2"), Some([7; 16])).unwrap());
+        assert_ne!(baseline, compute_pagination_principal(&base, None, Some([8; 16])).unwrap());
+        assert_ne!(baseline, compute_pagination_principal(&base, None, None).unwrap());
+
+        let mut changed_claims = base;
+        changed_claims.claims = Some(HashMap::from([("a".into(), json!(2)), ("b".into(), json!("two"))]));
+        assert_ne!(baseline, compute_pagination_principal(&changed_claims, None, Some([7; 16])).unwrap());
+    }
 }

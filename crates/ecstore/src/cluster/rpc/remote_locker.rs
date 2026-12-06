@@ -36,7 +36,8 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::time::{Instant, timeout, timeout_at};
 use tonic::service::interceptor::InterceptedService;
@@ -80,11 +81,22 @@ impl Drop for LockRequestGuard<'_> {
     }
 }
 
+/// Release the per-peer late-release admission slot on both normal completion
+/// and task cancellation/abort.
+struct LateReleaseGuard<'a>(&'a RemoteClient);
+
+impl Drop for LateReleaseGuard<'_> {
+    fn drop(&mut self) {
+        self.0.release_late_release();
+    }
+}
+
 struct RpcCleanup<'a, T> {
     late: LateCompletion<T>,
     late_failure: LateFailure,
     admission: Option<LockRequestGuard<'a>>,
     batch_deadline: Option<BatchLockRpcDeadline>,
+    rpc_failed_without_response: Option<Arc<AtomicBool>>,
 }
 
 impl<'a, T> RpcCleanup<'a, T> {
@@ -94,11 +106,17 @@ impl<'a, T> RpcCleanup<'a, T> {
             late_failure,
             admission,
             batch_deadline: None,
+            rpc_failed_without_response: None,
         }
     }
 
     fn with_batch_deadline(mut self, deadline: BatchLockRpcDeadline) -> Self {
         self.batch_deadline = Some(deadline);
+        self
+    }
+
+    fn with_rpc_failed_without_response(mut self, rpc_failed_without_response: Arc<AtomicBool>) -> Self {
+        self.rpc_failed_without_response = Some(rpc_failed_without_response);
         self
     }
 }
@@ -138,8 +156,26 @@ impl<T: Send + 'static> Drop for InFlightRpc<'_, T> {
 const LOCK_RPC_LIVENESS_WINDOW_DEADLINES: u32 = 2;
 const LOCK_RPC_REQUEST_BACKOFF_THRESHOLD: u32 = 3;
 const LOCK_RPC_REQUEST_BACKOFF_MAX: Duration = Duration::from_secs(30);
-const LATE_RELEASE_RETRY_DELAYS: [Duration; 3] = [Duration::from_millis(100), Duration::from_millis(500), Duration::from_secs(1)];
-const LATE_RELEASE_IN_FLIGHT_LIMIT: usize = 32;
+/// Grace window to wait for a detached lock RPC to finish naturally before
+/// starting speculative `late_failure` cleanup on a fresh channel.
+const DETACH_LATE_FAILURE_GRACE: Duration = Duration::from_secs(1);
+/// Retry schedule for late lock release after an abandoned acquisition RPC.
+/// Cap each step at 1s (matching `DEFERRED_UNLOCK_BACKOFF`) across a ~157.85s
+/// window so a peer recovering from a pause, multi-minute partition, or 35-45s
+/// restart clears late grants and installs server-side cancelled-ID tombstones
+/// across the full 150s inbound lock signed-age window without giving up early.
+const LATE_RELEASE_RETRY_DELAYS: [Duration; 160] = {
+    let mut delays = [Duration::from_secs(1); 160];
+    delays[0] = Duration::from_millis(100);
+    delays[1] = Duration::from_millis(250);
+    delays[2] = Duration::from_millis(500);
+    delays
+};
+/// Number of consecutive `AlreadyAbsent` cleanup responses required after a
+/// detached acquire RPC has already terminated with an error before settling
+/// speculative `Uncertain` cleanup early.
+const UNCERTAIN_ABSENT_CONFIRMATIONS_AFTER_RPC_FAILURE: u8 = 2;
+const LATE_RELEASE_IN_FLIGHT_LIMIT: usize = 256;
 const TIMEOUT_LOG_STATE_MAX: usize = 1024;
 const TIMEOUT_LOG_STATE_RETENTION: Duration = Duration::from_secs(600);
 
@@ -163,7 +199,7 @@ struct LockPeerChannelHealth {
     request_backoff_until: Option<Instant>,
     request_backoff: Duration,
     request_probe_generation: Option<u64>,
-    next_probe_generation: u64,
+    request_generation: u64,
     request_in_flight: usize,
     late_release_in_flight: usize,
     /// Timed-out RPCs still running in the background for this peer.
@@ -177,19 +213,60 @@ struct TimeoutLogHealth {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct LockRequestAdmission {
-    probe_generation: Option<u64>,
+enum LockRequestAdmission {
+    Normal(u64),
+    Probe(u64),
 }
 
-impl LockRequestAdmission {
-    fn is_probe(self) -> bool {
-        self.probe_generation.is_some()
+impl LockPeerChannelHealth {
+    fn owns_probe(&self, admission: LockRequestAdmission) -> bool {
+        matches!(admission, LockRequestAdmission::Probe(generation) if self.request_probe_generation == Some(generation))
+    }
+
+    fn accepts_request_result(&self, admission: LockRequestAdmission) -> bool {
+        match admission {
+            LockRequestAdmission::Normal(generation) => {
+                self.request_backoff_until.is_none() && generation == self.request_generation
+            }
+            LockRequestAdmission::Probe(_) => self.owns_probe(admission),
+        }
     }
 }
 
 fn lock_peer_channel_health() -> &'static Mutex<HashMap<String, LockPeerChannelHealth>> {
     static HEALTH: OnceLock<Mutex<HashMap<String, LockPeerChannelHealth>>> = OnceLock::new();
     HEALTH.get_or_init(Mutex::default)
+}
+
+fn endpoint_matches_audience(endpoint: &str, audience: &str) -> bool {
+    endpoint
+        .parse::<http::Uri>()
+        .ok()
+        .and_then(|uri| {
+            uri.authority()
+                .map(|authority| crate::cluster::rpc::normalize_tonic_rpc_audience(authority.as_str()))
+        })
+        .and_then(std::result::Result::ok)
+        .is_some_and(|normalized| normalized == audience)
+}
+
+pub(crate) fn on_authenticated_peer_boot_epoch_changed(audience: &str, old_epoch: uuid::Uuid, new_epoch: uuid::Uuid) {
+    if old_epoch == new_epoch {
+        return;
+    }
+    let mut peers = lock_peer_channel_health()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (addr, health) in peers.iter_mut() {
+        if endpoint_matches_audience(addr, audience) {
+            health.consecutive_timeouts = 0;
+            health.request_consecutive_timeouts = 0;
+            health.request_backoff_until = None;
+            health.request_backoff = Duration::ZERO;
+            health.request_probe_generation = None;
+            health.request_generation = health.request_generation.wrapping_add(1);
+        }
+    }
 }
 
 fn timeout_log_health() -> &'static Mutex<HashMap<(String, &'static str), TimeoutLogHealth>> {
@@ -205,6 +282,33 @@ fn with_lock_peer_health<R>(addr: &str, update: impl FnOnce(&mut LockPeerChannel
         return update(health);
     }
     update(peers.entry(addr.to_string()).or_default())
+}
+
+pub(crate) fn reset_lock_peer_health_for_audience(audience: &str) {
+    if audience.is_empty() {
+        return;
+    }
+    let mut peers = lock_peer_channel_health()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (addr, health) in peers.iter_mut() {
+        let matches = addr
+            .parse::<http::Uri>()
+            .ok()
+            .and_then(|uri| {
+                uri.authority()
+                    .map(|a| crate::cluster::rpc::http_auth::normalize_tonic_rpc_audience(a.as_str()))
+            })
+            .and_then(std::result::Result::ok)
+            .is_some_and(|normalized| normalized == audience);
+        if matches {
+            health.consecutive_timeouts = 0;
+            health.request_consecutive_timeouts = 0;
+            health.request_backoff_until = None;
+            health.request_backoff = Duration::ZERO;
+            health.request_probe_generation = None;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -458,6 +562,7 @@ impl RemoteClient {
             suppress_contention_logs: false,
             refresh_interval: None,
             cache_fence_stamp_requested: false,
+            owner_incarnation: None,
         }
     }
 
@@ -468,6 +573,15 @@ impl RemoteClient {
         if let Some(reason) = crate::cluster::rpc::remote_disk::internode_offline_bypass_reason(&self.addr) {
             return Err(LockError::internal(reason));
         }
+        self.get_client_for_cleanup().await
+    }
+
+    async fn get_client_for_cleanup(
+        &self,
+    ) -> Result<NodeServiceClient<InterceptedService<AuthenticatedChannel, TonicInterceptor>>> {
+        // Unlock and late-release cleanup RPCs intentionally bypass `internode_offline_bypass_reason`
+        // so that as soon as a partitioned or paused peer becomes reachable again, pending lock
+        // releases clear immediately instead of waiting for `remote_disk`'s periodic health monitor.
         node_service_time_out_client(&self.addr, TonicInterceptor::Signature(gen_tonic_signature_interceptor()))
             .await
             .map_err(|err| LockError::internal(format!("can not get client, err: {err}")))
@@ -594,16 +708,11 @@ impl RemoteClient {
         with_lock_peer_health(&self.addr, |health| {
             health.last_success = Some(Instant::now());
             health.consecutive_timeouts = 0;
-            if is_request_breaker_operation(op) {
-                let is_probe = admission.is_some_and(LockRequestAdmission::is_probe);
-                if health.request_backoff_until.is_none() || is_probe {
-                    health.request_consecutive_timeouts = 0;
-                    health.request_backoff_until = None;
-                    health.request_backoff = Duration::ZERO;
-                }
-                if is_probe && admission.is_some_and(|admission| health.request_probe_generation == admission.probe_generation) {
-                    health.request_probe_generation = None;
-                }
+            if is_request_breaker_operation(op) && admission.is_some_and(|admission| health.accepts_request_result(admission)) {
+                health.request_consecutive_timeouts = 0;
+                health.request_backoff_until = None;
+                health.request_backoff = Duration::ZERO;
+                health.request_probe_generation = None;
             }
         });
         // A successful lock RPC over a cached or fresh channel proves the peer is
@@ -634,7 +743,7 @@ impl RemoteClient {
     /// channel liveness and request admission are deliberately separate.
     fn admit_lock_request(&self, op: &'static str) -> Option<LockRequestAdmission> {
         if !is_request_breaker_operation(op) {
-            return Some(LockRequestAdmission { probe_generation: None });
+            return Some(LockRequestAdmission::Normal(0));
         }
 
         let now = Instant::now();
@@ -645,21 +754,16 @@ impl RemoteClient {
             }
             let Some(until) = health.request_backoff_until else {
                 health.request_in_flight += 1;
-                return (Some(LockRequestAdmission { probe_generation: None }), "none");
+                return (Some(LockRequestAdmission::Normal(health.request_generation)), "none");
             };
             if now < until || health.request_probe_generation.is_some() {
                 return (None, "breaker_open");
             }
-            health.next_probe_generation = health.next_probe_generation.saturating_add(1);
-            let generation = health.next_probe_generation;
+            health.request_generation = health.request_generation.wrapping_add(1);
+            let generation = health.request_generation;
             health.request_probe_generation = Some(generation);
             health.request_in_flight += 1;
-            (
-                Some(LockRequestAdmission {
-                    probe_generation: Some(generation),
-                }),
-                "none",
-            )
+            (Some(LockRequestAdmission::Probe(generation)), "none")
         });
         if admission.is_none() {
             rustfs_io_metrics::lock_metrics::record_remote_lock_request_suppressed(&self.addr, op, suppression_reason);
@@ -679,28 +783,35 @@ impl RemoteClient {
         if is_request_breaker_operation(op) && admission.is_some() {
             with_lock_peer_health(&self.addr, |health| {
                 health.request_in_flight = health.request_in_flight.saturating_sub(1);
-                if admission.is_some_and(|admission| health.request_probe_generation == admission.probe_generation) {
+                if admission.is_some_and(|admission| health.owns_probe(admission)) {
                     health.request_probe_generation = None;
                 }
             });
         }
     }
 
-    fn record_request_timeout(&self, op: &'static str, deadline: Duration) {
+    fn record_request_timeout(&self, op: &'static str, deadline: Duration, admission: Option<LockRequestAdmission>) {
         if !is_request_breaker_operation(op) {
             return;
         }
+        let Some(admission) = admission else {
+            return;
+        };
 
         let now = Instant::now();
         with_lock_peer_health(&self.addr, |health| {
+            // Once open, only the active probe may extend the backoff. Older
+            // RPCs may still complete after this probe recovers the breaker.
+            if !health.accepts_request_result(admission) {
+                return;
+            }
             health.request_consecutive_timeouts = health.request_consecutive_timeouts.saturating_add(1);
             if health.request_consecutive_timeouts < LOCK_RPC_REQUEST_BACKOFF_THRESHOLD {
                 return;
             }
 
-            let initial = deadline / 2;
             let next = if health.request_backoff.is_zero() {
-                initial.max(Duration::from_millis(1))
+                (deadline / 4).clamp(Duration::from_millis(1), Duration::from_millis(500))
             } else {
                 health.request_backoff.saturating_mul(2)
             };
@@ -744,6 +855,9 @@ impl RemoteClient {
     fn bounded_acquire_request(request: &LockRequest, deadline: Duration) -> LockRequest {
         let mut bounded = request.clone();
         bounded.acquire_timeout = bounded.acquire_timeout.min(deadline);
+        if bounded.owner_incarnation.is_none() {
+            bounded.owner_incarnation = Some(crate::cluster::rpc::http_auth::tonic_rpc_boot_epoch());
+        }
         bounded
     }
 
@@ -802,8 +916,10 @@ impl RemoteClient {
     /// Dropping the future sends `RST_STREAM`; under load those resets pile up
     /// in the server's pending-accept queue until it answers `GOAWAY
     /// too_many_resets` and kills every stream on the connection. A detached
-    /// stream ends on its own within the internode RPC timeout, the number per
-    /// peer is bounded, and a lock granted after its caller gave up is released.
+    /// stream keeps draining in the background, the number per peer is bounded,
+    /// and if a stream stalls past [`DETACH_LATE_FAILURE_GRACE`] speculative
+    /// `late_failure` cleanup starts on a fresh channel while the old stream
+    /// continues draining.
     fn detach_rpc<T: Send + 'static>(
         &self,
         op: &'static str,
@@ -816,6 +932,7 @@ impl RemoteClient {
             late_failure,
             admission,
             batch_deadline: _,
+            rpc_failed_without_response,
         } = cleanup;
         let admission = admission.and_then(LockRequestGuard::into_admission);
         let limit = Self::detached_rpc_limit();
@@ -830,6 +947,9 @@ impl RemoteClient {
         if !admitted {
             drop(future);
             self.release_lock_request(op, admission);
+            if let Some(rpc_failed) = rpc_failed_without_response.as_ref() {
+                rpc_failed.store(true, Ordering::Release);
+            }
             if let Some(late_failure) = late_failure {
                 drop(tokio::spawn(late_failure(()).in_current_span()));
             }
@@ -851,12 +971,36 @@ impl RemoteClient {
         let addr = self.addr.clone();
         tokio::spawn(
             async move {
-                let outcome = future.await;
+                let mut future = future;
+                let mut late_failure = late_failure;
+                let (outcome, speculative_cleanup) = if late_failure.is_some() {
+                    match timeout(DETACH_LATE_FAILURE_GRACE, &mut future).await {
+                        Ok(outcome) => (outcome, None),
+                        Err(_) => {
+                            let speculative = late_failure.take().map(|late_failure_fn| {
+                                debug!(
+                                    event = EVENT_REMOTE_LOCK_RPC_CLEANUP,
+                                    component = LOG_COMPONENT_ECSTORE,
+                                    subsystem = LOG_SUBSYSTEM_REMOTE_LOCK,
+                                    state = "speculative_late_cleanup_started",
+                                    addr = %addr,
+                                    op,
+                                    grace_ms = DETACH_LATE_FAILURE_GRACE.as_millis(),
+                                    "Detached remote lock RPC exceeded grace window; starting speculative cleanup"
+                                );
+                                tokio::spawn(late_failure_fn(()).in_current_span())
+                            });
+                            (future.await, speculative)
+                        }
+                    }
+                } else {
+                    (future.await, None)
+                };
                 with_lock_peer_health(&addr, |health| {
                     health.detached_rpcs = health.detached_rpcs.saturating_sub(1);
                     if is_request_breaker_operation(op) && admission.is_some() {
                         health.request_in_flight = health.request_in_flight.saturating_sub(1);
-                        if admission.is_some_and(|admission| health.request_probe_generation == admission.probe_generation) {
+                        if admission.is_some_and(|admission| health.owns_probe(admission)) {
                             health.request_probe_generation = None;
                         }
                     }
@@ -868,11 +1012,18 @@ impl RemoteClient {
                         });
                         rustfs_io_metrics::internode_metrics::record_peer_reachable_if_offline(&addr);
                         rustfs_io_metrics::lock_metrics::record_remote_lock_rpc_late_completion(op, "success");
+                        if let Some(handle) = speculative_cleanup {
+                            handle.abort();
+                            let _ = handle.await;
+                        }
                         if let Some(late) = late {
                             late(response).await;
                         }
                     }
                     Ok(Err(status)) => {
+                        if let Some(rpc_failed) = rpc_failed_without_response.as_ref() {
+                            rpc_failed.store(true, Ordering::Release);
+                        }
                         if let Some(late_failure) = late_failure {
                             late_failure(()).await;
                         }
@@ -890,6 +1041,9 @@ impl RemoteClient {
                         );
                     }
                     Err(_) => {
+                        if let Some(rpc_failed) = rpc_failed_without_response.as_ref() {
+                            rpc_failed.store(true, Ordering::Release);
+                        }
                         if let Some(late_failure) = late_failure {
                             late_failure(()).await;
                         }
@@ -910,23 +1064,50 @@ impl RemoteClient {
         );
     }
 
-    fn late_release_hook(&self, lock_id: LockId) -> LateCompletion<Response<GenerallyLockResponse>> {
+    fn late_release_hooks(
+        &self,
+        lock_id: LockId,
+    ) -> (LateCompletion<Response<GenerallyLockResponse>>, LateFailure, Arc<AtomicBool>) {
+        let already_settled = Arc::new(AtomicBool::new(false));
+        let rpc_failed_without_response = Arc::new(AtomicBool::new(false));
         let client = self.clone();
-        Some(Box::new(move |response: Response<GenerallyLockResponse>| {
-            Box::pin(async move {
-                if response.get_ref().success {
-                    client
-                        .release_late_acquisitions(vec![lock_id], AcquisitionCleanup::Confirmed)
-                        .await;
-                }
-            })
-        }))
+        let late_settled = Arc::clone(&already_settled);
+        let late_lock_id = lock_id.clone();
+        let late: LateCompletion<Response<GenerallyLockResponse>> =
+            Some(Box::new(move |response: Response<GenerallyLockResponse>| {
+                Box::pin(async move {
+                    if late_settled.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if response.get_ref().success {
+                        let _ = client
+                            .release_late_acquisitions(vec![late_lock_id], AcquisitionCleanup::Confirmed)
+                            .await;
+                    }
+                })
+            }));
+        let late_failure = self.late_release_failure_hook_with_state(
+            vec![lock_id],
+            Some(already_settled),
+            Some(Arc::clone(&rpc_failed_without_response)),
+        );
+        (late, late_failure, rpc_failed_without_response)
     }
 
-    fn late_release_batch_hook(&self, requests: Vec<(LockId, LockType)>) -> LateCompletion<Response<BatchGenerallyLockResponse>> {
+    fn late_release_batch_hook_with_settled(
+        &self,
+        requests: Vec<(LockId, LockType)>,
+        already_settled: Option<Arc<AtomicBool>>,
+    ) -> LateCompletion<Response<BatchGenerallyLockResponse>> {
         let client = self.clone();
         Some(Box::new(move |response: Response<BatchGenerallyLockResponse>| {
             Box::pin(async move {
+                if already_settled
+                    .as_ref()
+                    .is_some_and(|settled| settled.load(Ordering::Acquire))
+                {
+                    return;
+                }
                 let mut confirmed = Vec::new();
                 let mut uncertain = Vec::new();
                 for (idx, (lock_id, lock_type)) in requests.into_iter().enumerate() {
@@ -939,14 +1120,14 @@ impl RemoteClient {
                 tokio::join!(
                     async {
                         if !confirmed.is_empty() {
-                            client
+                            let _ = client
                                 .release_late_acquisitions(confirmed, AcquisitionCleanup::Confirmed)
                                 .await;
                         }
                     },
                     async {
                         if !uncertain.is_empty() {
-                            client
+                            let _ = client
                                 .release_late_acquisitions(uncertain, AcquisitionCleanup::Uncertain)
                                 .await;
                         }
@@ -956,24 +1137,84 @@ impl RemoteClient {
         }))
     }
 
-    fn late_release_failure_hook(&self, lock_ids: Vec<LockId>) -> LateFailure {
+    fn late_release_batch_hook(&self, requests: Vec<(LockId, LockType)>) -> LateCompletion<Response<BatchGenerallyLockResponse>> {
+        self.late_release_batch_hook_with_settled(requests, None)
+    }
+
+    fn late_release_batch_hooks(
+        &self,
+        requests: Vec<(LockId, LockType)>,
+    ) -> (LateCompletion<Response<BatchGenerallyLockResponse>>, LateFailure, Arc<AtomicBool>) {
+        let already_settled = Arc::new(AtomicBool::new(false));
+        let rpc_failed_without_response = Arc::new(AtomicBool::new(false));
+        let lock_ids = requests.iter().map(|(lock_id, _)| lock_id.clone()).collect();
+        let late = self.late_release_batch_hook_with_settled(requests, Some(Arc::clone(&already_settled)));
+        let late_failure = self.late_release_failure_hook_with_state(
+            lock_ids,
+            Some(already_settled),
+            Some(Arc::clone(&rpc_failed_without_response)),
+        );
+        (late, late_failure, rpc_failed_without_response)
+    }
+
+    fn late_release_failure_hook_with_state(
+        &self,
+        lock_ids: Vec<LockId>,
+        already_settled: Option<Arc<AtomicBool>>,
+        rpc_failed_without_response: Option<Arc<AtomicBool>>,
+    ) -> LateFailure {
         let client = self.clone();
         Some(Box::new(move |_| {
             Box::pin(async move {
                 // Absence cannot settle an acquisition whose grant is still
-                // uncertain. Keep the conservative retry schedule.
-                client
-                    .release_late_acquisitions(lock_ids, AcquisitionCleanup::Uncertain)
-                    .await;
+                // uncertain while the RPC is in flight. Once the RPC fails without
+                // response, repeated authoritative absence can settle cleanly.
+                if client
+                    .release_late_acquisitions_with_rpc_status(
+                        lock_ids,
+                        AcquisitionCleanup::Uncertain,
+                        rpc_failed_without_response,
+                    )
+                    .await
+                    && let Some(settled) = already_settled
+                {
+                    settled.store(true, Ordering::Release);
+                }
             })
         }))
     }
 
-    async fn request_release(&self, lock_id: &LockId) -> Result<GenerallyLockResponse> {
+    fn late_release_failure_hook(&self, lock_ids: Vec<LockId>) -> LateFailure {
+        self.late_release_failure_hook_with_state(lock_ids, None, None)
+    }
+
+    fn is_replay_capability_changed_error(err: &LockError) -> bool {
+        err.to_string().contains("RPC peer replay capability changed")
+    }
+
+    fn is_pre_handler_replay_admission_exhausted(status: &tonic::Status) -> bool {
+        status.code() == tonic::Code::ResourceExhausted
+            && status
+                .metadata()
+                .get("x-rustfs-rpc-admission")
+                .and_then(|value| value.to_str().ok())
+                == Some("replay-cache")
+    }
+
+    fn is_pre_handler_replay_admission_error(err: &LockError) -> bool {
+        err.to_string().contains("RPC replay admission exhausted")
+    }
+
+    async fn probe_peer_replay_capability(&self, budget: Duration) {
+        let probe_timeout = budget.min(Self::online_check_timeout()).max(Duration::from_millis(50));
+        let _ = crate::cluster::rpc::client::probe_authenticated_peer_boot_epoch_for_addr(&self.addr, probe_timeout).await;
+    }
+
+    async fn request_release_once(&self, lock_id: &LockId) -> Result<GenerallyLockResponse> {
         let unlock_request = Self::create_unlock_request(lock_id);
         let request_string = serde_json::to_string(&unlock_request)
             .map_err(|e| LockError::internal(format!("Failed to serialize request: {e}")))?;
-        let mut client = self.get_client().await?;
+        let mut client = self.get_client_for_cleanup().await?;
         let resource_summary = unlock_request.resource.to_string();
         let mut req = Request::new(GenerallyLockRequest { args: request_string });
         attach_lock_mutation_body_digest(&mut req)?;
@@ -989,9 +1230,19 @@ impl RemoteClient {
             .into_inner())
     }
 
-    async fn request_release_batch(&self, lock_ids: &[LockId]) -> Result<BatchGenerallyLockResponse> {
+    async fn request_release(&self, lock_id: &LockId) -> Result<GenerallyLockResponse> {
+        match self.request_release_once(lock_id).await {
+            Err(err) if Self::is_replay_capability_changed_error(&err) => {
+                self.probe_peer_replay_capability(Self::rpc_timeout()).await;
+                self.request_release_once(lock_id).await
+            }
+            other => other,
+        }
+    }
+
+    async fn request_release_batch_once(&self, lock_ids: &[LockId]) -> Result<BatchGenerallyLockResponse> {
         let unlock_requests = lock_ids.iter().map(Self::create_unlock_request).collect::<Vec<_>>();
-        let mut client = self.get_client().await?;
+        let mut client = self.get_client_for_cleanup().await?;
         let resource_summary = Self::summarize_resources(&unlock_requests);
         let mut req = Request::new(BatchGenerallyLockRequest {
             args: unlock_requests
@@ -1013,6 +1264,16 @@ impl RemoteClient {
             )
             .await?
             .into_inner())
+    }
+
+    async fn request_release_batch(&self, lock_ids: &[LockId]) -> Result<BatchGenerallyLockResponse> {
+        match self.request_release_batch_once(lock_ids).await {
+            Err(err) if Self::is_replay_capability_changed_error(&err) => {
+                self.probe_peer_replay_capability(Self::rpc_timeout()).await;
+                self.request_release_batch_once(lock_ids).await
+            }
+            other => other,
+        }
     }
 
     fn cleanup_batch_results(&self, lock_ids: &[LockId], results: &[GenerallyLockResult]) -> Vec<LockCleanupOutcome> {
@@ -1041,8 +1302,37 @@ impl RemoteClient {
     }
 
     /// A confirmed late grant can settle on authoritative absence. An
-    /// uncertain acquisition must retain retries because release may race it.
-    async fn release_late_acquisitions(&self, mut lock_ids: Vec<LockId>, acquisition: AcquisitionCleanup) {
+    /// uncertain acquisition retains retries while the RPC may still be in
+    /// flight, and settles early once the RPC has terminated without response
+    /// and authoritative absence is confirmed (or the peer's boot epoch changes).
+    async fn release_late_acquisitions(&self, lock_ids: Vec<LockId>, acquisition: AcquisitionCleanup) -> bool {
+        self.release_late_acquisitions_with_rpc_status(lock_ids, acquisition, None)
+            .await
+    }
+
+    async fn release_late_acquisitions_with_rpc_status(
+        &self,
+        lock_ids: Vec<LockId>,
+        acquisition: AcquisitionCleanup,
+        rpc_failed_without_response: Option<Arc<AtomicBool>>,
+    ) -> bool {
+        self.release_late_acquisitions_with_probe(lock_ids, acquisition, rpc_failed_without_response, |ids| async move {
+            self.cleanup_grants_batch(&ids).await
+        })
+        .await
+    }
+
+    async fn release_late_acquisitions_with_probe<F, Fut>(
+        &self,
+        lock_ids: Vec<LockId>,
+        acquisition: AcquisitionCleanup,
+        rpc_failed_without_response: Option<Arc<AtomicBool>>,
+        mut probe_batch: F,
+    ) -> bool
+    where
+        F: FnMut(Vec<LockId>) -> Fut,
+        Fut: Future<Output = Result<Vec<LockCleanupOutcome>>>,
+    {
         if !self.admit_late_release() {
             rustfs_io_metrics::lock_metrics::record_remote_lock_late_release("failed");
             let (log_warning, suppressed_timeouts) = self.timeout_log_decision("late_release", Self::rpc_timeout());
@@ -1059,39 +1349,74 @@ impl RemoteClient {
                     "Skipped late remote lock release because the cleanup budget is exhausted"
                 );
             }
-            return;
+            return false;
         }
+        let late_release_guard = LateReleaseGuard(self);
 
         let original_count = lock_ids.len();
+        let initial_peer_boot_epoch = crate::cluster::rpc::client::peer_authenticated_boot_epoch_for_addr(&self.addr);
+        let peer_boot_epoch_changed = || {
+            initial_peer_boot_epoch.is_some_and(|initial| {
+                crate::cluster::rpc::client::peer_authenticated_boot_epoch_for_addr(&self.addr)
+                    .is_some_and(|current| current != initial)
+            })
+        };
+        let mut pending: Vec<(LockId, u8)> = lock_ids.into_iter().map(|lock_id| (lock_id, 0)).collect();
         let mut outcome = "failed";
         for (attempt, delay) in std::iter::once(Duration::ZERO).chain(LATE_RELEASE_RETRY_DELAYS).enumerate() {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
+            let rpc_failed_before_probe = rpc_failed_without_response
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire));
+            if matches!(acquisition, AcquisitionCleanup::Uncertain) && rpc_failed_before_probe && peer_boot_epoch_changed() {
+                outcome = "released";
+                break;
+            }
 
-            let released = match acquisition {
-                AcquisitionCleanup::Confirmed => self.cleanup_grants_batch(&lock_ids).await,
-                AcquisitionCleanup::Uncertain => self.release_locks_batch(&lock_ids).await.map(|results| {
-                    results
+            let ids: Vec<LockId> = pending.iter().map(|(lock_id, _)| lock_id.clone()).collect();
+            match probe_batch(ids).await {
+                Ok(released) => {
+                    let epoch_changed = peer_boot_epoch_changed();
+                    pending = pending
                         .into_iter()
-                        .map(|released| {
-                            if released {
-                                LockCleanupOutcome::Released
-                            } else {
-                                LockCleanupOutcome::Unconfirmed
+                        .enumerate()
+                        .filter_map(|(idx, (lock_id, absent_count))| {
+                            let item_outcome = released.get(idx).copied().unwrap_or(LockCleanupOutcome::Unconfirmed);
+                            match (acquisition, item_outcome) {
+                                (
+                                    AcquisitionCleanup::Confirmed,
+                                    LockCleanupOutcome::Released | LockCleanupOutcome::AlreadyAbsent,
+                                ) => None,
+                                (AcquisitionCleanup::Confirmed, LockCleanupOutcome::Unconfirmed) => Some((lock_id, 0)),
+                                (AcquisitionCleanup::Uncertain, LockCleanupOutcome::Released) => None,
+                                (AcquisitionCleanup::Uncertain, LockCleanupOutcome::AlreadyAbsent) => {
+                                    if rpc_failed_before_probe {
+                                        if epoch_changed {
+                                            return None;
+                                        }
+                                        let next_absent = absent_count.saturating_add(1);
+                                        if next_absent >= UNCERTAIN_ABSENT_CONFIRMATIONS_AFTER_RPC_FAILURE {
+                                            None
+                                        } else {
+                                            Some((lock_id, next_absent))
+                                        }
+                                    } else {
+                                        Some((lock_id, 0))
+                                    }
+                                }
+                                (AcquisitionCleanup::Uncertain, LockCleanupOutcome::Unconfirmed) => {
+                                    if rpc_failed_before_probe && epoch_changed {
+                                        None
+                                    } else {
+                                        Some((lock_id, 0))
+                                    }
+                                }
                             }
                         })
-                        .collect()
-                }),
-            };
-            match released {
-                Ok(released) => {
-                    lock_ids = lock_ids
-                        .into_iter()
-                        .zip(released)
-                        .filter_map(|(lock_id, outcome)| matches!(outcome, LockCleanupOutcome::Unconfirmed).then_some(lock_id))
                         .collect();
-                    if lock_ids.is_empty() {
+                    if pending.is_empty() {
                         outcome = "released";
                         break;
                     }
@@ -1102,11 +1427,14 @@ impl RemoteClient {
                     };
                 }
                 Err(_) => {
+                    for (_, absent_count) in &mut pending {
+                        *absent_count = 0;
+                    }
                     outcome = "failed";
                 }
             }
         }
-        self.release_late_release();
+        drop(late_release_guard);
         rustfs_io_metrics::lock_metrics::record_remote_lock_late_release(outcome);
         if outcome == "released" {
             debug!(
@@ -1118,6 +1446,7 @@ impl RemoteClient {
                 count = original_count,
                 "Confirmed cleanup of late remote lock acquisitions"
             );
+            true
         } else {
             let (log_warning, suppressed_timeouts) = self.timeout_log_decision("late_release", Self::rpc_timeout());
             if log_warning {
@@ -1145,6 +1474,7 @@ impl RemoteClient {
                     "Suppressed repeated late remote lock cleanup warning"
                 );
             }
+            false
         }
     }
 
@@ -1187,15 +1517,18 @@ impl RemoteClient {
         Fut: Future<Output = std::result::Result<T, tonic::Status>> + Send + 'static,
         T: Send + 'static,
     {
-        self.execute_rpc_until(op, resource_summary, Instant::now() + deadline, future, cleanup)
+        self.execute_rpc_until(op, resource_summary, deadline, Instant::now() + deadline, false, future, cleanup)
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_rpc_until<T, Fut>(
         &self,
         op: &'static str,
         resource_summary: &str,
+        rpc_timeout: Duration,
         rpc_deadline: Instant,
+        caller_budget_truncated: bool,
         future: Fut,
         cleanup: RpcCleanup<'_, T>,
     ) -> std::result::Result<T, LockError>
@@ -1260,6 +1593,7 @@ impl RemoteClient {
             late_failure,
             admission,
             batch_deadline: _,
+            rpc_failed_without_response,
         }) = rpc.cleanup.as_mut()
         else {
             return Err(LockError::internal("remote lock RPC has no cleanup owner"));
@@ -1273,9 +1607,26 @@ impl RemoteClient {
             Some(Ok(Err(err))) => {
                 let reason = err.to_string();
                 if err.code() == tonic::Code::DeadlineExceeded {
+                    if caller_budget_truncated {
+                        debug!(
+                            addr = %self.addr,
+                            op,
+                            caller_budget_ms = deadline.as_millis(),
+                            rpc_timeout_ms = rpc_timeout.as_millis(),
+                            resource_summary,
+                            "Remote lock RPC hit truncated caller budget deadline exceeded; skipping peer breaker and eviction"
+                        );
+                        if let Some(rpc_failed) = rpc_failed_without_response.as_ref() {
+                            rpc_failed.store(true, Ordering::Release);
+                        }
+                        if let Some(late_failure) = late_failure.take() {
+                            drop(tokio::spawn(late_failure(()).in_current_span()));
+                        }
+                        return Err(LockError::timeout(format!("remote lock RPC {op} on {}", self.addr), deadline));
+                    }
                     rustfs_io_metrics::lock_metrics::record_remote_lock_rpc_timeout(&self.addr, op);
-                    self.record_request_timeout(op, deadline);
-                    let (log_timeout, suppressed_timeouts) = self.timeout_log_decision(op, deadline);
+                    self.record_request_timeout(op, rpc_timeout, token);
+                    let (log_timeout, suppressed_timeouts) = self.timeout_log_decision(op, rpc_timeout);
                     if Self::is_scanner_leader_lock(resource_summary) {
                         debug!(
                             addr = %self.addr,
@@ -1303,6 +1654,9 @@ impl RemoteClient {
                             "Suppressed repeated remote lock RPC deadline"
                         );
                     }
+                    if let Some(rpc_failed) = rpc_failed_without_response.as_ref() {
+                        rpc_failed.store(true, Ordering::Release);
+                    }
                     if let Some(late_failure) = late_failure.take() {
                         drop(tokio::spawn(late_failure(()).in_current_span()));
                     }
@@ -1311,7 +1665,7 @@ impl RemoteClient {
                         &reason,
                         resource_summary,
                         EvictionTrigger::Timeout,
-                        deadline,
+                        rpc_timeout,
                         batch_deadline.is_some(),
                     )
                     .await;
@@ -1324,7 +1678,7 @@ impl RemoteClient {
                 // the offline threshold for no benefit. See issue #4567.
                 let transport_failure = Self::is_transport_failure(&err);
                 if transport_failure {
-                    self.record_request_timeout(op, deadline);
+                    self.record_request_timeout(op, rpc_timeout, token);
                 }
                 if Self::is_scanner_leader_lock(resource_summary) {
                     debug!(
@@ -1338,7 +1692,7 @@ impl RemoteClient {
                         "Remote lock RPC returned tonic error for scanner leader lock"
                     );
                 } else if transport_failure {
-                    let (log_failure, suppressed_failures) = self.timeout_log_decision(op, deadline);
+                    let (log_failure, suppressed_failures) = self.timeout_log_decision(op, rpc_timeout);
                     if log_failure {
                         warn!(
                             addr = %self.addr,
@@ -1374,8 +1728,14 @@ impl RemoteClient {
                         "Remote lock RPC returned tonic error"
                     );
                 }
-                if transport_failure || batch_deadline.is_some() {
-                    // A submitted batch's application error cannot prove that no item was granted.
+                let pre_handler_replay_exhausted = Self::is_pre_handler_replay_admission_exhausted(&err);
+                if !pre_handler_replay_exhausted && (transport_failure || batch_deadline.is_some()) {
+                    // A submitted batch's application error cannot prove that no item was granted,
+                    // except when the peer's pre-handler auth interceptor rejected the RPC before
+                    // execution (e.g. replay-cache admission exhaustion).
+                    if let Some(rpc_failed) = rpc_failed_without_response.as_ref() {
+                        rpc_failed.store(true, Ordering::Release);
+                    }
                     if let Some(late_failure) = late_failure.take() {
                         drop(tokio::spawn(late_failure(()).in_current_span()));
                     }
@@ -1386,7 +1746,7 @@ impl RemoteClient {
                         &reason,
                         resource_summary,
                         EvictionTrigger::Transport,
-                        deadline,
+                        rpc_timeout,
                         batch_deadline.is_some(),
                     )
                     .await;
@@ -1404,16 +1764,32 @@ impl RemoteClient {
                     resource_summary,
                     "Remote lock RPC panicked"
                 );
+                if let Some(rpc_failed) = rpc_failed_without_response.as_ref() {
+                    rpc_failed.store(true, Ordering::Release);
+                }
                 if let Some(late_failure) = late_failure.take() {
                     drop(tokio::spawn(late_failure(()).in_current_span()));
                 }
                 Err(LockError::internal(format!("{op} RPC future panicked")))
             }
             None => {
+                if caller_budget_truncated {
+                    debug!(
+                        addr = %self.addr,
+                        op,
+                        caller_budget_ms = deadline.as_millis(),
+                        rpc_timeout_ms = rpc_timeout.as_millis(),
+                        resource_summary,
+                        "Remote lock RPC expired on truncated caller budget; detaching without peer breaker or eviction"
+                    );
+                    // Continue draining the abandoned stream for late cleanup without poisoning peer health.
+                    drop(rpc);
+                    return Err(LockError::timeout(format!("remote lock RPC {op} on {}", self.addr), deadline));
+                }
                 let reason = format!("RPC timed out after {deadline:?}");
                 rustfs_io_metrics::lock_metrics::record_remote_lock_rpc_timeout(&self.addr, op);
-                self.record_request_timeout(op, deadline);
-                let (log_timeout, suppressed_timeouts) = self.timeout_log_decision(op, deadline);
+                self.record_request_timeout(op, rpc_timeout, token);
+                let (log_timeout, suppressed_timeouts) = self.timeout_log_decision(op, rpc_timeout);
                 if Self::is_scanner_leader_lock(resource_summary) {
                     debug!(
                         addr = %self.addr,
@@ -1448,7 +1824,7 @@ impl RemoteClient {
                     &reason,
                     resource_summary,
                     EvictionTrigger::Timeout,
-                    deadline,
+                    rpc_timeout,
                     batch_deadline.is_some(),
                 )
                 .await;
@@ -1526,14 +1902,20 @@ impl RemoteClient {
             wait_start_time: None,
         }
     }
-}
+    /// Treat a batch lock call as caller-truncated only when the caller's
+    /// remaining deadline at entry is strictly less than half of `rpc_timeout`.
+    /// Callers passing `Instant::now() + rpc_timeout` with a few milliseconds
+    /// of pre-call setup (for example `client.is_local().await`) retain full
+    /// timeout accounting, breaker escalation, and connection eviction on
+    /// genuine hangs, while short retry-tail deadlines cannot poison healthy
+    /// peer channels.
+    fn is_caller_budget_truncated(remaining: Duration, rpc_timeout: Duration) -> bool {
+        remaining < rpc_timeout / 2
+    }
 
-#[async_trait]
-impl LockClient for RemoteClient {
-    async fn acquire_lock(&self, request: &LockRequest) -> Result<LockResponse> {
-        let admission = match self.admit_lock_request_guard("lock") {
-            Some(admission) => admission,
-            None => return Ok(Self::rpc_backoff_failure_response(request)),
+    async fn acquire_lock_once(&self, request: &LockRequest) -> Result<AcquireLockAttempt> {
+        let Some(admission) = self.admit_lock_request_guard("lock") else {
+            return Ok(AcquireLockAttempt::BreakerOpen);
         };
 
         let rpc_timeout = Self::rpc_timeout();
@@ -1541,40 +1923,277 @@ impl LockClient for RemoteClient {
         let mut client = match self.get_client().await {
             Ok(client) => client,
             Err(err) => {
-                self.record_request_timeout("lock", rpc_timeout);
+                self.record_request_timeout("lock", rpc_timeout, admission.admission);
                 return Err(err);
             }
         };
         let resource_summary = request.resource.to_string();
-        let args = match serde_json::to_string(&bounded_request) {
-            Ok(args) => args,
-            Err(err) => {
-                return Err(LockError::internal(format!("Failed to serialize request: {err}")));
-            }
-        };
+        let args = serde_json::to_string(&bounded_request)
+            .map_err(|err| LockError::internal(format!("Failed to serialize request: {err}")))?;
         let mut req = Request::new(GenerallyLockRequest { args });
         req.set_timeout(rpc_timeout);
-        if let Err(err) = attach_lock_mutation_body_digest(&mut req) {
-            return Err(err.into());
-        }
-        let late = self.late_release_hook(request.lock_id.clone());
-        let late_failure = self.late_release_failure_hook(vec![request.lock_id.clone()]);
+        attach_lock_mutation_body_digest(&mut req)?;
+        let (late, late_failure, rpc_failed) = self.late_release_hooks(request.lock_id.clone());
 
-        let resp = match self
+        match self
             .execute_rpc(
                 "lock",
                 &resource_summary,
                 rpc_timeout,
                 async move { client.lock(req).await },
-                RpcCleanup::new(late, late_failure, Some(admission)),
+                RpcCleanup::new(late, late_failure, Some(admission)).with_rpc_failed_without_response(rpc_failed),
             )
             .await
         {
-            Ok(resp) => resp.into_inner(),
-            Err(err @ LockError::Timeout { .. }) => {
+            Ok(resp) => Ok(AcquireLockAttempt::Success(resp.into_inner())),
+            Err(err) => Ok(AcquireLockAttempt::RpcErr(err)),
+        }
+    }
+
+    async fn refresh_once(&self, lock_id: &LockId) -> Result<GenerallyLockResponse> {
+        let refresh_request = Self::create_unlock_request(lock_id);
+        let mut client = self.get_client().await?;
+        let resource_summary = refresh_request.resource.to_string();
+        let mut req = Request::new(GenerallyLockRequest {
+            args: serde_json::to_string(&refresh_request)
+                .map_err(|e| LockError::internal(format!("Failed to serialize request: {e}")))?,
+        });
+        attach_lock_mutation_body_digest(&mut req)?;
+        Ok(self
+            .execute_rpc(
+                "refresh",
+                &resource_summary,
+                Self::rpc_timeout(),
+                async move { client.refresh(req).await },
+                RpcCleanup::new(None, None, None),
+            )
+            .await?
+            .into_inner())
+    }
+
+    async fn force_release_once(&self, lock_id: &LockId) -> Result<GenerallyLockResponse> {
+        let force_request = Self::create_unlock_request(lock_id);
+        let mut client = self.get_client().await?;
+        let resource_summary = force_request.resource.to_string();
+        let mut req = Request::new(GenerallyLockRequest {
+            args: serde_json::to_string(&force_request)
+                .map_err(|e| LockError::internal(format!("Failed to serialize request: {e}")))?,
+        });
+        attach_lock_mutation_body_digest(&mut req)?;
+        Ok(self
+            .execute_rpc(
+                "force_release",
+                &resource_summary,
+                Self::rpc_timeout(),
+                async move { client.force_un_lock(req).await },
+                RpcCleanup::new(None, None, None),
+            )
+            .await?
+            .into_inner())
+    }
+
+    async fn acquire_locks_batch_with_budget(
+        &self,
+        requests: &[LockRequest],
+        rpc_timeout: Duration,
+        rpc_deadline: Instant,
+        caller_budget_truncated: bool,
+    ) -> Vec<BatchAcquireOutcome> {
+        if requests.is_empty() {
+            return Vec::new();
+        }
+        let no_grant = |error: LockError| {
+            requests
+                .iter()
+                .map(|_| BatchAcquireOutcome::RetryableNoGrant { error: error.clone() })
+                .collect::<Vec<_>>()
+        };
+
+        for allow_capability_probe in [true, false] {
+            let entered = Instant::now();
+            let expired =
+                || LockError::timeout(format!("remote lock RPC lock_batch before dispatch on {}", self.addr), rpc_timeout);
+            if rpc_deadline <= entered {
+                return no_grant(expired());
+            }
+            let admission = match self.admit_lock_request_guard("lock_batch") {
+                Some(admission) => admission,
+                None => {
+                    return no_grant(LockError::internal("Remote lock RPC timed out: peer request breaker is open"));
+                }
+            };
+            let mut client = match timeout_at(rpc_deadline, self.get_client()).await {
+                Ok(Ok(client)) => client,
+                Ok(Err(error)) => {
+                    return no_grant(LockError::internal(format!("Remote lock RPC failed: {error}")));
+                }
+                Err(_) => return no_grant(expired()),
+            };
+            let remaining = rpc_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return no_grant(expired());
+            }
+            // Leave half the available RPC budget for transport, encoding and response delivery.
+            // One second bounds backend contention only; it is not an RPC deadline.
+            let acquire_wait = (remaining / 2).min(Duration::from_secs(1));
+            let bounded_requests = requests
+                .iter()
+                .map(|request| Self::bounded_acquire_request(request, acquire_wait))
+                .collect::<Vec<_>>();
+            let max_acquire_wait = bounded_requests
+                .iter()
+                .map(|request| request.acquire_timeout)
+                .max()
+                .unwrap_or_default();
+            let args = match bounded_requests
+                .iter()
+                .map(|request| {
+                    serde_json::to_string(request)
+                        .map_err(|error| LockError::internal(format!("Failed to serialize request: {error}")))
+                })
+                .collect::<Result<Vec<_>>>()
+            {
+                Ok(args) => args,
+                Err(error) => {
+                    return requests
+                        .iter()
+                        .map(|_| BatchAcquireOutcome::TerminalNoGrant { error: error.clone() })
+                        .collect();
+                }
+            };
+            let mut req = Request::new(BatchGenerallyLockRequest { args });
+            if let Err(error) = attach_lock_mutation_body_digest(&mut req) {
+                return requests
+                    .iter()
+                    .map(|_| BatchAcquireOutcome::TerminalNoGrant {
+                        error: LockError::internal(error.to_string()),
+                    })
+                    .collect();
+            }
+            // Encoding cannot be preempted, so recheck its consumed budget before submission.
+            if rpc_deadline.saturating_duration_since(Instant::now()) <= max_acquire_wait {
+                return no_grant(expired());
+            }
+            let dispatch = BatchLockRpcDeadline::new(rpc_deadline, max_acquire_wait);
+            req.extensions_mut().insert(dispatch.clone());
+            let identities = requests
+                .iter()
+                .map(|request| (request.lock_id.clone(), request.lock_type))
+                .collect();
+            let (late, late_failure, rpc_failed) = self.late_release_batch_hooks(identities);
+            let resource_summary = Self::summarize_resources(requests);
+            let response = match self
+                .execute_rpc_until(
+                    "lock_batch",
+                    &resource_summary,
+                    rpc_timeout,
+                    rpc_deadline,
+                    caller_budget_truncated,
+                    async move { client.lock_batch(req).await },
+                    RpcCleanup::new(late, late_failure, Some(admission))
+                        .with_batch_deadline(dispatch.clone())
+                        .with_rpc_failed_without_response(rpc_failed),
+                )
+                .await
+            {
+                Ok(response) => response.into_inner(),
+                Err(error)
+                    if !dispatch.was_dispatched()
+                        && allow_capability_probe
+                        && Self::is_replay_capability_changed_error(&error)
+                        && Instant::now() < rpc_deadline =>
+                {
+                    let probe_budget = rpc_deadline.saturating_duration_since(Instant::now());
+                    self.probe_peer_replay_capability(probe_budget).await;
+                    continue;
+                }
+                Err(error) if !dispatch.was_dispatched() || Self::is_pre_handler_replay_admission_error(&error) => {
+                    return no_grant(error);
+                }
+                Err(error) => {
+                    return requests
+                        .iter()
+                        .map(|_| BatchAcquireOutcome::Ambiguous {
+                            error: error.clone(),
+                            cleanup_owned_by_client: true,
+                        })
+                        .collect();
+                }
+            };
+            let mut uncertain = Vec::new();
+            let outcomes: Vec<_> = requests
+                .iter()
+                .enumerate()
+                .map(|(idx, request)| {
+                    let outcome = batch_acquire_outcome(&request.lock_id, request.lock_type, response.results.get(idx));
+                    if let BatchAcquireOutcome::Ambiguous { error, .. } = outcome {
+                        uncertain.push(request.lock_id.clone());
+                        BatchAcquireOutcome::Ambiguous {
+                            error,
+                            cleanup_owned_by_client: true,
+                        }
+                    } else {
+                        outcome
+                    }
+                })
+                .collect();
+            if Instant::now() >= rpc_deadline {
+                // Decoding per-item lock metadata is synchronous and can consume
+                // the remaining budget after the transport future has completed.
+                let identities = requests
+                    .iter()
+                    .map(|request| (request.lock_id.clone(), request.lock_type))
+                    .collect();
+                if let Some(late) = self.late_release_batch_hook(identities) {
+                    drop(tokio::spawn(late(Response::new(response)).in_current_span()));
+                }
+                return outcomes
+                    .into_iter()
+                    .map(|outcome| match outcome {
+                        BatchAcquireOutcome::Granted { .. } => BatchAcquireOutcome::Ambiguous {
+                            error: LockError::timeout(format!("remote lock RPC lock_batch on {}", self.addr), rpc_timeout),
+                            cleanup_owned_by_client: true,
+                        },
+                        outcome => outcome,
+                    })
+                    .collect();
+            }
+            if !uncertain.is_empty() {
+                // Normal responses have consumed the late hook; establish a new owner before returning.
+                if let Some(cleanup) = self.late_release_failure_hook(uncertain) {
+                    drop(tokio::spawn(cleanup(()).in_current_span()));
+                }
+            }
+            return outcomes;
+        }
+
+        no_grant(LockError::internal("Remote lock RPC peer capability recovery exhausted"))
+    }
+}
+
+enum AcquireLockAttempt {
+    BreakerOpen,
+    Success(GenerallyLockResponse),
+    RpcErr(LockError),
+}
+
+#[async_trait]
+impl LockClient for RemoteClient {
+    async fn acquire_lock(&self, request: &LockRequest) -> Result<LockResponse> {
+        let attempt = match self.acquire_lock_once(request).await? {
+            AcquireLockAttempt::RpcErr(err) if Self::is_replay_capability_changed_error(&err) => {
+                self.probe_peer_replay_capability(Self::rpc_timeout()).await;
+                self.acquire_lock_once(request).await?
+            }
+            other => other,
+        };
+        let resp = match attempt {
+            AcquireLockAttempt::BreakerOpen => return Ok(Self::rpc_backoff_failure_response(request)),
+            AcquireLockAttempt::Success(resp) => resp,
+            AcquireLockAttempt::RpcErr(err @ LockError::Timeout { .. }) => {
                 return Ok(Self::rpc_timeout_failure_response(request, &err));
             }
-            Err(err) => return Ok(Self::rpc_failure_response(request, &err)),
+            AcquireLockAttempt::RpcErr(err) => return Ok(Self::rpc_failure_response(request, &err)),
         };
 
         // Check if the lock acquisition was successful
@@ -1595,8 +2214,10 @@ impl LockClient for RemoteClient {
     }
 
     async fn acquire_locks_batch(&self, requests: &[LockRequest]) -> Result<Vec<LockResponse>> {
-        let deadline = Instant::now() + Self::rpc_timeout();
-        let outcomes = self.acquire_locks_batch_until(requests, deadline).await;
+        let rpc_timeout = Self::rpc_timeout();
+        let outcomes = self
+            .acquire_locks_batch_with_budget(requests, rpc_timeout, Instant::now() + rpc_timeout, false)
+            .await;
         Ok(requests
             .iter()
             .zip(outcomes)
@@ -1634,154 +2255,12 @@ impl LockClient for RemoteClient {
     async fn acquire_locks_batch_until(&self, requests: &[LockRequest], total_deadline: Instant) -> Vec<BatchAcquireOutcome> {
         let entered = Instant::now();
         let rpc_timeout = Self::rpc_timeout();
-        let rpc_deadline = entered.checked_add(rpc_timeout).unwrap_or(total_deadline).min(total_deadline);
-        let no_grant = |error: LockError| {
-            requests
-                .iter()
-                .map(|_| BatchAcquireOutcome::RetryableNoGrant { error: error.clone() })
-                .collect()
-        };
-        let expired = || LockError::timeout(format!("remote lock RPC lock_batch before dispatch on {}", self.addr), rpc_timeout);
-        if requests.is_empty() {
-            return Vec::new();
-        }
-        if rpc_deadline <= entered {
-            return no_grant(expired());
-        }
-        let admission = match self.admit_lock_request_guard("lock_batch") {
-            Some(admission) => admission,
-            None => {
-                return no_grant(LockError::internal("Remote lock RPC timed out: peer request breaker is open"));
-            }
-        };
-        let mut client = match timeout_at(rpc_deadline, self.get_client()).await {
-            Ok(Ok(client)) => client,
-            Ok(Err(error)) => {
-                return no_grant(LockError::internal(format!("Remote lock RPC failed: {error}")));
-            }
-            Err(_) => return no_grant(expired()),
-        };
-        let remaining = rpc_deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return no_grant(expired());
-        }
-        // Leave half the available RPC budget for transport, encoding and response delivery.
-        // One second bounds backend contention only; it is not an RPC deadline.
-        let acquire_wait = (remaining / 2).min(Duration::from_secs(1));
-        let bounded_requests = requests
-            .iter()
-            .map(|request| Self::bounded_acquire_request(request, acquire_wait))
-            .collect::<Vec<_>>();
-        let max_acquire_wait = bounded_requests
-            .iter()
-            .map(|request| request.acquire_timeout)
-            .max()
-            .unwrap_or_default();
-        let args = match bounded_requests
-            .iter()
-            .map(|request| {
-                serde_json::to_string(request)
-                    .map_err(|error| LockError::internal(format!("Failed to serialize request: {error}")))
-            })
-            .collect::<Result<Vec<_>>>()
-        {
-            Ok(args) => args,
-            Err(error) => {
-                return requests
-                    .iter()
-                    .map(|_| BatchAcquireOutcome::TerminalNoGrant { error: error.clone() })
-                    .collect();
-            }
-        };
-        let mut req = Request::new(BatchGenerallyLockRequest { args });
-        if let Err(error) = attach_lock_mutation_body_digest(&mut req) {
-            return requests
-                .iter()
-                .map(|_| BatchAcquireOutcome::TerminalNoGrant {
-                    error: LockError::internal(error.to_string()),
-                })
-                .collect();
-        }
-        // Encoding cannot be preempted, so recheck its consumed budget before submission.
-        if rpc_deadline.saturating_duration_since(Instant::now()) <= max_acquire_wait {
-            return no_grant(expired());
-        }
-        let dispatch = BatchLockRpcDeadline::new(rpc_deadline, max_acquire_wait);
-        req.extensions_mut().insert(dispatch.clone());
-        let identities = requests
-            .iter()
-            .map(|request| (request.lock_id.clone(), request.lock_type))
-            .collect();
-        let late = self.late_release_batch_hook(identities);
-        let late_failure = self.late_release_failure_hook(requests.iter().map(|request| request.lock_id.clone()).collect());
-        let resource_summary = Self::summarize_resources(requests);
-        let response = match self
-            .execute_rpc_until(
-                "lock_batch",
-                &resource_summary,
-                rpc_deadline,
-                async move { client.lock_batch(req).await },
-                RpcCleanup::new(late, late_failure, Some(admission)).with_batch_deadline(dispatch.clone()),
-            )
+        let full_rpc_deadline = entered.checked_add(rpc_timeout).unwrap_or(total_deadline);
+        let remaining = total_deadline.saturating_duration_since(entered);
+        let caller_budget_truncated = Self::is_caller_budget_truncated(remaining, rpc_timeout);
+        let rpc_deadline = full_rpc_deadline.min(total_deadline);
+        self.acquire_locks_batch_with_budget(requests, rpc_timeout, rpc_deadline, caller_budget_truncated)
             .await
-        {
-            Ok(response) => response.into_inner(),
-            Err(error) if !dispatch.was_dispatched() => return no_grant(error),
-            Err(error) => {
-                return requests
-                    .iter()
-                    .map(|_| BatchAcquireOutcome::Ambiguous {
-                        error: error.clone(),
-                        cleanup_owned_by_client: true,
-                    })
-                    .collect();
-            }
-        };
-        let mut uncertain = Vec::new();
-        let outcomes: Vec<_> = requests
-            .iter()
-            .enumerate()
-            .map(|(idx, request)| {
-                let outcome = batch_acquire_outcome(&request.lock_id, request.lock_type, response.results.get(idx));
-                if let BatchAcquireOutcome::Ambiguous { error, .. } = outcome {
-                    uncertain.push(request.lock_id.clone());
-                    BatchAcquireOutcome::Ambiguous {
-                        error,
-                        cleanup_owned_by_client: true,
-                    }
-                } else {
-                    outcome
-                }
-            })
-            .collect();
-        if Instant::now() >= rpc_deadline {
-            // Decoding per-item lock metadata is synchronous and can consume
-            // the remaining budget after the transport future has completed.
-            let identities = requests
-                .iter()
-                .map(|request| (request.lock_id.clone(), request.lock_type))
-                .collect();
-            if let Some(late) = self.late_release_batch_hook(identities) {
-                drop(tokio::spawn(late(Response::new(response)).in_current_span()));
-            }
-            return outcomes
-                .into_iter()
-                .map(|outcome| match outcome {
-                    BatchAcquireOutcome::Granted { .. } => BatchAcquireOutcome::Ambiguous {
-                        error: LockError::timeout(format!("remote lock RPC lock_batch on {}", self.addr), rpc_timeout),
-                        cleanup_owned_by_client: true,
-                    },
-                    outcome => outcome,
-                })
-                .collect();
-        }
-        if !uncertain.is_empty() {
-            // Normal responses have consumed the late hook; establish a new owner before returning.
-            if let Some(cleanup) = self.late_release_failure_hook(uncertain) {
-                drop(tokio::spawn(cleanup(()).in_current_span()));
-            }
-        }
-        outcomes
     }
 
     async fn release(&self, lock_id: &LockId) -> Result<bool> {
@@ -1823,25 +2302,14 @@ impl LockClient for RemoteClient {
     }
 
     async fn refresh(&self, lock_id: &LockId) -> Result<bool> {
-        info!("remote refresh for {}", lock_id);
-        let refresh_request = Self::create_unlock_request(lock_id);
-        let mut client = self.get_client().await?;
-        let resource_summary = refresh_request.resource.to_string();
-        let mut req = Request::new(GenerallyLockRequest {
-            args: serde_json::to_string(&refresh_request)
-                .map_err(|e| LockError::internal(format!("Failed to serialize request: {e}")))?,
-        });
-        attach_lock_mutation_body_digest(&mut req)?;
-        let resp = self
-            .execute_rpc(
-                "refresh",
-                &resource_summary,
-                Self::rpc_timeout(),
-                async move { client.refresh(req).await },
-                RpcCleanup::new(None, None, None),
-            )
-            .await?
-            .into_inner();
+        debug!("remote refresh for {}", lock_id);
+        let resp = match self.refresh_once(lock_id).await {
+            Err(err) if Self::is_replay_capability_changed_error(&err) => {
+                self.probe_peer_replay_capability(Self::rpc_timeout()).await;
+                self.refresh_once(lock_id).await?
+            }
+            other => other?,
+        };
         if let Some(error_info) = resp.error_info {
             return Err(LockError::internal(error_info));
         }
@@ -1850,24 +2318,13 @@ impl LockClient for RemoteClient {
 
     async fn force_release(&self, lock_id: &LockId) -> Result<bool> {
         info!("remote force_release for {}", lock_id);
-        let force_request = Self::create_unlock_request(lock_id);
-        let mut client = self.get_client().await?;
-        let resource_summary = force_request.resource.to_string();
-        let mut req = Request::new(GenerallyLockRequest {
-            args: serde_json::to_string(&force_request)
-                .map_err(|e| LockError::internal(format!("Failed to serialize request: {e}")))?,
-        });
-        attach_lock_mutation_body_digest(&mut req)?;
-        let resp = self
-            .execute_rpc(
-                "force_release",
-                &resource_summary,
-                Self::rpc_timeout(),
-                async move { client.force_un_lock(req).await },
-                RpcCleanup::new(None, None, None),
-            )
-            .await?
-            .into_inner();
+        let resp = match self.force_release_once(lock_id).await {
+            Err(err) if Self::is_replay_capability_changed_error(&err) => {
+                self.probe_peer_replay_capability(Self::rpc_timeout()).await;
+                self.force_release_once(lock_id).await?
+            }
+            other => other?,
+        };
         if let Some(error_info) = resp.error_info {
             return Err(LockError::internal(error_info));
         }
@@ -1893,8 +2350,7 @@ impl LockClient for RemoteClient {
         req.set_timeout(rpc_timeout);
         attach_lock_mutation_body_digest(&mut req)?;
         // A probe lock granted after the deadline must not linger on the peer.
-        let late = self.late_release_hook(probe_lock_id.clone());
-        let late_failure = self.late_release_failure_hook(vec![probe_lock_id]);
+        let (late, late_failure, rpc_failed) = self.late_release_hooks(probe_lock_id);
 
         // Try exclusive lock first with very short timeout
         let resp = match self
@@ -1903,7 +2359,7 @@ impl LockClient for RemoteClient {
                 &resource_summary,
                 rpc_timeout,
                 async move { client.lock(req).await },
-                RpcCleanup::new(late, late_failure, None),
+                RpcCleanup::new(late, late_failure, None).with_rpc_failed_without_response(rpc_failed),
             )
             .await
         {
@@ -1982,7 +2438,10 @@ impl LockClient for RemoteClient {
                 return false;
             }
         };
-        let ping_req = Request::new(Self::build_ping_request());
+        let mut ping_req = Request::new(Self::build_ping_request());
+        ping_req
+            .extensions_mut()
+            .insert(crate::cluster::rpc::client::ForceBootEpochProbe);
         match self
             .execute_rpc(
                 "ping",
@@ -2202,54 +2661,72 @@ mod tests {
         );
     }
 
-    #[test]
-    fn request_breaker_opens_after_three_timeouts_and_allows_one_probe() {
+    #[tokio::test(start_paused = true)]
+    async fn request_breaker_opens_after_three_timeouts_and_allows_one_probe() {
         let addr = "http://breaker-test";
         let client = RemoteClient::new(addr.to_string());
         reset_lock_peer_health_for_test(addr);
 
         for _ in 0..LOCK_RPC_REQUEST_BACKOFF_THRESHOLD {
-            client.record_request_timeout("lock", Duration::from_millis(100));
+            let admission = client.admit_lock_request("lock");
+            assert!(admission.is_some());
+            client.record_request_timeout("lock", Duration::from_millis(100), admission);
+            client.release_lock_request("lock", admission);
         }
 
         assert!(
             client.admit_lock_request("lock").is_none(),
             "open breaker must reject requests during backoff"
         );
-        with_lock_peer_health(addr, |health| {
-            health.request_backoff_until = Some(Instant::now() - Duration::from_millis(1));
-            health.request_probe_generation = None;
-            health.request_in_flight = 0;
-        });
+        tokio::time::advance(lock_peer_health_for_test(addr).request_backoff).await;
 
         let probe = client
             .admit_lock_request("lock")
             .expect("half-open breaker must admit one probe");
-        assert!(probe.is_probe());
+        assert!(matches!(probe, LockRequestAdmission::Probe(_)));
         assert!(client.admit_lock_request("lock").is_none(), "only one half-open probe may run");
         client.release_lock_request("lock", Some(probe));
         assert!(lock_peer_health_for_test(addr).request_probe_generation.is_none());
         reset_lock_peer_health_for_test(addr);
     }
 
-    #[test]
-    fn old_request_completion_cannot_clear_a_new_probe() {
+    #[tokio::test(start_paused = true)]
+    async fn only_active_probe_timeouts_extend_the_request_breaker() {
         let addr = "http://breaker-token-test";
         let client = RemoteClient::new(addr.to_string());
         reset_lock_peer_health_for_test(addr);
-        with_lock_peer_health(addr, |health| {
-            health.request_backoff_until = Some(Instant::now() - Duration::from_millis(1));
-            health.request_probe_generation = None;
-            health.request_in_flight = 1;
-        });
+        let deadline = Duration::from_millis(100);
+        let old = client.admit_lock_request("lock").expect("closed breaker admits a request");
+        for _ in 0..LOCK_RPC_REQUEST_BACKOFF_THRESHOLD {
+            let admission = client.admit_lock_request("lock");
+            assert!(admission.is_some());
+            client.record_request_timeout("lock", deadline, admission);
+            client.release_lock_request("lock", admission);
+        }
+        let opened = lock_peer_health_for_test(addr);
+        client.record_request_timeout("lock", deadline, Some(old));
+        assert_eq!(lock_peer_health_for_test(addr).request_backoff_until, opened.request_backoff_until);
 
+        tokio::time::advance(opened.request_backoff).await;
+        client.record_request_timeout("lock", deadline, Some(old));
+        assert_eq!(lock_peer_health_for_test(addr).request_backoff_until, opened.request_backoff_until);
         let probe = client.admit_lock_request("lock").expect("probe should be admitted");
-        client.release_lock_request("lock", Some(LockRequestAdmission { probe_generation: None }));
-        assert!(lock_peer_health_for_test(addr).request_probe_generation.is_some());
-        client.record_rpc_success("lock", Some(LockRequestAdmission { probe_generation: None }));
-        assert!(lock_peer_health_for_test(addr).request_probe_generation.is_some());
+        client.record_rpc_success("lock", Some(old));
+        client.record_request_timeout("lock", deadline, Some(old));
+        assert_eq!(lock_peer_health_for_test(addr).request_backoff_until, opened.request_backoff_until);
+        client.record_request_timeout("lock", deadline, Some(probe));
+        assert_eq!(lock_peer_health_for_test(addr).request_backoff, opened.request_backoff * 2);
         client.release_lock_request("lock", Some(probe));
-        assert!(lock_peer_health_for_test(addr).request_probe_generation.is_none());
+
+        tokio::time::advance(opened.request_backoff * 2).await;
+        let recovery = client.admit_lock_request("lock").expect("next probe should be admitted");
+        client.record_rpc_success("lock", Some(recovery));
+        client.release_lock_request("lock", Some(recovery));
+        client.record_request_timeout("lock", deadline, Some(old));
+        client.release_lock_request("lock", Some(old));
+        let recovered = lock_peer_health_for_test(addr);
+        assert!(recovered.request_backoff_until.is_none());
+        assert_eq!(recovered.request_consecutive_timeouts, 0, "old wave cannot re-open recovered breaker");
         reset_lock_peer_health_for_test(addr);
     }
 
@@ -2263,7 +2740,7 @@ mod tests {
         });
 
         let first = client.admit_lock_request("lock").expect("first probe should be admitted");
-        client.record_request_timeout("lock", Duration::from_millis(10));
+        client.record_request_timeout("lock", Duration::from_millis(10), Some(first));
         with_lock_peer_health(addr, |health| {
             health.request_backoff_until = Some(Instant::now() - Duration::from_millis(1));
             health.request_in_flight = 0;
@@ -2271,11 +2748,56 @@ mod tests {
             health.request_consecutive_timeouts = 0;
         });
         let second = client.admit_lock_request("lock").expect("second probe should be admitted");
-        assert_ne!(first.probe_generation, second.probe_generation);
+        assert!(!lock_peer_health_for_test(addr).owns_probe(first));
 
+        client.record_rpc_success("lock", Some(first));
         client.release_lock_request("lock", Some(first));
-        assert_eq!(lock_peer_health_for_test(addr).request_probe_generation, second.probe_generation);
+        assert!(lock_peer_health_for_test(addr).owns_probe(second));
+        assert!(lock_peer_health_for_test(addr).request_backoff_until.is_some());
         client.release_lock_request("lock", Some(second));
+        reset_lock_peer_health_for_test(addr);
+    }
+
+    #[test]
+    fn authenticated_peer_boot_epoch_change_clears_open_lock_breaker() {
+        let addr = "http://127.0.0.1:19987";
+        let client = RemoteClient::new(addr.to_string());
+        reset_lock_peer_health_for_test(addr);
+        let old_epoch = uuid::Uuid::from_u128(0x1111);
+        let new_epoch = uuid::Uuid::from_u128(0x2222);
+        crate::cluster::rpc::client::set_peer_authenticated_boot_epoch_for_addr_for_test(addr, Some(old_epoch));
+
+        let stale_pre_restart = client
+            .admit_lock_request("lock")
+            .expect("initial lock request should be admitted");
+        for _ in 0..LOCK_RPC_REQUEST_BACKOFF_THRESHOLD {
+            let req = client.admit_lock_request("lock").expect("admitted before threshold");
+            client.record_request_timeout("lock", Duration::from_secs(4), Some(req));
+            client.release_lock_request("lock", Some(req));
+        }
+        assert!(client.admit_lock_request("lock").is_none(), "breaker should be open during peer outage");
+
+        // Same-epoch ping does not clear lock request backoff (channel liveness != lock capacity).
+        client.record_rpc_success("ping", None);
+        assert!(
+            client.admit_lock_request("lock").is_none(),
+            "same-epoch ping must keep lock request backoff separate"
+        );
+
+        // Authenticated peer restart transitions boot_epoch -> stale backoff from dead incarnation clears.
+        crate::cluster::rpc::client::set_peer_authenticated_boot_epoch_for_addr_for_test(addr, Some(new_epoch));
+        let post_restart = client
+            .admit_lock_request("lock")
+            .expect("authenticated peer restart must clear stale lock request backoff immediately");
+        assert!(matches!(post_restart, LockRequestAdmission::Normal(_)));
+        client.release_lock_request("lock", Some(post_restart));
+
+        // Even if the pre-restart straggler times out after restart, it must not re-arm timeouts.
+        client.record_request_timeout("lock", Duration::from_secs(4), Some(stale_pre_restart));
+        client.release_lock_request("lock", Some(stale_pre_restart));
+        assert_eq!(lock_peer_health_for_test(addr).request_consecutive_timeouts, 0);
+
+        crate::cluster::rpc::client::clear_peer_replay_state_for_addr(addr).expect("clear test replay state");
         reset_lock_peer_health_for_test(addr);
     }
 
@@ -2284,10 +2806,12 @@ mod tests {
         let request = test_lock_request(Duration::from_secs(30));
         let bounded = RemoteClient::bounded_acquire_request(&request, Duration::from_secs(3));
         assert_eq!(bounded.acquire_timeout, Duration::from_secs(3));
+        assert_eq!(bounded.owner_incarnation, Some(crate::cluster::rpc::http_auth::tonic_rpc_boot_epoch()));
 
         let request = test_lock_request(Duration::from_secs(1));
         let bounded = RemoteClient::bounded_acquire_request(&request, Duration::from_secs(3));
         assert_eq!(bounded.acquire_timeout, Duration::from_secs(1));
+        assert_eq!(bounded.owner_incarnation, Some(crate::cluster::rpc::http_auth::tonic_rpc_boot_epoch()));
     }
 
     #[test]
@@ -2441,7 +2965,9 @@ mod tests {
             .execute_rpc_until(
                 "lock_batch",
                 "bucket/object",
+                Duration::from_millis(20),
                 deadline,
+                false,
                 async move {
                     // The paused clock guarantees the select's timer is not ready.
                     // Resume only inside this poll, then finish past its deadline.
@@ -2485,7 +3011,9 @@ mod tests {
             .execute_rpc_until(
                 "lock_batch",
                 "bucket/object",
+                Duration::from_millis(20),
                 deadline,
+                false,
                 async move {
                     let _alive = future_alive;
                     std::future::pending::<()>().await;
@@ -2521,7 +3049,9 @@ mod tests {
                 .execute_rpc_until(
                     "lock_batch",
                     "bucket/object",
+                    Duration::from_secs(30),
                     deadline,
+                    false,
                     async move {
                         started_tx.send(()).expect("ready observer");
                         std::future::pending::<()>().await;
@@ -2623,7 +3153,9 @@ mod tests {
                 .execute_rpc_until(
                     "lock_batch",
                     "bucket/object",
+                    Duration::from_secs(1),
                     deadline,
+                    false,
                     async { Err::<(), _>(tonic::Status::internal("backend returned no per-item result",)) },
                     RpcCleanup::new(None, late_failure, None).with_batch_deadline(dispatch),
                 )
@@ -2640,6 +3172,161 @@ mod tests {
             "application error is not a transport timeout"
         );
         reset_lock_peer_health_for_test(addr);
+    }
+
+    #[tokio::test]
+    async fn caller_truncated_batch_deadline_does_not_evict_or_open_breaker() {
+        use crate::cluster::rpc::client::NoOpInterceptor;
+        use tonic::service::Interceptor;
+        use tonic::transport::Endpoint as TonicEndpoint;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind dummy peer");
+        let addr = format!("http://{}", listener.local_addr().expect("peer addr"));
+        reset_lock_peer_health_for_test(&addr);
+        let channel = TonicEndpoint::from_shared(addr.clone()).expect("endpoint").connect_lazy();
+        runtime_sources::cache_test_node_channel(addr.clone(), channel).await;
+        assert!(runtime_sources::test_node_channel_is_cached(&addr).await);
+
+        let client = RemoteClient::new(addr.clone());
+        let truncated_deadline = Instant::now() + Duration::from_millis(10);
+        let dispatch = BatchLockRpcDeadline::new(truncated_deadline, Duration::ZERO);
+        let mut request = Request::new(());
+        request.extensions_mut().insert(dispatch.clone());
+        TonicInterceptor::NoOp(NoOpInterceptor)
+            .call(request)
+            .expect("prepare request");
+        dispatch.dispatch_payload_for_test().await.expect("payload dispatched");
+
+        let (complete_tx, complete_rx) = tokio::sync::oneshot::channel::<bool>();
+        let (cleanup_tx, cleanup_rx) = tokio::sync::oneshot::channel();
+        let late: LateCompletion<bool> = Some(Box::new(move |granted| {
+            Box::pin(async move {
+                cleanup_tx.send(granted).expect("cleanup observer");
+            })
+        }));
+
+        let result = client
+            .execute_rpc_until(
+                "lock_batch",
+                "bucket/object",
+                Duration::from_secs(3),
+                truncated_deadline,
+                true,
+                async move {
+                    complete_rx
+                        .await
+                        .map_err(|_| tonic::Status::cancelled("test completion dropped"))
+                },
+                RpcCleanup::new(late, None, client.admit_lock_request_guard("lock_batch")).with_batch_deadline(dispatch),
+            )
+            .await;
+
+        assert!(
+            matches!(result, Err(LockError::Timeout { .. })),
+            "truncated caller budget must still return Timeout"
+        );
+        // Complete the detached RPC and verify late cleanup still runs.
+        complete_tx.send(true).expect("complete detached rpc");
+        assert!(
+            timeout(Duration::from_secs(1), cleanup_rx)
+                .await
+                .expect("late cleanup runs")
+                .expect("granted response")
+        );
+
+        let health = lock_peer_health_for_test(&addr);
+        assert_eq!(
+            health.consecutive_timeouts, 0,
+            "truncated caller budget must not increment eviction consecutive_timeouts"
+        );
+        assert_eq!(
+            health.request_consecutive_timeouts, 0,
+            "truncated caller budget must not increment breaker request_consecutive_timeouts"
+        );
+        assert!(
+            health.request_backoff_until.is_none(),
+            "truncated caller budget must not open peer request breaker"
+        );
+        assert!(
+            runtime_sources::test_node_channel_is_cached(&addr).await,
+            "truncated caller budget must not evict healthy cached peer channel"
+        );
+
+        evict_failed_connection_with_reason(&addr, ChannelRebuildReason::LockTimeout, ConnectionEvictionLogLevel::Debug).await;
+        reset_lock_peer_health_for_test(&addr);
+    }
+
+    #[tokio::test]
+    async fn full_rpc_timeout_batch_caller_after_setup_delay_still_records_timeout_and_evicts() {
+        use crate::cluster::rpc::client::NoOpInterceptor;
+        use tonic::service::Interceptor;
+        use tonic::transport::Endpoint as TonicEndpoint;
+
+        // Boundary contract: minor setup overhead on `Instant::now() + rpc_timeout`
+        // must not classify as truncated, whereas genuinely short retry tails must.
+        let rpc_timeout = Duration::from_secs(3);
+        assert!(!RemoteClient::is_caller_budget_truncated(rpc_timeout, rpc_timeout));
+        assert!(!RemoteClient::is_caller_budget_truncated(Duration::from_millis(2_990), rpc_timeout));
+        assert!(!RemoteClient::is_caller_budget_truncated(Duration::from_millis(1_500), rpc_timeout));
+        assert!(RemoteClient::is_caller_budget_truncated(Duration::from_millis(1_499), rpc_timeout));
+        assert!(RemoteClient::is_caller_budget_truncated(Duration::from_micros(142), rpc_timeout));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind dummy peer");
+        let addr = format!("http://{}", listener.local_addr().expect("peer addr"));
+        reset_lock_peer_health_for_test(&addr);
+        let channel = TonicEndpoint::from_shared(addr.clone()).expect("endpoint").connect_lazy();
+        runtime_sources::cache_test_node_channel(addr.clone(), channel).await;
+        assert!(runtime_sources::test_node_channel_is_cached(&addr).await);
+
+        // Simulate a caller passing `Instant::now() + rpc_timeout` that spent a few ms
+        // in pre-call setup (e.g. `client.is_local().await`) before entering
+        // `acquire_locks_batch_until`.
+        let configured_timeout = Duration::from_millis(40);
+        let remaining_after_setup = Duration::from_millis(35);
+        assert!(
+            !RemoteClient::is_caller_budget_truncated(remaining_after_setup, configured_timeout),
+            "minor setup overhead must preserve full RPC timeout accounting"
+        );
+        let deadline = Instant::now() + remaining_after_setup;
+        let dispatch = BatchLockRpcDeadline::new(deadline, Duration::ZERO);
+        let mut request = Request::new(());
+        request.extensions_mut().insert(dispatch.clone());
+        TonicInterceptor::NoOp(NoOpInterceptor)
+            .call(request)
+            .expect("prepare request");
+        dispatch.dispatch_payload_for_test().await.expect("payload dispatched");
+
+        let client = RemoteClient::new(addr.clone());
+        let result = client
+            .execute_rpc_until(
+                "lock_batch",
+                "bucket/object",
+                configured_timeout,
+                deadline,
+                RemoteClient::is_caller_budget_truncated(remaining_after_setup, configured_timeout),
+                async move {
+                    std::future::pending::<()>().await;
+                    Ok::<(), tonic::Status>(())
+                },
+                RpcCleanup::new(None, None, client.admit_lock_request_guard("lock_batch")).with_batch_deadline(dispatch),
+            )
+            .await;
+
+        assert!(matches!(result, Err(LockError::Timeout { .. })));
+        let health = lock_peer_health_for_test(&addr);
+        assert_eq!(
+            health.request_consecutive_timeouts, 1,
+            "full-length batch RPC hang must still record breaker timeout"
+        );
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while runtime_sources::test_node_channel_is_cached(&addr).await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("full-length batch RPC hang must still evict cached channel");
+
+        reset_lock_peer_health_for_test(&addr);
     }
 
     #[tokio::test]
@@ -3214,7 +3901,6 @@ mod tests {
         use http_body_util::BodyExt as _;
         use hyper::{body::Frame, service::service_fn};
         use hyper_util::rt::{TokioExecutor, TokioIo};
-        use std::sync::Arc;
         use tonic_prost::prost::Message as _;
 
         ensure_test_rpc_secret();
@@ -3633,5 +4319,462 @@ mod tests {
         temp_env::with_var(rustfs_config::ENV_HEALTH_LOCK_ONLINE_TIMEOUT_MS, Some("0"), || {
             assert_eq!(RemoteClient::online_check_timeout(), Duration::from_millis(1));
         });
+    }
+
+    #[test]
+    fn test_late_release_retry_delays_capped_at_one_second() {
+        let max_delay = LATE_RELEASE_RETRY_DELAYS
+            .iter()
+            .copied()
+            .max()
+            .expect("retry schedule is non-empty");
+        assert!(
+            max_delay <= Duration::from_secs(1),
+            "late release retry steps must cap at 1s for prompt post-heal recovery, got {max_delay:?}"
+        );
+        let total_window: Duration = LATE_RELEASE_RETRY_DELAYS.iter().copied().sum();
+        assert!(
+            total_window >= Duration::from_secs(150),
+            "late release retry schedule must cover the 150s inbound lock signed-age window, got {total_window:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_detached_rpc_starts_speculative_late_failure_after_grace_while_draining() {
+        let addr = "http://detached-rpc-speculative-late-failure";
+        reset_lock_peer_health_for_test(addr);
+        let client = RemoteClient::new(addr.to_string());
+        let (future_complete_tx, future_complete_rx) = tokio::sync::oneshot::channel::<()>();
+        let (late_failure_tx, late_failure_rx) = tokio::sync::oneshot::channel::<Instant>();
+        let late_failure_runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let late_failure_runs_hook = Arc::clone(&late_failure_runs);
+        let late_failure: LateFailure = Some(Box::new(move |()| {
+            Box::pin(async move {
+                late_failure_runs_hook.fetch_add(1, Ordering::SeqCst);
+                let _ = late_failure_tx.send(Instant::now());
+            })
+        }));
+
+        let budget = Duration::from_millis(50);
+        let started_at = Instant::now();
+        let result = client
+            .execute_rpc::<(), _>(
+                "lock",
+                "bucket/stalled-object",
+                budget,
+                async move {
+                    let _ = future_complete_rx.await;
+                    Err(tonic::Status::cancelled("stalled stream eventually closed"))
+                },
+                RpcCleanup::new(None, late_failure, client.admit_lock_request_guard("lock")),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(LockError::Timeout { .. })),
+            "caller should return timeout once RPC budget elapses"
+        );
+        let expected_detach_at = started_at + budget;
+        assert_eq!(lock_peer_health_for_test(addr).detached_rpcs, 1);
+        assert_eq!(lock_peer_health_for_test(addr).request_in_flight, 1);
+
+        // Speculative late_failure must fire once DETACH_LATE_FAILURE_GRACE elapses,
+        // without waiting 30s for the stalled H2 response to unwind. Measure from
+        // `started_at + budget` rather than post-`execute_rpc` `Instant::now()` because
+        // `finish_rpc_eviction()` awaits the process-global connection map lock after
+        // detaching; under `start_paused = true` with parallel tests, brief lock
+        // contention can auto-advance paused time past the grace timer before
+        // `execute_rpc` returns.
+        let fired_at = timeout(DETACH_LATE_FAILURE_GRACE + Duration::from_secs(1), late_failure_rx)
+            .await
+            .expect("speculative late_failure must fire promptly after grace")
+            .expect("speculative late_failure timestamp");
+        let delay_after_detach = fired_at.saturating_duration_since(expected_detach_at);
+        assert!(
+            delay_after_detach >= DETACH_LATE_FAILURE_GRACE,
+            "speculative cleanup must wait for the grace window, fired after {delay_after_detach:?}"
+        );
+        assert!(
+            delay_after_detach < DETACH_LATE_FAILURE_GRACE + Duration::from_millis(100),
+            "speculative cleanup must fire promptly after grace, fired after {delay_after_detach:?}"
+        );
+        assert!(
+            fired_at.saturating_duration_since(started_at) < Duration::from_secs(5),
+            "speculative cleanup must not block behind a 30s stalled stream"
+        );
+        assert_eq!(
+            lock_peer_health_for_test(addr).detached_rpcs,
+            1,
+            "stalled stream must continue draining in the background instead of being cancelled"
+        );
+
+        // Letting the stalled stream drain much later must reclaim its slot without
+        // invoking late_failure a second time.
+        tokio::time::advance(Duration::from_secs(25)).await;
+        future_complete_tx
+            .send(())
+            .expect("detached future must still be alive and polling");
+        timeout(Duration::from_secs(1), async {
+            while lock_peer_health_for_test(addr).detached_rpcs != 0 || lock_peer_health_for_test(addr).request_in_flight != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("drained detached RPC must release detached and request slots");
+        assert_eq!(
+            late_failure_runs.load(Ordering::SeqCst),
+            1,
+            "late_failure must not run a second time after speculative cleanup already started"
+        );
+        reset_lock_peer_health_for_test(addr);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_detached_rpc_aborts_speculative_cleanup_when_late_response_arrives() {
+        let addr = "http://detached-rpc-speculative-aborted-on-late-ok";
+        reset_lock_peer_health_for_test(addr);
+        let client = RemoteClient::new(addr.to_string());
+        let (response_tx, response_rx) = tokio::sync::oneshot::channel::<bool>();
+        let (speculative_started_tx, speculative_started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (speculative_dropped_tx, speculative_dropped_rx) = tokio::sync::oneshot::channel::<()>();
+        let (late_tx, late_rx) = tokio::sync::oneshot::channel::<bool>();
+
+        struct NotifyOnDrop(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for NotifyOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let late: LateCompletion<bool> = Some(Box::new(move |granted| {
+            Box::pin(async move {
+                let _ = late_tx.send(granted);
+            })
+        }));
+        let late_failure: LateFailure = Some(Box::new(move |()| {
+            Box::pin(async move {
+                let _drop_guard = NotifyOnDrop(Some(speculative_dropped_tx));
+                let _ = speculative_started_tx.send(());
+                std::future::pending::<()>().await;
+            })
+        }));
+
+        let result = client
+            .execute_rpc(
+                "lock",
+                "bucket/late-ok-object",
+                Duration::from_millis(50),
+                async move { Ok(response_rx.await.expect("detached future stays alive until late response")) },
+                RpcCleanup::new(late, late_failure, None),
+            )
+            .await;
+        assert!(matches!(result, Err(LockError::Timeout { .. })));
+
+        // Wait until speculative cleanup starts after DETACH_LATE_FAILURE_GRACE.
+        timeout(DETACH_LATE_FAILURE_GRACE + Duration::from_secs(1), speculative_started_rx)
+            .await
+            .expect("speculative cleanup starts after grace")
+            .expect("speculative start signal");
+
+        // Now deliver a late Ok response: speculative cleanup must be aborted and
+        // confirmed `late` hook must run with the response.
+        response_tx.send(true).expect("deliver late response");
+        timeout(Duration::from_secs(1), speculative_dropped_rx)
+            .await
+            .expect("unfinished speculative cleanup must be aborted on late Ok response")
+            .expect("speculative drop signal");
+        assert!(
+            timeout(Duration::from_secs(1), late_rx)
+                .await
+                .expect("late completion hook must run on late Ok response")
+                .expect("late hook value")
+        );
+        assert_eq!(lock_peer_health_for_test(addr).detached_rpcs, 0);
+        reset_lock_peer_health_for_test(addr);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_speculative_uncertain_cleanup_settles_promptly_after_detached_rpc_fails() {
+        let addr = "http://speculative-uncertain-settles-after-rpc-failure";
+        reset_lock_peer_health_for_test(addr);
+        let client = RemoteClient::new(addr.to_string());
+        let lock_id = LockId::new_unique(&ObjectKey::new("bucket", "partition-dropped-lock"));
+
+        // Case 1: `AlreadyAbsent` while the RPC is still in flight does not settle;
+        // once `rpc_failed_without_response` becomes true, a transport error resets the
+        // confirmation count and 2 consecutive `AlreadyAbsent` responses settle cleanly.
+        let rpc_failed = Arc::new(AtomicBool::new(false));
+        let rpc_failed_probe = Arc::clone(&rpc_failed);
+        let probe_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probe_calls_inner = Arc::clone(&probe_calls);
+        let started_at = Instant::now();
+        let settled = client
+            .release_late_acquisitions_with_probe(
+                vec![lock_id.clone()],
+                AcquisitionCleanup::Uncertain,
+                Some(rpc_failed),
+                move |ids| {
+                    let rpc_failed_probe = Arc::clone(&rpc_failed_probe);
+                    let probe_calls_inner = Arc::clone(&probe_calls_inner);
+                    async move {
+                        let call = probe_calls_inner.fetch_add(1, Ordering::SeqCst);
+                        match call {
+                            0 => Ok(vec![LockCleanupOutcome::AlreadyAbsent; ids.len()]),
+                            1 => {
+                                rpc_failed_probe.store(true, Ordering::Release);
+                                Ok(vec![LockCleanupOutcome::AlreadyAbsent; ids.len()])
+                            }
+                            2 => Err(LockError::internal("transient transport error")),
+                            _ => Ok(vec![LockCleanupOutcome::AlreadyAbsent; ids.len()]),
+                        }
+                    }
+                },
+            )
+            .await;
+        let elapsed = started_at.elapsed();
+        assert!(settled, "uncertain cleanup must settle once RPC fails and AlreadyAbsent is confirmed");
+        assert_eq!(
+            probe_calls.load(Ordering::SeqCst),
+            5,
+            "expected 2 pre-failure probes + 1 transport error + 2 post-failure AlreadyAbsent confirmations"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "settled speculative cleanup must not wait out the 31s schedule (elapsed={elapsed:?})"
+        );
+
+        // Case 2: end-to-end through `detach_rpc` — speculative cleanup keeps polling while
+        // the detached RPC is still alive, then settles promptly once the detached RPC fails.
+        let rpc_failed = Arc::new(AtomicBool::new(false));
+        let (rpc_fail_tx, rpc_fail_rx) = tokio::sync::oneshot::channel::<()>();
+        let (cleanup_done_tx, mut cleanup_done_rx) = tokio::sync::oneshot::channel::<(bool, usize)>();
+        let speculative_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let speculative_calls_hook = Arc::clone(&speculative_calls);
+        let cleanup_client = client.clone();
+        let cleanup_lock_id = lock_id.clone();
+        let cleanup_rpc_failed = Arc::clone(&rpc_failed);
+        let late_failure: LateFailure = Some(Box::new(move |()| {
+            Box::pin(async move {
+                let calls = Arc::clone(&speculative_calls_hook);
+                let ok = cleanup_client
+                    .release_late_acquisitions_with_probe(
+                        vec![cleanup_lock_id],
+                        AcquisitionCleanup::Uncertain,
+                        Some(cleanup_rpc_failed),
+                        move |ids| {
+                            let calls = Arc::clone(&calls);
+                            async move {
+                                calls.fetch_add(1, Ordering::SeqCst);
+                                Ok(vec![LockCleanupOutcome::AlreadyAbsent; ids.len()])
+                            }
+                        },
+                    )
+                    .await;
+                let _ = cleanup_done_tx.send((ok, speculative_calls_hook.load(Ordering::SeqCst)));
+            })
+        }));
+
+        let result = client
+            .execute_rpc::<(), _>(
+                "lock",
+                "bucket/partition-dropped-lock",
+                Duration::from_millis(50),
+                async move {
+                    let _ = rpc_fail_rx.await;
+                    Err(tonic::Status::unavailable("partition dropped acquire stream"))
+                },
+                RpcCleanup::new(None, late_failure, None).with_rpc_failed_without_response(Arc::clone(&rpc_failed)),
+            )
+            .await;
+        assert!(matches!(result, Err(LockError::Timeout { .. })));
+
+        // Advance past grace + retries incrementally while the detached RPC is still in flight.
+        for _ in 0..20 {
+            if speculative_calls.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            tokio::time::advance(Duration::from_millis(250)).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(!rpc_failed.load(Ordering::Acquire));
+        assert!(
+            speculative_calls.load(Ordering::SeqCst) >= 2,
+            "speculative cleanup should be polling while detached RPC is still in flight"
+        );
+        assert!(
+            cleanup_done_rx.try_recv().is_err(),
+            "AlreadyAbsent must not settle speculative cleanup before the detached RPC fails"
+        );
+
+        // Terminate the detached RPC with a transport error; speculative cleanup must settle promptly.
+        let failed_at = Instant::now();
+        rpc_fail_tx
+            .send(())
+            .expect("detached RPC must still be awaiting transport outcome");
+        let (settled, total_calls) = timeout(Duration::from_secs(5), cleanup_done_rx)
+            .await
+            .expect("speculative cleanup must settle promptly once detached RPC fails")
+            .expect("cleanup result");
+        let settle_elapsed = failed_at.elapsed();
+        assert!(settled);
+        assert!(rpc_failed.load(Ordering::Acquire));
+        assert!(
+            total_calls < LATE_RELEASE_RETRY_DELAYS.len(),
+            "must stop well before exhausting all 35 retries (total_calls={total_calls})"
+        );
+        assert!(
+            settle_elapsed < Duration::from_secs(4),
+            "should settle within ~2 confirmation steps after RPC failure (settle_elapsed={settle_elapsed:?})"
+        );
+
+        // Case 3: peer boot epoch rotation after RPC failure settles immediately on first check.
+        let epoch_addr = "http://speculative-uncertain-boot-epoch-changed:9000";
+        reset_lock_peer_health_for_test(epoch_addr);
+        let epoch_client = RemoteClient::new(epoch_addr.to_string());
+        let epoch_1 = uuid::Uuid::new_v4();
+        let epoch_2 = uuid::Uuid::new_v4();
+        crate::cluster::rpc::client::set_peer_authenticated_boot_epoch_for_addr_for_test(epoch_addr, Some(epoch_1));
+        assert_eq!(
+            crate::cluster::rpc::client::peer_authenticated_boot_epoch_for_addr(epoch_addr),
+            Some(epoch_1)
+        );
+        let rpc_failed_epoch = Arc::new(AtomicBool::new(true));
+        let epoch_probe_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let epoch_probe_calls_inner = Arc::clone(&epoch_probe_calls);
+        let settled_epoch = epoch_client
+            .release_late_acquisitions_with_probe(
+                vec![lock_id],
+                AcquisitionCleanup::Uncertain,
+                Some(rpc_failed_epoch),
+                move |ids| {
+                    let calls = Arc::clone(&epoch_probe_calls_inner);
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        crate::cluster::rpc::client::set_peer_authenticated_boot_epoch_for_addr_for_test(
+                            epoch_addr,
+                            Some(epoch_2),
+                        );
+                        Ok(vec![LockCleanupOutcome::AlreadyAbsent; ids.len()])
+                    }
+                },
+            )
+            .await;
+        crate::cluster::rpc::client::set_peer_authenticated_boot_epoch_for_addr_for_test(epoch_addr, None);
+        assert!(settled_epoch, "peer boot epoch rotation after RPC failure must settle immediately");
+        assert_eq!(epoch_probe_calls.load(Ordering::SeqCst), 1);
+
+        reset_lock_peer_health_for_test(epoch_addr);
+        reset_lock_peer_health_for_test(addr);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_detached_rpc_exhausted_budget_marks_rpc_failed_for_cleanup_settlement() {
+        let addr = "http://detached-budget-exhausted-marks-failed:9000";
+        reset_lock_peer_health_for_test(addr);
+        let limit = RemoteClient::detached_rpc_limit();
+        with_lock_peer_health(addr, |health| {
+            health.detached_rpcs = limit;
+        });
+
+        let client = RemoteClient::new(addr.to_string());
+        let lock_id = LockId::new_unique(&ObjectKey::new("jepsen", "budget-exhausted-lock"));
+        let rpc_failed = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<(bool, usize)>();
+        let probe_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probe_calls_hook = Arc::clone(&probe_calls);
+        let cleanup_client = client.clone();
+        let cleanup_rpc_failed = Arc::clone(&rpc_failed);
+        let late_failure: LateFailure = Some(Box::new(move |()| {
+            Box::pin(async move {
+                let calls = Arc::clone(&probe_calls_hook);
+                let ok = cleanup_client
+                    .release_late_acquisitions_with_probe(
+                        vec![lock_id],
+                        AcquisitionCleanup::Uncertain,
+                        Some(cleanup_rpc_failed),
+                        move |ids| {
+                            let calls = Arc::clone(&calls);
+                            async move {
+                                calls.fetch_add(1, Ordering::SeqCst);
+                                Ok(vec![LockCleanupOutcome::AlreadyAbsent; ids.len()])
+                            }
+                        },
+                    )
+                    .await;
+                let _ = done_tx.send((ok, probe_calls_hook.load(Ordering::SeqCst)));
+            })
+        }));
+
+        let result = client
+            .execute_rpc::<(), _>(
+                "lock",
+                "jepsen/budget-exhausted-lock",
+                Duration::from_millis(50),
+                std::future::pending(),
+                RpcCleanup::new(None, late_failure, None).with_rpc_failed_without_response(Arc::clone(&rpc_failed)),
+            )
+            .await;
+        assert!(matches!(result, Err(LockError::Timeout { .. })));
+        assert!(
+            rpc_failed.load(Ordering::Acquire),
+            "aborting future when detached budget is exhausted must mark rpc_failed_without_response"
+        );
+
+        let (settled, total_calls) = timeout(Duration::from_secs(5), done_rx)
+            .await
+            .expect("cleanup must settle promptly once cancelled future marks rpc_failed")
+            .expect("cleanup outcome");
+        assert!(settled);
+        assert_eq!(total_calls, usize::from(UNCERTAIN_ABSENT_CONFIRMATIONS_AFTER_RPC_FAILURE));
+        reset_lock_peer_health_for_test(addr);
+    }
+
+    #[tokio::test]
+    async fn pre_handler_replay_exhaustion_skips_late_failure_cleanup() {
+        let addr = "http://127.0.0.1:49998";
+        reset_lock_peer_health_for_test(addr);
+        let client = RemoteClient::new(addr.to_string());
+        let rpc_failed = Arc::new(AtomicBool::new(false));
+        let late_failure_spawned = Arc::new(AtomicBool::new(false));
+        let late_flag = Arc::clone(&late_failure_spawned);
+        let late_failure: LateFailure = Some(Box::new(move |()| {
+            Box::pin(async move {
+                late_flag.store(true, Ordering::SeqCst);
+            })
+        }));
+
+        let dispatch = BatchLockRpcDeadline::new(Instant::now() + Duration::from_secs(5), Duration::from_millis(50));
+        let mut status = tonic::Status::resource_exhausted("RPC replay admission exhausted");
+        status
+            .metadata_mut()
+            .insert("x-rustfs-rpc-admission", tonic::metadata::MetadataValue::from_static("replay-cache"));
+
+        let result: Result<Response<()>> = client
+            .execute_rpc_until(
+                "lock_batch",
+                "rsi/replay-exhausted-batch",
+                Duration::from_secs(5),
+                Instant::now() + Duration::from_secs(5),
+                false,
+                async move { Err(status) },
+                RpcCleanup::new(None, late_failure, None)
+                    .with_batch_deadline(dispatch)
+                    .with_rpc_failed_without_response(Arc::clone(&rpc_failed)),
+            )
+            .await;
+
+        let err = result.expect_err("replay admission exhaustion must return error");
+        assert!(RemoteClient::is_pre_handler_replay_admission_error(&err));
+        tokio::task::yield_now().await;
+        assert!(
+            !rpc_failed.load(Ordering::Acquire),
+            "pre-handler replay rejection must not mark rpc_failed_without_response"
+        );
+        assert!(
+            !late_failure_spawned.load(Ordering::SeqCst),
+            "pre-handler replay rejection must not spawn speculative late_failure unlock storm"
+        );
+        reset_lock_peer_health_for_test(addr);
     }
 }

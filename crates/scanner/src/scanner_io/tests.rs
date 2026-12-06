@@ -47,6 +47,7 @@ use uuid::Uuid;
 mod checkpoint_coverage_identity;
 #[cfg(unix)]
 mod checkpoint_owner;
+pub(crate) mod checkpoint_retry;
 mod cold_bucket_service;
 mod collector_lifecycle;
 mod cycle_collector_diagnostics;
@@ -554,6 +555,19 @@ pub(crate) async fn setup_local_scanner_store(pool_count: usize, drives_per_set:
     let temp_dir = tempfile::tempdir().expect("multi-pool scanner test directory should be created");
     let store = open_local_scanner_store(temp_dir.path(), pool_count, drives_per_set, false).await;
     (temp_dir, store)
+}
+
+// The RPC entry point resolves a process-wide store. Serial worker tests share the resolver,
+// but each test owns its store and can drop the entire disk fixture.
+fn select_test_rpc_store(store: &Arc<ECStore>) {
+    static CURRENT: StdMutex<std::sync::Weak<ECStore>> = StdMutex::new(std::sync::Weak::new());
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| {
+        assert!(crate::storage_api::owner::ecstore_set_object_store_resolver(Arc::new(|| {
+            CURRENT.lock().unwrap().upgrade()
+        })));
+    });
+    *CURRENT.lock().unwrap() = Arc::downgrade(store);
 }
 
 #[tokio::test]
@@ -1558,6 +1572,7 @@ async fn scoped_scan_production_entry_preserves_deep_and_full_maintenance_work()
                     scan_mode,
                     scan_scope: requested_scope,
                     persisted_usage_baseline: baseline,
+                    completed_bucket_baseline: Ok(None),
                     observed_usage_candidate: None,
                     requires_full_scan,
                     resolved_scope_observer: Some(observer),
@@ -1652,6 +1667,7 @@ async fn scoped_scan_same_cycle_maintenance_rewalks_after_root_delivery_failure(
                     scan_mode: HealScanMode::Normal,
                     scan_scope: ScannerBucketScanScope::default(),
                     persisted_usage_baseline: None,
+                    completed_bucket_baseline: Ok(None),
                     observed_usage_candidate: None,
                     requires_full_scan: false,
                     resolved_scope_observer: None,
@@ -1709,6 +1725,7 @@ async fn scoped_scan_same_cycle_maintenance_rewalks_after_root_delivery_failure(
                     scan_mode,
                     scan_scope: ScannerBucketScanScope::default(),
                     persisted_usage_baseline: None,
+                    completed_bucket_baseline: Ok(None),
                     observed_usage_candidate: None,
                     requires_full_scan,
                     resolved_scope_observer: None,
@@ -2008,6 +2025,7 @@ async fn scanner_item_object_lock_uses_cached_config() {
             .expect("temp dir metadata should be readable")
             .file_type(),
         lifecycle: None,
+        hourly_lifecycle: None,
         object_lock: Some(cached.clone()),
         replication: None,
         heal_scope: None,
@@ -5338,6 +5356,7 @@ async fn get_size_treats_missing_metadata_as_skip_file() {
         object_name: STORAGE_FORMAT_FILE.to_string(),
         file_type,
         lifecycle: None,
+        hourly_lifecycle: None,
         object_lock: None,
         replication: None,
         heal_scope: None,
@@ -5419,6 +5438,7 @@ async fn get_size_marks_corrupt_metadata_for_heal() {
         object_name: STORAGE_FORMAT_FILE.to_string(),
         file_type,
         lifecycle: None,
+        hourly_lifecycle: None,
         object_lock: None,
         replication: None,
         heal_scope: None,
@@ -5514,6 +5534,7 @@ async fn get_size_counts_delete_markers_separately_from_versions() {
         object_name: STORAGE_FORMAT_FILE.to_string(),
         file_type,
         lifecycle: None,
+        hourly_lifecycle: None,
         object_lock: None,
         replication: None,
         heal_scope: None,
@@ -5876,6 +5897,7 @@ async fn replication_maintenance_refreshes_compacted_stats_across_cycles_and_ret
                 scan_mode: HealScanMode::Normal,
                 scan_scope: ScannerBucketScanScope::default(),
                 persisted_usage_baseline: None,
+                completed_bucket_baseline: Ok(None),
                 observed_usage_candidate: None,
                 requires_full_scan: true,
                 service_cohort: None,
@@ -5986,6 +6008,7 @@ async fn replication_maintenance_refreshes_compacted_stats_across_cycles_and_ret
                 scan_mode: HealScanMode::Normal,
                 scan_scope: ScannerBucketScanScope::default(),
                 persisted_usage_baseline: None,
+                completed_bucket_baseline: Ok(None),
                 observed_usage_candidate: None,
                 requires_full_scan: true,
                 service_cohort: None,
@@ -6048,7 +6071,7 @@ pub(super) fn coordinator_bucket_scan_fails(bucket: &str) -> bool {
         .contains(bucket)
 }
 
-struct FailingCoordinatorBucket(String);
+pub(crate) struct FailingCoordinatorBucket(String);
 
 impl Drop for FailingCoordinatorBucket {
     fn drop(&mut self) {
@@ -6059,7 +6082,7 @@ impl Drop for FailingCoordinatorBucket {
     }
 }
 
-fn fail_coordinator_bucket_scan(bucket: &str) -> FailingCoordinatorBucket {
+pub(crate) fn fail_coordinator_bucket_scan(bucket: &str) -> FailingCoordinatorBucket {
     FAILING_COORDINATOR_BUCKETS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -6154,11 +6177,11 @@ fn namespace_scanner_walkers_multiply_local_disks_and_share_their_admission() {
     }
 }
 
-async fn run_full_cycle(store: &Arc<ECStore>, cycle: u64) -> ScannerCycleStatus {
+pub(crate) async fn run_full_cycle(store: &Arc<ECStore>, cycle: u64) -> (ScannerCycleResult, Option<DataUsageInfo>) {
     let ctx = CancellationToken::new();
     let budget = ScannerCycleBudget::new(&ctx, ScannerCycleBudgetConfig::default());
-    let (updates, _receiver) = mpsc::channel(8);
-    tokio::time::timeout(
+    let (updates, mut receiver) = mpsc::channel(8);
+    let result = tokio::time::timeout(
         Duration::from_secs(60),
         nsscanner_with_storage_status_scoped(
             store.as_ref(),
@@ -6172,6 +6195,7 @@ async fn run_full_cycle(store: &Arc<ECStore>, cycle: u64) -> ScannerCycleStatus 
                 scan_mode: HealScanMode::Normal,
                 scan_scope: ScannerBucketScanScope::default(),
                 persisted_usage_baseline: None,
+                completed_bucket_baseline: Ok(None),
                 observed_usage_candidate: None,
                 requires_full_scan: true,
                 resolved_scope_observer: None,
@@ -6184,8 +6208,12 @@ async fn run_full_cycle(store: &Arc<ECStore>, cycle: u64) -> ScannerCycleStatus 
     )
     .await
     .expect("cycle should finish within the test deadline")
-    .expect("cycle should succeed")
-    .status
+    .expect("cycle should succeed");
+    let mut snapshot = None;
+    while let Ok(update) = receiver.try_recv() {
+        snapshot = Some(update);
+    }
+    (result, snapshot)
 }
 
 #[tokio::test]
@@ -6213,7 +6241,7 @@ async fn walkers_per_disk_lets_one_disk_walk_two_buckets_concurrently() {
         let probe = install_coordinator_bucket_scan_probe(hold);
         let status = temp_env::async_with_vars([(ENV_SCANNER_WALKERS_PER_DISK, Some(factor))], async {
             crate::runtime_config::refresh_scanner_runtime_config_for_tests();
-            run_full_cycle(&store, cycle).await
+            run_full_cycle(&store, cycle).await.0.status
         })
         .await;
         crate::runtime_config::refresh_scanner_runtime_config_for_tests();

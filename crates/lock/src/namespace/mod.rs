@@ -19,7 +19,7 @@ use crate::{
     error::Result,
     fast_lock::FastLockGuard,
     local_lock::LocalLock,
-    types::{LockId, LockRequest},
+    types::{LockAcquireStats, LockId, LockRequest},
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -46,10 +46,34 @@ pub struct NamespaceLockWrapper {
     owner: String,
 }
 
+/// Identifies the acquisition backend without granting access to other resources.
+#[derive(Clone, Debug)]
+pub struct WriteLockBackend(NamespaceLock);
+
+impl WriteLockBackend {
+    pub fn matches(&self, lock: &NamespaceLockWrapper) -> bool {
+        self.0.shares_write_backend(&lock.lock)
+    }
+}
+
 impl NamespaceLockWrapper {
+    pub fn write_backend(&self) -> WriteLockBackend {
+        WriteLockBackend(self.lock.clone())
+    }
+
     /// Create a new wrapper with the lock, resource, and owner
     pub fn new(lock: NamespaceLock, resource: ObjectKey, owner: String) -> Self {
         Self { lock, resource, owner }
+    }
+
+    /// Order distributed object PUTs at a common voter before competing for the remaining votes.
+    /// The table publication fence has its own FIFO on every voter.
+    pub fn order_object_writes(&mut self) {
+        if let NamespaceLock::Distributed(lock) = &mut self.lock
+            && !crate::fast_lock::is_publication_fence(&self.resource)
+        {
+            lock.order_object_writes();
+        }
     }
 
     /// Get lock owner identifier used for acquisition.
@@ -67,10 +91,56 @@ impl NamespaceLockWrapper {
         self.lock.namespace()
     }
 
+    /// Whether this namespace lock dispatches across distributed voters (>1 voter).
+    pub fn is_multi_voter_distributed(&self) -> bool {
+        self.lock.is_multi_voter_distributed()
+    }
+
     /// Acquire write lock (exclusive lock) with timeout
     /// Returns the guard if acquisition succeeds, or an error if it fails
     pub async fn get_write_lock(&self, timeout: Duration) -> std::result::Result<NamespaceLockGuard, crate::error::LockError> {
         self.lock.get_write_lock(self.resource.clone(), &self.owner, timeout).await
+    }
+
+    /// Extend a publication's existing same-key grants to this write domain.
+    ///
+    /// Acquire the initial distributed guard with this method and an empty slice
+    /// so that individual grants can be reused. A local guard already covering
+    /// this key, or an overlapping untracked distributed guard, returns an error
+    /// immediately. The caller retains ownership of every guard in `held`.
+    pub async fn get_write_lock_extending(
+        &self,
+        timeout: Duration,
+        held: &[Arc<NamespaceLockGuard>],
+    ) -> crate::error::Result<NamespaceLockGuard> {
+        match &self.lock {
+            NamespaceLock::Distributed(lock) => lock
+                .extend_write_lock(self.resource.clone(), &self.owner, timeout, held)
+                .await
+                .map(NamespaceLockGuard::Standard),
+            NamespaceLock::Local(lock) => {
+                for owner in held {
+                    if let NamespaceLockGuard::Fast(guard) = owner.as_ref()
+                        && guard.key() == &self.resource
+                        && lock.holds_guard(guard)
+                    {
+                        return Err(crate::LockError::already_locked(self.resource.to_string(), guard.owner().as_ref()));
+                    }
+                }
+                self.get_write_lock(timeout).await
+            }
+        }
+    }
+
+    /// Acquire write lock, hinting whether local per-object queueing already observed contention.
+    pub async fn get_write_lock_with_contended_hint(
+        &self,
+        timeout: Duration,
+        contended_hint: bool,
+    ) -> std::result::Result<NamespaceLockGuard, crate::error::LockError> {
+        self.lock
+            .get_write_lock_with_contended_hint(self.resource.clone(), &self.owner, timeout, contended_hint)
+            .await
     }
 
     /// Acquire write lock with expected contention logs suppressed
@@ -119,6 +189,14 @@ impl NamespaceLockGuard {
         match self {
             Self::Standard(guard) => Some(guard.lock_id()),
             Self::Fast(_) => None,
+        }
+    }
+
+    /// Quantitative telemetry captured during lock acquisition.
+    pub fn acquire_stats(&self) -> LockAcquireStats {
+        match self {
+            Self::Standard(guard) => guard.acquire_stats(),
+            Self::Fast(guard) => guard.acquire_stats(),
         }
     }
 
@@ -196,7 +274,7 @@ impl NamespaceLockGuard {
 
 /// Namespace lock for managing locks by resource namespaces
 /// Supports DistributedLock and LocalLock
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum NamespaceLock {
     /// Distributed lock (distributed use case)
     Distributed(DistributedLock),
@@ -205,6 +283,15 @@ pub enum NamespaceLock {
 }
 
 impl NamespaceLock {
+    /// Whether both handles acquire the same exclusive lock for a given resource.
+    fn shares_write_backend(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Local(left), Self::Local(right)) => left.shares_write_backend(right),
+            (Self::Distributed(left), Self::Distributed(right)) => left.shares_write_backend(right),
+            _ => false,
+        }
+    }
+
     /// Create new namespace lock with single client (local use case)
     /// Uses DistributedLock with quorum=1 for single client
     pub fn new(namespace: String, client: Arc<dyn LockClient>) -> Self {
@@ -251,11 +338,27 @@ impl NamespaceLock {
         Self::Distributed(DistributedLock::new_shared(namespace, clients.into(), quorum))
     }
 
+    /// Enable or disable canonical-coordinator serialization for distributed exclusive locks.
+    pub fn with_canonical_coordinator(self, enabled: bool) -> Self {
+        match self {
+            Self::Distributed(lock) => Self::Distributed(lock.with_canonical_coordinator(enabled)),
+            Self::Local(lock) => Self::Local(lock),
+        }
+    }
+
     /// Get namespace identifier
     pub fn namespace(&self) -> &str {
         match self {
             Self::Distributed(lock) => lock.namespace(),
             Self::Local(lock) => lock.namespace(),
+        }
+    }
+
+    /// Whether this namespace lock dispatches across multiple distributed voters.
+    pub fn is_multi_voter_distributed(&self) -> bool {
+        match self {
+            Self::Distributed(lock) => lock.clients().len() > 1,
+            Self::Local(_) => false,
         }
     }
 
@@ -348,16 +451,35 @@ impl NamespaceLock {
         owner: &str,
         timeout: Duration,
     ) -> std::result::Result<NamespaceLockGuard, crate::error::LockError> {
+        self.get_write_lock_with_contended_hint(resource, owner, timeout, false).await
+    }
+
+    /// Acquire write lock with an optional initiator-side hot-key contention hint.
+    /// Cold objects (`contended_hint = false`) use 1-RTT parallel fanout; objects
+    /// that already queued behind a same-node writer (`contended_hint = true`)
+    /// serialize directly on the canonical anchor voter to prevent cross-node split votes.
+    pub async fn get_write_lock_with_contended_hint(
+        &self,
+        resource: ObjectKey,
+        owner: &str,
+        timeout: Duration,
+        contended_hint: bool,
+    ) -> std::result::Result<NamespaceLockGuard, crate::error::LockError> {
         let ttl = crate::fast_lock::DEFAULT_LOCK_TIMEOUT;
         let timeout_resource = resource.clone();
-        match self.lock_guard(resource, owner, timeout, ttl).await {
+        let acquired = match self {
+            Self::Distributed(lock) => lock
+                .lock_guard_with_contended_hint(resource, owner, timeout, ttl, contended_hint)
+                .await
+                .map(|opt| opt.map(NamespaceLockGuard::Standard)),
+            Self::Local(lock) => lock
+                .lock_guard(resource, owner, timeout, ttl)
+                .await
+                .map(|opt| opt.map(NamespaceLockGuard::Fast)),
+        };
+        match acquired {
             Ok(Some(guard)) => Ok(guard),
-            Ok(None) => {
-                // None can mean timeout or other failure - check if it's a quorum error
-                // For distributed locks, quorum errors are already converted to LockError::QuorumNotReached
-                // So if we get None here, it's likely a timeout
-                Err(crate::error::LockError::timeout(timeout_resource.to_string(), timeout))
-            }
+            Ok(None) => Err(crate::error::LockError::timeout(timeout_resource.to_string(), timeout)),
             Err(e) => Err(e),
         }
     }

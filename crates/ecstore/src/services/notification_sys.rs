@@ -61,6 +61,7 @@ const TIER_CONFIG_RELOAD_RETRY_BASE: Duration = Duration::from_millis(100);
 const TIER_CONFIG_RELOAD_RETRY_CAP: Duration = Duration::from_secs(5);
 const REMOTE_VERSION_STATE_PROBE_INTERVAL: Duration = Duration::from_secs(10);
 const REMOTE_VERSION_STATE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const CROSS_POOL_FENCE_ON_DEMAND_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const REMOTE_VERSION_STATE_PROOF_TTL: Duration = Duration::from_secs(30);
 const MRF_LIFECYCLE_WRITER_FORMAT_VERSION: u8 = 2;
 /// Fallback poll cadence while startup has not yet published the notification
@@ -397,6 +398,11 @@ fn cross_pool_fence_fleet_proof_slot() -> &'static std::sync::RwLock<FleetCapabi
     CROSS_POOL_FENCE_FLEET_PROOF.get_or_init(|| std::sync::RwLock::new(FleetCapabilityProofState::default()))
 }
 
+fn cross_pool_fence_on_demand_probe_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 fn remote_version_state_fleet_proof_slot() -> &'static std::sync::RwLock<FleetCapabilityProofState> {
     REMOTE_VERSION_STATE_FLEET_PROOF.get_or_init(|| std::sync::RwLock::new(FleetCapabilityProofState::default()))
 }
@@ -467,6 +473,62 @@ fn mark_fleet_capability_topology_conflict(slot: &std::sync::RwLock<FleetCapabil
     revoke_fleet_capability_proof_state(&mut state);
 }
 
+fn publish_fleet_capability_proof_ok_state(
+    state: &mut FleetCapabilityProofState,
+    topology_fingerprint: &str,
+    peer_epochs: BTreeMap<String, Uuid>,
+    observed_at: Instant,
+) -> Option<Error> {
+    if let Some(current) = state
+        .proof
+        .as_mut()
+        .filter(|proof| proof.topology_fingerprint == topology_fingerprint && proof.peer_epochs.as_ref() == &peer_epochs)
+    {
+        current.expires_at = observed_at + REMOTE_VERSION_STATE_PROOF_TTL;
+        state.published.notify_waiters();
+        return None;
+    }
+
+    if let Some(previous) = state.proof.take() {
+        previous.generation.revoke();
+        if !previous.generation.is_drained() {
+            state.draining_generation = Some(previous.generation);
+        }
+    }
+    if state
+        .draining_generation
+        .as_ref()
+        .is_some_and(|generation| generation.is_drained())
+    {
+        state.draining_generation = None;
+    }
+    if state.draining_generation.is_some() {
+        return Some(Error::other(
+            "fleet capability proof successor waits for the previous generation to drain",
+        ));
+    }
+    state.proof = Some(FleetCapabilityProof::new(
+        topology_fingerprint.to_string(),
+        Arc::new(peer_epochs),
+        observed_at + REMOTE_VERSION_STATE_PROOF_TTL,
+    ));
+    state.published.notify_waiters();
+    None
+}
+
+fn publish_fleet_capability_probe_result_if_unconflicted(
+    slot: &std::sync::RwLock<FleetCapabilityProofState>,
+    topology_fingerprint: &str,
+    peer_epochs: BTreeMap<String, Uuid>,
+    observed_at: Instant,
+) -> Option<Error> {
+    let mut state = slot.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if state.topology_conflict {
+        return Some(Error::other("fleet capability proof topology conflict is active"));
+    }
+    publish_fleet_capability_proof_ok_state(&mut state, topology_fingerprint, peer_epochs, observed_at)
+}
+
 fn publish_fleet_capability_probe_result(
     slot: &std::sync::RwLock<FleetCapabilityProofState>,
     topology_fingerprint: &str,
@@ -476,41 +538,7 @@ fn publish_fleet_capability_probe_result(
     match result {
         Ok(peer_epochs) => {
             let mut state = slot.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(current) = state
-                .proof
-                .as_mut()
-                .filter(|proof| proof.topology_fingerprint == topology_fingerprint && proof.peer_epochs.as_ref() == &peer_epochs)
-            {
-                current.expires_at = observed_at + REMOTE_VERSION_STATE_PROOF_TTL;
-                state.published.notify_waiters();
-                return None;
-            }
-
-            if let Some(previous) = state.proof.take() {
-                previous.generation.revoke();
-                if !previous.generation.is_drained() {
-                    state.draining_generation = Some(previous.generation);
-                }
-            }
-            if state
-                .draining_generation
-                .as_ref()
-                .is_some_and(|generation| generation.is_drained())
-            {
-                state.draining_generation = None;
-            }
-            if state.draining_generation.is_some() {
-                return Some(Error::other(
-                    "fleet capability proof successor waits for the previous generation to drain",
-                ));
-            }
-            state.proof = Some(FleetCapabilityProof::new(
-                topology_fingerprint.to_string(),
-                Arc::new(peer_epochs),
-                observed_at + REMOTE_VERSION_STATE_PROOF_TTL,
-            ));
-            state.published.notify_waiters();
-            None
+            publish_fleet_capability_proof_ok_state(&mut state, topology_fingerprint, peer_epochs, observed_at)
         }
         Err(err) => {
             revoke_fleet_capability_proof(slot);
@@ -589,6 +617,199 @@ pub fn acquire_cross_pool_fence_fleet_proof() -> Option<CrossPoolFenceFleetProof
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     acquire_fleet_capability_proof_from(&state, expected_topology.as_str(), Instant::now()).map(CrossPoolFenceFleetProofToken)
+}
+
+/// Acquire a valid cross-pool fence fleet capability proof, falling back to a
+/// bounded single-flight on-demand fleet probe when the proof cache is cold.
+///
+/// Always fails closed (`None`) when no topology is bound, when a topology
+/// conflict has been recorded, when the notification system is unavailable, or
+/// when peers do not confirm capability within the bounded probe window.
+pub async fn acquire_or_probe_cross_pool_fence_fleet_proof() -> Option<CrossPoolFenceFleetProofToken> {
+    if let Some(token) = acquire_cross_pool_fence_fleet_proof() {
+        return Some(token);
+    }
+    if cross_pool_fence_fleet_proof_slot()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .topology_conflict
+    {
+        return None;
+    }
+    let _ = get_global_notification_sys()?;
+    trigger_fleet_capability_probe_refresh();
+    acquire_or_probe_cross_pool_fence_fleet_proof_with(
+        cross_pool_fence_fleet_proof_slot(),
+        cross_pool_fence_on_demand_probe_lock(),
+        CROSS_POOL_FENCE_ON_DEMAND_PROBE_TIMEOUT,
+        current_probe_topology,
+        |topology| async move {
+            let notification_sys =
+                get_global_notification_sys().ok_or_else(|| Error::other("cross-pool fence capability probe is unavailable"))?;
+            notification_sys.probe_cross_pool_fence_fleet(topology.as_str()).await
+        },
+    )
+    .await
+}
+
+async fn acquire_or_probe_cross_pool_fence_fleet_proof_with<TopologyFn, ProbeFn, ProbeFut>(
+    slot: &std::sync::RwLock<FleetCapabilityProofState>,
+    singleflight: &tokio::sync::Mutex<()>,
+    probe_timeout: Duration,
+    mut current_topology: TopologyFn,
+    mut probe: ProbeFn,
+) -> Option<CrossPoolFenceFleetProofToken>
+where
+    TopologyFn: FnMut() -> Option<Arc<String>>,
+    ProbeFn: FnMut(String) -> ProbeFut,
+    ProbeFut: Future<Output = Result<(BTreeMap<String, Uuid>, u32)>>,
+{
+    let expected_topology = current_topology()?;
+    let published = {
+        let state = slot.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(token) = acquire_fleet_capability_proof_from(&state, expected_topology.as_str(), Instant::now()) {
+            return Some(CrossPoolFenceFleetProofToken(token));
+        }
+        if state.topology_conflict {
+            return None;
+        }
+        Arc::clone(&state.published)
+    };
+
+    let deadline = tokio::time::Instant::now() + probe_timeout;
+
+    let _guard = {
+        let publication = published.notified();
+        tokio::pin!(publication);
+        publication.as_mut().enable();
+
+        {
+            let state = slot.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(token) = acquire_fleet_capability_proof_from(&state, expected_topology.as_str(), Instant::now()) {
+                return Some(CrossPoolFenceFleetProofToken(token));
+            }
+            if state.topology_conflict {
+                return None;
+            }
+        }
+
+        let lock_fut = singleflight.lock();
+        tokio::pin!(lock_fut);
+
+        tokio::select! {
+            biased;
+            guard = &mut lock_fut => guard,
+            _ = &mut publication => {
+                let latest_topology = current_topology()?;
+                {
+                    let state = slot.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(token) = acquire_fleet_capability_proof_from(&state, latest_topology.as_str(), Instant::now()) {
+                        return Some(CrossPoolFenceFleetProofToken(token));
+                    }
+                    if state.topology_conflict {
+                        return None;
+                    }
+                }
+                match tokio::time::timeout_at(deadline, lock_fut).await {
+                    Ok(guard) => guard,
+                    Err(_) => {
+                        let latest_topology = current_topology()?;
+                        let state = slot.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        return acquire_fleet_capability_proof_from(&state, latest_topology.as_str(), Instant::now())
+                            .map(CrossPoolFenceFleetProofToken);
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                let latest_topology = current_topology()?;
+                let state = slot.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+                return acquire_fleet_capability_proof_from(&state, latest_topology.as_str(), Instant::now())
+                    .map(CrossPoolFenceFleetProofToken);
+            }
+        }
+    };
+
+    let active_topology = current_topology()?;
+    {
+        let state = slot.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(token) = acquire_fleet_capability_proof_from(&state, active_topology.as_str(), Instant::now()) {
+            return Some(CrossPoolFenceFleetProofToken(token));
+        }
+        if state.topology_conflict {
+            return None;
+        }
+    }
+
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return None;
+    }
+
+    let probe_result = match timeout(remaining, probe(active_topology.as_ref().clone())).await {
+        Ok(result) => result,
+        Err(_) => {
+            debug!(
+                event = EVENT_NOTIFICATION_CAPABILITY_PROBE,
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_NOTIFICATION,
+                capability = "cross_pool_fence",
+                state = "on_demand_probe_timeout",
+                "notification capability probe"
+            );
+            let latest_topology = current_topology()?;
+            let state = slot.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            return acquire_fleet_capability_proof_from(&state, latest_topology.as_str(), Instant::now())
+                .map(CrossPoolFenceFleetProofToken);
+        }
+    };
+
+    match probe_result {
+        Ok((peer_epochs, minimum_version)) if minimum_version >= CROSS_POOL_FENCE_SUPPORTED_VERSION => {
+            if current_topology().as_deref().map(String::as_str) != Some(active_topology.as_str()) {
+                return None;
+            }
+            if let Some(err) =
+                publish_fleet_capability_probe_result_if_unconflicted(slot, active_topology.as_str(), peer_epochs, Instant::now())
+            {
+                debug!(
+                    event = EVENT_NOTIFICATION_CAPABILITY_PROBE,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_NOTIFICATION,
+                    capability = "cross_pool_fence",
+                    state = "on_demand_publish_rejected",
+                    error = %err,
+                    "notification capability probe"
+                );
+            }
+        }
+        Ok((_, minimum_version)) => {
+            debug!(
+                event = EVENT_NOTIFICATION_CAPABILITY_PROBE,
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_NOTIFICATION,
+                capability = "cross_pool_fence",
+                state = "on_demand_probe_unsupported_version",
+                minimum_version,
+                required_version = CROSS_POOL_FENCE_SUPPORTED_VERSION,
+                "notification capability probe"
+            );
+        }
+        Err(err) => {
+            debug!(
+                event = EVENT_NOTIFICATION_CAPABILITY_PROBE,
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_NOTIFICATION,
+                capability = "cross_pool_fence",
+                state = "on_demand_probe_failed",
+                error = %err,
+                "notification capability probe"
+            );
+        }
+    }
+
+    let latest_topology = current_topology()?;
+    let state = slot.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+    acquire_fleet_capability_proof_from(&state, latest_topology.as_str(), Instant::now()).map(CrossPoolFenceFleetProofToken)
 }
 
 async fn wait_for_fleet_capability_proof(
@@ -4926,6 +5147,194 @@ mod tests {
         assert!(!task.await.expect("proof wait must observe cancellation"));
         assert_eq!(checks.load(Ordering::SeqCst), 1);
         assert_eq!(tokio::time::Instant::now(), cancelled_at);
+    }
+
+    #[tokio::test]
+    async fn acquire_or_probe_cross_pool_fence_fleet_proof_warms_cold_cache_on_demand() {
+        let slot = Arc::new(std::sync::RwLock::new(FleetCapabilityProofState::default()));
+        let singleflight = Arc::new(tokio::sync::Mutex::new(()));
+        let topology = Arc::new("topology-a".to_string());
+        let expected_peers = BTreeMap::from([
+            ("peer-a:9000".to_string(), Uuid::new_v4()),
+            ("peer-b:9000".to_string(), Uuid::new_v4()),
+        ]);
+
+        assert!(
+            acquire_fleet_capability_proof_from(&slot.read().expect("slot readable"), "topology-a", Instant::now()).is_none(),
+            "slot must start cold before on-demand probe"
+        );
+
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let token = acquire_or_probe_cross_pool_fence_fleet_proof_with(
+            &slot,
+            &singleflight,
+            Duration::from_secs(2),
+            || Some(Arc::clone(&topology)),
+            {
+                let probe_calls = Arc::clone(&probe_calls);
+                let expected_peers = expected_peers.clone();
+                move |probed_topology| {
+                    let probe_calls = Arc::clone(&probe_calls);
+                    let expected_peers = expected_peers.clone();
+                    async move {
+                        assert_eq!(probed_topology, "topology-a");
+                        probe_calls.fetch_add(1, Ordering::SeqCst);
+                        Ok((expected_peers, LOCAL_CROSS_POOL_FENCE_POLICY_SUPPORTED_VERSION))
+                    }
+                }
+            },
+        )
+        .await
+        .expect("cold slot must warm immediately on demand with healthy peers");
+        assert_eq!(token.0.topology_fingerprint, "topology-a");
+        assert_eq!(token.0.peer_epochs.as_ref(), &expected_peers);
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+
+        let cached_token = acquire_or_probe_cross_pool_fence_fleet_proof_with(
+            &slot,
+            &singleflight,
+            Duration::from_secs(2),
+            || Some(Arc::clone(&topology)),
+            {
+                let probe_calls = Arc::clone(&probe_calls);
+                move |_| {
+                    let probe_calls = Arc::clone(&probe_calls);
+                    async move {
+                        probe_calls.fetch_add(1, Ordering::SeqCst);
+                        Err(Error::other("fast path must not re-probe a warm slot"))
+                    }
+                }
+            },
+        )
+        .await
+        .expect("warm slot must return cached proof on fast path");
+        assert!(cached_token == token);
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+
+        // Concurrent cold-start callers must single-flight onto one fleet probe.
+        let sf_slot = Arc::new(std::sync::RwLock::new(FleetCapabilityProofState::default()));
+        let sf_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let sf_calls = Arc::new(AtomicUsize::new(0));
+        let probe_entered = Arc::new(Notify::new());
+        let release_probe = Arc::new(Notify::new());
+        let caller_a = tokio::spawn({
+            let sf_slot = Arc::clone(&sf_slot);
+            let sf_lock = Arc::clone(&sf_lock);
+            let topology = Arc::clone(&topology);
+            let sf_calls = Arc::clone(&sf_calls);
+            let probe_entered = Arc::clone(&probe_entered);
+            let release_probe = Arc::clone(&release_probe);
+            let expected_peers = expected_peers.clone();
+            async move {
+                acquire_or_probe_cross_pool_fence_fleet_proof_with(
+                    &sf_slot,
+                    &sf_lock,
+                    Duration::from_secs(2),
+                    || Some(Arc::clone(&topology)),
+                    move |_| {
+                        let sf_calls = Arc::clone(&sf_calls);
+                        let probe_entered = Arc::clone(&probe_entered);
+                        let release_probe = Arc::clone(&release_probe);
+                        let expected_peers = expected_peers.clone();
+                        async move {
+                            sf_calls.fetch_add(1, Ordering::SeqCst);
+                            probe_entered.notify_one();
+                            release_probe.notified().await;
+                            Ok((expected_peers, LOCAL_CROSS_POOL_FENCE_POLICY_SUPPORTED_VERSION))
+                        }
+                    },
+                )
+                .await
+            }
+        });
+        probe_entered.notified().await;
+        let caller_b = tokio::spawn({
+            let sf_slot = Arc::clone(&sf_slot);
+            let sf_lock = Arc::clone(&sf_lock);
+            let topology = Arc::clone(&topology);
+            let sf_calls = Arc::clone(&sf_calls);
+            let expected_peers = expected_peers.clone();
+            async move {
+                acquire_or_probe_cross_pool_fence_fleet_proof_with(
+                    &sf_slot,
+                    &sf_lock,
+                    Duration::from_secs(2),
+                    || Some(Arc::clone(&topology)),
+                    move |_| {
+                        let sf_calls = Arc::clone(&sf_calls);
+                        let expected_peers = expected_peers.clone();
+                        async move {
+                            sf_calls.fetch_add(1, Ordering::SeqCst);
+                            Ok((expected_peers, LOCAL_CROSS_POOL_FENCE_POLICY_SUPPORTED_VERSION))
+                        }
+                    },
+                )
+                .await
+            }
+        });
+        tokio::task::yield_now().await;
+        release_probe.notify_one();
+        let token_a = caller_a.await.expect("caller_a join").expect("caller_a receives proof");
+        let token_b = caller_b.await.expect("caller_b join").expect("caller_b receives proof");
+        assert!(token_a == token_b);
+        assert_eq!(sf_calls.load(Ordering::SeqCst), 1, "concurrent cold callers must share one probe");
+
+        // Fail-closed check: a recorded topology_conflict must return None immediately without probing.
+        mark_fleet_capability_topology_conflict(&slot);
+        let conflict_probe_calls = Arc::new(AtomicUsize::new(0));
+        let conflicted = acquire_or_probe_cross_pool_fence_fleet_proof_with(
+            &slot,
+            &singleflight,
+            Duration::from_secs(2),
+            || Some(Arc::clone(&topology)),
+            {
+                let conflict_probe_calls = Arc::clone(&conflict_probe_calls);
+                let expected_peers = expected_peers.clone();
+                move |_| {
+                    let conflict_probe_calls = Arc::clone(&conflict_probe_calls);
+                    let expected_peers = expected_peers.clone();
+                    async move {
+                        conflict_probe_calls.fetch_add(1, Ordering::SeqCst);
+                        Ok((expected_peers, LOCAL_CROSS_POOL_FENCE_POLICY_SUPPORTED_VERSION))
+                    }
+                }
+            },
+        )
+        .await;
+        assert!(conflicted.is_none(), "topology_conflict must fail closed");
+        assert_eq!(
+            conflict_probe_calls.load(Ordering::SeqCst),
+            0,
+            "topology_conflict must not issue an on-demand probe"
+        );
+
+        // A topology_conflict recorded while a probe is in flight must also fail closed without publishing.
+        let inflight_slot = Arc::new(std::sync::RwLock::new(FleetCapabilityProofState::default()));
+        let inflight_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let inflight_result = acquire_or_probe_cross_pool_fence_fleet_proof_with(
+            &inflight_slot,
+            &inflight_lock,
+            Duration::from_secs(2),
+            || Some(Arc::clone(&topology)),
+            {
+                let inflight_slot = Arc::clone(&inflight_slot);
+                let expected_peers = expected_peers.clone();
+                move |_| {
+                    let inflight_slot = Arc::clone(&inflight_slot);
+                    let expected_peers = expected_peers.clone();
+                    async move {
+                        mark_fleet_capability_topology_conflict(&inflight_slot);
+                        Ok((expected_peers, LOCAL_CROSS_POOL_FENCE_POLICY_SUPPORTED_VERSION))
+                    }
+                }
+            },
+        )
+        .await;
+        assert!(inflight_result.is_none(), "in-flight topology_conflict must fail closed");
+        assert!(
+            inflight_slot.read().expect("slot readable").proof.is_none(),
+            "in-flight topology_conflict must prevent proof publication"
+        );
     }
 
     #[test]

@@ -19,7 +19,6 @@ use thiserror::Error;
 use super::heal::{DiskError, EcstoreError, storage_api::owner::EcstorePoolMetadataFailure};
 
 const HEAL_DANGLING_DELETE_GRACE_MESSAGE: &str = "dangling object deletion deferred by heal grace window";
-pub(crate) const MRF_MISSING_PROOF_PREFIX: &str = "Missing exact storage proof for durable MRF repair ";
 
 /// Custom error type for heal operations
 /// This enum defines various error variants that can occur during
@@ -56,6 +55,10 @@ pub enum Error {
 
     #[error("Heal task execution failed: {message}")]
     TaskExecutionFailed { message: String },
+
+    /// The storage result could not authorize discharge of a durable partial write.
+    #[error("Missing exact storage proof for durable MRF repair {target}: {reason}")]
+    MrfStorageProofUnavailable { target: String, reason: &'static str },
 
     /// Only the qualified MRF Deep check may produce this terminal result.
     #[error("Independent verification unavailable for legacy object {target}; durable MRF responsibility retained")]
@@ -239,11 +242,10 @@ pub(crate) fn classify_heal_error(error: &Error) -> HealErrorClass {
         | Error::ReplacementNamespaceChanged
         | Error::TransientSkip { .. }
         | Error::BucketDiscoveryIncomplete => HealErrorClass::Transient,
-        Error::LegacyMrfUnverified { .. } => HealErrorClass::Permanent,
+        Error::LegacyMrfUnverified { .. } | Error::MrfStorageProofUnavailable { .. } => HealErrorClass::Permanent,
         Error::Storage(error) => classify_storage_error(error),
         Error::Disk(error) => classify_disk_error(error),
         Error::Io(error) => classify_io_error(error),
-        Error::TaskExecutionFailed { message } if message.starts_with(MRF_MISSING_PROOF_PREFIX) => HealErrorClass::Permanent,
         Error::TaskExecutionFailed { message } | Error::Other(message) => {
             classify_error_display(message).unwrap_or(HealErrorClass::Permanent)
         }
@@ -373,7 +375,9 @@ fn is_recoverable_io_error(error: &std::io::Error) -> bool {
     }
     // A peer restart can cancel an RPC after a partial repair. Replay it within
     // the existing heal retry budget; task cancellation remains terminal.
-    if DiskError::io_error_is_rpc_cancelled(error) {
+    if DiskError::io_error_is_rpc_cancelled(error) || DiskError::io_error_is_replay_capability_changed(error) {
+        // A cancelled RPC, or the local replay-capability interlock after a peer
+        // restart, did not apply a mutation. Replay it inside the existing budget.
         return true;
     }
     let status = error.get_ref().and_then(|source| {
@@ -730,6 +734,29 @@ mod tests {
             }
         }
         assert!(!Error::Io(std::io::Error::other("h2 protocol error: http2 error")).is_recoverable_heal());
+    }
+
+    #[test]
+    fn replay_capability_change_is_retryable_and_other_auth_failures_are_not() {
+        let changed = tonic::Status::unauthenticated("RPC peer replay capability changed");
+        for error in [
+            Error::Disk(DiskError::from(changed.clone())),
+            Error::Storage(EcstoreError::from(DiskError::from(changed.clone()))),
+            Error::Io(std::io::Error::from(DiskError::from(changed))),
+        ] {
+            assert!(
+                error.is_recoverable_heal(),
+                "a revoked replay capability must be retried after the peer restarts: {error:?}"
+            );
+        }
+        let rejected = tonic::Status::unauthenticated("application rejected the credential");
+        for error in [
+            Error::Disk(DiskError::from(rejected.clone())),
+            Error::Storage(EcstoreError::from(DiskError::from(rejected.clone()))),
+            Error::Io(std::io::Error::from(DiskError::from(rejected))),
+        ] {
+            assert!(!error.is_recoverable_heal(), "application auth failures stay terminal: {error:?}");
+        }
     }
 
     #[tokio::test]

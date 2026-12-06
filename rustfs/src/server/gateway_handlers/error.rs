@@ -146,10 +146,10 @@ fn sanitize_gateway_error_message(message: Cow<'static, str>) -> Cow<'static, st
 /// message (the code's legacy default when the error carries none), and every response header it
 /// carries. A custom code without a status is answered `500`, as the legacy writer answers it.
 pub(crate) fn handler_error(error: S3Error) -> HandlerError {
-    let parts = error.into_parts();
     // A custom code nobody gave a status is answered `500` with its own code and message, as the
     // legacy writer answers it (it falls back to 500 when neither the error nor its code has a
     // status); peers read the code from that body, e.g. the tier handlers' `TierNotFound`.
+    let parts = error.into_parts();
     let status = parts
         .status
         .or_else(|| parts.code.status_code())
@@ -175,6 +175,16 @@ pub(crate) fn handler_error(error: S3Error) -> HandlerError {
             return HandlerError::internal_error(UNWRITABLE_HEADER);
         };
         mapped = mapped.with_header(header);
+    }
+    if status == http::StatusCode::SERVICE_UNAVAILABLE {
+        rustfs_io_metrics::s3_http_metrics::observe_s3_http_503_subcause(|| {
+            crate::error::classify_s3_503_subcause(
+                &parts.code,
+                Some(mapped.message()),
+                Some(&headers),
+                parts.source.as_deref().map(|err| err as &(dyn std::error::Error + 'static)),
+            )
+        });
     }
     mapped
 }

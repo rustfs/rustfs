@@ -92,23 +92,25 @@ async fn assert_degraded_cluster_publication_guard_errors_are_retryable() -> Tes
                 let upload_id = upload
                     .upload_id()
                     .expect("successful multipart initialization must return an upload ID");
-                let abort = client
+                client
                     .abort_multipart_upload()
                     .bucket(BUCKET)
                     .key(&multipart_key)
                     .upload_id(upload_id)
                     .send()
-                    .await;
-                if alive == 4 {
-                    abort?;
-                } else {
-                    // A native Abort needs a closure certificate from every original participant.
-                    let err = abort.expect_err("an upload created with one node down cannot certify Abort");
-                    let response = err.raw_response().expect("Abort must return an S3 response");
-                    assert_eq!(response.status().as_u16(), 503);
-                    assert_eq!(err.as_service_error().and_then(|error| error.meta().code()), Some("ServiceUnavailable"));
-                    assert_eq!(response.headers().get("x-rustfs-error-cause"), Some("storage_write_quorum"));
-                    retained_uploads.push((multipart_key, upload_id.to_owned()));
+                    .await?;
+                if alive == 3 {
+                    let retained_key = format!("publication-multipart-retained-{alive}-{node}");
+                    let retained = client
+                        .create_multipart_upload()
+                        .bucket(BUCKET)
+                        .key(&retained_key)
+                        .send()
+                        .await?;
+                    let retained_id = retained
+                        .upload_id()
+                        .expect("successful multipart initialization must return an upload ID");
+                    retained_uploads.push((retained_key, retained_id.to_owned()));
                 }
             } else {
                 let err = multipart.expect_err("multipart initialization must reject writes without a write quorum");

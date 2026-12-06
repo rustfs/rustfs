@@ -46,8 +46,8 @@ class Repository:
         self.git('commit', '-qm', 'fixture')
         return self.git('rev-parse', 'HEAD')
 
-    def plan(self, head=None, event='pull_request', base=None, action='opened', proof=None):
-        return gate.select_plan(event, base or self.base, head or self.git('rev-parse', 'HEAD'), 'refs/heads/main', self.root, action, proof=proof)
+    def plan(self, head=None, event='pull_request', base=None, action='opened', proof=None, draft=False):
+        return gate.select_plan(event, base or self.base, head or self.git('rev-parse', 'HEAD'), 'refs/heads/main', self.root, action, proof=proof, draft=draft)
 
 
 class PlannerTests(unittest.TestCase):
@@ -406,8 +406,11 @@ shift 2
         script = self.repo.root / 'trusted.py'
         script.write_text(Path(gate.__file__).read_text())
         output = self.repo.root / 'outputs'
-        env = dict(os.environ, GITHUB_EVENT_NAME='pull_request', GITHUB_REF='refs/heads/main', GITHUB_SHA=head,
-                   CI_BASE_SHA=self.repo.base, GITHUB_OUTPUT=str(output))
+        event_path = self.repo.root / 'ready-event.json'
+        self.repo.write(event_path.name, json.dumps({'action': 'opened', 'pull_request': {'draft': False, 'base': {'sha': self.repo.base}}}))
+        env = dict(os.environ, GITHUB_EVENT_NAME='pull_request', GITHUB_EVENT_PATH=str(event_path),
+                   GITHUB_REF='refs/heads/main', GITHUB_SHA=head, CI_BASE_SHA=self.repo.base,
+                   CI_EVENT_ACTION='opened', GITHUB_OUTPUT=str(output), GITHUB_STEP_SUMMARY='')
         result = subprocess.run([sys.executable, '-I', str(script), 'select'], cwd=self.repo.root, env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         values = dict(line.split('=', 1) for line in output.read_text().splitlines())
@@ -573,7 +576,7 @@ class GateTests(unittest.TestCase):
             elif job in gate.NIGHTLY_JOBS:
                 expression = "needs.classify-changes.outputs.mode == 'full' && contains(fromJSON('[\"schedule\",\"workflow_dispatch\"]'), github.event_name)"
             elif job == 'e2e-full':
-                expression = "needs.classify-changes.outputs.mode == 'full' && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))"
+                expression = "needs.classify-changes.outputs.mode == 'full' && (github.event_name == 'merge_group' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))"
             elif job in gate.E2E_JOBS:
                 expression = "contains(fromJSON('[\"full\",\"e2e\"]'), needs.classify-changes.outputs.mode)"
             else:
@@ -600,6 +603,20 @@ class GateTests(unittest.TestCase):
                 'ci_mode': '${{ needs.classify-changes.outputs.mode }}',
             },
         }
+        jobs[gate.PRODUCTION_DST_JOB].update({
+            'name': 'Production DST (ecstore)',
+            'runs-on': 'ubuntu-latest',
+            'steps': [
+                {'run': gate.PRODUCTION_DST_CLIPPY_COMMAND},
+                {'run': "\n".join((
+                    f"{gate.PRODUCTION_DST_LIST_COMMAND} > artifacts/production-dst/test-listing.json",
+                    gate.PRODUCTION_DST_WIRING_LIST_COMMAND,
+                    f"NEXTEST_HIDE_PROGRESS_BAR=1 {gate.PRODUCTION_DST_RUN_COMMAND} --status-level all --final-status-level all 2>&1 | tee artifacts/production-dst/nextest.log",
+                    gate.PRODUCTION_DST_EVIDENCE_COMMAND,
+                    gate.PRODUCTION_DST_WIRING_JUNIT_COMMAND,
+                ))},
+            ],
+        })
         jobs['workspace-tests']['needs'] = [gate.ARCHIVE_PRODUCER]
         jobs['classify-changes']['steps'] = [{'id': 'scope', 'run': f"grep -q '^plan_contract={gate.PLAN_CONTRACT}$' \"$GITHUB_OUTPUT\""}]
         jobs['test-and-lint-protocols']['strategy'] = {'matrix': {'features': [
@@ -608,7 +625,7 @@ class GateTests(unittest.TestCase):
         jobs['required-checks'] = {'name': 'Test and Lint', 'if': "always() && (github.event_name != 'pull_request' || github.event.action != 'closed')",
                                    'needs': list(gate.ALWAYS_JOBS + gate.CODE_JOBS + gate.OPTIONAL_JOBS),
                                    'steps': [{'shell': 'bash', 'env': {'CI_NEEDS': '${{ toJSON(needs) }}'}, 'run': 'python3 scripts/ci_gate.py verify'}]}
-        return {'on': {'pull_request': {}}, 'jobs': jobs}
+        return {'on': {'pull_request': {'types': ['opened', 'synchronize', 'reopened', 'ready_for_review', 'closed']}}, 'jobs': jobs}
 
     def check(self, workflow):
         with tempfile.TemporaryDirectory() as directory:
@@ -662,6 +679,7 @@ class GateTests(unittest.TestCase):
             (lambda d: step(d['cache-warm.yml'], 'warm-ci-dev', e2e).pop('if'), 'warm-ci-dev builds after an exact cache hit'),
             (lambda d: step(d['cache-warm.yml'], 'warm-ci-dev', gate.LINT_COMMANDS[1]).update({'if': 'always()'}), 'warm-ci-dev builds after an exact cache hit'),
             (lambda d: step(d['cache-warm.yml'], 'warm-ci-uring', 'cargo build').pop('if'), 'warm-ci-uring builds after an exact cache hit'),
+            (lambda d: step(d['cache-warm.yml'], 'warm-ci-dst', 'cargo test').pop('if'), 'warm-ci-dst builds after an exact cache hit'),
             (lambda d: step(d['cache-warm.yml'], 'warm-ci-feat-proto', './.github/actions/setup').pop('id'),
              'warm-ci-feat-proto builds after an exact cache hit'),
         ]
@@ -727,6 +745,7 @@ class GateTests(unittest.TestCase):
         for event in ("push", "pull_request"):
             self.assertEqual(triggers[event]["branches"], ["main"])
         for event, ref, required in (
+            ("schedule", "refs/heads/main", "success"),
             ("push", "refs/heads/main", "success"),
             ("push", "refs/heads/gateway/integration", "skipped"),
             ("push", "refs/heads/release", "skipped"),
@@ -851,6 +870,54 @@ class GateTests(unittest.TestCase):
             mutate(changed)
             self.assertIn(message, self.check(changed), case)
 
+    def test_production_dst_lane_gates_full_events_and_validates_contract(self):
+        job = gate.PRODUCTION_DST_JOB
+        self.assertIn(job, gate.CODE_JOBS)
+        self.assertNotIn(job, gate.NIGHTLY_JOBS)
+        self.assertNotIn(job, gate.E2E_JOBS)
+        for event, mode, required in (
+            ('pull_request', 'full', 'success'),
+            ('pull_request', 'e2e', 'skipped'),
+            ('pull_request', 'docs', 'skipped'),
+            ('pull_request', 'draft', 'skipped'),
+            ('push', 'full', 'success'),
+            ('push', 'proven', 'skipped'),
+            ('merge_group', 'full', 'success'),
+            ('schedule', 'full', 'success'),
+            ('workflow_dispatch', 'full', 'success'),
+        ):
+            if mode == 'draft':
+                self.assertEqual(gate.expected_results(mode, event, 'refs/heads/main', connect=False)[job], required)
+                continue
+            plan = self.plan(event, mode)
+            self.assertEqual(plan['jobs'][job], required, (event, mode))
+            self.assertEqual(gate.verify_results(self.needs(plan), event, plan['ref']), [])
+            config_ids = {item['id']: item['features'] for item in gate.configurations(plan['jobs']) if item['job'] == job}
+            expected_configs = {'production-dst-lint': ['dst'], 'production-dst-tests': ['dst']} if required == 'success' else {}
+            self.assertEqual(config_ids, expected_configs, (event, mode))
+            for bad in ({'failure', 'cancelled', 'skipped', 'success', None} - {required}):
+                needs = self.needs(plan)
+                needs[job]['result'] = bad
+                errors = gate.verify_results(needs, event, plan['ref'])
+                self.assertTrue(any(error.startswith(f'{job}: expected {required}') for error in errors), (event, mode, bad, errors))
+        workflow = self.workflow()
+        self.assertEqual(self.check(workflow), [])
+        for case, (mutate, message) in enumerate((
+            (lambda w: w['jobs']['required-checks']['needs'].remove(job), 'required-checks must directly depend on every verification job exactly once'),
+            (lambda w: w['jobs'][job].update({'name': 'Other DST'}), f"{job} must keep stable display name 'Production DST (ecstore)'"),
+            (lambda w: w['jobs'][job].update({'runs-on': 'sm-standard-4'}), f'{job} must run on ubuntu-latest'),
+            (lambda w: w['jobs'][job]['steps'][0].update({'if': "github.event_name == 'schedule'"}), f'{job} must unconditionally run {gate.PRODUCTION_DST_CLIPPY_COMMAND}'),
+            (lambda w: w['jobs'][job]['steps'][0].update({'run': f'{gate.PRODUCTION_DST_CLIPPY_COMMAND} || true'}), f'{job} must not mask clippy failures'),
+            (lambda w: w['jobs'][job]['steps'][1].update({'if': "github.event_name == 'schedule'"}), f'{job} must unconditionally run {gate.PRODUCTION_DST_RUN_COMMAND}'),
+            (lambda w: w['jobs'][job]['steps'][1].update({'run': w['jobs'][job]['steps'][1]['run'] + '\n|| true'}), f'{job} must not mask test failures or change ignored selection'),
+            (lambda w: w['jobs'][job]['steps'][1].update({'run': w['jobs'][job]['steps'][1]['run'].replace(gate.PRODUCTION_DST_WIRING_JUNIT_COMMAND, '')}), f'{job} must execute {gate.PRODUCTION_DST_WIRING_JUNIT_COMMAND} in sequence'),
+            (lambda w: w['jobs'][job]['steps'][1].update({'run': w['jobs'][job]['steps'][1]['run'].replace(gate.PRODUCTION_DST_EVIDENCE_COMMAND, '')}), f'{job} must execute {gate.PRODUCTION_DST_EVIDENCE_COMMAND} in sequence'),
+            (lambda w: w['jobs'][job].update({'continue-on-error': 'true'}), f'{job} cannot convert a validation failure into success'),
+        )):
+            changed = copy.deepcopy(workflow)
+            mutate(changed)
+            self.assertIn(message, self.check(changed), case)
+
     def test_pull_request_cannot_use_a_changed_scope_selector_to_skip_checks(self):
         root = Path(gate.__file__).resolve().parent.parent
         workflow = gate.workflow_document((root / '.github/workflows/fuzz.yml').read_text())
@@ -929,6 +996,8 @@ class GateTests(unittest.TestCase):
             lambda w: w['jobs']['test-and-lint-protocols']['strategy']['matrix']['features'].pop(),
             lambda w: w['jobs'].update({'unaccounted': {'name': 'New'}}),
             lambda w: w['on']['pull_request'].update({'paths': ['README.md']}),
+            lambda w: w['on']['pull_request'].pop('types'),
+            lambda w: w['on']['pull_request'].update({'types': ['opened', 'synchronize', 'reopened', 'closed']}),
             lambda w: w['jobs']['core-contract'].update({'if': 'false'}),
         ):
             changed = copy.deepcopy(workflow)
@@ -936,6 +1005,67 @@ class GateTests(unittest.TestCase):
             self.assertTrue(self.check(changed))
         with self.assertRaises(ValueError):
             gate.workflow_document('jobs: { test: {}, test: {} }')
+
+    def test_draft_pull_request_skips_code_lanes_and_fails_closed(self):
+        expected = gate.expected_results('draft', 'pull_request', 'refs/heads/main', connect=False)
+        for job in gate.ALWAYS_JOBS:
+            self.assertEqual(expected[job], 'success')
+        for job in gate.CODE_JOBS + gate.OPTIONAL_JOBS:
+            self.assertEqual(expected[job], 'skipped')
+        with self.assertRaises(ValueError):
+            gate.expected_results('draft', 'push', 'refs/heads/main', connect=False)
+        with self.assertRaises(ValueError):
+            gate.expected_results('draft', 'merge_group', 'refs/heads/main', connect=False)
+
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Repository(Path(directory))
+            repo.write('crates/core/src/lib.rs', 'pub fn changed() {}\n')
+            head = repo.commit()
+
+            draft_plan = repo.plan(head, draft=True)
+            self.assertEqual(draft_plan['mode'], 'draft')
+            self.assertEqual(draft_plan['packages'], [])
+            self.assertFalse(draft_plan['connect'])
+            self.assertFalse(draft_plan['full_validation'])
+            for job in gate.ALWAYS_JOBS:
+                self.assertEqual(draft_plan['jobs'][job], 'success')
+            for job in gate.CODE_JOBS + gate.OPTIONAL_JOBS:
+                self.assertEqual(draft_plan['jobs'][job], 'skipped')
+
+            closed_plan = repo.plan(head, action='closed', draft=True)
+            self.assertNotEqual(closed_plan['mode'], 'draft')
+            for result in closed_plan['jobs'].values():
+                self.assertEqual(result, 'skipped')
+
+            self.assertEqual(gate.validate_plan(draft_plan, 'pull_request', 'refs/heads/main', head, draft_plan['tree'], repo.base, 'opened', draft=True), expected)
+            with self.assertRaises(ValueError):
+                gate.validate_plan(draft_plan, 'pull_request', 'refs/heads/main', head, draft_plan['tree'], repo.base, 'opened', draft=False)
+
+            needs = {job: {'result': result} for job, result in expected.items()}
+            needs['classify-changes'] = {
+                'result': 'success',
+                'outputs': {
+                    'mode': 'draft',
+                    'connect': 'false',
+                    'full_validation': 'false',
+                    'packages': '[]',
+                    'plan': json.dumps(draft_plan),
+                },
+            }
+            errors = gate.verify_results(needs, 'pull_request', 'refs/heads/main', head, draft_plan['tree'], repo.base, 'opened', draft=True)
+            self.assertEqual(errors, ['draft PR skipped paid self-hosted CI lanes; mark Ready for review to run full Test and Lint'])
+
+            event_path = repo.root / 'draft-event.json'
+            output_path = repo.root / 'github-output.txt'
+            event_path.write_text(json.dumps({'action': 'opened', 'pull_request': {'draft': True, 'base': {'sha': repo.base}}}))
+            env = dict(os.environ, GITHUB_EVENT_NAME='pull_request', GITHUB_EVENT_PATH=str(event_path),
+                       GITHUB_REF='refs/heads/main', GITHUB_SHA=head, CI_BASE_SHA=repo.base,
+                       CI_EVENT_ACTION='opened', GITHUB_OUTPUT=str(output_path))
+            subprocess.run([sys.executable, str(Path(gate.__file__).resolve()), 'select'], cwd=repo.root, env=env, check=True, capture_output=True)
+            outputs = dict(line.split('=', 1) for line in output_path.read_text().splitlines() if '=' in line)
+            self.assertEqual(outputs['mode'], 'draft')
+            self.assertEqual(outputs['packages'], '[]')
+            self.assertEqual(outputs['plan_contract'], gate.PLAN_CONTRACT)
 
 
 if __name__ == '__main__':

@@ -278,6 +278,7 @@ pub const RESTORE_COPYBACK_CAPABILITY_PROBE_PREFIX: &[u8] = b"rustfs-restore-cop
 pub const CROSS_POOL_FENCE_CAPABILITY_PROBE_PREFIX: &[u8] = b"rustfs-cross-pool-fence-capability-v1\0";
 pub const MRF_LIFECYCLE_READER_CAPABILITY_PROBE_PREFIX: &[u8] = b"rustfs-mrf-lifecycle-reader-capability-v1\0";
 pub const ILM_RECOVERY_EXPORT_CAPABILITY_PROBE_PREFIX: &[u8] = b"rustfs-ilm-recovery-export-capability-v1\0";
+pub const HOURLY_LIFECYCLE_CAPABILITY_PROBE_PREFIX: &[u8] = b"rustfs-hourly-lifecycle-capability-v1\0";
 pub const TRANSITION_TRANSACTION_COMPACTION_CAPABILITY_PROBE_PREFIX: &[u8] =
     b"rustfs-transition-transaction-compaction-capability-v1\0";
 pub const TIER_MUTATION_RPC_MAX_PREPARE_PAYLOAD_SIZE: usize = 64 * 1024;
@@ -346,6 +347,18 @@ pub fn ilm_recovery_export_capability_probe(nonce: &[u8; 16]) -> Vec<u8> {
 pub fn is_ilm_recovery_export_capability_probe(command: &[u8]) -> bool {
     command.len() == ILM_RECOVERY_EXPORT_CAPABILITY_PROBE_PREFIX.len() + 16
         && command.starts_with(ILM_RECOVERY_EXPORT_CAPABILITY_PROBE_PREFIX)
+}
+
+pub fn hourly_lifecycle_capability_probe(nonce: &[u8; 16]) -> Vec<u8> {
+    let mut probe = Vec::with_capacity(HOURLY_LIFECYCLE_CAPABILITY_PROBE_PREFIX.len() + nonce.len());
+    probe.extend_from_slice(HOURLY_LIFECYCLE_CAPABILITY_PROBE_PREFIX);
+    probe.extend_from_slice(nonce);
+    probe
+}
+
+pub fn is_hourly_lifecycle_capability_probe(command: &[u8]) -> bool {
+    command.len() == HOURLY_LIFECYCLE_CAPABILITY_PROBE_PREFIX.len() + 16
+        && command.starts_with(HOURLY_LIFECYCLE_CAPABILITY_PROBE_PREFIX)
 }
 
 pub fn transition_transaction_compaction_capability_probe(nonce: &[u8; 16]) -> Vec<u8> {
@@ -3227,6 +3240,19 @@ mod heal_control_tests {
     }
 
     #[test]
+    fn hourly_lifecycle_capability_probe_requires_exact_prefix_and_nonce() {
+        let probe = super::hourly_lifecycle_capability_probe(&[7; 16]);
+        assert!(super::is_hourly_lifecycle_capability_probe(&probe));
+        for length in 0..probe.len() {
+            assert!(!super::is_hourly_lifecycle_capability_probe(&probe[..length]));
+        }
+        assert!(!super::is_hourly_lifecycle_capability_probe(&heal_control_capability_probe(&[7; 16])));
+        let mut extra = probe;
+        extra.push(0);
+        assert!(!super::is_hourly_lifecycle_capability_probe(&extra));
+    }
+
+    #[test]
     fn transition_transaction_compaction_probe_requires_exact_prefix_and_nonce() {
         let probe = transition_transaction_compaction_capability_probe(&[7; 16]);
         assert!(is_transition_transaction_compaction_capability_probe(&probe));
@@ -3757,7 +3783,7 @@ where
 }
 
 /// Bounded reasons that make RustFS discard a cached channel and establish another one.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ChannelRebuildReason {
     RpcFailure,
     OperationTimeout,
@@ -3836,7 +3862,7 @@ fn complete_pending_rebuild_on_cache_hit(dial_addr: &str, cache_key: &str) -> bo
 }
 
 // Limits transport response futures; client RPC metrics separately cover unary body decoding.
-pub const INTERNODE_CONTROL_RPC_CONCURRENCY_LIMIT: usize = 64;
+pub const INTERNODE_CONTROL_RPC_CONCURRENCY_LIMIT: usize = 256;
 
 // Quorum reads cancel surplus metadata RPCs in bursts. Keep bounded reset state
 // for their in-flight replies through the HTTP/2 grace period without spending
@@ -4422,30 +4448,160 @@ pub async fn evict_failed_connection_with_log_level(addr: &str, log_level: Conne
     evict_failed_connection_with_reason(addr, ChannelRebuildReason::RpcFailure, log_level).await;
 }
 
-/// Evict every cached channel for one peer and retain a bounded reason for the next dial attempt.
+const EVICTION_LOG_COALESCE_WINDOW: Duration = Duration::from_secs(5);
+const EVICTION_LOG_MAX_ENTRIES: usize = 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EvictionLogDecision {
+    Emit { suppressed: u64 },
+    Suppress,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct EvictionLogState {
+    last_logged_at: Instant,
+    suppressed: u64,
+}
+
+/// Bounded per-`(addr, reason)` rate limiter for gRPC eviction logs.
+///
+/// Only controls log emission; connection eviction itself still executes
+/// immediately on every failure.
+struct EvictionLogRateLimiter {
+    window: Duration,
+    max_entries: usize,
+    total_entries: usize,
+    entries: HashMap<String, Vec<(ChannelRebuildReason, EvictionLogState)>>,
+}
+
+impl EvictionLogRateLimiter {
+    fn new(window: Duration, max_entries: usize) -> Self {
+        Self {
+            window,
+            max_entries: max_entries.max(1),
+            total_entries: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn check_at(&mut self, addr: &str, reason: ChannelRebuildReason, now: Instant) -> EvictionLogDecision {
+        if let Some(reasons) = self.entries.get_mut(addr)
+            && let Some((_, state)) = reasons.iter_mut().find(|(entry_reason, _)| *entry_reason == reason)
+        {
+            if now.saturating_duration_since(state.last_logged_at) >= self.window {
+                let suppressed = std::mem::take(&mut state.suppressed);
+                state.last_logged_at = now;
+                return EvictionLogDecision::Emit { suppressed };
+            }
+            state.suppressed = state.suppressed.saturating_add(1);
+            return EvictionLogDecision::Suppress;
+        }
+
+        if self.total_entries >= self.max_entries {
+            self.prune_expired(now);
+            if self.total_entries >= self.max_entries {
+                self.evict_oldest();
+            }
+        }
+
+        self.entries.entry(addr.to_owned()).or_default().push((
+            reason,
+            EvictionLogState {
+                last_logged_at: now,
+                suppressed: 0,
+            },
+        ));
+        self.total_entries = self.total_entries.saturating_add(1);
+        EvictionLogDecision::Emit { suppressed: 0 }
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        let window = self.window;
+        let mut removed = 0usize;
+        self.entries.retain(|_, reasons| {
+            let before = reasons.len();
+            reasons.retain(|(_, state)| now.saturating_duration_since(state.last_logged_at) < window);
+            removed = removed.saturating_add(before.saturating_sub(reasons.len()));
+            !reasons.is_empty()
+        });
+        self.total_entries = self.total_entries.saturating_sub(removed);
+    }
+
+    fn evict_oldest(&mut self) {
+        let oldest = self
+            .entries
+            .iter()
+            .flat_map(|(addr, reasons)| {
+                reasons
+                    .iter()
+                    .enumerate()
+                    .map(move |(idx, (_, state))| (state.last_logged_at, addr, idx))
+            })
+            .min_by_key(|(last_logged_at, _, _)| *last_logged_at)
+            .map(|(_, addr, idx)| (addr.clone(), idx));
+        if let Some((addr, idx)) = oldest
+            && let Some(reasons) = self.entries.get_mut(&addr)
+        {
+            reasons.swap_remove(idx);
+            self.total_entries = self.total_entries.saturating_sub(1);
+            if reasons.is_empty() {
+                self.entries.remove(&addr);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.total_entries
+    }
+}
+
+static EVICTION_LOG_RATE_LIMITER: LazyLock<StdMutex<EvictionLogRateLimiter>> =
+    LazyLock::new(|| StdMutex::new(EvictionLogRateLimiter::new(EVICTION_LOG_COALESCE_WINDOW, EVICTION_LOG_MAX_ENTRIES)));
+
+fn record_eviction_log(addr: &str, reason: ChannelRebuildReason) -> EvictionLogDecision {
+    EVICTION_LOG_RATE_LIMITER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .check_at(addr, reason, Instant::now())
+}
+
+/// Evict cached channels for one peer and retain a bounded reason for the next dial attempt.
+///
+/// [`ChannelRebuildReason::LockTimeout`] only evicts the control path and does not advance
+/// the shared peer-offline counter so isolated [`ChannelClass::Bulk`] channels and data RPCs
+/// remain unaffected when lock RPCs are slow.
 pub async fn evict_failed_connection_with_reason(
     addr: &str,
     reason: ChannelRebuildReason,
     log_level: ConnectionEvictionLogLevel,
 ) {
-    match log_level {
-        ConnectionEvictionLogLevel::Warn => {
-            warn!(
-                addr = %addr,
-                "Evicting cached gRPC connection after RPC failure; the next request will attempt to reconnect automatically"
-            );
-        }
-        ConnectionEvictionLogLevel::Info => {
-            info!(
-                addr = %addr,
-                "Evicting cached gRPC connection after RPC failure; the next request will attempt to reconnect automatically"
-            );
-        }
-        ConnectionEvictionLogLevel::Debug => {
-            debug!(
-                addr = %addr,
-                "Evicting cached gRPC connection after RPC failure; the next request will attempt to reconnect automatically"
-            );
+    if let EvictionLogDecision::Emit { suppressed } = record_eviction_log(addr, reason) {
+        match log_level {
+            ConnectionEvictionLogLevel::Warn => {
+                warn!(
+                    addr = %addr,
+                    reason = reason.as_str(),
+                    suppressed,
+                    "Evicting cached gRPC connection after RPC failure; the next request will attempt to reconnect automatically"
+                );
+            }
+            ConnectionEvictionLogLevel::Info => {
+                info!(
+                    addr = %addr,
+                    reason = reason.as_str(),
+                    suppressed,
+                    "Evicting cached gRPC connection after RPC failure; the next request will attempt to reconnect automatically"
+                );
+            }
+            ConnectionEvictionLogLevel::Debug => {
+                debug!(
+                    addr = %addr,
+                    reason = reason.as_str(),
+                    suppressed,
+                    "Evicting cached gRPC connection after RPC failure; the next request will attempt to reconnect automatically"
+                );
+            }
         }
     }
 
@@ -4458,12 +4614,18 @@ pub async fn evict_failed_connection_with_reason(
 
     // An RPC-triggered eviction is a peer-failure signal; feed it into the online/offline state so
     // the peer flips offline after enough consecutive failures (grpc-optimization P3).
-    runtime_sources::record_peer_unreachable(addr, internode_offline_failure_threshold());
+    // Skip `LockTimeout`: a slow lock control path must not increment the shared peer offline
+    // counter and mark a healthy peer offline for data RPCs.
+    if reason != ChannelRebuildReason::LockTimeout {
+        runtime_sources::record_peer_unreachable(addr, internode_offline_failure_threshold());
+    }
 
     // A peer failure typically affects every channel to that peer, so also drop any isolated
     // bulk channels rather than leaving a half-dead connection cached. Round-robin selection
     // means the caller cannot know which bulk index it hit, so evict the whole pool.
-    if channel_isolation_enabled() {
+    // A lock RPC deadline (`LockTimeout`) is scoped to the control lock path: a slow lock
+    // peer must not tear down established, healthy bulk data channels and force them to re-dial.
+    if channel_isolation_enabled() && reason != ChannelRebuildReason::LockTimeout {
         for idx in 0..bulk_channel_pool_size() {
             let cache_key = bulk_cache_key(addr, idx);
             evict_cached_channel_for_reason(&cache_key, cache_log_level, Some(reason)).await;
@@ -5518,6 +5680,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn evict_failed_connection_lock_timeout_preserves_isolated_bulk_channels() {
+        let _test_guard = TLS02_TEST_LOCK.lock().await;
+        temp_env::async_with_vars(
+            [
+                (rustfs_config::ENV_INTERNODE_CHANNEL_ISOLATION, Some("true")),
+                (rustfs_config::ENV_INTERNODE_BULK_CHANNELS, Some("2")),
+            ],
+            async {
+                let addr = "http://evict-lock-timeout-preserves-bulk-test:9000";
+                let bulk0 = bulk_cache_key(addr, 0);
+                let bulk1 = bulk_cache_key(addr, 1);
+
+                for key in [addr, bulk0.as_str(), bulk1.as_str()] {
+                    cache_connection(key.to_owned(), Endpoint::from_static("http://127.0.0.1:1").connect_lazy()).await;
+                    assert!(rustfs_common::has_cached_connection(key).await);
+                }
+
+                evict_failed_connection_with_reason(addr, ChannelRebuildReason::LockTimeout, ConnectionEvictionLogLevel::Debug)
+                    .await;
+
+                assert!(
+                    !rustfs_common::has_cached_connection(addr).await,
+                    "LockTimeout must evict the cached control channel"
+                );
+                assert_eq!(pending_channel_rebuild(addr), Some(ChannelRebuildReason::LockTimeout));
+                assert!(
+                    rustfs_common::has_cached_connection(&bulk0).await,
+                    "LockTimeout must preserve isolated bulk channel 0"
+                );
+                assert!(
+                    rustfs_common::has_cached_connection(&bulk1).await,
+                    "LockTimeout must preserve isolated bulk channel 1"
+                );
+                assert_eq!(pending_channel_rebuild(&bulk0), None);
+                assert_eq!(pending_channel_rebuild(&bulk1), None);
+                clear_channel_rebuild(addr, ChannelRebuildReason::LockTimeout);
+
+                for reason in [ChannelRebuildReason::LockTransport, ChannelRebuildReason::TransportFailure] {
+                    for key in [addr, bulk0.as_str(), bulk1.as_str()] {
+                        cache_connection(key.to_owned(), Endpoint::from_static("http://127.0.0.1:1").connect_lazy()).await;
+                    }
+                    evict_failed_connection_with_reason(addr, reason, ConnectionEvictionLogLevel::Debug).await;
+
+                    for key in [addr, bulk0.as_str(), bulk1.as_str()] {
+                        assert!(
+                            !rustfs_common::has_cached_connection(key).await,
+                            "{reason:?} must evict both control and isolated bulk channels ({key})"
+                        );
+                        assert_eq!(pending_channel_rebuild(key), Some(reason));
+                        clear_channel_rebuild(key, reason);
+                    }
+                }
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn evict_failed_connection_lock_timeout_does_not_mark_peer_offline() {
+        let _test_guard = TLS02_TEST_LOCK.lock().await;
+        temp_env::async_with_vars([(rustfs_config::ENV_INTERNODE_OFFLINE_FAILURE_THRESHOLD, Some("2"))], async {
+            let addr = "http://evict-lock-timeout-keeps-peer-online-test:9000";
+            rustfs_io_metrics::internode_metrics::record_peer_reachable(addr);
+
+            for _ in 0..4 {
+                cache_connection(addr.to_owned(), Endpoint::from_static("http://127.0.0.1:1").connect_lazy()).await;
+                evict_failed_connection_with_reason(addr, ChannelRebuildReason::LockTimeout, ConnectionEvictionLogLevel::Debug)
+                    .await;
+            }
+            assert!(
+                !rustfs_io_metrics::internode_metrics::cluster_peer_is_offline(addr),
+                "repeated LockTimeout evictions must not mark the peer offline for data RPCs"
+            );
+            clear_channel_rebuild(addr, ChannelRebuildReason::LockTimeout);
+
+            for _ in 0..2 {
+                evict_failed_connection_with_reason(addr, ChannelRebuildReason::LockTransport, ConnectionEvictionLogLevel::Debug)
+                    .await;
+            }
+            assert!(
+                rustfs_io_metrics::internode_metrics::cluster_peer_is_offline(addr),
+                "transport evictions must continue to advance the peer offline counter"
+            );
+            clear_channel_rebuild(addr, ChannelRebuildReason::LockTransport);
+            rustfs_io_metrics::internode_metrics::record_peer_reachable(addr);
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn channel_rebuild_reason_survives_until_replacement_is_published() {
         use tonic::codegen::tokio_stream::{StreamExt, wrappers::TcpListenerStream};
         let _test_guard = TLS02_TEST_LOCK.lock().await;
@@ -5929,7 +6181,7 @@ mod tests {
                 );
                 assert_eq!(
                     checked_rpc_window(internode_rpc_http2_stream_window()).expect("control setting"),
-                    Some(1024 * 1024)
+                    Some(rustfs_config::DEFAULT_INTERNODE_RPC_HTTP2_STREAM_WINDOW_SIZE)
                 );
             },
         )
@@ -6024,17 +6276,127 @@ mod tests {
     #[tokio::test]
     async fn get_channel_for_class_bulk_reuses_control_cache_when_isolation_disabled() {
         let _test_guard = TLS02_TEST_LOCK.lock().await;
-        // Isolation defaults off, so a Bulk request must reuse the control channel keyed by the
-        // bare address and must NOT create a separate bulk-keyed entry (zero behavior change).
-        let addr = "http://get-channel-isolation-off-test";
-        let channel = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
-        cache_connection(addr.to_string(), channel).await;
+        temp_env::async_with_vars([(rustfs_config::ENV_INTERNODE_CHANNEL_ISOLATION, Some("false"))], async {
+            // When isolation is explicitly disabled, a Bulk request must reuse the control channel
+            // keyed by the bare address and must NOT create a separate bulk-keyed entry.
+            let addr = "http://get-channel-isolation-off-test";
+            let channel = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+            cache_connection(addr.to_string(), channel).await;
 
-        let acquired = get_channel_for_class(addr, ChannelClass::Bulk).await;
-        assert!(acquired.is_ok());
-        assert!(!rustfs_common::has_cached_connection(&bulk_cache_key(addr, 0)).await);
+            let acquired = get_channel_for_class(addr, ChannelClass::Bulk).await;
+            assert!(acquired.is_ok());
+            assert!(!rustfs_common::has_cached_connection(&bulk_cache_key(addr, 0)).await);
 
-        evict_failed_connection_with_log_level(addr, ConnectionEvictionLogLevel::Debug).await;
+            evict_failed_connection_with_log_level(addr, ConnectionEvictionLogLevel::Debug).await;
+        })
+        .await;
+    }
+
+    #[test]
+    fn eviction_log_rate_limiter_coalesces_within_window_emits_suppressed_count_and_bounds_size() {
+        let mut limiter = EvictionLogRateLimiter::new(Duration::from_secs(5), 3);
+        let t0 = Instant::now();
+
+        // Immediate emission on first occurrence.
+        assert_eq!(
+            limiter.check_at("http://node1:9000", ChannelRebuildReason::RpcFailure, t0),
+            EvictionLogDecision::Emit { suppressed: 0 }
+        );
+        // Repeated identical (addr, reason) within the 5s window is suppressed.
+        assert_eq!(
+            limiter.check_at("http://node1:9000", ChannelRebuildReason::RpcFailure, t0 + Duration::from_secs(1)),
+            EvictionLogDecision::Suppress
+        );
+        assert_eq!(
+            limiter.check_at("http://node1:9000", ChannelRebuildReason::RpcFailure, t0 + Duration::from_secs(4)),
+            EvictionLogDecision::Suppress
+        );
+        // Distinct reason or distinct peer still emits immediately.
+        assert_eq!(
+            limiter.check_at("http://node1:9000", ChannelRebuildReason::OperationTimeout, t0 + Duration::from_secs(2)),
+            EvictionLogDecision::Emit { suppressed: 0 }
+        );
+        assert_eq!(
+            limiter.check_at("http://node2:9000", ChannelRebuildReason::RpcFailure, t0 + Duration::from_secs(3)),
+            EvictionLogDecision::Emit { suppressed: 0 }
+        );
+        assert_eq!(limiter.len(), 3);
+
+        // Once the window elapses, re-emission carries the exact suppressed count and resets it.
+        assert_eq!(
+            limiter.check_at("http://node1:9000", ChannelRebuildReason::RpcFailure, t0 + Duration::from_secs(5)),
+            EvictionLogDecision::Emit { suppressed: 2 }
+        );
+        assert_eq!(
+            limiter.check_at("http://node1:9000", ChannelRebuildReason::RpcFailure, t0 + Duration::from_secs(6)),
+            EvictionLogDecision::Suppress
+        );
+        assert_eq!(
+            limiter.check_at("http://node1:9000", ChannelRebuildReason::RpcFailure, t0 + Duration::from_secs(10)),
+            EvictionLogDecision::Emit { suppressed: 1 }
+        );
+
+        // Exceeding max_entries keeps map cardinality strictly bounded.
+        let t_burst = t0 + Duration::from_secs(11);
+        for idx in 0..20 {
+            let addr = format!("http://burst-node-{idx}:9000");
+            assert_eq!(
+                limiter.check_at(&addr, ChannelRebuildReason::TransportFailure, t_burst),
+                EvictionLogDecision::Emit { suppressed: 0 }
+            );
+            assert!(
+                limiter.len() <= 3,
+                "eviction log limiter must stay bounded at max_entries=3, got {}",
+                limiter.len()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn evict_failed_connection_with_reason_still_evicts_every_time_when_log_suppressed() {
+        use tracing::{Event, Level, Subscriber, instrument::WithSubscriber as _};
+        use tracing_subscriber::{Layer, Registry, layer::Context as LayerContext, layer::SubscriberExt};
+
+        struct WarnCountLayer(Arc<StdMutex<usize>>);
+
+        impl<S: Subscriber> Layer<S> for WarnCountLayer {
+            fn on_event(&self, event: &Event<'_>, _ctx: LayerContext<'_, S>) {
+                if *event.metadata().level() == Level::WARN {
+                    *self.0.lock().expect("warn count lock") += 1;
+                }
+            }
+        }
+
+        let addr = format!("http://evict-suppressed-{}.local:9000", Uuid::new_v4());
+        let endpoint = Endpoint::from_shared(addr.clone()).expect("valid endpoint");
+        let warn_count = Arc::new(StdMutex::new(0usize));
+
+        cache_connection(addr.clone(), endpoint.connect_lazy()).await;
+        assert!(rustfs_common::cached_connection(&addr).await.is_some());
+        evict_failed_connection_with_reason(&addr, ChannelRebuildReason::RpcFailure, ConnectionEvictionLogLevel::Warn)
+            .with_subscriber(Registry::default().with(WarnCountLayer(Arc::clone(&warn_count))))
+            .await;
+        assert!(
+            rustfs_common::cached_connection(&addr).await.is_none(),
+            "first eviction must remove cached channel immediately"
+        );
+        assert_eq!(*warn_count.lock().expect("warn count lock"), 1);
+
+        // Re-populate immediately within the 5s log suppression window and evict again.
+        cache_connection(addr.clone(), endpoint.connect_lazy()).await;
+        assert!(rustfs_common::cached_connection(&addr).await.is_some());
+        evict_failed_connection_with_reason(&addr, ChannelRebuildReason::RpcFailure, ConnectionEvictionLogLevel::Warn)
+            .with_subscriber(Registry::default().with(WarnCountLayer(Arc::clone(&warn_count))))
+            .await;
+        assert!(
+            rustfs_common::cached_connection(&addr).await.is_none(),
+            "suppressed eviction log must never skip actual channel eviction"
+        );
+        assert_eq!(
+            *warn_count.lock().expect("warn count lock"),
+            1,
+            "second eviction within the 5s window should suppress duplicate WARN log"
+        );
     }
 }
 

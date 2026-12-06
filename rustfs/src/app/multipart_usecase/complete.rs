@@ -265,7 +265,24 @@ impl DefaultMultipartUsecase {
     ) -> S3Result<(CompleteMultipartUploadOutput, StorageObjectInfo)> {
         let owner = self.clone();
         run_owned_mutation(async move {
-            Box::pin(owner.execute_complete_multipart_upload_owned(envelope, input, multipart_upload, origin)).await
+            let complete_stage_guard = rustfs_io_metrics::record_foreground_write_admitted(
+                rustfs_io_metrics::ForegroundWriteOp::CompleteMultipartUpload,
+            );
+            match Box::pin(owner.execute_complete_multipart_upload_owned(envelope, input, multipart_upload, origin)).await {
+                Ok((output, obj_info)) => {
+                    let committed_bytes = if obj_info.multipart_completion_replayed {
+                        0
+                    } else {
+                        u64::try_from(obj_info.get_actual_size().unwrap_or(obj_info.size).max(0)).unwrap_or(0)
+                    };
+                    complete_stage_guard.complete_ok(committed_bytes);
+                    Ok((output, obj_info))
+                }
+                Err(err) => {
+                    complete_stage_guard.fail(crate::error::classify_post_admission_write_failure(&err));
+                    Err(err)
+                }
+            }
         })
         .await
     }
@@ -544,7 +561,7 @@ impl DefaultMultipartUsecase {
                     user_defined,
                     "".to_string(),
                     opts.delete_marker_replication_status(),
-                    opts.clone(),
+                    opts.replication_request,
                 ))
                 .await;
                 let mut completion_replication_metadata = HashMap::new();
@@ -601,21 +618,15 @@ impl DefaultMultipartUsecase {
                 if !obj_info.multipart_completion_replayed {
                     if quota_tracking {
                         let committed_size = quota_accounting_object_size(&obj_info, quota_enabled)?;
-                        match prelookup_previous_current_size.or_else(|| {
-                            super::super::object::previous_current_size_from_backfill(obj_info.backfilled_old_current_size)
-                        }) {
-                            Some(previous_current_size) => {
-                                if versioned {
-                                    record_bucket_object_version_write_memory(&bucket, previous_current_size, committed_size)
-                                        .await;
-                                } else {
-                                    record_bucket_object_write_memory(&bucket, previous_current_size, committed_size).await;
-                                }
-                            }
-                            None => {
-                                record_bucket_object_write_unknown_previous_memory(&bucket, committed_size, versioned).await;
-                            }
-                        }
+                        super::super::object::record_committed_usage(
+                            &bucket,
+                            &obj_info,
+                            prelookup_previous_current_size,
+                            obj_info.backfilled_old_current_size,
+                            committed_size,
+                            versioned,
+                        )
+                        .await;
                     }
 
                     enqueue_transition_immediate(

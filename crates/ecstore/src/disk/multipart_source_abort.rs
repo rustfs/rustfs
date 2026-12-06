@@ -1,13 +1,14 @@
 // Copyright 2026 RustFS Team
 // SPDX-License-Identifier: Apache-2.0
 
-//! Independent all-participant source closure evidence. It is never an EC vote.
+//! Independent source closure evidence (v1 all-participant and v2 write-quorum). It is never an EC vote.
 use super::*;
 
 pub const NATIVE_SOURCE_PROTOCOL_SUFFIX: &str = "multipart-source-protocol";
 const NATIVE_SOURCE_PROTOCOL_VALUE: &str = "native-v1";
 const NATIVE_SOURCE_INITIAL_VALUE: &str = "native-initial-v1";
 const ABORT_PROOF_DOMAIN: &[u8] = b"rustfs-mpu-source-abort-proof-v1\0";
+const ABORT_PROOF_V2_DOMAIN: &[u8] = b"rustfs-mpu-source-abort-proof-v2\0";
 
 pub fn native_source_protocol(fi: &FileInfo) -> Result<bool> {
     use rustfs_utils::http::metadata_compat::{contains_key_str, get_consistent_str};
@@ -257,6 +258,7 @@ impl MultipartAbortProof {
         self.verify()
     }
 }
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MultipartAbortCertificate {
@@ -277,6 +279,13 @@ impl MultipartAbortCertificate {
             proof.verify_with_authority(authority)?;
         }
         Ok(())
+    }
+    pub fn has_prepared_participant(&self, slot: usize, disk_id: Uuid) -> bool {
+        self.proofs.iter().any(|proof| {
+            proof.snapshot.physical_slot == slot
+                && proof.snapshot.disk_id == disk_id
+                && proof.kind == MultipartAbortProofKind::Prepared
+        })
     }
     pub(super) fn validate_shape(&self) -> Result<()> {
         self.round.validate()?;
@@ -334,6 +343,284 @@ impl MultipartAbortCertificate {
     }
 }
 
+/// Non-exhaustive v2 proof kinds supporting write-quorum closure and verified missing roots.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MultipartAbortV2ProofKind {
+    Prepared,
+    RootMissing,
+    Committed,
+    Deleted,
+    CleanupTarget,
+}
+
+#[non_exhaustive]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MultipartAbortV2Proof {
+    pub kind: MultipartAbortV2ProofKind,
+    pub challenge: Uuid,
+    pub round: MultipartAbortRound,
+    pub snapshot: MultipartSourceSnapshot,
+    pub certificate_sha256: Option<[u8; 32]>,
+    pub publication: Option<PublicationIdentity>,
+    authentication: ProofAuthentication,
+    #[serde(skip)]
+    native_origin: Option<Arc<NativeOriginWitness>>,
+}
+impl PartialEq for MultipartAbortV2Proof {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.challenge == other.challenge
+            && self.round == other.round
+            && self.snapshot == other.snapshot
+            && self.certificate_sha256 == other.certificate_sha256
+            && self.publication == other.publication
+            && self.authentication == other.authentication
+    }
+}
+impl Eq for MultipartAbortV2Proof {}
+impl MultipartAbortV2Proof {
+    fn body(&self) -> Result<Vec<u8>> {
+        let mut body = ABORT_PROOF_V2_DOMAIN.to_vec();
+        body.extend_from_slice(
+            &rmp_serde::to_vec_named(&(
+                MULTIPART_SOURCE_ABORT_V2_PROTOCOL_VERSION,
+                self.kind,
+                self.challenge,
+                &self.round,
+                &self.snapshot,
+                self.certificate_sha256,
+                &self.publication,
+            ))
+            .map_err(super::super::Error::other)?,
+        );
+        Ok(body)
+    }
+    fn validate(&self) -> Result<()> {
+        self.round.validate()?;
+        let snapshot = &self.snapshot;
+        if snapshot.disk_id.is_nil()
+            || snapshot.lineage != self.round.lineage
+            || snapshot.physical_slot >= snapshot.lineage.geometry.disks()
+            || self.challenge.is_nil()
+            || snapshot.head_sha256.is_some()
+            || snapshot.capability_sha256.is_some()
+            || snapshot.generation.epoch < self.round.generation.epoch
+            || (snapshot.generation.epoch == self.round.generation.epoch && snapshot.generation != self.round.generation)
+        {
+            return Err(DiskError::FileCorrupt);
+        }
+        if self.kind == MultipartAbortV2ProofKind::RootMissing {
+            if snapshot.phase != MultipartSourcePhase::RootMissing
+                || snapshot.revision != 0
+                || snapshot.state_sha256 != [0; 32]
+                || snapshot.inventory_sha256 != [0; 32]
+                || snapshot.publication.is_some()
+                || self.challenge != self.round.round
+                || snapshot.generation != self.round.generation
+                || self.certificate_sha256.is_some()
+                || self.publication.is_some()
+            {
+                return Err(DiskError::FileCorrupt);
+            }
+            return Ok(());
+        }
+        if snapshot.phase != MultipartSourcePhase::Aborting
+            || (self.kind == MultipartAbortV2ProofKind::Prepared
+                && (self.challenge != self.round.round
+                    || snapshot.generation != self.round.generation
+                    || self.certificate_sha256.is_some()
+                    || self.publication.is_some()))
+            || (matches!(self.kind, MultipartAbortV2ProofKind::Committed | MultipartAbortV2ProofKind::Deleted)
+                && (self.challenge != self.round.round || self.certificate_sha256.is_none() || self.publication.is_some()))
+            || (self.kind == MultipartAbortV2ProofKind::CleanupTarget
+                && (self.certificate_sha256.is_none()
+                    || self
+                        .publication
+                        .as_ref()
+                        .is_none_or(|publication| publication.lineage != self.round.lineage)))
+        {
+            return Err(DiskError::FileCorrupt);
+        }
+        Ok(())
+    }
+    pub fn verify(&self) -> Result<()> {
+        self.verify_with_authority(&ProofVerificationContext::RpcOnly)
+    }
+    pub fn verify_with_authority(&self, authority: &ProofVerificationContext) -> Result<()> {
+        self.validate()?;
+        let body = self.body()?;
+        match &self.authentication {
+            ProofAuthentication::ClusterHmac(mac) => {
+                crate::cluster::rpc::verify_tonic_rpc_response_proof(&body, mac).map_err(DiskError::from)
+            }
+            ProofAuthentication::NativeLocal => {
+                let ProofVerificationContext::Local(expected) = authority else {
+                    return Err(DiskError::FileCorrupt);
+                };
+                let origin = self.native_origin.as_ref().ok_or(DiskError::FileCorrupt)?;
+                if !Arc::ptr_eq(expected, &origin.authority) || origin.body_sha256 != <[u8; 32]>::from(Sha256::digest(body)) {
+                    return Err(DiskError::FileCorrupt);
+                }
+                Ok(())
+            }
+        }
+    }
+    pub(in crate::disk) fn issue(
+        authority: &ProofVerificationContext,
+        kind: MultipartAbortV2ProofKind,
+        challenge: Uuid,
+        round: MultipartAbortRound,
+        snapshot: MultipartSourceSnapshot,
+        certificate_sha256: Option<[u8; 32]>,
+        publication: Option<PublicationIdentity>,
+    ) -> Result<Self> {
+        let mut proof = Self {
+            kind,
+            challenge,
+            round,
+            snapshot,
+            certificate_sha256,
+            publication,
+            authentication: ProofAuthentication::NativeLocal,
+            native_origin: None,
+        };
+        proof.validate()?;
+        match authority {
+            ProofVerificationContext::Local(local) => proof.attach_origin(local)?,
+            ProofVerificationContext::RpcOnly => {
+                proof.authentication = ProofAuthentication::ClusterHmac(
+                    crate::cluster::rpc::sign_tonic_rpc_response_proof(&proof.body()?)
+                        .map_err(DiskError::from)?
+                        .try_into()
+                        .map_err(|_| DiskError::FileCorrupt)?,
+                )
+            }
+        }
+        Ok(proof)
+    }
+    fn attach_origin(&mut self, authority: &Arc<LocalMultipartProofAuthority>) -> Result<()> {
+        self.validate()?;
+        self.native_origin = Some(Arc::new(NativeOriginWitness {
+            authority: authority.clone(),
+            body_sha256: Sha256::digest(self.body()?).into(),
+        }));
+        Ok(())
+    }
+    pub(super) fn prepare_wire(&mut self) -> Result<()> {
+        self.validate()?;
+        if let ProofAuthentication::NativeLocal = self.authentication {
+            let origin = self.native_origin.as_ref().ok_or(DiskError::FileCorrupt)?;
+            self.verify_with_authority(&ProofVerificationContext::Local(origin.authority.clone()))?;
+            self.authentication = ProofAuthentication::ClusterHmac(
+                crate::cluster::rpc::sign_tonic_rpc_response_proof(&self.body()?)
+                    .map_err(DiskError::from)?
+                    .try_into()
+                    .map_err(|_| DiskError::FileCorrupt)?,
+            );
+            self.native_origin = None;
+        }
+        self.verify()
+    }
+}
+
+#[non_exhaustive]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MultipartAbortV2Certificate {
+    pub round: MultipartAbortRound,
+    pub disk_ids: Vec<Uuid>,
+    pub proofs: Vec<MultipartAbortV2Proof>,
+}
+impl MultipartAbortV2Certificate {
+    pub fn new(round: MultipartAbortRound, disk_ids: Vec<Uuid>, proofs: Vec<MultipartAbortV2Proof>) -> Self {
+        Self { round, disk_ids, proofs }
+    }
+    pub fn digest(&self) -> Result<[u8; 32]> {
+        Ok(Sha256::digest(rmp_serde::to_vec_named(self).map_err(super::super::Error::other)?).into())
+    }
+    pub fn verify(&self) -> Result<()> {
+        self.verify_with_authority(&ProofVerificationContext::RpcOnly)
+    }
+    pub fn verify_with_authority(&self, authority: &ProofVerificationContext) -> Result<()> {
+        self.validate_shape()?;
+        for proof in &self.proofs {
+            proof.verify_with_authority(authority)?;
+        }
+        Ok(())
+    }
+    pub fn has_prepared_participant(&self, slot: usize, disk_id: Uuid) -> bool {
+        self.proofs.iter().any(|proof| {
+            proof.snapshot.physical_slot == slot
+                && proof.snapshot.disk_id == disk_id
+                && proof.kind == MultipartAbortV2ProofKind::Prepared
+        })
+    }
+    pub(super) fn validate_shape(&self) -> Result<()> {
+        self.round.validate()?;
+        let n = self.round.lineage.geometry.disks();
+        let q = self.round.lineage.geometry.write_quorum();
+        if self.disk_ids.len() != n || self.proofs.len() < q || self.proofs.len() > n || self.disk_ids.iter().any(Uuid::is_nil) {
+            return Err(DiskError::FileCorrupt);
+        }
+        let mut ids = self.disk_ids.clone();
+        ids.sort_unstable();
+        if ids.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(DiskError::FileCorrupt);
+        }
+        let mut prev_slot = None;
+        let mut has_prepared = false;
+        for proof in &self.proofs {
+            proof.validate()?;
+            let slot = proof.snapshot.physical_slot;
+            if slot >= n
+                || prev_slot.is_some_and(|prev| prev >= slot)
+                || !matches!(proof.kind, MultipartAbortV2ProofKind::Prepared | MultipartAbortV2ProofKind::RootMissing)
+                || proof.round != self.round
+                || self.disk_ids.get(slot) != Some(&proof.snapshot.disk_id)
+            {
+                return Err(DiskError::FileCorrupt);
+            }
+            has_prepared |= proof.kind == MultipartAbortV2ProofKind::Prepared;
+            prev_slot = Some(slot);
+        }
+        if !has_prepared {
+            return Err(DiskError::FileCorrupt);
+        }
+        Ok(())
+    }
+    pub(super) fn prepare_wire(&mut self) -> Result<()> {
+        if self.proofs.len() > 16 {
+            return Err(DiskError::FileCorrupt);
+        }
+        for proof in &mut self.proofs {
+            proof.prepare_wire()?;
+        }
+        self.verify()
+    }
+    pub(super) fn validate_wire(&self) -> Result<()> {
+        self.verify()
+    }
+    pub(in crate::disk) fn hydrate_owned(
+        &mut self,
+        authority: &ProofVerificationContext,
+        validated: &super::super::local::multipart_source_abort::ValidatedAbortV2Certificate,
+    ) -> Result<()> {
+        validated.validate_certificate(self)?;
+        if let ProofVerificationContext::Local(local) = authority {
+            for proof in &mut self.proofs {
+                match proof.authentication {
+                    ProofAuthentication::NativeLocal => proof.attach_origin(local)?,
+                    ProofAuthentication::ClusterHmac(_) => proof.verify()?,
+                }
+            }
+        }
+        self.verify_with_authority(authority)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::multipart_proof_authority_tests::{fixture, local_authority};
@@ -377,29 +664,106 @@ mod tests {
         (authority, MultipartAbortCertificate { round, disk_ids, proofs })
     }
     #[test]
-    fn abort_certificate_requires_all_actual_ordered_participants_and_native_provenance() {
+    fn abort_certificate_v1_requires_all_participants_and_v2_requires_write_quorum_ordered_participants() {
         let (authority, certificate) = certificate();
-        certificate.verify_with_authority(&authority).unwrap();
-        let mut partial = certificate.clone();
-        partial.proofs.pop();
-        assert!(partial.verify_with_authority(&authority).is_err());
-        let mut reordered = certificate.clone();
+        certificate
+            .verify_with_authority(&authority)
+            .expect("full-cohort v1 certificate must verify");
+        let mut partial_v1 = certificate.clone();
+        partial_v1.proofs.pop();
+        assert!(
+            partial_v1.verify_with_authority(&authority).is_err(),
+            "v1 certificate must continue to require all N participants"
+        );
+
+        let v2_proofs = certificate
+            .disk_ids
+            .iter()
+            .enumerate()
+            .map(|(slot, id)| {
+                let mut snapshot = certificate.proofs[0].snapshot.clone();
+                snapshot.disk_id = *id;
+                snapshot.physical_slot = slot;
+                MultipartAbortV2Proof::issue(
+                    &authority,
+                    MultipartAbortV2ProofKind::Prepared,
+                    certificate.round.round,
+                    certificate.round.clone(),
+                    snapshot,
+                    None,
+                    None,
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let v2_full = MultipartAbortV2Certificate::new(certificate.round.clone(), certificate.disk_ids.clone(), v2_proofs);
+        v2_full
+            .verify_with_authority(&authority)
+            .expect("full-cohort v2 certificate must verify");
+        let mut quorum_partial = v2_full.clone();
+        quorum_partial.proofs.pop();
+        quorum_partial
+            .verify_with_authority(&authority)
+            .expect("write-quorum v2 certificate must verify");
+        let mut sub_quorum = quorum_partial.clone();
+        sub_quorum.proofs.pop();
+        assert!(sub_quorum.verify_with_authority(&authority).is_err());
+
+        let mut only_missing = MultipartAbortV2Certificate::new(
+            certificate.round.clone(),
+            certificate.disk_ids.clone(),
+            (0..3)
+                .map(|slot| {
+                    MultipartAbortV2Proof::issue(
+                        &authority,
+                        MultipartAbortV2ProofKind::RootMissing,
+                        certificate.round.round,
+                        certificate.round.clone(),
+                        MultipartSourceSnapshot {
+                            disk_id: certificate.disk_ids[slot],
+                            physical_slot: slot,
+                            lineage: certificate.round.lineage.clone(),
+                            generation: certificate.round.generation,
+                            revision: 0,
+                            phase: MultipartSourcePhase::RootMissing,
+                            state_sha256: [0; 32],
+                            head_sha256: None,
+                            inventory_sha256: [0; 32],
+                            capability_sha256: None,
+                            publication: None,
+                        },
+                        None,
+                        None,
+                    )
+                    .expect("issue RootMissing proof")
+                })
+                .collect(),
+        );
+        assert!(only_missing.verify_with_authority(&authority).is_err());
+        only_missing.proofs[0] = v2_full.proofs[0].clone();
+        only_missing
+            .verify_with_authority(&authority)
+            .expect("v2 certificate with Prepared + RootMissing at write quorum must verify");
+        assert!(only_missing.has_prepared_participant(0, certificate.disk_ids[0]));
+        assert!(!only_missing.has_prepared_participant(1, certificate.disk_ids[1]));
+
+        let mut reordered = v2_full.clone();
         reordered.proofs.swap(0, 1);
         assert!(reordered.verify_with_authority(&authority).is_err());
-        let mut duplicate = certificate.clone();
+        let mut duplicate = v2_full.clone();
         duplicate.disk_ids[1] = duplicate.disk_ids[0];
         assert!(duplicate.verify_with_authority(&authority).is_err());
-        let raw = rmp_serde::to_vec_named(&certificate).unwrap();
-        let decoded: MultipartAbortCertificate = rmp_serde::from_slice(&raw).unwrap();
-        assert_eq!(certificate.digest().unwrap(), decoded.digest().unwrap());
+        let raw = rmp_serde::to_vec_named(&v2_full).unwrap();
+        let decoded: MultipartAbortV2Certificate = rmp_serde::from_slice(&raw).unwrap();
+        assert_eq!(v2_full.digest().unwrap(), decoded.digest().unwrap());
         assert!(
             decoded.verify_with_authority(&authority).is_err(),
             "bare local bytes cannot issue closure authority"
         );
-        let mut forged = certificate.clone();
+        let mut forged = v2_full.clone();
         forged.round.generation.epoch += 1;
         assert!(forged.verify_with_authority(&authority).is_err());
-        assert!(certificate.verify_with_authority(&local_authority()).is_err());
+        assert!(v2_full.verify_with_authority(&local_authority()).is_err());
     }
     #[test]
     fn abort_target_proof_requires_committed_certificate_and_binds_historical_target() {

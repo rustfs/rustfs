@@ -34,17 +34,40 @@ impl<T> AvailableWalkers<T> {
 
     /// Rank available physical endpoints independently of random inventory
     /// order, waiter wakeups or the number of walker slots on a local disk.
+    #[cfg(test)]
     pub(super) fn take_for_bucket(&self, bucket: &str, parked: impl Fn(&T) -> bool) -> Option<WalkerSlot<T>> {
+        self.take_for_bucket_for_cycle(bucket, None, parked)
+    }
+
+    /// Rank available physical endpoints for a bucket, optionally mixing a
+    /// completed-cycle salt into the hash so consecutive full sweeps rotate
+    /// across disks in the erasure set while interrupted/checkpointed sweeps
+    /// (whose last completed cycle has not advanced) retain stable disk affinity
+    /// across turns and leader failovers.
+    pub(super) fn take_for_bucket_for_cycle(
+        &self,
+        bucket: &str,
+        cycle: Option<u64>,
+        parked: impl Fn(&T) -> bool,
+    ) -> Option<WalkerSlot<T>> {
         let mut idle = self.0.lock().unwrap_or_else(|err| err.into_inner());
         let mut prefix = Sha256::new();
         prefix.update(bucket.as_bytes());
         prefix.update([0]);
+        if let Some(cycle) = cycle {
+            prefix.update(cycle.to_le_bytes());
+            prefix.update([0]);
+        }
         let index = idle
             .iter()
             .enumerate()
             .map(|(index, slot)| {
                 let rank = prefix.clone().chain_update(slot.endpoint.as_bytes()).finalize();
-                (parked(&slot.walker.disk), rank, slot.endpoint.as_str(), index)
+                // Native directory anchors survive executor changes. A local
+                // parked fallback must not outrank the same stable endpoint
+                // on the next leader and restart another physical subtotal.
+                let live_handle_priority = !cfg!(any(target_os = "linux", target_os = "macos")) && parked(&slot.walker.disk);
+                (live_handle_priority, rank, slot.endpoint.as_str(), index)
             })
             .max()
             .map(|(_, _, _, index)| index)?;
@@ -100,7 +123,17 @@ mod tests {
             let parked = first
                 .take_for_bucket(bucket, |disk| *disk == alternative)
                 .expect("parked directory");
-            assert_eq!(parked.endpoint, alternative, "follow a parked stream on a previous fallback disk");
+            if cfg!(any(target_os = "linux", target_os = "macos")) {
+                assert_eq!(
+                    parked.endpoint, another.endpoint,
+                    "a local parked fallback cannot change the stable source after handoff"
+                );
+            } else {
+                assert_eq!(
+                    parked.endpoint, alternative,
+                    "retain live handles where native anchors cannot reopen a directory"
+                );
+            }
             first.release(parked);
             reordered.release(another);
         }
@@ -124,5 +157,32 @@ mod tests {
             id
         );
         assert!(slots.take_for_bucket("wide", |_| false).is_none());
+    }
+
+    #[test]
+    fn completed_cycle_salt_rotates_endpoints_while_same_cycle_stays_deterministic() {
+        let endpoints = ["disk-a", "disk-b", "disk-c", "disk-d"];
+        let first = pool(&endpoints);
+        let reordered = pool(&["disk-d", "disk-b", "disk-a", "disk-c"]);
+        let mut seen = std::collections::HashSet::new();
+        for cycle in 1..=16_u64 {
+            let slot_a = first
+                .take_for_bucket_for_cycle("bkt-fg-traffic", Some(cycle), |_| false)
+                .expect("walker from first pool");
+            let slot_b = reordered
+                .take_for_bucket_for_cycle("bkt-fg-traffic", Some(cycle), |_| false)
+                .expect("walker from reordered pool");
+            assert_eq!(
+                slot_a.endpoint, slot_b.endpoint,
+                "same completed-cycle salt must remain deterministic across inventory order for checkpoint resume"
+            );
+            seen.insert(slot_a.endpoint.clone());
+            first.release(slot_a);
+            reordered.release(slot_b);
+        }
+        assert!(
+            seen.len() > 1,
+            "consecutive completed cycles must rotate across multiple endpoints instead of pinning one disk: {seen:?}"
+        );
     }
 }

@@ -14,6 +14,12 @@
 // limitations under the License.
 
 use crate::disk::error_reduce::count_errs;
+
+static ENDPOINT_RECONNECT_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> = std::sync::LazyLock::new(tokio::sync::Notify::new);
+
+pub(crate) fn notify_endpoint_reconnect() {
+    ENDPOINT_RECONNECT_NOTIFY.notify_waiters();
+}
 #[cfg(any(test, feature = "test-util"))]
 use crate::disk::new_disk;
 use crate::error::{Error, Result, is_all_volume_not_found, is_err_object_not_found, is_err_strict_volume_not_found};
@@ -276,6 +282,7 @@ impl Sets {
             Some(name) => name,
             None => runtime_sources::local_node_name().await,
         };
+        let pool_commit_lock_wait_queue = Arc::new(crate::set_disk::CommitLockWaitQueue::new());
 
         for i in 0..set_count {
             let mut set_drive = Vec::with_capacity(set_drive_count);
@@ -336,7 +343,7 @@ impl Sets {
                 .cloned()
                 .unwrap_or_else(|| pool_lockers.clone());
 
-            let set_disks = SetDisks::new_with_instance_ctx(
+            let mut set_disks = SetDisks::new_with_instance_ctx(
                 resolved_node_name.clone(),
                 Arc::new(RwLock::new(set_drive)),
                 set_drive_count,
@@ -349,6 +356,7 @@ impl Sets {
                 instance_ctx.clone(),
             )
             .await;
+            Arc::make_mut(&mut set_disks).set_shared_commit_lock_wait_queue(Arc::clone(&pool_commit_lock_wait_queue));
 
             disk_set.push(set_disks);
         }
@@ -417,11 +425,16 @@ impl Sets {
     }
 
     async fn monitor_and_connect_endpoints_task(sets: Weak<Sets>, mut rx: Receiver<()>) {
-        let startup_delay = tokio::time::sleep(Duration::from_secs(5));
+        let startup_delay = tokio::time::sleep(if cfg!(any(test, feature = "test-util")) {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_secs(1)
+        });
         tokio::pin!(startup_delay);
 
         tokio::select! {
             _ = &mut startup_delay => {}
+            _ = ENDPOINT_RECONNECT_NOTIFY.notified() => {}
             _ = rx.recv() => {
                 warn!("monitor_and_connect_endpoints ctx cancelled");
                 return;
@@ -437,17 +450,26 @@ impl Sets {
         current.connect_disks().await;
         drop(current);
 
-        // TODO(backlog): make monitor_and_connect interval configurable instead of hardcoded 15s
-        let mut interval = tokio::time::interval(Duration::from_secs(15));
+        let mut interval = tokio::time::interval(if cfg!(any(test, feature = "test-util")) {
+            Duration::from_secs(15)
+        } else {
+            Duration::from_secs(2)
+        });
         loop {
             tokio::select! {
-               _= interval.tick()=>{
-                // debug!("tick...");
+               _ = interval.tick() => {
                 let Some(current) = sets.upgrade() else {
                     break;
                 };
                 current.connect_disks().await;
 
+                interval.reset();
+               },
+               _ = ENDPOINT_RECONNECT_NOTIFY.notified() => {
+                let Some(current) = sets.upgrade() else {
+                    break;
+                };
+                current.connect_disks().await;
                 interval.reset();
                },
 
@@ -1584,11 +1606,12 @@ impl Sets {
         version_id: &str,
         opts: &HealOpts,
         proof: crate::set_disk::AbsenceProofRequest<'_>,
+        capacity_store: Option<&crate::store::ECStore>,
     ) -> Result<(HealResultItem, Option<Error>, Option<crate::set_disk::HealedObjectAbsence>)> {
         let mut absence = None;
         let (item, error) = self
             .get_disks_for_heal_object(object, opts)?
-            .heal_object_with_retirement(bucket, object, version_id, opts, &mut absence, proof)
+            .heal_object_for_store(bucket, object, version_id, opts, &mut absence, proof, capacity_store)
             .await?;
         // A caller-owned lock does not expose its lease to this boundary.
         // Keep cleanup unverified when that lease cannot be checked here.

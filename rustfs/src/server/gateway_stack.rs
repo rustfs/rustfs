@@ -58,7 +58,9 @@ pub(crate) static CONFIG_HANDLER_CALLS: std::sync::atomic::AtomicUsize = std::sy
 
 use crate::app::dto_values::owner;
 use crate::runtime_sources::ServerContextSlot;
-use crate::server::gateway_handlers::{GatewayBackend, OPERATIONS, OperationTable, metadata_listing, register};
+use crate::server::gateway_handlers::{
+    GatewayBackend, OPERATIONS, OperationTable, bucket_config_delete, metadata_listing, register,
+};
 use crate::server::ssec_transport::{carries_ssec_headers, is_secure_transport, report_plaintext_ssec, require_tls};
 use crate::shared_types::{NativeTlsTransport, RemoteAddr};
 use crate::storage_api::server::http::request_context::RequestContext;
@@ -151,6 +153,8 @@ pub(crate) enum GatewayAssemblyError {
     AdminDialect(Vec<rustfs_gateway_core::dialect::DialectError>),
     #[error("the metadata listing dialect refused its assembly: {0:?}")]
     MetadataListingDialect(Vec<rustfs_gateway_core::dialect::DialectError>),
+    #[error("the bucket configuration delete dialect refused its assembly: {0:?}")]
+    BucketConfigurationDeleteDialect(Vec<rustfs_gateway_core::dialect::DialectError>),
     #[error("RUSTFS_KEYSTONE_ENABLE configuration is invalid: {0}")]
     KeystoneConfig(rustfs_keystone::KeystoneError),
     #[error("RUSTFS_KEYSTONE_ENABLE requires an initialized Keystone provider before the gateway stack is assembled")]
@@ -195,7 +199,7 @@ impl GatewayStack {
         let iam = Arc::new(ServerIam {
             server_ctx: Arc::clone(&assembly.server_ctx),
         });
-        let root = Arc::new(live_root(Arc::clone(&assembly.server_ctx)));
+        let root = Arc::new(control_plane_root(&assembly)?);
         admin::assemble(assembly, iam, root)
     }
 
@@ -207,7 +211,7 @@ impl GatewayStack {
         let iam = Arc::new(ServerIam {
             server_ctx: Arc::clone(&assembly.server_ctx),
         });
-        let root = Arc::new(live_root(Arc::clone(&assembly.server_ctx)));
+        let root = Arc::new(control_plane_root(&assembly)?);
         control_plane::assemble(assembly, iam, root, router)
     }
 
@@ -217,7 +221,7 @@ impl GatewayStack {
         let iam = Arc::new(ServerIam {
             server_ctx: Arc::clone(&assembly.server_ctx),
         });
-        let root = Arc::new(live_root(Arc::clone(&assembly.server_ctx)));
+        let root = Arc::new(control_plane_root(&assembly)?);
         reserved_console::assemble(assembly, iam, root)
     }
 
@@ -249,11 +253,15 @@ impl GatewayStack {
         authorizer: impl Authorizer,
     ) -> Result<Self, GatewayAssemblyError> {
         let listings = metadata_listing::dialect().map_err(GatewayAssemblyError::MetadataListingDialect)?;
+        let config_deletes = bucket_config_delete::dialect().map_err(GatewayAssemblyError::BucketConfigurationDeleteDialect)?;
         let builder = Self::configured_builder(&assembly, iam, root, authorizer, std::convert::identity)?
             .answer_nul_torrent_keys_as_missing()
-            .dialect(&listings);
+            .dialect(&listings)
+            .dialect(&config_deletes);
         let backend = Arc::new(GatewayBackend::new(Arc::clone(&assembly.server_ctx)));
-        let builder = metadata_listing::register(register(OPERATIONS, builder, &backend), &assembly.server_ctx);
+        let builder = register(OPERATIONS, builder, &backend);
+        let builder = bucket_config_delete::register(builder, &backend);
+        let builder = metadata_listing::register(builder, &assembly.server_ctx);
         let service = builder.build().map_err(GatewayAssemblyError::Service)?;
         Ok(Self {
             service,
@@ -344,6 +352,7 @@ impl GatewayStack {
             crate::auth::reject_unsigned_extension_headers_on_signed_request(request.headers(), request.uri().query())
                 .err()
                 .map(|err| err.message().unwrap_or(crate::auth::UNSIGNED_HEADERS_MESSAGE).to_owned());
+        let missing_content_length_chunked_put = !self.control_plane && is_missing_content_length_chunked_object_put(&request);
         if self.control_plane {
             control_plane::attach_head(&mut request);
         }
@@ -373,7 +382,7 @@ impl GatewayStack {
         };
         extensions.insert(EarlyAuthHandoff::new());
         let secure_transport = attach_host_facts(extensions);
-        let refusal_request_id = unsigned_extension_refusal.as_ref().map(|_| {
+        let refusal_request_id = (unsigned_extension_refusal.is_some() || missing_content_length_chunked_put).then(|| {
             extensions
                 .get::<RequestContext>()
                 .and_then(host_request_id)
@@ -401,6 +410,10 @@ impl GatewayStack {
                 let request_id = refusal_request_id.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
                 return unsigned_extension_header_response(&message, &request_id, is_head, http1);
             }
+            if missing_content_length_chunked_put {
+                let request_id = refusal_request_id.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+                return missing_content_length_response(&request_id, is_head, http1);
+            }
             // The service's own entry, not its tower adapter: the adapter reads a body the handler
             // left unread in a detached task of its own, which takes the body away from
             // `EarlyResponseBodyService`, the drain the HTTP/1-2 shutdown accounting owns. The
@@ -417,6 +430,70 @@ impl GatewayStack {
             response
         }
     }
+}
+
+/// Returns true for HTTP/1.x S3 data-plane `PUT /{bucket}/{key}` requests carrying
+/// `Transfer-Encoding: chunked` without `Content-Length` and without AWS streaming headers
+/// (`x-amz-decoded-content-length` or `Content-Encoding: aws-chunked`).
+fn is_missing_content_length_chunked_object_put<B>(request: &Request<B>) -> bool {
+    if request.version() >= http::Version::HTTP_2 || *request.method() != http::Method::PUT {
+        return false;
+    }
+    let is_object_path = request
+        .uri()
+        .path()
+        .strip_prefix('/')
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(bucket, key)| !bucket.is_empty() && !key.is_empty());
+    if !is_object_path {
+        return false;
+    }
+    let headers = request.headers();
+    let has_chunked_transfer_encoding = headers
+        .get_all(http::header::TRANSFER_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|token| token.trim().eq_ignore_ascii_case("chunked"));
+    if !has_chunked_transfer_encoding {
+        return false;
+    }
+    if headers.contains_key(http::header::CONTENT_LENGTH) || headers.contains_key("x-amz-decoded-content-length") {
+        return false;
+    }
+    let has_aws_chunked_encoding = headers
+        .get_all(http::header::CONTENT_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|token| token.trim().eq_ignore_ascii_case("aws-chunked"));
+    !has_aws_chunked_encoding
+}
+
+/// Renders an S3 `411 Length Required` (`MissingContentLength`) refusal before authentication when
+/// an HTTP/1.1 data-plane object `PUT` uses `Transfer-Encoding: chunked` without a declared length.
+fn missing_content_length_response(request_id: &str, is_head: bool, http1: bool) -> Response<rustfs_gateway::Body> {
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>MissingContentLength</Code><Message>You must provide the Content-Length HTTP header.</Message><RequestId>{request_id}</RequestId></Error>"
+    );
+    let content_length = xml.len();
+    let body = if is_head {
+        rustfs_gateway::Body::empty()
+    } else {
+        rustfs_gateway::Body::from_bytes(bytes::Bytes::from(xml))
+    };
+    let mut response = Response::new(body);
+    *response.status_mut() = http::StatusCode::LENGTH_REQUIRED;
+    let headers = response.headers_mut();
+    headers.insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static("application/xml"));
+    headers.insert(http::header::CONTENT_LENGTH, http::HeaderValue::from(content_length));
+    if let Ok(value) = http::HeaderValue::from_str(request_id) {
+        headers.insert(http::header::HeaderName::from_static("x-amz-request-id"), value);
+    }
+    if http1 {
+        headers.insert(http::header::CONNECTION, http::HeaderValue::from_static("close"));
+    }
+    response
 }
 
 /// Renders an S3 `403 AccessDenied` refusal matching the gateway's header guard format when a
@@ -728,6 +805,29 @@ impl EarlyAuthHandoff {
     }
 }
 
+/// Control-plane and admin hosts bypass `ReadinessGateLayer` so their own admission gates
+/// (`AdminBridge`, `S3Router::admit`, `ReservedConsole`) can return an audited `503
+/// ServiceUnavailable` after signature verification. While `server_ctx` has no installed
+/// `AppContext`, verify root signatures against this server's configured `GatewayAssembly`
+/// credentials; once `AppContext` is installed, delegate strictly to `live_root`.
+pub(super) fn control_plane_root(
+    assembly: &GatewayAssembly,
+) -> Result<impl Fn() -> Option<Arc<RootCredentials>> + Send + Sync + 'static, GatewayAssemblyError> {
+    let startup_root = Arc::new(
+        RootCredentials::new(&assembly.root_access_key, &assembly.root_secret_key, &assembly.root_secret_key)
+            .map_err(GatewayAssemblyError::RootCredentials)?,
+    );
+    let server_ctx = Arc::clone(&assembly.server_ctx);
+    let live = live_root(Arc::clone(&server_ctx));
+    Ok(move || {
+        if server_ctx.installed_app_context().is_some() {
+            live()
+        } else {
+            Some(Arc::clone(&startup_root))
+        }
+    })
+}
+
 /// The root credentials of one server as they are now, read strictly from this server's installed
 /// `AppContext` (never falling back to process-global credentials or token-signing keys). `None`
 /// while this server context is uninstalled, lacks root credentials, or cannot verify a signature,
@@ -808,9 +908,26 @@ mod snowball_tests {
     use tokio_tar::Header;
     use uuid::Uuid;
 
-    #[tokio::test]
+    #[test]
     #[serial_test::serial]
-    async fn snowball_extract_preserves_sha256_failure_after_sniffing() {
+    fn snowball_extract_preserves_sha256_failure_after_sniffing() {
+        let handle = std::thread::Builder::new()
+            .name("snowball-sha256".to_string())
+            .stack_size(8 * rustfs_config::DEFAULT_THREAD_STACK_SIZE)
+            .spawn(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("snowball test runtime");
+                runtime.block_on(snowball_extract_preserves_sha256_failure_after_sniffing_case());
+            })
+            .expect("snowball test thread");
+        if let Err(payload) = handle.join() {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    async fn snowball_extract_preserves_sha256_failure_after_sniffing_case() {
         let store = crate::app::gating_test_env::shared_gating_ecstore().await;
         if crate::runtime_sources::current_app_context().is_none() {
             crate::runtime_sources::install_test_app_context(Arc::clone(&store)).await;
@@ -1131,6 +1248,76 @@ mod plaintext_ssec_tests {
 
         let ok = response(StatusCode::NO_CONTENT, "");
         assert!(!is_plaintext_ssec_refusal_response(&ok));
+    }
+}
+
+#[cfg(test)]
+mod chunked_put_length_tests {
+    use super::{is_missing_content_length_chunked_object_put, missing_content_length_response};
+    use http::{Method, Request, StatusCode, Version, header};
+
+    #[test]
+    fn rejects_only_http1_chunked_object_puts_without_length_or_aws_chunked() {
+        let req = Request::builder()
+            .method(Method::PUT)
+            .uri("/bucket/key")
+            .version(Version::HTTP_11)
+            .header(header::TRANSFER_ENCODING, "chunked")
+            .body(())
+            .unwrap();
+        assert!(is_missing_content_length_chunked_object_put(&req));
+
+        let with_len = Request::builder()
+            .method(Method::PUT)
+            .uri("/bucket/key")
+            .version(Version::HTTP_11)
+            .header(header::TRANSFER_ENCODING, "chunked")
+            .header(header::CONTENT_LENGTH, "5")
+            .body(())
+            .unwrap();
+        assert!(!is_missing_content_length_chunked_object_put(&with_len));
+
+        let with_decoded = Request::builder()
+            .method(Method::PUT)
+            .uri("/bucket/key")
+            .version(Version::HTTP_11)
+            .header(header::TRANSFER_ENCODING, "chunked")
+            .header("x-amz-decoded-content-length", "5")
+            .body(())
+            .unwrap();
+        assert!(!is_missing_content_length_chunked_object_put(&with_decoded));
+
+        let with_aws_chunked = Request::builder()
+            .method(Method::PUT)
+            .uri("/bucket/key")
+            .version(Version::HTTP_11)
+            .header(header::TRANSFER_ENCODING, "chunked")
+            .header(header::CONTENT_ENCODING, "aws-chunked")
+            .body(())
+            .unwrap();
+        assert!(!is_missing_content_length_chunked_object_put(&with_aws_chunked));
+
+        let bucket_only = Request::builder()
+            .method(Method::PUT)
+            .uri("/bucket")
+            .version(Version::HTTP_11)
+            .header(header::TRANSFER_ENCODING, "chunked")
+            .body(())
+            .unwrap();
+        assert!(!is_missing_content_length_chunked_object_put(&bucket_only));
+
+        let h2 = Request::builder()
+            .method(Method::PUT)
+            .uri("/bucket/key")
+            .version(Version::HTTP_2)
+            .header(header::TRANSFER_ENCODING, "chunked")
+            .body(())
+            .unwrap();
+        assert!(!is_missing_content_length_chunked_object_put(&h2));
+
+        let resp = missing_content_length_response("req-411", false, true);
+        assert_eq!(resp.status(), StatusCode::LENGTH_REQUIRED);
+        assert_eq!(resp.headers().get(header::CONNECTION).and_then(|v| v.to_str().ok()), Some("close"));
     }
 }
 

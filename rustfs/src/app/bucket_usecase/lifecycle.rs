@@ -40,6 +40,14 @@ fn spawn_bounded_lifecycle_scan(
     true
 }
 
+pub(super) fn spawn_expiry_scan(store: Arc<ECStore>, bucket: String, request_context: Option<request_context::RequestContext>) {
+    spawn_bounded_lifecycle_scan(&EXPIRY_SCAN_ADMISSION, request_context, async move {
+        if let Err(err) = enqueue_expiry_for_existing_objects(store, &bucket).await {
+            warn!(bucket = %bucket, error = %err, "failed to enqueue expiry for existing objects");
+        }
+    });
+}
+
 pub(crate) enum PreparedLifecycleConfiguration {
     Missing,
     InvalidStatus,
@@ -349,13 +357,7 @@ impl DefaultBucketUsecase {
                 if lifecycle_has_expiry_rules(&input_cfg)
                     && let Some(store) = self.object_store()
                 {
-                    let bucket_name = bucket.to_owned();
-                    let request_context = envelope.request_context().cloned();
-                    spawn_bounded_lifecycle_scan(&EXPIRY_SCAN_ADMISSION, request_context, async move {
-                        if let Err(err) = enqueue_expiry_for_existing_objects(store, &bucket_name).await {
-                            warn!(bucket = %bucket_name, error = ?err, "failed to enqueue expiry for existing objects");
-                        }
-                    });
+                    spawn_expiry_scan(store, bucket.to_owned(), envelope.request_context().cloned());
                 }
 
                 if lifecycle_has_abort_multipart_rules(&input_cfg)

@@ -390,6 +390,30 @@ impl LockMetadata {
     }
 }
 
+mod option_uuid_serde {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use uuid::Uuid;
+
+    pub(super) fn serialize<S>(value: &Option<Uuid>, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match value {
+            Some(id) => serializer.serialize_some(&id.to_string()),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> std::result::Result<Option<Uuid>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = Option::<String>::deserialize(deserializer)?;
+        raw.map(|text| Uuid::parse_str(&text).map_err(serde::de::Error::custom))
+            .transpose()
+    }
+}
+
 /// Lock request structure
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LockRequest {
@@ -424,6 +448,11 @@ pub struct LockRequest {
     /// always advance their voter generation, including for legacy requests.
     #[serde(default)]
     pub cache_fence_stamp_requested: bool,
+    /// Optional authenticated caller process incarnation (`boot_epoch`) used to
+    /// fence stale lock reclamation on peer restart without disturbing locks
+    /// granted to the restarted peer's newer incarnation.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "option_uuid_serde")]
+    pub owner_incarnation: Option<uuid::Uuid>,
 }
 
 impl LockRequest {
@@ -442,7 +471,14 @@ impl LockRequest {
             suppress_contention_logs: false,
             refresh_interval: None,
             cache_fence_stamp_requested: false,
+            owner_incarnation: None,
         }
+    }
+
+    /// Attach the caller's authenticated process incarnation (`boot_epoch`).
+    pub fn with_owner_incarnation(mut self, incarnation: uuid::Uuid) -> Self {
+        self.owner_incarnation = Some(incarnation);
+        self
     }
 
     /// Set acquire timeout (how long to wait for lock acquisition)
@@ -820,6 +856,17 @@ impl WaitQueueItem {
     pub fn wait_duration(&self) -> Duration {
         self.wait_start_time.elapsed().unwrap_or_default()
     }
+}
+
+/// Quantitative telemetry for a single lock acquisition attempt sequence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LockAcquireStats {
+    /// Total `LockClient::acquire_lock` voting RPCs dispatched across all attempts.
+    pub vote_rpcs_dispatched: u32,
+    /// Number of quorum rounds attempted (`1` for first-round uncontended success).
+    pub attempts: u32,
+    /// Whether the acquisition encountered contention (slow path, retry round, or voter contention).
+    pub contended: bool,
 }
 
 #[cfg(test)]

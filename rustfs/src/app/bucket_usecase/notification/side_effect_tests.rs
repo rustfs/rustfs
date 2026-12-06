@@ -167,7 +167,7 @@ fn expected_rules() -> Vec<RuntimeRule> {
     .into()
 }
 
-fn notification_envelope(bucket: &str, slot: &Arc<ServerContextSlot>) -> RequestEnvelope {
+fn notification_envelope(bucket: &str, slot: &Arc<ServerContextSlot>, method: Method) -> RequestEnvelope {
     let mut extensions = Extensions::new();
     extensions.insert(ReqInfo {
         bucket: Some(bucket.to_owned()),
@@ -176,7 +176,7 @@ fn notification_envelope(bucket: &str, slot: &Arc<ServerContextSlot>) -> Request
     extensions.insert(slot.clone());
     RequestEnvelope::from_parts(
         RequestHead {
-            method: Method::PUT,
+            method,
             uri: format!("/{bucket}?notification").parse().unwrap(),
             headers: HeaderMap::new(),
             credentials: None,
@@ -187,7 +187,7 @@ fn notification_envelope(bucket: &str, slot: &Arc<ServerContextSlot>) -> Request
     )
 }
 
-async fn authorize_notification_put(
+async fn authorize_notification_write(
     slot: &Arc<ServerContextSlot>,
     envelope: &mut RequestEnvelope,
     bucket: &str,
@@ -207,8 +207,8 @@ async fn put_notification(
     bucket: &str,
     configuration: NotificationConfiguration,
 ) -> rustfs_s3_types::S3Result<gateway_dto::PutBucketNotificationConfigurationOutput> {
-    let mut envelope = notification_envelope(bucket, slot);
-    authorize_notification_put(slot, &mut envelope, bucket).await?;
+    let mut envelope = notification_envelope(bucket, slot, Method::PUT);
+    authorize_notification_write(slot, &mut envelope, bucket).await?;
     let (destinations, prepared) = crate::server::prepare_notification_configuration(configuration);
     DefaultBucketUsecase::with_context(slot.app_context())
         .execute_put_bucket_notification_configuration(envelope, bucket, destinations, prepared)
@@ -328,7 +328,6 @@ fn check_notification_write_order() {
                 assert_eq!(
                     *calls.lock().unwrap(),
                     [
-                        Observation::Rules(Callback::Validate, region.clone(), Vec::new(), NEW_XML.to_vec()),
                         Observation::Reload(Callback::ReloadStarted, "put bucket notification", false),
                         Observation::Reload(Callback::ReloadCompleted, "put bucket notification", false),
                     ]
@@ -394,8 +393,8 @@ fn put_notification_does_not_write_after_the_bucket_is_recreated() {
         let context = Arc::new(app_context_from_current_environment(&ambient).with_test_notify_interface(recorder));
         let slot = ServerContextSlot::new();
         assert!(slot.install(context));
-        let mut envelope = notification_envelope(&bucket, &slot);
-        authorize_notification_put(&slot, &mut envelope, &bucket).await.unwrap();
+        let mut envelope = notification_envelope(&bucket, &slot, Method::PUT);
+        authorize_notification_write(&slot, &mut envelope, &bucket).await.unwrap();
         assert_eq!(bucket_config_mutation_incarnation(&envelope, &bucket).unwrap(), Some(first));
 
         let mismatch = DefaultBucketUsecase::without_context()
@@ -473,10 +472,35 @@ fn notification_dispatch_follows_peer_reload_delete_and_recreation() {
         assert!(system.has_subscriber(&bucket, &EventName::ObjectCreatedPut).await);
         assert!(engine.is_target_bound_to_any_bucket(&inert_target).await);
 
+        let policy = serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [{"Effect": "Allow", "Principal": {"AWS": "*"}, "Action": ["s3:PutBucketNotification"],
+                "Resource": [format!("arn:aws:s3:::{bucket}")]}]
+        });
         store
-            .update_bucket_metadata_config(&bucket, BUCKET_NOTIFICATION_CONFIG, EMPTY_XML.to_vec())
+            .update_bucket_metadata_config(&bucket, BUCKET_POLICY_CONFIG, serde_json::to_vec(&policy).unwrap())
             .await
-            .expect("remove subscription durably");
+            .expect("allow the notification configuration write");
+        let slot = ServerContextSlot::new();
+        assert!(slot.install(Arc::new(app_context_from_current_environment(&ambient))));
+        let mut envelope = notification_envelope(&bucket, &slot, Method::DELETE);
+        authorize_notification_write(&slot, &mut envelope, &bucket)
+            .await
+            .expect("authorize DELETE");
+        DefaultBucketUsecase::with_context(slot.app_context())
+            .execute_delete_bucket_notification_configuration(envelope, &bucket)
+            .await
+            .expect("delete the notification configuration");
+
+        assert!(read_notification_xml(&bucket).await.is_empty());
+        assert!(!system.has_subscriber(&bucket, &EventName::ObjectCreatedPut).await);
+        assert!(
+            engine
+                .match_targets(&bucket, EventName::ObjectCreatedPut, "object")
+                .await
+                .is_empty()
+        );
+        assert!(!engine.is_target_bound_to_any_bucket(&inert_target).await);
         // Stand in for a peer whose cache has not received the reload yet.
         crate::storage::storage_api::set_bucket_metadata(bucket.clone(), (*old).clone())
             .await

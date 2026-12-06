@@ -431,9 +431,15 @@ impl DefaultMultipartUsecase {
         }
 
         if !origin.is_managed() {
-            let dsc =
-                must_replicate_object(&bucket, &key, &mt2, "".to_string(), opts.delete_marker_replication_status(), opts.clone())
-                    .await;
+            let dsc = must_replicate_object(
+                &bucket,
+                &key,
+                &mt2,
+                "".to_string(),
+                opts.delete_marker_replication_status(),
+                opts.replication_request,
+            )
+            .await;
             if dsc.replicate_any() {
                 insert_str(&mut opts.user_defined, SUFFIX_REPLICATION_GENERATION, Uuid::new_v4().to_string());
                 insert_str(

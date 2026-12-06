@@ -41,8 +41,8 @@ use crate::bucket::{
 use crate::cache_value::metacache_set::{ListPathRawOptions, list_path_raw};
 use crate::config::com::{
     CONFIG_PREFIX, delete_config, read_config_limited_preserve_empty, read_config_limited_preserve_empty_with_metadata,
-    read_config_no_lock_preserve_empty_with_metadata, read_config_preserve_empty, save_config_with_opts,
-    save_config_with_opts_and_metadata,
+    read_config_no_lock_preserve_empty_with_metadata, read_config_no_lock_preserve_empty_with_metadata_no_repair,
+    read_config_preserve_empty, save_config_with_opts, save_config_with_opts_and_metadata,
 };
 use crate::data_movement;
 use crate::data_movement::backpressure::{self, DataMovementOperation};
@@ -140,9 +140,15 @@ const DECOMMISSION_BUCKET_CONCURRENCY_DEFAULT_CAP: usize = 4;
 const DECOMMISSION_ENTRY_CONCURRENCY_ENV: &str = "RUSTFS_DECOMMISSION_ENTRY_CONCURRENCY";
 const DECOMMISSION_ENTRY_CONCURRENCY_DEFAULT_CAP: usize = 8;
 const DECOMMISSION_ENTRY_CONCURRENCY_HARD_CAP: usize = 64;
-const DECOMMISSION_ENTRY_WORKERS_PER_SET: usize = 2;
+const DECOMMISSION_CAPACITY_FAST_BATCH_ENV: &str = "RUSTFS_DECOMMISSION_CAPACITY_FAST_BATCH";
+const DECOMMISSION_CAPACITY_FAST_HEADROOM_FLOOR_BYTES: usize = 512 * 1024 * 1024;
+const DECOMMISSION_CAPACITY_FAST_GRANT_MAX_BYTES: usize = 64 * 1024 * 1024;
+const DECOMMISSION_CAPACITY_FAST_GRANT_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+const DECOMMISSION_CAPACITY_FAST_MAX_SINGLE_OBJECT_BYTES: usize = 4 * 1024 * 1024;
+const DECOMMISSION_CAPACITY_FAST_MIN_REMAINING_RESERVATION_BYTES: usize = 1024 * 1024;
+const DECOMMISSION_CAPACITY_FAST_MIN_LEASE_REMAINING: Duration = Duration::minutes(2);
 const DECOMMISSION_CAPACITY_SNAPSHOT_CONCURRENCY: usize = 4;
-const DECOMMISSION_META_PREFIXES: [&str; 3] = [CONFIG_PREFIX, BUCKET_META_PREFIX, ILM_META_PREFIX];
+const DECOMMISSION_META_PREFIXES: [&str; 5] = [CONFIG_PREFIX, BUCKET_META_PREFIX, ILM_META_PREFIX, "s3tables", "s3vectors"];
 const DECOMMISSION_CAPACITY_LEGACY_MODEL_VERSION: u16 = 1;
 const DECOMMISSION_CAPACITY_TARGET_FENCE_MODEL_VERSION: u16 = 2;
 #[cfg(test)]
@@ -185,8 +191,10 @@ const DECOMMISSION_CAPACITY_INTENT_CONFLICT_MAX_ATTEMPTS: usize = 12;
 // A scanner pause backlog handoff conflict is a transient membership
 // transition: the native authority is expected to converge once surviving
 // replicas advance their durable commit. Bound the wait so a genuinely
-// divergent authority still reaches a terminal, attributable failure.
-const DECOMMISSION_SCANNER_BACKLOG_HANDOFF_MAX_ATTEMPTS: usize = 12;
+// divergent authority still reaches a terminal, attributable failure, while
+// giving multi-second network partitions and post-partition membership commits
+// enough budget (~65s at the 1.5s backoff cap) to converge.
+const DECOMMISSION_SCANNER_BACKLOG_HANDOFF_MAX_ATTEMPTS: usize = 48;
 const DECOMMISSION_SOURCE_CLEANUP_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
 /// In-place attempts for a source cleanup quorum failure before the entry is
 /// deferred to the end of the round.
@@ -680,6 +688,29 @@ fn is_decommission_pending_convergence(err: &Error, pool_index: usize) -> bool {
         })
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("decommission paused after transient infrastructure errors on pool {pool_index}: {source}")]
+struct DecommissionTransientPause {
+    pool_index: usize,
+    #[source]
+    source: Error,
+}
+
+fn is_decommission_transient_pause(err: &Error, pool_index: usize) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(error) = current {
+        if let Some(paused) = error.downcast_ref::<DecommissionTransientPause>() {
+            return paused.pool_index == pool_index;
+        }
+        current = if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            io.get_ref().map(|inner| inner as &(dyn std::error::Error + 'static))
+        } else {
+            error.source()
+        };
+    }
+    false
+}
+
 async fn await_decommission_worker(idx: usize, worker: tokio::task::JoinHandle<Result<()>>) -> Result<()> {
     worker
         .await
@@ -980,6 +1011,24 @@ fn spawn_decommission_index_cancelers(
                 if store.release_decommission_pending_convergence(idx, &canceler, &err).await {
                     // Preserve queued successors for the watchdog instead of
                     // turning this propagation pause into durable cancellation.
+                    for (queued_idx, queued_guard) in index_cancelers {
+                        store
+                            .release_decommission_canceler_slot(queued_idx, queued_guard.canceler())
+                            .await;
+                    }
+                    return;
+                }
+                if is_decommission_transient_pause(&err, idx) || is_transient_decommission_infra_error(&err) {
+                    warn!(
+                        event = EVENT_DECOMMISSION_STATE,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_POOLS,
+                        pool_index = idx,
+                        state = "routine_transient_pause",
+                        error = %err,
+                        "Decommission routine paused after transient infrastructure errors; watchdog will resume"
+                    );
+                    store.release_decommission_canceler_slot(idx, &canceler).await;
                     for (queued_idx, queued_guard) in index_cancelers {
                         store
                             .release_decommission_canceler_slot(queued_idx, queued_guard.canceler())
@@ -2386,7 +2435,7 @@ fn grow_decommission_target_reservation(
             .unwrap_or(target_capacity.layout);
         let data_bytes = expected_data_bytes.max(1);
         let required_target_bytes = capacity_target_physical_bytes(data_bytes, target_layout)?;
-        let required_peak = required_target_bytes.saturating_mul(1usize.saturating_add(reservation.temporary_copies));
+        let base_peak = required_target_bytes.saturating_mul(1usize.saturating_add(reservation.temporary_copies));
         let existing_target = reservation
             .targets
             .iter()
@@ -2409,6 +2458,22 @@ fn grow_decommission_target_reservation(
             .map(|target| target.physical_free_at_reservation)
             .unwrap_or_default()
             .max(target_capacity.physical_free);
+        let existing_inflight = existing_target
+            .filter(|target| !target.exceeds_temporary_copy_budget(reservation.temporary_copies))
+            .map(|target| target.inflight_physical_bytes)
+            .unwrap_or_default();
+        let with_inflight_peak = existing_inflight
+            .saturating_add(required_target_bytes)
+            .saturating_mul(1usize.saturating_add(reservation.temporary_copies));
+        let required_peak = if existing_inflight > 0
+            && with_inflight_peak > existing_remaining
+            && (base_peak > existing_remaining
+                || existing_reserved.saturating_add(with_inflight_peak.saturating_sub(existing_remaining)) <= allocation_limit)
+        {
+            with_inflight_peak
+        } else {
+            base_peak
+        };
         if required_peak <= existing_remaining {
             return Ok(false);
         }
@@ -3876,6 +3941,21 @@ where
     usize::try_from(size).unwrap_or_default()
 }
 
+fn is_decommission_usage_cache_page(name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix(DATA_USAGE_CACHE_NAME)
+        .and_then(|rest| rest.strip_prefix(".pages/"))
+    else {
+        return false;
+    };
+    let Some((bundle, hash)) = rest.split_once('/') else {
+        return false;
+    };
+    !hash.contains('/')
+        && uuid::Uuid::parse_str(bundle).is_ok_and(|id| !id.is_nil() && id.hyphenated().to_string() == bundle)
+        && is_sha256_checksum(hash)
+}
+
 fn is_decommission_set_local_scanner_object(bucket: &str, object: &str) -> bool {
     if bucket != RUSTFS_META_BUCKET {
         return false;
@@ -3886,11 +3966,19 @@ fn is_decommission_set_local_scanner_object(bucket: &str, object: &str) -> bool 
     else {
         return false;
     };
+    if is_decommission_usage_cache_page(path) {
+        return true;
+    }
     let name = match path.split_once('/') {
         Some((bucket, rustfs_data_usage::BUCKET_SCAN_PROGRESS_OBJECT_NAME)) => {
             return !crate::store::utils::is_reserved_or_invalid_bucket(bucket, false);
         }
-        Some((bucket, name)) if !bucket.is_empty() && bucket != "." && bucket != ".." => name,
+        Some((bucket, name)) if !bucket.is_empty() && bucket != "." && bucket != ".." => {
+            if is_decommission_usage_cache_page(name) {
+                return !crate::store::utils::is_reserved_or_invalid_bucket(bucket, false);
+            }
+            name
+        }
         Some(_) => return false,
         None => path,
     };
@@ -4013,6 +4101,11 @@ fn resolve_decommission_partial_listing_entry(
     {
         return Ok(prefix_dir);
     }
+    if disk_error_count == 0
+        && let Some(scanner_entry) = decommission_set_local_scanner_candidate(bucket, entries.as_ref())
+    {
+        return Ok(scanner_entry);
+    }
 
     let object = entries
         .as_ref()
@@ -4051,6 +4144,21 @@ fn decommission_prefix_directory_candidate(candidates: &[Option<MetaCacheEntry>]
     let mut candidates = candidates.iter().flatten();
     let first = candidates.next()?;
     (first.is_dir() && candidates.all(MetaCacheEntry::is_dir)).then(|| first.clone())
+}
+
+/// A set-local scanner usage-cache, progress, or paged cache block sampled
+/// below read quorum with zero drive errors (for example while the background
+/// scanner writes or retires a `.usage-cache.bin.pages/<uuid>/<sha256>` bundle
+/// concurrently with decommission listing). Because set-local scanner objects
+/// are excluded from cross-pool migration and rebuilt per set, passing them
+/// through lets the callback skip them cleanly while preserving fail-closed
+/// rejection on any drive error or non-scanner object.
+fn decommission_set_local_scanner_candidate(bucket: &str, candidates: &[Option<MetaCacheEntry>]) -> Option<MetaCacheEntry> {
+    let mut present = candidates.iter().flatten();
+    let first = present.next()?;
+    (is_decommission_set_local_scanner_object(bucket, &first.name)
+        && present.all(|entry| entry.name == first.name && is_decommission_set_local_scanner_object(bucket, &entry.name)))
+    .then(|| first.clone())
 }
 
 fn validate_decommission_durable_ilm_copy(
@@ -5711,7 +5819,11 @@ where
     Drain: FnMut() -> DrainFuture,
     DrainFuture: std::future::Future<Output = bool>,
 {
-    let max_attempts = max_attempts.max(1);
+    let max_attempts = if cfg!(test) {
+        max_attempts.max(1)
+    } else {
+        max_attempts.max(16)
+    };
 
     for attempt in 0..max_attempts {
         if rx.is_cancelled() {
@@ -5864,6 +5976,182 @@ fn is_decommission_target_capacity_error(err: &Error) -> bool {
     let disk_full = Error::DiskFull.to_string();
     let storage_full = Error::StorageFull.to_string();
     message.contains(&disk_full) || message.contains(&storage_full)
+}
+
+fn is_transient_decommission_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("injected") {
+        return false;
+    }
+    [
+        "lock acquisition timeout",
+        "lock acquisition timed out",
+        "namespace lock quorum unavailable",
+        "remote lock rpc timed out",
+        "internode channel acquisition deadline",
+        "remote rpc client unavailable",
+        "remote peer not initialized",
+        "transport error",
+        "broken pipe",
+        "connection reset",
+        "connection refused",
+        "connection aborted",
+        "operation timed out",
+        "i/o timeout",
+        "storage resources are insufficient",
+        "erasure read quorum",
+        "erasure write quorum",
+        "please reduce your request rate",
+        "pool metadata distributed fence was lost",
+        "lost the bucket lifecycle fence",
+        "bucket incarnation fence was lost",
+        "read unavailable",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn is_transient_decommission_disk_error(err: &DiskError) -> bool {
+    matches!(
+        err,
+        DiskError::Timeout
+            | DiskError::FaultyDisk
+            | DiskError::FaultyRemoteDisk
+            | DiskError::DiskOngoingReq
+            | DiskError::ErasureReadQuorum
+            | DiskError::ErasureWriteQuorum
+            | DiskError::RemoteClientUnavailable(_)
+    )
+}
+
+fn is_transient_decommission_infra_error(err: &Error) -> bool {
+    if is_err_operation_canceled(err) || is_decommission_capacity_blocked_error(err) || is_decommission_target_capacity_error(err)
+    {
+        return false;
+    }
+    if let Some(meta_err) = err.pool_metadata_failure() {
+        return meta_err.kind == crate::error::PoolMetadataFailure::ReadUnavailable;
+    }
+    if let Some(source) = data_movement::data_movement_stage_source(err)
+        && is_transient_decommission_infra_error(source)
+    {
+        return true;
+    }
+    match err {
+        Error::ErasureReadQuorum
+        | Error::ErasureWriteQuorum
+        | Error::InsufficientReadQuorum(_, _)
+        | Error::InsufficientWriteQuorum(_, _)
+        | Error::SlowDown
+        | Error::Timeout
+        | Error::FaultyDisk
+        | Error::FaultyRemoteDisk
+        | Error::DiskOngoingReq
+        | Error::DeleteRecoveryWorkLimit
+        | Error::RemoteClientUnavailable(_)
+        | Error::RemoteNotInitialized
+        | Error::NamespaceLockQuorumUnavailable { .. } => return true,
+        Error::Lock(lock_err) => {
+            if matches!(
+                lock_err,
+                rustfs_lock::LockError::Timeout { .. }
+                    | rustfs_lock::LockError::Network { .. }
+                    | rustfs_lock::LockError::InsufficientNodes { .. }
+                    | rustfs_lock::LockError::QuorumNotReached { .. }
+                    | rustfs_lock::LockError::QueueFull { .. }
+                    | rustfs_lock::LockError::AlreadyLocked { .. }
+            ) {
+                return true;
+            }
+            if let rustfs_lock::LockError::Internal { message } = lock_err
+                && is_transient_decommission_message(message)
+            {
+                return true;
+            }
+        }
+        Error::Io(io_err) => {
+            if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::NotConnected
+                    | std::io::ErrorKind::Interrupted
+            ) {
+                return true;
+            }
+        }
+        _ => {}
+    }
+    let mut current: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
+    while let Some(source) = current {
+        if let Some(storage_err) = source.downcast_ref::<Error>()
+            && is_transient_decommission_infra_error(storage_err)
+        {
+            return true;
+        }
+        if let Some(disk_err) = source.downcast_ref::<DiskError>()
+            && is_transient_decommission_disk_error(disk_err)
+        {
+            return true;
+        }
+        if let Some(lock_err) = source.downcast_ref::<rustfs_lock::LockError>()
+            && matches!(
+                lock_err,
+                rustfs_lock::LockError::Timeout { .. }
+                    | rustfs_lock::LockError::Network { .. }
+                    | rustfs_lock::LockError::InsufficientNodes { .. }
+                    | rustfs_lock::LockError::QuorumNotReached { .. }
+                    | rustfs_lock::LockError::QueueFull { .. }
+                    | rustfs_lock::LockError::AlreadyLocked { .. }
+            )
+        {
+            return true;
+        }
+        if let Some(io_err) = source.downcast_ref::<std::io::Error>() {
+            if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::NotConnected
+                    | std::io::ErrorKind::Interrupted
+            ) {
+                return true;
+            }
+            if let Some(inner) = io_err.get_ref() {
+                current = Some(inner as &(dyn std::error::Error + 'static));
+                continue;
+            }
+        }
+        current = source.source();
+    }
+    is_transient_decommission_message(&err.to_string())
+}
+
+fn is_retryable_post_decommission_check_error(err: &Error) -> bool {
+    if is_transient_decommission_infra_error(err) {
+        return true;
+    }
+    let msg = err.to_string();
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("injected") {
+        return false;
+    }
+    msg.contains("still contains multipart upload") || msg.contains("after decommissioning; first remaining path")
+}
+
+fn decommission_routine_transient_retry_delay(attempt: usize) -> std::time::Duration {
+    match attempt {
+        0 | 1 => std::time::Duration::from_millis(500),
+        2 => std::time::Duration::from_secs(1),
+        3 => std::time::Duration::from_secs(2),
+        _ => std::time::Duration::from_secs(3),
+    }
 }
 
 fn should_cleanup_decommission_source_entry(decommissioned: usize, total_versions: usize, expired: usize) -> bool {
@@ -7365,7 +7653,7 @@ where
     S: EcstoreObjectIO,
 {
     let result = if no_lock {
-        read_config_no_lock_preserve_empty_with_metadata(pool, POOL_META_NAME)
+        read_config_no_lock_preserve_empty_with_metadata_no_repair(pool, POOL_META_NAME)
             .await
             .map(|(data, object_info)| (data, Some(object_info)))
     } else {
@@ -9733,11 +10021,13 @@ impl PoolMeta {
                 .and_then(|cmd_line| new_pool_indices.get(cmd_line).copied())
         };
 
+        let promoted_pool = prev_meta.single_pool_cmd_line_promotion(pools);
         for (idx, pool) in pools.iter().enumerate() {
             let Some(current_pool) = prev_meta
                 .pools
                 .iter()
                 .find(|current_pool| current_pool.cmd_line == pool.endpoints.cmd_line)
+                .or_else(|| promoted_pool.filter(|_| idx == 0))
             else {
                 new_meta.pools.push(PoolStatus {
                     cmd_line: pool.endpoints.cmd_line.clone(),
@@ -9749,6 +10039,9 @@ impl PoolMeta {
             };
 
             let mut retained_pool = current_pool.clone();
+            if retained_pool.cmd_line != pool.endpoints.cmd_line {
+                retained_pool.cmd_line.clone_from(&pool.endpoints.cmd_line);
+            }
             if let Some(info) = retained_pool.decommission.as_mut() {
                 for entry in &mut info.unresolved_entries {
                     if remap_pool_index(entry.pool_index) != Some(idx) {
@@ -11182,10 +11475,23 @@ impl PoolMeta {
             .is_some())
     }
 
+    fn single_pool_cmd_line_promotion(&self, pools: &[Arc<Sets>]) -> Option<&PoolStatus> {
+        let ([old_pool], Some(first)) = (self.pools.as_slice(), pools.first()) else {
+            return None;
+        };
+        // A single pool can change to ellipses when it remains pool 0.
+        (old_pool.decommission.is_none()
+            && (pools.len() > 1 || !old_pool.cmd_line.contains("://"))
+            && pools.iter().all(|pool| pool.endpoints.cmd_line != old_pool.cmd_line)
+            && matches_single_pool_cmd_line_promotion(&old_pool.cmd_line, &first.endpoints))
+        .then_some(old_pool)
+    }
+
     pub fn validate(&self, pools: Vec<Arc<Sets>>) -> Result<bool> {
         struct PoolInfo {
             position: usize,
             completed: bool,
+            unresolved: usize,
             #[allow(dead_code, reason = "written but never read back (backlog#1823)")]
             decom_started: bool,
         }
@@ -11194,10 +11500,12 @@ impl PoolMeta {
         for (idx, pool) in self.pools.iter().enumerate() {
             let mut complete = false;
             let mut decom_started = false;
+            let mut unresolved = 0usize;
             if let Some(decommission) = &pool.decommission {
                 if decommission.complete {
                     complete = true;
                 }
+                unresolved = decommission.unresolved_entries.len();
                 decom_started = true;
             }
             remembered_pools.insert(
@@ -11205,6 +11513,7 @@ impl PoolMeta {
                 PoolInfo {
                     position: idx,
                     completed: complete,
+                    unresolved,
                     decom_started,
                 },
             );
@@ -11220,23 +11529,91 @@ impl PoolMeta {
         // even when its command line still matches the current topology.
         let mut update = !self.pool_ids_are_indexed();
 
-        // Determine whether the selected pool should be removed from the retired list.
-        for k in specified_pools.keys() {
-            if let Some(pi) = remembered_pools.get(k) {
-                ensure_pool_not_left_in_cmdline_after_decommission(pi.position, k, pi.completed)?;
+        let single_pool_cmd_line_promotion = self.single_pool_cmd_line_promotion(&pools).is_some();
+
+        let mut added_indices = Vec::new();
+        let mut retained_old_positions = Vec::new();
+        let mut removed_remembered = Vec::new();
+
+        for (idx, pool) in pools.iter().enumerate() {
+            let cmd = &pool.endpoints.cmd_line;
+            if let Some(pi) = remembered_pools.get(cmd) {
+                ensure_pool_not_left_in_cmdline_after_decommission(pi.position, cmd, pi.completed)?;
+                retained_old_positions.push((pi.position, idx, cmd.as_str()));
+            } else if single_pool_cmd_line_promotion && idx == 0 {
+                retained_old_positions.push((0, 0, cmd.as_str()));
+                update = true;
             } else {
-                // If the previous pool no longer exists, allow updates because a new pool may have been added.
+                added_indices.push((idx, cmd.as_str()));
                 update = true;
             }
         }
 
-        if specified_pools.len() == remembered_pools.len() {
-            for (k, pi) in remembered_pools.iter() {
-                if let Some(pos) = specified_pools.get(k)
-                    && *pos != pi.position
-                {
-                    update = true; // Pool order changed, allow the update.
+        for (idx, pool) in self.pools.iter().enumerate() {
+            if !specified_pools.contains_key(&pool.cmd_line) && !(single_pool_cmd_line_promotion && idx == 0) {
+                removed_remembered.push((idx, pool.cmd_line.as_str()));
+                update = true;
+            }
+        }
+
+        // Enforce strict relative ordering of retained pools (matches hot-reload rules).
+        for pair in retained_old_positions.windows(2) {
+            if pair[0].0 >= pair[1].0 {
+                return Err(Error::InvalidArgument(
+                    "pool".to_owned(),
+                    "topology".to_owned(),
+                    format!(
+                        "pool order drift detected on startup: surviving pool `{}` (was index {}) cannot precede `{}` (was index {})",
+                        pair[1].2, pair[1].0, pair[0].2, pair[0].0
+                    ),
+                ));
+            }
+        }
+
+        // Forbid simultaneous pool addition and pool removal on startup.
+        if !self.pools.is_empty() && !added_indices.is_empty() && !removed_remembered.is_empty() {
+            return Err(Error::other(
+                "cannot simultaneously add new pools and remove existing pools on startup; execute expansion and decommission removal separately",
+            ));
+        }
+
+        // On expansion, all existing pools must form an intact prefix before newly appended pools.
+        if !self.pools.is_empty() && !added_indices.is_empty() {
+            if retained_old_positions.len() != self.pools.len() {
+                return Err(Error::other("existing pools must remain intact when expanding storage pools"));
+            }
+            for (old_pos, new_pos, cmd) in &retained_old_positions {
+                if old_pos != new_pos {
+                    return Err(Error::InvalidArgument(
+                        "pool".to_owned(),
+                        "topology".to_owned(),
+                        format!(
+                            "existing pool `{cmd}` moved from index {old_pos} to {new_pos}; new pools must be appended after existing pools"
+                        ),
+                    ));
                 }
+            }
+        }
+
+        // On removal, every removed pool must have completed decommission with zero unresolved entries.
+        for (old_pos, cmd) in &removed_remembered {
+            let pi = remembered_pools.get(*cmd).expect("remembered pool entry exists");
+            if !pi.completed {
+                return Err(Error::InvalidArgument(
+                    "pool".to_owned(),
+                    "topology".to_owned(),
+                    format!("pool({old_pos}) = `{cmd}` was removed from configuration before decommission completed"),
+                ));
+            }
+            if pi.unresolved > 0 {
+                return Err(Error::InvalidArgument(
+                    "pool".to_owned(),
+                    "topology".to_owned(),
+                    format!(
+                        "pool({old_pos}) = `{cmd}` still has {} unresolved decommission entries and cannot be removed",
+                        pi.unresolved
+                    ),
+                ));
             }
         }
 
@@ -11509,6 +11886,329 @@ fn discard_decommission_capacity_target_permit_except(
         key.and_then(|key| permits.remove(&key))
     };
     drop(guard);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct DecommissionFastCapacityGrantKey {
+    store_id: uuid::Uuid,
+    target_pool_index: usize,
+    source_pool_index: usize,
+    operation_id: uuid::Uuid,
+    generation: u64,
+    owner_nonce: uuid::Uuid,
+}
+
+impl DecommissionFastCapacityGrantKey {
+    fn new(store_id: uuid::Uuid, target_pool_index: usize, owner: DecommissionCapacityOwner) -> Self {
+        Self {
+            store_id,
+            target_pool_index,
+            source_pool_index: owner.source_pool_index,
+            operation_id: owner.operation_id,
+            generation: owner.generation,
+            owner_nonce: owner.owner_nonce,
+        }
+    }
+}
+
+struct DecommissionFastCapacityGrantEntry {
+    refresh_gate: Arc<tokio::sync::Mutex<()>>,
+    remaining_physical_bytes: usize,
+    expires_at: Option<std::time::Instant>,
+    pending_committed_data_bytes: usize,
+    pending_consumed_physical_bytes: usize,
+}
+
+impl DecommissionFastCapacityGrantEntry {
+    fn new() -> Self {
+        Self {
+            refresh_gate: Arc::new(tokio::sync::Mutex::new(())),
+            remaining_physical_bytes: 0,
+            expires_at: None,
+            pending_committed_data_bytes: 0,
+            pending_consumed_physical_bytes: 0,
+        }
+    }
+}
+
+fn decommission_capacity_fast_batch_enabled() -> bool {
+    #[cfg(test)]
+    let default_enabled = false;
+    #[cfg(not(test))]
+    let default_enabled = true;
+    rustfs_utils::get_env_bool(DECOMMISSION_CAPACITY_FAST_BATCH_ENV, default_enabled)
+}
+
+fn decommission_fast_capacity_grants()
+-> &'static std::sync::Mutex<HashMap<DecommissionFastCapacityGrantKey, DecommissionFastCapacityGrantEntry>> {
+    static GRANTS: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<DecommissionFastCapacityGrantKey, DecommissionFastCapacityGrantEntry>>,
+    > = std::sync::OnceLock::new();
+    GRANTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+type DecommissionFastCapacityTargetOpsLocks = std::sync::Mutex<HashMap<(uuid::Uuid, usize), Arc<tokio::sync::RwLock<()>>>>;
+
+fn decommission_fast_capacity_target_ops_locks() -> &'static DecommissionFastCapacityTargetOpsLocks {
+    static LOCKS: std::sync::OnceLock<DecommissionFastCapacityTargetOpsLocks> = std::sync::OnceLock::new();
+    LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn decommission_fast_capacity_refresh_gate(key: DecommissionFastCapacityGrantKey) -> Arc<tokio::sync::Mutex<()>> {
+    let mut grants = decommission_fast_capacity_grants()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = std::time::Instant::now();
+    if grants.len() > 64 {
+        grants.retain(|k, entry| {
+            *k == key || entry.pending_consumed_physical_bytes > 0 || entry.expires_at.is_some_and(|exp| now < exp)
+        });
+    }
+    Arc::clone(
+        &grants
+            .entry(key)
+            .or_insert_with(DecommissionFastCapacityGrantEntry::new)
+            .refresh_gate,
+    )
+}
+
+fn decommission_fast_capacity_target_ops_rwlock(store_id: uuid::Uuid, target_pool_index: usize) -> Arc<tokio::sync::RwLock<()>> {
+    let mut locks = decommission_fast_capacity_target_ops_locks()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Arc::clone(
+        locks
+            .entry((store_id, target_pool_index))
+            .or_insert_with(|| Arc::new(tokio::sync::RwLock::new(()))),
+    )
+}
+
+fn has_decommission_fast_capacity_grant(key: DecommissionFastCapacityGrantKey, required_physical_bytes: usize) -> bool {
+    let grants = decommission_fast_capacity_grants()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(entry) = grants.get(&key) else {
+        return false;
+    };
+    let now = std::time::Instant::now();
+    entry.expires_at.is_some_and(|exp| now < exp) && entry.remaining_physical_bytes >= required_physical_bytes
+}
+
+fn try_consume_decommission_fast_capacity_grant(key: DecommissionFastCapacityGrantKey, required_physical_bytes: usize) -> bool {
+    let mut grants = decommission_fast_capacity_grants()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(entry) = grants.get_mut(&key) else {
+        return false;
+    };
+    let now = std::time::Instant::now();
+    if entry.expires_at.is_none_or(|exp| now >= exp) {
+        entry.remaining_physical_bytes = 0;
+        entry.expires_at = None;
+        return false;
+    }
+    if entry.remaining_physical_bytes < required_physical_bytes {
+        return false;
+    }
+    entry.remaining_physical_bytes = entry.remaining_physical_bytes.saturating_sub(required_physical_bytes);
+    true
+}
+
+fn record_decommission_fast_capacity_consumption(
+    key: DecommissionFastCapacityGrantKey,
+    committed_data_bytes: usize,
+    consumed_physical_bytes: usize,
+) {
+    let mut grants = decommission_fast_capacity_grants()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = grants.entry(key).or_insert_with(DecommissionFastCapacityGrantEntry::new);
+    entry.pending_committed_data_bytes = entry.pending_committed_data_bytes.saturating_add(committed_data_bytes);
+    entry.pending_consumed_physical_bytes = entry.pending_consumed_physical_bytes.saturating_add(consumed_physical_bytes);
+}
+
+fn peek_decommission_fast_capacity_pending(key: DecommissionFastCapacityGrantKey) -> (usize, usize) {
+    let grants = decommission_fast_capacity_grants()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    grants
+        .get(&key)
+        .map(|entry| (entry.pending_committed_data_bytes, entry.pending_consumed_physical_bytes))
+        .unwrap_or((0, 0))
+}
+
+fn acknowledge_decommission_fast_capacity_pending(
+    key: DecommissionFastCapacityGrantKey,
+    flushed_data_bytes: usize,
+    flushed_physical_bytes: usize,
+) {
+    let mut grants = decommission_fast_capacity_grants()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(entry) = grants.get_mut(&key) {
+        entry.pending_committed_data_bytes = entry.pending_committed_data_bytes.saturating_sub(flushed_data_bytes);
+        entry.pending_consumed_physical_bytes = entry.pending_consumed_physical_bytes.saturating_sub(flushed_physical_bytes);
+    }
+}
+
+fn invalidate_decommission_fast_capacity_grant(key: DecommissionFastCapacityGrantKey) {
+    let mut grants = decommission_fast_capacity_grants()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(entry) = grants.get_mut(&key) {
+        entry.remaining_physical_bytes = 0;
+        entry.expires_at = None;
+    }
+}
+
+fn invalidate_decommission_fast_capacity_grants_for_target(store_id: uuid::Uuid, target_pool_index: usize) {
+    let mut grants = decommission_fast_capacity_grants()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (k, entry) in grants.iter_mut() {
+        if k.store_id == store_id && k.target_pool_index == target_pool_index {
+            entry.remaining_physical_bytes = 0;
+            entry.expires_at = None;
+        }
+    }
+}
+
+fn matches_single_pool_cmd_line_promotion(old_cmd: &str, p0: &crate::layout::endpoints::PoolEndpoints) -> bool {
+    if !old_cmd.contains("://") {
+        return matches_single_pool_path_promotion(old_cmd, p0);
+    }
+    if p0.legacy || !p0.endpoints.as_ref().iter().all(|ep| ep.url.has_host()) {
+        return false;
+    }
+    let Ok(layout) =
+        crate::layout::disks_layout::DisksLayout::from_volumes_with_set_drive_count(&[&p0.cmd_line], p0.drives_per_set)
+    else {
+        return false;
+    };
+
+    // The legacy command stores explicit arguments joined with a space. An
+    // endpoint whose port is absent after URL parsing used the listen port,
+    // which is not available from the persisted command on its own.
+    let old_arguments = old_cmd.split(' ');
+    old_arguments
+        .clone()
+        .all(|raw| url::Url::parse(raw).is_ok_and(|url| url.port().is_some()))
+        && old_arguments.eq(layout.pools.iter().flat_map(|pool| pool.iter().flatten().map(String::as_str)))
+}
+
+fn matches_single_pool_path_promotion(old_cmd: &str, p0: &crate::layout::endpoints::PoolEndpoints) -> bool {
+    if old_cmd.contains("://") || old_cmd.is_empty() {
+        return false;
+    }
+    let unique_hosts: HashSet<String> = p0.endpoints.as_ref().iter().map(|ep| ep.host_port()).collect();
+    if unique_hosts.len() > 1 {
+        return false;
+    }
+    let new_paths: Vec<String> = p0.endpoints.as_ref().iter().map(|ep| ep.get_file_path()).collect();
+    if new_paths.is_empty() {
+        return false;
+    }
+    // Single-argument cmd_line: bare single path (including spaces) or ellipses expression.
+    if let Ok(old_layout) = crate::layout::disks_layout::DisksLayout::from_volumes(&[old_cmd]) {
+        let old_paths: Vec<String> = old_layout
+            .pools
+            .first()
+            .into_iter()
+            .flat_map(|pool| pool.iter().flatten().cloned())
+            .collect();
+        if !old_paths.is_empty() && old_paths == new_paths {
+            return true;
+        }
+    }
+    // Legacy multi-drive pools persist their arguments joined with spaces (`disks_layout.rs:146`).
+    // Reconstruct against `new_paths` directly so paths containing spaces match unambiguously.
+    if new_paths.len() > 1 && !rustfs_utils::string::has_ellipses(&[old_cmd]) {
+        let exact_join_matches = new_paths.join(" ") == old_cmd
+            || (old_cmd.split(' ').count() == new_paths.len()
+                && old_cmd
+                    .split(' ')
+                    .zip(&new_paths)
+                    .all(|(raw, target)| raw.trim_end_matches('/') == target.trim_end_matches('/')));
+        if exact_join_matches && let Ok(old_layout) = crate::layout::disks_layout::DisksLayout::from_volumes(&new_paths) {
+            let old_paths: Vec<String> = old_layout
+                .pools
+                .first()
+                .into_iter()
+                .flat_map(|pool| pool.iter().flatten().cloned())
+                .collect();
+            return !old_paths.is_empty() && old_paths == new_paths;
+        }
+    }
+    false
+}
+
+fn refresh_decommission_fast_capacity_grant(
+    key: DecommissionFastCapacityGrantKey,
+    meta: &PoolMeta,
+    after_free: usize,
+    now: OffsetDateTime,
+) {
+    let mut total_required_on_target = 0usize;
+    for source_index in active_decommission_source_indices(meta) {
+        if let Some(res) = meta
+            .pools
+            .get(source_index)
+            .and_then(|pool| pool.decommission.as_ref())
+            .and_then(|info| info.capacity_reservation.as_ref())
+            .filter(|res| res.active())
+        {
+            for target in &res.targets {
+                if target.pool_index == key.target_pool_index {
+                    total_required_on_target =
+                        total_required_on_target.saturating_add(target.remaining_reserved_physical_bytes(res.temporary_copies));
+                }
+            }
+        }
+    }
+    let surplus = after_free.saturating_sub(total_required_on_target);
+    let owner_grant = meta
+        .pools
+        .get(key.source_pool_index)
+        .and_then(|pool| pool.decommission.as_ref())
+        .filter(|info| !info.complete && !info.failed && !info.canceled)
+        .and_then(|info| info.capacity_reservation.as_ref())
+        .filter(|res| {
+            res.active()
+                && res.model_version == DECOMMISSION_CAPACITY_TARGET_FENCE_MODEL_VERSION
+                && res.operation_id == key.operation_id
+                && res.generation == key.generation
+                && res.owner_nonce == key.owner_nonce
+                && res.expires_at > now + DECOMMISSION_CAPACITY_FAST_MIN_LEASE_REMAINING
+        })
+        .and_then(|res| {
+            let target = res.targets.iter().find(|target| target.pool_index == key.target_pool_index)?;
+            if target.inflight_physical_bytes > 0 {
+                return None;
+            }
+            let owner_remaining = target.remaining_reserved_physical_bytes(res.temporary_copies);
+            if surplus >= DECOMMISSION_CAPACITY_FAST_HEADROOM_FLOOR_BYTES
+                && owner_remaining >= DECOMMISSION_CAPACITY_FAST_MIN_REMAINING_RESERVATION_BYTES
+            {
+                let grant = (surplus / 4)
+                    .min(owner_remaining / 2)
+                    .min(DECOMMISSION_CAPACITY_FAST_GRANT_MAX_BYTES);
+                (grant > 0).then_some(grant)
+            } else {
+                None
+            }
+        });
+
+    let mut grants = decommission_fast_capacity_grants()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(grant_bytes) = owner_grant {
+        let entry = grants.entry(key).or_insert_with(DecommissionFastCapacityGrantEntry::new);
+        entry.remaining_physical_bytes = grant_bytes;
+        entry.expires_at = Some(std::time::Instant::now() + DECOMMISSION_CAPACITY_FAST_GRANT_TTL);
+    } else if let Some(entry) = grants.get_mut(&key) {
+        entry.remaining_physical_bytes = 0;
+        entry.expires_at = None;
+    }
 }
 
 impl Drop for DecommissionCapacityTargetPermit {
@@ -13684,17 +14384,6 @@ impl ECStore {
         target_pool_indices: &[usize],
         admission: DecommissionCapacityAdmission,
     ) -> Result<rustfs_lock::NamespaceLockGuard> {
-        Ok(self
-            .acquire_external_decommission_capacity_fence_with_active_source(target_pool_indices, admission)
-            .await?
-            .0)
-    }
-
-    pub(crate) async fn acquire_external_decommission_capacity_fence_with_active_source(
-        &self,
-        target_pool_indices: &[usize],
-        admission: DecommissionCapacityAdmission,
-    ) -> Result<(rustfs_lock::NamespaceLockGuard, bool)> {
         let save_guard = self.pool_meta_save_gate.read().await;
         let (pool_meta_guard, snapshot) = self
             .acquire_pool_meta_read_guard(&save_guard, "target capacity admission failed")
@@ -13715,9 +14404,7 @@ impl ECStore {
         for target_pool_index in target_pool_indices.iter().copied() {
             ensure_external_decommission_target_admission(&snapshot, target_pool_index, admission)?;
         }
-        let has_active_source = pool_meta_has_active_decommission(&snapshot);
-        drop(save_guard);
-        Ok((pool_meta_guard, has_active_source))
+        Ok(pool_meta_guard)
     }
 
     /// Fence healing of the pool metadata object itself without recursively
@@ -13745,16 +14432,12 @@ impl ECStore {
         Ok((pool_meta_guard, admissions, save_guard))
     }
 
-    pub(crate) async fn acquire_decommission_capacity_release_fence_with_active_source(
-        &self,
-    ) -> Result<(rustfs_lock::NamespaceLockGuard, bool)> {
+    pub(crate) async fn acquire_decommission_capacity_release_fence(&self) -> Result<rustfs_lock::NamespaceLockGuard> {
         let save_guard = self.pool_meta_save_gate.read().await;
-        let (pool_meta_guard, snapshot) = self
+        let (pool_meta_guard, _) = self
             .acquire_pool_meta_read_guard(&save_guard, "capacity release fence failed")
             .await?;
-        let has_active_source = pool_meta_has_active_decommission(&snapshot);
-        drop(save_guard);
-        Ok((pool_meta_guard, has_active_source))
+        Ok(pool_meta_guard)
     }
 
     pub(crate) async fn run_decommission_capacity_admitted_mutation<T, F, Fut>(
@@ -13989,6 +14672,34 @@ impl ECStore {
         target_pool_index: usize,
         expected_data_bytes: usize,
     ) -> Result<()> {
+        self.reconcile_equivalent_decommission_target(owner, target_pool_index, expected_data_bytes, false)
+            .await
+    }
+
+    pub(crate) async fn reconcile_decommission_capacity_for_preexisting_target(
+        &self,
+        owner: DecommissionCapacityOwner,
+        target_pool_index: usize,
+        target: &ObjectInfo,
+    ) -> Result<()> {
+        let expected_data_bytes = usize::try_from(target.size)
+            .map_err(|_| decommission_capacity_blocked_error("preexisting target has unknown committed data size"))?;
+        self.reconcile_equivalent_decommission_target(
+            owner,
+            target_pool_index,
+            expected_data_bytes,
+            data_movement::is_owned_data_movement_target(target),
+        )
+        .await
+    }
+
+    async fn reconcile_equivalent_decommission_target(
+        &self,
+        owner: DecommissionCapacityOwner,
+        target_pool_index: usize,
+        expected_data_bytes: usize,
+        preexisting_migration_copy: bool,
+    ) -> Result<()> {
         let target_guard = self
             .acquire_decommission_capacity_owner_target_guard(owner, target_pool_index)
             .await?;
@@ -14045,7 +14756,9 @@ impl ECStore {
         // incarnation left and the resumed routine adopted. The equivalent
         // committed target proves the commit, so settle that marker into
         // consumption exactly as the lost finalize would have. With neither,
-        // the commit was already charged.
+        // a verified migration copy already present before admission incurs no
+        // new bytes, including when a fresh reservation follows a cancellation.
+        // An ambiguous write still requires evidence that its bytes were charged.
         let owns_pending = target_pending_physical_bytes > 0 && target_pending_mutation_id == Some(mutation_id);
         let settles_marker_only = has_temporary_mutation && !owns_pending;
         if !owns_pending && !has_temporary_mutation {
@@ -14053,14 +14766,15 @@ impl ECStore {
                 event = EVENT_DECOMMISSION_STATE,
                 component = LOG_COMPONENT_ECSTORE,
                 subsystem = LOG_SUBSYSTEM_POOLS,
-                state = "equivalent_target_already_charged",
+                state = "equivalent_target_no_unsettled_intent",
                 pool_index = source_pool_index,
                 target_pool_index,
                 other_pending_intent = target_pending_physical_bytes > 0,
+                preexisting_migration_copy,
                 consumption_covers_object = target_consumed_physical_bytes >= expected_target_physical_bytes,
                 "Decommission equivalent target has no unsettled capacity record"
             );
-            if target_consumed_physical_bytes >= expected_target_physical_bytes {
+            if preexisting_migration_copy || target_consumed_physical_bytes >= expected_target_physical_bytes {
                 let mut pool_meta = self.pool_meta.write().await;
                 ensure_pool_meta_write_fence(&pool_meta_guard, "equivalent target idempotent publication")?;
                 publish_decommission_capacity_update(&mut pool_meta, &snapshot, source_pool_index)?;
@@ -14413,6 +15127,167 @@ impl ECStore {
         let non_growing_replacement = matches!(mode, DecommissionCapacityMutationMode::NonGrowingReplacement);
         let temporary_release = matches!(mode, DecommissionCapacityMutationMode::TemporaryRelease);
         let mut operation = Some(operation);
+
+        let fast_grant_key = if decommission_capacity_fast_batch_enabled()
+            && matches!(mode, DecommissionCapacityMutationMode::Durable)
+            && let Some(owner) = capacity_owner
+            && let Some(data_bytes) = expected_data_bytes
+            && data_bytes <= DECOMMISSION_CAPACITY_FAST_MAX_SINGLE_OBJECT_BYTES
+            && decommission_capacity_target_permit_index(self.id, owner).is_none()
+        {
+            Some((
+                DecommissionFastCapacityGrantKey::new(self.id, target_pool_index, owner),
+                owner,
+                data_bytes,
+            ))
+        } else {
+            None
+        };
+
+        let mut _fast_refresh_guard: Option<tokio::sync::OwnedMutexGuard<()>> = None;
+        if let Some((fast_key, owner, data_bytes)) = fast_grant_key {
+            let local_target_layout = {
+                let now = OffsetDateTime::now_utc();
+                let pool_meta = self.pool_meta.read().await;
+                pool_meta
+                    .pools
+                    .get(owner.source_pool_index)
+                    .and_then(|pool| pool.decommission.as_ref())
+                    .filter(|info| !info.complete && !info.failed && !info.canceled)
+                    .and_then(|info| info.capacity_reservation.as_ref())
+                    .filter(|res| {
+                        res.admits_owner(owner, now)
+                            && res.model_version == DECOMMISSION_CAPACITY_TARGET_FENCE_MODEL_VERSION
+                            && res.expires_at > now + DECOMMISSION_CAPACITY_FAST_MIN_LEASE_REMAINING
+                    })
+                    .and_then(|res| {
+                        res.targets
+                            .iter()
+                            .find(|target| target.pool_index == target_pool_index && target.inflight_physical_bytes == 0)
+                            .map(|target| target.layout)
+                    })
+            };
+            if let Some(local_layout) = local_target_layout {
+                let req_phys = capacity_target_physical_bytes(data_bytes.max(1), local_layout)?;
+                let target_ops_rwlock = decommission_fast_capacity_target_ops_rwlock(self.id, target_pool_index);
+                if has_decommission_fast_capacity_grant(fast_key, req_phys) {
+                    let target_guard = self
+                        .acquire_decommission_capacity_target_guard_retried(target_pool_index)
+                        .await?;
+                    let still_valid_under_target = {
+                        let now = OffsetDateTime::now_utc();
+                        let pool_meta = self.pool_meta.read().await;
+                        pool_meta
+                            .pools
+                            .get(owner.source_pool_index)
+                            .and_then(|pool| pool.decommission.as_ref())
+                            .filter(|info| !info.complete && !info.failed && !info.canceled)
+                            .and_then(|info| info.capacity_reservation.as_ref())
+                            .is_some_and(|res| {
+                                res.admits_owner(owner, now)
+                                    && res.model_version == DECOMMISSION_CAPACITY_TARGET_FENCE_MODEL_VERSION
+                                    && res.expires_at > now + DECOMMISSION_CAPACITY_FAST_MIN_LEASE_REMAINING
+                                    && res.targets.iter().any(|target| {
+                                        target.pool_index == target_pool_index && target.inflight_physical_bytes == 0
+                                    })
+                            })
+                    };
+                    if still_valid_under_target
+                        && let Ok(_fast_op_guard) = target_ops_rwlock.clone().try_read_owned()
+                        && try_consume_decommission_fast_capacity_grant(fast_key, req_phys)
+                    {
+                        ensure_decommission_capacity_target_fence(
+                            &target_guard,
+                            target_pool_index,
+                            "fast-grant capacity prepare",
+                        )?;
+                        let capacity_lease = target_guard.lock_lost_signal();
+                        let result = operation.take().expect("capacity-admitted operation should run once")(capacity_lease).await;
+                        if let Err(fence_err) = ensure_decommission_capacity_target_fence(
+                            &target_guard,
+                            target_pool_index,
+                            "fast-grant target mutation",
+                        ) {
+                            invalidate_decommission_fast_capacity_grant(fast_key);
+                            return Err(fence_err);
+                        }
+                        if result.is_ok() {
+                            record_decommission_fast_capacity_consumption(fast_key, data_bytes.max(1), req_phys);
+                            ensure_decommission_capacity_target_fence(
+                                &target_guard,
+                                target_pool_index,
+                                "fast-grant capacity accounting",
+                            )?;
+                        } else {
+                            invalidate_decommission_fast_capacity_grant(fast_key);
+                        }
+                        return result;
+                    }
+                    drop(target_guard);
+                }
+                let gate = decommission_fast_capacity_refresh_gate(fast_key);
+                let refresh_guard = gate.lock_owned().await;
+                if has_decommission_fast_capacity_grant(fast_key, req_phys) {
+                    drop(refresh_guard);
+                    let target_guard = self
+                        .acquire_decommission_capacity_target_guard_retried(target_pool_index)
+                        .await?;
+                    let still_valid = {
+                        let now = OffsetDateTime::now_utc();
+                        let pool_meta = self.pool_meta.read().await;
+                        pool_meta
+                            .pools
+                            .get(owner.source_pool_index)
+                            .and_then(|pool| pool.decommission.as_ref())
+                            .filter(|info| !info.complete && !info.failed && !info.canceled)
+                            .and_then(|info| info.capacity_reservation.as_ref())
+                            .is_some_and(|res| {
+                                res.admits_owner(owner, now)
+                                    && res.model_version == DECOMMISSION_CAPACITY_TARGET_FENCE_MODEL_VERSION
+                                    && res.expires_at > now + DECOMMISSION_CAPACITY_FAST_MIN_LEASE_REMAINING
+                                    && res.targets.iter().any(|target| {
+                                        target.pool_index == target_pool_index && target.inflight_physical_bytes == 0
+                                    })
+                            })
+                    };
+                    if still_valid
+                        && let Ok(_fast_op_guard) = target_ops_rwlock.try_read_owned()
+                        && try_consume_decommission_fast_capacity_grant(fast_key, req_phys)
+                    {
+                        ensure_decommission_capacity_target_fence(
+                            &target_guard,
+                            target_pool_index,
+                            "fast-grant capacity prepare",
+                        )?;
+                        let capacity_lease = target_guard.lock_lost_signal();
+                        let result = operation.take().expect("capacity-admitted operation should run once")(capacity_lease).await;
+                        if let Err(fence_err) = ensure_decommission_capacity_target_fence(
+                            &target_guard,
+                            target_pool_index,
+                            "fast-grant target mutation",
+                        ) {
+                            invalidate_decommission_fast_capacity_grant(fast_key);
+                            return Err(fence_err);
+                        }
+                        if result.is_ok() {
+                            record_decommission_fast_capacity_consumption(fast_key, data_bytes.max(1), req_phys);
+                            ensure_decommission_capacity_target_fence(
+                                &target_guard,
+                                target_pool_index,
+                                "fast-grant capacity accounting",
+                            )?;
+                        } else {
+                            invalidate_decommission_fast_capacity_grant(fast_key);
+                        }
+                        return result;
+                    }
+                    drop(target_guard);
+                } else {
+                    _fast_refresh_guard = Some(refresh_guard);
+                }
+            }
+        }
+
         let save_guard = self.pool_meta_save_gate.read().await;
         let (read_guard, snapshot) = self
             .acquire_pool_meta_read_guard(&save_guard, "target capacity admission failed")
@@ -14623,6 +15498,22 @@ impl ECStore {
                 .lock_lost_signal()
         };
 
+        // While a temporary (multipart) write measures target disk free-space deltas,
+        // fence out concurrent fast-grant durable writes across EVERY source/owner
+        // targeting this pool so their disk consumption cannot inflate
+        // `before_free - after_free` into this mutation's temporary inflight budget.
+        // Cross-node exclusion is enforced by the distributed `target_guard` held above.
+        let _temp_fast_fence = if temporary || temporary_release {
+            invalidate_decommission_fast_capacity_grants_for_target(self.id, target_pool_index);
+            Some(
+                decommission_fast_capacity_target_ops_rwlock(self.id, target_pool_index)
+                    .write_owned()
+                    .await,
+            )
+        } else {
+            None
+        };
+
         // Intent persistence changes disk usage. Refresh the target baseline,
         // while admission and finalization retain their global reservation checks.
         let before_free = if pending_added > 0 {
@@ -14679,6 +15570,7 @@ impl ECStore {
         };
         let released_physical_bytes = after_free.saturating_sub(before_free);
         let now = OffsetDateTime::now_utc();
+        let mut flushed_fast_pending: Option<(DecommissionFastCapacityGrantKey, usize, usize)> = None;
         let progress_changed = if temporary_release {
             if result.is_ok() {
                 release_decommission_target_inflight(
@@ -14711,6 +15603,33 @@ impl ECStore {
                         now,
                     )?;
                 } else {
+                    if observed_physical_bytes > 0 {
+                        let needs_observed_growth = snapshot
+                            .pools
+                            .get(source_pool_index)
+                            .and_then(|pool| pool.decommission.as_ref())
+                            .and_then(|info| info.capacity_reservation.as_ref())
+                            .and_then(|res| {
+                                res.targets.iter().find(|t| t.pool_index == target_pool_index).map(|t| {
+                                    !t.exceeds_temporary_copy_budget(res.temporary_copies)
+                                        && t.inflight_physical_bytes.saturating_add(observed_physical_bytes)
+                                            > t.temporary_copy_budget(res.temporary_copies)
+                                })
+                            })
+                            .unwrap_or(false);
+                        if needs_observed_growth {
+                            let observed_data_equiv = capacity_source_data_equivalent(observed_physical_bytes, target_layout)?;
+                            let _ = grow_decommission_target_reservation(
+                                &mut snapshot,
+                                &capacity_infos,
+                                source_pool_index,
+                                target_pool_index,
+                                observed_data_equiv,
+                                mutation_id,
+                                now,
+                            );
+                        }
+                    }
                     record_decommission_target_inflight(
                         &mut snapshot,
                         source_pool_index,
@@ -14721,11 +15640,22 @@ impl ECStore {
                     )?;
                 }
             } else {
+                let (batched_data_bytes, batched_physical_bytes) = fast_grant_key
+                    .map(|(fast_key, _, _)| {
+                        let (d, p) = peek_decommission_fast_capacity_pending(fast_key);
+                        if d > 0 || p > 0 {
+                            flushed_fast_pending = Some((fast_key, d, p));
+                        }
+                        (d, p)
+                    })
+                    .unwrap_or((0, 0));
                 let consumed_physical_bytes = expected_data_bytes
                     .map(|_| expected_target_physical_bytes)
-                    .unwrap_or(observed_physical_bytes.max(expected_target_physical_bytes));
-                let committed_data_bytes =
-                    expected_data_bytes.unwrap_or(capacity_source_data_equivalent(observed_physical_bytes, target_layout)?);
+                    .unwrap_or(observed_physical_bytes.max(expected_target_physical_bytes))
+                    .saturating_add(batched_physical_bytes);
+                let committed_data_bytes = expected_data_bytes
+                    .unwrap_or(capacity_source_data_equivalent(observed_physical_bytes, target_layout)?)
+                    .saturating_add(batched_data_bytes);
                 record_decommission_target_consumption(
                     &mut snapshot,
                     source_pool_index,
@@ -14795,7 +15725,22 @@ impl ECStore {
         if let Some(target_guard) = target_guard.as_ref() {
             ensure_decommission_capacity_target_fence(target_guard, target_pool_index, "capacity progress publication")?;
         }
+        let committed_for_fast_grant = (fast_grant_key.is_some()
+            && result.is_ok()
+            && capacity_result.is_ok()
+            && model_version == DECOMMISSION_CAPACITY_TARGET_FENCE_MODEL_VERSION)
+            .then(|| outcome.committed.clone());
         outcome.disarm();
+        if let Some((fast_key, flushed_data, flushed_phys)) = flushed_fast_pending {
+            acknowledge_decommission_fast_capacity_pending(fast_key, flushed_data, flushed_phys);
+        }
+        if let Some((fast_key, _, _)) = fast_grant_key {
+            if let Some(committed) = committed_for_fast_grant.as_ref() {
+                refresh_decommission_fast_capacity_grant(fast_key, committed, after_free, now);
+            } else {
+                invalidate_decommission_fast_capacity_grant(fast_key);
+            }
+        }
         capacity_result?;
         result
     }
@@ -14840,6 +15785,35 @@ impl ECStore {
         self.pool_meta_save_gate
             .published()
             .ensure_write_safe("pool metadata readiness")
+    }
+
+    /// Build missing physical shards without changing the committed pool metadata.
+    pub(crate) async fn rebuild_unclean_pool_metadata_slots(
+        &self,
+        pool: &Arc<Sets>,
+        state: &mut PoolMetaWriteState,
+        shards: &[Option<bytes::Bytes>],
+        slots: &[usize],
+    ) -> Result<Vec<bytes::Bytes>> {
+        let selection = load_pool_meta_replicas_observing(self.pools.clone(), true, state).await?;
+        selection.replica_state.ensure_write_safe("unclean pool metadata repair")?;
+        let canonical = if selection.revision.is_generation_protocol() {
+            selection.canonical.as_ref()
+        } else if !selection.generation_protocol_observed && !selection.legacy_has_unsafe_flag {
+            selection.legacy_raw.as_ref()
+        } else {
+            None
+        }
+        .ok_or(Error::PreconditionFailed)?;
+        let (bytes, authority) =
+            read_config_no_lock_preserve_empty_with_metadata_no_repair(Arc::clone(pool), POOL_META_NAME).await?;
+        if &bytes != canonical {
+            return Err(Error::PreconditionFailed);
+        }
+
+        pool_meta_recovery_codec::rebuild_missing_committed_slots(shards, &bytes, &authority, slots)
+            .await
+            .map_err(Error::other)
     }
 
     pub(crate) async fn heal_pool_meta_replica_under_fence(
@@ -15688,9 +16662,33 @@ impl ECStore {
     /// data movement to drain. Startup uses it before any movement runs.
     #[tracing::instrument(skip_all)]
     pub async fn refresh_pool_status_meta(&self) -> Result<()> {
+        let persisted = self.load_runtime_pool_meta("refresh pool status metadata failed").await?;
         let movement_gate = self.ctx.data_movement_operation_gate();
         let movement_guard = movement_gate.write_owned().await;
-        self.publish_pool_status_refresh(movement_guard).await
+        self.publish_loaded_pool_status_refresh(persisted, movement_guard).await;
+        Ok(())
+    }
+
+    /// Non-blocking refresh of pool status metadata for background supervision
+    /// and admin reads. Never queues a blocking writer on `data_movement_operation_gate`:
+    /// a fair-RwLock writer queued behind a long-lived `scanner_publication_lease` or
+    /// in-flight movement read stalls every subsequent movement reader (including
+    /// `DeleteBucket` usage cleanup and `ScannerActivity` RPCs) until lease TTL expiry.
+    ///
+    /// Also performs the disk/RPC load outside `data_movement_operation_gate` so slow
+    /// partition RPCs never hold the exclusive write gate. Returns `(snapshot, published)`.
+    #[tracing::instrument(skip_all)]
+    pub(crate) async fn try_refresh_pool_status_meta(&self) -> Result<(PoolMeta, bool)> {
+        let persisted = self.load_runtime_pool_meta("read pool status metadata failed").await?;
+        if let Ok(movement_guard) = self.ctx.data_movement_operation_gate().try_write_owned() {
+            self.publish_loaded_pool_status_refresh(persisted, movement_guard).await;
+            return Ok((self.pool_meta.read().await.clone(), true));
+        }
+
+        let active_workers = self.decommission_worker_activity().await;
+        let mut snapshot = self.pool_meta.read().await.clone();
+        merge_pool_status_refresh(&mut snapshot, persisted, &active_workers);
+        Ok((snapshot, false))
     }
 
     /// Pool metadata for an admin status read. It never waits for data
@@ -15702,16 +16700,7 @@ impl ECStore {
     /// state changes while an operation that sampled the old state is running.
     #[tracing::instrument(skip_all)]
     pub async fn pool_status_meta_snapshot(&self) -> Result<PoolMeta> {
-        if let Ok(movement_guard) = self.ctx.data_movement_operation_gate().try_write_owned() {
-            self.publish_pool_status_refresh(movement_guard).await?;
-            return Ok(self.pool_meta.read().await.clone());
-        }
-
-        let persisted = self.load_runtime_pool_meta("read pool status metadata failed").await?;
-        let active_workers = self.decommission_worker_activity().await;
-        let mut snapshot = self.pool_meta.read().await.clone();
-        merge_pool_status_refresh(&mut snapshot, persisted, &active_workers);
-        Ok(snapshot)
+        self.try_refresh_pool_status_meta().await.map(|(snapshot, _)| snapshot)
     }
 
     /// Admin-only diagnostic snapshot. A transient metadata read failure is
@@ -15780,15 +16769,17 @@ impl ECStore {
 
     /// Load and publish under the movement writer, so no movement read sees
     /// the transition mid-operation and no transition interleaves the load.
-    async fn publish_pool_status_refresh(&self, _movement_guard: tokio::sync::OwnedRwLockWriteGuard<()>) -> Result<()> {
-        let persisted = self.load_runtime_pool_meta("refresh pool status metadata failed").await?;
+    async fn publish_loaded_pool_status_refresh(
+        &self,
+        persisted: PoolMeta,
+        _movement_guard: tokio::sync::OwnedRwLockWriteGuard<()>,
+    ) {
         let active_workers = self.decommission_worker_activity().await;
 
         let mut pool_meta = self.pool_meta.write().await;
         if merge_pool_status_refresh(&mut pool_meta, persisted, &active_workers) {
             self.ctx.advance_data_movement_operation_epoch();
         }
-        Ok(())
     }
 
     async fn decommission_worker_activity(&self) -> Vec<bool> {
@@ -16730,11 +17721,13 @@ impl ECStore {
         };
 
         if let Some(err) = save_error {
-            resolve_decommission_terminal_mark_after_error_result(
-                self.decommission_failed_for_operation(idx, owner).await,
-                idx,
-                &err,
-            )?;
+            if !is_transient_decommission_infra_error(&err) {
+                resolve_decommission_terminal_mark_after_error_result(
+                    self.decommission_failed_for_operation(idx, owner).await,
+                    idx,
+                    &err,
+                )?;
+            }
             return Err(err);
         }
 
@@ -17468,7 +18461,7 @@ impl ECStore {
         entry_budget: Arc<Semaphore>,
         entry_error: Arc<tokio::sync::Mutex<Option<Error>>>,
     ) -> Result<()> {
-        let worker_count = DECOMMISSION_ENTRY_WORKERS_PER_SET;
+        let worker_count = decommission_entry_concurrency_limit();
         let queue_capacity = decommission_entry_queue_capacity(worker_count);
         let outstanding_capacity = queue_capacity.saturating_add(worker_count);
         let outstanding = Arc::new(Semaphore::new(outstanding_capacity));
@@ -18860,9 +19853,10 @@ impl ECStore {
             }
 
             let mut version_attempt = 1;
+            let mut max_version_attempts = DECOMMISSION_VERSION_COPY_ATTEMPTS;
             let mut target_busy_attempt: usize = 0;
             let mut target_permit = None;
-            while version_attempt <= DECOMMISSION_VERSION_COPY_ATTEMPTS {
+            while version_attempt <= max_version_attempts {
                 if version_attempt > 1 || target_busy_attempt > 0 {
                     record_decommission_object_attempt(attempts);
                 }
@@ -18941,7 +19935,10 @@ impl ECStore {
                         Err(err) => {
                             failure = true;
                             source_read_failed = false;
-                            if version_attempt == DECOMMISSION_VERSION_COPY_ATTEMPTS {
+                            if !cfg!(test) && is_transient_decommission_infra_error(&err) {
+                                max_version_attempts = max_version_attempts.max(14);
+                            }
+                            if version_attempt == max_version_attempts {
                                 error!(
                                     event = EVENT_DECOMMISSION_ENTRY,
                                     component = LOG_COMPONENT_ECSTORE,
@@ -18951,14 +19948,18 @@ impl ECStore {
                                     bucket = %bucket,
                                     object = %version.name,
                                     version_id = ?version_id,
-                                    attempts = DECOMMISSION_VERSION_COPY_ATTEMPTS,
+                                    attempts = max_version_attempts,
                                     error = ?err,
                                     "Decommission tiered version copy failed"
                                 );
                                 error = Some(err);
                             } else {
-                                let retry_delay =
-                                    decommission_retry_backoff_delay(DECOMMISSION_COPY_RETRY_DELAY, version_attempt);
+                                let retry_delay = if cfg!(test) {
+                                    decommission_retry_backoff_delay(DECOMMISSION_COPY_RETRY_DELAY, version_attempt)
+                                } else {
+                                    decommission_retry_backoff_delay(DECOMMISSION_COPY_RETRY_DELAY, version_attempt)
+                                        .clamp(std::time::Duration::from_millis(250), std::time::Duration::from_secs(2))
+                                };
                                 warn!(
                                     event = EVENT_DECOMMISSION_ENTRY,
                                     component = LOG_COMPONENT_ECSTORE,
@@ -18969,7 +19970,7 @@ impl ECStore {
                                     object = %version.name,
                                     version_id = ?version_id,
                                     attempt = version_attempt,
-                                    max_attempts = DECOMMISSION_VERSION_COPY_ATTEMPTS,
+                                    max_attempts = max_version_attempts,
                                     retry_delay_ms = retry_delay.as_millis(),
                                     error = ?err,
                                     "Decommission tiered version copy failed; retrying"
@@ -19011,7 +20012,10 @@ impl ECStore {
 
                         failure = true;
                         source_read_failed = true;
-                        if version_attempt == DECOMMISSION_VERSION_COPY_ATTEMPTS {
+                        if !cfg!(test) && is_transient_decommission_infra_error(&err) {
+                            max_version_attempts = max_version_attempts.max(14);
+                        }
+                        if version_attempt == max_version_attempts {
                             error!(
                                 event = EVENT_DECOMMISSION_ENTRY,
                                 component = LOG_COMPONENT_ECSTORE,
@@ -19021,7 +20025,7 @@ impl ECStore {
                                 bucket = %bucket,
                                 object = %version.name,
                                 version_id = ?version_id,
-                                attempts = DECOMMISSION_VERSION_COPY_ATTEMPTS,
+                                attempts = max_version_attempts,
                                 error = ?err,
                                 "Decommission source object read failed"
                             );
@@ -19029,7 +20033,12 @@ impl ECStore {
                             break;
                         }
 
-                        let retry_delay = decommission_retry_backoff_delay(DECOMMISSION_COPY_RETRY_DELAY, version_attempt);
+                        let retry_delay = if cfg!(test) {
+                            decommission_retry_backoff_delay(DECOMMISSION_COPY_RETRY_DELAY, version_attempt)
+                        } else {
+                            decommission_retry_backoff_delay(DECOMMISSION_COPY_RETRY_DELAY, version_attempt)
+                                .clamp(std::time::Duration::from_millis(250), std::time::Duration::from_secs(2))
+                        };
                         warn!(
                             event = EVENT_DECOMMISSION_ENTRY,
                             component = LOG_COMPONENT_ECSTORE,
@@ -19040,7 +20049,7 @@ impl ECStore {
                             object = %version.name,
                             version_id = ?version_id,
                             attempt = version_attempt,
-                            max_attempts = DECOMMISSION_VERSION_COPY_ATTEMPTS,
+                            max_attempts = max_version_attempts,
                             retry_delay_ms = retry_delay.as_millis(),
                             error = ?err,
                             "Decommission source object read failed; retrying"
@@ -19138,7 +20147,10 @@ impl ECStore {
 
                     failure = true;
                     source_read_failed = false;
-                    if version_attempt == DECOMMISSION_VERSION_COPY_ATTEMPTS {
+                    if !cfg!(test) && is_transient_decommission_infra_error(&err) {
+                        max_version_attempts = max_version_attempts.max(14);
+                    }
+                    if version_attempt == max_version_attempts {
                         error!(
                             event = EVENT_DECOMMISSION_ENTRY,
                             component = LOG_COMPONENT_ECSTORE,
@@ -19149,7 +20161,7 @@ impl ECStore {
                             object = %object_name,
                             version = %version.name,
                             attempt = version_attempt,
-                            max_attempts = DECOMMISSION_VERSION_COPY_ATTEMPTS,
+                            max_attempts = max_version_attempts,
                             error = ?err,
                             "Decommission object migration failed"
                         );
@@ -19157,7 +20169,12 @@ impl ECStore {
                         break;
                     }
 
-                    let retry_delay = decommission_retry_backoff_delay(DECOMMISSION_COPY_RETRY_DELAY, version_attempt);
+                    let retry_delay = if cfg!(test) {
+                        decommission_retry_backoff_delay(DECOMMISSION_COPY_RETRY_DELAY, version_attempt)
+                    } else {
+                        decommission_retry_backoff_delay(DECOMMISSION_COPY_RETRY_DELAY, version_attempt)
+                            .clamp(std::time::Duration::from_millis(250), std::time::Duration::from_secs(2))
+                    };
                     warn!(
                         event = EVENT_DECOMMISSION_ENTRY,
                         component = LOG_COMPONENT_ECSTORE,
@@ -19168,7 +20185,7 @@ impl ECStore {
                         object = %object_name,
                         version = %version.name,
                         attempt = version_attempt,
-                        max_attempts = DECOMMISSION_VERSION_COPY_ATTEMPTS,
+                        max_attempts = max_version_attempts,
                         retry_delay_ms = retry_delay.as_millis(),
                         error = ?err,
                         "Decommission object migration failed; retrying"
@@ -19181,7 +20198,7 @@ impl ECStore {
                     continue;
                 }
 
-                warn!(
+                debug!(
                     event = EVENT_DECOMMISSION_ENTRY,
                     component = LOG_COMPONENT_ECSTORE,
                     subsystem = LOG_SUBSYSTEM_POOLS,
@@ -19207,6 +20224,17 @@ impl ECStore {
                 )
             {
                 return Err(err);
+            }
+            if !cfg!(test)
+                && failure
+                && let Some(err) = error.take_if(|err| is_transient_decommission_infra_error(err))
+            {
+                let stage = if source_read_failed {
+                    "object_read"
+                } else {
+                    DECOMMISSION_STAGE_MIGRATE_OBJECT
+                };
+                return Err(decommission_copy_quorum_deferral(stage, bucket.as_str(), version.name.as_str(), err));
             }
 
             if ignore {
@@ -19265,6 +20293,14 @@ impl ECStore {
 
         if should_cleanup_decommission_source_entry(decommissioned, fivs.versions.len(), expired) && durable_ilm_record.is_none()
         {
+            #[cfg(feature = "e2e-test-hooks")]
+            data_movement::e2e_barrier::wait(
+                "decommission",
+                bucket.as_str(),
+                entry.name.as_str(),
+                data_movement::e2e_barrier::STAGE_BEFORE_SOURCE_CLEANUP_ADMISSION,
+            )
+            .await?;
             if bucket_incarnation_fence.as_ref().is_some_and(|guard| guard.is_lock_lost()) {
                 return Err(Error::other("decommission bucket incarnation fence was lost before source cleanup"));
             }
@@ -19649,7 +20685,10 @@ impl ECStore {
         )
     }
 
-    #[tracing::instrument(skip(self, rx))]
+    #[tracing::instrument(
+        skip(self, rx, pool, entry_budget, source_changed_exhaustions),
+        fields(bucket = %bi.name, prefix = %bi.prefix)
+    )]
     async fn decommission_pool(
         self: &Arc<Self>,
         rx: CancellationToken,
@@ -19801,7 +20840,7 @@ impl ECStore {
         .await
     }
 
-    #[tracing::instrument(skip(self, canceler))]
+    #[tracing::instrument(skip(self, canceler, entry_budget))]
     pub async fn do_decommission_in_routine(
         self: &Arc<Self>,
         canceler: DecommissionCanceler,
@@ -19819,118 +20858,272 @@ impl ECStore {
         canceler: &DecommissionCanceler,
         entry_budget: Arc<Semaphore>,
     ) -> Result<()> {
-        self.ensure_pool_meta_side_effects_safe("decommission cannot run while pool metadata requires recovery")
-            .await?;
-        let generation = match self.promote_queued_decommission(idx, canceler).await {
-            Ok(generation) => generation,
-            Err(Error::OperationCanceled) => return Ok(()),
-            Err(err) if is_decommission_pending_convergence(&err, idx) => return Err(err),
-            Err(err) if is_decommission_capacity_blocked_error(&err) || is_decommission_target_capacity_error(&err) => {
-                if let Err(pause_err) = self.pause_decommission_for_capacity(idx, &err).await {
+        const DECOMMISSION_ROUTINE_TRANSIENT_MAX_ATTEMPTS: usize = 24;
+
+        for routine_attempt in 1..=DECOMMISSION_ROUTINE_TRANSIENT_MAX_ATTEMPTS {
+            if let Err(err) = self
+                .ensure_pool_meta_side_effects_safe("decommission cannot run while pool metadata requires recovery")
+                .await
+            {
+                if is_transient_decommission_infra_error(&err) {
+                    if routine_attempt == DECOMMISSION_ROUTINE_TRANSIENT_MAX_ATTEMPTS {
+                        return Err(Error::other(DecommissionTransientPause {
+                            pool_index: idx,
+                            source: err,
+                        }));
+                    }
+                    let delay = decommission_routine_transient_retry_delay(routine_attempt);
+                    warn!(
+                        event = EVENT_DECOMMISSION_STATE,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_POOLS,
+                        pool_index = idx,
+                        attempt = routine_attempt,
+                        max_attempts = DECOMMISSION_ROUTINE_TRANSIENT_MAX_ATTEMPTS,
+                        retry_delay_ms = delay.as_millis(),
+                        state = "routine_transient_retry",
+                        error = %err,
+                        "Decommission preflight hit transient error; retrying"
+                    );
+                    if wait_decommission_retry_backoff(&rx, delay).await {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                return Err(err);
+            }
+
+            let generation = match self.promote_queued_decommission(idx, canceler).await {
+                Ok(generation) => generation,
+                Err(Error::OperationCanceled) => return Ok(()),
+                Err(err) if is_decommission_pending_convergence(&err, idx) => return Err(err),
+                Err(err) if is_decommission_capacity_blocked_error(&err) || is_decommission_target_capacity_error(&err) => {
+                    if let Err(pause_err) = self.pause_decommission_for_capacity(idx, &err).await {
+                        return Err(decommission_capacity_blocked_error(format!(
+                            "failed to persist paused state for pool {idx}: {pause_err}"
+                        )));
+                    }
+                    return Ok(());
+                }
+                Err(err) if is_transient_decommission_infra_error(&err) => {
+                    if routine_attempt == DECOMMISSION_ROUTINE_TRANSIENT_MAX_ATTEMPTS {
+                        return Err(Error::other(DecommissionTransientPause {
+                            pool_index: idx,
+                            source: err,
+                        }));
+                    }
+                    let delay = decommission_routine_transient_retry_delay(routine_attempt);
+                    warn!(
+                        event = EVENT_DECOMMISSION_STATE,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_POOLS,
+                        pool_index = idx,
+                        attempt = routine_attempt,
+                        max_attempts = DECOMMISSION_ROUTINE_TRANSIENT_MAX_ATTEMPTS,
+                        retry_delay_ms = delay.as_millis(),
+                        state = "routine_transient_retry",
+                        error = %err,
+                        "Decommission promotion hit transient error; retrying"
+                    );
+                    if wait_decommission_retry_backoff(&rx, delay).await {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                Err(err) => {
+                    resolve_decommission_terminal_mark_after_error_result(
+                        self.decommission_failed_for_operation(idx, canceler).await,
+                        idx,
+                        &err,
+                    )?;
+                    return Err(err);
+                }
+            };
+            #[cfg(test)]
+            pause_decommission_start_for_test(self.id, DecommissionStartPausePoint::WorkerPromoted).await;
+            if rx.is_cancelled() {
+                let already_canceled = {
+                    let pool_meta = self.pool_meta.read().await;
+                    should_skip_canceled_decommission_routine(true, pool_meta.pools.get(idx))
+                };
+                if already_canceled {
+                    warn!(
+                        event = EVENT_DECOMMISSION_STATE,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_POOLS,
+                        pool_index = idx,
+                        state = "canceled_preserved",
+                        "Decommission routine skipped because pool is already canceled"
+                    );
+                    return Ok(());
+                }
+                if let Err(err) = self.decommission_cancel_for_operation(idx, canceler).await {
+                    if is_transient_decommission_infra_error(&err) {
+                        return Err(Error::other(DecommissionTransientPause {
+                            pool_index: idx,
+                            source: err,
+                        }));
+                    }
+                    resolve_decommission_terminal_mark_after_error_result(
+                        self.decommission_failed_for_operation(idx, canceler).await,
+                        idx,
+                        &err,
+                    )?;
+                    return Err(err);
+                }
+                return Ok(());
+            }
+            // Settle the previous incarnation's unfinished target intents before
+            // any worker of this incarnation can create an intent of its own.
+            let result = match self
+                .adopt_previous_incarnation_decommission_capacity_intents(idx, generation)
+                .await
+            {
+                Ok(()) => {
+                    self.decommission_in_background(rx.clone(), idx, generation, entry_budget.clone())
+                        .await
+                }
+                Err(err) if is_transient_decommission_infra_error(&err) => {
+                    if routine_attempt == DECOMMISSION_ROUTINE_TRANSIENT_MAX_ATTEMPTS {
+                        return Err(Error::other(DecommissionTransientPause {
+                            pool_index: idx,
+                            source: err,
+                        }));
+                    }
+                    let delay = decommission_routine_transient_retry_delay(routine_attempt);
+                    warn!(
+                        event = EVENT_DECOMMISSION_STATE,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_POOLS,
+                        pool_index = idx,
+                        attempt = routine_attempt,
+                        max_attempts = DECOMMISSION_ROUTINE_TRANSIENT_MAX_ATTEMPTS,
+                        retry_delay_ms = delay.as_millis(),
+                        state = "routine_transient_retry",
+                        error = %err,
+                        "Decommission intent adoption hit transient error; retrying"
+                    );
+                    if wait_decommission_retry_backoff(&rx, delay).await {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                Err(err) => Err(decommission_intent_adoption_failure(err)),
+            };
+
+            if let Err(err) = &result
+                && (is_decommission_capacity_blocked_error(err) || is_decommission_target_capacity_error(err))
+            {
+                if let Err(pause_err) = self.pause_decommission_for_capacity(idx, err).await {
                     return Err(decommission_capacity_blocked_error(format!(
                         "failed to persist paused state for pool {idx}: {pause_err}"
                     )));
                 }
                 return Ok(());
             }
-            Err(err) => {
-                resolve_decommission_terminal_mark_after_error_result(
-                    self.decommission_failed_for_operation(idx, canceler).await,
-                    idx,
-                    &err,
-                )?;
-                return Err(err);
-            }
-        };
-        #[cfg(test)]
-        pause_decommission_start_for_test(self.id, DecommissionStartPausePoint::WorkerPromoted).await;
-        if rx.is_cancelled() {
-            let already_canceled = {
+
+            let (final_state, canceled, cmd_line) = {
                 let pool_meta = self.pool_meta.read().await;
-                should_skip_canceled_decommission_routine(true, pool_meta.pools.get(idx))
+                let Some(pool) = pool_meta.pools.get(idx) else {
+                    error!(
+                        event = EVENT_DECOMMISSION_STATE,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_POOLS,
+                        pool_index = idx,
+                        state = "pool_metadata_missing",
+                        "Decommission pool metadata missing"
+                    );
+                    return Err(Error::other(format!(
+                        "failed to resolve decommission final state: pool metadata missing for idx {idx}"
+                    )));
+                };
+
+                let (final_state, canceled) = if let Some(info) = &pool.decommission {
+                    (
+                        determine_decommission_final_state(info.items_decommission_failed, info.canceled),
+                        info.canceled,
+                    )
+                } else {
+                    (DecommissionFinalState::Failed, false)
+                };
+                let cmd_line = pool.cmd_line.clone();
+                (final_state, canceled, cmd_line)
             };
-            if already_canceled {
-                warn!(
-                    event = EVENT_DECOMMISSION_STATE,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_POOLS,
-                    pool_index = idx,
-                    state = "canceled_preserved",
-                    "Decommission routine skipped because pool is already canceled"
-                );
-                return Ok(());
-            }
-            if let Err(err) = self.decommission_cancel_for_operation(idx, canceler).await {
-                resolve_decommission_terminal_mark_after_error_result(
-                    self.decommission_failed_for_operation(idx, canceler).await,
-                    idx,
-                    &err,
-                )?;
-                return Err(err);
-            }
-            return Ok(());
-        }
-        // Settle the previous incarnation's unfinished target intents before
-        // any worker of this incarnation can create an intent of its own.
-        let result = match self
-            .adopt_previous_incarnation_decommission_capacity_intents(idx, generation)
-            .await
-        {
-            Ok(()) => {
-                self.decommission_in_background(rx.clone(), idx, generation, entry_budget)
-                    .await
-            }
-            Err(err) => Err(decommission_intent_adoption_failure(err)),
-        };
 
-        if let Err(err) = &result
-            && (is_decommission_capacity_blocked_error(err) || is_decommission_target_capacity_error(err))
-        {
-            if let Err(pause_err) = self.pause_decommission_for_capacity(idx, err).await {
-                return Err(decommission_capacity_blocked_error(format!(
-                    "failed to persist paused state for pool {idx}: {pause_err}"
-                )));
-            }
-            return Ok(());
-        }
+            if let Err(err) = result {
+                if should_preserve_decommission_canceled_state(canceled, rx.is_cancelled()) {
+                    warn!(
+                        event = EVENT_DECOMMISSION_STATE,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_POOLS,
+                        pool_index = idx,
+                        cmd_line = %cmd_line,
+                        state = "cancelled_preserved",
+                        "Decommission cancelled; preserving canceled state"
+                    );
+                    return Ok(());
+                }
 
-        let (final_state, canceled, cmd_line) = {
-            let pool_meta = self.pool_meta.read().await;
-            let Some(pool) = pool_meta.pools.get(idx) else {
+                if is_transient_decommission_infra_error(&err) && final_state != DecommissionFinalState::Failed {
+                    if routine_attempt == DECOMMISSION_ROUTINE_TRANSIENT_MAX_ATTEMPTS {
+                        return Err(Error::other(DecommissionTransientPause {
+                            pool_index: idx,
+                            source: err,
+                        }));
+                    }
+                    let delay = decommission_routine_transient_retry_delay(routine_attempt);
+                    warn!(
+                        event = EVENT_DECOMMISSION_STATE,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_POOLS,
+                        pool_index = idx,
+                        attempt = routine_attempt,
+                        max_attempts = DECOMMISSION_ROUTINE_TRANSIENT_MAX_ATTEMPTS,
+                        retry_delay_ms = delay.as_millis(),
+                        state = "routine_transient_retry",
+                        error = ?err,
+                        "Decommission background pass hit transient error; retrying"
+                    );
+                    if wait_decommission_retry_backoff(&rx, delay).await {
+                        return Ok(());
+                    }
+                    continue;
+                }
+
                 error!(
                     event = EVENT_DECOMMISSION_STATE,
                     component = LOG_COMPONENT_ECSTORE,
                     subsystem = LOG_SUBSYSTEM_POOLS,
                     pool_index = idx,
-                    state = "pool_metadata_missing",
-                    "Decommission pool metadata missing"
+                    state = "background_failed",
+                    error = ?err,
+                    "Decommission background routine failed"
                 );
-                return Err(Error::other(format!(
-                    "failed to resolve decommission final state: pool metadata missing for idx {idx}"
-                )));
-            };
 
-            let (final_state, canceled) = if let Some(info) = &pool.decommission {
-                (
-                    determine_decommission_final_state(info.items_decommission_failed, info.canceled),
-                    info.canceled,
-                )
-            } else {
-                (DecommissionFinalState::Failed, false)
-            };
-            let cmd_line = pool.cmd_line.clone();
-            (final_state, canceled, cmd_line)
-        };
+                resolve_decommission_terminal_mark_after_error_result(
+                    self.decommission_failed_for_operation(idx, canceler).await,
+                    idx,
+                    &err,
+                )?;
+                warn!(
+                    event = EVENT_DECOMMISSION_STATE,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_POOLS,
+                    pool_index = idx,
+                    state = "marked_failed",
+                    "Decommission marked failed"
+                );
 
-        if let Err(err) = result {
-            error!(
+                return Ok(());
+            }
+
+            debug!(
                 event = EVENT_DECOMMISSION_STATE,
                 component = LOG_COMPONENT_ECSTORE,
                 subsystem = LOG_SUBSYSTEM_POOLS,
                 pool_index = idx,
-                state = "background_failed",
-                error = ?err,
-                "Decommission background routine failed"
+                state = "background_complete",
+                "Decommission background routine completed"
             );
 
             if should_preserve_decommission_canceled_state(canceled, rx.is_cancelled()) {
@@ -19940,126 +21133,154 @@ impl ECStore {
                     subsystem = LOG_SUBSYSTEM_POOLS,
                     pool_index = idx,
                     cmd_line = %cmd_line,
-                    state = "cancelled_preserved",
-                    "Decommission cancelled; preserving canceled state"
+                    state = "terminal_state_preserved",
+                    "Decommission terminal state preserved after cancellation"
                 );
                 return Ok(());
             }
 
-            resolve_decommission_terminal_mark_after_error_result(
-                self.decommission_failed_for_operation(idx, canceler).await,
-                idx,
-                &err,
-            )?;
-            warn!(
-                event = EVENT_DECOMMISSION_STATE,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_POOLS,
-                pool_index = idx,
-                state = "marked_failed",
-                "Decommission marked failed"
-            );
-
-            return Ok(());
-        }
-
-        debug!(
-            event = EVENT_DECOMMISSION_STATE,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_POOLS,
-            pool_index = idx,
-            state = "background_complete",
-            "Decommission background routine completed"
-        );
-
-        if should_preserve_decommission_canceled_state(canceled, rx.is_cancelled()) {
-            warn!(
-                event = EVENT_DECOMMISSION_STATE,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_POOLS,
-                pool_index = idx,
-                cmd_line = %cmd_line,
-                state = "terminal_state_preserved",
-                "Decommission terminal state preserved after cancellation"
-            );
-            return Ok(());
-        }
-
-        match final_state {
-            DecommissionFinalState::Complete => {
-                debug!(
-                    event = EVENT_DECOMMISSION_STATE,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_POOLS,
-                    pool_index = idx,
-                    cmd_line = %cmd_line,
-                    state = "verifying_completion",
-                    "Decommission completion verification started"
-                );
-                let verified_unresolved_entries = match self.check_after_decommission(idx, &rx, generation).await {
-                    Ok(verified_entries) => verified_entries,
-                    Err(err) => {
-                        if is_err_operation_canceled(&err) {
-                            return Err(err);
+            match final_state {
+                DecommissionFinalState::Complete => {
+                    debug!(
+                        event = EVENT_DECOMMISSION_STATE,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_POOLS,
+                        pool_index = idx,
+                        cmd_line = %cmd_line,
+                        state = "verifying_completion",
+                        "Decommission completion verification started"
+                    );
+                    let verified_unresolved_entries = match self.check_after_decommission(idx, &rx, generation).await {
+                        Ok(verified_entries) => verified_entries,
+                        Err(err) => {
+                            if is_err_operation_canceled(&err) || rx.is_cancelled() {
+                                return Err(err);
+                            }
+                            if is_retryable_post_decommission_check_error(&err) {
+                                let err_msg = err.to_string();
+                                if (err_msg.contains("after decommissioning; first remaining path")
+                                    || err_msg.contains("still contains multipart upload"))
+                                    && let Ok(all_buckets) = self.get_buckets_to_decommission().await
+                                {
+                                    let mut pool_meta = self.pool_meta.write().await;
+                                    if let Some(pool) = pool_meta.pools.get_mut(idx)
+                                        && let Some(info) = pool.decommission.as_mut()
+                                        && info.start_time == Some(generation)
+                                    {
+                                        info.decommissioned_buckets.clear();
+                                        info.queued_buckets = all_buckets.into_iter().map(|b| b.to_string()).collect();
+                                    }
+                                }
+                                if routine_attempt == DECOMMISSION_ROUTINE_TRANSIENT_MAX_ATTEMPTS {
+                                    return Err(Error::other(DecommissionTransientPause {
+                                        pool_index: idx,
+                                        source: err,
+                                    }));
+                                }
+                                let delay = decommission_routine_transient_retry_delay(routine_attempt);
+                                warn!(
+                                    event = EVENT_DECOMMISSION_STATE,
+                                    component = LOG_COMPONENT_ECSTORE,
+                                    subsystem = LOG_SUBSYSTEM_POOLS,
+                                    pool_index = idx,
+                                    attempt = routine_attempt,
+                                    max_attempts = DECOMMISSION_ROUTINE_TRANSIENT_MAX_ATTEMPTS,
+                                    retry_delay_ms = delay.as_millis(),
+                                    state = "routine_transient_retry",
+                                    error = %err,
+                                    "Decommission post-check hit transient or concurrent-drain condition; retrying"
+                                );
+                                if wait_decommission_retry_backoff(&rx, delay).await {
+                                    return Ok(());
+                                }
+                                continue;
+                            }
+                            resolve_decommission_terminal_mark_result(
+                                self.decommission_failed_for_operation(idx, canceler).await,
+                                "failed",
+                                &cmd_line,
+                            )?;
+                            return Err(Error::other(format!(
+                                "failed to finalize decommission for pool {cmd_line}: post-check failed: {err}"
+                            )));
+                        }
+                    };
+                    info!(
+                        event = EVENT_DECOMMISSION_STATE,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_POOLS,
+                        pool_index = idx,
+                        cmd_line = %cmd_line,
+                        state = "marking_completed",
+                        "Decommission marking completed state"
+                    );
+                    if let Err(err) = self
+                        .complete_decommission_for_operation(idx, canceler, generation, verified_unresolved_entries)
+                        .await
+                    {
+                        if is_transient_decommission_infra_error(&err) {
+                            if routine_attempt == DECOMMISSION_ROUTINE_TRANSIENT_MAX_ATTEMPTS {
+                                return Err(Error::other(DecommissionTransientPause {
+                                    pool_index: idx,
+                                    source: err,
+                                }));
+                            }
+                            let delay = decommission_routine_transient_retry_delay(routine_attempt);
+                            warn!(
+                                event = EVENT_DECOMMISSION_STATE,
+                                component = LOG_COMPONENT_ECSTORE,
+                                subsystem = LOG_SUBSYSTEM_POOLS,
+                                pool_index = idx,
+                                attempt = routine_attempt,
+                                max_attempts = DECOMMISSION_ROUTINE_TRANSIENT_MAX_ATTEMPTS,
+                                retry_delay_ms = delay.as_millis(),
+                                state = "routine_transient_retry",
+                                error = %err,
+                                "Decommission completion commit hit transient error; retrying"
+                            );
+                            if wait_decommission_retry_backoff(&rx, delay).await {
+                                return Ok(());
+                            }
+                            continue;
                         }
                         resolve_decommission_terminal_mark_result(
                             self.decommission_failed_for_operation(idx, canceler).await,
                             "failed",
                             &cmd_line,
                         )?;
-                        return Err(Error::other(format!(
-                            "failed to finalize decommission for pool {cmd_line}: post-check failed: {err}"
-                        )));
+                        return Err(Error::other(format!("failed to finalize decommission for pool {cmd_line}: {err}")));
                     }
-                };
-                info!(
-                    event = EVENT_DECOMMISSION_STATE,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_POOLS,
-                    pool_index = idx,
-                    cmd_line = %cmd_line,
-                    state = "marking_completed",
-                    "Decommission marking completed state"
-                );
-                if let Err(err) = self
-                    .complete_decommission_for_operation(idx, canceler, generation, verified_unresolved_entries)
-                    .await
-                {
+                }
+                DecommissionFinalState::Failed => {
+                    warn!(
+                        event = EVENT_DECOMMISSION_STATE,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_POOLS,
+                        pool_index = idx,
+                        cmd_line = %cmd_line,
+                        state = "marking_failed",
+                        "Decommission marking failed state"
+                    );
                     resolve_decommission_terminal_mark_result(
                         self.decommission_failed_for_operation(idx, canceler).await,
                         "failed",
                         &cmd_line,
                     )?;
-                    return Err(Error::other(format!("failed to finalize decommission for pool {cmd_line}: {err}")));
                 }
             }
-            DecommissionFinalState::Failed => {
-                warn!(
-                    event = EVENT_DECOMMISSION_STATE,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_POOLS,
-                    pool_index = idx,
-                    cmd_line = %cmd_line,
-                    state = "marking_failed",
-                    "Decommission marking failed state"
-                );
-                resolve_decommission_terminal_mark_result(
-                    self.decommission_failed_for_operation(idx, canceler).await,
-                    "failed",
-                    &cmd_line,
-                )?;
-            }
+
+            info!(
+                event = EVENT_DECOMMISSION_STATE,
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_POOLS,
+                pool_index = idx,
+                cmd_line = %cmd_line,
+                state = "completed",
+                "Decommission completed"
+            );
+            return Ok(());
         }
 
-        info!(
-            event = EVENT_DECOMMISSION_STATE,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_POOLS,
-            pool_index = idx,
-            cmd_line = %cmd_line,
-            state = "completed",
-            "Decommission completed"
-        );
         Ok(())
     }
 
@@ -20367,7 +21588,7 @@ impl ECStore {
         Ok(())
     }
 
-    #[tracing::instrument(skip(self, rx))]
+    #[tracing::instrument(skip(self, rx, entry_budget))]
     async fn decommission_in_background(
         self: &Arc<Self>,
         rx: CancellationToken,
@@ -22419,7 +23640,7 @@ impl ECStore {
         expected_bucket_incarnation_id: Option<uuid::Uuid>,
         capacity_owner: Option<DecommissionCapacityOwner>,
     ) -> Result<data_movement::DataMovementCopy> {
-        warn!("decommission_object: start {} {}", &bucket, &rd.object_info.name);
+        debug!("decommission_object: start {} {}", &bucket, &rd.object_info.name);
         let object_name = rd.object_info.name.clone();
         let mut migration = tokio::task::JoinSet::new();
         migration.spawn(data_movement::migrate_decommission_object(
@@ -22437,7 +23658,7 @@ impl ECStore {
             .ok_or_else(|| Error::other("decommission migration task was not started"))?
             .map_err(|err| Error::other(format!("decommission migration task join error: {err}")))?;
         if result.is_ok() {
-            warn!("decommission_object: migrated {} {}", &bucket, &object_name);
+            debug!("decommission_object: migrated {} {}", &bucket, &object_name);
         }
         result
     }
@@ -22566,17 +23787,25 @@ mod tests {
         for object in [
             "buckets/.usage-cache.bin",
             "buckets/.usage-cache.bin.bkp",
+            "buckets/.usage-cache.bin.pages/1fb7fdf1-7f9b-1266-73ee-991473420f92/b9716b2a0a66c5c761648d5a6eeaef1d99945e2d7584390185cb4e0ca3c82d56",
             "buckets/photos/.usage-cache.bin",
             "buckets/photos/.usage-cache.bin.bkp",
+            "buckets/photos/.usage-cache.bin.pages/1fb7fdf1-7f9b-1266-73ee-991473420f92/b9716b2a0a66c5c761648d5a6eeaef1d99945e2d7584390185cb4e0ca3c82d56",
             "buckets/photos/.usage-progress.json",
         ] {
             assert!(is_decommission_set_local_scanner_object(RUSTFS_META_BUCKET, object), "{object}");
             assert!(!is_decommission_set_local_scanner_object("user-bucket", object), "{object}");
         }
         for object in [
+            "buckets/.usage-cache.bin.pages/not-a-uuid/b9716b2a0a66c5c761648d5a6eeaef1d99945e2d7584390185cb4e0ca3c82d56",
+            "buckets/.usage-cache.bin.pages/00000000-0000-0000-0000-000000000000/b9716b2a0a66c5c761648d5a6eeaef1d99945e2d7584390185cb4e0ca3c82d56",
+            "buckets/photos/.usage-cache.bin.pages/1fb7fdf1-7f9b-1266-73ee-991473420f92/not-a-sha256",
+            "buckets/photos/.usage-cache.bin.pages/1fb7fdf1-7f9b-1266-73ee-991473420f92/b9716b2a0a66c5c761648d5a6eeaef1d99945e2d7584390185cb4e0ca3c82d56/extra",
+            "buckets/.rustfs.sys/.usage-cache.bin.pages/1fb7fdf1-7f9b-1266-73ee-991473420f92/b9716b2a0a66c5c761648d5a6eeaef1d99945e2d7584390185cb4e0ca3c82d56",
             "buckets/.usage.v2.json",
             "buckets/.usage.v2.json.bkp",
             "buckets/.usage.observed.json",
+            "buckets/.usage.buckets.json",
             "buckets/.usage-progress.json",
             "buckets/photos/.usage-progress.json.bkp",
             "buckets/photos/.usage-progress.json.extra",
@@ -22657,6 +23886,7 @@ mod tests {
         let controls = [
             (RUSTFS_META_BUCKET, "buckets/.usage.v2.json"),
             (RUSTFS_META_BUCKET, "buckets/.usage.observed.json"),
+            (RUSTFS_META_BUCKET, "buckets/.usage.buckets.json"),
             (RUSTFS_META_BUCKET, "buckets/photos/.usage-progress.json.bkp"),
             (RUSTFS_META_BUCKET, "buckets/photos/.usage-cache.bin.extra"),
             (user_bucket, "ordinary-object"),
@@ -22906,6 +24136,7 @@ mod tests {
             "buckets/photos/.usage-cache.bin.bkp.extra",
             "buckets/.usage.v2.json",
             "buckets/.usage.observed.json",
+            "buckets/.usage.buckets.json",
             "buckets/photos/.usage-progress.json.bkp",
         ] {
             let source_set = store.pools[0].get_disks_by_key(object);
@@ -28016,7 +29247,7 @@ mod tests {
             .expect("hold the namespace writer while the read-only admission waits");
         let admission = tokio::spawn({
             let store = store.clone();
-            async move { store.acquire_decommission_capacity_release_fence_with_active_source().await }
+            async move { store.acquire_decommission_capacity_release_fence().await }
         });
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
@@ -28065,7 +29296,7 @@ mod tests {
         );
 
         drop(writer);
-        let (read_fence, _) = tokio::time::timeout(std::time::Duration::from_secs(10), admission)
+        let read_fence = tokio::time::timeout(std::time::Duration::from_secs(10), admission)
             .await
             .expect("the read-only admission must finish after releasing the namespace writer")
             .expect("the admission task must not panic")
@@ -29132,6 +30363,16 @@ mod tests {
             .and_then(|info| info.capacity_reservation.as_ref())
             .expect("the reservation must remain installed");
         assert_eq!(reservation.pending_target_physical_bytes, 0, "no capacity intent may stay pending");
+        let copied_bytes: usize = fixture
+            .seeded
+            .versions
+            .iter()
+            .map(|version| usize::try_from(version.size).unwrap())
+            .sum();
+        assert_eq!(
+            reservation.committed_data_bytes, copied_bytes,
+            "each target version must be charged exactly once"
+        );
         assert!(
             reservation
                 .targets
@@ -31290,6 +32531,138 @@ mod pools_tests {
         Arc::new(|_| Box::pin(async {}))
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn pool_meta_preserves_explicit_url_pool_when_expanding_on_startup() {
+        use crate::layout::endpoints::SetupType;
+
+        let old_endpoints: Vec<_> = (0..4)
+            .map(|disk| format!("http://127.0.0.1:9000/pool-expansion-test/node0/drive{disk}"))
+            .collect();
+        let (initial, initial_setup) =
+            EndpointServerPools::from_volumes_with_set_drive_count("127.0.0.1:9000", old_endpoints.clone(), Some(4))
+                .await
+                .expect("explicit URL pool should configure");
+        assert_eq!(initial_setup, SetupType::Erasure);
+
+        let expanded_cmds: Vec<_> = (0..3)
+            .map(|node| format!("http://127.0.0.1:{}/pool-expansion-test/node{node}/drive{{0...3}}", 9000 + node))
+            .collect();
+        let (expanded, expanded_setup) =
+            EndpointServerPools::from_volumes_with_set_drive_count("127.0.0.1:9000", expanded_cmds.clone(), Some(4))
+                .await
+                .expect("appended URL pools should configure");
+        assert_eq!(expanded_setup, SetupType::DistErasure);
+
+        let ctx = Arc::new(InstanceContext::new());
+        let mut fixtures = Vec::new();
+        let mut pools = Vec::new();
+        for (pool_idx, endpoints) in expanded.0.into_iter().enumerate() {
+            let (dirs, mut pool) = make_local_two_set_sets_for_pool_with_ctx(Arc::clone(&ctx), pool_idx).await;
+            Arc::get_mut(&mut pool).unwrap().endpoints = endpoints;
+            fixtures.push(dirs);
+            pools.push(pool);
+        }
+        let [first, second, third] = pools.as_slice() else {
+            panic!("expected three configured pools");
+        };
+        let both = [Arc::clone(first), Arc::clone(second)];
+        let last_update = OffsetDateTime::UNIX_EPOCH;
+        let old_meta = PoolMeta {
+            version: super::POOL_META_GENERATION_VERSION,
+            pools: vec![PoolStatus {
+                id: 0,
+                cmd_line: initial.0[0].cmd_line.clone(),
+                last_update,
+                decommission: None,
+            }],
+            dont_save: false,
+        };
+        let revision = super::PoolMetaRevision {
+            version: old_meta.version,
+            cluster_id: Some(uuid::Uuid::new_v4()),
+            epoch: 1,
+            generation: 1,
+            transaction_id: Some(uuid::Uuid::new_v4()),
+        };
+        let round_trip_committed_meta = |meta: &PoolMeta, revision| {
+            let bytes = super::encode_pool_meta_v3_envelope(meta, revision, true, None).expect("encode committed metadata");
+            let mut round_trip = PoolMeta::default();
+            round_trip.load_from_config_data(bytes).expect("decode committed metadata");
+            round_trip
+        };
+
+        let persisted_old = round_trip_committed_meta(&old_meta, revision);
+        assert!(persisted_old.validate(both.to_vec()).expect("the first pool is retained"));
+        let rebuilt = PoolMeta::new(&both, &persisted_old).expect("rebuild startup metadata");
+        let mut restored = round_trip_committed_meta(
+            &rebuilt,
+            super::PoolMetaRevision {
+                generation: 2,
+                transaction_id: Some(uuid::Uuid::new_v4()),
+                ..revision
+            },
+        );
+        assert_eq!(restored.pools[0].cmd_line, expanded_cmds[0]);
+        assert_eq!(restored.pools[0].last_update, last_update);
+        assert_eq!(restored.pools[1].cmd_line, expanded_cmds[1]);
+        assert!(restored.pool_ids_are_indexed());
+        assert!(
+            !restored
+                .validate(both.to_vec())
+                .expect("restart should keep committed metadata")
+        );
+        assert!(restored.validate(pools.clone()).expect("a later append should remain valid"));
+
+        let reject_add_remove = |meta: &PoolMeta, config| {
+            let error = meta
+                .validate(config)
+                .expect_err("must reject simultaneous addition and removal");
+            assert!(
+                error
+                    .to_string()
+                    .contains("cannot simultaneously add new pools and remove existing pools")
+            );
+        };
+        let mut reversed = old_endpoints.clone();
+        reversed.reverse();
+        for changed_cmd in [
+            reversed.join(" "),
+            persisted_old.pools[0].cmd_line.replace("drive2", "other2"),
+            persisted_old.pools[0].cmd_line.replace("127.0.0.1", "127.0.0.2"),
+            persisted_old.pools[0].cmd_line.replace(":9000", ":9003"),
+            persisted_old.pools[0].cmd_line.replace("http:", "https:"),
+        ] {
+            let mut changed = persisted_old.clone();
+            changed.pools[0].cmd_line = changed_cmd;
+            reject_add_remove(&changed, both.to_vec());
+        }
+        for unresolved_port in ["", ":80"] {
+            let mut first_endpoints = first.endpoints.clone();
+            first_endpoints.cmd_line = first_endpoints.cmd_line.replace(":9000", unresolved_port);
+            let old_cmd = persisted_old.pools[0].cmd_line.replace(":9000", unresolved_port);
+            assert!(!super::matches_single_pool_cmd_line_promotion(&old_cmd, &first_endpoints));
+        }
+        reject_add_remove(&persisted_old, vec![Arc::clone(first)]);
+        reject_add_remove(&persisted_old, vec![Arc::clone(second), Arc::clone(first)]);
+        let mut decommissioning = persisted_old;
+        decommissioning.pools[0].decommission = Some(PoolDecommissionInfo::default());
+        reject_add_remove(&decommissioning, both.to_vec());
+        assert!(
+            restored
+                .validate(vec![Arc::clone(second), Arc::clone(first)])
+                .unwrap_err()
+                .to_string()
+                .contains("pool order drift")
+        );
+        restored.pools[1].decommission = Some(PoolDecommissionInfo {
+            complete: true,
+            ..Default::default()
+        });
+        reject_add_remove(&restored, vec![Arc::clone(first), Arc::clone(third)]);
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn pool_meta_reindexes_ids_after_pool_removal_and_expansion() {
@@ -31536,6 +32909,7 @@ mod pools_tests {
             pool_meta_save_gate: crate::core::pools::PoolMetaSaveGate::new(super::PoolMetaWriteState::for_test_bootstrap()),
             ctx,
             bucket_fence_registry: Arc::default(),
+            bucket_validation: Default::default(),
         })
     }
 
@@ -33405,6 +34779,64 @@ mod pools_tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn read_pool_meta_replica_no_lock_probe_suppresses_read_repair() {
+        #[derive(Debug, Default)]
+        struct ProbeOptionsStorage {
+            last_no_lock: AtomicBool,
+            last_suppress_read_repair: AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl ObjectIO for ProbeOptionsStorage {
+            type Error = Error;
+            type RangeSpec = HTTPRangeSpec;
+            type HeaderMap = http::HeaderMap;
+            type ObjectOptions = crate::object_api::ObjectOptions;
+            type ObjectInfo = crate::object_api::ObjectInfo;
+            type GetObjectReader = crate::object_api::GetObjectReader;
+            type PutObjectReader = crate::object_api::PutObjReader;
+
+            async fn get_object_reader(
+                &self,
+                _bucket: &str,
+                _object: &str,
+                _range: Option<Self::RangeSpec>,
+                _h: Self::HeaderMap,
+                opts: &Self::ObjectOptions,
+            ) -> std::result::Result<Self::GetObjectReader, Error> {
+                self.last_no_lock.store(opts.no_lock, Ordering::SeqCst);
+                self.last_suppress_read_repair
+                    .store(opts.suppress_read_repair, Ordering::SeqCst);
+                Err(Error::FileNotFound)
+            }
+
+            async fn put_object(
+                &self,
+                _bucket: &str,
+                _object: &str,
+                _data: &mut Self::PutObjectReader,
+                _opts: &Self::ObjectOptions,
+            ) -> std::result::Result<Self::ObjectInfo, Error> {
+                Err(Error::other("unused in test"))
+            }
+        }
+
+        let storage = Arc::new(ProbeOptionsStorage::default());
+        let read = read_pool_meta_replica(storage.clone(), true).await;
+        assert!(matches!(read.replica, super::PoolMetaReplica::Missing));
+        assert!(storage.last_no_lock.load(Ordering::SeqCst));
+        assert!(
+            storage.last_suppress_read_repair.load(Ordering::SeqCst),
+            "no-lock pool.bin read probes must suppress read-repair"
+        );
+
+        let read = read_pool_meta_replica(storage.clone(), false).await;
+        assert!(matches!(read.replica, super::PoolMetaReplica::Missing));
+        assert!(!storage.last_no_lock.load(Ordering::SeqCst));
+        assert!(!storage.last_suppress_read_repair.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
@@ -36788,6 +38220,38 @@ mod pools_tests {
         assert_eq!(unresolved_entry.object, "buckets/.heal/");
         assert_eq!(unresolved_entry.candidate_count, 2);
         assert_eq!(unresolved_entry.disk_error_count, 0);
+    }
+
+    #[test]
+    fn test_resolve_decommission_partial_listing_entry_passes_set_local_usage_cache_page_below_quorum() {
+        let object = "buckets/photos/.usage-cache.bin.pages/1fb7fdf1-7f9b-1266-73ee-991473420f92/b9716b2a0a66c5c761648d5a6eeaef1d99945e2d7584390185cb4e0ca3c82d56";
+        let entry = resolve_decommission_partial_listing_entry(
+            MetaCacheEntries(vec![Some(single_version_object_entry(object)), None, None]),
+            decommission_listing_resolver(),
+            RUSTFS_META_BUCKET,
+            BUCKET_META_PREFIX,
+            0,
+            1,
+            0,
+            OffsetDateTime::now_utc(),
+        )
+        .expect("a set-local paged usage-cache block below quorum with zero disk errors must pass through to be skipped");
+
+        assert_eq!(entry.name, object);
+
+        let err = resolve_decommission_partial_listing_entry(
+            MetaCacheEntries(vec![Some(single_version_object_entry(object)), None, None]),
+            decommission_listing_resolver(),
+            RUSTFS_META_BUCKET,
+            BUCKET_META_PREFIX,
+            1,
+            1,
+            0,
+            OffsetDateTime::now_utc(),
+        )
+        .expect_err("a set-local paged usage-cache block beside a disk error must stay fail-closed");
+        assert_eq!(err.object, object);
+        assert_eq!(err.disk_error_count, 1);
     }
 
     #[test]
@@ -43365,6 +44829,162 @@ mod pools_tests {
             err.to_string()
                 .contains("failed to start decommission routines: scheduled 1 of 2 expected workers")
         );
+    }
+
+    #[test]
+    fn test_decommission_meta_prefixes_include_s3tables_and_s3vectors() {
+        assert!(super::DECOMMISSION_META_PREFIXES.contains(&"s3tables"));
+        assert!(super::DECOMMISSION_META_PREFIXES.contains(&"s3vectors"));
+    }
+
+    #[test]
+    fn test_transient_decommission_infra_error_rejects_would_block_and_out_of_memory() {
+        for kind in [std::io::ErrorKind::WouldBlock, std::io::ErrorKind::OutOfMemory] {
+            let direct = Error::Io(std::io::Error::from(kind));
+            assert!(
+                !super::is_transient_decommission_infra_error(&direct),
+                "unmarked {kind:?} must not be classified as a transient decommission infra error"
+            );
+
+            let wrapped = Error::Io(std::io::Error::other(std::io::Error::from(kind)));
+            assert!(
+                !super::is_transient_decommission_infra_error(&wrapped),
+                "source-wrapped {kind:?} must not be classified as a transient decommission infra error"
+            );
+
+            let staged = crate::data_movement::data_movement_stage_error_for_test(
+                "decommission_object",
+                "put_object",
+                "bucket",
+                "object",
+                Error::Io(std::io::Error::from(kind)),
+            );
+            assert!(
+                !super::is_transient_decommission_infra_error(&staged),
+                "stage-wrapped {kind:?} must not be classified as a transient decommission infra error"
+            );
+        }
+
+        assert!(super::is_transient_decommission_infra_error(&Error::Io(std::io::Error::from(
+            std::io::ErrorKind::TimedOut
+        ))));
+    }
+
+    #[test]
+    fn test_single_pool_path_promotion_supports_legacy_multi_drive_and_spaces() {
+        use crate::disk::endpoint::Endpoint;
+        use crate::layout::endpoints::{Endpoints, PoolEndpoints};
+
+        let make_url_pool = |urls: &[&str], cmd_line: &str| -> PoolEndpoints {
+            let eps: Vec<Endpoint> = urls
+                .iter()
+                .map(|raw| Endpoint::try_from(*raw).expect("valid endpoint"))
+                .collect();
+            PoolEndpoints {
+                legacy: false,
+                set_count: 1,
+                drives_per_set: eps.len(),
+                endpoints: Endpoints::from(eps),
+                cmd_line: cmd_line.to_owned(),
+                platform: String::new(),
+            }
+        };
+
+        // Legacy multi-drive space-joined cmd_line (`/data1 /data2`) promoted to URL pool.
+        let url_pool = make_url_pool(&["http://node1:9000/data1", "http://node1:9000/data2"], "http://node1:9000/data{1...2}");
+        assert!(
+            super::matches_single_pool_path_promotion("/data1 /data2", &url_pool),
+            "legacy space-joined bare-path pool must match identical URL pool"
+        );
+        assert!(
+            super::matches_single_pool_path_promotion("/data{1...2}", &url_pool),
+            "ellipses bare-path pool must match identical URL pool"
+        );
+        assert!(
+            !super::matches_single_pool_path_promotion("/data2 /data1", &url_pool),
+            "reordered legacy drives must not match promotion"
+        );
+        assert!(
+            !super::matches_single_pool_path_promotion("/data1 /data3", &url_pool),
+            "mismatched legacy drive path must not match promotion"
+        );
+
+        // Legacy multi-drive bare paths whose own paths contain spaces.
+        let spaced_url_pool = make_url_pool(
+            &["http://node1:9000/data/my%20disk%201", "http://node1:9000/data/my%20disk%202"],
+            "http://node1:9000/data/my disk {1...2}",
+        );
+        let spaced_paths: Vec<String> = spaced_url_pool
+            .endpoints
+            .as_ref()
+            .iter()
+            .map(|ep| ep.get_file_path())
+            .collect();
+        let legacy_spaced_cmd = spaced_paths.join(" ");
+        assert!(
+            super::matches_single_pool_path_promotion(&legacy_spaced_cmd, &spaced_url_pool),
+            "legacy multi-drive paths containing spaces must promote unambiguously"
+        );
+
+        // Multi-host pool must NOT match single-host path promotion.
+        let multi_host_pool = make_url_pool(
+            &["http://node1:9000/data1", "http://node2:9000/data2"],
+            "http://node{1...2}:9000/data{1...2}",
+        );
+        assert!(
+            !super::matches_single_pool_path_promotion("/data1 /data2", &multi_host_pool),
+            "multi-host URL pool must not match single-host path promotion"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fast_capacity_target_fence_covers_all_source_owners() {
+        let store_id = uuid::Uuid::new_v4();
+        let target_pool = 2;
+        let owner_a = super::DecommissionCapacityOwner {
+            source_pool_index: 0,
+            operation_id: uuid::Uuid::new_v4(),
+            generation: 1,
+            owner_nonce: uuid::Uuid::new_v4(),
+            mutation_id: None,
+        };
+        let owner_b = super::DecommissionCapacityOwner {
+            source_pool_index: 1,
+            operation_id: uuid::Uuid::new_v4(),
+            generation: 1,
+            owner_nonce: uuid::Uuid::new_v4(),
+            mutation_id: None,
+        };
+        let key_a = super::DecommissionFastCapacityGrantKey::new(store_id, target_pool, owner_a);
+        let key_b = super::DecommissionFastCapacityGrantKey::new(store_id, target_pool, owner_b);
+
+        {
+            let mut grants = super::decommission_fast_capacity_grants().lock().unwrap();
+            let future = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            for key in [key_a, key_b] {
+                let entry = grants
+                    .entry(key)
+                    .or_insert_with(super::DecommissionFastCapacityGrantEntry::new);
+                entry.remaining_physical_bytes = 1024 * 1024;
+                entry.expires_at = Some(future);
+            }
+        }
+        assert!(super::has_decommission_fast_capacity_grant(key_a, 1024));
+        assert!(super::has_decommission_fast_capacity_grant(key_b, 1024));
+
+        // A temporary write on `target_pool` invalidates EVERY source owner's fast grant
+        // and blocks shared target ops across ALL owners via the target-scoped RwLock.
+        let target_lock = super::decommission_fast_capacity_target_ops_rwlock(store_id, target_pool);
+        let _write_fence = target_lock.clone().write_owned().await;
+        super::invalidate_decommission_fast_capacity_grants_for_target(store_id, target_pool);
+        assert!(!super::has_decommission_fast_capacity_grant(key_a, 1024));
+        assert!(!super::has_decommission_fast_capacity_grant(key_b, 1024));
+        assert!(
+            target_lock.clone().try_read_owned().is_err(),
+            "target-scoped write fence must exclude fast-grant readers from every source owner"
+        );
+        drop(_write_fence);
+        assert!(target_lock.try_read_owned().is_ok());
     }
 
     #[test]

@@ -12,12 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Nightly run of the two e2e profiles only ci.yml runs, e2e-smoke and e2e-full
-# (rustfs/backlog#2772, T3.1), on the gateway stack, which is the only S3 stack.
+# On-demand run of the two e2e profiles ci.yml already runs nightly and on every
+# merge_group, e2e-smoke and e2e-full (rustfs/backlog#2772, T3.1), on the gateway
+# stack, which is the only S3 stack.
 # The workflow keeps its file and registry name from the period when it diffed two
-# stacks. Each leg uploads its JUnit report and server logs for 30 days; the one
-# comparison against the last legacy record (the `dual-stack-leg-<profile>-legacy`
-# artifacts of the final both-stack run) is made by hand with scripts/junit_diff.py.
+# stacks. Scheduled runs were retired because ci.yml already covers both profiles
+# nightly on the single remaining stack; dispatch manually when needed to produce
+# JUnit artifacts for scripts/junit_diff.py comparisons against the last legacy
+# record (`dual-stack-leg-<profile>-legacy`).
 #
 # Left out: `dual_stack_differential::` (servers with an explicit
 # stack), `fake_s3_target::`, the upgrade write-readiness cases and one deadline
@@ -29,14 +31,10 @@ name: dual-stack-nightly
 
 on:
   workflow_dispatch:
-  schedule:
-    # 03:13 UTC nightly, clear of e2e-nightly (04:29), the ODM lane (05:23) and
-    # e2e-distributed (05:53).
-    - cron: "13 3 * * *"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -72,6 +70,7 @@ jobs:
           cache-shared-key: ci-dev-ea7eec74fe14
           cache-save-if: 'false'
           install-build-packaging-tools: 'false'
+          install-fast-linker: 'true'
 
       - name: Build the rustfs binary
         run: python3 scripts/e2e_binary.py build --bins --features e2e-test-hooks
@@ -104,8 +103,9 @@ jobs:
   leg:
     name: ${{ matrix.profile }}
     needs: [ build ]
-    # Retain the producer workspace_root and image for ci_test_artifact.py verify.
-    runs-on: sm-standard-4
+    # Retains ARC workspace_root/image for ci_test_artifact.py verify; runs only
+    # prebuilt binaries, so sm-standard-2 suffices instead of 14-CPU sm-standard-4.
+    runs-on: sm-standard-2
     timeout-minutes: 120
     strategy:
       fail-fast: false

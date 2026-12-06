@@ -597,6 +597,8 @@ fn observe_vector_pass(result: Result<VectorMaintenancePassReport, ()>, degraded
                 subsystem = LOG_SUBSYSTEM,
                 result = "failed",
                 failed = report.failed,
+                manual_review = report.manual_review,
+                first_error = ?report.first_error,
                 "Vector maintenance work failed"
             );
             *degraded = true;
@@ -896,7 +898,7 @@ mod vector_runtime_tests {
     }
 
     #[tokio::test]
-    async fn vector_disabled_spawn_does_not_start_discovery() {
+    async fn vector_default_spawn_does_not_start_discovery() {
         let source = Source::new(vec![]);
         let runtime = spawn_vector_maintenance(
             VectorMaintenanceRuntimeConfig::default(),

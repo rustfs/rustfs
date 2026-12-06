@@ -106,6 +106,7 @@ jobs:
       targets_csv: ${{ steps.select.outputs.targets_csv }}
       has_targets: ${{ steps.select.outputs.has_targets }}
       run_mutants: ${{ steps.select.outputs.run_mutants }}
+      build_matrix: ${{ steps.group-builds.outputs.matrix }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
@@ -128,6 +129,30 @@ jobs:
             git cat-file -e "${CALLER_BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$CALLER_BASE_SHA" || true
           fi
           mkdir -p artifacts/security-input-gate
+          # Draft PRs skip paid fuzz/mutant builds before the selector diff
+          # bypass; CALLER_CI_MODE comes from the trusted base planner and
+          # cannot be spoofed by the PR.
+          if [[ "$CALLER_EVENT" == pull_request && "$CALLER_CI_MODE" == draft ]]; then
+            python3 -I - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+
+          budget = int(os.environ["CALLER_BUDGET"])
+          mode = os.environ["CALLER_MODE"]
+          if not 1 <= budget <= 3600 or mode not in ("smoke", "nightly"):
+              raise SystemExit("Invalid fuzz execution parameters")
+          selection = dict(schema_version=1, applicable=False, reason="na_draft_pull_request", event_name="pull_request",
+                           mode=mode, max_total_time=budget, targets=[], run_mutants=False, changed_files_count=None,
+                           base_sha=os.environ["CALLER_BASE_SHA"], head_sha=os.environ["CALLER_HEAD_SHA"])
+          selection["manifest_sha256"] = hashlib.sha256(json.dumps(selection, sort_keys=True).encode()).hexdigest()
+          Path("artifacts/security-input-gate/selection-manifest.json").write_text(json.dumps(selection, indent=2) + "\n")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("applicable=false", "reason=na_draft_pull_request", f"mode={mode}", f"max_total_time={budget}",
+                    "targets_json=[]", "targets_csv=", "has_targets=false",
+                    "run_mutants=false", sep="\n", file=output)
+          PY
+            exit 0
+          fi
           # A PR may change the selector itself. In that case derive the full matrix
           # from the manifest as data, without running the candidate's policy.
           if [[ "$CALLER_EVENT" == pull_request ]] && ! git diff --quiet "$CALLER_BASE_SHA" HEAD -- scripts/fuzz/select_targets.py fuzz/Cargo.toml; then
@@ -164,6 +189,19 @@ jobs:
             --ci-mode "$CALLER_CI_MODE" \
             --output artifacts/security-input-gate/selection-manifest.json
 
+      - name: Group selected harness builds
+        id: group-builds
+        env:
+          SELECTED_TARGETS: ${{ steps.select.outputs.targets_json }}
+        run: |
+          matrix=$(jq -cn --argjson selected "$SELECTED_TARGETS" '
+            {include: [
+              {profile: "core", targets_csv: ($selected | map(select(. != "fuzz_s3_select_sql")) | join(","))},
+              {profile: "s3-select", targets_csv: ($selected | map(select(. == "fuzz_s3_select_sql")) | join(","))}
+            ] | map(select(.targets_csv != ""))}
+          ')
+          printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
+
       - name: Upload selection manifest
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -184,13 +222,17 @@ jobs:
       needs.select-targets.outputs.has_targets == 'true'
     # Self-hosted runner required: nightly libFuzzer builds exceed hosted disk budget.
     runs-on: sm-standard-4
-    # The full target set shares one instrumented dependency build.
+    # Full validation builds one instrumented dependency graph per runner.
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.select-targets.outputs.build_matrix) }}
     timeout-minutes: 120
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
       CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu
       # Fuzz targets build without the dial9 feature, so tokio_unstable is not needed.
-      RUSTFLAGS: "-C target-feature=-crt-static"
+      # Use lld with bounded linker threads so linking all instrumented harnesses stays within the pod memory budget.
+      RUSTFLAGS: "-C target-feature=-crt-static -C link-arg=-fuse-ld=lld -C link-arg=-Wl,--threads=2"
     steps:
       - name: Checkout repository
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
@@ -201,7 +243,7 @@ jobs:
         uses: ./.github/actions/setup
         with:
           rust-version: nightly
-          cache-shared-key: fuzz-nightly-${{ env.CARGO_BUILD_TARGET }}-${{ hashFiles('fuzz/Cargo.lock', 'fuzz/Cargo.toml', 'fuzz/fuzz_targets/**') }}
+          cache-shared-key: fuzz-nightly-${{ matrix.profile }}-${{ env.CARGO_BUILD_TARGET }}-cgu16-${{ hashFiles('fuzz/Cargo.lock', 'fuzz/Cargo.toml', 'fuzz/fuzz_targets/**') }}
           cache-save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'schedule' }}
 
       - name: Install cargo-fuzz
@@ -209,23 +251,27 @@ jobs:
         with:
           tool: cargo-fuzz
 
+      - name: Install lld
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends lld
+
       - name: Build selected fuzz targets
         env:
           # Keep memory-intensive instrumented rustc processes from crowding out the runner.
           CARGO_BUILD_JOBS: "2"
-          FUZZ_TARGET: ${{ needs.select-targets.outputs.targets_csv }}
+          # Split monolithic ASan+SanCov LLVM modules across 16 codegen units so huge crates stay within 28 GB RAM.
+          FUZZ_CODEGEN_UNITS: "16"
+          FUZZ_TARGET: ${{ matrix.targets_csv }}
         run: BUILD_ONLY=1 ./scripts/fuzz/run.sh
 
       - name: Stage prebuilt fuzz binaries
         env:
-          SELECTED_TARGETS_CSV: ${{ needs.select-targets.outputs.targets_csv }}
+          SELECTED_TARGETS_CSV: ${{ matrix.targets_csv }}
         run: |
           binary_root="fuzz/prebuilt/${CARGO_BUILD_TARGET}/release"
           mkdir -p "${binary_root}"
           # Keep this list in sync with fuzz/Cargo.toml, scripts/fuzz/run.sh,
-          # scripts/fuzz/select_targets.py, and the nightly matrix below (all 13
-          # buildable bins). The *_storage_api.rs files are `mod` submodules.
-          for target in archive_extract bucket_validation fuzz_bitrot_framing fuzz_filemeta_decode fuzz_iam_policy_eval fuzz_kms_envelope fuzz_s3_select_sql fuzz_s3_sigv4_and_xml local_metadata notify_xml path_containment policy_ingress sigv4_request; do
+          # scripts/fuzz/select_targets.py, and the nightly matrix below.
+          for target in admission_permit archive_extract bucket_validation fuzz_bitrot_framing fuzz_compression_stream fuzz_erasure_range_decode fuzz_filemeta_decode fuzz_filemeta_version_history fuzz_iam_policy_eval fuzz_kms_envelope fuzz_lifecycle_version_selection fuzz_multipart_checksum fuzz_multipart_read_ranges fuzz_s3_select_sql fuzz_s3_sigv4_and_xml heal_admission local_metadata notify_xml path_containment peer_ip_snapshot policy_ingress sigv4_request; do
             case ",${SELECTED_TARGETS_CSV}," in
               *",${target},"*)
                 install -Dm755 "fuzz/target/${CARGO_BUILD_TARGET}/release/${target}" "${binary_root}/${target}"
@@ -236,8 +282,10 @@ jobs:
       - name: Upload prebuilt fuzz binaries
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: fuzz-prebuilt-binaries-${{ github.run_id }}-${{ github.run_attempt }}
+          name: fuzz-prebuilt-binaries-${{ github.run_id }}-${{ matrix.profile }}
           path: fuzz/prebuilt/${{ env.CARGO_BUILD_TARGET }}/release/
+          # Reuse successful group artifacts when another group is rerun.
+          overwrite: true
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
@@ -276,7 +324,7 @@ jobs:
       - name: Download prebuilt fuzz binaries
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: fuzz-prebuilt-binaries-${{ github.run_id }}-${{ github.run_attempt }}
+          name: fuzz-prebuilt-binaries-${{ github.run_id }}-${{ matrix.target == 'fuzz_s3_select_sql' && 's3-select' || 'core' }}
           path: fuzz/prebuilt/${{ env.CARGO_BUILD_TARGET }}/release
 
       - name: Restore executable bit
@@ -331,6 +379,7 @@ jobs:
           cache-shared-key: ci-dev-ea7eec74fe14
           cache-save-if: 'false'
           install-build-packaging-tools: 'false'
+          install-fast-linker: 'true'
 
       - name: Verify rejection-branch mutants
         env:
@@ -354,7 +403,7 @@ jobs:
           retention-days: 7
 
   # ──────────────────────────────────────────────────────────────
-  # Phase 2 (Nightly): Run all 13 targets in parallel via matrix.
+  # Phase 2 (Nightly): Run all registered targets in parallel via matrix.
   # ──────────────────────────────────────────────────────────────
   nightly-fuzz-corpus:
     name: "Nightly / ${{ matrix.target }}"
@@ -370,7 +419,29 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [archive_extract, bucket_validation, fuzz_bitrot_framing, fuzz_filemeta_decode, fuzz_iam_policy_eval, fuzz_kms_envelope, fuzz_s3_select_sql, fuzz_s3_sigv4_and_xml, local_metadata, notify_xml, path_containment, policy_ingress, sigv4_request]
+        target:
+          - admission_permit
+          - archive_extract
+          - bucket_validation
+          - fuzz_bitrot_framing
+          - fuzz_compression_stream
+          - fuzz_erasure_range_decode
+          - fuzz_filemeta_decode
+          - fuzz_filemeta_version_history
+          - fuzz_iam_policy_eval
+          - fuzz_kms_envelope
+          - fuzz_lifecycle_version_selection
+          - fuzz_multipart_checksum
+          - fuzz_multipart_read_ranges
+          - fuzz_s3_select_sql
+          - fuzz_s3_sigv4_and_xml
+          - heal_admission
+          - local_metadata
+          - notify_xml
+          - path_containment
+          - peer_ip_snapshot
+          - policy_ingress
+          - sigv4_request
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
       CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu
@@ -385,7 +456,7 @@ jobs:
       - name: Download prebuilt fuzz binaries
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: fuzz-prebuilt-binaries-${{ github.run_id }}-${{ github.run_attempt }}
+          name: fuzz-prebuilt-binaries-${{ github.run_id }}-${{ matrix.target == 'fuzz_s3_select_sql' && 's3-select' || 'core' }}
           path: fuzz/prebuilt/${{ env.CARGO_BUILD_TARGET }}/release
 
       - name: Restore executable bit

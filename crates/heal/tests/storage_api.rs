@@ -30,7 +30,7 @@ pub(crate) mod integration {
     pub(crate) use rustfs_ecstore::api::object::{
         ObjectOptions, PutObjReader, ShardIntegrityWriteMode, WriteCommitGuard, WriteCompletion,
     };
-    pub(crate) use rustfs_ecstore::api::rebalance::{RebalStatus, RebalanceMeta, RebalanceStats};
+    pub(crate) use rustfs_ecstore::api::rebalance::{RebalStatus, RebalanceInfo, RebalanceMeta, RebalanceStats};
     pub(crate) use rustfs_ecstore::api::storage::ECStore;
     pub(crate) use rustfs_storage_api::BucketOperations;
     pub(crate) use rustfs_storage_api::MakeBucketOptions;
@@ -44,6 +44,9 @@ pub(crate) mod integration {
 #[allow(unused_imports)]
 pub(crate) mod pool_metadata {
     pub(crate) use rustfs_ecstore::api::bucket::metadata_sys::init_bucket_metadata_sys;
-    pub(crate) use rustfs_ecstore::api::disk::{HEALING_MARKER_PATH, RUSTFS_META_BUCKET};
+    pub(crate) use rustfs_ecstore::api::disk::{
+        HEALING_MARKER_PATH, PoolMetaNativeInspection, PoolMetaNativeObject, PoolMetaNativeRecoveryRequest,
+        PoolMetaNativeRecoveryResponse, RUSTFS_META_BUCKET,
+    };
     pub(crate) use rustfs_ecstore::api::storage::POOL_META_NAME;
 }

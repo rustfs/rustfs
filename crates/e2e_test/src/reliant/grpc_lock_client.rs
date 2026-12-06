@@ -65,6 +65,7 @@ impl GrpcLockClient {
             suppress_contention_logs: false,
             refresh_interval: None,
             cache_fence_stamp_requested: false,
+            owner_incarnation: None,
         }
     }
 

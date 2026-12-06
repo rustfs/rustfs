@@ -34,8 +34,8 @@
 //! steady-state `/health/ready` and the S3 request path never consult it.
 
 use super::{
-    NODE_STORAGE_READINESS_TIMEOUT, STARTUP_RUNTIME_READINESS_POLL_INTERVAL, collect_lock_quorum_observation,
-    exclusive_lock_quorum, health_cluster_timeout, node_disk_snapshot, runtime_sources,
+    NODE_STORAGE_READINESS_TIMEOUT, exclusive_lock_quorum, health_cluster_timeout, lock_host_is_online_for_readmission,
+    runtime_sources,
 };
 use crate::storage_api::error::StorageError;
 use crate::storage_api::server::readiness::contract::admin::{DiskSetSelector, StorageAdminApi};
@@ -57,6 +57,7 @@ const LOG_SUBSYSTEM_READINESS: &str = "readiness";
 /// gate stops waiting for them. A dead peer must not block a rollout for the
 /// whole startup budget.
 pub(super) const UNREACHABLE_PEER_GRACE: Duration = Duration::from_secs(15);
+pub(super) const STARTUP_PEER_READMISSION_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 fn startup_peer_readmission_enabled() -> bool {
     rustfs_utils::get_env_bool(
@@ -118,8 +119,8 @@ pub(crate) async fn observe_peer_drive_admission(host: &str) -> Result<Vec<PeerD
     if !is_remote_topology_host(&endpoint_pools, host) {
         return Err(PeerDriveAdmissionError::UnknownHost);
     }
-    let lock_observation = collect_lock_quorum_observation().await;
-    host_drive_observations(store.as_ref(), host, &lock_observation.online_hosts)
+    let host_online = lock_host_is_online_for_readmission(host).await;
+    host_drive_observations(store.as_ref(), host, host_online)
         .await
         .map_err(PeerDriveAdmissionError::Storage)
 }
@@ -136,7 +137,7 @@ fn is_remote_topology_host(endpoint_pools: &EndpointServerPools, host: &str) -> 
 pub(super) async fn host_drive_observations<S>(
     store: &S,
     host: &str,
-    online_hosts: &HashSet<String>,
+    host_online: bool,
 ) -> Result<Vec<PeerDriveObservation>, StorageError>
 where
     S: StorageAdminApi<BackendInfo = BackendInfo, Disk = DiskStore, Error = StorageError>,
@@ -157,15 +158,18 @@ where
                         continue;
                     }
                     let (pool_index, set_index, disk_index) = (endpoint.pool_idx, endpoint.set_idx, endpoint.disk_idx);
-                    let runtime_state = disk.runtime_state().as_str().to_string();
-                    let (_, unavailable) = node_disk_snapshot(endpoint, &runtime_state, online_hosts);
+                    let runtime_state = disk.runtime_state();
+                    let online = host_online && runtime_state.is_strictly_online();
+                    if !online {
+                        disk.request_recovery_probe();
+                    }
                     drives.push(PeerDriveObservation {
                         pool_index,
                         set_index,
                         disk_index,
-                        online: unavailable.is_none(),
-                        host_online: online_hosts.contains(host),
-                        runtime_state,
+                        online,
+                        host_online,
+                        runtime_state: runtime_state.as_str().to_string(),
                     });
                 }
             }
@@ -647,7 +651,7 @@ pub(super) async fn wait_for_startup_peer_readmission(deadline: tokio::time::Ins
         .collect::<Vec<_>>();
     let timeout = health_cluster_timeout();
     let local_host = plan.local_host.as_str();
-    wait_for_peer_readmission_with(&plan, deadline, STARTUP_RUNTIME_READINESS_POLL_INTERVAL, UNREACHABLE_PEER_GRACE, || {
+    wait_for_peer_readmission_with(&plan, deadline, STARTUP_PEER_READMISSION_POLL_INTERVAL, UNREACHABLE_PEER_GRACE, || {
         probe_peers(&clients, local_host, timeout)
     })
     .await

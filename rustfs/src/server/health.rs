@@ -75,24 +75,26 @@ pub(crate) async fn collect_probe_readiness(
         HealthReadinessSource::ClusterWrite => collect_cluster_write_health_report().await,
         HealthReadinessSource::ClusterRead => collect_cluster_read_health_report().await,
     };
-    if probe == HealthProbe::Readiness
-        && let Some(object_traffic_health) = object_traffic_health
-    {
-        apply_object_traffic_snapshot(&mut report, object_traffic_health.snapshot());
+    if let Some(object_traffic_health) = object_traffic_health {
+        apply_object_traffic_snapshot(&mut report, probe, object_traffic_health.snapshot());
     }
     Some(report)
 }
 
-fn apply_object_traffic_snapshot(report: &mut DependencyReadinessReport, snapshot: ObjectTrafficSnapshot) {
-    if snapshot.read_stalled {
+fn apply_object_traffic_snapshot(report: &mut DependencyReadinessReport, probe: HealthProbe, snapshot: ObjectTrafficSnapshot) {
+    if snapshot.read_stalled && matches!(probe, HealthProbe::Readiness | HealthProbe::ClusterRead) {
         let reason = ReadinessDegradedReason::ObjectReadStalled;
         report.degraded_reasons.push(reason);
-        record_readiness_overlay_reason(reason);
+        if probe == HealthProbe::Readiness {
+            record_readiness_overlay_reason(reason);
+        }
     }
-    if snapshot.write_stalled {
+    if snapshot.write_stalled && matches!(probe, HealthProbe::Readiness | HealthProbe::ClusterWrite) {
         let reason = ReadinessDegradedReason::ObjectWriteStalled;
         report.degraded_reasons.push(reason);
-        record_readiness_overlay_reason(reason);
+        if probe == HealthProbe::Readiness {
+            record_readiness_overlay_reason(reason);
+        }
     }
 }
 
@@ -321,21 +323,21 @@ pub(crate) fn build_health_response_parts(
             ),
         };
 
-    let readiness_overlay_degraded = degraded_reasons.iter().any(|reason| {
-        matches!(
-            reason,
-            ReadinessDegradedReason::ObjectReadStalled
-                | ReadinessDegradedReason::ObjectWriteStalled
-                | ReadinessDegradedReason::StartupFinalizationPending
-        )
-    });
-    if probe == HealthProbe::Readiness && (readiness_overlay_degraded || matches!(kms_ready, Some(false))) {
+    let kms_overlay_degraded = probe == HealthProbe::Readiness && kms_ready == Some(false);
+    let readiness_overlay_degraded = kms_overlay_degraded
+        || degraded_reasons.iter().any(|reason| match reason {
+            ReadinessDegradedReason::StartupFinalizationPending => probe == HealthProbe::Readiness,
+            ReadinessDegradedReason::ObjectReadStalled => matches!(probe, HealthProbe::Readiness | HealthProbe::ClusterRead),
+            ReadinessDegradedReason::ObjectWriteStalled => matches!(probe, HealthProbe::Readiness | HealthProbe::ClusterWrite),
+            _ => false,
+        });
+    if readiness_overlay_degraded {
         health = HealthCheckState {
             status_code: StatusCode::SERVICE_UNAVAILABLE,
             status: "degraded",
             ready: false,
         };
-        if matches!(kms_ready, Some(false)) && !degraded_reasons.contains(&ReadinessDegradedReason::KmsNotReady) {
+        if kms_overlay_degraded && !degraded_reasons.contains(&ReadinessDegradedReason::KmsNotReady) {
             degraded_reasons.push(ReadinessDegradedReason::KmsNotReady);
         }
     }
@@ -716,6 +718,7 @@ mod tests {
             let mut report = ready_report();
             apply_object_traffic_snapshot(
                 &mut report,
+                HealthProbe::Readiness,
                 ObjectTrafficSnapshot {
                     read_stalled: true,
                     write_stalled: false,

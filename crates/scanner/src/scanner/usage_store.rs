@@ -742,10 +742,71 @@ where
     .outcome()
 }
 
+fn scanner_usage_rpc_background_request() -> bool {
+    crate::workload_admission::scanner_node_admission().is_some()
+}
+
+/// Control-plane publication-fence probes (`scanner_verify_usage_watches`,
+/// `acquire_scanner_publication_leases`, `probe_scanner_activity`) must never
+/// inherit `RPC_BACKGROUND_REQUEST = true`, even when adaptive background
+/// admission is enabled.
+async fn run_usage_route_probe<F, Fut>(route_probe: &F) -> Option<ScannerCycleDeferReason>
+where
+    F: Fn() -> Fut + Send + Sync,
+    Fut: Future<Output = Option<ScannerCycleDeferReason>> + Send,
+{
+    crate::storage_api::ecstore_with_rpc_background_request(false, route_probe()).await
+}
+
+// Keep large usage-store futures off wrapper polling frames in debug builds.
+#[inline(never)]
+fn box_usage_store_future<'a, F>(
+    make_future: impl FnOnce() -> F,
+) -> std::pin::Pin<Box<dyn Future<Output = F::Output> + Send + 'a>>
+where
+    F: Future + Send + 'a,
+{
+    Box::pin(make_future())
+}
+
 pub(super) async fn store_data_usage_in_backend_with_outcome_for_epoch_and_baseline_and_route_probe_for_publication_epoch_and_lease_fence<
     F,
     Fut,
 >(
+    ctx: CancellationToken,
+    storeapi: Arc<impl ScannerObjectIO + ScannerConfigObjectDelete>,
+    receiver: mpsc::Receiver<DataUsageInfo>,
+    leader_epoch: Option<u64>,
+    initial_baseline: Option<DataUsagePersistBaseline>,
+    publication_fence: ScannerPublicationFence,
+    route_probe: F,
+) -> DataUsagePublicationResult
+where
+    F: Fn() -> Fut + Send + Sync,
+    Fut: Future<Output = Option<ScannerCycleDeferReason>> + Send,
+{
+    let disk_io_cancel = ctx.clone();
+    crate::storage_api::ecstore_with_background_disk_io(
+        disk_io_cancel,
+        crate::storage_api::ecstore_with_rpc_background_request(
+            scanner_usage_rpc_background_request(),
+            box_usage_store_future(move || {
+                store_data_usage_in_backend_with_outcome_inner(
+                    ctx,
+                    storeapi,
+                    receiver,
+                    leader_epoch,
+                    initial_baseline,
+                    publication_fence,
+                    route_probe,
+                )
+            }),
+        ),
+    )
+    .await
+}
+
+async fn store_data_usage_in_backend_with_outcome_inner<F, Fut>(
     ctx: CancellationToken,
     storeapi: Arc<impl ScannerObjectIO + ScannerConfigObjectDelete>,
     mut receiver: mpsc::Receiver<DataUsageInfo>,
@@ -803,13 +864,16 @@ where
         // Routing keys on the explicit producer mark, not on convergence: a
         // `Complete` cycle with pending buckets is authoritative but not
         // converged, while a vetoed cycle is observational.
-        let observational = data_usage_info.usage_snapshot_observational;
-        let target_path = if observational {
+        let certified_buckets = data_usage_info.usage_snapshot_certified_buckets.is_some();
+        let observational = data_usage_info.usage_snapshot_observational || certified_buckets;
+        let target_path = if certified_buckets {
+            DATA_USAGE_CERTIFIED_BUCKETS_OBJ_NAME_PATH.as_str()
+        } else if observational {
             DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str()
         } else {
             DATA_USAGE_OBJ_NAME_PATH.as_str()
         };
-        if let Some(reason) = route_probe().await {
+        if let Some(reason) = run_usage_route_probe(&route_probe).await {
             debug!(
                 target: "rustfs::scanner",
                 event = EVENT_SCANNER_PERSIST_STATE,
@@ -923,7 +987,10 @@ where
             data_usage_info.usage_snapshot_authoritative_baseline = Some(authoritative.snapshot_identity());
         }
 
-        if !data_usage_info.is_complete_bucket_usage_snapshot() && !data_usage_info.is_valid_partial_snapshot() {
+        if !data_usage_info.is_complete_bucket_usage_snapshot()
+            && !data_usage_info.is_valid_partial_snapshot()
+            && !data_usage_info.is_certified_buckets_snapshot()
+        {
             error!(
                 target: "rustfs::scanner",
                 event = EVENT_SCANNER_PERSIST_STATE,
@@ -939,6 +1006,118 @@ where
             continue;
         }
 
+        let mut sidecar_baseline = None;
+        if certified_buckets {
+            // A durable barrier precedes the sidecar. Losing that sidecar must
+            // never turn an already completed incarnation into a first scan.
+            let barrier: Result<(), EcstoreError> = async {
+                let (bytes, revision) = read_config_with_revision(storeapi.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str()).await?;
+                let bytes =
+                    bytes.ok_or_else(|| EcstoreError::other("authoritative baseline is unavailable for bucket history"))?;
+                let mut primary: DataUsageInfo =
+                    serde_json::from_slice(&bytes).map_err(|_| EcstoreError::other("invalid bucket-history baseline"))?;
+                if !data_usage_info.certified_buckets_match_baseline(&primary)
+                    || primary.scanner_epoch != data_usage_info.scanner_epoch
+                {
+                    return Err(EcstoreError::other("bucket-history baseline ownership changed"));
+                }
+                let mut changed = false;
+                for (bucket, usage) in &data_usage_info.buckets_usage {
+                    let Some(incarnation) = &usage.bucket_incarnation else { continue };
+                    if primary.usage_snapshot_noninitial_buckets.get(bucket) != Some(incarnation) {
+                        primary
+                            .usage_snapshot_noninitial_buckets
+                            .insert(bucket.clone(), incarnation.clone());
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    return Ok(());
+                }
+                let epoch = expected_publication_epoch
+                    .ok_or_else(|| EcstoreError::other("bucket history requires a publication epoch"))?;
+                if remote_lease_expired(remote_lease_deadline) {
+                    return Err(EcstoreError::other("bucket-history lease expired"));
+                }
+                let scope = storeapi
+                    .scanner_data_usage_publication_commit_scope_with_release_flag(
+                        epoch,
+                        scanner_publication_scope_deadline(data_usage_persist_timeout(), remote_lease_deadline),
+                        remote_lease_tokens.clone(),
+                        Arc::clone(&lease_release_safe),
+                    )
+                    .await;
+                let legacy_admission = if scope.is_none() {
+                    Some(
+                        scanner_publication_admission_for_epoch(storeapi.clone(), epoch)
+                            .await
+                            .ok_or_else(|| EcstoreError::other("bucket-history publication is unavailable"))?,
+                    )
+                } else {
+                    None
+                };
+                let encoded =
+                    Bytes::from(serde_json::to_vec(&primary).map_err(|_| EcstoreError::other("bucket-history encode failed"))?);
+                let saved = crate::workload_admission::pace_scanner_cache_save_for_foreground(
+                    &ctx,
+                    box_usage_store_future(|| {
+                        crate::save_config_shared_with_preconditions_and_lease_fence_and_scope(
+                            storeapi.clone(),
+                            DATA_USAGE_OBJ_NAME_PATH.as_str(),
+                            encoded,
+                            None,
+                            revision.preconditions(),
+                            scanner_publication_lease_fence.as_deref(),
+                            scope.clone(),
+                        )
+                    }),
+                )
+                .await;
+                drop(legacy_admission);
+                let commit_state = if let Some(scope) = scope {
+                    Some(scope.wait_for_completion().await)
+                } else {
+                    None
+                };
+                if !root_ack_write_is_confirmed(&saved, commit_state, saved.as_ref().ok().and_then(|info| info.etag.as_deref())) {
+                    return Err(EcstoreError::other("bucket history commit was not confirmed"));
+                }
+                saved?;
+                Ok(())
+            }
+            .await;
+            if barrier.is_err() {
+                global_metrics().record_scanner_usage_publication("failed", "bucket_history");
+                outcome = DataUsagePersistOutcome::Failed;
+                continue;
+            }
+            match read_config_with_revision(storeapi.clone(), target_path).await {
+                Ok((data, revision)) => {
+                    if let Some(bytes) = &data {
+                        match serde_json::from_slice::<DataUsageInfo>(bytes) {
+                            Ok(previous) if previous.is_certified_buckets_snapshot() => {
+                                if !data_usage_info.retain_prior_certified_buckets(&previous) {
+                                    outcome = DataUsagePersistOutcome::Failed;
+                                    continue;
+                                }
+                            }
+                            _ => {
+                                outcome = DataUsagePersistOutcome::Failed;
+                                continue;
+                            }
+                        }
+                    }
+                    sidecar_baseline = Some(DataUsagePersistBaseline {
+                        data: data.map(Bytes::from),
+                        revision,
+                    });
+                }
+                Err(_) => {
+                    outcome = DataUsagePersistOutcome::Failed;
+                    continue;
+                }
+            }
+        }
         let data = match serde_json::to_vec(&data_usage_info) {
             Ok(data) => data,
             Err(e) => {
@@ -991,7 +1170,9 @@ where
                     }
                 },
             };
-            let baseline = if !observational && cas_retry == 0 {
+            let baseline = if certified_buckets && cas_retry == 0 {
+                sidecar_baseline.take()
+            } else if !observational && cas_retry == 0 {
                 next_baseline.take()
             } else {
                 None
@@ -1077,7 +1258,7 @@ where
             if ctx.is_cancelled() {
                 break 'updates;
             }
-            if let Some(reason) = route_probe().await {
+            if let Some(reason) = run_usage_route_probe(&route_probe).await {
                 debug!(
                     target: "rustfs::scanner",
                     event = EVENT_SCANNER_PERSIST_STATE,
@@ -1136,14 +1317,19 @@ where
                     done_save();
                     break DataUsagePersistOutcome::Deferred(ScannerCycleDeferReason::PublicationLeaseDeadlineExceeded);
                 }
-                let save_result = crate::save_config_shared_with_preconditions_and_lease_fence_and_scope(
-                    storeapi.clone(),
-                    target_path,
-                    data.clone(),
-                    sha256hex.clone(),
-                    revision.preconditions(),
-                    scanner_publication_lease_fence.as_deref(),
-                    publication_scope.clone(),
+                let save_result = crate::workload_admission::pace_scanner_cache_save_for_foreground(
+                    &ctx,
+                    box_usage_store_future(|| {
+                        crate::save_config_shared_with_preconditions_and_lease_fence_and_scope(
+                            storeapi.clone(),
+                            target_path,
+                            data.clone(),
+                            sha256hex.clone(),
+                            revision.preconditions(),
+                            scanner_publication_lease_fence.as_deref(),
+                            publication_scope.clone(),
+                        )
+                    }),
                 )
                 .await;
                 drop(legacy_publication_admission);
@@ -1189,6 +1375,11 @@ where
                     }
                     break DataUsagePersistOutcome::Saved;
                 }
+                Err(EcstoreError::PreconditionFailed) if certified_buckets => {
+                    // Rebuilding on the next cycle preserves the winner's
+                    // per-bucket certificates instead of retrying a stale merge.
+                    break DataUsagePersistOutcome::Current;
+                }
                 Err(EcstoreError::PreconditionFailed) if cas_retry < SCANNER_PERSIST_CAS_RETRIES => {
                     cas_retry += 1;
                     debug!(
@@ -1203,7 +1394,7 @@ where
                     );
                 }
                 Err(e @ EcstoreError::ObjectNotFound(_, _)) => {
-                    if let Some(reason) = route_probe().await {
+                    if let Some(reason) = run_usage_route_probe(&route_probe).await {
                         warn!(
                             target: "rustfs::scanner",
                             event = EVENT_SCANNER_PERSIST_STATE,
@@ -1264,15 +1455,17 @@ where
                 if observational {
                     invalidate_admin_data_usage_snapshot_cache().await;
                 } else {
-                    let cleanup_ok = cleanup_observed_data_usage_snapshot_for_epoch_and_lease(
-                        storeapi.clone(),
-                        &data_usage_info,
-                        expected_publication_epoch,
-                        remote_lease_deadline,
-                        scanner_publication_lease_fence.as_deref(),
-                        &remote_lease_tokens,
-                        Arc::clone(&lease_release_safe),
-                    )
+                    let cleanup_ok = box_usage_store_future(|| {
+                        cleanup_observed_data_usage_snapshot_for_epoch_and_lease(
+                            storeapi.clone(),
+                            &data_usage_info,
+                            expected_publication_epoch,
+                            remote_lease_deadline,
+                            scanner_publication_lease_fence.as_deref(),
+                            &remote_lease_tokens,
+                            Arc::clone(&lease_release_safe),
+                        )
+                    })
                     .await;
                     if expected_publication_epoch.is_some() && !cleanup_ok {
                         outcome = DataUsagePersistOutcome::Deferred(ScannerCycleDeferReason::DataMovement);
@@ -1289,15 +1482,17 @@ where
                 if observational {
                     invalidate_admin_data_usage_snapshot_cache().await;
                 } else {
-                    let cleanup_ok = cleanup_observed_data_usage_snapshot_for_epoch_and_lease(
-                        storeapi.clone(),
-                        &data_usage_info,
-                        expected_publication_epoch,
-                        remote_lease_deadline,
-                        scanner_publication_lease_fence.as_deref(),
-                        &remote_lease_tokens,
-                        Arc::clone(&lease_release_safe),
-                    )
+                    let cleanup_ok = box_usage_store_future(|| {
+                        cleanup_observed_data_usage_snapshot_for_epoch_and_lease(
+                            storeapi.clone(),
+                            &data_usage_info,
+                            expected_publication_epoch,
+                            remote_lease_deadline,
+                            scanner_publication_lease_fence.as_deref(),
+                            &remote_lease_tokens,
+                            Arc::clone(&lease_release_safe),
+                        )
+                    })
                     .await;
                     if expected_publication_epoch.is_some() && !cleanup_ok {
                         outcome = DataUsagePersistOutcome::Deferred(ScannerCycleDeferReason::DataMovement);
@@ -1333,15 +1528,17 @@ where
                 if observational {
                     invalidate_admin_data_usage_snapshot_cache().await;
                 } else {
-                    let cleanup_ok = cleanup_observed_data_usage_snapshot_for_epoch_and_lease(
-                        storeapi.clone(),
-                        &data_usage_info,
-                        expected_publication_epoch,
-                        remote_lease_deadline,
-                        scanner_publication_lease_fence.as_deref(),
-                        &remote_lease_tokens,
-                        Arc::clone(&lease_release_safe),
-                    )
+                    let cleanup_ok = box_usage_store_future(|| {
+                        cleanup_observed_data_usage_snapshot_for_epoch_and_lease(
+                            storeapi.clone(),
+                            &data_usage_info,
+                            expected_publication_epoch,
+                            remote_lease_deadline,
+                            scanner_publication_lease_fence.as_deref(),
+                            &remote_lease_tokens,
+                            Arc::clone(&lease_release_safe),
+                        )
+                    })
                     .await;
                     if expected_publication_epoch.is_some() && !cleanup_ok {
                         outcome = DataUsagePersistOutcome::Deferred(ScannerCycleDeferReason::DataMovement);
@@ -1368,14 +1565,19 @@ where
 
         if backup_due {
             let done_save = Metrics::time(Metric::SaveUsage);
-            let backup_result = sync_data_usage_backup_from_primary_for_epoch_and_lease_and_fence_and_scope(
+            let backup_result = crate::workload_admission::pace_scanner_cache_save_for_foreground(
                 &ctx,
-                storeapi.clone(),
-                expected_publication_epoch,
-                remote_lease_deadline,
-                scanner_publication_lease_fence.as_deref(),
-                remote_lease_tokens.clone(),
-                Arc::clone(&lease_release_safe),
+                box_usage_store_future(|| {
+                    sync_data_usage_backup_from_primary_for_epoch_and_lease_and_fence_and_scope(
+                        &ctx,
+                        storeapi.clone(),
+                        expected_publication_epoch,
+                        remote_lease_deadline,
+                        scanner_publication_lease_fence.as_deref(),
+                        remote_lease_tokens.clone(),
+                        Arc::clone(&lease_release_safe),
+                    )
+                }),
             )
             .await;
             done_save();
@@ -1581,4 +1783,110 @@ async fn cleanup_observed_data_usage_snapshot_for_epoch_and_lease(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http::Method;
+    use rustfs_concurrency::adaptive::NodeAdmission;
+    use std::num::NonZeroU16;
+
+    #[tokio::test]
+    async fn usage_store_rpc_background_flag_tracks_node_admission() {
+        let _ = rustfs_credentials::set_global_rpc_secret("scanner-usage-store-rpc-bg-test-secret".to_string());
+
+        assert!(!scanner_usage_rpc_background_request());
+        let disabled_headers = crate::storage_api::ecstore_with_background_disk_io(
+            CancellationToken::new(),
+            crate::storage_api::ecstore_with_rpc_background_request(scanner_usage_rpc_background_request(), async {
+                crate::storage_api::ecstore_gen_signature_headers("/rustfs/rpc/read?disk=a", &Method::GET)
+                    .expect("HTTP signature")
+            }),
+        )
+        .await;
+        assert!(
+            !crate::storage_api::ecstore_rpc_background_admission(&disabled_headers).expect("parse disabled admission"),
+            "background RPC class must be false when scanner_node_admission() is None"
+        );
+        assert!(
+            !disabled_headers.contains_key("x-rustfs-rpc-background"),
+            "x-rustfs-rpc-background header must not be emitted when adaptive admission is disabled"
+        );
+
+        let owner = NodeAdmission::new(NonZeroU16::MIN);
+        let enabled_headers = crate::workload_admission::TEST_SCANNER_NODE_ADMISSION
+            .scope(owner, async {
+                assert!(scanner_usage_rpc_background_request());
+                crate::storage_api::ecstore_with_background_disk_io(
+                    CancellationToken::new(),
+                    crate::storage_api::ecstore_with_rpc_background_request(scanner_usage_rpc_background_request(), async {
+                        crate::storage_api::ecstore_gen_signature_headers("/rustfs/rpc/read?disk=a", &Method::GET)
+                            .expect("HTTP signature")
+                    }),
+                )
+                .await
+            })
+            .await;
+        assert!(
+            crate::storage_api::ecstore_rpc_background_admission(&enabled_headers).expect("parse enabled admission"),
+            "background RPC class should be true when scanner_node_admission() is Some"
+        );
+    }
+
+    #[tokio::test]
+    async fn usage_route_probe_clears_rpc_background_request_flag_even_when_nested() {
+        let _ = rustfs_credentials::set_global_rpc_secret("scanner-usage-store-rpc-bg-test-secret".to_string());
+
+        let (outer_background, probe_background, probe_has_header, after_probe_background) =
+            crate::storage_api::ecstore_with_background_disk_io(
+                CancellationToken::new(),
+                crate::storage_api::ecstore_with_rpc_background_request(true, async {
+                    let outer_headers =
+                        crate::storage_api::ecstore_gen_signature_headers("/rustfs/rpc/read?disk=a", &Method::GET)
+                            .expect("outer signature");
+                    let outer_bg = crate::storage_api::ecstore_rpc_background_admission(&outer_headers).expect("parse outer");
+
+                    let probe_headers = Arc::new(std::sync::Mutex::new(None));
+                    let probe_headers_capture = Arc::clone(&probe_headers);
+                    let reason = run_usage_route_probe(&move || {
+                        let probe_headers = Arc::clone(&probe_headers_capture);
+                        async move {
+                            let headers = crate::storage_api::ecstore_gen_signature_headers("/rustfs/rpc/probe", &Method::GET)
+                                .expect("probe signature");
+                            *probe_headers.lock().expect("probe headers lock") = Some(headers);
+                            None
+                        }
+                    })
+                    .await;
+                    assert!(reason.is_none());
+                    let probe_headers = probe_headers
+                        .lock()
+                        .expect("probe headers lock")
+                        .take()
+                        .expect("probe should have run");
+                    let probe_bg = crate::storage_api::ecstore_rpc_background_admission(&probe_headers).expect("parse probe");
+                    let probe_has_hdr = probe_headers.contains_key("x-rustfs-rpc-background");
+
+                    let after_headers =
+                        crate::storage_api::ecstore_gen_signature_headers("/rustfs/rpc/read?disk=a", &Method::GET)
+                            .expect("after signature");
+                    let after_bg = crate::storage_api::ecstore_rpc_background_admission(&after_headers).expect("parse after");
+
+                    (outer_bg, probe_bg, probe_has_hdr, after_bg)
+                }),
+            )
+            .await;
+
+        assert!(outer_background, "outer background scope should set background RPC class");
+        assert!(
+            !probe_background,
+            "route_probe must clear RPC_BACKGROUND_REQUEST even inside a background scope"
+        );
+        assert!(!probe_has_header, "route_probe must not emit x-rustfs-rpc-background header");
+        assert!(
+            after_probe_background,
+            "outer background RPC scope must remain intact after route_probe returns"
+        );
+    }
 }

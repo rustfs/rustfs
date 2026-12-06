@@ -95,7 +95,7 @@ fn changed_result_state_cannot_reuse_an_existing_token() {
         matches: (0..101)
             .map(|index| StoredMatch {
                 key: format!("key-{index}"),
-                row_id: index,
+                locator: EngineRowLocator::from_raw(index),
                 distance_bits: (index as f64).to_bits(),
             })
             .collect(),
@@ -111,7 +111,7 @@ fn stored_query_distances_preserve_every_bit() {
         matches: (0..101)
             .map(|index| StoredMatch {
                 key: format!("key-{index}"),
-                row_id: index,
+                locator: EngineRowLocator::from_raw(index),
                 distance_bits: distance.to_bits(),
             })
             .collect(),
@@ -127,17 +127,82 @@ fn stored_query_distances_preserve_every_bit() {
 }
 
 #[test]
-fn token_decoder_rejects_duplicate_and_unknown_claims() {
-    let session = session();
+fn token_and_session_decoders_reject_duplicates_and_tolerate_additive_rolling_upgrade_fields() {
+    let mut base = session();
+    base.state.results = SessionResults::Query {
+        matches: (0..101)
+            .map(|index| StoredMatch {
+                key: format!("key-{index}"),
+                locator: EngineRowLocator::from_raw(index),
+                distance_bits: (index as f64).to_bits(),
+            })
+            .collect(),
+    };
+    let session = PaginationSession::new(base.state).unwrap();
     let original = ParsedToken::parse(&session.token(100).unwrap()).unwrap();
-    let payload = String::from_utf8(original.payload).unwrap();
-    for prefix in ["\"version\":1,", "\"extra\":true,"] {
-        let payload = format!("{{{prefix}{}", &payload[1..]);
-        let token = format!(
-            "{}.{}",
-            URL_SAFE_NO_PAD.encode_to_string(payload),
-            URL_SAFE_NO_PAD.encode_to_string(&original.tag)
-        );
-        assert!(ParsedToken::parse(&token).is_err());
-    }
+    let payload = String::from_utf8(original.payload.clone()).unwrap();
+
+    // Duplicate claims remain syntax-rejected before verification.
+    let duplicate_payload = format!("{{\"version\":1,{}", &payload[1..]);
+    let duplicate_token = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode_to_string(duplicate_payload),
+        URL_SAFE_NO_PAD.encode_to_string(&original.tag)
+    );
+    assert!(ParsedToken::parse(&duplicate_token).is_err());
+
+    // Tampered unsigned extra claims are rejected by HMAC verification.
+    let unsigned_extra_payload = format!("{{\"extra\":true,{}", &payload[1..]);
+    let unsigned_extra_token = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode_to_string(&unsigned_extra_payload),
+        URL_SAFE_NO_PAD.encode_to_string(&original.tag)
+    );
+    let parsed_unsigned = ParsedToken::parse(&unsigned_extra_token).unwrap();
+    assert!(session.verify(&parsed_unsigned, &session.state.binding, 1100).is_err());
+
+    // The v1 query token signs the canonical JSON containing the persisted row_id.
+    assert_eq!(
+        hex_simd::encode_to_string(original.claims.state_digest, hex_simd::AsciiCase::Lower),
+        "848336776012c4e114c3eb6152c726c7730807842737fcaa0ffb738597855fc7"
+    );
+    let encoded = session.encode().unwrap();
+    let mut json: serde_json::Value = serde_json::from_slice(&encoded[40..]).unwrap();
+    assert_eq!(
+        json["results"]["matches"][1],
+        serde_json::json!({"key": "key-1", "row_id": 1, "distance_bits": 1.0_f64.to_bits()})
+    );
+    json["future_session_hint"] = serde_json::json!("v2-node");
+    json["binding"]["future_binding_flag"] = serde_json::json!(true);
+    json["results"]["matches"][0]["future_match_field"] = serde_json::json!(7);
+    let mut upgraded_bytes = encoded[..40].to_vec();
+    serde_json::to_writer(&mut upgraded_bytes, &json).unwrap();
+    let decoded = PaginationSession::decode(&upgraded_bytes, &session.id()).unwrap();
+    assert_eq!(decoded.verify(&original, &session.state.binding, 1100).unwrap(), 100);
+}
+
+#[test]
+fn streaming_state_digest_matches_canonical_dom_digest_across_list_and_10k_query() {
+    let list_session = session();
+    assert_eq!(digest_session_state(&list_session.state).unwrap(), digest(&list_session.state).unwrap());
+
+    let mut query_state = list_session.state;
+    query_state.results = SessionResults::Query {
+        matches: (0_u32..10_000)
+            .map(|index| StoredMatch {
+                key: format!("row-{index:05}-\"escaped\"-é"),
+                locator: EngineRowLocator::from_raw((u64::from(index) << 32) | u64::from(index)),
+                distance_bits: (f64::from(index) * 0.125).to_bits(),
+            })
+            .collect(),
+    };
+    assert_eq!(digest_session_state(&query_state).unwrap(), digest(&query_state).unwrap());
+    let query_session = PaginationSession::new(query_state).unwrap();
+    let token = ParsedToken::parse(&query_session.token(100).unwrap()).unwrap();
+    let decoded = PaginationSession::decode(&query_session.encode().unwrap(), &query_session.id()).unwrap();
+    assert!(decoded.state_digest.get().is_none());
+    assert_eq!(decoded.verify(&token, &query_session.state.binding, 1100).unwrap(), 100);
+    assert!(decoded.state_digest.get().is_some());
+    let next_token = ParsedToken::parse(&decoded.token(200).unwrap()).unwrap();
+    assert_eq!(decoded.verify(&next_token, &query_session.state.binding, 1100).unwrap(), 200);
 }

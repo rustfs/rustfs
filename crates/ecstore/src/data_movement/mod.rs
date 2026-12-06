@@ -19,7 +19,9 @@ pub(crate) mod backpressure;
 pub(crate) mod e2e_barrier;
 pub(crate) mod scanner_backlog;
 
-use crate::core::pools::{DecommissionCapacityOwner, decommission_capacity_mutation_id};
+use crate::core::pools::{
+    DecommissionCapacityOwner, decommission_capacity_mutation_id, decommission_capacity_target_gate_busy_index,
+};
 use crate::disk::error::DiskError;
 use crate::error::{
     Error, Result, is_err_data_movement_overwrite, is_err_invalid_upload_id, is_err_object_not_found, is_err_version_not_found,
@@ -33,6 +35,9 @@ use crate::storage_api_contracts::{
 };
 use crate::store::{DecommissionFixedReadAnchor, ECStore, SourceCleanupMutationFence};
 use bytes::Bytes;
+use rustfs_filemeta::shard_integrity::{
+    SUFFIX_INLINE_INTEGRITY, SUFFIX_SHARD_INTEGRITY, SUFFIX_UPLOAD_INTEGRITY, descriptor_from_metadata,
+};
 use rustfs_filemeta::{FileInfo, FileInfoVersions, ObjectPartInfo};
 use rustfs_rio::{EtagResolvable, HashReader, HashReaderDetector, Index, TryGetIndex};
 use rustfs_utils::http::{
@@ -45,22 +50,28 @@ use rustfs_utils::path::encode_dir_object;
 use std::collections::{BTreeMap, HashMap};
 use std::pin::Pin;
 use std::sync::{
-    Arc, Mutex,
+    Arc, LazyLock, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use std::task::{Context, Poll};
-use std::time::Duration as StdDuration;
+use std::time::{Duration as StdDuration, Instant as StdInstant};
 use time::format_description::well_known::Rfc3339;
 use tokio::io::{AsyncRead, BufReader, ReadBuf};
-use tracing::{error, info};
+use tracing::{debug, error, info, warn};
 
 type SharedDataMovementStream = Arc<Mutex<Box<dyn AsyncRead + Unpin + Send + Sync>>>;
 const LOG_COMPONENT_ECSTORE: &str = "ecstore";
 const LOG_SUBSYSTEM_DATA_MOVEMENT: &str = "data_movement";
 const EVENT_DATA_MOVEMENT_MULTIPART_ABORT_FAILED: &str = "data_movement_multipart_abort_failed";
 const EVENT_DATA_MOVEMENT_EQUIVALENT_TARGET: &str = "data_movement_equivalent_target";
+const EVENT_DATA_MOVEMENT_CAPACITY_GATE_BUSY: &str = "data_movement_capacity_gate_busy";
 const DATA_MOVEMENT_MULTIPART_ABORT_RETRY_ATTEMPTS: usize = 3;
 const DATA_MOVEMENT_MULTIPART_ABORT_RETRY_DELAY_SECS: u64 = 60;
+const DATA_MOVEMENT_CAPACITY_GATE_BUSY_LOG_WINDOW: StdDuration = StdDuration::from_secs(5);
+const DATA_MOVEMENT_CAPACITY_GATE_BUSY_LOG_MAX_KEYS: usize = 256;
+const DATA_MOVEMENT_CAPACITY_GATE_ABORT_RETRY_BASE_MS: u64 = 250;
+const DATA_MOVEMENT_CAPACITY_GATE_ABORT_RETRY_MAX_MS: u64 = 2_000;
+const DATA_MOVEMENT_CAPACITY_GATE_ABORT_RETRY_JITTER_MS: u64 = 250;
 
 pub struct IndexedDataMovementReader<R> {
     inner: R,
@@ -369,6 +380,14 @@ fn data_movement_user_defined(object_info: &ObjectInfo) -> HashMap<String, Strin
     user_defined.remove(rustfs_rio::RUSTFS_MULTIPART_CHECKSUM);
     user_defined.remove(rustfs_rio::RUSTFS_MULTIPART_CHECKSUM_TYPE);
     insert_data_movement_checksum(&mut user_defined, object_info);
+    rustfs_utils::http::metadata_compat::remove_str(&mut user_defined, crate::object_api::LOGICAL_BODY_REVISION_SUFFIX);
+    if let Some(logical_rev) = object_info.logical_body_revision() {
+        rustfs_utils::http::insert_str(
+            &mut user_defined,
+            crate::object_api::LOGICAL_BODY_REVISION_SUFFIX,
+            logical_rev.to_string(),
+        );
+    }
     if !object_info.user_tags.is_empty() {
         user_defined.insert(AMZ_OBJECT_TAGGING.to_string(), (*object_info.user_tags).clone());
     }
@@ -747,6 +766,183 @@ pub(crate) fn data_movement_source_read_error(bucket: &str, object: &str, err: E
     err
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DataMovementStageErrorSeverity {
+    /// Retryable contention on a target pool's capacity mutation gate; the
+    /// caller releases object locks and retries with backoff.
+    RetryableTargetCapacityGateBusy { target_pool_index: usize },
+    /// Non-retryable or hard failure (including capacity-exhausted rejections)
+    /// that must remain visible at `ERROR`.
+    Error,
+}
+
+fn classify_data_movement_stage_error_severity(err: &Error) -> DataMovementStageErrorSeverity {
+    match decommission_capacity_target_gate_busy_index(err) {
+        Some(target_pool_index) => DataMovementStageErrorSeverity::RetryableTargetCapacityGateBusy { target_pool_index },
+        None => DataMovementStageErrorSeverity::Error,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CapacityGateBusyLogDecision {
+    EmitWarn { suppressed: u64 },
+    EmitDebug,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CapacityGateBusyLogState {
+    last_logged_at: StdInstant,
+    suppressed: u64,
+}
+
+struct CapacityGateBusyLogLimiter {
+    window: StdDuration,
+    max_keys: usize,
+    entries: HashMap<(&'static str, usize), CapacityGateBusyLogState>,
+}
+
+impl CapacityGateBusyLogLimiter {
+    fn new(window: StdDuration, max_keys: usize) -> Self {
+        Self {
+            window,
+            max_keys: max_keys.max(1),
+            entries: HashMap::new(),
+        }
+    }
+
+    fn check_at(&mut self, stage: &'static str, target_pool_index: usize, now: StdInstant) -> CapacityGateBusyLogDecision {
+        let key = (stage, target_pool_index);
+        if let Some(entry) = self.entries.get_mut(&key) {
+            if now.saturating_duration_since(entry.last_logged_at) >= self.window {
+                let suppressed = std::mem::take(&mut entry.suppressed);
+                entry.last_logged_at = now;
+                return CapacityGateBusyLogDecision::EmitWarn { suppressed };
+            }
+            entry.suppressed = entry.suppressed.saturating_add(1);
+            return CapacityGateBusyLogDecision::EmitDebug;
+        }
+
+        if self.entries.len() >= self.max_keys {
+            self.entries
+                .retain(|_, entry| now.saturating_duration_since(entry.last_logged_at) < self.window);
+            if self.entries.len() >= self.max_keys
+                && let Some(oldest_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_logged_at)
+                    .map(|(entry_key, _)| *entry_key)
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+
+        self.entries.insert(
+            key,
+            CapacityGateBusyLogState {
+                last_logged_at: now,
+                suppressed: 0,
+            },
+        );
+        CapacityGateBusyLogDecision::EmitWarn { suppressed: 0 }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+static CAPACITY_GATE_BUSY_LOG_LIMITER: LazyLock<Mutex<CapacityGateBusyLogLimiter>> = LazyLock::new(|| {
+    Mutex::new(CapacityGateBusyLogLimiter::new(
+        DATA_MOVEMENT_CAPACITY_GATE_BUSY_LOG_WINDOW,
+        DATA_MOVEMENT_CAPACITY_GATE_BUSY_LOG_MAX_KEYS,
+    ))
+});
+
+fn log_data_movement_stage_error_with_limiter(
+    limiter: &Mutex<CapacityGateBusyLogLimiter>,
+    now: StdInstant,
+    op_label: &str,
+    stage: &'static str,
+    bucket: &str,
+    object: &str,
+    err: &Error,
+) {
+    match classify_data_movement_stage_error_severity(err) {
+        DataMovementStageErrorSeverity::RetryableTargetCapacityGateBusy { target_pool_index } => {
+            let decision =
+                limiter
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .check_at(stage, target_pool_index, now);
+            match decision {
+                CapacityGateBusyLogDecision::EmitWarn { suppressed } => {
+                    warn!(
+                        event = EVENT_DATA_MOVEMENT_CAPACITY_GATE_BUSY,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_DATA_MOVEMENT,
+                        result = "retryable",
+                        operation = op_label,
+                        stage,
+                        target_pool_index,
+                        bucket,
+                        object,
+                        suppressed,
+                        error = %err,
+                        "data movement deferred by busy target capacity mutation gate"
+                    );
+                }
+                CapacityGateBusyLogDecision::EmitDebug => {
+                    debug!(
+                        event = EVENT_DATA_MOVEMENT_CAPACITY_GATE_BUSY,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_DATA_MOVEMENT,
+                        result = "retryable_suppressed",
+                        operation = op_label,
+                        stage,
+                        target_pool_index,
+                        bucket,
+                        object,
+                        error = %err,
+                        "data movement deferred by busy target capacity mutation gate"
+                    );
+                }
+            }
+        }
+        DataMovementStageErrorSeverity::Error => {
+            error!("{op_label}: {stage} err {:?}", err);
+        }
+    }
+}
+
+fn log_data_movement_stage_error(op_label: &str, stage: &'static str, bucket: &str, object: &str, err: &Error) {
+    log_data_movement_stage_error_with_limiter(
+        &CAPACITY_GATE_BUSY_LOG_LIMITER,
+        StdInstant::now(),
+        op_label,
+        stage,
+        bucket,
+        object,
+        err,
+    );
+}
+
+fn data_movement_multipart_abort_retry_delay(attempt: usize, upload_id: &str, gate_busy: bool) -> StdDuration {
+    if !gate_busy {
+        return StdDuration::from_secs(DATA_MOVEMENT_MULTIPART_ABORT_RETRY_DELAY_SECS);
+    }
+    let shift = u32::try_from(attempt.saturating_sub(1)).unwrap_or(u32::MAX).min(4);
+    let base_ms = DATA_MOVEMENT_CAPACITY_GATE_ABORT_RETRY_BASE_MS
+        .saturating_mul(1u64 << shift)
+        .min(DATA_MOVEMENT_CAPACITY_GATE_ABORT_RETRY_MAX_MS);
+    let hash = upload_id.bytes().fold(0xcbf2_9ce4_8422_2325u64, |acc, byte| {
+        acc.wrapping_mul(0x0000_0100_0000_01b3) ^ u64::from(byte)
+    });
+    let jitter_ms = hash.wrapping_add(attempt as u64) % DATA_MOVEMENT_CAPACITY_GATE_ABORT_RETRY_JITTER_MS;
+    StdDuration::from_millis(base_ms.saturating_add(jitter_ms))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn schedule_data_movement_multipart_abort_cleanup(
     store: Arc<ECStore>,
     target_pool_idx: usize,
@@ -755,11 +951,13 @@ fn schedule_data_movement_multipart_abort_cleanup(
     upload_id: String,
     opts: ObjectOptions,
     op_label: &str,
+    initial_gate_busy: bool,
 ) {
     let op_label = op_label.to_string();
     tokio::spawn(async move {
+        let mut last_gate_busy = initial_gate_busy;
         for attempt in 1..=DATA_MOVEMENT_MULTIPART_ABORT_RETRY_ATTEMPTS {
-            tokio::time::sleep(StdDuration::from_secs(DATA_MOVEMENT_MULTIPART_ABORT_RETRY_DELAY_SECS)).await;
+            tokio::time::sleep(data_movement_multipart_abort_retry_delay(attempt, &upload_id, last_gate_busy)).await;
 
             if store.pools.get(target_pool_idx).is_none() {
                 error!(
@@ -776,9 +974,17 @@ fn schedule_data_movement_multipart_abort_cleanup(
                         Some(fence)
                     }
                     Err(err) => {
-                        error!(
-                            "{op_label}: background abort_multipart_upload cleanup could not fence {bucket}/{object} upload {upload_id} on attempt {attempt}: {err:?}"
+                        last_gate_busy = matches!(
+                            classify_data_movement_stage_error_severity(&err),
+                            DataMovementStageErrorSeverity::RetryableTargetCapacityGateBusy { .. }
                         );
+                        if last_gate_busy {
+                            log_data_movement_stage_error(&op_label, "background_abort_fence", &bucket, &object, &err);
+                        } else {
+                            error!(
+                                "{op_label}: background abort_multipart_upload cleanup could not fence {bucket}/{object} upload {upload_id} on attempt {attempt}: {err:?}"
+                            );
+                        }
                         continue;
                     }
                 },
@@ -802,9 +1008,17 @@ fn schedule_data_movement_multipart_abort_cleanup(
                     return;
                 }
                 Err(err) => {
-                    error!(
-                        "{op_label}: background abort_multipart_upload cleanup attempt {attempt} failed for {bucket}/{object} upload {upload_id}: {err:?}"
+                    last_gate_busy = matches!(
+                        classify_data_movement_stage_error_severity(&err),
+                        DataMovementStageErrorSeverity::RetryableTargetCapacityGateBusy { .. }
                     );
+                    if last_gate_busy {
+                        log_data_movement_stage_error(&op_label, "background_abort_multipart_upload", &bucket, &object, &err);
+                    } else {
+                        error!(
+                            "{op_label}: background abort_multipart_upload cleanup attempt {attempt} failed for {bucket}/{object} upload {upload_id}: {err:?}"
+                        );
+                    }
                 }
             }
         }
@@ -995,7 +1209,59 @@ fn data_movement_publication_marker_valid(object_info: &ObjectInfo) -> bool {
     .is_ok()
 }
 
-fn is_data_movement_rewritten_metadata(object_info: &ObjectInfo, key: &str, normalize_compression_size: bool) -> bool {
+fn data_movement_logical_body_revision_marker_presence(object_info: &ObjectInfo) -> Option<bool> {
+    let mut found: Option<uuid::Uuid> = None;
+    for (key, value) in object_info.user_defined.iter() {
+        if !is_data_movement_internal_metadata(key, crate::object_api::LOGICAL_BODY_REVISION_SUFFIX) {
+            continue;
+        }
+        let parsed = uuid::Uuid::parse_str(value.trim()).ok().filter(|id| !id.is_nil())?;
+        if found.is_some_and(|existing| existing != parsed) {
+            return None;
+        }
+        found = Some(parsed);
+    }
+    if found.is_some() && object_info.data_dir.is_none_or(|dir| dir.is_nil()) {
+        return None;
+    }
+    Some(found.is_some())
+}
+
+/// Only validated, independently encoded copies can compare without their
+/// physical proofs. Keep the raw fields in same-copy and unmarked comparisons.
+fn has_valid_migrated_shard_proofs(info: &ObjectInfo) -> bool {
+    let Ok(Some(commitments)) = descriptor_from_metadata(&info.user_defined) else {
+        return false;
+    };
+    let Some(first) = commitments.first() else { return false };
+    if usize::from(first.layout.data) != info.data_blocks
+        || usize::from(first.layout.parity) != info.parity_blocks
+        || usize::try_from(first.layout.block_size).ok() != info.ec_block_size
+        || commitments.len() != info.parts.len()
+        || rustfs_utils::http::contains_key_str(&info.user_defined, SUFFIX_UPLOAD_INTEGRITY)
+        || !commitments.iter().zip(info.parts.iter()).all(|(proof, part)| {
+            part.integrity.as_ref() == Some(proof)
+                && usize::try_from(proof.number).ok() == Some(part.number)
+                && usize::try_from(proof.size).ok() == Some(part.size)
+        })
+    {
+        return false;
+    }
+    if rustfs_utils::http::contains_key_str(&info.user_defined, SUFFIX_INLINE_INTEGRITY) {
+        return commitments.len() == 1
+            && rustfs_utils::http::get_consistent_str(&info.user_defined, SUFFIX_INLINE_INTEGRITY)
+                .and_then(|value| crate::io_support::shard_integrity::decode_inline_index(first, value))
+                .is_some();
+    }
+    !info.inlined
+}
+
+fn is_data_movement_rewritten_metadata(
+    object_info: &ObjectInfo,
+    key: &str,
+    normalize_compression_size: bool,
+    independent_shard_proofs: bool,
+) -> bool {
     [
         SUFFIX_DATA_MOVED,
         SUFFIX_DATA_MOVED_TAGS,
@@ -1006,9 +1272,14 @@ fn is_data_movement_rewritten_metadata(object_info: &ObjectInfo, key: &str, norm
         // Inline placement is local to each physical copy, like its data directory.
         rustfs_utils::http::SUFFIX_INLINE_DATA,
         crate::object_api::ENCRYPTED_PART_LAYOUT_QUORUM_SUFFIX,
+        crate::object_api::LOGICAL_BODY_REVISION_SUFFIX,
     ]
     .iter()
     .any(|suffix| is_data_movement_internal_metadata(key, suffix))
+        || (independent_shard_proofs
+            && [SUFFIX_SHARD_INTEGRITY, SUFFIX_INLINE_INTEGRITY]
+                .iter()
+                .any(|suffix| is_data_movement_internal_metadata(key, suffix)))
         || crate::disk::multipart_source::is_publication_metadata_key(key)
         || is_data_movement_rewritten_transition_metadata(object_info, key)
         || key == rustfs_rio::RUSTFS_MULTIPART_CHECKSUM
@@ -1061,17 +1332,48 @@ pub(crate) fn is_equivalent_data_movement_metadata(
     {
         return false;
     }
+    let source_logical_rev_marker = data_movement_logical_body_revision_marker_presence(source);
+    let target_logical_rev_marker = data_movement_logical_body_revision_marker_presence(target);
+    if !is_compatible_data_movement_marker_presence(source_logical_rev_marker, target_logical_rev_marker) {
+        return false;
+    }
+    if (source_logical_rev_marker == Some(true) || target_logical_rev_marker == Some(true))
+        && source.logical_body_revision() != target.logical_body_revision()
+    {
+        return false;
+    }
+
+    let independent_shard_proofs = source.data_dir != target.data_dir
+        && source.data_dir.is_some_and(|dir| !dir.is_nil())
+        && target.data_dir.is_some_and(|dir| !dir.is_nil())
+        && (source.shard_integrity_write_mode() == crate::object_api::ShardIntegrityWriteMode::Protected
+            || target.shard_integrity_write_mode() == crate::object_api::ShardIntegrityWriteMode::Protected)
+        && is_owned_data_movement_target(target);
+    if independent_shard_proofs && !(has_valid_migrated_shard_proofs(source) && has_valid_migrated_shard_proofs(target)) {
+        return false;
+    }
 
     source
         .user_defined
         .iter()
-        .filter(|(key, _)| !is_data_movement_rewritten_metadata(source, key, normalize_compression_size))
+        .filter(|(key, _)| {
+            !is_data_movement_rewritten_metadata(source, key, normalize_compression_size, independent_shard_proofs)
+        })
         .all(|(key, value)| target.user_defined.get(key) == Some(value))
         && target
             .user_defined
             .iter()
-            .filter(|(key, _)| !is_data_movement_rewritten_metadata(target, key, normalize_compression_size))
+            .filter(|(key, _)| {
+                !is_data_movement_rewritten_metadata(target, key, normalize_compression_size, independent_shard_proofs)
+            })
             .all(|(key, value)| source.user_defined.get(key) == Some(value))
+}
+
+/// A listing can encounter either physical copy first. Migration verification
+/// itself remains directional so it still detects metadata lost on the target.
+pub(crate) fn equivalent_listed_object_versions(left: &ObjectInfo, right: &ObjectInfo) -> bool {
+    is_equivalent_data_movement_object_identity(left, right, true, true)
+        || is_equivalent_data_movement_object_identity(right, left, true, true)
 }
 
 pub(crate) fn is_equivalent_data_movement_object_identity(
@@ -1672,20 +1974,50 @@ async fn find_equivalent_multipart_target(
     if !is_equivalent_data_movement_object_identity(object_info, &target, true, compare_part_checksums) {
         return None;
     }
-    let object = encode_dir_object(object_info.name.as_str());
-    store
-        .pools
-        .get(target_pool_idx)?
-        .get_disks_by_key(object.as_str())
-        .holds_version_on_write_quorum(
-            bucket,
-            object.as_str(),
-            object_info.version_id.unwrap_or_else(uuid::Uuid::nil),
-            target.data_dir,
-        )
+    data_movement_target_has_write_quorum(store, target_pool_idx, bucket, &target)
         .await
         .ok()?
         .then_some(target_pool_idx)
+}
+
+async fn data_movement_target_has_write_quorum(
+    store: &ECStore,
+    pool_idx: usize,
+    bucket: &str,
+    target: &ObjectInfo,
+) -> Result<bool> {
+    let object = encode_dir_object(&target.name);
+    let pool = store
+        .pools
+        .get(pool_idx)
+        .ok_or_else(|| Error::other_with_context("unknown data movement target pool", format!("pool index {pool_idx}")))?;
+    pool.get_disks_by_key(&object)
+        .holds_version_on_write_quorum(bucket, &object, target.version_id.unwrap_or_else(uuid::Uuid::nil), target.data_dir)
+        .await
+}
+
+/// Inspect the exact version before admitting a target write. A retry can
+/// inherit a settled copy from this reservation or from a canceled one.
+pub(crate) async fn reconcile_existing_decommission_copy(
+    store: &ECStore,
+    target_pool_idx: usize,
+    bucket: &str,
+    source: &ObjectInfo,
+    owner: DecommissionCapacityOwner,
+) -> Result<Option<ObjectInfo>> {
+    let Some(target) = find_data_movement_target_info(store, target_pool_idx, bucket, source).await? else {
+        return Ok(None);
+    };
+    if !is_equivalent_data_movement_object_identity(source, &target, true, data_movement_part_checksum_writer_enabled()) {
+        return Ok(None);
+    }
+    if !data_movement_target_has_write_quorum(store, target_pool_idx, bucket, &target).await? {
+        return Err(Error::ErasureWriteQuorum);
+    }
+    store
+        .reconcile_decommission_capacity_for_preexisting_target(owner, target_pool_idx, &target)
+        .await?;
+    Ok(Some(target))
 }
 
 /// How a data-movement copy settled on its target pool.
@@ -1721,7 +2053,7 @@ fn resolve_data_movement_overwrite_resume_result(
 }
 
 #[cfg(test)]
-fn resolve_data_movement_overwrite_resume_result_for(
+pub(crate) fn resolve_data_movement_overwrite_resume_result_for(
     err: &Error,
     target_result: Result<Option<ObjectInfo>>,
     source: &ObjectInfo,
@@ -1747,7 +2079,7 @@ fn resolve_data_movement_overwrite_resume_copy(
     src_pool_idx: usize,
     target_pool_idx: usize,
     compare_part_checksums: bool,
-) -> Result<Option<DataMovementCopy>> {
+) -> Result<Option<(DataMovementCopy, ObjectInfo)>> {
     if scanner_backlog::is_scanner_pause_backlog(&source.bucket, &source.name)
         || !should_check_data_movement_overwrite_resume(err)
         || !should_check_data_movement_resume_target(src_pool_idx, target_pool_idx)
@@ -1763,12 +2095,12 @@ fn resolve_data_movement_overwrite_resume_copy(
         || (compare_part_checksums && is_legacy_data_movement_checksum_target(source, &target))
         || is_data_movement_upload_takeover_target(source, &target, compare_part_checksums)
     {
-        return Ok(Some(DataMovementCopy::Committed));
+        return Ok(Some((DataMovementCopy::Committed, target)));
     }
 
     Ok(
         (matches!(err, Error::PreconditionFailed) && is_superseding_unversioned_data_movement_object(source, &target))
-            .then_some(DataMovementCopy::Superseded),
+            .then_some((DataMovementCopy::Superseded, target)),
     )
 }
 
@@ -1792,17 +2124,25 @@ async fn should_treat_data_movement_overwrite_as_complete(
     }
     let (src_pool_idx, target_pool_idx) = pool_indices;
 
-    let copy = resolve_data_movement_overwrite_resume_copy(
+    let Some((copy, target)) = resolve_data_movement_overwrite_resume_copy(
         err,
         find_data_movement_target_info(store, target_pool_idx, bucket, object_info).await,
         object_info,
         src_pool_idx,
         target_pool_idx,
         compare_part_checksums,
-    )?;
-    if copy.is_some()
-        && let Some(owner) = capacity.owner
+    )?
+    else {
+        return Ok(None);
+    };
+
+    // A read-quorum match alone cannot authorize accounting or source deletion.
+    if copy == DataMovementCopy::Committed
+        && !data_movement_target_has_write_quorum(store, target_pool_idx, bucket, &target).await?
     {
+        return Err(Error::ErasureWriteQuorum);
+    }
+    if let Some(owner) = capacity.owner {
         let expected_data_bytes = capacity
             .expected_data_bytes
             .ok_or_else(|| Error::other("equivalent data-movement target cannot reconcile unknown committed data size"))?;
@@ -1810,7 +2150,7 @@ async fn should_treat_data_movement_overwrite_as_complete(
             .reconcile_decommission_capacity_after_equivalent_target(owner, target_pool_idx, expected_data_bytes)
             .await?;
     }
-    Ok(copy)
+    Ok(Some(copy))
 }
 
 fn data_movement_part_stage_error(
@@ -1890,7 +2230,10 @@ pub(crate) async fn migrate_decommission_object(
     let current = current
         .map_err(|err| data_movement_source_read_error(&bucket, &source.name, err))?
         .ok_or(Error::FileNotFound)?;
-    if !is_equivalent_data_movement_object_identity(&source, &current, true, false) {
+    if source.data_dir != current.data_dir
+        || source.inlined != current.inlined
+        || !is_equivalent_data_movement_object_identity(&source, &current, true, false)
+    {
         return Err(Error::FileNotFound);
     }
 
@@ -2015,15 +2358,10 @@ async fn migrate_object_inner(
                 .select_data_movement_pool_idx(&bucket, &object_info.name, -1, &new_multipart_opts, false)
                 .await?;
             if existing_target_pool_idx != pool_idx
-                && let Some(target) =
-                    find_data_movement_target_info(store.as_ref(), existing_target_pool_idx, &bucket, &object_info).await?
-                && is_equivalent_data_movement_object_identity(&object_info, &target, true, preserve_part_checksums)
+                && reconcile_existing_decommission_copy(store.as_ref(), existing_target_pool_idx, &bucket, &object_info, owner)
+                    .await?
+                    .is_some()
             {
-                let expected_data_bytes = capacity_expected_data_bytes
-                    .ok_or_else(|| Error::other("equivalent multipart target cannot reconcile unknown committed data size"))?;
-                store
-                    .reconcile_decommission_capacity_after_equivalent_target(owner, existing_target_pool_idx, expected_data_bytes)
-                    .await?;
                 info!(
                     "{op_label}: multipart upload restart reconciled equivalent target for {}/{}",
                     bucket.as_str(),
@@ -2098,7 +2436,7 @@ async fn migrate_object_inner(
         {
             Ok(res) => res,
             Err(err) => {
-                error!("{op_label}: new_multipart_upload err {:?}", &err);
+                log_data_movement_stage_error(op_label, "new_multipart_upload", bucket.as_str(), object_info.name.as_str(), &err);
                 return Err(data_movement_stage_error(
                     op_label,
                     "new_multipart_upload",
@@ -2166,7 +2504,20 @@ async fn migrate_object_inner(
                 {
                     Ok(pi) => pi,
                     Err(err) => {
-                        error!("{op_label}: put_object_part {i} err {:?}", &err);
+                        match classify_data_movement_stage_error_severity(&err) {
+                            DataMovementStageErrorSeverity::RetryableTargetCapacityGateBusy { .. } => {
+                                log_data_movement_stage_error(
+                                    op_label,
+                                    "put_object_part",
+                                    bucket.as_str(),
+                                    object_info.name.as_str(),
+                                    &err,
+                                );
+                            }
+                            DataMovementStageErrorSeverity::Error => {
+                                error!("{op_label}: put_object_part {i} err {:?}", &err);
+                            }
+                        }
                         let stage = data_movement_part_upload_failure_stage(&err);
                         return Err(data_movement_part_stage_error(
                             op_label,
@@ -2262,7 +2613,13 @@ async fn migrate_object_inner(
                     return Ok(copy);
                 }
 
-                error!("{op_label}: complete_multipart_upload err {:?}", &err);
+                log_data_movement_stage_error(
+                    op_label,
+                    "complete_multipart_upload",
+                    bucket.as_str(),
+                    object_info.name.as_str(),
+                    &err,
+                );
                 return Err(data_movement_stage_error(
                     op_label,
                     "complete_multipart_upload",
@@ -2330,15 +2687,29 @@ async fn migrate_object_inner(
                     ));
                 }
                 Err(abort_err) => {
-                    error!(
-                        event = EVENT_DATA_MOVEMENT_MULTIPART_ABORT_FAILED,
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_DATA_MOVEMENT,
-                        result = "error",
-                        operation = op_label,
-                        error = ?abort_err,
-                        "data movement multipart abort failed"
+                    let gate_busy = matches!(
+                        classify_data_movement_stage_error_severity(&abort_err),
+                        DataMovementStageErrorSeverity::RetryableTargetCapacityGateBusy { .. }
                     );
+                    if gate_busy {
+                        log_data_movement_stage_error(
+                            op_label,
+                            "abort_superseded_multipart",
+                            bucket.as_str(),
+                            object_info.name.as_str(),
+                            &abort_err,
+                        );
+                    } else {
+                        error!(
+                            event = EVENT_DATA_MOVEMENT_MULTIPART_ABORT_FAILED,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_DATA_MOVEMENT,
+                            result = "error",
+                            operation = op_label,
+                            error = ?abort_err,
+                            "data movement multipart abort failed"
+                        );
+                    }
                     schedule_data_movement_multipart_abort_cleanup(
                         store.clone(),
                         target_pool_idx,
@@ -2347,6 +2718,7 @@ async fn migrate_object_inner(
                         res.upload_id.clone(),
                         abort_opts,
                         op_label,
+                        gate_busy,
                     );
                     return Err(data_movement_stage_error(
                         op_label,
@@ -2388,7 +2760,17 @@ async fn migrate_object_inner(
                 {
                     Ok(()) => Err(primary_err),
                     Err(abort_err) => {
-                        error!("{op_label}: abort_multipart_upload err {:?}", &abort_err);
+                        let gate_busy = matches!(
+                            classify_data_movement_stage_error_severity(&abort_err),
+                            DataMovementStageErrorSeverity::RetryableTargetCapacityGateBusy { .. }
+                        );
+                        log_data_movement_stage_error(
+                            op_label,
+                            "abort_multipart_upload",
+                            bucket.as_str(),
+                            object_info.name.as_str(),
+                            &abort_err,
+                        );
                         schedule_data_movement_multipart_abort_cleanup(
                             store.clone(),
                             target_pool_idx,
@@ -2397,6 +2779,7 @@ async fn migrate_object_inner(
                             res.upload_id.clone(),
                             abort_opts,
                             op_label,
+                            gate_busy,
                         );
                         Err(resolve_data_movement_abort_result(
                             op_label,
@@ -2462,7 +2845,7 @@ async fn migrate_object_inner(
             return Ok(copy);
         }
 
-        error!("{op_label}: put_object err {:?}", &err);
+        log_data_movement_stage_error(op_label, "put_object", bucket.as_str(), object_info.name.as_str(), &err);
         return Err(data_movement_stage_error(
             op_label,
             "put_object",
@@ -2478,6 +2861,65 @@ async fn migrate_object_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn protected_decommission_retry_requires_target_write_quorum() {
+        use crate::storage_api_contracts::bucket::{BucketOperations as _, MakeBucketOptions};
+        use crate::storage_api_contracts::object::ObjectIO as _;
+
+        let (_dirs, store, _peer) =
+            Box::pin(crate::services::rebalance::test_two_pool_stores_with_isolated_node_contexts(None)).await;
+        let bucket = "protected-decommission-quorum";
+        let object = "object";
+        Box::pin(store.make_bucket(bucket, &MakeBucketOptions::default()))
+            .await
+            .expect("create bucket");
+        let incarnation = store.bucket_incarnation_id(bucket).await.expect("bucket incarnation");
+        let pool = &store.pools[1];
+        let set = pool.get_disks_by_key(object);
+        let disks = set.disk_inventory().await;
+        assert_eq!(disks.len(), 2);
+        Box::pin(pool.put_object(
+            bucket,
+            object,
+            &mut PutObjReader::from_vec(b"protected".to_vec()),
+            &ObjectOptions {
+                expected_bucket_incarnation_id: Some(incarnation),
+                shard_integrity_write_mode: Some(crate::object_api::ShardIntegrityWriteMode::Protected),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("commit on both target disks");
+        let version = pool
+            .get_object_info(bucket, object, &ObjectOptions::default())
+            .await
+            .expect("published version");
+        let adjudicate = || {
+            should_treat_data_movement_overwrite_as_complete(
+                &store,
+                (0, 1),
+                bucket,
+                &version,
+                &Error::PreconditionFailed,
+                true,
+                DataMovementOverwriteCapacity {
+                    owner: None,
+                    expected_data_bytes: Some(9),
+                },
+            )
+        };
+        set.disks.write().await[1] = None;
+        assert!(
+            find_data_movement_target_info(&store, 1, bucket, &version)
+                .await
+                .expect("read quorum")
+                .is_some()
+        );
+        assert_eq!(adjudicate().await, Err(Error::ErasureWriteQuorum));
+        set.disks.write().await[1] = disks[1].clone();
+        assert_eq!(adjudicate().await, Ok(Some(DataMovementCopy::Committed)));
+    }
 
     #[test]
     fn data_movement_retains_source_shard_integrity_mode() {
@@ -3827,7 +4269,8 @@ mod tests {
                 1,
                 false,
             )
-            .expect("actual equivalent target resolves the failed create-only condition"),
+            .expect("actual equivalent target resolves the failed create-only condition")
+            .map(|(copy, _)| copy),
             Some(DataMovementCopy::Committed)
         );
         for set in [&source_set, &target_set] {
@@ -4996,6 +5439,7 @@ mod tests {
         let classify = |err: &Error, target: &ObjectInfo, source: &ObjectInfo| {
             resolve_data_movement_overwrite_resume_copy(err, Ok(Some(target.clone())), source, 0, 1, true)
                 .expect("the target should be evaluated")
+                .map(|(copy, _)| copy)
         };
         let overwrite = Error::DataMovementOverwriteErr("bucket".to_string(), "object".to_string(), "version".to_string());
         let mut source = overwrite_equivalence_source();
@@ -5222,5 +5666,225 @@ mod tests {
             .expect("non-overwrite errors should not query target equivalence");
 
         assert!(!result);
+    }
+
+    #[test]
+    fn test_data_movement_preserves_logical_body_revision_across_hops_and_passes_equivalence() {
+        let d1 = Uuid::from_u128(0x1111);
+        let d2 = Uuid::from_u128(0x2222);
+        let d3 = Uuid::from_u128(0x3333);
+        let source = ObjectInfo {
+            bucket: "vec-bucket".to_string(),
+            name: "manifest.json".to_string(),
+            size: 64,
+            actual_size: 64,
+            etag: Some("etag-1".to_string()),
+            mod_time: Some(OffsetDateTime::UNIX_EPOCH),
+            data_dir: Some(d1),
+            ..Default::default()
+        };
+        assert_eq!(source.logical_body_revision(), Some(d1));
+
+        let hop1 = ObjectInfo {
+            data_dir: Some(d2),
+            user_defined: Arc::new(data_movement_user_defined(&source)),
+            ..source.clone()
+        };
+        assert_eq!(hop1.logical_body_revision(), Some(d1));
+        assert!(is_equivalent_data_movement_object(&source, &hop1));
+
+        let hop2 = ObjectInfo {
+            data_dir: Some(d3),
+            user_defined: Arc::new(data_movement_user_defined(&hop1)),
+            ..hop1.clone()
+        };
+        assert_eq!(hop2.logical_body_revision(), Some(d1));
+        assert!(is_equivalent_data_movement_object(&hop1, &hop2));
+        assert!(is_equivalent_data_movement_object(&source, &hop2));
+
+        // Dropping the marker after the object has already been migrated must fail equivalence.
+        let dropped_marker = ObjectInfo {
+            data_dir: Some(d3),
+            user_defined: Arc::new(HashMap::new()),
+            ..hop1.clone()
+        };
+        assert!(!is_equivalent_data_movement_object(&hop1, &dropped_marker));
+
+        // Mismatched or malformed logical body revision markers must fail equivalence.
+        let mut wrong_meta = data_movement_user_defined(&source);
+        rustfs_utils::http::metadata_compat::remove_str(&mut wrong_meta, crate::object_api::LOGICAL_BODY_REVISION_SUFFIX);
+        rustfs_utils::http::insert_str(
+            &mut wrong_meta,
+            crate::object_api::LOGICAL_BODY_REVISION_SUFFIX,
+            Uuid::from_u128(0x9999).to_string(),
+        );
+        let wrong_rev = ObjectInfo {
+            data_dir: Some(d2),
+            user_defined: Arc::new(wrong_meta),
+            ..source.clone()
+        };
+        assert!(!is_equivalent_data_movement_object(&source, &wrong_rev));
+
+        let mut malformed_meta = HashMap::new();
+        rustfs_utils::http::insert_str(
+            &mut malformed_meta,
+            crate::object_api::LOGICAL_BODY_REVISION_SUFFIX,
+            "not-a-valid-uuid".to_string(),
+        );
+        let malformed = ObjectInfo {
+            data_dir: Some(d2),
+            user_defined: Arc::new(malformed_meta),
+            ..source.clone()
+        };
+        assert!(!is_equivalent_data_movement_object(&source, &malformed));
+    }
+
+    #[test]
+    fn capacity_gate_busy_classification_and_rate_limited_logging_preserves_hard_capacity_errors() {
+        use std::sync::{Arc, Mutex as StdMutex};
+        use tracing::{Event, Level, Subscriber, field::Visit};
+        use tracing_subscriber::{Layer, Registry, layer::Context as LayerContext, layer::SubscriberExt};
+
+        #[derive(Debug, Default)]
+        struct RecordedEvent {
+            level: Option<Level>,
+            suppressed: Option<u64>,
+            stage: Option<String>,
+        }
+
+        impl Visit for RecordedEvent {
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                if field.name() == "suppressed" {
+                    self.suppressed = Some(value);
+                }
+            }
+
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                if field.name() == "stage" {
+                    self.stage = Some(value.to_owned());
+                }
+            }
+
+            fn record_debug(&mut self, _field: &tracing::field::Field, _value: &dyn std::fmt::Debug) {}
+        }
+
+        struct CaptureLayer(Arc<StdMutex<Vec<RecordedEvent>>>);
+
+        impl<S: Subscriber> Layer<S> for CaptureLayer {
+            fn on_event(&self, event: &Event<'_>, _ctx: LayerContext<'_, S>) {
+                let mut record = RecordedEvent {
+                    level: Some(*event.metadata().level()),
+                    ..Default::default()
+                };
+                event.record(&mut record);
+                self.0.lock().expect("capture lock").push(record);
+            }
+        }
+
+        let gate_busy = crate::core::pools::decommission_target_gate_busy_error(0);
+        let wrapped_gate_busy = data_movement_stage_error("decommission_object", "put_object", "b", "k", gate_busy.clone());
+        assert_eq!(
+            classify_data_movement_stage_error_severity(&gate_busy),
+            DataMovementStageErrorSeverity::RetryableTargetCapacityGateBusy { target_pool_index: 0 }
+        );
+        assert_eq!(
+            classify_data_movement_stage_error_severity(&wrapped_gate_busy),
+            DataMovementStageErrorSeverity::RetryableTargetCapacityGateBusy { target_pool_index: 0 }
+        );
+
+        // Real capacity exhaustion and stale-owner rejections must remain hard ERROR logs.
+        let capacity_full = Error::DecommissionCapacityBlocked {
+            message: "target pool 0 has insufficient free space".to_owned(),
+        };
+        let owner_stale = Error::DecommissionCapacityBlocked {
+            message: "decommission capacity owner is stale".to_owned(),
+        };
+        for hard_err in [&capacity_full, &owner_stale, &Error::StorageFull] {
+            assert_eq!(
+                classify_data_movement_stage_error_severity(hard_err),
+                DataMovementStageErrorSeverity::Error
+            );
+        }
+
+        let limiter = StdMutex::new(CapacityGateBusyLogLimiter::new(StdDuration::from_secs(5), 2));
+        let captured = Arc::new(StdMutex::new(Vec::new()));
+        let subscriber = Registry::default().with(CaptureLayer(Arc::clone(&captured)));
+        let t0 = StdInstant::now();
+
+        tracing::subscriber::with_default(subscriber, || {
+            log_data_movement_stage_error_with_limiter(&limiter, t0, "decommission_object", "put_object", "b", "k1", &gate_busy);
+            log_data_movement_stage_error_with_limiter(
+                &limiter,
+                t0 + StdDuration::from_secs(1),
+                "decommission_object",
+                "put_object",
+                "b",
+                "k2",
+                &gate_busy,
+            );
+            log_data_movement_stage_error_with_limiter(
+                &limiter,
+                t0 + StdDuration::from_secs(2),
+                "decommission_object",
+                "put_object",
+                "b",
+                "k3",
+                &gate_busy,
+            );
+            log_data_movement_stage_error_with_limiter(
+                &limiter,
+                t0 + StdDuration::from_secs(5),
+                "decommission_object",
+                "put_object",
+                "b",
+                "k4",
+                &gate_busy,
+            );
+            log_data_movement_stage_error_with_limiter(
+                &limiter,
+                t0 + StdDuration::from_secs(5),
+                "decommission_object",
+                "put_object",
+                "b",
+                "k5",
+                &capacity_full,
+            );
+        });
+
+        let events = captured.lock().expect("capture lock");
+        assert_eq!(events.len(), 5);
+        assert_eq!(events[0].level, Some(Level::WARN));
+        assert_eq!(events[0].suppressed, Some(0));
+        assert_eq!(events[0].stage.as_deref(), Some("put_object"));
+        assert_eq!(events[1].level, Some(Level::DEBUG));
+        assert_eq!(events[2].level, Some(Level::DEBUG));
+        assert_eq!(events[3].level, Some(Level::WARN));
+        assert_eq!(events[3].suppressed, Some(2));
+        assert_eq!(events[4].level, Some(Level::ERROR), "hard capacity exhaustion must still log ERROR");
+
+        // Cardinality stays bounded by max_keys.
+        let mut bounded = limiter.lock().expect("limiter lock");
+        let t1 = t0 + StdDuration::from_secs(6);
+        assert_eq!(
+            bounded.check_at("put_object", 1, t1),
+            CapacityGateBusyLogDecision::EmitWarn { suppressed: 0 }
+        );
+        assert_eq!(
+            bounded.check_at("put_object", 2, t1),
+            CapacityGateBusyLogDecision::EmitWarn { suppressed: 0 }
+        );
+        assert_eq!(
+            bounded.check_at("put_object", 3, t1),
+            CapacityGateBusyLogDecision::EmitWarn { suppressed: 0 }
+        );
+        assert!(bounded.len() <= 2);
+
+        // Background multipart abort uses short jittered backoff only for target-gate-busy errors.
+        let non_gate_delay = data_movement_multipart_abort_retry_delay(1, "upload-a", false);
+        assert_eq!(non_gate_delay, StdDuration::from_secs(DATA_MOVEMENT_MULTIPART_ABORT_RETRY_DELAY_SECS));
+        let busy_d1 = data_movement_multipart_abort_retry_delay(1, "upload-a", true);
+        let busy_d2 = data_movement_multipart_abort_retry_delay(2, "upload-a", true);
+        assert!(busy_d1 >= StdDuration::from_millis(250) && busy_d1 < StdDuration::from_millis(500));
+        assert!(busy_d2 >= StdDuration::from_millis(500) && busy_d2 < StdDuration::from_millis(750));
     }
 }

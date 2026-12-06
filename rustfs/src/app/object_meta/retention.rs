@@ -28,6 +28,7 @@ use crate::app::object::shared::{reject_veeam_sosapi_mutation, validate_table_ca
 use crate::app::storage_api::object_meta_usecase::contract::{ObjectLockRetentionOptions, ObjectOperations as _};
 use crate::app::storage_api::object_meta_usecase::{
     check_retention_for_modification, load_bucket_object_lock_config_state, validate_bucket_object_lock_enabled_state,
+    with_background_resource_unit, with_rpc_background_request,
 };
 use crate::app::storage_api::object_usecase::access::{
     RequestedObjectLockRetention, apply_bucket_generation_guard, has_bypass_governance_header,
@@ -38,7 +39,8 @@ use crate::app::storage_api::object_usecase::bucket::replication::{
 use crate::app::storage_api::object_usecase::helper::OperationHelper;
 use crate::app::storage_api::object_usecase::options::get_opts;
 use crate::app::storage_api::object_usecase::{StorageObjectOptions as ObjectOptions, parse_object_lock_retention_native};
-use crate::error::ApiError;
+use crate::error::{ApiError, OBJECT_RETENTION_ADMISSION_ERROR};
+use http::{HeaderMap, HeaderValue, header::RETRY_AFTER};
 use rustfs_gateway_types::dto::GetObjectRetentionInput;
 use rustfs_gateway_types::dto::{GetObjectRetentionOutput, Mode, ObjectLockRetention};
 use rustfs_gateway_types::dto::{PutObjectRetentionOutput, RequestCharged};
@@ -70,10 +72,26 @@ impl ObjectMetaUsecase {
         .suppress_event();
         reject_veeam_sosapi_mutation(|| self.object_store().ok(), bucket, key).await?;
         validate_table_catalog_object_mutation(bucket, key).await?;
-        let store = self.object_store()?;
+        let context = self
+            .context
+            .as_ref()
+            .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "Not init"))?;
+        let store = context.object_store();
 
         let object_lock_config_state = load_bucket_object_lock_config_state(bucket).await?;
         validate_bucket_object_lock_enabled_state(bucket, &object_lock_config_state)?;
+        let admission = context
+            .object_retention_admission()
+            .map(|gate| {
+                gate.try_acquire().ok_or_else(|| {
+                    let mut error = S3Error::with_message(S3ErrorCode::SlowDown, OBJECT_RETENTION_ADMISSION_ERROR);
+                    let mut headers = HeaderMap::new();
+                    headers.insert(RETRY_AFTER, HeaderValue::from_static("1"));
+                    error.set_headers(headers);
+                    error
+                })
+            })
+            .transpose()?;
 
         let new_retain_until = retention.as_ref().and_then(|retention| retention.retain_until);
         let new_mode = retention.as_ref().and_then(|retention| retention.mode.clone());
@@ -81,11 +99,11 @@ impl ObjectMetaUsecase {
         let bypass_governance = has_bypass_governance_header(envelope.headers());
         // Keep the early check for existing response behavior; put_object_metadata
         // repeats the same check after taking the metadata write lock.
-        let check_opts: ObjectOptions = get_opts(bucket, key, version_id.clone(), None, envelope.headers())
+        let mut opts: ObjectOptions = get_opts(bucket, key, version_id.clone(), None, envelope.headers())
             .await
             .map_err(ApiError::from)?;
 
-        let existing_obj_info = store.get_object_info(bucket, key, &check_opts).await.ok();
+        let existing_obj_info = store.get_object_info(bucket, key, &opts).await.ok();
 
         if let Some(existing_obj_info) = existing_obj_info.as_ref()
             && let Some(block_reason) = check_retention_for_modification(
@@ -102,9 +120,6 @@ impl ObjectMetaUsecase {
             return Err(S3Error::with_message(S3ErrorCode::AccessDenied, block_reason.error_message()));
         }
 
-        let mut opts: ObjectOptions = get_opts(bucket, key, version_id.clone(), None, envelope.headers())
-            .await
-            .map_err(ApiError::from)?;
         apply_bucket_generation_guard(&envelope, bucket, &mut opts)?;
         opts.object_lock_retention = Some(ObjectLockRetentionOptions {
             mode: new_mode,
@@ -129,7 +144,7 @@ impl ObjectMetaUsecase {
                     &info.user_defined,
                     info.user_tags.as_ref().clone(),
                     opts.delete_marker_replication_status(),
-                    opts.clone(),
+                    opts.replication_request,
                 )
                 .await
             }
@@ -144,7 +159,14 @@ impl ObjectMetaUsecase {
         }
         opts.eval_metadata = Some(eval_metadata);
 
-        let object_info = store.put_object_metadata(bucket, key, &opts).await.map_err(|e| {
+        let commit = store.put_object_metadata(bucket, key, &opts);
+        let object_info = match admission {
+            // Native disk jobs retain the slot even if the request is cancelled.
+            // This remains a foreground RPC when the commit fans out to peers.
+            Some(permit) => with_rpc_background_request(false, with_background_resource_unit(permit, commit)).await,
+            None => commit.await,
+        }
+        .map_err(|e| {
             error!(
                 event = "object_metadata_write_failed",
                 component = "storage",
@@ -411,7 +433,13 @@ mod tests {
                 .await
                 .expect("publish default COMPLIANCE retention rule");
 
-            let usecase = ObjectMetaUsecase::with_context(crate::app::runtime_sources::current_app_context());
+            let admission = rustfs_concurrency::adaptive::AdaptiveAdmission::new(std::num::NonZeroU16::MIN, 1);
+            let context = crate::app::runtime_sources::current_app_context().expect("installed application context");
+            let usecase = ObjectMetaUsecase::with_context(Some(Arc::new(
+                (*context)
+                    .clone()
+                    .with_test_object_retention_admission(Arc::clone(&admission)),
+            )));
             let build_envelope = |bypass: bool| {
                 let mut headers = HeaderMap::new();
                 if bypass {
@@ -461,20 +489,180 @@ mod tests {
                 .expect_err("shortening bucket default COMPLIANCE must fail");
             assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
 
-            // Extending default COMPLIANCE (30d -> 60d) must succeed.
-            usecase
+            let extension = RequestedObjectLockRetention {
+                mode: Some("COMPLIANCE".to_owned()),
+                retain_until: Some(now + Duration::days(60)),
+            };
+            let held = admission.try_acquire().expect("reserve the only retention slot");
+            let error = usecase
                 .put_object_retention_fields(
                     build_envelope(false),
                     &bucket,
                     "old-ledger.csv",
-                    Some(version_id),
-                    Some(RequestedObjectLockRetention {
-                        mode: Some("COMPLIANCE".to_owned()),
-                        retain_until: Some(now + Duration::days(60)),
-                    }),
+                    Some(version_id.clone()),
+                    Some(extension.clone()),
                 )
                 .await
+                .expect_err("saturated retention admission must reject a valid extension");
+            assert_eq!(error.code(), &S3ErrorCode::SlowDown);
+            assert_eq!(
+                error.headers().and_then(|headers| headers.get(http::header::RETRY_AFTER)),
+                Some(&HeaderValue::from_static("1"))
+            );
+            drop(held);
+
+            usecase
+                .put_object_retention_fields(build_envelope(false), &bucket, "old-ledger.csv", Some(version_id), Some(extension))
+                .await
                 .expect("extending bucket default COMPLIANCE must succeed");
+            assert_eq!(admission.snapshot().active, 0, "the commit must return its slot");
+        });
+    }
+    #[cfg(not(windows))]
+    #[test]
+    #[serial_test::serial]
+    fn retention_admission_tracks_cancelled_native_metadata_commit() {
+        crate::app::gating_test_env::run_large_stack_test("retention-native-cancellation", || async {
+            use crate::app::RequestHead;
+            use crate::app::object_meta::ObjectMetaUsecase;
+            use crate::app::storage_api::object_meta_usecase::contract::BucketOperations as _;
+            use crate::app::storage_api::object_usecase::access::RequestedObjectLockRetention;
+            use crate::app::storage_api::object_usecase::{StorageObjectOptions, StoragePutObjReader};
+            use crate::app::storage_api::test::contract::{bucket::MakeBucketOptions, object::ObjectIO as _};
+            use crate::app::storage_api::test::{LocalPublicationPause, LocalPublicationStage::Rename, find_local_disk_by_ref};
+            use http::{Extensions, Method, Uri};
+            use rustfs_concurrency::adaptive::AdaptiveAdmission;
+            use std::num::NonZeroU16;
+            use std::sync::Arc;
+            use std::time::Duration;
+            use tokio::time::timeout;
+            use uuid::Uuid;
+
+            let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+            if crate::app::runtime_sources::current_app_context().is_none() {
+                crate::app::runtime_sources::install_test_app_context(Arc::clone(&store)).await;
+            }
+            let bucket = format!("retention-native-{}", Uuid::new_v4().simple());
+            store
+                .make_bucket(
+                    &bucket,
+                    &MakeBucketOptions {
+                        lock_enabled: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("create Object Lock bucket");
+            let mut versions = Vec::new();
+            for key in ["cancelled", "retry"] {
+                let info = store
+                    .put_object(
+                        &bucket,
+                        key,
+                        &mut StoragePutObjReader::from_vec(b"versioned object".to_vec()),
+                        &StorageObjectOptions {
+                            versioned: true,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("upload fixture");
+                versions.push(info.version_id.expect("versioned object").to_string());
+            }
+
+            let endpoints = store.instance_endpoints().expect("store endpoints");
+            let endpoint = endpoints
+                .as_ref()
+                .iter()
+                .flat_map(|pool| pool.endpoints.as_ref())
+                .find(|endpoint| endpoint.is_local)
+                .expect("local endpoint");
+            let disk = find_local_disk_by_ref(&endpoint.to_string()).await.expect("local disk");
+            let mut pause = LocalPublicationPause::install(&disk, &bucket, "cancelled/xl.meta", Rename)
+                .expect("pause native retention publication");
+
+            let admission = AdaptiveAdmission::new(NonZeroU16::MIN, 1);
+            let context = crate::app::runtime_sources::current_app_context().expect("application context");
+            let usecase = ObjectMetaUsecase::with_context(Some(Arc::new(
+                (*context)
+                    .clone()
+                    .with_test_object_retention_admission(Arc::clone(&admission)),
+            )));
+            let retain_until = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap() + time::Duration::days(30);
+            let envelope = |method| {
+                RequestEnvelope::from_parts(
+                    RequestHead {
+                        method,
+                        uri: Uri::from_static("/bucket/object?retention"),
+                        headers: Default::default(),
+                        credentials: None,
+                        region: None,
+                        service: None,
+                    },
+                    Extensions::new(),
+                )
+            };
+            let update = |key, version_id: String| {
+                usecase.put_object_retention_fields(
+                    envelope(Method::PUT),
+                    &bucket,
+                    key,
+                    Some(version_id),
+                    Some(RequestedObjectLockRetention {
+                        mode: Some("GOVERNANCE".to_owned()),
+                        retain_until: Some(retain_until),
+                    }),
+                )
+            };
+            let deadline = Duration::from_secs(10);
+            let mut request = Box::pin(update("cancelled", versions[0].clone()));
+            timeout(deadline, async {
+                tokio::select! {
+                    result = &mut request => panic!("retention finished before native publication paused: {result:?}"),
+                    entered = pause.entered() => entered.expect("reached native publication"),
+                }
+            })
+            .await
+            .expect("bounded native publication entry");
+            drop(request);
+
+            let rejection = timeout(deadline, update("retry", versions[1].clone()))
+                .await
+                .expect("saturated admission returns promptly")
+                .expect_err("the cancelled request's native job still owns the only slot");
+            assert_eq!(rejection.code(), &S3ErrorCode::SlowDown);
+            assert_eq!(
+                rejection.headers().and_then(|headers| headers.get(http::header::RETRY_AFTER)),
+                Some(&http::HeaderValue::from_static("1"))
+            );
+
+            drop(pause);
+            drop(
+                timeout(deadline, admission.acquire())
+                    .await
+                    .expect("native publication released the slot"),
+            );
+            let read_retry =
+                || usecase.get_object_retention_fields(envelope(Method::GET), &bucket, "retry", Some(versions[1].clone()));
+            assert_eq!(
+                read_retry().await.expect_err("rejected version is unchanged").code(),
+                &S3ErrorCode::NoSuchObjectLockConfiguration
+            );
+            update("retry", versions[1].clone())
+                .await
+                .expect("retry after publication drains");
+            let retention = read_retry()
+                .await
+                .expect("read accepted retention")
+                .retention
+                .expect("retention metadata");
+            assert_eq!(retention.mode.as_ref().map(Mode::as_str), Some("GOVERNANCE"));
+            let timestamp = retention
+                .retain_until_date
+                .expect("retention date")
+                .render(rustfs_gateway_types::TimestampFormat::Iso8601)
+                .expect("serialize retention date");
+            assert_eq!(OffsetDateTime::parse(&timestamp, &Rfc3339).unwrap(), retain_until);
         });
     }
 }

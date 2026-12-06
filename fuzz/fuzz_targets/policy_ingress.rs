@@ -1,7 +1,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use rustfs_policy::policy::{BucketPolicy, Policy, PolicyDoc};
+use rustfs_policy::policy::{BucketPolicy, Policy, PolicyDoc, Validator};
 use rustfs_security_governance::{SerdePolicy, SerdePolicyKind, UnknownFieldPolicy, validate_serde_policies};
 use serde_json::{Map, Value, json};
 
@@ -34,8 +34,12 @@ fn exercise_governance_contracts() {
 }
 
 fn exercise_policy_doc(raw: &[u8]) {
-    let _ = serde_json::from_slice::<PolicyDoc>(raw);
-    let _ = serde_json::from_slice::<Policy>(raw);
+    if let Ok(doc) = serde_json::from_slice::<PolicyDoc>(raw) {
+        let _ = doc.policy.is_valid();
+    }
+    if let Ok(policy) = serde_json::from_slice::<Policy>(raw) {
+        let _ = policy.is_valid();
+    }
     let parsed = PolicyDoc::try_from(raw.to_vec());
 
     if parsed.is_ok()
@@ -54,7 +58,16 @@ fuzz_target!(|data: &[u8]| {
     exercise_governance_contracts();
 
     let bucket_policy = serde_json::from_slice::<BucketPolicy>(data);
-    if bucket_policy.is_ok() {
+    if let Ok(ref bp) = bucket_policy {
+        let _ = bp.is_valid();
+        for statement in &bp.statements {
+            if statement.principal.is_match("*") || statement.principal.is_match("") {
+                assert!(
+                    statement.principal.is_public(),
+                    "public-matching principal must be flagged by Principal::is_public"
+                );
+            }
+        }
         if let Some(mutated) = add_unknown_top_level_field(data) {
             assert!(
                 serde_json::from_slice::<BucketPolicy>(&mutated).is_err(),

@@ -533,7 +533,10 @@ impl Disk {
                 disk.try_publish_prepared_delete_local(volume, object, transaction, namespace_owner, work_budget)
                     .await
             }
-            Self::Remote(_) => Ok(None),
+            Self::Remote(disk) => disk
+                .try_publish_prepared_delete(volume, object, transaction)
+                .await
+                .map(|opt| opt.map(|(journal, sole, satisfied)| (journal, sole, satisfied, None))),
             #[cfg(feature = "dst")]
             Self::Sim(_) => Ok(None),
         }
@@ -563,10 +566,40 @@ impl Disk {
                 )
                 .await
             }
-            Self::Remote(_) => Ok(false),
+            Self::Remote(disk) => {
+                disk.try_finish_and_finalize_prepared_delete(volume, object, transaction, journal)
+                    .await
+            }
             #[cfg(feature = "dst")]
             Self::Sim(_) => Ok(false),
         }
+    }
+
+    pub async fn try_publish_prepared_delete_for_rpc(
+        &self,
+        volume: &str,
+        object: &str,
+        transaction: Uuid,
+    ) -> Result<Option<(DeleteRecoveryJournal, bool, bool)>> {
+        self.try_publish_prepared_delete_local(volume, object, transaction, None, None)
+            .await
+            .map(|opt| {
+                opt.map(|(journal, sole, satisfied, state)| {
+                    drop(state);
+                    (journal, sole, satisfied)
+                })
+            })
+    }
+
+    pub async fn try_finish_and_finalize_prepared_delete_for_rpc(
+        &self,
+        volume: &str,
+        object: &str,
+        transaction: Uuid,
+        journal: &DeleteRecoveryJournal,
+    ) -> Result<bool> {
+        self.try_finish_and_finalize_prepared_delete_local(volume, object, transaction, journal, None, None, None)
+            .await
     }
 
     pub(crate) async fn delete_version_recoverable_with_namespace_owner(
@@ -1185,6 +1218,18 @@ impl DiskAPI for Disk {
         }
     }
 
+    async fn recover_multipart_source_v2(
+        &self,
+        request: multipart_source::MultipartSourceV2Request,
+    ) -> Result<multipart_source::MultipartSourceV2Response> {
+        match self {
+            Disk::Local(disk) => disk.recover_multipart_source_v2(request).await,
+            Disk::Remote(disk) => disk.recover_multipart_source_v2(request).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(disk) => disk.recover_multipart_source_v2(request).await,
+        }
+    }
+
     async fn pool_meta_native_recovery(&self, request: PoolMetaNativeRecoveryRequest) -> Result<PoolMetaNativeRecoveryResponse> {
         match self {
             Disk::Local(disk) => disk.pool_meta_native_recovery(request).await,
@@ -1758,12 +1803,27 @@ impl Disk {
         }
     }
 
+    pub fn online_recovery_epoch(&self) -> u64 {
+        match self {
+            Disk::Local(local_disk) => local_disk.online_recovery_epoch(),
+            Disk::Remote(remote_disk) => remote_disk.online_recovery_epoch(),
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => 0,
+        }
+    }
+
     pub fn is_faulty(&self) -> bool {
         match self {
             Disk::Local(local_disk) => local_disk.is_faulty(),
             Disk::Remote(remote_disk) => remote_disk.is_faulty(),
             #[cfg(feature = "dst")]
             Disk::Sim(_) => false,
+        }
+    }
+
+    pub fn request_recovery_probe(&self) {
+        if let Disk::Remote(remote_disk) = self {
+            remote_disk.request_recovery_probe();
         }
     }
 
@@ -2143,6 +2203,13 @@ pub trait DiskAPI: Debug + Send + Sync + 'static {
         Err(DiskError::UnsupportedDisk)
     }
 
+    async fn recover_multipart_source_v2(
+        &self,
+        _request: multipart_source::MultipartSourceV2Request,
+    ) -> Result<multipart_source::MultipartSourceV2Response> {
+        Err(DiskError::UnsupportedDisk)
+    }
+
     async fn pool_meta_native_recovery(&self, _request: PoolMetaNativeRecoveryRequest) -> Result<PoolMetaNativeRecoveryResponse> {
         Err(DiskError::UnsupportedDisk)
     }
@@ -2478,10 +2545,7 @@ pub struct DiskInfo {
 }
 
 #[derive(Clone, Debug, Default)]
-#[allow(
-    dead_code,
-    reason = "MinIO-parity disk info shape with no constructor in this port (backlog#1823)"
-)]
+#[allow(dead_code, reason = "disk capacity and filesystem information structure (backlog#1823)")]
 pub struct Info {
     pub total: u64,
     pub free: u64,
@@ -2908,6 +2972,17 @@ pub struct DeleteRecoveryJournal {
 }
 
 impl DeleteRecoveryJournal {
+    fn is_superseded_null_generation(local: &DeleteRecoveryVersionIdentity, original: &DeleteRecoveryVersionIdentity) -> bool {
+        local.version_id.is_none_or(|id| id.is_nil())
+            && original.version_id.is_none_or(|id| id.is_nil())
+            && !local.deleted
+            && !original.deleted
+            && matches!(
+                (local.mod_time, original.mod_time),
+                (Some(local_mod), Some(original_mod)) if local_mod < original_mod
+            )
+    }
+
     /// Checks source generations only; the coordinator must supply a certified
     /// decision and the receiver must retain its namespace/incarnation fences.
     pub(crate) fn matches_adoption_source(&self, current: &[DeleteRecoveryVersionIdentity]) -> bool {
@@ -2931,9 +3006,40 @@ impl DeleteRecoveryJournal {
                 return !id.is_nil() && !locals.contains_key(&id);
             };
             match locals.get(&id) {
-                Some(local) => local == original,
+                Some(local) => {
+                    local == original || (id.is_nil() && !request.deleted && Self::is_superseded_null_generation(local, original))
+                }
                 None => !id.is_nil(),
             }
+        })
+    }
+
+    /// Returns true when adopting `self` against `current` relies on superseding a strictly older
+    /// unversioned null generation (e.g. a drive that missed an overwrite during a partition before
+    /// the newer generation was quorum-deleted). Callers must verify the local null object carries
+    /// no ObjectLock or tiering protection before removing it.
+    pub(crate) fn uses_superseded_null_adoption(&self, current: &[DeleteRecoveryVersionIdentity]) -> bool {
+        let mut originals = std::collections::HashMap::with_capacity(self.original_versions.len());
+        for version in &self.original_versions {
+            originals.entry(version.version_id.unwrap_or_default()).or_insert(version);
+        }
+        let mut locals = std::collections::HashMap::with_capacity(current.len());
+        for version in current {
+            locals.entry(version.version_id.unwrap_or_default()).or_insert(version);
+        }
+        self.requests.iter().any(|request| {
+            if request.deleted {
+                return false;
+            }
+            let id = request.version_id.unwrap_or_default();
+            if !id.is_nil() {
+                return false;
+            }
+            matches!(
+                (locals.get(&id), originals.get(&id)),
+                (Some(local), Some(original))
+                    if local != original && Self::is_superseded_null_generation(local, original)
+            )
         })
     }
 
@@ -3002,6 +3108,26 @@ impl DeleteRecoveryVersionIdentity {
     pub(crate) fn from_file_info(info: FileInfo) -> error::Result<Self> {
         local::delete_recovery::generation(info)
     }
+}
+
+pub(crate) fn has_object_lock_metadata(info: &FileInfo) -> bool {
+    use rustfs_utils::http::metadata_compat::{starts_with_ignore_ascii_case, strip_internal_prefix_preserving_case};
+
+    info.metadata.keys().any(|key| {
+        starts_with_ignore_ascii_case(key, "x-amz-object-lock-")
+            || strip_internal_prefix_preserving_case(key)
+                .is_some_and(|suffix| starts_with_ignore_ascii_case(suffix, "objectlock-"))
+    })
+}
+
+/// An overwrite can supersede this generation without transferring tier or lock ownership.
+pub(crate) fn is_unprotected_null_object(info: &FileInfo) -> bool {
+    info.version_id.is_none_or(|id| id.is_nil())
+        && !info.deleted
+        && info.transition_status.is_empty()
+        && info.transition_tier.is_empty()
+        && info.transitioned_objname.is_empty()
+        && !has_object_lock_metadata(info)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -3137,6 +3263,15 @@ pub enum DeleteRecoveryRpcOperation {
     Exists {
         object: String,
     },
+    TryPublishPrepared {
+        object: String,
+        transaction: Uuid,
+    },
+    TryFinishAndFinalizePrepared {
+        object: String,
+        transaction: Uuid,
+        journal: Box<DeleteRecoveryJournal>,
+    },
 }
 
 impl DeleteRecoveryRpcOperation {
@@ -3149,6 +3284,7 @@ impl DeleteRecoveryRpcOperation {
             })
             | Self::ApplyVersion { .. }
             | Self::ApplyVersions { .. }
+            | Self::TryFinishAndFinalizePrepared { .. }
             | Self::Settle {
                 action: DeleteRecoveryAction::AdoptCommit { .. },
                 ..
@@ -3171,6 +3307,8 @@ pub enum DeleteRecoveryRpcReply {
     AppliedVersion,
     AppliedVersions(Vec<Option<u32>>),
     Evidence { present: bool },
+    TryPublishedPrepared(Option<(Box<DeleteRecoveryJournal>, bool, bool)>),
+    TryFinishedAndFinalizedPrepared(bool),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3259,7 +3397,18 @@ pub fn conv_part_err_to_int(err: &Option<Error>) -> usize {
         Some(DiskError::FileNotFound) | Some(DiskError::FileVersionNotFound) => CHECK_PART_FILE_NOT_FOUND,
         Some(DiskError::FileCorrupt) => CHECK_PART_FILE_CORRUPT,
         Some(DiskError::VolumeNotFound) => CHECK_PART_VOLUME_NOT_FOUND,
-        Some(DiskError::DiskNotFound) => CHECK_PART_DISK_NOT_FOUND,
+        // Transient unreachable/offline drive errors map to the existing wire-compatible
+        // `CHECK_PART_DISK_NOT_FOUND` code so partitioned or stalled peers are treated as
+        // offline (non-actionable for dangling cleanup, excluded as reconstruction sources,
+        // and counted as offline) without emitting unclassified-error warning storms.
+        Some(
+            DiskError::DiskNotFound
+            | DiskError::Timeout
+            | DiskError::FaultyDisk
+            | DiskError::FaultyRemoteDisk
+            | DiskError::DiskOngoingReq
+            | DiskError::RemoteClientUnavailable(_),
+        ) => CHECK_PART_DISK_NOT_FOUND,
         None => CHECK_PART_SUCCESS,
         _ => {
             tracing::warn!(
@@ -3649,10 +3798,20 @@ mod tests {
     #[test]
     fn test_conv_part_err_to_int() {
         assert_eq!(conv_part_err_to_int(&None), CHECK_PART_SUCCESS);
-        assert_eq!(
-            conv_part_err_to_int(&Some(Error::from(DiskError::DiskNotFound))),
-            CHECK_PART_DISK_NOT_FOUND
-        );
+        for offline_err in [
+            DiskError::DiskNotFound,
+            DiskError::Timeout,
+            DiskError::FaultyDisk,
+            DiskError::FaultyRemoteDisk,
+            DiskError::DiskOngoingReq,
+            DiskError::RemoteClientUnavailable("peer partitioned".to_owned()),
+        ] {
+            assert_eq!(
+                conv_part_err_to_int(&Some(offline_err.clone())),
+                CHECK_PART_DISK_NOT_FOUND,
+                "unreachable drive error {offline_err:?} should classify as CHECK_PART_DISK_NOT_FOUND"
+            );
+        }
         assert_eq!(
             conv_part_err_to_int(&Some(Error::from(DiskError::VolumeNotFound))),
             CHECK_PART_VOLUME_NOT_FOUND
@@ -3661,8 +3820,65 @@ mod tests {
             conv_part_err_to_int(&Some(Error::from(DiskError::FileNotFound))),
             CHECK_PART_FILE_NOT_FOUND
         );
+        assert_eq!(
+            conv_part_err_to_int(&Some(Error::from(DiskError::FileVersionNotFound))),
+            CHECK_PART_FILE_NOT_FOUND
+        );
         assert_eq!(conv_part_err_to_int(&Some(Error::from(DiskError::FileCorrupt))), CHECK_PART_FILE_CORRUPT);
         assert_eq!(conv_part_err_to_int(&Some(Error::from(DiskError::Unexpected))), CHECK_PART_UNKNOWN);
+    }
+
+    #[test]
+    fn conv_part_err_to_int_timeout_does_not_emit_unclassified_warning() {
+        use std::sync::{Arc, Mutex};
+        use tracing::{Event, Level, Subscriber, field::Visit};
+        use tracing_subscriber::{Layer, Registry, layer::Context as LayerContext, layer::SubscriberExt};
+
+        #[derive(Debug, Default)]
+        struct RecordedEvent {
+            level: Option<Level>,
+            event: Option<String>,
+        }
+
+        impl Visit for RecordedEvent {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                if field.name() == "event" {
+                    self.event = Some(value.to_owned());
+                }
+            }
+
+            fn record_debug(&mut self, _field: &tracing::field::Field, _value: &dyn std::fmt::Debug) {}
+        }
+
+        struct CaptureLayer(Arc<Mutex<Vec<RecordedEvent>>>);
+
+        impl<S: Subscriber> Layer<S> for CaptureLayer {
+            fn on_event(&self, event: &Event<'_>, _ctx: LayerContext<'_, S>) {
+                let mut record = RecordedEvent {
+                    level: Some(*event.metadata().level()),
+                    ..Default::default()
+                };
+                event.record(&mut record);
+                self.0.lock().expect("capture lock").push(record);
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = Registry::default().with(CaptureLayer(Arc::clone(&captured)));
+
+        tracing::subscriber::with_default(subscriber, || {
+            assert_eq!(conv_part_err_to_int(&Some(DiskError::Timeout)), CHECK_PART_DISK_NOT_FOUND);
+            assert_eq!(
+                conv_part_err_to_int(&Some(DiskError::RemoteClientUnavailable("peer offline".to_owned()))),
+                CHECK_PART_DISK_NOT_FOUND
+            );
+            assert_eq!(conv_part_err_to_int(&Some(DiskError::Unexpected)), CHECK_PART_UNKNOWN);
+        });
+
+        let events = captured.lock().expect("capture lock");
+        assert_eq!(events.len(), 1, "only unclassified DiskError::Unexpected should emit a warning");
+        assert_eq!(events[0].level, Some(Level::WARN));
+        assert_eq!(events[0].event.as_deref(), Some(EVENT_DISK_PART_ERR_UNCLASSIFIED));
     }
 
     /// Test has_part_err function
@@ -4543,6 +4759,31 @@ mod delete_recovery_adoption_tests {
         journal.original_versions[0].version_id = None;
         assert!(!journal.matches_adoption_source(&[]), "null absence does not establish its generation");
         assert!(journal.matches_adoption_source(std::slice::from_ref(&journal.original_versions[0])));
+        // Strictly older unversioned null generation (e.g. a drive that missed an overwrite during a
+        // partition prior to a quorum delete) must be adoptable, whereas newer or equal-timestamp
+        // foreign null generations must remain rejected as real conflicts.
+        let mut older_null = journal.original_versions[0].clone();
+        older_null.mod_time = Some(time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(5));
+        older_null.metadata_digest = [9; 32];
+        journal.original_versions[0].mod_time = Some(time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(10));
+        assert!(
+            journal.matches_adoption_source(std::slice::from_ref(&older_null)),
+            "strictly older superseded null generation must be adoptable"
+        );
+        assert!(journal.uses_superseded_null_adoption(std::slice::from_ref(&older_null)));
+        let mut newer_null = journal.original_versions[0].clone();
+        newer_null.mod_time = Some(time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(15));
+        newer_null.metadata_digest = [8; 32];
+        assert!(
+            !journal.matches_adoption_source(std::slice::from_ref(&newer_null)),
+            "newer null generation must remain rejected as a live conflict"
+        );
+        let mut same_time_foreign_null = journal.original_versions[0].clone();
+        same_time_foreign_null.metadata_digest = [7; 32];
+        assert!(
+            !journal.matches_adoption_source(std::slice::from_ref(&same_time_foreign_null)),
+            "same-timestamp foreign null generation must remain rejected"
+        );
         journal.requests.clear();
         assert!(!journal.matches_adoption_source(&journal.original_versions));
 

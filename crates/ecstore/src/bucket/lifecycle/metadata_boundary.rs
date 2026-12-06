@@ -26,6 +26,7 @@ use crate::error::{Error, Result};
 #[derive(Debug)]
 pub(crate) struct LifecycleExpiryConfigs {
     pub(crate) lifecycle: Option<Arc<PersistedLifecycleConfiguration>>,
+    pub(crate) hourly: Option<Arc<rustfs_lifecycle::HourlyLifecycleConfiguration>>,
     pub(crate) object_lock: Option<Arc<ObjectLockConfiguration>>,
     pub(crate) bucket_incarnation_id: Uuid,
     pub(crate) table_bucket_enabled: bool,
@@ -55,11 +56,13 @@ pub(crate) async fn lifecycle_expiry_allowed(
         .table_bucket_enabled())
 }
 
-/// `get_expiry_configs_for_options` takes the lifecycle rules from this same
-/// cached entry and reads the bucket incarnation only to validate it, so a
-/// cached entry without any lifecycle document cannot produce an expiry.
-/// Uncached, fabricated and creation-pending buckets keep the full path.
-pub(crate) async fn cached_metadata_may_have_lifecycle(api: &crate::store::ECStore, bucket: &str) -> bool {
+/// A freshly committed current version cannot match a positive hourly expiration yet.
+/// Existing standard rules still need the complete version group for noncurrent actions.
+pub(crate) async fn cached_metadata_may_have_lifecycle(
+    api: &crate::store::ECStore,
+    bucket: &str,
+    committed_at: Option<OffsetDateTime>,
+) -> bool {
     let Ok(sys) = metadata_sys::bucket_metadata_sys_of(&api.ctx) else {
         return true;
     };
@@ -69,6 +72,13 @@ pub(crate) async fn cached_metadata_may_have_lifecycle(api: &crate::store::ECSto
             metadata.needs_bucket_creation_commit()
                 || metadata.lifecycle_config.is_some()
                 || !metadata.lifecycle_config_xml.is_empty()
+                || (committed_at.is_none_or(|time| {
+                    time.checked_add(time::Duration::HOUR)
+                        .is_some_and(|earliest_expiry| earliest_expiry <= OffsetDateTime::now_utc())
+                }) && sys
+                    .get_hourly_lifecycle_config(bucket)
+                    .await
+                    .map_or(true, |config| config.has_active_rules("")))
         }
         Err(_) => true,
     }
@@ -96,9 +106,12 @@ pub(crate) async fn get_expiry_configs_for_options(
             .filter(|config| !config.rules.is_empty())
             .map(Arc::new)
     };
-    if lifecycle.is_none() {
+    let hourly = metadata_sys::get_hourly_lifecycle_config_in(&api.ctx, bucket).await?;
+    let hourly = hourly.has_active_rules("").then_some(hourly);
+    if lifecycle.is_none() && hourly.is_none() {
         return Ok(LifecycleExpiryConfigs {
             lifecycle: None,
+            hourly: None,
             object_lock: None,
             bucket_incarnation_id,
             table_bucket_enabled,
@@ -114,6 +127,7 @@ pub(crate) async fn get_expiry_configs_for_options(
 
     Ok(LifecycleExpiryConfigs {
         lifecycle,
+        hourly,
         object_lock,
         bucket_incarnation_id,
         table_bucket_enabled,

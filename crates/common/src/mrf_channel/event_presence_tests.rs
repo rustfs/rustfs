@@ -138,3 +138,70 @@ fn event_presence_keeps_poisoned_legacy_unknown() {
     assert!(mrf_durable_repair_events_may_be_pending());
     assert!(registry.is_poisoned(), "the hint must not clear or recover poisoned state");
 }
+
+#[test]
+fn batch_consumption_matches_exact_receipts_and_keeps_other_notices() {
+    if isolated("batch_consumption_matches_exact_receipts_and_keeps_other_notices") {
+        return;
+    }
+    let first = MrfDurableRepairAnchor {
+        kind: MrfKind::PartialWrite,
+        bucket: Arc::from("batch-first"),
+        object: Arc::from("same-object"),
+        version_id: None,
+        scope: Some(MrfScope {
+            pool_index: 0,
+            set_index: 0,
+        }),
+        delete_marker_purge: None,
+        lease: MrfIngressLease::new(41),
+        bucket_incarnation_id: Uuid::new_v4(),
+    };
+    let second = MrfDurableRepairAnchor {
+        bucket: Arc::from("batch-second"),
+        ..first.clone()
+    };
+    let waiting = MrfDurableRepairAnchor {
+        lease: MrfIngressLease::new(42),
+        ..first.clone()
+    };
+    let other = MrfDurableRepairAnchor {
+        bucket: Arc::from("batch-other"),
+        ..first.clone()
+    };
+    let proof = |anchor: &MrfDurableRepairAnchor| MrfVerifiedRepairEvent {
+        kind: anchor.kind,
+        bucket: anchor.bucket.clone(),
+        object: anchor.object.clone(),
+        version_id: anchor.version_id,
+        scope: anchor.scope,
+        delete_marker_purge: anchor.delete_marker_purge,
+        lease: Some(anchor.lease),
+        bucket_incarnation_id: anchor.bucket_incarnation_id,
+        disposition: MrfVerifiedRepairDisposition::AuthoritativelyAbsent,
+    };
+    let stale = MrfVerifiedRepairEvent {
+        bucket_incarnation_id: Uuid::new_v4(),
+        ..proof(&waiting)
+    };
+    for event in [proof(&other), proof(&second), proof(&first), stale.clone(), proof(&first)] {
+        note_mrf_verified_repair(event);
+    }
+    let legacy = |anchor: &MrfDurableRepairAnchor| MrfUnverifiedLegacyEvent { anchor: anchor.clone() };
+    for anchor in [&other, &second, &first] {
+        note_mrf_unverified_legacy(legacy(anchor));
+    }
+
+    let mut anchors = vec![first.clone(), waiting.clone(), second.clone(), first.clone()];
+    let buckets = anchors.iter().map(|anchor| anchor.bucket.as_ref()).collect();
+    assert_eq!(
+        take_mrf_unverified_legacy_events_for_buckets(&buckets),
+        vec![legacy(&second), legacy(&first)]
+    );
+    assert_eq!(consume_recorded_verified_mrf_repair_events(&mut anchors), 3);
+    assert_eq!(anchors, vec![waiting]);
+    assert_eq!(take_mrf_verified_repair_events_for(&first.bucket), vec![stale, proof(&first)]);
+    assert!(take_mrf_verified_repair_events_for(&second.bucket).is_empty());
+    assert_eq!(take_mrf_verified_repair_events_for(&other.bucket), vec![proof(&other)]);
+    assert_eq!(take_mrf_unverified_legacy_events_for(&other.bucket), vec![legacy(&other)]);
+}

@@ -16,6 +16,7 @@ use crate::fast_lock::{
     shard::LockShard,
     types::{LockMode, ObjectKey},
 };
+use crate::types::LockAcquireStats;
 use rustfs_io_metrics::{
     record_read_lock_held_acquire, record_read_lock_held_release, record_write_lock_held_acquire, record_write_lock_held_release,
 };
@@ -39,12 +40,23 @@ pub struct FastLockGuard {
     shard: Option<Arc<LockShard>>, // None when locks are disabled
     released: bool,
     disabled: bool, // True when locks are disabled globally
+    contended: bool,
     /// Unique ID for this guard instance to prevent double-release
     guard_id: u64,
 }
 
 impl FastLockGuard {
     pub(crate) fn new(key: ObjectKey, mode: LockMode, owner: Arc<str>, shard: Arc<LockShard>) -> Self {
+        Self::new_with_contended(key, mode, owner, shard, false)
+    }
+
+    pub(crate) fn new_with_contended(
+        key: ObjectKey,
+        mode: LockMode,
+        owner: Arc<str>,
+        shard: Arc<LockShard>,
+        contended: bool,
+    ) -> Self {
         let guard_id = GUARD_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
         record_lock_held_acquire(mode);
         Self {
@@ -54,6 +66,7 @@ impl FastLockGuard {
             shard: Some(shard),
             released: false,
             disabled: false,
+            contended,
             guard_id,
         }
     }
@@ -68,13 +81,27 @@ impl FastLockGuard {
             shard: None,
             released: false,
             disabled: true,
+            contended: false,
             guard_id,
+        }
+    }
+
+    /// Acquisition contention telemetry for this local lock guard.
+    pub fn acquire_stats(&self) -> LockAcquireStats {
+        LockAcquireStats {
+            vote_rpcs_dispatched: 0,
+            attempts: 1,
+            contended: self.contended,
         }
     }
 
     /// Get the object key this guard protects
     pub fn key(&self) -> &ObjectKey {
         &self.key
+    }
+
+    pub(crate) fn is_held_on(&self, shard: &Arc<LockShard>) -> bool {
+        !self.released && self.shard.as_ref().is_some_and(|held| Arc::ptr_eq(held, shard))
     }
 
     /// Get the lock mode (Shared or Exclusive)

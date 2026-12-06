@@ -1,0 +1,15 @@
+[package]
+name = "paste"
+version = "1.0.15"
+publish = false
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "RustFS internal compatibility shim mapping paste 1.x consumers onto maintained pastey"
+
+[dependencies]
+pastey = "0.2.3"
+
+[lints]
+workspace = true

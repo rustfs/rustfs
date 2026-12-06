@@ -54,7 +54,10 @@ pub use request_guard::{GetObjectGuard, PutObjectGuard};
 #[cfg(test)]
 pub(crate) use manager::SNOWBALL_MEMBER_COMMIT_LIMIT;
 pub(crate) use manager::SNOWBALL_STAGING_BYTES_LIMIT;
-pub use manager::{ConcurrencyManager, DiskReadAdmission, ForegroundWriteAdmission};
+pub use manager::{
+    ConcurrencyManager, CopyInLockReconcile, CopyPrelockAdmission, DiskReadAdmission, ForegroundWriteAdmission,
+    ForegroundWriteRejectionReason,
+};
 
 // ============================================
 // Helper Functions

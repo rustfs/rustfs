@@ -16,7 +16,7 @@ struct BoundHost {
     manager: Option<Arc<KmsServiceManager>>,
     service: Option<Arc<ObjectEncryptionService>>,
     unavailable: bool,
-    local: Arc<dyn SseDekProvider>,
+    local: Option<Arc<dyn SseDekProvider>>,
     authorizer: Arc<RecordingKmsKeyAuthorizer>,
 }
 
@@ -34,7 +34,7 @@ impl BoundHost {
             manager,
             service,
             unavailable,
-            local: Arc::new(LocalSseDekProvider::new_with_key([0x71; 32])),
+            local: Some(Arc::new(LocalSseDekProvider::new_with_key([0x71; 32]))),
             authorizer: RecordingKmsKeyAuthorizer::new(allowed),
         })
     }
@@ -62,7 +62,11 @@ impl SseHost for BoundHost {
         self.unavailable
     }
     fn local_sse_dek_provider(&self) -> Result<Arc<dyn SseDekProvider>, SseError> {
-        Ok(self.local.clone())
+        self.local.clone().ok_or_else(|| SseError {
+            code: S3ErrorCode::InvalidRequest,
+            message: "test local master key is unset".to_owned(),
+            source: None,
+        })
     }
     async fn bucket_encryption(&self, _: &str) -> Result<Option<BucketEncryption>, SseError> {
         Ok(None)
@@ -108,6 +112,68 @@ async fn manager() -> Arc<KmsServiceManager> {
         .await
         .expect("configure actual KMS service");
     manager
+}
+
+#[tokio::test]
+async fn sse_s3_uses_local_wrapping_when_the_running_kms_has_no_default() {
+    let _guard = crate::tests::lock_sse_test_state().await;
+    let manager = Arc::new(KmsServiceManager::new());
+    let config = KmsConfig::static_kms("default".to_owned(), base64_simd::STANDARD.encode_to_string([0x31; 32]));
+    let mut no_default = config.clone();
+    no_default.default_key_id = None;
+    manager
+        .reconfigure(no_default)
+        .await
+        .expect("start KMS without a default key");
+    let host = BoundHost::capture(Some(manager.clone()), true).await;
+    let principal = host.principal(OperationContext::new("sse-s3-writer".to_owned()));
+
+    let local = sse_encryption(host.as_ref(), write(&principal, "AES256"))
+        .await
+        .expect("AES256 can use the local master key")
+        .expect("AES256 material");
+    let local_envelope = local.encrypted_data_key.as_deref().expect("wrapped local DEK");
+    assert!(crate::kms::local::is_local_sse_dek(local_envelope));
+
+    let legacy_host = Arc::new(BoundHost {
+        local: None,
+        manager: host.manager.clone(),
+        service: host.service.clone(),
+        unavailable: false,
+        authorizer: host.authorizer.clone(),
+    });
+    let legacy_principal = legacy_host.principal(OperationContext::new("sse-s3-writer".to_owned()));
+    let legacy = sse_encryption(legacy_host.as_ref(), write(&legacy_principal, "AES256"))
+        .await
+        .expect("previously provisioned implicit default keeps working")
+        .expect("AES256 material");
+    assert!(rustfs_kms::is_data_key_envelope(
+        legacy.encrypted_data_key.as_deref().expect("wrapped legacy DEK")
+    ));
+
+    manager.reconfigure(config).await.expect("configure the KMS default");
+    let host = BoundHost::capture(Some(manager), true).await;
+    let principal = host.principal(OperationContext::new("sse-s3-writer".to_owned()));
+    let kms = sse_encryption(host.as_ref(), write(&principal, "AES256"))
+        .await
+        .expect("AES256 can use the configured KMS default")
+        .expect("AES256 material");
+    assert!(rustfs_kms::is_data_key_envelope(
+        kms.encrypted_data_key.as_deref().expect("wrapped KMS DEK")
+    ));
+
+    let metadata = encryption_material_to_metadata(&local).expect("persist local metadata");
+    let restored = sse_decryption(host.as_ref(), read(&principal, &metadata))
+        .await
+        .expect("local AES256 remains readable after configuring the KMS default")
+        .expect("AES256 decryption material");
+    assert_eq!(restored.key_bytes, local.key_bytes);
+    let metadata = encryption_material_to_metadata(&legacy).expect("persist legacy metadata");
+    let restored = sse_decryption(host.as_ref(), read(&principal, &metadata))
+        .await
+        .expect("KMS-wrapped history remains readable")
+        .expect("AES256 decryption material");
+    assert_eq!(restored.key_bytes, legacy.key_bytes);
 }
 
 #[tokio::test]
@@ -234,7 +300,7 @@ async fn bound_operations_ignore_global_provider_injection_for_kms_and_local_key
         .expect("material");
     assert_eq!(restored.key_bytes, material.key_bytes);
     let local_other = Arc::new(BoundHost {
-        local: Arc::new(LocalSseDekProvider::new_with_key([0x72; 32])),
+        local: Some(Arc::new(LocalSseDekProvider::new_with_key([0x72; 32]))),
         manager: None,
         service: None,
         unavailable: false,

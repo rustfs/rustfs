@@ -12,11 +12,64 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Deterministic corpus smoke runner exercising all 6 production differential /
-//! property fuzz target entrypoints on stable `cargo test` without requiring
-//! nightly `cargo-fuzz` / `-Zsanitizer=fuzzer`.
+//! Deterministic corpus smoke for differential and property-based fuzz targets.
+
+use std::fs;
+use std::path::Path;
 
 use serde_json::json;
+
+fn replay_checked_in_corpus(target: &str, exercise: fn(&[u8])) {
+    let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("corpus").join(target);
+    let mut seeds: Vec<_> = fs::read_dir(corpus)
+        .expect("open checked-in fuzz corpus")
+        .map(|entry| entry.expect("read corpus entry").path())
+        .filter(|path| path.is_file())
+        .collect();
+    seeds.sort_unstable();
+    assert!(!seeds.is_empty(), "no seeds for {target}");
+
+    for seed in seeds {
+        let input = fs::read(&seed).expect("read checked-in seed");
+        assert!(!input.is_empty(), "empty seed: {}", seed.display());
+        exercise(&input);
+    }
+}
+
+#[test]
+fn smoke_fuzz_compression_stream() {
+    replay_checked_in_corpus("fuzz_compression_stream", rustfs_fuzz::fuzz_compression_stream);
+}
+
+#[test]
+fn smoke_fuzz_bucket_config_clear() {
+    replay_checked_in_corpus("local_metadata", rustfs_fuzz::fuzz_bucket_config_clear);
+}
+
+#[test]
+fn smoke_fuzz_erasure_range_decode() {
+    replay_checked_in_corpus("fuzz_erasure_range_decode", rustfs_fuzz::fuzz_erasure_range_decode);
+}
+
+#[test]
+fn smoke_fuzz_filemeta_version_history() {
+    replay_checked_in_corpus("fuzz_filemeta_version_history", rustfs_fuzz::fuzz_filemeta_version_history);
+}
+
+#[test]
+fn smoke_fuzz_lifecycle_version_selection() {
+    replay_checked_in_corpus("fuzz_lifecycle_version_selection", rustfs_fuzz::fuzz_lifecycle_version_selection);
+}
+
+#[test]
+fn smoke_fuzz_multipart_checksum() {
+    replay_checked_in_corpus("fuzz_multipart_checksum", rustfs_fuzz::fuzz_multipart_checksum);
+}
+
+#[test]
+fn smoke_fuzz_multipart_read_ranges() {
+    replay_checked_in_corpus("fuzz_multipart_read_ranges", rustfs_fuzz::fuzz_multipart_read_ranges);
+}
 
 /// Simple SplitMix64 deterministic PRNG for reproducible synthetic fuzz buffers.
 struct SplitMix64(u64);
@@ -105,6 +158,7 @@ fn smoke_fuzz_iam_policy_eval() {
 #[test]
 fn smoke_fuzz_kms_envelope() {
     let mut corpus = synthetic_corpus(0x4B4D_5300_0004, 48);
+    corpus.push(vec![0; 128]); // Structured local SSE-S3 wrapping case.
     // Bound v1 envelope
     corpus.push(
         serde_json::to_vec(&json!({

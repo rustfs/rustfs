@@ -37,6 +37,7 @@ pub type S3HttpCompletionObserverEnabled = fn() -> bool;
 
 const METRIC: &str = "rustfs_s3_http_requests_total";
 const LOCK_FAILURE_METRIC: &str = "rustfs_s3_lock_failures_total";
+const S3_503_RESPONSES_METRIC: &str = "rustfs_s3_503_responses_total";
 const ENTRY_TO_DISPATCH_METRIC: &str = "rustfs_s3_http_entry_to_dispatch_duration_seconds";
 const METHODS: [&str; 10] = [
     "GET", "PUT", "POST", "DELETE", "HEAD", "OPTIONS", "PATCH", "CONNECT", "TRACE", "OTHER",
@@ -131,6 +132,7 @@ tokio::task_local! {
 struct RequestScopeState {
     operation: usize,
     entry_started: Option<Instant>,
+    subcause_503: Option<&'static str>,
 }
 
 impl RequestScopeState {
@@ -139,6 +141,7 @@ impl RequestScopeState {
         Self {
             operation,
             entry_started: None,
+            subcause_503: None,
         }
     }
 }
@@ -240,6 +243,31 @@ pub fn record_s3_http_lock_failure(resource_class: &'static str, mode: &'static 
     });
 }
 
+/// Capture a bounded 503 subcause while its typed error is still available.
+pub fn observe_s3_http_503_subcause(classify: impl FnOnce() -> &'static str) {
+    let _ = CURRENT_OPERATION.try_with(|current| {
+        let subcause = classify();
+        let mut state = current.get();
+        state.subcause_503 = Some(subcause);
+        current.set(state);
+    });
+}
+
+/// Record a 503-equivalent error embedded inside an HTTP 200 multi-object
+/// response (such as `DeleteObjects` `<Error>` entries) under the current
+/// external S3 request operation.
+pub fn record_s3_http_embedded_503(code: &'static str, subcause: &'static str) {
+    if let Some(op) = current_s3_http_operation_name() {
+        counter!(
+            S3_503_RESPONSES_METRIC,
+            "op" => op,
+            "code" => code,
+            "subcause" => subcause
+        )
+        .increment(1);
+    }
+}
+
 /// An external request is counted exactly once: at response headers, at a
 /// service error, or when its future is dropped before producing a response.
 /// Body-stream failures after headers use the existing streaming metrics.
@@ -249,6 +277,7 @@ pub struct S3HttpRequestGuard {
     completion: Option<(S3HttpCompletionObserver, Instant)>,
     finished: bool,
     entry_started: Option<Instant>,
+    subcause_503: Option<&'static str>,
 }
 
 impl S3HttpRequestGuard {
@@ -271,6 +300,7 @@ impl S3HttpRequestGuard {
                 .and_then(|(enabled, observer)| enabled().then(|| (*observer, Instant::now()))),
             finished: false,
             entry_started: crate::metrics_enabled().then(Instant::now),
+            subcause_503: None,
         }
     }
 
@@ -292,11 +322,13 @@ impl S3HttpRequestGuard {
                 let state = CURRENT_OPERATION.with(Cell::get);
                 self.0.operation = state.operation;
                 self.0.entry_started = state.entry_started;
+                self.0.subcause_503 = state.subcause_503;
             }
         }
         let state = RequestScopeState {
             operation: self.operation,
             entry_started: self.entry_started,
+            subcause_503: self.subcause_503,
         };
         CURRENT_OPERATION.sync_scope(Cell::new(state), || {
             let _copy_back = CopyBack(self);
@@ -310,6 +342,22 @@ impl S3HttpRequestGuard {
             _ => 5,
         };
         self.finish(outcome);
+    }
+
+    /// The subcause observed before the gateway rendered the error.
+    pub fn subcause_503(&self) -> Option<&'static str> {
+        self.subcause_503
+    }
+
+    /// Record a final external S3 response with HTTP status 503.
+    pub fn record_503_response(&self, code: &'static str, subcause: &'static str) {
+        metrics::counter!(
+            S3_503_RESPONSES_METRIC,
+            "op" => operation_label(self.operation),
+            "code" => code,
+            "subcause" => subcause
+        )
+        .increment(1);
     }
 
     pub fn service_error(&mut self) {

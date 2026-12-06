@@ -64,7 +64,7 @@ path = "tests/embedded_gateway_stack_test/main.rs"
 [features]
 internode-transport = ["rustfs-ecstore/internode-transport", "rustfs-rio/internode-transport"]
 default = ["ftps", "webdav", "gcs"]
-fips = ["rustls/fips", "tokio-rustls/fips", "rustfs-tls-runtime/fips", "rustfs-ecstore/fips", "rustfs-protocols/fips", "rustfs-s3-client/fips", "rustfs-targets/fips", "rustfs-utils/fips"]
+fips = ["rustls/fips", "tokio-rustls/fips", "rustfs-tls-runtime/fips", "rustfs-ecstore/fips", "rustfs-protocols/fips", "rustfs-s3-client/fips", "rustfs-targets/fips", "rustfs-utils/fips", "rustfs-gateway/fips"]
 gcs = ["rustfs-ecstore/gcs", "dep:google-cloud-auth"]
 metrics-gpu = ["rustfs-obs/gpu"]
 ftps = ["rustfs-protocols/ftps"]
@@ -248,7 +248,6 @@ workspace = true
 
 [dependencies]
 lance = { workspace = true }
-lance-arrow = { workspace = true }
 lance-core = { workspace = true }
 lance-file = { workspace = true }
 lance-index = { workspace = true }
@@ -272,7 +271,7 @@ rustfs-filemeta.workspace = true
 rustfs-iam = { workspace = true }
 rustfs-keystone = { workspace = true }
 rustfs-license = { workspace = true }
-rustfs-kms = { workspace = true }
+rustfs-kms = { workspace = true, default-features = true }
 rustfs-lock.workspace = true
 rustfs-log-analyzer = { workspace = true }
 rustfs-madmin = { workspace = true }
@@ -296,14 +295,14 @@ rustfs-s3-ops = { workspace = true }
 rustfs-sse = { workspace = true }
 rustfs-security-governance = { workspace = true }
 rustfs-data-usage = { workspace = true }
-rustfs-s3select-api = { workspace = true }
+rustfs-s3select-api = { workspace = true, default-features = true }
 rustfs-s3select-query = { workspace = true }
 rustfs-extension-schema = { workspace = true }
 rustfs-targets = { workspace = true }
 rustfs-storage-api = { workspace = true }
 rustfs-tls-runtime = { workspace = true }
 rustfs-trusted-proxies = { workspace = true }
-rustfs-utils = { workspace = true, features = ["full"] }
+rustfs-utils = { workspace = true, features = ["compress", "crypto", "egress", "hash", "http", "io", "net", "obj", "os", "path", "string"] }
 rustfs-zip = { workspace = true }
 rustfs-io-core = { workspace = true }
 rustfs-io-metrics = { workspace = true }
@@ -396,8 +395,8 @@ percent-encoding = { workspace = true }
 pin-project-lite.workspace = true
 parking_lot = { workspace = true }
 rust-embed = { workspace = true, features = ["interpolate-folder-path"] }
-shadow-rs = { workspace = true, default-features = false, features = ["build", "metadata"] }
-sysinfo = { workspace = true, features = ["multithread"] }
+shadow-rs = { workspace = true, default-features = false }
+sysinfo = { workspace = true, features = ["system", "disk", "network", "multithread"] }
 thiserror = { workspace = true }
 tracing.workspace = true
 url = { workspace = true }
@@ -422,7 +421,7 @@ rustfs-mimalloc = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 libsystemd.workspace = true
 rustfs-mimalloc = { workspace = true, features = ["no_thp"] }
-rustfs-mimalloc-sys = "0.7.5"
+rustfs-mimalloc-sys = "0.8.0"
 
 [target.'cfg(any(all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64")), all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64"))))'.dependencies]
 pyroscope = { workspace = true, optional = true, features = ["backend-pprof-rs"] }

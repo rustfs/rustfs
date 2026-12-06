@@ -33,6 +33,7 @@ mod error;
 mod bucket_access;
 #[cfg(test)]
 pub(crate) use bucket_access::prepare_notification_configuration;
+pub(crate) mod bucket_config_delete;
 mod bucket_configs;
 mod bucket_core;
 mod bucket_replication_lifecycle;
@@ -135,6 +136,18 @@ fn resp<O: Served>(answered: Answered<O::Output>) -> Resp<O> {
     .with_extra_headers(headers)
 }
 
+// RUSTFS_COMPAT_TODO(http-opaque-response-headers): Preserve UTF-8 response values. Remove after the gateway codec emits opaque bytes.
+fn preserve_opaque_header(headers: &mut http::HeaderMap, name: impl http::header::IntoHeaderName, field: Option<&str>) {
+    // Keep the typed field so the encoder does not write a default Content-Type.
+    // Its ASCII constructor skips the opaque value, leaving the extra header to supply it.
+    if let Some(value) = field
+        && !value.is_ascii()
+        && let Ok(value) = http::HeaderValue::from_bytes(value.as_bytes())
+    {
+        headers.insert(name, value);
+    }
+}
+
 impl<O: Served> Handler<O> for GatewayBackend {
     async fn call(&self, request: Req<O>) -> HandlerResult<O> {
         self.serve(request).await
@@ -161,8 +174,7 @@ fn register_one<O: Served>(builder: ServiceBuilder, backend: &Arc<GatewayBackend
 /// A table of served operations, one slice per family.
 pub(crate) type OperationTable = &'static [&'static [OpRow]];
 
-/// Every operation the gateway stack serves, in the order of the migration batches. A batch
-/// appends to its own family's `ROWS`; this list does not change.
+/// The standard S3 operations the gateway stack serves, grouped by family.
 pub(crate) static OPERATIONS: OperationTable = &[
     bucket_core::ROWS,
     bucket_configs::ROWS,
@@ -268,6 +280,17 @@ mod tests {
         let registered: BTreeSet<&str> = register(OPERATIONS, ServiceBuilder::new(), &backend).registered().collect();
 
         assert_eq!(registered, rows(OPERATIONS).map(|row| row.name).collect());
+    }
+
+    #[test]
+    fn expiration_projection_preserves_utf8_without_accepting_controls() {
+        let mut headers = http::HeaderMap::new();
+        preserve_opaque_header(&mut headers, rustfs_utils::http::AMZ_EXPIRATION, Some("rule-id=\"保留策略\""));
+        assert_eq!(headers[rustfs_utils::http::AMZ_EXPIRATION].as_bytes(), "rule-id=\"保留策略\"".as_bytes());
+
+        headers.clear();
+        preserve_opaque_header(&mut headers, rustfs_utils::http::AMZ_EXPIRATION, Some("rule-id=\"保留\n策略\""));
+        assert!(headers.is_empty());
     }
 
     /// An invalid header value does not alter the response status or other headers.

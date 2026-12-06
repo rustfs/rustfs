@@ -22,6 +22,14 @@ use rustfs_gateway_types::{BucketName, ObjectKey, RecordedUpload, UploadIdClaim,
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result};
 use std::sync::OnceLock;
 
+const INTERNAL_ALLOW_QUORUM_ABORT_KEY: &str = "x-rustfs-internal-allow-quorum-abort";
+
+fn mark_allow_quorum_abort(opts: &mut ObjectOptions) {
+    opts.eval_metadata
+        .get_or_insert_default()
+        .insert(INTERNAL_ALLOW_QUORUM_ABORT_KEY.to_owned(), "1".to_owned());
+}
+
 pub(crate) enum AbortMultipartUploadTarget {
     Legacy {
         bucket: String,
@@ -67,8 +75,8 @@ impl DefaultMultipartUsecase {
         context: &crate::app::object::ManagedObjectContext,
         lifecycle_guard: &crate::app::storage_api::managed::BucketIncarnationFenceGuard,
     ) -> S3Result<()> {
-        rustfs_io_metrics::record_s3_op(S3Operation::AbortMultipartUpload);
         let mut opts = ObjectOptions::default();
+        mark_allow_quorum_abort(&mut opts);
         if context.access().bucket().storage_bucket_id().as_str() != bucket.as_str() || lifecycle_guard.is_lock_lost() {
             return Err(ApiError::from(StorageError::PreconditionFailed).into());
         }
@@ -100,6 +108,7 @@ impl DefaultMultipartUsecase {
                 let target = target?;
                 let (bucket, key) = target.resource();
                 let mut opts = ObjectOptions::default();
+                mark_allow_quorum_abort(&mut opts);
                 apply_bucket_generation_guard(&envelope, bucket, &mut opts)?;
                 if matches!(&target, AbortMultipartUploadTarget::Gateway { .. }) && opts.expected_bucket_incarnation_id.is_none()
                 {
@@ -177,6 +186,7 @@ async fn abort_gateway(
         upload_id: upload_id.clone(),
         observed: OnceLock::new(),
     });
+    mark_allow_quorum_abort(&mut opts);
     opts.multipart_abort_authorization = Some(authorization.clone());
     // The outer exchange checks the claim's shape. Only the inner exchange, on the
     // selected metadata while holding the upload lock, authorizes deletion.

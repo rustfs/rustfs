@@ -188,7 +188,10 @@ pub fn scanner_runtime_initialized() -> bool {
 
 pub fn set_foreground_read_activity(active: usize) {
     let active = u64::try_from(active).unwrap_or(u64::MAX);
-    SCANNER_FOREGROUND_READ_ACTIVITY.store(active, Ordering::Relaxed);
+    let previous = SCANNER_FOREGROUND_READ_ACTIVITY.swap(active, Ordering::Relaxed);
+    if active > 0 || previous > 0 {
+        crate::workload_admission::record_foreground_activity_observed();
+    }
 }
 
 pub fn current_foreground_read_activity() -> u64 {
@@ -203,6 +206,7 @@ pub struct ForegroundReadGuard;
 impl ForegroundReadGuard {
     pub fn new() -> Self {
         SCANNER_FOREGROUND_STREAM_READS.fetch_add(1, Ordering::Relaxed);
+        crate::workload_admission::record_foreground_activity_observed();
         Self
     }
 }
@@ -215,8 +219,12 @@ impl Default for ForegroundReadGuard {
 
 impl Drop for ForegroundReadGuard {
     fn drop(&mut self) {
-        let _ =
-            SCANNER_FOREGROUND_STREAM_READS.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| current.checked_sub(1));
+        if SCANNER_FOREGROUND_STREAM_READS
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| current.checked_sub(1))
+            .is_ok()
+        {
+            crate::workload_admission::record_foreground_activity_observed();
+        }
     }
 }
 
@@ -224,6 +232,7 @@ impl Drop for ForegroundReadGuard {
 pub(crate) fn reset_foreground_read_activity_for_test() {
     SCANNER_FOREGROUND_READ_ACTIVITY.store(0, Ordering::Relaxed);
     SCANNER_FOREGROUND_STREAM_READS.store(0, Ordering::Relaxed);
+    crate::workload_admission::reset_recent_foreground_activity_for_test();
 }
 
 pub(crate) struct ScannerActivityGuard;
@@ -1076,8 +1085,13 @@ pub struct ScannerDataUsagePublicationAdmission {
 impl ScannerDataUsagePublicationAdmission {
     #[cfg(test)]
     pub(crate) fn unfenced() -> Self {
+        Self::unfenced_at_epoch(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unfenced_at_epoch(epoch: u64) -> Self {
         Self {
-            epoch: 0,
+            epoch,
             _read_guard: None,
         }
     }

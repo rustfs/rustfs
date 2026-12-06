@@ -706,10 +706,11 @@ pub(crate) fn bind_usage_watch_to_checkpoint(
     proof: Option<&ScannerUsageWatchProof>,
     requested_plan: DataUsageScanPlanDigest,
 ) {
-    if cache
-        .info
-        .scan_progress
-        .is_none_or(|progress| progress.started_plan == requested_plan)
+    if !cache.has_scan_position()
+        && cache
+            .info
+            .scan_progress
+            .is_none_or(|progress| progress.started_plan == requested_plan)
     {
         cache.info.scan_usage_watch = proof.cloned();
     }

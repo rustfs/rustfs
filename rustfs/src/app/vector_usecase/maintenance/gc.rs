@@ -5,9 +5,8 @@
 
 use super::*;
 use crate::app::object::{
-    DefaultObjectUsecase, ManagedDeleteOutcome, ManagedMaintenanceAdmission, ManagedMaintenanceAuthorizer,
-    ManagedMaintenancePreparationPurpose, ManagedObjectError, ManagedRetiredObject, ManagedRetirementDeletePermit,
-    ManagedRetirementDeletePermitParts,
+    DefaultObjectUsecase, ManagedDeleteOutcome, ManagedMaintenancePreparationPurpose, ManagedObjectError, ManagedRetiredObject,
+    ManagedRetirementDeletePermit, ManagedRetirementDeletePermitParts,
 };
 use crate::app::storage_api::managed::HealOpts;
 use crate::app::storage_api::object_usecase::{ECStore, StorageObjectOptions};
@@ -145,22 +144,17 @@ fn access_for(resource: &CatalogResourceIdentity, key: &str) -> Result<ManagedOb
     .map_err(maintenance_execution_error)
 }
 
-/// The admission owns the actual principal; it contains no Catalog or lifecycle guard.
-struct NativeAdmission {
-    _admission: ManagedMaintenanceAdmission,
-    helper: OperationHelper,
-}
+/// Native journal recovery and metadata inspection carry only the resource operation's audit.
+struct NativeRecoveryAudit(OperationHelper);
 
-impl NativeAdmission {
+impl NativeRecoveryAudit {
     fn complete(self, success: bool) {
         let result: rustfs_s3_types::S3Result<()> = if success {
             Ok(())
         } else {
             Err(rustfs_s3_types::s3_error!(InternalError, "retirement operation remains unresolved"))
         };
-        let _ = self
-            .helper
-            .complete_owned(&result, http::StatusCode::OK, &http::HeaderMap::new());
+        let _ = self.0.complete_owned(&result, http::StatusCode::OK, &http::HeaderMap::new());
     }
 }
 
@@ -256,7 +250,7 @@ impl MaintenanceExecutor {
             let admitted = self
                 .authorize_inspection_target(&resource, request, job_id, expected_revision)
                 .await?;
-            let observed = observe_recovered_target(self.app.object_store(), request).await;
+            let observed = observe_recovered_target(self.app.object_store(), bucket, request.target().object_key()).await;
             admitted.complete(observed.is_ok());
             evidence.push(VectorRetirementReadmissionEvidence::try_from_native_recovery(
                 request.clone(),
@@ -289,7 +283,7 @@ impl MaintenanceExecutor {
         request: &VectorRetirementRecoveryRequest,
         job_id: Uuid,
         expected_revision: Uuid,
-    ) -> Result<NativeAdmission, VectorMaintenanceExecutionError> {
+    ) -> Result<NativeRecoveryAudit, VectorMaintenanceExecutionError> {
         let access = access_for(request.resource(), request.target().object_key())?;
         access
             .check(request.target().object_key(), ManagedObjectOperation::Delete)
@@ -310,47 +304,23 @@ impl MaintenanceExecutor {
                 ("maintenanceRecoveryJobRevision".to_owned(), expected_revision.to_string().into()),
             ]));
         let authorized = async {
+            if &resource.identity()? != request.resource() {
+                return Err(conflict("retirement inspection target resource changed"));
+            }
             self.source
                 .authorize_actions(&self.source.identity, resource, &[S3VectorsAction::DeleteVectorsAction])
                 .await?;
-            let (identity, credential) = resolve_identity(&self.app, self.identity.account())
+            let (identity, _) = resolve_identity(&self.app, self.identity.account())
                 .await
                 .map_err(maintenance_execution_error)?;
             if identity != self.identity {
                 return Err(conflict("maintenance identity changed during recovery authorization"));
             }
-            let mut operation = rustfs_kms::types::OperationContext::new(credential.access_key.clone());
-            operation.operation_id = audit.operation_id();
-            operation.user_agent = Some("RustFS Vector maintenance".into());
-            operation.additional_context.insert(
-                "preparation_id".into(),
-                audit
-                    .preparation_id()
-                    .ok_or_else(|| conflict("recovery preparation identity missing"))?
-                    .to_string(),
-            );
-            operation
-                .additional_context
-                .insert("worker_boot_id".into(), self.worker_boot_id.to_string());
-            let runtime = Arc::new(ManagedSseRuntime::new(self.app.kms_runtime().service_manager()));
-            let principal = SseKmsPrincipal::for_managed_maintenance(
-                &credential,
-                identity_conditions(&self.app, &credential).map_err(maintenance_execution_error)?,
-                &audit.operation_id().to_string(),
-                Arc::new(MaintenanceKmsAuthorizer {
-                    app: self.app.clone(),
-                    identity,
-                }),
-                Arc::new(runtime.begin_operation(operation).await),
-            );
-            ManagedMaintenanceAdmission::new(principal, audit).map_err(maintenance_execution_error)
+            Ok(())
         }
         .await;
         match authorized {
-            Ok(admission) => Ok(NativeAdmission {
-                _admission: admission,
-                helper,
-            }),
+            Ok(()) => Ok(NativeRecoveryAudit(helper)),
             Err(error) => {
                 let result: rustfs_s3_types::S3Result<()> =
                     Err(rustfs_s3_types::s3_error!(AccessDenied, "retirement recovery authorization failed"));
@@ -366,7 +336,7 @@ impl MaintenanceExecutor {
         guard: Arc<VectorMaintenanceDispatchGuard>,
         work: &VectorMaintenanceWork,
         key: &str,
-    ) -> Result<NativeAdmission, VectorMaintenanceExecutionError> {
+    ) -> Result<NativeRecoveryAudit, VectorMaintenanceExecutionError> {
         let access = access_for(guard.lease().resource(), key)?;
         let snapshot = catalog.read_vector_maintenance_authorization_with_guard(&guard).await?;
         let encryption = managed_encryption(&snapshot.definition().effective_encryption);
@@ -376,13 +346,10 @@ impl MaintenanceExecutor {
             .with_audit_tags(audit.tags());
         let authorizer = MaintenanceObjectAuthorizer::new(self.app.clone(), catalog, guard, self.identity.clone());
         match authorizer
-            .authorize(&access, ManagedObjectOperation::Delete, key, &encryption, &audit)
+            .authorize_resource(&access, ManagedObjectOperation::Delete, key, &encryption, &audit)
             .await
         {
-            Ok(admission) => Ok(NativeAdmission {
-                _admission: admission,
-                helper,
-            }),
+            Ok(_) => Ok(NativeRecoveryAudit(helper)),
             Err(error) => {
                 let code = match &error {
                     ManagedObjectError::Api(error) => error.code.clone(),
@@ -656,8 +623,7 @@ impl MaintenanceExecutor {
                 guard.check_held()?;
                 (request, admitted, previous)
             };
-            // All authorizers and real application guards ended above. Admission retains only
-            // the actual principal and audit owner while ECStore obtains its own lifecycle.
+            // ECStore acquires its own lifecycle fence after the application guards are released.
             let io = control.acquire_io().await?;
             let bucket = request
                 .resource()
@@ -750,7 +716,7 @@ impl MaintenanceExecutor {
         guard.check_held()?;
         match result {
             Ok(info) if !info.delete_marker && info.version_id.is_none() => Ok(Some(TableCatalogObjectMetadata {
-                body_revision: info.data_dir.filter(|id| !id.is_nil()),
+                body_revision: info.logical_body_revision(),
                 etag: info.etag,
                 mod_time: info.mod_time,
                 size: u64::try_from(info.size).map_err(maintenance_execution_error)?,
@@ -881,7 +847,7 @@ async fn run_admitted_native_recovery(
     bucket: String,
     key: String,
     incarnation: Uuid,
-    admission: NativeAdmission,
+    admission: NativeRecoveryAudit,
     io: OwnedSemaphorePermit,
     operation: Option<(VectorMaintenanceRecoveryOperation, Arc<CompletionResources>)>,
 ) -> Result<(), VectorMaintenanceExecutionError> {
@@ -901,12 +867,9 @@ async fn run_admitted_native_recovery(
 
 async fn observe_recovered_target(
     store: Arc<ECStore>,
-    request: &VectorRetirementRecoveryRequest,
+    bucket: &crate::app::storage_api::managed::BucketHandle,
+    key: &str,
 ) -> Result<Option<TableCatalogObjectMetadata>, VectorMaintenanceExecutionError> {
-    let bucket = request
-        .resource()
-        .vector_bucket()
-        .ok_or_else(|| conflict("retirement requires a Vector bucket"))?;
     let owner = store
         .acquire_bucket_incarnation_fence(bucket.storage_bucket_id().as_str(), bucket.incarnation().as_uuid())
         .await
@@ -917,22 +880,20 @@ async fn observe_recovered_target(
     };
     owner.attach_to_object_options(&mut options);
     let observed = store
-        .get_object_info_for_delete(bucket.storage_bucket_id().as_str(), request.target().object_key(), &options)
+        .get_object_info_for_delete(bucket.storage_bucket_id().as_str(), key, &options)
         .await;
     if owner.is_lock_lost() {
         return Err(conflict("recovery metadata protection was lost"));
     }
     match observed {
         Ok(info) if !info.delete_marker && info.version_id.is_none() => Ok(Some(TableCatalogObjectMetadata {
-            body_revision: info.data_dir.filter(|id| !id.is_nil()),
+            body_revision: info.logical_body_revision(),
             etag: info.etag,
             mod_time: info.mod_time,
             size: u64::try_from(info.size).map_err(maintenance_execution_error)?,
         })),
         Ok(_) => Err(conflict("recovery found an unexpected object version")),
-        Err(StorageError::ObjectNotFound(name, key))
-            if name == bucket.storage_bucket_id().as_str() && key == *request.target().object_key() =>
-        {
+        Err(StorageError::ObjectNotFound(name, object)) if name == bucket.storage_bucket_id().as_str() && object == key => {
             Ok(None)
         }
         Err(error) => Err(maintenance_execution_error(error)),
@@ -1474,6 +1435,85 @@ mod tests {
             MaintenanceGcState::default().completed.lock().is_empty(),
             "a new process has no original owner evidence"
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn native_recovery_reads_encrypted_object_metadata_without_kms_access() {
+        use crate::app::storage_api::object_usecase::contract::object::ObjectOperations as _;
+        use crate::app::storage_api::test::sse::{kms_sse_dek_provider_for_test, set_sse_dek_provider_for_test};
+
+        let key_id = "retired-index-key";
+        let encryption = ManagedEncryption::AwsKms { key_id: key_id.into() };
+        let (request, access, store, _reset) = managed_request_fixture_with_encryption(encryption.clone()).await;
+        let manager = Arc::new(rustfs_kms::KmsServiceManager::new());
+        manager
+            .reconfigure(rustfs_kms::KmsConfig::static_kms(
+                key_id.into(),
+                base64_simd::STANDARD.encode_to_string([37u8; 32]),
+            ))
+            .await
+            .unwrap();
+        set_sse_dek_provider_for_test(kms_sse_dek_provider_for_test(manager.clone()).await.unwrap());
+        let context =
+            || ManagedObjectContext::from_authorized_request(access.clone(), request.clone(), encryption.clone()).unwrap();
+        let key = format!("{}data/retired.bin", access.allowed_prefix());
+        let payload = bytes::Bytes::from_static(b"retired encrypted vector data");
+        let usecase = DefaultObjectUsecase::from_global();
+        let info = usecase
+            .managed_create_object(
+                &context(),
+                &key,
+                u64::try_from(payload.len()).unwrap(),
+                futures::stream::iter([Ok(payload.clone())]),
+            )
+            .await
+            .unwrap();
+        assert!(info.is_encrypted());
+        let revision = info.logical_body_revision().unwrap();
+        let (_, plaintext) = usecase
+            .managed_get_object(&context(), &key, Some(revision), None, payload.len())
+            .await
+            .unwrap();
+        assert_eq!(plaintext, payload);
+        let bucket = access.bucket();
+        let stored = store
+            .get_object_info(bucket.storage_bucket_id().as_str(), &key, &StorageObjectOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(stored.logical_body_revision(), Some(revision));
+        let plaintext_size = i64::try_from(payload.len()).unwrap();
+        assert_eq!(stored.get_actual_size().unwrap(), plaintext_size);
+        assert!(stored.size > plaintext_size);
+
+        manager.stop().await.unwrap();
+        assert!(manager.get_encryption_service().await.is_none());
+        let error = usecase
+            .managed_get_object(&context(), &key, Some(revision), None, payload.len())
+            .await
+            .unwrap_err();
+        let ManagedObjectError::Api(error) = error else {
+            panic!("expected an unavailable object read, got {error}")
+        };
+        assert_eq!(error.code, rustfs_s3_types::S3ErrorCode::ServiceUnavailable);
+        recover_exact_journal(store.clone(), bucket.storage_bucket_id().as_str(), &key, bucket.incarnation().as_uuid())
+            .await
+            .unwrap();
+        let observed = observe_recovered_target(store, bucket, &key)
+            .await
+            .unwrap()
+            .expect("current encrypted object");
+        assert_eq!(observed.body_revision, Some(revision));
+        assert_eq!(observed.etag, stored.etag);
+        assert_eq!(observed.mod_time, stored.mod_time);
+        assert_eq!(observed.size, u64::try_from(stored.size).unwrap());
+
+        manager.start().await.unwrap();
+        let (_, restored) = usecase
+            .managed_get_object(&context(), &key, Some(revision), None, payload.len())
+            .await
+            .unwrap();
+        assert_eq!(restored, payload);
     }
 
     #[tokio::test]

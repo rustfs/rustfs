@@ -196,6 +196,74 @@ pub(super) async fn initialize_usage_baseline_bootstrap(
     .await
 }
 
+async fn cleanup_stale_pre_fence_observed_usage_snapshot(
+    storeapi: Arc<impl ScannerObjectIO + ScannerConfigObjectDelete>,
+    claimed_epoch: u64,
+    read_epoch: u64,
+    owns_fence: &impl Fn() -> bool,
+) {
+    let Ok((Some(observed_data), revision)) =
+        read_config_with_revision(storeapi.clone(), DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str()).await
+    else {
+        return;
+    };
+    let Ok(observed) = serde_json::from_slice::<DataUsageInfo>(&observed_data) else {
+        return;
+    };
+    if observed.scanner_epoch.is_some_and(|epoch| epoch >= claimed_epoch) {
+        return;
+    }
+    let Some(_publication_admission) = scanner_publication_admission_for_epoch(storeapi.clone(), read_epoch).await else {
+        return;
+    };
+    if !owns_fence() {
+        return;
+    }
+    if let Err(err) = delete_config_with_publication_admission_for_epoch(
+        storeapi,
+        RUSTFS_META_BUCKET,
+        DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str(),
+        ScannerObjectOptions {
+            // Exact metadata object: prefix-delete mode bypasses HTTP preconditions in ECStore.
+            delete_prefix: false,
+            http_preconditions: Some(revision.preconditions()),
+            ..Default::default()
+        },
+        read_epoch,
+    )
+    .await
+        && !matches!(
+            err,
+            EcstoreError::FileNotFound
+                | EcstoreError::ConfigNotFound
+                | EcstoreError::ObjectNotFound(_, _)
+                | EcstoreError::PreconditionFailed
+        )
+    {
+        debug!(
+            target: "rustfs::scanner",
+            event = EVENT_SCANNER_PERSIST_STATE,
+            component = LOG_COMPONENT_SCANNER,
+            subsystem = LOG_SUBSYSTEM_RUNTIME,
+            path = %DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str(),
+            claimed_epoch,
+            state = "pre_fence_observed_cleanup_skipped",
+            error = %err,
+            "Scanner skipped removing pre-fence observational usage snapshot during epoch fencing"
+        );
+    }
+}
+
+async fn finalize_fenced_scanner_usage_epoch(
+    storeapi: Arc<impl ScannerObjectIO + ScannerConfigObjectDelete>,
+    claimed_epoch: u64,
+    read_epoch: u64,
+    owns_fence: &impl Fn() -> bool,
+) {
+    cleanup_stale_pre_fence_observed_usage_snapshot(storeapi, claimed_epoch, read_epoch, owns_fence).await;
+    invalidate_data_usage_snapshot_cache().await;
+}
+
 pub(super) async fn fence_scanner_usage_epoch_with_expected_epoch(
     ctx: &CancellationToken,
     storeapi: Arc<impl ScannerObjectIO + ScannerConfigObjectDelete>,
@@ -244,7 +312,10 @@ pub(super) async fn fence_scanner_usage_epoch_with_expected_epoch(
                     "scanner usage epoch fence lost to newer leader: claimed={claimed_epoch}, persisted={epoch}"
                 )));
             }
-            Some(epoch) if epoch == claimed_epoch => return Ok(()),
+            Some(epoch) if epoch == claimed_epoch => {
+                finalize_fenced_scanner_usage_epoch(storeapi, claimed_epoch, read_epoch, &owns_fence).await;
+                return Ok(());
+            }
             Some(_) | None => {}
         }
         // A validated pre-marker legacy baseline needs an explicit complete
@@ -278,6 +349,7 @@ pub(super) async fn fence_scanner_usage_epoch_with_expected_epoch(
             .and_then(|object_info| object_info.etag.as_deref())
             .is_some_and(|etag| !etag.is_empty())
         {
+            finalize_fenced_scanner_usage_epoch(storeapi, claimed_epoch, read_epoch, &owns_fence).await;
             return Ok(());
         }
 
@@ -288,7 +360,10 @@ pub(super) async fn fence_scanner_usage_epoch_with_expected_epoch(
             let persisted =
                 decode_usage_snapshot_for_epoch_fence(&persisted, DATA_USAGE_OBJ_NAME_PATH.as_str(), allow_bootstrap_pending)?;
             match persisted.scanner_epoch {
-                Some(epoch) if epoch == claimed_epoch => return Ok(()),
+                Some(epoch) if epoch == claimed_epoch => {
+                    finalize_fenced_scanner_usage_epoch(storeapi, claimed_epoch, read_epoch, &owns_fence).await;
+                    return Ok(());
+                }
                 Some(epoch) if epoch > claimed_epoch => {
                     return Err(ScannerError::Other(format!(
                         "scanner usage epoch fence lost to newer leader: claimed={claimed_epoch}, persisted={epoch}"

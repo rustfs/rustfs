@@ -38,10 +38,7 @@ use super::storage_api::multipart_usecase::contract::multipart::{
 use super::storage_api::multipart_usecase::contract::object::ObjectIO as _;
 use super::storage_api::multipart_usecase::contract::object::ObjectOperations as _;
 use super::storage_api::multipart_usecase::contract::range::HTTPRangeSpec;
-use super::storage_api::multipart_usecase::data_usage::{
-    quota_object_size, record_bucket_object_version_write_memory, record_bucket_object_write_memory,
-    record_bucket_object_write_unknown_previous_memory,
-};
+use super::storage_api::multipart_usecase::data_usage::quota_object_size;
 use super::storage_api::multipart_usecase::error::{StorageError, is_err_object_not_found, is_err_version_not_found};
 use super::storage_api::multipart_usecase::helper::{OperationHelper, run_owned_mutation};
 #[cfg(test)]
@@ -71,8 +68,9 @@ use super::storage_api::multipart_usecase::{
     StorageObjectOptions as ObjectOptions, StoragePutObjReader as PutObjReader, validate_new_object_key,
 };
 use crate::app::object::{
-    ConcurrencyManager, ForegroundWriteAdmission, get_concurrency_manager, put_object_body_read_timeout,
-    reject_non_wildcard_write_if_none_match, reject_oversize_single_upload, reject_veeam_sosapi_mutation,
+    ConcurrencyManager, CopyInLockReconcile, CopyPrelockAdmission, ForegroundWriteAdmission, ForegroundWriteRejectionReason,
+    get_concurrency_manager, put_object_body_read_timeout, reject_non_wildcard_write_if_none_match,
+    reject_oversize_single_upload, reject_veeam_sosapi_mutation,
 };
 use crate::app::object_data_cache::{
     ObjectDataCacheAdapter, invalidate_object_data_cache_after_complete_multipart_success,

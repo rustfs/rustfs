@@ -101,6 +101,7 @@ async fn process_manager_queue_once(manager: &HealManager) {
         displaced_terminals: &manager.displaced_terminals,
         task_aliases: &manager.task_aliases,
         retrying_heals: &manager.retrying_heals,
+        queued_pool_metadata: &manager.queued_pool_metadata,
         mrf_repair_notice_targets: &manager.mrf_repair_notice_targets,
         replacement_recovery_anchors: &manager.replacement_recovery_anchors,
         root_recovery: &manager.root_recovery,
@@ -1016,6 +1017,10 @@ async fn completed_retention_scheduler_preserves_progress_aliases_and_atomic_han
 
 #[async_trait::async_trait]
 impl HealStorageAPI for MockStorage {
+    async fn repair_unclean_pool_metadata(&self, _pool: usize, _set: usize, _disks: Vec<(String, Uuid)>) -> Result<()> {
+        Err(Error::Storage(crate::heal::StorageError::SlowDown))
+    }
+
     async fn bucket_incarnation_id(&self, bucket: &str) -> Result<Option<Uuid>> {
         Ok(if bucket.starts_with("legacy-held-") {
             root_recovery::test_bucket_incarnation(bucket)
@@ -1218,6 +1223,25 @@ impl HealStorageAPI for MockStorage {
         continuation_token: Option<&str>,
         _include_lifecycle_object_info: bool,
     ) -> Result<(Vec<crate::heal::storage::HealListItem>, Option<String>, bool)> {
+        if bucket.starts_with("admin-bucket-rescan") {
+            if continuation_token.is_some() {
+                let hook = COMPLETED_RETENTION_HOOKS.lock().await[bucket].clone();
+                hook.started.notify_one();
+                hook.execute.notified().await;
+                return Ok((Vec::new(), None, false));
+            }
+            return Ok((
+                vec![crate::heal::storage::HealListItem {
+                    name: "already-visited".to_string(),
+                    version_id: None,
+                    mod_time_unix_nanos: None,
+                    lifecycle_object_info: None,
+                    is_delete_marker: false,
+                }],
+                Some("next".to_string()),
+                true,
+            ));
+        }
         if bucket.starts_with("heal-start-retry-deadline-") {
             if continuation_token.is_some() {
                 let hook = COMPLETED_RETENTION_HOOKS.lock().await[bucket].clone();
@@ -1262,6 +1286,127 @@ impl HealStorageAPI for MockStorage {
             hook.replacement_resume_disk.clone(),
         ))
     }
+}
+
+#[tokio::test]
+async fn admin_bucket_heal_admitted_before_scan_reuses_the_first_pass() {
+    let bucket = "admin-bucket-rescan-pending";
+    let hook = Arc::new(CompletedRetentionHook::default());
+    COMPLETED_RETENTION_HOOKS
+        .lock()
+        .await
+        .insert(bucket.to_string(), hook.clone());
+    let mut request = HealRequest::bucket(bucket.to_string());
+    request.source = HealRequestSource::Admin;
+    request.bucket_incarnation_id = root_recovery::test_bucket_incarnation(bucket);
+    request.options.recursive = true;
+    let task = Arc::new(HealTask::from_request(request, Arc::new(MockStorage)));
+    assert!(task.request_bucket_rescan());
+    assert!(task.request_bucket_rescan());
+
+    let execute = tokio::spawn({
+        let task = task.clone();
+        async move { task.execute().await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), hook.started.notified())
+        .await
+        .expect("the first pass should reach the second page");
+    hook.execute.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), execute)
+        .await
+        .expect("a pre-scan merge should finish with the first pass")
+        .expect("executor should not panic")
+        .expect("heal should succeed");
+    assert_eq!(task.get_progress().await.objects_scanned, 1);
+    COMPLETED_RETENTION_HOOKS.lock().await.remove(bucket);
+}
+
+#[tokio::test]
+async fn overlapping_admin_bucket_heal_rescans_before_finishing() {
+    let bucket = "admin-bucket-rescan";
+    let manager = manager_with_policy(HealOverlapPolicy::Merge);
+    let hook = Arc::new(CompletedRetentionHook {
+        pause_before_publish: true,
+        ..Default::default()
+    });
+    let request = || {
+        let mut request = HealRequest::bucket(bucket.to_string());
+        request.source = HealRequestSource::Admin;
+        request.options.recursive = true;
+        request.options.scan_mode = rustfs_heal_contracts::heal_channel::HealScanMode::Deep;
+        request
+    };
+    let first_request = request();
+    let task_id = first_request.id.clone();
+    {
+        let mut hooks = COMPLETED_RETENTION_HOOKS.lock().await;
+        hooks.insert(bucket.to_string(), hook.clone());
+        hooks.insert(task_id.clone(), hook.clone());
+    }
+    let receipt = manager
+        .submit_heal_request_with_receipt(first_request)
+        .await
+        .expect("admit the original bucket heal");
+    assert_eq!(receipt.result, HealAdmissionResult::Accepted);
+    process_manager_queue_once(&manager).await;
+
+    let await_last_page = || async {
+        tokio::time::timeout(Duration::from_secs(5), hook.started.notified())
+            .await
+            .expect("bucket scan must reach the second page");
+    };
+    await_last_page().await;
+    let mut recreated_bucket = request();
+    recreated_bucket.bucket_incarnation_id = Some(Uuid::new_v4());
+    assert_eq!(
+        manager
+            .submit_heal_request_with_receipt(recreated_bucket)
+            .await
+            .expect("decide admission for a recreated bucket")
+            .result,
+        HealAdmissionResult::Dropped(HealAdmissionDropReason::AlreadyRunning)
+    );
+    for _ in 0..2 {
+        let follow_up = manager
+            .submit_heal_request_with_receipt(request())
+            .await
+            .expect("admit an identical new heal after the object was scanned");
+        assert_eq!(follow_up.result, HealAdmissionResult::Merged);
+        assert_eq!(follow_up.task_id, task_id);
+    }
+    hook.execute.notify_one();
+
+    await_last_page().await;
+    let report = manager.get_task_report(&task_id).await.expect("active token");
+    assert_eq!(report.status, HealTaskStatus::Running);
+    let progress = report.progress.expect("progress during the rescan");
+    assert_eq!(progress.objects_scanned, 2, "the receipt counts work across both passes");
+    assert_eq!(progress.progress_state, crate::heal::progress::HealProgressState::Indeterminate);
+    assert!(!progress.ledger_complete, "cumulative counters cannot complete an active rescan");
+    hook.execute.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), hook.before_publish.notified())
+        .await
+        .expect("the second scan must finish without scheduling a third pass");
+    assert_eq!(
+        manager
+            .submit_heal_request_with_receipt(request())
+            .await
+            .expect("decide admission while the original token becomes terminal")
+            .result,
+        HealAdmissionResult::Dropped(HealAdmissionDropReason::AlreadyRunning)
+    );
+    hook.publish.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), hook.handoff.notified())
+        .await
+        .expect("both duplicate requests must coalesce into one additional pass");
+    let report = manager.get_task_report(&task_id).await.expect("completed bucket receipt");
+    assert_eq!(report.status, HealTaskStatus::Completed);
+    assert_eq!(report.progress.expect("bucket progress").objects_scanned, 2);
+    hook.finish.notify_one();
+
+    let mut hooks = COMPLETED_RETENTION_HOOKS.lock().await;
+    hooks.remove(bucket);
+    hooks.remove(&task_id);
 }
 
 async fn assert_heal_start_retry_control_preserves_real_executor_progress(cancel: bool) {
@@ -1596,6 +1741,99 @@ fn scoped_object_request(bucket: &str, object: &str, pool_index: usize, set_inde
         },
         HealPriority::Normal,
     )
+}
+
+#[tokio::test]
+async fn unclean_pool_metadata_payload_follows_retry_and_queue_cancellation() {
+    let manager = HealManager::new_without_root_recovery_for_test(Arc::new(MockStorage), None);
+    manager.config.write().await.mainline_throttle_enable = false;
+    let mut request = HealRequest::new(
+        HealType::ErasureSet {
+            buckets: Vec::new(),
+            set_disk_id: "pool_0_set_1".to_string(),
+        },
+        HealOptions {
+            pool_index: Some(0),
+            set_index: Some(1),
+            ..HealOptions::default()
+        },
+        HealPriority::Low,
+    );
+    request.source = HealRequestSource::AutoHeal;
+    let task_id = request.id.clone();
+    let disks = vec![("http://node-a:9000/disk".to_string(), Uuid::new_v4())];
+    manager.queued_pool_metadata.lock().insert(task_id.clone(), disks.clone());
+    assert_eq!(manager.heal_queue.lock().await.push(request.clone()), QueuePushOutcome::Accepted);
+    assert_eq!(
+        manager.submit_heal_request(request.clone()).await.expect("duplicate checked"),
+        HealAdmissionResult::Dropped(HealAdmissionDropReason::AlreadyRunning)
+    );
+
+    process_manager_queue_once(&manager).await;
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            if manager
+                .heal_queue
+                .lock()
+                .await
+                .requests()
+                .any(|queued| queued.id == task_id && queued.retry_attempts == 1)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("transient metadata error retained the original task through retry admission");
+    assert_eq!(manager.queued_pool_metadata.lock().disks.get(&task_id), Some(&disks));
+
+    manager.config.write().await.queue_size = 1;
+    let mut priority = HealRequest::object("priority-bucket".to_string(), "object".to_string(), None);
+    priority.source = HealRequestSource::Admin;
+    priority.priority = HealPriority::High;
+    let priority_id = priority.id.clone();
+    assert_eq!(
+        manager.submit_heal_request(priority).await.expect("higher priority admitted"),
+        HealAdmissionResult::Accepted
+    );
+    assert!(manager.queued_pool_metadata.lock().deferred.contains(&task_id));
+    assert_eq!(
+        manager
+            .retrying_heals
+            .lock()
+            .await
+            .get(&task_id)
+            .expect("displaced metadata owner")
+            .request
+            .retry_attempts,
+        1
+    );
+    manager.cancel_task(&priority_id).await.expect("release queue capacity");
+    {
+        let config = manager.config.read().await;
+        let active = manager.active_heals.lock().await;
+        let mut queue = manager.heal_queue.lock().await;
+        let mut retrying = manager.retrying_heals.lock().await;
+        restore_displaced_pool_metadata(&config, &active, &mut queue, &mut retrying, &manager.queued_pool_metadata);
+        assert!(
+            queue
+                .requests()
+                .any(|request| request.id == task_id && request.retry_attempts == 1)
+        );
+        assert!(!manager.queued_pool_metadata.lock().deferred.contains(&task_id));
+    }
+
+    manager.cancel_task(&task_id).await.expect("cancel the queued retry");
+    assert!(!manager.queued_pool_metadata.lock().contains_key(&task_id));
+    assert_eq!(
+        manager
+            .submit_heal_request(request)
+            .await
+            .expect("ordinary reuse of retired ID"),
+        HealAdmissionResult::Accepted
+    );
+    assert!(!manager.queued_pool_metadata.lock().contains_key(&task_id));
 }
 
 #[tokio::test]
@@ -2175,6 +2413,10 @@ fn only_typed_mrf_result_can_pause_unverified_legacy() {
             }),
             Err(Error::TaskExecutionFailed {
                 message: "Missing exact storage proof for durable MRF repair display only".to_owned(),
+            }),
+            Err(Error::MrfStorageProofUnavailable {
+                target: "file not found".to_owned(),
+                reason: "storage receipt did not verify the requested identity and disposition",
             }),
             Err(Error::TaskCancelled),
             Err(Error::TaskTimeout),

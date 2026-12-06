@@ -22,7 +22,6 @@ use async_trait::async_trait;
 use rustfs_kms::DataKey;
 use rustfs_kms::types::ObjectEncryptionContext;
 use std::sync::{Arc, LazyLock, RwLock};
-use tracing::debug;
 
 /// Trait for SSE data encryption key management
 /// Abstracts the source of encryption keys (KMS, test provider, etc.)
@@ -189,31 +188,6 @@ pub(crate) static GLOBAL_SSE_DEK_PROVIDER: LazyLock<RwLock<Option<Arc<dyn SseDek
 /// provider from being selected to unwrap a KMS data-key envelope.
 static GLOBAL_KMS_DEK_PROVIDER: LazyLock<RwLock<Option<Arc<dyn SseDekProvider>>>> = LazyLock::new(|| RwLock::new(None));
 
-/// Get or initialize the global SSE DEK provider
-///
-/// Factory function that automatically selects the appropriate provider:
-/// - If `__RUSTFS_SSE_SIMPLE_CMK` environment variable exists: use SimpleSseDekProvider (test mode)
-/// - Otherwise: use KmsSseDekProvider (production mode with real KMS)
-///
-/// # Returns
-/// Arc to the global SSE DEK provider instance
-///
-/// # Example
-/// ```rust,ignore
-/// let provider = get_sse_dek_provider(host).await?;
-/// let (data_key, encrypted_dek) = provider
-///     .generate_sse_dek("bucket", "key", "kms-key-id")
-///     .await?;
-/// ```
-pub(crate) async fn get_sse_dek_provider<'a>(host: &'a dyn SseHost) -> Result<Arc<dyn SseDekProvider + 'a>, SseError> {
-    if host.encryption_service().await.is_some() {
-        debug!("Using KmsSseDekProvider (KMS configured)");
-        return Ok(Arc::new(KmsSseDekProvider::new(host).await?));
-    }
-
-    host.local_sse_dek_provider()
-}
-
 /// Get the local data-key provider, loading and caching it on first use.
 ///
 /// Startup calls this to check the local master key ahead of traffic; a request
@@ -240,7 +214,7 @@ pub(crate) fn get_local_sse_dek_provider() -> Result<Arc<dyn SseDekProvider>, Ss
     #[cfg(any(test, feature = "test-util"))]
     {
         if std::env::var("__RUSTFS_SSE_SIMPLE_CMK").is_ok() {
-            debug!("Using LocalSseDekProvider (test mode) based on __RUSTFS_SSE_SIMPLE_CMK");
+            tracing::debug!("Using LocalSseDekProvider (test mode) based on __RUSTFS_SSE_SIMPLE_CMK");
             let provider: Arc<dyn SseDekProvider> = Arc::new(LocalSseDekProvider::new()?);
             let mut slot = GLOBAL_SSE_DEK_PROVIDER
                 .write()
@@ -253,8 +227,6 @@ pub(crate) fn get_local_sse_dek_provider() -> Result<Arc<dyn SseDekProvider>, Ss
         }
     }
 
-    // Production fallback: local SSE-S3 provider (no KMS configured).
-    debug!("Using local SSE-S3 provider (KMS not configured)");
     let provider: Arc<dyn SseDekProvider> = Arc::new(LocalSseDekProvider::new_from_env()?);
 
     let mut slot = GLOBAL_SSE_DEK_PROVIDER

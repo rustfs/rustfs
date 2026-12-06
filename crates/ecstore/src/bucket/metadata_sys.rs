@@ -31,6 +31,7 @@ use crate::storage_api_contracts::heal::HealOperations as _;
 use crate::storage_api_contracts::namespace::NamespaceLocking as _;
 use crate::store::{ECStore, await_bucket_namespace_operation};
 use futures::future::join_all;
+use futures::{StreamExt, stream::FuturesUnordered};
 use rustfs_gateway_types::cors_tagging::{PersistedCorsConfiguration as CORSConfiguration, PersistedTagging as Tagging};
 use rustfs_gateway_types::persistence::{
     PersistedAccelerateConfiguration as AccelerateConfiguration,
@@ -51,10 +52,17 @@ use std::{
 };
 use time::OffsetDateTime;
 use tokio::sync::{Mutex, RwLock};
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, warn};
 use uuid::Uuid;
+
+mod hourly_lifecycle;
+
+pub(crate) use hourly_lifecycle::{HOURLY_LIFECYCLE_CONFIG_PREFIX, get_hourly_lifecycle_config_in};
+pub use hourly_lifecycle::{
+    MAX_HOURLY_LIFECYCLE_CONFIG_BYTES, get_hourly_lifecycle_config, read_hourly_lifecycle_config, replace_hourly_lifecycle_config,
+};
 
 /// Opaque bucket configuration notifications for application-owned services.
 /// `None` withdraws a configuration; consumers validate nonempty bytes.
@@ -65,6 +73,30 @@ const BUCKET_METADATA_REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const LOG_COMPONENT_ECSTORE: &str = "ecstore";
 const LOG_SUBSYSTEM_BUCKET_METADATA: &str = "bucket_metadata";
 const EVENT_BUCKET_METADATA_LOAD_FAILED: &str = "bucket_metadata_load_failed";
+
+fn log_bucket_metadata_load_failure(bucket: &str, err: &Error) {
+    if crate::cluster::rpc::peer_s3_client::is_transient_startup_heal_bucket_storage_err(err) {
+        warn!(
+            event = EVENT_BUCKET_METADATA_LOAD_FAILED,
+            component = LOG_COMPONENT_ECSTORE,
+            subsystem = LOG_SUBSYSTEM_BUCKET_METADATA,
+            result = "retry_pending",
+            bucket = %bucket,
+            error_code = ?err.code(),
+            "Unable to load bucket metadata while peer initializes; retry scheduled"
+        );
+    } else {
+        error!(
+            event = EVENT_BUCKET_METADATA_LOAD_FAILED,
+            component = LOG_COMPONENT_ECSTORE,
+            subsystem = LOG_SUBSYSTEM_BUCKET_METADATA,
+            result = "retry_pending",
+            bucket = %bucket,
+            error_code = ?err.code(),
+            "Unable to load bucket metadata; retry scheduled"
+        );
+    }
+}
 
 #[cfg(any(test, feature = "test-util"))]
 struct ConfigWriteLockProbeState {
@@ -277,9 +309,21 @@ pub async fn init_bucket_metadata_sys(api: Arc<ECStore>, buckets: Vec<String>) {
 
     let sys = Arc::new(RwLock::new(sys));
 
-    instance_ctx.init_bucket_metadata_sys_with_store_cell(sys.clone(), store_cell);
+    instance_ctx.init_bucket_metadata_sys_with_store_cell(sys, store_cell);
 
     if is_dist_erasure {
+        ensure_refresh_buckets_metadata_loop_started(&instance_ctx);
+    }
+}
+
+/// Start the distributed bucket-metadata refresh loop for `instance_ctx` if it
+/// has not already been spawned. Used both at `DistErasure` boot and when a
+/// single-node deployment transitions to `DistErasure` via live hot-reload.
+pub(crate) fn ensure_refresh_buckets_metadata_loop_started(instance_ctx: &crate::runtime::instance::InstanceContext) {
+    let Some(sys) = instance_ctx.bucket_metadata_sys() else {
+        return;
+    };
+    if instance_ctx.claim_bucket_metadata_refresh_loop() {
         start_refresh_buckets_metadata_loop(sys);
     }
 }
@@ -351,6 +395,7 @@ pub async fn remove_bucket_metadata_if_absent(api: Arc<ECStore>, bucket: &str) -
         return Ok(false);
     }
     await_bucket_namespace_operation(Some(&namespace_guard), bucket, "peer bucket metadata removal", async {
+        api.ctx.bucket_validation_caches.invalidate(bucket);
         Ok(sys.remove(bucket).await)
     })
     .await
@@ -1350,6 +1395,7 @@ pub(crate) async fn mutate_managed_bucket_config_in_with_precheck<P, PFut, E>(
 where
     P: FnOnce(&BucketMetadata) -> PFut + Send,
     PFut: Future<Output = std::result::Result<(), E>> + Send,
+    E: Send,
 {
     use crate::storage_api_contracts::bucket::{BucketKind, ManagedBucketPrecheckError};
 
@@ -1430,6 +1476,7 @@ async fn mutate_managed_bucket_config_under_guard_with_precheck<P, PFut, E>(
 where
     P: FnOnce(&BucketMetadata) -> PFut + Send,
     PFut: Future<Output = std::result::Result<(), E>> + Send,
+    E: Send,
 {
     use crate::storage_api_contracts::bucket::{ManagedBucketConfigMutation, ManagedBucketPrecheckError};
 
@@ -1769,7 +1816,7 @@ pub async fn get_bucket_policy_raw(bucket: &str) -> Result<(String, OffsetDateTi
 
 #[allow(
     dead_code,
-    reason = "free-function facade over the live BucketMetadataSys::get_bucket_acl_config; no caller in this port (backlog#1823)"
+    reason = "global wrapper for BucketMetadataSys::get_bucket_acl_config (backlog#1823)"
 )]
 pub async fn get_bucket_acl_config(bucket: &str) -> Result<(String, OffsetDateTime)> {
     let bucket_meta_sys_lock = get_bucket_metadata_sys()?;
@@ -1998,13 +2045,24 @@ async fn get_delete_and_quota_config_from_disk_in(
             if metadata.bucket_incarnation_sidecar && !metadata.bucket_incarnation_id.is_nil() =>
         {
             if let Some(expected) = expiry_policy {
-                let raw = &metadata.lifecycle_config_xml;
-                let current = (!raw.is_empty())
-                    .then(|| super::utils::deserialize::<PersistedLifecycleConfiguration>(raw))
-                    .transpose()
-                    .map_err(|_| unreadable_config_error(bucket, BUCKET_LIFECYCLE_CONFIG, raw.len()))?;
-                if !expected.matches_configuration(current.as_ref()) {
-                    return Err(Error::PreconditionFailed);
+                // Validate the policy that authorized this event. The scanner
+                // skips unrelated standard policies when it walks an hourly prefix.
+                if let Some(revision) = expected.hourly_revision() {
+                    let current =
+                        hourly_lifecycle::read_config(bucket_meta_sys.object_store(), bucket, metadata.bucket_incarnation_id)
+                            .await?;
+                    if current.revision != revision {
+                        return Err(Error::PreconditionFailed);
+                    }
+                } else {
+                    let raw = &metadata.lifecycle_config_xml;
+                    let current = (!raw.is_empty())
+                        .then(|| super::utils::deserialize::<PersistedLifecycleConfiguration>(raw))
+                        .transpose()
+                        .map_err(|_| unreadable_config_error(bucket, BUCKET_LIFECYCLE_CONFIG, raw.len()))?;
+                    if !expected.matches_configuration(current.as_ref()) {
+                        return Err(Error::PreconditionFailed);
+                    }
                 }
             }
             let object_lock_config_updated_at = metadata.object_lock_config_updated_at;
@@ -2366,7 +2424,7 @@ pub async fn get_config_from_disk(bucket: &str) -> Result<BucketMetadata> {
 
 #[allow(
     dead_code,
-    reason = "ambient-facade variant of the live created_at_in; no caller in this port (backlog#1823)"
+    reason = "global wrapper for the instance-scoped created_at_in lookup (backlog#1823)"
 )]
 pub async fn created_at(bucket: &str) -> Result<OffsetDateTime> {
     let bucket_meta_sys_lock = get_bucket_metadata_sys()?;
@@ -2571,6 +2629,7 @@ pub struct BucketMetadataSys {
     /// Physically missing names are TTL-bounded to limit memory under bogus
     /// name floods while avoiding repeated namespace and erasure reads.
     missing_buckets: moka::future::Cache<String, ()>,
+    hourly_lifecycle_cache: hourly_lifecycle::HourlyLifecycleCache,
     api: Arc<std::sync::RwLock<Weak<ECStore>>>,
 }
 
@@ -2606,6 +2665,10 @@ impl BucketMetadataSys {
             missing_buckets: moka::future::Cache::builder()
                 .max_capacity(MISSING_BUCKET_MAX_ENTRIES)
                 .time_to_live(MISSING_BUCKET_TTL)
+                .build(),
+            hourly_lifecycle_cache: moka::future::Cache::builder()
+                .max_capacity(1024)
+                .time_to_live(Duration::from_secs(30))
                 .build(),
             api: Arc::new(std::sync::RwLock::new(Arc::downgrade(&api))),
         }
@@ -2846,15 +2909,7 @@ impl BucketMetadataSys {
                 Ok(()) => {}
                 Err(e) => {
                     if failed_buckets.insert(bucket.clone()) {
-                        error!(
-                            event = EVENT_BUCKET_METADATA_LOAD_FAILED,
-                            component = LOG_COMPONENT_ECSTORE,
-                            subsystem = LOG_SUBSYSTEM_BUCKET_METADATA,
-                            result = "retry_pending",
-                            bucket = %bucket,
-                            error_code = ?e.code(),
-                            "Unable to load bucket metadata; retry scheduled"
-                        );
+                        log_bucket_metadata_load_failure(bucket, &e);
                     }
                 }
             }
@@ -2887,15 +2942,7 @@ impl BucketMetadataSys {
             if let Err(err) = result
                 && failed_buckets.insert(bucket.clone())
             {
-                error!(
-                    event = EVENT_BUCKET_METADATA_LOAD_FAILED,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_BUCKET_METADATA,
-                    result = "retry_pending",
-                    bucket = %bucket,
-                    error_code = ?err.code(),
-                    "Unable to load bucket metadata; retry scheduled"
-                );
+                log_bucket_metadata_load_failure(bucket, &err);
             }
         }
     }
@@ -3343,10 +3390,14 @@ impl BucketMetadataSys {
             if !persisted {
                 return Err(Error::other(PEER_METADATA_NOT_PERSISTED));
             }
+            let incarnation = metadata.bucket_incarnation_id;
             if self
                 .publish_if_unchanged(bucket, expected.as_ref(), metadata, true, namespace_guard)
                 .await?
             {
+                self.hourly_lifecycle_cache
+                    .invalidate(&(bucket.to_owned(), incarnation))
+                    .await;
                 return Ok(());
             }
         }
@@ -4230,6 +4281,70 @@ impl BucketMetadataSys {
         } else {
             Err(Error::ConfigNotFound)
         }
+    }
+
+    /// Read configured quota limits for observability, in input order.
+    ///
+    /// An unavailable or unset limit is reported as zero. Cache misses use the
+    /// regular metadata lookup, including its namespace and publication fences.
+    /// Returns `None` after the observation's deadline. Already admitted reads
+    /// finish their metadata publication before the result is discarded.
+    pub async fn quota_limits_for_metrics<'a>(
+        &self,
+        mut buckets: impl ExactSizeIterator<Item = &'a str> + Send,
+        deadline: Option<Instant>,
+    ) -> Option<Vec<u64>> {
+        const CACHE_BATCH_SIZE: usize = 256;
+        const MAX_COLD_READS: usize = 4;
+
+        let expired = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
+        if expired() {
+            return None;
+        }
+        let mut limits = Vec::with_capacity(buckets.len());
+        let mut missing = Vec::new();
+        while buckets.len() != 0 {
+            // Read only the quota field under the map lock. Release it between
+            // batches and before acquiring any lazy-load or namespace locks.
+            let cached = self.metadata_map.read().await;
+            if expired() {
+                return None;
+            }
+            for bucket in buckets.by_ref().take(CACHE_BATCH_SIZE) {
+                let limit = match cached.get(bucket) {
+                    Some(metadata) => metadata
+                        .quota_config
+                        .as_ref()
+                        .and_then(BucketQuota::get_quota_limit)
+                        .unwrap_or(0),
+                    None => {
+                        missing.push((limits.len(), bucket));
+                        0
+                    }
+                };
+                limits.push(limit);
+            }
+        }
+
+        let mut missing = missing.into_iter();
+        let mut reads = FuturesUnordered::new();
+        loop {
+            for (index, bucket) in missing.by_ref().take_while(|_| !expired()).take(MAX_COLD_READS - reads.len()) {
+                reads.push(async move {
+                    let limit = self
+                        .get_quota_config(bucket)
+                        .await
+                        .ok()
+                        .and_then(|(quota, _)| quota.get_quota_limit());
+                    (index, limit.unwrap_or(0))
+                });
+            }
+            let Some((index, limit)) = reads.next().await else {
+                break;
+            };
+            limits[index] = limit;
+        }
+        (!expired()).then_some(limits)
     }
 
     async fn cached_quota_config_and_incarnation(&self, bucket: &str) -> Result<Option<CachedQuotaMetadataSnapshot>> {
@@ -6617,6 +6732,92 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn metrics_quota_batch_reads_cache_and_falls_back_to_persisted_limits() {
+        use std::sync::atomic::Ordering;
+
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let cold = "metrics-quota-cold";
+        store
+            .make_bucket(cold, &MakeBucketOptions::default())
+            .await
+            .expect("create cold quota fixture");
+        let incarnation = store
+            .bucket_incarnation_id_from_disk(cold)
+            .await
+            .expect("read cold bucket incarnation");
+        store
+            .update_bucket_metadata_config_for_incarnation_validated(
+                cold,
+                "quota.json",
+                br#"{"quota":4096}"#.to_vec(),
+                incarnation,
+                || Ok(()),
+            )
+            .await
+            .expect("persist cold quota fixture");
+
+        let sys = BucketMetadataSys::new(store.clone());
+        let warm = "metrics-quota-warm";
+        let mut cached = BucketMetadata::new(warm);
+        cached.quota_config = Some(BucketQuota::new(Some(2048)));
+        let invalid = "metrics-quota-invalid";
+        let mut malformed = BucketMetadata::new(invalid);
+        malformed.quota_config_json = b"{not-json".to_vec();
+        sys.metadata_map.write().await.extend([
+            (warm.to_string(), Arc::new(cached)),
+            (invalid.to_string(), Arc::new(malformed)),
+        ]);
+
+        let buckets = [cold, warm, invalid, warm];
+        assert_eq!(
+            sys.quota_limits_for_metrics(buckets.into_iter(), None).await,
+            Some(vec![4096, 2048, 0, 2048])
+        );
+        assert_eq!(sys.lazy_disk_loads.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            sys.quota_limits_for_metrics(buckets.into_iter(), None).await,
+            Some(vec![4096, 2048, 0, 2048])
+        );
+        assert_eq!(
+            sys.quota_limits_for_metrics(std::iter::repeat_n(warm, 257), None).await,
+            Some(vec![2048; 257]),
+        );
+        assert_eq!(sys.lazy_disk_loads.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn expired_metrics_quota_batch_drains_admitted_reads_without_starting_more() {
+        use std::sync::atomic::Ordering;
+
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        let sys = BucketMetadataSys::new(store.clone());
+        let names = ["expired-q1", "expired-q2", "expired-q3", "expired-q4", "expired-q5"];
+        let mut guards = Vec::new();
+        for name in &names[..4] {
+            guards.push(sys.lazy_load_lock(name).lock_owned().await);
+        }
+
+        tokio::time::pause();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut batch = std::pin::pin!(sys.quota_limits_for_metrics(names.into_iter(), Some(deadline)));
+        assert!(futures::poll!(&mut batch).is_pending());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        // The deadline alone cannot cancel a read holding or awaiting a metadata lock.
+        assert!(futures::poll!(&mut batch).is_pending());
+        assert_eq!(sys.lazy_disk_loads.load(Ordering::Relaxed), 0);
+        drop(guards);
+        tokio::time::resume();
+
+        assert_eq!(batch.await, None);
+        assert_eq!(sys.lazy_disk_loads.load(Ordering::Relaxed), 4);
+        assert_eq!(sys.quota_limits_for_metrics([names[4]].into_iter(), Some(deadline)).await, None,);
+        assert_eq!(sys.lazy_disk_loads.load(Ordering::Relaxed), 4);
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn validated_config_update_rejects_a_different_bucket_incarnation() {
         let (_dirs, store) = isolated_store_over_temp_disks().await;
         init_bucket_metadata_sys(store.clone(), Vec::new()).await;
@@ -7823,5 +8024,34 @@ mod tests {
         }
 
         println!("AUTHORITY_SINGLEFLIGHT_OK");
+    }
+
+    #[test]
+    fn bucket_metadata_load_failure_downgrades_transient_startup_errors_to_warn() {
+        use tracing::{Event, Level, Subscriber};
+        use tracing_subscriber::{Layer, Registry, layer::Context as LayerContext, layer::SubscriberExt};
+
+        struct LevelCaptureLayer(Arc<StdMutex<Vec<Level>>>);
+
+        impl<S: Subscriber> Layer<S> for LevelCaptureLayer {
+            fn on_event(&self, event: &Event<'_>, _ctx: LayerContext<'_, S>) {
+                self.0.lock().expect("capture lock").push(*event.metadata().level());
+            }
+        }
+
+        let captured = Arc::new(StdMutex::new(Vec::new()));
+        let subscriber = Registry::default().with(LevelCaptureLayer(Arc::clone(&captured)));
+
+        tracing::subscriber::with_default(subscriber, || {
+            log_bucket_metadata_load_failure(
+                "boot-bucket",
+                &Error::other("bucket heal refused: pool metadata is unavailable for this instance"),
+            );
+            log_bucket_metadata_load_failure("boot-bucket-2", &Error::RemoteNotInitialized);
+            log_bucket_metadata_load_failure("quorum-bucket", &Error::ErasureWriteQuorum);
+        });
+
+        let levels = captured.lock().expect("capture lock");
+        assert_eq!(*levels, vec![Level::WARN, Level::WARN, Level::ERROR]);
     }
 }

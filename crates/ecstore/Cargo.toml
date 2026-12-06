@@ -135,7 +135,7 @@ slab.workspace = true
 hashbrown.workspace = true
 hotpath.workspace = true
 rustfs-filemeta.workspace = true
-rustfs-utils = { workspace = true, features = ["full"] }
+rustfs-utils = { workspace = true, features = ["compress", "crypto", "egress", "hash", "http", "io", "net", "os", "path", "string"] }
 rustfs-rio.workspace = true
 rustfs-rio-v2 = { workspace = true, optional = true }
 rustfs-dst-runtime = { workspace = true, optional = true }
@@ -283,7 +283,7 @@ rustfs-crypto = { workspace = true }
 tonic-prost = { workspace = true }
 
 [build-dependencies]
-shadow-rs = { workspace = true, default-features = false, features = ["build", "metadata"] }
+shadow-rs = { workspace = true, default-features = false, features = ["build"] }
 
 [[bench]]
 name = "erasure_benchmark"

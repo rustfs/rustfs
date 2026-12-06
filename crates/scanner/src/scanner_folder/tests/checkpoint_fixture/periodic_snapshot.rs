@@ -215,18 +215,24 @@ async fn finish_resumed_walk(cache: DataUsageCache, original: &FolderScanner) ->
 #[tokio::test]
 #[serial]
 async fn periodic_mixed_tail_requires_terminal_persistence_before_fresh_certification() {
-    let (periodic, identity, scanner, _guard) = nested_periodic_snapshot(false, (0, 0)).await;
+    let (directory, backend) = crate::scanner_io::tests::setup_local_scanner_store(1, 1).await;
+    let store = backend.pools[0].disk_set[0].clone();
+    let epoch = crate::ScannerConfigObjectDelete::scanner_data_usage_movement_generation(store.as_ref())
+        .await
+        .expect("physical cache owner epoch");
+    let (periodic, identity, scanner, guard) = nested_periodic_snapshot(false, (0, 0)).await;
     assert!(periodic.has_scan_position(), "real periodic snapshot retains traversal position");
-    let store = FixtureStore::new();
-    let revisions = DataUsageCache::default()
+    let initial = DataUsageCache::default()
         .load_with_revisions(store.clone(), CACHE_NAME)
         .await
         .expect("initial periodic fixture revisions");
     periodic
-        .save_with_revisions_for_epoch(store.clone(), CACHE_NAME, &revisions, 0, CancellationToken::new())
+        .save_with_revisions_for_epoch(store.clone(), CACHE_NAME, &initial, epoch, CancellationToken::new())
         .await
         .expect("seed durable periodic snapshot");
 
+    let mut delayed_writer = None;
+    let mut snapshots = Vec::new();
     for round in 0..3 {
         let cycle = 12 + round;
         let leader_epoch = 9 + round;
@@ -279,14 +285,20 @@ async fn periodic_mixed_tail_requires_terminal_persistence_before_fresh_certific
         assert_eq!(totals.objects, usize::try_from(OBJECTS).expect("fixture count"));
         assert_eq!(totals.size, usize::try_from(OBJECTS).expect("fixture bytes"));
 
-        store.reject_save.store(round == 0, Ordering::SeqCst);
+        // Reject the first candidate before its terminal CAS can become durable.
+        let expected = if round == 0 { &initial } else { &revisions };
         let saved = terminal
-            .save_with_revisions_for_epoch(store.clone(), CACHE_NAME, &revisions, 0, CancellationToken::new())
+            .save_with_revisions_for_epoch(store.clone(), CACHE_NAME, expected, epoch, CancellationToken::new())
             .await;
+        let mut retained = DataUsageCache::default();
+        let durable = retained
+            .load_with_revisions(store.clone(), CACHE_NAME)
+            .await
+            .expect("reopen the committed cache");
         if round == 0 {
-            assert!(saved.is_err(), "injected terminal persistence failure must be observable");
+            assert!(matches!(saved, Err(crate::StorageError::PreconditionFailed)));
             assert!(terminal.completed_bucket_observation().is_some());
-            let retained = store.strict_load().await;
+            assert_eq!(durable, revisions);
             assert!(
                 retained.info.scan_bucket_observations.is_empty(),
                 "a failed CAS cannot publish the terminal companion"
@@ -297,15 +309,52 @@ async fn periodic_mixed_tail_requires_terminal_persistence_before_fresh_certific
                 retained.has_scan_position(),
                 "failed terminal save must leave periodic recovery state intact"
             );
+            delayed_writer = Some((terminal, revisions));
         } else {
             saved.expect("persist terminal sweep");
-            let retained = store.strict_load().await;
             assert!(!retained.has_scan_position());
             assert_eq!(retained.info.snapshot_complete, round == 2);
             assert_eq!(retained.completed_bucket_observation().is_some(), round == 1);
+            if round == 1 {
+                let observation = retained.completed_bucket_observation().expect("successor's observation");
+                assert_eq!(observation.completed_epoch, leader_epoch);
+                assert!(retained.info.scan_progress.is_some(), "mixed EOF keeps fresh-sweep responsibility");
+                let (old, old_revisions) = delayed_writer.take().expect("previous owner's uncommitted terminal");
+                assert!(old.completed_bucket_observation().unwrap().completed_epoch < leader_epoch);
+                let late = old
+                    .save_with_revisions_for_epoch(store.clone(), CACHE_NAME, &old_revisions, epoch, CancellationToken::new())
+                    .await;
+                assert!(matches!(late, Err(crate::StorageError::PreconditionFailed)));
+                let mut restarted = DataUsageCache::default();
+                assert_eq!(restarted.load_with_revisions(store.clone(), CACHE_NAME).await.unwrap(), durable);
+                assert_eq!(
+                    serde_json::to_value(restarted.completed_bucket_observation().expect("recovered observation")).unwrap(),
+                    serde_json::to_value(observation).unwrap()
+                );
+                assert_eq!(restarted.info.scan_progress, retained.info.scan_progress);
+            }
         }
-        store.reject_save.store(false, Ordering::SeqCst);
+        snapshots.push(serde_json::json!({"leader_epoch": leader_epoch, "cursor": retained.has_scan_position(),
+            "observation": retained.completed_bucket_observation().is_some(), "fresh_sweep_debt": retained.info.scan_progress.is_some(),
+            "complete": retained.info.snapshot_complete}));
     }
+    let walked_path = guard.temp_dir.as_ref().unwrap().clone();
+    drop(scanner);
+    drop(guard);
+    drop(store);
+    drop(backend);
+    let path = directory.path().to_path_buf();
+    directory.close().expect("remove checkpoint storage");
+    assert!(!walked_path.exists() && !path.exists());
+    println!(
+        "usage_assertion: {}",
+        serde_json::json!({"case_id":"USAGE-10","assertion_id":"USAGE-10-A01","status":"PASS","evidence":{"disk_reloads":snapshots}})
+    );
+    println!(
+        "usage_assertion: {}",
+        serde_json::json!({"case_id":"USAGE-10","assertion_id":"USAGE-10-A02","status":"PASS","evidence":{"delayed_writer_rejected":true,"successor_kept_mixed_observation":true,"fresh_objects":OBJECTS}})
+    );
+    println!("usage_cleanup: {}", serde_json::json!({"case_id":"USAGE-10","status":"PASS"}));
 }
 
 #[tokio::test]

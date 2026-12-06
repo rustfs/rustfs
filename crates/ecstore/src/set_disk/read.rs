@@ -58,6 +58,82 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 pub(super) const GET_OBJECT_PATH_MID_SIZE_STREAMING: &str = "mid_size_streaming";
 
+fn parse_plain_md5_hex(etag: &str) -> Option<[u8; 16]> {
+    let trimmed = etag.trim().trim_matches('"');
+    if trimmed.len() != 32 || trimmed.contains('-') {
+        return None;
+    }
+    let decoded = hex_simd::decode_to_vec(trimmed.as_bytes()).ok()?;
+    decoded.try_into().ok()
+}
+
+struct DegradedPartMd5Writer<'a, W> {
+    inner: &'a mut W,
+    hasher: md5::Md5,
+}
+
+impl<'a, W> DegradedPartMd5Writer<'a, W> {
+    fn new(inner: &'a mut W) -> Self {
+        use md5::Digest as _;
+        Self {
+            inner,
+            hasher: md5::Md5::new(),
+        }
+    }
+
+    fn finish_digest(self) -> [u8; 16] {
+        use md5::Digest as _;
+        self.hasher.finalize().into()
+    }
+}
+
+impl<W> AsyncWrite for DegradedPartMd5Writer<'_, W>
+where
+    W: AsyncWrite + Unpin + Send + Sync,
+{
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        use md5::Digest as _;
+        let poll = Pin::new(&mut *self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &poll
+            && *n > 0
+        {
+            self.hasher.update(&buf[..*n]);
+        }
+        poll
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[IoSlice<'_>]) -> Poll<std::io::Result<usize>> {
+        use md5::Digest as _;
+        let poll = Pin::new(&mut *self.inner).poll_write_vectored(cx, bufs);
+        if let Poll::Ready(Ok(n)) = &poll
+            && *n > 0
+        {
+            let mut left = *n;
+            for slice in bufs {
+                if left == 0 {
+                    break;
+                }
+                let take = slice.len().min(left);
+                self.hasher.update(&slice[..take]);
+                left -= take;
+            }
+        }
+        poll
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
 #[derive(Clone)]
 struct MetadataCacheAuthority {
     proof: Arc<rustfs_lock::CacheFenceProof>,
@@ -1113,10 +1189,26 @@ impl SetDisks {
         };
         let (read_quorum, write_quorum) = match Self::object_quorum_from_meta(&parts_metadata, &errs, self.default_parity_count)
             .map_err(|err| dangling_not_found(&err).unwrap_or(err))
-            .map_err(|err| to_object_err(err.into(), vec![bucket, object, &vid]))
         {
             Ok(v) => v,
-            Err(e) => {
+            Err(raw_err) => {
+                if raw_err == DiskError::ErasureReadQuorum
+                    && vid.is_empty()
+                    && dangling_read != DanglingRead::KeepQuorumError
+                    && metadata_fanout_complete
+                    && !crate::bucket::utils::is_meta_bucketname(bucket)
+                    && let Some(snapshot) =
+                        Box::pin(self.read_latest_past_dangling_versions(bucket, object, opts, read_data, purpose, &disks)).await
+                {
+                    rustfs_io_metrics::record_get_object_metadata_quorum_result(metadata_metrics_path, "reached");
+                    record_get_stage_duration_if_enabled(
+                        GET_OBJECT_PATH_SET_DISK,
+                        GET_STAGE_METADATA_RESOLVE,
+                        metadata_resolve_stage_start,
+                    );
+                    return Ok(snapshot);
+                }
+                let e = to_object_err(raw_err.into(), vec![bucket, object, &vid]);
                 rustfs_io_metrics::record_get_object_metadata_quorum_result(metadata_metrics_path, metadata_quorum_outcome(&e));
                 // error!("Self::object_quorum_from_meta: {:?}, bucket: {}, object: {}", &e, bucket, object);
                 record_get_stage_duration_if_enabled(
@@ -1192,14 +1284,30 @@ impl SetDisks {
             && late_materialization_candidate_is_safe(&fi);
         let mut snapshot = if !opts.suppress_read_repair && errs.iter().any(|err| err.is_some()) {
             let version_id = resolved_read_repair_version_id(&fi, opts.version_id.as_deref());
-            submit_read_repair_heal(
-                &fi.volume,
-                &fi.name,
-                version_id.as_deref(),
-                self.pool_index,
-                self.set_index,
-                None,
-                "metadata_read_error",
+            let has_metadata_corruption = errs.iter().any(|err| {
+                matches!(
+                    err,
+                    Some(
+                        DiskError::FileCorrupt
+                            | DiskError::CorruptedFormat
+                            | DiskError::CorruptedBackend
+                            | DiskError::OutdatedXLMeta
+                    )
+                )
+            });
+            submit_read_repair_heal_with_submitter(
+                ReadRepairHealSubmission {
+                    bucket: &fi.volume,
+                    object: &fi.name,
+                    version_id: version_id.as_deref(),
+                    pool_index: self.pool_index,
+                    set_index: self.set_index,
+                    part_number: None,
+                    reason: "metadata_read_error",
+                    mrf_intent: has_metadata_corruption
+                        .then_some((rustfs_common::mrf_channel::MrfKind::MetadataCorruption, None)),
+                },
+                send_read_repair_heal_request,
             )
             .await;
             let mut snapshot = GetObjectFileInfo::owned(fi, parts_metadata, op_online_disks);
@@ -1344,6 +1452,7 @@ impl SetDisks {
 
         let mut best: Option<(Option<time::OffsetDateTime>, GetObjectFileInfo)> = None;
         let mut skipped = Vec::new();
+        let mut recovered_null_overwrite = false;
         let mut settled = false;
         for (reads, (version_id, newest_mod_time)) in candidates.into_iter().enumerate() {
             if best.as_ref().is_some_and(|(selected, _)| newest_mod_time < *selected) {
@@ -1359,7 +1468,7 @@ impl SetDisks {
                 version_id: Some(version_id.clone()),
                 ..opts.clone()
             };
-            match Box::pin(self.get_object_fileinfo_gated_inner(
+            let resolved_snapshot = match Box::pin(self.get_object_fileinfo_gated_inner(
                 bucket,
                 object,
                 &exact,
@@ -1370,21 +1479,41 @@ impl SetDisks {
             ))
             .await
             {
-                Ok(snapshot) => {
-                    let selected = snapshot.fi().mod_time;
-                    let replace = match best.as_ref() {
-                        Some((current, previous)) if selected == *current => {
-                            selected_header(&snapshot)?.sorts_before(&selected_header(previous)?)
-                        }
-                        Some((current, _)) => selected > *current,
-                        None => true,
-                    };
-                    if replace {
-                        best = Some((selected, snapshot));
-                    }
+                Ok(snapshot) => Some((snapshot, true)),
+                Err(StorageError::VersionNotFound(..)) => {
+                    skipped.push(version_id);
+                    None
                 }
-                Err(StorageError::VersionNotFound(..)) => skipped.push(version_id),
+                Err(StorageError::ErasureReadQuorum | StorageError::InsufficientReadQuorum(..))
+                    if version_id == uuid::Uuid::nil().to_string() =>
+                {
+                    let snapshot = self
+                        .read_null_version_past_incomplete_overwrites(bucket, object, &exact, read_data, disks)
+                        .await?;
+                    recovered_null_overwrite = true;
+                    Some((snapshot, false))
+                }
                 Err(_) => return None,
+            };
+            if let Some((snapshot, require_live_header)) = resolved_snapshot {
+                let selected = snapshot.fi().mod_time;
+                let replace = match best.as_ref() {
+                    Some((current, previous)) if selected == *current => {
+                        if require_live_header {
+                            selected_header(&snapshot)?.sorts_before(&selected_header(previous)?)
+                        } else {
+                            match (selected_header(&snapshot), selected_header(previous)) {
+                                (Some(left), Some(right)) => left.sorts_before(&right),
+                                _ => false,
+                            }
+                        }
+                    }
+                    Some((current, _)) => selected > *current,
+                    None => true,
+                };
+                if replace {
+                    best = Some((selected, snapshot));
+                }
             }
         }
         // Headers past each drive's first few were not compared; only a walk
@@ -1407,8 +1536,74 @@ impl SetDisks {
                 )
                 .await;
             }
+            if recovered_null_overwrite {
+                submit_read_repair_heal(
+                    bucket,
+                    object,
+                    None,
+                    self.pool_index,
+                    self.set_index,
+                    None,
+                    "incomplete_overwrite_rollback",
+                )
+                .await;
+            }
         }
         Some(snapshot)
+    }
+
+    async fn read_null_version_past_incomplete_overwrites(
+        &self,
+        bucket: &str,
+        object: &str,
+        opts: &ObjectOptions,
+        read_data: bool,
+        disks: &[Option<DiskStore>],
+    ) -> Option<GetObjectFileInfo> {
+        let metadata_read = Self::read_metadata_observed(
+            disks,
+            "",
+            bucket,
+            object,
+            "",
+            read_data,
+            false,
+            opts.incl_free_versions,
+            false,
+            self.default_parity_count,
+        )
+        .await
+        .ok()?;
+        if !metadata_read.is_complete() {
+            return None;
+        }
+        let (parts_metadata, errs, _) = metadata_read.into_legacy();
+        let include_part_checksums =
+            opts.include_part_checksums || opts.part_number.is_some() || opts.data_movement || opts.raw_data_movement_read;
+        let mut resolution = self
+            .discover_incomplete_overwrite_rollbacks(
+                disks,
+                bucket,
+                object,
+                "",
+                &parts_metadata,
+                &errs,
+                read_data,
+                include_part_checksums,
+            )
+            .await?;
+        if include_part_checksums {
+            Self::hydrate_selected_fileinfo_part_checksums(&mut resolution.fi).ok()?;
+        } else {
+            for metadata in std::iter::once(&mut resolution.fi).chain(resolution.parts_metadata.iter_mut()) {
+                rustfs_utils::http::remove_str(&mut metadata.metadata, rustfs_utils::http::SUFFIX_PART_CHECKSUMS);
+            }
+        }
+        Some(GetObjectFileInfo::owned(
+            resolution.fi,
+            resolution.parts_metadata,
+            resolution.online_disks,
+        ))
     }
 
     #[hotpath::measure(impl_type = "SetDisks")]
@@ -1510,6 +1705,14 @@ impl SetDisks {
             return Ok(None);
         }
 
+        if fi.data.is_none()
+            && fi.erasure.parity_blocks > 0
+            && fi.parts.iter().any(|part| part.integrity.is_none())
+            && !coding::decode::is_lockstep_data_shards_only_explicitly_enabled()
+        {
+            return Ok(None);
+        }
+
         let object_size = usize::try_from(fi.size)
             .map_err(|_| to_object_err(Error::other("direct-memory GET object size is invalid"), vec![bucket, object]))?;
         let Some(part) = fi.parts.first() else {
@@ -1550,7 +1753,7 @@ impl SetDisks {
             .await?;
             if let Some(expected) = part.integrity.as_ref() {
                 use crate::io_support::shard_integrity::{PartProofReader, ShardVerifier};
-                let proof = PartProofReader::new(expected.clone(), files, disks, bucket, object)?;
+                let proof = PartProofReader::new(expected.clone(), files, disks, bucket, object, Some(1))?;
                 for (index, reader) in readers.iter_mut().enumerate() {
                     if let Some(reader) = reader {
                         reader.set_integrity(ShardVerifier::new(Arc::clone(&proof), index, 0, None)?)?;
@@ -1618,7 +1821,7 @@ impl SetDisks {
             erasure.data_shards,
         )
         .await;
-        reader_setup.bind_integrity(part.integrity.as_ref(), files_ref, disks_ref, bucket, object, 0)?;
+        reader_setup.bind_integrity(part.integrity.as_ref(), files_ref, disks_ref, bucket, object, 0..1)?;
         let reader_setup_elapsed = reader_setup_stage_start.elapsed();
         rustfs_io_metrics::record_get_object_shard_reader_setup_duration(reader_setup_elapsed.as_secs_f64());
         rustfs_io_metrics::record_get_object_stage_duration_by_size(
@@ -2193,30 +2396,104 @@ impl SetDisks {
             // );
             let decode_stage_start = Instant::now();
             let unattempted_data_shards = !reader_setup.data_shards_attempted(erasure.data_shards);
+            let total_readable_shards = available_shards.saturating_add(reader_setup.deferred_shards());
             let readers = reader_setup.readers;
             let deferred_stripe_handles = reader_setup.deferred_stripe_handles;
             let deferred_reopeners = reader_setup.deferred_reopeners;
             #[cfg(test)]
             crate::set_disk::disk_call_counters::record(object, crate::set_disk::disk_call_counters::KIND_BODY_DECODE, 0);
+            let expected_part_md5 = (erasure.parity_shards > 0
+                && fi.parts[current_part].integrity.is_none()
+                && part_offset == 0
+                && part_length == part_size
+                && !fi.is_compressed()
+                && !fi
+                    .metadata
+                    .keys()
+                    .any(|key| rustfs_utils::http::is_object_encryption_marker(key))
+                && !crate::erasure::codec::shard_emit::shard_emitter_offered())
+            .then(|| parse_plain_md5_hex(&fi.parts[current_part].etag))
+            .flatten();
+
             let coding::decode::DecodeOutcome {
                 written,
                 error: err,
                 exact_quorum,
                 repair,
                 ..
-            } = erasure
-                .clone()
-                .decode_with_stripe_handles_and_reopeners_with_diagnostics(
-                    writer,
-                    readers,
-                    part_offset,
-                    part_length,
-                    part_size,
-                    read_costs,
-                    deferred_stripe_handles,
-                    deferred_reopeners,
-                )
-                .await;
+            } = if let Some(expected_digest) = expected_part_md5
+                && total_readable_shards == erasure.data_shards
+                && part_length <= 8 * 1024 * 1024
+            {
+                use md5::{Digest as _, Md5};
+                use tokio::io::AsyncWriteExt as _;
+
+                let mut staged = Vec::with_capacity(part_length);
+                let mut outcome = erasure
+                    .clone()
+                    .decode_with_stripe_handles_and_reopeners_with_diagnostics(
+                        &mut staged,
+                        readers,
+                        part_offset,
+                        part_length,
+                        part_size,
+                        read_costs,
+                        deferred_stripe_handles,
+                        deferred_reopeners,
+                    )
+                    .await;
+                if outcome.error.is_none() && outcome.written == part_length {
+                    let actual_digest: [u8; 16] = Md5::digest(&staged).into();
+                    if outcome.exact_quorum && actual_digest != expected_digest {
+                        outcome.written = 0;
+                        outcome.error =
+                            Some(std::io::Error::new(std::io::ErrorKind::InvalidData, "inconsistent read source shards"));
+                    } else if let Err(write_err) = writer.write_all(&staged).await {
+                        outcome.written = 0;
+                        outcome.error = Some(write_err);
+                    }
+                }
+                outcome
+            } else if let Some(expected_digest) = expected_part_md5 {
+                let mut hashing_writer = DegradedPartMd5Writer::new(&mut *writer);
+                let mut outcome = erasure
+                    .clone()
+                    .decode_with_stripe_handles_and_reopeners_with_diagnostics(
+                        &mut hashing_writer,
+                        readers,
+                        part_offset,
+                        part_length,
+                        part_size,
+                        read_costs,
+                        deferred_stripe_handles,
+                        deferred_reopeners,
+                    )
+                    .await;
+                let actual_digest = hashing_writer.finish_digest();
+                if outcome.exact_quorum
+                    && outcome.error.is_none()
+                    && outcome.written == part_length
+                    && actual_digest != expected_digest
+                {
+                    outcome.error = Some(std::io::Error::new(std::io::ErrorKind::InvalidData, "inconsistent read source shards"));
+                    outcome.written = 0;
+                }
+                outcome
+            } else {
+                erasure
+                    .clone()
+                    .decode_with_stripe_handles_and_reopeners_with_diagnostics(
+                        writer,
+                        readers,
+                        part_offset,
+                        part_length,
+                        part_size,
+                        read_costs,
+                        deferred_stripe_handles,
+                        deferred_reopeners,
+                    )
+                    .await
+            };
             let mut repair_needed = repair.needed(!unattempted_data_shards);
             let decode_elapsed = decode_stage_start.elapsed();
             rustfs_io_metrics::record_get_object_decode_duration(decode_elapsed.as_secs_f64());
@@ -2987,8 +3264,9 @@ impl SetDisks {
         let frame_size = read_frame_size_for_file_info(fi, erasure)?;
         let checksum_algo = part_checksum_algorithm(fi, part_number);
         let use_mmap_read = object_mmap_read_enabled();
+        let shard_size = erasure.shard_size();
         let till_offset = erasure.shard_file_offset(part_offset, part_length, part_size);
-        let read_offset = (part_offset / erasure.block_size) * erasure.shard_size();
+        let read_offset = (part_offset / erasure.block_size) * shard_size;
         let read_length = till_offset.saturating_sub(read_offset);
 
         let stage_metrics_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
@@ -3008,7 +3286,7 @@ impl SetDisks {
             part_number,
             read_offset,
             read_length,
-            erasure.shard_size(),
+            shard_size,
             frame_size,
             checksum_algo,
             skip_verify_bitrot,
@@ -3030,7 +3308,14 @@ impl SetDisks {
             .iter()
             .find(|part| part.number == part_number)
             .and_then(|part| part.integrity.as_ref());
-        reader_setup.bind_integrity(expected, files, disks, bucket, object, part_offset / erasure.block_size)?;
+        reader_setup.bind_integrity(
+            expected,
+            files,
+            disks,
+            bucket,
+            object,
+            read_offset / shard_size..till_offset.div_ceil(shard_size),
+        )?;
         record_get_stage_duration_if_enabled(metrics_path, GET_STAGE_READER_SETUP, reader_setup_stage_start);
 
         let available_shards = reader_setup.available_shards();
@@ -3381,19 +3666,8 @@ impl SetDisks {
         expected: &LateMetadataIdentity,
         metrics_path: &'static str,
     ) -> Result<(FileInfo, Vec<FileInfo>, Vec<Option<DiskStore>>)> {
-        let metadata_read = SetDisks::read_metadata_observed(
-            fallback_disks,
-            "",
-            bucket,
-            object,
-            "",
-            true,
-            false,
-            false,
-            false,
-            expected.parity_blocks,
-        )
-        .await?;
+        let metadata_read =
+            SetDisks::read_metadata_for_late_refresh(fallback_disks, "", bucket, object, "", true, false, false).await?;
         let (mut parts_metadata, errs, diagnostics) = metadata_read.into_legacy();
         diagnostics.record(metrics_path);
 
@@ -3482,7 +3756,14 @@ async fn setup_multipart_part_readers(
     )
     .await;
     if setup
-        .bind_integrity(spec.integrity.as_ref(), files, disks, bucket, object, spec.read_offset / shard_size)
+        .bind_integrity(
+            spec.integrity.as_ref(),
+            files,
+            disks,
+            bucket,
+            object,
+            spec.read_offset / shard_size..spec.read_offset.saturating_add(spec.read_length).div_ceil(shard_size),
+        )
         .is_err()
     {
         setup = BitrotReaderSetup::new(disks.len());

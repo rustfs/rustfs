@@ -204,6 +204,11 @@ impl ObjectDataCacheAdapter {
         self.cache.stats()
     }
 
+    /// Upper bound on cached entries derived from configured weighted capacity.
+    pub(crate) fn max_entries(&self) -> u64 {
+        self.cache.max_entries()
+    }
+
     /// Configured runtime mode (ODC-C2 admin stats).
     pub(crate) fn mode(&self) -> ObjectDataCacheMode {
         self.cache.mode()

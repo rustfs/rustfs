@@ -369,12 +369,42 @@ static SCANNER_CYCLE_RECOVERY_STATUS_VERSION: AtomicU64 = AtomicU64::new(0);
 // floor load), so `first_detected_at_unix_secs` and the daily budget window
 // describe the whole fault rather than the last attempt.
 static SCANNER_CYCLE_RECOVERY_WINDOW_STARTED_AT: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_SCANNER_LEADER_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Publishes the durably claimed epoch for the lifetime of a local leader iteration.
+pub(super) struct ActiveScannerLeaderEpoch(u64);
+
+impl ActiveScannerLeaderEpoch {
+    pub(super) fn publish(epoch: u64) -> Self {
+        ACTIVE_SCANNER_LEADER_EPOCH.store(epoch, Ordering::Relaxed);
+        Self(epoch)
+    }
+}
+
+impl Drop for ActiveScannerLeaderEpoch {
+    fn drop(&mut self) {
+        let _ = ACTIVE_SCANNER_LEADER_EPOCH.compare_exchange(self.0, 0, Ordering::Relaxed, Ordering::Relaxed);
+        let mut current = SCANNER_CYCLE_RECOVERY_STATUS
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if current.state == "healthy" && current.classification.is_none() && current.leader_epoch == Some(self.0) {
+            current.leader_epoch = None;
+        }
+    }
+}
 
 pub fn scanner_cycle_recovery_status() -> ScannerCycleRecoveryStatus {
-    SCANNER_CYCLE_RECOVERY_STATUS
+    let mut status = SCANNER_CYCLE_RECOVERY_STATUS
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone()
+        .clone();
+    if status.state == "healthy" {
+        let epoch = ACTIVE_SCANNER_LEADER_EPOCH.load(Ordering::Relaxed);
+        if epoch != 0 {
+            status.leader_epoch = Some(epoch);
+        }
+    }
+    status
 }
 
 fn set_scanner_cycle_recovery_status(status: ScannerCycleRecoveryStatus) {
@@ -518,9 +548,22 @@ pub(super) fn record_scanner_cache_cycle_recovery_attempt() {
     set_scanner_cycle_recovery_status(status);
 }
 
+/// Record the claimed leadership epoch in the local cycle-recovery status
+/// while keeping healthy state intact.
+pub(crate) fn record_scanner_leader_epoch_healthy(leader_epoch: u64) {
+    let mut status = scanner_cycle_recovery_status();
+    if status.state == "healthy" && status.classification.is_none() {
+        status.leader_epoch = Some(leader_epoch);
+        set_scanner_cycle_recovery_status(status);
+    }
+}
+
 pub(super) fn clear_scanner_cache_cycle_ahead() {
-    if scanner_cycle_recovery_status().classification.as_deref() == Some(CACHE_CYCLE_AHEAD) {
-        set_scanner_cycle_recovery_status(recovery_status("healthy", None, false));
+    let previous = scanner_cycle_recovery_status();
+    if previous.classification.as_deref() == Some(CACHE_CYCLE_AHEAD) {
+        let mut healthy = recovery_status("healthy", None, false);
+        healthy.leader_epoch = previous.leader_epoch;
+        set_scanner_cycle_recovery_status(healthy);
     }
 }
 
@@ -551,8 +594,11 @@ pub(super) fn record_legacy_incomplete_usage_floor_recovery_pending(leader_epoch
 }
 
 pub(super) fn clear_legacy_incomplete_usage_floor_recovery_status() {
-    if scanner_cycle_recovery_status().classification.as_deref() == Some(LEGACY_INCOMPLETE_USAGE_FLOOR_RECOVERY) {
-        set_scanner_cycle_recovery_status(recovery_status("healthy", None, false));
+    let previous = scanner_cycle_recovery_status();
+    if previous.classification.as_deref() == Some(LEGACY_INCOMPLETE_USAGE_FLOOR_RECOVERY) {
+        let mut healthy = recovery_status("healthy", None, false);
+        healthy.leader_epoch = previous.leader_epoch;
+        set_scanner_cycle_recovery_status(healthy);
     }
 }
 
@@ -2717,9 +2763,12 @@ pub(super) async fn publish_scanner_usage_bootstrap_primary(
         expected_revision: &DataUsageCacheRevision,
         expected_publication_epoch: u64,
         leader_epoch: Option<u64>,
+        initial_bootstrap: bool,
         owns_publication: &(impl Fn() -> bool + Sync),
     ) -> Result<(), ScannerUsageBootstrapPublishError> {
-        let marker = scanner_usage_bootstrap_marker(std::time::SystemTime::now(), leader_epoch);
+        let mut marker = scanner_usage_bootstrap_marker(std::time::SystemTime::now(), leader_epoch);
+        marker.usage_snapshot_initial_bootstrap = initial_bootstrap;
+        marker.usage_snapshot_initial_view_version = initial_bootstrap.then_some(1);
         let data = serde_json::to_vec(&marker).map_err(ScannerUsageBootstrapPublishError::Encode)?;
         let save_result = save_reset_config(
             storeapi.clone(),
@@ -2751,9 +2800,16 @@ pub(super) async fn publish_scanner_usage_bootstrap_primary(
         })
     }
 
-    inner(storeapi, expected_revision, expected_publication_epoch, leader_epoch, &owns_publication)
-        .await
-        .map_err(|err| err.into_scanner_error(context))
+    inner(
+        storeapi,
+        expected_revision,
+        expected_publication_epoch,
+        leader_epoch,
+        matches!(&context, ScannerUsageBootstrapPublishContext::Initial),
+        &owns_publication,
+    )
+    .await
+    .map_err(|err| err.into_scanner_error(context))
 }
 
 pub(super) async fn reset_scanner_usage_state_slots_for_full_rebuild(
@@ -4466,7 +4522,7 @@ pub(super) async fn persist_scanner_cycle_state_for_epoch(
                 revision.preconditions(),
             );
             #[cfg(test)]
-            let injected_failure = tests::cycle_persist_failure::take_failure(leader_epoch);
+            let injected_failure = crate::scanner::tests::cycle_persist_failure::take_failure(leader_epoch);
             #[cfg(test)]
             let save = async {
                 if injected_failure == Some(false) {
@@ -4920,5 +4976,44 @@ where
                 };
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serial_test::serial;
+
+    #[test]
+    #[serial]
+    fn record_scanner_leader_epoch_healthy_populates_epoch_without_clobbering_recovery() {
+        let original = scanner_cycle_recovery_status();
+        set_scanner_cycle_recovery_status(recovery_status("healthy", None, false));
+        assert_eq!(scanner_cycle_recovery_status().leader_epoch, None);
+
+        record_scanner_leader_epoch_healthy(7);
+        let healthy = scanner_cycle_recovery_status();
+        assert_eq!(healthy.state, "healthy");
+        assert!(healthy.classification.is_none());
+        assert_eq!(healthy.leader_epoch, Some(7));
+
+        // Subsequent leader epochs overwrite cleanly while staying healthy.
+        record_scanner_leader_epoch_healthy(8);
+        assert_eq!(scanner_cycle_recovery_status().leader_epoch, Some(8));
+
+        // Active non-healthy recovery classifications are not clobbered.
+        record_scanner_cache_cycle_ahead(1, 5, 8);
+        record_scanner_leader_epoch_healthy(9);
+        let ahead = scanner_cycle_recovery_status();
+        assert_eq!(ahead.classification.as_deref(), Some(CACHE_CYCLE_AHEAD));
+        assert_eq!(ahead.leader_epoch, Some(8));
+
+        // Clearing back to healthy retains the recorded leader epoch.
+        clear_scanner_cache_cycle_ahead();
+        let cleared = scanner_cycle_recovery_status();
+        assert_eq!(cleared.state, "healthy");
+        assert_eq!(cleared.leader_epoch, Some(8));
+
+        set_scanner_cycle_recovery_status(original);
     }
 }

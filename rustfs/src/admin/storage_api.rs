@@ -82,7 +82,7 @@ mod ecstore_metrics {
 mod ecstore_notification {
     pub(crate) use crate::storage::storage_api::ecstore_notification::{
         ClusterTierDailyStats, CrossPoolFenceFleetProofToken, NotificationPeerErr, NotificationSys,
-        acquire_cross_pool_fence_fleet_proof,
+        acquire_or_probe_cross_pool_fence_fleet_proof,
     };
 }
 
@@ -138,8 +138,9 @@ pub(crate) type TierCreds = ecstore_tier::tier_admin::TierCreds;
 pub(crate) type TierType = ecstore_tier::tier_config::TierType;
 pub(crate) type TierConfigUpdateError = crate::storage::storage_api::TierConfigUpdateError;
 
-pub(crate) fn acquire_cross_pool_fence_fleet_proof() -> Option<ecstore_notification::CrossPoolFenceFleetProofToken> {
-    ecstore_notification::acquire_cross_pool_fence_fleet_proof()
+pub(crate) async fn acquire_or_probe_cross_pool_fence_fleet_proof() -> Option<ecstore_notification::CrossPoolFenceFleetProofToken>
+{
+    ecstore_notification::acquire_or_probe_cross_pool_fence_fleet_proof().await
 }
 
 pub(crate) mod runtime_sources {
@@ -337,6 +338,9 @@ pub(crate) mod remote_s3_client {
 pub(crate) mod metadata_sys {
     #[cfg(test)]
     pub(crate) use super::ecstore_bucket::metadata_sys::ConfigWriteLockProbe;
+    pub(crate) use super::ecstore_bucket::metadata_sys::{
+        HourlyLifecycleConfiguration, HourlyLifecycleUpdate, MAX_HOURLY_LIFECYCLE_CONFIG_BYTES, replace_hourly_lifecycle_config,
+    };
     use std::sync::Arc;
 
     use rustfs_gateway_types::persistence::{
@@ -568,7 +572,8 @@ pub(crate) mod replication {
         OperatorRuleContract, REMOTE_TARGET_CAPABILITY_CONTRACT_VERSION, REMOTE_TARGET_READ_ONLY_HISTORICAL_FIELDS,
         REMOTE_TARGET_UNSUPPORTED_FIELDS, REMOTE_TARGET_WRITABLE_FIELDS, REPLICATION_CAPABILITY_CONTRACT_VERSION,
         REPLICATION_READ_ONLY_HISTORICAL_FIELDS, REPLICATION_WRITABLE_FIELDS, assign_site_replication_rule_priorities,
-        merge_incoming_replication_config, replication_target_arn_deployment_id, site_replication_rule_deployment_id,
+        effective_role_target_arn, merge_incoming_replication_config, replication_target_arn_deployment_id,
+        site_replication_rule_deployment_id,
     };
     pub(crate) type BucketReplicationResyncStatus = super::ecstore_bucket::replication::BucketReplicationResyncStatus;
     pub(crate) type BucketStats = super::ecstore_bucket::replication::BucketStats;
@@ -798,15 +803,18 @@ pub(crate) mod versioning_sys {
 
 pub(crate) mod storageclass {
     pub(crate) const CAPABILITY_CONTRACT_VERSION: u32 = super::ecstore_config::storageclass::CAPABILITY_CONTRACT_VERSION;
-    #[cfg(test)]
+    pub(crate) const CLASS_RRS: &str = super::ecstore_config::storageclass::CLASS_RRS;
     pub(crate) const CLASS_STANDARD: &str = super::ecstore_config::storageclass::CLASS_STANDARD;
+    pub(crate) const DEFAULT_RRS_STORAGE_CLASS: &str = super::ecstore_config::storageclass::DEFAULT_RRS_STORAGE_CLASS;
+    #[cfg(test)]
+    pub(crate) const INLINE_BLOCK: &str = super::ecstore_config::storageclass::INLINE_BLOCK;
     pub(crate) const INLINE_BLOCK_ENV: &str = super::ecstore_config::storageclass::INLINE_BLOCK_ENV;
     pub(crate) const LEGACY_LABEL_BEHAVIOR: &str = super::ecstore_config::storageclass::LEGACY_LABEL_BEHAVIOR;
-    pub(crate) const OPTIMIZE_ENV: &str = super::ecstore_config::storageclass::OPTIMIZE_ENV;
     #[cfg(test)]
+    pub(crate) const OPTIMIZE: &str = super::ecstore_config::storageclass::OPTIMIZE;
+    pub(crate) const OPTIMIZE_ENV: &str = super::ecstore_config::storageclass::OPTIMIZE_ENV;
     pub(crate) const RRS: &str = super::ecstore_config::storageclass::RRS;
     pub(crate) const RRS_ENV: &str = super::ecstore_config::storageclass::RRS_ENV;
-    #[cfg(test)]
     pub(crate) const STANDARD: &str = super::ecstore_config::storageclass::STANDARD;
     pub(crate) const STANDARD_ENV: &str = super::ecstore_config::storageclass::STANDARD_ENV;
     pub(crate) const SUPPORTED_WRITE_CLASSES: [&str; 2] = super::ecstore_config::storageclass::SUPPORTED_WRITE_CLASSES;
@@ -819,6 +827,14 @@ pub(crate) mod storageclass {
         set_drive_counts: &[usize],
     ) -> super::Result<Config> {
         super::ecstore_config::storageclass::lookup_config_for_pools(kvs, set_drive_counts)
+    }
+
+    pub(crate) fn resolve_persisted_standard_parity(raw_value: &str, drives_per_set: usize) -> super::Result<usize> {
+        super::ecstore_config::storageclass::resolve_persisted_standard_parity(raw_value, drives_per_set)
+    }
+
+    pub(crate) fn resolve_persisted_rrs_parity(raw_value: &str, drives_per_set: usize) -> super::Result<usize> {
+        super::ecstore_config::storageclass::resolve_persisted_rrs_parity(raw_value, drives_per_set)
     }
 }
 
@@ -947,7 +963,7 @@ pub(crate) static ERR_TIER_NOT_FOUND: AdminErrorRef = AdminErrorRef(|| &ecstore_
 pub(crate) static ERR_TIER_RESERVED_NAME: AdminErrorRef = AdminErrorRef(|| &ecstore_tier::tier_handlers::ERR_TIER_RESERVED_NAME);
 
 pub(crate) mod data_usage {
-    pub(crate) use crate::storage::storage_api::ecstore_data_usage::verified_account_bucket_usage;
+    pub(crate) use crate::storage::storage_api::ecstore_data_usage::{load_admin_usage_snapshot, verified_account_bucket_usage};
     use std::sync::Arc;
 
     pub(crate) async fn load_bucket_scan_progress_for_admin(
@@ -1009,6 +1025,8 @@ pub(crate) mod bucket {
 
 pub(crate) mod cluster {
     pub(crate) type NotificationPeerErr = super::ecstore_notification::NotificationPeerErr;
+
+    pub(crate) use crate::storage::storage_api::ecstore_admin::get_online_offline_disks_stats;
 
     pub(crate) use super::ecstore_cluster::{
         ClusterDriveMembership, ClusterEndpointType, ClusterLocalNodeStorage, ClusterLocalNodeStorageSnapshot,

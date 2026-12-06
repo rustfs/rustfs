@@ -3,12 +3,12 @@
 
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet, BinaryHeap},
-    num::NonZeroUsize,
+    collections::{BTreeSet, BinaryHeap},
+    num::{NonZeroU8, NonZeroUsize},
     sync::Arc,
 };
 
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt, stream::BoxStream};
 use lance::{
     Dataset,
     dataset::{
@@ -20,15 +20,17 @@ use lance::{
     },
     deps::{
         arrow_array::{
-            Array, ArrayRef, FixedSizeListArray, Float32Array, LargeBinaryArray, LargeStringArray, RecordBatch, StringArray,
-            UInt64Array,
+            Array, ArrayRef, BinaryArray, FixedSizeListArray, Float32Array, LargeBinaryArray, LargeStringArray, RecordBatch,
+            StringArray, UInt64Array,
+            builder::{LargeBinaryBuilder, StringBuilder},
         },
-        arrow_schema::{ArrowError, DataType, Field, Schema as ArrowSchema},
+        arrow_schema::{ArrowError, DataType, Field},
         datafusion::{
             logical_expr::Expr,
             prelude::{col, lit},
         },
     },
+    index::DatasetIndexExt,
 };
 use lance_file::version::LanceFileVersion;
 use lance_table::io::commit::CommitHandler;
@@ -36,10 +38,22 @@ use serde_json::{Map, Value};
 
 use crate::vector::{
     filter::ValidatedFilter,
-    model::{VectorDistanceMetric, VectorInputError, validate_metadata_key_count, validate_vector},
+    model::{
+        MAX_FILTERABLE_METADATA_BYTES, MAX_TOTAL_METADATA_BYTES, VectorDistanceMetric, VectorInputError,
+        validate_metadata_entries, validate_vector,
+    },
 };
 
-use super::{LanceManifestError, VectorIndexManifestSpec, filter::filter_expr};
+use super::{
+    LanceManifestError, VectorIndexManifestSpec,
+    files::KEY_BTREE_INDEX_NAME,
+    filter::filter_expr,
+    schema::{FILTER_METADATA_COLUMN, KEY_COLUMN, PAYLOAD_METADATA_COLUMN, VECTOR_COLUMN, arrow_vector_schema},
+};
+
+const ANN_MIN_ROWS: u64 = 1_024;
+const KEY_BTREE_MIN_ROWS: u64 = 10_000;
+const IVF_SQ_MIN_ROWS: u64 = 25_000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct VectorRecord {
@@ -63,12 +77,13 @@ pub(crate) struct VectorProjection {
 
 impl VectorProjection {
     fn columns(self) -> Vec<&'static str> {
-        let mut columns = vec!["key"];
+        let mut columns = vec![KEY_COLUMN];
         if self.data {
-            columns.push("vector");
+            columns.push(VECTOR_COLUMN);
         }
         if self.metadata {
-            columns.push("metadata");
+            columns.push(FILTER_METADATA_COLUMN);
+            columns.push(PAYLOAD_METADATA_COLUMN);
         }
         columns
     }
@@ -150,64 +165,82 @@ pub(crate) fn validate_record_keys(records: &[VectorRecord]) -> Result<(), Datas
     Ok(())
 }
 
-fn serialize_metadata(
+fn split_record_metadata(
     metadata: Option<&Map<String, Value>>,
     non_filterable_keys: &BTreeSet<String>,
-) -> Result<Option<String>, DatasetError> {
+) -> Result<(Option<String>, Option<Vec<u8>>), DatasetError> {
     let Some(metadata) = metadata else {
-        return Ok(None);
+        return Ok((None, None));
     };
-    // Reuse the persisted JSON representation when measuring the total metadata bytes.
-    let json = serde_json::to_string(metadata)?;
-    if json.len() > 40_960 {
-        return Err(VectorInputError::MetadataTooLarge { size_bytes: json.len() }.into());
-    }
-    let filterable_bytes = if metadata.keys().any(|key| non_filterable_keys.contains(key)) {
-        let filterable: BTreeMap<_, _> = metadata
-            .iter()
-            .filter(|(key, _)| !non_filterable_keys.contains(*key))
-            .collect();
-        serde_json::to_vec(&filterable)?.len()
-    } else {
-        json.len()
-    };
-    if filterable_bytes > 2_048 {
-        return Err(VectorInputError::FilterableMetadataTooLarge {
-            size_bytes: filterable_bytes,
+    validate_metadata_entries(metadata, non_filterable_keys)?;
+    let full_json = serde_json::to_string(metadata)?;
+    if full_json.len() > MAX_TOTAL_METADATA_BYTES {
+        return Err(VectorInputError::MetadataTooLarge {
+            size_bytes: full_json.len(),
         }
         .into());
     }
-    Ok(Some(json))
+    if !metadata.keys().any(|key| non_filterable_keys.contains(key)) {
+        if full_json.len() > MAX_FILTERABLE_METADATA_BYTES {
+            return Err(VectorInputError::FilterableMetadataTooLarge {
+                size_bytes: full_json.len(),
+            }
+            .into());
+        }
+        return Ok((Some(full_json), None));
+    }
+
+    let mut filter_map = Map::new();
+    let mut payload_map = Map::new();
+    for (key, value) in metadata {
+        if non_filterable_keys.contains(key) {
+            payload_map.insert(key.clone(), value.clone());
+        } else {
+            filter_map.insert(key.clone(), value.clone());
+        }
+    }
+    let filter_json = serde_json::to_string(&filter_map)?;
+    if filter_json.len() > MAX_FILTERABLE_METADATA_BYTES {
+        return Err(VectorInputError::FilterableMetadataTooLarge {
+            size_bytes: filter_json.len(),
+        }
+        .into());
+    }
+    let filter_col = (!filter_map.is_empty() || payload_map.is_empty()).then_some(filter_json);
+    let payload_col = (!payload_map.is_empty())
+        .then(|| serde_json::to_vec(&payload_map))
+        .transpose()?;
+    Ok((filter_col, payload_col))
 }
 
 pub(super) fn record_batch(records: &[VectorRecord], index: &VectorIndexManifestSpec) -> Result<RecordBatch, DatasetError> {
     validate_record_keys(records)?;
+    let mut filter_builder = StringBuilder::with_capacity(records.len(), records.len() * 64);
+    let mut payload_builder = LargeBinaryBuilder::with_capacity(records.len(), 0);
     for record in records {
-        if let Some(metadata) = &record.metadata {
-            validate_metadata_key_count(metadata)?;
-        }
         validate_vector(&record.data, index.dimension, index.distance_metric)?;
+        let (filter_json, payload_bytes) = split_record_metadata(record.metadata.as_ref(), &index.non_filterable_metadata_keys)?;
+        match filter_json {
+            Some(json) => filter_builder.append_value(&json),
+            None => filter_builder.append_null(),
+        }
+        match payload_bytes {
+            Some(bytes) => payload_builder.append_value(&bytes),
+            None => payload_builder.append_null(),
+        }
     }
-    let dimension = i32::try_from(index.dimension.get()).map_err(|_| DatasetError::InvalidColumn { column: "vector" })?;
+    let dimension = i32::try_from(index.dimension.get()).map_err(|_| DatasetError::InvalidColumn { column: VECTOR_COLUMN })?;
     let vector_field = Arc::new(Field::new("item", DataType::Float32, false));
     let data = Float32Array::from_iter_values(records.iter().flat_map(|record| record.data.iter().copied()));
-    let vectors = FixedSizeListArray::try_new(vector_field.clone(), dimension, Arc::new(data), None)?;
-    let metadata = records
-        .iter()
-        .map(|record| serialize_metadata(record.metadata.as_ref(), &index.non_filterable_metadata_keys))
-        .collect::<Result<Vec<_>, _>>()?;
-    let metadata = lance_arrow::json::JsonArray::try_from_iter(metadata)?.into_inner();
-    let schema = Arc::new(ArrowSchema::new(vec![
-        Field::new("key", DataType::Utf8, false),
-        Field::new("vector", DataType::FixedSizeList(vector_field, dimension), false),
-        lance_arrow::json::json_field("metadata", true),
-    ]));
+    let vectors = FixedSizeListArray::try_new(vector_field, dimension, Arc::new(data), None)?;
+    let schema = Arc::new(arrow_vector_schema(index.dimension)?);
     Ok(RecordBatch::try_new(
         schema,
         vec![
             Arc::new(StringArray::from_iter_values(records.iter().map(|record| record.key.as_str()))),
             Arc::new(vectors),
-            Arc::new(metadata),
+            Arc::new(filter_builder.finish()),
+            Arc::new(payload_builder.finish()),
         ],
     )?)
 }
@@ -217,10 +250,11 @@ pub(super) async fn put(
     batch: RecordBatch,
     handler: Arc<dyn CommitHandler>,
 ) -> Result<Dataset, DatasetError> {
-    let uncommitted = MergeInsertBuilder::try_new(dataset.clone(), vec!["key".to_string()])?
+    let uncommitted = MergeInsertBuilder::try_new(dataset.clone(), vec![KEY_COLUMN.to_string()])?
         .when_matched(WhenMatched::UpdateAll)
         .when_not_matched(WhenNotMatched::InsertAll)
         .write_mode(MergeInsertWriteMode::RewriteRows)
+        .use_index(true)
         .data_storage_version(LanceFileVersion::V2_2)
         .conflict_retries(0)
         .commit_retries(0)
@@ -239,16 +273,19 @@ pub(super) async fn delete(
     dataset: Arc<Dataset>,
     keys: &[String],
     handler: Arc<dyn CommitHandler>,
-) -> Result<Dataset, DatasetError> {
+) -> Result<Option<Dataset>, DatasetError> {
     let uncommitted = DeleteBuilder::from_expr(dataset.clone(), key_filter(keys))
         .conflict_retries(0)
         .execute_uncommitted()
         .await?;
+    if uncommitted.num_deleted_rows == 0 {
+        return Ok(None);
+    }
     let mut commit = commit_builder(dataset, handler);
     if let Some(affected_rows) = uncommitted.affected_rows {
         commit = commit.with_affected_rows(affected_rows);
     }
-    Ok(commit.execute(uncommitted.transaction).await?)
+    Ok(Some(commit.execute(uncommitted.transaction).await?))
 }
 
 fn commit_builder(dataset: Arc<Dataset>, handler: Arc<dyn CommitHandler>) -> CommitBuilder<'static> {
@@ -260,7 +297,7 @@ fn commit_builder(dataset: Arc<Dataset>, handler: Arc<dyn CommitHandler>) -> Com
 }
 
 fn key_filter(keys: &[String]) -> Expr {
-    col("key").in_list(keys.iter().cloned().map(lit).collect(), false)
+    col(KEY_COLUMN).in_list(keys.iter().cloned().map(lit).collect(), false)
 }
 
 pub(super) async fn get(
@@ -268,12 +305,75 @@ pub(super) async fn get(
     keys: &[String],
     projection: VectorProjection,
 ) -> Result<Vec<ProjectedVector>, DatasetError> {
+    let use_key_index = dataset
+        .load_indices()
+        .await?
+        .iter()
+        .any(|index| index.name == KEY_BTREE_INDEX_NAME);
     let mut scanner = dataset.scan();
-    scanner.project(&projection.columns())?.filter_expr(key_filter(keys));
+    scanner
+        .project(&projection.columns())?
+        .use_scalar_index(use_key_index)
+        .filter_expr(key_filter(keys));
     let batch = scanner.try_into_batch().await?;
     decode_records(&batch, projection)
 }
 
+pub(super) async fn list_stream(
+    dataset: &Dataset,
+    offset: u64,
+    stride: NonZeroU8,
+    projection: VectorProjection,
+) -> Result<BoxStream<'static, Result<Vec<ProjectedVector>, DatasetError>>, DatasetError> {
+    let offset = i64::try_from(offset).map_err(|_| DatasetError::InvalidOffset)?;
+    let mut scanner = dataset.scan();
+    scanner
+        .scan_in_order(true)
+        .use_scalar_index(false)
+        .batch_size(256)
+        .batch_size_bytes(4 * 1024 * 1024)
+        .batch_readahead(1)
+        .fragment_readahead(1)
+        .io_buffer_size(8 * 1024 * 1024)
+        .limit(None, Some(offset))?;
+    let stride = usize::from(stride.get());
+    if stride > 1 {
+        // Scan live row IDs in snapshot order, then fetch the requested columns only for this segment.
+        let projected_rows = if projection.metadata {
+            8
+        } else if projection.data {
+            64
+        } else {
+            256
+        };
+        scanner.empty_project()?.with_row_id().batch_size(projected_rows * stride);
+        let stream = scanner.try_into_stream().await?;
+        let dataset = dataset.clone();
+        let mut skip = 0;
+        return Ok(stream
+            .map(move |batch| {
+                let batch = batch?;
+                let ids = required_array::<UInt64Array>(&batch, "_rowid")?;
+                let selected: Vec<u64> = (skip..ids.len()).step_by(stride).map(|row| ids.value(row)).collect();
+                skip = (skip + stride - ids.len() % stride) % stride;
+                Ok::<_, DatasetError>(selected)
+            })
+            .try_filter(|ids| std::future::ready(!ids.is_empty()))
+            .and_then(move |ids| {
+                let dataset = dataset.clone();
+                async move { take_rows(&dataset, &ids, projection).await }
+            })
+            .boxed());
+    }
+    scanner.project(&projection.columns())?;
+    let stream = scanner.try_into_stream().await?;
+    Ok(stream
+        .map_err(DatasetError::from)
+        .and_then(move |batch| std::future::ready(decode_records(&batch, projection)))
+        .boxed())
+}
+
+#[cfg(test)]
 pub(super) async fn list_batch(
     dataset: &Dataset,
     offset: u64,
@@ -320,7 +420,7 @@ pub(super) async fn query_matches(
     }
     let mut scanner = dataset.scan();
     scanner
-        .project(&["key", "vector"])?
+        .project(&[KEY_COLUMN, VECTOR_COLUMN])?
         .with_row_id()
         .prefilter(true)
         .use_scalar_index(false)
@@ -336,20 +436,20 @@ pub(super) async fn query_matches(
     let mut stream = scanner.try_into_stream().await?;
     let mut matches = BinaryHeap::<RankedQueryMatch>::with_capacity(top_k.get());
     while let Some(batch) = stream.try_next().await? {
-        let keys = required_array::<StringArray>(&batch, "key")?;
+        let keys = required_array::<StringArray>(&batch, KEY_COLUMN)?;
         let row_ids = required_array::<UInt64Array>(&batch, "_rowid")?;
-        let vectors = required_array::<FixedSizeListArray>(&batch, "vector")?;
+        let vectors = required_array::<FixedSizeListArray>(&batch, VECTOR_COLUMN)?;
         for row in 0..batch.num_rows() {
             let values = vectors.value(row);
             let values = values
                 .as_any()
                 .downcast_ref::<Float32Array>()
-                .ok_or(DatasetError::InvalidColumn { column: "vector" })?;
+                .ok_or(DatasetError::InvalidColumn { column: VECTOR_COLUMN })?;
             if values.null_count() != 0 {
-                return Err(DatasetError::InvalidColumn { column: "vector" });
+                return Err(DatasetError::InvalidColumn { column: VECTOR_COLUMN });
             }
             validate_vector(values.values(), index.dimension, index.distance_metric)
-                .map_err(|_| DatasetError::InvalidColumn { column: "vector" })?;
+                .map_err(|_| DatasetError::InvalidColumn { column: VECTOR_COLUMN })?;
             let candidate = RankedQueryMatch(QueryMatch {
                 key: keys.value(row).to_string(),
                 row_id: row_ids.value(row),
@@ -412,17 +512,25 @@ fn required_array<'a, T: Array + 'static>(batch: &'a RecordBatch, column: &'stat
 }
 
 fn decode_records(batch: &RecordBatch, projection: VectorProjection) -> Result<Vec<ProjectedVector>, DatasetError> {
-    let keys = required_array::<StringArray>(batch, "key")?;
+    let keys = required_array::<StringArray>(batch, KEY_COLUMN)?;
     let vectors = projection
         .data
-        .then(|| required_array::<FixedSizeListArray>(batch, "vector"))
+        .then(|| required_array::<FixedSizeListArray>(batch, VECTOR_COLUMN))
         .transpose()?;
-    let metadata = projection
+    let metadata_columns = projection
         .metadata
         .then(|| {
-            batch
-                .column_by_name("metadata")
-                .ok_or(DatasetError::InvalidColumn { column: "metadata" })
+            let filter_col = batch
+                .column_by_name(FILTER_METADATA_COLUMN)
+                .ok_or(DatasetError::InvalidColumn {
+                    column: FILTER_METADATA_COLUMN,
+                })?;
+            let payload_col = batch
+                .column_by_name(PAYLOAD_METADATA_COLUMN)
+                .ok_or(DatasetError::InvalidColumn {
+                    column: PAYLOAD_METADATA_COLUMN,
+                })?;
+            Ok::<_, DatasetError>((filter_col, payload_col))
         })
         .transpose()?;
     (0..batch.num_rows())
@@ -433,36 +541,61 @@ fn decode_records(batch: &RecordBatch, projection: VectorProjection) -> Result<V
                     let values = values
                         .as_any()
                         .downcast_ref::<Float32Array>()
-                        .ok_or(DatasetError::InvalidColumn { column: "vector" })?;
+                        .ok_or(DatasetError::InvalidColumn { column: VECTOR_COLUMN })?;
                     if values.null_count() != 0 || values.values().iter().any(|value| !value.is_finite()) {
-                        return Err(DatasetError::InvalidColumn { column: "vector" });
+                        return Err(DatasetError::InvalidColumn { column: VECTOR_COLUMN });
                     }
                     Ok(values.values().to_vec())
                 })
                 .transpose()?;
+            let metadata = metadata_columns
+                .map(|(filter_col, payload_col)| decode_record_metadata(filter_col, payload_col, row))
+                .transpose()?
+                .flatten();
             Ok(ProjectedVector {
                 key: keys.value(row).to_string(),
                 data,
-                metadata: metadata.map(|values| decode_metadata(values, row)).transpose()?.flatten(),
+                metadata,
             })
         })
         .collect()
 }
 
-fn decode_metadata(values: &ArrayRef, row: usize) -> Result<Option<Map<String, Value>>, DatasetError> {
+fn array_json_bytes<'a>(values: &'a ArrayRef, row: usize, column: &'static str) -> Result<Option<&'a [u8]>, DatasetError> {
     if values.is_null(row) {
         return Ok(None);
     }
-    let json = if let Some(values) = values.as_any().downcast_ref::<LargeBinaryArray>() {
-        lance_arrow::json::decode_json(values.value(row))
-    } else if let Some(values) = values.as_any().downcast_ref::<StringArray>() {
-        values.value(row).to_string()
-    } else if let Some(values) = values.as_any().downcast_ref::<LargeStringArray>() {
-        values.value(row).to_string()
+    if let Some(strings) = values.as_any().downcast_ref::<StringArray>() {
+        Ok(Some(strings.value(row).as_bytes()))
+    } else if let Some(strings) = values.as_any().downcast_ref::<LargeStringArray>() {
+        Ok(Some(strings.value(row).as_bytes()))
+    } else if let Some(binary) = values.as_any().downcast_ref::<LargeBinaryArray>() {
+        Ok(Some(binary.value(row)))
+    } else if let Some(binary) = values.as_any().downcast_ref::<BinaryArray>() {
+        Ok(Some(binary.value(row)))
     } else {
-        return Err(DatasetError::InvalidColumn { column: "metadata" });
-    };
-    Ok(Some(serde_json::from_str(&json)?))
+        Err(DatasetError::InvalidColumn { column })
+    }
+}
+
+fn decode_record_metadata(
+    filter_col: &ArrayRef,
+    payload_col: &ArrayRef,
+    row: usize,
+) -> Result<Option<Map<String, Value>>, DatasetError> {
+    let filter_bytes = array_json_bytes(filter_col, row, FILTER_METADATA_COLUMN)?;
+    let payload_bytes = array_json_bytes(payload_col, row, PAYLOAD_METADATA_COLUMN)?;
+    match (filter_bytes, payload_bytes) {
+        (None, None) => Ok(None),
+        (Some(filter), None) => Ok(Some(serde_json::from_slice(filter)?)),
+        (None, Some(payload)) => Ok(Some(serde_json::from_slice(payload)?)),
+        (Some(filter), Some(payload)) => {
+            let mut combined: Map<String, Value> = serde_json::from_slice(filter)?;
+            let non_filterable: Map<String, Value> = serde_json::from_slice(payload)?;
+            combined.extend(non_filterable);
+            Ok(Some(combined))
+        }
+    }
 }
 
 pub(super) fn numeric_vector_eligible(vector: &[f32], metric: VectorDistanceMetric) -> bool {
@@ -478,7 +611,7 @@ pub(super) async fn numeric_eligibility(
 ) -> Result<Option<u64>, DatasetError> {
     let mut scanner = dataset.scan();
     scanner
-        .project(&["vector"])?
+        .project(&[VECTOR_COLUMN])?
         .use_scalar_index(false)
         .batch_size(128)
         .batch_size_bytes(4 * 1024 * 1024)
@@ -491,13 +624,13 @@ pub(super) async fn numeric_eligibility(
         let _reservation = control
             .map(|control| control.reserve_batch(batch.get_array_memory_size() as u64))
             .transpose()?;
-        let vectors = required_array::<FixedSizeListArray>(&batch, "vector")?;
+        let vectors = required_array::<FixedSizeListArray>(&batch, VECTOR_COLUMN)?;
         for row in 0..batch.num_rows() {
             let values = vectors.value(row);
             let values = values
                 .as_any()
                 .downcast_ref::<Float32Array>()
-                .ok_or(DatasetError::InvalidColumn { column: "vector" })?;
+                .ok_or(DatasetError::InvalidColumn { column: VECTOR_COLUMN })?;
             if values.null_count() != 0 || !numeric_vector_eligible(values.values(), index.distance_metric) {
                 return Ok(None);
             }
@@ -508,6 +641,99 @@ pub(super) async fn numeric_eligibility(
         tokio::task::yield_now().await;
     }
     Ok(Some(count))
+}
+
+pub(super) async fn numeric_eligibility_unindexed(
+    dataset: &Dataset,
+    index: &VectorIndexManifestSpec,
+    index_metadata: &lance_table::format::IndexMetadata,
+) -> Result<bool, DatasetError> {
+    let Some(covered) = index_metadata.fragment_bitmap.as_ref() else {
+        return Ok(false);
+    };
+    let unindexed: Vec<_> = dataset
+        .get_fragments()
+        .into_iter()
+        .filter(|fragment| !covered.contains(fragment.id() as u32))
+        .map(|fragment| fragment.metadata().clone())
+        .collect();
+    if unindexed.is_empty() {
+        return Ok(true);
+    }
+    let mut scanner = dataset.scan();
+    scanner
+        .with_fragments(unindexed)
+        .project(&[VECTOR_COLUMN])?
+        .use_scalar_index(false)
+        .batch_size(128)
+        .batch_size_bytes(4 * 1024 * 1024)
+        .batch_readahead(1)
+        .fragment_readahead(1)
+        .io_buffer_size(8 * 1024 * 1024);
+    let mut stream = scanner.try_into_stream().await?;
+    while let Some(batch) = stream.try_next().await? {
+        let vectors = required_array::<FixedSizeListArray>(&batch, VECTOR_COLUMN)?;
+        for row in 0..batch.num_rows() {
+            let values = vectors.value(row);
+            let values = values
+                .as_any()
+                .downcast_ref::<Float32Array>()
+                .ok_or(DatasetError::InvalidColumn { column: VECTOR_COLUMN })?;
+            if values.null_count() != 0 || !numeric_vector_eligible(values.values(), index.distance_metric) {
+                return Ok(false);
+            }
+        }
+        tokio::task::yield_now().await;
+    }
+    Ok(true)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AdaptiveIndexPlan {
+    index_type: lance_index::IndexType,
+    partitions: usize,
+    build_key_btree: bool,
+}
+
+fn plan_adaptive_index(rows: u64) -> Result<Option<AdaptiveIndexPlan>, DatasetError> {
+    if rows < ANN_MIN_ROWS {
+        return Ok(None);
+    }
+    let build_key_btree = rows >= KEY_BTREE_MIN_ROWS;
+    if rows < IVF_SQ_MIN_ROWS {
+        let partitions = usize::try_from((rows / 256).clamp(1, 64)).map_err(|_| DatasetError::InvalidOffset)?;
+        return Ok(Some(AdaptiveIndexPlan {
+            index_type: lance_index::IndexType::IvfFlat,
+            partitions,
+            build_key_btree,
+        }));
+    }
+    let partitions = ((rows as f64).sqrt() as usize).clamp(16, 4096);
+    Ok(Some(AdaptiveIndexPlan {
+        index_type: lance_index::IndexType::IvfSq,
+        partitions,
+        build_key_btree,
+    }))
+}
+
+fn build_probe_schedule(partitions: usize) -> Vec<usize> {
+    if partitions == 0 {
+        return Vec::new();
+    }
+    if partitions <= 8 {
+        return vec![partitions];
+    }
+    if partitions <= 64 {
+        return vec![8, partitions];
+    }
+    let mut schedule = Vec::with_capacity(3);
+    for candidate in [8, 32, 128] {
+        let clamped = candidate.min(partitions);
+        if schedule.last().copied() != Some(clamped) {
+            schedule.push(clamped);
+        }
+    }
+    schedule
 }
 
 struct MaintenanceIndexProgress(crate::table_catalog::VectorMaintenanceControl);
@@ -533,84 +759,118 @@ impl lance_index::progress::IndexBuildProgress for MaintenanceIndexProgress {
     }
 }
 
+async fn index_needs_refresh(
+    dataset: &Dataset,
+    indices: &[lance_table::format::IndexMetadata],
+    name: &str,
+    min_uncovered_rows: u64,
+) -> Result<bool, DatasetError> {
+    let Some(index) = indices.iter().find(|index| index.name == name) else {
+        return Ok(true);
+    };
+    let covered = index.fragment_bitmap.as_ref().ok_or(DatasetError::InvalidColumn {
+        column: "index coverage",
+    })?;
+    let mut uncovered = 0;
+    for fragment in dataset.get_fragments() {
+        let id = u32::try_from(fragment.id()).map_err(|_| DatasetError::InvalidOffset)?;
+        if !covered.contains(id) {
+            let rows = u64::try_from(fragment.count_rows(None).await?).map_err(|_| DatasetError::InvalidOffset)?;
+            uncovered += rows;
+            if uncovered >= min_uncovered_rows {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 pub(super) async fn build_ann(
     dataset: Arc<Dataset>,
     index: &VectorIndexManifestSpec,
     handler: Arc<dyn CommitHandler>,
     control: &crate::table_catalog::VectorMaintenanceControl,
 ) -> Result<Option<Dataset>, DatasetError> {
-    use lance::index::{CreateIndexBuilder, DatasetIndexExt, vector::VectorIndexParams};
-    use lance_index::{IndexType, vector::ivf::builder::IvfBuildParams};
+    use lance::index::{CreateIndexBuilder, vector::VectorIndexParams};
+    use lance_index::{
+        IndexType,
+        scalar::ScalarIndexParams,
+        vector::{ivf::builder::IvfBuildParams, sq::builder::SQBuildParams},
+    };
     use lance_table::transaction::{Operation, TransactionBuilder};
     control.check_admission()?;
-    let Some(rows) = numeric_eligibility(&dataset, index, Some(control)).await? else {
+    let rows = u64::try_from(dataset.count_rows(None).await?).map_err(|_| DatasetError::InvalidOffset)?;
+    let Some(plan) = plan_adaptive_index(rows)? else {
         return Ok(None);
     };
-    if rows < 1024 {
+    let old_indices = dataset.load_indices().await?;
+    let refresh_threshold = ANN_MIN_ROWS.max(rows.div_ceil(5));
+    let build_keys =
+        plan.build_key_btree && index_needs_refresh(&dataset, &old_indices, KEY_BTREE_INDEX_NAME, refresh_threshold).await?;
+    let build_vectors = index_needs_refresh(&dataset, &old_indices, super::files::ANN_INDEX_NAME, refresh_threshold).await?
+        && numeric_eligibility(&dataset, index, Some(control)).await?.is_some();
+    if !build_vectors && !build_keys {
         return Ok(None);
     }
-    let partitions = usize::try_from((rows / 256).clamp(1, 64)).map_err(|_| DatasetError::InvalidOffset)?;
-    let old_indices = dataset.load_indices().await?;
-    if let Some(old) = old_indices
-        .iter()
-        .find(|metadata| metadata.name == super::files::ANN_INDEX_NAME)
-    {
-        let coverage = old
-            .fragment_bitmap
-            .as_ref()
-            .ok_or(DatasetError::InvalidColumn { column: "ANN coverage" })?;
-        let uncovered = dataset
-            .get_fragments()
-            .into_iter()
-            .filter(|fragment| !coverage.contains(fragment.id() as u32))
-            .try_fold(0usize, |sum, fragment| {
-                sum.checked_add(fragment.metadata().num_rows().unwrap_or(0))
-                    .ok_or(DatasetError::InvalidOffset)
-            })?;
-        if (uncovered as u64) < 1024.max(rows.div_ceil(5)) {
-            return Ok(None);
-        }
-    }
-    #[cfg(test)]
-    crate::vector::fault_test::ann_input_opened(
-        dataset
-            .get_fragments()
-            .iter()
-            .map(|fragment| fragment.metadata().id)
-            .collect(),
-        rows,
-    )
-    .await;
-    let params = VectorIndexParams::with_ivf_flat_params(
-        match index.distance_metric {
+    let mut new_indices = Vec::with_capacity(2);
+    if build_vectors {
+        #[cfg(test)]
+        crate::vector::fault_test::ann_input_opened(
+            dataset
+                .get_fragments()
+                .iter()
+                .map(|fragment| fragment.metadata().id)
+                .collect(),
+            rows,
+        )
+        .await;
+        let metric_type = match index.distance_metric {
             VectorDistanceMetric::Cosine => "cosine",
             VectorDistanceMetric::Euclidean => "l2",
         }
-        .try_into()?,
-        IvfBuildParams {
+        .try_into()?;
+        let ivf_params = IvfBuildParams {
             max_iters: 20,
             sample_rate: 64,
-            ..IvfBuildParams::new(partitions)
-        },
-    );
-    let mut working = dataset.as_ref().clone();
-    let metadata = CreateIndexBuilder::new(&mut working, &["vector"], IndexType::IvfFlat, &params)
-        .name(super::files::ANN_INDEX_NAME.to_owned())
-        .replace(true)
-        .train(true)
-        .progress(Arc::new(MaintenanceIndexProgress(control.clone())))
-        .execute_uncommitted()
-        .await?;
-    control.check_admission()?;
+            ..IvfBuildParams::new(plan.partitions)
+        };
+        let params = match plan.index_type {
+            IndexType::IvfSq => VectorIndexParams::with_ivf_sq_params(metric_type, ivf_params, SQBuildParams::default()),
+            _ => VectorIndexParams::with_ivf_flat_params(metric_type, ivf_params),
+        };
+        let mut working = dataset.as_ref().clone();
+        let ann_metadata = CreateIndexBuilder::new(&mut working, &[VECTOR_COLUMN], plan.index_type, &params)
+            .name(super::files::ANN_INDEX_NAME.to_owned())
+            .replace(true)
+            .train(true)
+            .progress(Arc::new(MaintenanceIndexProgress(control.clone())))
+            .execute_uncommitted()
+            .await?;
+        control.check_admission()?;
+        new_indices.push(ann_metadata);
+    }
+    if build_keys {
+        let mut key_working = dataset.as_ref().clone();
+        let btree_metadata =
+            CreateIndexBuilder::new(&mut key_working, &[KEY_COLUMN], IndexType::BTree, &ScalarIndexParams::default())
+                .name(KEY_BTREE_INDEX_NAME.to_owned())
+                .replace(true)
+                .train(true)
+                .progress(Arc::new(MaintenanceIndexProgress(control.clone())))
+                .execute_uncommitted()
+                .await?;
+        control.check_admission()?;
+        new_indices.push(btree_metadata);
+    }
     let removed_indices = old_indices
         .iter()
-        .filter(|metadata| metadata.name == super::files::ANN_INDEX_NAME)
+        .filter(|old| new_indices.iter().any(|new| new.name == old.name))
         .cloned()
         .collect();
     let transaction = TransactionBuilder::new(
         dataset.version().version,
         Operation::CreateIndex {
-            new_indices: vec![metadata],
+            new_indices,
             removed_indices,
         },
     )
@@ -627,16 +887,23 @@ async fn ann_query_matches(
     partitions: usize,
 ) -> Result<Option<Vec<QueryMatch>>, DatasetError> {
     let rows = dataset.count_rows(None).await?;
-    let candidate_k = top_k.get().checked_mul(4).ok_or(DatasetError::InvalidQueryLimit)?.min(rows);
+    let base_candidate_k = top_k.get().checked_mul(4).ok_or(DatasetError::InvalidQueryLimit)?;
+    let candidate_k = if partitions > 64 {
+        base_candidate_k.max(64).min(rows)
+    } else {
+        base_candidate_k.min(rows)
+    };
     if candidate_k == 0 {
         return Ok(Some(Vec::new()));
     }
-    for probes in [partitions.min(8), partitions] {
+    let probe_schedule = build_probe_schedule(partitions);
+    for &probes in &probe_schedule {
         let mut scanner = dataset.scan();
         scanner
-            .project(&["key"])?
+            .nearest(VECTOR_COLUMN, &Float32Array::from(query.to_vec()), candidate_k)?
+            .project(&[KEY_COLUMN, "_distance"])?
             .with_row_id()
-            .nearest("vector", &Float32Array::from(query.to_vec()), candidate_k)?
+            .disable_scoring_autoprojection()
             .distance_metric(
                 match index.distance_metric {
                     VectorDistanceMetric::Cosine => "cosine",
@@ -655,7 +922,7 @@ async fn ann_query_matches(
         let mut candidates = Vec::with_capacity(candidate_k);
         let mut ids = BTreeSet::new();
         while let Some(batch) = stream.try_next().await? {
-            let keys = required_array::<StringArray>(&batch, "key")?;
+            let keys = required_array::<StringArray>(&batch, KEY_COLUMN)?;
             let row_ids = required_array::<UInt64Array>(&batch, "_rowid")?;
             let distances = required_array::<Float32Array>(&batch, "_distance")?;
             for row in 0..batch.num_rows() {
@@ -680,7 +947,12 @@ async fn ann_query_matches(
         }
         let query_norm = query.iter().map(|value| f64::from(*value).powi(2)).sum::<f64>().sqrt();
         let mut matches = BinaryHeap::<RankedQueryMatch>::with_capacity(top_k.get());
-        for chunk in candidates.chunks(128) {
+        let bytes_per_vector = usize::try_from(index.dimension.get())
+            .unwrap_or(4096)
+            .saturating_mul(4)
+            .max(1);
+        let rows_per_chunk = ((4 * 1024 * 1024) / bytes_per_vector).clamp(128, 2048);
+        for chunk in candidates.chunks(rows_per_chunk) {
             let row_ids = chunk.iter().map(|candidate| candidate.0).collect::<Vec<_>>();
             let originals = take_rows(
                 dataset,
@@ -736,5 +1008,223 @@ pub(super) fn compaction_options() -> lance::dataset::optimize::CompactionOption
         defer_index_remap: false,
         data_storage_version: Some(LanceFileVersion::V2_2),
         ..CompactionOptions::default()
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use crate::table_catalog::CatalogContentSha256;
+    use serde_json::json;
+    use std::num::NonZeroU32;
+
+    fn test_spec(non_filterable: &[&str]) -> VectorIndexManifestSpec {
+        VectorIndexManifestSpec {
+            schema_version: 1,
+            dimension: NonZeroU32::new(3).unwrap(),
+            distance_metric: VectorDistanceMetric::Euclidean,
+            non_filterable_metadata_keys: non_filterable.iter().map(|key| (*key).to_owned()).collect(),
+            encryption_descriptor_sha256: CatalogContentSha256::digest(b"test-encryption"),
+        }
+    }
+
+    #[tokio::test]
+    async fn segmented_list_reads_metadata_only_for_selected_live_rows() {
+        use lance::deps::arrow_array::RecordBatchIterator;
+
+        let spec = test_spec(&[]);
+        let rows: Vec<_> = (0..64)
+            .map(|i| VectorRecord {
+                key: format!("key-{i}"),
+                data: vec![1.0, 2.0, 3.0],
+                metadata: None,
+            })
+            .collect();
+        let batch = record_batch(&rows, &spec).unwrap();
+        let mut columns = batch.columns().to_owned();
+        let json = StringArray::from_iter_values((0..64).map(|i| if i % 3 == 2 { r#"{"selected":true}"# } else { "invalid" }));
+        columns[batch.schema().index_of(FILTER_METADATA_COLUMN).unwrap()] = Arc::new(json);
+        let batch = RecordBatch::try_new(batch.schema(), columns).unwrap();
+        let schema = batch.schema();
+        let reader = RecordBatchIterator::new([Ok(batch)], schema);
+        let dir = tempfile::tempdir().unwrap();
+        let params = lance::dataset::WriteParams {
+            max_rows_per_file: 17,
+            max_rows_per_group: 17,
+            ..Default::default()
+        };
+        let mut dataset = Dataset::write(reader, dir.path().join("segment.lance").to_str().unwrap(), Some(params))
+            .await
+            .unwrap();
+        dataset.delete("key = 'key-0'").await.unwrap();
+        let projection = VectorProjection {
+            data: true,
+            metadata: true,
+        };
+        let stride = NonZeroU8::new(3).unwrap();
+        let selected = list_stream(&dataset, 1, stride, projection)
+            .await
+            .unwrap()
+            .try_concat()
+            .await
+            .unwrap();
+        assert_eq!(
+            selected.iter().map(|row| &row.key).collect::<Vec<_>>(),
+            rows.iter().skip(2).step_by(3).map(|row| &row.key).collect::<Vec<_>>()
+        );
+        assert!(
+            selected
+                .iter()
+                .all(|row| row.metadata.as_ref().unwrap()["selected"].as_bool() == Some(true))
+        );
+        let invalid = list_stream(&dataset, 0, stride, projection).await.unwrap().try_concat().await;
+        assert!(matches!(invalid, Err(DatasetError::Json(_))));
+    }
+
+    #[test]
+    fn four_column_metadata_split_and_merge_is_lossless_across_all_shapes() {
+        let spec = test_spec(&["chunk_text", "raw_blob"]);
+        let large_chunk = "x".repeat(60_000);
+        let records = vec![
+            VectorRecord {
+                key: "none".into(),
+                data: vec![1.0, 0.0, 0.0],
+                metadata: None,
+            },
+            VectorRecord {
+                key: "empty-obj".into(),
+                data: vec![0.0, 1.0, 0.0],
+                metadata: Some(Map::new()),
+            },
+            VectorRecord {
+                key: "filter-only".into(),
+                data: vec![0.0, 0.0, 1.0],
+                metadata: Some(json!({"genre": "drama", "year": 2026}).as_object().unwrap().clone()),
+            },
+            VectorRecord {
+                key: "payload-only".into(),
+                data: vec![1.0, 1.0, 0.0],
+                metadata: Some(json!({"chunk_text": large_chunk}).as_object().unwrap().clone()),
+            },
+            VectorRecord {
+                key: "mixed".into(),
+                data: vec![1.0, 2.0, 3.0],
+                metadata: Some(
+                    json!({
+                        "genre": ["sci-fi", "thriller"],
+                        "chunk_text": "cold payload",
+                        "raw_blob": {"nested": [1, null, true]},
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                ),
+            },
+        ];
+
+        let batch = record_batch(&records, &spec).unwrap();
+        assert_eq!(batch.num_columns(), 4);
+
+        let filter_col = batch
+            .column_by_name(FILTER_METADATA_COLUMN)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let payload_col = batch
+            .column_by_name(PAYLOAD_METADATA_COLUMN)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<LargeBinaryArray>()
+            .unwrap();
+
+        // Row 0 (`None`) -> `(None, None)`
+        assert!(filter_col.is_null(0));
+        assert!(payload_col.is_null(0));
+        // Row 1 (`Some({})`) -> `(Some("{}"), None)`
+        assert_eq!(filter_col.value(1), "{}");
+        assert!(payload_col.is_null(1));
+        // Row 2 (filterable only) -> `(Some(...), None)`
+        assert!(!filter_col.is_null(2));
+        assert!(payload_col.is_null(2));
+        // Row 3 (non-filterable 60KB only) -> `(None, Some(...))` so hot filter column stays null!
+        assert!(filter_col.is_null(3));
+        assert!(!payload_col.is_null(3));
+        // Row 4 (mixed) -> `(Some(filter), Some(payload))` without leaking `chunk_text` into `filter_metadata`!
+        assert!(!filter_col.value(4).contains("chunk_text"));
+        assert!(!payload_col.is_null(4));
+
+        // Round-trip decode with metadata=true recovers every input record losslessly.
+        let decoded = decode_records(
+            &batch,
+            VectorProjection {
+                data: true,
+                metadata: true,
+            },
+        )
+        .unwrap();
+        for (expected, actual) in records.iter().zip(&decoded) {
+            assert_eq!(actual.key, expected.key);
+            assert_eq!(actual.data.as_ref(), Some(&expected.data));
+            assert_eq!(&actual.metadata, &expected.metadata);
+        }
+
+        // Projection with metadata=false requires only `key` (and `vector` if requested).
+        assert_eq!(
+            VectorProjection {
+                data: false,
+                metadata: false
+            }
+            .columns(),
+            vec![KEY_COLUMN]
+        );
+        assert_eq!(
+            VectorProjection {
+                data: true,
+                metadata: false
+            }
+            .columns(),
+            vec![KEY_COLUMN, VECTOR_COLUMN]
+        );
+    }
+
+    #[test]
+    fn zero_knob_adaptive_index_plan_transitions_cleanly_across_row_thresholds() {
+        assert_eq!(plan_adaptive_index(0).unwrap(), None);
+        assert_eq!(plan_adaptive_index(1_023).unwrap(), None);
+
+        let small = plan_adaptive_index(1_024).unwrap().unwrap();
+        assert_eq!(small.index_type, lance_index::IndexType::IvfFlat);
+        assert_eq!(small.partitions, 4);
+        assert!(!small.build_key_btree);
+
+        let mid = plan_adaptive_index(10_000).unwrap().unwrap();
+        assert_eq!(mid.index_type, lance_index::IndexType::IvfFlat);
+        assert_eq!(mid.partitions, 39);
+        assert!(mid.build_key_btree);
+
+        let upper_flat = plan_adaptive_index(24_999).unwrap().unwrap();
+        assert_eq!(upper_flat.index_type, lance_index::IndexType::IvfFlat);
+        assert_eq!(upper_flat.partitions, 64);
+        assert!(upper_flat.build_key_btree);
+
+        let sq_start = plan_adaptive_index(25_000).unwrap().unwrap();
+        assert_eq!(sq_start.index_type, lance_index::IndexType::IvfSq);
+        assert_eq!(sq_start.partitions, 158);
+        assert!(sq_start.build_key_btree);
+
+        let million = plan_adaptive_index(1_000_000).unwrap().unwrap();
+        assert_eq!(million.index_type, lance_index::IndexType::IvfSq);
+        assert_eq!(million.partitions, 1_000);
+        assert!(million.build_key_btree);
+
+        let huge = plan_adaptive_index(50_000_000).unwrap().unwrap();
+        assert_eq!(huge.index_type, lance_index::IndexType::IvfSq);
+        assert_eq!(huge.partitions, 4_096);
+        assert!(huge.build_key_btree);
+
+        assert_eq!(build_probe_schedule(4), vec![4]);
+        assert_eq!(build_probe_schedule(32), vec![8, 32]);
+        assert_eq!(build_probe_schedule(1_000), vec![8, 32, 128]);
     }
 }

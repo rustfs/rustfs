@@ -876,9 +876,28 @@ impl ECStore {
             .await
     }
 
+    /// Completed sources have passed the terminal empty-pool verification and can
+    /// be removed from the deployment. Active, failed and canceled sources remain readable.
+    pub(super) async fn completed_decommission_pools(&self) -> Vec<usize> {
+        self.pool_meta
+            .read()
+            .await
+            .pools
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, status)| {
+                status
+                    .decommission
+                    .as_ref()
+                    .filter(|info| info.complete && !info.failed && !info.canceled && info.unresolved_entries.is_empty())
+                    .map(|_| idx)
+            })
+            .collect()
+    }
+
     /// Observe every pool for a conditional-write preflight. This does not
     /// hold the namespace locks needed to prove a condition at publication.
-    pub(super) async fn get_latest_object_info_for_conditional_write(
+    pub(crate) async fn get_latest_object_info_for_conditional_write(
         &self,
         bucket: &str,
         object: &str,
@@ -904,9 +923,14 @@ impl ECStore {
         } else {
             None
         };
+        let completed = if require_all_pools && !is_meta_bucketname(bucket) {
+            self.completed_decommission_pools().await
+        } else {
+            Vec::new()
+        };
         let mut futures = Vec::with_capacity(self.pools.len());
         for (idx, pool) in self.pools.iter().enumerate() {
-            if suspended_pools.as_ref().is_some_and(|pools| pools[idx]) {
+            if completed.contains(&idx) || suspended_pools.as_ref().is_some_and(|pools| pools[idx]) {
                 continue;
             }
 
@@ -1252,6 +1276,11 @@ impl ECStore {
                 final_count
             );
         }
+
+        let (online_disks, offline_disks, _unknown_disks) =
+            crate::diagnostics::admin_server_info::get_online_offline_disks_stats(&info.disks);
+        info.backend.online_disks = online_disks;
+        info.backend.offline_disks = offline_disks;
 
         info
     }
@@ -1619,7 +1648,7 @@ mod tests {
 
     #[tokio::test]
     async fn delete_prefix_attempts_later_pools_after_an_earlier_pool_error() {
-        let (_temp_dir, store, shutdown) = setup_multi_pool_test_store("delete-prefix", &[2, 4]).await;
+        let (_temp_dir, store, shutdown) = setup_multi_pool_test_store("delete-prefix", &[4, 4]).await;
         let bucket = format!("delete-prefix-{}", Uuid::new_v4().simple());
         store
             .make_bucket(&bucket, &MakeBucketOptions::default())

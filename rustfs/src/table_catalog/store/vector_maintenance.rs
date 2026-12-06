@@ -1162,10 +1162,16 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             .lease
             .as_ref()
             .ok_or_else(|| maintenance_error("heartbeat requires lease"))?;
-        let now = OffsetDateTime::now_utc();
-        if now < vector_maintenance_timestamp(&previous.heartbeat_at)?
-            || now >= vector_maintenance_timestamp(&previous.expires_at)?
-        {
+        let raw_now = OffsetDateTime::now_utc();
+        let prev_heartbeat = vector_maintenance_timestamp(&previous.heartbeat_at)?;
+        let expires_at = vector_maintenance_timestamp(&previous.expires_at)?;
+        if raw_now + Duration::seconds(60) < prev_heartbeat || raw_now >= expires_at {
+            return Err(TableCatalogStoreError::Unavailable(
+                "maintenance heartbeat clock or lease is invalid".into(),
+            ));
+        }
+        let now = raw_now.max(prev_heartbeat);
+        if now >= expires_at {
             return Err(TableCatalogStoreError::Unavailable(
                 "maintenance heartbeat clock or lease is invalid".into(),
             ));
@@ -1224,16 +1230,6 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         &self,
         resource: &CatalogResourceIdentity,
         binding: &VectorMaintenanceBindingV1,
-        inspect: impl FnMut(&VectorRetirementAuthorizationV1) -> TableCatalogStoreResult<()>,
-    ) -> TableCatalogStoreResult<()> {
-        self.visit_vector_retirements_with_budget(resource, binding, None, inspect)
-            .await
-    }
-    async fn visit_vector_retirements_with_budget(
-        &self,
-        resource: &CatalogResourceIdentity,
-        binding: &VectorMaintenanceBindingV1,
-        budget: Option<&VectorMaintenanceDiscoveryBudget>,
         mut inspect: impl FnMut(&VectorRetirementAuthorizationV1) -> TableCatalogStoreResult<()>,
     ) -> TableCatalogStoreResult<()> {
         binding.validate()?;
@@ -1246,11 +1242,6 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 .ok_or_else(|| maintenance_error("retirement chain ended before its declared count"))?;
             if !seen.insert(reference.object_key.clone()) {
                 return Err(maintenance_error("cyclic retirement chain"));
-            }
-            if budget.is_some_and(|budget| !budget.try_start_call()) {
-                return Err(TableCatalogStoreError::Unavailable(
-                    "CapacityExceeded: incomplete retirement-chain validation budget".into(),
-                ));
             }
             let object = self.maintenance_read_ref(&CatalogMetadataRef::try_from(&reference)?).await?;
             let authorization = decode_vector_maintenance_record::<VectorRetirementAuthorizationV1>(&object.data)?;

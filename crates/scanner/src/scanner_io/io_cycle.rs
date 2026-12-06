@@ -16,6 +16,28 @@ use super::*;
 use futures::{StreamExt, stream::FuturesUnordered};
 use std::collections::VecDeque;
 
+async fn begin_cycle_site_replication_audit(buckets: &[BucketInfo], ctx: &CancellationToken) -> bool {
+    if crate::resolve_scanner_object_store_handle().is_none() || buckets.is_empty() || ctx.is_cancelled() {
+        return false;
+    }
+
+    global_metrics().record_scanner_source_checked(rustfs_scanner_metrics::metrics::ScannerWorkSource::SiteReplication, 1);
+    for bucket in buckets {
+        if ctx.is_cancelled() {
+            return false;
+        }
+        if let Ok((cfg, _)) =
+            crate::storage_api::ecstore_with_background_disk_io(ctx.clone(), get_replication_config(&bucket.name)).await
+        {
+            let repl = ReplicationConfig::new(Some(cfg), None);
+            if repl.has_site_replication_targets() {
+                break;
+            }
+        }
+    }
+    !ctx.is_cancelled()
+}
+
 #[derive(Clone, Copy)]
 struct CollectorSlotSample<'a> {
     index: usize,
@@ -213,6 +235,7 @@ where
         scan_mode,
         scan_scope: ScannerBucketScanScope::default(),
         persisted_usage_baseline: None,
+        completed_bucket_baseline: Ok(None),
         observed_usage_candidate: None,
         requires_full_scan: true,
         service_cohort: None,
@@ -239,6 +262,8 @@ pub(crate) struct ScannerCycleRequest {
     pub(crate) scan_mode: HealScanMode,
     pub(crate) scan_scope: ScannerBucketScanScope,
     pub(crate) persisted_usage_baseline: Option<Bytes>,
+    /// A failed sidecar read must not be mistaken for absence of complete history.
+    pub(crate) completed_bucket_baseline: std::result::Result<Option<Bytes>, ()>,
     pub(crate) observed_usage_candidate: Option<Bytes>,
     /// Scheduled maintenance must visit clean buckets even with a valid dirty scope.
     pub(crate) requires_full_scan: bool,
@@ -254,6 +279,107 @@ pub(crate) struct ScannerCycleRequest {
     pub(crate) post_walk_gate: Option<tokio::sync::oneshot::Receiver<()>>,
     #[cfg(test)]
     pub(crate) peer_observations: Option<ScannerCyclePeerObservations>,
+}
+
+fn current_source_layouts<S: ScannerStorage>(
+    store: &S,
+    expected: &HashSet<DataUsageCacheSource>,
+) -> Option<Vec<rustfs_data_usage::CertifiedBucketsSource>> {
+    let mut layouts = Vec::new();
+    for set in store.all_set_disks() {
+        if !expected.contains(&DataUsageCacheSource::new(set.pool_index, set.set_index)) {
+            return None;
+        }
+        let disks = set.format.erasure.sets.get(set.set_index)?;
+        if set.format.id.is_nil() || disks.is_empty() || disks.iter().any(uuid::Uuid::is_nil) {
+            return None;
+        }
+        let mut digest = Sha256::new();
+        digest.update(set.format.id.as_bytes());
+        for disk in disks {
+            digest.update(disk.as_bytes());
+        }
+        layouts.push(rustfs_data_usage::CertifiedBucketsSource {
+            pool_index: u64::try_from(set.pool_index).ok()?,
+            set_index: u64::try_from(set.set_index).ok()?,
+            layout: digest.finalize().into(),
+        });
+    }
+    layouts.sort_by_key(|source| (source.pool_index, source.set_index));
+    (layouts.len() == expected.len()).then_some(layouts)
+}
+
+fn completed_bucket_history(
+    primary: Option<&Bytes>,
+    sidecar: std::result::Result<Option<Bytes>, ()>,
+    movement: Option<u64>,
+    layouts: Option<&[rustfs_data_usage::CertifiedBucketsSource]>,
+) -> Result<DataUsageInfo> {
+    let mut history = match primary {
+        Some(bytes) => {
+            serde_json::from_slice::<DataUsageInfo>(bytes).map_err(|_| Error::other("invalid completed usage baseline"))?
+        }
+        None => DataUsageInfo::default(),
+    };
+    if !history.is_completed_usage_baseline() {
+        // An observed or malformed primary cannot donate old certificates to a
+        // newly authoritative root. Keep the private marker only for a valid bootstrap.
+        if !history.has_usage_bootstrap_marker_shape() {
+            history = DataUsageInfo::default();
+        }
+    } else if let Some(measured_at) = history.last_update {
+        let certification = rustfs_data_usage::BucketUsageCertification {
+            epoch: history.scanner_epoch.unwrap_or_default(),
+            cycle: history.scanner_cycle.unwrap_or_default(),
+            certified_at: measured_at,
+        };
+        // A validated legacy complete root already supplies measurement
+        // provenance. Adoption retains that root's time, never this scan's time.
+        for usage in history.buckets_usage.values_mut() {
+            if usage.usage_certification.is_none()
+                && usage.usage_value_state.is_none()
+                && usage
+                    .bucket_incarnation
+                    .as_deref()
+                    .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok_and(|id| !id.is_nil()))
+            {
+                usage.certify(certification);
+            }
+        }
+    }
+    let bytes = sidecar.map_err(|()| Error::other("completed bucket history is unavailable"))?;
+    if let Some(bytes) = bytes {
+        let sidecar: DataUsageInfo =
+            serde_json::from_slice(&bytes).map_err(|_| Error::other("invalid completed bucket history"))?;
+        if !sidecar.is_certified_buckets_snapshot() {
+            return Err(Error::other("unsupported completed bucket history"));
+        }
+        if sidecar.certified_buckets_match_baseline(&history) {
+            let scope = sidecar
+                .usage_snapshot_certified_buckets
+                .as_ref()
+                .ok_or_else(|| Error::other("missing bucket history scope"))?;
+            let movement = movement.ok_or_else(|| Error::other("bucket history movement is unavailable"))?;
+            let layouts = layouts.ok_or_else(|| Error::other("bucket history layout is unavailable"))?;
+            if scope.movement_generation == movement && scope.sources == layouts {
+                for (bucket, usage) in sidecar.buckets_usage {
+                    let replace = history.buckets_usage.get(&bucket).is_none_or(|previous| {
+                        match (usage.usage_certification, previous.usage_certification) {
+                            (Some(next), Some(old)) => {
+                                (next.epoch, next.cycle, next.certified_at) > (old.epoch, old.cycle, old.certified_at)
+                            }
+                            (Some(_), None) => true,
+                            _ => false,
+                        }
+                    });
+                    if replace {
+                        history.buckets_usage.insert(bucket, usage);
+                    }
+                }
+            }
+        }
+    }
+    Ok(history)
 }
 
 #[cfg(test)]
@@ -602,6 +728,15 @@ where
     resolve_scanner_bucket_scan_scope(store, distributed, resolution).await
 }
 
+fn degraded_post_walk_activity_status(publication_blocked: bool) -> (ScannerCycleActivityStatus, Vec<(String, String, u64)>) {
+    let status = if publication_blocked {
+        ScannerCycleActivityStatus::Changed
+    } else {
+        ScannerCycleActivityStatus::Unverified
+    };
+    (status, Vec::new())
+}
+
 pub(crate) async fn nsscanner_with_storage_status_scoped<S>(store: &S, request: ScannerCycleRequest) -> Result<ScannerCycleResult>
 where
     S: ScannerStorage,
@@ -616,6 +751,7 @@ where
         scan_mode,
         scan_scope,
         persisted_usage_baseline,
+        completed_bucket_baseline,
         observed_usage_candidate,
         requires_full_scan,
         service_cohort,
@@ -676,7 +812,7 @@ where
     };
     #[cfg(test)]
     let distributed = distributed || peer_observations.is_some();
-    let activity_before = match scanner_activity_preflight(
+    let (activity_before, baseline_activity_verified) = match scanner_activity_preflight(
         probe_scanner_cycle_activity(
             store,
             distributed,
@@ -685,22 +821,70 @@ where
         )
         .await,
     ) {
-        ScannerActivityPreflight::Ready(snapshot) => Arc::new(snapshot),
+        ScannerActivityPreflight::Ready(snapshot) => (Arc::new(snapshot), true),
         ScannerActivityPreflight::ActivityBaselineUnavailable(err) => {
-            warn!(
-                target: "rustfs::scanner::io",
-                event = EVENT_SCANNER_SET_STATE,
-                component = LOG_COMPONENT_SCANNER,
-                subsystem = LOG_SUBSYSTEM_IO,
-                state = "cycle_activity_baseline_failed",
-                stage = "baseline_probe",
-                error = %err,
-                "Scanner cycle skipped because cluster activity could not be baselined"
-            );
-            return Ok(ScannerCycleResult::new(
-                ScannerCycleStatus::Deferred(ScannerCycleDeferReason::ActivityBaselineUnavailable),
-                None,
-            ));
+            if store.scanner_data_usage_publication_blocked().await {
+                debug!(
+                    target: "rustfs::scanner::io",
+                    event = EVENT_SCANNER_SET_STATE,
+                    component = LOG_COMPONENT_SCANNER,
+                    subsystem = LOG_SUBSYSTEM_IO,
+                    state = "cycle_data_movement_active",
+                    stage = "baseline_probe",
+                    "Scanner cycle deferred while rebalance or decommission data movement is active"
+                );
+                return Ok(ScannerCycleResult::new(
+                    ScannerCycleStatus::Deferred(ScannerCycleDeferReason::DataMovement),
+                    None,
+                ));
+            }
+            match crate::scanner::probe_scanner_activity(store, false).await {
+                Ok(local_snapshot) => {
+                    if !crate::scanner::scanner_activity_allows_usage_publication(&local_snapshot) {
+                        debug!(
+                            target: "rustfs::scanner::io",
+                            event = EVENT_SCANNER_SET_STATE,
+                            component = LOG_COMPONENT_SCANNER,
+                            subsystem = LOG_SUBSYSTEM_IO,
+                            state = "cycle_data_movement_active",
+                            stage = "baseline_probe",
+                            "Scanner cycle deferred while rebalance or decommission data movement is active"
+                        );
+                        return Ok(ScannerCycleResult::new(
+                            ScannerCycleStatus::Deferred(ScannerCycleDeferReason::DataMovement),
+                            None,
+                        ));
+                    }
+                    warn!(
+                        target: "rustfs::scanner::io",
+                        event = EVENT_SCANNER_SET_STATE,
+                        component = LOG_COMPONENT_SCANNER,
+                        subsystem = LOG_SUBSYSTEM_IO,
+                        state = "cycle_activity_baseline_failed",
+                        stage = "baseline_probe",
+                        mode = "observational_checkpoint_only",
+                        error = %err,
+                        "Scanner cycle continuing in observational checkpoint-only mode because cluster activity could not be baselined"
+                    );
+                    (Arc::new(local_snapshot), false)
+                }
+                Err(local_err) => {
+                    warn!(
+                        target: "rustfs::scanner::io",
+                        event = EVENT_SCANNER_SET_STATE,
+                        component = LOG_COMPONENT_SCANNER,
+                        subsystem = LOG_SUBSYSTEM_IO,
+                        state = "cycle_activity_baseline_failed",
+                        stage = "baseline_probe",
+                        error = %local_err,
+                        "Scanner cycle skipped because cluster activity could not be baselined"
+                    );
+                    return Ok(ScannerCycleResult::new(
+                        ScannerCycleStatus::Deferred(ScannerCycleDeferReason::ActivityBaselineUnavailable),
+                        None,
+                    ));
+                }
+            }
         }
         ScannerActivityPreflight::DataMovement => {
             debug!(
@@ -746,7 +930,7 @@ where
             .refresh(&buckets_by_source);
     }
     let full_scan_required = requires_full_scan || scan_mode == HealScanMode::Deep;
-    let scope_eligible = !full_scan_required && scan_scope.is_default();
+    let scope_eligible = baseline_activity_verified && !full_scan_required && scan_scope.is_default();
     let mut remote_start = if distributed && scope_eligible && !all_buckets.is_empty() {
         observe_remote_dirty_usage_window(
             store,
@@ -814,7 +998,7 @@ where
             activity_before: &activity_before,
             dirty_usage_snapshot: &dirty_usage_snapshot,
             all_buckets: &all_buckets,
-            requires_full_scan: full_scan_required,
+            requires_full_scan: full_scan_required || !baseline_activity_verified,
             #[cfg(test)]
             test_peer_snapshots: peer_observations.as_ref().map(|peers| (peers.dirty_usage)()),
             #[cfg(test)]
@@ -875,6 +1059,16 @@ where
                 .with_publication_epoch(publication_epoch));
         }
         let publication_blocked = store.scanner_data_usage_publication_blocked().await;
+        if !baseline_activity_verified {
+            let reason = if publication_blocked {
+                ScannerCycleDeferReason::DataMovement
+            } else {
+                ScannerCycleDeferReason::ActivityBaselineUnavailable
+            };
+            return Ok(
+                ScannerCycleResult::new(ScannerCycleStatus::Deferred(reason), None).with_publication_epoch(publication_epoch)
+            );
+        }
         let activity_after = probe_scanner_cycle_activity(
             store,
             distributed,
@@ -976,8 +1170,13 @@ where
     let dispatch_limit = scanner_max_concurrent_set_scans(total_results);
     let serial_progress_accounting = budget.requires_serial_progress_accounting();
     let set_scan_limit = scanner_budgeted_concurrency_limit(dispatch_limit, serial_progress_accounting);
+    let site_repl_audited = begin_cycle_site_replication_audit(&all_buckets, &child_token).await;
     let bucket_failures = ScannerBucketFailureState::default();
-    let usage_watch_store = store.scanner_usage_watch_store_handle().await;
+    let usage_watch_store = if baseline_activity_verified {
+        store.scanner_usage_watch_store_handle().await
+    } else {
+        None
+    };
     // A later turn may complete one source's partial bucket; another source's
     // unresolved bucket must still veto complete coverage.
     let source_failures: Vec<ScannerBucketFailureState> = (0..total_results)
@@ -1261,6 +1460,9 @@ where
 
     let first_err = first_err_mutex.lock().await.take();
     let has_set_failure = first_err.is_some();
+    if site_repl_audited && !child_token.is_cancelled() && !has_set_failure {
+        global_metrics().record_scanner_source_executed(rustfs_scanner_metrics::metrics::ScannerWorkSource::SiteReplication, 1);
+    }
     // Every collector has joined; transfer the caches without duplicating their trees.
     let (results, observed_slots) = std::mem::take(&mut *results_mutex.lock().await);
     let completed_all_sets = bucket_plan_complete && scanner_results_form_complete_snapshot(&results, &expected_sources);
@@ -1312,40 +1514,46 @@ where
     // Check the movement barrier before sampling either edge. The two RPC
     // windows are single observations; publication never waits for silence.
     let publication_blocked = store.scanner_data_usage_publication_blocked().await;
-    let post_activity_before = probe_scanner_cycle_activity(
-        store,
-        distributed,
-        #[cfg(test)]
-        peer_observations.as_ref(),
-    )
-    .await;
     let remote_certification_attempted = remote_start.is_some();
-    let (remote_certification, post_activity) = match (remote_start, post_activity_before) {
-        (Some(start), Ok(before)) => {
-            let (post_walk, after) = observe_remote_dirty_usage_window(
-                store,
-                &before,
-                "post_walk_snapshot",
-                leader_epoch,
-                want_cycle,
-                #[cfg(test)]
-                peer_observations.as_ref(),
-            )
-            .await;
-            (
-                post_walk.and_then(|post_walk| ScannerRemoteDirtyUsageCertification::new(start, post_walk)),
-                after,
-            )
-        }
-        (_, after) => (None, after),
+    let (remote_certification, activity_status, remote_publication_lease_targets) = if !baseline_activity_verified {
+        let (activity_status, remote_publication_lease_targets) = degraded_post_walk_activity_status(publication_blocked);
+        (None, activity_status, remote_publication_lease_targets)
+    } else {
+        let post_activity_before = probe_scanner_cycle_activity(
+            store,
+            distributed,
+            #[cfg(test)]
+            peer_observations.as_ref(),
+        )
+        .await;
+        let (remote_certification, post_activity) = match (remote_start, post_activity_before) {
+            (Some(start), Ok(before)) => {
+                let (post_walk, after) = observe_remote_dirty_usage_window(
+                    store,
+                    &before,
+                    "post_walk_snapshot",
+                    leader_epoch,
+                    want_cycle,
+                    #[cfg(test)]
+                    peer_observations.as_ref(),
+                )
+                .await;
+                (
+                    post_walk.and_then(|post_walk| ScannerRemoteDirtyUsageCertification::new(start, post_walk)),
+                    after,
+                )
+            }
+            (_, after) => (None, after),
+        };
+        let (activity_status, remote_publication_lease_targets) = scanner_cycle_activity_status(
+            &activity_before,
+            post_activity,
+            publication_blocked,
+            remote_certification.as_ref(),
+            remote_certification_attempted,
+        );
+        (remote_certification, activity_status, remote_publication_lease_targets)
     };
-    let (activity_status, remote_publication_lease_targets) = scanner_cycle_activity_status(
-        &activity_before,
-        post_activity,
-        publication_blocked,
-        remote_certification.as_ref(),
-        remote_certification_attempted,
-    );
     let mut registry_changed = false;
     let mut coverage_accounted = true;
     for (source, cache) in source_failures.iter().zip(&results) {
@@ -1560,10 +1768,12 @@ where
             }
         }
     }
-    for (bucket, proof) in &usage_watch_proofs {
-        let valid = store.scanner_verify_usage_watches(std::slice::from_ref(proof)).await;
-        if !valid {
-            invalid_watch_buckets.insert(bucket.clone());
+    if activity_status == ScannerCycleActivityStatus::Unchanged {
+        for (bucket, proof) in &usage_watch_proofs {
+            let valid = store.scanner_verify_usage_watches(std::slice::from_ref(proof)).await;
+            if !valid {
+                invalid_watch_buckets.insert(bucket.clone());
+            }
         }
     }
     uncertified_buckets.extend(invalid_watch_buckets.iter().cloned());
@@ -1620,6 +1830,51 @@ where
         ScannerCyclePendingBuckets::new()
     };
     usage_watch_proofs.retain(|bucket, _| !uncertified_buckets.contains(bucket));
+    let certified_buckets_update = if completed_usage.is_none()
+        && cycle_status != ScannerCycleStatus::Complete
+        && activity_status == ScannerCycleActivityStatus::Unchanged
+        && (!distributed || remote_certification.is_some())
+        && !owner_ctx.is_cancelled()
+    {
+        let baseline = persisted_usage_baseline
+            .as_ref()
+            .and_then(|bytes| serde_json::from_slice::<DataUsageInfo>(bytes).ok());
+        let movement = store.scanner_data_usage_movement_generation().await;
+        let layouts = current_source_layouts(store, &expected_sources).unwrap_or_default();
+        if let (Some(baseline), Some(movement)) = (baseline, movement) {
+            let scope = ScannerSnapshotScope {
+                sources: &expected_sources,
+                buckets: &all_bucket_names,
+                identity: ScannerSnapshotIdentity {
+                    cycle: want_cycle,
+                    leader_epoch,
+                    plan_digest: scan_plan_digest,
+                    coverage_digest: bucket_coverage_digest,
+                    tier_registry_generation: Some(tier_registry_generation),
+                },
+            };
+            certified_buckets_candidate(
+                &results,
+                &scope,
+                &completions,
+                &uncertified_buckets,
+                &baseline,
+                cache::CertifiedBucketPublicationScope {
+                    sources: layouts,
+                    movement_generation: movement,
+                },
+                &tier_registry.names,
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let has_certified_bucket_update = certified_buckets_update.is_some();
+    if cycle_status != ScannerCycleStatus::Complete && !has_certified_bucket_update {
+        usage_watch_proofs.clear();
+    }
     // A verified empty scoped ACK cannot become a whole-generation ACK. Old
     // peers need every bucket freshly completed and no pending responsibility.
     let legacy_ack_allowed = pending_buckets.is_empty()
@@ -1645,7 +1900,20 @@ where
         Vec::new()
     };
     let mut publication_expectation = None;
-    let usage_update_emitted = if let Some(candidate) = completed_usage {
+    let usage_update_emitted = if let Some(mut candidate) = completed_usage {
+        if cycle_status == ScannerCycleStatus::Complete && candidate.needs_completed_history(&pending_buckets) {
+            let layouts = current_source_layouts(store, &expected_sources);
+            let movement = store.scanner_data_usage_movement_generation().await;
+            let history = completed_bucket_history(
+                persisted_usage_baseline.as_ref(),
+                completed_bucket_baseline,
+                movement,
+                layouts.as_deref(),
+            )?;
+            if !candidate.retain_completed_certifications(&history, &pending_buckets) {
+                return Err(Error::other("completed usage history totals overflow"));
+            }
+        }
         let (data_usage_info, expectation) = candidate.prepare(cycle_status, &pending_buckets);
         publication_expectation = expectation;
         #[cfg(feature = "e2e-test-hooks")]
@@ -1696,14 +1964,30 @@ where
             .await;
         }
         if should_publish_observational_snapshot(cycle_status) {
-            publish_observational_snapshot(&updates, data_usage_info).await?
+            super::io_cache::pace_scanner_cache_save_for_foreground(
+                &child_token,
+                publish_observational_snapshot(&updates, data_usage_info),
+            )
+            .await?
         } else {
-            publish_usage_snapshot(&updates, cycle_status, &pending_buckets, data_usage_info).await?
+            super::io_cache::pace_scanner_cache_save_for_foreground(
+                &child_token,
+                publish_usage_snapshot(&updates, cycle_status, &pending_buckets, data_usage_info),
+            )
+            .await?
         }
+    } else if let Some(data_usage_info) = certified_buckets_update {
+        super::io_cache::pace_scanner_cache_save_for_foreground(&child_token, send_data_usage_update(&updates, data_usage_info))
+            .await?;
+        true
     } else if !owner_ctx.is_cancelled()
         && let Some((data_usage_info, _)) = observational_usage
     {
-        publish_observational_snapshot(&updates, data_usage_info).await?
+        super::io_cache::pace_scanner_cache_save_for_foreground(
+            &child_token,
+            publish_observational_snapshot(&updates, data_usage_info),
+        )
+        .await?
     } else {
         false
     };
@@ -1729,6 +2013,7 @@ where
         .with_activity_baseline(activity_before)
         .with_pending_dirty_usage_buckets(pending_buckets.len())
         .with_usage_update_emitted(usage_update_emitted)
+        .with_certified_bucket_update(has_certified_bucket_update)
         .with_partial_bucket_progress(partial_bucket_progress)
         .with_remote_publication_lease_targets(remote_publication_lease_targets)
         .with_remote_dirty_usage_acknowledgements(remote_dirty_usage_acknowledgements)
@@ -1949,5 +2234,96 @@ mod collector_summary_tests {
             ),
             ScannerCycleStatus::Deferred(ScannerCycleDeferReason::ActivityBaselineUnavailable),
         );
+    }
+
+    #[test]
+    fn degraded_post_walk_activity_status_preserves_data_movement_veto_and_drops_leases() {
+        assert_eq!(
+            degraded_post_walk_activity_status(false),
+            (ScannerCycleActivityStatus::Unverified, Vec::new())
+        );
+        assert_eq!(
+            degraded_post_walk_activity_status(true),
+            (ScannerCycleActivityStatus::Changed, Vec::new())
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn degraded_baseline_runs_observational_walk_without_authoritative_publication_or_acks() {
+        use crate::storage_api::scan::{BucketOperations as _, MakeBucketOptions, ObjectIO as _};
+        use crate::{ScannerObjectOptions, ScannerPutObjReader};
+
+        let (_dir, store) = super::super::tests::setup_local_scanner_store(1, 1).await;
+        clear_dirty_usage_buckets_for_tests();
+        store
+            .make_bucket("degraded-bucket", &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let mut reader = ScannerPutObjReader::from_vec(vec![7; 32]);
+        store
+            .put_object("degraded-bucket", "obj-1", &mut reader, &ScannerObjectOptions::default())
+            .await
+            .expect("put object");
+        super::super::tests::wait_for_namespace_commit_tails(&store).await;
+        record_dirty_usage_bucket("degraded-bucket");
+
+        let owner = CancellationToken::new();
+        let budget = ScannerCycleBudget::new(&owner, ScannerCycleBudgetConfig::default());
+        let (updates, mut receiver) = mpsc::channel(1);
+        let peer_observations = ScannerCyclePeerObservations {
+            activity: Arc::new(|| {
+                BTreeMap::from([(
+                    crate::scanner::LOCAL_SCANNER_ACTIVITY_NODE.to_string(),
+                    crate::scanner::scanner_node_activity_for_tests("peer-offline", 1, 1, false),
+                )])
+            }),
+            dirty_usage: Arc::new(Vec::new),
+            scoped_ack_capable: true,
+        };
+        let result = nsscanner_with_storage_status_scoped(
+            store.as_ref(),
+            ScannerCycleRequest {
+                owner_ctx: owner,
+                ctx: budget.token(),
+                budget,
+                updates,
+                want_cycle: 1,
+                leader_epoch: 5,
+                scan_mode: HealScanMode::Normal,
+                scan_scope: ScannerBucketScanScope::default(),
+                persisted_usage_baseline: None,
+                completed_bucket_baseline: Ok(None),
+                observed_usage_candidate: None,
+                requires_full_scan: false,
+                service_cohort: None,
+                resolved_scope_observer: None,
+                post_walk_hook: None,
+                post_walk_gate: None,
+                peer_observations: Some(peer_observations),
+            },
+        )
+        .await
+        .expect("degraded cycle should succeed");
+
+        assert_eq!(
+            result.status,
+            ScannerCycleStatus::Deferred(ScannerCycleDeferReason::ActivityBaselineUnavailable)
+        );
+        assert!(result.has_usage_update(), "degraded walk must emit an observational snapshot");
+        assert!(result.remote_publication_lease_targets().is_empty());
+        assert!(result.usage_watch_proofs().is_empty());
+        assert!(!result.has_dirty_usage_to_acknowledge());
+        assert!(result.clear_verified_usage().is_empty());
+        assert!(dirty_usage_buckets_pending(), "degraded walk must not clear dirty usage");
+
+        let observed = receiver.recv().await.expect("observational update should be emitted");
+        assert!(observed.usage_snapshot_observational);
+        assert!(!observed.usage_snapshot_complete);
+        assert!(observed.usage_snapshot_partial);
+        assert_eq!(observed.usage_snapshot_converged, Some(false));
+        assert_eq!(observed.objects_total_count, 1);
+        assert_eq!(observed.objects_total_size, 32);
+        clear_dirty_usage_buckets_for_tests();
     }
 }

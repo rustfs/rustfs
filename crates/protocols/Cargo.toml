@@ -32,9 +32,6 @@ workspace = true
 default = []
 fips = ["rustfs-tls-runtime?/fips"]
 hotpath = [
-    "hotpath/hotpath",
-    "hotpath/tokio",
-    "hotpath/futures",
     "rustfs-config/hotpath",
     "rustfs-credentials/hotpath",
     "rustfs-ecstore?/hotpath",
@@ -50,7 +47,6 @@ hotpath = [
 ]
 hotpath-alloc = [
     "hotpath",
-    "hotpath/hotpath-alloc",
     "rustfs-config/hotpath-alloc",
     "rustfs-credentials/hotpath-alloc",
     "rustfs-ecstore?/hotpath-alloc",
@@ -66,7 +62,6 @@ hotpath-alloc = [
 ]
 hotpath-cpu = [
     "hotpath",
-    "hotpath/hotpath-cpu",
     "rustfs-config/hotpath-cpu",
     "rustfs-credentials/hotpath-cpu",
     "rustfs-ecstore?/hotpath-cpu",
@@ -113,7 +108,6 @@ webdav = ["dep:dav-server", "dep:hyper", "dep:hyper-util", "dep:http-body-util",
 sftp = ["dep:russh", "dep:russh-sftp", "dep:uuid", "dep:subtle", "dep:tokio-util", "dep:socket2", "dep:urlencoding"]
 
 [dependencies]
-hotpath.workspace = true
 # Core RustFS dependencies
 rustfs-iam = { workspace = true }
 rustfs-credentials = { workspace = true }
@@ -145,14 +139,14 @@ rustfs-s3-types = { workspace = true }
 rustfs-gateway-stream = { workspace = true }
 
 # FTPS specific dependencies (optional)
-libunftp = { workspace = true, optional = true, features = ["experimental"] }
+libunftp = { workspace = true, optional = true, features = ["aws_lc_rs", "experimental"] }
 unftp-core = { workspace = true, optional = true }
 rustls = { workspace = true, default-features = false, optional = true, features = ["aws-lc-rs", "logging", "tls12", "prefer-post-quantum", "std"] }
 
 # Swift specific dependencies (optional)
 rustfs-keystone = { workspace = true, optional = true }
 rustfs-ecstore = { workspace = true, optional = true }
-rustfs-kms = { workspace = true, optional = true }
+rustfs-kms = { workspace = true, default-features = true, optional = true }
 rustfs-gateway-types = { workspace = true }
 rustfs-rio = { workspace = true, optional = true }
 rustfs-sse = { workspace = true, optional = true }
@@ -181,7 +175,7 @@ base64-simd = { workspace = true, optional = true }
 async-compression = { workspace = true, optional = true, features = ["tokio", "gzip", "bzip2"] }
 
 # WebDAV specific dependencies (optional)
-dav-server = { workspace = true, optional = true }
+dav-server = { workspace = true, optional = true, features = ["proppatch"] }
 hyper = { workspace = true, optional = true, features = ["http2", "http1", "server"] }
 hyper-util = { workspace = true, optional = true, features = ["tokio", "server-auto", "server-graceful", "tracing"] }
 tokio-rustls = { workspace = true, default-features = false, optional = true, features = ["logging", "tls12", "aws-lc-rs"] }
@@ -193,6 +187,7 @@ subtle = { workspace = true, optional = true }
 socket2 = { workspace = true, optional = true, features = ["all"] }
 
 [dev-dependencies]
+dav-server = { workspace = true, features = ["memfs"] }
 rcgen = { workspace = true }
 tempfile = { workspace = true }
 temp-env = { workspace = true }

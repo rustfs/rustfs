@@ -1315,6 +1315,7 @@ mod tests {
             generation,
             round: Uuid::new_v4(),
         };
+        // The legacy native deletion packet requires a proof for each disk.
         let proofs = disk_ids
             .iter()
             .enumerate()
@@ -1438,7 +1439,7 @@ mod tests {
             Vec::new(),
             vec![0xc1],
             rmp_serde::to_vec_named(&unknown_scope).expect("unknown scope field"),
-            rmp_serde::to_vec_named(&operation).expect("incomplete N-proof certificate"),
+            rmp_serde::to_vec_named(&operation).expect("below-quorum certificate"),
             {
                 let mut trailing = request.operation.to_vec();
                 trailing.push(0xc0);

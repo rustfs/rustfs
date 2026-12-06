@@ -32,10 +32,6 @@ workspace = true
 default = ["parquet"]
 parquet = ["datafusion/parquet"]
 hotpath = [
-    "hotpath/hotpath",
-    "hotpath/tokio",
-    "hotpath/futures",
-    "hotpath/parking_lot",
     "rustfs-common/hotpath",
     "rustfs-ecstore/hotpath",
     "rustfs-storage-api/hotpath",
@@ -43,7 +39,6 @@ hotpath = [
 ]
 hotpath-alloc = [
     "hotpath",
-    "hotpath/hotpath-alloc",
     "rustfs-common/hotpath-alloc",
     "rustfs-ecstore/hotpath-alloc",
     "rustfs-storage-api/hotpath-alloc",
@@ -51,7 +46,6 @@ hotpath-alloc = [
 ]
 hotpath-cpu = [
     "hotpath",
-    "hotpath/hotpath-cpu",
     "rustfs-common/hotpath-cpu",
     "rustfs-ecstore/hotpath-cpu",
     "rustfs-storage-api/hotpath-cpu",
@@ -59,7 +53,6 @@ hotpath-cpu = [
 ]
 
 [dependencies]
-hotpath.workspace = true
 metrics = { workspace = true }
 async-compression = { workspace = true, features = ["tokio", "gzip", "bzip2"] }
 async-trait.workspace = true

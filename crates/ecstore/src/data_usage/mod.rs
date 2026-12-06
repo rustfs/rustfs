@@ -19,7 +19,9 @@ pub(crate) use admin_bucket_identity::current_admin_bucket_incarnations;
 pub use admin_bucket_identity::verified_account_bucket_usage;
 pub mod local_snapshot;
 mod scan_progress;
+mod snapshot_view;
 pub use scan_progress::load_bucket_scan_progress_for_admin;
+pub use snapshot_view::{AdminUsageSnapshot, load_admin_usage_snapshot};
 
 use crate::storage_api_contracts::{
     bucket::{BucketOperations as _, BucketOptions},
@@ -61,6 +63,10 @@ pub const DATA_USAGE_ROOT: &str = SLASH_SEPARATOR;
 const DATA_COMPRESSION_TOTAL_NAME: &str = ".compression.json";
 pub const DATA_USAGE_CACHE_NAME: &str = ".usage-cache.bin";
 const DATA_USAGE_CACHE_TTL_SECS: u64 = 30;
+// Admin status/usage views tolerate only a short cross-node staleness window
+// because scanner saves invalidate only the leader's process-local cache.
+const ADMIN_DATA_USAGE_CACHE_TTL_SECS: u64 = 2;
+const ADMIN_DATA_USAGE_UNCONVERGED_CACHE_TTL_SECS: u64 = 1;
 const ADMIN_USAGE_INCARNATION_CONCURRENCY: usize = 4;
 pub(crate) const ADMIN_USAGE_INCARNATION_TIMEOUT: Duration = Duration::from_secs(2);
 // A scanner save invalidates only the saving process's snapshot cache; every
@@ -391,6 +397,28 @@ fn fresh_cached_data_usage_snapshot<T>(
         .map(|cached| cached.result(project))
 }
 
+fn admin_data_usage_cache_ttl(cached: &CachedDataUsageSnapshot) -> Duration {
+    match cached.snapshot.as_ref().filter(|_| !cached.last_load_failed) {
+        Some(snapshot)
+            if snapshot.info.is_complete_bucket_usage_snapshot() && snapshot.info.usage_snapshot_converged == Some(true) =>
+        {
+            Duration::from_secs(ADMIN_DATA_USAGE_CACHE_TTL_SECS)
+        }
+        _ => Duration::from_secs(ADMIN_DATA_USAGE_UNCONVERGED_CACHE_TTL_SECS),
+    }
+}
+
+fn fresh_cached_admin_data_usage_snapshot<T>(
+    cache: &Option<CachedDataUsageSnapshot>,
+    now: tokio::time::Instant,
+    project: impl FnOnce(&UsageSnapshot) -> T,
+) -> Option<Result<T, Error>> {
+    cache
+        .as_ref()
+        .filter(|cached| now.duration_since(cached.loaded_at) < admin_data_usage_cache_ttl(cached))
+        .map(|cached| cached.result(project))
+}
+
 fn cache_data_usage_snapshot_result<T>(
     cache: &mut Option<CachedDataUsageSnapshot>,
     result: Result<LoadedUsageBaseline, Error>,
@@ -637,7 +665,7 @@ fn stale_data_usage_persist_reason_for_source(
 /// Store data usage info to backend storage
 #[instrument(skip(store))]
 pub async fn store_data_usage_in_backend(data_usage_info: DataUsageInfo, store: Arc<ECStore>) -> Result<(), Error> {
-    reject_admin_usage_projection(&data_usage_info)?;
+    reject_display_only_usage(&data_usage_info)?;
     if data_usage_info.usage_snapshot_converged == Some(false) {
         return Err(Error::other(
             "nonconverged data usage observations cannot replace the quota-authoritative snapshot",
@@ -667,7 +695,7 @@ async fn save_data_usage_in_backend(
     store: Arc<ECStore>,
     expected_publication_epoch: u64,
 ) -> Result<(), Error> {
-    reject_admin_usage_projection(&data_usage_info)?;
+    reject_display_only_usage(&data_usage_info)?;
     let data =
         serde_json::to_vec(&data_usage_info).map_err(|e| Error::other(format!("Failed to serialize data usage info: {e}")))?;
 
@@ -957,10 +985,21 @@ fn data_usage_contains_bucket(data_usage_info: &DataUsageInfo, bucket: &str) -> 
 }
 
 fn advance_data_usage_last_update(data_usage_info: &mut DataUsageInfo) {
+    let previous = data_usage_info.snapshot_identity();
     let now = SystemTime::now();
     data_usage_info.last_update = Some(match data_usage_info.last_update {
         Some(last_update) if last_update >= now => last_update.checked_add(Duration::from_nanos(1)).unwrap_or(now),
         _ => now,
+    });
+    let current = data_usage_info.snapshot_identity();
+    // Namespace cleanup advances the root revision without rescanning the surviving buckets.
+    // Carry only observations bound to the root we read. Their sources and completion times stay intact.
+    data_usage_info.usage_snapshot_bucket_observations.retain(|_, observation| {
+        if observation.snapshot_identity != previous {
+            return false;
+        }
+        observation.snapshot_identity = current;
+        true
     });
 }
 
@@ -995,6 +1034,18 @@ where
     remove_bucket_usage_from_backend_with_store_and_guard_and_publication(store, bucket, guard, None).await
 }
 
+#[derive(Clone, Copy)]
+enum BucketUsageAbsencePolicy<'a> {
+    /// Skip rewriting an existing snapshot when the target bucket is absent;
+    /// when the snapshot object itself is missing, seed it only if a seed was
+    /// provided.
+    SkipIfAbsent(Option<&'a DataUsageInfo>),
+    /// Always advance `last_update` on an existing snapshot even when `bucket`
+    /// is absent (fallback when optional observed snapshot cleanup fails, or
+    /// direct object-level namespace fencing).
+    ForceAdvanceExisting(Option<&'a DataUsageInfo>),
+}
+
 async fn remove_bucket_usage_from_backend_with_store_and_guard_and_publication<S>(
     store: &S,
     bucket: &str,
@@ -1014,13 +1065,15 @@ where
         ),
         None => None,
     };
-    let primary_seed = load_data_usage_seed_for_missing_primary(store).await?;
-    remove_bucket_usage_from_object_with_retries_and_publication(
+    let primary_seed = load_data_usage_seed_for_missing_primary(store)
+        .await?
+        .filter(|data_usage_info| data_usage_contains_bucket(data_usage_info, bucket));
+    let primary_updated = remove_bucket_usage_from_object_with_retries_and_publication_inner(
         store,
         DATA_USAGE_OBJ_NAME_PATH.as_str(),
         bucket,
         DATA_USAGE_REMOVE_CAS_RETRIES,
-        primary_seed.as_ref(),
+        BucketUsageAbsencePolicy::SkipIfAbsent(primary_seed.as_ref()),
         guard,
         publication_store.map(|store| (store, primary_seed_epoch)),
     )
@@ -1036,41 +1089,59 @@ where
         ),
         None => None,
     };
-    let backup_seed = load_data_usage_for_bucket_removal(store, DATA_USAGE_OBJ_NAME_PATH.as_str())
-        .await?
-        .map(|(data_usage_info, _)| data_usage_info)
-        .filter(|data_usage_info| !data_usage_info.usage_snapshot_bootstrap_pending)
-        .or_else(|| {
-            primary_seed
-                .clone()
-                .filter(|data_usage_info| !data_usage_info.usage_snapshot_bootstrap_pending)
-        });
-    remove_bucket_usage_from_object_with_retries_and_publication(
+    let backup_seed = if primary_updated {
+        load_data_usage_for_bucket_removal(store, DATA_USAGE_OBJ_NAME_PATH.as_str())
+            .await?
+            .map(|(data_usage_info, _)| data_usage_info)
+            .filter(|data_usage_info| !data_usage_info.usage_snapshot_bootstrap_pending)
+            .or_else(|| {
+                primary_seed
+                    .clone()
+                    .filter(|data_usage_info| !data_usage_info.usage_snapshot_bootstrap_pending)
+            })
+    } else {
+        None
+    };
+    remove_bucket_usage_from_object_with_retries_and_publication_inner(
         store,
         DATA_USAGE_OBJ_BACKUP_PATH.as_str(),
         bucket,
         DATA_USAGE_REMOVE_CAS_RETRIES,
-        backup_seed.as_ref(),
+        BucketUsageAbsencePolicy::SkipIfAbsent(backup_seed.as_ref()),
         guard,
         publication_store.map(|store| (store, backup_seed_epoch)),
     )
     .await?;
 
     ensure_bucket_namespace_guard(guard, bucket, "observed data usage cleanup")?;
-    if let Err(err) = remove_bucket_usage_from_object_with_retries_and_publication(
+    if let Err(err) = remove_bucket_usage_from_object_with_retries_and_publication_inner(
         store,
         DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str(),
         bucket,
         DATA_USAGE_REMOVE_CAS_RETRIES,
-        None,
+        BucketUsageAbsencePolicy::SkipIfAbsent(None),
         guard,
         publication_store.map(|store| (store, None)),
     )
     .await
     {
-        // The authoritative timestamp was already advanced above, so admin
-        // selection rejects this observation even if optional cleanup fails.
-        // Never make an admin-only freshness artifact block DeleteBucket.
+        // When primary was not rewritten above (because `bucket` was absent from
+        // the authoritative snapshot), best-effort advance the authoritative
+        // timestamp so admin selection rejects this observation even if optional
+        // cleanup fails. Never make an admin-only freshness artifact block
+        // DeleteBucket.
+        if !primary_updated {
+            let _ = remove_bucket_usage_from_object_with_retries_and_publication_inner(
+                store,
+                DATA_USAGE_OBJ_NAME_PATH.as_str(),
+                bucket,
+                DATA_USAGE_REMOVE_CAS_RETRIES,
+                BucketUsageAbsencePolicy::ForceAdvanceExisting(None),
+                guard,
+                publication_store.map(|store| (store, None)),
+            )
+            .await;
+        }
         record_usage_snapshot_failure("remove_bucket_from_observed", DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str(), &err);
     }
 
@@ -1078,12 +1149,12 @@ where
         LEGACY_DATA_USAGE_OBJ_NAME_PATH.as_str(),
         LEGACY_DATA_USAGE_OBJ_BACKUP_PATH.as_str(),
     ] {
-        remove_bucket_usage_from_object_with_retries_and_publication(
+        remove_bucket_usage_from_object_with_retries_and_publication_inner(
             store,
             object,
             bucket,
             DATA_USAGE_REMOVE_CAS_RETRIES,
-            None,
+            BucketUsageAbsencePolicy::SkipIfAbsent(None),
             guard,
             publication_store.map(|store| (store, None)),
         )
@@ -1127,6 +1198,7 @@ where
         .await
 }
 
+#[cfg(test)]
 async fn remove_bucket_usage_from_object_with_retries_and_publication<S>(
     store: &S,
     object: &str,
@@ -1136,6 +1208,31 @@ async fn remove_bucket_usage_from_object_with_retries_and_publication<S>(
     guard: Option<&rustfs_lock::NamespaceLockGuard>,
     publication: Option<(&ECStore, Option<u64>)>,
 ) -> Result<(), Error>
+where
+    S: EcstoreObjectIO + ?Sized,
+{
+    remove_bucket_usage_from_object_with_retries_and_publication_inner(
+        store,
+        object,
+        bucket,
+        cas_retries,
+        BucketUsageAbsencePolicy::ForceAdvanceExisting(missing_seed),
+        guard,
+        publication,
+    )
+    .await
+    .map(|_| ())
+}
+
+async fn remove_bucket_usage_from_object_with_retries_and_publication_inner<S>(
+    store: &S,
+    object: &str,
+    bucket: &str,
+    cas_retries: usize,
+    absence_policy: BucketUsageAbsencePolicy<'_>,
+    guard: Option<&rustfs_lock::NamespaceLockGuard>,
+    publication: Option<(&ECStore, Option<u64>)>,
+) -> Result<bool, Error>
 where
     S: EcstoreObjectIO + ?Sized,
 {
@@ -1156,10 +1253,20 @@ where
         };
         let loaded_snapshot = load_data_usage_for_bucket_removal(store, object).await?;
         let (mut data_usage_info, revision) = match loaded_snapshot {
-            Some((data_usage_info, revision)) => (data_usage_info, Some(revision)),
-            None => match missing_seed {
-                Some(data_usage_info) => (data_usage_info.clone(), None),
-                None => return Ok(()),
+            Some((data_usage_info, revision)) => {
+                if matches!(absence_policy, BucketUsageAbsencePolicy::SkipIfAbsent(_))
+                    && !data_usage_contains_bucket(&data_usage_info, bucket)
+                {
+                    return Ok(false);
+                }
+                (data_usage_info, Some(revision))
+            }
+            None => match absence_policy {
+                BucketUsageAbsencePolicy::SkipIfAbsent(Some(data_usage_info))
+                | BucketUsageAbsencePolicy::ForceAdvanceExisting(Some(data_usage_info)) => (data_usage_info.clone(), None),
+                BucketUsageAbsencePolicy::SkipIfAbsent(None) | BucketUsageAbsencePolicy::ForceAdvanceExisting(None) => {
+                    return Ok(false);
+                }
             },
         };
         remove_bucket_usage_from_info(&mut data_usage_info, bucket);
@@ -1217,12 +1324,12 @@ where
         };
         drop(publication_guard);
         match save_result.map_err(|err| crate::config::com::map_system_metadata_write_error(err, object)) {
-            Ok(_) => return Ok(()),
+            Ok(_) => return Ok(true),
             Err(err) => {
                 if let Some((observed, observed_revision)) = load_data_usage_for_bucket_removal(store, object).await? {
                     let revision_advanced = revision.as_ref().is_none_or(|revision| revision != &observed_revision);
                     if revision_advanced && !data_usage_contains_bucket(&observed, bucket) {
-                        return Ok(());
+                        return Ok(true);
                     }
                     if attempt < cas_retries
                         && (err == Error::PreconditionFailed || revision.as_ref() != Some(&observed_revision))
@@ -1282,14 +1389,17 @@ fn parse_usage_snapshot(buf: &[u8]) -> Result<DataUsageInfo, Error> {
             e.column()
         ))
     })?;
-    reject_admin_usage_projection(&info)?;
+    reject_display_only_usage(&info)?;
     for usage in info.buckets_usage.values_mut() {
         usage.normalize_usage_provenance();
     }
     Ok(info)
 }
 
-fn reject_admin_usage_projection(info: &DataUsageInfo) -> Result<(), Error> {
+fn reject_display_only_usage(info: &DataUsageInfo) -> Result<(), Error> {
+    if info.usage_snapshot_certified_buckets.is_some() {
+        return Err(Error::other("completed-bucket sidecar is not a namespace baseline"));
+    }
     if info.usage_snapshot_admin_projection {
         return Err(Error::other("admin usage projections cannot be persisted or used as a storage baseline"));
     }
@@ -1813,13 +1923,11 @@ async fn project_data_usage_from_backend_cached<T>(
 }
 
 async fn load_admin_data_usage_snapshot_cached(store: Arc<ECStore>) -> Result<DataUsageInfo, Error> {
-    let ttl = Duration::from_secs(DATA_USAGE_CACHE_TTL_SECS);
-
     loop {
         {
             let cache = admin_data_usage_snapshot_cache().read().await;
             if let Some(result) =
-                fresh_cached_data_usage_snapshot(&cache, tokio::time::Instant::now(), ttl, UsageSnapshot::clone_info)
+                fresh_cached_admin_data_usage_snapshot(&cache, tokio::time::Instant::now(), UsageSnapshot::clone_info)
             {
                 return result;
             }
@@ -1832,7 +1940,7 @@ async fn load_admin_data_usage_snapshot_cached(store: Arc<ECStore>) -> Result<Da
         {
             let cache = admin_data_usage_snapshot_cache().read().await;
             if let Some(result) =
-                fresh_cached_data_usage_snapshot(&cache, tokio::time::Instant::now(), ttl, UsageSnapshot::clone_info)
+                fresh_cached_admin_data_usage_snapshot(&cache, tokio::time::Instant::now(), UsageSnapshot::clone_info)
             {
                 return result;
             }
@@ -2121,6 +2229,9 @@ impl BucketUsageAccumulator {
 }
 
 pub fn quota_object_size(object: &ObjectInfo) -> Result<u64, Error> {
+    if crate::bucket::metadata::is_vector_pagination_session(&object.bucket, &object.name) {
+        return Ok(0);
+    }
     // A compressed object may carry -1 while the transformed size is unknown
     // (legacy streaming sentinel). In that case the persisted physical size
     // is still a valid accounting floor; every other negative value is corrupt.
@@ -2460,54 +2571,84 @@ pub async fn seed_bucket_usage_memory_for_test(bucket: &str, size: u64) {
     .await;
 }
 
+/// A successful PUT's change to logical bucket usage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PutUsageReceipt {
+    had_live_version: bool,
+    replaced: ReplacedVersion,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplacedVersion {
+    Absent,
+    DeleteMarker,
+    Data(u64),
+}
+
+impl PutUsageReceipt {
+    pub(crate) fn from_predecessors(had_live_version: bool, replaced: Option<&ObjectInfo>) -> Result<Self, Error> {
+        let replaced = match replaced {
+            None => ReplacedVersion::Absent,
+            Some(info) if info.delete_marker => ReplacedVersion::DeleteMarker,
+            Some(info) => ReplacedVersion::Data(quota_object_size(info)?),
+        };
+        Ok(Self {
+            had_live_version,
+            replaced,
+        })
+    }
+
+    pub(crate) fn replaced_size(&self) -> u64 {
+        match self.replaced {
+            ReplacedVersion::Data(size) => size,
+            ReplacedVersion::Absent | ReplacedVersion::DeleteMarker => 0,
+        }
+    }
+
+    /// Apply this committed version change to the bucket's immediate usage counters.
+    pub async fn record(self, bucket: &str, new_size: u64) {
+        ensure_bucket_usage_cached(bucket).await;
+        let mut cache = memory_cache().write().await;
+        let entry = cache
+            .entry(bucket.to_owned())
+            .or_insert_with(|| cached_bucket_usage_now(BucketUsageInfo::default()));
+        entry.usage.size = entry.usage.size.saturating_sub(self.replaced_size()).saturating_add(new_size);
+        if !self.had_live_version {
+            entry.usage.objects_count = entry.usage.objects_count.saturating_add(1);
+        }
+        if !matches!(self.replaced, ReplacedVersion::Data(_)) {
+            entry.usage.versions_count = entry.usage.versions_count.saturating_add(1);
+        }
+        if self.replaced == ReplacedVersion::DeleteMarker {
+            entry.usage.delete_markers_count = entry.usage.delete_markers_count.saturating_sub(1);
+        }
+        let now = SystemTime::now();
+        entry.refreshed_at = now;
+        entry.usage_updated_at = now;
+        entry.dirty = true;
+        entry.stale_snapshot_pending = false;
+        entry.pending_scanner_position = None;
+    }
+}
+
 /// Fast in-memory update for immediate quota and admin usage consistency.
 pub async fn record_bucket_object_write_memory(bucket: &str, previous_current_size: Option<u64>, new_size: u64) {
-    record_bucket_object_write_memory_inner(bucket, previous_current_size, new_size, false).await;
+    PutUsageReceipt {
+        had_live_version: previous_current_size.is_some(),
+        replaced: previous_current_size.map_or(ReplacedVersion::Absent, ReplacedVersion::Data),
+    }
+    .record(bucket, new_size)
+    .await;
 }
 
 /// Fast in-memory update for versioned object writes.
 pub async fn record_bucket_object_version_write_memory(bucket: &str, previous_current_size: Option<u64>, new_size: u64) {
-    record_bucket_object_write_memory_inner(bucket, previous_current_size, new_size, true).await;
-}
-
-async fn record_bucket_object_write_memory_inner(
-    bucket: &str,
-    previous_current_size: Option<u64>,
-    new_size: u64,
-    creates_new_version: bool,
-) {
-    ensure_bucket_usage_cached(bucket).await;
-
-    let mut cache = memory_cache().write().await;
-    let entry = cache
-        .entry(bucket.to_string())
-        .or_insert_with(|| cached_bucket_usage_now(BucketUsageInfo::default()));
-
-    if creates_new_version {
-        entry.usage.size = entry.usage.size.saturating_add(new_size);
-        if previous_current_size.is_none() {
-            entry.usage.objects_count = entry.usage.objects_count.saturating_add(1);
-        }
-        entry.usage.versions_count = entry.usage.versions_count.saturating_add(1);
-    } else {
-        match previous_current_size {
-            Some(previous_size) => {
-                entry.usage.size = entry.usage.size.saturating_sub(previous_size).saturating_add(new_size);
-            }
-            None => {
-                entry.usage.size = entry.usage.size.saturating_add(new_size);
-                entry.usage.objects_count = entry.usage.objects_count.saturating_add(1);
-                entry.usage.versions_count = entry.usage.versions_count.saturating_add(1);
-            }
-        }
+    PutUsageReceipt {
+        had_live_version: previous_current_size.is_some(),
+        replaced: ReplacedVersion::Absent,
     }
-
-    let now = SystemTime::now();
-    entry.refreshed_at = now;
-    entry.usage_updated_at = now;
-    entry.dirty = true;
-    entry.stale_snapshot_pending = false;
-    entry.pending_scanner_position = None;
+    .record(bucket, new_size)
+    .await;
 }
 
 /// Degraded in-memory update for an object write whose previous current size
@@ -3464,9 +3605,6 @@ mod tests {
                 let revision = state.backup_object.as_ref().map_or(1, |(_, revision)| revision + 1);
                 state.backup_object = Some((interleaving, revision));
             }
-            if slot == UsageObjectSlot::Observed {
-                return Err(Error::other("observed test fixture writes are injected directly"));
-            }
             if slot == UsageObjectSlot::LegacyPrimary
                 && let Some(interleaving) = state.interleaving_legacy_snapshot.take()
             {
@@ -3698,6 +3836,7 @@ mod tests {
             pool_meta_save_gate: crate::core::pools::PoolMetaSaveGate::default(),
             ctx,
             bucket_fence_registry: Arc::default(),
+            bucket_validation: Default::default(),
         })
     }
 
@@ -5043,6 +5182,125 @@ mod tests {
         assert_snapshot_bucket(&cached, "bucket");
     }
 
+    #[test]
+    fn admin_cached_snapshot_uses_short_ttl_for_complete_and_unconverged_views() {
+        let loaded_at = tokio::time::Instant::now();
+
+        let mut complete_converged = data_usage_info_for_test("bucket", 3, 42, SystemTime::UNIX_EPOCH);
+        complete_converged.usage_snapshot_converged = Some(true);
+        let converged_cache = Some(CachedDataUsageSnapshot {
+            snapshot: Some(UsageSnapshot::new(complete_converged, false)),
+            last_load_failed: false,
+            loaded_at,
+            degraded_baseline: HashMap::new(),
+        });
+        assert_eq!(
+            admin_data_usage_cache_ttl(converged_cache.as_ref().expect("converged cache")),
+            Duration::from_secs(ADMIN_DATA_USAGE_CACHE_TTL_SECS)
+        );
+        let hit = fresh_cached_admin_data_usage_snapshot(
+            &converged_cache,
+            loaded_at + Duration::from_secs(ADMIN_DATA_USAGE_UNCONVERGED_CACHE_TTL_SECS),
+            UsageSnapshot::clone_info,
+        )
+        .expect("complete converged admin snapshot must remain cached for 2s")
+        .expect("cached snapshot must succeed");
+        assert_snapshot_bucket(&hit, "bucket");
+        assert!(
+            fresh_cached_admin_data_usage_snapshot(
+                &converged_cache,
+                loaded_at + Duration::from_secs(ADMIN_DATA_USAGE_CACHE_TTL_SECS),
+                UsageSnapshot::clone_info,
+            )
+            .is_none(),
+            "complete converged admin snapshot must expire after ADMIN_DATA_USAGE_CACHE_TTL_SECS"
+        );
+
+        for converged_flag in [Some(false), None] {
+            let mut unconverged = data_usage_info_for_test("bucket", 3, 42, SystemTime::UNIX_EPOCH);
+            unconverged.usage_snapshot_converged = converged_flag;
+            let cache = Some(CachedDataUsageSnapshot {
+                snapshot: Some(UsageSnapshot::new(unconverged, false)),
+                last_load_failed: false,
+                loaded_at,
+                degraded_baseline: HashMap::new(),
+            });
+            assert_eq!(
+                admin_data_usage_cache_ttl(cache.as_ref().expect("unconverged cache")),
+                Duration::from_secs(ADMIN_DATA_USAGE_UNCONVERGED_CACHE_TTL_SECS)
+            );
+            assert!(
+                fresh_cached_admin_data_usage_snapshot(
+                    &cache,
+                    loaded_at + Duration::from_millis(500),
+                    UsageSnapshot::clone_info,
+                )
+                .is_some(),
+                "unconverged admin snapshot must stay cached within 1s"
+            );
+            assert!(
+                fresh_cached_admin_data_usage_snapshot(
+                    &cache,
+                    loaded_at + Duration::from_secs(ADMIN_DATA_USAGE_UNCONVERGED_CACHE_TTL_SECS),
+                    UsageSnapshot::clone_info,
+                )
+                .is_none(),
+                "unconverged admin snapshot must expire after 1s"
+            );
+        }
+
+        let mut incomplete = data_usage_info_for_test("bucket", 3, 42, SystemTime::UNIX_EPOCH);
+        incomplete.usage_snapshot_complete = false;
+        incomplete.usage_snapshot_partial = true;
+        incomplete.usage_snapshot_converged = Some(true);
+        let incomplete_cache = Some(CachedDataUsageSnapshot {
+            snapshot: Some(UsageSnapshot::new(incomplete, false)),
+            last_load_failed: false,
+            loaded_at,
+            degraded_baseline: HashMap::new(),
+        });
+        assert_eq!(
+            admin_data_usage_cache_ttl(incomplete_cache.as_ref().expect("incomplete cache")),
+            Duration::from_secs(ADMIN_DATA_USAGE_UNCONVERGED_CACHE_TTL_SECS)
+        );
+        assert!(
+            fresh_cached_admin_data_usage_snapshot(
+                &incomplete_cache,
+                loaded_at + Duration::from_secs(ADMIN_DATA_USAGE_UNCONVERGED_CACHE_TTL_SECS),
+                UsageSnapshot::clone_info,
+            )
+            .is_none()
+        );
+
+        let failed_cache = Some(CachedDataUsageSnapshot {
+            snapshot: None,
+            last_load_failed: true,
+            loaded_at,
+            degraded_baseline: HashMap::new(),
+        });
+        assert_eq!(
+            admin_data_usage_cache_ttl(failed_cache.as_ref().expect("failed cache")),
+            Duration::from_secs(ADMIN_DATA_USAGE_UNCONVERGED_CACHE_TTL_SECS)
+        );
+        assert!(
+            fresh_cached_admin_data_usage_snapshot(
+                &failed_cache,
+                loaded_at + Duration::from_millis(500),
+                UsageSnapshot::clone_info,
+            )
+            .expect("failed admin load stays negatively cached within 1s")
+            .is_err()
+        );
+        assert!(
+            fresh_cached_admin_data_usage_snapshot(
+                &failed_cache,
+                loaded_at + Duration::from_secs(ADMIN_DATA_USAGE_UNCONVERGED_CACHE_TTL_SECS),
+                UsageSnapshot::clone_info,
+            )
+            .is_none()
+        );
+    }
+
     #[tokio::test]
     #[serial]
     async fn expired_usage_snapshot_refresh_keeps_newer_counts_over_an_older_backup() {
@@ -5788,6 +6046,26 @@ mod tests {
             quota_object_size(&poisoned).expect("persisted part accounting must bound legacy user metadata"),
             4096
         );
+    }
+
+    #[test]
+    fn quota_exempt_sessions_require_the_vector_storage_bucket_and_session_key() {
+        let table = uuid::Uuid::new_v4();
+        let session = "b".repeat(64);
+        let key = format!(".rustfs-table/{table}/query-results/{session}.session");
+        let size = |bucket: &str, name: &str| {
+            quota_object_size(&ObjectInfo {
+                bucket: bucket.to_owned(),
+                name: name.to_owned(),
+                size: 17,
+                ..Default::default()
+            })
+            .expect("quota size")
+        };
+        assert_eq!(size("rustfs-v-abc", &key), 0);
+        assert_eq!(size("general-bucket", &key), 17);
+        assert_eq!(size("rustfs-v-abc", &key.replace("/query-results/", "/dataset/")), 17);
+        assert_eq!(size("rustfs-v-abc", &key.replace(&session, "other")), 17);
     }
 
     #[test]
@@ -6804,29 +7082,65 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remove_bucket_usage_writes_fences_when_bucket_is_already_absent() {
+    async fn remove_bucket_usage_skips_noop_rewrite_when_bucket_absent() {
         let last_update = SystemTime::now() - Duration::from_secs(10);
         let snapshot = data_usage_info_for_test("bucket-b", 3, 126, last_update);
         let encoded = serde_json::to_vec(&snapshot).expect("usage snapshot should encode");
         let store = Arc::new(UsageCasStore {
             state: Mutex::new(UsageCasState {
                 object: Some((encoded.clone(), 1)),
-                backup_object: Some((encoded, 1)),
+                backup_object: Some((encoded.clone(), 1)),
+                observed_object: Some((encoded, 1)),
                 ..Default::default()
             }),
         });
 
         remove_bucket_usage_from_backend_with_store(store.as_ref(), "bucket-a")
             .await
-            .expect("bucket removal should fence both snapshots even when the bucket is absent");
+            .expect("absent bucket cleanup must succeed without rewriting snapshots");
+
+        {
+            let state = store.state.lock().await;
+            assert_eq!(state.put_count, 0, "absent bucket must trigger zero snapshot PUTs");
+            assert_eq!(state.object.as_ref().map(|(_, revision)| *revision), Some(1));
+            assert_eq!(state.backup_object.as_ref().map(|(_, revision)| *revision), Some(1));
+            assert_eq!(state.observed_object.as_ref().map(|(_, revision)| *revision), Some(1));
+            for (data, _) in [
+                state.object.as_ref(),
+                state.backup_object.as_ref(),
+                state.observed_object.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let saved = serde_json::from_slice::<DataUsageInfo>(data).expect("usage snapshot should decode");
+                assert_eq!(saved.last_update, Some(last_update));
+                assert_eq!(saved.buckets_usage.get("bucket-b").map(|usage| usage.objects_count), Some(3));
+            }
+        }
+
+        // Removing a bucket that IS present must still rewrite all matching snapshots
+        // and advance `last_update`.
+        remove_bucket_usage_from_backend_with_store(store.as_ref(), "bucket-b")
+            .await
+            .expect("present bucket cleanup must remove bucket and advance last_update");
 
         let state = store.state.lock().await;
+        assert_eq!(state.put_count, 3);
         assert_eq!(state.object.as_ref().map(|(_, revision)| *revision), Some(2));
         assert_eq!(state.backup_object.as_ref().map(|(_, revision)| *revision), Some(2));
-        for (data, _) in [state.object.as_ref(), state.backup_object.as_ref()].into_iter().flatten() {
+        assert_eq!(state.observed_object.as_ref().map(|(_, revision)| *revision), Some(2));
+        for (data, _) in [
+            state.object.as_ref(),
+            state.backup_object.as_ref(),
+            state.observed_object.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             let saved = serde_json::from_slice::<DataUsageInfo>(data).expect("saved usage snapshot should decode");
+            assert!(!data_usage_contains_bucket(&saved, "bucket-b"));
             assert!(saved.last_update.is_some_and(|updated| updated > last_update));
-            assert_eq!(saved.buckets_usage.get("bucket-b").map(|usage| usage.objects_count), Some(3));
         }
     }
 
@@ -7436,6 +7750,46 @@ mod tests {
                 .map(|usage| { (usage.objects_count, usage.versions_count, usage.delete_markers_count, usage.size,) }),
             Some((2, 2, 1, 30))
         );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn put_usage_charges_the_replaced_version_and_counts_markers_separately() {
+        let bucket = "put-usage-versions";
+        let baseline = BucketUsageInfo {
+            objects_count: 1,
+            versions_count: 2,
+            size: 90,
+            ..Default::default()
+        };
+        let null = ObjectInfo {
+            size: 20,
+            actual_size: 20,
+            ..Default::default()
+        };
+        let marker = ObjectInfo {
+            delete_marker: true,
+            ..Default::default()
+        };
+        for (mut initial, had_live, replaced, expected) in [
+            (baseline.clone(), true, Some(&null), (100, 1, 2, 0)),
+            (baseline.clone(), true, None, (120, 1, 3, 0)),
+            (baseline, true, Some(&marker), (120, 1, 3, 0)),
+            (BucketUsageInfo::default(), false, Some(&marker), (30, 1, 1, 0)),
+        ] {
+            initial.delete_markers_count = u64::from(replaced.is_some_and(|version| version.delete_marker));
+            clear_usage_memory_cache_for_test().await;
+            replace_bucket_usage_memory_from_authoritative(bucket, initial, SystemTime::now()).await;
+            let receipt = PutUsageReceipt::from_predecessors(had_live, replaced).expect("valid version sizes");
+            receipt.record(bucket, 30).await;
+            let cache = memory_cache().read().await;
+            let usage = &cache[bucket].usage;
+            assert_eq!(
+                (usage.size, usage.objects_count, usage.versions_count, usage.delete_markers_count),
+                expected
+            );
+        }
+        clear_usage_memory_cache_for_test().await;
     }
 
     #[tokio::test]

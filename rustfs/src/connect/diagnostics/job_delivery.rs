@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 #[cfg(unix)]
@@ -44,8 +44,7 @@ const MAX_STATE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_ARTIFACT_BYTES: usize = 524_288;
 const MAX_STATE_FILES: usize = 65_536;
 
-// The executable identity is stable for this process; avoid hashing the full binary for every profile request.
-static EXECUTABLE_PROVENANCE: tokio::sync::OnceCell<ProfileProvenance> = tokio::sync::OnceCell::const_new();
+static EXECUTABLE_PROVENANCE: ExecutableProvenanceCache = ExecutableProvenanceCache::new();
 
 #[derive(Clone)]
 pub(crate) struct DiagnosticJobRuntime {
@@ -388,22 +387,53 @@ fn target_and_identity(config: &HeartbeatConfig) -> Result<(DiagnosticJobTarget,
     ))
 }
 
-pub(super) async fn executable_provenance() -> Result<ProfileProvenance, &'static str> {
-    let provenance = EXECUTABLE_PROVENANCE
-        .get_or_try_init(|| async {
-            let digest = tokio::task::spawn_blocking(hash_current_executable)
-                .await
-                .map_err(|_| "PROVENANCE_FAILED")?
-                .map_err(|_| "PROVENANCE_FAILED")?;
-            Ok::<_, &'static str>(ProfileProvenance::new(
-                crate::version::build::COMMIT_HASH,
-                digest,
-                env!("CARGO_PKG_VERSION"),
-                enabled_build_features(),
-            ))
+struct ExecutableProvenanceCache {
+    value: OnceLock<ProfileProvenance>,
+    initialization: tokio::sync::Semaphore,
+}
+
+impl ExecutableProvenanceCache {
+    const fn new() -> Self {
+        Self {
+            value: OnceLock::new(),
+            initialization: tokio::sync::Semaphore::const_new(1),
+        }
+    }
+
+    async fn get_or_initialize(
+        &'static self,
+        hash: impl FnOnce() -> Result<String, ()> + Send + 'static,
+    ) -> Result<ProfileProvenance, &'static str> {
+        if let Some(provenance) = self.value.get() {
+            return Ok(provenance.clone());
+        }
+        let permit = self.initialization.acquire().await.map_err(|_| "PROVENANCE_FAILED")?;
+        if let Some(provenance) = self.value.get() {
+            return Ok(provenance.clone());
+        }
+
+        // The blocking task owns admission and publishes the digest even
+        // when a diagnostic deadline causes its caller to drop the wait.
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let digest = hash().map_err(|_| "PROVENANCE_FAILED")?;
+            let provenance = self.value.get_or_init(|| {
+                ProfileProvenance::new(
+                    crate::version::build::COMMIT_HASH,
+                    digest,
+                    env!("CARGO_PKG_VERSION"),
+                    enabled_build_features(),
+                )
+            });
+            Ok(provenance.clone())
         })
-        .await?;
-    Ok(provenance.clone())
+        .await
+        .map_err(|_| "PROVENANCE_FAILED")?
+    }
+}
+
+pub(super) async fn executable_provenance() -> Result<ProfileProvenance, &'static str> {
+    EXECUTABLE_PROVENANCE.get_or_initialize(hash_current_executable).await
 }
 
 fn hash_current_executable() -> Result<String, ()> {
@@ -829,6 +859,49 @@ mod tests {
         store.save(&job_id, &JobState::Active).expect("active state");
         fs::set_permissions(store.path(&job_id), fs::Permissions::from_mode(0o640)).expect("permissions");
         assert!(store.load(&job_id).is_err());
+    }
+
+    #[tokio::test]
+    async fn executable_provenance_hash_survives_cancelled_waiter() {
+        static CACHE: ExecutableProvenanceCache = ExecutableProvenanceCache::new();
+        let digest = "a".repeat(64);
+        let expected = digest.clone();
+        let (started, hashing) = tokio::sync::oneshot::channel();
+        let (release, paused) = std::sync::mpsc::channel();
+        let caller = tokio::spawn(CACHE.get_or_initialize(move || {
+            started.send(()).map_err(|_| ())?;
+            paused.recv().map_err(|_| ())?;
+            Ok(digest)
+        }));
+        tokio::time::timeout(Duration::from_secs(5), hashing)
+            .await
+            .expect("hash task must start")
+            .expect("hash task must notify its caller");
+        caller.abort();
+        assert!(caller.await.expect_err("the caller must be cancelled").is_cancelled());
+
+        let successor = CACHE.get_or_initialize(|| panic!("another caller must not rehash the executable"));
+        tokio::pin!(successor);
+        assert!(futures::poll!(&mut successor).is_pending());
+        release.send(()).expect("the first hash task must still own initialization");
+        let provenance = tokio::time::timeout(Duration::from_secs(5), successor)
+            .await
+            .expect("the caller must receive the original digest")
+            .expect("the detached hash must publish its result");
+        assert_eq!(provenance.executable_sha256(), expected);
+    }
+
+    #[tokio::test]
+    async fn executable_provenance_retries_after_hash_failure() {
+        static CACHE: ExecutableProvenanceCache = ExecutableProvenanceCache::new();
+        assert!(matches!(CACHE.get_or_initialize(|| Err(())).await, Err("PROVENANCE_FAILED")));
+        let digest = "b".repeat(64);
+        let expected = digest.clone();
+        let provenance = CACHE
+            .get_or_initialize(move || Ok(digest))
+            .await
+            .expect("failed attempts must not populate the cache");
+        assert_eq!(provenance.executable_sha256(), expected);
     }
 
     #[tokio::test]

@@ -14,7 +14,6 @@
 
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::object_store_from_envelope;
-use crate::admin::storage_api::contract::admin::StorageAdminApi;
 use crate::admin::storage_api::contract::bucket::{BucketOperations, BucketOptions};
 use crate::admin::storage_api::error::StorageError;
 use crate::admin::storage_api::rebalance::{
@@ -957,17 +956,14 @@ impl Operation for RebalanceStatus {
             return Err(s3_error!(InternalError, "failed to load rebalance metadata from pool 0: {}", err));
         }
 
-        // Compute disk usage percentage
-        let si = StorageAdminApi::storage_info(store.as_ref()).await;
-        let mut disk_stats = vec![DiskStat::default(); store.pools.len()];
-
-        for disk in si.disks.iter() {
-            if disk.pool_index < 0 || disk_stats.len() <= disk.pool_index as usize {
-                continue;
-            }
-            disk_stats[disk.pool_index as usize].available_space += disk.available_space;
-            disk_stats[disk.pool_index as usize].total_space += disk.total_space;
+        // Compute RustFS-owned physical pool usage & normalized capacity
+        let mut status_buckets = std::collections::BTreeSet::new();
+        for stat in &meta.pool_stats {
+            status_buckets.extend(stat.buckets.iter().cloned());
+            status_buckets.extend(stat.rebalanced_buckets.iter().cloned());
         }
+        let status_buckets = status_buckets.into_iter().collect::<Vec<_>>();
+        let disk_stats = store.rebalance_pool_disk_stats(&status_buckets).await;
 
         let now = OffsetDateTime::now_utc();
         let admin_status = build_rebalance_admin_status(now, &disk_stats, &meta);

@@ -532,6 +532,7 @@ mod decommission_lock_order_tests {
             ),
             ctx,
             bucket_fence_registry: Arc::default(),
+            bucket_validation: Default::default(),
         });
         crate::bucket::metadata_sys::init_bucket_metadata_sys(Arc::clone(&store), Vec::new()).await;
         (store, refresh_calls)
@@ -1496,44 +1497,29 @@ mod decommission_lock_order_tests {
         });
     }
 
-    /// An earlier attempt copied `object` to target 1, but its source cleanup
-    /// never ran, so the object stays pinned to target 1.
-    async fn copy_source_object_to_target_1(store: &Arc<crate::store::ECStore>, bucket: &str, object: &str) {
-        let incarnation = store
-            .bucket_incarnation_id(bucket)
+    /// Keep target 1 pinned by an older generation that still requires a new copy.
+    async fn seed_older_object_on_target_1(store: &Arc<crate::store::ECStore>, bucket: &str, object: &str) {
+        let source = store.pools[0]
+            .get_object_info(bucket, object, &ObjectOptions::default())
             .await
-            .expect("load the pinned bucket incarnation");
-        let owner = decommission_capacity_owner(&*store.pool_meta.read().await);
-        let source_reader = store.pools[0]
-            .get_object_reader(
+            .expect("read the source identity");
+        let bytes = usize::try_from(source.size).expect("fixture size");
+        let target = store.pools[1]
+            .put_object(
                 bucket,
                 object,
-                None,
-                HeaderMap::new(),
+                &mut PutObjReader::from_vec(vec![0xa5; bytes]),
                 &ObjectOptions {
-                    no_lock: true,
-                    data_movement: true,
-                    raw_data_movement_read: true,
+                    mod_time: source.mod_time.map(|value| value - time::Duration::seconds(1)),
+                    write_completion: crate::object_api::WriteCompletion::TailDrained,
                     ..Default::default()
                 },
             )
             .await
-            .expect("read the source object");
-        data_movement::migrate_decommission_object(
-            Arc::clone(store),
-            0,
-            bucket.to_string(),
-            source_reader,
-            Some(incarnation),
-            "pinned_copy",
-            Some(owner),
-        )
-        .await
-        .expect("copy the object to target 1");
-        store.pools[1]
-            .get_object_info(bucket, object, &ObjectOptions::default())
-            .await
-            .expect("the earlier copy should be on target 1");
+            .expect("seed the older generation on target 1");
+        assert!(target.mod_time < source.mod_time);
+        assert_ne!(target.etag, source.etag);
+        commit_other_mutation_on_target_1(store, bytes).await;
     }
 
     #[test]
@@ -1544,7 +1530,7 @@ mod decommission_lock_order_tests {
             let object = "pinned.bin";
             put_source_object(&store, &bucket, object, b"already copied to target 1".to_vec()).await;
             start_over_budget_routine_decommission(&store, &bucket, 0).await;
-            copy_source_object_to_target_1(&store, &bucket, object).await;
+            seed_older_object_on_target_1(&store, &bucket, object).await;
             // Target 1 then goes over its 50 MiB budget.
             strand_decommission_target_marker(&store, 1, 60 << 20).await;
 
@@ -1607,8 +1593,8 @@ mod decommission_lock_order_tests {
             let object = "pinned-large.bin";
             put_source_object(&store, &bucket, object, vec![0x34; 4 << 20]).await;
             start_over_budget_routine_decommission(&store, &bucket, 0).await;
-            copy_source_object_to_target_1(&store, &bucket, object).await;
-            // The copy consumed 4 MiB of target 1's 100 MiB; a 44 MiB commit
+            seed_older_object_on_target_1(&store, &bucket, object).await;
+            // The older generation consumed 4 MiB of target 1's 100 MiB; a 44 MiB commit
             // leaves 4 MiB, under the object's 8 MiB peak, while target 1 stays
             // within its temporary-copy budget.
             commit_other_mutation_on_target_1(&store, 44 << 20).await;
@@ -1634,7 +1620,7 @@ mod decommission_lock_order_tests {
             let busy = source_key_after(&store, pinned, "busy");
             put_source_object(&store, &bucket, &busy, b"deferred on a busy gate".to_vec()).await;
             start_over_budget_routine_decommission(&store, &bucket, 0).await;
-            copy_source_object_to_target_1(&store, &bucket, pinned).await;
+            seed_older_object_on_target_1(&store, &bucket, pinned).await;
             commit_other_mutation_on_target_1(&store, 44 << 20).await;
             let _fault = DecommissionTestFaultGuard::install_with_error(
                 Arc::new({
@@ -4152,6 +4138,97 @@ mod decommission_lock_order_tests {
 
     #[test]
     #[serial_test::serial]
+    fn waiting_put_does_not_hold_capacity_needed_by_conditional_commit_and_activation() {
+        use crate::set_disk::{PutObjectCommitBarrier, PutObjectCommitPause};
+        use crate::storage_api_contracts::object::HTTPPreconditions;
+        run_large_stack_current_thread_async_test("staged-put-activation", || async {
+            let (_dirs, store, _peer) = test_three_pool_stores_with_isolated_node_contexts(None).await;
+            let bucket = test_bucket("staged-put-activation");
+            let object = "entry";
+            store.make_bucket(&bucket, &MakeBucketOptions::default()).await.unwrap();
+            let seeded = store.pools[2]
+                .put_object(
+                    &bucket,
+                    object,
+                    &mut PutObjReader::from_vec(b"before".to_vec()),
+                    &ObjectOptions::default(),
+                )
+                .await
+                .unwrap();
+            let layout = DecommissionErasureLayout { data: 1, parity: 0 };
+            set_decommission_capacity_info_overrides_for_test(
+                store.id,
+                vec![vec![
+                    DecommissionPoolCapacityInfo::for_test(0, layout, 0, 1024, 1024),
+                    DecommissionPoolCapacityInfo::for_test(1, layout, 1024, 1024, 0),
+                    DecommissionPoolCapacityInfo::for_test(2, layout, 1024, 1024, 0),
+                ]],
+            );
+
+            let after = PutObjectCommitBarrier::install(&bucket, object, PutObjectCommitPause::AfterNamespace);
+            let conditional_store = Arc::clone(&store);
+            let conditional_bucket = bucket.clone();
+            let conditional = tokio::spawn(async move {
+                conditional_store
+                    .put_object(
+                        &conditional_bucket,
+                        object,
+                        &mut PutObjReader::from_vec(b"conditional".to_vec()),
+                        &ObjectOptions {
+                            http_preconditions: Some(HTTPPreconditions {
+                                if_match: seeded.etag,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+            });
+            after.wait_until_paused().await;
+            let before = PutObjectCommitBarrier::install(&bucket, object, PutObjectCommitPause::BeforeNamespace);
+            let ordinary_store = Arc::clone(&store);
+            let ordinary_bucket = bucket.clone();
+            let ordinary = tokio::spawn(async move {
+                ordinary_store.pools[2]
+                    .put_object(
+                        &ordinary_bucket,
+                        object,
+                        &mut PutObjReader::from_vec(b"ordinary".to_vec()),
+                        &ObjectOptions {
+                            decommission_capacity_admission: Some(Arc::clone(&ordinary_store)),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+            });
+            before.wait_until_paused().await;
+            before.release_and_wait_until_namespace_pending().await;
+            assert!(!before.namespace_acquired());
+
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                store.save_current_pool_meta_for_decommission_start(&[0], Vec::new()),
+            )
+            .await
+            .expect("an object-lock waiter must leave capacity available to activation")
+            .expect("activate decommission of a separate source");
+            drop(after);
+            drop(before);
+            conditional
+                .await
+                .unwrap()
+                .expect("publish under the active capacity reservation");
+            let written = ordinary.await.unwrap().expect("publish the queued PUT");
+            let visible = store
+                .get_object_info(&bucket, object, &ObjectOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(visible.etag, written.etag);
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn staged_external_put_rechecks_retiring_source_on_another_node() {
         run_large_stack_current_thread_async_test("staged-retiring-source", || async {
             let (_temp_dirs, store, other_store) = test_three_pool_stores_with_isolated_node_contexts(None).await;
@@ -4300,8 +4377,8 @@ mod decommission_lock_order_tests {
                 );
                 assert_eq!(reservation.targets[0].pool_index, 2);
 
-                let barrier =
-                    crate::set_disk::rename_fanout_barrier::arm(object, 0, crate::set_disk::rename_fanout_barrier::PHASE_RENAME);
+                // A single parked rename slot can lag a durable write quorum.
+                let barrier = PutObjectCommitBarrier::install(&bucket, object, PutObjectCommitPause::BeforeQuotaRename);
                 let migration_store = Arc::clone(&store);
                 let migration_bucket = bucket.clone();
                 let migration = tokio::spawn(async move {
@@ -4319,7 +4396,7 @@ mod decommission_lock_order_tests {
                 });
                 tokio::time::timeout(Duration::from_secs(30), barrier.wait_until_paused())
                     .await
-                    .expect("migration must reach target publication");
+                    .expect("migration must reach the target commit before rename");
                 assert!(!migration.is_finished());
                 let mut pending = crate::core::pools::PoolMeta::default();
                 pending
@@ -4405,6 +4482,15 @@ mod decommission_lock_order_tests {
                 .await
                 .expect("business multipart operations must finish while migration I/O is paused");
                 assert!(!migration.is_finished(), "business publication must overlap paused migration I/O");
+                assert!(
+                    other_store.pools[2]
+                        .get_disks_by_key(object)
+                        .load_file_info_versions_exact(&bucket, object)
+                        .await
+                        .expect("inspect the exact target before publication")
+                        .is_none(),
+                    "the migration target must still be unpublished"
+                );
                 let mut after_business = crate::core::pools::PoolMeta::default();
                 after_business
                     .load_no_lock_from_replicas(other_store.pools.clone())

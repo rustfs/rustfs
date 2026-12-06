@@ -97,6 +97,15 @@ async fn probe_health_url(client: &Client, health_check_url: &Url) -> TargetHeal
 fn classify_delivery_status(status: StatusCode) -> Result<(), TargetError> {
     if status.is_success() {
         Ok(())
+    } else if matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::INTERNAL_SERVER_ERROR
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+    ) {
+        Err(TargetError::RetryableWebhookStatus(status))
     } else if status.is_redirection() {
         Err(TargetError::Request(format!(
             "Webhook endpoint returned redirect '{}'; redirects are not followed for webhook delivery",
@@ -800,6 +809,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::{WebhookArgs, WebhookTarget, classify_delivery_status, probe_health_url};
+    use crate::TargetError;
     use crate::target::{REDACTED_SECRET, Target, TargetHealthReason, TargetHealthState, TargetType, decode_object_name};
     use std::net::{IpAddr, SocketAddr};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1321,12 +1331,56 @@ mod tests {
     fn post_status_classification_requires_success() {
         assert!(classify_delivery_status(reqwest::StatusCode::NO_CONTENT).is_ok());
         for status in [
-            reqwest::StatusCode::MOVED_PERMANENTLY,
-            reqwest::StatusCode::UNAUTHORIZED,
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
             reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            reqwest::StatusCode::BAD_GATEWAY,
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            reqwest::StatusCode::GATEWAY_TIMEOUT,
         ] {
-            assert!(classify_delivery_status(status).is_err(), "POST {status} must fail");
+            assert!(
+                matches!(
+                    classify_delivery_status(status),
+                    Err(TargetError::RetryableWebhookStatus(actual)) if actual == status
+                ),
+                "POST {status} must be classified as retryable transient failure"
+            );
         }
+        assert!(matches!(
+            classify_delivery_status(reqwest::StatusCode::MOVED_PERMANENTLY),
+            Err(TargetError::Request(_))
+        ));
+        assert!(matches!(
+            classify_delivery_status(reqwest::StatusCode::UNAUTHORIZED),
+            Err(TargetError::Authentication(_))
+        ));
+        assert!(matches!(
+            classify_delivery_status(reqwest::StatusCode::BAD_REQUEST),
+            Err(TargetError::Request(_))
+        ));
+    }
+
+    #[test]
+    fn temporary_webhook_http_responses_are_retryable() {
+        use crate::TargetError;
+        use reqwest::StatusCode;
+
+        for status in [
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::GATEWAY_TIMEOUT,
+        ] {
+            assert!(matches!(
+                classify_delivery_status(status),
+                Err(TargetError::RetryableWebhookStatus(actual)) if actual == status
+            ));
+        }
+        assert!(matches!(
+            classify_delivery_status(StatusCode::FORBIDDEN),
+            Err(TargetError::Authentication(_))
+        ));
+        assert!(matches!(classify_delivery_status(StatusCode::BAD_REQUEST), Err(TargetError::Request(_))));
     }
 
     #[tokio::test]

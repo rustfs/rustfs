@@ -378,7 +378,7 @@ async fn committed_delete_generation_conflict_parks_partial_write_until_recheck(
             ("RUSTFS_STORAGE_CLASS_STANDARD", Some("EC:3")),
             ("RUSTFS_PUT_RENAME_EARLY_ACK_ENABLE", Some("false")),
         ],
-        async {
+        Box::pin(async {
             let root = tempfile::tempdir().expect("fixture root");
             let stop = tokio_util::sync::CancellationToken::new();
             stop.cancel(); // The test owns recovery of the seeded receipts.
@@ -523,6 +523,310 @@ async fn committed_delete_generation_conflict_parks_partial_write_until_recheck(
             );
             assert!(!live.join("xl.meta").exists());
             manager.stop().await.expect("stop scheduler");
+        }),
+    )
+    .await;
+}
+
+#[test]
+fn committed_delete_adopts_strictly_older_superseded_null_generation_after_partition() {
+    // Setup and recovery across nine drives exercise deep futures on the test thread and workers.
+    const STACK_SIZE: usize = 8 * 1024 * 1024;
+    std::thread::Builder::new()
+        .name("mrf-superseded-null".to_owned())
+        .stack_size(STACK_SIZE)
+        .spawn(|| {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(STACK_SIZE)
+                .enable_all()
+                .build()
+                .expect("superseded null generation runtime should build");
+            runtime.block_on(committed_delete_adopts_superseded_null_after_partition());
+        })
+        .expect("superseded null generation test thread should spawn")
+        .join()
+        .expect("superseded null generation test thread should finish");
+}
+
+async fn committed_delete_adopts_superseded_null_after_partition() {
+    use rustfs_common::mrf_channel::{MrfScope, persist_partial_write_intent_with_incarnation};
+    use storage_api::integration::{DeleteOptions, DeleteRecoveryAction, DeleteRecoveryState, lookup_config_for_pools};
+
+    let bucket = "partial-delete-superseded-null";
+    let object = "slice";
+    temp_env::async_with_vars(
+        [
+            ("RUSTFS_STORAGE_CLASS_STANDARD", Some("EC:3")),
+            ("RUSTFS_PUT_RENAME_EARLY_ACK_ENABLE", Some("false")),
+        ],
+        Box::pin(async {
+            let root = tempfile::tempdir().expect("fixture root");
+            let stop = tokio_util::sync::CancellationToken::new();
+            stop.cancel();
+            let env = TestECStoreEnv::builder()
+                .disk_count(9)
+                .base_dir(root.path())
+                .shutdown_token(stop)
+                .build()
+                .await;
+            env.ecstore.set_storage_class(
+                lookup_config_for_pools(&Default::default(), &[9]).expect("EC:3 storage class for the nine-drive set"),
+            );
+            env.make_bucket(bucket, false).await;
+
+            // Generation G0 (T1) written across all 9 drives before partition.
+            put(&env, bucket, object, &vec![1; 64 * 1024], false).await;
+            let live = env.disk_paths[8].join(bucket).join(object);
+            let stale_g0 = root.path().join("stale-g0");
+            std::fs::rename(&live, &stale_g0).expect("save pre-partition G0 shard from partitioned disk 8");
+
+            // Ensure strictly newer timestamp for overwrite G1 (T2 > T1).
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            put(&env, bucket, object, &vec![2; 64 * 1024], false).await;
+
+            // Restore stale pre-partition G0 onto disk 8 (simulating disk 8 rejoining after missing G1).
+            if live.exists() {
+                std::fs::remove_dir_all(&live).expect("clear G1 on simulated partitioned disk 8");
+            }
+            std::fs::rename(&stale_g0, &live).expect("restore stale pre-overwrite G0 on disk 8");
+
+            let set = env.ecstore.pools[0].get_disks(0);
+            let disks = set
+                .disks
+                .read()
+                .await
+                .iter()
+                .map(|d| d.clone().expect("online disk"))
+                .collect::<Vec<_>>();
+            let incarnation = set.bucket_incarnation_id_from_disk(bucket).await.expect("bucket incarnation");
+            let transaction = uuid::Uuid::new_v4();
+
+            // Quorum disks 0..8 commit delete of G1 while disk 8 still holds stale G0 (T1 < T2).
+            for disk in &disks[..8] {
+                disk.delete_version_recoverable(
+                    bucket,
+                    object,
+                    rustfs_filemeta::FileInfo {
+                        name: object.to_owned(),
+                        ..Default::default()
+                    },
+                    false,
+                    DeleteOptions {
+                        old_data_dir: Some(transaction),
+                        delete_recovery_bucket_incarnation: Some(incarnation),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("prepare delete of G1");
+                let prepared = disk
+                    .inspect_delete_transaction(bucket, object, transaction)
+                    .await
+                    .expect("prepared delete");
+                let committed = disk
+                    .settle_delete_transaction(
+                        bucket,
+                        object,
+                        transaction,
+                        prepared.fingerprint,
+                        DeleteRecoveryAction::PublishCommit,
+                    )
+                    .await
+                    .expect("publish committed receipt");
+                assert_eq!(committed.state, DeleteRecoveryState::QuorumCommitted);
+            }
+
+            let manager = manager(&env);
+            mrf_queue::spawn_mrf_consumer(manager.clone());
+            persist_partial_write_intent_with_incarnation(
+                bucket,
+                object,
+                None,
+                MrfScope {
+                    pool_index: 0,
+                    set_index: 0,
+                },
+                Some(incarnation),
+            )
+            .await
+            .expect("persist partial-write intent");
+            manager.start().await.expect("start scheduler");
+
+            // Disk 8's strictly older G0 must be adopted and removed cleanly without blocking!
+            assert!(
+                wait_until(|| async {
+                    !live.join("xl.meta").exists()
+                        && env
+                            .disk_paths
+                            .iter()
+                            .all(|dp| !dp.join(bucket).join(object).join(transaction.to_string()).exists())
+                        && !mrf_queue::list_legacy_responsibilities(None, 16).await.is_ok_and(|p| {
+                            p.responsibilities
+                                .iter()
+                                .any(|r| r.delete_transaction_id == Some(transaction))
+                        })
+                })
+                .await,
+                "strictly older superseded null generation on rejoined drive must adopt committed delete and GC cleanly"
+            );
+            // Bucket deletion must now succeed with zero orphan xl.meta.bkp residue!
+            env.ecstore
+                .delete_bucket(bucket, &Default::default())
+                .await
+                .expect("delete_bucket must succeed with zero orphan residue");
+            manager.stop().await.expect("stop scheduler");
+        }),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn degraded_put_releases_same_key_while_repair_admission_is_stalled() {
+    use rustfs_common::mrf_channel::init_durable_mrf_channel;
+    use rustfs_heal_contracts::heal_channel::{
+        BestEffortHealCommand, HealAdmissionResult, HealRequestSource, init_heal_channels_with_best_effort,
+    };
+    use storage_api::integration::{NamespaceLocking, WriteCommitGuard, WriteCompletion};
+    use tokio::time::timeout;
+
+    temp_env::async_with_vars(
+        [
+            ("RUSTFS_HEAL_MRF_ENABLE", Some("true")),
+            ("RUSTFS_PUT_RENAME_EARLY_ACK_ENABLE", Some("false")),
+        ],
+        async {
+            let env = TestECStoreEnv::builder().disk_count(16).build().await;
+            let set = env.ecstore.pools[0].get_disks(0);
+            assert_eq!(env.ecstore.pools[0].parity_count, 4, "fixture must be EC12+4");
+            let bucket = "degraded-put-admission";
+            let object = "same-key";
+            env.make_bucket(bucket, false).await;
+            let incarnation = env
+                .ecstore
+                .bucket_incarnation_id_from_disk(bucket)
+                .await
+                .expect("persisted bucket incarnation");
+            for path in &env.disk_paths[12..] {
+                tokio::fs::rename(path, path.with_extension("offline"))
+                    .await
+                    .expect("detach four set members");
+                tokio::fs::write(path, b"offline member")
+                    .await
+                    .expect("prevent reconnect from reopening members");
+            }
+            set.disks.write().await[12..].fill(None);
+            let mut durable = init_durable_mrf_channel().expect("own the durable admission receiver");
+            let (_legacy, _canonical, mut heal) = init_heal_channels_with_best_effort().expect("own the fallback admission receiver");
+            let env = &env;
+            let first = put(env, bucket, object, b"first PUT", false);
+            tokio::pin!(first);
+            let first_admission = tokio::select! {
+                result = &mut first => panic!("first PUT returned before admission: {result:?}"),
+                submission = timeout(Duration::from_secs(15), durable.recv()) => {
+                    submission.expect("first PUT reaches write quorum").expect("receive first repair intent")
+                }
+            };
+            assert_eq!(first_admission.intent.object.as_ref(), object);
+            assert_eq!(first_admission.source_bucket_incarnation_id, Some(incarnation));
+            assert!(first_admission.intent.lease.is_some());
+
+            let second = put(env, bucket, object, b"second PUT", false);
+            tokio::pin!(second);
+            let second_admission = tokio::select! {
+                result = &mut first => panic!("first PUT returned before its durable deadline: {result:?}"),
+                result = &mut second => panic!("overwrite returned before admission: {result:?}"),
+                submission = timeout(Duration::from_secs(5), durable.recv()) => {
+                    submission.expect("same-key PUT reaches quorum while the first durable receipt is outstanding")
+                        .expect("receive overwrite repair intent")
+                }
+            };
+            assert_eq!(second_admission.intent.object.as_ref(), object);
+            assert_eq!(second_admission.source_bucket_incarnation_id, Some(incarnation));
+            assert!(second_admission.intent.lease.is_some());
+            assert_ne!(first_admission.intent.lease, second_admission.intent.lease);
+            second_admission
+                .response
+                .send(Ok(()))
+                .expect("acknowledge overwrite checkpoint");
+            timeout(Duration::from_secs(5), &mut second)
+                .await
+                .expect("overwrite completes");
+
+            // Reaching the validation callback proves both PUTs released their
+            // locally acquired transaction guards while the first receipt is pending.
+            let bucket_config_probe =
+                env.ecstore
+                    .update_bucket_metadata_config_validated(bucket, "tagging.xml", Vec::new(), || {
+                        Err(EcstoreStorageError::PreconditionFailed)
+                    });
+            let probe_error = timeout(Duration::from_secs(3), bucket_config_probe)
+                .await
+                .expect("bucket metadata writer progresses while the receipt is outstanding")
+                .expect_err("validation stops the probe before publishing bucket metadata");
+            assert!(matches!(probe_error, EcstoreStorageError::PreconditionFailed), "{probe_error:?}");
+            assert!(
+                !first_admission.response.is_closed(),
+                "metadata writer reached its guard before the durable deadline"
+            );
+
+            // Keep the first receipt open through its real durable timeout,
+            // then keep the fallback receipt open through its own deadline.
+            let (request, response_tx) = tokio::select! {
+                result = &mut first => panic!("first PUT returned before fallback: {result:?}"),
+                command = timeout(Duration::from_secs(15), async {
+                    loop {
+                        let BestEffortHealCommand { request, response_tx } = heal.recv().await.expect("heal channel remains open");
+                        if request.source == HealRequestSource::Mrf {
+                            break (request, response_tx.expect("fallback waits for an admission reply"));
+                        }
+                        assert!(response_tx.is_none(), "old-data cleanup only enqueues");
+                    }
+                }) => command.expect("durable timeout attempts fallback"),
+            };
+            assert!(first_admission.response.is_closed(), "durable receipt wait expired");
+            assert_eq!(request.object_prefix.as_deref(), Some(object));
+            assert_eq!(request.expected_bucket_incarnation_id, Some(incarnation));
+            assert_eq!(request.source, HealRequestSource::Mrf);
+            timeout(Duration::from_secs(5), first)
+                .await
+                .expect("fallback cannot hold the PUT indefinitely");
+            assert!(
+                response_tx.send(Ok(HealAdmissionResult::Accepted)).is_err(),
+                "the timed-out caller drops its receipt while leaving the command for the manager"
+            );
+            assert_payload(env, bucket, object, None, b"second PUT").await;
+
+            let borrowed_key = "cancelled-borrowed-put";
+            let writer = Arc::clone(&set);
+            let put = tokio::spawn(async move {
+                let lock = writer.new_ns_lock(bucket, borrowed_key).await.expect("borrowed write lock");
+                let owner = WriteCommitGuard::acquire(&lock, Duration::from_secs(5)).await.expect("acquire the caller's guard");
+                let mut opts = ObjectOptions {
+                    write_completion: WriteCompletion::TailDrained,
+                    expected_bucket_incarnation_id: Some(incarnation),
+                    ..Default::default()
+                };
+                opts.add_write_commit_guard(&owner);
+                let mut data = PutObjReader::from_vec(b"borrowed commit".to_vec());
+                writer.put_object(bucket, borrowed_key, &mut data, &opts).await
+            });
+            let submission = timeout(Duration::from_secs(15), durable.recv())
+                .await.expect("borrowed PUT reaches quorum").expect("borrowed repair responsibility is queued");
+            assert_eq!(submission.intent.object.as_ref(), borrowed_key);
+            assert!(!put.is_finished(), "first owner is waiting for the durable receipt");
+
+            // Abort the caller and discard its owned guard. The detached commit
+            // must release its retained namespace owner before waiting on the journal.
+            put.abort();
+            assert!(put.await.expect_err("borrowed PUT caller is cancelled").is_cancelled());
+            let next = set.new_ns_lock(bucket, borrowed_key).await.expect("next namespace lock");
+            let next_owner = timeout(Duration::from_secs(3), WriteCommitGuard::acquire(&next, Duration::from_secs(5)))
+                .await.expect("next writer acquires while the borrowed PUT receipt is held").expect("next writer owns the key");
+            assert!(!submission.response.is_closed(), "lock progress occurred before the durable deadline");
+            submission.response.send(Ok(())).expect("the detached commit still accepts its durable receipt");
+            drop(next_owner);
+            assert_payload(env, bucket, borrowed_key, None, b"borrowed commit").await;
         },
     )
     .await;
@@ -732,6 +1036,176 @@ async fn degraded_deleted_partial_write_is_discharged_by_an_absence_proof_inner(
             );
             manager.stop().await.expect("absence manager should stop");
             assert_coordinator_journal_disks(&env).await;
+        },
+    )
+    .await;
+}
+
+#[test]
+fn held_unversioned_partial_write_is_discharged_automatically_after_delete() {
+    const STACK_SIZE: usize = 8 * 1024 * 1024;
+    std::thread::Builder::new()
+        .name("mrf-held-absence".to_owned())
+        .stack_size(STACK_SIZE)
+        .spawn(|| {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(STACK_SIZE)
+                .enable_all()
+                .build()
+                .expect("held absence runtime should build");
+            runtime.block_on(held_unversioned_partial_write_is_discharged_automatically_after_delete_inner());
+        })
+        .expect("spawn held absence test thread")
+        .join()
+        .expect("held absence test thread should finish");
+}
+
+async fn held_unversioned_partial_write_is_discharged_automatically_after_delete_inner() {
+    use rustfs_common::mrf_channel::{MrfDurableRepairAnchor, MrfIntent, MrfKind, MrfScope, try_rearm_mrf_replay_intent};
+    use storage_api::integration::{DeleteOptions, NamespaceLocking as _, lookup_config_for_pools};
+
+    const BUCKET: &str = "held-absence";
+    const OBJECT: &str = "chunks/held-then-deleted";
+    temp_env::async_with_vars(
+        [
+            ("RUSTFS_HEAL_MRF_ENABLE", Some("true")),
+            ("RUSTFS_SHARD_INTEGRITY_WRITE", Some("false")),
+            ("RUSTFS_PUT_RENAME_EARLY_ACK_ENABLE", Some("false")),
+        ],
+        async {
+            let env = TestECStoreEnv::builder().disk_count(9).build().await;
+            env.ecstore
+                .set_storage_class(lookup_config_for_pools(&Default::default(), &[9]).expect("EC:3 for nine drives"));
+            env.make_bucket(BUCKET, false).await;
+            let set = env.ecstore.pools[0].get_disks(0);
+            let manager = manager(&env);
+            mrf_queue::spawn_mrf_consumer(manager.clone());
+            let offline = set.disks.write().await[8].take();
+            assert!(offline.is_some(), "the ninth drive must start connected");
+            let payload = vec![7; 2 * 1024 * 1024];
+            put(&env, BUCKET, OBJECT, &payload, false).await;
+            assert!(snapshot_contains(OBJECT).await, "the degraded PUT must commit a durable obligation");
+            set.disks.write().await[8] = offline;
+            manager.start().await.expect("start the MRF manager");
+            assert!(
+                wait_until(|| async {
+                    mrf_queue::list_legacy_responsibilities(None, 32).await.is_ok_and(|listing| {
+                        listing
+                            .responsibilities
+                            .iter()
+                            .any(|row| row.bucket == BUCKET && row.object == OBJECT && row.status == "held_unverified_legacy")
+                    })
+                })
+                .await,
+                "legacy repair must park the responsibility before the DELETE"
+            );
+
+            let incarnation = env
+                .ecstore
+                .bucket_incarnation_id_from_disk(BUCKET)
+                .await
+                .expect("load the bucket incarnation");
+            let mut intent = MrfIntent {
+                bucket: Arc::from(BUCKET),
+                object: Arc::from(OBJECT),
+                version_id: None,
+                kind: MrfKind::PartialWrite,
+                scope: Some(MrfScope {
+                    pool_index: 0,
+                    set_index: 0,
+                }),
+                lease: None,
+                enqueued_at_ms: 0,
+                attempts: 0,
+                delete_marker_purge: None,
+            };
+            assert_eq!(
+                try_rearm_mrf_replay_intent(&mut intent),
+                rustfs_common::mrf_channel::MrfIngressResult::Enqueued
+            );
+            let mut anchor = MrfDurableRepairAnchor::from_intent(&intent, incarnation).expect("valid exact test anchor");
+            let namespace = set.new_ns_lock(BUCKET, OBJECT).await.expect("object namespace lock");
+            let writer = namespace
+                .get_write_lock(Duration::from_secs(2))
+                .await
+                .expect("hold object write lock");
+            assert!(
+                !tokio::time::timeout(Duration::from_secs(2), env.ecstore.probe_mrf_unversioned_absence(&anchor))
+                    .await
+                    .expect("a present object must finish the probe while the writer owns its namespace")
+                    .expect("check the present object")
+            );
+            drop(writer);
+            assert!(snapshot_contains(OBJECT).await, "a healthy legacy object cannot retire the obligation");
+
+            const PREPARED: &str = "chunks/prepared-delete";
+            put(&env, BUCKET, PREPARED, &payload, false).await;
+            let transaction = uuid::Uuid::new_v4();
+            let disks = set.disks.read().await.clone();
+            for disk in disks.iter().flatten() {
+                disk.delete_version_recoverable(
+                    BUCKET,
+                    PREPARED,
+                    rustfs_filemeta::FileInfo {
+                        name: PREPARED.to_owned(),
+                        ..Default::default()
+                    },
+                    false,
+                    DeleteOptions {
+                        old_data_dir: Some(transaction),
+                        delete_recovery_bucket_incarnation: Some(incarnation),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("prepare the transaction without publishing its commit");
+                assert!(matches!(
+                    disk.read_version("", BUCKET, PREPARED, "", &ReadOptions::default()).await,
+                    Err(DiskError::FileNotFound | DiskError::FileVersionNotFound)
+                ));
+            }
+            let mut prepared = anchor.clone();
+            prepared.object = Arc::from(PREPARED);
+            assert!(
+                !env.ecstore
+                    .probe_mrf_unversioned_absence(&prepared)
+                    .await
+                    .expect("inspect prepared delete"),
+                "recovery evidence must prevent false absence when every live path is missing"
+            );
+
+            env.ecstore
+                .delete_object(BUCKET, OBJECT, ObjectOptions::default())
+                .await
+                .expect("delete the parked object");
+            let offline = set.disks.write().await[8].take();
+            assert!(
+                !matches!(env.ecstore.probe_mrf_unversioned_absence(&anchor).await, Ok(true)),
+                "one unavailable drive prevents exact absence verification"
+            );
+            set.disks.write().await[8] = offline;
+            anchor.bucket_incarnation_id = uuid::Uuid::new_v4();
+            assert!(
+                !matches!(env.ecstore.probe_mrf_unversioned_absence(&anchor).await, Ok(true)),
+                "another bucket incarnation cannot authorize absence"
+            );
+            assert!(
+                wait_until(|| async { !snapshot_contains(OBJECT).await }).await,
+                "a held responsibility with proven absence must clear automatically"
+            );
+            assert_eq!(
+                manager.get_statistics().await.unverified_tasks,
+                1,
+                "absence probes must not enqueue another Deep heal"
+            );
+            assert!(
+                env.ecstore
+                    .get_object_info(BUCKET, OBJECT, &ObjectOptions::default())
+                    .await
+                    .is_err()
+            );
+            manager.stop().await.expect("stop the MRF manager");
         },
     )
     .await;

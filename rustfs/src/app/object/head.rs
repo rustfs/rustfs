@@ -53,7 +53,7 @@ pub(crate) struct ResponseEtag {
 impl ResponseEtag {
     pub(crate) fn to_http_header(&self) -> Result<http::HeaderValue, http::header::InvalidHeaderValue> {
         let prefix = if self.weak { "W/" } else { "" };
-        http::HeaderValue::from_str(&format!("{prefix}\"{}\"", self.opaque))
+        http::HeaderValue::from_bytes(format!("{prefix}\"{}\"", self.opaque).as_bytes())
     }
 
     pub(super) fn from_stored(value: &str) -> Self {
@@ -123,19 +123,30 @@ fn tagging_directive_is_access(headers: &http::HeaderMap) -> bool {
         .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"ACCESS"))
 }
 
-async fn head_metadata_action_allowed(req: &RequestEnvelope, action: S3Action) -> S3Result<bool> {
-    // Metadata permissions still bind the owner when a policy explicitly denies them.
-    let mut probe = req.fork_for_authorization();
-    let Some(info) = probe.req_info_mut() else {
+async fn maybe_insert_head_tag_count_header(
+    req: &RequestEnvelope,
+    headers: &mut HeaderMap,
+    tag_count: usize,
+    has_version_id: bool,
+    replication_check: bool,
+) -> S3Result<bool> {
+    if tag_count == 0 {
         return Ok(false);
-    };
-    info.suppress_denial_log = true;
-    info.suppress_denial_audit = true;
-    match authorize_request(&mut probe, Action::S3Action(action)).await {
-        Ok(()) => Ok(true),
-        Err(err) if err.code() == &S3ErrorCode::AccessDenied => Ok(false),
-        Err(err) => Err(err),
     }
+    let tagging_action = if has_version_id {
+        S3Action::GetObjectVersionTaggingAction
+    } else {
+        S3Action::GetObjectTaggingAction
+    };
+    if !(replication_check || object_metadata_action_allowed(req, tagging_action).await?) {
+        return Ok(false);
+    }
+    if let Ok(header_value) = tag_count.to_string().parse::<HeaderValue>() {
+        headers.insert(http::HeaderName::from_static(AMZ_TAG_COUNT), header_value);
+    } else {
+        warn!("Failed to parse x-amz-tagging-count header; skipping");
+    }
+    Ok(true)
 }
 
 /// Source HEAD seam for the on-demand migration passthrough: production goes
@@ -338,7 +349,7 @@ impl DefaultObjectUsecase {
         key: &str,
         opts: &ObjectOptions,
         part_number: Option<i32>,
-    ) -> Option<HeadObjectOutputFacts> {
+    ) -> Option<(HeadObjectOutputFacts, Option<i32>)> {
         let targets = get_read_proxy_targets(bucket, key, opts).await;
         if targets.is_empty() {
             return None;
@@ -366,7 +377,8 @@ impl DefaultObjectUsecase {
                     // MinIO-aligned accounting: one total per proxy attempt,
                     // one failed when no target served it.
                     record_replication_proxy(bucket, "HeadObject", false).await;
-                    return Some(Self::proxy_sdk_head_output(remote));
+                    let remote_tag_count = remote.tag_count;
+                    return Some((Self::proxy_sdk_head_output(remote), remote_tag_count));
                 }
                 Err(err) if Self::proxy_sdk_error_is_not_found(&err) => {
                     debug!(bucket, key, arn = %target.arn, "read proxy: target does not have the object");
@@ -564,7 +576,7 @@ impl DefaultObjectUsecase {
                     // locally may still be served by proxying the HEAD to a
                     // replication target (backlog#1675 P1-5).
                     if req.object_tag_conditions().is_none()
-                        && let Some(output) = Box::pin(Self::proxy_head_object_to_replication_targets(
+                        && let Some((output, remote_tag_count)) = Box::pin(Self::proxy_head_object_to_replication_targets(
                             &req,
                             &bucket,
                             &key,
@@ -573,7 +585,19 @@ impl DefaultObjectUsecase {
                         ))
                         .await
                     {
-                        let response = read_answer(&bucket, req.method(), req.headers(), output).await;
+                        let mut response = read_answer(&bucket, req.method(), req.headers(), output).await;
+                        if let Some(tag_count) = remote_tag_count.and_then(|count| usize::try_from(count).ok()) {
+                            let replication_check = replication_request_authorized(&req)
+                                && get_header(req.headers(), SUFFIX_SOURCE_REPLICATION_CHECK).as_deref() == Some("true");
+                            maybe_insert_head_tag_count_header(
+                                &req,
+                                &mut response.headers,
+                                tag_count,
+                                version_id.is_some(),
+                                replication_check,
+                            )
+                            .await?;
+                        }
                         let result = Ok(response);
                         complete_read(helper.version_id(version_id.unwrap_or_default()), &result);
                         return result;
@@ -698,14 +722,6 @@ impl DefaultObjectUsecase {
             .map(|expires| expires.format(RFC1123).map_err(S3Error::internal_error))
             .transpose()?;
 
-        // Calculate tag count from user_tags already in ObjectInfo
-        // This avoids an additional API call since user_tags is already populated by get_object_info
-        let tag_count = if !info.user_tags.is_empty() {
-            let tag_set = decode_tags(&info.user_tags);
-            tag_set.len()
-        } else {
-            0
-        };
         let effective_ec_block_size = info.effective_ec_block_size();
         let dto = gateway_dto::HeadObjectOutput {
             content_length: Some(content_length),
@@ -766,14 +782,7 @@ impl DefaultObjectUsecase {
             response.headers.insert(EC_BLOCK_SIZE_RESPONSE_HEADER, value);
         }
 
-        // Add x-amz-tagging-count header if object has tags
-        // Per S3 API spec, this header should be present in HEAD object response when tags exist
-        let tagging_action = if has_version_id {
-            S3Action::GetObjectVersionTaggingAction
-        } else {
-            S3Action::GetObjectTaggingAction
-        };
-        if tag_count > 0 && (replication_check || head_metadata_action_allowed(&req, tagging_action).await?) {
+        if let Some(tag_count) = readable_object_tag_count(&req, &info.user_tags, has_version_id, replication_check).await? {
             let header_name = http::HeaderName::from_static(AMZ_TAG_COUNT);
             if let Ok(header_value) = tag_count.to_string().parse::<HeaderValue>() {
                 response.headers.insert(header_name, header_value);
@@ -800,7 +809,7 @@ impl DefaultObjectUsecase {
             ]
             .iter()
             .any(|key| metadata_map.contains_key(*key))
-                && head_metadata_action_allowed(&req, S3Action::GetObjectRetentionAction).await?);
+                && object_metadata_action_allowed(&req, S3Action::GetObjectRetentionAction).await?);
         if let Some(retain_date) = metadata_map
             .get(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE_LOWER)
             .or_else(|| metadata_map.get(AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE))
@@ -822,7 +831,7 @@ impl DefaultObjectUsecase {
         if let Some(legal_hold) = metadata_map
             .get(AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER)
             .or_else(|| metadata_map.get(AMZ_OBJECT_LOCK_LEGAL_HOLD))
-            && (replication_check || head_metadata_action_allowed(&req, S3Action::GetObjectLegalHoldAction).await?)
+            && (replication_check || object_metadata_action_allowed(&req, S3Action::GetObjectLegalHoldAction).await?)
             && let Ok(header_name) = http::HeaderName::from_bytes(AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER.as_bytes())
             && let Ok(header_value) = HeaderValue::from_str(legal_hold)
         {
@@ -1467,6 +1476,27 @@ mod tests {
                     authorize_head_object(&slot, &mut envelope, &bucket, "protected", version.as_deref())
                         .await
                         .expect("ordinary HEAD read is permitted");
+                    // Proxied HEAD tag-count insertion must enforce the same
+                    // version-aware tagging authorization and replication-check
+                    // exception as local HEAD responses.
+                    let mut proxied_headers = HeaderMap::new();
+                    let proxied_replication_check = replication_request_authorized(&envelope)
+                        && get_header(envelope.headers(), SUFFIX_SOURCE_REPLICATION_CHECK).as_deref() == Some("true");
+                    let proxied_inserted = maybe_insert_head_tag_count_header(
+                        &envelope,
+                        &mut proxied_headers,
+                        2,
+                        version.is_some(),
+                        proxied_replication_check,
+                    )
+                    .await
+                    .expect("proxied HEAD tag-count check");
+                    assert_eq!(proxied_inserted, replica || (grant && !explicit_deny));
+                    assert_eq!(
+                        proxied_headers.get(AMZ_TAG_COUNT).map(HeaderValue::as_bytes),
+                        (replica || (grant && !explicit_deny)).then_some(b"2".as_slice()),
+                        "proxied HEAD x-amz-tagging-count header"
+                    );
                     let input = head_object_input(&bucket, "protected", version);
                     let response = Box::pin(usecase.execute_head_object_fields(envelope, input.into()))
                         .await

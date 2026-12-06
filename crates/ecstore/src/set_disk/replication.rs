@@ -169,21 +169,13 @@ impl SetDisks {
             .clone()
             .unwrap_or_else(|| get_raw_etag(obj_info.user_defined.as_ref()));
         let version_id = expected.version_id.map(|v| v.to_string());
-        let (decommission_object_lock_guard, decommission_target_lock_covered, mut decommission_capacity_guard) =
-            if let Some(store) = opts.decommission_capacity_admission.as_ref() {
-                store
-                    .acquire_external_decommission_commit_guards(
-                        self.pool_index,
-                        bucket,
-                        object,
-                        opts.no_lock,
-                        DecommissionCapacityAdmission::Mutation,
-                    )
-                    .await?
+        let decommission_object_lock_guard =
+            if let Some(store) = opts.decommission_capacity_admission.as_ref().filter(|_| !opts.no_lock) {
+                Some(store.acquire_external_commit_namespace(bucket, object, self).await?)
             } else {
-                (None, false, None)
+                None
             };
-        let lock_guard = if !opts.no_lock && !decommission_target_lock_covered {
+        let lock_guard = if !opts.no_lock && decommission_object_lock_guard.is_none() {
             Some(
                 self.acquire_write_lock_diag("restore_finalize_metadata", bucket, object)
                     .await?,
@@ -191,15 +183,15 @@ impl SetDisks {
         } else {
             None
         };
-        if decommission_capacity_guard.is_none()
-            && let Some(store) = opts.decommission_capacity_admission.as_ref()
-        {
-            decommission_capacity_guard = Some(
+        let decommission_capacity_guard = if let Some(store) = opts.decommission_capacity_admission.as_ref() {
+            Some(
                 store
                     .acquire_external_decommission_capacity_fence(&[self.pool_index], DecommissionCapacityAdmission::Mutation)
                     .await?,
-            );
-        }
+            )
+        } else {
+            None
+        };
         let read_opts = ObjectOptions {
             version_id,
             versioned: opts.versioned,
@@ -257,7 +249,7 @@ impl SetDisks {
         self.update_object_meta_with_opts(
             bucket,
             object,
-            fi.clone(),
+            &fi,
             &disks,
             &UpdateMetadataOpts {
                 replace_user_metadata: true,
@@ -286,21 +278,13 @@ impl SetDisks {
             .clone()
             .unwrap_or_else(|| get_raw_etag(obj_info.user_defined.as_ref()));
         let version_id = expected.version_id.map(|v| v.to_string());
-        let (decommission_object_lock_guard, decommission_target_lock_covered, mut decommission_capacity_guard) =
-            if let Some(store) = opts.decommission_capacity_admission.as_ref() {
-                store
-                    .acquire_external_decommission_commit_guards(
-                        self.pool_index,
-                        bucket,
-                        object,
-                        opts.no_lock,
-                        DecommissionCapacityAdmission::Mutation,
-                    )
-                    .await?
+        let decommission_object_lock_guard =
+            if let Some(store) = opts.decommission_capacity_admission.as_ref().filter(|_| !opts.no_lock) {
+                Some(store.acquire_external_commit_namespace(bucket, object, self).await?)
             } else {
-                (None, false, None)
+                None
             };
-        let lock_guard = if !opts.no_lock && !decommission_target_lock_covered {
+        let lock_guard = if !opts.no_lock && decommission_object_lock_guard.is_none() {
             Some(
                 self.acquire_write_lock_diag("restore_cleanup_metadata", bucket, object)
                     .await?,
@@ -308,15 +292,15 @@ impl SetDisks {
         } else {
             None
         };
-        if decommission_capacity_guard.is_none()
-            && let Some(store) = opts.decommission_capacity_admission.as_ref()
-        {
-            decommission_capacity_guard = Some(
+        let decommission_capacity_guard = if let Some(store) = opts.decommission_capacity_admission.as_ref() {
+            Some(
                 store
                     .acquire_external_decommission_capacity_fence(&[self.pool_index], DecommissionCapacityAdmission::Mutation)
                     .await?,
-            );
-        }
+            )
+        } else {
+            None
+        };
         let read_opts = ObjectOptions {
             version_id,
             versioned: opts.versioned,
@@ -368,7 +352,7 @@ impl SetDisks {
         self.update_object_meta_with_opts(
             bucket,
             object,
-            fi,
+            &fi,
             &disks,
             &UpdateMetadataOpts {
                 replace_user_metadata: true,
@@ -388,8 +372,7 @@ impl SetDisks {
                     self.default_write_quorum(),
                 )
                 .await;
-            self.report_old_data_dir_cleanup(bucket, object, &data_dir.to_string(), &cleanup)
-                .await;
+            self.report_old_data_dir_cleanup(bucket, object, &data_dir.to_string(), &cleanup);
         }
         Ok(())
     }

@@ -38,7 +38,7 @@ WORKDIR /usr/src/rustfs
 COPY . .
 
 RUN ./scripts/static.sh
-RUN cargo run --bin gproto
+RUN cargo run -p rustfs-protos --features codegen --bin gproto
 RUN cargo build --release --locked --bin rustfs
 RUN sh /usr/src/rustfs/scripts/download_rc.sh "$TARGETARCH" musl "$RC_RELEASE" /usr/local/bin/rc
 

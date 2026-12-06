@@ -31,11 +31,12 @@
 #   SKIP_BUILD      — set to 1 to skip build phase (default: 0)
 #   USE_PREBUILT_BINARY — set to 1 to run a prebuilt fuzz binary directly
 #   PREBUILT_BINARY_DIR — directory containing prebuilt fuzz binaries
+#   FUZZ_CODEGEN_UNITS — optional positive integer passed as --codegen-units to cargo-fuzz
 
 set -eu
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+REPO_ROOT=$(CDPATH='' cd -- "$SCRIPT_DIR/../.." && pwd)
 FUZZ_DIR="$REPO_ROOT/fuzz"
 MAX_TOTAL_TIME=${MAX_TOTAL_TIME:-60}
 FUZZ_SEED=${FUZZ_SEED:-}
@@ -45,6 +46,7 @@ BUILD_ONLY=${BUILD_ONLY:-0}
 SKIP_BUILD=${SKIP_BUILD:-0}
 USE_PREBUILT_BINARY=${USE_PREBUILT_BINARY:-0}
 PREBUILT_BINARY_DIR=${PREBUILT_BINARY_DIR:-}
+FUZZ_CODEGEN_UNITS=${FUZZ_CODEGEN_UNITS:-}
 
 case "$MAX_TOTAL_TIME" in
     ''|0*|*[!0-9]*)
@@ -62,32 +64,40 @@ if [ -n "$FUZZ_SEED" ]; then
     esac
 fi
 
+if [ -n "$FUZZ_CODEGEN_UNITS" ]; then
+    case "$FUZZ_CODEGEN_UNITS" in
+        0*|*[!0-9]*)
+            echo "FUZZ_CODEGEN_UNITS must be a positive decimal integer without leading zeroes: $FUZZ_CODEGEN_UNITS" >&2
+            exit 1
+            ;;
+    esac
+fi
+
 cd "$FUZZ_DIR"
 mkdir -p "$ARTIFACT_ROOT"
 
 # All buildable fuzz bins registered in fuzz/Cargo.toml. Keep in sync with the
 # smoke/nightly matrices in .github/workflows/fuzz.yml. The *_storage_api.rs
 # files are `mod` submodules of their parent targets, not standalone bins.
-targets="archive_extract bucket_validation fuzz_bitrot_framing fuzz_filemeta_decode fuzz_iam_policy_eval fuzz_kms_envelope fuzz_s3_select_sql fuzz_s3_sigv4_and_xml local_metadata notify_xml path_containment policy_ingress sigv4_request"
+targets="admission_permit archive_extract bucket_validation fuzz_bitrot_framing fuzz_compression_stream fuzz_erasure_range_decode fuzz_filemeta_decode fuzz_filemeta_version_history fuzz_iam_policy_eval fuzz_kms_envelope fuzz_lifecycle_version_selection fuzz_multipart_checksum fuzz_multipart_read_ranges fuzz_s3_select_sql fuzz_s3_sigv4_and_xml heal_admission local_metadata notify_xml path_containment peer_ip_snapshot policy_ingress sigv4_request"
 registered_targets="$targets"
 if [ -n "$FUZZ_TARGET" ]; then
     requested=$(printf '%s' "$FUZZ_TARGET" | tr ',' ' ')
     validated=""
+    # Split the list on whitespace without expanding user input as filenames.
+    set -f
     for candidate in $requested; do
-        matched=0
-        for known in $registered_targets; do
-            if [ "$candidate" = "$known" ]; then
-                matched=1
-                break
-            fi
-        done
-        if [ "$matched" != "1" ]; then
-            echo "Unregistered FUZZ_TARGET: $candidate" >&2
-            exit 1
-        fi
-        validated="$validated $candidate"
+        case " $registered_targets " in
+            *" $candidate "*) ;;
+            *) echo "Unregistered FUZZ_TARGET: $candidate" >&2; exit 1 ;;
+        esac
+        case " $validated " in
+            *" $candidate "*) continue ;;
+        esac
+        validated="${validated:+$validated }$candidate"
     done
-    targets=$(printf '%s' "$validated" | sed 's/^ //')
+    set +f
+    targets=$validated
     if [ -z "$targets" ]; then
         echo "FUZZ_TARGET resolved to an empty target list" >&2
         exit 1
@@ -122,21 +132,47 @@ print(f"{len(files)} {h.hexdigest()}")
 PY
 }
 
-# Phase 1: build (unless skipped)
-if [ "$SKIP_BUILD" != "1" ]; then
-    set --
+cargo_fuzz_target() {
+    fuzz_command=$1
+    fuzz_name=$2
+    shift 2
+    case "$fuzz_name" in
+        fuzz_s3_select_sql) fuzz_feature=s3-select ;;
+        *) fuzz_feature=core ;;
+    esac
+    set -- --no-default-features --features "$fuzz_feature" ${fuzz_name:+"$fuzz_name"} "$@"
     if [ -n "${CARGO_TARGET_DIR:-}" ]; then
-        set -- --target-dir "$CARGO_TARGET_DIR"
+        set -- --target-dir "$CARGO_TARGET_DIR" "$@"
     fi
-    if [ "$targets" = "$registered_targets" ]; then
-        # A single Cargo invocation shares the instrumented dependency build across all harnesses.
-        echo "==> cargo +nightly fuzz build (all registered targets)"
-        cargo +nightly fuzz build "$@"
-    else
-        for target in $targets; do
-            echo "==> cargo +nightly fuzz build $target"
-            cargo +nightly fuzz build "$@" "$target"
-        done
+    if [ -n "$FUZZ_CODEGEN_UNITS" ]; then
+        set -- --codegen-units "$FUZZ_CODEGEN_UNITS" "$@"
+    fi
+    cargo +nightly fuzz "$fuzz_command" "$@"
+}
+
+# cargo-fuzz accepts one target or all enabled bins. For two or more core
+# targets, build every core bin once to reuse the instrumented dependencies.
+# Only the requested harnesses are staged or run.
+if [ "$SKIP_BUILD" != "1" ]; then
+    core_count=0
+    core_target=""
+    build_select=0
+    for target in $targets; do
+        case "$target" in
+            fuzz_s3_select_sql) build_select=1 ;;
+            *) core_count=$((core_count + 1)); core_target=$target ;;
+        esac
+    done
+    if [ "$core_count" -gt 0 ]; then
+        if [ "$core_count" -gt 1 ]; then
+            core_target=""
+        fi
+        echo "==> cargo +nightly fuzz build ${core_target:-(core targets)}"
+        cargo_fuzz_target build "$core_target"
+    fi
+    if [ "$build_select" = "1" ]; then
+        echo "==> cargo +nightly fuzz build fuzz_s3_select_sql"
+        cargo_fuzz_target build fuzz_s3_select_sql
     fi
 fi
 
@@ -208,11 +244,7 @@ for target in $targets; do
     else
         echo "==> cargo +nightly fuzz run $target (-max_total_time=$MAX_TOTAL_TIME, -seed=$seed, -artifact_prefix=$artifact_dir/)"
         set +e
-        if [ -n "${CARGO_TARGET_DIR:-}" ]; then
-            cargo +nightly fuzz run --target-dir "$CARGO_TARGET_DIR" "$target" -- -max_total_time="$MAX_TOTAL_TIME" -seed="$seed" -artifact_prefix="$artifact_dir/"
-        else
-            cargo +nightly fuzz run "$target" -- -max_total_time="$MAX_TOTAL_TIME" -seed="$seed" -artifact_prefix="$artifact_dir/"
-        fi
+        cargo_fuzz_target run "$target" -- -max_total_time="$MAX_TOTAL_TIME" -seed="$seed" -artifact_prefix="$artifact_dir/"
         exit_code=$?
         set -e
     fi

@@ -225,6 +225,8 @@ pub(super) struct MultipartSourceAdmission {
     source: PathBuf,
     base: PathBuf,
     publication_root: os::PublicationRoot,
+    missing_abort_fences: Arc<super::multipart_source_state::MissingAbortFenceSet>,
+    scope: String,
     initial: bool,
 }
 impl MultipartSourceAdmission {
@@ -239,8 +241,14 @@ impl MultipartSourceAdmission {
         Arc::new(move || admission.validate())
     }
     pub(super) fn validate(&self) -> std::io::Result<()> {
-        super::multipart_source_state::validate_source_mutation(&self.source, &self.base, &self.publication_root, self.initial)
-            .map_err(std::io::Error::other)
+        super::multipart_source_state::validate_source_mutation(
+            &self.source,
+            &self.base,
+            &self.publication_root,
+            self.initial,
+            Some((&self.missing_abort_fences, &self.scope)),
+        )
+        .map_err(std::io::Error::other)
     }
 
     pub(super) fn validate_part_settlement(&self, transaction: &Path) -> std::io::Result<bool> {
@@ -419,10 +427,13 @@ impl LocalDisk {
         if volume != RUSTFS_META_MULTIPART_BUCKET {
             return Ok(None);
         }
+        let scope = upload_scope_root(path, part_path);
         Ok(Some(MultipartSourceAdmission {
-            source: self.io_get_object_path(volume, upload_scope_root(path, part_path))?,
+            source: self.io_get_object_path(volume, scope)?,
             base: self.io_root().to_path_buf(),
             publication_root: self.publication_root.clone(),
+            missing_abort_fences: self.missing_abort_fences.clone(),
+            scope: scope.to_owned(),
             initial,
         }))
     }
@@ -464,6 +475,8 @@ impl LocalDisk {
             source,
             base: self.io_root().to_path_buf(),
             publication_root: self.publication_root.clone(),
+            missing_abort_fences: self.missing_abort_fences.clone(),
+            scope: scope.to_owned(),
             initial,
         }))
     }
@@ -496,6 +509,8 @@ impl LocalDisk {
             source,
             base: self.io_root().to_path_buf(),
             publication_root: self.publication_root.clone(),
+            missing_abort_fences: self.missing_abort_fences.clone(),
+            scope: scope.to_owned(),
             initial: false,
         }))
     }
@@ -1953,7 +1968,8 @@ mod tests {
                     &source_dir,
                     &base_dir,
                     &disk.publication_root,
-                    false
+                    false,
+                    None,
                 ),
                 Err(DiskError::FileNotFound)
             ),

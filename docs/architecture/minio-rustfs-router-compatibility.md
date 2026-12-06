@@ -25,7 +25,8 @@ Run `python3 scripts/s3-tests/api_coverage.py` for the registered gateway operat
 | GetBucketReplicationMetrics | 缺失 | No `get_bucket_replication_metrics`; replication metrics are exposed via admin `/v3/replicationmetrics`. |
 | GetBucketOwnershipControls | 缺失 | No handler; s3tests entries remain in `scripts/s3-tests/unimplemented_tests.txt`. |
 | PutBucketOwnershipControls, DeleteBucketOwnershipControls | 缺失 | No handler. |
-| DeleteBucketNotification, DeleteBucketLogging, DeleteBucketRequestPayment, DeleteBucketAccelerate | 部分兼容 | No distinct DELETE handlers; clear the config by writing an empty configuration through the PUT path. |
+| DeleteBucketNotificationConfiguration, DeleteBucketLogging | RustFS 扩展 | A SigV4-signed configuration-only DELETE removes the corresponding configuration and returns `204 No Content`, including when that configuration is already absent. A missing bucket returns `404 NoSuchBucket`. The operations require `s3:PutBucketNotification` and `s3:PutBucketLogging`, respectively. AWS S3 clients can use the corresponding PUT with an empty configuration. |
+| DeleteBucketRequestPayment, DeleteBucketAccelerate | 部分兼容 | DELETE is unsupported. Use `PutBucketRequestPayment` with `BucketOwner` to restore owner billing, or `PutBucketAccelerateConfiguration` with `Suspended` to disable transfer acceleration. |
 | PutBucketAcl, PutObjectAcl | 部分兼容 | Canned-ACL headers only; XML grant bodies return `NotImplemented` (`put_bucket_acl`, `put_object_acl`). |
 | GetObjectTorrent | 行为不一致 | `get_object_torrent` returns `404 NoSuchKey` by design, not `501 NotImplemented`, so clients degrade gracefully. |
 

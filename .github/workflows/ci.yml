@@ -35,7 +35,7 @@ on:
       - ".github/workflows/audit.yml"
       - "flake.lock"
   pull_request:
-    types: [ opened, synchronize, reopened, closed ]
+    types: [ opened, synchronize, reopened, ready_for_review, closed ]
     branches: [ main ]
   merge_group:
     types: [ checks_requested ]
@@ -113,7 +113,7 @@ jobs:
             printf '%s\n' 'mode=full' >> "$GITHUB_OUTPUT"
             echo "Base CI policy unavailable; running the full matrix."
           fi
-          if ! grep -q '^plan=' "$GITHUB_OUTPUT" || ! grep -q '^plan_contract=12$' "$GITHUB_OUTPUT"; then
+          if ! grep -q '^plan=' "$GITHUB_OUTPUT" || ! grep -q '^plan_contract=14$' "$GITHUB_OUTPUT"; then
             printf '%s\n' 'mode=full' 'connect=true' 'full_validation=true' 'packages=' 'plan=' >> "$GITHUB_OUTPUT"
             echo "Base policy does not cover this workflow contract; retaining the full matrix."
           fi
@@ -278,6 +278,7 @@ jobs:
           cache-shared-key: ci-dev-ea7eec74fe14
           cache-save-if: 'false'
           install-build-packaging-tools: 'false'
+          install-fast-linker: 'true'
 
       # Clippy gates every event, pull requests included. When it ran only after
       # merge, a lint regression merged freely and then failed every main run
@@ -290,6 +291,7 @@ jobs:
           ./scripts/ci/resource_sampler.sh start clippy
           trap './scripts/ci/resource_sampler.sh stop' EXIT
           python3 scripts/ci_test_artifact.py cargo lint --configuration workspace
+          cargo clippy --locked -p e2e_test --tests --features catalog-fault-worker -- -D warnings
 
       - name: Upload lint diagnostics
         if: always()
@@ -331,6 +333,7 @@ jobs:
           cache-shared-key: ci-dev-ea7eec74fe14
           cache-save-if: 'false'
           install-build-packaging-tools: 'false'
+          install-fast-linker: 'true'
 
       - name: Protect Connect test home
         run: chmod go-w "$(realpath "$HOME")"
@@ -347,8 +350,9 @@ jobs:
 
       - name: Archive workspace test binaries
         env:
-          # Workspace test compilation has high per-process memory use.
-          CARGO_BUILD_JOBS: "2"
+          # lld with --threads=2 avoids the GNU ld link-storm bottleneck (#5394)
+          # while keeping peak memory bounded on 28 GB sm-standard-4 pods.
+          CARGO_BUILD_JOBS: "6"
         run: |
           ./scripts/ci/resource_sampler.sh start workspace-archive
           trap './scripts/ci/resource_sampler.sh stop' EXIT
@@ -402,10 +406,13 @@ jobs:
   workspace-tests:
     name: Workspace tests
     needs: [ workspace-lint-and-build, classify-changes ]
-    # The archive retains compile-time fixture paths and the large test set
-    # requires the same runner image until the hosted-runtime pilot passes.
-    runs-on: sm-standard-4
-    timeout-minutes: 90
+    # Disk & workspace_root: retains ARC checkout path for ci_test_artifact.py verify
+    # and unpacks the prebuilt archive without compiling, so sm-standard-2 suffices
+    # instead of the 14-CPU sm-standard-4 builder pod.
+    # Full mode runs archive extraction, the 75m workspace suite, the 80m
+    # serial ILM suite, and Vector KMS verification under their own step budgets.
+    runs-on: sm-standard-2
+    timeout-minutes: 180
     env:
       CI_PACKAGES: ${{ needs.classify-changes.outputs.packages }}
     steps:
@@ -516,6 +523,63 @@ jobs:
           retention-days: 3
           if-no-files-found: error
 
+  # Production Deterministic Simulation Testing for ECStore (rustfs#9763).
+  # Compiles only `rustfs-ecstore` with `--features dst` and runs the 5
+  # deterministic simulation proofs under `--profile ci`. Runs on free
+  # GitHub-hosted `ubuntu-latest` with its own hosted cache key (`ci-dst-hosted`,
+  # warmed by `cache-warm.yml`) so it consumes zero self-hosted ARC minutes and
+  # never invalidates `ci-dev`.
+  production-dst:
+    name: Production DST (ecstore)
+    if: needs.classify-changes.outputs.mode == 'full' && (github.event_name != 'pull_request' || github.event.action != 'closed')
+    needs: [ quick-checks, classify-changes ]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Reclaim hosted runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust environment
+        uses: ./.github/actions/setup
+        with:
+          rust-version: stable
+          cache-shared-key: ci-dst-hosted
+          cache-save-if: 'false'
+          install-build-packaging-tools: 'false'
+
+      - name: Run production DST clippy lints
+        run: cargo clippy --locked -p rustfs-ecstore --features dst --lib --test dst_production_ecstore -- -D warnings
+
+      - name: Run production DST tests
+        run: |
+          mkdir -p artifacts/production-dst
+          rm -f target/nextest/ci/junit.xml
+          cargo nextest list --locked --profile ci -p rustfs-ecstore --features dst --test dst_production_ecstore --message-format json \
+            > artifacts/production-dst/test-listing.json
+          python3 scripts/check_test_wiring.py --check-production-dst artifacts/production-dst/test-listing.json
+          NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run --locked --profile ci -p rustfs-ecstore --features dst --test dst_production_ecstore \
+            --no-tests fail --status-level all --final-status-level all \
+            2>&1 | tee artifacts/production-dst/nextest.log
+          python3 scripts/ci_test_artifact.py evidence artifacts/production-dst/test-listing.json target/nextest/ci/junit.xml
+          python3 scripts/check_test_wiring.py --check-production-dst artifacts/production-dst/test-listing.json target/nextest/ci/junit.xml
+
+      - name: Upload production DST evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: production-dst-evidence-${{ github.run_number }}-${{ github.run_attempt }}
+          path: |
+            artifacts/production-dst
+            target/nextest/ci/junit.xml
+          retention-days: 3
+          if-no-files-found: warn
 
   connect-feature-boundaries:
     name: Connect Feature Boundaries
@@ -539,13 +603,16 @@ jobs:
           cache-save-if: 'false'
           install-build-packaging-tools: 'false'
           install-test-tools: 'false'
+          install-fast-linker: 'true'
 
       - name: Protect Connect test home
         run: chmod go-w "$(realpath "$HOME")"
 
       - name: Run short credential behavior tests
         env:
-          CARGO_BUILD_JOBS: "2"
+          # lld with --threads=2 avoids the GNU ld link-storm bottleneck (#5394)
+          # while keeping peak memory bounded on 28 GB sm-standard-4 pods.
+          CARGO_BUILD_JOBS: "6"
         run: |
           cargo test --locked -p rustfs --test connect_registration \
             --features connect-e2e-short-credentials -- --exact --test-threads=1 \
@@ -593,6 +660,7 @@ jobs:
           cache-shared-key: ci-dev-ea7eec74fe14
           cache-save-if: 'false'
           install-build-packaging-tools: 'false'
+          install-fast-linker: 'true'
 
       - name: Install FIPS build tools
         if: matrix.mode == 'fips'
@@ -602,10 +670,15 @@ jobs:
         if: matrix.mode == 'fips'
         run: ./scripts/sigv4-fips/check.sh
 
+      - name: Verify the active gateway SigV4 verifier backend
+        run: ./scripts/sigv4-fips/check-gateway.sh "${{ matrix.mode }}"
+
       - name: Verify provider installation
         shell: bash
         env:
-          CARGO_BUILD_JOBS: "2"
+          # lld with --threads=2 avoids the GNU ld link-storm bottleneck (#5394)
+          # while keeping peak memory bounded on 28 GB sm-standard-4 pods.
+          CARGO_BUILD_JOBS: "6"
         run: |
           args=()
           if [[ '${{ matrix.mode }}' == 'fips' ]]; then
@@ -620,7 +693,9 @@ jobs:
             cargo nextest run --locked -p rustfs-targets --lib --features fips --no-tests fail -E 'test(fips_postgres_rejects_incompatible_host_provider)'
             cargo nextest run --locked -p rustfs-s3-client --lib --features fips --no-tests fail -E 'test(fips_transition_rejects_incompatible_host_provider)'
           fi
-          tests=(provider_installation_isolated prepared_generation_shares_crypto_and_serves_sni_with_mtls)
+          tests=(provider_installation_isolated prepared_generation_shares_crypto_and_serves_sni_with_mtls
+                 a_header_signature_marks_sigv4_and_not_presigned
+                 a_query_signature_marks_both_sigv4_and_presigned)
           if [[ '${{ matrix.mode }}' == 'fips' ]]; then
             tests+=(fips_provider_builds_fips_tls_configs fips_provider_tls_handshake_accepts_and_rejects_algorithms)
           fi
@@ -667,6 +742,7 @@ jobs:
           cache-shared-key: ci-feat-proto
           cache-save-if: 'false'
           install-build-packaging-tools: 'false'
+          install-fast-linker: 'true'
 
       - name: Prepare protocol test state
         run: |
@@ -683,9 +759,10 @@ jobs:
         id: protocol-tests
         shell: bash
         env:
-          # Keep feature-test linking under the same bounded concurrency as the
-          # main nextest lane; Clippy is metadata-only and needs no such limit.
-          CARGO_BUILD_JOBS: "2"
+          # lld with --threads=2 avoids the GNU ld link-storm bottleneck (#5394)
+          # while keeping peak memory bounded on 28 GB sm-standard-4 pods; Clippy
+          # is metadata-only and needs no such limit.
+          CARGO_BUILD_JOBS: "6"
           SAMPLER_INTERVAL_SECS: "15"
         run: |
           # --profile ci so the quarantine list (and its junit flaky markers)
@@ -730,6 +807,7 @@ jobs:
           cache-shared-key: ci-dev-ea7eec74fe14
           cache-save-if: 'false'
           install-build-packaging-tools: 'false'
+          install-fast-linker: 'true'
 
       - name: Build debug binary
         run: |
@@ -792,7 +870,9 @@ jobs:
 
       - name: Archive E2E test binaries
         env:
-          CARGO_BUILD_JOBS: "2"
+          # lld with --threads=2 avoids the GNU ld link-storm bottleneck (#5394)
+          # while keeping peak memory bounded on 28 GB sm-standard-4 pods.
+          CARGO_BUILD_JOBS: "6"
         run: python3 scripts/ci_test_artifact.py build --configuration e2e --archive "$RUNNER_TEMP/e2e-tests.tar.zst"
 
       - name: Run E2E documentation tests
@@ -887,8 +967,9 @@ jobs:
   core-contract:
     name: Core contract
     needs: [ build-rustfs-debug-binary ]
-    # Compile-time fixture paths must match the producer until the pilot passes.
-    runs-on: sm-standard-4
+    # Retains ARC workspace_root/image for ci_test_artifact.py verify; runs only
+    # prebuilt binaries, so sm-standard-2 suffices instead of 14-CPU sm-standard-4.
+    runs-on: sm-standard-2
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
@@ -927,8 +1008,9 @@ jobs:
   e2e-tests:
     name: End-to-End Tests
     needs: [ build-rustfs-debug-binary ]
-    # Retain the producer image and fixture paths until the runtime pilot passes.
-    runs-on: sm-standard-4
+    # Retains ARC workspace_root/image for ci_test_artifact.py verify; runs only
+    # prebuilt binaries, so sm-standard-2 suffices instead of 14-CPU sm-standard-4.
+    runs-on: sm-standard-2
     timeout-minutes: 30
     steps:
       - name: Checkout repository
@@ -1052,19 +1134,21 @@ jobs:
 
   e2e-full:
     name: End-to-End Tests (full merge gate)
-    # Merge gate only (backlog#1149 ci-5): the never-automated user-visible
+    # Merge gate + nightly soak (backlog#1149 ci-5): the never-automated user-visible
     # suites — KMS, object_lock, multipart_auth, quota, checksum, encryption,
     # security-boundary, ... — via the e2e-full nextest profile. Too heavy for
-    # every PR, so it is gated to main pushes, the merge
-    # queue, and manual dispatch. protocols / the 7 cluster suites / replication
-    # / #[ignore] are owned by other lanes (see .config/nextest.toml profile.e2e-full).
+    # every PR, so it is gated to main pushes, the merge queue, the 00:11 UTC
+    # nightly schedule, and manual dispatch. protocols / the 7 cluster suites /
+    # replication / #[ignore] are owned by other lanes (see .config/nextest.toml profile.e2e-full).
     if: >-
       github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'schedule' ||
       github.event_name == 'merge_group' ||
       (github.event_name == 'push' && github.ref == 'refs/heads/main')
     needs: [ build-rustfs-debug-binary ]
-    # Retain the producer image and fixture paths until the runtime pilot passes.
-    runs-on: sm-standard-4
+    # Retains ARC workspace_root/image for ci_test_artifact.py verify; runs only
+    # prebuilt binaries, so sm-standard-2 suffices instead of 14-CPU sm-standard-4.
+    runs-on: sm-standard-2
     timeout-minutes: 55
     steps:
       - name: Checkout repository
@@ -1373,6 +1457,7 @@ jobs:
       - workspace-clippy
       - workspace-lint-and-build
       - workspace-tests
+      - production-dst
       - core-contract
       - connect-feature-boundaries
       - fips-provider
@@ -1409,6 +1494,7 @@ jobs:
       - workspace-clippy
       - workspace-lint-and-build
       - workspace-tests
+      - production-dst
       - core-contract
       - test-and-lint-protocols
       - build-rustfs-debug-binary

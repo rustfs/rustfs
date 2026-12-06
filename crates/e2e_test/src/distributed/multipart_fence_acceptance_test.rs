@@ -722,6 +722,7 @@ async fn create_listing(
 
 async fn verify_create_after_fault(
     cluster: &RustFSTestClusterEnvironment,
+    proxies: &[RpcFaultProxy],
     clients: &[Client],
     bucket: &str,
     key: &str,
@@ -745,80 +746,73 @@ async fn verify_create_after_fault(
             heads.len() >= write_quorum && heads.len() <= participants,
             "acknowledged Create must have real source write quorum, independent of proxy vote counters"
         );
-        if heads.len() == participants {
-            abort_after_fault(&clients[0], bucket, key, upload, false).await?;
-            no_created_target(clients, bucket, key).await?;
-            return Ok(None);
-        }
-        let error = clients[0]
-            .abort_multipart_upload()
-            .bucket(bucket)
-            .key(key)
-            .upload_id(upload)
-            .send()
-            .await
-            .expect_err("transport recovery cannot create missing all-N Abort witnesses");
-        assert_unavailable(&error, "storage_write_quorum", None);
-        unchanged_create_sources(cluster, bucket, key, &sources)?;
-        no_created_target(clients, bucket, key).await?;
-        let body = payload_for(key, if participants == 16 { 9 * 1024 * 1024 } else { 1024 * 1024 });
-        let part = recover_after_fault(&format!("UploadPart same admitted Create {key}"), || {
-            clients[0]
-                .upload_part()
-                .bucket(bucket)
-                .key(key)
-                .upload_id(upload)
-                .part_number(1)
-                .body(ByteStream::from(body.clone()))
-                .send()
-        })
-        .await??;
         assert_eq!(
-            source_heads(&create_sources(cluster, bucket, key)?, Some(&raw)),
-            heads,
-            "Part must not initialize a missing original participant"
+            sources.len(),
+            heads.len(),
+            "uninitialized peers must have no upload directory before Part or Abort"
         );
-        let complete = clients[0]
-            .complete_multipart_upload()
-            .bucket(bucket)
-            .key(key)
-            .upload_id(upload)
-            .multipart_upload(
-                CompletedMultipartUpload::builder()
-                    .parts(
-                        CompletedPart::builder()
-                            .part_number(1)
-                            .e_tag(part.e_tag().ok_or("same-upload part omitted ETag")?)
-                            .build(),
-                    )
-                    .build(),
-            );
-        let completed =
-            recover_after_fault(&format!("Complete same admitted Create {key}"), || complete.clone().send()).await??;
-        let etag = completed
-            .e_tag()
-            .filter(|etag| !etag.is_empty())
-            .ok_or("same-upload completion omitted a nonempty ETag")?;
-        for client in clients {
-            let output = recover_after_fault(&format!("GetObject settled Create {key}"), || {
-                client
-                    .get_object()
+        if heads.len() < participants {
+            // Sub-quorum online cohort (2/4 on EC:2, 8/16 on EC12+4) must reject
+            // native Abort with 503 without retiring heads or creating directories.
+            let subquorum_pauses = proxies[1..3]
+                .iter()
+                .map(|proxy| proxy.pause(&["RecoverMultipartSource"], usize::MAX, None))
+                .collect::<Result<Vec<_>, _>>()?;
+            let subquorum_err = tokio::time::timeout(
+                DEADLINE,
+                clients[0]
+                    .abort_multipart_upload()
                     .bucket(bucket)
                     .key(key)
-                    .set_version_id(completed.version_id().map(str::to_owned))
+                    .upload_id(upload)
+                    .send(),
+            )
+            .await?
+            .expect_err("sub-quorum online cohort must not authorize native Abort");
+            assert_unavailable(&subquorum_err, "storage_write_quorum", None);
+            for pause in &subquorum_pauses {
+                pause.discard_pending();
+            }
+            drop(subquorum_pauses);
+            unchanged_create_sources(cluster, bucket, key, &sources)?;
+            no_created_target(clients, bucket, key).await?;
+
+            // UploadPart on a Q/N-admitted upload must succeed at ordinary write
+            // quorum without initializing or creating directories on missing peers.
+            let body = payload_for(key, if participants == 16 { 9 * 1024 * 1024 } else { 1024 * 1024 });
+            recover_after_fault(&format!("UploadPart same admitted Create {key}"), || {
+                clients[0]
+                    .upload_part()
+                    .bucket(bucket)
+                    .key(key)
+                    .upload_id(upload)
+                    .part_number(1)
+                    .body(ByteStream::from(body.clone()))
                     .send()
             })
             .await??;
-            assert_eq!(output.e_tag(), Some(etag));
-            if let Some(version) = completed.version_id() {
-                assert_eq!(output.version_id(), Some(version));
-            }
+            let after_part = create_sources(cluster, bucket, key)?;
             assert_eq!(
-                output.body.collect().await?.into_bytes().as_ref(),
-                body.as_slice(),
-                "same admitted upload must retain all acknowledged bytes"
+                source_heads(&after_part, Some(&raw)),
+                heads,
+                "Part must not initialize a missing original participant"
+            );
+            assert_eq!(
+                after_part.keys().cloned().collect::<BTreeSet<_>>(),
+                sources.keys().cloned().collect::<BTreeSet<_>>(),
+                "Part must not materialize upload directories on uninitialized peers"
             );
         }
+        abort_after_fault(&clients[0], bucket, key, upload, false).await?;
+        assert!(
+            create_sources(cluster, bucket, key)?.is_empty(),
+            "quorum native Abort must delete initialized roots and materialize zero directories on uninitialized peers"
+        );
+        assert_eq!(
+            create_listing(&clients[0], bucket, key, false).await?,
+            Some(ListedUploads::new()),
+            "quorum native Abort must clear the upload from ListMultipartUploads"
+        );
         let missing = clients[0]
             .list_parts()
             .bucket(bucket)
@@ -826,12 +820,8 @@ async fn verify_create_after_fault(
             .upload_id(upload)
             .send()
             .await
-            .expect_err("successful same-upload completion must retire its upload");
+            .expect_err("quorum native Abort must retire the upload from ListParts");
         assert_eq!(missing.as_service_error().and_then(ProvideErrorMetadata::code), Some("NoSuchUpload"));
-        recover_after_fault(&format!("DeleteObject settled Create {key}"), || {
-            clients[0].delete_object().bucket(bucket).key(key).send()
-        })
-        .await??;
         no_created_target(clients, bucket, key).await?;
         return Ok(None);
     }
@@ -846,7 +836,11 @@ async fn verify_create_after_fault(
         !sub_read_quorum || listing.is_none(),
         "physically qualified sub-read-quorum originals must return typed 503, never a swallowed 200 listing"
     );
-    if let Some(uploads) = &listing {
+    let mut aborted_raws = BTreeSet::new();
+    let mut post_abort_listing = listing.clone();
+    if let Some(uploads) = &listing
+        && !uploads.is_empty()
+    {
         for (listed_key, upload) in uploads {
             assert_eq!(listed_key, key);
             let raw = upload_scope(upload)?;
@@ -856,18 +850,65 @@ async fn verify_create_after_fault(
                     .any(|root| root.file_name().and_then(|name| name.to_str()) == Some(raw.as_str())),
                 "only an ID actually listed for real source bytes can be probed"
             );
-            let error = clients[0]
-                .abort_multipart_upload()
-                .bucket(bucket)
-                .key(key)
-                .upload_id(upload)
-                .send()
-                .await
-                .expect_err("sub-Q originals cannot authorize native Abort");
-            assert_unavailable(&error, "storage_write_quorum", None);
+            let subquorum_pauses = proxies[1..3]
+                .iter()
+                .map(|proxy| proxy.pause(&["RecoverMultipartSource"], usize::MAX, None))
+                .collect::<Result<Vec<_>, _>>()?;
+            let subquorum_err = tokio::time::timeout(
+                DEADLINE,
+                clients[0]
+                    .abort_multipart_upload()
+                    .bucket(bucket)
+                    .key(key)
+                    .upload_id(upload)
+                    .send(),
+            )
+            .await?
+            .expect_err("sub-quorum online cohort must reject orphan Abort");
+            assert_unavailable(&subquorum_err, "storage_write_quorum", None);
+            for pause in &subquorum_pauses {
+                pause.discard_pending();
+            }
+            drop(subquorum_pauses);
+            unchanged_create_sources(cluster, bucket, key, &sources)?;
+
+            abort_after_fault(&clients[0], bucket, key, upload, false).await?;
+            aborted_raws.insert(raw);
         }
+        no_created_target(clients, bucket, key).await?;
+        post_abort_listing = create_listing(&clients[0], bucket, key, false).await?;
+        assert_eq!(
+            post_abort_listing,
+            Some(ListedUploads::new()),
+            "discoverable sub-quorum Create orphans must be removed from listing once write-quorum peers abort them"
+        );
     }
-    unchanged_create_sources(cluster, bucket, key, &sources)?;
+    let remaining_sources = create_sources(cluster, bucket, key)?;
+    if aborted_raws.is_empty() {
+        unchanged_create_sources(cluster, bucket, key, &sources)?;
+    } else {
+        let mut expected_remaining = CreateSources::new();
+        for (root, source) in &sources {
+            let raw = root
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or("source root missing UTF-8 upload name")?;
+            if !aborted_raws.contains(raw) {
+                expected_remaining.insert(
+                    root.clone(),
+                    CreateSource {
+                        participant: source.participant,
+                        directories: source.directories.clone(),
+                        files: source.files.clone(),
+                    },
+                );
+            }
+        }
+        assert!(
+            remaining_sources == expected_remaining,
+            "quorum orphan Abort must delete listed roots, materialize zero directories on uninitialized peers, and preserve undiscoverable sub-read-quorum roots"
+        );
+    }
     // A fresh admission owns a distinct original; it is never a replacement
     // witness or a fabricated ID for the failed producer.
     let fresh = recover_after_fault(&format!("fresh Create beside retained orphan {key}"), || {
@@ -887,26 +928,31 @@ async fn verify_create_after_fault(
         "fresh native Abort must use all actual configured disks, not one vote per node"
     );
     abort_after_fault(&clients[0], bucket, key, fresh_id, false).await?;
-    unchanged_create_sources(cluster, bucket, key, &sources)?;
+    unchanged_create_sources(cluster, bucket, key, &remaining_sources)?;
     assert_eq!(
         create_listing(&clients[0], bucket, key, sub_read_quorum).await?,
-        listing,
+        post_abort_listing,
         "fresh cleanup must preserve the exact retained visibility or explicit read-quorum unavailability"
     );
     no_created_target(clients, bucket, key).await?;
     eprintln!(
-        "MPU retained failed Create: key={key}, actual_heads={}, configured_disks={participants}, write_quorum={write_quorum}, listing={}",
+        "MPU failed Create outcome: key={key}, initial_heads={}, configured_disks={participants}, write_quorum={write_quorum}, aborted_listed={}, remaining_roots={}, listing={}",
         heads.len(),
-        if listing.is_none() {
+        aborted_raws.len(),
+        remaining_sources.len(),
+        if post_abort_listing.is_none() {
             "storage_read_quorum_503"
         } else {
             "exact_actual_ids"
         }
     );
+    if remaining_sources.is_empty() && post_abort_listing == Some(ListedUploads::new()) {
+        return Ok(None);
+    }
     Ok(Some(RetainedCreate {
         key: key.to_owned(),
-        sources,
-        listing,
+        sources: remaining_sources,
+        listing: post_abort_listing,
     }))
 }
 
@@ -1023,7 +1069,7 @@ async fn phase_quorum_matrix(
                     ],
                     // The proxy strictly decodes RecoverMultipartSource and
                     // matches only DeleteAborted at the exact root below.
-                    // Inspect/Prepare/Commit pass before this all-N-closed cut.
+                    // Inspect/Prepare/Commit pass before this closure cut.
                     "abort" => &["Delete", "RecoverMultipartSource"],
                     _ => unreachable!(),
                 }
@@ -1051,6 +1097,7 @@ async fn phase_quorum_matrix(
                 .await?;
                 if let Some(retained) = Box::pin(verify_create_after_fault(
                     cluster,
+                    proxies,
                     clients,
                     bucket,
                     &key,
@@ -1786,7 +1833,12 @@ async fn native_certified_partial_abort_retry_reclaims_survivors_below_metadata_
         retained.values().all(|source| source.participant.0 != 3),
         "the selected offline node must have no surviving root"
     );
+    // With node 3 stopped (4 drives down) and node 2's RecoverMultipartSource
+    // paused unscoped (all 4 drives timing out on Inspect), lock quorum remains
+    // up (3/4 nodes) while storage-plane verification drops to 8/16 < write_quorum
+    // (12), rejecting cleanup with storage_write_quorum without mutating retained evidence.
     cluster.stop_node(3)?;
+    let subquorum_pause = proxies[2].pause(&["RecoverMultipartSource"], usize::MAX, None)?;
     let offline = tokio::time::timeout(
         DEADLINE,
         clients[0]
@@ -1797,15 +1849,17 @@ async fn native_certified_partial_abort_retry_reclaims_survivors_below_metadata_
             .send(),
     )
     .await?
-    .expect_err("an unavailable original participant cannot be replaced by the certificate");
+    .expect_err("sub-quorum participants cannot be replaced by the certificate");
     assert_unavailable(&offline, "storage_write_quorum", None);
+    subquorum_pause.discard_pending();
+    drop(subquorum_pause);
     assert!(
         multipart_sources(&cluster, Some(&hash))? == retained,
-        "an unavailable participant must not authorize deletion or change retained evidence"
+        "sub-quorum participants must not authorize deletion or change retained evidence"
     );
     cluster.start_node(3).await?;
     wait_for_storage_peer_recovery(&proxies, &clients[0], &bucket, upload_id, 4).await?;
-    eprintln!("MPU certified residual: unavailable original returned storage_write_quorum; all surviving bytes retained");
+    eprintln!("MPU certified residual: sub-quorum returned storage_write_quorum; all surviving bytes retained");
 
     // Kill the coordinator and a node owning a real surviving source. The
     // retained bytes and full-N certificate must survive both process restarts
@@ -1861,6 +1915,91 @@ async fn native_certified_partial_abort_retry_reclaims_survivors_below_metadata_
     for client in &clients {
         assert_object_bytes_after_fault(client, &bucket, key, &committed).await?;
     }
+
+    // Also verify the positive write-quorum boundary (12/16 == write_quorum):
+    // when five survivors remain on nodes 1..2 and node 3 (0 surviving roots)
+    // is stopped, certified retry succeeds (204) at exact write quorum twelve.
+    let quorum_key = "partial-abort-write-quorum";
+    let quorum_committed = payload_for("committed-before-quorum-partial-abort", 4096);
+    clients[0]
+        .put_object()
+        .bucket(&bucket)
+        .key(quorum_key)
+        .body(ByteStream::from(quorum_committed.clone()))
+        .send()
+        .await?;
+    let quorum_upload = clients[0]
+        .create_multipart_upload()
+        .bucket(&bucket)
+        .key(quorum_key)
+        .send()
+        .await?;
+    let quorum_upload_id = quorum_upload.upload_id().ok_or("missing quorum upload ID")?;
+    clients[0]
+        .upload_part()
+        .bucket(&bucket)
+        .key(quorum_key)
+        .upload_id(quorum_upload_id)
+        .part_number(1)
+        .body(ByteStream::from(vec![0x63; 8 * 1024 * 1024]))
+        .send()
+        .await?;
+    let quorum_path = upload_path_scope(&bucket, quorum_key, quorum_upload_id)?;
+    let quorum_pauses = vec![
+        proxies[1].pause(&["RecoverMultipartSource"], 1, Some(&quorum_path))?,
+        proxies[2].pause(&["RecoverMultipartSource"], usize::MAX, Some(&quorum_path))?,
+    ];
+    let quorum_req = clients[0]
+        .abort_multipart_upload()
+        .bucket(&bucket)
+        .key(quorum_key)
+        .upload_id(quorum_upload_id);
+    let quorum_caller = tokio::spawn(async move { quorum_req.send().await });
+    quorum_pauses[0].wait_for_hits(1).await?;
+    quorum_pauses[1].wait_for_hits(4).await?;
+    let quorum_first = tokio::time::timeout(DEADLINE, quorum_caller)
+        .await??
+        .expect_err("eleven deletes cannot acknowledge Abort");
+    assert_unavailable(&quorum_first, "storage_write_quorum", None);
+    for pause in &quorum_pauses {
+        pause.discard_pending();
+    }
+    drop(quorum_pauses);
+    wait_for_storage_peer_recovery(&proxies, &clients[0], &bucket, quorum_upload_id, 4).await?;
+    let quorum_hash = sha256_hex(format!("{bucket}/{quorum_key}").as_bytes());
+    let quorum_retained = multipart_sources(&cluster, Some(&quorum_hash))?;
+    assert_eq!(quorum_retained.len(), 5, "five survivors retained before write-quorum retry");
+    assert!(
+        quorum_retained.values().all(|source| source.participant.0 != 3),
+        "stopped node 3 must own none of the five surviving roots"
+    );
+    cluster.stop_node(3)?;
+    tokio::time::timeout(
+        DEADLINE,
+        clients[0]
+            .abort_multipart_upload()
+            .bucket(&bucket)
+            .key(quorum_key)
+            .upload_id(quorum_upload_id)
+            .send(),
+    )
+    .await?
+    .expect("certified partial-Abort retry must succeed at exact write quorum (12/16)");
+    assert!(
+        multipart_sources(&cluster, Some(&quorum_hash))?.is_empty(),
+        "write-quorum certified retry must reclaim all five surviving roots while node 3 is offline"
+    );
+    cluster.start_node(3).await?;
+    wait_for_storage_peer_recovery(&proxies, &clients[0], &bucket, quorum_upload_id, 4).await?;
+    assert!(
+        multipart_sources(&cluster, None)?.is_empty(),
+        "no native staging root or control record may remain after node 3 rejoins"
+    );
+    assert_no_uploads_after_fault(&clients, &bucket).await?;
+    for client in &clients {
+        assert_object_bytes_after_fault(client, &bucket, quorum_key, &quorum_committed).await?;
+    }
+    eprintln!("MPU certified residual: exact write-quorum (12/16) retry reclaimed all five surviving roots");
     Ok(())
 }
 

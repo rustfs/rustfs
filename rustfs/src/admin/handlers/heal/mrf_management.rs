@@ -189,6 +189,18 @@ fn response(route: &Route, started: u64, nodes: Vec<NodeObservation>, next_curso
     Ok(json_response(StatusCode::OK, body))
 }
 
+fn unparked_cluster_mrf_pending(nodes: &[NodeObservation]) -> usize {
+    let mut unparked = 0usize;
+    for node in nodes {
+        if let Some(MrfReply::Summary { summary }) = &node.reply {
+            unparked = unparked
+                .saturating_add(summary.active_responsibility_count.saturating_sub(summary.held_count))
+                .saturating_add(summary.best_effort_queue_depth);
+        }
+    }
+    unparked
+}
+
 struct SummaryHandler;
 #[async_trait::async_trait]
 impl Operation for SummaryHandler {
@@ -198,29 +210,42 @@ impl Operation for SummaryHandler {
         let route = Route::prepare(&req)?;
         let (index, _, limit) = parse_query(req.uri(), &route, CursorKind::Summary)?;
         let deadline = tokio::time::Instant::now() + QUERY_TIMEOUT;
-        let mut nodes: Vec<_> = stream::iter(route.nodes.iter().skip(index).take(limit).cloned().map(|node| {
-            let route = &route;
-            async move {
-                if tokio::time::Instant::now() >= deadline {
-                    return NodeObservation {
-                        node_id: node.id,
-                        host: node.host,
-                        state: "budget_exceeded".into(),
-                        reply: None,
-                    };
+        let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(3000);
+        let mut nodes = loop {
+            let observed: Vec<_> = stream::iter(route.nodes.iter().skip(index).take(limit).cloned().map(|node| {
+                let route = &route;
+                async move {
+                    if tokio::time::Instant::now() >= deadline {
+                        return NodeObservation {
+                            node_id: node.id,
+                            host: node.host,
+                            state: "budget_exceeded".into(),
+                            reply: None,
+                        };
+                    }
+                    route
+                        .observe(
+                            &node,
+                            MrfOperation::Summary {},
+                            deadline.saturating_duration_since(tokio::time::Instant::now()),
+                        )
+                        .await
                 }
-                route
-                    .observe(
-                        &node,
-                        MrfOperation::Summary {},
-                        deadline.saturating_duration_since(tokio::time::Instant::now()),
-                    )
-                    .await
+            }))
+            .buffered(4)
+            .collect()
+            .await;
+
+            let all_ok = !observed.is_empty() && observed.iter().all(|node| node.state == "ok");
+            if index != 0
+                || !all_ok
+                || unparked_cluster_mrf_pending(&observed) == 0
+                || tokio::time::Instant::now() >= drain_deadline
+            {
+                break observed;
             }
-        }))
-        .buffered(4)
-        .collect()
-        .await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
         let next_cursor = summary_continuation(&route, index, &mut nodes)?;
         response(&route, started, nodes, next_cursor)
     }

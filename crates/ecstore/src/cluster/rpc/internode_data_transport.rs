@@ -174,8 +174,71 @@ fn endpoint_matches_audience(endpoint: &str, audience: &str) -> bool {
         .is_some_and(|normalized| normalized == audience)
 }
 
+pub(crate) fn on_authenticated_peer_capable_first_boot(audience: &str) {
+    let owner = audience.to_string();
+    if owner.is_empty() {
+        return;
+    }
+    super::remote_locker::reset_lock_peer_health_for_audience(audience);
+    crate::core::sets::notify_endpoint_reconnect();
+    rustfs_common::mrf_channel::notify_mrf_peer_recovered();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            let reclaimed = rustfs_lock::reclaim_all_local_guards_for_owner_without_incarnation(&owner).await;
+            if reclaimed > 0 {
+                info!(
+                    event = "internode_peer_locks_reclaimed_on_upgrade",
+                    owner = %owner,
+                    reclaimed,
+                    "Reclaimed untagged legacy local lock guards after peer proved dynamic replay capability"
+                );
+            }
+        });
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn on_authenticated_peer_boot_epoch_changed(audience: &str, old_epoch: Uuid, new_epoch: Uuid) {
-    if old_epoch == new_epoch || *STREAM_RESPONSE_AUTH_STRICT {
+    on_authenticated_peer_boot_epoch_changed_with_capability(audience, old_epoch, new_epoch, false);
+}
+
+pub(crate) fn on_authenticated_peer_boot_epoch_changed_with_capability(
+    audience: &str,
+    old_epoch: Uuid,
+    new_epoch: Uuid,
+    new_peer_has_dynamic_replay_cache: bool,
+) {
+    if old_epoch == new_epoch {
+        return;
+    }
+    super::remote_locker::reset_lock_peer_health_for_audience(audience);
+    crate::core::sets::notify_endpoint_reconnect();
+    rustfs_common::mrf_channel::notify_mrf_peer_recovered();
+    // Synchronously fence grant admission for `old_epoch` before scheduling the
+    // shard sweep so late RPCs from `old_epoch` cannot be admitted and locks
+    // granted to `new_epoch` are never disturbed.
+    rustfs_lock::retire_local_owner_incarnation(audience, old_epoch);
+    let owner = audience.to_string();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            let mut reclaimed = rustfs_lock::reclaim_all_local_guards_for_owner_incarnation(&owner, old_epoch).await;
+            if new_peer_has_dynamic_replay_cache {
+                reclaimed =
+                    reclaimed.saturating_add(rustfs_lock::reclaim_all_local_guards_for_owner_without_incarnation(&owner).await);
+            }
+            if reclaimed > 0 {
+                info!(
+                    event = "internode_peer_locks_reclaimed_on_restart",
+                    owner = %owner,
+                    old_boot_epoch = %old_epoch,
+                    new_boot_epoch = %new_epoch,
+                    reclaimed,
+                    "Reclaimed stale local lock guards from restarted peer incarnation"
+                );
+            }
+        });
+    }
+    if *STREAM_RESPONSE_AUTH_STRICT {
         return;
     }
     let mut removed_endpoints = Vec::new();

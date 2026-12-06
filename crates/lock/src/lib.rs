@@ -38,8 +38,14 @@ pub mod types;
 // Re-export main types for easy access
 pub use crate::{
     // Client interfaces
-    client::{BatchAcquireOutcome, LockCleanupOutcome, LockClient, local::LocalClient},
-    distributed_lock::DistributedLockGuard,
+    client::{
+        BatchAcquireOutcome, LockCleanupOutcome, LockClient,
+        local::{
+            LocalClient, reclaim_all_local_guards_for_owner_incarnation, reclaim_all_local_guards_for_owner_without_incarnation,
+            retire_local_owner_incarnation,
+        },
+    },
+    distributed_lock::{DistributedLockGuard, wait_for_pending_lock_releases},
     // Error types
     error::{LockError, Result},
     // Fast Lock System exports
@@ -51,8 +57,9 @@ pub use crate::{
     namespace::{NamespaceLock, NamespaceLockGuard, NamespaceLockWrapper},
     // Core types
     types::{
-        CACHE_FENCE_SHARD_COUNT, CacheFenceProof, CacheFenceStamp, CacheFenceStampDecodeError, HealthInfo, HealthStatus, LockId,
-        LockInfo, LockLeaseInfo, LockMetadata, LockPriority, LockRequest, LockResponse, LockStats, LockStatus, LockType,
+        CACHE_FENCE_SHARD_COUNT, CacheFenceProof, CacheFenceStamp, CacheFenceStampDecodeError, HealthInfo, HealthStatus,
+        LockAcquireStats, LockId, LockInfo, LockLeaseInfo, LockMetadata, LockPriority, LockRequest, LockResponse, LockStats,
+        LockStatus, LockType,
     },
 };
 
