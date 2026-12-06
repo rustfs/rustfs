@@ -14,6 +14,8 @@
 
 //! HeadObject path.
 
+#[cfg(feature = "e2e-test-hooks")]
+use super::shared::{LOG_COMPONENT_APP, LOG_SUBSYSTEM_OBJECT};
 use super::veeam_sosapi;
 use super::*;
 
@@ -28,6 +30,9 @@ use rustfs_utils::http::headers::AMZ_RESTORE;
 use crate::on_demand_migration::{
     BucketOdmState, HeadPolicy, OdmLookup, OdmOp, OdmOutcome, OnDemandMigrationSys, SourceClient, SourceError, SourceHead,
 };
+
+#[cfg(feature = "e2e-test-hooks")]
+const EVENT_HEAD_STORAGE_LOOKUP_FAILED: &str = "head_storage_lookup_failed";
 
 fn err_meta(message: &'static str) -> S3Error {
     let mut err = S3Error::with_message(S3ErrorCode::Custom("ErrMeta".into()), message);
@@ -618,6 +623,17 @@ impl DefaultObjectUsecase {
                     .await;
                     return finish_object_read_error(&mut req, helper, error).await;
                 }
+                #[cfg(feature = "e2e-test-hooks")]
+                tracing::info!(
+                    event = EVENT_HEAD_STORAGE_LOOKUP_FAILED,
+                    component = LOG_COMPONENT_APP,
+                    subsystem = LOG_SUBSYSTEM_OBJECT,
+                    state = "failed",
+                    bucket = %bucket,
+                    object = %key,
+                    storage_code = ?err.code(),
+                    "HeadObject storage lookup failed"
+                );
                 // Other errors, such as insufficient permissions, still return the original error
                 let error = enrich_delete_marker_read_error(&store, &bucket, &key, &opts, ApiError::from(err).into()).await;
                 return finish_object_read_error(&mut req, helper, error).await;
