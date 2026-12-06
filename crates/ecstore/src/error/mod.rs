@@ -23,6 +23,13 @@ use rustfs_utils::path::decode_dir_object;
 pub type Error = StorageError;
 pub type Result<T> = core::result::Result<T, Error>;
 
+/// A part did not supply the checksum algorithm recorded on its upload.
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("This multipart upload requires a checksum in {header}.")]
+pub(crate) struct MultipartPartChecksumRequired {
+    pub header: &'static str,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PoolMetadataFailure {
     ReadUnavailable,
@@ -362,6 +369,17 @@ impl From<crate::erasure::coding::ErasureConstructionError> for StorageError {
 }
 
 impl StorageError {
+    /// Returns the required part checksum header when the upload's declared algorithm was not supplied.
+    pub fn multipart_part_required_checksum_header(&self) -> Option<&'static str> {
+        let Self::Io(error) = self else {
+            return None;
+        };
+        error
+            .get_ref()?
+            .downcast_ref::<MultipartPartChecksumRequired>()
+            .map(|required| required.header)
+    }
+
     pub fn pool_metadata_failure(&self) -> Option<&PoolMetadataError> {
         let mut current: Option<&(dyn std::error::Error + 'static)> = Some(self);
         while let Some(error) = current {
@@ -649,6 +667,9 @@ impl Clone for StorageError {
     fn clone(&self) -> Self {
         match self {
             StorageError::Io(e) => {
+                if let Some(header) = self.multipart_part_required_checksum_header() {
+                    return Self::other(MultipartPartChecksumRequired { header });
+                }
                 if let Some(error) = DiskError::clone_rpc_status_io_error(e)
                     .or_else(|| DiskError::clone_dangling_delete_grace(e))
                     .or_else(|| DiskError::clone_retired_marker_deferred(e))
