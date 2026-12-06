@@ -876,6 +876,8 @@ pub struct DiskHealthTracker {
     pub last_capacity_probe_unix_secs: AtomicI64,
     /// Authoritative atomically published runtime/status pair.
     state_snapshot: AtomicU64,
+    /// Monotonic counter incremented on every non-Online -> Online transition.
+    online_recovery_epoch: AtomicU64,
     /// Number of active local `monitor_disk_status` tasks managing recovery hysteresis.
     recovery_monitors_active: AtomicU32,
     transition_lock: std::sync::Mutex<()>,
@@ -1432,6 +1434,7 @@ impl DiskHealthTracker {
             last_capacity_free: AtomicU64::new(0),
             last_capacity_probe_unix_secs: AtomicI64::new(0),
             state_snapshot: AtomicU64::new(pack_health_state(RuntimeDriveHealthState::Online, DISK_HEALTH_OK)),
+            online_recovery_epoch: AtomicU64::new(0),
             recovery_monitors_active: AtomicU32::new(0),
             transition_lock: std::sync::Mutex::new(()),
             last_online_boot_epoch: std::sync::Mutex::new(None),
@@ -1517,10 +1520,16 @@ impl DiskHealthTracker {
     }
 
     fn publish_state(&self, runtime_state: RuntimeDriveHealthState, status: u32) {
-        self.state_snapshot
-            .store(pack_health_state(runtime_state, status), Ordering::Release);
+        let prev_state = unpack_health_state(
+            self.state_snapshot
+                .swap(pack_health_state(runtime_state, status), Ordering::AcqRel),
+        )
+        .0;
         self.runtime_state.store(runtime_state as u32, Ordering::Release);
         self.status.store(status, Ordering::Release);
+        if prev_state != RuntimeDriveHealthState::Online && runtime_state == RuntimeDriveHealthState::Online {
+            self.online_recovery_epoch.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     /// Set disk as faulty
@@ -1566,6 +1575,10 @@ impl DiskHealthTracker {
 
     pub fn runtime_state(&self) -> RuntimeDriveHealthState {
         unpack_health_state(self.state_snapshot.load(Ordering::Acquire)).0
+    }
+
+    pub fn online_recovery_epoch(&self) -> u64 {
+        self.online_recovery_epoch.load(Ordering::Acquire)
     }
 
     pub fn offline_duration(&self) -> Option<Duration> {
@@ -2313,6 +2326,10 @@ impl LocalDiskWrapper {
 
     pub fn runtime_state(&self) -> RuntimeDriveHealthState {
         self.health.runtime_state()
+    }
+
+    pub fn online_recovery_epoch(&self) -> u64 {
+        self.health.online_recovery_epoch()
     }
 
     pub(crate) fn is_faulty(&self) -> bool {

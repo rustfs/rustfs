@@ -7662,7 +7662,11 @@ fn resolve_complete_etag(
 /// to be handed the merged type explicitly. It must *not* be rebuilt from
 /// `combined`: hashing the concatenated part digests yields the COMPOSITE value,
 /// a different number than the merged full-object one the client sent.
-fn multipart_object_checksum_record(
+///
+/// # Errors
+///
+/// Returns an error if the composite checksum cannot be computed for the supplied type.
+pub fn multipart_object_checksum_record(
     mut full_object: rustfs_rio::Checksum,
     mut checksum_type: rustfs_rio::ChecksumType,
     combined: &[u8],

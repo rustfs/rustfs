@@ -1648,7 +1648,7 @@ mod tests {
 
     #[tokio::test]
     async fn delete_prefix_attempts_later_pools_after_an_earlier_pool_error() {
-        let (_temp_dir, store, shutdown) = setup_multi_pool_test_store("delete-prefix", &[2, 4]).await;
+        let (_temp_dir, store, shutdown) = setup_multi_pool_test_store("delete-prefix", &[4, 4]).await;
         let bucket = format!("delete-prefix-{}", Uuid::new_v4().simple());
         store
             .make_bucket(&bucket, &MakeBucketOptions::default())
