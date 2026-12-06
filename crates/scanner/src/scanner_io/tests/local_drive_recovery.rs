@@ -203,6 +203,65 @@ async fn issue_9469_faulty_metadata_stops_and_retries_without_losing_object() {
 
 #[tokio::test]
 #[serial]
+async fn checkpoint_retry_requeues_without_hard_failure() {
+    let bucket = "checkpoint-retry";
+    let (dir, store) = setup_local_scanner_store(1, 1).await;
+    clear_dirty_usage_buckets_for_tests();
+    store
+        .make_bucket(bucket, &MakeBucketOptions::default())
+        .await
+        .expect("create checkpoint retry bucket");
+    for path in ["a", "b", "c"] {
+        store
+            .put_object(
+                bucket,
+                path,
+                &mut ScannerPutObjReader::from_vec(b"payload".to_vec()),
+                &ScannerObjectOptions::default(),
+            )
+            .await
+            .expect("write checkpoint retry object");
+    }
+    wait_for_namespace_commit_tails(store.as_ref()).await;
+    let set = store.pools[0].disk_set[0].clone();
+    let probe = Arc::new(Probe {
+        set: set.clone(),
+        before: false,
+        replace: false,
+        faulty: false,
+        eof: false,
+        attempts: AtomicUsize::new(0),
+        reads: AtomicUsize::new(0),
+    });
+    PROBES
+        .lock()
+        .expect("probe registry")
+        .insert(bucket.to_string(), probe.clone());
+    let registered = RegisteredProbe(bucket.to_string());
+    let _forced = super::checkpoint_retry::force(bucket);
+
+    let (result, _) = run_full_cycle(&store, 1).await;
+    assert!(
+        !result.failed_dirty_usage,
+        "a checkpoint retry must not record a hard bucket failure: {result:?}"
+    );
+    let attempts = probe.attempts.load(Ordering::SeqCst);
+    assert_eq!(attempts, 2, "the bucket must be attempted again after the forced checkpoint retry");
+    println!(
+        "usage_assertion: {}",
+        serde_json::json!({"case_id":"USAGE-10","assertion_id":"USAGE-10-A03","status":"PASS","evidence":{"attempts":attempts,"failed_dirty_usage":result.failed_dirty_usage}})
+    );
+    println!("usage_cleanup: {}", serde_json::json!({"case_id":"USAGE-10","status":"PASS"}));
+
+    clear_dirty_usage_buckets_for_tests();
+    drop(registered);
+    drop(probe);
+    drop(store);
+    dir.close().expect("remove checkpoint retry fixture");
+}
+
+#[tokio::test]
+#[serial]
 async fn issue_9469_retirement_at_eof_cannot_certify_old_handle() {
     let _ = recovery_fixture("recovery-eof", false, true, false, true).await;
 }
