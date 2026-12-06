@@ -4560,6 +4560,67 @@ async fn scanner_usage_floor_keeps_transient_primary_read_error_fail_closed() {
 }
 
 #[tokio::test]
+async fn scanner_checkpoint_epoch_can_be_claimed_without_usage_quorum() {
+    let store = Arc::new(MemoryConfigStore::default());
+    let mut cycle = CurrentCycle {
+        next: 42,
+        ..Default::default()
+    };
+    let mut revision = DataUsageCacheRevision::Missing;
+    let ctx = CancellationToken::new();
+    assert_eq!(
+        claim_scanner_checkpoint_epoch(&ctx, store.clone(), &mut cycle, &mut revision, 19).await,
+        None
+    );
+    assert!(persist_scanner_cycle_state(&ctx, store.clone(), &mut cycle, &mut revision, 19).await);
+
+    let usage_path = DATA_USAGE_OBJ_NAME_PATH.as_str();
+    let usage_key = memory_config_key(RUSTFS_META_BUCKET, usage_path);
+    let mut usage = complete_usage_with_bucket_count(Some(std::time::SystemTime::UNIX_EPOCH), 0);
+    usage.scanner_epoch = Some(19);
+    usage.scanner_cycle = Some(41);
+    let usage_bytes = serde_json::to_vec(&usage).expect("usage snapshot should encode");
+    store.objects.lock().await.insert(usage_key.clone(), usage_bytes.clone());
+    store.read_errors.lock().await.insert(
+        usage_key.clone(),
+        EcstoreError::InsufficientReadQuorum(RUSTFS_META_BUCKET.to_string(), usage_path.to_string()),
+    );
+    assert!(matches!(
+        persisted_usage_floor_for_startup(store.clone(), true).await,
+        Err(ScannerError::UsageFloorQuorum { .. })
+    ));
+    let backup_path = format!("{usage_path}.bkp");
+    let backup_key = memory_config_key(RUSTFS_META_BUCKET, &backup_path);
+    {
+        let mut errors = store.read_errors.lock().await;
+        errors.remove(&usage_key);
+        errors.insert(backup_key.clone(), EcstoreError::ErasureReadQuorum);
+    }
+    assert!(matches!(
+        persisted_usage_floor_for_startup(store.clone(), true).await,
+        Err(ScannerError::UsageFloorQuorum { path, .. }) if path == backup_path
+    ));
+
+    let mut stale_revision = revision.clone();
+    assert_eq!(
+        claim_scanner_checkpoint_epoch(&ctx, store.clone(), &mut cycle, &mut revision, 19).await,
+        Some(20)
+    );
+    let (epoch, persisted_cycle) = read_scanner_status_fence(store.clone()).await.unwrap();
+    assert_eq!((epoch, persisted_cycle.next), (20, 42));
+    assert_eq!(store.objects.lock().await.get(&usage_key), Some(&usage_bytes));
+    {
+        let writes = store.put_counts.lock().await;
+        assert!(!writes.contains_key(&usage_key));
+        assert!(!writes.contains_key(&backup_key));
+    }
+    assert_eq!(
+        claim_scanner_checkpoint_epoch(&ctx, store, &mut cycle, &mut stale_revision, 18).await,
+        None
+    );
+}
+
+#[tokio::test]
 async fn scanner_usage_floor_keeps_outdated_primary_metadata_fail_closed() {
     let store = Arc::new(MemoryConfigStore::default());
     let legacy_primary = LEGACY_DATA_USAGE_OBJ_NAME_PATH.as_str();
