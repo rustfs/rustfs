@@ -43,6 +43,6 @@ pub(crate) fn current_endpoints_handle() -> Option<EndpointServerPools> {
     crate::runtime_sources::current_endpoints_handle()
 }
 
-pub(crate) fn current_lock_clients_handle() -> Option<HashMap<String, Arc<dyn LockClient>>> {
-    crate::runtime_sources::current_lock_clients_handle()
+pub(crate) fn current_lock_clients_snapshot() -> Option<Arc<HashMap<String, Arc<dyn LockClient>>>> {
+    crate::runtime_sources::current_lock_clients_snapshot()
 }

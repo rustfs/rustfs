@@ -1090,10 +1090,13 @@ async fn lock_host_is_online_for_readmission(host: &str) -> bool {
     }
     // A returning host can recover before the cached negative result expires.
     // A single host observation cannot refresh the aggregate quorum snapshot.
-    let Some(client) = runtime_sources::current_lock_clients_handle().and_then(|mut clients| clients.remove(host)) else {
+    let Some(clients) = runtime_sources::current_lock_clients_snapshot() else {
         return false;
     };
-    client.is_online().await
+    match clients.get(host) {
+        Some(client) => client.is_online().await,
+        None => false,
+    }
 }
 
 async fn collect_storage_write_readiness_uncached() -> StorageWriteReadinessStatus {
@@ -1207,18 +1210,19 @@ async fn collect_lock_quorum_observation_uncached() -> LockQuorumObservation {
     let Some(pool_endpoints) = runtime_sources::current_endpoints_handle() else {
         return LockQuorumObservation::default();
     };
-    let Some(lock_clients) = runtime_sources::current_lock_clients_handle() else {
+    let Some(lock_clients) = runtime_sources::current_lock_clients_snapshot() else {
         return LockQuorumObservation::default();
     };
 
     let online_hosts = futures::future::join_all(
         lock_clients
-            .into_iter()
-            .map(|(host, client)| async move { (host, client.is_online().await) }),
+            .iter()
+            .map(|(host, client)| async move { (host.as_str(), client.is_online().await) }),
     )
     .await
     .into_iter()
-    .filter_map(|(host, online)| online.then_some(host))
+    .filter(|(_, online)| *online)
+    .map(|(host, _)| host.to_owned())
     .collect::<HashSet<_>>();
 
     LockQuorumObservation {
