@@ -445,9 +445,18 @@ impl SetDisks {
     }
 
     pub(super) fn common_etags<'a>(etags: &[Option<&'a str>]) -> (Option<&'a str>, usize) {
-        let mut etags_map = HashMap::new();
+        let mut votes = etags.iter().flatten().copied();
+        let Some(first) = votes.next() else {
+            return (None, 0);
+        };
+        let (first_count, dissent) =
+            match votes.try_fold(1, |count, etag| if etag == first { Ok(count + 1) } else { Err((count, etag)) }) {
+                Ok(count) => return (Some(first), count),
+                Err(prefix) => prefix,
+            };
 
-        for etag in etags.iter().flatten().copied() {
+        let mut etags_map = HashMap::from([(first, first_count), (dissent, 1)]);
+        for etag in votes {
             *etags_map.entry(etag).or_insert(0) += 1;
         }
 
@@ -1987,6 +1996,13 @@ mod tests {
                 .expect("each identity has read quorum");
             assert_eq!(selected.get_etag().as_deref(), Some("first"));
         }
+    }
+
+    #[test]
+    fn common_etag_uniform_votes_do_not_count_missing_slots() {
+        let etags = [None, Some(""), None, Some("")];
+        assert_eq!(SetDisks::common_etags(&etags), (Some(""), 2));
+        assert_eq!(SetDisks::common_etag(&etags, 3), None);
     }
 
     #[test]
