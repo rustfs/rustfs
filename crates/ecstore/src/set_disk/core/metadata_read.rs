@@ -1155,7 +1155,7 @@ impl SetDisks {
                 .enumerate()
                 .map(|(index, handle)| async move { (index, handle.await) })
                 .collect();
-            let mut valid_candidate: Option<FileInfo> = None;
+            let mut valid_candidate_index: Option<usize> = None;
             let mut matching_votes = 0usize;
             let mut conflicting = false;
             let mut required_quorum: Option<usize> = None;
@@ -1181,7 +1181,7 @@ impl SetDisks {
                                 observations.push(MetadataFanoutObservation::from_file_info(&file_info, elapsed));
                             }
                             if file_info_is_valid_for_metadata(&file_info) {
-                                if let Some(candidate) = valid_candidate.as_ref() {
+                                if let Some(candidate) = valid_candidate_index.and_then(|slot| slots[slot].file_info()) {
                                     if metadata_early_stop_candidate_matches(candidate, &file_info) {
                                         matching_votes = matching_votes.saturating_add(1);
                                     } else {
@@ -1197,7 +1197,7 @@ impl SetDisks {
                                             data_blocks
                                         });
                                     }
-                                    valid_candidate = Some(file_info.clone());
+                                    valid_candidate_index = Some(index);
                                     matching_votes = 1;
                                 }
                             }
