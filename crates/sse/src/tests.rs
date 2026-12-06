@@ -2125,6 +2125,8 @@ where
             ("AWS_SESSION_TOKEN", None),
             ("AWS_PROFILE", None),
             ("AWS_EC2_METADATA_DISABLED", Some("true")),
+            // Decrypt counts belong to the S3 operation under test.
+            ("RUSTFS_KMS_PROBE_INTERVAL_SECS", Some("0")),
             ("HTTP_PROXY", None),
             ("HTTPS_PROXY", None),
             ("http_proxy", None),

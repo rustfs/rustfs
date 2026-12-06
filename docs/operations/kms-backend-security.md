@@ -15,9 +15,9 @@ RustFS ships several KMS backends. They differ not only in deployment effort but
 | Vault Transit | `VaultTransit` | Key-encryption keys never leave Vault; only Transit ciphertext is visible outside | Vault Transit engine (cryptographic isolation) | Delegated to Vault storage | Via Vault Transit key versioning | Deployments that need key material to be unreadable through storage APIs |
 | AWS KMS | `AWS` (alias `AwsKms`) | Key material never leaves AWS KMS; RustFS mirrors no key state | AWS KMS (cryptographic isolation) + IAM | Delegated to AWS | On-demand `RotateKeyOnDemand`; prior backing keys stay usable for decryption | Deployments rooted in AWS IAM — read [AWS KMS: deviations from the shared backend contract](#aws-kms-deviations-from-the-shared-backend-contract) first |
 
-## No KMS configured: the SSE-S3 local master key
+## The SSE-S3 local master key
 
-A deployment that never configures a KMS can still serve **SSE-S3** by setting `RUSTFS_SSE_S3_MASTER_KEY` to a base64-encoded 32-byte key. Data keys are then wrapped with that key using AES-256-GCM, on the node that serves the write. Understand three consequences before relying on it:
+Set `RUSTFS_SSE_S3_MASTER_KEY` to a base64-encoded 32-byte key to serve **SSE-S3** when KMS is stopped, unconfigured, or running without a default key. The node serving the write wraps data keys with AES-256-GCM. Use the same key on every node that reads or writes these objects. A running KMS with an explicitly configured default continues to use that key and report its errors. Deployments with no local master key and a previously provisioned KMS key named `default` can continue to use that key. Understand three consequences before relying on local wrapping:
 
 - **The key is the whole confidentiality boundary.** It lives in the process environment of every node, with no ACL, no audit trail and no policy engine in front of it.
 - **Objects written this way can never be rotated.** There is no key record to rotate and no rewrap path; changing the value makes every object written under the old one unreadable. Migrating to a KMS later means rewriting those objects (for example with CopyObject), not reconfiguring.

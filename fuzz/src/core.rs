@@ -48,7 +48,7 @@ use rustfs_signer::{
     request_signature_v4::{get_signature, get_signing_key},
     try_pre_sign_v4, try_sign_v4,
 };
-use rustfs_sse::normalize_encryption_metadata_case;
+use rustfs_sse::{LocalSseDekProvider, normalize_encryption_metadata_case};
 use rustfs_utils::HashAlgorithm;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -790,6 +790,14 @@ pub fn fuzz_kms_envelope(data: &[u8]) {
         let Ok(spec) = FuzzKmsStreamSpec::arbitrary(&mut Unstructured::new(data)) else {
             return;
         };
+
+        // SSE-S3's local wrapping format must remain readable and distinct from a KMS envelope.
+        let local_wrapped_dek = LocalSseDekProvider::encrypt_dek(spec.dek, spec.master_key).expect("wrap local SSE-S3 DEK");
+        assert_eq!(
+            LocalSseDekProvider::decrypt_dek(&local_wrapped_dek, spec.master_key).expect("unwrap local SSE-S3 DEK"),
+            spec.dek,
+        );
+        assert!(!is_data_key_envelope(local_wrapped_dek.as_bytes()));
 
         // Case-insensitive SSE metadata key normalization
         let mut meta_map = HashMap::new();
