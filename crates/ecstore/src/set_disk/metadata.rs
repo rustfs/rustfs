@@ -24,6 +24,7 @@ use crate::disk::DiskOption;
 use crate::disk::endpoint::Endpoint;
 #[cfg(test)]
 use crate::disk::new_disk;
+use crate::layout::disks_layout::MAX_ERASURE_SET_DRIVE_COUNT;
 use rustfs_filemeta::metadata_keys;
 use rustfs_utils::http;
 use sha2::Digest;
@@ -1533,7 +1534,8 @@ impl SetDisks {
             }
         }
 
-        let mut meta_hashes = vec![None; metas.len()];
+        let mut meta_hashes: SmallVec<[_; MAX_ERASURE_SET_DRIVE_COUNT]> = SmallVec::with_capacity(metas.len());
+        meta_hashes.resize(metas.len(), None);
 
         for (i, meta) in metas.iter().enumerate() {
             if !file_info_is_valid_for_metadata(meta) {
@@ -1606,10 +1608,10 @@ impl SetDisks {
         let mut valid_obj_map = HashMap::new();
 
         for (i, op_hash) in meta_hashes.iter().enumerate() {
+            // Only metadata validated above receives a digest.
             if let Some(hash) = op_hash
                 && let Some(max_hash) = max_val
                 && *hash == max_hash
-                && file_info_is_valid_for_metadata(&metas[i])
             {
                 if !found {
                     found_fi = Some(metas[i].clone());
@@ -1633,7 +1635,7 @@ impl SetDisks {
             let quorum_props = metas
                 .iter()
                 .zip(meta_hashes.iter())
-                .filter(|(meta, hash)| hash.is_some() && **hash == max_val && file_info_is_valid_for_metadata(meta))
+                .filter(|(_, hash)| hash.is_some() && **hash == max_val)
                 .map(|(meta, _)| ObjProps {
                     successor_mod_time: meta.successor_mod_time,
                     num_versions: meta.num_versions,
@@ -1912,6 +1914,23 @@ mod tests {
     fn expect_metadata_quorum_error(metas: Vec<FileInfo>, mod_time: OffsetDateTime, message: &str) {
         let err = SetDisks::find_file_info_in_quorum(&metas, &Some(mod_time), &None, 3).expect_err(message);
         assert_eq!(err, DiskError::ErasureReadQuorum);
+    }
+
+    #[test]
+    fn metadata_quorum_tie_keeps_disk_order_with_inline_or_heap_slots() {
+        let mod_time = OffsetDateTime::UNIX_EPOCH;
+        let mut first = metadata_quorum_test_fileinfo(mod_time, 1);
+        first.metadata.insert("etag".to_owned(), "first".to_owned());
+        let mut second = first.clone();
+        second.metadata.insert("etag".to_owned(), "second".to_owned());
+        for disks in [4, MAX_ERASURE_SET_DRIVE_COUNT, MAX_ERASURE_SET_DRIVE_COUNT + 2] {
+            let metas: Vec<_> = (0..disks)
+                .map(|slot| if slot % 2 == 0 { first.clone() } else { second.clone() })
+                .collect();
+            let selected = SetDisks::find_file_info_in_quorum(&metas, &Some(mod_time), &None, disks / 2)
+                .expect("each identity has read quorum");
+            assert_eq!(selected.get_etag().as_deref(), Some("first"));
+        }
     }
 
     #[test]
