@@ -1074,10 +1074,10 @@ impl SetDisks {
             read_data,
             healing,
         };
-        let org_bucket: Arc<str> = Arc::from(org_bucket);
+        let org_bucket = (org_bucket != bucket).then(|| Arc::<str>::from(org_bucket));
         let bucket: Arc<str> = Arc::from(bucket);
         let object: Arc<str> = Arc::from(object);
-        let version_id: Arc<str> = Arc::from(version_id);
+        let version_id = (!version_id.is_empty()).then(|| Arc::<str>::from(version_id));
         let slowtail_fault = get_metadata_slowtail_fault_request(bucket.as_ref(), object.as_ref(), read_data);
         #[cfg(feature = "diagnostic-read-version-caller")]
         let diagnostic_context = crate::cluster::rpc::runtime_sources::ReadVersionDiagnosticContext::capture_entry(
@@ -1105,8 +1105,16 @@ impl SetDisks {
                             Self::record_metadata_slowtail_fault(&object, disk_index);
                             tokio::time::sleep(delay).await;
                         }
-                        read_version_via_coalescer(disk, &org_bucket, &bucket, &object, &version_id, &task_opts, allow_coalescing)
-                            .await
+                        read_version_via_coalescer(
+                            disk,
+                            org_bucket.as_deref().unwrap_or(&bucket),
+                            &bucket,
+                            &object,
+                            version_id.as_deref().unwrap_or_default(),
+                            &task_opts,
+                            allow_coalescing,
+                        )
+                        .await
                     } else {
                         Err(DiskError::DiskNotFound)
                     };
@@ -1312,10 +1320,10 @@ impl SetDisks {
             read_data,
             healing,
         };
-        let org_bucket: Arc<str> = Arc::from(org_bucket);
+        let org_bucket = (org_bucket != bucket).then(|| Arc::<str>::from(org_bucket));
         let bucket: Arc<str> = Arc::from(bucket);
         let object: Arc<str> = Arc::from(object);
-        let version_id: Arc<str> = Arc::from(version_id);
+        let version_id = (!version_id.is_empty()).then(|| Arc::<str>::from(version_id));
         let metrics_path = metadata_metrics_path(bucket.as_ref());
         let mut join_set = JoinSet::new();
         let bounded_fanout = is_get_metadata_early_stop_bounded_fanout_enabled();
@@ -1375,8 +1383,16 @@ impl SetDisks {
                             .await;
                             tokio::time::sleep(delay).await;
                         }
-                        read_version_via_coalescer(disk, &org_bucket, &bucket, &object, &version_id, &task_opts, allow_coalescing)
-                            .await
+                        read_version_via_coalescer(
+                            disk,
+                            org_bucket.as_deref().unwrap_or(&bucket),
+                            &bucket,
+                            &object,
+                            version_id.as_deref().unwrap_or_default(),
+                            &task_opts,
+                            allow_coalescing,
+                        )
+                        .await
                     } else {
                         Err(DiskError::DiskNotFound)
                     };
