@@ -313,7 +313,7 @@ derive_builder = "0.20.2"
 ed25519-dalek = "3.0.0"
 enumset = "1.1.15"
 faster-hex = "2.1.0"
-flate2 = "1.1.11"
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 glob = "0.3.4"
 google-cloud-storage = "1.22.0"
 google-cloud-auth = "1.19.0"
