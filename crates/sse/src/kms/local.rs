@@ -18,10 +18,10 @@ use crate::error::SseError;
 #[cfg(feature = "m-compatible")]
 use crate::kms::minio::{decrypt_minio_kms_data_key, minio_kms_associated_data};
 use crate::kms::provider::SseDekProvider;
-use aes_gcm::aead::{Aead, KeyInit};
-use aes_gcm::{Aes256Gcm, Key, Nonce};
+use aes_gcm::aead::{AeadInOut, KeyInit};
+use aes_gcm::{Aes256Gcm, Key, Nonce, Tag};
 use async_trait::async_trait;
-use base64_simd::STANDARD as BASE64_STANDARD;
+use base64_simd::{AsOut, STANDARD as BASE64_STANDARD};
 use rand::Rng;
 use rustfs_kms::DataKey;
 use rustfs_kms::types::ObjectEncryptionContext;
@@ -45,6 +45,9 @@ pub struct LocalSseDekProvider {
 }
 
 pub(crate) const LOCAL_SSE_DEK_FORMAT_VERSION: u8 = 1;
+const NONCE_LEN: usize = 12;
+const DEK_LEN: usize = 32;
+const WRAPPED_DEK_LEN: usize = DEK_LEN + 16;
 
 /// Environment variable that carries the local SSE-S3 master key.
 pub(crate) const ENV_SSE_S3_MASTER_KEY: &str = "RUSTFS_SSE_S3_MASTER_KEY";
@@ -61,19 +64,9 @@ pub(crate) fn local_master_key_configured() -> bool {
     local_master_key_env_value().is_some()
 }
 
+/// Recognize the local provider's JSON envelope before trying MinIO unwrapping.
 #[cfg(feature = "m-compatible")]
-/// Returns true when a managed-SSE data key is one RustFS itself wrote.
-///
-/// Both RustFS envelope shapes are strict JSON — the KMS envelope
-/// ([`rustfs_kms::is_data_key_envelope`]) and the local provider's
-/// [`LocalSseDekEnvelope`], whose `deny_unknown_fields` keeps it from accepting
-/// anything else. Recognition is deliberately positive: an unrecognized payload
-/// is left to MinIO's decoder rather than guessed at, and neither decoder is
-/// ever handed the other's format.
-pub(crate) fn is_rustfs_managed_data_key(encrypted_dek: &[u8]) -> bool {
-    if rustfs_kms::is_data_key_envelope(encrypted_dek) {
-        return true;
-    }
+pub(crate) fn is_local_sse_dek_envelope(encrypted_dek: &[u8]) -> bool {
     std::str::from_utf8(encrypted_dek)
         .ok()
         .is_some_and(|text| serde_json::from_str::<LocalSseDekEnvelope<'_>>(text).is_ok())
@@ -194,24 +187,27 @@ impl LocalSseDekProvider {
     }
 
     // Simple encryption of DEK
-    pub fn encrypt_dek(dek: [u8; 32], cmk_value: [u8; 32]) -> Result<String, SseError> {
-        // Use AES-256-GCM to encrypt DEK
-        let key = Key::<Aes256Gcm>::from(cmk_value);
-
-        let cipher = Aes256Gcm::new(&key);
-        let mut nonce_bytes = [0u8; 12];
+    pub fn encrypt_dek(mut dek: [u8; 32], cmk_value: [u8; 32]) -> Result<String, SseError> {
+        let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(cmk_value));
+        let mut nonce_bytes = [0u8; NONCE_LEN];
         rand::rng().fill_bytes(&mut nonce_bytes);
         let nonce = Nonce::from(nonce_bytes);
-        let ciphertext = cipher
-            .encrypt(&nonce, dek.as_slice())
+        let tag = cipher
+            .encrypt_inout_detached(&nonce, b"", dek.as_mut_slice().into())
             .map_err(|_| SseError::internal("Failed to encrypt DEK"))?;
 
-        let nonce = BASE64_STANDARD.encode_to_string(nonce);
-        let ciphertext = BASE64_STANDARD.encode_to_string(ciphertext);
+        // Keep the AES-GCM wire representation of ciphertext followed by its tag.
+        let mut wrapped = [0u8; WRAPPED_DEK_LEN];
+        let (ciphertext, tag_bytes) = wrapped.split_at_mut(dek.len());
+        ciphertext.copy_from_slice(&dek);
+        tag_bytes.copy_from_slice(&tag);
+
+        let mut encoded_nonce = [0u8; BASE64_STANDARD.encoded_length(NONCE_LEN)];
+        let mut encoded_ciphertext = [0u8; BASE64_STANDARD.encoded_length(WRAPPED_DEK_LEN)];
         serde_json::to_string(&LocalSseDekEnvelope {
             version: LOCAL_SSE_DEK_FORMAT_VERSION,
-            nonce: &nonce,
-            ciphertext: &ciphertext,
+            nonce: BASE64_STANDARD.encode_as_str(&nonce_bytes, encoded_nonce.as_mut_slice().as_out()),
+            ciphertext: BASE64_STANDARD.encode_as_str(&wrapped, encoded_ciphertext.as_mut_slice().as_out()),
         })
         .map_err(|e| SseError::internal(format!("Failed to serialize encrypted DEK: {e}")))
     }
@@ -244,29 +240,38 @@ impl LocalSseDekProvider {
                 (nonce, ciphertext)
             }
         };
-        let nonce_vec = BASE64_STANDARD
-            .decode_to_vec(nonce)
-            .map_err(|_| SseError::internal("Invalid nonce format"))?;
-        let ciphertext = BASE64_STANDARD
-            .decode_to_vec(ciphertext)
-            .map_err(|_| SseError::internal("Invalid ciphertext format"))?;
+        let nonce = Nonce::from(decode_dek_field::<NONCE_LEN>(nonce, "nonce")?);
+        let mut wrapped = decode_dek_field::<WRAPPED_DEK_LEN>(ciphertext, "ciphertext")?;
+        let (dek, tag_bytes) = wrapped.split_at_mut(DEK_LEN);
+        let tag: &Tag = (&*tag_bytes)
+            .try_into()
+            .map_err(|_| SseError::internal("Invalid DEK authentication tag length"))?;
 
-        let key = Key::<Aes256Gcm>::from(cmk_value);
-        let cipher = Aes256Gcm::new(&key);
-
-        let nonce_array: [u8; 12] = nonce_vec.try_into().map_err(|_| SseError::internal("Invalid nonce length"))?;
-        let nonce = Nonce::from(nonce_array);
-
-        let plaintext = cipher
-            .decrypt(&nonce, ciphertext.as_slice())
+        let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(cmk_value));
+        cipher
+            .decrypt_inout_detached(&nonce, b"", (&mut *dek).into(), tag)
             .map_err(|e| SseError::internal(format!("Failed to decrypt DEK: {e}")))?;
 
-        let dek: [u8; 32] = plaintext
-            .try_into()
-            .map_err(|_| SseError::internal("Decrypted DEK has invalid length"))?;
-
-        Ok(dek)
+        dek.try_into()
+            .map_err(|_| SseError::internal("Decrypted DEK has invalid length"))
     }
+}
+
+fn decode_dek_field<const N: usize>(encoded: &str, field: &'static str) -> Result<[u8; N], SseError> {
+    let encoded = encoded.as_bytes();
+    let len = BASE64_STANDARD
+        .decoded_length(encoded)
+        .map_err(|_| SseError::internal(format!("Invalid {field} format")))?;
+    // The decoder requires room for the exact decoded length.
+    if len != N {
+        return Err(SseError::internal(format!("Invalid {field} length")));
+    }
+
+    let mut decoded = [0u8; N];
+    BASE64_STANDARD
+        .decode(encoded, decoded.as_mut_slice().as_out())
+        .map_err(|_| SseError::internal(format!("Invalid {field} format")))?;
+    Ok(decoded)
 }
 
 #[async_trait]
