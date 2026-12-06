@@ -135,7 +135,7 @@ impl MetadataQuorumAccumulator {
         // Track version match for versioned requests
         if !self.requested_version_id.is_empty()
             && let Some(ref vid) = file_info.version_id
-            && vid.to_string() == self.requested_version_id
+            && vid.hyphenated().encode_lower(&mut uuid::Uuid::encode_buffer()) == self.requested_version_id.as_str()
         {
             self.matching_version_votes = self.matching_version_votes.saturating_add(1);
         }
@@ -651,6 +651,23 @@ mod tests {
             !accumulator.candidate_has_read_reserve(),
             "copied erasure indexes cannot supply independent data shards"
         );
+    }
+
+    #[test]
+    fn metadata_observation_explicit_version_votes_preserve_canonical_spelling() {
+        let version = Uuid::from_u128(0xAABB);
+        let mut metadata = payload(0);
+        metadata.version_id = Some(version);
+        for (requested, votes) in [
+            (version.to_string(), 1),
+            (version.to_string().to_ascii_uppercase(), 0),
+            (version.simple().to_string(), 0),
+            (Uuid::nil().to_string(), 0),
+        ] {
+            let mut accumulator = MetadataQuorumAccumulator::new(4, 2, true).with_requested_version_id(&requested);
+            accumulator.observe_file_info_at(0, &metadata);
+            assert_eq!(accumulator.matching_version_votes, votes);
+        }
     }
 
     #[test]
