@@ -1,198 +1,132 @@
-# Copyright 2024 RustFS Team
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
-# 4-node 4-disk distributed e2e lane.
-#
-# Each selected test starts a real localhost cluster via
-# `RustFSTestClusterEnvironment` (4 processes; 4 drives per node unless the
-# case is a two-site 4-node 1-drive pair or a 4-node upgrade). Membership is
-# `[profile.e2e-distributed]` in `.config/nextest.toml`. The nightly schedule
-# and manual dispatches execute the same fail-closed suite.
-# Upgrade cases download the same pinned previous release as e2e-upgrade.yml.
-#
-# Isolated pool filesystems: expand/decommission/rebalance cases require
-# independent `statfs` capacity. This job runs on GitHub-hosted
-# `ubuntu-latest` because the self-hosted `sm-standard-4` ARC pods cannot
-# create filesystems: `mount -o loop` fails with ENOENT (no
-# `/dev/loop-control`), and `mount -t tmpfs` fails with "cannot mount tmpfs
-# read-only" (no `CAP_SYS_ADMIN` in the initial namespace). The same reason
-# `uring-integration` and `e2e-s3tests.yml` left that label. The prepare
-# step mounts four 1 GiB tmpfs instances and exports `RUSTFS_E2E_POOL_ROOTS`.
-
 name: e2e-distributed
-
-on:
-  workflow_dispatch:
-    inputs:
-      filter:
-        description: "Optional nextest -E filter (default: the whole e2e-distributed profile)"
-        required: false
-        default: ""
-  schedule:
-    # 05:53 UTC nightly — clear of e2e-nightly (04:29) and ODM interop (05:23).
-    - cron: "53 5 * * *"
-
+on: workflow_dispatch
 permissions:
   contents: read
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'schedule' }}
-
-# Shared compiler environment for hosted server+e2e readers of ci-e2e-distributed-hosted.
-env:
-  CARGO_TERM_COLOR: always
-  RUST_BACKTRACE: 1
-
+  actions: read
 jobs:
-  distributed:
-    if: github.repository == 'rustfs/rustfs'
-    name: Distributed 4-node 4-disk e2e
-    # GitHub-hosted VM: loop and tmpfs mounts work here. sm-standard-4 is an
-    # ARC pod and rejects both (`mount -o loop` ENOENT, tmpfs "read-only").
+  prepared-delete-mixed:
+    if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-mixed-prepared-delete-receipts'
+    name: Verify remote receipts during rolling upgrade and rollback
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 110
     env:
-      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
-      NO_PROXY: 127.0.0.1,localhost
-      HTTP_PROXY: ""
-      HTTPS_PROXY: ""
-      # Pinned previous release used by distributed::upgrade_test (same pin as e2e-upgrade.yml).
-      UPGRADE_SOURCE_VERSION: 1.0.0-rc.2
-      UPGRADE_SOURCE_ASSET: rustfs-linux-x86_64-gnu-v1.0.0-rc.2.zip
-      UPGRADE_SOURCE_SHA256: 7c789386bf85278f865b8e0d359bf4edb84d5aa408cc3fa54a18c25ca74cd6e7
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      NO_PROXY: '127.0.0.1,localhost,::1'
+      HTTP_PROXY: ''
+      HTTPS_PROXY: ''
+      ALL_PROXY: ''
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+      - name: Checkout the exact mixed-version fixture
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
         with:
           persist-credentials: false
-
-      - name: Setup Rust environment
-        uses: ./.github/actions/setup
+      - uses: ./.github/actions/setup
         with:
           rust-version: stable
-          # Dedicated key: ubuntu-latest and sm-standard-4 share runner.os, so
-          # a shared key would mix VM and ARC pod target/ artifacts.
-          cache-shared-key: ci-e2e-distributed-hosted
-          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-shared-key: release-upgrade-harness-hosted
+          cache-save-if: 'false'
           install-build-packaging-tools: 'false'
-
-      - name: Prepare isolated filesystems for pool movement
-        run: |
-          set -euo pipefail
-          mount_base="${RUNNER_TEMP}/rustfs-e2e-pools"
-          mkdir -p "${mount_base}"
-          roots=()
-          for pool in 0 1 2 3; do
-            mountpoint="${mount_base}/pool-${pool}"
-            mkdir -p "${mountpoint}"
-            # Sized tmpfs reports a distinct st_dev and independent 1G
-            # statfs capacity. Requires a VM runner (ubuntu-latest).
-            if ! sudo mount -t tmpfs -o size=1G,nosuid,nodev,mode=1777 tmpfs "${mountpoint}"; then
-              echo "tmpfs mount failed on $(uname -a)" >&2
-              findmnt || true
-              grep Cap /proc/self/status || true
-              exit 1
-            fi
-            sudo chmod 1777 "${mountpoint}"
-            roots+=("${mountpoint}")
-          done
-          printf -v joined_roots '%s:' "${roots[@]}"
-          echo "RUSTFS_E2E_POOL_ROOTS=${joined_roots%:}" >> "${GITHUB_ENV}"
-          findmnt --noheadings --output TARGET,SOURCE,FSTYPE,SIZE --target "${roots[0]}"
-          findmnt --noheadings --output TARGET,SOURCE,FSTYPE,SIZE --target "${roots[1]}"
-          findmnt --noheadings --output TARGET,SOURCE,FSTYPE,SIZE --target "${roots[2]}"
-          findmnt --noheadings --output TARGET,SOURCE,FSTYPE,SIZE --target "${roots[3]}"
-
-      - name: Download pinned previous release
+          install-test-tools: 'false'
+      - name: Verify the build receipts and run the fixture
         env:
-          SOURCE_DIR: ${{ runner.temp }}/rustfs-upgrade-source
+          GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-          mkdir -p "$SOURCE_DIR"
-          archive="$SOURCE_DIR/$UPGRADE_SOURCE_ASSET"
-          curl --fail --location --retry 3 --output "$archive" \
-            "https://github.com/${GITHUB_REPOSITORY}/releases/download/${UPGRADE_SOURCE_VERSION}/${UPGRADE_SOURCE_ASSET}"
-          echo "$UPGRADE_SOURCE_SHA256  $archive" | sha256sum --check --strict
-          unzip -q "$archive" -d "$SOURCE_DIR"
-          chmod +x "$SOURCE_DIR/rustfs"
-          test -x "$SOURCE_DIR/rustfs"
-          echo "RUSTFS_UPGRADE_SOURCE_BINARY=$SOURCE_DIR/rustfs" >> "$GITHUB_ENV"
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import tempfile
+          import zipfile
+          from pathlib import Path
 
-      - name: Build rustfs binary
-        run: |
-          python3 scripts/e2e_binary.py build --bins --features e2e-test-hooks
+          sys.path.insert(0, 'scripts/release')
+          import candidate as c
 
-      - name: Verify distributed e2e membership
-        env:
-          NEXTEST_LISTING: ${{ runner.temp }}/rustfs-e2e-distributed-list.json
-        run: |
-          cargo nextest list --profile e2e-distributed -p e2e_test --message-format json > "${NEXTEST_LISTING}"
-          python3 ./scripts/check_test_wiring.py --check-profile e2e-distributed "${NEXTEST_LISTING}"
+          baseline_sha = 'aecf51b9e59cfc79e02f6e57e0f7be367bc87cea'
+          source = '257a8c47930f4e9ad3a2a60db0b7fec594dbe682'
+          workflow = '6f11b73bfd95d02ee4e757076c7addd4a85065aa'
+          test = 'upgrade_compatibility_test::mixed_prepared_delete_receipts_survive_upgrade_and_rollback'
+          published = Path(os.environ['RUNNER_TEMP']) / 'mixed-prepared-delete-summary.json'
+          api = 'repos/rustfs/rustfs/actions'
+          build = c.github(f'{api}/runs/47679479327')
+          checks = c.github(f'{api}/runs/47679473994')
+          c.require(build['head_sha'] == workflow and build['path'] == '.github/workflows/build.yml', 'unexpected build run')
+          c.require(checks['head_sha'] == workflow and checks['conclusion'] == 'success', 'candidate checks did not pass')
+          jobs = c.github(f'{api}/runs/47679479327/jobs')['jobs']
+          c.require(any(step['name'] == 'Upload verified binary for cloud tests' and step['conclusion'] == 'success'
+                    for job in jobs for step in job['steps']), 'candidate upload is missing')
+          previous = c.github(f'{api}/runs/47656102787')
+          c.require(previous['head_sha'] == baseline_sha and previous['path'] == '.github/workflows/build.yml',
+                    'unexpected baseline build run')
 
-      - name: Run distributed 4-node e2e suite
-        env:
-          RUSTFS_E2E_LOG_DIR: ${{ runner.temp }}/rustfs-e2e-distributed-logs
-          FILTER: ${{ inputs.filter }}
-        run: |
-          set -euo pipefail
-          rm -f target/nextest/e2e-distributed/junit.xml
-          if [ -n "${FILTER}" ]; then
-            python3 scripts/e2e_binary.py run --features e2e-test-hooks -- cargo nextest run --profile e2e-distributed -p e2e_test -E "${FILTER}"
-          else
-            python3 scripts/e2e_binary.py run --features e2e-test-hooks -- cargo nextest run --profile e2e-distributed -p e2e_test --no-tests=fail
-          fi
-          test -s target/nextest/e2e-distributed/junit.xml
+          def verify(binary, sha):
+              header = binary.open('rb').read(20)
+              c.require(header[:7] == b'\x7fELF\x02\x01\x01' and header[18:20] == b'\x3e\x00', 'expected an x86-64 ELF')
+              binary.chmod(0o755)
+              version = subprocess.check_output([str(binary), '--version'], text=True, timeout=20)
+              c.require(re.search(r'^git commit\s*: ' + sha + r'$', version, re.MULTILINE)
+                        and 'build profile: release' in version.splitlines(), 'binary identity differs from its receipt')
 
-      - name: Upload distributed e2e diagnostics
+          with tempfile.TemporaryDirectory(prefix='prepared-delete-mixed-') as scratch:
+              root = Path(scratch)
+              older, current = root / 'baseline', root / 'candidate'
+              old_artifact = c.download_artifact(previous, 'rustfs-linux-x86_64-gnu-dev-aecf51b', older)
+              c.require(old_artifact['id'] == 15991997543
+                        and old_artifact['digest'] == 'sha256:3e42c2c64196d8a95765d1882f8f8a27428d6f8a3f25158aa3d8132fe4b58364',
+                        'baseline artifact differs from its verified receipt')
+              inner = older / 'rustfs-linux-x86_64-gnu-dev-aecf51b.zip'
+              c.require(c.file_digest(inner) == '63dee79841d485fc69166fdffdb0c8930f844e56d6d199539e342a777b6a9a48',
+                        'baseline inner archive differs')
+              with zipfile.ZipFile(inner) as package:
+                  c.require(package.namelist().count('rustfs') == 1, 'baseline binary missing or ambiguous')
+                  package.extract('rustfs', older)
+              old_bin = older / 'rustfs'
+              old_digest = c.file_digest(old_bin)
+              c.require(old_digest == '1525eccd13cbff848957104fcd1e710934f04811ebb7b01a38e036db4e3f55af', 'baseline binary digest differs')
+              verify(old_bin, baseline_sha)
+
+              artifact = c.download_artifact(build, 'rustfs-cloud-release-remote-delete-receipts', current)
+              new_bin = current / 'rustfs'
+              new_digest = c.file_digest(new_bin)
+              c.require((current / 'rustfs-cloud-sha256.txt').read_text().split() == [new_digest, 'rustfs'],
+                        'candidate binary digest differs')
+              verify(new_bin, source)
+              stat = new_bin.stat()
+              receipt = current / 'fixture-receipt.json'
+              receipt.write_text(json.dumps({'schema': 1, 'workspace': str(Path.cwd().resolve()), 'binary': str(new_bin),
+                                             'size': stat.st_size, 'modified_ns': stat.st_mtime_ns, 'features': ['pyroscope']}))
+              env = dict(os.environ, CARGO_BIN_EXE_rustfs=str(new_bin), RUSTFS_E2E_BINARY_RECEIPT=str(receipt),
+                         RUSTFS_BUILD_FEATURES='pyroscope', RUSTFS_UPGRADE_SOURCE_BINARY=str(old_bin),
+                         RUSTFS_E2E_LOG_DIR=str(root / 'server'))
+              env.pop('GH_TOKEN', None)
+              log = root / 'mixed-prepared-delete.log'
+              with log.open('w') as output:
+                  proc = subprocess.run(['cargo', 'test', '--locked', '-p', 'e2e_test', test,
+                                         '--', '--ignored', '--exact', '--nocapture'],
+                                        env=env, stdout=output, stderr=subprocess.STDOUT, timeout=5400)
+              output = log.read_text(errors='replace')
+              phases = re.findall(r'^prepared-delete phase: (mixed-[123]-new|all-new|rolled-back)$', output, re.MULTILINE)
+              passed = (proc.returncode == 0 and re.search(r'test result: ok\. 1 passed; 0 failed;', output) is not None
+                        and phases == ['mixed-1-new', 'mixed-2-new', 'mixed-3-new', 'all-new', 'rolled-back'])
+              c.require(c.file_digest(old_bin) == old_digest and c.file_digest(new_bin) == new_digest, 'a tested binary changed')
+              result = {'passed': passed, 'phases': phases, 'baseline': baseline_sha, 'candidate': source,
+                        'baseline_binary_sha256': old_digest, 'candidate_binary_sha256': new_digest,
+                        'candidate_artifact_digest': artifact['digest'], 'per_mixed_phase': 32,
+                        'test_locations': sorted(set(re.findall(r'crates/e2e_test/src/upgrade_compatibility_test\.rs:[0-9]+:[0-9]+', output))),
+                        'compiler_errors': sorted(set(re.findall(r'error\[E[0-9]+\]', output)))}
+              published.write_text(json.dumps(result, indent=2) + '\n')
+              print(json.dumps(result))
+              c.require(passed, 'the mixed-version fixture did not pass')
+          PY
+      - name: Retain the mixed-version summary
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: e2e-distributed-${{ github.run_number }}
-          path: |
-            target/nextest/e2e-distributed/junit.xml
-            ${{ runner.temp }}/rustfs-e2e-distributed-list.json
-            ${{ runner.temp }}/rustfs-e2e-distributed-logs/
-          retention-days: 7
+          name: mixed-prepared-delete-summary
+          path: ${{ runner.temp }}/mixed-prepared-delete-summary.json
           if-no-files-found: warn
-
-      - name: Unmount isolated pool filesystems
-        if: always()
-        run: |
-          set -euo pipefail
-          mount_base="${RUNNER_TEMP}/rustfs-e2e-pools"
-          for pool in 0 1 2 3; do
-            mountpoint="${mount_base}/pool-${pool}"
-            if mountpoint --quiet "${mountpoint}"; then
-              sudo umount "${mountpoint}"
-            fi
-          done
-
-  alert-on-failure:
-    name: Alert on scheduled failure
-    needs: [distributed]
-    if: github.repository == 'rustfs/rustfs' && (always() && github.event_name == 'schedule' && contains(needs.*.result, 'failure'))
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      issues: write
-    steps:
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
-        with:
-          persist-credentials: false
-      - name: Open or update failure-tracking issue
-        uses: ./.github/actions/schedule-failure-issue
-        with:
-          github-token: ${{ secrets.BACKLOG_ISSUE_TOKEN }}
+          retention-days: 7

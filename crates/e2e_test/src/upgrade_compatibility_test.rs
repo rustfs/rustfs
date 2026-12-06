@@ -2465,6 +2465,115 @@ async fn direct_upgrade_from_previous_release_preserves_object_contracts() -> Te
     Ok(())
 }
 
+async fn assert_mixed_prepared_delete_versions(clients: &[Client], deleted: &[(String, String)], phase: &str) -> TestResult {
+    for (node, client) in clients.iter().enumerate() {
+        for (key, version) in deleted {
+            let error = client
+                .get_object()
+                .bucket(MIXED_BUCKET)
+                .key(key)
+                .version_id(version)
+                .send()
+                .await
+                .expect_err("an acknowledged version deletion must remain visible");
+            assert_eq!(
+                error.raw_response().map(|response| response.status().as_u16()),
+                Some(404),
+                "{phase} node {node}: deleted version of {key}"
+            );
+            assert_eq!(
+                read_object(client, MIXED_BUCKET, key, None).await?.1,
+                b"previous object version",
+                "{phase} node {node}: surviving version of {key}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires verified release artifacts with and without remote prepared delete receipts"]
+async fn mixed_prepared_delete_receipts_survive_upgrade_and_rollback() -> TestResult {
+    init_logging();
+    let baseline = source_binary()?;
+    let candidate = rustfs_binary_path();
+    let mut cluster = RustFSTestClusterEnvironment::new(MIXED_NODE_COUNT).await?;
+    cluster.set_env("RUST_LOG", "rustfs=warn,rustfs_notify=warn");
+    cluster.set_env(ALL_DRIVES_STORAGE_CLASS_ENV.0, ALL_DRIVES_STORAGE_CLASS_ENV.1);
+    configure_cluster_logs(&mut cluster)?;
+    cluster.start_with_binary(&baseline).await?;
+    cluster.create_test_bucket(MIXED_BUCKET).await?;
+    prepare_previous_release_baseline(&mut cluster, &baseline).await?;
+    enable_versioning(&cluster.create_all_clients()?[0], MIXED_BUCKET).await?;
+
+    let mut deleted = Vec::new();
+    for node in 0..MIXED_NODE_COUNT - 1 {
+        cluster.stop_node(node)?;
+        cluster.start_node_from_binary(node, &candidate).await?;
+        let clients = cluster.create_all_clients()?;
+        let phase = format!("mixed-{}-new", node + 1);
+        println!("prepared-delete phase: {phase}");
+        wait_for_upgrade_write_readiness(&clients, MIXED_BUCKET, &phase, LISTING_CONVERGENCE_TIMEOUT).await?;
+        wait_for_drive_readmission(&clients, MIXED_BUCKET, &phase, DRIVE_READMISSION_TIMEOUT).await?;
+        let previous_writer = &clients[MIXED_NODE_COUNT - 1];
+        let mut keys = Vec::new();
+        let mut expected = std::collections::BTreeSet::new();
+        for index in 0..32 {
+            let key = format!("prepared-receipt/{phase}/{index:02}");
+            previous_writer
+                .put_object()
+                .bucket(MIXED_BUCKET)
+                .key(&key)
+                .body(ByteStream::from_static(b"previous object version"))
+                .send()
+                .await?;
+            let current = previous_writer
+                .put_object()
+                .bucket(MIXED_BUCKET)
+                .key(&key)
+                .body(ByteStream::from_static(b"version to delete"))
+                .send()
+                .await?;
+            let version = current.version_id().ok_or("versioned PUT omitted its ID")?.to_owned();
+            keys.push(ObjectIdentifier::builder().key(&key).version_id(&version).build()?);
+            expected.insert((key, version));
+        }
+        let reply = clients[0]
+            .delete_objects()
+            .bucket(MIXED_BUCKET)
+            .delete(Delete::builder().set_objects(Some(keys)).build()?)
+            .send()
+            .await?;
+        assert!(reply.errors().is_empty(), "{phase} per-key errors: {:?}", reply.errors());
+        assert_eq!(reply.deleted().len(), expected.len(), "{phase} acknowledgement count");
+        let actual: std::collections::BTreeSet<_> = reply
+            .deleted()
+            .iter()
+            .filter_map(|entry| Some((entry.key()?.to_owned(), entry.version_id()?.to_owned())))
+            .collect();
+        assert_eq!(actual, expected, "{phase} acknowledgement identities");
+        deleted.extend(expected);
+        assert_mixed_prepared_delete_versions(&clients, &deleted, &phase).await?;
+    }
+
+    println!("prepared-delete phase: all-new");
+    let last = MIXED_NODE_COUNT - 1;
+    cluster.stop_node(last)?;
+    cluster.start_node_from_binary(last, &candidate).await?;
+    let clients = cluster.create_all_clients()?;
+    wait_for_drive_readmission(&clients, MIXED_BUCKET, "all-new", DRIVE_READMISSION_TIMEOUT).await?;
+    assert_mixed_prepared_delete_versions(&clients, &deleted, "all-new").await?;
+
+    println!("prepared-delete phase: rolled-back");
+    for node in 0..MIXED_NODE_COUNT {
+        cluster.stop_node(node)?;
+        cluster.start_node_from_binary(node, &baseline).await?;
+    }
+    let clients = cluster.create_all_clients()?;
+    wait_for_drive_readmission(&clients, MIXED_BUCKET, "rolled-back", DRIVE_READMISSION_TIMEOUT).await?;
+    assert_mixed_prepared_delete_versions(&clients, &deleted, "rolled-back").await
+}
+
 #[tokio::test]
 #[ignore = "requires a pinned previous RustFS release binary"]
 async fn rolling_upgrade_from_previous_release_preserves_mixed_version_contracts() -> TestResult {
