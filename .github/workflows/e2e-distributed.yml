@@ -6,10 +6,9 @@ permissions:
   contents: read
 jobs:
   resync-restart:
-    if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/fix-3440-replica-origin-baseline'
+    if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-3440-replay-hosted'
     name: Replica replay on current release runtime
-    # Match the replication lane's native Linux build and dual-server capacity.
-    runs-on: sm-standard-4
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
       NO_PROXY: 127.0.0.1,localhost
@@ -20,20 +19,20 @@ jobs:
       - name: Checkout exact diagnostic source
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
-          ref: ${{ github.sha }}
+          ref: 2a0d0e257e8c848d7ccecfdfbac1adae82b2ba0a
           fetch-depth: 3
           persist-credentials: false
       - name: Verify source SHA
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = 2a0d0e257e8c848d7ccecfdfbac1adae82b2ba0a
           test "$(git rev-parse HEAD^)" = 46fb6dca33fe7283788478396514aa47a43e4bea
           test "$(git rev-parse HEAD^^)" = 55a6d6f86c021463936fe5516b76bfdd46df74e1
       - name: Setup Rust environment
         uses: ./.github/actions/setup
         with:
           rust-version: stable
-          cache-shared-key: ci-dev-ea7eec74fe14
+          cache-shared-key: ci-e2e-distributed-hosted
           cache-save-if: 'false'
           install-build-packaging-tools: 'false'
       - name: Build exact-source test binary
