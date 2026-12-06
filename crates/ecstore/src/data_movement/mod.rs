@@ -5792,7 +5792,7 @@ mod tests {
             DataMovementStageErrorSeverity::RetryableTargetCapacityGateBusy { target_pool_index: 0 }
         );
 
-        // Real capacity exhaustion and stale-owner rejections must remain hard ERRORs.
+        // Real capacity exhaustion and stale-owner rejections must remain hard ERROR logs.
         let capacity_full = Error::DecommissionCapacityBlocked {
             message: "target pool 0 has insufficient free space".to_owned(),
         };
