@@ -63,7 +63,9 @@ use crate::disk::HEALING_MARKER_PATH;
 use crate::disk::RUSTFS_META_MULTIPART_BUCKET;
 use crate::disk::disk_store::{get_drive_walkdir_stall_timeout, get_object_disk_read_timeout};
 use crate::disk::io_admission::ResourceIoUnit;
-use crate::disk::io_admission::{DiskIoPermit, current_resource_unit, spawn_blocking_with_disk_io_permit};
+use crate::disk::io_admission::{
+    DiskIoPermit, current_resource_unit, spawn_blocking_with_disk_io_permit, spawn_blocking_with_resource_ownership,
+};
 use crate::disk::{
     BUCKET_META_PREFIX, CHECK_PART_FILE_CORRUPT, CHECK_PART_FILE_NOT_FOUND, CHECK_PART_SUCCESS, CHECK_PART_UNKNOWN,
     CHECK_PART_VOLUME_NOT_FOUND, CheckPartsResp, ConditionalFileUpdate, CurrentDeleteGeneration, DataDirDeleteStatus,
@@ -226,7 +228,7 @@ pub(crate) fn metadata_less_part_file(entry: &str) -> bool {
 
 /// Native multipart sidecars travel with their part during delete recovery.
 /// Callers must additionally require a regular file inside a bound data dir.
-fn delete_recovery_part_file(entry: &str) -> bool {
+pub(crate) fn delete_recovery_part_file(entry: &str) -> bool {
     entry == multipart_source_state::RETIREMENT_ANCHOR
         || metadata_less_part_file(entry)
         || entry.strip_suffix(".meta").is_some_and(metadata_less_part_file)
@@ -1583,9 +1585,15 @@ async fn restore_delete_rollback_after_error(
         return error;
     };
 
-    if let Err(restore_err) =
-        restore_delete_rollback_with_namespace_owner(volume, object_dir, xl_path, rollback_dir, publication_root, namespace_owner)
-            .await
+    if let Err(restore_err) = Box::pin(restore_delete_rollback_with_namespace_owner(
+        volume,
+        object_dir,
+        xl_path,
+        rollback_dir,
+        publication_root,
+        namespace_owner,
+    ))
+    .await
     {
         warn!(
             volume,
@@ -8476,7 +8484,8 @@ pub struct LocalDisk {
     publication_root: os::PublicationRoot,
     publication_history: Option<os::NativePublicationRegistration>,
     delete_reserve: Arc<delete_reserve::DeleteReserve>,
-    multipart_proof_authority: OnceLock<crate::disk::multipart_source::ProofVerificationContext>,
+    multipart_proof_authority: parking_lot::RwLock<Option<crate::disk::multipart_source::ProofVerificationContext>>,
+    missing_abort_fences: Arc<multipart_source_state::MissingAbortFenceSet>,
     pub(crate) usage_watch_binding: Arc<super::usage_watch::DiskUsageWatchBinding>,
     multipart_index: Arc<multipart_index::IndexOwner>,
     /// I/O root pinned to the mount instance that was opened while the disk
@@ -8520,8 +8529,179 @@ pub struct LocalDisk {
     file_sync_permits: Arc<Semaphore>,
     blocking_queue: Arc<os::DiskBlockingQueue>,
     snapshot_leases: Arc<ParkingLotMutex<SnapshotLeaseRegistry>>,
+    volume_mutation_fences: Arc<VolumeMutationFenceRegistry>,
     #[cfg(unix)]
     pool_meta_durable_head: ParkingLotMutex<Option<pool_meta_native::DurableHeadReceipt>>,
+}
+
+#[derive(Default)]
+struct VolumeMutationFence {
+    delete_epoch: u64,
+    active_deletes: usize,
+}
+
+#[derive(Default)]
+struct VolumeMutationFenceRegistry {
+    volumes: ParkingLotMutex<HashMap<String, std::sync::Weak<ParkingLotMutex<VolumeMutationFence>>>>,
+}
+
+impl VolumeMutationFenceRegistry {
+    fn fence_for(&self, volume: &str) -> Arc<ParkingLotMutex<VolumeMutationFence>> {
+        let key = volume.trim_matches('/');
+        let mut volumes = self.volumes.lock();
+        if let Some(existing) = volumes.get(key).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        if volumes.len() >= 64 {
+            volumes.retain(|_, weak| weak.strong_count() > 0);
+        }
+        let fence = Arc::new(ParkingLotMutex::new(VolumeMutationFence::default()));
+        volumes.insert(key.to_owned(), Arc::downgrade(&fence));
+        fence
+    }
+}
+
+static VOLUME_MUTATION_FENCE_REGISTRIES: std::sync::LazyLock<
+    ParkingLotMutex<HashMap<PathBuf, std::sync::Weak<VolumeMutationFenceRegistry>>>,
+> = std::sync::LazyLock::new(|| ParkingLotMutex::new(HashMap::new()));
+
+fn volume_mutation_fence_registry(root: &Path) -> Arc<VolumeMutationFenceRegistry> {
+    let mut registries = VOLUME_MUTATION_FENCE_REGISTRIES.lock();
+    if let Some(existing) = registries.get(root).and_then(std::sync::Weak::upgrade) {
+        return existing;
+    }
+    registries.retain(|_, weak| weak.strong_count() > 0);
+    let registry = Arc::new(VolumeMutationFenceRegistry::default());
+    registries.insert(root.to_path_buf(), Arc::downgrade(&registry));
+    registry
+}
+
+struct VolumeMutationCancelOnDrop {
+    cancelled: Arc<AtomicBool>,
+    disarmed: bool,
+}
+
+impl VolumeMutationCancelOnDrop {
+    fn new(cancelled: Arc<AtomicBool>) -> Self {
+        Self {
+            cancelled,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for VolumeMutationCancelOnDrop {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.cancelled.store(true, Ordering::Release);
+        }
+    }
+}
+
+struct VolumeDeleteFenceGuard {
+    fence: Arc<ParkingLotMutex<VolumeMutationFence>>,
+}
+
+impl VolumeDeleteFenceGuard {
+    fn enter(fence: Arc<ParkingLotMutex<VolumeMutationFence>>) -> Self {
+        {
+            let mut state = fence.lock();
+            state.delete_epoch = state.delete_epoch.wrapping_add(1);
+            state.active_deletes = state.active_deletes.saturating_add(1);
+        }
+        Self { fence }
+    }
+}
+
+impl Drop for VolumeDeleteFenceGuard {
+    fn drop(&mut self) {
+        let mut state = self.fence.lock();
+        state.active_deletes = state.active_deletes.saturating_sub(1);
+        state.delete_epoch = state.delete_epoch.wrapping_add(1);
+    }
+}
+
+fn reliable_mkdir_all_sync(path: &Path, mut base_dir: &Path) -> std::io::Result<()> {
+    let mut attempt = 0;
+    loop {
+        if let Err(e) = os_mkdir_all_sync(path, base_dir) {
+            if e.kind() == ErrorKind::NotFound && attempt == 0 {
+                attempt += 1;
+                if let Some(base_parent) = base_dir.parent()
+                    && let Some(c) = base_parent.components().next()
+                    && c != std::path::Component::RootDir
+                {
+                    base_dir = base_parent;
+                }
+                continue;
+            }
+            return Err(e);
+        }
+        break;
+    }
+    Ok(())
+}
+
+fn os_mkdir_all_sync(dir_path: &Path, base_dir: &Path) -> std::io::Result<()> {
+    if !base_dir.as_os_str().is_empty() && base_dir.starts_with(dir_path) {
+        return Ok(());
+    }
+    os::record_native_publication(dir_path);
+    if let Err(err) = crate::disk::fs::create_dir_all_std(dir_path)
+        && err.kind() != ErrorKind::AlreadyExists
+    {
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod make_volume_native_worker_test_hooks {
+    use parking_lot::Mutex;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, LazyLock};
+
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+    pub(crate) enum Stage {
+        BeforeFence,
+        AfterMkdirBeforeUnlock,
+        AfterUnlock,
+    }
+
+    type HookKey = (Stage, PathBuf, String);
+    type HookCallback = Arc<dyn Fn() + Send + Sync>;
+    type HookMap = HashMap<HookKey, HookCallback>;
+
+    static HOOKS: LazyLock<Mutex<HookMap>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    pub(crate) struct Guard {
+        key: HookKey,
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            HOOKS.lock().remove(&self.key);
+        }
+    }
+
+    pub(crate) fn install(stage: Stage, disk_root: &Path, volume: &str, callback: impl Fn() + Send + Sync + 'static) -> Guard {
+        let key = (stage, disk_root.to_path_buf(), volume.trim_matches('/').to_owned());
+        HOOKS.lock().insert(key.clone(), Arc::new(callback));
+        Guard { key }
+    }
+
+    pub(super) fn run(stage: Stage, disk_root: &Path, volume: &str) {
+        let key = (stage, disk_root.to_path_buf(), volume.trim_matches('/').to_owned());
+        let callback = HOOKS.lock().get(&key).cloned();
+        if let Some(callback) = callback {
+            callback();
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -8762,8 +8942,8 @@ impl LocalDisk {
         &self,
     ) -> crate::disk::multipart_source::ProofVerificationContext {
         self.multipart_proof_authority
-            .get()
-            .cloned()
+            .read()
+            .clone()
             .unwrap_or(crate::disk::multipart_source::ProofVerificationContext::RpcOnly)
     }
 
@@ -8781,7 +8961,7 @@ impl LocalDisk {
         &self,
         authority: &crate::disk::multipart_source::ProofVerificationContext,
     ) -> Result<()> {
-        if let Some(stored) = self.multipart_proof_authority.get() {
+        if let Some(stored) = self.multipart_proof_authority.read().as_ref() {
             return if stored.same_authority(authority) {
                 Ok(())
             } else {
@@ -8789,10 +8969,24 @@ impl LocalDisk {
             };
         }
         authority.validate_endpoint(&self.current_endpoint())?;
-        let stored = self.multipart_proof_authority.get_or_init(|| authority.clone());
-        if !stored.same_authority(authority) {
-            return Err(DiskError::ConditionalDeleteConflict);
+        let mut guard = self.multipart_proof_authority.write();
+        if let Some(stored) = guard.as_ref() {
+            return if stored.same_authority(authority) {
+                Ok(())
+            } else {
+                Err(DiskError::ConditionalDeleteConflict)
+            };
         }
+        *guard = Some(authority.clone());
+        Ok(())
+    }
+
+    pub(crate) fn replace_multipart_proof_authority(
+        &self,
+        authority: &crate::disk::multipart_source::ProofVerificationContext,
+    ) -> Result<()> {
+        authority.validate_endpoint(&self.current_endpoint())?;
+        *self.multipart_proof_authority.write() = Some(authority.clone());
         Ok(())
     }
 
@@ -8887,17 +9081,27 @@ impl LocalDisk {
         };
         #[cfg(not(windows))]
         let publication_root_path = root.as_path();
+        let map_startup_root_io_error = |err: IoError| match err.kind() {
+            ErrorKind::PermissionDenied => DiskError::FileAccessDenied,
+            ErrorKind::NotFound => DiskError::VolumeNotFound,
+            _ => DiskError::from(err),
+        };
         let publication_root = os::PublicationRoot::new(publication_root_path)
-            .map_err(DiskError::from)
             .inspect_err(|err| {
-                log_startup_disk_error("open_publication_root", publication_root_path, err);
-            })?;
+                log_startup_disk_io_error("open_publication_root", publication_root_path, err);
+            })
+            .map_err(map_startup_root_io_error)?;
         // On Windows the configured endpoint may be a junction, subst drive, or
         // mapped path. Use the final path from the pinned root handle for every
         // subsequent path-based operation so retargeting the configured alias
         // cannot split ordinary IO from handle-relative publication.
         let root = publication_root.path().to_path_buf();
-        let (format_device, format_file_id) = publication_root.physical_identity().map_err(DiskError::from)?;
+        let (format_device, format_file_id) = publication_root
+            .physical_identity()
+            .inspect_err(|err| {
+                log_startup_disk_io_error("physical_identity", &root, err);
+            })
+            .map_err(map_startup_root_io_error)?;
         let format_control_key =
             PathBuf::from(format!(".rustfs-format-control/{format_device:x}/{}", Uuid::from_bytes(format_file_id)));
 
@@ -8919,7 +9123,10 @@ impl LocalDisk {
             Ok(reserve)
         })
         .await
-        .map_err(DiskError::from)?;
+        .inspect_err(|err| {
+            log_startup_disk_io_error("delete_reserve_acquire", &root, err);
+        })
+        .map_err(map_startup_root_io_error)?;
         Self::check_startup_writable(&publication_root, &root).await?;
         multipart_source_state::invalidate_active_multipart_sources_under(&io_root);
         multipart_source_state::invalidate_active_multipart_sources_under(&root);
@@ -9093,7 +9300,8 @@ impl LocalDisk {
             root: root.clone(),
             publication_root,
             publication_history,
-            multipart_proof_authority: OnceLock::new(),
+            multipart_proof_authority: parking_lot::RwLock::new(None),
+            missing_abort_fences: Arc::new(multipart_source_state::MissingAbortFenceSet::default()),
             usage_watch_binding: Arc::new(super::usage_watch::DiskUsageWatchBinding::default()),
             io_root: io_root.clone(),
             #[cfg(target_os = "linux")]
@@ -9131,6 +9339,7 @@ impl LocalDisk {
             file_sync_permits: os::disk_file_sync_limiter(&root),
             blocking_queue,
             snapshot_leases: Arc::new(ParkingLotMutex::new(SnapshotLeaseRegistry::default())),
+            volume_mutation_fences: volume_mutation_fence_registry(&root),
             #[cfg(unix)]
             pool_meta_durable_head: ParkingLotMutex::new(None),
         };
@@ -9855,7 +10064,7 @@ impl LocalDisk {
 
     #[allow(
         dead_code,
-        reason = "method wrapper over the live free function reject_local_disk_symlink_components; no caller in this port (backlog#1823)"
+        reason = "method wrapper for reject_local_disk_symlink_components (backlog#1823)"
     )]
     fn reject_symlink_components(&self, path: &Path) -> Result<()> {
         #[cfg(target_os = "linux")]
@@ -9938,7 +10147,8 @@ impl LocalDisk {
         opts: DeleteOptions,
         namespace_owner: Option<Arc<dyn Send + Sync>>,
     ) -> Result<()> {
-        self.delete_version_inner(
+        // Keep the full delete state out of the tracing and disk dispatch futures.
+        Box::pin(self.delete_version_inner(
             volume,
             path,
             fi,
@@ -9947,7 +10157,7 @@ impl LocalDisk {
                 opts,
                 namespace_owner,
             },
-        )
+        ))
         .await
     }
 
@@ -12827,6 +13037,9 @@ impl LocalDisk {
             if fuse_with_admission {
                 self.multipart_index.prepare_record_head(path, &buf).await
             } else {
+                if let Some(ref admission) = admission {
+                    admission.validate().map_err(to_file_error)?;
+                }
                 index_pin = self.multipart_index.record_head(path, &buf).await?;
                 None
             }
@@ -12857,6 +13070,9 @@ impl LocalDisk {
             let root = self.publication_root.clone();
             let lease = os::acquire_namespace_mutation_lease_with_owner(&file_path, namespace_owner).await;
             let precomputed_stamp = os::run_blocking_namespace_operation_with_sync(lease, uses_sync_lane, move || {
+                if let Some(check) = precondition.as_deref() {
+                    check()?;
+                }
                 let _index_pin = prepared_index.map(|record| record.run_std()).transpose()?;
                 #[cfg(test)]
                 if let Some(pin) = &_index_pin {
@@ -13215,7 +13431,7 @@ impl LocalDisk {
             .map_err(DiskError::from)
     }
 
-    #[allow(dead_code, reason = "MinIO-parity surface with no caller in this port (backlog#1823)")]
+    #[allow(dead_code, reason = "local disk metrics accessor (backlog#1823)")]
     fn get_metrics(&self) -> DiskMetrics {
         DiskMetrics::default()
     }
@@ -17930,27 +18146,102 @@ impl DiskAPI for LocalDisk {
             &self.root.join(volume),
         );
 
-        // Volume creation is a mutation boundary, so it must observe the live
-        // filesystem rather than a potentially stale existence-cache entry.
-        if let Err(e) = access(&volume_dir).await {
-            if e.kind() == ErrorKind::NotFound {
-                os::make_dir_all(&volume_dir, self.io_root()).await?;
-                invalidate_bucket_cache(&volume_dir);
-                return Ok(());
-            }
-            error!(
-                event = EVENT_DISK_LOCAL_VOLUME_SETUP_FAILED,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_DISK_LOCAL,
-                volume,
-                operation = "make_volume",
-                error = %e,
-                "Disk local volume setup failed"
-            );
-            return Err(to_volume_error(e).into());
+        let fence = self.volume_mutation_fences.fence_for(volume);
+        let captured_delete_epoch = fence.lock().delete_epoch;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut cancel_guard = VolumeMutationCancelOnDrop::new(Arc::clone(&cancelled));
+
+        let io_root_worker = self.io_root().to_path_buf();
+        #[cfg(test)]
+        let hook_disk_root = self.root.clone();
+        #[cfg(test)]
+        let hook_volume = volume.to_owned();
+
+        enum MakeVolumeWorkerOutcome {
+            Created,
+            AlreadyExists,
+            Fenced,
+            AccessError(IoError),
+            PathTooLong(DiskError),
+            CreateError(IoError),
         }
 
-        Err(DiskError::VolumeExists)
+        let outcome = spawn_blocking_with_resource_ownership(move || {
+            #[cfg(test)]
+            make_volume_native_worker_test_hooks::run(
+                make_volume_native_worker_test_hooks::Stage::BeforeFence,
+                &hook_disk_root,
+                &hook_volume,
+            );
+
+            let outcome = {
+                let fence_state = fence.lock();
+                if cancelled.load(Ordering::Acquire)
+                    || fence_state.delete_epoch != captured_delete_epoch
+                    || fence_state.active_deletes > 0
+                {
+                    MakeVolumeWorkerOutcome::Fenced
+                } else {
+                    // Volume creation is a mutation boundary, so it must observe the live
+                    // filesystem rather than a potentially stale existence-cache entry.
+                    match std::fs::metadata(&volume_dir) {
+                        Ok(_) => MakeVolumeWorkerOutcome::AlreadyExists,
+                        Err(e) if e.kind() == ErrorKind::NotFound => {
+                            if let Err(err) = check_path_length(&volume_dir.to_string_lossy()) {
+                                MakeVolumeWorkerOutcome::PathTooLong(err)
+                            } else if let Err(err) = reliable_mkdir_all_sync(&volume_dir, &io_root_worker) {
+                                MakeVolumeWorkerOutcome::CreateError(err)
+                            } else {
+                                invalidate_bucket_cache(&volume_dir);
+                                #[cfg(test)]
+                                make_volume_native_worker_test_hooks::run(
+                                    make_volume_native_worker_test_hooks::Stage::AfterMkdirBeforeUnlock,
+                                    &hook_disk_root,
+                                    &hook_volume,
+                                );
+                                MakeVolumeWorkerOutcome::Created
+                            }
+                        }
+                        Err(e) => MakeVolumeWorkerOutcome::AccessError(e),
+                    }
+                }
+            };
+
+            #[cfg(test)]
+            make_volume_native_worker_test_hooks::run(
+                make_volume_native_worker_test_hooks::Stage::AfterUnlock,
+                &hook_disk_root,
+                &hook_volume,
+            );
+
+            outcome
+        })
+        .await
+        .map_err(|_| DiskError::Io(IoError::other("volume creation task failed")))?;
+        cancel_guard.disarm();
+
+        match outcome {
+            MakeVolumeWorkerOutcome::Created => Ok(()),
+            MakeVolumeWorkerOutcome::AlreadyExists => Err(DiskError::VolumeExists),
+            MakeVolumeWorkerOutcome::Fenced => Err(DiskError::Io(IoError::new(
+                ErrorKind::Interrupted,
+                "volume creation fenced after cancellation or concurrent delete",
+            ))),
+            MakeVolumeWorkerOutcome::PathTooLong(err) => Err(err),
+            MakeVolumeWorkerOutcome::CreateError(err) => Err(to_file_error(err).into()),
+            MakeVolumeWorkerOutcome::AccessError(e) => {
+                error!(
+                    event = EVENT_DISK_LOCAL_VOLUME_SETUP_FAILED,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_DISK_LOCAL,
+                    volume,
+                    operation = "make_volume",
+                    error = %e,
+                    "Disk local volume setup failed"
+                );
+                Err(to_volume_error(e).into())
+            }
+        }
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
@@ -18345,6 +18636,13 @@ impl DiskAPI for LocalDisk {
         self.recover_multipart_source_native(request).await
     }
 
+    async fn recover_multipart_source_v2(
+        &self,
+        request: crate::disk::multipart_source::MultipartSourceV2Request,
+    ) -> Result<crate::disk::multipart_source::MultipartSourceV2Response> {
+        self.recover_multipart_source_v2_native(request).await
+    }
+
     async fn write_metadata(&self, _org_volume: &str, volume: &str, path: &str, fi: FileInfo) -> Result<()> {
         multipart_staging::reject_native_control_write(&self.root, self.io_root(), volume, path)?;
         let object_path = self.get_object_path(volume, path)?;
@@ -18635,6 +18933,15 @@ impl DiskAPI for LocalDisk {
         let p = self.io_get_bucket_path(volume)?;
         let _volume_mutation_guard = os::disk_volume_mutation_lock(&self.root, volume).write_owned().await;
 
+        // Fence any in-flight native `make_volume` worker for this volume: wait for
+        // an already-executing `mkdir` to finish so removal below deletes it, and
+        // advance `delete_epoch` so any paused or cancelled native worker refuses
+        // to recreate the directory after `delete_volume` completes.
+        let volume_fence = self.volume_mutation_fences.fence_for(volume);
+        let delete_fence_guard = spawn_blocking_with_resource_ownership(move || VolumeDeleteFenceGuard::enter(volume_fence))
+            .await
+            .map_err(|_| DiskError::Io(IoError::other("volume delete fence task failed")))?;
+
         // A streaming reader's snapshot lease defers the physical cleanup of
         // data dirs whose version delete already committed. Those remnants are
         // logically deleted, so run the parked cleanups now instead of letting
@@ -18657,6 +18964,7 @@ impl DiskAPI for LocalDisk {
         let res = tokio::spawn(async move {
             let _usage_owner = usage_owner;
             let _volume_mutation_guard = _volume_mutation_guard;
+            let _delete_fence_guard = delete_fence_guard;
             let result = if force_delete {
                 fs::remove_dir_all(&physical_path).await
             } else {
@@ -19449,6 +19757,86 @@ mod test {
                 .block_on(LocalDisk::new(&endpoint, false))
                 .expect("restoring permissions must allow startup again");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_unreadable_root_maps_to_file_access_denied_for_degraded_quorum() {
+        use crate::layout::endpoints::{EndpointServerPools, Endpoints, PoolEndpoints};
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::CommandExt;
+
+        const CHILD_ROOT: &str = "RUSTFS_TEST_STARTUP_UNREADABLE_CHILD_ROOT";
+        const CHILD_HEALTHY: &str = "RUSTFS_TEST_STARTUP_UNREADABLE_CHILD_HEALTHY";
+
+        if let (Ok(root_env), Ok(healthy_env)) = (std::env::var(CHILD_ROOT), std::env::var(CHILD_HEALTHY)) {
+            let runtime = tokio::runtime::Runtime::new().expect("create child runtime");
+            runtime.block_on(async {
+                let mut bad = Endpoint::try_from(root_env.as_str()).expect("parse bad endpoint");
+                bad.set_pool_index(0);
+                bad.set_set_index(0);
+                bad.set_disk_index(0);
+                let mut healthy = Endpoint::try_from(healthy_env.as_str()).expect("parse healthy endpoint");
+                healthy.set_pool_index(0);
+                healthy.set_set_index(0);
+                healthy.set_disk_index(1);
+                let endpoints = Endpoints::from(vec![bad.clone(), healthy]);
+                let pools = EndpointServerPools(vec![PoolEndpoints {
+                    legacy: false,
+                    set_count: 1,
+                    drives_per_set: 2,
+                    endpoints: endpoints.clone(),
+                    cmd_line: "startup-unreadable".into(),
+                    platform: "test".into(),
+                }]);
+                let ctx = Arc::new(crate::runtime::instance::InstanceContext::new());
+                let options = crate::disk::DiskOption {
+                    cleanup: false,
+                    health_check: false,
+                };
+                runtime_sources::initialize_local_disk_maps(&ctx, pools, &options)
+                    .await
+                    .expect("an unreadable 0000 disk must remain offline instead of aborting startup");
+                let (disks, errors) = crate::store::init_format::init_disks(&ctx, &endpoints, &options).await;
+                assert!(disks[0].is_none());
+                assert!(disks[1].is_some());
+                assert_eq!(errors[0], Some(DiskError::FileAccessDenied));
+                assert!(errors[1].is_none());
+                crate::store::init_format::check_disk_fatal_errs(&errors)
+                    .expect("mixed 0000/healthy disks must proceed to quorum evaluation");
+            });
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("create bad disk dir");
+        let healthy_dir = tempfile::tempdir().expect("create healthy disk dir");
+        let root = dir.path().canonicalize().expect("canonicalize bad disk dir");
+        let root_test = rustix::process::geteuid().is_root();
+        if root_test {
+            std::fs::set_permissions(healthy_dir.path(), std::fs::Permissions::from_mode(0o777))
+                .expect("allow unprivileged child to initialize healthy disk");
+        }
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o000)).expect("chmod 0000 bad disk root");
+        let mut child = std::process::Command::new(std::env::current_exe().expect("find test executable"));
+        child
+            .args([
+                "--exact",
+                "disk::local::test::startup_unreadable_root_maps_to_file_access_denied_for_degraded_quorum",
+                "--nocapture",
+            ])
+            .env(CHILD_ROOT, &root)
+            .env(CHILD_HEALTHY, healthy_dir.path());
+        if root_test {
+            child.gid(65534).uid(65534);
+        }
+        let output = child.output().expect("run unreadable-root child test");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).expect("restore bad disk dir permissions");
+        assert!(
+            output.status.success(),
+            "0000 root regression failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -34431,6 +34819,153 @@ mod test {
             .await
             .expect("volume creation should recheck the live filesystem");
         assert!(fs::metadata(volume_dir).await.is_ok(), "volume directory should be recreated");
+    }
+
+    #[tokio::test]
+    async fn make_volume_fences_paused_native_worker_after_concurrent_delete() {
+        let root_dir = tempfile::tempdir().expect("temporary disk root should be created");
+        let endpoint = Endpoint::try_from(root_dir.path().to_string_lossy().as_ref()).expect("endpoint should parse");
+        let disk = Arc::new(LocalDisk::new(&endpoint, false).await.expect("local disk should initialize"));
+        let bucket = "fenced-paused-create";
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (exited_tx, exited_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let entered_slot = std::sync::Mutex::new(Some(entered_tx));
+        let release_slot = std::sync::Mutex::new(Some(release_rx));
+        let before_hook = make_volume_native_worker_test_hooks::install(
+            make_volume_native_worker_test_hooks::Stage::BeforeFence,
+            &disk.path(),
+            bucket,
+            move || {
+                if let Some(tx) = entered_slot.lock().expect("entered slot").take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_slot.lock().expect("release slot").take() {
+                    let _ = rx.recv();
+                }
+            },
+        );
+        let exited_slot = std::sync::Mutex::new(Some(exited_tx));
+        let after_hook = make_volume_native_worker_test_hooks::install(
+            make_volume_native_worker_test_hooks::Stage::AfterUnlock,
+            &disk.path(),
+            bucket,
+            move || {
+                if let Some(tx) = exited_slot.lock().expect("exited slot").take() {
+                    let _ = tx.send(());
+                }
+            },
+        );
+
+        let make_disk = Arc::clone(&disk);
+        let make_handle = tokio::spawn(async move { make_disk.make_volume(bucket).await });
+
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("native make_volume worker should enter BeforeFence hook")
+            .expect("entered channel should succeed");
+
+        // Concurrent delete_volume observes absence and completes while the native
+        // make_volume worker is still paused, advancing the volume delete epoch.
+        disk.delete_volume(bucket, false)
+            .await
+            .expect("delete_volume on absent volume must succeed without deadlocking");
+        assert!(matches!(disk.stat_volume(bucket).await, Err(DiskError::VolumeNotFound)));
+
+        // Release the paused native worker: it must observe the fenced delete epoch
+        // and refuse to create the volume directory.
+        release_tx.send(()).expect("release paused native worker");
+        tokio::time::timeout(Duration::from_secs(5), exited_rx)
+            .await
+            .expect("native make_volume worker should finish")
+            .expect("exited channel should succeed");
+
+        let make_err = make_handle
+            .await
+            .expect("make_volume task should not panic")
+            .expect_err("fenced make_volume must return an error");
+        assert!(
+            matches!(make_err, DiskError::Io(ref err) if err.kind() == ErrorKind::Interrupted),
+            "expected Interrupted fence error, got {make_err:?}"
+        );
+        assert!(
+            !disk.path().join(bucket).exists(),
+            "fenced native make_volume worker must not recreate deleted bucket"
+        );
+        assert!(matches!(disk.stat_volume(bucket).await, Err(DiskError::VolumeNotFound)));
+
+        drop(before_hook);
+        drop(after_hook);
+
+        // Subsequent create after the delete completes must still succeed normally.
+        disk.make_volume(bucket)
+            .await
+            .expect("fresh make_volume after delete should succeed");
+        assert!(disk.stat_volume(bucket).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn delete_volume_waits_for_in_progress_native_make_volume_mkdir_and_removes_volume() {
+        let root_dir = tempfile::tempdir().expect("temporary disk root should be created");
+        let endpoint = Endpoint::try_from(root_dir.path().to_string_lossy().as_ref()).expect("endpoint should parse");
+        let disk = Arc::new(LocalDisk::new(&endpoint, false).await.expect("local disk should initialize"));
+        let bucket = "mid-mkdir-delete-race";
+
+        let (mkdir_done_tx, mkdir_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        let mkdir_done_slot = std::sync::Mutex::new(Some(mkdir_done_tx));
+        let release_slot = std::sync::Mutex::new(Some(release_rx));
+        let _mid_hook = make_volume_native_worker_test_hooks::install(
+            make_volume_native_worker_test_hooks::Stage::AfterMkdirBeforeUnlock,
+            &disk.path(),
+            bucket,
+            move || {
+                if let Some(tx) = mkdir_done_slot.lock().expect("mkdir_done slot").take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_slot.lock().expect("release slot").take() {
+                    let _ = rx.recv();
+                }
+            },
+        );
+
+        let make_disk = Arc::clone(&disk);
+        let make_handle = tokio::spawn(async move { make_disk.make_volume(bucket).await });
+
+        tokio::time::timeout(Duration::from_secs(5), mkdir_done_rx)
+            .await
+            .expect("native make_volume worker should reach AfterMkdirBeforeUnlock")
+            .expect("mkdir_done channel should succeed");
+
+        let delete_disk = Arc::clone(&disk);
+        let delete_handle = tokio::spawn(async move { delete_disk.delete_volume(bucket, false).await });
+
+        // Give delete_volume a chance to hit the held volume fence; it must wait
+        // for the in-progress native mkdir critical section to release.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !delete_handle.is_finished(),
+            "delete_volume must wait for an in-progress native mkdir holding the volume fence"
+        );
+
+        release_tx.send(()).expect("release in-progress native mkdir");
+        make_handle
+            .await
+            .expect("make_volume task should not panic")
+            .expect("in-progress make_volume should finish");
+        delete_handle
+            .await
+            .expect("delete_volume task should not panic")
+            .expect("delete_volume should remove the volume created before the fence released");
+
+        assert!(
+            !disk.path().join(bucket).exists(),
+            "volume directory created mid-race must be deleted when delete_volume completes"
+        );
+        assert!(matches!(disk.stat_volume(bucket).await, Err(DiskError::VolumeNotFound)));
     }
 
     #[tokio::test]

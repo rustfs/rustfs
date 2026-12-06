@@ -42,6 +42,7 @@ MAX_BUDGET_SECONDS = 3600
 
 # Canonical registered fuzz targets (must match fuzz/Cargo.toml [[bin]] names).
 ALL_TARGETS = (
+    "admission_permit",
     "archive_extract",
     "bucket_validation",
     "fuzz_bitrot_framing",
@@ -50,6 +51,7 @@ ALL_TARGETS = (
     "fuzz_kms_envelope",
     "fuzz_s3_select_sql",
     "fuzz_s3_sigv4_and_xml",
+    "heal_admission",
     "local_metadata",
     "notify_xml",
     "path_containment",
@@ -72,6 +74,7 @@ FULL_TRIGGER_PATTERNS = (
 # Per-crate / per-surface path triggers. Every direct `../crates/*` dependency
 # of `fuzz/Cargo.toml` must remain represented here.
 TARGET_PATH_RULES: dict[str, tuple[str, ...]] = {
+    "admission_permit": ("crates/concurrency/**",),
     "archive_extract": ("crates/utils/**",),
     "bucket_validation": ("crates/ecstore/**", "crates/utils/**", "rustfs/src/vector/**"),
     "fuzz_bitrot_framing": ("crates/ecstore/**", "crates/utils/**"),
@@ -87,6 +90,7 @@ TARGET_PATH_RULES: dict[str, tuple[str, ...]] = {
         "crates/utils/**",
         "rustfs/src/auth.rs",
     ),
+    "heal_admission": ("crates/heal-contracts/**", "crates/heal/**", "crates/ecstore/src/set_disk/**"),
     "local_metadata": ("crates/filemeta/**", "crates/utils/**"),
     "notify_xml": ("crates/notify/**",),
     "path_containment": ("crates/ecstore/**", "crates/utils/**"),
@@ -217,6 +221,21 @@ def select_from_changed_files(
             "schema_version": 1,
             "applicable": False,
             "reason": "na_proven_merge_group_push",
+            "event_name": event_name,
+            "mode": mode,
+            "max_total_time": max_total_time,
+            "targets": [],
+            "run_mutants": False,
+            "base_sha": base_sha,
+            "head_sha": head_sha,
+            "changed_files_count": len(changed_files) if changed_files is not None else None,
+        }
+
+    if event_name == "pull_request" and ci_mode == "draft":
+        return {
+            "schema_version": 1,
+            "applicable": False,
+            "reason": "na_draft_pull_request",
             "event_name": event_name,
             "mode": mode,
             "max_total_time": max_total_time,
@@ -375,6 +394,17 @@ class SelectTargetsTests(unittest.TestCase):
                 self.assertEqual(result["targets"], expected_targets)
                 self.assertTrue(result["run_mutants"])
 
+    def test_heal_contracts_changes_select_background_admission(self) -> None:
+        result = select_from_changed_files(
+            event_name="pull_request",
+            mode="smoke",
+            max_total_time=60,
+            registered=list(ALL_TARGETS),
+            changed_files=["crates/heal-contracts/src/heal_channel.rs"],
+        )
+        self.assertEqual(result["targets"], ["heal_admission"])
+        self.assertFalse(result["run_mutants"])
+
     def test_docs_only_and_unrelated_paths_record_explicit_na(self) -> None:
         registered = list(ALL_TARGETS)
         docs = select_from_changed_files(
@@ -449,7 +479,7 @@ class SelectTargetsTests(unittest.TestCase):
 
     def test_manifest_matches_selector_and_direct_deps_are_covered(self) -> None:
         registered = load_manifest_targets(ROOT)
-        self.assertEqual(len(registered), 13)
+        self.assertEqual(tuple(registered), ALL_TARGETS)
         manifest = tomllib.loads((ROOT / "fuzz/Cargo.toml").read_text(encoding="utf-8"))
         all_rule_paths = {p for rules in TARGET_PATH_RULES.values() for p in rules}
         for dep in manifest.get("dependencies", {}).values():
@@ -471,6 +501,21 @@ class SelectTargetsTests(unittest.TestCase):
             selection["targets"],
             ["bucket_validation", "fuzz_iam_policy_eval", "policy_ingress"],
         )
+
+    def test_draft_pull_request_short_circuits_selected_targets(self) -> None:
+        registered = list(ALL_TARGETS)
+        selection = select_from_changed_files(
+            event_name="pull_request",
+            mode="smoke",
+            max_total_time=60,
+            registered=registered,
+            changed_files=["rustfs/src/vector/access_core.rs"],
+            ci_mode="draft",
+        )
+        self.assertFalse(selection["applicable"])
+        self.assertEqual(selection["reason"], "na_draft_pull_request")
+        self.assertEqual(selection["targets"], [])
+        self.assertFalse(selection["run_mutants"])
 
 
 def main(argv: list[str]) -> int:

@@ -22,6 +22,8 @@ use std::sync::Arc;
 
 const BUCKET: &str = "bkt";
 const KEY: &str = "large/b17";
+const INLINE_BUCKET: &str = "plugins";
+const INLINE_KEY: &str = "q6/obj-0006";
 
 // Original 1.0.7 disk metadata from rustfs/rustfs#9876, after the target
 // published the null version and before the source was removed.
@@ -42,6 +44,20 @@ fn copies() -> [ObjectInfo; 2] {
         let versions = entry.file_info_versions(BUCKET).expect("valid per-pool metadata");
         let [version] = versions.versions.as_slice() else { panic!("expected one stored version") };
         ObjectInfo::from_file_info(version, BUCKET, KEY, false)
+    })
+}
+
+// Original 1.0.7 disk metadata from rustfs/rustfs#8564. The source copy was
+// encoded 5+4 and the destination 2+1; both store their data inline.
+fn inline_entries() -> [MetaCacheEntry; 2] {
+    [
+        include_bytes!("../../../tests/fixtures/issue-8564/source.xl.meta").as_slice(),
+        include_bytes!("../../../tests/fixtures/issue-8564/target.xl.meta").as_slice(),
+    ]
+    .map(|bytes| MetaCacheEntry {
+        name: INLINE_KEY.to_owned(),
+        metadata: bytes.to_vec(),
+        ..Default::default()
     })
 }
 
@@ -147,4 +163,29 @@ fn protected_decommission_rejects_invalid_or_unprotected_target() {
     let mut different = target;
     different.etag = Some("another-body".to_owned());
     rejected(&different);
+}
+
+#[test]
+fn protected_inline_decommission_lists_one_version_in_either_pool_order() {
+    let entries = inline_entries();
+    let [source, target] = entries.clone().map(|entry| {
+        let versions = entry.file_info_versions(INLINE_BUCKET).expect("valid per-pool metadata");
+        let [version] = versions.versions.as_slice() else { panic!("expected one stored version") };
+        ObjectInfo::from_file_info(version, INLINE_BUCKET, INLINE_KEY, false)
+    });
+    assert_eq!((source.data_blocks, source.parity_blocks), (5, 4));
+    assert_eq!((target.data_blocks, target.parity_blocks), (2, 1));
+    assert!(source.inlined && target.inlined, "both copies must store their data inline");
+    assert_ne!(source.parts[0].integrity, target.parts[0].integrity);
+
+    for (mut first, other) in [
+        (entries[0].clone(), entries[1].clone()),
+        (entries[1].clone(), entries[0].clone()),
+    ] {
+        merge_object_entry_versions(&mut first, std::iter::once(other), log_listing_merge_corruption)
+            .expect("independently encoded inline copies of one protected version");
+        let versions = first.file_info_versions(INLINE_BUCKET).expect("merged version");
+        assert_eq!(versions.versions.len(), 1);
+        assert_eq!(versions.versions[0].size, 25_600);
+    }
 }

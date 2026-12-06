@@ -14,8 +14,8 @@
 
 use crate::common::{
     AdminTransport, RustFSTestEnvironment, admin_add_canned_policy_via, admin_attach_user_policy_via, admin_create_user,
-    awscurl_post_sts_form_urlencoded, init_logging, local_http_client, parse_assume_role_credentials, replication_fast_env,
-    rustfs_binary_path, signed_request, signed_request_with_client, signed_request_with_session_token,
+    awscurl_post_sts_form_urlencoded, build_test_s3_config, init_logging, local_http_client, parse_assume_role_credentials,
+    replication_fast_env, rustfs_binary_path, signed_request, signed_request_with_client, signed_request_with_session_token,
 };
 use crate::fake_s3_target::{
     FAKE_ACCESS_KEY, FAKE_SECRET_KEY, FakeS3Target, FaultAction as FakeTargetFault, Operation as FakeTargetOperation,
@@ -6973,7 +6973,7 @@ async fn test_site_replication_resync_lifecycle_survives_real_server_restart() -
             break;
         }
         if status.state == "completed" || tokio::time::Instant::now() >= partial_deadline {
-            return Err(format!("resync did not expose a partial durable checkpoint before restart: {status:?}").into());
+            return Err(format!("resync did not expose partial progress before restart: {status:?}").into());
         }
         sleep(Duration::from_millis(10)).await;
     }
@@ -7021,11 +7021,6 @@ async fn test_site_replication_resync_lifecycle_survives_real_server_restart() -
             _ => return Err(format!("recovered resync did not complete in time: {status:?}").into()),
         }
     };
-    assert_eq!(
-        completed.replicated_objects,
-        u64::try_from(RESYNC_OBJECT_COUNT).expect("test object count should fit u64")
-    );
-
     let replicated = futures::stream::iter(0..RESYNC_OBJECT_COUNT)
         .map(|idx| {
             let target_client = target_client.clone();
@@ -7045,6 +7040,11 @@ async fn test_site_replication_resync_lifecycle_survives_real_server_restart() -
     for result in replicated {
         result?;
     }
+
+    assert_eq!(
+        completed.replicated_objects,
+        u64::try_from(RESYNC_OBJECT_COUNT).expect("test object count should fit u64")
+    );
 
     Ok(())
 }
@@ -9493,28 +9493,31 @@ async fn test_bucket_resync_restart_revisits_objects_before_out_of_order_checkpo
     .await?;
     put_bucket_replication(&source_env, source_bucket, &target_arn).await?;
 
+    let mut versions = Vec::with_capacity(OBJECT_COUNT);
     for idx in 0..OBJECT_COUNT {
-        source_client
+        let key = format!("checkpoint-{idx:03}");
+        let payload = format!("checkpoint payload {idx}").into_bytes();
+        let response = source_client
             .put_object()
             .bucket(source_bucket)
-            .key(format!("checkpoint-{idx:03}"))
-            .body(ByteStream::from(format!("checkpoint payload {idx}").into_bytes()))
+            .key(&key)
+            .body(ByteStream::from(payload.clone()))
             .send()
             .await?;
+        versions.push((key, response.version_id().ok_or("source PUT omitted version ID")?.to_owned(), payload));
     }
     wait_for_source_replication_status(&source_client, source_bucket, "checkpoint-127", "COMPLETED", false).await?;
     let initial_replication_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
-        let replicated = target
-            .requests()
-            .into_iter()
-            .filter(|request| request.operation == FakeTargetOperation::PutObject)
+        let replicated = versions
+            .iter()
+            .filter(|(key, _, _)| target.has_object(target_bucket, key))
             .count();
         if replicated >= OBJECT_COUNT {
             break;
         }
         if tokio::time::Instant::now() >= initial_replication_deadline {
-            return Err(format!("initial replication only sent {replicated}/{OBJECT_COUNT} objects").into());
+            return Err(format!("initial replication only stored {replicated}/{OBJECT_COUNT} objects").into());
         }
         sleep(Duration::from_millis(100)).await;
     }
@@ -9551,14 +9554,30 @@ async fn test_bucket_resync_restart_revisits_objects_before_out_of_order_checkpo
         status.reset_id == reset_id && status.status == "Completed"
     })
     .await?;
+    assert!(
+        target.has_object(target_bucket, "checkpoint-000"),
+        "restart skipped unfinished object checkpoint-000 before the last reported key {}",
+        partial.object
+    );
+
+    let target_client = Client::from_conf(build_test_s3_config(
+        target.endpoint(),
+        FAKE_ACCESS_KEY,
+        FAKE_SECRET_KEY,
+        None,
+        "resync-checkpoint-test",
+    ));
+    for (key, version_id, expected) in versions {
+        assert_eq!(target.stored_versions(target_bucket, &key), [(version_id.clone(), false)], "{key}");
+        assert_eq!(
+            get_version_body(&target_client, target_bucket, &key, &version_id).await?,
+            expected,
+            "{key}"
+        );
+    }
     assert_eq!(
         completed.replicated_count,
         i64::try_from(OBJECT_COUNT).expect("test object count should fit i64")
-    );
-    assert!(
-        target.has_object(target_bucket, "checkpoint-000"),
-        "restart skipped failed object checkpoint-000 before persisted checkpoint {}",
-        partial.object
     );
 
     target.shutdown().await;

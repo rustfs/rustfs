@@ -1052,13 +1052,27 @@ pub(crate) fn validate_existing_object_lock_for_write(
 }
 
 pub(super) async fn resolve_put_object_expiration(bucket: &str, obj_info: &ObjectInfo) -> Option<String> {
-    let Ok((lifecycle_config, _)) = metadata_sys::get_lifecycle_config(bucket).await else {
-        debug!(bucket, state = "config_missing", "PUT object expiration config missing");
-        return None;
+    let standard = match metadata_sys::get_lifecycle_config(bucket).await {
+        Ok((config, _)) => Some(config),
+        Err(StorageError::ConfigNotFound) => None,
+        Err(_) => return None,
     };
-
-    let obj_opts = lifecycle::object_opts_from_object_info(obj_info);
-    let event = predict_lifecycle_expiration(&lifecycle_config, &obj_opts).await;
+    let hourly = metadata_sys::get_hourly_lifecycle_config(bucket).await.ok();
+    if standard.is_none() && hourly.as_ref().is_none_or(|config| config.rules.is_empty()) {
+        return None;
+    }
+    let mut obj_opts = lifecycle::object_opts_from_object_info(obj_info);
+    if hourly.as_ref().is_some_and(|config| !config.rules.is_empty()) {
+        obj_opts.hourly_logical_size = obj_info.get_actual_size().ok();
+    }
+    let event = match standard {
+        Some(config) => predict_lifecycle_expiration(&config, &obj_opts).await,
+        None => lifecycle::Event::default(),
+    };
+    let event = match hourly {
+        Some(config) => config.predict_expiration(&obj_opts, event),
+        None => event,
+    };
     debug!(
         bucket,
         action = ?event.action,

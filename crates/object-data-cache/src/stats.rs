@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[derive(Debug, Default)]
 pub struct ObjectDataCacheStats {
     entries: AtomicU64,
+    peak_entries: AtomicU64,
     lookups: AtomicU64,
     hits: AtomicU64,
     fills: AtomicU64,
@@ -32,6 +33,8 @@ pub struct ObjectDataCacheStats {
 pub struct ObjectDataCacheStatsSnapshot {
     /// Number of cached entries.
     pub entries: u64,
+    /// Peak number of cached entries observed.
+    pub peak_entries: u64,
     /// Total lookup attempts.
     pub lookups: u64,
     /// Total cache hits.
@@ -52,6 +55,7 @@ impl ObjectDataCacheStats {
     /// Updates the current entry count snapshot.
     pub fn set_entries(&self, entries: u64) {
         self.entries.store(entries, Ordering::Relaxed);
+        self.peak_entries.fetch_max(entries, Ordering::Relaxed);
     }
 
     /// Records a cache lookup attempt.
@@ -90,8 +94,11 @@ impl ObjectDataCacheStats {
 
     /// Returns the current immutable stats snapshot.
     pub fn snapshot(&self) -> ObjectDataCacheStatsSnapshot {
+        let entries = self.entries.load(Ordering::Relaxed);
+        let peak_entries = self.peak_entries.load(Ordering::Relaxed).max(entries);
         ObjectDataCacheStatsSnapshot {
-            entries: self.entries.load(Ordering::Relaxed),
+            entries,
+            peak_entries,
             lookups: self.lookups.load(Ordering::Relaxed),
             hits: self.hits.load(Ordering::Relaxed),
             fills: self.fills.load(Ordering::Relaxed),

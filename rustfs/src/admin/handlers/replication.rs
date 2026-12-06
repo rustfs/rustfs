@@ -1505,6 +1505,8 @@ struct MrfResponse {
     durable_size: i64,
     #[serde(rename = "PerTargetDurableEntriesAvailable")]
     per_target_durable_entries_available: bool,
+    #[serde(rename = "Head405Retries")]
+    head405_retries: u64,
 }
 
 fn build_mrf_response(
@@ -1592,6 +1594,7 @@ fn build_mrf_response(
         durable_count,
         durable_size,
         per_target_durable_entries_available: durable.available && !missing_target_arns,
+        head405_retries: bucket_stats.replication_stats.head405_retries,
     }
 }
 
@@ -2171,6 +2174,30 @@ mod tests {
         assert_eq!(valid_empty_json["TotalFailedCount"], 0);
         assert_eq!(valid_empty_json["DurableCount"], 0);
         assert_eq!(valid_empty_json["PerTargetDurableEntriesAvailable"], true);
+        assert_eq!(valid_empty_json["Head405Retries"], 0);
+    }
+
+    #[test]
+    fn mrf_response_serializes_head405_retries_separately_from_total_failed() {
+        let mut stats = BucketStats::default();
+        stats.replication_stats.provider_available = true;
+        stats.replication_stats.cluster_complete = true;
+        stats.replication_stats.observed_node_count = 1;
+        stats.replication_stats.expected_node_count = 1;
+        let target = stats.replication_stats.stats.entry("arn-a".to_string()).or_default();
+        target.failed.count = 9;
+        target.failed.size = 900;
+
+        let zero_405 = build_mrf_response("bucket-a".to_string(), &stats, &DurableMrfBacklog::default());
+        let zero_json = serde_json::to_value(zero_405).expect("MRF response should serialize");
+        assert_eq!(zero_json["TotalFailedCount"], 9);
+        assert_eq!(zero_json["Head405Retries"], 0);
+
+        stats.replication_stats.head405_retries = 4;
+        let nonzero_405 = build_mrf_response("bucket-a".to_string(), &stats, &DurableMrfBacklog::default());
+        let nonzero_json = serde_json::to_value(nonzero_405).expect("MRF response should serialize");
+        assert_eq!(nonzero_json["TotalFailedCount"], 9);
+        assert_eq!(nonzero_json["Head405Retries"], 4);
     }
 
     fn sample_durable_backlog() -> DurableMrfBacklog {

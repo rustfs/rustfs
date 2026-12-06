@@ -907,6 +907,10 @@ pub(crate) mod bucket {
             crate::storage::storage_api::ecstore_bucket::metadata_sys::get_global_bucket_metadata_sys()
         }
 
+        pub(crate) use crate::storage::storage_api::ecstore_bucket::metadata_sys::{
+            HourlyLifecycleConfiguration, get_hourly_lifecycle_config,
+        };
+
         pub(crate) async fn get_lifecycle_config(
             bucket: &str,
         ) -> Result<(PersistedLifecycleConfiguration, OffsetDateTime), crate::storage::storage_api::StorageError> {
@@ -1772,7 +1776,9 @@ pub(crate) mod object_meta_usecase {
         decode_tags as decode_stored_tags, encode_tags as encode_stored_tags,
     };
     pub(crate) use crate::storage::storage_api::ecstore_bucket::versioning::VersioningApi;
+    pub(crate) use crate::storage::storage_api::ecstore_disk::with_background_resource_unit;
     pub(crate) use crate::storage::storage_api::parse_object_version_id;
+    pub(crate) use crate::storage::storage_api::rpc_consumer::http_service::with_rpc_background_request;
 }
 
 pub(crate) mod multipart_usecase {

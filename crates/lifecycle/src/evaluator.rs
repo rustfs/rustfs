@@ -37,6 +37,7 @@ const EVENT_LIFECYCLE_VERSION_SCAN_SKIPPED: &str = "lifecycle_version_scan_skipp
 pub struct Evaluator {
     policy: Arc<PersistedLifecycleConfiguration>,
     lock_retention: Option<Arc<ObjectLockConfiguration>>,
+    hourly: Option<Arc<crate::HourlyLifecycleConfiguration>>,
 }
 
 impl Evaluator {
@@ -45,7 +46,14 @@ impl Evaluator {
         Self {
             policy,
             lock_retention: None,
+            hourly: None,
         }
+    }
+
+    /// Add the bucket-specific RustFS rules to the same guarded evaluation.
+    pub fn with_hourly(mut self, hourly: Option<Arc<crate::HourlyLifecycleConfiguration>>) -> Self {
+        self.hourly = hourly;
+        self
     }
 
     /// WithLockRetention - sets the lock retention configuration for the evaluator
@@ -84,6 +92,9 @@ impl Evaluator {
         'top_loop: {
             for (i, obj) in objs.iter().enumerate() {
                 let mut event = self.policy.eval_inner(obj, now, newer_noncurrent_versions).await;
+                if let Some(hourly) = &self.hourly {
+                    event = hourly.evaluate(obj, event, now, &self.policy);
+                }
                 if !expiration_action_has_valid_target(event.action, obj.version_id, obj.is_latest, obj.delete_marker) {
                     event = Event::default();
                 }
@@ -143,7 +154,7 @@ impl Evaluator {
             }
         }
         for event in &mut events {
-            if event.requires_expiry_policy() {
+            if event.requires_expiry_policy() && event.expiry_policy.is_none() {
                 event.expiry_policy = Some(Arc::clone(&self.policy).into());
             }
         }
@@ -682,6 +693,35 @@ mod tests {
             version_id: Some(Uuid::new_v4()),
             is_latest: false,
             num_versions: 1,
+            ..Default::default()
+        };
+
+        let events = evaluator
+            .eval(&[noncurrent])
+            .await
+            .expect("lifecycle evaluation should succeed");
+
+        assert_eq!(events[0].action, IlmAction::DeleteVersionAction);
+    }
+
+    #[tokio::test]
+    async fn evaluator_allows_noncurrent_expiration_after_retention_is_cleared() {
+        let evaluator =
+            Evaluator::new(noncurrent_expiration_lifecycle()).with_lock_retention(Some(lock_enabled_without_default_retention()));
+        let successor_time = OffsetDateTime::now_utc() - time::Duration::days(2);
+        // PutObjectRetention persists a cleared retention as empty values.
+        let user_defined = HashMap::from([
+            (metadata_keys::OBJECT_LOCK_MODE.to_string(), String::new()),
+            (metadata_keys::OBJECT_LOCK_RETAIN_UNTIL_DATE.to_string(), String::new()),
+        ]);
+        let noncurrent = ObjectOpts {
+            name: "logs/object".to_string(),
+            mod_time: Some(successor_time - time::Duration::days(1)),
+            successor_mod_time: Some(successor_time),
+            version_id: Some(Uuid::new_v4()),
+            is_latest: false,
+            num_versions: 1,
+            user_defined,
             ..Default::default()
         };
 

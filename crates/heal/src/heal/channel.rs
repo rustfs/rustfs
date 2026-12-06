@@ -20,9 +20,9 @@ use crate::heal::{
 };
 use crate::{Error, Result};
 use rustfs_heal_contracts::heal_channel::{
-    HealAdmissionReceipt, HealAdmissionResult, HealChannelCommand, HealChannelPriority, HealChannelReceiver, HealChannelRequest,
-    HealChannelResponse, HealOpts, HealReceiptCommand, HealReceiptReceiver, HealRequestSource, HealScanMode,
-    publish_heal_response,
+    BestEffortHealCommand, BestEffortHealReceiver, HealAdmissionReceipt, HealAdmissionResult, HealChannelCommand,
+    HealChannelPriority, HealChannelReceiver, HealChannelRequest, HealChannelResponse, HealOpts, HealReceiptCommand,
+    HealReceiptReceiver, HealRequestSource, HealScanMode, publish_heal_response,
 };
 use rustfs_madmin::heal_commands::HealResultItem;
 use serde::Serialize;
@@ -238,7 +238,7 @@ impl HealChannelProcessor {
         receiver: HealChannelReceiver,
         receipt_receiver: HealReceiptReceiver,
     ) -> Result<()> {
-        self.start_with_shutdown(receiver, receipt_receiver, CancellationToken::new())
+        self.start_with_shutdown(receiver, receipt_receiver, None, CancellationToken::new())
             .await
     }
 
@@ -246,6 +246,7 @@ impl HealChannelProcessor {
         &mut self,
         mut receiver: HealChannelReceiver,
         mut receipt_receiver: HealReceiptReceiver,
+        mut best_effort_receiver: Option<BestEffortHealReceiver>,
         stop: CancellationToken,
     ) -> Result<()> {
         info!(
@@ -262,6 +263,7 @@ impl HealChannelProcessor {
             if stop.is_cancelled() {
                 receiver.close();
                 receipt_receiver.close();
+                drop(best_effort_receiver.take());
                 while let Some(command) = receiver.recv().await {
                     Self::reject_stopped_command(command);
                 }
@@ -331,6 +333,18 @@ impl HealChannelProcessor {
                         );
                     }
                 }
+                command = async {
+                    match best_effort_receiver.as_mut() {
+                        Some(receiver) => receiver.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match command {
+                        Some(command) if !stop.is_cancelled() => self.process_best_effort(command).await,
+                        Some(_) => {}
+                        None => best_effort_receiver = None,
+                    }
+                }
                 response = self.response_receiver.recv() => {
                     if let Some(response) = response {
                         // Handle response if needed
@@ -398,6 +412,16 @@ impl HealChannelProcessor {
                 client_token,
                 response_tx,
             } => self.process_cancel_request(heal_path, client_token, response_tx).await,
+        }
+    }
+
+    async fn process_best_effort(&self, BestEffortHealCommand { request, response_tx }: BestEffortHealCommand) {
+        let admission = match self.convert_to_heal_request(request) {
+            Ok(request) => self.heal_manager.submit_heal_request_with_receipt(request).await,
+            Err(error) => Err(error),
+        };
+        if let Some(response_tx) = response_tx {
+            let _ = response_tx.send(admission.map(|receipt| receipt.result).map_err(std::io::Error::other));
         }
     }
 
@@ -774,29 +798,21 @@ impl HealChannelProcessor {
             }
         } else if request.bucket.is_empty() {
             HealType::Cluster
-        } else if let Some(prefix) = &request.object_prefix {
-            if !prefix.is_empty() {
-                if recursive {
-                    HealType::Prefix {
-                        bucket: request.bucket.clone(),
-                        prefix: prefix.clone(),
-                    }
-                } else {
-                    HealType::Object {
-                        bucket: request.bucket.clone(),
-                        object: prefix.clone(),
-                        version_id: request.object_version_id.clone(),
-                    }
+        } else if let Some(prefix) = request.object_prefix.filter(|prefix| !prefix.is_empty()) {
+            if recursive {
+                HealType::Prefix {
+                    bucket: request.bucket,
+                    prefix,
                 }
             } else {
-                HealType::Bucket {
-                    bucket: request.bucket.clone(),
+                HealType::Object {
+                    bucket: request.bucket,
+                    object: prefix,
+                    version_id: request.object_version_id,
                 }
             }
         } else {
-            HealType::Bucket {
-                bucket: request.bucket.clone(),
-            }
+            HealType::Bucket { bucket: request.bucket }
         };
 
         let priority = match request.priority {
@@ -837,8 +853,7 @@ impl HealChannelProcessor {
             set_index: request.set_index.or_else(|| inferred_set_scope.map(|(_, set)| set)),
         };
 
-        let mut heal_request = HealRequest::new(heal_type, options, priority);
-        heal_request.id = request.id;
+        let mut heal_request = HealRequest::with_id(request.id, heal_type, options, priority);
         heal_request.source = request.source;
         if request.source == HealRequestSource::Mrf {
             heal_request.expected_mrf_bucket_incarnation_id = request.expected_bucket_incarnation_id;
@@ -2534,6 +2549,53 @@ mod tests {
         assert_eq!(response.request_id, "missing-token");
         assert!(response.error.unwrap_or_default().contains("Heal task not found"));
     }
+    #[tokio::test]
+    async fn best_effort_processor_admits_cleanup_and_replies_to_fallback() {
+        let manager = create_test_heal_manager();
+        let mut processor = HealChannelProcessor::new(manager);
+        let (_legacy_tx, legacy_rx) = mpsc::unbounded_channel();
+        let (_canonical_tx, canonical_rx) = mpsc::unbounded_channel();
+        let (background_tx, background_rx) = mpsc::channel(2);
+        let stop = CancellationToken::new();
+        let worker_stop = stop.clone();
+        let worker = tokio::spawn(async move {
+            processor
+                .start_with_shutdown(legacy_rx, canonical_rx, Some(background_rx), worker_stop)
+                .await
+        });
+        let request = HealChannelRequest {
+            id: "cleanup-admission".to_owned(),
+            bucket: "bucket".to_owned(),
+            object_prefix: Some("object".to_owned()),
+            source: HealRequestSource::Internal,
+            ..Default::default()
+        };
+        background_tx
+            .try_send(BestEffortHealCommand {
+                request: request.clone(),
+                response_tx: None,
+            })
+            .expect("enqueue cleanup");
+        let (response_tx, response_rx) = oneshot::channel();
+        background_tx
+            .try_send(BestEffortHealCommand {
+                request: HealChannelRequest {
+                    id: "fallback-admission".to_owned(),
+                    ..request
+                },
+                response_tx: Some(response_tx),
+            })
+            .expect("enqueue fallback");
+        let admission = tokio::time::timeout(Duration::from_secs(2), response_rx)
+            .await
+            .expect("processor responds")
+            .expect("admission receipt remains open")
+            .expect("manager accepts work");
+        assert_eq!(admission, HealAdmissionResult::Merged, "cleanup reached the manager before the duplicate");
+        stop.cancel();
+        worker.await.expect("processor task exits").expect("processor shuts down");
+    }
+
     async fn stop_after_selected_start(canonical: bool) {
         let manager = create_test_heal_manager();
         let mut processor = HealChannelProcessor::new(manager.clone());
@@ -2544,7 +2606,7 @@ mod tests {
         let (receipt_tx, receipt_rx) = mpsc::unbounded_channel();
         let stop = CancellationToken::new();
         let worker_stop = stop.clone();
-        let worker = tokio::spawn(async move { processor.start_with_shutdown(command_rx, receipt_rx, worker_stop).await });
+        let worker = tokio::spawn(async move { processor.start_with_shutdown(command_rx, receipt_rx, None, worker_stop).await });
         let request = HealChannelRequest {
             id: "active-shutdown-command".to_string(),
             bucket: "bucket".to_string(),

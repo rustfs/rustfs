@@ -459,7 +459,7 @@ where
     let object = tier_mutation_intent_record_object_name_with_prefix(prefix, intent.mutation_id)
         .map_err(tier_mutation_intent_store_error)?;
     let data = intent.encode().map_err(tier_mutation_intent_store_error)?;
-    com::save_config_with_opts(
+    com::save_config_with_opts_quiet(
         api,
         &object,
         data,
@@ -556,7 +556,7 @@ where
     let object = tier_mutation_intent_record_object_name_with_prefix(prefix, intent.mutation_id)
         .map_err(tier_mutation_intent_store_error)?;
     let data = intent.encode().map_err(tier_mutation_intent_store_error)?;
-    com::save_config_with_opts(
+    com::save_config_with_opts_quiet(
         api,
         &object,
         data,

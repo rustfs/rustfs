@@ -33,6 +33,11 @@ pub(crate) mod remote_transport_fixture {
     pub(crate) use rustfs_storage_api::{NS_SCANNER_PROTOCOL_VERSION, NsScannerCapabilityResponse};
 }
 
+pub(crate) use rustfs_ecstore::api::rpc::with_rpc_background_request as ecstore_with_rpc_background_request;
+#[cfg(test)]
+pub(crate) use rustfs_ecstore::api::rpc::{
+    gen_signature_headers as ecstore_gen_signature_headers, rpc_background_admission as ecstore_rpc_background_admission,
+};
 pub(crate) use rustfs_ecstore::spawn_blocking_with_resource_ownership as ecstore_spawn_blocking_with_resource_ownership;
 pub(crate) use rustfs_ecstore::with_background_disk_io as ecstore_with_background_disk_io;
 pub(crate) use rustfs_ecstore::with_background_resource_set as ecstore_with_background_resource_set;
@@ -72,6 +77,9 @@ pub(crate) use rustfs_ecstore::api::bucket::lifecycle::lifecycle::object_opts_fr
 pub(crate) use rustfs_ecstore::api::bucket::metadata::is_vector_pagination_session;
 #[cfg(test)]
 pub(crate) use rustfs_ecstore::api::bucket::metadata_sys::init_bucket_metadata_sys as ecstore_init_bucket_metadata_sys;
+pub(crate) use rustfs_ecstore::api::bucket::metadata_sys::read_hourly_lifecycle_config;
+#[cfg(test)]
+pub(crate) use rustfs_ecstore::api::bucket::metadata_sys::replace_hourly_lifecycle_config;
 pub(crate) use rustfs_ecstore::api::bucket::metadata_sys::{
     BucketMetadataMutationGuard as EcstoreBucketMetadataMutationGuard, BucketMetadataSys as EcstoreBucketMetadataSys,
     ScannerBucketIncarnationReadGuard as EcstoreScannerBucketIncarnationReadGuard,
@@ -168,7 +176,8 @@ pub(crate) use rustfs_ecstore::api::runtime::InstanceContext as EcstoreInstanceC
 pub(crate) use rustfs_ecstore::api::runtime::set_object_store_resolver as ecstore_set_object_store_resolver;
 pub(crate) use rustfs_ecstore::api::runtime::{
     expiry_state_handle as ecstore_expiry_state_handle, global_tier_config_mgr as ecstore_get_global_tier_config_mgr,
-    object_store_handle as ecstore_resolve_object_store_handle, setup_is_erasure as ecstore_is_erasure,
+    object_store_handle as ecstore_resolve_object_store_handle,
+    register_scanner_recovery_wake_hook as ecstore_register_scanner_recovery_wake_hook, setup_is_erasure as ecstore_is_erasure,
 };
 pub(crate) use rustfs_ecstore::api::set_disk::SetDisks as EcstoreSetDisks;
 #[cfg(test)]
@@ -494,6 +503,12 @@ pub(crate) trait ScannerStorage:
     + storage_contracts::NamespaceLocking<Error = EcstoreErrorType, NamespaceLock = NamespaceLockWrapper>
 {
     fn scanner_topology_digest(&self) -> [u8; 32];
+    fn scanner_topology_retired(&self) -> bool {
+        false
+    }
+    fn scanner_topology_generation_watcher(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        None
+    }
     async fn scanner_bucket_metadata_sys(&self) -> EcstoreResultType<EcstoreBucketMetadataSys>;
     fn scanner_local_node_name(&self) -> Option<String> {
         None
@@ -552,6 +567,14 @@ impl ScannerStorage for EcstoreStore {
 
     fn scanner_topology_digest(&self) -> [u8; 32] {
         crate::scanner::scanner_topology_digest(self)
+    }
+
+    fn scanner_topology_retired(&self) -> bool {
+        EcstoreStore::is_retired(self)
+    }
+
+    fn scanner_topology_generation_watcher(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        Some(EcstoreStore::subscribe_topology_generation(self))
     }
 
     fn scanner_local_node_name(&self) -> Option<String> {

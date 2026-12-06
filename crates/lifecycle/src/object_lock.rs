@@ -58,12 +58,12 @@ pub fn is_object_locked(
         return false;
     }
     if !user_defined.is_empty() {
-        let legal_hold = user_defined.get(metadata_keys::OBJECT_LOCK_LEGAL_HOLD);
+        let legal_hold = persisted_lock_value(user_defined, metadata_keys::OBJECT_LOCK_LEGAL_HOLD);
         if legal_hold.is_some_and(|value| value.eq_ignore_ascii_case("ON")) {
             return true;
         }
-        let mode = user_defined.get(metadata_keys::OBJECT_LOCK_MODE);
-        let retain_until = user_defined.get(metadata_keys::OBJECT_LOCK_RETAIN_UNTIL_DATE);
+        let mode = persisted_lock_value(user_defined, metadata_keys::OBJECT_LOCK_MODE);
+        let retain_until = persisted_lock_value(user_defined, metadata_keys::OBJECT_LOCK_RETAIN_UNTIL_DATE);
         if let (Some(mode_val), Some(retain_val)) = (mode, retain_until)
             && is_retention_mode(mode_val)
             && let Ok(parsed_until) = OffsetDateTime::parse(retain_val, &format_description::well_known::Iso8601::DEFAULT)
@@ -72,10 +72,8 @@ pub fn is_object_locked(
                 return true;
             }
             return legal_hold.is_some_and(|value| !value.eq_ignore_ascii_case("OFF"));
-        } else if legal_hold.is_some() || mode.is_some() || retain_until.is_some() {
-            let legal_hold_ok = legal_hold.is_none_or(|value| value.eq_ignore_ascii_case("OFF"));
-            let retention_ok = mode.is_none() && retain_until.is_none();
-            return !(legal_hold_ok && retention_ok);
+        } else if legal_hold.is_some_and(|value| !value.eq_ignore_ascii_case("OFF")) || mode.is_some() || retain_until.is_some() {
+            return true;
         }
     }
 
@@ -97,6 +95,10 @@ pub fn is_object_locked(
     };
 
     retain_until.unix_timestamp() > OffsetDateTime::now_utc().unix_timestamp()
+}
+
+fn persisted_lock_value<'a>(user_defined: &'a HashMap<String, String>, key: &str) -> Option<&'a String> {
+    user_defined.get(key).filter(|value| !value.is_empty())
 }
 
 fn default_retention_until(
@@ -249,5 +251,78 @@ mod tests {
         let config = default_retention_config(30);
 
         assert!(!is_object_locked(&HashMap::new(), true, Some(&config), None));
+    }
+
+    /// The metadata PutObjectRetention persists when it clears a retention.
+    fn cleared_retention_metadata() -> HashMap<String, String> {
+        HashMap::from([
+            (metadata_keys::OBJECT_LOCK_MODE.to_string(), String::new()),
+            (metadata_keys::OBJECT_LOCK_RETAIN_UNTIL_DATE.to_string(), String::new()),
+        ])
+    }
+
+    fn with_legal_hold(mut user_defined: HashMap<String, String>, status: &str) -> HashMap<String, String> {
+        user_defined.insert(metadata_keys::OBJECT_LOCK_LEGAL_HOLD.to_string(), status.to_owned());
+        user_defined
+    }
+
+    #[test]
+    fn cleared_retention_does_not_lock() {
+        assert!(!is_object_locked(
+            &cleared_retention_metadata(),
+            false,
+            None,
+            Some(OffsetDateTime::now_utc())
+        ));
+    }
+
+    #[test]
+    fn cleared_retention_falls_back_to_default_retention() {
+        let user_defined = cleared_retention_metadata();
+
+        let expired = OffsetDateTime::now_utc() - Duration::days(2);
+        assert!(!is_object_locked(&user_defined, false, Some(&default_retention_config(1)), Some(expired)));
+
+        let active = OffsetDateTime::now_utc() - Duration::days(1);
+        assert!(is_object_locked(&user_defined, false, Some(&default_retention_config(30)), Some(active)));
+    }
+
+    #[test]
+    fn released_legal_hold_does_not_mask_default_retention() {
+        let active = OffsetDateTime::now_utc() - Duration::days(1);
+        let config = default_retention_config(30);
+
+        assert!(is_object_locked(
+            &with_legal_hold(HashMap::new(), "OFF"),
+            false,
+            Some(&config),
+            Some(active)
+        ));
+        assert!(is_object_locked(
+            &with_legal_hold(cleared_retention_metadata(), "OFF"),
+            false,
+            Some(&config),
+            Some(active)
+        ));
+
+        let expired = OffsetDateTime::now_utc() - Duration::days(2);
+        assert!(!is_object_locked(
+            &with_legal_hold(cleared_retention_metadata(), "OFF"),
+            false,
+            Some(&default_retention_config(1)),
+            Some(expired)
+        ));
+    }
+
+    #[test]
+    fn legal_hold_on_and_malformed_legal_hold_lock() {
+        assert!(is_object_locked(&with_legal_hold(HashMap::new(), "ON"), false, None, None));
+        assert!(is_object_locked(&with_legal_hold(cleared_retention_metadata(), "ON"), false, None, None));
+        assert!(is_object_locked(&with_legal_hold(HashMap::new(), "MAYBE"), false, None, None));
+    }
+
+    #[test]
+    fn empty_legal_hold_reads_as_absent() {
+        assert!(!is_object_locked(&with_legal_hold(HashMap::new(), ""), false, None, None));
     }
 }

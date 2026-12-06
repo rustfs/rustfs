@@ -278,6 +278,7 @@ pub const RESTORE_COPYBACK_CAPABILITY_PROBE_PREFIX: &[u8] = b"rustfs-restore-cop
 pub const CROSS_POOL_FENCE_CAPABILITY_PROBE_PREFIX: &[u8] = b"rustfs-cross-pool-fence-capability-v1\0";
 pub const MRF_LIFECYCLE_READER_CAPABILITY_PROBE_PREFIX: &[u8] = b"rustfs-mrf-lifecycle-reader-capability-v1\0";
 pub const ILM_RECOVERY_EXPORT_CAPABILITY_PROBE_PREFIX: &[u8] = b"rustfs-ilm-recovery-export-capability-v1\0";
+pub const HOURLY_LIFECYCLE_CAPABILITY_PROBE_PREFIX: &[u8] = b"rustfs-hourly-lifecycle-capability-v1\0";
 pub const TRANSITION_TRANSACTION_COMPACTION_CAPABILITY_PROBE_PREFIX: &[u8] =
     b"rustfs-transition-transaction-compaction-capability-v1\0";
 pub const TIER_MUTATION_RPC_MAX_PREPARE_PAYLOAD_SIZE: usize = 64 * 1024;
@@ -346,6 +347,18 @@ pub fn ilm_recovery_export_capability_probe(nonce: &[u8; 16]) -> Vec<u8> {
 pub fn is_ilm_recovery_export_capability_probe(command: &[u8]) -> bool {
     command.len() == ILM_RECOVERY_EXPORT_CAPABILITY_PROBE_PREFIX.len() + 16
         && command.starts_with(ILM_RECOVERY_EXPORT_CAPABILITY_PROBE_PREFIX)
+}
+
+pub fn hourly_lifecycle_capability_probe(nonce: &[u8; 16]) -> Vec<u8> {
+    let mut probe = Vec::with_capacity(HOURLY_LIFECYCLE_CAPABILITY_PROBE_PREFIX.len() + nonce.len());
+    probe.extend_from_slice(HOURLY_LIFECYCLE_CAPABILITY_PROBE_PREFIX);
+    probe.extend_from_slice(nonce);
+    probe
+}
+
+pub fn is_hourly_lifecycle_capability_probe(command: &[u8]) -> bool {
+    command.len() == HOURLY_LIFECYCLE_CAPABILITY_PROBE_PREFIX.len() + 16
+        && command.starts_with(HOURLY_LIFECYCLE_CAPABILITY_PROBE_PREFIX)
 }
 
 pub fn transition_transaction_compaction_capability_probe(nonce: &[u8; 16]) -> Vec<u8> {
@@ -3227,6 +3240,19 @@ mod heal_control_tests {
     }
 
     #[test]
+    fn hourly_lifecycle_capability_probe_requires_exact_prefix_and_nonce() {
+        let probe = super::hourly_lifecycle_capability_probe(&[7; 16]);
+        assert!(super::is_hourly_lifecycle_capability_probe(&probe));
+        for length in 0..probe.len() {
+            assert!(!super::is_hourly_lifecycle_capability_probe(&probe[..length]));
+        }
+        assert!(!super::is_hourly_lifecycle_capability_probe(&heal_control_capability_probe(&[7; 16])));
+        let mut extra = probe;
+        extra.push(0);
+        assert!(!super::is_hourly_lifecycle_capability_probe(&extra));
+    }
+
+    #[test]
     fn transition_transaction_compaction_probe_requires_exact_prefix_and_nonce() {
         let probe = transition_transaction_compaction_capability_probe(&[7; 16]);
         assert!(is_transition_transaction_compaction_capability_probe(&probe));
@@ -4422,7 +4448,11 @@ pub async fn evict_failed_connection_with_log_level(addr: &str, log_level: Conne
     evict_failed_connection_with_reason(addr, ChannelRebuildReason::RpcFailure, log_level).await;
 }
 
-/// Evict every cached channel for one peer and retain a bounded reason for the next dial attempt.
+/// Evict cached channels for one peer and retain a bounded reason for the next dial attempt.
+///
+/// [`ChannelRebuildReason::LockTimeout`] only evicts the control path and does not advance
+/// the shared peer-offline counter so isolated [`ChannelClass::Bulk`] channels and data RPCs
+/// remain unaffected when lock RPCs are slow.
 pub async fn evict_failed_connection_with_reason(
     addr: &str,
     reason: ChannelRebuildReason,
@@ -4458,12 +4488,18 @@ pub async fn evict_failed_connection_with_reason(
 
     // An RPC-triggered eviction is a peer-failure signal; feed it into the online/offline state so
     // the peer flips offline after enough consecutive failures (grpc-optimization P3).
-    runtime_sources::record_peer_unreachable(addr, internode_offline_failure_threshold());
+    // Skip `LockTimeout`: a slow lock control path must not increment the shared peer offline
+    // counter and mark a healthy peer offline for data RPCs.
+    if reason != ChannelRebuildReason::LockTimeout {
+        runtime_sources::record_peer_unreachable(addr, internode_offline_failure_threshold());
+    }
 
     // A peer failure typically affects every channel to that peer, so also drop any isolated
     // bulk channels rather than leaving a half-dead connection cached. Round-robin selection
     // means the caller cannot know which bulk index it hit, so evict the whole pool.
-    if channel_isolation_enabled() {
+    // A lock RPC deadline (`LockTimeout`) is scoped to the control lock path: a slow lock
+    // peer must not tear down established, healthy bulk data channels and force them to re-dial.
+    if channel_isolation_enabled() && reason != ChannelRebuildReason::LockTimeout {
         for idx in 0..bulk_channel_pool_size() {
             let cache_key = bulk_cache_key(addr, idx);
             evict_cached_channel_for_reason(&cache_key, cache_log_level, Some(reason)).await;
@@ -5515,6 +5551,96 @@ mod tests {
         assert!(!rustfs_common::has_cached_connection(addr).await);
         assert_eq!(pending_channel_rebuild(addr), Some(ChannelRebuildReason::TransportFailure));
         clear_channel_rebuild(addr, ChannelRebuildReason::TransportFailure);
+    }
+
+    #[tokio::test]
+    async fn evict_failed_connection_lock_timeout_preserves_isolated_bulk_channels() {
+        let _test_guard = TLS02_TEST_LOCK.lock().await;
+        temp_env::async_with_vars(
+            [
+                (rustfs_config::ENV_INTERNODE_CHANNEL_ISOLATION, Some("true")),
+                (rustfs_config::ENV_INTERNODE_BULK_CHANNELS, Some("2")),
+            ],
+            async {
+                let addr = "http://evict-lock-timeout-preserves-bulk-test:9000";
+                let bulk0 = bulk_cache_key(addr, 0);
+                let bulk1 = bulk_cache_key(addr, 1);
+
+                for key in [addr, bulk0.as_str(), bulk1.as_str()] {
+                    cache_connection(key.to_owned(), Endpoint::from_static("http://127.0.0.1:1").connect_lazy()).await;
+                    assert!(rustfs_common::has_cached_connection(key).await);
+                }
+
+                evict_failed_connection_with_reason(addr, ChannelRebuildReason::LockTimeout, ConnectionEvictionLogLevel::Debug)
+                    .await;
+
+                assert!(
+                    !rustfs_common::has_cached_connection(addr).await,
+                    "LockTimeout must evict the cached control channel"
+                );
+                assert_eq!(pending_channel_rebuild(addr), Some(ChannelRebuildReason::LockTimeout));
+                assert!(
+                    rustfs_common::has_cached_connection(&bulk0).await,
+                    "LockTimeout must preserve isolated bulk channel 0"
+                );
+                assert!(
+                    rustfs_common::has_cached_connection(&bulk1).await,
+                    "LockTimeout must preserve isolated bulk channel 1"
+                );
+                assert_eq!(pending_channel_rebuild(&bulk0), None);
+                assert_eq!(pending_channel_rebuild(&bulk1), None);
+                clear_channel_rebuild(addr, ChannelRebuildReason::LockTimeout);
+
+                for reason in [ChannelRebuildReason::LockTransport, ChannelRebuildReason::TransportFailure] {
+                    for key in [addr, bulk0.as_str(), bulk1.as_str()] {
+                        cache_connection(key.to_owned(), Endpoint::from_static("http://127.0.0.1:1").connect_lazy()).await;
+                    }
+                    evict_failed_connection_with_reason(addr, reason, ConnectionEvictionLogLevel::Debug).await;
+
+                    for key in [addr, bulk0.as_str(), bulk1.as_str()] {
+                        assert!(
+                            !rustfs_common::has_cached_connection(key).await,
+                            "{reason:?} must evict both control and isolated bulk channels ({key})"
+                        );
+                        assert_eq!(pending_channel_rebuild(key), Some(reason));
+                        clear_channel_rebuild(key, reason);
+                    }
+                }
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn evict_failed_connection_lock_timeout_does_not_mark_peer_offline() {
+        let _test_guard = TLS02_TEST_LOCK.lock().await;
+        temp_env::async_with_vars([(rustfs_config::ENV_INTERNODE_OFFLINE_FAILURE_THRESHOLD, Some("2"))], async {
+            let addr = "http://evict-lock-timeout-keeps-peer-online-test:9000";
+            rustfs_io_metrics::internode_metrics::record_peer_reachable(addr);
+
+            for _ in 0..4 {
+                cache_connection(addr.to_owned(), Endpoint::from_static("http://127.0.0.1:1").connect_lazy()).await;
+                evict_failed_connection_with_reason(addr, ChannelRebuildReason::LockTimeout, ConnectionEvictionLogLevel::Debug)
+                    .await;
+            }
+            assert!(
+                !rustfs_io_metrics::internode_metrics::cluster_peer_is_offline(addr),
+                "repeated LockTimeout evictions must not mark the peer offline for data RPCs"
+            );
+            clear_channel_rebuild(addr, ChannelRebuildReason::LockTimeout);
+
+            for _ in 0..2 {
+                evict_failed_connection_with_reason(addr, ChannelRebuildReason::LockTransport, ConnectionEvictionLogLevel::Debug)
+                    .await;
+            }
+            assert!(
+                rustfs_io_metrics::internode_metrics::cluster_peer_is_offline(addr),
+                "transport evictions must continue to advance the peer offline counter"
+            );
+            clear_channel_rebuild(addr, ChannelRebuildReason::LockTransport);
+            rustfs_io_metrics::internode_metrics::record_peer_reachable(addr);
+        })
+        .await;
     }
 
     #[tokio::test]

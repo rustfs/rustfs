@@ -82,7 +82,7 @@ mod ecstore_metrics {
 mod ecstore_notification {
     pub(crate) use crate::storage::storage_api::ecstore_notification::{
         ClusterTierDailyStats, CrossPoolFenceFleetProofToken, NotificationPeerErr, NotificationSys,
-        acquire_cross_pool_fence_fleet_proof,
+        acquire_or_probe_cross_pool_fence_fleet_proof,
     };
 }
 
@@ -138,8 +138,9 @@ pub(crate) type TierCreds = ecstore_tier::tier_admin::TierCreds;
 pub(crate) type TierType = ecstore_tier::tier_config::TierType;
 pub(crate) type TierConfigUpdateError = crate::storage::storage_api::TierConfigUpdateError;
 
-pub(crate) fn acquire_cross_pool_fence_fleet_proof() -> Option<ecstore_notification::CrossPoolFenceFleetProofToken> {
-    ecstore_notification::acquire_cross_pool_fence_fleet_proof()
+pub(crate) async fn acquire_or_probe_cross_pool_fence_fleet_proof() -> Option<ecstore_notification::CrossPoolFenceFleetProofToken>
+{
+    ecstore_notification::acquire_or_probe_cross_pool_fence_fleet_proof().await
 }
 
 pub(crate) mod runtime_sources {
@@ -337,6 +338,9 @@ pub(crate) mod remote_s3_client {
 pub(crate) mod metadata_sys {
     #[cfg(test)]
     pub(crate) use super::ecstore_bucket::metadata_sys::ConfigWriteLockProbe;
+    pub(crate) use super::ecstore_bucket::metadata_sys::{
+        HourlyLifecycleConfiguration, HourlyLifecycleUpdate, MAX_HOURLY_LIFECYCLE_CONFIG_BYTES, replace_hourly_lifecycle_config,
+    };
     use std::sync::Arc;
 
     use rustfs_gateway_types::persistence::{
@@ -568,7 +572,7 @@ pub(crate) mod replication {
         OperatorRuleContract, REMOTE_TARGET_CAPABILITY_CONTRACT_VERSION, REMOTE_TARGET_READ_ONLY_HISTORICAL_FIELDS,
         REMOTE_TARGET_UNSUPPORTED_FIELDS, REMOTE_TARGET_WRITABLE_FIELDS, REPLICATION_CAPABILITY_CONTRACT_VERSION,
         REPLICATION_READ_ONLY_HISTORICAL_FIELDS, REPLICATION_WRITABLE_FIELDS, assign_site_replication_rule_priorities,
-        legacy_role_target_arn, merge_incoming_replication_config, replication_target_arn_deployment_id,
+        effective_role_target_arn, merge_incoming_replication_config, replication_target_arn_deployment_id,
         site_replication_rule_deployment_id,
     };
     pub(crate) type BucketReplicationResyncStatus = super::ecstore_bucket::replication::BucketReplicationResyncStatus;
