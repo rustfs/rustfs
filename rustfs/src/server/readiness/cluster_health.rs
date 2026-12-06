@@ -18,12 +18,13 @@ use super::{
     dependency_readiness_report_from_write_status, disk_is_online_for_readiness, exclusive_lock_quorum, is_dist_erasure,
     pool_metadata_write_readiness, pool_quorum_thresholds, runtime_sources,
 };
-use futures::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
+use futures::{FutureExt, Stream, StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use rustfs_madmin::{BackendInfo, Disk, StorageInfo};
 use std::collections::{HashMap, HashSet};
 
 type DiskSlot = (i32, i32, i32);
 type StorageProbes = FuturesUnordered<BoxFuture<'static, StorageObservation>>;
+#[cfg(test)]
 type LockProbes = FuturesUnordered<BoxFuture<'static, (String, bool)>>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -305,17 +306,20 @@ async fn collect_lock_quorum(endpoints: &EndpointServerPools) -> bool {
     if !is_dist_erasure().await {
         return true;
     }
-    let Some(clients) = runtime_sources::current_lock_clients_handle() else {
+    let Some(clients) = runtime_sources::current_lock_clients_snapshot() else {
         return false;
     };
-    let probes: LockProbes = clients
-        .into_iter()
-        .map(|(host, client)| async move { (host, client.is_online().await) }.boxed())
-        .collect();
+    let probes = clients
+        .iter()
+        .map(|(host, client)| async move { (host.as_str(), client.is_online().await) })
+        .collect::<FuturesUnordered<_>>();
     collect_lock_quorum_with(endpoints, probes).await
 }
 
-async fn collect_lock_quorum_with(endpoints: &EndpointServerPools, mut probes: LockProbes) -> bool {
+async fn collect_lock_quorum_with<Host: AsRef<str>>(
+    endpoints: &EndpointServerPools,
+    mut probes: impl Stream<Item = (Host, bool)> + Unpin,
+) -> bool {
     let mut host_sets: HashMap<String, Vec<usize>> = HashMap::new();
     let mut votes_needed = Vec::new();
     for pool in endpoints.as_ref() {
@@ -355,7 +359,7 @@ async fn collect_lock_quorum_with(endpoints: &EndpointServerPools, mut probes: L
         if !online {
             continue;
         }
-        let Some(sets) = host_sets.remove(&host) else {
+        let Some(sets) = host_sets.remove(host.as_ref()) else {
             continue;
         };
         for set_index in sets {
