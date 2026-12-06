@@ -423,29 +423,25 @@ impl SetDisks {
             return (winner, count);
         }
 
-        let mut time_occurrence_map = HashMap::new();
-
-        // Ignore the uuid sentinel and count the rest.
-        for time in times.iter().flatten() {
-            *time_occurrence_map.entry(time.unix_timestamp_nanos()).or_insert(0) += 1;
-        }
-
-        let mut maxima = 0; // Counter for remembering max occurrence of elements.
-        let mut latest = 0;
-
-        // Find the common cardinality from previously collected
-        // occurrences of elements.
-        for (&nano, &count) in &time_occurrence_map {
-            if count < maxima {
-                continue;
+        let (latest, maxima) = if times.len() <= MAX_ERASURE_SET_DRIVE_COUNT {
+            let mut votes: SmallVec<[(i128, usize); MAX_ERASURE_SET_DRIVE_COUNT]> = SmallVec::new();
+            for time in times.iter().flatten() {
+                let nanos = time.unix_timestamp_nanos();
+                if let Some((_, count)) = votes.iter_mut().find(|(value, _)| *value == nanos) {
+                    *count += 1;
+                } else {
+                    votes.push((nanos, 1));
+                }
             }
-
-            // We are at or above maxima
-            if count > maxima || nano > latest {
-                maxima = count;
-                latest = nano;
+            votes.into_iter().max_by_key(|&(nanos, count)| (count, nanos))
+        } else {
+            let mut votes = HashMap::new();
+            for time in times.iter().flatten() {
+                *votes.entry(time.unix_timestamp_nanos()).or_insert(0) += 1;
             }
+            votes.into_iter().max_by_key(|&(nanos, count)| (count, nanos))
         }
+        .unwrap_or_default();
 
         if latest == 0 {
             return (None, maxima);
@@ -1953,6 +1949,18 @@ mod tests {
             .expect("only the matching copies should vote");
         assert_eq!(winner.mod_time, good.mod_time);
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn mixed_modtimes_prefer_newest_tied_vote_with_inline_or_heap_slots() {
+        let older = OffsetDateTime::UNIX_EPOCH - time::Duration::seconds(2);
+        let newer = older + time::Duration::seconds(1);
+        for disk_count in [MAX_ERASURE_SET_DRIVE_COUNT, MAX_ERASURE_SET_DRIVE_COUNT + 2] {
+            let mut times = vec![Some(older), Some(newer), Some(older), Some(newer)];
+            times.resize(disk_count, None);
+            assert_eq!(SetDisks::common_time_and_occurrence(&times), (Some(newer), 2));
+            assert_eq!(SetDisks::common_time(&times, 3), None);
+        }
     }
 
     #[test]
