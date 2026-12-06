@@ -1107,7 +1107,7 @@ mod tests {
     #[tokio::test]
     async fn checked_scanner_reload_reports_unreachable_peer() {
         let temp_dir = TempDir::new().expect("scanner reload temp dir");
-        let store = build_isolated_multi_pool_store(temp_dir.path()).await;
+        let store = build_isolated_two_pool_store(temp_dir.path()).await;
         let mut notification_system = NotificationSys::new(EndpointServerPools::default()).await;
         notification_system.peer_clients.push(None);
         let context = AppContext::new(
@@ -1239,7 +1239,7 @@ mod tests {
         config
     }
 
-    async fn build_isolated_multi_pool_store(temp_dir: &Path) -> Arc<ECStore> {
+    async fn build_isolated_two_pool_store(temp_dir: &Path) -> Arc<ECStore> {
         build_isolated_multi_pool_store_with_widths(temp_dir, &[4, 4]).await
     }
 
@@ -1280,12 +1280,12 @@ mod tests {
             instance_ctx,
         )
         .await
-        .expect("build isolated uniform multi-pool store")
+        .expect("build isolated two-pool store")
     }
 
     async fn runtime_config_reload_fixture() -> RuntimeConfigReloadFixture {
         let temp_dir = TempDir::new().expect("runtime config reload temp dir");
-        let store = build_isolated_multi_pool_store(temp_dir.path()).await;
+        let store = build_isolated_two_pool_store(temp_dir.path()).await;
         assert_eq!(StorageAdminApi::set_drive_counts(store.as_ref()), vec![4, 4]);
 
         let rejected_server = storage_class_server_config("EC:3");
@@ -1335,7 +1335,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_real_store_config_rmw_preserves_notify_and_oidc_updates() {
         let temp_dir = TempDir::new().expect("server config RMW temp dir");
-        let store = build_isolated_multi_pool_store(temp_dir.path()).await;
+        let store = build_isolated_two_pool_store(temp_dir.path()).await;
         save_admin_server_config(store.clone(), &ServerConfig::new())
             .await
             .expect("persist baseline server config");
@@ -1467,7 +1467,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial(storage_class_env)]
-    async fn peer_dynamic_reload_rejects_later_pool_without_publishing() {
+    async fn peer_dynamic_reload_rejects_invalid_parity_without_publishing() {
         temp_env::async_with_vars(
             [
                 (storageclass::STANDARD_ENV, None::<&str>),
@@ -1483,7 +1483,7 @@ mod tests {
 
                 assert!(
                     err.message()
-                        .is_some_and(|message| message.contains("storage class validation failed")),
+                        .is_some_and(|message| message.contains("storage class validation failed for pool 0 (4 drives)")),
                     "unexpected dynamic reload error: {err:?}"
                 );
                 fixture.assert_snapshots_unchanged();
@@ -2153,7 +2153,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial(storage_class_env)]
-    async fn peer_full_reload_rejects_later_pool_without_publishing() {
+    async fn peer_full_reload_rejects_invalid_parity_without_publishing() {
         temp_env::async_with_vars(
             [
                 (storageclass::STANDARD_ENV, None::<&str>),
@@ -2165,7 +2165,7 @@ mod tests {
                 let fixture = runtime_config_reload_fixture().await;
                 let err = reload_runtime_config_snapshot_for_context(Some(&fixture.context))
                     .await
-                    .expect_err("later pool parity must reject peer full reload");
+                    .expect_err("invalid parity must reject peer full reload");
 
                 assert_eq!(err.message(), Some("failed to prepare server config"));
                 fixture.assert_snapshots_unchanged();

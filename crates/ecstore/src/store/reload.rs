@@ -2279,6 +2279,7 @@ mod tests {
 
     #[test]
     fn analyze_topology_transition_accepts_valid_expansion() {
+        crate::runtime::sources::ensure_test_rpc_secret();
         let current = EndpointServerPools::from(vec![make_pool(0, "node-a", 4)]);
         let target = EndpointServerPools::from(vec![make_pool(0, "node-a", 4), make_pool(1, "node-b", 4)]);
         let meta = pool_meta_from(&current, &[]);
@@ -2293,6 +2294,7 @@ mod tests {
 
     #[test]
     fn analyze_topology_transition_accepts_completed_decommission_removal() {
+        crate::runtime::sources::ensure_test_rpc_secret();
         let current = EndpointServerPools::from(vec![make_pool(0, "node-a", 4), make_pool(1, "node-b", 4)]);
         let target = EndpointServerPools::from(vec![make_pool(0, "node-b", 4)]);
         let meta = pool_meta_from(&current, &[0]);
@@ -2392,6 +2394,7 @@ mod tests {
 
     #[test]
     fn analyze_topology_transition_accepts_local_to_distributed_promotion() {
+        crate::runtime::sources::ensure_test_rpc_secret();
         let mut local_pool = make_pool(0, "local-a", 4);
         for ep in local_pool.endpoints.as_mut() {
             ep.is_local = true;
@@ -2455,6 +2458,7 @@ mod tests {
 
     #[test]
     fn analyze_topology_transition_accepts_uniform_1x1_and_multiset_same_width() {
+        crate::runtime::sources::ensure_test_rpc_secret();
         let current_1x1 = EndpointServerPools::from(vec![make_pool(0, "node-a", 1)]);
         let target_1x1 = EndpointServerPools::from(vec![make_pool(0, "node-a", 1), make_pool(1, "node-b", 1)]);
         let meta_1x1 = pool_meta_from(&current_1x1, &[]);
