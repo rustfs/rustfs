@@ -6509,6 +6509,7 @@ dependencies = [
  "rustfs-security-governance",
  "rustfs-signer",
  "rustfs-sse",
+ "rustfs-storage-api",
  "rustfs-utils",
  "serde",
  "serde_json",
