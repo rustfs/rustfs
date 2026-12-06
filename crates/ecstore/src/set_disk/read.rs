@@ -1007,7 +1007,7 @@ impl SetDisks {
         purpose: MetadataReadPurpose,
         dangling_read: DanglingRead,
     ) -> Result<GetObjectFileInfo> {
-        let vid = opts.version_id.clone().unwrap_or_default();
+        let vid = opts.version_id.as_deref().unwrap_or_default();
         let metadata_metrics_path = if crate::bucket::utils::is_meta_bucketname(bucket) {
             GET_OBJECT_PATH_INTERNAL_META
         } else {
@@ -1127,7 +1127,7 @@ impl SetDisks {
                     "",
                     bucket,
                     object,
-                    vid.as_str(),
+                    vid,
                     read_data,
                     opts.incl_free_versions,
                     allow_early_stop,
@@ -1140,7 +1140,7 @@ impl SetDisks {
                     "",
                     bucket,
                     object,
-                    vid.as_str(),
+                    vid,
                     read_data,
                     false,
                     opts.incl_free_versions,
@@ -1182,7 +1182,7 @@ impl SetDisks {
         // reduction fails; only a read-quorum failure is reclassified.
         let dangling_not_found = |err: &DiskError| {
             if dangling_read == DanglingRead::ReportNotFound && *err == DiskError::ErasureReadQuorum {
-                dangling_read_not_found(bucket, &vid, &parts_metadata, &errs, metadata_fanout_complete)
+                dangling_read_not_found(bucket, vid, &parts_metadata, &errs, metadata_fanout_complete)
             } else {
                 None
             }
@@ -1208,7 +1208,7 @@ impl SetDisks {
                     );
                     return Ok(snapshot);
                 }
-                let e = to_object_err(raw_err.into(), vec![bucket, object, &vid]);
+                let e = to_object_err(raw_err.into(), vec![bucket, object, vid]);
                 rustfs_io_metrics::record_get_object_metadata_quorum_result(metadata_metrics_path, metadata_quorum_outcome(&e));
                 // error!("Self::object_quorum_from_meta: {:?}, bucket: {}, object: {}", &e, bucket, object);
                 record_get_stage_duration_if_enabled(
@@ -1231,7 +1231,7 @@ impl SetDisks {
                     GET_STAGE_METADATA_RESOLVE,
                     metadata_resolve_stage_start,
                 );
-                return Err(to_object_err(not_found.into(), vec![bucket, object, &vid]));
+                return Err(to_object_err(not_found.into(), vec![bucket, object, vid]));
             }
             rustfs_io_metrics::record_get_object_metadata_quorum_result(metadata_metrics_path, "not_reached");
             error!("reduce_read_quorum_errs: {:?}, bucket: {}, object: {}", &err, bucket, object);
@@ -1240,12 +1240,11 @@ impl SetDisks {
                 GET_STAGE_METADATA_RESOLVE,
                 metadata_resolve_stage_start,
             );
-            return Err(to_object_err(err.into(), vec![bucket, object, &vid]));
+            return Err(to_object_err(err.into(), vec![bucket, object, vid]));
         }
 
         let (op_online_disks, mut fi) =
-            match Self::select_fileinfo_for_read(bucket, &disks, &parts_metadata, &errs, vid.as_str(), read_quorum, write_quorum)
-            {
+            match Self::select_fileinfo_for_read(bucket, &disks, &parts_metadata, &errs, vid, read_quorum, write_quorum) {
                 Ok(selection) => selection,
                 Err(err) => {
                     if err == DiskError::ErasureReadQuorum
