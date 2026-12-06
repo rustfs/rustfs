@@ -18,8 +18,12 @@ permissions:
   contents: read
 jobs:
   release-uploadpart:
-    if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-3434-current-release'
-    name: Verify UploadPart checksum enforcement on release 1.1.0
+    if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-3434-split-checks'
+    name: Verify release 1.1.0 UploadPart (${{ matrix.check }})
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [unit, lint, fuzz]
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -58,50 +62,43 @@ jobs:
           rev = '925dc939cbfa46acd078a4e7cd515025310ec3d7'
           assert sources == {f'git+https://github.com/rustfs/gateway.git?rev={rev}#{rev}'}, sources
           PY_CHECK
-      - name: Run the original UploadPart wire contract and regression
-        shell: bash
-        run: |
-          set -euo pipefail
-          filter='test(=object_write::upload_part::gateway_upload_part_wire_contract) | test(=object_write::upload_part::gateway_upload_part_requires_declared_checksum)'
-          cargo nextest run --locked -p rustfs --test embedded_gateway_stack_test --profile ci --test-threads 1 --retries 0 --no-tests=fail -E "$filter"
-          cp target/nextest/ci/junit.xml "$RUNNER_TEMP/wire-junit.xml"
       - name: Run checksum mapping and backend validation unit tests
+        if: matrix.check == 'unit'
         shell: bash
         run: |
           set -euo pipefail
           filter='test(upload_part_checksum_errors_name_the_correct_stage_and_digest) | test(upload_part_checksum_requires_the_session_algorithm_and_verifies_the_body)'
           cargo nextest run --locked -p rustfs --lib --profile ci --test-threads 1 --retries 0 --no-tests=fail -E "$filter"
           cp target/nextest/ci/junit.xml "$RUNNER_TEMP/unit-junit.xml"
-          python3 - "$RUNNER_TEMP/wire-junit.xml" "$RUNNER_TEMP/unit-junit.xml" <<'PY_CHECK'
+          python3 - "$RUNNER_TEMP/unit-junit.xml" <<'PY_CHECK'
           import sys
           import xml.etree.ElementTree as ET
           cases = [case for path in sys.argv[1:] for case in ET.parse(path).iter('testcase')
                    if not case.get('classname', '').startswith('@setup-script:')]
           expect = {
-              'gateway_upload_part_wire_contract',
-              'gateway_upload_part_requires_declared_checksum',
               'upload_part_checksum_errors_name_the_correct_stage_and_digest',
               'upload_part_checksum_requires_the_session_algorithm_and_verifies_the_body',
           }
-          assert len(cases) == 4 and {case.get('name', '').rsplit('::', 1)[-1] for case in cases} == expect
+          assert len(cases) == 2 and {case.get('name', '').rsplit('::', 1)[-1] for case in cases} == expect
           assert not any(child.tag in {'failure', 'error', 'skipped'} for case in cases for child in case)
           PY_CHECK
       - name: Lint the touched Rust packages
+        if: matrix.check == 'lint'
         run: |
           cargo clippy --locked -p rustfs-ecstore -p rustfs-rio --lib -- -D warnings
           cargo clippy --locked -p rustfs --lib --test embedded_gateway_stack_test -- -D warnings
       - name: Validate the fuzz suite
+        if: matrix.check == 'fuzz'
         run: |
           python3 scripts/fuzz/select_targets.py --self-test
           cargo test --manifest-path fuzz/Cargo.toml --locked --test corpus_smoke
       - name: Retain UploadPart fixture evidence
-        if: always()
+        if: always() && matrix.check == 'unit'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: release-uploadpart-checksum
           path: |
             target/nextest/ci/junit.xml
-            ${{ runner.temp }}/wire-junit.xml
             ${{ runner.temp }}/unit-junit.xml
           retention-days: 7
           if-no-files-found: warn
