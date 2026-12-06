@@ -2022,6 +2022,11 @@ impl crate::storage_api_contracts::admin::StorageAdminApi for ECStore {
     fn set_drive_counts(&self) -> Vec<usize> {
         self.handle_set_drive_counts()
     }
+
+    fn locked_erasure_policy(&self) -> Option<(usize, usize, usize)> {
+        self.locked_erasure_policy()
+            .map(|policy| (policy.stripe_width, policy.standard_parity, policy.rrs_parity))
+    }
 }
 
 #[cfg(test)]

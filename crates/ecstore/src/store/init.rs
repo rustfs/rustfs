@@ -640,6 +640,121 @@ impl ECStore {
         active != 0 && active != std::ptr::from_ref(self) as usize
     }
 
+    /// Returns the startup-locked cluster erasure policy (`W`, `STANDARD` EC,
+    /// `RRS` EC) once established on this instance.
+    pub fn locked_erasure_policy(&self) -> Option<storageclass::ClusterErasurePolicyLock> {
+        self.ctx.locked_erasure_policy()
+    }
+
+    /// Verify the cluster's active stripe width (`W`) and resolved `STANDARD` /
+    /// `RRS` EC parities against the durable on-disk policy lock at
+    /// `.rustfs.sys/config/erasure-ec-lock.json`, creating the lock once on
+    /// first boot and failing closed on any subsequent drift.
+    pub async fn enforce_and_persist_erasure_policy_lock(
+        self: &Arc<Self>,
+        resolved: &storageclass::Config,
+    ) -> Result<storageclass::ClusterErasurePolicyLock> {
+        let Some(first_pool) = self.pools.first() else {
+            return Err(Error::other("storage topology requires at least one pool"));
+        };
+        let stripe_width = first_pool.set_drive_count;
+        for (pool_idx, pool) in self.pools.iter().enumerate().skip(1) {
+            if pool.set_drive_count != stripe_width {
+                return Err(Error::InvalidArgument(
+                    "pool".to_owned(),
+                    "topology".to_owned(),
+                    format!(
+                        "erasure stripe width mismatch across storage pools: pool {pool_idx} has {} drive(s) per erasure set, expected {stripe_width} matching pool 0",
+                        pool.set_drive_count
+                    ),
+                ));
+            }
+        }
+        let candidate = storageclass::ClusterErasurePolicyLock::from_config(stripe_width, resolved)
+            .ok_or_else(|| Error::other("storage class config is not initialized"))?;
+
+        let parse_and_validate = |bytes: &[u8]| -> Result<storageclass::ClusterErasurePolicyLock> {
+            let existing: storageclass::ClusterErasurePolicyLock = serde_json::from_slice(bytes).map_err(|err| {
+                Error::InvalidArgument(
+                    "storage_class".to_owned(),
+                    "erasure_policy".to_owned(),
+                    format!(
+                        "corrupt cluster erasure policy lock `{}`: {err}",
+                        storageclass::CLUSTER_ERASURE_POLICY_LOCK_FILE
+                    ),
+                )
+            })?;
+            existing.validate_against(candidate.stripe_width, candidate.standard_parity, candidate.rrs_parity)?;
+            Ok(existing)
+        };
+
+        // Fast read path avoids write-lock contention on normal restarts while
+        // preserving zero-byte payloads so a corrupt empty lock fails closed
+        // instead of being treated as absent and overwritten.
+        match crate::config::com::read_config_preserve_empty(self.clone(), storageclass::CLUSTER_ERASURE_POLICY_LOCK_FILE).await {
+            Ok(bytes) => {
+                let existing = parse_and_validate(&bytes)?;
+                self.ctx.set_locked_erasure_policy(existing);
+                return Ok(existing);
+            }
+            Err(Error::ConfigNotFound) => {}
+            Err(err) => return Err(err),
+        }
+
+        // First boot (lock absent): acquire distributed write lock on Pool 0,
+        // re-check in case a peer just created it, otherwise persist once.
+        let store_for_write = self.clone();
+        let locked = crate::config::com::with_config_object_write_lock(
+            self.clone(),
+            storageclass::CLUSTER_ERASURE_POLICY_LOCK_FILE.to_owned(),
+            move |write_guard| async move {
+                match crate::config::com::read_config_no_lock_preserve_empty_with_metadata(
+                    store_for_write.clone(),
+                    storageclass::CLUSTER_ERASURE_POLICY_LOCK_FILE,
+                )
+                .await
+                {
+                    Ok((bytes, _)) => {
+                        let existing: storageclass::ClusterErasurePolicyLock = serde_json::from_slice(&bytes).map_err(|err| {
+                            Error::InvalidArgument(
+                                "storage_class".to_owned(),
+                                "erasure_policy".to_owned(),
+                                format!(
+                                    "corrupt cluster erasure policy lock `{}`: {err}",
+                                    storageclass::CLUSTER_ERASURE_POLICY_LOCK_FILE
+                                ),
+                            )
+                        })?;
+                        existing.validate_against(candidate.stripe_width, candidate.standard_parity, candidate.rrs_parity)?;
+                        Ok(existing)
+                    }
+                    Err(Error::ConfigNotFound) => {
+                        let payload = serde_json::to_vec(&candidate).map_err(|err| {
+                            Error::InvalidArgument(
+                                "storage_class".to_owned(),
+                                "erasure_policy".to_owned(),
+                                format!("failed to serialize cluster erasure policy lock: {err}"),
+                            )
+                        })?;
+                        crate::config::com::save_config_no_lock(
+                            store_for_write,
+                            storageclass::CLUSTER_ERASURE_POLICY_LOCK_FILE,
+                            payload,
+                            &write_guard,
+                        )
+                        .await?;
+                        Ok(candidate)
+                    }
+                    Err(err) => Err(err),
+                }
+            },
+        )
+        .await??;
+
+        self.ctx.set_locked_erasure_policy(locked);
+        Ok(locked)
+    }
+
     pub(crate) fn ensure_not_retired(&self) -> Result<()> {
         if self.is_retired() {
             return Err(Error::other(
@@ -688,6 +803,15 @@ impl ECStore {
         // payload writes use the runtime storage-class snapshot published later
         // from config before the store is marked ready.
         let default_pool_parities = resolve_startup_pool_defaults(&endpoint_pools)?;
+        {
+            let startup_storage_class = Self::validate_storage_class_with_kvs(&endpoint_pools, None)?;
+            if let Some(first_pool) = endpoint_pools.as_ref().first()
+                && let Some(policy) =
+                    storageclass::ClusterErasurePolicyLock::from_config(first_pool.drives_per_set, &startup_storage_class)
+            {
+                instance_ctx.set_locked_erasure_policy(policy);
+            }
+        }
 
         preflight_startup_rpc_secret(&endpoint_pools)?;
         instance_ctx.bind_multipart_proof_topology(&endpoint_pools)?;
@@ -922,6 +1046,10 @@ impl ECStore {
         let mut standby_iters = 0_u64;
         loop {
             if let Err(err) = ec.init(ctx.clone()).await {
+                if matches!(err, Error::InvalidArgument(..)) {
+                    error!("init err (non-retryable): {}", err);
+                    return Err(err);
+                }
                 let bootstrap_pending = err.to_string().contains("pool metadata bootstrap pending");
                 if bootstrap_pending && join_wait_started.elapsed() < join_wait_timeout {
                     let standby_poll = Duration::from_secs(2);
