@@ -6133,7 +6133,7 @@ pub(super) fn coordinator_bucket_scan_fails(bucket: &str) -> bool {
         .contains(bucket)
 }
 
-struct FailingCoordinatorBucket(String);
+pub(crate) struct FailingCoordinatorBucket(String);
 
 impl Drop for FailingCoordinatorBucket {
     fn drop(&mut self) {
@@ -6144,7 +6144,7 @@ impl Drop for FailingCoordinatorBucket {
     }
 }
 
-fn fail_coordinator_bucket_scan(bucket: &str) -> FailingCoordinatorBucket {
+pub(crate) fn fail_coordinator_bucket_scan(bucket: &str) -> FailingCoordinatorBucket {
     FAILING_COORDINATOR_BUCKETS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -6240,10 +6240,14 @@ fn namespace_scanner_walkers_multiply_local_disks_and_share_their_admission() {
 }
 
 async fn run_full_cycle(store: &Arc<ECStore>, cycle: u64) -> ScannerCycleStatus {
+    run_full_cycle_with_usage(store, cycle).await.0.status
+}
+
+pub(crate) async fn run_full_cycle_with_usage(store: &Arc<ECStore>, cycle: u64) -> (ScannerCycleResult, Option<DataUsageInfo>) {
     let ctx = CancellationToken::new();
     let budget = ScannerCycleBudget::new(&ctx, ScannerCycleBudgetConfig::default());
-    let (updates, _receiver) = mpsc::channel(8);
-    tokio::time::timeout(
+    let (updates, mut receiver) = mpsc::channel(8);
+    let result = tokio::time::timeout(
         Duration::from_secs(60),
         nsscanner_with_storage_status_scoped(
             store.as_ref(),
@@ -6270,8 +6274,12 @@ async fn run_full_cycle(store: &Arc<ECStore>, cycle: u64) -> ScannerCycleStatus 
     )
     .await
     .expect("cycle should finish within the test deadline")
-    .expect("cycle should succeed")
-    .status
+    .expect("cycle should succeed");
+    let mut snapshot = None;
+    while let Ok(update) = receiver.try_recv() {
+        snapshot = Some(update);
+    }
+    (result, snapshot)
 }
 
 #[tokio::test]
