@@ -463,13 +463,20 @@ async fn run_redrive_does_not_duplicate(objects: RedriveObjects) -> TestResult {
     if drops_origin_marker {
         let replay = wait_until("repeated reconciliation of a target that discards provenance", || async {
             let requests = target.requests();
-            let uploads = requests.iter().filter(|request| {
+            let first_upload = requests.iter().position(|request| {
                 request.operation == FakeTargetOperation::PutObject && request.key.as_deref() == Some(heal_key)
             });
-            let lookups = requests.iter().filter(|request| {
+            let Some(first_upload) = first_upload else {
+                return Ok(false);
+            };
+            let replay_requests = &requests[first_upload + 1..];
+            let uploads = replay_requests.iter().filter(|request| {
+                request.operation == FakeTargetOperation::PutObject && request.key.as_deref() == Some(heal_key)
+            });
+            let lookups = replay_requests.iter().filter(|request| {
                 request.operation == FakeTargetOperation::ListObjectVersions && request.prefix.as_deref() == Some(heal_key)
             });
-            Ok(uploads.count() > 1 || lookups.count() > 1)
+            Ok(uploads.count() > 0 || lookups.count() > 1)
         })
         .await;
         record_replay_trace(&target, &target_bucket, heal_key)?;

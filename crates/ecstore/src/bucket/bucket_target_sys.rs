@@ -66,6 +66,7 @@ use rustfs_utils::http::{
     insert_header,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
@@ -193,6 +194,7 @@ const REPLICA_SOURCE_VERSION_META: &str = "rustfs-replication-source-version";
 const REPLICA_SOURCE_VERSION_HEADER: &str = "x-amz-meta-rustfs-replication-source-version";
 const S3_USER_METADATA_LIMIT: usize = 2 * 1024;
 const REPLICA_ORIGIN_MAX_HEADS: usize = 32;
+const REPLICA_VERSION_DIGEST_LEN: usize = 64;
 
 fn insert_replica_source_version(headers: &mut HeaderMap, version: Uuid) -> bool {
     let marker = version.hyphenated().to_string();
@@ -212,7 +214,7 @@ fn insert_replica_source_version(headers: &mut HeaderMap, version: Uuid) -> bool
 }
 
 pub(super) const REPLICA_ORIGIN_INDETERMINATE: &str =
-    "an unmarked target version could be a replica and this source cannot carry its version marker";
+    "an unmarked target version could be a replica without a recorded source version";
 
 #[derive(Debug, thiserror::Error)]
 #[error("{REPLICA_ORIGIN_INDETERMINATE}")]
@@ -226,6 +228,10 @@ fn head_could_hold_replica(head: &HeadObjectOutput, identity: Option<ReplicaIden
         Some(ReplicaIdentity::Encrypted { shape, .. }) => head.content_length().is_none_or(|size| size == shape.size),
         None => true,
     }
+}
+
+fn version_digest(version: &str) -> String {
+    hex_simd::encode_to_string(Sha256::digest(version.as_bytes()), hex_simd::AsciiCase::Lower)
 }
 
 fn replica_origin_lookup_incomplete() -> HeadObjectSdkError {
@@ -2217,12 +2223,63 @@ impl TargetClient {
         false
     }
 
+    fn replica_history_prefix(&self) -> String {
+        let mut digest = Sha256::new();
+        for field in [&self.endpoint, &self.bucket] {
+            digest.update(field.len().to_string().as_bytes());
+            digest.update(b":");
+            digest.update(field.as_bytes());
+        }
+        format!("1:{}:", hex_simd::encode_to_string(digest.finalize(), hex_simd::AsciiCase::Lower))
+    }
+
+    /// Capture the exact target versions which already existed before the
+    /// first write. The target owns version ordering and timestamps.
+    pub(super) async fn replica_history_before_write(&self, object: &str) -> Result<String, HeadObjectSdkError> {
+        let mut key_marker = None;
+        let mut version_marker = None;
+        let mut history = Vec::new();
+        for _ in 0..FIND_VERSION_BY_ETAG_MAX_PAGES {
+            let page = self
+                .client
+                .list_object_versions()
+                .bucket(&self.bucket)
+                .prefix(object)
+                .max_keys(FIND_VERSION_BY_ETAG_PAGE_SIZE)
+                .set_key_marker(key_marker.take())
+                .set_version_id_marker(version_marker.take())
+                .send()
+                .await
+                .map_err(|error| Box::new(SdkError::construction_failure(error)))?;
+
+            for version in page.versions().iter().filter(|version| version.key() == Some(object)) {
+                let Some(id) = version.version_id().filter(|id| !id.is_empty() && *id != "null") else {
+                    return Err(replica_origin_lookup_incomplete());
+                };
+                if history.len() == REPLICA_ORIGIN_MAX_HEADS {
+                    return Err(replica_origin_lookup_incomplete());
+                }
+                history.push(version_digest(id));
+            }
+            key_marker = page.next_key_marker().map(str::to_string);
+            version_marker = page.next_version_id_marker().map(str::to_string);
+            if !page.is_truncated().unwrap_or(false) || key_marker.as_deref().is_some_and(|key| key > object) {
+                history.sort_unstable();
+                return Ok(self.replica_history_prefix() + &history.concat());
+            }
+            if key_marker.is_none() {
+                break;
+            }
+        }
+        Err(replica_origin_lookup_incomplete())
+    }
+
     pub(super) async fn replica_with_source_version(
         &self,
         object: &str,
         source_version: Uuid,
         identity: Option<ReplicaIdentity<'_>>,
-        put_options: &PutObjectOptions,
+        history_before_write: Option<&str>,
     ) -> Result<Option<(String, HeadObjectOutput)>, HeadObjectSdkError> {
         let marker = source_version.hyphenated().to_string();
         let matches_marker = |head: &HeadObjectOutput| {
@@ -2230,9 +2287,25 @@ impl TargetClient {
                 .and_then(|meta| meta.get(REPLICA_SOURCE_VERSION_META))
                 .is_some_and(|value| value == &marker)
         };
-        let can_mark = self.mark_replica_source_version(&mut put_options.header(), put_options);
-        let possible_unmarked_replica =
-            |head: &HeadObjectOutput| !can_mark && !matches_marker(head) && head_could_hold_replica(head, identity);
+        let history = history_before_write
+            .and_then(|value| value.strip_prefix(&self.replica_history_prefix()))
+            .map(str::as_bytes)
+            .filter(|value| {
+                value.len() <= REPLICA_ORIGIN_MAX_HEADS * REPLICA_VERSION_DIGEST_LEN
+                    && value.len().is_multiple_of(REPLICA_VERSION_DIGEST_LEN)
+                    && value.iter().all(u8::is_ascii_hexdigit)
+            });
+        let possible_unmarked_replica = |id: &str, head: &HeadObjectOutput| {
+            if !head_could_hold_replica(head, identity) {
+                return false;
+            }
+            let digest = version_digest(id);
+            !history.is_some_and(|value| {
+                value
+                    .chunks_exact(REPLICA_VERSION_DIGEST_LEN)
+                    .any(|entry| entry == digest.as_bytes())
+            })
+        };
         let finish = |replica: Option<(String, HeadObjectOutput)>, has_unmarked_candidate| {
             if replica.is_none() && has_unmarked_candidate {
                 Err(Box::new(SdkError::construction_failure(ReplicaOriginIndeterminate)))
@@ -2252,8 +2325,10 @@ impl TargetClient {
                     if matches_marker(&head) {
                         found = Some((id.clone(), head));
                     } else {
-                        has_unmarked_candidate = possible_unmarked_replica(&head);
+                        has_unmarked_candidate = possible_unmarked_replica(id, &head);
                     }
+                } else {
+                    has_unmarked_candidate = head_could_hold_replica(&head, identity);
                 }
                 assigned
             }
@@ -2289,10 +2364,14 @@ impl TargetClient {
                 if version.key().is_some_and(|key| key > object) {
                     return finish(found, has_unmarked_candidate);
                 }
+                if version.key() != Some(object) {
+                    continue;
+                }
                 let Some(id) = version.version_id().filter(|id| !id.is_empty() && *id != "null") else {
+                    has_unmarked_candidate = true;
                     continue;
                 };
-                if version.key() != Some(object) || current.as_deref() == Some(id) {
+                if current.as_deref() == Some(id) {
                     continue;
                 }
                 let Some(next) = remaining_heads.checked_sub(1) else {
@@ -2308,7 +2387,7 @@ impl TargetClient {
                         }
                         found = Some((id.to_string(), head));
                     }
-                    Ok(head) => has_unmarked_candidate |= possible_unmarked_replica(&head),
+                    Ok(head) => has_unmarked_candidate |= possible_unmarked_replica(id, &head),
                     Err(error) if error.raw_response().is_some_and(|response| response.status().as_u16() == 404) => {}
                     Err(error) => return Err(error),
                 }

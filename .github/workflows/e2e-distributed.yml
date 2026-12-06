@@ -6,7 +6,7 @@ permissions:
   contents: read
 jobs:
   resync-restart:
-    if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-3440-overlapping-target-generation'
+    if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/fix-3440-replica-origin-baseline'
     name: Replica replay on current release runtime
     # Match the replication lane's native Linux build and dual-server capacity.
     runs-on: sm-standard-4
@@ -27,8 +27,8 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = 1a696996c3597298fa25c1f2a104d35e90504062
-          test "$(git rev-parse HEAD^^)" = 0a6751e070675e328abf36cb15afa76a7cdb62af
+          test "$(git rev-parse HEAD^)" = 4b4f5270ffc0780e4a923c13582aea7f0f54c9c3
+          test "$(git rev-parse HEAD^^)" = 1a696996c3597298fa25c1f2a104d35e90504062
       - name: Setup Rust environment
         uses: ./.github/actions/setup
         with:
@@ -70,6 +70,9 @@ jobs:
             --profile e2e-repl-nightly -p e2e_test \
             -E 'test(replication_target_matrix_test::)' \
             --no-tests fail --retries 0 --success-output never --failure-output never
+
+      - name: Lint the replication implementation
+        run: cargo clippy --locked -p rustfs-ecstore --all-targets --features e2e-test-hooks -- -D warnings
 
       - name: Upload version request history
         if: always()
