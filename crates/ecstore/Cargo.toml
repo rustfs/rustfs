@@ -224,7 +224,6 @@ reqwest = { workspace = true }
 aws-sdk-s3 = { workspace = true, default-features = false, features = ["sigv4a", "default-https-client", "rt-tokio"] }
 urlencoding = { workspace = true }
 smallvec = { workspace = true, features = ["serde"] }
-shadow-rs = { workspace = true, default-features = false }
 aws-credential-types = { workspace = true }
 aws-smithy-types = { workspace = true }
 aws-smithy-runtime-api = { workspace = true, features = ["http-1x"] }
@@ -283,9 +282,6 @@ rcgen.workspace = true
 insta = { workspace = true, features = ["yaml", "json"] }
 rustfs-crypto = { workspace = true }
 tonic-prost = { workspace = true }
-
-[build-dependencies]
-shadow-rs = { workspace = true, default-features = false, features = ["build"] }
 
 [[bench]]
 name = "erasure_benchmark"

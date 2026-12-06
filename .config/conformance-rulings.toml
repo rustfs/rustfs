@@ -261,13 +261,6 @@ failures = [
 expires = 2027-02-01
 
 [[ruling]]
-case = "c-bucketconfig-0031"
-ledger = "rustfs/backlog#2684"
-reason = "Official 1.0.5 parity: GetPublicAccessBlock on an unconfigured bucket returns 500 instead of 404 NoSuchPublicAccessBlockConfiguration."
-failure = "[expect/status] at /expect/status: exchange #1, attempt 1: expected status 404, observed 500"
-expires = 2027-02-01
-
-[[ruling]]
 case = "c-cred-0003"
 ledger = "rustfs/backlog#2684"
 reason = "Official 1.0.5 parity: static external-endpoint server has no fixture STS session token and returns 403."
