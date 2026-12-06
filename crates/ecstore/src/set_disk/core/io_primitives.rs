@@ -6723,10 +6723,6 @@ impl SetDisks {
         }
 
         let destination = Arc::new((bucket.to_owned(), format!("{object}/{old_data_dir}")));
-        // A disk slot was actually targeted for deletion iff it is `Some`; the
-        // `None` slots are ignored placeholders and must be excluded from the
-        // attempted/reclaimed/residue accounting (they leak nothing).
-        let attempted: Vec<bool> = disks.iter().map(|d| d.is_some()).collect();
         #[cfg(test)]
         let object_for_fault = Arc::new(object.to_string());
 
@@ -6786,7 +6782,7 @@ impl SetDisks {
             })
             .collect();
 
-        let mut cleanup = classify_old_data_dir_cleanup(&errs, &attempted, write_quorum);
+        let mut cleanup = classify_old_data_dir_cleanup(&errs, disks.iter().map(Option::is_some), write_quorum);
         cleanup.deferred = deferred;
         cleanup.reclaimed = cleanup.reclaimed.saturating_sub(deferred);
         cleanup
@@ -8630,14 +8626,19 @@ fn map_cleanup_join_result(joined: std::result::Result<Option<DiskError>, tokio:
 /// real target (`Some`). Untargeted `None` slots still contribute to the
 /// `below_quorum` parity lens (via their ignored placeholder error) but are
 /// excluded from attempted/reclaimed/residue.
-fn classify_old_data_dir_cleanup(errs: &[Option<DiskError>], attempted: &[bool], write_quorum: usize) -> OldDataDirCleanup {
+fn classify_old_data_dir_cleanup(
+    errs: &[Option<DiskError>],
+    attempted: impl ExactSizeIterator<Item = bool>,
+    write_quorum: usize,
+) -> OldDataDirCleanup {
     debug_assert_eq!(errs.len(), attempted.len());
-    let below_quorum = reduce_write_quorum_errs(errs, OBJECT_OP_IGNORED_ERRS, write_quorum).is_some();
+    let mut successes = 0usize;
     let mut reclaimed = 0usize;
     let mut attempted_count = 0usize;
     let mut unreclaimed_disks = Vec::new();
-    for (i, err) in errs.iter().enumerate() {
-        if !attempted.get(i).copied().unwrap_or(false) {
+    for (i, (err, was_attempted)) in errs.iter().zip(attempted).enumerate() {
+        successes += usize::from(err.is_none());
+        if !was_attempted {
             continue;
         }
         attempted_count += 1;
@@ -8647,6 +8648,10 @@ fn classify_old_data_dir_cleanup(errs: &[Option<DiskError>], attempted: &[bool],
             Some(_) => unreclaimed_disks.push(i),
         }
     }
+    // With too few successes the reducer always returns an error. With
+    // enough and at least half the votes, success wins even on a tie.
+    let below_quorum = successes < write_quorum
+        || (successes < errs.len() - successes && reduce_write_quorum_errs(errs, OBJECT_OP_IGNORED_ERRS, write_quorum).is_some());
     OldDataDirCleanup {
         attempted: attempted_count,
         reclaimed,
@@ -17410,8 +17415,8 @@ mod tests {
     #[test]
     fn cleanup_receipt_all_deletes_succeed_marks_full_reclaim() {
         let errs = vec![None, None, None];
-        let attempted = vec![true, true, true];
-        let r = classify_old_data_dir_cleanup(&errs, &attempted, 2);
+        let attempted = [true, true, true];
+        let r = classify_old_data_dir_cleanup(&errs, attempted.into_iter(), 2);
         assert_eq!(r.attempted, 3);
         assert_eq!(r.reclaimed, 3);
         assert!(r.unreclaimed_disks.is_empty());
@@ -17569,8 +17574,8 @@ mod tests {
     #[test]
     fn cleanup_receipt_not_found_counts_as_reclaimed() {
         let errs = vec![None, Some(DiskError::FileNotFound), Some(DiskError::VolumeNotFound)];
-        let attempted = vec![true, true, true];
-        let r = classify_old_data_dir_cleanup(&errs, &attempted, 1);
+        let attempted = [true, true, true];
+        let r = classify_old_data_dir_cleanup(&errs, attempted.into_iter(), 1);
         assert_eq!(r.reclaimed, 3, "absent dir must count as already reclaimed");
         assert!(r.unreclaimed_disks.is_empty());
     }
@@ -17585,8 +17590,8 @@ mod tests {
             Some(DiskError::other("connection reset")),
             Some(DiskError::other("io timeout")),
         ];
-        let attempted = vec![true, true, true, true];
-        let r = classify_old_data_dir_cleanup(&errs, &attempted, 3);
+        let attempted = [true, true, true, true];
+        let r = classify_old_data_dir_cleanup(&errs, attempted.into_iter(), 3);
         assert_eq!(r.attempted, 4);
         assert_eq!(r.reclaimed, 2);
         assert_eq!(r.unreclaimed_disks, vec![2, 3], "residue set must be exact");
@@ -17612,7 +17617,7 @@ mod tests {
             !is_ignored_err(OBJECT_OP_IGNORED_ERRS, &mapped),
             "a task panic must not be treated as an ignored error"
         );
-        let r = classify_old_data_dir_cleanup(&[Some(mapped)], &[true], 1);
+        let r = classify_old_data_dir_cleanup(&[Some(mapped)], [true].into_iter(), 1);
         assert_eq!(r.unreclaimed_disks, vec![0]);
         assert!(r.has_residue());
     }
@@ -17622,8 +17627,8 @@ mod tests {
     #[test]
     fn cleanup_receipt_ignores_untargeted_none_slots() {
         let errs = vec![Some(DiskError::DiskNotFound), Some(DiskError::DiskNotFound)];
-        let attempted = vec![false, false];
-        let r = classify_old_data_dir_cleanup(&errs, &attempted, 1);
+        let attempted = [false, false];
+        let r = classify_old_data_dir_cleanup(&errs, attempted.into_iter(), 1);
         assert_eq!(r.attempted, 0);
         assert_eq!(r.reclaimed, 0);
         assert!(r.unreclaimed_disks.is_empty());
@@ -17636,19 +17641,37 @@ mod tests {
     #[test]
     fn cleanup_receipt_residue_and_below_quorum_are_independent_signals() {
         let errs = vec![None, None, None, Some(DiskError::other("io"))];
-        let attempted = vec![true, true, true, true];
-        let r = classify_old_data_dir_cleanup(&errs, &attempted, 3);
+        let attempted = [true, true, true, true];
+        let r = classify_old_data_dir_cleanup(&errs, attempted.into_iter(), 3);
         assert!(!r.below_quorum, "3 achieved >= wq 3");
         assert_eq!(r.unreclaimed_disks, vec![3]);
         assert!(r.has_residue(), "leak metric must fire even when write quorum was met");
+    }
+
+    #[test]
+    fn cleanup_receipt_matches_write_quorum_reducer_for_partial_success() {
+        let same = Some(DiskError::FileNotFound);
+        let ignored = Some(DiskError::DiskNotFound);
+        let cases = [
+            [None, same.clone(), same.clone(), ignored.clone()],
+            [None, None, same.clone(), same],
+            [None, ignored.clone(), ignored.clone(), ignored],
+        ];
+        for errs in cases {
+            for quorum in 0..=errs.len() + 1 {
+                let expected = reduce_write_quorum_errs(&errs, OBJECT_OP_IGNORED_ERRS, quorum).is_some();
+                let receipt = classify_old_data_dir_cleanup(&errs, [true; 4].into_iter(), quorum);
+                assert_eq!(receipt.below_quorum, expected, "errors {errs:?}, quorum {quorum}");
+            }
+        }
     }
 
     // C: persistent failure => leak metric + heal enqueue decided, no Err/panic.
     #[test]
     fn persistent_cleanup_failure_triggers_leak_metric_and_heal_not_error() {
         let errs = vec![None, Some(DiskError::other("disk down")), Some(DiskError::other("disk down"))];
-        let attempted = vec![true, true, true];
-        let receipt = classify_old_data_dir_cleanup(&errs, &attempted, 2);
+        let attempted = [true, true, true];
+        let receipt = classify_old_data_dir_cleanup(&errs, attempted.into_iter(), 2);
         assert!(receipt.has_residue());
         let actions = old_data_dir_cleanup_actions(&receipt);
         assert!(actions.emit_leak_metric, "persistent residue must be recorded by an observable metric");
@@ -17659,7 +17682,7 @@ mod tests {
     // A clean receipt takes no action.
     #[test]
     fn clean_cleanup_receipt_triggers_no_actions() {
-        let receipt = classify_old_data_dir_cleanup(&[None, None], &[true, true], 1);
+        let receipt = classify_old_data_dir_cleanup(&[None, None], [true, true].into_iter(), 1);
         assert_eq!(old_data_dir_cleanup_actions(&receipt), CleanupActions::default());
     }
 
