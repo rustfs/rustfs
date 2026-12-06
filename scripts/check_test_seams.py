@@ -84,6 +84,8 @@ SEAMS = {
         seam_file="rustfs/src/app/test_seams/put_object.rs",
         owners=(
             "rustfs/src/app/object/put.rs",
+            # #10016 extracted put.rs's inline cfg(test) module here; it is still the owner's own tests.
+            "rustfs/src/app/object/put_tests.rs",
             "rustfs/src/app/lifecycle_transition_api_test/put.rs",
         ),
         # PostObject reaches the PutObject use case; its body tests are PutObject's own.
