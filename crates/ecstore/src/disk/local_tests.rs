@@ -19143,7 +19143,8 @@ async fn local_disk_verify_file_matches_legacy_and_nonlegacy_shard_geometry() {
     ] {
         let data_dir = Uuid::new_v4();
         let part_number = 1;
-        let codec_erasure = Erasure::new_with_options(2, 2, 16, uses_legacy_checksum);
+        let codec_erasure =
+            Erasure::try_new_with_options(2, 2, 16, uses_legacy_checksum).expect("valid fixture erasure geometry");
         let mut file_info = FileInfo::new(object, 2, 2);
         file_info.volume = volume.to_string();
         file_info.name = object.to_string();
