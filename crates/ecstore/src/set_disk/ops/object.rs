@@ -6554,6 +6554,7 @@ impl SetDisks {
                     .with_publication_scope(commit_scanner_publication_scope.clone())
                     .with_slow_trace_id(slow_rename_trace_id)
                     .with_quorum_bounded_dispatch(bound_rename_dispatch)
+                    .with_required_tail_drain(commit_write_completion != crate::object_api::WriteCompletion::Quorum)
                     .with_rollback_receipt(commit_rollback_receipt.clone())
                     .with_namespace_commit_guard(
                         (!is_meta_bucketname(&commit_bucket))
@@ -26449,6 +26450,17 @@ mod put_object_tmp_cleanup_tests {
                 .expect("same-key CAS accepts the exact target ETag");
                 bodies[0] = successor;
             }
+            if round == 0 {
+                // Keep the healthy disk parked past the old post-quorum grace.
+                // Poll the real PUT without cancelling it when this check times out.
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(1), &mut puts[held_pressure - 1])
+                        .await
+                        .is_err(),
+                    "seed={SEED:#x} round={round} key={held_pressure} rename_slot={}: TailDrained ACKed before the healthy disk was released",
+                    paused_disks[held_pressure]
+                );
+            }
             let barrier = barriers[held_pressure].take().expect("final pressure checkpoint");
             barrier.release();
             drop(barrier);
@@ -26473,11 +26485,13 @@ mod put_object_tmp_cleanup_tests {
                     .expect("complete body drains within the round")
                     .expect("complete body streams");
                 assert_eq!(actual, bodies[slot], "round {round} key {slot}: exact production GET oracle");
-                for disk in &disks {
+                for (disk_index, disk) in disks.iter().enumerate() {
                     let fi = timeout_at(deadline, disk.read_version("", bucket, object, "", &ReadOptions::default()))
                         .await
                         .expect("physical metadata read remains bounded")
-                        .expect("every healthy disk publishes the object");
+                        .unwrap_or_else(|error| panic!(
+                            "seed={SEED:#x} round={round} key={slot} disk={disk_index} paused_disks={paused_disks:?}: every healthy disk publishes the object: {error:?}"
+                        ));
                     assert!(!fi.inline_data(), "pressure must write actual external shards");
                     assert_eq!(fi.parts[0].size, bodies[slot].len());
                     let root = disk.path();
