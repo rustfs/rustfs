@@ -8,6 +8,7 @@ import re
 import unittest
 
 from resolve_nightly_jepsen_candidate import resolve_inputs
+from validation_registry import monitored_workflows, workflow_entry
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/nightly-jepsen.yml"
@@ -28,6 +29,13 @@ class NightlyJepsenWorkflowTests(unittest.TestCase):
         self.assertIsNotNone(ref_match, "jepsen_ref input must be pinned to a 40-char commit SHA")
         self.assertEqual(uses_match.group(1), ref_match.group(1))
         self.assertIn("./.github/actions/schedule-failure-issue", text)
+
+    def test_watchdog_monitors_the_upstream_build_and_child_owns_failure_alerts(self):
+        entry = workflow_entry(".github/workflows/nightly-jepsen.yml")
+        monitored = {item["name"] for item in monitored_workflows()}
+        self.assertNotIn(entry["name"], monitored)
+        self.assertIn("Nightly GNU Build", monitored)
+        self.assertEqual(entry["failure_owner"], "workflow")
 
     def test_resolve_inputs_workflow_run_uses_scheduled_nightly_build(self):
         called = []
@@ -116,6 +124,23 @@ class NightlyJepsenWorkflowTests(unittest.TestCase):
                     "INPUT_CANDIDATE_KIND": "deb",
                 }
             )
+
+    def test_direct_candidate_url_rejects_invalid_host_and_unsafe_characters(self):
+        for url in (
+            "https:///rustfs.deb",
+            "https://example.org /rustfs.deb",
+            "https://example.org/rustfs.deb" + chr(10),
+            "https://example.org/rustfs.deb" + chr(127),
+            "https://user@example.org/rustfs.deb",
+        ):
+            with self.subTest(url=url), self.assertRaisesRegex(ValueError, "candidate_url"):
+                resolve_inputs(
+                    {
+                        "GITHUB_EVENT_NAME": "workflow_dispatch",
+                        "INPUT_CANDIDATE_URL": url,
+                        "INPUT_CANDIDATE_SHA256": "c" * 64,
+                    }
+                )
 
     def test_resolve_inputs_workflow_dispatch_build_run_id(self):
         called = []

@@ -1249,11 +1249,11 @@
       "schedule": [],
       "owner": "@overtrue",
       "policy": "active",
-      "monitor": "workflow",
-      "max_age_hours": 36,
+      "monitor": "none",
+      "monitor_reason": "The watchdog checks Nightly GNU Build freshness. This downstream workflow reports its own failures.",
       "result_owner": "nightly-jepsen.yml",
       "disposition": "parallel nightly Jepsen expansion gate triggered by Nightly GNU Build on GitHub-hosted ubuntu-24.04",
-      "failure_owner": "watchdog",
+      "failure_owner": "workflow",
       "origin": "added"
     },
     {
