@@ -6,7 +6,7 @@ permissions:
   contents: read
 jobs:
   resync-restart:
-    if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-3440-mrf-current'
+    if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-3440-identical-content'
     name: Replica replay version identity
     # Match the replication lane's native Linux build and dual-server capacity.
     runs-on: sm-standard-4
