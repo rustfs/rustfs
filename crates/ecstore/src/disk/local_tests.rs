@@ -8305,7 +8305,7 @@ async fn test_rename_data_fused_overwrite_and_rollback_double_failure() {
         .rename_data_observed(
             RUSTFS_META_TMP_BUCKET,
             "tmp-missing-vol",
-            &inline_probe_fi,
+            inline_probe_fi.clone(),
             "missing-volume",
             "probe-obj",
             None,
@@ -8323,7 +8323,7 @@ async fn test_rename_data_fused_overwrite_and_rollback_double_failure() {
         .rename_data_observed(
             RUSTFS_META_TMP_BUCKET,
             "tmp-symlink-vol",
-            &inline_probe_fi,
+            inline_probe_fi.clone(),
             "symlink-bucket",
             "probe-obj",
             None,
@@ -8338,7 +8338,7 @@ async fn test_rename_data_fused_overwrite_and_rollback_double_failure() {
         .rename_data_observed(
             RUSTFS_META_TMP_BUCKET,
             "tmp-dangling-vol",
-            &inline_probe_fi,
+            inline_probe_fi.clone(),
             "dangling-bucket",
             "probe-obj",
             None,
@@ -8350,7 +8350,7 @@ async fn test_rename_data_fused_overwrite_and_rollback_double_failure() {
     let file_vol = dir.path().join("file-bucket");
     fs::write(&file_vol, b"not-a-dir").await.expect("regular file at bucket path");
     let file_vol_obs = disk
-        .rename_data_observed(RUSTFS_META_TMP_BUCKET, "tmp-file-vol", &inline_probe_fi, "file-bucket", "probe-obj", None)
+        .rename_data_observed(RUSTFS_META_TMP_BUCKET, "tmp-file-vol", inline_probe_fi, "file-bucket", "probe-obj", None)
         .await;
     assert!(matches!(file_vol_obs.result, Err(DiskError::FileAccessDenied)));
     assert!(!file_vol_obs.rejected_before_publication());

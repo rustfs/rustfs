@@ -706,7 +706,7 @@ impl LocalDiskWrapper {
                         let observed = Box::pin(operation.disk.rename_data_observed(
                             &src_volume,
                             &src_path,
-                            &fi,
+                            fi,
                             &dst_volume,
                             &dst_path,
                             namespace_owner,

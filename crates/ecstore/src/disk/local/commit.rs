@@ -2989,7 +2989,7 @@ impl LocalDisk {
         &self,
         src_volume: &str,
         src_path: &str,
-        fi: &FileInfo,
+        fi: FileInfo,
         dst_volume: &str,
         dst_path: &str,
         namespace_owner: Option<Arc<dyn Send + Sync>>,
@@ -2999,7 +2999,7 @@ impl LocalDisk {
             ..Default::default()
         };
         let result = self
-            .rename_data_inner(src_volume, src_path, fi.clone(), dst_volume, dst_path, &mut state)
+            .rename_data_inner(src_volume, src_path, fi, dst_volume, dst_path, &mut state)
             .await;
         super::super::RenameDataObservation {
             result,
