@@ -590,7 +590,13 @@ fn read_listing_metadata_entry_std(
 }
 
 pub(crate) fn inline_metadata_rollback_dir(version_id: Uuid, meta: &FileMeta) -> Uuid {
-    let used_data_dirs: HashSet<Uuid> = meta.get_data_dirs().unwrap_or_default().into_iter().flatten().collect();
+    let data_dirs = meta.get_data_dirs().unwrap_or_default();
+    let first_candidate = Uuid::from_u128(version_id.as_u128() ^ INLINE_METADATA_ROLLBACK_DIR_XOR);
+    if !first_candidate.is_nil() && !data_dirs.contains(&Some(first_candidate)) {
+        return first_candidate;
+    }
+
+    let used_data_dirs = data_dirs.into_iter().flatten().collect();
     inline_metadata_rollback_dir_with_used_dirs(version_id, &used_data_dirs)
 }
 
@@ -20407,8 +20413,15 @@ mod test {
             .expect("test metadata should accept file info");
 
         let rollback_dir = inline_metadata_rollback_dir(target_version, &meta);
-        assert_ne!(rollback_dir, colliding_dir);
-        assert!(!rollback_dir.is_nil());
+        assert_eq!(rollback_dir, Uuid::from_u128(colliding_dir.as_u128() ^ 1));
+        assert_eq!(
+            inline_metadata_rollback_dir(other_version, &meta),
+            Uuid::from_u128(other_version.as_u128() ^ INLINE_METADATA_ROLLBACK_DIR_XOR)
+        );
+        assert_eq!(
+            inline_metadata_rollback_dir(Uuid::from_u128(INLINE_METADATA_ROLLBACK_DIR_XOR), &meta),
+            Uuid::from_u128(1)
+        );
     }
 
     #[tokio::test]
