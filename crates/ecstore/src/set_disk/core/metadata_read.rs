@@ -1177,11 +1177,17 @@ impl SetDisks {
                 match join_result {
                     Ok((res, elapsed)) => match res {
                         Ok(file_info) => {
-                            if let (Some(observations), Some(elapsed)) = (&mut observations, elapsed) {
-                                observations.push(MetadataFanoutObservation::from_file_info(&file_info, elapsed));
-                            }
                             // Votes only determine whether to arm the grace timer.
-                            if grace_deadline.is_none() && !conflicting && file_info_is_valid_for_metadata(&file_info) {
+                            let can_vote = grace_deadline.is_none() && !conflicting;
+                            let valid = if let (Some(observations), Some(elapsed)) = (&mut observations, elapsed) {
+                                let observation = MetadataFanoutObservation::from_file_info(&file_info, elapsed);
+                                let valid = observation.valid;
+                                observations.push(observation);
+                                valid
+                            } else {
+                                can_vote && file_info_is_valid_for_metadata(&file_info)
+                            };
+                            if can_vote && valid {
                                 if let Some(candidate) = valid_candidate_index.and_then(|slot| slots[slot].file_info()) {
                                     if metadata_early_stop_candidate_matches(candidate, &file_info) {
                                         matching_votes = matching_votes.saturating_add(1);
