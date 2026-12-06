@@ -27,8 +27,8 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = 55a6d6f86c021463936fe5516b76bfdd46df74e1
-          test "$(git rev-parse HEAD^^)" = 4b4f5270ffc0780e4a923c13582aea7f0f54c9c3
+          test "$(git rev-parse HEAD^)" = 46fb6dca33fe7283788478396514aa47a43e4bea
+          test "$(git rev-parse HEAD^^)" = 55a6d6f86c021463936fe5516b76bfdd46df74e1
       - name: Setup Rust environment
         uses: ./.github/actions/setup
         with:

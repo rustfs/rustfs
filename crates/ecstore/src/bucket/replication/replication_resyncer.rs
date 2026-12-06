@@ -4396,7 +4396,7 @@ async fn persist_replication_state_if_current<S: ReplicationStorage>(
 
 /// Publish the pre-write snapshot while the replication namespace lock is
 /// held, before opening the source reader or sending data to the target.
-async fn prepare_replica_origin<S: ReplicationObjectIO>(
+async fn prepare_replica_origin<S: ReplicationStorage>(
     roi: &ReplicateObjectInfo,
     storage: &S,
     target: &TargetClient,
@@ -4840,7 +4840,7 @@ fn unavailable_object_target_info(roi: &ReplicateObjectInfo, arn: &str) -> Repli
 }
 
 trait ReplicateObjectInfoExt {
-    async fn replicate_object<S: ReplicationObjectIO>(
+    async fn replicate_object<S: ReplicationStorage>(
         &self,
         storage: Arc<S>,
         tgt_client: Arc<TargetClient>,
@@ -4852,7 +4852,7 @@ trait ReplicateObjectInfoExt {
 }
 
 impl ReplicateObjectInfoExt for ReplicateObjectInfo {
-    async fn replicate_object<S: ReplicationObjectIO>(
+    async fn replicate_object<S: ReplicationStorage>(
         &self,
         storage: Arc<S>,
         tgt_client: Arc<TargetClient>,
