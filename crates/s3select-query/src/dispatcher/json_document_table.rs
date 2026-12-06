@@ -97,12 +97,12 @@ impl TableProvider for JsonDocumentTable {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&[usize]>,
+        projection: Option<&Vec<usize>>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
         let scan_limit = filters.is_empty().then_some(limit).flatten();
-        let default_batch_size = usize::from(state.config_options().execution.batch_size);
+        let default_batch_size = state.config_options().execution.batch_size;
         let batch_size = scan_limit
             .filter(|limit| *limit > 0)
             .map_or(default_batch_size, |limit| limit.min(default_batch_size));
