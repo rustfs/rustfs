@@ -36,8 +36,8 @@ permissions:
   contents: read
 jobs:
   gateway-release-pin:
-    if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-3434-gateway-budget-control'
-    name: Measure the existing Gateway 0.70 runtime budget
+    if: github.repository == 'rustfs/rustfs' && github.ref == 'refs/heads/overtrue/verify-3434-gateway-paired-budget'
+    name: Compare Gateway 0.70 release checksum runtime budgets
     runs-on: ubuntu-latest
     timeout-minutes: 75
     env:
@@ -88,7 +88,181 @@ jobs:
           printf '%s  %s\n' "$PATCH_SHA256" "$patch_file" | sha256sum --check --strict
           git apply --index "$patch_file"
           git diff --cached --check
-      - name: Verify the Gateway runtime loop
-        run: cargo xtask verify --crate rustfs-gateway
-      - name: Verify the HTTP crate loop
-        run: cargo xtask verify --crate rustfs-gateway-http
+      - name: Prepare the pinned UploadPart checksum patch
+        env:
+          PATCH_SHA256: 46979fa0419c13907a9dee54c074811fe82bd673e20ac360a13115bdea16479e
+          PATCH_B64: |
+            ZGlmZiAtLWdpdCBhL2NyYXRlcy9nYXRld2F5L3NyYy9idWlsZGVyL3ZpZXdfcG9saWN5LnJzIGIv
+            Y3JhdGVzL2dhdGV3YXkvc3JjL2J1aWxkZXIvdmlld19wb2xpY3kucnMKaW5kZXggNWVlNDIwZmUu
+            LmFkNmVmODcyIDEwMDY0NAotLS0gYS9jcmF0ZXMvZ2F0ZXdheS9zcmMvYnVpbGRlci92aWV3X3Bv
+            bGljeS5ycworKysgYi9jcmF0ZXMvZ2F0ZXdheS9zcmMvYnVpbGRlci92aWV3X3BvbGljeS5ycwpA
+            QCAtMzY5LDcgKzM2OSw3IEBAIGltcGwgVmlld1BvbGljeSB7CiAgICAgICAgICAgICBtZXRhCiAg
+            ICAgICAgIH07CiAgICAgICAgIGxldCBtZXRhID0gbWF0Y2ggc2VsZi5pbnRlZ3JpdHlfY29kZXMg
+            ewotICAgICAgICAgICAgSW50ZWdyaXR5Q29kZXM6OlJ1c3RGcyA9PiBtZXRhLndpdGhfY2hlY2tz
+            dW1fZmFpbHVyZXNfYXNfYmFkX2RpZ2VzdCgpLAorICAgICAgICAgICAgSW50ZWdyaXR5Q29kZXM6
+            OlJ1c3RGcyB8IEludGVncml0eUNvZGVzOjpSdXN0RnNQYXJ0KF8pID0+IG1ldGEud2l0aF9jaGVj
+            a3N1bV9mYWlsdXJlc19hc19iYWRfZGlnZXN0KCksCiAgICAgICAgICAgICBJbnRlZ3JpdHlDb2Rl
+            czo6TW9kZWwgPT4gbWV0YSwKICAgICAgICAgfTsKICAgICAgICAgLy8gTGVnYWN5LWNvbXBhdCAo
+            cnVzdGZzL2JhY2tsb2cjMjY4NCk6IGxlZ2FjeSBSdXN0RlMgaWdub3JlcyBhIGNoZWNrc3VtIGhl
+            YWRlciBuYW1pbmcgYW4KZGlmZiAtLWdpdCBhL2NyYXRlcy9nYXRld2F5L3NyYy9pbnRlZ3JpdHku
+            cnMgYi9jcmF0ZXMvZ2F0ZXdheS9zcmMvaW50ZWdyaXR5LnJzCmluZGV4IDJmNGJlNDRjLi5kNDkw
+            YmNmNiAxMDA2NDQKLS0tIGEvY3JhdGVzL2dhdGV3YXkvc3JjL2ludGVncml0eS5ycworKysgYi9j
+            cmF0ZXMvZ2F0ZXdheS9zcmMvaW50ZWdyaXR5LnJzCkBAIC0zNCw3ICszNCw3IEBAIHVzZSBydXN0
+            ZnNfZ2F0ZXdheV9odHRwOjp7CiAgICAgQm9keUludGVncml0eSwgQ2hlY2tzdW1SZWplY3QsIENo
+            ZWNrc3VtU3ViamVjdCwgQ2h1bmtSZWplY3QsIEVtcHR5SW50ZWdyaXR5SGVhZGVycywgSGVhZGVy
+            VmlldywgSW5nZXN0UGlwZWxpbmUsCiAgICAgVW5rbm93bkNoZWNrc3VtQWxnb3JpdGhtcywKIH07
+            Ci11c2UgcnVzdGZzX2dhdGV3YXlfdHlwZXM6OkVycm9yQ29kZTsKK3VzZSBydXN0ZnNfZ2F0ZXdh
+            eV90eXBlczo6e0NoZWNrc3VtQWxnb3JpdGhtLCBFcnJvckNvZGV9OwogCiB1c2UgY3JhdGU6OmNs
+            b3NlOjpDb25uZWN0aW9uSW50ZW50OwogdXNlIGNyYXRlOjpyZW5kZXI6OntTM0Vycm9yLCBmcm9t
+            X3RyYW5zcG9ydF9saW1pdH07CkBAIC02NCwxNCArNjQsMjggQEAgcHViKGNyYXRlKSBlbnVtIElu
+            dGVncml0eUNvZGVzIHsKICAgICBNb2RlbCwKICAgICAvLy8gTGVnYWN5IFJ1c3RGUydzOiBgQmFk
+            RGlnZXN0YCBmb3IgZXZlcnkgcmVmdXNhbCBpdCByZXBvcnRzIGFzIGEgY2hlY2tzdW0gbWlzbWF0
+            Y2guCiAgICAgUnVzdEZzLAorICAgIC8vLyBSdXN0RlMgVXBsb2FkUGFydCBjYXJyaWVzIHRoZSBh
+            bGdvcml0aG0gb2YgdGhlIGJvZHkgY2hlY2tzdW0gaW4gYSBkaWdlc3QgbWlzbWF0Y2guCisgICAg
+            UnVzdEZzUGFydChDaGVja3N1bUFsZ29yaXRobSksCiB9CiAKIGltcGwgSW50ZWdyaXR5Q29kZXMg
+            ewogICAgIC8vLyBSZW5kZXJzIGByZWplY3RgIHVuZGVyIHRoZXNlIGNvZGVzLgogICAgIHB1Yihj
+            cmF0ZSkgZm4gcmVmdXNhbChzZWxmLCByZWplY3Q6IENoZWNrc3VtUmVqZWN0KSAtPiBTM0Vycm9y
+            IHsKICAgICAgICAgbWF0Y2ggKHNlbGYsIHJlamVjdCkgeworICAgICAgICAgICAgKFNlbGY6OlJ1
+            c3RGc1BhcnQoYWxnb3JpdGhtKSwgQ2hlY2tzdW1SZWplY3Q6OkNoZWNrc3VtTWlzbWF0Y2gpID0+
+            IHsKKyAgICAgICAgICAgICAgICBsZXQgbXV0IHJlZnVzYWwgPSBmcm9tX3RyYW5zcG9ydF9saW1p
+            dCgKKyAgICAgICAgICAgICAgICAgICAgSGFuZGxlckVycm9yOjpuZXcoCisgICAgICAgICAgICAg
+            ICAgICAgICAgICBFcnJvckNvZGU6OkJBRF9ESUdFU1QsCisgICAgICAgICAgICAgICAgICAgICAg
+            ICBmb3JtYXQhKCJUaGUge30geW91IHNwZWNpZmllZCBkaWQgbm90IG1hdGNoIHRoZSBjYWxjdWxh
+            dGVkIGNoZWNrc3VtLiIsIGFsZ29yaXRobS53aXJlX25hbWUoKSksCisgICAgICAgICAgICAgICAg
+            ICAgICksCisgICAgICAgICAgICAgICAgICAgIHJlamVjdC50b19zdGF0dXMoKSwKKyAgICAgICAg
+            ICAgICAgICAgICAgQ29ubmVjdGlvbkludGVudDo6TWF5S2VlcEFsaXZlLAorICAgICAgICAgICAg
+            ICAgICk7CisgICAgICAgICAgICAgICAgcmVmdXNhbC5rZWVwc19pdHNfc2VudGVuY2UgPSB0cnVl
+            OworICAgICAgICAgICAgICAgIHJlZnVzYWwKKyAgICAgICAgICAgIH0KICAgICAgICAgICAgICgK
+            LSAgICAgICAgICAgICAgICBTZWxmOjpSdXN0RnMsCisgICAgICAgICAgICAgICAgU2VsZjo6UnVz
+            dEZzIHwgU2VsZjo6UnVzdEZzUGFydChfKSwKICAgICAgICAgICAgICAgICBDaGVja3N1bVJlamVj
+            dDo6SW52YWxpZENoZWNrc3VtVmFsdWUgfCBDaGVja3N1bVJlamVjdDo6Q2hlY2tzdW1NaXNtYXRj
+            aCB8IENoZWNrc3VtUmVqZWN0OjpUcmFpbGVyQ2hlY2tzdW1NaXNzaW5nLAogICAgICAgICAgICAg
+            KSA9PiB7CiAgICAgICAgICAgICAgICAgLy8gTGVnYWN5LWNvbXBhdCAocnVzdGZzL2JhY2tsb2cj
+            MjY4NCk6IGxlZ2FjeSBSdXN0RlMgYW5zd2VycyBhbiB1bnJlYWRhYmxlIGNoZWNrc3VtCkBAIC0x
+            MDEsNyArMTE1LDcgQEAgaW1wbCBJbnRlZ3JpdHlDb2RlcyB7CiAgICAgLy8vIGNvbm5lY3Rpb24g
+            c3RheSB0aGUgZGVjb2RlcidzLgogICAgIHB1YihjcmF0ZSkgZm4gY2h1bmtfcmVmdXNhbDxSPihz
+            ZWxmLCBwaXBlbGluZTogJkluZ2VzdFBpcGVsaW5lPFI+KSAtPiBTM0Vycm9yIHsKICAgICAgICAg
+            bWF0Y2ggKHNlbGYsIHBpcGVsaW5lLnJlamVjdCgpKSB7Ci0gICAgICAgICAgICAoU2VsZjo6UnVz
+            dEZzLCBTb21lKHJlamVjdCBAIENodW5rUmVqZWN0OjpEZWNsYXJlZFRyYWlsZXJNaXNtYXRjaCkp
+            ID0+IHsKKyAgICAgICAgICAgIChTZWxmOjpSdXN0RnMgfCBTZWxmOjpSdXN0RnNQYXJ0KF8pLCBT
+            b21lKHJlamVjdCBAIENodW5rUmVqZWN0OjpEZWNsYXJlZFRyYWlsZXJNaXNtYXRjaCkpID0+IHsK
+            ICAgICAgICAgICAgICAgICAvLyBMZWdhY3ktY29tcGF0IChydXN0ZnMvYmFja2xvZyMyNjg0KTog
+            bGVnYWN5IFJ1c3RGUyBhbnN3ZXJzIGEgdHJhaWxlciBzZWN0aW9uIHRoYXQKICAgICAgICAgICAg
+            ICAgICAvLyBkb2VzIG5vdCBtYXRjaCB0aGUgaGVhZCdzIGRlY2xhcmF0aW9uIHdpdGggdGhlIGNo
+            ZWNrc3VtLW1pc21hdGNoIGNvZGUsIGFzIHRob3VnaAogICAgICAgICAgICAgICAgIC8vIHRoZSBk
+            aWdlc3QgaGFkIGJlZW4gY29tcGFyZWQgYW5kIGRpZmZlcmVkLiBUaGUgaW50ZW5kZWQgZnV0dXJl
+            IGJlaGF2aW91ciBpcyB0aGUKQEAgLTIzMCw2ICsyNDQsMTAgQEAgcHViKGNyYXRlKSBmbiByZXNv
+            bHZlX2luKAogICAgICAgICBOb25lID0+IEJvZHlJbnRlZ3JpdHk6OnJlc29sdmVfcmVhZGluZyho
+            ZWFkZXJzLCBzdWJqZWN0LCB1bmtub3duLCBlbXB0eSksCiAgICAgfQogICAgIC5tYXBfZXJyKHJl
+            ZnVzZSk/OworICAgIGxldCBjb2RlcyA9IG1hdGNoIChjb2Rlcywgb3BlcmF0aW9uLCBjbGFpbXMu
+            ZGVjbGFyZWRfY2hlY2tzdW1fYWxnb3JpdGhtKCkpIHsKKyAgICAgICAgKEludGVncml0eUNvZGVz
+            OjpSdXN0RnMsICJVcGxvYWRQYXJ0IiwgU29tZShhbGdvcml0aG0pKSA9PiBJbnRlZ3JpdHlDb2Rl
+            czo6UnVzdEZzUGFydChhbGdvcml0aG0pLAorICAgICAgICBfID0+IGNvZGVzLAorICAgIH07CiAg
+            ICAgT2soSW50ZWdyaXR5IHsgY2xhaW1zLCBjb2RlcyB9KQogfQogCmRpZmYgLS1naXQgYS9jcmF0
+            ZXMvZ2F0ZXdheS9zcmMvcmVuZGVyLnJzIGIvY3JhdGVzL2dhdGV3YXkvc3JjL3JlbmRlci5ycwpp
+            bmRleCBhM2QwOWJmMi4uZGRkMGRiNmYgMTAwNjQ0Ci0tLSBhL2NyYXRlcy9nYXRld2F5L3NyYy9y
+            ZW5kZXIucnMKKysrIGIvY3JhdGVzL2dhdGV3YXkvc3JjL3JlbmRlci5ycwpAQCAtNjUsOCArNjUs
+            NyBAQCBwdWIgc3RydWN0IFMzRXJyb3IgewogICAgIGNvbm5lY3Rpb246IENvbm5lY3Rpb25JbnRl
+            bnQsCiAgICAgcHViKGNyYXRlKSBib2R5X3VuZmluaXNoZWQ6IE9wdGlvbjxjcmF0ZTo6d2lyZV9y
+            ZWFkOjpSZXF1ZXN0Qm9keVVuZmluaXNoZWQ+LAogICAgIHB1YihjcmF0ZSkgYW5zd2VyZWRfYnlf
+            aGFuZGxlcjogYm9vbCwKLSAgICAvLy8gQWxyZWFkeSBpbiB0aGUgc2VudGVuY2UgbGVnYWN5IFJ1
+            c3RGUyBhbnN3ZXJzIGl0IHdpdGgsIHNvIG5vIGxlZ2FjeSByZXdvcmRpbmcgYXBwbGllcwotICAg
+            IC8vLyAoYGNyYXRlOjpidWlsZGVyOjpsZWdhY3lfc2VudGVuY2VzYCk6IGEgUnVzdEZTLXByb2Zp
+            bGUgUE9TVCBwb2xpY3kgcmVmdXNhbC4KKyAgICAvLy8gVXNlcyBpdHMgb3duIFJ1c3RGUy1wcm9m
+            aWxlIHNlbnRlbmNlIGFuZCBza2lwcyB0aGUgZGVmYXVsdCBib2R5LWVycm9yIHJld29yZGluZy4K
+            ICAgICBwdWIoY3JhdGUpIGtlZXBzX2l0c19zZW50ZW5jZTogYm9vbCwKICAgICBleHRyYXM6IE9w
+            dGlvbjxCb3g8RXh0cmFzPj4sCiB9CmRpZmYgLS1naXQgYS9jcmF0ZXMvZ2F0ZXdheS90ZXN0cy9y
+            dXN0ZnNfY2h1bmtlZF9wYXJpdHkucnMgYi9jcmF0ZXMvZ2F0ZXdheS90ZXN0cy9ydXN0ZnNfY2h1
+            bmtlZF9wYXJpdHkucnMKaW5kZXggMmYxNmNmMGYuLmE4ZjAxMGEyIDEwMDY0NAotLS0gYS9jcmF0
+            ZXMvZ2F0ZXdheS90ZXN0cy9ydXN0ZnNfY2h1bmtlZF9wYXJpdHkucnMKKysrIGIvY3JhdGVzL2dh
+            dGV3YXkvdGVzdHMvcnVzdGZzX2NodW5rZWRfcGFyaXR5LnJzCkBAIC00NzIsMTQgKzQ3MiwzMSBA
+            QCBhc3luYyBmbiBuX2NoZWNrc3VtX2FuZF9tZDVfbWlzbWF0Y2hlc19zdGF5X2JhZF9kaWdlc3Rf
+            dW5kZXJfdGhlX3Byb2ZpbGUoKSB7CiAgICAgbGV0IG9iamVjdCA9IHZlYyFbYidhJzsgMjRdOwog
+            ICAgIGxldCB3cm9uZ19tZDUgPSBiYXNlNjQoJm1kNV9kaWdlc3QoYiJzb21ldGhpbmcgZWxzZSIp
+            KTsKICAgICBsZXQgd3JvbmdfY3JjID0gYmFzZTY0KCZbMCwgMCwgMCwgMF0pOwotICAgIGZvciAo
+            bmFtZSwgdmFsdWUpIGluIFsKLSAgICAgICAgKCJjb250ZW50LW1kNSIsIHdyb25nX21kNS5hc19z
+            dHIoKSksCi0gICAgICAgICgieC1hbXotY2hlY2tzdW0tY3JjMzIiLCB3cm9uZ19jcmMuYXNfc3Ry
+            KCkpLAorICAgIGZvciAodGFyZ2V0LCBuYW1lLCB2YWx1ZSwgc2VudGVuY2UpIGluIFsKKyAgICAg
+            ICAgKAorICAgICAgICAgICAgUFVULAorICAgICAgICAgICAgIngtYW16LWNoZWNrc3VtLWNyYzMy
+            IiwKKyAgICAgICAgICAgIHdyb25nX2NyYy5hc19zdHIoKSwKKyAgICAgICAgICAgICJUaGUgQ29u
+            dGVudC1NZDUgeW91IHNwZWNpZmllZCBkaWQgbm90IG1hdGNoIHdoYXQgd2UgcmVjZWl2ZWQuIiwK
+            KyAgICAgICAgKSwKKyAgICAgICAgKAorICAgICAgICAgICAgUEFSVCwKKyAgICAgICAgICAgICJj
+            b250ZW50LW1kNSIsCisgICAgICAgICAgICB3cm9uZ19tZDUuYXNfc3RyKCksCisgICAgICAgICAg
+            ICAiVGhlIENvbnRlbnQtTWQ1IHlvdSBzcGVjaWZpZWQgZGlkIG5vdCBtYXRjaCB3aGF0IHdlIHJl
+            Y2VpdmVkLiIsCisgICAgICAgICksCisgICAgICAgICgKKyAgICAgICAgICAgIFBBUlQsCisgICAg
+            ICAgICAgICAieC1hbXotY2hlY2tzdW0tY3JjMzIiLAorICAgICAgICAgICAgd3JvbmdfY3JjLmFz
+            X3N0cigpLAorICAgICAgICAgICAgIlRoZSBDUkMzMiB5b3Ugc3BlY2lmaWVkIGRpZCBub3QgbWF0
+            Y2ggdGhlIGNhbGN1bGF0ZWQgY2hlY2tzdW0uIiwKKyAgICAgICAgKSwKICAgICBdIHsKICAgICAg
+            ICAgbGV0IChzZXJ2aWNlLCBzdG9yZWQpID0gYXNzZW1ibGVkKHRydWUpOwotICAgICAgICBsZXQg
+            cmVxdWVzdCA9IHNpZ25lZF9wdXQoUFVULCBvYmplY3QuY2xvbmUoKSwgJlsobmFtZSwgdmFsdWUp
+            XSwgU2hhMjU2OjpkaWdlc3QoJm9iamVjdCkuaW50bygpKTsKKyAgICAgICAgbGV0IHJlcXVlc3Qg
+            PSBzaWduZWRfcHV0KHRhcmdldCwgb2JqZWN0LmNsb25lKCksICZbKG5hbWUsIHZhbHVlKV0sIFNo
+            YTI1Njo6ZGlnZXN0KCZvYmplY3QpLmludG8oKSk7CiAgICAgICAgIGxldCAoc3RhdHVzLCBib2R5
+            KSA9IGFuc3dlcigmc2VydmljZSwgcmVxdWVzdCkuYXdhaXQ7CiAgICAgICAgIGFzc2VydF9lcSEo
+            KHN0YXR1cywgY29kZSgmYm9keSkpLCAoNDAwLCBTb21lKCJCYWREaWdlc3QiKSksICJ7bmFtZX06
+            IHtib2R5fSIpOworICAgICAgICBhc3NlcnRfZXEhKG1lc3NhZ2UoJmJvZHkpLmFzX2RlcmVmKCks
+            IFNvbWUoc2VudGVuY2UpLCAie3RhcmdldH0ge25hbWV9OiB7Ym9keX0iKTsKICAgICAgICAgYXNz
+            ZXJ0IShzdG9yZWQuMC5sb2NrKCkuZXhwZWN0KCJub3QgcG9pc29uZWQiKS5pc19lbXB0eSgpLCAi
+            e25hbWV9Iik7CiAgICAgfQogfQpkaWZmIC0tZ2l0IGEvY3JhdGVzL2h0dHAvc3JjL2NoZWNrc3Vt
+            LnJzIGIvY3JhdGVzL2h0dHAvc3JjL2NoZWNrc3VtLnJzCmluZGV4IDZmMjFjNjA3Li5iNTZiYmEx
+            NSAxMDA2NDQKLS0tIGEvY3JhdGVzL2h0dHAvc3JjL2NoZWNrc3VtLnJzCisrKyBiL2NyYXRlcy9o
+            dHRwL3NyYy9jaGVja3N1bS5ycwpAQCAtNDYxLDYgKzQ2MSwxNCBAQCBpbXBsIEJvZHlJbnRlZ3Jp
+            dHkgewogICAgICAgICBzZWxmLmNoZWNrc3VtLmFzX3JlZigpCiAgICAgfQogCisgICAgLy8vIFRo
+            ZSBhbGdvcml0aG0gb2YgdGhlIGFkZGl0aW9uYWwgY2hlY2tzdW0gb3dlZCBieSB0aGlzIGJvZHks
+            IHdoZXRoZXIgaW4gYSBoZWFkZXIgb3IgYSB0cmFpbGVyLgorICAgICNbbXVzdF91c2VdCisgICAg
+            cHViIGZuIGRlY2xhcmVkX2NoZWNrc3VtX2FsZ29yaXRobSgmc2VsZikgLT4gT3B0aW9uPENoZWNr
+            c3VtQWxnb3JpdGhtPiB7CisgICAgICAgIHNlbGYuZGVjbGFyZWRfY2hlY2tzdW0oKQorICAgICAg
+            ICAgICAgLm1hcChDaGVja3N1bVNwZWM6OmFsZ29yaXRobSkKKyAgICAgICAgICAgIC5vcihzZWxm
+            LnRyYWlsZXJfY2hlY2tzdW0pCisgICAgfQorCiAgICAgLy8vIFdoZXRoZXIgdGhlIHJlcXVlc3Qg
+            Y2xhaW1lZCBhIGBDb250ZW50LU1ENWAuCiAgICAgI1ttdXN0X3VzZV0KICAgICBwdWIgZm4gZGVj
+            bGFyZXNfY29udGVudF9tZDUoJnNlbGYpIC0+IGJvb2wgewpAQCAtNDczLDEwICs0ODEsOSBAQCBp
+            bXBsIEJvZHlJbnRlZ3JpdHkgewogICAgIC8vLyBpbnRlZ3JpdHkgY2xhaW0gaXMgb25lIGJyYW5j
+            aC4KICAgICAjW211c3RfdXNlXQogICAgIHB1YiBmbiBiZWdpbihzZWxmKSAtPiBCb2R5RGlnZXN0
+            cyB7Ci0gICAgICAgIGxldCBhbGdvcml0aG0gPSBzZWxmLmNoZWNrc3VtLm1hcCh8c3BlY3wgc3Bl
+            Yy5hbGdvcml0aG0oKSkub3Ioc2VsZi50cmFpbGVyX2NoZWNrc3VtKTsKICAgICAgICAgQm9keURp
+            Z2VzdHMgewogICAgICAgICAgICAgbWQ1OiBzZWxmLm1kNS5tYXAofF98IENvbnRlbnRNZDU6OmRp
+            Z2VzdGVyKCkpLAotICAgICAgICAgICAgY2hlY2tzdW06IGFsZ29yaXRobS5tYXAoQ2hlY2tzdW1B
+            bGdvcml0aG06OmNoZWNrc3VtbWVyKSwKKyAgICAgICAgICAgIGNoZWNrc3VtOiBzZWxmLmRlY2xh
+            cmVkX2NoZWNrc3VtX2FsZ29yaXRobSgpLm1hcChDaGVja3N1bUFsZ29yaXRobTo6Y2hlY2tzdW1t
+            ZXIpLAogICAgICAgICAgICAgZXhwZWN0ZWQ6IHNlbGYsCiAgICAgICAgICAgICBvYnNlcnZlZF9i
+            eXRlczogMCwKICAgICAgICAgfQo=
+        run: |
+          set -euo pipefail
+          patch_file="$RUNNER_TEMP/gateway-uploadpart.patch"
+          printf '%s' "$PATCH_B64" | base64 --decode > "$patch_file"
+          printf '%s  %s\n' "$PATCH_SHA256" "$patch_file" | sha256sum --check --strict
+          git apply --index --check "$patch_file"
+      - name: Compare the baseline and candidate on the same runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          patch_file="$RUNNER_TEMP/gateway-uploadpart.patch"
+          failed=0
+          for attempt in 1 2; do
+            for variant in baseline candidate; do
+              if [[ "$variant" == candidate ]]; then
+                git apply --index "$patch_file"
+                git diff --cached --check
+              fi
+              echo "::group::${variant} runtime attempt ${attempt}"
+              if cargo xtask verify --crate rustfs-gateway; then
+                echo "${variant} ${attempt} passed"
+              else
+                echo "${variant} ${attempt} failed"
+                if [[ "$variant" == candidate ]]; then
+                  failed=1
+                fi
+              fi
+              echo '::endgroup::'
+              if [[ "$variant" == candidate ]]; then
+                git apply --reverse --index "$patch_file"
+              fi
+            done
+          done
+          exit "$failed"
+      - name: Verify the candidate HTTP crate loop
+        if: always()
+        run: |
+          set -euo pipefail
+          git apply --index "$RUNNER_TEMP/gateway-uploadpart.patch"
+          cargo xtask verify --crate rustfs-gateway-http
