@@ -104,6 +104,49 @@ fn replacement_candidate_state(task_id: &str) -> ResumeState {
 }
 
 #[test]
+fn replacement_recovery_distinguishes_a_committed_transfer_from_an_exhausted_generation() {
+    let successor = Uuid::new_v4().to_string();
+    let mut transferred = replacement_candidate_state(&Uuid::new_v4().to_string());
+    transferred.replacement_phase = ReplacementPhase::Abandoned;
+    transferred.replacement_handoff = Some(ReplacementHandoff {
+        phase: ReplacementHandoffPhase::Committed,
+        link: ReplacementHandoffLink {
+            transaction_id: Uuid::new_v4().to_string(),
+            predecessor: transferred.task_id.clone(),
+            successor: successor.clone(),
+            set_disk_id: transferred.set_disk_id.clone(),
+            source_sha256: vec![0; 32],
+            targets: transferred.replacement_target_identities.clone(),
+            expected_markers: vec![None],
+            buckets: transferred.replacement_buckets.clone(),
+        },
+    });
+    let record = ReplacementRecoveryRecord::from_state(transferred).expect("replacement record");
+    assert_eq!(record.state, ReplacementRecoveryState::Transferred);
+    assert_eq!(record.successor_task_id.as_deref(), Some(successor.as_str()));
+    assert!(record.reason.is_some_and(|reason| reason.contains(&successor)));
+
+    let mut legacy = replacement_candidate_state(&Uuid::new_v4().to_string());
+    legacy.replacement_phase = ReplacementPhase::Abandoned;
+    legacy.replacement_legacy_successor = Some(successor.clone());
+    let record = ReplacementRecoveryRecord::from_state(legacy).expect("replacement record");
+    assert_eq!(record.state, ReplacementRecoveryState::Transferred);
+    assert_eq!(record.successor_task_id, Some(successor));
+
+    let mut abandoned = replacement_candidate_state(&Uuid::new_v4().to_string());
+    abandoned.replacement_phase = ReplacementPhase::Abandoned;
+    let record = ReplacementRecoveryRecord::from_state(abandoned).expect("replacement record");
+    assert_eq!(record.state, ReplacementRecoveryState::Unrecoverable);
+    assert_eq!(record.successor_task_id, None);
+
+    let mut exhausted = replacement_candidate_state(&Uuid::new_v4().to_string());
+    exhausted.retry_count = exhausted.max_retries;
+    let record = ReplacementRecoveryRecord::from_state(exhausted).expect("replacement record");
+    assert_eq!(record.state, ReplacementRecoveryState::Unrecoverable);
+    assert_eq!(record.successor_task_id, None);
+}
+
+#[test]
 fn replacement_recovery_merges_same_generation_replicas() {
     let task_id = Uuid::new_v4().to_string();
     let mut stale = replacement_candidate_state(&task_id);

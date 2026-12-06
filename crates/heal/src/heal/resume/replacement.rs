@@ -21,10 +21,10 @@ use super::super::HealDiskExt as _;
 
 use super::super::storage_api::owner::{EcstoreConditionalFileUpdate, EcstoreDiskBytes};
 use super::{
-    DiskError, DiskStore, RUSTFS_META_BUCKET, ResumeManager, ResumeState, delete_resume_file, ensure_replacement_recovery_dir,
-    injected_replacement_proof_write_error, is_replacement_intent, legacy_replacement_completion_proof_path, path_to_str,
-    replacement_completion_proof_path, replacement_intent_seal_path, replacement_recovery_conflict,
-    replacement_recovery_corruption, validate_resume_task_id,
+    DiskError, DiskStore, RUSTFS_META_BUCKET, ReplacementHandoffPhase, ResumeManager, ResumeState, delete_resume_file,
+    ensure_replacement_recovery_dir, injected_replacement_proof_write_error, is_replacement_intent,
+    legacy_replacement_completion_proof_path, path_to_str, replacement_completion_proof_path, replacement_intent_seal_path,
+    replacement_recovery_conflict, replacement_recovery_corruption, validate_resume_task_id,
 };
 
 /// Durable-proof schema version.
@@ -55,6 +55,8 @@ pub enum ReplacementRecoveryState {
     Running,
     Incomplete,
     Unrecoverable,
+    /// The generation handed its responsibility to a successor.
+    Transferred,
     CleanupPending,
     Completed,
     Unknown,
@@ -70,6 +72,9 @@ pub struct ReplacementRecoveryRecord {
     pub set_disk_id: Option<String>,
     pub target_slots: Vec<String>,
     pub reason: Option<String>,
+    /// Set when the state is [`ReplacementRecoveryState::Transferred`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub successor_task_id: Option<String>,
     pub verified_at: Option<u64>,
 }
 
@@ -88,7 +93,28 @@ impl ReplacementRecoveryRecord {
             ));
         }
 
-        let (state_kind, reason) = if !state.completed && state.retry_count >= state.max_retries {
+        // A committed handoff or an approved legacy migration moves the
+        // responsibility to a successor. Report that separately from an
+        // abandoned generation that still owns its slots.
+        let transfer = if state.replacement_phase == ReplacementPhase::Abandoned {
+            match (&state.replacement_handoff, &state.replacement_legacy_successor) {
+                (Some(handoff), _) if handoff.phase == ReplacementHandoffPhase::Committed => Some((
+                    handoff.link.successor.clone(),
+                    format!("replacement responsibility transferred to {}", handoff.link.successor),
+                )),
+                (None, Some(successor)) => Some((
+                    successor.clone(),
+                    format!("replacement responsibility transferred by approved legacy migration to {successor}"),
+                )),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let (state_kind, reason) = if let Some((_, reason)) = &transfer {
+            (ReplacementRecoveryState::Transferred, Some(reason.clone()))
+        } else if !state.completed && state.retry_count >= state.max_retries {
             (
                 ReplacementRecoveryState::Unrecoverable,
                 Some(
@@ -109,17 +135,7 @@ impl ReplacementRecoveryRecord {
                 ReplacementPhase::Verified | ReplacementPhase::CleanupPending => (ReplacementRecoveryState::CleanupPending, None),
                 ReplacementPhase::Abandoned => (
                     ReplacementRecoveryState::Unrecoverable,
-                    Some(state.replacement_handoff.as_ref().map_or_else(
-                        || {
-                            state.replacement_legacy_successor.as_ref().map_or_else(
-                                || "replacement generation was abandoned".to_string(),
-                                |successor| {
-                                    format!("replacement responsibility transferred by approved legacy migration to {successor}")
-                                },
-                            )
-                        },
-                        |handoff| format!("replacement responsibility transferred to {}", handoff.link.successor),
-                    )),
+                    Some("replacement generation was abandoned".to_string()),
                 ),
                 ReplacementPhase::None => (ReplacementRecoveryState::Unknown, Some("replacement phase is missing".to_string())),
             }
@@ -132,6 +148,7 @@ impl ReplacementRecoveryRecord {
             set_disk_id: Some(state.set_disk_id),
             target_slots: state.replacement_targets,
             reason,
+            successor_task_id: transfer.map(|(successor, _)| successor),
             verified_at: None,
         })
     }
@@ -144,6 +161,7 @@ impl ReplacementRecoveryRecord {
             set_disk_id: Some(proof.set_disk_id.clone()),
             target_slots: proof.replacement_targets.clone(),
             reason: None,
+            successor_task_id: None,
             verified_at: Some(proof.verified_at),
         }
     }
@@ -156,6 +174,7 @@ impl ReplacementRecoveryRecord {
             set_disk_id: None,
             target_slots: Vec::new(),
             reason: Some(reason.to_string()),
+            successor_task_id: None,
             verified_at: None,
         }
     }
