@@ -73,6 +73,48 @@ grep -q -- '--jobs-frontend=' "$TMP_ROOT/dev_full.out" || fail "full-debug dev c
 run dev_opt0 "$WRAPPER" "$TMP_ROOT/rustc" -C opt-level=0
 grep -q -- '--jobs-frontend=' "$TMP_ROOT/dev_opt0.out" || fail "explicit opt-level=0 was not parallelized"
 
+run version "$WRAPPER" "$TMP_ROOT/rustc" -vV
+grep -qx 'BOOT=' "$TMP_ROOT/version.out" || fail "rustc -vV leaked RUSTC_BOOTSTRAP"
+if grep -q -- 'jobs-frontend' "$TMP_ROOT/version.out"; then
+    fail "rustc -vV must be passed through unchanged"
+fi
+grep -qx -- '-vV' "$TMP_ROOT/version.out" || fail "rustc -vV dropped its argument"
+
+run print_cfg "$WRAPPER" "$TMP_ROOT/rustc" - --crate-name ___ --print=cfg
+grep -qx 'BOOT=' "$TMP_ROOT/print_cfg.out" || fail "cfg probe leaked RUSTC_BOOTSTRAP"
+if grep -q -- 'jobs-frontend' "$TMP_ROOT/print_cfg.out"; then
+    fail "cfg probe must be passed through unchanged"
+fi
+
+run dash_o "$WRAPPER" "$TMP_ROOT/rustc" -O -C debuginfo=line-tables-only
+if grep -q -- 'jobs-frontend' "$TMP_ROOT/dash_o.out"; then
+    fail "-O must not enable the unstable frontend"
+fi
+
+run codegen_opt "$WRAPPER" "$TMP_ROOT/rustc" --codegen opt-level=3
+if grep -q -- 'jobs-frontend' "$TMP_ROOT/codegen_opt.out"; then
+    fail "--codegen opt-level=3 must not enable the unstable frontend"
+fi
+
+run codegen_eq "$WRAPPER" "$TMP_ROOT/rustc" --codegen=opt-level=s
+if grep -q -- 'jobs-frontend' "$TMP_ROOT/codegen_eq.out"; then
+    fail "--codegen=opt-level=s must not enable the unstable frontend"
+fi
+
+run build_script_custom "$WRAPPER" "$TMP_ROOT/rustc" --crate-name build_script_custom -C incremental=/tmp/incr
+if grep -q -- 'jobs-frontend' "$TMP_ROOT/build_script_custom.out"; then
+    fail "build_script_* crates must not enable the unstable frontend"
+fi
+
+run jobs_00 env CARGO_BUILD_JOBS=00 "$WRAPPER" "$TMP_ROOT/rustc" -C debuginfo=line-tables-only
+if grep -q -- 'jobs-frontend' "$TMP_ROOT/jobs_00.out"; then
+    fail "CARGO_BUILD_JOBS=00 must not become rustc's all-CPU frontend value"
+fi
+grep -qx 'BOOT=' "$TMP_ROOT/jobs_00.out" || fail "CARGO_BUILD_JOBS=00 leaked RUSTC_BOOTSTRAP"
+
+run jobs_08 env CARGO_BUILD_JOBS=08 "$WRAPPER" "$TMP_ROOT/rustc" -C debuginfo=line-tables-only
+grep -qx -- '--jobs-frontend=8' "$TMP_ROOT/jobs_08.out" || fail "CARGO_BUILD_JOBS=08 should be decimal 8, not octal"
+
 run release "$WRAPPER" "$TMP_ROOT/rustc" -C opt-level=3 -C codegen-units=1
 grep -qx 'BOOT=' "$TMP_ROOT/release.out" || fail "release compile leaked RUSTC_BOOTSTRAP"
 if grep -q -- '--jobs-frontend' "$TMP_ROOT/release.out"; then

@@ -32,17 +32,26 @@ case "$base" in
     *) exec "$compiler" "$@" ;;
 esac
 
+# Cargo discovers the compiler with `rustc -vV` and
+# `rustc - --crate-name ___ --print=cfg`. Those must not see RUSTC_BOOTSTRAP
+# or --jobs-frontend: the extra cfgs would be recorded in .rustc_info.json and
+# then applied to release builds, and integration tests would miss
+# CARGO_BIN_EXE_* .
 pending_c=0
 pending_name=0
+pending_opt=0
+pending_codegen=0
 optimized=0
 build_script=0
 already=0
+info_probe=0
 for arg in "$@"; do
     if [ "$pending_name" -eq 1 ]; then
         pending_name=0
-        if [ "$arg" = build_script_build ]; then
-            build_script=1
-        fi
+        case "$arg" in
+            ___) info_probe=1 ;;
+            build_script*) build_script=1 ;;
+        esac
         continue
     fi
     if [ "$pending_c" -eq 1 ]; then
@@ -53,17 +62,43 @@ for arg in "$@"; do
         esac
         continue
     fi
+    if [ "$pending_opt" -eq 1 ]; then
+        pending_opt=0
+        case "$arg" in
+            0) ;;
+            *) optimized=1 ;;
+        esac
+        continue
+    fi
+    if [ "$pending_codegen" -eq 1 ]; then
+        pending_codegen=0
+        case "$arg" in
+            opt-level=0) ;;
+            opt-level=*) optimized=1 ;;
+        esac
+        continue
+    fi
     case "$arg" in
+        -vV | -Vv | --version | --help | -h) info_probe=1 ;;
+        --print | --print=*) info_probe=1 ;;
         --crate-name) pending_name=1 ;;
-        --crate-name=build_script_build) build_script=1 ;;
+        --crate-name=___) info_probe=1 ;;
+        --crate-name=build_script*) build_script=1 ;;
         -C) pending_c=1 ;;
         -Copt-level=0) ;;
         -Copt-level=*) optimized=1 ;;
+        -O) optimized=1 ;;
+        --opt-level) pending_opt=1 ;;
+        --opt-level=0) ;;
+        --opt-level=*) optimized=1 ;;
+        --codegen) pending_codegen=1 ;;
+        --codegen=opt-level=0) ;;
+        --codegen=opt-level=*) optimized=1 ;;
         --jobs-frontend | --jobs-frontend=*) already=1 ;;
     esac
 done
 
-if [ "$optimized" -eq 1 ] || [ "$build_script" -eq 1 ] || [ "$already" -eq 1 ]; then
+if [ "$info_probe" -eq 1 ] || [ "$optimized" -eq 1 ] || [ "$build_script" -eq 1 ] || [ "$already" -eq 1 ]; then
     exec "$compiler" "$@"
 fi
 
@@ -97,6 +132,26 @@ cpu_count() {
     echo "$n"
 }
 
+# dash has no 10# base prefix, and 08 is an invalid octal literal. Strip
+# leading zeros before arithmetic so 00 and 08 stay decimal.
+strip_leading_zeros() {
+    v=$1
+    while :; do
+        case "$v" in
+            0*) v=${v#0} ;;
+            *) break ;;
+        esac
+        if [ -z "$v" ]; then
+            break
+        fi
+    done
+    if [ -z "$v" ]; then
+        echo 0
+    else
+        echo "$v"
+    fi
+}
+
 # Cargo: negative means ncpu+value; 0 is not a real job count and must not
 # become rustc's --jobs-frontend=0 ("all CPUs"), which skips the RSS cap.
 cargo_job_limit() {
@@ -109,7 +164,7 @@ cargo_job_limit() {
             case "$mag" in
                 '' | *[!0-9]*) echo "$cpus" ;;
                 *)
-                    result=$((cpus - mag))
+                    result=$((cpus - $(strip_leading_zeros "$mag")))
                     if [ "$result" -lt 1 ]; then
                         result=1
                     fi
@@ -117,16 +172,23 @@ cargo_job_limit() {
                     ;;
             esac
             ;;
-        0) echo 1 ;;
         *[!0-9]*) echo "$cpus" ;;
-        *) echo "$raw" ;;
+        *)
+            # 00 and 0 are zero. rustc treats --jobs-frontend=0 as all CPUs,
+            # which would skip the cap. A zero Cargo job count is one thread.
+            value=$(strip_leading_zeros "$raw")
+            if [ "$value" -lt 1 ]; then
+                echo 1
+            else
+                echo "$value"
+            fi
+            ;;
     esac
 }
 
 if [ -n "${RUSTFS_RUSTC_FRONTEND_JOBS-}" ]; then
     jobs=$RUSTFS_RUSTC_FRONTEND_JOBS
     case "$jobs" in
-        0) ;;
         *[!0-9]* | '')
             echo "rustc-workspace-frontend: ignoring invalid RUSTFS_RUSTC_FRONTEND_JOBS=$jobs" >&2
             jobs=$(cargo_job_limit "$(cpu_count)")
@@ -134,6 +196,7 @@ if [ -n "${RUSTFS_RUSTC_FRONTEND_JOBS-}" ]; then
                 jobs=8
             fi
             ;;
+        *) jobs=$(strip_leading_zeros "$jobs") ;;
     esac
 else
     jobs=$(cargo_job_limit "$(cpu_count)")
@@ -147,29 +210,10 @@ if [ "$jobs" -eq 1 ]; then
     exec "$compiler" "$@"
 fi
 
+# No on-disk cache: parallel cargo invocations would race a shared file, and
+# a missing or read-only TMPDIR must not fail the build under set -eu.
 frontend_jobs_supported() {
-    release=$("$1" -vV 2>/dev/null | awk '/^release:/ { print $2; exit }') || release=
-    cache=
-    if [ -n "$release" ]; then
-        cache="${TMPDIR:-/tmp}/rustfs-frontend-jobs.$release"
-        if [ -f "$cache" ]; then
-            read -r cached <"$cache" || cached=no
-            if [ "$cached" = yes ]; then
-                return 0
-            fi
-            return 1
-        fi
-    fi
-    if RUSTC_BOOTSTRAP=1 "$1" -Z unstable-options --jobs-frontend=1 --version >/dev/null 2>&1; then
-        if [ -n "$cache" ]; then
-            echo yes >"$cache"
-        fi
-        return 0
-    fi
-    if [ -n "$cache" ]; then
-        echo no >"$cache"
-    fi
-    return 1
+    RUSTC_BOOTSTRAP=1 "$1" -Z unstable-options --jobs-frontend=1 --version >/dev/null 2>&1
 }
 
 if ! frontend_jobs_supported "$compiler"; then

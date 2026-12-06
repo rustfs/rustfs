@@ -147,14 +147,17 @@ runs:
       with:
         tool: cargo-nextest@0.9.138
 
-    # Relative path so the rust-cache key does not depend on the runner's
-    # workspace directory. Windows cargo.exe cannot execute this shell script;
-    # Nix does not source this action. The wrapper itself ignores optimized
-    # builds, so release jobs that share the action stay on the stable frontend.
+    # Absolute, stable path. A repo-relative value breaks `cargo` started
+    # outside the workspace root (`cd fuzz && cargo fuzz build` → os error 2).
+    # The installed path is the same on every runner, so it does not split the
+    # rust-cache key the way $GITHUB_WORKSPACE would. Windows cargo.exe cannot
+    # execute this shell script; Nix does not source this action.
     - name: Enable dev rustc frontend parallelism
       if: runner.os != 'Windows'
       shell: bash
-      run: echo "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=scripts/rustc-workspace-frontend.sh" >> "$GITHUB_ENV"
+      run: |
+        sudo install -m 0755 "$GITHUB_WORKSPACE/scripts/rustc-workspace-frontend.sh" /usr/local/bin/rustfs-rustc-workspace-frontend
+        echo "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=/usr/local/bin/rustfs-rustc-workspace-frontend" >> "$GITHUB_ENV"
 
     - name: Setup Rust cache
       id: rust-cache
