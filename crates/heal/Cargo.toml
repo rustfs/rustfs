@@ -86,7 +86,7 @@ rustfs-utils = { workspace = true }
 jiff = { workspace = true }
 tokio = { workspace = true, features = ["sync", "io-util", "time", "macros", "fs", "rt-multi-thread"] }
 tokio-util = { workspace = true, features = ["io", "compat", "rt"] }
-tonic = { workspace = true }
+tonic = { workspace = true, features = ["channel"] }
 tracing = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["raw_value"] }

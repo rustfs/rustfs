@@ -201,7 +201,7 @@ hostname.workspace = true
 rustls = { workspace = true, default-features = false, features = ["aws-lc-rs", "logging", "tls12", "prefer-post-quantum", "std"] }
 rustls-pki-types.workspace = true
 tokio = { workspace = true, features = ["io-util", "sync", "signal", "fs", "rt-multi-thread", "time"] }
-tonic = { workspace = true, features = ["gzip", "deflate"] }
+tonic = { workspace = true, features = ["channel", "gzip", "deflate"] }
 xxhash-rust = { workspace = true, features = ["xxh64", "xxh3"] }
 tower = { workspace = true, features = ["timeout"] }
 async-channel.workspace = true
@@ -218,7 +218,7 @@ rustfs-madmin.workspace = true
 rustfs-signer.workspace = true
 rustfs-tls-runtime.workspace = true
 quick-xml.workspace = true
-reqwest = { workspace = true }
+reqwest = { workspace = true, features = ["rustls", "http2", "system-proxy"] }
 aws-sdk-s3 = { workspace = true, default-features = false, features = ["sigv4a", "default-https-client", "rt-tokio"] }
 urlencoding = { workspace = true }
 smallvec = { workspace = true, features = ["serde"] }
@@ -280,6 +280,7 @@ proptest = "1"
 rcgen.workspace = true
 insta = { workspace = true, features = ["yaml", "json"] }
 rustfs-crypto = { workspace = true }
+tonic = { workspace = true, features = ["router", "server"] }
 tonic-prost = { workspace = true }
 
 [build-dependencies]

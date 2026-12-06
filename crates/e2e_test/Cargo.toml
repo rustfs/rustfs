@@ -92,7 +92,7 @@ rustfs-protos.workspace = true
 rmp-serde.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["raw_value"] }
-tonic = { workspace = true, features = ["gzip", "deflate"] }
+tonic = { workspace = true, features = ["codegen", "router", "transport", "gzip", "deflate"] }
 tokio = { workspace = true, features = ["fs", "rt-multi-thread"] }
 tokio-stream = { workspace = true }
 rustfs-madmin.workspace = true
@@ -107,7 +107,7 @@ http.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["http2", "http1", "server"] }
 hyper-util = { workspace = true, features = ["tokio", "server-auto", "server-graceful", "client-legacy", "tracing"] }
-reqwest = { workspace = true, features = ["json", "multipart", "stream"] }
+reqwest = { workspace = true, features = ["rustls", "http2", "system-proxy", "json", "multipart", "stream"] }
 rustfs-signer.workspace = true
 
 # The MFA e2e test computes RFC 6238 codes itself rather than calling the
