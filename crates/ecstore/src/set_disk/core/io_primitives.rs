@@ -12230,7 +12230,7 @@ mod tests {
         ];
 
         let expected_items = expected_batch_read_version_items(&expected_items);
-        let mut results = map_batch_read_version_responses(&expected_items, responses).into_iter();
+        let mut results = map_batch_read_version_responses(&expected_items, responses);
         let first = results
             .next()
             .expect("slot 0 should exist")
@@ -12271,7 +12271,7 @@ mod tests {
             },
         ];
         let expected_items = expected_batch_read_version_items(&expected_items);
-        let results = map_batch_read_version_responses(
+        let mut results = map_batch_read_version_responses(
             &expected_items,
             vec![
                 BatchReadVersionResp {
@@ -12295,9 +12295,9 @@ mod tests {
             ],
         );
 
-        assert!(matches!(results.first().expect("slot 0 should exist"), Err(DiskError::FileNotFound)));
+        assert!(matches!(results.next().expect("slot 0 should exist"), Err(DiskError::FileNotFound)));
         assert!(matches!(
-            results.get(1).expect("slot 1 should exist"),
+            results.next().expect("slot 1 should exist"),
             Err(DiskError::FileVersionNotFound)
         ));
     }
@@ -12326,7 +12326,7 @@ mod tests {
                 error_code: 0,
             }],
         )
-        .pop()
+        .next()
         .expect("slot 0 should exist")
         .expect_err("identity mismatch should fail closed");
         assert!(
@@ -12363,7 +12363,7 @@ mod tests {
                 },
             ],
         )
-        .pop()
+        .next()
         .expect("slot 0 should exist")
         .expect_err("duplicate response index should fail closed");
         assert!(
@@ -12647,6 +12647,43 @@ mod tests {
         *bounded_metadata_fanout_order(bucket, object, total_disks, parity_shards)
             .get(initial_fanout)
             .expect("test geometry should leave one bounded spare disk")
+    }
+
+    #[test]
+    fn bounded_metadata_fanout_order_keeps_physical_parity_order_across_wrap() {
+        let bucket = "bounded-order-bucket";
+        for total_disks in [0, 1, 4, 16, 18] {
+            for parity in 0..=total_disks {
+                for key in 0..64 {
+                    let object = format!("object-{key}");
+                    let expected: Vec<_> = if parity == 0 || parity >= total_disks {
+                        (0..total_disks).collect()
+                    } else {
+                        let data_blocks = total_disks - parity;
+                        let distribution = FileInfo::new(&format!("{bucket}/{object}"), data_blocks, parity)
+                            .erasure
+                            .distribution;
+                        let data = (1..=data_blocks).map(|block| {
+                            distribution
+                                .iter()
+                                .position(|&value| value == block)
+                                .expect("data block has a disk")
+                        });
+                        let parity = distribution
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(disk, &block)| (block > data_blocks).then_some(disk));
+                        data.chain(parity).collect()
+                    };
+                    let order = bounded_metadata_fanout_order(bucket, &object, total_disks, parity);
+                    assert_eq!(
+                        order.as_slice(),
+                        expected.as_slice(),
+                        "{total_disks} disks, parity {parity}, key {object}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

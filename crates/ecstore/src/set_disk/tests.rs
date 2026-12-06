@@ -3792,6 +3792,12 @@ fn test_common_parity() {
     // Test with -1 values (ignored)
     let parities_with_invalid = vec![-1, 2, 2, -1];
     assert_eq!(SetDisks::common_parity(&parities_with_invalid, 1), 2);
+
+    assert_eq!(SetDisks::common_parity(&[4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 2, 2, 2, 2], 4), 4);
+    assert_eq!(SetDisks::common_parity(&[1, 1, 1, 1, 1, 6, 6, 6], 2), 6);
+    assert_eq!(SetDisks::common_parity(&[2, 4, 2, 4, 2, 4, 2, 4], 2), 4);
+    assert_eq!(SetDisks::common_parity(&[2, 6, 2, 6, 2, 6, -1, -1], 2), 6);
+    assert!([4, 5].contains(&SetDisks::common_parity(&[4, 5, 4, 5, 4, 5, 4, 5], 2)));
 }
 
 #[test]
