@@ -158,7 +158,7 @@ url.workspace = true
 dial9 = { workspace = true, optional = true, features = ["tokio", "process-resource"] }
 thiserror = { workspace = true }
 zstd = { workspace = true, features = ["zstdmt"] }
-sysinfo = { workspace = true }
+sysinfo = { workspace = true, features = ["system", "network"] }
 nvml-wrapper = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu", target_arch = "x86_64")))'.dependencies]

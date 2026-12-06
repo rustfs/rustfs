@@ -248,7 +248,6 @@ workspace = true
 
 [dependencies]
 lance = { workspace = true }
-lance-arrow = { workspace = true }
 lance-core = { workspace = true }
 lance-file = { workspace = true }
 lance-index = { workspace = true }
@@ -396,8 +395,8 @@ percent-encoding = { workspace = true }
 pin-project-lite.workspace = true
 parking_lot = { workspace = true }
 rust-embed = { workspace = true, features = ["interpolate-folder-path"] }
-shadow-rs = { workspace = true, default-features = false, features = ["build", "metadata"] }
-sysinfo = { workspace = true, features = ["multithread"] }
+shadow-rs = { workspace = true, default-features = false }
+sysinfo = { workspace = true, features = ["system", "disk", "network", "multithread"] }
 thiserror = { workspace = true }
 tracing.workspace = true
 url = { workspace = true }

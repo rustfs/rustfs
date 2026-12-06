@@ -145,7 +145,7 @@ rustfs-s3-types = { workspace = true }
 rustfs-gateway-stream = { workspace = true }
 
 # FTPS specific dependencies (optional)
-libunftp = { workspace = true, optional = true, features = ["experimental"] }
+libunftp = { workspace = true, optional = true, features = ["aws_lc_rs", "experimental"] }
 unftp-core = { workspace = true, optional = true }
 rustls = { workspace = true, default-features = false, optional = true, features = ["aws-lc-rs", "logging", "tls12", "prefer-post-quantum", "std"] }
 
@@ -181,7 +181,7 @@ base64-simd = { workspace = true, optional = true }
 async-compression = { workspace = true, optional = true, features = ["tokio", "gzip", "bzip2"] }
 
 # WebDAV specific dependencies (optional)
-dav-server = { workspace = true, optional = true }
+dav-server = { workspace = true, optional = true, features = ["proppatch"] }
 hyper = { workspace = true, optional = true, features = ["http2", "http1", "server"] }
 hyper-util = { workspace = true, optional = true, features = ["tokio", "server-auto", "server-graceful", "tracing"] }
 tokio-rustls = { workspace = true, default-features = false, optional = true, features = ["logging", "tls12", "aws-lc-rs"] }
@@ -193,6 +193,7 @@ subtle = { workspace = true, optional = true }
 socket2 = { workspace = true, optional = true, features = ["all"] }
 
 [dev-dependencies]
+dav-server = { workspace = true, features = ["memfs"] }
 rcgen = { workspace = true }
 tempfile = { workspace = true }
 temp-env = { workspace = true }
