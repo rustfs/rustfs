@@ -8012,6 +8012,31 @@ mod tests {
     }
 
     #[test]
+    fn metadata_fanout_quorum_candidate_latency_matches_sorted_valid_prefix() {
+        for count in [8, 32] {
+            let observations: Vec<_> = (0u64..count)
+                .map(|index| MetadataFanoutObservation {
+                    elapsed: Duration::from_millis((count - index) / 2),
+                    valid: index % 3 != 0,
+                    ignored: false,
+                    outcome: "",
+                })
+                .collect();
+            let mut expected: Vec<_> = observations
+                .iter()
+                .filter(|observation| observation.valid)
+                .map(|observation| observation.elapsed)
+                .collect();
+            expected.sort_unstable();
+            let diagnostics = MetadataFanoutDiagnostics::new(Duration::ZERO, observations);
+            for (index, latency) in expected.iter().enumerate() {
+                assert_eq!(diagnostics.quorum_candidate_latency(index + 1), Some(*latency));
+            }
+            assert_eq!(diagnostics.quorum_candidate_latency(expected.len() + 1), None);
+        }
+    }
+
+    #[test]
     fn metadata_fanout_quorum_candidate_latency_requires_enough_valid_responses() {
         let valid = metadata_fanout_test_fileinfo("object");
         let diagnostics = MetadataFanoutDiagnostics::new(

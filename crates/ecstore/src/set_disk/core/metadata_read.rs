@@ -597,14 +597,17 @@ impl MetadataFanoutDiagnostics {
             return Some(Duration::ZERO);
         }
 
-        let mut valid_latencies = self
+        let mut valid_latencies: smallvec::SmallVec<[Duration; MAX_ERASURE_SET_DRIVE_COUNT]> = self
             .observations
             .iter()
             .filter(|observation| observation.valid)
             .map(|observation| observation.elapsed)
-            .collect::<Vec<_>>();
-        valid_latencies.sort_unstable();
-        valid_latencies.get(read_quorum.saturating_sub(1)).copied()
+            .collect();
+        if read_quorum > valid_latencies.len() {
+            return None;
+        }
+        let (_, latency, _) = valid_latencies.select_nth_unstable(read_quorum - 1);
+        Some(*latency)
     }
 
     pub(in crate::set_disk) fn record(&self, path: &'static str) {
