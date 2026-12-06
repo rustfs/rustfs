@@ -15704,9 +15704,33 @@ impl ECStore {
     /// data movement to drain. Startup uses it before any movement runs.
     #[tracing::instrument(skip_all)]
     pub async fn refresh_pool_status_meta(&self) -> Result<()> {
+        let persisted = self.load_runtime_pool_meta("refresh pool status metadata failed").await?;
         let movement_gate = self.ctx.data_movement_operation_gate();
         let movement_guard = movement_gate.write_owned().await;
-        self.publish_pool_status_refresh(movement_guard).await
+        self.publish_loaded_pool_status_refresh(persisted, movement_guard).await;
+        Ok(())
+    }
+
+    /// Non-blocking refresh of pool status metadata for background supervision
+    /// and admin reads. Never queues a blocking writer on `data_movement_operation_gate`:
+    /// a fair-RwLock writer queued behind a long-lived `scanner_publication_lease` or
+    /// in-flight movement read stalls every subsequent movement reader (including
+    /// `DeleteBucket` usage cleanup and `ScannerActivity` RPCs) until lease TTL expiry.
+    ///
+    /// Also performs the disk/RPC load outside `data_movement_operation_gate` so slow
+    /// partition RPCs never hold the exclusive write gate. Returns `(snapshot, published)`.
+    #[tracing::instrument(skip_all)]
+    pub(crate) async fn try_refresh_pool_status_meta(&self) -> Result<(PoolMeta, bool)> {
+        let persisted = self.load_runtime_pool_meta("read pool status metadata failed").await?;
+        if let Ok(movement_guard) = self.ctx.data_movement_operation_gate().try_write_owned() {
+            self.publish_loaded_pool_status_refresh(persisted, movement_guard).await;
+            return Ok((self.pool_meta.read().await.clone(), true));
+        }
+
+        let active_workers = self.decommission_worker_activity().await;
+        let mut snapshot = self.pool_meta.read().await.clone();
+        merge_pool_status_refresh(&mut snapshot, persisted, &active_workers);
+        Ok((snapshot, false))
     }
 
     /// Pool metadata for an admin status read. It never waits for data
@@ -15718,16 +15742,7 @@ impl ECStore {
     /// state changes while an operation that sampled the old state is running.
     #[tracing::instrument(skip_all)]
     pub async fn pool_status_meta_snapshot(&self) -> Result<PoolMeta> {
-        if let Ok(movement_guard) = self.ctx.data_movement_operation_gate().try_write_owned() {
-            self.publish_pool_status_refresh(movement_guard).await?;
-            return Ok(self.pool_meta.read().await.clone());
-        }
-
-        let persisted = self.load_runtime_pool_meta("read pool status metadata failed").await?;
-        let active_workers = self.decommission_worker_activity().await;
-        let mut snapshot = self.pool_meta.read().await.clone();
-        merge_pool_status_refresh(&mut snapshot, persisted, &active_workers);
-        Ok(snapshot)
+        self.try_refresh_pool_status_meta().await.map(|(snapshot, _)| snapshot)
     }
 
     /// Admin-only diagnostic snapshot. A transient metadata read failure is
@@ -15794,17 +15809,20 @@ impl ECStore {
         (diagnostics, metadata_status)
     }
 
-    /// Load and publish under the movement writer, so no movement read sees
-    /// the transition mid-operation and no transition interleaves the load.
-    async fn publish_pool_status_refresh(&self, _movement_guard: tokio::sync::OwnedRwLockWriteGuard<()>) -> Result<()> {
-        let persisted = self.load_runtime_pool_meta("refresh pool status metadata failed").await?;
+    /// Publish an already-loaded snapshot under the movement writer, so no
+    /// movement read sees the transition mid-operation while disk/RPC loads
+    /// remain outside the exclusive gate.
+    async fn publish_loaded_pool_status_refresh(
+        &self,
+        persisted: PoolMeta,
+        _movement_guard: tokio::sync::OwnedRwLockWriteGuard<()>,
+    ) {
         let active_workers = self.decommission_worker_activity().await;
 
         let mut pool_meta = self.pool_meta.write().await;
         if merge_pool_status_refresh(&mut pool_meta, persisted, &active_workers) {
             self.ctx.advance_data_movement_operation_epoch();
         }
-        Ok(())
     }
 
     async fn decommission_worker_activity(&self) -> Vec<bool> {
