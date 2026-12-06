@@ -19,8 +19,9 @@ use std::io::Cursor;
 
 use arbitrary::{Arbitrary, Unstructured};
 use bytes::Bytes;
-use http::{HeaderName, HeaderValue, Method, Request, Uri};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Uri};
 use quick_xml::events::Event as XmlEvent;
+use rustfs_ecstore::api::bucket as ecstore_bucket;
 use rustfs_ecstore::fuzz_exports::{
     BitrotReader, BitrotWriter, bitrot_verify,
     cors_tagging::{parse_cors, parse_tagging},
@@ -42,7 +43,7 @@ use rustfs_policy::policy::{
     resource::Resource,
     statement::BPStatement,
 };
-use rustfs_rio::{DecryptReader, EncryptReader};
+use rustfs_rio::{Checksum, ChecksumMismatch, ChecksumType, DecryptReader, EncryptReader, HashReader};
 use rustfs_signer::{
     request_signature_v4::{get_signature, get_signing_key},
     try_pre_sign_v4, try_sign_v4,
@@ -244,6 +245,56 @@ pub fn fuzz_filemeta_decode(data: &[u8]) {
         let decoded = FileMeta::load(&encoded).expect("structured FileMeta must reload");
         assert_eq!(decoded.versions.len(), fm.versions.len());
         assert_sorts_before_total_order(&decoded);
+    }
+}
+
+/// Exercise the persisted metadata mutation behind configuration-only deletes.
+pub fn fuzz_bucket_config_clear(data: &[u8]) {
+    use ecstore_bucket::metadata::{BUCKET_LOGGING_CONFIG, BUCKET_NOTIFICATION_CONFIG, BucketMetadata};
+    use time::{Duration, OffsetDateTime};
+
+    let Some((&selector, payload)) = data.split_first() else {
+        return;
+    };
+    let payload = &payload[..payload.len().min(4096)];
+    let (notification, logging) = payload.split_at(payload.len() / 2);
+    let written = OffsetDateTime::UNIX_EPOCH + Duration::seconds(2);
+    let cleared = written + Duration::seconds(1);
+    let mut metadata = BucketMetadata::new("config-clear-fixture");
+    metadata.created = written - Duration::seconds(1);
+    metadata.bucket_incarnation_id = uuid::Uuid::from_u128(1);
+    metadata
+        .update_config_at(BUCKET_NOTIFICATION_CONFIG, notification.to_vec(), written)
+        .unwrap();
+    metadata
+        .update_config_at(BUCKET_LOGGING_CONFIG, logging.to_vec(), written)
+        .unwrap();
+
+    let clear_notification = selector & 1 == 0;
+    let config = if clear_notification {
+        BUCKET_NOTIFICATION_CONFIG
+    } else {
+        BUCKET_LOGGING_CONFIG
+    };
+    metadata.update_config_at(config, Vec::new(), cleared).unwrap();
+    let mut bytes = Vec::new();
+    metadata.encode_to(&mut bytes).unwrap();
+    let mut restored = BucketMetadata::default();
+    restored.decode_from(&mut bytes.as_slice()).unwrap();
+
+    assert_eq!(restored.name, metadata.name);
+    assert_eq!(restored.created, metadata.created);
+    assert_eq!(restored.bucket_incarnation_id, metadata.bucket_incarnation_id);
+    if clear_notification {
+        assert!(restored.notification_config_xml.is_empty());
+        assert_eq!(restored.notification_config_updated_at, cleared);
+        assert_eq!(restored.logging_config_xml, logging);
+        assert_eq!(restored.logging_config_updated_at, written);
+    } else {
+        assert!(restored.logging_config_xml.is_empty());
+        assert_eq!(restored.logging_config_updated_at, cleared);
+        assert_eq!(restored.notification_config_xml, notification);
+        assert_eq!(restored.notification_config_updated_at, written);
     }
 }
 
@@ -990,12 +1041,49 @@ struct FuzzSigV4XmlSpec {
     parts: Vec<(u16, u32)>,
 }
 
+// Exercise the production reader used by UploadPart after checksum header selection.
+async fn check_upload_part_checksum(data: &[u8]) {
+    let mut payload = vec![0];
+    payload.extend_from_slice(&data[..data.len().min(4096)]);
+    let mut damaged = payload.clone();
+    damaged[0] = 1;
+    let size = i64::try_from(payload.len()).expect("bounded body");
+    let mut headers = HeaderMap::new();
+    let reader_without_checksum =
+        HashReader::from_stream(Cursor::new(payload.clone()), size, size, None, None, false).expect("valid sizes");
+    assert_eq!(reader_without_checksum.content_crc_type(), None);
+
+    for algorithm in [ChecksumType::SHA256, ChecksumType::CRC32] {
+        let checksum = Checksum::new_from_data(algorithm, &payload).expect("supported algorithm");
+        let name = algorithm.key().expect("known header");
+        headers.insert(name, HeaderValue::from_str(&checksum.encoded).expect("ASCII digest"));
+        for (body, valid) in [(&payload, true), (&damaged, false)] {
+            let mut reader =
+                HashReader::from_stream(Cursor::new(body.clone()), size, size, None, None, false).expect("valid sizes");
+            reader.add_checksum(&headers, None, false).expect("valid checksum header");
+            assert_eq!(reader.content_crc_type(), Some(algorithm));
+            let mut received = Vec::new();
+            let result = reader.read_to_end(&mut received).await;
+            if valid {
+                result.expect("matching digest must succeed");
+                assert_eq!(received, payload);
+                assert_eq!(reader.checksum().expect("checksum retained").encoded, checksum.encoded);
+            } else {
+                let error = result.expect_err("body change must fail the digest");
+                assert!(error.get_ref().is_some_and(|cause| cause.is::<ChecksumMismatch>()));
+            }
+        }
+        headers.remove(name);
+    }
+}
+
 pub fn fuzz_s3_sigv4_and_xml(data: &[u8]) {
     if data.len() > 64 * 1024 {
         return;
     }
 
     shared_runtime().block_on(async {
+        check_upload_part_checksum(data).await;
         // 1. Untrusted XML security gate + production S3 control-plane XML decoders
         if validate_xml_envelope_bounds(data).is_ok() {
             let _ = parse_lifecycle_legacy_dates(data);

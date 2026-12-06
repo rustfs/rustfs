@@ -163,17 +163,17 @@ rustfs-dst-runtime = { path = "vendor/rustfs-dst-runtime", default-features = fa
 rustfs-dst-faults = { path = "vendor/rustfs-dst-faults", default-features = false }
 
 # Pin the gateway and its protocol crates to the same revision.
-rustfs-gateway-types = { git = "https://github.com/rustfs/gateway.git", rev = "a168aba4f230bb79b01743b97542b81061eaf69c", version = "0.44.0", default-features = false }
-rustfs-gateway-stream = { git = "https://github.com/rustfs/gateway.git", rev = "a168aba4f230bb79b01743b97542b81061eaf69c", version = "0.2.0", default-features = false }
+rustfs-gateway-types = { git = "https://github.com/rustfs/gateway.git", rev = "ccead0d4c0d595a5ae84ac8d685f8326e8c69974", version = "0.44.0", default-features = false }
+rustfs-gateway-stream = { git = "https://github.com/rustfs/gateway.git", rev = "ccead0d4c0d595a5ae84ac8d685f8326e8c69974", version = "0.2.0", default-features = false }
 # The gateway framework itself, consumed for its extension traits by the ring-2
 # adapter. `default-features = false` keeps the `server` feature, and with it the
 # server crate, out of the build.
-rustfs-gateway = { git = "https://github.com/rustfs/gateway.git", rev = "a168aba4f230bb79b01743b97542b81061eaf69c", version = "0.70.0", default-features = false }
+rustfs-gateway = { git = "https://github.com/rustfs/gateway.git", rev = "ccead0d4c0d595a5ae84ac8d685f8326e8c69974", version = "0.70.0", default-features = false }
 # Test-only: builds the `EffectiveHost` a host-resolution test queries with.
-rustfs-gateway-http = { git = "https://github.com/rustfs/gateway.git", rev = "a168aba4f230bb79b01743b97542b81061eaf69c", default-features = false }
-rustfs-gateway-core = { git = "https://github.com/rustfs/gateway.git", rev = "a168aba4f230bb79b01743b97542b81061eaf69c", version = "0.67.0", default-features = false }
-rustfs-gateway-corpus-recorder = { git = "https://github.com/rustfs/gateway.git", rev = "a168aba4f230bb79b01743b97542b81061eaf69c", version = "0.1.0", default-features = false }
-rustfs-gateway-dialect-rustfs-admin = { git = "https://github.com/rustfs/gateway.git", rev = "a168aba4f230bb79b01743b97542b81061eaf69c", version = "0.15.0", default-features = false }
+rustfs-gateway-http = { git = "https://github.com/rustfs/gateway.git", rev = "ccead0d4c0d595a5ae84ac8d685f8326e8c69974", default-features = false }
+rustfs-gateway-core = { git = "https://github.com/rustfs/gateway.git", rev = "ccead0d4c0d595a5ae84ac8d685f8326e8c69974", version = "0.67.0", default-features = false }
+rustfs-gateway-corpus-recorder = { git = "https://github.com/rustfs/gateway.git", rev = "ccead0d4c0d595a5ae84ac8d685f8326e8c69974", version = "0.1.0", default-features = false }
+rustfs-gateway-dialect-rustfs-admin = { git = "https://github.com/rustfs/gateway.git", rev = "ccead0d4c0d595a5ae84ac8d685f8326e8c69974", version = "0.15.0", default-features = false }
 
 # Async Runtime and Networking
 async-channel = "2.5.0"
@@ -464,20 +464,26 @@ debug = true
 [profile.release]
 opt-level = 3
 lto = "thin"
-codegen-units = 1
+# Parallelize LLVM codegen and ThinLTO across multi-core CPUs for nightly, CI,
+# and local `--release` builds across all workspace crates and dependencies.
+codegen-units = 16
 debug = 0
 strip = "symbols"
 split-debuginfo = "off"
+# Keep the default `panic = "unwind"`; do not enable `panic = "abort"`, as
+# production HTTP/console `CatchPanicLayer` and runtime `catch_unwind`
+# boundaries rely on unwinding for fault isolation.
 
-# Keep `codegen-units = 1` across storage, erasure-coding, crypto, and I/O
-# workspace crates while letting the top-level `rustfs` server crate (forced to
-# recompile on every release/nightly build via `touch rustfs/build.rs`) fan out
-# LLVM codegen and ThinLTO across multi-core release runners.
-[profile.release.package.rustfs]
-codegen-units = 16
-
+# Used for official release candidates and tags: maximizes runtime optimization
+# while retaining DWARF line tables and symbol tables so release workflows can
+# extract separate debug symbol archives (`.debug`/`.dSYM`/`.pdb`) and preserve
+# flamegraph and core dump diagnostics.
 [profile.production]
 inherits = "release"
+lto = "fat"
+codegen-units = 1
+debug = "line-tables-only"
+strip = "none"
 
 [profile.profiling]
 inherits = "release"
