@@ -23,6 +23,8 @@ use super::{
     is_codec_streaming_multipart_enabled, is_multipart_reader_setup_prefetch_enabled, object_fits_single_block,
     part_checksum_algorithm, reduce_read_quorum_errs, to_object_err, try_read_inline_data_shards_direct, warn,
 };
+#[cfg(feature = "e2e-test-hooks")]
+use crate::diagnostics::get::GET_METADATA_RESPONSE_TIMEOUT;
 use crate::diagnostics::get::{
     GET_DIRECT_MEMORY_SUBPATH_DISK_DATA_BLOCKS, GET_DIRECT_MEMORY_SUBPATH_INLINE_BUFFERED, GET_METADATA_CACHE_DECISION_HIT,
     GET_METADATA_CACHE_DECISION_MISS, GET_METADATA_CACHE_DECISION_REJECT, GET_METADATA_CACHE_DECISION_SKIP,
@@ -57,6 +59,9 @@ use std::{
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 pub(super) const GET_OBJECT_PATH_MID_SIZE_STREAMING: &str = "mid_size_streaming";
+
+#[cfg(feature = "e2e-test-hooks")]
+const EVENT_OBJECT_METADATA_TIMEOUT: &str = "object_metadata_timeout";
 
 #[derive(Clone)]
 struct MetadataCacheAuthority {
@@ -1086,6 +1091,19 @@ impl SetDisks {
         let mut metadata_read = match metadata_read_result {
             Ok(metadata_read) => metadata_read,
             Err(err) => {
+                #[cfg(feature = "e2e-test-hooks")]
+                if err == DiskError::Timeout {
+                    tracing::warn!(
+                        event = EVENT_OBJECT_METADATA_TIMEOUT,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_SET_DISK,
+                        state = "failed",
+                        stage = "fanout",
+                        bucket,
+                        object,
+                        "Object metadata read timed out"
+                    );
+                }
                 let err = StorageError::from(err);
                 rustfs_io_metrics::record_get_object_metadata_quorum_result(metadata_metrics_path, metadata_quorum_outcome(&err));
                 return Err(err);
@@ -1096,6 +1114,35 @@ impl SetDisks {
         let condition_stopped = metadata_read.condition_stopped;
         let verified_inline_body = metadata_read.verified_inline_body.take();
         let (mut parts_metadata, errs, metadata_fanout_diagnostics) = metadata_read.into_legacy();
+        #[cfg(feature = "e2e-test-hooks")]
+        let observe_metadata_timeout = |stage: &'static str, err: &DiskError| {
+            if *err != DiskError::Timeout {
+                return;
+            }
+            let timeouts = errs.iter().filter(|error| matches!(error, Some(DiskError::Timeout))).count();
+            let observations = &metadata_fanout_diagnostics.observations;
+            let reported_timeouts = observations
+                .iter()
+                .filter(|observation| observation.outcome == GET_METADATA_RESPONSE_TIMEOUT)
+                .count();
+            tracing::warn!(
+                event = EVENT_OBJECT_METADATA_TIMEOUT,
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_SET_DISK,
+                state = "failed",
+                stage,
+                bucket,
+                object,
+                disk_count = disks.len(),
+                disk_responses = observations.len(),
+                valid_responses = metadata_fanout_diagnostics.valid_responses(),
+                reported_timeouts,
+                timeouts,
+                complete = metadata_fanout_complete,
+                fanout_ms = %metadata_fanout_diagnostics.fanout_duration.as_millis(),
+                "Object metadata read timed out"
+            );
+        };
         metadata_fanout_diagnostics.record(metadata_metrics_path);
         // warn!("get_object_fileinfo parts_metadata {:?}", &parts_metadata);
         // warn!("get_object_fileinfo {}/{} errs {:?}", bucket, object, &errs);
@@ -1117,6 +1164,8 @@ impl SetDisks {
         {
             Ok(v) => v,
             Err(raw_err) => {
+                #[cfg(feature = "e2e-test-hooks")]
+                observe_metadata_timeout("quorum", &raw_err);
                 if raw_err == DiskError::ErasureReadQuorum
                     && vid.is_empty()
                     && dangling_read != DanglingRead::KeepQuorumError
@@ -1149,6 +1198,8 @@ impl SetDisks {
         let write_quorum = usize::try_from(write_quorum)
             .map_err(|_| to_object_err(DiskError::ErasureWriteQuorum.into(), vec![bucket, object]))?;
         if let Some(err) = reduce_read_quorum_errs(&errs, OBJECT_OP_IGNORED_ERRS, read_quorum) {
+            #[cfg(feature = "e2e-test-hooks")]
+            observe_metadata_timeout("reduce", &err);
             if let Some(not_found) = dangling_not_found(&err) {
                 rustfs_io_metrics::record_get_object_metadata_quorum_result(metadata_metrics_path, "not_found");
                 record_get_stage_duration_if_enabled(
@@ -1173,6 +1224,8 @@ impl SetDisks {
             {
                 Ok(selection) => selection,
                 Err(err) => {
+                    #[cfg(feature = "e2e-test-hooks")]
+                    observe_metadata_timeout("select", &err);
                     if err == DiskError::ErasureReadQuorum
                         && vid.is_empty()
                         && dangling_read != DanglingRead::KeepQuorumError
