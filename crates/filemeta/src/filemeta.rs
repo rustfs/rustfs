@@ -1103,9 +1103,17 @@ impl FileMeta {
             self.data.as_slice(),
             volume,
             path,
-            version_id,
+            Self::parse_version_selector(version_id)?,
             opts,
         )
+    }
+
+    fn parse_version_selector(version_id: &str) -> Result<Option<Uuid>> {
+        if version_id.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(Uuid::parse_str(version_id)?))
+        }
     }
 
     fn decode_fileinfo_from_buf(
@@ -1115,11 +1123,7 @@ impl FileMeta {
         version_id: &str,
         opts: FileInfoDecodeOptions,
     ) -> Result<FileInfo> {
-        let vid = if version_id.is_empty() {
-            None
-        } else {
-            Some(Uuid::parse_str(version_id)?)
-        };
+        let vid = Self::parse_version_selector(version_id)?;
 
         let (meta, inline_buf) = Self::parse_validated_xl_envelope(buf)?;
         let (versions_len, header_ver, meta) = if meta.is_empty() {
@@ -1148,7 +1152,7 @@ impl FileMeta {
             inline_buf,
             volume,
             path,
-            version_id,
+            vid,
             opts,
         )
     }
@@ -1159,19 +1163,13 @@ impl FileMeta {
         inline_data: &[u8],
         volume: &str,
         path: &str,
-        version_id: &str,
+        requested_version: Option<Uuid>,
         opts: FileInfoDecodeOptions,
     ) -> Result<FileInfo>
     where
         I: IntoIterator<Item = Result<(FileMetaVersionHeader, &'a [u8])>>,
     {
-        let vid = {
-            if !version_id.is_empty() {
-                Uuid::parse_str(version_id)?
-            } else {
-                Uuid::nil()
-            }
-        };
+        let vid = requested_version.unwrap_or_default();
         // A nil selector denotes the null version slot, which legacy metadata
         // may encode as either an absent UUID or an explicit nil UUID.
         let matches_version = |actual: Option<Uuid>| {
@@ -1231,7 +1229,7 @@ impl FileMeta {
                 continue;
             }
 
-            if !version_id.is_empty() && !matches_version(header.version_id) {
+            if requested_version.is_some() && !matches_version(header.version_id) {
                 is_latest = false;
                 succ_mod_time = header.mod_time;
                 continue;
@@ -1258,7 +1256,7 @@ impl FileMeta {
         }
 
         if !found {
-            if version_id.is_empty() {
+            if requested_version.is_none() {
                 if opts.include_free_versions
                     && non_free_versions == 0
                     && let Some(free_version) = found_free_version
@@ -1278,7 +1276,7 @@ impl FileMeta {
             return Ok(fi);
         }
 
-        if version_id.is_empty() {
+        if requested_version.is_none() {
             Err(Error::FileNotFound)
         } else {
             Err(Error::FileVersionNotFound)
