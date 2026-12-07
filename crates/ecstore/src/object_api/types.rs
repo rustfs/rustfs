@@ -2921,11 +2921,42 @@ impl ObjectInfo {
                 return Ok((HashMap::new(), false));
             }
 
-            let (checksums, is_multipart) = rustfs_rio::read_checksums(data.as_ref(), 0);
-            return Ok((checksums, is_multipart));
+            if part == 0 {
+                return Ok(rustfs_rio::read_checksums(data.as_ref(), 0));
+            }
+            return Ok(self.part_checksum_from_record(data.as_ref(), part));
         }
 
         Ok((HashMap::new(), false))
+    }
+
+    /// The checksum of part number `part` (1-based) in the object's checksum
+    /// record. A completed multipart upload records the digest of each part in
+    /// completion order, so the part is looked up by its position, which is not
+    /// its number when the upload skipped numbers. The checksum type reported
+    /// is the object's. A record that does not list its parts has no checksum
+    /// for a part of a multipart object.
+    fn part_checksum_from_record(&self, record: &[u8], part: usize) -> (HashMap<String, String>, bool) {
+        let position = match self.parts.iter().position(|p| p.number == part) {
+            Some(index) => index + 1,
+            None if self.parts.is_empty() => part,
+            None => return (HashMap::new(), false),
+        };
+        let Ok(position) = i32::try_from(position) else {
+            return (HashMap::new(), false);
+        };
+        let (mut checksums, is_multipart) = rustfs_rio::read_checksums(record, position);
+        if checksums.is_empty() || (!is_multipart && self.parts.len() > 1) {
+            return (HashMap::new(), false);
+        }
+        // `read_checksums` reports FULL_OBJECT for the whole object only.
+        if let Some(object_type) = rustfs_rio::read_checksums(record, 0)
+            .0
+            .remove(rustfs_utils::http::headers::AMZ_CHECKSUM_TYPE)
+        {
+            checksums.insert(rustfs_utils::http::headers::AMZ_CHECKSUM_TYPE.to_string(), object_type);
+        }
+        (checksums, is_multipart)
     }
 }
 
@@ -3827,6 +3858,135 @@ mod tests {
 
         assert!(!is_multipart);
         assert_eq!(checksums.get(&checksum_key), Some(&expected_checksum));
+    }
+
+    /// A completed upload's checksum record and the checksums of its parts, as
+    /// `complete_multipart_upload` writes them, with `parts` numbered as given.
+    fn multipart_checksum_info(
+        checksum_type: rustfs_rio::ChecksumType,
+        part_numbers: &[usize],
+    ) -> (ObjectInfo, Vec<rustfs_rio::Checksum>, String) {
+        let mut running = rustfs_rio::Checksum {
+            checksum_type,
+            ..Default::default()
+        };
+        let mut combined = Vec::new();
+        let mut part_checksums = Vec::new();
+        for number in part_numbers {
+            let data = format!("payload of part {number}");
+            let part = rustfs_rio::Checksum::new_from_data(checksum_type, data.as_bytes()).expect("part checksum");
+            if checksum_type.full_object_requested() {
+                running
+                    .add_part(&part, i64::try_from(data.len()).expect("part size"))
+                    .expect("add part to the full-object checksum");
+            }
+            combined.extend_from_slice(&part.raw);
+            part_checksums.push(part);
+        }
+        // The record `multipart_object_checksum_record` writes.
+        let mut record_type = checksum_type;
+        record_type
+            .merge(rustfs_rio::ChecksumType::MULTIPART)
+            .merge(rustfs_rio::ChecksumType::INCLUDES_MULTIPART);
+        let record = if checksum_type.full_object_requested() {
+            running.checksum_type = record_type;
+            running
+        } else {
+            rustfs_rio::Checksum::new_from_data(record_type, &combined).expect("record")
+        };
+        let info = ObjectInfo {
+            checksum: Some(record.to_bytes(&combined)),
+            parts: Arc::new(
+                part_numbers
+                    .iter()
+                    .map(|&number| ObjectPartInfo {
+                        number,
+                        ..Default::default()
+                    })
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        (info, part_checksums, checksum_type.to_string())
+    }
+
+    #[test]
+    fn decrypt_checksums_reads_each_part_checksum_of_a_multipart_record() {
+        let (info, parts, key) = multipart_checksum_info(rustfs_rio::ChecksumType::from_string("sha256"), &[1, 2, 3]);
+
+        for (index, part) in parts.iter().enumerate() {
+            let (checksums, is_multipart) = info
+                .decrypt_checksums(index + 1, &HeaderMap::new())
+                .expect("part checksum should decode");
+            assert!(is_multipart);
+            assert_eq!(checksums.get(&key), Some(&part.encoded), "part {}", index + 1);
+            assert_eq!(checksums.get(rustfs_utils::http::headers::AMZ_CHECKSUM_TYPE), None);
+        }
+
+        let (checksums, _) = info
+            .decrypt_checksums(0, &HeaderMap::new())
+            .expect("object checksum should decode");
+        assert!(checksums.get(&key).is_some_and(|object| object.ends_with("-3")));
+    }
+
+    #[test]
+    fn decrypt_checksums_finds_a_part_by_number_when_the_upload_skipped_numbers() {
+        let (info, parts, key) = multipart_checksum_info(rustfs_rio::ChecksumType::from_string("sha256"), &[1, 3, 4]);
+
+        for (number, part) in [1, 3, 4].into_iter().zip(&parts) {
+            let (checksums, _) = info
+                .decrypt_checksums(number, &HeaderMap::new())
+                .expect("part checksum should decode");
+            assert_eq!(checksums.get(&key), Some(&part.encoded), "part {number}");
+        }
+
+        let (checksums, is_multipart) = info
+            .decrypt_checksums(2, &HeaderMap::new())
+            .expect("a missing part should decode");
+        assert!(checksums.is_empty());
+        assert!(!is_multipart);
+    }
+
+    #[test]
+    fn decrypt_checksums_keeps_the_full_object_type_for_a_part() {
+        let checksum_type = rustfs_rio::ChecksumType::from_string_with_obj_type("crc32", "FULL_OBJECT");
+        let (info, parts, key) = multipart_checksum_info(checksum_type, &[1, 2]);
+
+        let (checksums, is_multipart) = info
+            .decrypt_checksums(2, &HeaderMap::new())
+            .expect("part checksum should decode");
+        assert!(is_multipart);
+        assert_eq!(checksums.get(&key), Some(&parts[1].encoded));
+        assert_eq!(
+            checksums
+                .get(rustfs_utils::http::headers::AMZ_CHECKSUM_TYPE)
+                .map(String::as_str),
+            Some("FULL_OBJECT")
+        );
+    }
+
+    #[test]
+    fn decrypt_checksums_has_no_part_checksum_in_a_record_without_parts() {
+        // A record without the MULTIPART flag, on an object of two parts.
+        let checksum = rustfs_rio::Checksum::new_from_data(rustfs_rio::ChecksumType::CRC32, b"whole object").expect("checksum");
+        let info = ObjectInfo {
+            checksum: Some(checksum.to_bytes(&[])),
+            parts: Arc::new(
+                [1, 2]
+                    .map(|number| ObjectPartInfo {
+                        number,
+                        ..Default::default()
+                    })
+                    .to_vec(),
+            ),
+            ..Default::default()
+        };
+
+        for part in [1, 2] {
+            let (checksums, is_multipart) = info.decrypt_checksums(part, &HeaderMap::new()).expect("record should decode");
+            assert!(checksums.is_empty(), "part {part}");
+            assert!(!is_multipart);
+        }
     }
 
     #[test]
