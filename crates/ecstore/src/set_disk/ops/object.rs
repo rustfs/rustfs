@@ -6593,9 +6593,8 @@ impl SetDisks {
                     rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_BEFORE_RENAME,
                     commit_before_rename_started,
                 );
-                let lock_held_rename_started = rustfs_io_metrics::put_stage_timer();
-                let commit_rename_timing =
-                    commit_lock_telemetry.map(|(contended, vote_rpcs)| (contended, vote_rpcs, Instant::now()));
+                let record_rename_stage = rustfs_io_metrics::put_stage_metrics_enabled();
+                let rename_started = (record_rename_stage || commit_lock_telemetry.is_some()).then(Instant::now);
                 let mut rename_result = SetDisks::rename_data_owned_with_fence(
                     &commit_disks,
                     (RUSTFS_META_TMP_BUCKET, commit_tmp_dir),
@@ -6617,16 +6616,23 @@ impl SetDisks {
                     ),
                 )
                 .await;
-                if rename_result.is_ok()
-                    && let Some((contended, vote_rpcs, started)) = commit_rename_timing
+                if let Some(started) = rename_started
+                    && (record_rename_stage || rename_result.is_ok())
                 {
-                    rustfs_io_metrics::record_commit_lock_held_rename(contended, started.elapsed());
-                    rustfs_io_metrics::record_commit_vote_rpcs("put_object_commit", contended, u64::from(vote_rpcs));
+                    let elapsed = started.elapsed();
+                    if rename_result.is_ok()
+                        && let Some((contended, vote_rpcs)) = commit_lock_telemetry
+                    {
+                        rustfs_io_metrics::record_commit_lock_held_rename(contended, elapsed);
+                        rustfs_io_metrics::record_commit_vote_rpcs("put_object_commit", contended, u64::from(vote_rpcs));
+                    }
+                    if record_rename_stage {
+                        rustfs_io_metrics::record_put_object_stage_duration(
+                            rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_NAMESPACE_LOCK_HELD_RENAME,
+                            duration_millis_f64(elapsed),
+                        );
+                    }
                 }
-                rustfs_io_metrics::record_put_object_stage_duration_from(
-                    rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_NAMESPACE_LOCK_HELD_RENAME,
-                    lock_held_rename_started,
-                );
                 let commit_after_rename_to_return_started = rustfs_io_metrics::put_stage_timer();
                 let lock_held_rename_result_to_tail_handoff_started = rustfs_io_metrics::put_stage_timer();
                 if let Some(scope) = commit_scanner_publication_scope.as_ref() {
