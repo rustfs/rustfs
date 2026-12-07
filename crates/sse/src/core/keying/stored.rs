@@ -21,7 +21,6 @@
 use crate::core::keying::context::{build_object_encryption_context, decode_minio_kms_context};
 use crate::core::keying::direct::{read_stored_ssec_nonce, read_wrapped_data_key};
 use crate::core::keying::material::EncryptionKeyKind;
-use crate::core::keying::metadata::recode_minio_kms_context;
 #[cfg(feature = "m-compatible")]
 use crate::core::keying::object::{
     infer_minio_managed_sse_type, is_legacy_rustfs_managed_metadata, parse_minio_managed_sealed_key, read_sealed_data_key,
@@ -38,9 +37,8 @@ use crate::kms::provider::decrypt_unenveloped_sealed_dek;
 use crate::kms::provider::{SseDekProvider, bare_data_key_kms_provider, kms_sse_dek_provider_for_operation};
 use rustfs_kms::is_data_key_envelope;
 use rustfs_utils::http::headers::AMZ_ENCRYPTION_KMS;
-use rustfs_utils::http::object_encryption_keys::{
-    INTERNAL_ENCRYPTION_KEY_ID_HEADER, SSEType, contains_managed_encryption_metadata, normalize_managed_metadata,
-};
+use rustfs_utils::http::object_encryption_keys::{SSEType, contains_managed_encryption_metadata, recorded_managed_kms_key_id};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -115,12 +113,10 @@ pub(crate) fn open_under_customer_key(
 pub(crate) struct StoredManagedKey<'a> {
     /// The object's metadata as stored.
     metadata: &'a HashMap<String, String>,
-    /// The same metadata with the managed keys normalized.
-    normalized_metadata: HashMap<String, String>,
     /// The scheme the object was written under.
     pub(crate) sse_type: SSEType,
     /// The KMS key id the object recorded, if it recorded one.
-    pub(crate) recorded_kms_key_id: Option<String>,
+    pub(crate) recorded_kms_key_id: Option<&'a str>,
 }
 
 /// Prefix MinIO puts on the key id of every `aws:kms` response
@@ -137,9 +133,9 @@ impl StoredManagedKey<'_> {
     /// must see the same value after the drives move to RustFS. `kms_key_id`
     /// stays the bare id everywhere else: authorization and the unwrap name the
     /// key itself.
-    pub(crate) fn response_kms_key_id(&self, kms_key_id: String) -> String {
+    pub(crate) fn response_kms_key_id(&self, kms_key_id: Cow<'_, str>) -> String {
         if self.metadata.contains_key("x-amz-server-side-encryption") || kms_key_id.starts_with(MINIO_KMS_KEY_ARN_PREFIX) {
-            return kms_key_id;
+            return kms_key_id.into_owned();
         }
         format!("{MINIO_KMS_KEY_ARN_PREFIX}{kms_key_id}")
     }
@@ -155,17 +151,10 @@ pub(crate) fn recognize_stored_managed_key(metadata: &HashMap<String, String>) -
     }
     let sse_type = stored_managed_sse_type(metadata)?;
 
-    let normalized_metadata = normalize_managed_metadata(metadata, Some(recode_minio_kms_context));
-    let recorded_kms_key_id = normalized_metadata
-        .get(INTERNAL_ENCRYPTION_KEY_ID_HEADER)
-        .or_else(|| metadata.get("x-amz-server-side-encryption-aws-kms-key-id"))
-        .cloned();
-
     Some(StoredManagedKey {
         metadata,
-        normalized_metadata,
         sse_type,
-        recorded_kms_key_id,
+        recorded_kms_key_id: recorded_managed_kms_key_id(metadata),
     })
 }
 
@@ -209,10 +198,10 @@ pub(crate) async fn open_under_stored_data_key(
 async fn read_stored_data_key(host: &dyn SseHost, stored: &StoredManagedKey<'_>) -> Result<StoredDataKey, SseError> {
     #[cfg(feature = "m-compatible")]
     if let Some(sealed_key) = parse_minio_managed_sealed_key(stored.metadata, stored.sse_type)? {
-        return read_sealed_data_key(stored.metadata, &stored.normalized_metadata, sealed_key);
+        return read_sealed_data_key(stored.metadata, sealed_key);
     }
 
-    read_wrapped_data_key(host, &stored.normalized_metadata).await
+    read_wrapped_data_key(host, stored.metadata).await
 }
 
 /// Unwrap the stored data key with the provider its own bytes identify.
@@ -270,7 +259,7 @@ async fn unwrap_stored_data_key(
     };
 
     #[cfg(feature = "m-compatible")]
-    if is_legacy_rustfs_managed_metadata(&stored.normalized_metadata) {
+    if is_legacy_rustfs_managed_metadata(stored.metadata) {
         return provider.decrypt_legacy_sse_dek(wrapped, kms_key_id, &object_context).await;
     }
 

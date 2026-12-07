@@ -9624,16 +9624,26 @@ impl LocalDisk {
         expiry: Duration,
     ) -> Result<()> {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.is_empty() || name == "." || name == ".." || name == ".trash" || !entry.file_type().await?.is_dir() {
+        if name.is_empty() || name == "." || name == ".." || name == ".trash" {
             return Ok(());
         }
-        let Some(age) = entry
-            .metadata()
-            .await?
-            .modified()
-            .ok()
-            .and_then(|modified| modified.elapsed().ok())
-        else {
+        // An entry can disappear after `read_dir` enumerated it. Skip the
+        // vanished path instead of aborting the whole sweep; other I/O errors
+        // still fail the cleanup task.
+        let file_type = match entry.file_type().await {
+            Ok(file_type) => file_type,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        if !file_type.is_dir() {
+            return Ok(());
+        }
+        let metadata = match entry.metadata().await {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let Some(age) = metadata.modified().ok().and_then(|modified| modified.elapsed().ok()) else {
             return Ok(());
         };
         if age <= expiry {

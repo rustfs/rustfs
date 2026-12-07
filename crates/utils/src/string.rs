@@ -303,18 +303,17 @@ fn star_match_rune(str_: &[u8], pattern: &[u8], simple: bool) -> bool {
 /// ```
 ///
 pub fn match_as_pattern_prefix(pattern: &str, text: &str) -> bool {
-    let mut i = 0;
-    while i < text.len() && i < pattern.len() {
-        match pattern.as_bytes()[i] as char {
-            '*' => return true,
-            '?' => i += 1,
-            _ => {
-                if pattern.as_bytes()[i] != text.as_bytes()[i] {
-                    return false;
-                }
-            }
+    let (mut p, mut t) = (pattern.as_bytes().iter(), text.as_bytes().iter());
+    while let (Some(&x), Some(&y)) = (p.next(), t.next()) {
+        if x == b'*' {
+            return true;
         }
-        i += 1;
+        if x == b'?' {
+            continue;
+        }
+        if x != y {
+            return false;
+        }
     }
     text.len() <= pattern.len()
 }
@@ -1136,6 +1135,44 @@ mod tests {
     fn test_parse_ellipses_range_rejects_oversized_ranges() {
         let err = parse_ellipses_range("{0...10000}").unwrap_err();
         assert!(err.to_string().contains("range is too large"), "unexpected error message: {err}");
+    }
+
+    #[test]
+    fn test_match_as_pattern_prefix_single_wildcard_and_edges() {
+        // BUG-4 regressions: '?' must advance exactly once, never skipping the next character
+        assert!(!match_as_pattern_prefix("?a", "ab"));
+        assert!(!match_as_pattern_prefix("a?c", "aXd"));
+        assert!(!match_as_pattern_prefix("?b?", "axc"));
+        assert!(match_as_pattern_prefix("a?*", "aXcd"));
+        assert!(!match_as_pattern_prefix("a??d", "aXYz"));
+        assert!(match_as_pattern_prefix("a??*", "aXYz"));
+        assert!(match_as_pattern_prefix("?", "a"));
+        assert!(!match_as_pattern_prefix("?", "ab"));
+
+        // Baseline wildcard prefix cases matching policy::utils::wildcard::is_match_as_pattern_prefix
+        let cases = [
+            ("", "", true),
+            ("a", "", true),
+            ("a", "b", false),
+            ("abc", "ab", true),
+            ("ab*", "ab", true),
+            ("abc*", "ab", true),
+            ("abc?", "ab", true),
+            ("abc*", "abd", false),
+            ("abc*c", "abcd", true),
+            ("ab*??d", "abxxc", true),
+            ("ab*??", "abxc", true),
+            ("ab??", "abxc", true),
+            ("ab??", "abx", true),
+            ("ab??d", "abcxd", true),
+            ("ab??d", "abcxdd", false),
+            ("", "b", false),
+            ("界*", "界abc", true),
+            ("界a", "中a", false),
+        ];
+        for (pat, txt, want) in cases {
+            assert_eq!(match_as_pattern_prefix(pat, txt), want, "match_as_pattern_prefix({pat:?}, {txt:?})");
+        }
     }
 
     #[test]

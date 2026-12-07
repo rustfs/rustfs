@@ -2627,9 +2627,20 @@ where
         .buffer_unordered(parallelism)
         .collect::<Vec<_>>()
         .await;
-    responses.sort_unstable_by_key(|response| response.index);
+    restore_batch_read_version_order(&mut responses);
 
     Ok(responses)
+}
+
+fn restore_batch_read_version_order(responses: &mut [BatchReadVersionResp]) {
+    // Indices come from enumerating requests locally, and every request
+    // produces one response. Each swap places a response at its final index.
+    for index in 0..responses.len() {
+        while responses[index].index != index {
+            let destination = responses[index].index;
+            responses.swap(index, destination);
+        }
+    }
 }
 
 fn batch_read_version_server_parallelism() -> usize {
@@ -4034,6 +4045,44 @@ mod tests {
             disk_idx: Some(2),
         };
         assert!(!partial_valid_location.valid());
+    }
+
+    #[test]
+    fn batch_read_version_restores_request_order_without_mixing_results() {
+        for count in [0, 1, 4, 16, BATCH_READ_VERSION_MAX_ITEMS] {
+            let mut responses: Vec<_> = (0..count)
+                .map(|index| BatchReadVersionResp {
+                    index,
+                    path: format!("object-{index}"),
+                    version_id: format!("version-{index}"),
+                    success: index % 2 == 0,
+                    error_code: if index % 2 == 0 { 0 } else { DiskError::FileNotFound.to_u32() },
+                    ..Default::default()
+                })
+                .collect();
+            if count > 1 {
+                responses.rotate_right(1);
+                responses.swap(0, count / 2);
+            }
+
+            restore_batch_read_version_order(&mut responses);
+
+            assert_eq!(responses.len(), count);
+            for (index, response) in responses.iter().enumerate() {
+                assert_eq!(response.index, index);
+                assert_eq!(response.path, format!("object-{index}"));
+                assert_eq!(response.version_id, format!("version-{index}"));
+                assert_eq!(response.success, index % 2 == 0);
+                assert_eq!(
+                    response.error_code,
+                    if response.success {
+                        0
+                    } else {
+                        DiskError::FileNotFound.to_u32()
+                    }
+                );
+            }
+        }
     }
 
     #[test]

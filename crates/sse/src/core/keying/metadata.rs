@@ -84,29 +84,44 @@ pub fn normalize_encryption_metadata_case(
         MINIO_INTERNAL_ENCRYPTION_KMS_CONTEXT_HEADER,
     ];
 
-    let needs_normalization = metadata.keys().any(|key| {
-        key.len() >= INTERNAL_ENCRYPTION_IV_HEADER.len()
-            && CANONICAL_KEYS
-                .iter()
-                .any(|canonical| key.len() == canonical.len() && key != canonical && key.eq_ignore_ascii_case(canonical))
-    });
-    if !needs_normalization {
+    let mut aliases = [None; CANONICAL_KEYS.len()];
+    let mut first_conflict = CANONICAL_KEYS.len();
+    for (key, value) in metadata {
+        let key = key.as_str();
+        if key.len() < INTERNAL_ENCRYPTION_IV_HEADER.len() || key.starts_with("x-amz-meta-") {
+            continue;
+        }
+        let Some(index) = CANONICAL_KEYS
+            .iter()
+            .position(|canonical| key.eq_ignore_ascii_case(canonical))
+        else {
+            continue;
+        };
+        let canonical = CANONICAL_KEYS[index];
+        if key == canonical {
+            continue;
+        }
+        if let Some(existing) = aliases[index].or_else(|| metadata.get(canonical)) {
+            if existing != value {
+                first_conflict = first_conflict.min(index);
+            }
+        } else {
+            aliases[index] = Some(value);
+        }
+    }
+
+    // Report conflicts in canonical key order, regardless of map iteration order.
+    if let Some(&key) = CANONICAL_KEYS.get(first_conflict) {
+        return Err(ConflictingEncryptionMetadata { key });
+    }
+    if aliases.iter().all(Option::is_none) {
         return Ok(Cow::Borrowed(metadata));
     }
 
     let mut normalized = metadata.clone();
-    for canonical in CANONICAL_KEYS {
-        let mut matching_values = metadata
-            .iter()
-            .filter_map(|(key, value)| key.eq_ignore_ascii_case(canonical).then_some(value));
-        let Some(value) = matching_values.next() else {
-            continue;
-        };
-        if matching_values.any(|candidate| candidate != value) {
-            return Err(ConflictingEncryptionMetadata { key: canonical });
-        }
-        if !normalized.contains_key(*canonical) {
-            normalized.insert((*canonical).to_string(), value.clone());
+    for (&canonical, value) in CANONICAL_KEYS.iter().zip(aliases) {
+        if let Some(value) = value {
+            normalized.insert(canonical.to_string(), value.clone());
         }
     }
     Ok(Cow::Owned(normalized))
@@ -278,9 +293,7 @@ pub(crate) fn minio_sealed_ssec_metadata(metadata: &HashMap<String, String>) -> 
 /// Recodes a stored MinIO KMS context value (base64-wrapped JSON) into the
 /// plain-JSON form RustFS stores under [`INTERNAL_ENCRYPTION_CONTEXT_HEADER`].
 ///
-/// Injected into the shared [`normalize_managed_metadata`] because the shared
-/// crate carries no JSON codec; any decode failure returns `None`, which skips
-/// the context mapping exactly like the historical inline `if let Ok` chain.
+/// The shared field lookup skips the alias when recoding fails.
 pub(crate) fn recode_minio_kms_context(value: &str) -> Option<String> {
     let decoded = BASE64_STANDARD.decode_to_vec(value).ok()?;
     let context = serde_json::from_slice::<HashMap<String, String>>(&decoded).ok()?;

@@ -401,18 +401,18 @@ pub(in crate::set_disk) fn metadata_early_stop_candidate_matches(left: &FileInfo
         && left.mod_time == right.mod_time
         && left.mode == right.mode
         && left.written_by_version == right.written_by_version
-        && left.metadata == right.metadata
-        && left.replication_state_internal == right.replication_state_internal
-        && left.parts == right.parts
-        && left.checksum == right.checksum
         && left.versioned == right.versioned
         && left.num_versions == right.num_versions
         && left.successor_mod_time == right.successor_mod_time
         && left.data_dir == right.data_dir
-        && left.erasure.algorithm == right.erasure.algorithm
         && left.erasure.data_blocks == right.erasure.data_blocks
         && left.erasure.parity_blocks == right.erasure.parity_blocks
         && left.erasure.block_size == right.erasure.block_size
+        && left.metadata == right.metadata
+        && left.replication_state_internal == right.replication_state_internal
+        && left.parts == right.parts
+        && left.checksum == right.checksum
+        && left.erasure.algorithm == right.erasure.algorithm
         && left.erasure.distribution == right.erasure.distribution
 }
 

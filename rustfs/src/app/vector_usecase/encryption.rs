@@ -178,7 +178,7 @@ pub(super) async fn preflight(
     if kms.get_encryption_service().await.is_none() {
         let local_aes256_ready = matches!(encryption, VectorEffectiveEncryptionV1::Aes256)
             && matches!(kms.get_status().await, rustfs_kms::KmsServiceStatus::NotConfigured)
-            && rustfs_sse::LocalSseDekProvider::new_from_env().is_ok();
+            && rustfs_sse::LocalSseDekProvider::validate_config().is_ok();
         if !local_aes256_ready {
             return Err(unavailable());
         }

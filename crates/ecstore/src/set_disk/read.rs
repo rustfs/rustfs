@@ -1774,6 +1774,8 @@ impl SetDisks {
 
         let checksum_algo = part_checksum_algorithm(fi, part.number);
         let read_length = erasure.shard_file_offset(0, object_size, object_size);
+        let collect_stage_timing =
+            rustfs_io_metrics::get_stage_metrics_enabled() || rustfs_io_metrics::get_stage_local_summary_enabled();
 
         if fi.data.is_some() {
             // Collect from the canonical disk-ordered inputs: the helper indexes
@@ -1786,7 +1788,7 @@ impl SetDisks {
                 return Ok(None);
             };
 
-            let reader_setup_stage_start = Instant::now();
+            let reader_setup_stage_start = get_stage_timer_if_enabled(collect_stage_timing);
             let mut readers = build_inline_bitrot_readers_from_refs_with_frame_size(
                 &data_files,
                 bucket,
@@ -1807,29 +1809,33 @@ impl SetDisks {
                     }
                 }
             }
-            let reader_setup_elapsed = reader_setup_stage_start.elapsed();
-            rustfs_io_metrics::record_get_object_shard_reader_setup_duration(reader_setup_elapsed.as_secs_f64());
-            rustfs_io_metrics::record_get_object_stage_duration_by_size(
-                GET_OBJECT_PATH_DIRECT_MEMORY,
-                GET_STAGE_READER_SETUP,
-                metrics_object_class,
-                metrics_size_bucket,
-                reader_setup_elapsed.as_secs_f64(),
-            );
+            if let Some(start) = reader_setup_stage_start {
+                let elapsed = start.elapsed().as_secs_f64();
+                rustfs_io_metrics::record_get_object_shard_reader_setup_duration(elapsed);
+                rustfs_io_metrics::record_get_object_stage_duration_by_size(
+                    GET_OBJECT_PATH_DIRECT_MEMORY,
+                    GET_STAGE_READER_SETUP,
+                    metrics_object_class,
+                    metrics_size_bucket,
+                    elapsed,
+                );
+            }
 
-            let decode_stage_start = Instant::now();
+            let decode_stage_start = get_stage_timer_if_enabled(collect_stage_timing);
             #[cfg(test)]
             crate::set_disk::disk_call_counters::record(object, crate::set_disk::disk_call_counters::KIND_BODY_DECODE, 0);
             let body = try_read_inline_data_shards_direct(&mut readers, erasure.data_shards, read_length, object_size).await;
-            let decode_elapsed = decode_stage_start.elapsed();
-            rustfs_io_metrics::record_get_object_decode_duration(decode_elapsed.as_secs_f64());
-            rustfs_io_metrics::record_get_object_stage_duration_by_size(
-                GET_OBJECT_PATH_DIRECT_MEMORY,
-                GET_STAGE_DECODE,
-                metrics_object_class,
-                metrics_size_bucket,
-                decode_elapsed.as_secs_f64(),
-            );
+            if let Some(start) = decode_stage_start {
+                let elapsed = start.elapsed().as_secs_f64();
+                rustfs_io_metrics::record_get_object_decode_duration(elapsed);
+                rustfs_io_metrics::record_get_object_stage_duration_by_size(
+                    GET_OBJECT_PATH_DIRECT_MEMORY,
+                    GET_STAGE_DECODE,
+                    metrics_object_class,
+                    metrics_size_bucket,
+                    elapsed,
+                );
+            }
 
             if body.is_some() {
                 rustfs_io_metrics::record_get_object_direct_memory_subpath(
@@ -1851,7 +1857,7 @@ impl SetDisks {
         };
         let use_mmap_read = object_mmap_read_enabled();
 
-        let reader_setup_stage_start = Instant::now();
+        let reader_setup_stage_start = get_stage_timer_if_enabled(collect_stage_timing);
         let mut reader_setup = create_data_block_bitrot_readers_with_frame_size(
             files_ref,
             disks_ref,
@@ -1869,34 +1875,38 @@ impl SetDisks {
         )
         .await;
         reader_setup.bind_integrity(part.integrity.as_ref(), files_ref, disks_ref, bucket, object, 0..1)?;
-        let reader_setup_elapsed = reader_setup_stage_start.elapsed();
-        rustfs_io_metrics::record_get_object_shard_reader_setup_duration(reader_setup_elapsed.as_secs_f64());
-        rustfs_io_metrics::record_get_object_stage_duration_by_size(
-            GET_OBJECT_PATH_DIRECT_MEMORY,
-            GET_STAGE_READER_SETUP,
-            metrics_object_class,
-            metrics_size_bucket,
-            reader_setup_elapsed.as_secs_f64(),
-        );
+        if let Some(start) = reader_setup_stage_start {
+            let elapsed = start.elapsed().as_secs_f64();
+            rustfs_io_metrics::record_get_object_shard_reader_setup_duration(elapsed);
+            rustfs_io_metrics::record_get_object_stage_duration_by_size(
+                GET_OBJECT_PATH_DIRECT_MEMORY,
+                GET_STAGE_READER_SETUP,
+                metrics_object_class,
+                metrics_size_bucket,
+                elapsed,
+            );
+        }
 
         if reader_setup.available_data_shards(erasure.data_shards) < erasure.data_shards {
             return Ok(None);
         }
 
-        let decode_stage_start = Instant::now();
+        let decode_stage_start = get_stage_timer_if_enabled(collect_stage_timing);
         #[cfg(test)]
         crate::set_disk::disk_call_counters::record(object, crate::set_disk::disk_call_counters::KIND_BODY_DECODE, 0);
         let body =
             try_read_inline_data_shards_direct(&mut reader_setup.readers, erasure.data_shards, read_length, object_size).await;
-        let decode_elapsed = decode_stage_start.elapsed();
-        rustfs_io_metrics::record_get_object_decode_duration(decode_elapsed.as_secs_f64());
-        rustfs_io_metrics::record_get_object_stage_duration_by_size(
-            GET_OBJECT_PATH_DIRECT_MEMORY,
-            GET_STAGE_DECODE,
-            metrics_object_class,
-            metrics_size_bucket,
-            decode_elapsed.as_secs_f64(),
-        );
+        if let Some(start) = decode_stage_start {
+            let elapsed = start.elapsed().as_secs_f64();
+            rustfs_io_metrics::record_get_object_decode_duration(elapsed);
+            rustfs_io_metrics::record_get_object_stage_duration_by_size(
+                GET_OBJECT_PATH_DIRECT_MEMORY,
+                GET_STAGE_DECODE,
+                metrics_object_class,
+                metrics_size_bucket,
+                elapsed,
+            );
+        }
 
         if body.is_some() {
             rustfs_io_metrics::record_get_object_direct_memory_subpath(
@@ -2063,9 +2073,6 @@ impl SetDisks {
         let erasure = erasure_cache.get_for_file_info(fi)?;
         let frame_size = read_frame_size_for_file_info(fi, &erasure)?;
 
-        let part_indices: Vec<usize> = (part_index..=last_part_index).collect();
-        debug!(bucket, object, ?part_indices, "Multipart part indices to stream");
-
         // Pipeline prefetch (backlog#870): while the current part decodes and
         // streams out, the next part's bitrot reader setup (file opens +
         // read-quorum wait across all disks) runs concurrently, so multipart
@@ -2109,7 +2116,7 @@ impl SetDisks {
         let mut prefetched: Option<(usize, PrefetchedReaderSetup)> = None;
 
         let mut total_read = 0;
-        for current_part in part_indices {
+        for current_part in part_index..=last_part_index {
             if total_read == length {
                 debug!(
                     bucket,
@@ -2203,23 +2210,18 @@ impl SetDisks {
             // or `Offline` (e.g. immediately after a peer restarted in a rolling upgrade/rollback),
             // probe those faulty drives on demand once before failing with 503.
             if reader_setup.available_shards() < erasure.data_shards {
-                let faulty_disks: Vec<DiskStore> = reader_setup
-                    .errors
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(idx, err)| {
-                        if matches!(err, Some(DiskError::FaultyDisk | DiskError::FaultyRemoteDisk)) {
-                            disks.get(idx).and_then(|d| d.as_ref()).filter(|d| d.is_faulty()).cloned()
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                if !faulty_disks.is_empty() {
-                    let mut probes: FuturesUnordered<_> = faulty_disks
-                        .into_iter()
-                        .map(|disk| async move { disk.probe_quorum_recovery_if_faulty().await })
-                        .collect();
+                let mut probes = None;
+                for (index, err) in reader_setup.errors.iter().enumerate() {
+                    if matches!(err, Some(DiskError::FaultyDisk | DiskError::FaultyRemoteDisk))
+                        && let Some(disk) = disks.get(index).and_then(Option::as_ref)
+                        && disk.is_faulty()
+                    {
+                        probes
+                            .get_or_insert_with(FuturesUnordered::new)
+                            .push(disk.probe_quorum_recovery_if_faulty());
+                    }
+                }
+                if let Some(mut probes) = probes {
                     let mut recovered_any = false;
                     while let Some(recovered) = probes.next().await {
                         recovered_any |= recovered;
@@ -3225,7 +3227,6 @@ impl SetDisks {
             }
         };
 
-        let remaining_parts: Vec<(usize, usize)> = fi.parts[1..].iter().map(|part| (part.number, part.size)).collect();
         let total_parts = fi.parts.len();
         let ctx = Arc::new(LazyCodecPartContext {
             bucket: bucket.to_owned(),
@@ -3244,8 +3245,13 @@ impl SetDisks {
         });
         let builder: LazyPartBuilder = Box::new(move |remaining_index| {
             let ctx = Arc::clone(&ctx);
-            let (part_number, part_size) = remaining_parts[remaining_index];
             tokio::task::spawn(crate::cluster::rpc::with_captured_request_id(async move {
+                let part = ctx
+                    .fi
+                    .parts
+                    .get(remaining_index + 1)
+                    .ok_or_else(|| Error::other("missing lazy multipart part"))?;
+                let (part_number, part_size) = (part.number, part.size);
                 SetDisks::build_codec_streaming_part_reader(
                     &ctx.bucket,
                     &ctx.object,
@@ -8016,9 +8022,10 @@ mod tests {
                 GET_METADATA_RESPONSE_ERROR,
             ]
         );
+        let summary = diagnostics.summary();
         assert_eq!(diagnostics.total_responses(), 9);
-        assert_eq!(diagnostics.valid_responses(), 1);
-        assert_eq!(diagnostics.non_valid_responses(), 8);
+        assert_eq!(summary.valid_responses, 1);
+        assert_eq!(summary.non_valid_responses, 8);
     }
 
     #[test]
@@ -8032,8 +8039,10 @@ mod tests {
             ],
         );
 
-        assert_eq!(diagnostics.ignored_responses(), 2);
-        assert_eq!(diagnostics.non_valid_responses(), 3);
+        let summary = diagnostics.summary();
+        assert_eq!(summary.ignored_responses, 2);
+        assert_eq!(summary.non_valid_responses, 3);
+        assert_eq!(summary.first_valid_response_latency, None);
         assert_eq!(diagnostics.observations[0].outcome, GET_METADATA_RESPONSE_DISK_NOT_FOUND);
         assert_eq!(diagnostics.observations[1].outcome, GET_METADATA_RESPONSE_IGNORED);
         assert_eq!(diagnostics.observations[2].outcome, GET_METADATA_RESPONSE_NOT_FOUND);
@@ -8052,9 +8061,10 @@ mod tests {
             ],
         );
 
-        assert_eq!(diagnostics.first_response_latency(), Some(Duration::from_millis(2)));
-        assert_eq!(diagnostics.first_valid_response_latency(), Some(Duration::from_millis(5)));
-        assert_eq!(diagnostics.slowest_response_latency(), Some(Duration::from_millis(250)));
+        let summary = diagnostics.summary();
+        assert_eq!(summary.first_response_latency, Some(Duration::from_millis(2)));
+        assert_eq!(summary.first_valid_response_latency, Some(Duration::from_millis(5)));
+        assert_eq!(summary.slowest_response_latency, Some(Duration::from_millis(250)));
         assert_eq!(diagnostics.quorum_candidate_latency(2), Some(Duration::from_millis(7)));
     }
 
@@ -8124,9 +8134,10 @@ mod tests {
             ],
         );
 
+        let summary = diagnostics.summary();
         assert_eq!(diagnostics.total_responses(), 3);
-        assert_eq!(diagnostics.valid_responses(), 3);
-        assert_eq!(diagnostics.non_valid_responses(), 0);
+        assert_eq!(summary.valid_responses, 3);
+        assert_eq!(summary.non_valid_responses, 0);
         assert!(
             diagnostics
                 .observations
