@@ -1567,11 +1567,7 @@ async fn try_create_bitrot_readers_via_batch_pread_with_outcome(
     loop {
         let count = batch_size.min(pending.len());
         if count != 0 {
-            let permits = {
-                let lengths: smallvec::SmallVec<[usize; MAX_ERASURE_SET_DRIVE_COUNT]> = smallvec::smallvec![adj_len; count];
-                global_in_flight_read_budget().try_reserve_batch(&lengths)
-            };
-            let Some(permits) = permits else {
+            let Some(permits) = global_in_flight_read_budget().try_reserve_uniform_batch(adj_len, count) else {
                 // Drop any shard readers materialized in earlier loop rounds so
                 // their permits return to the global budget before falling back
                 // to the streaming path.
@@ -1586,18 +1582,14 @@ async fn try_create_bitrot_readers_via_batch_pread_with_outcome(
                 selected_recorded = true;
             }
             let mut indices = smallvec::SmallVec::<[usize; MAX_ERASURE_SET_DRIVE_COUNT]>::with_capacity(count);
-            let requests: Vec<_> = pending
-                .by_ref()
-                .take(count)
-                .zip(permits)
-                .map(|((idx, path), permit)| {
-                    setup.mark_scheduled(idx);
-                    indices.push(idx);
-                    #[cfg(test)]
-                    disk_call_counters::record(object, disk_call_counters::KIND_DISK_SHARD_OPEN, idx);
-                    (path, adj_off, adj_len, permit)
-                })
-                .collect();
+            let mut requests = Vec::with_capacity(count);
+            for ((idx, path), permit) in pending.by_ref().take(count).zip(permits) {
+                setup.mark_scheduled(idx);
+                indices.push(idx);
+                #[cfg(test)]
+                disk_call_counters::record(object, disk_call_counters::KIND_DISK_SHARD_OPEN, idx);
+                requests.push((path, adj_off, adj_len, permit));
+            }
             for (idx, result) in indices.into_iter().zip(batch_shard_pread_with_permits(requests).await) {
                 let result = result.map(|bytes| {
                     Some(BitrotReader::new_with_frame_size(
