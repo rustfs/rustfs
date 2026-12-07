@@ -658,6 +658,12 @@ pub fn get_content_checksum(headers: &HeaderMap) -> Result<Option<Checksum>, std
     Ok(checksum)
 }
 
+/// Returns the algorithm of a direct checksum header even if its value is malformed.
+pub fn direct_content_checksum_algorithm(headers: &HeaderMap) -> Option<ChecksumType> {
+    let (algorithm, _) = get_content_checksum_direct(headers);
+    algorithm.is_set().then_some(algorithm)
+}
+
 /// Get content checksum type and value directly from headers without allocating an intermediate String
 fn get_content_checksum_direct(headers: &HeaderMap) -> (ChecksumType, &str) {
     let mut checksum_type = ChecksumType::NONE;

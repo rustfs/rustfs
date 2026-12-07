@@ -24,6 +24,7 @@ use crate::app::storage_api::multipart_usecase::contract::multipart::MultipartOw
 use http_body::Body as _;
 use rustfs_gateway_stream::Body;
 use rustfs_gateway_types::{RecordedUpload, resolve_upload_async};
+use rustfs_rio::{ChecksumMismatch, ChecksumType, direct_content_checksum_algorithm};
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 
 pub(super) struct PartUpload {
@@ -63,6 +64,35 @@ pub(super) async fn lookup_recorded_part_upload(
     }
 }
 
+enum UploadPartChecksumStage<'a> {
+    Header(&'a HeaderMap),
+    Body(Option<ChecksumType>),
+}
+
+fn upload_part_checksum_error<E>(error: E, stage: UploadPartChecksumStage<'_>) -> ApiError
+where
+    E: std::error::Error + 'static,
+    ApiError: From<E>,
+{
+    let mismatch = crate::error::error_chain_find(&error, |cause| cause.is::<ChecksumMismatch>().then_some(())).is_some();
+    let mut api_error = ApiError::from(error);
+    if mismatch && api_error.code == S3ErrorCode::BadDigest {
+        api_error.message = match stage {
+            UploadPartChecksumStage::Header(headers) => match direct_content_checksum_algorithm(headers) {
+                Some(algorithm) => format!("The {algorithm} checksum you specified is invalid."),
+                None => "The checksum you specified is invalid.".to_string(),
+            },
+            UploadPartChecksumStage::Body(Some(algorithm)) => {
+                format!("The {algorithm} you specified did not match the calculated checksum.")
+            }
+            UploadPartChecksumStage::Body(None) => {
+                "The checksum you specified did not match the calculated checksum.".to_string()
+            }
+        };
+    }
+    api_error
+}
+
 fn resolve_upload_part_size(content_length: Option<i64>, body: Option<&Body>) -> rustfs_s3_types::S3Result<Option<i64>> {
     if let Some(length) = content_length {
         return Ok(Some(length));
@@ -82,39 +112,36 @@ fn require_upload_part_size(size: Option<i64>, capped: bool) -> rustfs_s3_types:
     }
 }
 
-fn apply_upload_part_checksum(
-    reader: &mut HashReader,
+fn validate_upload_part_checksum(
+    reader: &HashReader,
     metadata: &HashMap<String, String>,
     declared_sdk_algorithm: bool,
 ) -> S3Result<()> {
-    use rustfs_rio::{ChecksumType, RUSTFS_MULTIPART_CHECKSUM};
+    use rustfs_rio::RUSTFS_MULTIPART_CHECKSUM;
+
     let supplied = reader.content_crc_type();
+    if let Some(algorithm) = metadata
+        .get(RUSTFS_MULTIPART_CHECKSUM)
+        .filter(|algorithm| !algorithm.is_empty())
+    {
+        let required = ChecksumType::from_string(algorithm);
+        let header = required
+            .key()
+            .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "Invalid stored multipart checksum algorithm"))?;
+        if supplied.map(ChecksumType::base) != Some(required.base()) {
+            return Err(S3Error::with_message(
+                S3ErrorCode::InvalidRequest,
+                format!("This multipart upload requires a checksum in {header}."),
+            ));
+        }
+    }
     if declared_sdk_algorithm && supplied.is_none() {
         return Err(S3Error::with_message(
             S3ErrorCode::InvalidRequest,
             "A part checksum or trailer is required",
         ));
     }
-    let Some(algorithm) = metadata.get(RUSTFS_MULTIPART_CHECKSUM).filter(|s| !s.is_empty()) else {
-        return Ok(());
-    };
-    let session = ChecksumType::from_string(algorithm);
-    if !session.is_set() {
-        return Err(S3Error::with_message(
-            S3ErrorCode::InternalError,
-            "Invalid stored multipart checksum algorithm",
-        ));
-    }
-    match supplied {
-        Some(part) if part.base() != session.base() => Err(S3Error::with_message(
-            S3ErrorCode::InvalidRequest,
-            "The part checksum algorithm must match the multipart upload",
-        )),
-        Some(_) => Ok(()),
-        None => reader
-            .add_calculated_checksum(session)
-            .map_err(|err| ApiError::from(err).into()),
-    }
+    Ok(())
 }
 
 fn upload_part_body_read_timeout(configured: Duration, capped: bool) -> Duration {
@@ -424,9 +451,8 @@ impl DefaultMultipartUsecase {
                 )
                 .map_err(ApiError::from)?;
 
-                if let Err(err) = hrd.add_checksum(req.headers(), trailing_headers.clone(), false) {
-                    return Err(ApiError::from(err).into());
-                }
+                hrd.add_checksum(req.headers(), trailing_headers.clone(), false)
+                    .map_err(|error| upload_part_checksum_error(error, UploadPartChecksumStage::Header(req.headers())))?;
 
                 size = HashReader::SIZE_PRESERVE_LAYER;
                 write_plan = write_plan.with_compression(algorithm);
@@ -436,12 +462,12 @@ impl DefaultMultipartUsecase {
                     .map_err(ApiError::from)?
             };
 
-            if let Err(err) = reader.add_checksum(req.headers(), trailing_headers.clone(), size < 0) {
-                return Err(ApiError::from(err).into());
-            }
+            reader
+                .add_checksum(req.headers(), trailing_headers.clone(), size < 0)
+                .map_err(|error| upload_part_checksum_error(error, UploadPartChecksumStage::Header(req.headers())))?;
             if !preserve_ciphertext {
-                apply_upload_part_checksum(
-                    &mut reader,
+                validate_upload_part_checksum(
+                    &reader,
                     &fi.user_defined,
                     req.headers().contains_key("x-amz-sdk-checksum-algorithm"),
                 )?;
@@ -554,7 +580,10 @@ impl DefaultMultipartUsecase {
                 .await;
             rustfs_io_metrics::record_put_object_stage_duration_from("multipart_store_write", store_write_started);
             drop(_upload_part_admission);
-            let info = result.map_err(ApiError::from)?;
+            let info = result.map_err(|error| {
+                let algorithm = opts.want_checksum.as_ref().map(|checksum| checksum.checksum_type);
+                upload_part_checksum_error(error, UploadPartChecksumStage::Body(algorithm))
+            })?;
             completed_part_bytes = u64::try_from(actual_size.max(0)).unwrap_or(info.size as u64);
 
             let mut checksum_crc32 = input.checksum_crc32;
@@ -643,6 +672,43 @@ impl DefaultMultipartUsecase {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn upload_part_checksum_errors_name_the_correct_stage_and_digest() {
+        use super::{UploadPartChecksumStage, upload_part_checksum_error};
+        use http::HeaderMap;
+        use rustfs_rio::{BadDigest, ChecksumMismatch, ChecksumType, get_content_checksum};
+        use rustfs_s3_types::S3ErrorCode;
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-amz-checksum-crc32", "AAAA".parse().unwrap());
+        let header = upload_part_checksum_error(
+            get_content_checksum(&headers).expect_err("CRC32 is four bytes"),
+            UploadPartChecksumStage::Header(&headers),
+        );
+        assert_eq!(header.code, S3ErrorCode::BadDigest);
+        assert_eq!(header.message, "The CRC32 checksum you specified is invalid.");
+
+        let body = upload_part_checksum_error(
+            std::io::Error::other(ChecksumMismatch {
+                want: "bad".into(),
+                got: "good".into(),
+            }),
+            UploadPartChecksumStage::Body(Some(ChecksumType::SHA256)),
+        );
+        assert_eq!(body.code, S3ErrorCode::BadDigest);
+        assert_eq!(body.message, "The SHA256 you specified did not match the calculated checksum.");
+
+        let md5 = upload_part_checksum_error(
+            std::io::Error::other(BadDigest {
+                expected_md5: "bad".into(),
+                calculated_md5: "good".into(),
+            }),
+            UploadPartChecksumStage::Body(Some(ChecksumType::SHA256)),
+        );
+        assert_eq!(md5.code, S3ErrorCode::BadDigest);
+        assert_eq!(md5.message, "The Content-Md5 you specified did not match what we received.");
+    }
     use super::super::test_support::*;
     use super::*;
     use http::HeaderValue;
@@ -880,36 +946,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn upload_part_checksum_preserves_explicit_validation_and_inherits_only_from_its_session() {
-        use rustfs_rio::{ChecksumType, RUSTFS_MULTIPART_CHECKSUM};
+    async fn upload_part_checksum_requires_the_session_algorithm_and_verifies_the_body() {
+        use rustfs_rio::RUSTFS_MULTIPART_CHECKSUM;
         use tokio::io::AsyncReadExt as _;
 
         let new_reader = || {
             HashReader::from_stream(std::io::Cursor::new(b"part one payload"), 16, 16, None, None, false).expect("part reader")
         };
         let metadata = HashMap::from([(RUSTFS_MULTIPART_CHECKSUM.to_owned(), "CRC32".to_owned())]);
-        let mut plain = new_reader();
-        apply_upload_part_checksum(&mut plain, &HashMap::new(), false).expect("upload with no requested checksum");
-        assert!(plain.content_crc_type().is_none());
-        let error = apply_upload_part_checksum(&mut plain, &metadata, true).expect_err("SDK declaration without value");
+        let plain = new_reader();
+        validate_upload_part_checksum(&plain, &HashMap::new(), false).expect("upload with no requested checksum");
+        let error = validate_upload_part_checksum(&plain, &HashMap::new(), true).expect_err("SDK declaration without value");
         assert_eq!(error.code(), &S3ErrorCode::InvalidRequest);
-        apply_upload_part_checksum(&mut plain, &metadata, false).expect("inherit CRC32");
-        plain.read_to_end(&mut Vec::new()).await.expect("consume plaintext");
-        assert_eq!(plain.content_crc().get("CRC32").map(String::as_str), Some("naWZrg=="));
+        let missing = validate_upload_part_checksum(&plain, &metadata, false).expect_err("session checksum is required");
+        assert_eq!(missing.code(), &S3ErrorCode::InvalidRequest);
+        assert!(missing.to_string().contains("x-amz-checksum-crc32"));
 
         let mut checked = new_reader();
         let mut headers = HeaderMap::new();
         headers.insert("x-amz-checksum-crc32", http::HeaderValue::from_static("AAAAAA=="));
         checked.add_checksum(&headers, None, false).expect("valid encoded CRC32");
-        apply_upload_part_checksum(&mut checked, &metadata, true).expect("keep caller checksum");
+        validate_upload_part_checksum(&checked, &metadata, true).expect("keep caller checksum");
         assert!(checked.read_to_end(&mut Vec::new()).await.is_err());
 
         let mut other = new_reader();
         other
             .add_calculated_checksum(ChecksumType::SHA256)
             .expect("different algorithm");
-        let error = apply_upload_part_checksum(&mut other, &metadata, false).expect_err("different part algorithm");
+        let error = validate_upload_part_checksum(&other, &metadata, false).expect_err("different part algorithm");
         assert_eq!(error.code(), &S3ErrorCode::InvalidRequest);
+        assert!(error.to_string().contains("x-amz-checksum-crc32"));
     }
 
     #[test]

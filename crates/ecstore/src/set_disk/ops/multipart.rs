@@ -3618,6 +3618,20 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         ensure_multipart_bucket_incarnation(&self.ctx, &fi, bucket, object, upload_id, opts.expected_bucket_incarnation_id)
             .await?;
 
+        if let Some(checksum) = fi
+            .metadata
+            .get(rustfs_rio::RUSTFS_MULTIPART_CHECKSUM)
+            .filter(|value| !value.is_empty())
+        {
+            let required = rustfs_rio::ChecksumType::from_string(checksum);
+            let header = required
+                .key()
+                .ok_or_else(|| Error::other("Invalid stored multipart checksum algorithm"))?;
+            if data.as_hash_reader().content_crc_type().map(rustfs_rio::ChecksumType::base) != Some(required.base()) {
+                return Err(Error::other(crate::error::MultipartPartChecksumRequired { header }));
+            }
+        }
+
         // Enforce bucket hard quota against staged multipart bytes before writing
         // temp shards. The reservation guard moves into the detached commit task
         // below so a client disconnect after staging cannot drop it uncounted.
@@ -3646,16 +3660,6 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         };
 
         let write_quorum = fi.write_quorum(self.default_write_quorum());
-
-        if let Some(checksum) = fi.metadata.get(rustfs_rio::RUSTFS_MULTIPART_CHECKSUM)
-            && !checksum.is_empty()
-            && data
-                .as_hash_reader()
-                .content_crc_type()
-                .is_none_or(|v| v.to_string() != *checksum)
-        {
-            return Err(Error::other(format!("checksum mismatch: {checksum}")));
-        }
 
         let disks = self.get_disks_internal().await;
         // let (disks, filtered_online) = self.filter_online_disks(disks_snapshot).await;
