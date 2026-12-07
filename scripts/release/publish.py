@@ -18,6 +18,7 @@ import candidate as c
 import pipeline
 
 REGISTRIES = ("docker.io/rustfs/rustfs", "ghcr.io/rustfs/rustfs", "quay.io/rustfs/rustfs")
+HELM_OCI_REPOSITORY = "oci://ghcr.io/rustfs/charts"
 
 
 def api(path, method="GET", body=None, missing=False):
@@ -204,6 +205,35 @@ def stable_key(version):
     return tuple(map(int, version.lstrip("v").split(".")))
 
 
+def helm_oci_digest(version, package_name, *, missing=False):
+    reference = f"{HELM_OCI_REPOSITORY}/rustfs"
+    env = dict(os.environ, HELM_REGISTRY_CONFIG=os.environ["REGISTRY_AUTH_FILE"])
+    with tempfile.TemporaryDirectory() as temp:
+        result = subprocess.run(
+            ["helm", "pull", reference, "--version", version, "--destination", temp],
+            env=env, capture_output=True, timeout=120,
+        )
+        if result.returncode:
+            error = result.stderr.decode(errors="replace").lower()
+            if missing and ("not found" in error or "manifest unknown" in error or "manifest_unknown" in error or "name unknown" in error or "404" in error):
+                return None
+            raise ValueError(f"cannot verify Helm OCI chart {reference}:{version}: {result.stderr.decode(errors='replace').strip()}")
+        pulled = Path(temp) / package_name
+        c.require(pulled.is_file(), f"pulled Helm OCI chart missing expected archive {package_name}")
+        return c.file_digest(pulled)
+
+
+def helm_oci(inputs, package, expected):
+    version = inputs["version"]
+    old = helm_oci_digest(version, package.name, missing=True)
+    if old == expected:
+        return
+    c.require(old is None, "published Helm OCI chart already has different bytes; never replace it")
+    env = dict(os.environ, HELM_REGISTRY_CONFIG=os.environ["REGISTRY_AUTH_FILE"])
+    subprocess.run(["helm", "push", str(package), HELM_OCI_REPOSITORY], env=env, check=True, timeout=120)
+    c.require(helm_oci_digest(version, package.name) == expected, "Helm OCI registry read-back digest mismatch")
+
+
 def helm(inputs, directory):
     record = c.read_json(directory / "chart.json")
     package = directory / record["name"]
@@ -216,14 +246,15 @@ def helm(inputs, directory):
         if path.exists():
             c.require(c.file_digest(path) == record["sha256"], "published Helm version already has different bytes")
             c.require((Path(temp) / "index.yaml").is_file(), "existing Helm chart has no index")
-            return
-        shutil.copyfile(package, path)
-        c.command(["helm", "repo", "index", ".", "--url", "https://charts.rustfs.com"], cwd=temp)
-        c.command(["git", "config", "user.name", "RustFS Release"], cwd=temp)
-        c.command(["git", "config", "user.email", "dev@rustfs.com"], cwd=temp)
-        c.command(["git", "add", package.name, "index.yaml"], cwd=temp)
-        c.command(["git", "commit", "-m", f"chore: publish chart {inputs['version']}"], cwd=temp)
-        subprocess.run(["git", "push", "origin", "HEAD:main"], cwd=temp, env=env, check=True, timeout=120)
+        else:
+            shutil.copyfile(package, path)
+            c.command(["helm", "repo", "index", ".", "--url", "https://charts.rustfs.com"], cwd=temp)
+            c.command(["git", "config", "user.name", "RustFS Release"], cwd=temp)
+            c.command(["git", "config", "user.email", "dev@rustfs.com"], cwd=temp)
+            c.command(["git", "add", package.name, "index.yaml"], cwd=temp)
+            c.command(["git", "commit", "-m", f"chore: publish chart {inputs['version']}"], cwd=temp)
+            subprocess.run(["git", "push", "origin", "HEAD:main"], cwd=temp, env=env, check=True, timeout=120)
+    helm_oci(inputs, package, record["sha256"])
 
 
 def channels(inputs, seal, directory, manifest_sha):
