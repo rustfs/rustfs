@@ -147,3 +147,20 @@ if (
 fi
 
 grep -q -- "Missing value for --features" "$missing_log"
+
+cat >"$BIN_DIR/docker" <<'STUB'
+#!/usr/bin/env sh
+echo "Docker was invoked for an invalid option" >&2
+exit 2
+STUB
+chmod +x "$BIN_DIR/docker"
+
+for option in --registry --namespace --platforms --release --channel; do
+  for next in "" --push; do
+    if PATH="$BIN_DIR:$PATH" bash "$ROOT_DIR/docker-buildx.sh" "$option" "$next" >"$missing_log" 2>&1; then
+      echo "Expected $option without a value to fail" >&2
+      exit 1
+    fi
+    grep -qF -- "Error: $option requires a value" "$missing_log"
+  done
+done
