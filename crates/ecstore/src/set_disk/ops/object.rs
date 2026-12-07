@@ -5231,10 +5231,7 @@ impl SetDisks {
                 return Err(Error::other(format!("not enough disks to write: {errors:?}")));
             }
 
-            let stream = mem::replace(
-                &mut data.stream,
-                HashReader::from_stream(Cursor::new(Vec::new()), 0, 0, None, None, true)?,
-            );
+            let stream = mem::replace(&mut data.stream, HashReader::from_stream(tokio::io::empty(), 0, 0, None, None, true)?);
 
             let small_size_hint = if matches!(write_path, SmallWritePath::Inline | SmallWritePath::SingleBlockNonInline) {
                 usize::try_from(put_object_size).map_err(Error::other)?
