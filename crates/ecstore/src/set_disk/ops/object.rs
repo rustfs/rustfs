@@ -6593,7 +6593,8 @@ impl SetDisks {
                     commit_before_rename_started,
                 );
                 let lock_held_rename_started = rustfs_io_metrics::put_stage_timer();
-                let commit_rename_started = Instant::now();
+                let commit_rename_timing =
+                    commit_lock_telemetry.map(|(contended, vote_rpcs)| (contended, vote_rpcs, Instant::now()));
                 let mut rename_result = SetDisks::rename_data_owned_with_fence(
                     &commit_disks,
                     (RUSTFS_META_TMP_BUCKET, commit_tmp_dir),
@@ -6615,11 +6616,10 @@ impl SetDisks {
                     ),
                 )
                 .await;
-                let commit_rename_elapsed = commit_rename_started.elapsed();
                 if rename_result.is_ok()
-                    && let Some((contended, vote_rpcs)) = commit_lock_telemetry
+                    && let Some((contended, vote_rpcs, started)) = commit_rename_timing
                 {
-                    rustfs_io_metrics::record_commit_lock_held_rename(contended, commit_rename_elapsed);
+                    rustfs_io_metrics::record_commit_lock_held_rename(contended, started.elapsed());
                     rustfs_io_metrics::record_commit_vote_rpcs("put_object_commit", contended, u64::from(vote_rpcs));
                 }
                 rustfs_io_metrics::record_put_object_stage_duration_from(
