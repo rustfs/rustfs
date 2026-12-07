@@ -83,11 +83,23 @@ impl GatewayBackend {
             .map_err(handler_error)?;
         let authorized = O::authorize(&mut envelope, &request).await;
         let deferred = request.sse().deferred_refusal().map(|refusal| refusal.error().clone());
+        let extracts_archive = matches!(O::METRIC, S3Operation::PutObject)
+            && crate::app::object::is_put_object_extract_requested(envelope.headers());
         authorized_then(authorized, deferred, || {
             record_s3_op(O::METRIC);
             O::execute(self.server_ctx.app_context(), envelope, request)
         })
         .await
+        .map_err(|error| preserve_partial_extract_refusal(extracts_archive, error))
+    }
+}
+
+fn preserve_partial_extract_refusal(extracts_archive: bool, error: HandlerError) -> HandlerError {
+    // Extraction can stop after a TAR header while the gateway still owns an unread tail.
+    if extracts_archive && !crate::app::object::is_extract_body_or_digest_error(error.code().as_str()) {
+        error.with_partial_body_refusal()
+    } else {
+        error
     }
 }
 
@@ -271,6 +283,38 @@ mod tests {
     #[tokio::test]
     async fn an_authorized_request_without_a_refusal_executes_once() {
         assert_eq!(run(Ok(()), None).await, (Ok(7), 1));
+    }
+
+    #[test]
+    fn snowball_preserves_application_refusals_and_leaves_body_errors_to_verification() {
+        use rustfs_gateway_types::ErrorCode;
+
+        for code in [
+            ErrorCode::ACCESS_DENIED,
+            ErrorCode::INVALID_ARGUMENT,
+            ErrorCode::INVALID_REQUEST,
+            ErrorCode::SERVICE_UNAVAILABLE,
+            ErrorCode::NO_SUCH_BUCKET,
+            ErrorCode::OPERATION_ABORTED,
+            ErrorCode::PRECONDITION_FAILED,
+            ErrorCode::SLOW_DOWN,
+            ErrorCode::INVALID_STORAGE_CLASS,
+        ] {
+            let error = HandlerError::new(code, "application refusal");
+            assert!(preserve_partial_extract_refusal(true, error.clone()).preserves_partial_body_refusal());
+            assert!(!preserve_partial_extract_refusal(false, error).preserves_partial_body_refusal());
+        }
+        for code in [
+            ErrorCode::BAD_DIGEST,
+            ErrorCode::INVALID_DIGEST,
+            ErrorCode::INCOMPLETE_BODY,
+            ErrorCode::REQUEST_TIMEOUT,
+            ErrorCode::X_AMZ_CONTENT_SHA256_MISMATCH,
+            ErrorCode::X_AMZ_CONTENT_CHECKSUM_MISMATCH,
+        ] {
+            let error = HandlerError::new(code, "body verification refusal");
+            assert!(!preserve_partial_extract_refusal(true, error).preserves_partial_body_refusal());
+        }
     }
 
     #[test]

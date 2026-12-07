@@ -53,6 +53,8 @@ Crash reproducers are written under `fuzz/artifacts/<target>/`.
   - Exercises `NotificationConfiguration::from_reader` and `NotificationConfiguration::validate` on raw XML bytes and bounded `Arbitrary` XML variants, asserting deterministic rejection of duplicate queues, invalid filters, and unsupported topic/lambda configurations.
 - `fuzz_s3_sigv4_and_xml`
   - Exercises SigV4 sign/presign and key-domain separation, S3 XML DOCTYPE/XXE/depth bounds, lifecycle negative retention, and SHA256/CRC32 UploadPart reader acceptance and rejection.
+- `fuzz_extract_quota`
+  - Exercises `BucketQuota` wire round-trips, single-member and overflowing quota bounds for Snowball extraction, and path containment.
 
 ## Usage
 
