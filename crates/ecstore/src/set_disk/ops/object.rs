@@ -4991,7 +4991,8 @@ impl SetDisks {
         let mut shuffle_disks = Self::shuffle_disks_owned(disks, &fi.erasure.distribution);
 
         let tmp_id = Uuid::new_v4();
-        let tmp_dir = tmp_id.to_string();
+        let mut tmp_dir_buffer = Uuid::encode_buffer();
+        let tmp_dir: &str = tmp_id.as_hyphenated().encode_lower(&mut tmp_dir_buffer);
 
         let (operation_cancellation, mut commit_cancellation_handoff_tx, cancellation_wait) =
             if let Some(cancellation) = opts.put_object_cancellation.clone() {
@@ -5003,7 +5004,7 @@ impl SetDisks {
         let mut tmp_cleanup_owned = false;
         let mut staging_cleanup = PutObjectStagingCleanup {
             set: self,
-            tmp_dir: &tmp_dir,
+            tmp_dir,
             reservation: &cleanup_reservation,
             runtime: None,
         };
@@ -5061,7 +5062,7 @@ impl SetDisks {
             } else {
                 let mut uuid_buffer = Uuid::encode_buffer();
                 let data_dir = data_dir.as_hyphenated().encode_lower(&mut uuid_buffer);
-                [tmp_dir.as_str(), "/", data_dir, part_suffix].concat()
+                [tmp_dir, "/", data_dir, part_suffix].concat()
             };
             let tmp_data_dir = tmp_object.strip_suffix(part_suffix).unwrap_or_default();
             rustfs_io_metrics::record_put_object_path(write_path.metric_label());
@@ -5947,7 +5948,7 @@ impl SetDisks {
                             if !direct_inline_commit {
                                 staging_cleanup.runtime = None;
                                 tmp_cleanup_owned = true;
-                                if let Err(cleanup_err) = self.delete_put_tmp_with_budget(&tmp_dir, &cleanup_reservation).await {
+                                if let Err(cleanup_err) = self.delete_put_tmp_with_budget(tmp_dir, &cleanup_reservation).await {
                                     warn!(
                                         tmp_dir = %tmp_dir,
                                         error = ?cleanup_err,
@@ -6246,7 +6247,7 @@ impl SetDisks {
             let commit_set = self.clone();
             let commit_bucket = bucket.to_owned();
             let commit_object = object.to_owned();
-            let commit_tmp_dir = tmp_dir.clone();
+            let commit_tmp_dir = tmp_dir.to_owned();
             let commit_rollback_receipt = rollback_receipt.clone();
             let commit_lock_telemetry = object_lock_guard
                 .as_ref()
@@ -7319,6 +7320,7 @@ impl SetDisks {
             // entry is reclaimed by cleanup_stale_tmp_objects (24h expiry,
             // 5-minute background loop).
             let set_disks = self.clone();
+            let tmp_dir = tmp_dir.to_owned();
             cleanup_runtime::spawn(cleanup_reservation.clone(), async move {
                 if let Err(err) = set_disks.delete_all(RUSTFS_META_TMP_BUCKET, &tmp_dir).await {
                     warn!(tmp_dir = %tmp_dir, error = ?err, "failed to cleanup put_object temporary data");
@@ -7334,7 +7336,7 @@ impl SetDisks {
             // Failure path (quorum loss / rollback): keep the cleanup inline so
             // a failed PUT never returns while its tmp shards are still on disk
             // (state-residue hardening tracked by backlog#864 / backlog#898).
-            if let Err(err) = self.delete_put_tmp_with_budget(&tmp_dir, &cleanup_reservation).await {
+            if let Err(err) = self.delete_put_tmp_with_budget(tmp_dir, &cleanup_reservation).await {
                 warn!(tmp_dir = %tmp_dir, error = ?err, "failed to cleanup put_object temporary data");
             } else if issue3031_diag_enabled() {
                 warn!(
