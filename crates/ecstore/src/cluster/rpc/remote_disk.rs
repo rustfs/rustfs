@@ -92,7 +92,7 @@ use std::{
     path::PathBuf,
     pin::Pin,
     sync::{
-        Arc, Mutex as StdMutex, Weak,
+        Arc, Mutex as StdMutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     task::{Context, Poll},
@@ -3946,6 +3946,19 @@ fn encode_msgpack<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     encode_msgpack_with_capacity(value, MSGPACK_ENCODE_CAPACITY_HINT)
 }
 
+fn encode_read_version_options(opts: &ReadOptions) -> Result<Bytes> {
+    // ReadOptions has exactly three wire booleans. Keep the serialization
+    // derived by serde and reserve one reusable encoding for each combination.
+    let ReadOptions {
+        incl_free_versions,
+        read_data,
+        healing,
+    } = *opts;
+    let index = usize::from(incl_free_versions) | (usize::from(read_data) << 1) | (usize::from(healing) << 2);
+    static ENCODINGS: [OnceLock<Result<Bytes>>; 8] = [const { OnceLock::new() }; 8];
+    ENCODINGS[index].get_or_init(|| encode_msgpack(opts).map(Bytes::from)).clone()
+}
+
 // Optional fields are omitted by serde; named maps keep rollback flags and
 // transaction UUIDs independent of field order across peer versions.
 fn encode_delete_options_msgpack(value: &DeleteOptions) -> Result<Vec<u8>> {
@@ -5750,7 +5763,7 @@ impl DiskAPI for RemoteDisk {
         );
         let read_version_attribution_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
         let encode_started = read_version_stage_timer(read_version_attribution_enabled);
-        let opts_bin = Bytes::from(encode_msgpack(opts)?);
+        let opts_bin = encode_read_version_options(opts)?;
         record_read_version_stage(INTERNODE_STAGE_READ_VERSION_REQUEST_ENCODE, encode_started);
 
         // Idempotent version read: eligible for the bounded transient-network retry so a single
@@ -9762,6 +9775,22 @@ mod tests {
 
         // An empty response has zero payload.
         assert_eq!(read_multiple_response_payload_len(&ReadMultipleResponse::default()), 0);
+    }
+
+    #[test]
+    fn read_version_encodings_match_serde_for_every_option_combination() {
+        for index in 0..8 {
+            let options = ReadOptions {
+                incl_free_versions: index & 1 != 0,
+                read_data: index & 2 != 0,
+                healing: index & 4 != 0,
+            };
+            let encoded = encode_read_version_options(&options).expect("encode ReadVersion options");
+            let expected = encode_msgpack(&options).expect("encode uncached ReadVersion options");
+            assert_eq!(&encoded[..], expected);
+            let repeated = encode_read_version_options(&options).expect("reuse ReadVersion encoding");
+            assert_eq!(encoded.as_ptr(), repeated.as_ptr());
+        }
     }
 
     #[test]
