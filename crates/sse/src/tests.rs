@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::core::keying::context::{build_kms_request_context, encode_minio_kms_context};
+use crate::core::keying::context::encode_minio_kms_context;
 use crate::core::keying::direct::generate_ssec_nonce;
 use crate::core::keying::material::{DecryptionMaterial, EncryptionKeyKind, EncryptionMaterial};
 use crate::core::keying::metadata::{
@@ -1211,11 +1211,9 @@ async fn rewrap_object_metadata_replaces_every_stored_envelope_copy() {
     assert_eq!(*sent_envelope, envelope, "the decoded stored envelope must reach the provider");
     assert_eq!(bucket, "bucket");
     assert_eq!(object_key, "dir/object");
-    assert_eq!(
-        *sent_context,
-        build_kms_request_context("bucket", "dir/object", Some(&client_context)),
-        "the context must be rebuilt exactly as the managed decrypt path rebuilds it"
-    );
+    let mut expected_context = client_context;
+    expected_context.insert("bucket".to_owned(), "bucket/dir/object".to_owned());
+    assert_eq!(*sent_context, expected_context, "rewrap must preserve the object and caller context");
 
     reset_sse_dek_provider();
 }
@@ -1783,6 +1781,21 @@ fn test_encrypt_dek_writes_json_with_random_nonces() {
     assert_eq!(envelope_a.version, crate::kms::local::LOCAL_SSE_DEK_FORMAT_VERSION);
     assert_eq!(envelope_b.version, crate::kms::local::LOCAL_SSE_DEK_FORMAT_VERSION);
     assert_ne!(envelope_a.nonce, envelope_b.nonce, "each DEK wrap should use a distinct nonce");
+    let nonce: [u8; 12] = BASE64_STANDARD
+        .decode_to_vec(envelope_a.nonce)
+        .expect("base64 nonce")
+        .try_into()
+        .expect("12-byte nonce");
+    let wire: serde_json::Value = serde_json::from_str(&encrypted_a).expect("local DEK envelope");
+    let ciphertext = wire["ciphertext"].as_str().expect("ciphertext field");
+    let previous_format = Aes256Gcm::new(&Key::<Aes256Gcm>::from(cmk))
+        .encrypt(&Nonce::from(nonce), dek.as_slice())
+        .expect("encrypt with appended tag");
+    assert_eq!(
+        BASE64_STANDARD.decode_to_vec(ciphertext).expect("base64 ciphertext"),
+        previous_format,
+        "the persisted envelope must still contain ciphertext followed by the authentication tag",
+    );
     assert_eq!(
         TestSseDekProvider::decrypt_dek(&encrypted_a, cmk).expect("first JSON envelope should decrypt"),
         dek
@@ -1806,6 +1819,43 @@ fn test_decrypt_dek_accepts_legacy_zero_nonce_payload() {
 
     let decrypted = TestSseDekProvider::decrypt_dek(&legacy_payload, cmk).expect("legacy payload should remain decryptable");
     assert_eq!(decrypted, dek);
+}
+
+#[test]
+fn test_decrypt_dek_rejects_invalid_lengths_and_wrong_key() {
+    for (nonce_len, ciphertext_len, field) in [
+        (11, 48, "nonce"),
+        (13, 48, "nonce"),
+        (12, 47, "ciphertext"),
+        (12, 49, "ciphertext"),
+    ] {
+        let envelope = serde_json::json!({
+            "version": crate::kms::local::LOCAL_SSE_DEK_FORMAT_VERSION,
+            "nonce": BASE64_STANDARD.encode_to_string(vec![0; nonce_len]),
+            "ciphertext": BASE64_STANDARD.encode_to_string(vec![0; ciphertext_len]),
+        })
+        .to_string();
+        let error = TestSseDekProvider::decrypt_dek(&envelope, [0x55; 32]).expect_err("invalid field length");
+        assert_eq!(error.code, S3ErrorCode::InternalError);
+        assert_eq!(error.message, INTERNAL_ERROR_MESSAGE);
+        assert_eq!(
+            error.source.as_deref().expect("length error source").to_string(),
+            format!("Invalid {field} length"),
+        );
+    }
+
+    let envelope = TestSseDekProvider::encrypt_dek([0x33; 32], [0x44; 32]).expect("wrap with the correct key");
+    let error = TestSseDekProvider::decrypt_dek(&envelope, [0x55; 32]).expect_err("wrong key must fail authentication");
+    assert_eq!(error.code, S3ErrorCode::InternalError);
+    assert_eq!(error.message, INTERNAL_ERROR_MESSAGE);
+    assert!(
+        error
+            .source
+            .as_deref()
+            .expect("authentication error source")
+            .to_string()
+            .contains("Failed to decrypt DEK")
+    );
 }
 
 #[test]

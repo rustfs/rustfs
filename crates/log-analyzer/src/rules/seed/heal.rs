@@ -112,15 +112,64 @@ pub(super) fn rules() -> Vec<Rule> {
             )
         },
         Rule {
-            anchors: strings(["Heal task execution failed"]),
+            evidence_fields: strings(["task_id", "heal_type", "set", "bucket", "object", "version_id", "error"]),
+            anchors: strings(["Heal scheduler task failed", "heal_scheduler_state"]),
             ..base(
                 "heal-task-failure",
                 P2Degraded,
                 "heal",
                 "heal 任务调度/执行失败",
-                any([prefix("Heal task timeout"), prefix("Heal task execution failed")]),
+                any([
+                    prefix("Heal task timeout"),
+                    prefix("Heal task execution failed"),
+                    all([field("event", "heal_scheduler_state"), field("state", "task_failed")]),
+                ]),
                 "heal 任务调度/执行层故障。",
-                "检查 heal 后台服务状态与资源压力。",
+                "检查 heal 后台服务状态与资源压力;按 task_id 与 bucket/object 关联具体对象。",
+            )
+        },
+        Rule {
+            evidence_fields: strings(["task_id", "bucket", "object", "transaction"]),
+            anchors: strings([
+                "blocked_delete_generation_conflict",
+                "Committed delete conflicts with the live object generation",
+            ]),
+            ..base(
+                "heal-delete-generation-conflict",
+                P2Degraded,
+                "heal",
+                "heal 对象与已提交删除的代际冲突",
+                any([
+                    all([
+                        field("event", "heal_scheduler_state"),
+                        field("state", "blocked_delete_generation_conflict"),
+                    ]),
+                    contains("Committed delete conflicts with the live object generation"),
+                ]),
+                "heal 对象与一个已提交的删除事务代际冲突,该对象的数据去留需要人工确认。",
+                "检查该对象的删除事务与可见版本;不要手工删除事务目录,按 delete-transaction-recovery 文档处理。",
+            )
+        },
+        Rule {
+            evidence_fields: strings(["task_id", "heal_type", "set", "detail"]),
+            anchors: strings([
+                "verification_unavailable",
+                "Heal attempt completed without independent verification",
+            ]),
+            ..base(
+                "heal-verification-unavailable",
+                P2Degraded,
+                "heal",
+                "heal 完成但缺少独立校验",
+                any([
+                    all([
+                        field("event", "heal_scheduler_state"),
+                        field("state", "verification_unavailable"),
+                    ]),
+                    contains("Heal attempt completed without independent verification"),
+                ]),
+                "heal 尝试结束但没有独立校验证据,不能视为已修复。",
+                "收集 task_id 与 detail,检查对应盘/副本的校验证据后重跑 heal。",
             )
         },
     ]

@@ -565,6 +565,8 @@ pub(crate) mod ecstore_compression {
 }
 
 pub(crate) mod ecstore_cluster {
+    #[cfg(test)]
+    pub(crate) use rustfs_ecstore::api::cluster::{CapabilityBits, FleetCapabilityRuntime, fleet_capability_runtime};
     pub(crate) use rustfs_ecstore::api::cluster::{
         ClusterControlPlane, ClusterControlPlaneSnapshot, ClusterDriveMembership, ClusterEndpointType, ClusterLocalNodeStorage,
         ClusterLocalNodeStorageSnapshot, ClusterMembershipSnapshot, ClusterNodeMembership, ClusterPeerHealth,
@@ -598,8 +600,6 @@ pub(crate) mod ecstore_data_usage {
 
 #[allow(unused_imports)]
 pub(crate) mod ecstore_disk {
-    #[cfg(test)]
-    pub(crate) use rustfs_ecstore::api::disk::wait_for_multipart_index_bootstrap;
     pub(crate) use rustfs_ecstore::api::disk::{
         BUCKET_META_PREFIX, BatchReadVersionReq, BatchReadVersionResp, BoundedDeleteRecoveryDiscovery,
         BoundedDeleteRecoveryInspection, BoundedDeleteRecoverySettlement, BoundedDeleteRecoverySettlementReply, CheckPartsResp,
@@ -625,6 +625,8 @@ pub(crate) mod ecstore_disk {
         MULTIPART_INDEX_RPC_MAX_BYTES, MULTIPART_INDEX_RPC_MAX_REQUEST_BYTES, MultipartIndexPage, MultipartIndexRpcReply,
         MultipartIndexRpcRequest,
     };
+    #[cfg(test)]
+    pub(crate) use rustfs_ecstore::api::disk::{OriginalOverwriteUndo, wait_for_multipart_index_bootstrap};
     pub(crate) use rustfs_ecstore::api::disk::{endpoint, error, error_reduce};
 }
 
@@ -724,6 +726,17 @@ pub(crate) mod ecstore_internode {
 pub(crate) mod ecstore_rpc {
     #[cfg(any(feature = "internode-transport", all(feature = "nixl", target_os = "linux")))]
     pub(crate) use rustfs_ecstore::api::rpc::check_and_record_signed_rpc_nonce;
+    #[cfg(test)]
+    pub(crate) use rustfs_ecstore::api::rpc::{
+        AuthenticatedPeerCapabilityBitset, CapabilityBitsetAdvertisement, PeerCapabilityBitsetObservation,
+        RPC_CAPABILITY_BITSET_HEADER, RPC_CAPABILITY_BITSET_PROOF_HEADER, RPC_CAPABILITY_BITSET_VERSION_V1,
+        RpcReplayCacheAdmissionError, ScannerScopedDirtyUsageAckEntry, build_put_file_auth_trailer, gen_signature_headers,
+        gen_tonic_replay_scope_headers, gen_tonic_signature_headers, set_tonic_canonical_body_digest,
+        tonic_boot_epoch_response_headers, tonic_boot_epoch_response_headers_with_capabilities,
+        verify_ns_scanner_capability_with_usage_capabilities, verify_put_file_capability, verify_stream_auth_data_frame,
+        verify_stream_auth_eof_frame, verify_tonic_boot_epoch_response, verify_tonic_peer_capability_bitset_response,
+        verify_tonic_rpc_response_proof,
+    };
     pub(crate) use rustfs_ecstore::api::rpc::{
         KMS_SIGNAL_SUBSYSTEM, LocalPeerS3Client, MAX_NETWORK_PROBE_BYTES, MAX_NETWORK_PROBE_DURATION, NetworkPeerProbeClient,
         NetworkPeerProbeError, PEER_REST_POOL_RELOAD_OP, PEER_REST_POOL_RELOAD_PAYLOAD, PEER_RESTDRY_RUN, PEER_RESTSIGNAL,
@@ -733,18 +746,10 @@ pub(crate) mod ecstore_rpc {
         normalize_tonic_rpc_audience, rpc_auth_is_resource_exhausted, rpc_background_admission,
         sign_ns_scanner_capability_with_usage_capabilities, sign_ns_scanner_tier_registry_preflight_capability,
         sign_ns_scanner_usage_watch_capability, sign_put_file_capability, sign_tonic_rpc_response_proof,
-        tonic_boot_epoch_challenge, tonic_boot_epoch_response_headers_with_msgpack_capability,
+        tonic_boot_epoch_challenge, tonic_boot_epoch_response_headers_with_local_fleet_capabilities,
         tonic_msgpack_manifest_capability_requested, tonic_rpc_auth_failure_reason, verify_put_file_auth_trailer,
         verify_rpc_signature, verify_tonic_canonical_body_digest, verify_tonic_mutation_body_digest,
         verify_tonic_mutation_body_digest_reject_unsigned, verify_tonic_rpc_signature_with_bootstrap_and_peer,
-    };
-    #[cfg(test)]
-    pub(crate) use rustfs_ecstore::api::rpc::{
-        RpcReplayCacheAdmissionError, ScannerScopedDirtyUsageAckEntry, build_put_file_auth_trailer, gen_signature_headers,
-        gen_tonic_replay_scope_headers, gen_tonic_signature_headers, set_tonic_canonical_body_digest,
-        tonic_boot_epoch_response_headers, verify_ns_scanner_capability_with_usage_capabilities, verify_put_file_capability,
-        verify_stream_auth_data_frame, verify_stream_auth_eof_frame, verify_tonic_boot_epoch_response,
-        verify_tonic_rpc_response_proof,
     };
     #[cfg(test)]
     pub(crate) use rustfs_ecstore::api::rpc::{
@@ -2728,12 +2733,37 @@ pub(crate) fn tonic_boot_epoch_response_headers(audience: &str, challenge: uuid:
     ecstore_rpc::tonic_boot_epoch_response_headers(audience, challenge)
 }
 
-pub(crate) fn tonic_boot_epoch_response_headers_with_msgpack_capability(
+pub(crate) fn tonic_boot_epoch_response_headers_with_local_fleet_capabilities(
     audience: &str,
     challenge: uuid::Uuid,
     include_msgpack_manifest: bool,
 ) -> std::io::Result<http::HeaderMap> {
-    ecstore_rpc::tonic_boot_epoch_response_headers_with_msgpack_capability(audience, challenge, include_msgpack_manifest)
+    ecstore_rpc::tonic_boot_epoch_response_headers_with_local_fleet_capabilities(audience, challenge, include_msgpack_manifest)
+}
+
+#[cfg(test)]
+pub(crate) fn tonic_boot_epoch_response_headers_with_capabilities(
+    audience: &str,
+    challenge: uuid::Uuid,
+    include_msgpack_manifest: bool,
+    capability_bitset: Option<ecstore_rpc::CapabilityBitsetAdvertisement<'_>>,
+) -> std::io::Result<http::HeaderMap> {
+    ecstore_rpc::tonic_boot_epoch_response_headers_with_capabilities(
+        audience,
+        challenge,
+        include_msgpack_manifest,
+        capability_bitset,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn verify_tonic_peer_capability_bitset_response(
+    audience: &str,
+    challenge: uuid::Uuid,
+    expected_topology_fingerprint: &str,
+    headers: &http::HeaderMap,
+) -> std::io::Result<ecstore_rpc::PeerCapabilityBitsetObservation> {
+    ecstore_rpc::verify_tonic_peer_capability_bitset_response(audience, challenge, expected_topology_fingerprint, headers)
 }
 
 pub(crate) fn tonic_msgpack_manifest_capability_requested(headers: &http::HeaderMap) -> bool {

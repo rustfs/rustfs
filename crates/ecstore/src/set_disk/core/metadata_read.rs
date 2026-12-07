@@ -407,34 +407,51 @@ async fn flush_read_version_coalescer_pending(
 pub(super) fn map_batch_read_version_responses(
     expected_items: &[ExpectedBatchReadVersionItem],
     responses: Vec<BatchReadVersionResp>,
-) -> Vec<crate::disk::error::Result<FileInfo>> {
-    let mut results = (0..expected_items.len())
-        .map(|_| Err(DiskError::other("coalesced read_version response missing")))
-        .collect::<Vec<_>>();
-    let mut seen = vec![false; expected_items.len()];
-    for response in responses {
-        let Some(expected) = expected_items.get(response.index) else {
-            continue;
-        };
-        let Some(slot) = results.get_mut(response.index) else {
-            continue;
-        };
-        if seen[response.index] {
-            *slot = Err(DiskError::other("coalesced read_version response duplicate index"));
-            continue;
-        }
-        seen[response.index] = true;
-        if response.path != expected.path || response.version_id != expected.version_id {
-            *slot = Err(DiskError::other("coalesced read_version response identity mismatch"));
-        } else {
-            *slot = if response.success {
-                Ok(response.file_info)
-            } else {
-                Err(batch_read_version_response_error(response.error_code, response.error))
+) -> impl Iterator<Item = crate::disk::error::Result<FileInfo>> {
+    let (ordered, indexed) = if responses.len() == expected_items.len()
+        && responses
+            .iter()
+            .zip(expected_items)
+            .enumerate()
+            .all(|(index, (response, expected))| {
+                response.index == index && batch_read_version_identity_matches(expected, response)
+            }) {
+        (responses, Vec::new())
+    } else {
+        let mut results = Vec::new();
+        results.resize_with(expected_items.len(), || None);
+        for response in responses {
+            let Some(expected) = expected_items.get(response.index) else {
+                continue;
             };
+            let slot = &mut results[response.index];
+            *slot = Some(if slot.is_some() {
+                Err(DiskError::other("coalesced read_version response duplicate index"))
+            } else if !batch_read_version_identity_matches(expected, &response) {
+                Err(DiskError::other("coalesced read_version response identity mismatch"))
+            } else {
+                map_batch_read_version_item(response)
+            });
         }
+        (Vec::new(), results)
+    };
+    ordered.into_iter().map(map_batch_read_version_item).chain(
+        indexed
+            .into_iter()
+            .map(|slot| slot.unwrap_or_else(|| Err(DiskError::other("coalesced read_version response missing")))),
+    )
+}
+
+fn batch_read_version_identity_matches(expected: &ExpectedBatchReadVersionItem, response: &BatchReadVersionResp) -> bool {
+    response.path == expected.path && response.version_id == expected.version_id
+}
+
+fn map_batch_read_version_item(response: BatchReadVersionResp) -> crate::disk::error::Result<FileInfo> {
+    if response.success {
+        Ok(response.file_info)
+    } else {
+        Err(batch_read_version_response_error(response.error_code, response.error))
     }
-    results
 }
 
 fn batch_read_version_response_error(error_code: u32, error: String) -> DiskError {
@@ -449,17 +466,26 @@ pub(in crate::set_disk) fn bounded_metadata_fanout_order(
     object: &str,
     total_disks: usize,
     default_parity_count: usize,
-) -> Vec<usize> {
+) -> smallvec::SmallVec<[usize; MAX_ERASURE_SET_DRIVE_COUNT]> {
+    let mut order = smallvec::SmallVec::with_capacity(total_disks);
     if default_parity_count == 0 || default_parity_count >= total_disks {
-        return (0..total_disks).collect();
+        order.extend(0..total_disks);
+        return order;
     }
 
     let data_blocks = total_disks - default_parity_count;
-    let start = FileInfo::distribution_start(bucket, object, total_disks);
-    let offset = (start + 1) % total_disks;
-    let mut order = Vec::with_capacity(total_disks);
-    order.extend((0..data_blocks).map(|i| (total_disks + i - offset) % total_disks));
-    order.extend((0..total_disks).filter(|&disk_index| (start + disk_index + 1) % total_disks >= data_blocks));
+    let offset = (FileInfo::distribution_start(bucket, object, total_disks) + 1) % total_disks;
+    let data_start = (total_disks - offset) % total_disks;
+    let data_end = data_start + data_blocks;
+    // The data slots follow logical block order across the wrap.
+    order.extend(data_start..data_end.min(total_disks));
+    order.extend(0..data_end.saturating_sub(total_disks));
+
+    // Parity slots follow physical disk order, so emit any wrapped slots first.
+    let parity_start = data_end % total_disks;
+    let parity_end = parity_start + default_parity_count;
+    order.extend(0..parity_end.saturating_sub(total_disks));
+    order.extend(parity_start..parity_end.min(total_disks));
     order
 }
 
@@ -489,7 +515,11 @@ pub(in crate::set_disk) struct MetadataFanoutObservation {
 
 impl MetadataFanoutObservation {
     pub(in crate::set_disk) fn from_file_info(file_info: &FileInfo, elapsed: Duration) -> Self {
-        if file_info_is_valid_for_metadata(file_info) {
+        Self::from_validity(file_info_is_valid_for_metadata(file_info), elapsed)
+    }
+
+    fn from_validity(valid: bool, elapsed: Duration) -> Self {
+        if valid {
             Self {
                 outcome: GET_METADATA_RESPONSE_VALID,
                 elapsed,
@@ -567,14 +597,17 @@ impl MetadataFanoutDiagnostics {
             return Some(Duration::ZERO);
         }
 
-        let mut valid_latencies = self
+        let mut valid_latencies: smallvec::SmallVec<[Duration; MAX_ERASURE_SET_DRIVE_COUNT]> = self
             .observations
             .iter()
             .filter(|observation| observation.valid)
             .map(|observation| observation.elapsed)
-            .collect::<Vec<_>>();
-        valid_latencies.sort_unstable();
-        valid_latencies.get(read_quorum.saturating_sub(1)).copied()
+            .collect();
+        if read_quorum > valid_latencies.len() {
+            return None;
+        }
+        let (_, latency, _) = valid_latencies.select_nth_unstable(read_quorum - 1);
+        Some(*latency)
     }
 
     pub(in crate::set_disk) fn record(&self, path: &'static str) {
@@ -1039,7 +1072,8 @@ impl SetDisks {
         allow_coalescing: bool,
         allow_straggler_cutoff: bool,
     ) -> disk::error::Result<MetadataReadResult> {
-        let fanout_start = observe.then(Instant::now);
+        let timing_enabled = observe && rustfs_io_metrics::get_stage_metrics_enabled();
+        let fanout_start = timing_enabled.then(Instant::now);
         let mut slots = MetadataReadResult::pending(disks.len());
         let mut observations = observe.then(|| Vec::with_capacity(disks.len()));
         let scheduled_count = disks.len();
@@ -1048,17 +1082,24 @@ impl SetDisks {
             read_data,
             healing,
         };
-        let org_bucket: Arc<str> = Arc::from(org_bucket);
+        let org_bucket = (org_bucket != bucket).then(|| Arc::<str>::from(org_bucket));
         let bucket: Arc<str> = Arc::from(bucket);
         let object: Arc<str> = Arc::from(object);
-        let version_id: Arc<str> = Arc::from(version_id);
+        let version_id = (!version_id.is_empty()).then(|| Arc::<str>::from(version_id));
         let slowtail_fault = get_metadata_slowtail_fault_request(bucket.as_ref(), object.as_ref(), read_data);
         #[cfg(feature = "diagnostic-read-version-caller")]
         let diagnostic_context = crate::cluster::rpc::runtime_sources::ReadVersionDiagnosticContext::capture_entry(
             rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::MetadataRead,
         );
-        let futures = disks.iter().enumerate().map(|(disk_index, disk)| {
-            let disk = disk.clone();
+        let futures = disks.iter().enumerate().filter_map(|(disk_index, disk)| {
+            let Some(disk) = disk.clone() else {
+                let error = DiskError::DiskNotFound;
+                if let Some(observations) = &mut observations {
+                    observations.push(MetadataFanoutObservation::from_error(&error, Duration::ZERO));
+                }
+                slots[disk_index].result = Some(Err(error));
+                return None;
+            };
             let task_opts = opts;
             let org_bucket = org_bucket.clone();
             let bucket = bucket.clone();
@@ -1068,23 +1109,27 @@ impl SetDisks {
             #[cfg(feature = "diagnostic-read-version-caller")]
             #[allow(clippy::redundant_locals)]
             let diagnostic_context = diagnostic_context;
-            AbortOnDropJoinHandle(tokio::spawn(crate::cluster::rpc::with_captured_request_id(async move {
+            let task = AbortOnDropJoinHandle(tokio::spawn(crate::cluster::rpc::with_captured_request_id(async move {
                 let read = async move {
-                    let response_start = observe.then(Instant::now);
-                    let result = if let Some(disk) = disk {
-                        Self::record_read_version_call(&object, disk_index);
-                        #[cfg(test)]
-                        Self::read_version_fanout_barrier(&object, disk_index).await;
-                        if let Some(delay) = slowtail_fault.as_ref().and_then(|fault| fault.delay_for_disk(disk_index)) {
-                            Self::record_metadata_slowtail_fault(&object, disk_index);
-                            tokio::time::sleep(delay).await;
-                        }
-                        read_version_via_coalescer(disk, &org_bucket, &bucket, &object, &version_id, &task_opts, allow_coalescing)
-                            .await
-                    } else {
-                        Err(DiskError::DiskNotFound)
-                    };
-                    let elapsed = response_start.map(|start| start.elapsed());
+                    let response_start = timing_enabled.then(Instant::now);
+                    Self::record_read_version_call(&object, disk_index);
+                    #[cfg(test)]
+                    Self::read_version_fanout_barrier(&object, disk_index).await;
+                    if let Some(delay) = slowtail_fault.as_ref().and_then(|fault| fault.delay_for_disk(disk_index)) {
+                        Self::record_metadata_slowtail_fault(&object, disk_index);
+                        tokio::time::sleep(delay).await;
+                    }
+                    let result = read_version_via_coalescer(
+                        disk,
+                        org_bucket.as_deref().unwrap_or(&bucket),
+                        &bucket,
+                        &object,
+                        version_id.as_deref().unwrap_or_default(),
+                        &task_opts,
+                        allow_coalescing,
+                    )
+                    .await;
+                    let elapsed = response_start.map_or(Duration::ZERO, |start| start.elapsed());
                     (result, elapsed)
                 };
                 #[cfg(feature = "diagnostic-read-version-caller")]
@@ -1096,8 +1141,10 @@ impl SetDisks {
                 .await;
                 #[cfg(not(feature = "diagnostic-read-version-caller"))]
                 read.await
-            })))
+            })));
+            Some((disk_index, task))
         });
+        let futures = futures.map(|(index, task)| async move { (index, task.await) });
 
         // Non-healing metadata reads (e.g. bucket metadata / incarnation checks
         // during PUT) should not stall for the full 5s drive timeout on a hung
@@ -1116,12 +1163,8 @@ impl SetDisks {
                 })
                 .collect();
 
-            let mut pending: FuturesUnordered<_> = futures
-                .into_iter()
-                .enumerate()
-                .map(|(index, handle)| async move { (index, handle.await) })
-                .collect();
-            let mut valid_candidate: Option<FileInfo> = None;
+            let mut pending: FuturesUnordered<_> = futures.collect();
+            let mut valid_candidate_index: Option<usize> = None;
             let mut matching_votes = 0usize;
             let mut conflicting = false;
             let mut required_quorum: Option<usize> = None;
@@ -1143,11 +1186,18 @@ impl SetDisks {
                 match join_result {
                     Ok((res, elapsed)) => match res {
                         Ok(file_info) => {
-                            if let (Some(observations), Some(elapsed)) = (&mut observations, elapsed) {
-                                observations.push(MetadataFanoutObservation::from_file_info(&file_info, elapsed));
-                            }
-                            if file_info_is_valid_for_metadata(&file_info) {
-                                if let Some(candidate) = valid_candidate.as_ref() {
+                            // Votes only determine whether to arm the grace timer.
+                            let can_vote = grace_deadline.is_none() && !conflicting;
+                            let valid = if let Some(observations) = &mut observations {
+                                let observation = MetadataFanoutObservation::from_file_info(&file_info, elapsed);
+                                let valid = observation.valid;
+                                observations.push(observation);
+                                valid
+                            } else {
+                                can_vote && file_info_is_valid_for_metadata(&file_info)
+                            };
+                            if can_vote && valid {
+                                if let Some(candidate) = valid_candidate_index.and_then(|slot| slots[slot].file_info()) {
                                     if metadata_early_stop_candidate_matches(candidate, &file_info) {
                                         matching_votes = matching_votes.saturating_add(1);
                                     } else {
@@ -1163,14 +1213,14 @@ impl SetDisks {
                                             data_blocks
                                         });
                                     }
-                                    valid_candidate = Some(file_info.clone());
+                                    valid_candidate_index = Some(index);
                                     matching_votes = 1;
                                 }
                             }
                             slots[index].result = Some(Ok(file_info));
                         }
                         Err(e) => {
-                            if let (Some(observations), Some(elapsed)) = (&mut observations, elapsed) {
+                            if let Some(observations) = &mut observations {
                                 observations.push(MetadataFanoutObservation::from_error(&e, elapsed));
                             }
                             slots[index].result = Some(Err(e));
@@ -1213,17 +1263,17 @@ impl SetDisks {
             // Wait for all futures to complete
             let results = join_all(futures).await;
 
-            for (index, join_result) in results.into_iter().enumerate() {
+            for (index, join_result) in results {
                 match join_result {
                     Ok((res, elapsed)) => match res {
                         Ok(file_info) => {
-                            if let (Some(observations), Some(elapsed)) = (&mut observations, elapsed) {
+                            if let Some(observations) = &mut observations {
                                 observations.push(MetadataFanoutObservation::from_file_info(&file_info, elapsed));
                             }
                             slots[index].result = Some(Ok(file_info));
                         }
                         Err(e) => {
-                            if let (Some(observations), Some(elapsed)) = (&mut observations, elapsed) {
+                            if let Some(observations) = &mut observations {
                                 observations.push(MetadataFanoutObservation::from_error(&e, elapsed));
                             }
                             slots[index].result = Some(Err(e));
@@ -1239,10 +1289,9 @@ impl SetDisks {
                 }
             }
         }
-        let diagnostics = match (fanout_start, observations) {
-            (Some(fanout_start), Some(observations)) => MetadataFanoutDiagnostics::new(fanout_start.elapsed(), observations),
-            _ => MetadataFanoutDiagnostics::default(),
-        };
+        let diagnostics = observations.map_or_else(MetadataFanoutDiagnostics::default, |observations| {
+            MetadataFanoutDiagnostics::new(fanout_start.map_or(Duration::ZERO, |start| start.elapsed()), observations)
+        });
         if observe {
             rustfs_io_metrics::record_get_object_metadata_fanout_lifecycle(
                 metadata_metrics_path(bucket.as_ref()),
@@ -1276,7 +1325,8 @@ impl SetDisks {
         let stage_metrics_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
         let fanout_start = stage_metrics_enabled.then(Instant::now);
         let mut slots = MetadataReadResult::pending(disks.len());
-        let mut tasks = vec![None; disks.len()];
+        let mut tasks = smallvec::SmallVec::<[_; MAX_ERASURE_SET_DRIVE_COUNT]>::with_capacity(disks.len());
+        tasks.resize(disks.len(), None);
         let mut observations = Vec::with_capacity(disks.len());
         let mut accumulator =
             MetadataQuorumAccumulator::new(disks.len(), default_parity_count, true).with_requested_version_id(version_id);
@@ -1285,17 +1335,17 @@ impl SetDisks {
             read_data,
             healing,
         };
-        let org_bucket: Arc<str> = Arc::from(org_bucket);
+        let org_bucket = (org_bucket != bucket).then(|| Arc::<str>::from(org_bucket));
         let bucket: Arc<str> = Arc::from(bucket);
         let object: Arc<str> = Arc::from(object);
-        let version_id: Arc<str> = Arc::from(version_id);
+        let version_id = (!version_id.is_empty()).then(|| Arc::<str>::from(version_id));
         let metrics_path = metadata_metrics_path(bucket.as_ref());
         let mut join_set = JoinSet::new();
         let bounded_fanout = is_get_metadata_early_stop_bounded_fanout_enabled();
         let fanout_order = if bounded_fanout {
             bounded_metadata_fanout_order(bucket.as_ref(), object.as_ref(), disks.len(), default_parity_count)
         } else {
-            Vec::new()
+            smallvec::SmallVec::new()
         };
         let mut next_fanout_index = 0usize;
         let mut scheduled_count = 0usize;
@@ -1348,8 +1398,16 @@ impl SetDisks {
                             .await;
                             tokio::time::sleep(delay).await;
                         }
-                        read_version_via_coalescer(disk, &org_bucket, &bucket, &object, &version_id, &task_opts, allow_coalescing)
-                            .await
+                        read_version_via_coalescer(
+                            disk,
+                            org_bucket.as_deref().unwrap_or(&bucket),
+                            &bucket,
+                            &object,
+                            version_id.as_deref().unwrap_or_default(),
+                            &task_opts,
+                            allow_coalescing,
+                        )
+                        .await
                     } else {
                         Err(DiskError::DiskNotFound)
                     };
@@ -1521,14 +1579,14 @@ impl SetDisks {
             match result {
                 Ok((_task_id, (index, res, elapsed))) => match res {
                     Ok(file_info) => {
-                        observations.push(MetadataFanoutObservation::from_file_info(&file_info, elapsed));
+                        let valid = accumulator.observe_file_info_at(index, &file_info);
+                        observations.push(MetadataFanoutObservation::from_validity(valid, elapsed));
                         let inline_candidate_miss_reason = if bounded_fanout && read_data && !force_full_wait {
                             data_read_early_stop_inline_candidate_miss_reason(&file_info)
                         } else {
                             None
                         };
                         slots[index].result = Some(Ok(file_info));
-                        accumulator.observe(&slots[index]);
                         if allow_non_inline_data_read_early_stop && non_inline_candidate_eligible.is_none() {
                             non_inline_candidate_eligible =
                                 accumulator.candidate.as_ref().map(non_inline_data_read_candidate_is_safe);

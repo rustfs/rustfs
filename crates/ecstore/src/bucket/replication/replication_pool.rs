@@ -1791,6 +1791,14 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
 
     /// Queues a replica delete task
     pub async fn queue_replica_delete_task(&self, doi: DeletedObjectReplicationInfo) -> ReplicationQueueAdmission {
+        // A cancelled wait for the worker list has no worker to release an in-flight key.
+        let Some(channel) = self
+            .worker_queue_channel(&doi.op_type, &doi.bucket, &doi.delete_object.object_name, 0)
+            .await
+        else {
+            return ReplicationQueueAdmission::Missed;
+        };
+
         if !self.in_flight.try_begin_delete(&doi) {
             debug!(
                 event = EVENT_REPLICATION_IN_FLIGHT_SKIPPED,
@@ -1806,14 +1814,6 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
             return ReplicationQueueAdmission::Skipped;
         }
         let target_arns = doi.admitted_target_arns();
-        let ch = self
-            .worker_queue_channel(&doi.op_type, &doi.bucket, &doi.delete_object.object_name, 0)
-            .await;
-
-        let Some(channel) = ch else {
-            self.in_flight.finish_delete(&doi);
-            return ReplicationQueueAdmission::Missed;
-        };
 
         self.stats.inc_q(&doi.bucket, 0, true, doi.op_type);
         self.stats.inc_target_q(&doi.bucket, &target_arns, 0);
@@ -4701,6 +4701,31 @@ mod tests {
         drop(ReplicationInFlightGuard::for_delete(pool.in_flight.clone(), &doi));
         assert_eq!(pool.in_flight.len(), 0);
         assert_eq!(pool.queue_replica_delete_task(doi).await, ReplicationQueueAdmission::Queued);
+    }
+
+    #[tokio::test]
+    async fn cancelled_live_delete_admission_can_be_retried() {
+        let pool = new_test_replication_pool(Arc::new(LoadResyncNodeStore::new("node-a", empty_resync_shared_state()))).await;
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut workers = pool.workers.write().await;
+        workers.push(tx);
+        let delete = DeletedObjectReplicationInfo {
+            bucket: "cancelled-admission".into(),
+            op_type: ReplicationType::Delete,
+            delete_object: ReplicationDeletedObject {
+                object_name: "object".into(),
+                version_id: Some(uuid::Uuid::new_v4()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut waiting = Box::pin(pool.queue_replica_delete_task(delete.clone()));
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        drop(waiting);
+        drop(workers);
+
+        assert_eq!(pool.queue_replica_delete_task(delete).await, ReplicationQueueAdmission::Queued);
+        assert!(matches!(rx.try_recv(), Ok(ReplicationOperation::Delete(_))));
     }
 
     #[tokio::test]

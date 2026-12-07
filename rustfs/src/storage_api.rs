@@ -194,15 +194,23 @@ pub(crate) mod server {
 
     pub(crate) mod http {
         #[cfg(test)]
+        pub(crate) use crate::storage::storage_api::ecstore_cluster::{
+            CapabilityBits, FleetCapabilityRuntime, fleet_capability_runtime,
+        };
+        #[cfg(test)]
         pub(crate) use crate::storage::storage_api::ecstore_disk::{
             DiskAPI, DiskOption, new_disk, with_background_resource_unit,
         };
         #[cfg(test)]
-        pub(crate) use crate::storage::storage_api::ecstore_rpc::RpcReplayCacheAdmissionError;
+        pub(crate) use crate::storage::storage_api::ecstore_rpc::{
+            AuthenticatedPeerCapabilityBitset, CapabilityBitsetAdvertisement, PeerCapabilityBitsetObservation,
+            RPC_CAPABILITY_BITSET_HEADER, RPC_CAPABILITY_BITSET_PROOF_HEADER, RPC_CAPABILITY_BITSET_VERSION_V1,
+            RpcReplayCacheAdmissionError,
+        };
         pub(crate) use crate::storage::storage_api::{
             RemoteBackgroundIo, ServerContextSlot, TONIC_RPC_PREFIX, normalize_tonic_rpc_audience,
             rpc_auth_is_resource_exhausted, rpc_background_admission, tonic_boot_epoch_challenge,
-            tonic_boot_epoch_response_headers_with_msgpack_capability, tonic_msgpack_manifest_capability_requested,
+            tonic_boot_epoch_response_headers_with_local_fleet_capabilities, tonic_msgpack_manifest_capability_requested,
             tonic_rpc_auth_failure_reason, verify_tonic_rpc_signature_with_bootstrap_and_peer, with_remote_background_io,
         };
 
@@ -215,7 +223,8 @@ pub(crate) mod server {
             Endpoint, EndpointServerPools, Endpoints, PeerRestClient, PoolEndpoints, ScannerScopedDirtyUsageAckEntry,
             find_local_disk_by_ref, gen_signature_headers, gen_tonic_replay_scope_headers, gen_tonic_signature_headers,
             get_global_lock_client, get_global_lock_clients, init_local_disks, init_lock_clients,
-            tonic_boot_epoch_response_headers, verify_tonic_boot_epoch_response,
+            tonic_boot_epoch_response_headers, tonic_boot_epoch_response_headers_with_capabilities,
+            verify_tonic_boot_epoch_response, verify_tonic_peer_capability_bitset_response,
         };
 
         pub(crate) mod request_context {

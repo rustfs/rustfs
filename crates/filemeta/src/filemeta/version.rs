@@ -3632,16 +3632,22 @@ impl From<FileInfo> for MetaObject {
             part_indices.push(part.index.unwrap_or_default());
         }
 
-        let internal_count = value
-            .metadata
-            .keys()
-            .filter(|key| is_internal_key(key) && !is_skip_meta_key(key))
-            .count();
         let extra_sys = usize::from(has_transition_status) * 4
             + usize::from(!value.transitioned_objname.is_empty()) * 2
             + usize::from(transition_version.is_some()) * 2
             + usize::from(!value.transition_tier.is_empty()) * 2
             + usize::from(value.checksum.is_some()) * 2;
+        // Up to three entries fit in the first table allocation. Avoid a
+        // counting pass when extraction is the only source of entries.
+        let internal_count = if extra_sys == 0 && value.metadata.len() <= 3 {
+            0
+        } else {
+            value
+                .metadata
+                .keys()
+                .filter(|key| is_internal_key(key) && !is_skip_meta_key(key))
+                .count()
+        };
         let mut meta_sys = HashMap::with_capacity(internal_count + extra_sys);
         let mut meta_user = value.metadata;
         for (k, v) in meta_user.extract_if(|key, _| is_internal_key(key)) {

@@ -647,7 +647,9 @@ impl ECStore {
         let object = object.to_owned();
         let version_id = version_id.to_owned();
         self.run_bucket_heal_at_incarnation(bucket, expected, opts, |store, bucket, opts| async move {
-            store.heal_object_with_proof(&bucket, &object, &version_id, &opts).await
+            store
+                .heal_object_with_absence_proof(&bucket, &object, &version_id, &opts, false)
+                .await
         })
         .await
     }
@@ -1598,12 +1600,24 @@ impl ECStore {
     }
 
     pub async fn heal_object_with_proof(
-        &self,
+        self: &Arc<Self>,
         bucket: &str,
         object: &str,
         version_id: &str,
         opts: &HealOpts,
     ) -> Result<HealObjectStorageResult> {
+        if !opts.dry_run
+            && !opts.no_lock
+            && !self.ctx.lock_manager().is_disabled()
+            && !super::utils::is_reserved_or_invalid_bucket(bucket, false)
+            && bucket_heal_scope(bucket).is_none_or(|scope| !std::ptr::eq(scope.store.as_ref(), self.as_ref()))
+            && let Ok(expected) = self.bucket_incarnation_id_from_disk(bucket).await
+            && !expected.is_nil()
+        {
+            return self
+                .heal_object_at_incarnation(bucket, object, version_id, expected, opts)
+                .await;
+        }
         self.heal_object_with_absence_proof(bucket, object, version_id, opts, false)
             .await
     }
@@ -6090,5 +6104,274 @@ mod tests {
             .await
             .expect("completed pools should be reported as a no-op");
         assert!(matches!(err, Some(StorageError::NoHealRequired)));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn delete_local_version_and_path_at_incarnation_preserve_disk_error_variants() {
+        use crate::disk::{
+            DeleteOptions, DiskAPI, OVERWRITE_ABORT_RECEIPT, OverwriteRollbackProof, STORAGE_FORMAT_FILE,
+            STORAGE_FORMAT_FILE_BACKUP,
+        };
+
+        let (temp_dir, store, shutdown) = heal_store_with_pool_count(1).await;
+        let bucket = format!("peer-disk-err-{}", Uuid::new_v4().simple());
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let incarnation = store
+            .bucket_incarnation_id_from_disk(&bucket)
+            .await
+            .expect("bucket incarnation");
+        let object = "cas-mismatch.bin";
+        store
+            .put_object(
+                &bucket,
+                object,
+                &mut PutObjReader::from_vec(b"version-1-payload".to_vec()),
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("put V1");
+
+        let disk_path = temp_dir.path().join("pool0-disk0");
+        let obj_dir = disk_path.join(&bucket).join(object);
+        let v1_bytes = tokio::fs::read(obj_dir.join(STORAGE_FORMAT_FILE))
+            .await
+            .expect("read V1 xl.meta");
+
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        store
+            .put_object(
+                &bucket,
+                object,
+                &mut PutObjReader::from_vec(b"version-2-payload".to_vec()),
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("put V2");
+
+        let v2_bytes = tokio::fs::read(obj_dir.join(STORAGE_FORMAT_FILE))
+            .await
+            .expect("read V2 xl.meta");
+        let rollback_dir = Uuid::new_v4();
+        let backup_dir = obj_dir.join(rollback_dir.to_string());
+        tokio::fs::create_dir_all(&backup_dir).await.expect("create backup dir");
+        tokio::fs::write(backup_dir.join(STORAGE_FORMAT_FILE_BACKUP), &v1_bytes)
+            .await
+            .expect("write xl.meta.bkp");
+        let real_proof = OverwriteRollbackProof::from_metadata(&v2_bytes, &v1_bytes);
+        tokio::fs::write(backup_dir.join(OVERWRITE_ABORT_RECEIPT), real_proof.receipt())
+            .await
+            .expect("write abort receipt");
+
+        let disk_ref = store.pools[0].endpoints.endpoints.as_ref()[0].to_string();
+        let disk = store.pools[0].disk_set[0].disks.read().await[0]
+            .clone()
+            .expect("local disk 0");
+        let fi = disk
+            .read_version("", &bucket, object, "", &crate::disk::ReadOptions::default())
+            .await
+            .expect("read V2 FileInfo");
+
+        // Mismatched expected_overwrite proof must preserve DiskError::DiskOngoingReq (not DiskError::Other).
+        let wrong_proof = OverwriteRollbackProof::from_metadata(b"wrong-live", b"wrong-backup");
+        let mismatch_err = store
+            .delete_local_version_at_incarnation(
+                &disk_ref,
+                (&bucket, object),
+                fi.clone(),
+                false,
+                DeleteOptions {
+                    undo_write: true,
+                    old_data_dir: Some(rollback_dir),
+                    expected_overwrite: Some(wrong_proof.clone()),
+                    ..Default::default()
+                },
+                incarnation,
+            )
+            .await
+            .expect_err("mismatched expected_overwrite must fail");
+        assert_eq!(
+            mismatch_err,
+            DiskError::DiskOngoingReq,
+            "expected DiskError::DiskOngoingReq without variant erasure, got {mismatch_err:?}"
+        );
+
+        // Missing object on undo_write must preserve DiskError::FileNotFound.
+        let missing_version_err = store
+            .delete_local_version_at_incarnation(
+                &disk_ref,
+                (&bucket, "does-not-exist.bin"),
+                fi,
+                false,
+                DeleteOptions {
+                    undo_write: true,
+                    old_data_dir: Some(rollback_dir),
+                    expected_overwrite: Some(wrong_proof),
+                    ..Default::default()
+                },
+                incarnation,
+            )
+            .await
+            .expect_err("missing object must fail");
+        assert_eq!(
+            missing_version_err,
+            DiskError::FileNotFound,
+            "expected DiskError::FileNotFound without variant erasure, got {missing_version_err:?}"
+        );
+
+        // Unknown local disk ref on delete_local_path_at_incarnation must preserve DiskError::DiskNotFound.
+        let missing_disk_err = store
+            .delete_local_path_at_incarnation(
+                "http://127.0.0.1:9999/nonexistent-disk",
+                (&bucket, "missing/subpath"),
+                DeleteOptions::default(),
+                incarnation,
+            )
+            .await
+            .expect_err("unknown local disk must fail");
+        assert_eq!(
+            missing_disk_err,
+            DiskError::DiskNotFound,
+            "expected DiskError::DiskNotFound from delete_local_path_at_incarnation, got {missing_disk_err:?}"
+        );
+
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn degraded_set_object_heal_proceeds_when_quorum_has_no_delete_tx_and_fails_closed_when_tx_present() {
+        use crate::disk::DeleteOptions;
+
+        let (temp_dir, store, shutdown) = heal_store_with_pool_count(1).await;
+        let bucket = format!("degraded-heal-quorum-{}", Uuid::new_v4().simple());
+        store
+            .make_bucket(&bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let object = "payload.bin";
+        let body = vec![0x6b; 64 * 1024];
+        store
+            .put_object(&bucket, object, &mut PutObjReader::from_vec(body), &ObjectOptions::default())
+            .await
+            .expect("put object");
+
+        let set = &store.pools[0].disk_set[0];
+        let orig_disks = set.disks.read().await.clone();
+        let disk2 = orig_disks[2].clone().expect("disk 2");
+
+        // Take disk 3 offline (3 of 4 online > N/2 -> strict majority confirms no delete tx).
+        set.disks.write().await[3] = None;
+
+        // 1. Shared-lock degraded heal (remove=false) repairs damaged online disk 2 instead of SlowDown.
+        disk2
+            .delete(
+                &bucket,
+                object,
+                DeleteOptions {
+                    recursive: true,
+                    immediate: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("delete disk 2 shard");
+        let shared_opts = HealOpts {
+            remove: false,
+            scan_mode: rustfs_heal_contracts::heal_channel::HealScanMode::Deep,
+            ..Default::default()
+        };
+        let shared_res = store
+            .heal_object_with_proof(&bucket, object, "", &shared_opts)
+            .await
+            .expect("degraded shared-lock heal must not return SlowDown when quorum has no delete tx");
+        assert!(shared_res.error.is_none(), "shared-lock heal error: {:?}", shared_res.error);
+        assert!(
+            disk2.read_xl(&bucket, object, false).await.is_ok(),
+            "disk 2 must be repaired while disk 3 is offline"
+        );
+
+        // 2. Exclusive write-lock degraded heal (remove=true) also repairs damaged online disk 2.
+        disk2
+            .delete(
+                &bucket,
+                object,
+                DeleteOptions {
+                    recursive: true,
+                    immediate: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("delete disk 2 shard again");
+        let remove_opts = HealOpts {
+            remove: true,
+            scan_mode: rustfs_heal_contracts::heal_channel::HealScanMode::Deep,
+            ..Default::default()
+        };
+        let remove_res = store
+            .heal_object_with_proof(&bucket, object, "", &remove_opts)
+            .await
+            .expect("degraded write-lock heal must not return SlowDown when quorum has no delete tx");
+        assert!(remove_res.error.is_none(), "write-lock heal error: {:?}", remove_res.error);
+        assert!(
+            disk2.read_xl(&bucket, object, false).await.is_ok(),
+            "disk 2 must be repaired under remove=true while disk 3 is offline"
+        );
+
+        // 3. When an active delete-transaction marker exists on an online drive while disk 3 is offline,
+        //    BOTH shared-lock and write-lock heals must still fail closed with SlowDown.
+        let tx_dir = temp_dir
+            .path()
+            .join("pool0-disk0")
+            .join(&bucket)
+            .join(object)
+            .join(Uuid::new_v4().to_string());
+        tokio::fs::create_dir_all(&tx_dir).await.expect("create tx dir");
+        tokio::fs::write(tx_dir.join("delete-prepared"), b"pending-tx")
+            .await
+            .expect("write delete-prepared marker");
+
+        let assert_slowdown = |res: Result<HealObjectStorageResult>, label: &str| match res {
+            Ok(out) => {
+                assert!(
+                    matches!(out.error, Some(StorageError::SlowDown)),
+                    "{label}: expected Some(SlowDown), got {:?}",
+                    out.error
+                );
+                assert!(out.absence.is_none(), "{label}: must not return absence proof on SlowDown");
+            }
+            Err(err) => {
+                assert!(matches!(err, StorageError::SlowDown), "{label}: expected Err(SlowDown), got {err:?}");
+            }
+        };
+
+        assert_slowdown(
+            store.heal_object_with_proof(&bucket, object, "", &shared_opts).await,
+            "shared-lock heal with active delete tx",
+        );
+        assert_slowdown(
+            store.heal_object_with_proof(&bucket, object, "", &remove_opts).await,
+            "write-lock heal with active delete tx",
+        );
+
+        tokio::fs::remove_dir_all(&tx_dir).await.expect("remove tx dir");
+
+        // 4. When <= N/2 drives are online (2 of 4 offline -> no strict majority), both paths fail closed.
+        set.disks.write().await[2] = None;
+        assert_slowdown(
+            store.heal_object_with_proof(&bucket, object, "", &shared_opts).await,
+            "shared-lock heal without strict majority",
+        );
+        assert_slowdown(
+            store.heal_object_with_proof(&bucket, object, "", &remove_opts).await,
+            "write-lock heal without strict majority",
+        );
+
+        *set.disks.write().await = orig_disks;
+        shutdown.cancel();
     }
 }

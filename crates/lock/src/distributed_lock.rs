@@ -1848,25 +1848,73 @@ impl DistributedLock {
                 )))
             }
             LockAcquireQuorumResult::Failed(failure) => {
+                let local_holder = self
+                    .clients
+                    .iter()
+                    .find_map(|client| client.local_holder_snapshot(&request.resource));
+                let local_holder_diag = crate::client::format_lock_holder_diagnostic(local_holder.as_ref());
+                let timeout_ms = u64::try_from(request.acquire_timeout.as_millis()).unwrap_or(u64::MAX);
                 if !request.suppress_contention_logs && matches!(failure.kind, LockAcquireFailureKind::NonRetryable) {
                     warn!(
+                        event = EVENT_NAMESPACE_LOCK_ACQUIRE,
+                        component = LOG_COMPONENT_LOCK,
+                        subsystem = LOG_SUBSYSTEM_NAMESPACE,
+                        state = "error",
+                        namespace = %self.namespace,
                         resource = %request.resource,
+                        mode = ?request.lock_type,
                         owner = %request.owner,
-                        "acquire_lock_quorum error: {}",
-                        failure.error
+                        required_quorum,
+                        achieved = failure.achieved,
+                        dispatched_vote_rpcs = failure.dispatched_vote_rpcs,
+                        timeout_ms,
+                        last_failure = %failure.error,
+                        local_holder = %local_holder_diag,
+                        "Namespace lock acquisition failed with non-retryable error"
                     );
                 } else if !request.suppress_contention_logs && matches!(failure.kind, LockAcquireFailureKind::UnrecoverableQuorum)
                 {
                     debug!(
+                        event = EVENT_NAMESPACE_LOCK_ACQUIRE,
+                        component = LOG_COMPONENT_LOCK,
+                        subsystem = LOG_SUBSYSTEM_NAMESPACE,
+                        state = "quorum_unavailable",
+                        namespace = %self.namespace,
                         resource = %request.resource,
+                        mode = ?request.lock_type,
                         owner = %request.owner,
-                        "acquire_lock_quorum final failure: {}",
-                        failure.error
+                        required_quorum,
+                        achieved = failure.achieved,
+                        dispatched_vote_rpcs = failure.dispatched_vote_rpcs,
+                        timeout_ms,
+                        last_failure = %failure.error,
+                        local_holder = %local_holder_diag,
+                        "Namespace lock acquisition quorum unavailable"
+                    );
+                } else if !request.suppress_contention_logs {
+                    warn!(
+                        event = EVENT_NAMESPACE_LOCK_ACQUIRE,
+                        component = LOG_COMPONENT_LOCK,
+                        subsystem = LOG_SUBSYSTEM_NAMESPACE,
+                        state = "timeout",
+                        namespace = %self.namespace,
+                        resource = %request.resource,
+                        mode = ?request.lock_type,
+                        owner = %request.owner,
+                        required_quorum,
+                        achieved = failure.achieved,
+                        dispatched_vote_rpcs = failure.dispatched_vote_rpcs,
+                        timeout_ms,
+                        failure_kind = ?failure.kind,
+                        last_failure = %failure.error,
+                        local_holder = %local_holder_diag,
+                        "Namespace lock acquisition timed out"
                     );
                 } else {
                     debug!(
                         resource = %request.resource,
                         owner = %request.owner,
+                        local_holder = %local_holder_diag,
                         "acquire_lock_quorum contention: {}",
                         failure.error
                     );
@@ -8263,5 +8311,85 @@ mod tests {
             );
         }
         drop(guard);
+    }
+
+    #[tokio::test]
+    async fn timeout_diagnostic_log_identifies_local_holder_and_last_failure() {
+        use std::fmt::Write as _;
+        use std::sync::Mutex as StdMutex;
+        use tracing::field::{Field, Visit};
+        use tracing::{Event, Metadata, Subscriber, span};
+
+        #[derive(Clone, Default)]
+        struct CaptureSubscriber {
+            records: Arc<StdMutex<Vec<String>>>,
+        }
+
+        struct FieldCollector(String);
+        impl Visit for FieldCollector {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                let _ = write!(self.0, "{}={:?} ", field.name(), value);
+            }
+        }
+
+        impl Subscriber for CaptureSubscriber {
+            fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &span::Attributes<'_>) -> span::Id {
+                span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &span::Id, _values: &span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut collector = FieldCollector(String::new());
+                event.record(&mut collector);
+                self.records
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(collector.0);
+            }
+            fn enter(&self, _span: &span::Id) {}
+            fn exit(&self, _span: &span::Id) {}
+        }
+
+        let manager = Arc::new(crate::GlobalLockManager::Enabled(Arc::new(crate::FastObjectLockManager::new())));
+        let local = Arc::new(crate::client::local::LocalClient::with_manager(manager));
+        let key = ObjectKey::new("diag-bucket", "volume-proxy/recovered");
+
+        let holder_req = LockRequest::new(key.clone(), LockType::Exclusive, "holder-put-owner")
+            .with_acquire_timeout(Duration::from_secs(1))
+            .with_ttl(Duration::from_secs(30));
+        let holder_resp = local.acquire_lock(&holder_req).await.expect("acquire holder lock");
+        assert!(holder_resp.success);
+        let holder_lock_id = holder_resp.lock_info.expect("holder lock info").id;
+
+        let lock = DistributedLock::new("diag-ns".to_string(), vec![local.clone()], 1);
+        let waiter_req = LockRequest::new(key.clone(), LockType::Exclusive, "waiter-put-owner")
+            .with_acquire_timeout(Duration::from_millis(60))
+            .with_ttl(Duration::from_secs(30));
+
+        let subscriber = CaptureSubscriber::default();
+        let records = Arc::clone(&subscriber.records);
+        let acquired = tracing::instrument::WithSubscriber::with_subscriber(lock.acquire_guard(&waiter_req), subscriber)
+            .await
+            .expect("timeout maps to Ok(None)");
+        assert!(acquired.is_none(), "contended acquire should time out");
+
+        let captured = records.lock().unwrap_or_else(std::sync::PoisonError::into_inner).join("\n");
+        assert!(
+            captured.contains("Namespace lock acquisition timed out"),
+            "expected timeout warning log, got: {captured}"
+        );
+        assert!(
+            captured.contains("holder-put-owner"),
+            "timeout warning must identify the active lock holder, got: {captured}"
+        );
+        assert!(
+            captured.contains("diag-bucket/volume-proxy/recovered@latest"),
+            "timeout warning must identify the timed-out resource, got: {captured}"
+        );
+
+        let _ = local.release(&holder_lock_id).await;
     }
 }

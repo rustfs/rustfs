@@ -85,7 +85,9 @@ impl MetadataQuorumAccumulator {
     pub(in crate::set_disk) fn observe(&mut self, observation: &MetadataDiskObservation) {
         match &observation.result {
             None => {}
-            Some(Ok(metadata)) => self.observe_file_info_at(observation.disk_index, metadata),
+            Some(Ok(metadata)) => {
+                self.observe_file_info_at(observation.disk_index, metadata);
+            }
             Some(Err(error)) => self.observe_error(error),
         }
     }
@@ -126,14 +128,14 @@ impl MetadataQuorumAccumulator {
         self.observe_file_info_with_index(None, file_info);
     }
 
-    pub(in crate::set_disk) fn observe_file_info_at(&mut self, disk_index: usize, file_info: &FileInfo) {
-        self.observe_file_info_with_index(Some(disk_index), file_info);
+    pub(in crate::set_disk) fn observe_file_info_at(&mut self, disk_index: usize, file_info: &FileInfo) -> bool {
+        self.observe_file_info_with_index(Some(disk_index), file_info)
     }
 
-    fn observe_file_info_with_index(&mut self, disk_index: Option<usize>, file_info: &FileInfo) {
+    fn observe_file_info_with_index(&mut self, disk_index: Option<usize>, file_info: &FileInfo) -> bool {
         if !file_info_is_valid_for_metadata(file_info) {
             self.hard_errors = self.hard_errors.saturating_add(1);
-            return;
+            return false;
         }
 
         self.valid_responses = self.valid_responses.saturating_add(1);
@@ -161,7 +163,7 @@ impl MetadataQuorumAccumulator {
                 .max()
                 .unwrap_or_default();
             self.conflicting_metadata |= self.delete_marker_candidates.len() > 1;
-            return;
+            return true;
         }
 
         match &self.candidate {
@@ -186,6 +188,7 @@ impl MetadataQuorumAccumulator {
                 }
             }
         }
+        true
     }
 
     fn candidate_shard_bit(candidate: &FileInfo, file_info: &FileInfo, disk_index: usize) -> Option<u16> {
@@ -474,7 +477,9 @@ mod tests {
     fn observe_legacy(accumulator: &mut MetadataQuorumAccumulator, observation: &MetadataDiskObservation) {
         match &observation.result {
             None => {}
-            Some(Ok(metadata)) => accumulator.observe_file_info_at(observation.disk_index, metadata),
+            Some(Ok(metadata)) => {
+                accumulator.observe_file_info_at(observation.disk_index, metadata);
+            }
             Some(Err(error)) => accumulator.observe_error(error),
         }
     }

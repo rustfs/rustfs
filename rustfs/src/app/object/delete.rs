@@ -184,13 +184,17 @@ fn delete_objects_action_identity(
     requested_version_id: Option<Uuid>,
 ) -> (String, Option<Uuid>, bool) {
     let creates_delete_marker = deleted.delete_marker && requested_version_id.is_none();
-    let target_version = if creates_delete_marker {
-        deleted.delete_marker_version_id
+    // Only aliases known to share the committed marker also share side effects.
+    let (action_key, target_version) = if creates_delete_marker {
+        (
+            deleted.coalesced_delete_marker_key.as_ref().unwrap_or(&deleted.object_name),
+            deleted.delete_marker_version_id,
+        )
     } else {
-        deleted.version_id.or(requested_version_id)
+        (&deleted.object_name, deleted.version_id.or(requested_version_id))
     };
     (
-        deleted.object_name.clone(),
+        action_key.clone(),
         target_version.filter(|version| !version.is_nil()),
         creates_delete_marker,
     )
@@ -1013,17 +1017,18 @@ impl DefaultObjectUsecase {
             object_to_delete.push(admitted.object);
         }
         let cache_adapter = self.object_data_cache();
-        fn object_to_delete_name(object: &ObjectToDelete) -> &String {
-            &object.object_name
-        }
-        invalidate_object_data_cache_objects_before_mutation(
-            &cache_adapter,
-            &bucket,
+        let unique_before_mutation_names = {
+            let mut invalidated_names = HashSet::with_capacity(object_to_delete.len());
             object_to_delete
                 .iter()
-                .map(object_to_delete_name as for<'a> fn(&'a ObjectToDelete) -> &'a String),
-        )
-        .await;
+                .filter_map(|object| {
+                    invalidated_names
+                        .insert(object.object_name.as_str())
+                        .then_some(&object.object_name)
+                })
+                .collect::<Vec<_>>()
+        };
+        invalidate_object_data_cache_objects_before_mutation(&cache_adapter, &bucket, unique_before_mutation_names).await;
 
         let mut storage_delete_opts = ObjectOptions {
             versioned: version_cfg.enabled(),
@@ -1143,8 +1148,11 @@ impl DefaultObjectUsecase {
                 })
                 .collect()
         });
+        let mut invalidated_names = HashSet::new();
         for result in &delete_results {
-            if let Some(deleted) = &result.delete_object {
+            if let Some(deleted) = &result.delete_object
+                && invalidated_names.insert(deleted.object_name.as_str())
+            {
                 let _ = invalidate_object_data_cache_after_delete_success(&cache_adapter, &bucket, &deleted.object_name).await;
             }
         }

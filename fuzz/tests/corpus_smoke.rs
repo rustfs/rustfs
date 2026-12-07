@@ -71,6 +71,17 @@ fn smoke_fuzz_filemeta_version_history() {
 }
 
 #[test]
+fn smoke_fuzz_fleet_capability_protocol() {
+    let committed = committed_corpus("fuzz_fleet_capability_protocol");
+    for (_, input) in &committed {
+        rustfs_fuzz::fuzz_fleet_capability_protocol(input);
+    }
+    for input in synthetic_corpus(0x9973_F1EE_7CA9, 64) {
+        rustfs_fuzz::fuzz_fleet_capability_protocol(&input);
+    }
+}
+
+#[test]
 fn smoke_fuzz_lifecycle_version_selection() {
     replay_checked_in_corpus("fuzz_lifecycle_version_selection", rustfs_fuzz::fuzz_lifecycle_version_selection);
 }
@@ -775,5 +786,52 @@ fn smoke_fuzz_s3_select_sql() {
     }
     for input in &corpus {
         rustfs_fuzz::fuzz_s3_select_sql(input);
+    }
+}
+
+#[test]
+fn smoke_fuzz_delete_options_and_bulk_paths() {
+    let mut corpus = synthetic_corpus(0xDE10_9A74_0007, 64);
+    corpus.push(b"{}".to_vec());
+    corpus.push(
+        serde_json::to_vec(&json!({
+            "recursive": true,
+            "immediate": false,
+            "undo_write": true,
+            "undo_delete": true,
+            "old_data_dir": "11111111-2222-3333-4444-555555555555",
+            "delete_recovery_bucket_incarnation": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "recoverable_delete": true,
+            "orphan_data_dir": false
+        }))
+        .unwrap(),
+    );
+    for path_seed in [
+        "UPPER/CASE/Key.TXT",
+        "utf8/日本語/données/émoji.bin",
+        "dir/",
+        "a/b/c/",
+        "nested/object",
+        "nested\\object",
+        "a\\\\b\\c\\",
+        "spaces in key/sub dir/",
+        "../escape/./dot//double",
+    ] {
+        corpus.push(path_seed.as_bytes().to_vec());
+    }
+    for input in &corpus {
+        rustfs_fuzz::fuzz_delete_options_and_bulk_paths(input);
+    }
+}
+
+#[test]
+fn smoke_fuzz_filemeta_version_and_null_marker() {
+    let mut corpus = synthetic_corpus(0xF11E_0000_0008, 64);
+    // All-zero and high-entropy seeds stress equal-mod_time ties and null-marker replacement.
+    corpus.push(vec![0u8; 128]);
+    corpus.push(vec![1u8; 128]);
+    corpus.push((0u8..=255u8).collect());
+    for input in &corpus {
+        rustfs_fuzz::fuzz_filemeta_version_and_null_marker(input);
     }
 }

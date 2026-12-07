@@ -241,6 +241,16 @@ impl InlineData {
         Ok((field, value))
     }
 
+    pub(crate) fn has_only_key(raw: &[u8], expected: &str) -> bool {
+        if raw.is_empty() || !Self::version_ok_slice(raw) {
+            return false;
+        }
+        let buf = &raw[1..];
+        let mut cur = Cursor::new(buf);
+        rmp::decode::read_map_len(&mut cur).is_ok_and(|count| count == 1)
+            && Self::read_entry_slice(buf, &mut cur, true).is_ok_and(|(key, _)| key == expected)
+    }
+
     pub fn find(&self, key: &str) -> Result<Option<Vec<u8>>> {
         Self::find_in_slice(&self.0, key)
     }
@@ -339,6 +349,10 @@ impl InlineData {
     }
 
     pub fn remove_two(&mut self, first: Uuid, second: Uuid) -> Result<bool> {
+        if self.after_version().is_empty() {
+            return Ok(false);
+        }
+
         let mut first_buf = Uuid::encode_buffer();
         let mut second_buf = Uuid::encode_buffer();
         let first_key = first.hyphenated().encode_lower(&mut first_buf).as_bytes();
@@ -386,6 +400,15 @@ mod tests {
 
         assert!(!removed);
         assert_eq!(data.as_slice(), before.as_slice());
+    }
+
+    #[test]
+    fn remove_two_keeps_empty_inline_maps_unchanged() {
+        for wire in [&[][..], &[INLINE_DATA_VER][..], &[INLINE_DATA_VER, 0x80][..]] {
+            let mut data = InlineData(wire.to_vec());
+            assert!(!data.remove_two(Uuid::nil(), Uuid::from_u128(1)).expect("empty map"));
+            assert_eq!(data.as_slice(), wire);
+        }
     }
 
     #[test]

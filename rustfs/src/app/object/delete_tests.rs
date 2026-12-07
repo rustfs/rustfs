@@ -1646,6 +1646,50 @@ fn delete_objects_action_identity_deduplicates_actions_without_losing_historical
 }
 
 #[test]
+fn delete_objects_action_identity_counts_a_shared_marker_once() {
+    let marker = StorageDeletedObject {
+        object_name: "nested/object".to_owned(),
+        delete_marker: true,
+        delete_marker_version_id: Some(Uuid::from_u128(1)),
+        ..Default::default()
+    };
+    let alias = StorageDeletedObject {
+        object_name: r"nested\object".to_owned(),
+        coalesced_delete_marker_key: Some(marker.object_name.clone()),
+        ..marker.clone()
+    };
+    let mut committed_actions = HashSet::new();
+    assert!(committed_actions.insert(delete_objects_action_identity(&marker, None)));
+    assert!(!committed_actions.insert(delete_objects_action_identity(&alias, None)));
+
+    let another_marker = StorageDeletedObject {
+        delete_marker_version_id: Some(Uuid::from_u128(2)),
+        ..alias.clone()
+    };
+    assert!(committed_actions.insert(delete_objects_action_identity(&another_marker, None)));
+    for id in [Uuid::from_u128(1), Uuid::from_u128(2)] {
+        assert!(committed_actions.insert(delete_objects_action_identity(&marker, Some(id))));
+    }
+
+    let null_marker = StorageDeletedObject {
+        delete_marker_version_id: None,
+        ..marker
+    };
+    let null_alias = StorageDeletedObject {
+        delete_marker_version_id: Some(Uuid::nil()),
+        ..alias
+    };
+    assert!(committed_actions.insert(delete_objects_action_identity(&null_marker, None)));
+    assert!(!committed_actions.insert(delete_objects_action_identity(&null_alias, None)));
+    assert!(committed_actions.insert(delete_objects_action_identity(&null_marker, Some(Uuid::nil()))));
+    let independent_null_marker = StorageDeletedObject {
+        coalesced_delete_marker_key: None,
+        ..null_alias
+    };
+    assert!(committed_actions.insert(delete_objects_action_identity(&independent_null_marker, None)));
+}
+
+#[test]
 fn delete_objects_condition_parser_rejects_weak_validators_without_dropping_the_condition() {
     for value in ["current-etag", "*", ""] {
         let object = DeleteBatchEntry {
