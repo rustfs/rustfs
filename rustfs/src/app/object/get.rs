@@ -2748,17 +2748,8 @@ impl DefaultObjectUsecase {
         part_number: Option<usize>,
         info: &ObjectInfo,
     ) -> S3Result<()> {
-        if info.delete_marker {
-            let code = if input.version_id.is_some() {
-                S3ErrorCode::MethodNotAllowed
-            } else {
-                S3ErrorCode::NoSuchKey
-            };
-            return Err(with_delete_marker_read_headers(
-                S3Error::with_default_message(code),
-                info,
-                input.version_id.as_deref(),
-            ));
+        if let Some(error) = local_replication_delete_error(info, input.version_id.as_deref()) {
+            return Err(error);
         }
         // An ETag condition is compared with the ETag the response carries,
         // the only one a client has seen for this object, and a 304 carries
@@ -5036,7 +5027,10 @@ impl DefaultObjectUsecase {
             {
                 // Active-active replication lag window: proxy the GET to a
                 // replication target (backlog#1675 P1-5).
-                let marker_error =
+                let known_purge = is_local_purge_read_error(&err);
+                let marker_error = if known_purge {
+                    None
+                } else {
                     match Self::proxy_get_object_to_replication_targets(&store, &envelope, &input, &bucket, &key, &opts).await {
                         Ok(Some(mut output)) => {
                             if envelope.website_read().is_none() {
@@ -5056,7 +5050,8 @@ impl DefaultObjectUsecase {
                             let error = blocked.into_error(|| err);
                             return finish_object_read_error(&mut envelope, helper.version_id(version_id_for_event), error).await;
                         }
-                    };
+                    }
+                };
                 // On-demand migration source (rustfs/backlog#2156): the
                 // authoritative external copy, after the cheaper replication
                 // proxy.
@@ -5069,7 +5064,7 @@ impl DefaultObjectUsecase {
                         rs.as_ref(),
                         &opts,
                         part_number,
-                        marker_error.is_some(),
+                        known_purge || marker_error.is_some(),
                     )
                     .await
                 {

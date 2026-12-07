@@ -152,7 +152,7 @@ fn is_delete_marker_read_error(err: &S3Error, version_id: Option<&str>) -> bool 
 /// S3 read contract. Never attach the identity of a different explicit version
 /// or turn an unrelated failure into a marker response.
 pub(super) fn with_delete_marker_read_headers(mut err: S3Error, info: &ObjectInfo, version_id: Option<&str>) -> S3Error {
-    if !info.delete_marker || !is_delete_marker_read_error(&err, version_id) {
+    if !info.delete_marker || !info.version_purge_status.is_empty() || !is_delete_marker_read_error(&err, version_id) {
         return err;
     }
     let marker_version = info.version_id.unwrap_or_else(Uuid::nil);
@@ -210,14 +210,19 @@ pub(crate) fn local_replication_delete_code(info: &ObjectInfo, version_requested
     })
 }
 
-pub(super) fn local_replication_delete_error(info: &ObjectInfo, opts: &ObjectOptions) -> Option<S3Error> {
-    let version_id = opts.version_id.as_deref();
+pub(super) fn local_replication_delete_error(info: &ObjectInfo, version_id: Option<&str>) -> Option<S3Error> {
+    if let Some(error) = info.replication_purge_read_error(version_id.is_some()) {
+        return Some(ApiError::from(error).into());
+    }
     let error = S3Error::with_default_message(local_replication_delete_code(info, version_id.is_some())?);
-    Some(if info.version_purge_status.is_empty() {
-        with_delete_marker_read_headers(error, info, version_id)
-    } else {
-        error
-    })
+    Some(with_delete_marker_read_headers(error, info, version_id))
+}
+
+pub(super) fn is_local_purge_read_error(error: &S3Error) -> bool {
+    matches!(
+        error.source().and_then(|source| source.downcast_ref::<StorageError>()),
+        Some(StorageError::ObjectVersionPurged { .. })
+    )
 }
 
 pub(crate) enum ReplicationProxyBlocked {
@@ -255,10 +260,13 @@ pub(crate) async fn replication_proxy_targets_for_miss(
         return Ok(targets);
     }
     match store.get_object_info_for_replication_proxy(bucket, key, opts).await {
-        Ok(info) => match local_replication_delete_error(&info, opts) {
+        Ok(info) => match local_replication_delete_error(&info, opts.version_id.as_deref()) {
             Some(error) => Err(ReplicationProxyBlocked::LocalDeletion(error)),
             None => Err(ReplicationProxyBlocked::ObjectAppeared),
         },
+        Err(error @ StorageError::ObjectVersionPurged { .. }) => {
+            Err(ReplicationProxyBlocked::LocalDeletion(ApiError::from(error).into()))
+        }
         Err(error) if is_err_object_not_found(&error) || is_err_version_not_found(&error) => Ok(targets),
         Err(error) => Err(ReplicationProxyBlocked::LocalError(ApiError::from(error).into())),
     }
@@ -277,6 +285,8 @@ pub(super) async fn enrich_delete_marker_read_error(
 ) -> S3Error {
     if !(opts.versioned || opts.version_suspended || opts.version_id.is_some())
         || !is_delete_marker_read_error(&err, opts.version_id.as_deref())
+        || is_local_purge_read_error(&err)
+        || err.headers().is_some_and(|headers| headers.contains_key(X_AMZ_DELETE_MARKER))
     {
         return err;
     }
@@ -286,7 +296,6 @@ pub(super) async fn enrich_delete_marker_read_error(
     metadata_opts.http_preconditions = None;
     metadata_opts.part_number = None;
     match store.get_object_info_for_delete(bucket, key, &metadata_opts).await {
-        Ok(info) if !info.version_purge_status.is_empty() => local_replication_delete_error(&info, opts).unwrap_or(err),
         Ok(info) => with_delete_marker_read_headers(err, &info, opts.version_id.as_deref()),
         Err(_) => err,
     }

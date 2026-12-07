@@ -637,7 +637,7 @@ impl DefaultObjectUsecase {
                 return finish_object_read_error(&mut req, helper, error).await;
             }
         };
-        if let Some(error) = local_replication_delete_error(&info, &opts) {
+        if let Some(error) = local_replication_delete_error(&info, opts.version_id.as_deref()) {
             if let Some(miss) = odm_miss
                 && let Some(result) = Box::pin(Self::on_demand_migration_head(&req, &store, &bucket, &key, &opts, miss)).await
             {

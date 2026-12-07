@@ -11029,6 +11029,44 @@ async fn test_replication_proxy_keeps_local_delete_marker() -> TestResult {
             assert!(response.headers().get("last-modified").is_some());
         }
     }
+
+    let replacement_tags = aws_sdk_s3::types::Tagging::builder()
+        .tag_set(aws_sdk_s3::types::Tag::builder().key("team").value("unexpected").build()?)
+        .build()?;
+    for (selector, expected) in [(None, "NoSuchKey"), (Some(marker_id), "MethodNotAllowed")] {
+        let version = selector.map(str::to_owned);
+        let get = source
+            .get_object_tagging()
+            .bucket(source_bucket)
+            .key("marker")
+            .set_version_id(version.clone())
+            .send()
+            .await
+            .expect_err("a local marker must block a tag read");
+        let put = source
+            .put_object_tagging()
+            .bucket(source_bucket)
+            .key("marker")
+            .set_version_id(version.clone())
+            .tagging(replacement_tags.clone())
+            .send()
+            .await
+            .expect_err("a local marker must block a tag update");
+        let delete = source
+            .delete_object_tagging()
+            .bucket(source_bucket)
+            .key("marker")
+            .set_version_id(version)
+            .send()
+            .await
+            .expect_err("a local marker must block a tag deletion");
+        assert_eq!(get.as_service_error().and_then(|error| error.code()), Some(expected));
+        assert_eq!(put.as_service_error().and_then(|error| error.code()), Some(expected));
+        assert_eq!(delete.as_service_error().and_then(|error| error.code()), Some(expected));
+    }
+    assert!(target.requests().iter().all(|request| {
+        request.key.as_deref() != Some("marker") || request.proxy_headers.source_proxy_request.as_deref() != Some("true")
+    }));
     let historical = source
         .get_object()
         .bucket(source_bucket)
@@ -11090,6 +11128,14 @@ async fn test_replication_proxy_does_not_read_or_tag_a_purged_version() -> TestR
         .version_id(purged_version)
         .send()
         .await;
+    let conditional_get = source
+        .get_object()
+        .bucket(source_bucket)
+        .key("purge")
+        .version_id(purged_version)
+        .if_match("*")
+        .send()
+        .await;
     let head = source
         .head_object()
         .bucket(source_bucket)
@@ -11140,14 +11186,22 @@ async fn test_replication_proxy_does_not_read_or_tag_a_purged_version() -> TestR
         .send()
         .await?;
     assert_eq!(stale_tags.tag_set(), original_tags.tag_set());
+    for (operation, result) in [("GET", get), ("conditional GET", conditional_get)] {
+        let error = result.expect_err("purged GET must fail");
+        let response = error.raw_response().ok_or("missing purged GET response")?;
+        assert_eq!(response.status().as_u16(), 404, "{operation}");
+        assert_eq!(
+            error.as_service_error().and_then(|error| error.code()),
+            Some("NoSuchVersion"),
+            "{operation}"
+        );
+        assert!(response.headers().get("x-amz-delete-marker").is_none(), "{operation}");
+        assert!(response.headers().get("x-amz-version-id").is_none(), "{operation}");
+    }
+    assert!(target.requests().iter().all(|request| {
+        request.key.as_deref() != Some("purge") || request.proxy_headers.source_proxy_request.as_deref() != Some("true")
+    }));
     for (operation, code) in [
-        (
-            "GET",
-            get.expect_err("purged GET must fail")
-                .into_service_error()
-                .code()
-                .map(str::to_owned),
-        ),
         (
             "GetObjectTagging",
             tags.expect_err("purged tag read must fail")

@@ -1204,6 +1204,8 @@ impl ApiError {
             StorageError::FileNotFound => S3ErrorCode::NoSuchKey,
             StorageError::FileVersionNotFound => S3ErrorCode::NoSuchVersion,
             StorageError::VersionNotFound(_, _, _) => S3ErrorCode::NoSuchVersion,
+            StorageError::ObjectVersionPurged { explicit_version: true } => S3ErrorCode::NoSuchVersion,
+            StorageError::ObjectVersionPurged { explicit_version: false } => S3ErrorCode::NoSuchKey,
             StorageError::InvalidUploadID(_, _, _) => S3ErrorCode::NoSuchUpload,
             StorageError::InvalidVersionID(_, _, _) => S3ErrorCode::InvalidArgument,
             StorageError::DataMovementOverwriteErr(_, _, _) => S3ErrorCode::InvalidArgument,
