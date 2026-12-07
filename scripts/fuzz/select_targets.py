@@ -50,6 +50,7 @@ ALL_TARGETS = (
     "fuzz_filemeta_decode",
     "fuzz_iam_policy_eval",
     "fuzz_kms_envelope",
+    "fuzz_list_objects_v1_marker",
     "fuzz_s3_select_sql",
     "fuzz_s3_sigv4_and_xml",
     "heal_admission",
@@ -84,6 +85,7 @@ TARGET_PATH_RULES: dict[str, tuple[str, ...]] = {
     "fuzz_filemeta_decode": ("crates/filemeta/**", "crates/utils/**"),
     "fuzz_iam_policy_eval": ("crates/policy/**", "crates/security-governance/**", "rustfs/src/vector/**"),
     "fuzz_kms_envelope": ("crates/kms/**", "crates/rio/**", "crates/sse/**", "crates/utils/**"),
+    "fuzz_list_objects_v1_marker": ("crates/ecstore/src/store/list_objects.rs", "rustfs/src/app/bucket_usecase/list_objects.rs"),
     "fuzz_s3_select_sql": ("crates/s3select-api/**", "crates/s3select-query/**"),
     "fuzz_s3_sigv4_and_xml": (
         "crates/ecstore/**",

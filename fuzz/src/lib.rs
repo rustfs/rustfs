@@ -19,6 +19,8 @@
 mod core;
 #[cfg(feature = "core")]
 mod extract_quota;
+#[cfg(feature = "core")]
+mod list_objects_v1_marker;
 #[cfg(feature = "s3-select")]
 mod s3_select;
 #[cfg(feature = "core")]
@@ -28,6 +30,8 @@ pub use core::{
 };
 #[cfg(feature = "core")]
 pub use extract_quota::fuzz_extract_quota;
+#[cfg(feature = "core")]
+pub use list_objects_v1_marker::fuzz_list_objects_v1_marker;
 #[cfg(feature = "s3-select")]
 pub use s3_select::{fuzz_s3_select_sql, verify_s3_select_dos_guards};
 
