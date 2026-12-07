@@ -6281,7 +6281,7 @@ impl SetDisks {
             let commit_namespace_lock_fence = opts.namespace_lock_fence.clone();
             let commit_bucket_lifecycle_lock_fence = opts.bucket_lifecycle_lock_fence.clone();
             let commit_capacity_scope_token = opts.capacity_scope_token;
-            let commit_replication_state = replication_state_to_filemeta(&opts.put_replication_state());
+            let commit_replication_state = replication_state_to_filemeta(&opts.put_replication_state_ref());
             let commit_scanner_publication_lease_tokens = scanner_publication_lease_tokens;
             let commit_put_tier_free_version_id = put_tier_free_version_id;
             let commit_tier_free_version_receipt_sink = opts.tier_free_version_receipt_sink.clone();
