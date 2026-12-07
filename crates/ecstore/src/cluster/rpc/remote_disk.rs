@@ -86,6 +86,7 @@ use rustfs_protos::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
+    borrow::Cow,
     collections::HashMap,
     future::Future,
     io::Cursor,
@@ -3925,9 +3926,14 @@ impl RemoteDisk {
     }
 
     async fn disk_ref(&self) -> String {
-        (*self.id.lock().await)
-            .map(|id| id.to_string())
-            .unwrap_or_else(|| self.endpoint.to_string())
+        self.disk_ref_with_buffer(&mut Uuid::encode_buffer()).await.into_owned()
+    }
+
+    async fn disk_ref_with_buffer<'a>(&self, uuid_buffer: &'a mut [u8]) -> Cow<'a, str> {
+        match *self.id.lock().await {
+            Some(id) => Cow::Borrowed(id.as_hyphenated().encode_lower(uuid_buffer)),
+            None => Cow::Owned(self.endpoint.to_string()),
+        }
     }
 }
 
@@ -5785,7 +5791,8 @@ impl DiskAPI for RemoteDisk {
         self.execute_read_with_retry(
             "read_version",
             || async {
-                let disk = self.disk_ref().await;
+                let mut uuid_buffer = Uuid::encode_buffer();
+                let disk = self.disk_ref_with_buffer(&mut uuid_buffer).await;
                 let (mut client, mut policy) = self.get_client_with_msgpack_policy().await?;
                 let mut retried_dual_write = false;
                 let response = loop {
@@ -5803,7 +5810,7 @@ impl DiskAPI for RemoteDisk {
                             .saturating_add(encoding.msgpack.len())
                     });
                     let mut request = Request::new(ReadVersionRequest {
-                        disk: disk.clone(),
+                        disk: disk.as_ref().to_owned(),
                         volume: volume.to_string(),
                         path: path.to_string(),
                         version_id: version_id.to_string(),
@@ -13423,6 +13430,9 @@ mod tests {
             .await
             .expect("operation should succeed");
 
+        let mut uuid_buffer = Uuid::encode_buffer();
+        let disk = remote_disk.disk_ref_with_buffer(&mut uuid_buffer).await;
+        assert!(matches!(disk, Cow::Borrowed(value) if value == disk_id.to_string()));
         assert_eq!(remote_disk.disk_ref().await, disk_id.to_string());
     }
 
