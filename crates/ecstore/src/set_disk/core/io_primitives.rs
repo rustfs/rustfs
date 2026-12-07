@@ -1509,6 +1509,8 @@ async fn try_create_bitrot_readers_via_batch_pread_with_outcome(
     }
 
     let mut batch_items = Vec::new();
+    let mut shard_path = String::new();
+    let mut previous_data_dir = None;
     for (idx, disk_op) in disks.iter().enumerate() {
         if files.get(idx).is_some_and(|fi| fi.data.is_some()) {
             record_decision(LocalBatchReadDecision::InlineData);
@@ -1516,8 +1518,11 @@ async fn try_create_bitrot_readers_via_batch_pread_with_outcome(
         }
         if let Some(disk) = disk_op.as_ref() {
             let data_dir = files[idx].data_dir.unwrap_or_default();
-            let path_str = format!("{object}/{data_dir}/part.{part_number}");
-            match disk.get_object_path_for_io_if_local(bucket, &path_str) {
+            if previous_data_dir != Some(data_dir) {
+                shard_path = format!("{object}/{data_dir}/part.{part_number}");
+                previous_data_dir = Some(data_dir);
+            }
+            match disk.get_object_path_for_io_if_local(bucket, &shard_path) {
                 Some(Ok(p)) => batch_items.push((idx, p)),
                 Some(Err(_)) => {
                     record_decision(LocalBatchReadDecision::InvalidPath);
@@ -1530,6 +1535,8 @@ async fn try_create_bitrot_readers_via_batch_pread_with_outcome(
             }
         }
     }
+
+    drop(shard_path);
 
     if batch_items.is_empty() {
         record_decision(LocalBatchReadDecision::NoLocalShards);
@@ -10418,7 +10425,14 @@ mod tests {
             let recorder = run(async {
                 for (data_first, expected) in [("true", 2usize), ("false", 4)] {
                     temp_env::async_with_vars([(ENV_RUSTFS_GET_DATA_BLOCKS_FIRST_READER_SETUP, Some(data_first))], async {
-                        let fixture = Fixture::new("q-batch-selection", &format!("data-first-{data_first}")).await;
+                        let mut fixture = Fixture::new("q-batch-selection", &format!("data-first-{data_first}")).await;
+                        let relocated = Uuid::new_v4();
+                        let path = fixture.path(1);
+                        let old_dir = path.parent().expect("fixture data directory");
+                        tokio::fs::rename(old_dir, old_dir.with_file_name(relocated.to_string()))
+                            .await
+                            .expect("move one shard to a different data directory");
+                        fixture.files[1].data_dir = Some(relocated);
                         let calls = disk_call_counters::observe(&fixture.object);
                         let setup = fixture
                             .setup(0, fixture.plain_shards[0].len(), BitrotReaderSetupMode::ReadQuorum, true)
