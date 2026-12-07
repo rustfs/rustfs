@@ -17,7 +17,7 @@ use super::{
     GetObjectFileInfo, GetObjectMetadataCacheCapability, GetObjectMetadataCacheEntry, GetObjectMetadataCacheGeneration,
     GetObjectMetadataCacheKey, GetObjectMetadataCacheLookupKey, GetObjectReadPolicy, HashAlgorithm, LOG_COMPONENT_ECSTORE,
     LOG_SUBSYSTEM_SET_DISK, OBJECT_OP_IGNORED_ERRS, ObjectInfo, ObjectOptions, RUSTFS_META_BUCKET, ReadOptions, Result, SetDisks,
-    StorageError, adaptive_duplex_buffer_size, build_get_codec_streaming_decode_engine,
+    ShuffledNonInlineMetadata, StorageError, adaptive_duplex_buffer_size, build_get_codec_streaming_decode_engine,
     build_inline_bitrot_readers_from_refs_with_frame_size, collect_inline_data_shard_fileinfos_by_index, debug, error,
     get_codec_streaming_metrics_path, get_codec_streaming_multipart_max_parts, get_object_read_policy,
     is_codec_streaming_multipart_enabled, is_multipart_reader_setup_prefetch_enabled, object_fits_single_block,
@@ -3000,7 +3000,7 @@ impl SetDisks {
         fi: &FileInfo,
         files: &[FileInfo],
         disks: &[Option<DiskStore>],
-        pre_shuffled: Option<(&[FileInfo], &[Option<DiskStore>])>,
+        pre_shuffled: Option<&ShuffledNonInlineMetadata>,
         set_index: usize,
         pool_index: usize,
         skip_verify_bitrot: bool,
@@ -3079,7 +3079,7 @@ impl SetDisks {
         fi: &FileInfo,
         files: &[FileInfo],
         disks: &[Option<DiskStore>],
-        pre_shuffled: Option<(&[FileInfo], &[Option<DiskStore>])>,
+        pre_shuffled: Option<&ShuffledNonInlineMetadata>,
         set_index: usize,
         pool_index: usize,
         skip_verify_bitrot: bool,
@@ -3118,7 +3118,7 @@ impl SetDisks {
         fi: &FileInfo,
         files: &[FileInfo],
         disks: &[Option<DiskStore>],
-        pre_shuffled: Option<(&[FileInfo], &[Option<DiskStore>])>,
+        pre_shuffled: Option<&ShuffledNonInlineMetadata>,
         set_index: usize,
         pool_index: usize,
         skip_verify_bitrot: bool,
@@ -3135,7 +3135,7 @@ impl SetDisks {
         if fi.parts.len() == 1 {
             let owned_shuffled;
             let (files_ref, disks_ref) = if let Some((shuffled_files, shuffled_disks)) = pre_shuffled {
-                (shuffled_files, shuffled_disks)
+                (shuffled_files.as_slice(), shuffled_disks.as_slice())
             } else {
                 owned_shuffled = Self::shuffle_disks_and_parts_metadata_by_index(disks, files, fi);
                 (owned_shuffled.1.as_slice(), owned_shuffled.0.as_slice())
@@ -3180,8 +3180,6 @@ impl SetDisks {
             ));
         }
 
-        let (disks, files) = Self::shuffle_disks_and_parts_metadata_by_index(disks, files, fi);
-
         let object_length =
             usize::try_from(fi.size).map_err(|_| Error::other("codec streaming reader object size is invalid"))?;
         let mut total_part_size = 0usize;
@@ -3193,6 +3191,14 @@ impl SetDisks {
         if total_part_size != object_length {
             return Err(Error::other("codec streaming multipart part sizes do not match object size"));
         }
+        let layout = match pre_shuffled {
+            Some(shuffled) => LazyCodecPartLayout::Shared(shuffled.clone()),
+            None => {
+                let (disks, files) = Self::shuffle_disks_and_parts_metadata_by_index(disks, files, fi);
+                LazyCodecPartLayout::Owned(files, disks)
+            }
+        };
+        let (files, disks) = layout.as_slices();
 
         // Lazy multipart construction (backlog#871): only the first part's
         // shard readers are opened before streaming starts, so TTFB no longer
@@ -3208,8 +3214,8 @@ impl SetDisks {
             fi,
             pool_index,
             set_index,
-            &files,
-            &disks,
+            files,
+            disks,
             &erasure,
             first_part.number,
             0,
@@ -3242,8 +3248,7 @@ impl SetDisks {
             fi: fi.clone(),
             pool_index,
             set_index,
-            files,
-            disks,
+            layout,
             erasure,
             skip_verify_bitrot,
             suppress_read_repair,
@@ -3260,14 +3265,15 @@ impl SetDisks {
                     .get(remaining_index + 1)
                     .ok_or_else(|| Error::other("missing lazy multipart part"))?;
                 let (part_number, part_size) = (part.number, part.size);
+                let (files, disks) = ctx.layout.as_slices();
                 SetDisks::build_codec_streaming_part_reader(
                     &ctx.bucket,
                     &ctx.object,
                     &ctx.fi,
                     ctx.pool_index,
                     ctx.set_index,
-                    &ctx.files,
-                    &ctx.disks,
+                    files,
+                    disks,
                     &ctx.erasure,
                     part_number,
                     0,
@@ -3869,14 +3875,27 @@ struct LazyCodecPartContext {
     fi: FileInfo,
     pool_index: usize,
     set_index: usize,
-    files: Vec<FileInfo>,
-    disks: Vec<Option<DiskStore>>,
+    layout: LazyCodecPartLayout,
     erasure: Arc<coding::Erasure>,
     skip_verify_bitrot: bool,
     suppress_read_repair: bool,
     metrics_object_class: &'static str,
     metrics_size_bucket: &'static str,
     metrics_path: &'static str,
+}
+
+enum LazyCodecPartLayout {
+    Shared(ShuffledNonInlineMetadata),
+    Owned(Vec<FileInfo>, Vec<Option<DiskStore>>),
+}
+
+impl LazyCodecPartLayout {
+    fn as_slices(&self) -> (&[FileInfo], &[Option<DiskStore>]) {
+        match self {
+            Self::Shared((files, disks)) => (files, disks),
+            Self::Owned(files, disks) => (files, disks),
+        }
+    }
 }
 
 type LazyPartBuildHandle = tokio::task::JoinHandle<Result<GetCodecStreamingReaderBuildOutcome>>;
@@ -8936,42 +8955,50 @@ mod tests {
         )));
         let disks = vec![Some(disk); files.len()];
 
-        let outcome = temp_env::async_with_vars(
+        let (shuffled_disks, shuffled_files) = SetDisks::shuffle_disks_and_parts_metadata_by_index(&disks, &files, &fi);
+        let shared = (Arc::new(shuffled_files), Arc::new(shuffled_disks));
+        temp_env::async_with_vars(
             [
                 (ENV_RUSTFS_GET_CODEC_STREAMING_MULTIPART_ENABLE, Some("true")),
                 (ENV_RUSTFS_GET_CODEC_STREAMING_MULTIPART_MAX_PARTS, Some("4")),
             ],
             async {
-                SetDisks::get_object_decode_reader_with_fileinfo(
-                    CODEC_STREAMING_TEST_BUCKET,
-                    CODEC_STREAMING_TEST_OBJECT,
-                    Arc::new(ErasureCache::new()),
-                    &fi,
-                    &files,
-                    &disks,
-                    0,
-                    0,
-                    false,
-                    false,
-                    "test-object-class",
-                    "test-size-bucket",
-                    false,
-                )
-                .await
+                for pre_shuffled in [None, Some(&shared)] {
+                    let outcome = SetDisks::get_object_decode_reader_with_fileinfo_and_shuffled(
+                        CODEC_STREAMING_TEST_BUCKET,
+                        CODEC_STREAMING_TEST_OBJECT,
+                        Arc::new(ErasureCache::new()),
+                        &fi,
+                        &files,
+                        &disks,
+                        pre_shuffled,
+                        0,
+                        0,
+                        false,
+                        false,
+                        "test-object-class",
+                        "test-size-bucket",
+                        false,
+                    )
+                    .await
+                    .expect("lazy multipart reader should be constructed");
+                    let GetCodecStreamingReaderBuildOutcome::Reader(mut reader) = outcome else {
+                        panic!("expected lazy multipart reader");
+                    };
+                    let owners = 1 + usize::from(pre_shuffled.is_some());
+                    assert_eq!(Arc::strong_count(&shared.0), owners);
+                    assert_eq!(Arc::strong_count(&shared.1), owners);
+
+                    let mut body = Vec::new();
+                    reader
+                        .read_to_end(&mut body)
+                        .await
+                        .expect("lazy multipart reader should restore both parts");
+                    assert_eq!(body, [part_data.as_slice(), part_data.as_slice()].concat());
+                }
             },
         )
-        .await
-        .expect("lazy multipart reader should be constructed");
-
-        let GetCodecStreamingReaderBuildOutcome::Reader(mut reader) = outcome else {
-            panic!("expected lazy multipart reader");
-        };
-        let mut body = Vec::new();
-        reader
-            .read_to_end(&mut body)
-            .await
-            .expect("lazy multipart reader should restore both parts");
-        assert_eq!(body, [part_data.as_slice(), part_data.as_slice()].concat());
+        .await;
     }
 
     #[tokio::test]

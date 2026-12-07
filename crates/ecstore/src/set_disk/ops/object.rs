@@ -3470,7 +3470,9 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
                 fi,
                 files,
                 disks,
-                snapshot.shuffled_non_inline(),
+                snapshot
+                    .shuffled_non_inline()
+                    .map(|(files, disks)| (files.as_slice(), disks.as_slice())),
                 opts.skip_verify_bitrot,
                 object_class.as_str(),
                 size_bucket,

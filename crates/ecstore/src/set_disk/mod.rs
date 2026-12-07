@@ -1412,7 +1412,7 @@ impl GetObjectFileInfo {
         self.as_parts().2
     }
 
-    fn shuffled_non_inline(&self) -> Option<(&[FileInfo], &[Option<DiskStore>])> {
+    fn shuffled_non_inline(&self) -> Option<&ShuffledNonInlineMetadata> {
         let entry = match (&self.owned, &self.shared) {
             (
                 Some(OwnedGetObjectFileInfo {
@@ -1424,10 +1424,7 @@ impl GetObjectFileInfo {
             (None, Some(entry)) => Some(entry),
             _ => None,
         }?;
-        entry
-            .shuffled_non_inline
-            .as_ref()
-            .map(|(files, disks)| (files.as_slice(), disks.as_slice()))
+        entry.shuffled_non_inline.as_ref()
     }
 
     fn has_late_metadata_fanout(&self) -> bool {
