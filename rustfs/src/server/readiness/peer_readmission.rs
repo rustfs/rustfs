@@ -40,10 +40,10 @@ use super::{
 use crate::storage_api::error::StorageError;
 use crate::storage_api::server::readiness::contract::admin::{DiskSetSelector, StorageAdminApi};
 use crate::storage_api::server::readiness::{
-    DiskStore, EndpointServerPools, PeerRestClient, disk_endpoint_snapshot, get_global_notification_sys, is_dist_erasure,
+    DiskStore, Endpoint, EndpointServerPools, PeerRestClient, disk_endpoint_snapshot, get_global_notification_sys,
+    is_dist_erasure,
 };
 use futures::{Stream, StreamExt, stream::FuturesUnordered};
-use rustfs_madmin::BackendInfo;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::time::Duration;
@@ -110,68 +110,84 @@ impl fmt::Display for PeerDriveAdmissionError {
 /// Reuses the node readiness inputs (cached lock-client reachability and the
 /// in-memory drive health tracker); no disk-info RPC or filesystem probe runs.
 pub(crate) async fn observe_peer_drive_admission(host: &str) -> Result<Vec<PeerDriveObservation>, PeerDriveAdmissionError> {
-    let (Some(store), Some(endpoint_pools)) = (
-        runtime_sources::current_object_store_handle(),
-        runtime_sources::current_endpoints_handle(),
-    ) else {
+    let Some(store) = runtime_sources::current_object_store_handle() else {
         return Err(PeerDriveAdmissionError::NotInitialized);
     };
-    if !is_remote_topology_host(&endpoint_pools, host) {
-        return Err(PeerDriveAdmissionError::UnknownHost);
-    }
+    // Select sets from the same store generation whose drive inventory we read.
+    let endpoints = store.pools.iter().flat_map(|pool| pool.endpoints.endpoints.as_ref().iter());
+    let sets = remote_host_sets(endpoints, host)?;
     let host_online = lock_host_is_online_for_readmission(host).await;
-    host_drive_observations(store.as_ref(), host, host_online)
+    host_drive_observations(store.as_ref(), &sets, host, host_online)
         .await
         .map_err(PeerDriveAdmissionError::Storage)
 }
 
-fn is_remote_topology_host(endpoint_pools: &EndpointServerPools, host: &str) -> bool {
-    !host.is_empty()
-        && endpoint_pools
-            .as_ref()
-            .iter()
-            .flat_map(|pool| pool.endpoints.as_ref().iter())
-            .any(|endpoint| !endpoint.is_local && endpoint.host_port() == host)
+fn remote_host_sets<'a>(
+    endpoints: impl IntoIterator<Item = &'a Endpoint>,
+    host: &str,
+) -> Result<BTreeSet<(usize, usize)>, PeerDriveAdmissionError> {
+    if host.is_empty() {
+        return Err(PeerDriveAdmissionError::UnknownHost);
+    }
+    let host_without_port = host.rsplit_once(':').map(|(name, _)| name);
+    let mut sets = BTreeSet::new();
+    for endpoint in endpoints {
+        let Some(host_name) = endpoint.url.host_str() else {
+            continue;
+        };
+        // Default-port identities omit the port, including for bracketed IPv6.
+        if endpoint.is_local || (host_name != host && Some(host_name) != host_without_port) || endpoint.host_port() != host {
+            continue;
+        }
+        let (Ok(pool_idx), Ok(set_idx)) = (usize::try_from(endpoint.pool_idx), usize::try_from(endpoint.set_idx)) else {
+            return Err(PeerDriveAdmissionError::Storage(StorageError::other(
+                "remote drive has invalid pool or set indices",
+            )));
+        };
+        sets.insert((pool_idx, set_idx));
+    }
+    if sets.is_empty() {
+        return Err(PeerDriveAdmissionError::UnknownHost);
+    }
+    Ok(sets)
 }
 
 pub(super) async fn host_drive_observations<S>(
     store: &S,
+    sets: &BTreeSet<(usize, usize)>,
     host: &str,
     host_online: bool,
 ) -> Result<Vec<PeerDriveObservation>, StorageError>
 where
-    S: StorageAdminApi<BackendInfo = BackendInfo, Disk = DiskStore, Error = StorageError>,
+    S: StorageAdminApi<Disk = DiskStore, Error = StorageError>,
 {
     tokio::time::timeout(NODE_STORAGE_READINESS_TIMEOUT, async {
-        let backend = store.backend_info().await;
         let mut drives = Vec::new();
-        for (pool_idx, &set_count) in backend.total_sets.iter().enumerate() {
-            for set_idx in 0..set_count {
-                for disk in store
-                    .disk_set_inventory(DiskSetSelector::new(pool_idx, set_idx))
-                    .await?
-                    .into_iter()
-                    .flatten()
-                {
-                    let endpoint = disk_endpoint_snapshot(&disk);
-                    if endpoint.is_local || endpoint.host_port() != host {
-                        continue;
-                    }
-                    let (pool_index, set_index, disk_index) = (endpoint.pool_idx, endpoint.set_idx, endpoint.disk_idx);
-                    let runtime_state = disk.runtime_state();
-                    let online = host_online && runtime_state.is_strictly_online();
-                    if !online {
-                        disk.request_recovery_probe();
-                    }
-                    drives.push(PeerDriveObservation {
-                        pool_index,
-                        set_index,
-                        disk_index,
-                        online,
-                        host_online,
-                        runtime_state: runtime_state.as_str().to_string(),
-                    });
+        for &(pool_idx, set_idx) in sets {
+            for disk in store
+                .disk_set_inventory(DiskSetSelector::new(pool_idx, set_idx))
+                .await?
+                .into_iter()
+                .flatten()
+            {
+                let endpoint = disk_endpoint_snapshot(&disk);
+                if endpoint.is_local || endpoint.host_port() != host {
+                    continue;
                 }
+                let (pool_index, set_index, disk_index) = (endpoint.pool_idx, endpoint.set_idx, endpoint.disk_idx);
+                let runtime_state = disk.runtime_state();
+                let online = host_online && runtime_state.is_strictly_online();
+                if !online {
+                    disk.request_recovery_probe();
+                }
+                drives.push(PeerDriveObservation {
+                    pool_index,
+                    set_index,
+                    disk_index,
+                    online,
+                    host_online,
+                    runtime_state: runtime_state.as_str().to_string(),
+                });
             }
         }
         Ok(drives)
@@ -708,7 +724,7 @@ pub(super) fn log_readmission_outcome(outcome: &ReadmissionOutcome) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage_api::server::readiness::{Endpoint, Endpoints, PoolEndpoints};
+    use crate::storage_api::server::readiness::{Endpoints, PoolEndpoints};
     use std::future::Future;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1545,19 +1561,52 @@ mod tests {
     }
 
     #[test]
-    fn peer_side_rejects_hosts_outside_its_remote_topology() {
+    fn peer_side_preserves_the_existing_host_and_port_spelling() {
+        let mut drive = endpoint("node-1", false, 0, 0);
+        drive.url = url::Url::parse("https://[2001:db8::1]:443/data").expect("valid IPv6 endpoint");
+        let host = drive.host_port();
+        assert_eq!(host, "[2001:db8::1]");
+        assert_eq!(remote_host_sets([&drive], &host).expect("known host"), BTreeSet::from([(0, 0)]));
+        assert!(matches!(
+            remote_host_sets([&drive], "[2001:db8::1]:443"),
+            Err(PeerDriveAdmissionError::UnknownHost)
+        ));
+        drive.url = url::Url::parse("https://node-1/data").expect("valid default-port endpoint");
+        assert_eq!(
+            remote_host_sets([&drive], "node-1").expect("known host without port"),
+            BTreeSet::from([(0, 0)])
+        );
+    }
+
+    #[test]
+    fn peer_side_selects_distinct_sets_for_the_remote_host() {
+        let mut other_pool = endpoint("node-2", false, 0, 0);
+        other_pool.pool_idx = 1;
         let topology = pools(
-            1,
-            3,
+            2,
+            4,
             vec![
                 endpoint("node-0", true, 0, 0),
                 endpoint("node-1", false, 0, 1),
                 endpoint("node-2", false, 0, 2),
+                endpoint("node-2", false, 0, 3),
+                endpoint("node-1", false, 1, 0),
             ],
         );
-        assert!(is_remote_topology_host(&topology, "node-2:9000"));
-        assert!(!is_remote_topology_host(&topology, "node-0:9000"), "a node does not answer for itself");
-        assert!(!is_remote_topology_host(&topology, "node-9:9000"));
-        assert!(!is_remote_topology_host(&topology, ""));
+        let second = pools(1, 1, vec![other_pool]);
+        let all = || {
+            topology
+                .as_ref()
+                .iter()
+                .chain(second.as_ref())
+                .flat_map(|pool| pool.endpoints.as_ref().iter())
+        };
+        assert_eq!(
+            remote_host_sets(all(), "node-2:9000").expect("known remote host"),
+            BTreeSet::from([(0, 0), (1, 0)])
+        );
+        for host in ["node-0:9000", "node-9:9000", ""] {
+            assert!(matches!(remote_host_sets(all(), host), Err(PeerDriveAdmissionError::UnknownHost)));
+        }
     }
 }
