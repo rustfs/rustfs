@@ -1089,6 +1089,43 @@ async fn owned_entry_point_fails_closed_without_a_body_policy_input() {
             "{name}: supplied input passes the gate"
         );
     }
+
+    // Gateway POST envelopes (`gateway_post == true`, before `PostObjectRequestMarker` is installed)
+    // must likewise fail closed until `PostObjectPolicyHeaders` is supplied.
+    let build_gateway_post = |extensions: Extensions| {
+        let mut envelope = RequestEnvelope::from_parts(request_head(Method::POST, Uri::from_static("/bucket")), extensions);
+        envelope.mark_gateway_post();
+        envelope
+    };
+    let mut missing_gateway = build_gateway_post(Extensions::new());
+    let err = crate::app::authorize_owned_request(&mut missing_gateway, put_object, None)
+        .await
+        .expect_err("gateway post form");
+    assert_eq!(
+        err.code(),
+        &rustfs_s3_types::S3ErrorCode::AccessDenied,
+        "gateway post form: missing input must deny"
+    );
+    let mut internal_gateway = build_gateway_post(Extensions::new());
+    let err = crate::app::authorize_owned_internal_object_request(&mut internal_gateway, put_object)
+        .await
+        .expect_err("gateway post form internal");
+    assert_eq!(
+        err.code(),
+        &rustfs_s3_types::S3ErrorCode::AccessDenied,
+        "gateway post form: internal missing input must deny"
+    );
+    let mut supplied_extensions = Extensions::new();
+    supplied_extensions.insert(PostObjectPolicyHeaders(HeaderMap::new()));
+    let mut supplied_gateway = build_gateway_post(supplied_extensions);
+    let err = crate::app::authorize_owned_request(&mut supplied_gateway, put_object, None)
+        .await
+        .expect_err("gateway post form supplied");
+    assert_eq!(
+        err.code(),
+        &rustfs_s3_types::S3ErrorCode::InternalError,
+        "gateway post form: supplied input passes the gate"
+    );
 }
 
 /// One request shape for the decision matrix: who asks, for what, and which
