@@ -237,15 +237,22 @@ impl Drop for RecoverableUploadChunks {
     }
 }
 
-fn is_extract_body_or_digest_error(err: &S3Error) -> bool {
+pub(crate) fn is_extract_body_or_digest_error(code: &str) -> bool {
     matches!(
-        err.code(),
-        S3ErrorCode::IncompleteBody | S3ErrorCode::RequestTimeout | S3ErrorCode::BadDigest
-    ) || err.code().as_str() == "XAmzContentSHA256Mismatch"
+        code,
+        "IncompleteBody"
+            | "RequestTimeout"
+            | "BadDigest"
+            | "InvalidDigest"
+            | "XAmzContentSHA256Mismatch"
+            | "XAmzContentChecksumMismatch"
+    )
 }
 
 fn should_drain_extract_body_on_early_error(err: &S3Error, polled: bool, remaining_archive_bytes: u64) -> bool {
-    polled && remaining_archive_bytes <= EXTRACT_EARLY_ERROR_DRAIN_MAX_BYTES && !is_extract_body_or_digest_error(err)
+    polled
+        && remaining_archive_bytes <= EXTRACT_EARLY_ERROR_DRAIN_MAX_BYTES
+        && !is_extract_body_or_digest_error(err.code().as_str())
 }
 
 async fn drain_extract_upload_chunks(mut chunks: super::request_body::UploadChunks) {
