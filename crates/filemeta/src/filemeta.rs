@@ -163,6 +163,31 @@ mod version;
 pub use validation::{DetailedVersionStats, VersionStats};
 pub use version::*;
 
+/// Exact disk precondition and narrowly typed edit for an audited replica repair.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplicaMetadataPatch {
+    pub data_dir: Uuid,
+    pub mod_time: OffsetDateTime,
+    pub expected_metadata: HashMap<String, String>,
+    pub expected_checksum: Option<Bytes>,
+    pub change: ReplicaMetadataChange,
+    pub phase: ReplicaMetadataPatchPhase,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReplicaMetadataPatchPhase {
+    Validate,
+    Apply,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum ReplicaMetadataChange {
+    Tags { encoded: String, authored_timestamp: String },
+    Crc32 { artifact: String, checksum: Bytes },
+}
+
 // type ScanHeaderVersionFn = Box<dyn Fn(usize, &[u8], &[u8]) -> Result<()>>;
 
 /// Order two shallow versions newest-first, deriving a total order from the
@@ -383,6 +408,78 @@ impl FileMeta {
         self.versions
             .iter()
             .position(|version| version.header.version_id == Some(vid))
+    }
+
+    /// Compare the exact stored version and edit only its audited fields under the caller's disk metadata lease.
+    /// Returns `Ok(false)` for the exact expected repaired state, and an error for other states.
+    pub fn apply_replica_metadata_patch(
+        &mut self,
+        bucket: &str,
+        key: &str,
+        version_id: Option<Uuid>,
+        patch: &ReplicaMetadataPatch,
+    ) -> Result<bool> {
+        use rustfs_utils::http::{AMZ_OBJECT_TAGGING, SUFFIX_TAGGING_TIMESTAMP, insert_str, remove_str};
+
+        let version_id = version_id.filter(|id| !id.is_nil()).ok_or(Error::FileVersionNotFound)?;
+        let (index, mut version) = self.find_version(Some(version_id))?;
+        let observed = version.into_fileinfo(bucket, key, true)?;
+        if observed.deleted
+            || observed.mark_deleted
+            || !observed.version_purge_status().is_empty()
+            || observed.data_dir != Some(patch.data_dir)
+            || observed.mod_time != Some(patch.mod_time)
+        {
+            return Err(Error::FileVersionNotFound);
+        }
+        let mut repaired_metadata = patch.expected_metadata.clone();
+        let mut repaired_checksum = patch.expected_checksum.clone();
+        match &patch.change {
+            ReplicaMetadataChange::Tags {
+                encoded,
+                authored_timestamp,
+            } => {
+                repaired_metadata.insert(AMZ_OBJECT_TAGGING.to_owned(), encoded.clone());
+                remove_str(&mut repaired_metadata, SUFFIX_TAGGING_TIMESTAMP);
+                insert_str(&mut repaired_metadata, SUFFIX_TAGGING_TIMESTAMP, authored_timestamp.clone());
+            }
+            ReplicaMetadataChange::Crc32 { artifact, checksum } => {
+                if repaired_checksum.is_some() || repaired_metadata.remove("crc32").as_ref() != Some(artifact) {
+                    return Err(Error::FileVersionNotFound);
+                }
+                repaired_checksum = Some(checksum.clone());
+            }
+        }
+        if observed.metadata == repaired_metadata && observed.checksum == repaired_checksum {
+            return Ok(false);
+        }
+        if observed.metadata != patch.expected_metadata || observed.checksum != patch.expected_checksum {
+            return Err(Error::FileVersionNotFound);
+        }
+        let object = version.object.as_mut().ok_or(Error::FileVersionNotFound)?;
+        match &patch.change {
+            ReplicaMetadataChange::Tags {
+                encoded,
+                authored_timestamp,
+            } => {
+                object.meta_user.insert(AMZ_OBJECT_TAGGING.to_owned(), encoded.clone());
+                remove_bytes(&mut object.meta_sys, SUFFIX_TAGGING_TIMESTAMP);
+                insert_bytes(&mut object.meta_sys, SUFFIX_TAGGING_TIMESTAMP, authored_timestamp.as_bytes().to_vec());
+            }
+            ReplicaMetadataChange::Crc32 { artifact, checksum } => {
+                if object.meta_user.remove("crc32").as_ref() != Some(artifact) {
+                    return Err(Error::FileVersionNotFound);
+                }
+                insert_bytes(&mut object.meta_sys, SUFFIX_CRC, checksum.to_vec());
+            }
+        }
+        if patch.phase == ReplicaMetadataPatchPhase::Validate {
+            return Ok(false);
+        }
+        let updated = &mut self.versions[index];
+        updated.header = version.header();
+        updated.meta = version.marshal_msg()?;
+        Ok(true)
     }
 
     pub fn update_object_version(&mut self, fi: FileInfo) -> Result<()> {

@@ -632,6 +632,8 @@ pub enum AdminAction {
     GetMetricsAction,
     #[strum(serialize = "admin:ReplicationDiff")]
     ReplicationDiff,
+    #[strum(serialize = "admin:RepairReplicationMetadata")]
+    RepairReplicationMetadata,
     #[strum(serialize = "admin:GetReplicationMetrics")]
     GetReplicationMetricsAction,
     #[strum(serialize = "admin:ImportBucketMetadata")]

@@ -18630,6 +18630,15 @@ impl DiskAPI for LocalDisk {
 
     #[tracing::instrument(level = "trace", skip_all)]
     async fn update_metadata(&self, volume: &str, path: &str, fi: FileInfo, opts: &UpdateMetadataOpts) -> Result<()> {
+        if opts.audited_replica_patch.is_some()
+            && (!fi.metadata.is_empty()
+                || fi.checksum.is_some()
+                || opts.no_persistence
+                || opts.replace_user_metadata
+                || opts.transition_reconcile.is_some())
+        {
+            return Err(DiskError::FileCorrupt);
+        }
         let status_only_candidate = super::usage_watch::status_only_metadata_candidate(&fi, opts);
         multipart_staging::reject_native_control_write(&self.root, self.io_root(), volume, path)?;
         pool_meta_native::reject_raw_path(&self.root, volume, path)?;
@@ -18659,7 +18668,7 @@ impl DiskAPI for LocalDisk {
         };
         let namespace_owner: Option<Arc<dyn Send + Sync>> =
             Some(os::acquire_metadata_mutation_lease(&object_path, source_owner).await);
-        if !fi.metadata.is_empty() {
+        if !fi.metadata.is_empty() || opts.audited_replica_patch.is_some() {
             let file_path = self.io_get_object_path(volume, path)?;
 
             check_path_length(file_path.to_string_lossy().as_ref())?;
@@ -18683,6 +18692,10 @@ impl DiskAPI for LocalDisk {
                 let sync_directory = !opts.no_persistence && durability.syncs_commit_directories();
                 let uses_sync_lane = sync_file || sync_directory;
                 let replace_user_metadata = opts.replace_user_metadata;
+                let audited_replica_patch = opts
+                    .audited_replica_patch
+                    .as_ref()
+                    .map(|patch| (Box::clone(patch), path.to_owned()));
                 let has_version_id = fi.version_id.is_some();
                 let publication_root = self.publication_root.clone();
                 let usage_watch_binding = Arc::clone(&self.usage_watch_binding);
@@ -18704,12 +18717,19 @@ impl DiskAPI for LocalDisk {
                         }
                         let (wbuf, status_only) = match FileMeta::load(&buf).and_then(|mut xl_meta| {
                             let stored = status_only_candidate.then(|| xl_meta.clone());
-                            xl_meta.update_object_version_with_opts(fi, replace_user_metadata)?;
+                            if let Some((patch, key)) = &audited_replica_patch {
+                                if !xl_meta.apply_replica_metadata_patch(&usage_bucket, key, fi.version_id, patch)? {
+                                    return Ok(None);
+                                }
+                            } else {
+                                xl_meta.update_object_version_with_opts(fi, replace_user_metadata)?;
+                            }
                             let status_only =
                                 stored.is_some_and(|stored| super::usage_watch::status_only_metadata_change(&stored, &xl_meta));
-                            Ok((xl_meta.marshal_msg()?, status_only))
+                            Ok(Some((xl_meta.marshal_msg()?, status_only)))
                         }) {
-                            Ok(update) => update,
+                            Ok(Some(update)) => update,
+                            Ok(None) => return Ok(Ok(())),
                             Err(err) => return Ok(Err(err.into())),
                         };
                         // Held until the rename below has finished.
@@ -18755,7 +18775,13 @@ impl DiskAPI for LocalDisk {
             let mut xl_meta = FileMeta::load(buf.as_ref())?;
             let stored = status_only_candidate.then(|| xl_meta.clone());
 
-            xl_meta.update_object_version_with_opts(fi, opts.replace_user_metadata)?;
+            if let Some(patch) = &opts.audited_replica_patch {
+                if !xl_meta.apply_replica_metadata_patch(volume, path, fi.version_id, patch)? {
+                    return Ok(());
+                }
+            } else {
+                xl_meta.update_object_version_with_opts(fi, opts.replace_user_metadata)?;
+            }
 
             let namespace_owner = match stored {
                 Some(stored) if !super::usage_watch::status_only_metadata_change(&stored, &xl_meta) => {
