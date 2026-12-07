@@ -11864,16 +11864,24 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             }
 
             for (key, err) in batch_result.failed_locks {
-                failed_map.insert((key.bucket.as_ref().to_string(), key.object.as_ref().to_string()), format!("{err:?}"));
+                failed_map
+                    .entry(key.bucket)
+                    .or_default()
+                    .insert(key.object, format!("{err:?}"));
             }
         }
 
+        let failed_for_bucket = failed_map.get(bucket);
+        let failed_lock_count = failed_for_bucket.map_or(0, HashMap::len);
         if issue3031_diag_enabled() {
-            let failed_lock_count = failed_map.len();
             let locked_object_count = locked_objects.len();
             let dist_lock_id_count = dist_batch_lock_ids.iter().map(Vec::len).sum::<usize>();
             warn!(
                 target: "rustfs_ecstore::set_disk",
+                event = EVENT_SET_DISK_DELETE_OBJECTS_STAGE,
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_SET_DISK,
+                state = "raw_acquire",
                 bucket = %bucket,
                 requested_object_count = objects.len(),
                 unique_lock_count,
@@ -11881,22 +11889,22 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 failed_lock_count,
                 dist_erasure,
                 dist_lock_id_count,
-                failed_objects = ?failed_map.keys().collect::<Vec<_>>(),
+                failed_objects = ?failed_for_bucket.into_iter().flat_map(|failures| failures.keys().map(|key| (bucket, key.as_ref()))).collect::<Vec<_>>(),
                 "issue3031_delete_objects_lock_batch_context"
             );
         }
 
         // Mark failures for objects that could not be locked.
-        if !failed_map.is_empty() {
+        if let Some(failures) = failed_for_bucket {
             for (i, lock_name) in lock_names.iter().enumerate() {
-                if let Some(err) = failed_map.get(&(bucket.to_string(), lock_name.to_string())) {
-                    del_errs[i] = Some(Error::other(err.to_string()));
+                if let Some(err) = failures.get(lock_name.as_ref()) {
+                    del_errs[i] = Some(Error::other(err.to_owned()));
                     raw_lock_summary.failed_object_count += 1;
                 }
             }
         }
         if !opts.no_lock {
-            raw_lock_summary.failed_group_count = failed_map.len();
+            raw_lock_summary.failed_group_count = failed_lock_count;
             raw_lock_summary.log(self.pool_index, self.set_index, None);
         }
 
@@ -30422,10 +30430,13 @@ mod delete_objects_lock_gating_tests {
             .await
             .expect("object should be written without locks");
 
-        let objects = vec![ObjectToDelete {
-            object_name: "obj".to_string(),
-            ..Default::default()
-        }];
+        let objects = vec![
+            ObjectToDelete {
+                object_name: "obj".to_string(),
+                ..Default::default()
+            };
+            2
+        ];
         let (_deleted, errs) = set_disks
             .delete_objects(
                 bucket,
@@ -30439,9 +30450,10 @@ mod delete_objects_lock_gating_tests {
             )
             .await;
 
+        assert_eq!(errs.len(), 2);
         assert!(
-            errs[0].is_some(),
-            "the dist gate resolved from the set's own context must fail closed on an empty locker list"
+            errs.iter().all(Option::is_some),
+            "each request for the failed distributed lock must report its error"
         );
         set_disks
             .get_object_info(

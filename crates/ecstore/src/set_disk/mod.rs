@@ -7351,11 +7351,13 @@ fn collect_inline_data_shard_fileinfos_from_observations<'a>(
         .ok_or(GET_METADATA_EARLY_STOP_REASON_DATA_READ_INLINE_MISSING_SHARD)
 }
 
+type DeleteLockFailures = HashMap<Arc<str>, HashMap<Arc<str>, String>>;
+
 impl SetDisks {
     async fn acquire_dist_delete_object_locks_batch(
         &self,
         batch: &rustfs_lock::BatchLockRequest,
-    ) -> (HashMap<(String, String), String>, HashSet<String>, Vec<Vec<rustfs_lock::LockId>>) {
+    ) -> (DeleteLockFailures, HashSet<String>, Vec<Vec<rustfs_lock::LockId>>) {
         let requests: Vec<rustfs_lock::LockRequest> = batch
             .requests
             .iter()
@@ -7561,7 +7563,7 @@ impl SetDisks {
             drop(handle);
         }
 
-        let mut failed_map = HashMap::new();
+        let mut failed_map = DeleteLockFailures::new();
         let mut locked_objects = HashSet::new();
         let mut held_lock_ids_by_client = vec![Vec::new(); self.lockers.len()];
         let mut rollback_lock_ids_by_client = vec![Vec::new(); self.lockers.len()];
@@ -7579,9 +7581,9 @@ impl SetDisks {
                     for (client_idx, lock_id) in lock_ids_by_object[req_idx].drain(..) {
                         rollback_lock_ids_by_client[client_idx].push(lock_id);
                     }
-                    failed_map.insert(
-                        (req.key.bucket.as_ref().to_string(), req.key.object.as_ref().to_string()),
-                        errors_by_object[req_idx].clone().unwrap_or_else(|| {
+                    failed_map.entry(Arc::clone(&req.key.bucket)).or_default().insert(
+                        Arc::clone(&req.key.object),
+                        errors_by_object[req_idx].take().unwrap_or_else(|| {
                             format!("failed to acquire distributed delete lock quorum: {success_count}/{write_quorum}")
                         }),
                     );
