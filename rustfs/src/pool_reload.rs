@@ -1717,20 +1717,24 @@ fn write_config_file_in_place_sync(path: &Path, new_bytes: &[u8]) -> Result<(), 
         .map_err(|err| format!("configuration file `{}` is not writable: {err}", path.display()))?;
 
     #[cfg(unix)]
-    struct FlockGuard<'a>(&'a std::fs::File);
+    struct LockedFile(std::fs::File);
     #[cfg(unix)]
-    impl Drop for FlockGuard<'_> {
+    impl Drop for LockedFile {
         fn drop(&mut self) {
-            let _ = rustix::fs::flock(self.0, rustix::fs::FlockOperation::Unlock);
+            let _ = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock);
         }
     }
 
     #[cfg(unix)]
-    let _flock_guard = {
+    let mut locked_file = {
         rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
             .map_err(|err| format!("failed to lock configuration file `{}` for in-place write: {err}", path.display()))?;
-        FlockGuard(&file)
+        LockedFile(file)
     };
+    #[cfg(unix)]
+    let file = &mut locked_file.0;
+    #[cfg(not(unix))]
+    let file = &mut file;
 
     let mut original_bytes = Vec::new();
     file.seek(SeekFrom::Start(0))
