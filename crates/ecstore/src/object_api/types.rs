@@ -2339,14 +2339,23 @@ impl ObjectInfo {
     }
 
     pub fn get_actual_size(&self) -> std::io::Result<i64> {
-        if self.actual_size < -1 || (self.actual_size == -1 && !self.is_compressed()) {
-            return Err(std::io::Error::other("invalid negative actual size"));
-        }
+        self.resolve_actual_size(false)
+    }
+
+    /// Resolve the plaintext size once the read plan has validated compression.
+    pub(super) fn compressed_actual_size(&self) -> std::io::Result<i64> {
+        self.resolve_actual_size(true)
+    }
+
+    fn resolve_actual_size(&self, known_compressed: bool) -> std::io::Result<i64> {
         if self.actual_size > 0 {
             return Ok(self.actual_size);
         }
+        if self.actual_size < -1 {
+            return Err(std::io::Error::other("invalid negative actual size"));
+        }
 
-        if self.is_compressed() {
+        if known_compressed || self.is_compressed() {
             if let Some(size_str) = rustfs_utils::http::get_str_ref(&self.user_defined, rustfs_utils::http::SUFFIX_ACTUAL_SIZE)
                 && !size_str.is_empty()
             {
@@ -2379,6 +2388,9 @@ impl ObjectInfo {
             return Ok(actual_size);
         }
 
+        if self.actual_size == -1 {
+            return Err(std::io::Error::other("invalid negative actual size"));
+        }
         if let Some(size) = self.encryption_original_size()? {
             return Ok(size);
         }
@@ -3753,7 +3765,7 @@ mod tests {
             map
         };
 
-        let info = ObjectInfo {
+        let mut info = ObjectInfo {
             size: 12,
             actual_size: 0,
             user_defined: Arc::new(user_defined),
@@ -3771,6 +3783,17 @@ mod tests {
         };
 
         assert_eq!(info.get_actual_size().unwrap(), 9);
+        assert_eq!(info.compressed_actual_size().unwrap(), 9);
+
+        info.actual_size = -1;
+        assert_eq!(info.get_actual_size().unwrap(), 9);
+        assert_eq!(info.compressed_actual_size().unwrap(), 9);
+
+        info.user_defined = Arc::default();
+        assert!(info.get_actual_size().is_err());
+
+        info.actual_size = -2;
+        assert!(info.compressed_actual_size().is_err());
     }
 
     #[test]
