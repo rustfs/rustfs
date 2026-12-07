@@ -253,7 +253,10 @@ pub fn fuzz_filemeta_decode(data: &[u8]) {
 
 /// Exercise the persisted metadata mutation behind configuration-only deletes.
 pub fn fuzz_bucket_config_clear(data: &[u8]) {
-    use ecstore_bucket::metadata::{BUCKET_LOGGING_CONFIG, BUCKET_NOTIFICATION_CONFIG, BucketMetadata};
+    use ecstore_bucket::metadata::{
+        BUCKET_ACCELERATE_CONFIG, BUCKET_LOGGING_CONFIG, BUCKET_NOTIFICATION_CONFIG, BUCKET_REQUEST_PAYMENT_CONFIG,
+        BUCKET_VERSIONING_CONFIG, BucketMetadata,
+    };
     use time::{Duration, OffsetDateTime};
 
     let Some((&selector, payload)) = data.split_first() else {
@@ -273,6 +276,21 @@ pub fn fuzz_bucket_config_clear(data: &[u8]) {
         .update_config_at(BUCKET_LOGGING_CONFIG, logging.to_vec(), written)
         .unwrap();
 
+    let versioning = if selector & 2 == 0 {
+        b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".as_slice()
+    } else {
+        b"<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>".as_slice()
+    };
+    let acceleration = b"<AccelerateConfiguration><Status>Enabled</Status></AccelerateConfiguration>";
+    let request_payment = b"<RequestPaymentConfiguration><Payer>Requester</Payer></RequestPaymentConfiguration>";
+    for (name, xml) in [
+        (BUCKET_VERSIONING_CONFIG, versioning),
+        (BUCKET_ACCELERATE_CONFIG, acceleration.as_slice()),
+        (BUCKET_REQUEST_PAYMENT_CONFIG, request_payment.as_slice()),
+    ] {
+        metadata.update_config_at(name, xml.to_vec(), written).unwrap();
+    }
+
     let clear_notification = selector & 1 == 0;
     let config = if clear_notification {
         BUCKET_NOTIFICATION_CONFIG
@@ -288,6 +306,12 @@ pub fn fuzz_bucket_config_clear(data: &[u8]) {
     assert_eq!(restored.name, metadata.name);
     assert_eq!(restored.created, metadata.created);
     assert_eq!(restored.bucket_incarnation_id, metadata.bucket_incarnation_id);
+    assert_eq!(restored.versioning_config_xml, versioning);
+    assert_eq!(restored.versioning_config_updated_at, written);
+    assert_eq!(restored.accelerate_config_xml, acceleration);
+    assert_eq!(restored.accelerate_config_updated_at, written);
+    assert_eq!(restored.request_payment_config_xml, request_payment);
+    assert_eq!(restored.request_payment_config_updated_at, written);
     if clear_notification {
         assert!(restored.notification_config_xml.is_empty());
         assert_eq!(restored.notification_config_updated_at, cleared);
