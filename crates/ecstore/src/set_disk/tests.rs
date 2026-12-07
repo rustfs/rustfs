@@ -7281,25 +7281,34 @@ fn inline_frame_decoder_checks_quantized_shard_length_with_a_partial_tail() {
 
 #[test]
 fn inline_frame_decoder_shares_single_shard_payload_after_metadata_drop() {
-    let payload = vec![0x5a; 32 * 1024];
+    const BLOCK_SIZE: usize = 64 * 1024;
+    let payload = vec![0x5a; 32 * 1024 - 1];
     let mut info = FileInfo::new("bucket/single-data-shard", 1, 1);
     info.size = i64::try_from(payload.len()).expect("test size fits i64");
-    info.erasure.block_size = payload.len();
+    info.erasure.block_size = BLOCK_SIZE;
     info.add_object_part(1, "etag".to_owned(), payload.len(), None, info.size, None, None);
     info.erasure.checksums = vec![rustfs_filemeta::ChecksumInfo {
         part_number: 1,
         algorithm: HashAlgorithm::HighwayHash256S,
         ..Default::default()
     }];
-    let checksum = part_checksum_algorithm(&info, 1);
-    let mut encoded = checksum.hash_encode(&payload).as_ref().to_vec();
-    encoded.extend_from_slice(&payload);
-    info.data = Some(Bytes::from(encoded));
-    let raw = info.data.as_ref().expect("encoded inline shard");
-    let body = try_decode_inline_data_shards("single-data-shard", &info, &[&info], false).expect("verified inline shard");
-    assert_eq!(body.as_ptr(), raw[checksum.size()..].as_ptr());
-    drop(info);
-    assert_eq!(body.as_ref(), payload);
+    let quantum = crate::object_api::select_ec_read_quantum(BLOCK_SIZE, 1, BLOCK_SIZE).expect("quantized fixture");
+    assert!(payload.len() <= quantum && quantum < BLOCK_SIZE);
+    for frame in [None, Some(quantum)] {
+        let mut file = info.clone();
+        if let Some(frame) = frame {
+            crate::object_api::insert_ec_read_quantum(&mut file.metadata, frame);
+        }
+        let checksum = part_checksum_algorithm(&file, 1);
+        let mut encoded = checksum.hash_encode(&payload).as_ref().to_vec();
+        encoded.extend_from_slice(&payload);
+        file.data = Some(Bytes::from(encoded));
+        let raw = file.data.as_ref().expect("encoded inline shard");
+        let body = try_decode_inline_data_shards("single-data-shard", &file, &[&file], false).expect("verified inline shard");
+        assert_eq!(body.as_ptr(), raw[checksum.size()..].as_ptr());
+        drop(file);
+        assert_eq!(body.as_ref(), payload.as_slice());
+    }
 }
 
 #[tokio::test]
