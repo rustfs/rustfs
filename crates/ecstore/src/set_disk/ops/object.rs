@@ -3152,7 +3152,7 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
         // All remaining local fast paths share this immutable, fail-closed
         // metadata decision. Build it once after empty/remote exits so those
         // requests do not pay for part and transform scans they cannot use.
-        let read_path_plan = ReadPathPlan::new(&object_info, fi);
+        let read_path_plan = ReadPathPlan::from_classification(&object_info, fi, object_class);
 
         // A verified snapshot and a full metadata fanout share one bounded
         // systematic decoder. Recovery keeps the normal erasure reader.

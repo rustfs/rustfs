@@ -6647,6 +6647,44 @@ fn read_path_shape_rejects_mismatched_metadata_copies_and_transforms() {
 }
 
 #[test]
+fn read_path_plan_from_classification_preserves_independent_metadata_checks() {
+    let (object_info, fi, _) = direct_memory_test_metadata(1024);
+    let check = |object_info: &ObjectInfo, fi: &FileInfo, class| {
+        let range = (class == GetCodecStreamingObjectClass::Range).then_some(HTTPRangeSpec {
+            start: 0,
+            end: 10,
+            is_suffix_length: false,
+        });
+        assert_eq!(classify_get_codec_streaming_object_class(&range, object_info, fi), class);
+        assert_eq!(
+            ReadPathPlan::from_classification(object_info, fi, class),
+            ReadPathPlan::new(object_info, fi),
+        );
+    };
+
+    check(&object_info, &fi, GetCodecStreamingObjectClass::PlainSinglePart);
+    check(&object_info, &fi, GetCodecStreamingObjectClass::Range);
+    let mut compressed = fi.clone();
+    compressed
+        .metadata
+        .insert("X-Minio-Internal-Compression".to_owned(), "zstd".to_owned());
+    check(&object_info, &compressed, GetCodecStreamingObjectClass::Compressed);
+    let mut encrypted = fi.clone();
+    encrypted
+        .metadata
+        .insert("X-Amz-Server-Side-Encryption".to_owned(), "AES256".to_owned());
+    check(&object_info, &encrypted, GetCodecStreamingObjectClass::PlainSinglePart);
+    check(&object_info, &encrypted, GetCodecStreamingObjectClass::Range);
+    let mut transitional = fi.clone();
+    transitional.transition_status = TRANSITION_COMPLETE.to_owned();
+    assert!(transitional.is_remote());
+    check(&object_info, &transitional, GetCodecStreamingObjectClass::PlainSinglePart);
+    let mut bad_geometry = fi;
+    bad_geometry.parts[0].size += 1;
+    check(&object_info, &bad_geometry, GetCodecStreamingObjectClass::PlainSinglePart);
+}
+
+#[test]
 fn inline_fast_path_rejects_part_number_requests() {
     let (mut object_info, mut fi, opts) = direct_memory_test_metadata(1024);
     object_info.inlined = true;

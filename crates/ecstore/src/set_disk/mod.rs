@@ -6755,6 +6755,20 @@ impl ReadPathPlan {
         Self { shape, plain }
     }
 
+    fn from_classification(object_info: &ObjectInfo, fi: &FileInfo, class: GetCodecStreamingObjectClass) -> Self {
+        if class == GetCodecStreamingObjectClass::Range {
+            return Self::new(object_info, fi);
+        }
+        let shape = read_path_shape(object_info, fi);
+        // The plain class covers ObjectInfo and the FileInfo compression marker.
+        // FileInfo encryption and transition state still require their own checks.
+        let plain = shape.is_some()
+            && class == GetCodecStreamingObjectClass::PlainSinglePart
+            && !fi.metadata.keys().any(|key| is_object_encryption_marker(key))
+            && !fi.is_remote();
+        Self { shape, plain }
+    }
+
     const fn shape(self) -> Option<ReadPathShape> {
         self.shape
     }
