@@ -23577,6 +23577,34 @@ async fn windows_conditional_file_update_returns_would_block_when_marker_lock_is
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn configured_mount_root_rejects_unmounted_fallback_before_writes() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let mount = temp.path().join("drive");
+    let data = mount.join("data");
+    std::fs::create_dir_all(&data)?;
+    let unrelated = temp.path().join("unlisted");
+    std::fs::create_dir(&unrelated)?;
+    let unrelated_endpoint = Endpoint::try_from(unrelated.to_str().expect("temp path should be UTF-8"))?;
+    let endpoint = Endpoint::try_from(data.to_str().expect("temp path should be UTF-8"))?;
+
+    temp_env::async_with_vars([(rustfs_config::ENV_HEAL_REPLACEMENT_MOUNT_ROOTS, Some(mount.as_os_str()))], async {
+        assert!(matches!(LocalDisk::new(&endpoint, true).await, Err(DiskError::VolumeNotFound)));
+        assert!(std::fs::read_dir(&data)?.next().is_none(), "startup must leave the fallback untouched");
+
+        let alias = mount.join("alias");
+        std::os::unix::fs::symlink(&unrelated, &alias)?;
+        let alias_endpoint = Endpoint::try_from(alias.to_str().expect("temp path should be UTF-8"))?;
+        assert!(matches!(LocalDisk::new(&alias_endpoint, true).await, Err(DiskError::VolumeNotFound)));
+        assert!(std::fs::read_dir(&unrelated)?.next().is_none(), "an escaping alias must never be written");
+
+        LocalDisk::new(&unrelated_endpoint, false).await?;
+        Ok(())
+    })
+    .await
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn replacement_io_paths_stay_under_the_mount_lease() {
     use tempfile::tempdir;
 

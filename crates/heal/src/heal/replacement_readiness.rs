@@ -487,11 +487,14 @@ mod tests {
                         run_command("umount", &["-l", &path_to_string(&target, "replacement mount")?])?;
                         assert!(!auto_replacement_target_ready(&disk, &[]).await);
 
-                        let exposed_disk = new_disk(&endpoint, &options).await?;
                         assert!(
-                            !auto_replacement_target_ready(&exposed_disk, &[]).await,
-                            "a new handle on the exposed parent filesystem must also be rejected"
+                            matches!(
+                                new_disk(&endpoint, &options).await,
+                                Err(rustfs_ecstore::disk::error::Error::VolumeNotFound)
+                            ),
+                            "opening the exposed parent filesystem must be rejected before initialization"
                         );
+                        assert!(fs::read_dir(&data)?.next().is_none(), "the fallback directory must stay untouched");
                         Ok(())
                     },
                 )
