@@ -6528,11 +6528,13 @@ impl SetDisks {
 
                 let tier_free_version_source_lookup_started = rustfs_io_metrics::put_stage_timer();
                 let all_commit_disks_local = commit_disks.iter().flatten().all(|disk| disk.is_local());
-                let reuse_rename_data_source_for_tier_free_version = tier_free_version_source_reuse_rename_data_enabled()
+                let has_tier_free_version_id = commit_put_tier_free_version_id.is_some();
+                let reuse_rename_data_source_for_tier_free_version = has_tier_free_version_id
+                    && tier_free_version_source_reuse_rename_data_enabled()
                     && (all_commit_disks_local
                         || commit_set.tier_free_version_rename_data_source_capable()
                         || tier_free_version_source_reuse_rename_data_assume_homogeneous_enabled());
-                let mut put_tier_free_version_source = if commit_put_tier_free_version_id.is_some()
+                let mut put_tier_free_version_source = if has_tier_free_version_id
                     && commit_tier_free_version_receipt_sink.is_some()
                     && !tier_free_version_source_lookup_counterfactual_skip_enabled()
                     && !reuse_rename_data_source_for_tier_free_version
@@ -6888,6 +6890,8 @@ impl SetDisks {
                     put_tier_free_version_source = rename_commit
                         .old_current_source
                         .as_ref()
+                        // Restored objects can still own a remote payload.
+                        .filter(|source| !source.deleted && source.transition_status == TRANSITION_COMPLETE)
                         .map(|source| build_get_object_info(source, &commit_bucket, &commit_object, commit_versioned));
                 }
                 let mut fi = rename_commit.committed_file_info;
