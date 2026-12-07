@@ -5292,20 +5292,24 @@ impl SetDisks {
                 .try_get_index()
                 .map(crate::io_support::rio::compression_index_storage_bytes);
 
-            let mut etag = data.stream.try_resolve_etag().unwrap_or_default();
-            if data.stream.encrypted_etag {
-                if opts.preserve_etag.as_ref().is_none_or(|preserved| preserved == &etag) {
-                    insert_str(&mut user_defined, rustfs_utils::http::SUFFIX_OPAQUE_ENCRYPTED_ETAG, "v1".to_owned());
-                } else {
-                    rustfs_utils::http::metadata_compat::remove_str(
-                        &mut user_defined,
-                        rustfs_utils::http::SUFFIX_OPAQUE_ENCRYPTED_ETAG,
-                    );
+            let etag = if let Some(preserved) = &opts.preserve_etag
+                && !data.stream.encrypted_etag
+            {
+                preserved.clone()
+            } else {
+                let generated = data.stream.try_resolve_etag().unwrap_or_default();
+                if data.stream.encrypted_etag {
+                    if opts.preserve_etag.as_ref().is_none_or(|preserved| preserved == &generated) {
+                        insert_str(&mut user_defined, rustfs_utils::http::SUFFIX_OPAQUE_ENCRYPTED_ETAG, "v1".to_owned());
+                    } else {
+                        rustfs_utils::http::metadata_compat::remove_str(
+                            &mut user_defined,
+                            rustfs_utils::http::SUFFIX_OPAQUE_ENCRYPTED_ETAG,
+                        );
+                    }
                 }
-            }
-            if let Some(ref tag) = opts.preserve_etag {
-                etag = tag.clone();
-            }
+                opts.preserve_etag.clone().unwrap_or(generated)
+            };
 
             user_defined.insert("etag".to_owned(), etag.clone());
 
@@ -15307,6 +15311,34 @@ mod object_encryption_resolver_wiring_tests {
     use std::io::Cursor;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn plaintext_put_returns_and_persists_the_preserved_etag() {
+        use super::hermetic_set_disks_support::hermetic_set_disks_isolated;
+
+        let (_temp_dirs, disks, set_disks) = hermetic_set_disks_isolated(4).await;
+        let bucket = "plaintext-preserved-etag";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create bucket volume");
+        }
+        let payload = b"plaintext with a supplied ETag";
+        let etag = "preserved-source-etag";
+        let opts = ObjectOptions {
+            preserve_etag: Some(etag.to_owned()),
+            ..Default::default()
+        };
+        let written = set_disks
+            .put_object(bucket, "object", &mut PutObjReader::from_vec(payload.to_vec()), &opts)
+            .await
+            .expect("store plaintext");
+        let stored = set_disks
+            .get_object_info(bucket, "object", &ObjectOptions::default())
+            .await
+            .expect("read persisted metadata");
+        assert_eq!(written.etag.as_deref(), Some(etag));
+        assert_eq!(stored.etag.as_deref(), Some(etag));
+        assert_eq!(stored.size, payload.len() as i64);
+    }
 
     #[tokio::test]
     async fn encrypted_put_attests_only_etags_produced_by_its_encryption_reader() {
