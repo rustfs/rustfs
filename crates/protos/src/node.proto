@@ -1178,7 +1178,9 @@ message BackgroundHealStatusResponse {
   optional ControlPlaneErrorCode error_code = 4;
 }
 
-message ReplacementRecoveryStatusRequest {}
+message ReplacementRecoveryStatusRequest {
+  uint32 protocol_version = 1;
+}
 
 message ReplacementRecoveryStatusResponse {
   bool success = 1;

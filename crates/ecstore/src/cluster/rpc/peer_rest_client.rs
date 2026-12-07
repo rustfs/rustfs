@@ -1812,7 +1812,9 @@ impl PeerRestClient {
                     .await?
                     .max_decoding_message_size(REPLACEMENT_RECOVERY_STATUS_MAX_MESSAGE_SIZE);
                 let response = match client
-                    .replacement_recovery_status(Request::new(ReplacementRecoveryStatusRequest::default()))
+                    .replacement_recovery_status(Request::new(ReplacementRecoveryStatusRequest {
+                        protocol_version: rustfs_protos::REPLACEMENT_RECOVERY_STATUS_PROTOCOL_VERSION,
+                    }))
                     .await
                 {
                     Ok(response) => response.into_inner(),

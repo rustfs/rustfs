@@ -1300,23 +1300,25 @@ fn unsigned_headers_cannot_relabel_presigned_post_or_anonymous_auth_type_conditi
     let mut non_post_headers = HeaderMap::new();
     non_post_headers.insert("content-type", HeaderValue::from_static("multipart/form-data; boundary=form"));
     non_post_headers.insert("action", HeaderValue::from_static("AssumeRole"));
-    let facts = AuthzFacts::from_request_parts_with_method(
-        Some(&http::Method::GET),
-        &non_post_headers,
-        None,
-        None,
-        None,
-        AuthzTarget {
-            action: Action::S3Action(S3Action::GetObjectAction),
-            bucket: "facts-bucket",
-            object: "secret.csv",
-            version_id: None,
-            location_constraint: None,
-        },
-        now,
-    )
-    .without_s3_header_sts();
-    let conditions = build_conditions(&AuthzPrincipal::new(&anon, ""), &facts);
-    assert_eq!(conditions.get("authType"), Some(&vec!["Anonymous".to_owned()]));
-    assert!(!conditions.contains_key("signatureversion"));
+    for action in [Action::S3Action(S3Action::GetObjectAction), Action::None] {
+        let facts = AuthzFacts::from_request_parts_with_method(
+            Some(&http::Method::GET),
+            &non_post_headers,
+            None,
+            None,
+            None,
+            AuthzTarget {
+                action,
+                bucket: "facts-bucket",
+                object: "secret.csv",
+                version_id: None,
+                location_constraint: None,
+            },
+            now,
+        )
+        .without_s3_header_sts();
+        let conditions = build_conditions(&AuthzPrincipal::new(&anon, ""), &facts);
+        assert_eq!(conditions.get("authType"), Some(&vec!["Anonymous".to_owned()]), "{action:?}");
+        assert!(!conditions.contains_key("signatureversion"), "{action:?}");
+    }
 }

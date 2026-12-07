@@ -493,6 +493,10 @@ impl RequestEnvelope {
         self.gateway_post
     }
 
+    pub(crate) fn is_post_object(&self) -> bool {
+        self.post_object.is_some() || self.post_object_policy_headers.is_some() || self.gateway_post
+    }
+
     pub(crate) fn mark_gateway_post(&mut self) {
         self.gateway_post = true;
         self.gateway_post_archive_identity = None;
@@ -732,7 +736,7 @@ impl AuthorizationRequest for RequestEnvelope {
         self.post_object_policy_headers().map_or(self.headers(), |headers| &headers.0)
     }
     fn is_post_object(&self) -> bool {
-        self.post_object.is_some() || self.post_object_policy_headers.is_some() || self.gateway_post
+        self.is_post_object()
     }
     fn install_post_object_policy_headers(&mut self, headers: PostObjectPolicyHeaders) {
         self.post_object_policy_headers = Some(headers);
@@ -803,7 +807,7 @@ pub(crate) async fn authorize_owned_internal_object_request(
 fn prepare_owned_authorization(req: &mut RequestEnvelope, action: Action) -> rustfs_s3_types::S3Result<()> {
     // POST uploads authenticate multipart form fields only, never query
     // parameters, so presign query markers must not hoist unsigned headers.
-    if req.post_object.is_none() && req.post_object_policy_headers.is_none() && !req.gateway_post {
+    if !req.is_post_object() {
         crate::auth::hoist_signed_query_params(&mut req.headers, req.uri.query())?;
     }
     require_body_policy_inputs(req, action)
@@ -821,7 +825,7 @@ fn require_body_policy_inputs(req: &RequestEnvelope, action: Action) -> rustfs_s
         }
         Action::S3Action(S3Action::PutObjectRetentionAction) => req.requested_object_lock_retention.is_none(),
         _ => false,
-    } || (req.post_object.is_some() && req.post_object_policy_headers.is_none())
+    } || (req.is_post_object() && req.post_object_policy_headers.is_none())
         || (req.headers.contains_key(COPY_SOURCE_HEADER) && req.requested_copy_source.is_none());
     if missing {
         return Err(rustfs_s3_types::s3_error!(
@@ -1496,6 +1500,32 @@ mod tests {
                 !envelope.headers().contains_key("x-amz-meta-owner"),
                 "{label}: POST must not hoist metadata from query"
             );
+        }
+
+        // Fail-closed control: both legacy post_object marker and gateway_post refuse authorization
+        // when PostObjectPolicyHeaders has not been installed yet.
+        for (label, gateway_post) in [("post-marker-without-policy", false), ("gateway-post-without-policy", true)] {
+            let mut extensions = Extensions::new();
+            if !gateway_post {
+                extensions.insert(PostObjectRequestMarker);
+            }
+            let mut missing_policy = RequestEnvelope::from_parts(
+                RequestHead {
+                    method: Method::POST,
+                    uri: query_uri.clone(),
+                    headers: HeaderMap::new(),
+                    credentials: None,
+                    region: None,
+                    service: None,
+                },
+                extensions,
+            );
+            if gateway_post {
+                missing_policy.mark_gateway_post();
+            }
+            let err = prepare_owned_authorization(&mut missing_policy, action)
+                .expect_err("POST without policy headers must fail closed");
+            assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::AccessDenied, "{label}");
         }
 
         // Positive control: a non-POST presigned PUT still hoists signed query metadata.
