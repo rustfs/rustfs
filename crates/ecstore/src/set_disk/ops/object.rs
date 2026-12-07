@@ -5290,7 +5290,8 @@ impl SetDisks {
                 )));
             }
 
-            if contains_key_str(&user_defined, SUFFIX_COMPRESSION) {
+            let is_compressed = contains_key_str(&user_defined, SUFFIX_COMPRESSION);
+            if is_compressed {
                 insert_str(&mut user_defined, SUFFIX_COMPRESSION_SIZE, w_size.to_string());
             }
 
@@ -5423,16 +5424,15 @@ impl SetDisks {
             fi.versioned = opts.versioned || opts.version_suspended;
             let actual_size_prepopulated = if !opts.replication_request && actual_size >= 0 {
                 let observed_size = u64::try_from(actual_size).map_err(|_| Error::PartMissingOrCorrupt)?;
-                let transformed =
-                    contains_key_str(&fi.metadata, SUFFIX_COMPRESSION) || should_persist_encryption_original_size(&fi.metadata);
-                let server_observed_size = if transformed {
+                let persist_encryption_original_size = should_persist_encryption_original_size(&fi.metadata);
+                let server_observed_size = if is_compressed || persist_encryption_original_size {
                     observed_size
                 } else {
                     observed_size.max(u64::try_from(w_size).map_err(|_| Error::PartMissingOrCorrupt)?)
                 };
                 actual_size = i64::try_from(server_observed_size).map_err(|_| Error::PartMissingOrCorrupt)?;
                 let size_str = server_observed_size.to_string();
-                if should_persist_encryption_original_size(&fi.metadata) {
+                if persist_encryption_original_size {
                     fi.metadata
                         .insert("x-rustfs-encryption-original-size".to_string(), size_str.clone());
                 }
@@ -5488,7 +5488,6 @@ impl SetDisks {
             }
             let committed_version_id = parts_metadatas[response_metadata_slot].version_id;
             let committed_data_dir = parts_metadatas[response_metadata_slot].data_dir;
-            let is_compressed = parts_metadatas[response_metadata_slot].is_compressed();
 
             drop(writers); // drop writers to close all files, this is to prevent FileAccessDenied errors when renaming data
 
