@@ -237,7 +237,7 @@ serde = { version = "1.0.229" }
 serde-value = "0.7.0"
 serde_ignored = { version = "0.1" }
 serde_with = { version = "3", default-features = false, features = ["macros", "std"] }
-serde_json = { version = "1.0.154" }
+serde_json = { version = "1.0.157" }
 serde_urlencoded = "0.7.1"
 
 # Cryptography and Security
