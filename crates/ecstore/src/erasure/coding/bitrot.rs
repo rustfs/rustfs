@@ -1002,7 +1002,7 @@ where
             );
         }
 
-        write_all_vectored_slices(&mut self.inner, &slices).await?;
+        write_all_vectored_slices(&mut self.inner, &mut slices).await?;
         if frames.last().is_some_and(|frame| frame.len() < self.shard_size) {
             self.finished = true;
         }
@@ -1050,7 +1050,7 @@ where
             slice_count += 1;
         }
 
-        write_all_vectored_slices(&mut self.inner, &slices[..slice_count]).await?;
+        write_all_vectored_slices(&mut self.inner, &mut slices[..slice_count]).await?;
         if frames.last().is_some_and(|frame| frame.len() < self.shard_size) {
             self.finished = true;
         }
@@ -1138,83 +1138,18 @@ where
     Ok(())
 }
 
-/// Complete a vectored write even when the sink accepts only a prefix of the
-/// supplied slices.  This is the multi-frame counterpart of
-/// [`write_all_vectored`].
-async fn write_all_vectored_slices<W>(writer: &mut W, slices: &[IoSlice<'_>]) -> std::io::Result<()>
+/// Complete a multi-frame write by advancing the caller's slice descriptors.
+async fn write_all_vectored_slices<W>(writer: &mut W, mut slices: &mut [IoSlice<'_>]) -> std::io::Result<()>
 where
     W: AsyncWrite + Unpin,
 {
-    if slices.len() <= MAX_STACK_BITROT_SLICES {
-        let mut offsets = [0usize; MAX_STACK_BITROT_SLICES];
-        let mut first = 0usize;
-        while first < slices.len() {
-            let mut pending = [IoSlice::new(&[]); MAX_STACK_BITROT_SLICES];
-            let mut pending_count = 0usize;
-            for (index, slice) in slices[first..].iter().enumerate() {
-                let offset = offsets[first + index];
-                if offset < slice.len() {
-                    pending[pending_count] = IoSlice::new(&slice[offset..]);
-                    pending_count += 1;
-                }
-            }
-            if pending_count == 0 {
-                break;
-            }
-            let written = writer.write_vectored(&pending[..pending_count]).await?;
-            if written == 0 {
-                return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "failed to write bitrot frames"));
-            }
-
-            let mut remaining = written;
-            for index in first..slices.len() {
-                let available = slices[index].len().saturating_sub(offsets[index]);
-                let consumed = available.min(remaining);
-                offsets[index] += consumed;
-                remaining -= consumed;
-                if remaining == 0 {
-                    break;
-                }
-            }
-            while first < slices.len() && offsets[first] == slices[first].len() {
-                first += 1;
-            }
-        }
-        return Ok(());
-    }
-
-    let mut offsets = vec![0usize; slices.len()];
-    let mut pending = Vec::with_capacity(slices.len());
-    let mut first = 0usize;
-    while first < slices.len() {
-        pending.clear();
-        for (index, slice) in slices[first..].iter().enumerate() {
-            let offset = offsets[first + index];
-            if offset < slice.len() {
-                pending.push(IoSlice::new(&slice[offset..]));
-            }
-        }
-        if pending.is_empty() {
-            break;
-        }
-        let written = writer.write_vectored(&pending).await?;
+    IoSlice::advance_slices(&mut slices, 0);
+    while !slices.is_empty() {
+        let written = writer.write_vectored(slices).await?;
         if written == 0 {
             return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "failed to write bitrot frames"));
         }
-
-        let mut remaining = written;
-        for index in first..slices.len() {
-            let available = slices[index].len().saturating_sub(offsets[index]);
-            let consumed = available.min(remaining);
-            offsets[index] += consumed;
-            remaining -= consumed;
-            if remaining == 0 {
-                break;
-            }
-        }
-        while first < slices.len() && offsets[first] == slices[first].len() {
-            first += 1;
-        }
+        IoSlice::advance_slices(&mut slices, written);
     }
     Ok(())
 }
@@ -2784,25 +2719,25 @@ mod tests {
             let chunks: Vec<Vec<u8>> = (0..count)
                 .map(|index| vec![b'a' + (index % 26) as u8; index % 3 + 1])
                 .collect();
-            let slices: Vec<IoSlice<'_>> = chunks.iter().map(|chunk| IoSlice::new(chunk)).collect();
+            let mut slices: Vec<IoSlice<'_>> = chunks.iter().map(|chunk| IoSlice::new(chunk)).collect();
             let expected: Vec<u8> = chunks.iter().flatten().copied().collect();
             let mut writer = LimitedVectoredWriter {
                 max_write: 5,
                 writes: Vec::new(),
             };
 
-            write_all_vectored_slices(&mut writer, &slices)
+            write_all_vectored_slices(&mut writer, &mut slices)
                 .await
                 .expect("partial vectored writes should be completed");
             assert_eq!(writer.writes, expected, "slice count {count}");
         }
 
-        let slices = [IoSlice::new(b"hash"), IoSlice::new(b"payload")];
+        let mut slices = [IoSlice::new(&[]), IoSlice::new(b"hash"), IoSlice::new(b"payload")];
         let mut zero_writer = LimitedVectoredWriter {
             max_write: 0,
             writes: Vec::new(),
         };
-        let err = write_all_vectored_slices(&mut zero_writer, &slices)
+        let err = write_all_vectored_slices(&mut zero_writer, &mut slices)
             .await
             .expect_err("zero-byte vectored writes must fail");
         assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
