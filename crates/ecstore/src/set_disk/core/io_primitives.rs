@@ -5681,7 +5681,8 @@ impl SetDisks {
                 let mut disk_versions = vec![None; disk_count];
                 let mut data_dirs = vec![None; disk_count];
                 let mut cleanup_data_dirs = Vec::new();
-                let mut old_current_sizes = vec![None; disk_count];
+                let mut old_current_sizes: smallvec::SmallVec<[Option<OldCurrentSize>; MAX_ERASURE_SET_DRIVE_COUNT]> =
+                    smallvec::smallvec![None; disk_count];
                 let mut old_current_source_checked_count = 0usize;
                 let mut old_current_sources = Vec::new();
                 let mut capacity_scope_generation = None;
@@ -6275,7 +6276,8 @@ impl SetDisks {
         let mut disk_versions = vec![None; disk_count];
         let mut data_dirs = vec![None; disk_count];
         let mut cleanup_data_dirs = Vec::new();
-        let mut old_current_sizes = vec![None; disk_count];
+        let mut old_current_sizes: smallvec::SmallVec<[Option<OldCurrentSize>; MAX_ERASURE_SET_DRIVE_COUNT]> =
+            smallvec::smallvec![None; disk_count];
         let mut old_current_source_checked_count = 0usize;
         let mut old_current_source_all_successful_checked = true;
         let mut old_current_sources = Vec::new();
