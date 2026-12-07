@@ -4365,7 +4365,7 @@ fn rename_provably_below_quorum(
 }
 
 async fn rollback_failed_rename(
-    disks: &[Option<DiskStore>],
+    disks: Arc<Vec<Option<DiskStore>>>,
     file_infos: Vec<FileInfo>,
     errs: Vec<Option<DiskError>>,
     dispatch_states: smallvec::SmallVec<[RenameDispatchState; MAX_ERASURE_SET_DRIVE_COUNT]>,
@@ -4379,13 +4379,13 @@ async fn rollback_failed_rename(
         namespace_commit_guard,
     } = ownership;
     let definitively_failed = rename_provably_below_quorum(disks.len(), &errs, &dispatch_states, write_quorum);
-    let owned_disks = disks.to_vec();
+    let rollback_disks = Arc::clone(&disks);
     let owned_dst = (dst.0.to_string(), dst.1.to_string());
     let coordinator_failure_receipt = receipt.clone();
     // Own both undo mutations and their accounting: a cancelled requester must
     // not leave detached disk tasks without the recovery evidence they produce.
     let rollback = tokio::spawn(async move {
-        let disks = owned_disks.as_slice();
+        let disks = rollback_disks.as_slice();
         let dst = (owned_dst.0.as_str(), owned_dst.1.as_str());
         let mut file_infos = file_infos;
 
@@ -4461,7 +4461,7 @@ async fn rollback_failed_rename(
         record_rename_rollback_outcomes(disks, outcomes, dst, receipt).await;
     });
     if rollback.await.is_err() {
-        record_indeterminate_rename(disks, dst, coordinator_failure_receipt).await;
+        record_indeterminate_rename(&disks, dst, coordinator_failure_receipt).await;
     }
 }
 
@@ -5863,7 +5863,7 @@ impl SetDisks {
                         reduce_write_quorum_errs(&errs, OBJECT_OP_IGNORED_ERRS, write_quorum).unwrap_or(DiskError::Unexpected);
                     let file_infos = Arc::try_unwrap(file_infos).unwrap_or_else(|file_infos| file_infos.as_ref().clone());
                     rollback_failed_rename(
-                        &coordinator_disks,
+                        coordinator_disks,
                         file_infos,
                         errs,
                         dispatch_states,
@@ -6467,7 +6467,6 @@ impl SetDisks {
         }
 
         if let Some(ret_err) = reduce_write_quorum_errs(&errs, OBJECT_OP_IGNORED_ERRS, write_quorum) {
-            drop(disk_snapshot);
             if issue3031_diag_enabled() {
                 warn!(
                     target: "rustfs_ecstore::set_disk",
@@ -6484,12 +6483,13 @@ impl SetDisks {
             }
 
             if let Some(owner) = multipart_capabilities {
+                drop(disk_snapshot);
                 // Destination-only Undo cannot restore a consumed MPU head.
                 // Only this failed owner can spend the original native caps.
                 owner.failed_owned().await;
             } else {
                 rollback_failed_rename(
-                    disks,
+                    disk_snapshot,
                     Arc::unwrap_or_clone(file_infos),
                     errs,
                     dispatch_states,
