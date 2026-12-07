@@ -169,6 +169,8 @@ pub(crate) struct DeleteRecoveryContext<'a> {
     pub transaction_guard: Option<Arc<rustfs_lock::NamespaceLockGuard>>,
     pub recovery_ticket: Option<crate::store::delete_recovery_runtime::DeleteRecoveryTicket>,
     pub published_hint: Option<(Uuid, &'a [Result<DeleteRecoveryInspection>])>,
+    pub skip_fast_path: bool,
+    pub initial_fast_receipt_quorum: bool,
     pub can_commit: &'a (dyn Fn() -> bool + Sync),
 }
 
@@ -186,6 +188,8 @@ impl<'a> DeleteRecoveryContext<'a> {
             transaction_guard: None,
             recovery_ticket: None,
             published_hint: None,
+            skip_fast_path: false,
+            initial_fast_receipt_quorum: false,
             can_commit,
         }
     }
@@ -677,6 +681,21 @@ async fn all_drives_confirm_absence(checks: impl IntoIterator<Item = impl Future
     Ok(true)
 }
 
+pub(in crate::set_disk) struct BatchDeleteCommitGroup {
+    pub object: String,
+    pub recovery_ticket: Option<crate::store::delete_recovery_runtime::DeleteRecoveryTicket>,
+    pub transaction_guard: Option<Arc<rustfs_lock::NamespaceLockGuard>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::set_disk) enum BatchDeleteFastCommitState {
+    Done,
+    Fallback {
+        fast_receipt_quorum: bool,
+        tried_fast_path: bool,
+    },
+}
+
 impl SetDisks {
     /// With the lifecycle fence held by the caller, check the exact set without
     /// repairing payloads or settling delete transactions.
@@ -779,6 +798,8 @@ impl SetDisks {
         write_quorum: usize,
         mut context: DeleteRecoveryContext<'_>,
     ) -> Result<()> {
+        let skip_fast_path = context.skip_fast_path;
+        let initial_fast_receipt_quorum = context.initial_fast_receipt_quorum;
         let transaction_guard = match context.transaction_guard.take() {
             Some(guard) => guard,
             None => self
@@ -796,8 +817,11 @@ impl SetDisks {
             .unwrap_or_else(|| self.ctx.begin_namespace_commit_for_bucket(bucket));
         context.namespace_owner = Some(Arc::new((owner, Arc::clone(&transaction_guard))));
         let can_commit = context.can_commit;
-        let can_try_local_fast_path = disks.len() == self.set_drive_count
-            && disks.iter().all(|d| d.as_ref().is_some_and(|d| d.is_local()))
+        let can_try_fast_path = !skip_fast_path
+            && disks.len() == self.set_drive_count
+            && disks
+                .iter()
+                .all(|d| d.as_ref().is_some_and(|d| d.supports_prepared_delete_fast_path()))
             && !crate::disk::local::has_delete_version_test_failpoints()
             && {
                 #[cfg(test)]
@@ -809,8 +833,8 @@ impl SetDisks {
                     true
                 }
             };
-        let mut fast_receipt_quorum = false;
-        if can_try_local_fast_path && can_commit() {
+        let mut fast_receipt_quorum = initial_fast_receipt_quorum;
+        if can_try_fast_path && can_commit() {
             let mut fast_published = join_all(disks.iter().map(|disk| async {
                 if !can_commit() {
                     return Err(DiskError::other("delete recovery namespace fence was lost"));
@@ -931,6 +955,13 @@ impl SetDisks {
         }))
         .await;
         if !has_receipt_quorum(&published, write_quorum) {
+            if fast_receipt_quorum
+                && published
+                    .iter()
+                    .any(|result| matches!(result, Err(DiskError::DeleteRecoveryWorkLimit)))
+            {
+                return Ok(());
+            }
             return Err(
                 if published
                     .iter()
@@ -1003,6 +1034,226 @@ impl SetDisks {
             }
         }
         Ok(())
+    }
+
+    /// Batched Stage 2 + Stage 3 publication fast path for bulk-delete windows.
+    /// Sends at most one publish RPC and one finalize RPC per drive per chunk
+    /// (carrying the shared `DeleteRecoveryWorkBudget`) and reports per-group
+    /// completion vs fallback state.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::set_disk) fn try_publish_delete_commits_batch_fast_path<'a, F>(
+        &'a self,
+        bucket: &'a str,
+        transaction: Uuid,
+        disks: &'a [Option<DiskStore>],
+        write_quorum: usize,
+        groups: &'a [BatchDeleteCommitGroup],
+        work_budget: Option<Arc<crate::object_api::DeleteRecoveryWorkBudget>>,
+        namespace_owner: Option<Arc<dyn Send + Sync>>,
+        can_commit: &'a F,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<BatchDeleteFastCommitState>> + Send + 'a>>
+    where
+        F: Fn() -> bool + Sync + 'a,
+    {
+        Box::pin(async move {
+            let mut outcomes = vec![
+                BatchDeleteFastCommitState::Fallback {
+                    fast_receipt_quorum: false,
+                    tried_fast_path: false,
+                };
+                groups.len()
+            ];
+            let can_try_batch_fast_path = groups.len() >= 2
+                && disks.len() == self.set_drive_count
+                && disks
+                    .iter()
+                    .all(|disk| disk.as_ref().is_some_and(|disk| disk.supports_prepared_delete_fast_path()))
+                && !crate::disk::local::has_delete_version_test_failpoints();
+            if !can_try_batch_fast_path || !can_commit() {
+                return outcomes;
+            }
+
+            let eligible: Vec<usize> = groups
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, group)| {
+                    let guard_alive = group.transaction_guard.as_ref().is_some_and(|guard| !guard.is_lock_lost());
+                    let hook_clear = {
+                        #[cfg(test)]
+                        {
+                            !test_hooks::has_before_gc_finalize(bucket, &group.object)
+                        }
+                        #[cfg(not(test))]
+                        {
+                            true
+                        }
+                    };
+                    (guard_alive && hook_clear).then_some(idx)
+                })
+                .collect();
+            if eligible.len() < 2 {
+                return outcomes;
+            }
+
+            let base_owner = namespace_owner.unwrap_or_else(|| self.ctx.begin_namespace_commit_for_bucket(bucket));
+            let held_guards: Vec<_> = eligible
+                .iter()
+                .filter_map(|&idx| groups[idx].transaction_guard.clone())
+                .collect();
+            let batch_owner: Option<Arc<dyn Send + Sync>> = Some(Arc::new((base_owner, held_guards)));
+
+            let publish_items: Vec<_> = eligible
+                .iter()
+                .map(|&idx| crate::disk::PreparedDeleteBatchItem {
+                    object: groups[idx].object.clone(),
+                    transaction,
+                })
+                .collect();
+
+            let mut fast_published = join_all((0..disks.len()).map(|drive_idx: usize| {
+                let disk = &disks[drive_idx];
+                let publish_items = &publish_items;
+                let batch_owner = batch_owner.clone();
+                let work_budget = work_budget.clone();
+                async move {
+                    if !can_commit() {
+                        return Err(DiskError::other("delete recovery namespace fence was lost"));
+                    }
+                    let disk = disk.as_ref().ok_or(DiskError::DiskNotFound)?;
+                    disk.try_publish_prepared_delete_batch(bucket, publish_items, batch_owner, work_budget)
+                        .await
+                }
+            }))
+            .await;
+
+            let mut round2_candidates: Vec<(usize, usize)> = Vec::new();
+            for (pos, &idx) in eligible.iter().enumerate() {
+                let published_drives = fast_published
+                    .iter()
+                    .filter(|drive_res| matches!(drive_res, Ok(outcome) if matches!(outcome.results.get(pos), Some(Some(_)))))
+                    .count();
+                let has_receipt_quorum = published_drives >= write_quorum;
+                outcomes[idx] = BatchDeleteFastCommitState::Fallback {
+                    fast_receipt_quorum: has_receipt_quorum,
+                    tried_fast_path: true,
+                };
+                let drive_hit_work_limit = fast_published.iter().any(|drive_res| match drive_res {
+                    Err(DiskError::DeleteRecoveryWorkLimit) => true,
+                    Ok(outcome) => outcome.work_limit_exceeded && outcome.results.get(pos).is_none_or(Option::is_none),
+                    Err(_) => false,
+                });
+                if has_receipt_quorum && drive_hit_work_limit {
+                    // Receipt is durable at write quorum; background recovery finishes cleanup.
+                    outcomes[idx] = BatchDeleteFastCommitState::Done;
+                    continue;
+                }
+                let all_fast_published = fast_published.len() == self.set_drive_count
+                    && fast_published.iter().all(|drive_res| {
+                        matches!(
+                            drive_res,
+                            Ok(outcome) if matches!(outcome.results.get(pos), Some(Some((_, true, true, _))))
+                        )
+                    });
+                let guard_alive = groups[idx]
+                    .transaction_guard
+                    .as_ref()
+                    .is_some_and(|guard| !guard.is_lock_lost());
+                if all_fast_published && guard_alive && can_commit() {
+                    round2_candidates.push((pos, idx));
+                }
+            }
+
+            if !round2_candidates.is_empty() {
+                #[cfg(test)]
+                for &(_, idx) in &round2_candidates {
+                    test_hooks::record_cleanup_attempt(bucket, &groups[idx].object);
+                }
+                let mut drive_round2_inputs = Vec::with_capacity(disks.len());
+                for pub_res in &mut fast_published {
+                    let mut finish_items = Vec::with_capacity(round2_candidates.len());
+                    let mut states = Vec::with_capacity(round2_candidates.len());
+                    if let Ok(outcome) = pub_res {
+                        for &(pos, idx) in &round2_candidates {
+                            if let Some(Some((journal, _, _, state))) = outcome.results.get_mut(pos) {
+                                finish_items.push(crate::disk::FinishPreparedDeleteBatchItem {
+                                    object: groups[idx].object.clone(),
+                                    transaction,
+                                    journal: journal.clone(),
+                                });
+                                states.push(state.take());
+                            }
+                        }
+                    }
+                    drive_round2_inputs.push((finish_items, states));
+                }
+                let round2_len = round2_candidates.len();
+                let finalized = join_all(drive_round2_inputs.into_iter().enumerate().map(
+                    |(drive_idx, (finish_items, states)): (
+                        usize,
+                        (
+                            Vec<crate::disk::FinishPreparedDeleteBatchItem>,
+                            Vec<Option<crate::disk::LocalPublishedDeleteState>>,
+                        ),
+                    )| {
+                        let disk = &disks[drive_idx];
+                        let batch_owner = batch_owner.clone();
+                        let work_budget = work_budget.clone();
+                        async move {
+                            if finish_items.len() != round2_len || !can_commit() {
+                                drop(states);
+                                return Ok(crate::disk::PreparedDeleteBatchFinalizeOutcome {
+                                    results: vec![false; round2_len],
+                                    work_limit_exceeded: false,
+                                });
+                            }
+                            let Some(disk) = disk.as_ref() else {
+                                drop(states);
+                                return Ok(crate::disk::PreparedDeleteBatchFinalizeOutcome {
+                                    results: vec![false; round2_len],
+                                    work_limit_exceeded: false,
+                                });
+                            };
+                            disk.try_finish_and_finalize_prepared_delete_batch(
+                                bucket,
+                                &finish_items,
+                                batch_owner,
+                                work_budget,
+                                states,
+                            )
+                            .await
+                        }
+                    },
+                ))
+                .await;
+
+                for (r2_pos, &(_, idx)) in round2_candidates.iter().enumerate() {
+                    let all_finalized = finalized.len() == self.set_drive_count
+                        && finalized
+                            .iter()
+                            .all(|drive_res| matches!(drive_res, Ok(outcome) if outcome.results.get(r2_pos) == Some(&true)));
+                    if all_finalized {
+                        if let Some(ticket) = groups[idx].recovery_ticket.as_ref() {
+                            self.ctx.delete_recovery_hints().ack(ticket);
+                        }
+                        outcomes[idx] = BatchDeleteFastCommitState::Done;
+                        continue;
+                    }
+                    let drive_hit_work_limit = finalized.iter().any(|drive_res| match drive_res {
+                        Err(DiskError::DeleteRecoveryWorkLimit) => true,
+                        Ok(outcome) => outcome.work_limit_exceeded && !outcome.results.get(r2_pos).copied().unwrap_or(false),
+                        Err(_) => false,
+                    });
+                    if drive_hit_work_limit {
+                        // Receipt is already published on every drive; defer cleanup to background recovery.
+                        outcomes[idx] = BatchDeleteFastCommitState::Done;
+                    }
+                }
+            }
+            // Flush any unconsumed Stage 2 receipt entries into `PUBLISHED_DELETE_RECEIPTS`
+            // before returning so per-key fallback can observe them immediately.
+            drop(fast_published);
+            outcomes
+        })
     }
 
     pub(crate) async fn recover_delete_bucket(
@@ -1185,6 +1436,8 @@ impl SetDisks {
             can_commit,
             recovery_ticket: _,
             transaction_guard: _,
+            skip_fast_path: _,
+            initial_fast_receipt_quorum: _,
         } = context;
         let disks = self.disk_inventory().await;
         let complete_inventory = disks.len() == self.set_drive_count && disks.iter().all(Option::is_some);
@@ -5789,5 +6042,245 @@ mod tests {
             "the stale snapshot, not a retry under a lost fence, is reported: {}",
             outcome.logs
         );
+    }
+    #[tokio::test]
+    async fn publish_delete_commits_batch_completes_healthy_and_falls_back_on_non_sole_and_partial_drive() {
+        let bucket = "batch-commit-fallback";
+        let (dirs, store, disks) = fixture(bucket).await;
+        let set = &store.pools[0].disk_set[0];
+        let keys = ["k0", "k1", "k2-non-sole", "k3-partial"];
+        for key in keys {
+            store
+                .put_object(bucket, key, &mut PutObjReader::from_vec(b"payload".to_vec()), &ObjectOptions::default())
+                .await
+                .expect("seed object");
+        }
+        let incarnation = store
+            .bucket_incarnation_id_from_disk(bucket)
+            .await
+            .expect("source bucket identity");
+        let tx = Uuid::new_v4();
+        let delete_opts = DeleteOptions {
+            old_data_dir: Some(tx),
+            recoverable_delete: true,
+            delete_recovery_bucket_incarnation: Some(incarnation),
+            ..Default::default()
+        };
+        for key in keys {
+            for (disk_idx, disk) in disks.iter().enumerate() {
+                if key == "k3-partial" && disk_idx == 0 {
+                    // Leave drive 0 unprepared so Round 1 only reaches write quorum (3/4),
+                    // triggering per-key fallback for k3 while k0/k1 finish on the fast path.
+                    continue;
+                }
+                disk.delete_version(bucket, key, FileInfo::default(), false, delete_opts.clone())
+                    .await
+                    .expect("prepare delete");
+            }
+        }
+        // Inject an unrelated UUID sibling directory on drive 0 for k2-non-sole so sole=false
+        // after clearing the cached prepared receipt on drive 0.
+        let sibling_dir = dirs[0]
+            .path()
+            .join(bucket)
+            .join("k2-non-sole")
+            .join(Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&sibling_dir).expect("create sibling uuid dir");
+        std::fs::write(sibling_dir.join("delete-prepared"), b"corrupt-or-other").expect("seed sibling");
+
+        let disk_options: Vec<Option<DiskStore>> = disks.iter().cloned().map(Some).collect();
+        let mut commit_groups = Vec::new();
+        let mut hint_keys = Vec::new();
+        for key in keys {
+            let hint_key = crate::store::delete_recovery_runtime::DeleteRecoveryKey {
+                pool: 0,
+                set: 0,
+                bucket: bucket.to_owned(),
+                object: key.to_owned(),
+                incarnation: None,
+            };
+            let ticket = set.ctx.delete_recovery_hints().register(hint_key.clone());
+            let guard = set
+                .acquire_delete_transaction_lock(bucket, key)
+                .await
+                .expect("transaction lock");
+            hint_keys.push(hint_key);
+            commit_groups.push(BatchDeleteCommitGroup {
+                object: key.to_owned(),
+                recovery_ticket: ticket,
+                transaction_guard: Some(guard),
+            });
+        }
+        let budget = Arc::new(crate::object_api::DeleteRecoveryWorkBudget::for_disks(disks.len()));
+        let fast_states = set
+            .try_publish_delete_commits_batch_fast_path(
+                bucket,
+                tx,
+                &disk_options,
+                disks.len() / 2 + 1,
+                &commit_groups,
+                Some(Arc::clone(&budget)),
+                None,
+                &|| true,
+            )
+            .await;
+
+        assert_eq!(fast_states.len(), keys.len());
+        assert_eq!(fast_states[0], BatchDeleteFastCommitState::Done, "k0 uses batch fast path");
+        assert_eq!(fast_states[1], BatchDeleteFastCommitState::Done, "k1 uses batch fast path");
+        assert!(
+            matches!(
+                fast_states[3],
+                BatchDeleteFastCommitState::Fallback {
+                    fast_receipt_quorum: true,
+                    tried_fast_path: true
+                }
+            ),
+            "k3-partial must fall back with fast_receipt_quorum=true, got {:?}",
+            fast_states[3]
+        );
+        for (idx, (state, group)) in fast_states.into_iter().zip(commit_groups).enumerate() {
+            if let BatchDeleteFastCommitState::Fallback {
+                fast_receipt_quorum,
+                tried_fast_path,
+            } = state
+            {
+                let ctx = DeleteRecoveryContext {
+                    work_budget: Some(Arc::clone(&budget)),
+                    recovery_ticket: group.recovery_ticket,
+                    transaction_guard: group.transaction_guard,
+                    skip_fast_path: tried_fast_path,
+                    initial_fast_receipt_quorum: fast_receipt_quorum,
+                    ..DeleteRecoveryContext::new(None, &|| true)
+                };
+                let result = set
+                    .publish_delete_commit(bucket, &group.object, tx, &disk_options, disks.len() / 2 + 1, ctx)
+                    .await;
+                assert!(result.is_ok(), "fallback group {idx} ({}) failed: {result:?}", keys[idx]);
+            }
+        }
+        // Fast-path groups (k0, k1) ack their hints directly without entering recover_delete_key.
+        for idx in [0usize, 1] {
+            assert!(
+                !set.ctx.delete_recovery_hints().is_pending(&hint_keys[idx]),
+                "hint for {} must be acked",
+                keys[idx]
+            );
+        }
+        // k0, k1, and k3-partial must all converge cleanly with zero remaining proofs on every drive.
+        for idx in [0usize, 1, 3] {
+            for disk in &disks {
+                assert!(
+                    disk.discover_delete_transactions(bucket, Some(keys[idx]), None, 128)
+                        .await
+                        .expect("discover after commit")
+                        .transactions
+                        .is_empty(),
+                    "proof for {} must be finalized",
+                    keys[idx]
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn publish_delete_commits_batch_defers_cleanup_when_budget_is_exhausted_without_failing() {
+        let bucket = "batch-commit-budget-zero";
+        let (_dirs, store, disks) = fixture(bucket).await;
+        let set = &store.pools[0].disk_set[0];
+        let payload = vec![0x6a; 1024 * 1024];
+        let keys = ["phys-0", "phys-1"];
+        for key in keys {
+            store
+                .put_object(bucket, key, &mut PutObjReader::from_vec(payload.clone()), &ObjectOptions::default())
+                .await
+                .expect("seed non-inline object");
+        }
+        let incarnation = store
+            .bucket_incarnation_id_from_disk(bucket)
+            .await
+            .expect("source bucket identity");
+        let tx = Uuid::new_v4();
+        let delete_opts = DeleteOptions {
+            old_data_dir: Some(tx),
+            recoverable_delete: true,
+            delete_recovery_bucket_incarnation: Some(incarnation),
+            ..Default::default()
+        };
+        for key in keys {
+            for disk in &disks {
+                disk.delete_version(bucket, key, FileInfo::default(), false, delete_opts.clone())
+                    .await
+                    .expect("prepare non-inline delete");
+            }
+        }
+        let disk_options: Vec<Option<DiskStore>> = disks.iter().cloned().map(Some).collect();
+        let mut commit_groups = Vec::new();
+        let mut hint_keys = Vec::new();
+        for key in keys {
+            let hint_key = crate::store::delete_recovery_runtime::DeleteRecoveryKey {
+                pool: 0,
+                set: 0,
+                bucket: bucket.to_owned(),
+                object: key.to_owned(),
+                incarnation: None,
+            };
+            let ticket = set.ctx.delete_recovery_hints().register(hint_key.clone());
+            let guard = set
+                .acquire_delete_transaction_lock(bucket, key)
+                .await
+                .expect("transaction lock");
+            hint_keys.push(hint_key);
+            commit_groups.push(BatchDeleteCommitGroup {
+                object: key.to_owned(),
+                recovery_ticket: ticket,
+                transaction_guard: Some(guard),
+            });
+        }
+        let fast_states = set
+            .try_publish_delete_commits_batch_fast_path(
+                bucket,
+                tx,
+                &disk_options,
+                disks.len() / 2 + 1,
+                &commit_groups,
+                Some(Arc::new(crate::object_api::DeleteRecoveryWorkBudget::new(0))),
+                None,
+                &|| true,
+            )
+            .await;
+
+        assert_eq!(fast_states, vec![BatchDeleteFastCommitState::Done; keys.len()]);
+        for (idx, key) in keys.iter().enumerate() {
+            assert!(
+                set.ctx.delete_recovery_hints().is_pending(&hint_keys[idx]),
+                "deferred cleanup for {key} must retain recovery hint"
+            );
+            assert!(
+                !disks[0]
+                    .discover_delete_transactions(bucket, Some(key), None, 128)
+                    .await
+                    .expect("discover retained proof")
+                    .transactions
+                    .is_empty(),
+                "retained proof for {key} must stay on disk for background recovery"
+            );
+        }
+        drop(commit_groups);
+        for key in keys {
+            store
+                .recover_delete_transactions_at_incarnation(bucket, Some(key), None, &HealOpts::default())
+                .await
+                .expect("background recovery finishes deferred batch cleanup");
+            assert!(
+                disks[0]
+                    .discover_delete_transactions(bucket, Some(key), None, 128)
+                    .await
+                    .expect("discover after background recovery")
+                    .transactions
+                    .is_empty(),
+                "background recovery must finalize deferred proof for {key}"
+            );
+        }
     }
 }
