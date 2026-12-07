@@ -2532,13 +2532,14 @@ impl ObjectInfo {
             tier: fi.transition_tier.clone(),
         };
 
-        clean_metadata(&mut metadata);
-        // Keep persisted layout markers out of the metadata returned to callers.
-        metadata.retain(|key, _| {
-            rustfs_utils::http::metadata_compat::strip_internal_prefix_preserving_case(key).is_none_or(|suffix| {
+        // ETag, expiration, and tags have already been taken from the map.
+        metadata.retain(|key, value| match key.as_str() {
+            "md5Sum" | "last-modified" => false,
+            metadata_keys::STORAGE_CLASS => value != storageclass::STANDARD,
+            _ => rustfs_utils::http::metadata_compat::strip_internal_prefix_preserving_case(key).is_none_or(|suffix| {
                 !suffix.eq_ignore_ascii_case(crate::object_api::EC_READ_QUANTUM_INFO_INTERNAL_SUFFIX)
                     && !suffix.eq_ignore_ascii_case(crate::object_api::EC_BLOCK_SIZE_INFO_INTERNAL_SUFFIX)
-            })
+            }),
         });
         let ec_block_size = (!fi.deleted && !is_remote && fi.erasure.block_size > 0).then_some(fi.erasure.block_size);
 
@@ -3708,6 +3709,10 @@ mod tests {
                 Some(storageclass::STANDARD),
                 "{legacy_label} was only a label and must report the effective STANDARD layout"
             );
+            assert_eq!(
+                info.user_defined.get(metadata_keys::STORAGE_CLASS).map(String::as_str),
+                Some(legacy_label)
+            );
         }
     }
 
@@ -4552,6 +4557,9 @@ mod tests {
             .expect("decode fileinfo");
         fi.metadata.insert("etag".to_string(), "etag-123".to_string());
         fi.metadata.insert("md5Sum".to_string(), "md5-123".to_string());
+        fi.metadata.insert("last-modified".to_string(), "ignored".to_string());
+        fi.metadata
+            .insert("x-amz-meta-last-modified".to_string(), "retained".to_string());
         fi.metadata.insert("expires".to_string(), "2024-01-16T10:30:00Z".to_string());
         fi.metadata
             .insert(AMZ_OBJECT_TAGGING.to_string(), "env=prod&team=storage".to_string());
@@ -4563,6 +4571,20 @@ mod tests {
         let owned = ObjectInfo::from_owned_file_info(fi, "bucket", "photos/a.jpg", true);
         assert!(owned.inlined);
         assert!(owned.transitioned_object.free_version);
+        assert_eq!(owned.etag.as_deref(), Some("etag-123"));
+        assert_eq!(owned.expires, Some(time::macros::datetime!(2024-01-16 10:30 UTC)));
+        assert_eq!(owned.user_tags.as_str(), "env=prod&team=storage");
+        for key in [
+            "etag",
+            "expires",
+            AMZ_OBJECT_TAGGING,
+            "md5Sum",
+            "last-modified",
+            metadata_keys::STORAGE_CLASS,
+        ] {
+            assert!(!owned.user_defined.contains_key(key), "projected metadata must omit {key}");
+        }
+        assert_eq!(owned.user_defined.get("x-amz-meta-last-modified").map(String::as_str), Some("retained"));
         assert_eq!(
             (
                 &owned.bucket,
