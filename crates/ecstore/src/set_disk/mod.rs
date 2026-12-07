@@ -7063,11 +7063,11 @@ async fn build_inline_bitrot_readers_from_refs_with_frame_size(
 /// Resolve the bitrot checksum algorithm for one part, honoring the legacy
 /// HighwayHash flag.
 fn part_checksum_algorithm(fi: &FileInfo, part_number: usize) -> HashAlgorithm {
-    let checksum_info = fi.erasure.get_checksum_info(part_number);
-    if fi.uses_legacy_checksum && checksum_info.algorithm == HashAlgorithm::HighwayHash256S {
+    let algorithm = fi.erasure.get_checksum_algorithm(part_number);
+    if fi.uses_legacy_checksum && algorithm == HashAlgorithm::HighwayHash256S {
         HashAlgorithm::HighwayHash256SLegacy
     } else {
-        checksum_info.algorithm
+        algorithm
     }
 }
 

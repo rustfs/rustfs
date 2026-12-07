@@ -2533,12 +2533,13 @@ impl ObjectInfo {
         };
 
         clean_metadata(&mut metadata);
-        // The frame quantum is a storage-layout detail. Keep it in
-        // FileInfo for the reader, but never expose the internal marker as
-        // ordinary S3 metadata.
-        rustfs_utils::http::metadata_compat::remove_str(&mut metadata, crate::object_api::EC_READ_QUANTUM_INFO_INTERNAL_SUFFIX);
-        // Earlier metadata-only writes could persist the response projection.
-        rustfs_utils::http::metadata_compat::remove_str(&mut metadata, crate::object_api::EC_BLOCK_SIZE_INFO_INTERNAL_SUFFIX);
+        // Keep persisted layout markers out of the metadata returned to callers.
+        metadata.retain(|key, _| {
+            rustfs_utils::http::metadata_compat::strip_internal_prefix_preserving_case(key).is_none_or(|suffix| {
+                !suffix.eq_ignore_ascii_case(crate::object_api::EC_READ_QUANTUM_INFO_INTERNAL_SUFFIX)
+                    && !suffix.eq_ignore_ascii_case(crate::object_api::EC_BLOCK_SIZE_INFO_INTERNAL_SUFFIX)
+            })
+        });
         let ec_block_size = (!fi.deleted && !is_remote && fi.erasure.block_size > 0).then_some(fi.erasure.block_size);
 
         let storage_class = Some(
@@ -3602,15 +3603,26 @@ mod tests {
             "1".into(),
         );
 
+        let quantum_keys = ["X-RustFS-Internal-EC-Read-Quantum", "x-minio-INTERNAL-ec-read-quantum"];
+        for key in quantum_keys {
+            fi.metadata.insert(key.to_owned(), "4096".into());
+        }
+        fi.metadata.insert("x-amz-meta-ec-read-quantum".into(), "public".into());
+
         let info = ObjectInfo::from_file_info(&fi, "bucket", "object", false);
 
         assert_eq!(info.effective_ec_block_size(), Some(64 * 1024));
-        for key in ["x-rustfs-internal-ec-block-size", "x-minio-internal-ec-block-size"] {
+        for key in ["x-rustfs-internal-ec-block-size", "x-minio-internal-ec-block-size"]
+            .into_iter()
+            .chain(quantum_keys)
+        {
             assert!(
                 !info.user_defined.contains_key(key),
                 "the projection must not enter metadata that writers persist: {key}"
             );
         }
+
+        assert_eq!(info.user_defined.get("x-amz-meta-ec-read-quantum").map(String::as_str), Some("public"));
 
         fi.erasure.block_size = 131_072;
         let info = ObjectInfo::from_file_info(&fi, "bucket", "object", false);

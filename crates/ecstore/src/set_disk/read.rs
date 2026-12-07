@@ -1774,6 +1774,8 @@ impl SetDisks {
 
         let checksum_algo = part_checksum_algorithm(fi, part.number);
         let read_length = erasure.shard_file_offset(0, object_size, object_size);
+        let collect_stage_timing =
+            rustfs_io_metrics::get_stage_metrics_enabled() || rustfs_io_metrics::get_stage_local_summary_enabled();
 
         if fi.data.is_some() {
             // Collect from the canonical disk-ordered inputs: the helper indexes
@@ -1786,7 +1788,7 @@ impl SetDisks {
                 return Ok(None);
             };
 
-            let reader_setup_stage_start = Instant::now();
+            let reader_setup_stage_start = get_stage_timer_if_enabled(collect_stage_timing);
             let mut readers = build_inline_bitrot_readers_from_refs_with_frame_size(
                 &data_files,
                 bucket,
@@ -1807,29 +1809,33 @@ impl SetDisks {
                     }
                 }
             }
-            let reader_setup_elapsed = reader_setup_stage_start.elapsed();
-            rustfs_io_metrics::record_get_object_shard_reader_setup_duration(reader_setup_elapsed.as_secs_f64());
-            rustfs_io_metrics::record_get_object_stage_duration_by_size(
-                GET_OBJECT_PATH_DIRECT_MEMORY,
-                GET_STAGE_READER_SETUP,
-                metrics_object_class,
-                metrics_size_bucket,
-                reader_setup_elapsed.as_secs_f64(),
-            );
+            if let Some(start) = reader_setup_stage_start {
+                let elapsed = start.elapsed().as_secs_f64();
+                rustfs_io_metrics::record_get_object_shard_reader_setup_duration(elapsed);
+                rustfs_io_metrics::record_get_object_stage_duration_by_size(
+                    GET_OBJECT_PATH_DIRECT_MEMORY,
+                    GET_STAGE_READER_SETUP,
+                    metrics_object_class,
+                    metrics_size_bucket,
+                    elapsed,
+                );
+            }
 
-            let decode_stage_start = Instant::now();
+            let decode_stage_start = get_stage_timer_if_enabled(collect_stage_timing);
             #[cfg(test)]
             crate::set_disk::disk_call_counters::record(object, crate::set_disk::disk_call_counters::KIND_BODY_DECODE, 0);
             let body = try_read_inline_data_shards_direct(&mut readers, erasure.data_shards, read_length, object_size).await;
-            let decode_elapsed = decode_stage_start.elapsed();
-            rustfs_io_metrics::record_get_object_decode_duration(decode_elapsed.as_secs_f64());
-            rustfs_io_metrics::record_get_object_stage_duration_by_size(
-                GET_OBJECT_PATH_DIRECT_MEMORY,
-                GET_STAGE_DECODE,
-                metrics_object_class,
-                metrics_size_bucket,
-                decode_elapsed.as_secs_f64(),
-            );
+            if let Some(start) = decode_stage_start {
+                let elapsed = start.elapsed().as_secs_f64();
+                rustfs_io_metrics::record_get_object_decode_duration(elapsed);
+                rustfs_io_metrics::record_get_object_stage_duration_by_size(
+                    GET_OBJECT_PATH_DIRECT_MEMORY,
+                    GET_STAGE_DECODE,
+                    metrics_object_class,
+                    metrics_size_bucket,
+                    elapsed,
+                );
+            }
 
             if body.is_some() {
                 rustfs_io_metrics::record_get_object_direct_memory_subpath(
@@ -1851,7 +1857,7 @@ impl SetDisks {
         };
         let use_mmap_read = object_mmap_read_enabled();
 
-        let reader_setup_stage_start = Instant::now();
+        let reader_setup_stage_start = get_stage_timer_if_enabled(collect_stage_timing);
         let mut reader_setup = create_data_block_bitrot_readers_with_frame_size(
             files_ref,
             disks_ref,
@@ -1869,34 +1875,38 @@ impl SetDisks {
         )
         .await;
         reader_setup.bind_integrity(part.integrity.as_ref(), files_ref, disks_ref, bucket, object, 0..1)?;
-        let reader_setup_elapsed = reader_setup_stage_start.elapsed();
-        rustfs_io_metrics::record_get_object_shard_reader_setup_duration(reader_setup_elapsed.as_secs_f64());
-        rustfs_io_metrics::record_get_object_stage_duration_by_size(
-            GET_OBJECT_PATH_DIRECT_MEMORY,
-            GET_STAGE_READER_SETUP,
-            metrics_object_class,
-            metrics_size_bucket,
-            reader_setup_elapsed.as_secs_f64(),
-        );
+        if let Some(start) = reader_setup_stage_start {
+            let elapsed = start.elapsed().as_secs_f64();
+            rustfs_io_metrics::record_get_object_shard_reader_setup_duration(elapsed);
+            rustfs_io_metrics::record_get_object_stage_duration_by_size(
+                GET_OBJECT_PATH_DIRECT_MEMORY,
+                GET_STAGE_READER_SETUP,
+                metrics_object_class,
+                metrics_size_bucket,
+                elapsed,
+            );
+        }
 
         if reader_setup.available_data_shards(erasure.data_shards) < erasure.data_shards {
             return Ok(None);
         }
 
-        let decode_stage_start = Instant::now();
+        let decode_stage_start = get_stage_timer_if_enabled(collect_stage_timing);
         #[cfg(test)]
         crate::set_disk::disk_call_counters::record(object, crate::set_disk::disk_call_counters::KIND_BODY_DECODE, 0);
         let body =
             try_read_inline_data_shards_direct(&mut reader_setup.readers, erasure.data_shards, read_length, object_size).await;
-        let decode_elapsed = decode_stage_start.elapsed();
-        rustfs_io_metrics::record_get_object_decode_duration(decode_elapsed.as_secs_f64());
-        rustfs_io_metrics::record_get_object_stage_duration_by_size(
-            GET_OBJECT_PATH_DIRECT_MEMORY,
-            GET_STAGE_DECODE,
-            metrics_object_class,
-            metrics_size_bucket,
-            decode_elapsed.as_secs_f64(),
-        );
+        if let Some(start) = decode_stage_start {
+            let elapsed = start.elapsed().as_secs_f64();
+            rustfs_io_metrics::record_get_object_decode_duration(elapsed);
+            rustfs_io_metrics::record_get_object_stage_duration_by_size(
+                GET_OBJECT_PATH_DIRECT_MEMORY,
+                GET_STAGE_DECODE,
+                metrics_object_class,
+                metrics_size_bucket,
+                elapsed,
+            );
+        }
 
         if body.is_some() {
             rustfs_io_metrics::record_get_object_direct_memory_subpath(
