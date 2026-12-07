@@ -3946,17 +3946,29 @@ fn encode_msgpack<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     encode_msgpack_with_capacity(value, MSGPACK_ENCODE_CAPACITY_HINT)
 }
 
-fn encode_read_version_options(opts: &ReadOptions) -> Result<Bytes> {
-    // ReadOptions has exactly three wire booleans. Keep the serialization
-    // derived by serde and reserve one reusable encoding for each combination.
+struct ReadVersionOptionEncoding {
+    msgpack: Bytes,
+    json: String,
+}
+
+fn encode_read_version_options(opts: &ReadOptions) -> Result<&'static ReadVersionOptionEncoding> {
+    // Keep the serde encodings for each combination of the three wire booleans.
     let ReadOptions {
         incl_free_versions,
         read_data,
         healing,
     } = *opts;
     let index = usize::from(incl_free_versions) | (usize::from(read_data) << 1) | (usize::from(healing) << 2);
-    static ENCODINGS: [OnceLock<Result<Bytes>>; 8] = [const { OnceLock::new() }; 8];
-    ENCODINGS[index].get_or_init(|| encode_msgpack(opts).map(Bytes::from)).clone()
+    static ENCODINGS: [OnceLock<Result<ReadVersionOptionEncoding>>; 8] = [const { OnceLock::new() }; 8];
+    ENCODINGS[index]
+        .get_or_init(|| {
+            Ok(ReadVersionOptionEncoding {
+                msgpack: Bytes::from(encode_msgpack(opts)?),
+                json: serde_json::to_string(opts)?,
+            })
+        })
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 // Optional fields are omitted by serde; named maps keep rollback flags and
@@ -5763,7 +5775,7 @@ impl DiskAPI for RemoteDisk {
         );
         let read_version_attribution_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
         let encode_started = read_version_stage_timer(read_version_attribution_enabled);
-        let opts_bin = encode_read_version_options(opts)?;
+        let encoding = encode_read_version_options(opts)?;
         record_read_version_stage(INTERNODE_STAGE_READ_VERSION_REQUEST_ENCODE, encode_started);
 
         // Idempotent version read: eligible for the bounded transient-network retry so a single
@@ -5777,14 +5789,18 @@ impl DiskAPI for RemoteDisk {
                 let (mut client, mut policy) = self.get_client_with_msgpack_policy().await?;
                 let mut retried_dual_write = false;
                 let response = loop {
-                    let opts_str = compat_json(opts, &policy)?;
+                    let opts_str = if policy.omit_eligible_json() {
+                        String::new()
+                    } else {
+                        encoding.json.clone()
+                    };
                     let request_payload_bytes = read_version_attribution_enabled.then(|| {
                         disk.len()
                             .saturating_add(volume.len())
                             .saturating_add(path.len())
                             .saturating_add(version_id.len())
                             .saturating_add(opts_str.len())
-                            .saturating_add(opts_bin.len())
+                            .saturating_add(encoding.msgpack.len())
                     });
                     let mut request = Request::new(ReadVersionRequest {
                         disk: disk.clone(),
@@ -5792,7 +5808,7 @@ impl DiskAPI for RemoteDisk {
                         path: path.to_string(),
                         version_id: version_id.to_string(),
                         opts: opts_str,
-                        opts_bin: opts_bin.clone(),
+                        opts_bin: encoding.msgpack.clone(),
                     });
                     policy.guard_request(&mut request);
                     crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_version_request(opts);
@@ -9786,10 +9802,12 @@ mod tests {
                 healing: index & 4 != 0,
             };
             let encoded = encode_read_version_options(&options).expect("encode ReadVersion options");
-            let expected = encode_msgpack(&options).expect("encode uncached ReadVersion options");
-            assert_eq!(&encoded[..], expected);
+            let expected_msgpack = encode_msgpack(&options).expect("encode uncached MessagePack options");
+            let expected_json = serde_json::to_string(&options).expect("encode uncached JSON options");
+            assert_eq!(&encoded.msgpack[..], expected_msgpack);
+            assert_eq!(encoded.json, expected_json);
             let repeated = encode_read_version_options(&options).expect("reuse ReadVersion encoding");
-            assert_eq!(encoded.as_ptr(), repeated.as_ptr());
+            assert!(std::ptr::eq(encoded, repeated));
         }
     }
 
