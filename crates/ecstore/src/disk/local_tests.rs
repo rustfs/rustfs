@@ -12582,6 +12582,63 @@ async fn cleanup_stale_tmp_objects_keeps_fresh_dirs_and_regular_files() {
     assert!(entries.next_entry().await.expect("operation should succeed").is_none());
 }
 
+#[tokio::test]
+async fn cleanup_stale_tmp_objects_skips_an_entry_that_disappears_after_enumeration() {
+    use tempfile::tempdir;
+
+    let dir = tempdir().expect("operation should succeed");
+    let publication_root = os::PublicationRoot::new(dir.path()).expect("publication root should open");
+    let tmp = LocalDisk::meta_path(dir.path(), RUSTFS_META_TMP_BUCKET);
+    let vanished = tmp.join("vanished").join("data");
+    let survivor = tmp.join("survivor").join("data");
+    let trash = LocalDisk::meta_path(dir.path(), RUSTFS_META_TMP_DELETED_BUCKET);
+    fs::create_dir_all(vanished.parent().expect("operation should succeed"))
+        .await
+        .expect("operation should succeed");
+    fs::create_dir_all(survivor.parent().expect("operation should succeed"))
+        .await
+        .expect("operation should succeed");
+    fs::create_dir_all(&trash).await.expect("operation should succeed");
+    fs::write(&vanished, b"temporary").await.expect("operation should succeed");
+    fs::write(&survivor, b"temporary").await.expect("operation should succeed");
+    backdate_mtime(&tmp.join("vanished"), Duration::from_secs(10));
+    backdate_mtime(&tmp.join("survivor"), Duration::from_secs(10));
+
+    // Enumerate first, then remove the first entry: its DirEntry now points at
+    // a path whose metadata lookup fails with ENOENT.
+    let mut entries = fs::read_dir(&tmp).await.expect("operation should succeed");
+    let mut listed = Vec::new();
+    while let Some(entry) = entries.next_entry().await.expect("operation should succeed") {
+        listed.push(entry);
+    }
+    let vanished_entry = listed
+        .into_iter()
+        .find(|entry| entry.file_name().to_string_lossy() == "vanished")
+        .expect("vanished entry should be enumerated");
+    fs::remove_dir_all(tmp.join("vanished"))
+        .await
+        .expect("operation should succeed");
+
+    LocalDisk::cleanup_stale_tmp_entry(vanished_entry, dir.path(), &publication_root, Duration::ZERO)
+        .await
+        .expect("a disappeared entry must not abort the cleanup");
+
+    // The sweep must continue with the remaining entry.
+    LocalDisk::cleanup_stale_tmp_objects_with_expiry(
+        dir.path().to_path_buf(),
+        &publication_root,
+        Duration::ZERO,
+        &crate::disk::cleanup_runtime::GcBudget::default(),
+    )
+    .await
+    .expect("the sweep must continue past the disappeared entry");
+
+    assert!(!tmp.join("survivor").exists());
+    assert!(trash.exists());
+    let mut trash_entries = fs::read_dir(&trash).await.expect("operation should succeed");
+    assert!(trash_entries.next_entry().await.expect("operation should succeed").is_some());
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn background_cleanup_keeps_mount_lease_after_disk_drop() {
