@@ -1558,6 +1558,13 @@ fn orphan_multipart_upload_id_is_canonical(upload_id: &str) -> bool {
     OffsetDateTime::from_unix_timestamp_nanos(timestamp_ns).is_ok()
 }
 
+fn legacy_multipart_upload_is_current(upload_initiated: Option<OffsetDateTime>, bucket_created: Option<OffsetDateTime>) -> bool {
+    matches!(
+        (upload_initiated, bucket_created),
+        (Some(upload_initiated), Some(bucket_created)) if upload_initiated >= bucket_created
+    )
+}
+
 fn validate_multipart_bucket_incarnation(
     metadata: &HashMap<String, String>,
     bucket: &str,
@@ -1572,14 +1579,7 @@ fn validate_multipart_bucket_incarnation(
     };
     match multipart_bucket_incarnation_id(metadata) {
         Ok(Some(actual)) if actual == expected => return Ok(()),
-        Ok(None)
-            if matches!(
-                (upload_initiated, bucket_created),
-                (Some(upload_initiated), Some(bucket_created)) if upload_initiated >= bucket_created
-            ) =>
-        {
-            return Ok(());
-        }
+        Ok(None) if legacy_multipart_upload_is_current(upload_initiated, bucket_created) => return Ok(()),
         _ => {}
     }
     Err(StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), upload_id.to_owned()))
@@ -4002,9 +4002,11 @@ impl SetDisks {
             self.discover_multipart_upload_paths(bucket, prefix, &root, false).await?
         };
         let default_write_quorum = self.default_write_quorum();
+        let bucket_created = tokio::sync::OnceCell::new();
         let listed_uploads = stream::iter(candidate_paths)
             .map(|upload_path| {
                 let disks = &disks;
+                let bucket_created = &bucket_created;
                 async move {
                     let (sha_dir, raw_upload_id) = upload_path
                         .rsplit_once('/')
@@ -4066,7 +4068,7 @@ impl SetDisks {
                             return Ok(None);
                         }
                         MultipartListingCandidateDisposition::InsufficientReadQuorum => {
-                            return Err(DiskError::ErasureReadQuorum);
+                            return Err(Error::ErasureReadQuorum);
                         }
                         MultipartListingCandidateDisposition::ReadQuorumCandidate => {}
                     }
@@ -4088,11 +4090,6 @@ impl SetDisks {
                         }
                         let (_, mod_time, etag) = Self::list_online_disks(disks, &parts_metadata, &errs, read_quorum);
                         let file_info = Self::pick_valid_fileinfo(&parts_metadata, mod_time, etag, read_quorum)?;
-                        if expected_incarnation_id
-                            .is_some_and(|expected| !multipart_bucket_incarnation_matches(&file_info.metadata, expected))
-                        {
-                            return Ok(None);
-                        }
                         if rustfs_utils::http::contains_key_str(
                             &file_info.metadata,
                             rustfs_utils::http::SUFFIX_DATA_MOVEMENT_UPLOAD,
@@ -4133,10 +4130,26 @@ impl SetDisks {
                         // timeouts, transport errors — can hide uploads that are
                         // actually fine; keep failing the listing so clients
                         // retry instead of silently losing entries.
-                        Err(err) => return Err(err),
+                        Err(err) => return Err(err.into()),
                     };
                     if (exact_key && object != prefix) || !object.starts_with(prefix) {
                         return Ok(None);
+                    }
+                    if let Some(expected) = expected_incarnation_id {
+                        let current = match multipart_bucket_incarnation_id(&file_info.metadata) {
+                            Ok(Some(stored)) => stored == expected,
+                            Ok(None) if file_info.mod_time.is_some() => {
+                                // Use the same bucket-lifetime proof as an exact UploadID lookup.
+                                let created = bucket_created
+                                    .get_or_try_init(|| metadata_sys::created_at_in(&self.ctx, bucket))
+                                    .await?;
+                                legacy_multipart_upload_is_current(file_info.mod_time, Some(*created))
+                            }
+                            _ => false,
+                        };
+                        if !current {
+                            return Ok(None);
+                        }
                     }
                     let fi_write_quorum = file_info.write_quorum(default_write_quorum);
                     if fi_write_quorum < default_write_quorum
@@ -4172,7 +4185,7 @@ impl SetDisks {
         {
             tokio::pin!(listed_uploads);
             while let Some(result) = listed_uploads.next().await {
-                let Some(upload) = result.map_err(Error::from)? else {
+                let Some(upload) = result? else {
                     continue;
                 };
                 let Some(delimiter) = delimiter_value else {
@@ -5240,6 +5253,11 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                             achieved: 0,
                         });
                     }
+                    if let Some(store) = opts.decommission_capacity_admission.as_ref()
+                        && store.is_pool_rebalancing(commit_set.pool_index).await
+                    {
+                        return Err(Error::SlowDown);
+                    }
                     // Disarm before rename_part so a Drop guard can never race
                     // with rename or touch committed multipart staging.
                     commit_staging_cleanup.disarm();
@@ -5643,6 +5661,33 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
 
     #[tracing::instrument(level = "trace", skip(self))]
     async fn abort_multipart_upload(&self, bucket: &str, object: &str, upload_id: &str, opts: &ObjectOptions) -> Result<()> {
+        self.abort_multipart_upload_with_store(bucket, object, upload_id, opts, None)
+            .await
+    }
+
+    #[tracing::instrument(level = "trace", skip(self))]
+    async fn complete_multipart_upload(
+        self: Arc<Self>,
+        bucket: &str,
+        object: &str,
+        upload_id: &str,
+        uploaded_parts: Vec<CompletePart>,
+        opts: &ObjectOptions,
+    ) -> Result<ObjectInfo> {
+        self.complete_multipart_upload_with_store(bucket, object, upload_id, uploaded_parts, opts, None)
+            .await
+    }
+}
+
+impl SetDisks {
+    pub(crate) async fn abort_multipart_upload_with_store(
+        &self,
+        bucket: &str,
+        object: &str,
+        upload_id: &str,
+        opts: &ObjectOptions,
+        routing_store: Option<&crate::store::ECStore>,
+    ) -> Result<()> {
         let _upload_guard = self
             .acquire_multipart_upload_write_lock("abort_multipart_upload", bucket, object, upload_id, opts)
             .await?;
@@ -5678,6 +5723,11 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         if let Some(authorization) = &opts.multipart_abort_authorization {
             let owner = recorded_multipart_owner(&fi.metadata, bucket, object);
             authorization.authorize(owner.as_ref())?;
+        }
+        if let Some(store) = routing_store
+            && store.is_pool_rebalancing(self.pool_index).await
+        {
+            return Err(Error::SlowDown);
         }
         let disks = self.get_disks_internal().await;
         let write_quorum = fi.write_quorum(self.default_write_quorum());
@@ -5734,21 +5784,6 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
         result
     }
 
-    #[tracing::instrument(level = "trace", skip(self))]
-    async fn complete_multipart_upload(
-        self: Arc<Self>,
-        bucket: &str,
-        object: &str,
-        upload_id: &str,
-        uploaded_parts: Vec<CompletePart>,
-        opts: &ObjectOptions,
-    ) -> Result<ObjectInfo> {
-        self.complete_multipart_upload_with_store(bucket, object, upload_id, uploaded_parts, opts, None)
-            .await
-    }
-}
-
-impl SetDisks {
     pub(crate) async fn complete_multipart_upload_with_store(
         self: Arc<Self>,
         bucket: &str,
@@ -5756,9 +5791,10 @@ impl SetDisks {
         upload_id: &str,
         uploaded_parts: Vec<CompletePart>,
         opts: &ObjectOptions,
-        multipool_store: Option<&crate::store::ECStore>,
+        routing: Option<(&crate::store::ECStore, bool)>,
     ) -> Result<ObjectInfo> {
         crate::hp_guard!("SetDisks::complete_multipart_upload");
+        let multipool_store = routing.and_then(|(store, uses_multipool_commit)| uses_multipool_commit.then_some(store));
         let write_context = WriteCommitContext::from_options(opts, bucket, object, false)?;
         self.invalidate_get_object_metadata_cache(bucket, object).await;
 
@@ -5859,10 +5895,27 @@ impl SetDisks {
         {
             return Err(Error::other("multipart restore requires an authoritative Object Lock snapshot"));
         }
-        let (mut fi, mut files_metas) = match self
-            .check_upload_id_exists_with_opts(bucket, object, upload_id, true, opts)
+        let rebalancing = match routing {
+            Some((store, _)) => store.is_pool_rebalancing(self.pool_index).await,
+            None => false,
+        };
+        // A guarded source can establish ownership or an already-published replay,
+        // but must not recover staging or publish a new object.
+        let source = if rebalancing {
+            self.check_multipart_upload_path_exists(
+                bucket,
+                object,
+                upload_id,
+                &upload_id_path,
+                MultipartMetadataQuorum::BindingRead,
+                true,
+            )
             .await
-        {
+        } else {
+            self.check_upload_id_exists_with_opts(bucket, object, upload_id, true, opts)
+                .await
+        };
+        let (mut fi, mut files_metas) = match source {
             Ok(found) => found,
             Err(err)
                 if crate::error::is_err_invalid_upload_id(&err)
@@ -5874,14 +5927,16 @@ impl SetDisks {
                 .await
                 {
                     Ok(Some(existing)) => {
-                        self.reclaim_replayed_multipart_staging(bucket, object, upload_id, &upload_id_path)
-                            .await;
+                        if !rebalancing {
+                            self.reclaim_replayed_multipart_staging(bucket, object, upload_id, &upload_id_path)
+                                .await;
+                        }
                         return Ok(existing);
                     }
                     Ok(None) | Err(StorageError::InsufficientWriteQuorum(..)) => {}
                     Err(replay_error) => return Err(replay_error),
                 }
-                if !orphan_multipart_upload_id_is_canonical(upload_id) {
+                if rebalancing || !orphan_multipart_upload_id_is_canonical(upload_id) {
                     return Err(err);
                 }
                 let disks = self.get_disks_internal().await;
@@ -5989,9 +6044,14 @@ impl SetDisks {
             })
             .await?
         {
-            self.reclaim_replayed_multipart_staging(bucket, object, upload_id, &upload_id_path)
-                .await;
+            if !rebalancing {
+                self.reclaim_replayed_multipart_staging(bucket, object, upload_id, &upload_id_path)
+                    .await;
+            }
             return Ok(completed);
+        }
+        if rebalancing {
+            return Err(Error::SlowDown);
         }
         let mut needs_upgrade = !native_source_protocol(&fi)?;
         for source in &files_metas {
@@ -7030,6 +7090,11 @@ impl SetDisks {
         }
         ensure_multipart_bucket_lifecycle_lock_held(bucket, object, opts)?;
 
+        if let Some((store, _)) = routing
+            && store.is_pool_rebalancing(self.pool_index).await
+        {
+            return Err(Error::SlowDown);
+        }
         // Complete has already acquired the object and upload-id namespaces.
         // Recheck decommission capacity only after those locks, and retain the
         // guard through the durable rename below.

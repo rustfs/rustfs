@@ -445,21 +445,22 @@ impl ECStore {
     }
 
     async fn existing_multipart_pool_order(&self) -> Vec<usize> {
-        // A draining source must not hide a valid UploadID in an active target,
-        // while physical order within each phase preserves fail-closed errors.
+        // Prefer active targets over draining or rebalancing sources. User uploads
+        // on a rebalancing source still have their original owner there.
         let mut active = Vec::with_capacity(self.pools.len());
         let mut draining = Vec::new();
+        let mut rebalancing = Vec::new();
         for (idx, pool) in self.pools.iter().enumerate() {
             if self.is_pool_rebalancing(pool.pool_idx).await {
-                continue;
-            }
-            if self.is_suspended(pool.pool_idx).await {
+                rebalancing.push(idx);
+            } else if self.is_suspended(pool.pool_idx).await {
                 draining.push(idx);
             } else {
                 active.push(idx);
             }
         }
         active.extend(draining);
+        active.extend(rebalancing);
         active
     }
 
@@ -858,6 +859,9 @@ impl ECStore {
         }
 
         let pool_idx = self.multipart_upload_pool_idx(bucket, object, upload_id, opts).await?;
+        if self.is_pool_rebalancing(pool_idx).await {
+            return Err(StorageError::SlowDown);
+        }
         self.pools[pool_idx]
             .put_object_part(bucket, object, upload_id, part_id, data, opts)
             .await
@@ -1039,18 +1043,14 @@ impl ECStore {
         let (opts, bucket_lifecycle_guard) = self.guard_multipart_bucket_incarnation(bucket, opts).await?;
 
         for pool_idx in self.existing_multipart_pool_order().await {
-            let pool = &self.pools[pool_idx];
-
-            let err = match pool.abort_multipart_upload(bucket, object, upload_id, &opts).await {
-                Ok(_) => return Ok(()),
-                Err(err) => {
-                    //
-                    if is_err_invalid_upload_id(&err) { None } else { Some(err) }
-                }
-            };
-
-            if let Some(er) = err {
-                return Err(er);
+            let result = self.pools[pool_idx]
+                .get_disks_by_key(object)
+                .abort_multipart_upload_with_store(bucket, object, upload_id, &opts, Some(self))
+                .await;
+            match result {
+                Ok(()) => return Ok(()),
+                Err(err) if is_err_invalid_upload_id(&err) => {}
+                Err(err) => return Err(err),
             }
         }
 
@@ -1401,13 +1401,12 @@ impl ECStore {
                 .await;
             return enqueue_transition_after_write(self.as_ref(), result, LcEventSrc::S3CompleteMultipartUpload, opts).await;
         }
-        let multipool_store = (!opts.skip_decommissioned
+        let uses_multipool_commit = !opts.skip_decommissioned
             && !opts.skip_rebalancing
             && !opts.restore_copyback
             && !opts.is_inbound_multipart_replica()
-            && self.uses_multipool_put_commit(bucket, object, opts).await?)
-            .then_some(self.as_ref());
-        if multipool_store.is_none()
+            && self.uses_multipool_put_commit(bucket, object, opts).await?;
+        if !uses_multipool_commit
             && opts.http_preconditions.is_some()
             && !opts.data_movement
             && let Some(err) = self.check_write_precondition(bucket, object, opts).await
@@ -1419,7 +1418,14 @@ impl ECStore {
             Box::pin(
                 self.pools[pool_idx]
                     .get_disks_by_key(object)
-                    .complete_multipart_upload_with_store(bucket, object, upload_id, parts, opts, multipool_store),
+                    .complete_multipart_upload_with_store(
+                        bucket,
+                        object,
+                        upload_id,
+                        parts,
+                        opts,
+                        Some((self.as_ref(), uses_multipool_commit)),
+                    ),
             )
         };
         let result = match self.multipart_upload_pool_idx(bucket, object, upload_id, opts).await {
@@ -2227,11 +2233,11 @@ mod tests {
     }
 
     #[test]
-    fn merge_multipart_upload_pages_paginates_across_pools_without_loss() {
+    fn merge_multipart_upload_pages_paginates_unique_uploads_across_pools() {
         // Uploads for the same bucket spread across two pools, together exceeding
         // the cap, so pagination must span multiple pages.
         let pool0 = vec![mp("a", "u1"), mp("a", "u3"), mp("c", "u1"), mp("e", "u1")];
-        let pool1 = vec![mp("a", "u2"), mp("b", "u1"), mp("d", "u1"), mp("f", "u1")];
+        let pool1 = vec![mp("a", "u2"), mp("a", "u3"), mp("b", "u1"), mp("d", "u1"), mp("f", "u1")];
 
         let mut expected: Vec<(String, String)> = pool0
             .iter()
@@ -2239,6 +2245,7 @@ mod tests {
             .map(|u| (u.object.clone(), u.upload_id.clone()))
             .collect();
         expected.sort();
+        expected.dedup();
 
         let max_uploads = 3;
         let mut key_marker: Option<String> = None;
