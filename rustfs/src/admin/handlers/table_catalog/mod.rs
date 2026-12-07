@@ -248,6 +248,8 @@ struct CatalogConfigResponse {
     defaults: BTreeMap<String, String>,
     overrides: BTreeMap<String, String>,
     endpoints: Vec<&'static str>,
+    #[serde(rename = "idempotency-key-lifetime")]
+    idempotency_key_lifetime: &'static str,
     admin_discovery: CatalogAdminDiscovery,
 }
 
@@ -1069,6 +1071,7 @@ fn catalog_config_response(warehouse: Option<&str>) -> S3Result<CatalogConfigRes
         defaults,
         overrides,
         endpoints,
+        idempotency_key_lifetime: crate::table_catalog::ICEBERG_REST_IDEMPOTENCY_KEY_LIFETIME_ISO8601,
         admin_discovery: CatalogAdminDiscovery {
             runtime_capabilities: usecase.runtime_capabilities_route(),
             cluster_snapshot: usecase.cluster_snapshot_route(),
@@ -1249,12 +1252,21 @@ async fn authorize_table_catalog_resource_for_principal(
 }
 
 async fn authorize_table_warehouse_location_request(req: &AdminRequest, bucket: &str, location: &str) -> S3Result<()> {
+    let principal = table_catalog_request_principal(req).await?;
+    authorize_table_warehouse_location_for_principal(req, &principal, bucket, location).await
+}
+
+async fn authorize_table_warehouse_location_for_principal(
+    req: &AdminRequest,
+    principal: &TableCatalogRequestPrincipal,
+    bucket: &str,
+    location: &str,
+) -> S3Result<()> {
     let prefix =
         crate::table_catalog::table_warehouse_object_prefix_from_location(bucket, location).map_err(catalog_store_error)?;
-    let principal = table_catalog_request_principal(req).await?;
     authorize_table_catalog_object_for_principal(
         req,
-        &principal,
+        principal,
         bucket,
         prefix.trim_end_matches('/'),
         AdminAction::ClaimTableLocationAction,
@@ -1285,6 +1297,35 @@ struct TableCatalogRequestPrincipal {
     credentials: rustfs_credentials::Credentials,
     owner: bool,
     iam_store: Arc<rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>>,
+}
+
+impl TableCatalogRequestPrincipal {
+    pub(super) fn idempotency_principal_scope(&self) -> String {
+        let mut sorted_groups = self
+            .credentials
+            .groups
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        sorted_groups.sort_unstable();
+        sorted_groups.dedup();
+        let claims_value = self.credentials.claims.as_ref().map(|claims| {
+            let map = claims
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect::<serde_json::Map<String, serde_json::Value>>();
+            serde_json::Value::Object(map)
+        });
+        crate::table_catalog::compute_rest_idempotency_principal_scope(
+            self.owner,
+            &self.credentials.access_key,
+            &self.credentials.parent_user,
+            &sorted_groups,
+            claims_value.as_ref(),
+        )
+    }
 }
 
 fn install_table_catalog_s3_request_info(req: &mut AdminRequest, principal: &TableCatalogRequestPrincipal) -> S3Result<()> {
@@ -2415,11 +2456,19 @@ async fn read_limited_body(mut input: Body, max_size: usize, timeout: StdDuratio
 }
 
 async fn read_json_body<T: DeserializeOwned>(input: Body) -> S3Result<T> {
+    read_json_body_with_value(input).await.map(|(parsed, _)| parsed)
+}
+
+async fn read_json_body_with_value<T: DeserializeOwned>(input: Body) -> S3Result<(T, serde_json::Value)> {
     let body = read_limited_body(input, MAX_ADMIN_REQUEST_BODY_SIZE, TABLE_CATALOG_REQUEST_BODY_TIMEOUT, None).await?;
     if body.is_empty() {
         return Err(S3Error::from(ApiError::invalid_request("request body is required")));
     }
-    serde_json::from_slice(&body).map_err(|err| S3Error::from(ApiError::invalid_request(format!("invalid JSON: {err}"))))
+    let value = serde_json::from_slice::<serde_json::Value>(&body)
+        .map_err(|err| S3Error::from(ApiError::invalid_request(format!("invalid JSON: {err}"))))?;
+    let parsed = serde_json::from_value::<T>(value.clone())
+        .map_err(|err| S3Error::from(ApiError::invalid_request(format!("invalid JSON: {err}"))))?;
+    Ok((parsed, value))
 }
 
 fn validate_rest_commit_request_shape(
@@ -2453,16 +2502,34 @@ fn validate_rest_commit_request_shape(
     Ok(())
 }
 
+#[cfg(test)]
 async fn read_rest_commit_table_request(input: Body) -> S3Result<RestCommitTableRequest> {
-    let value = read_json_body::<serde_json::Value>(input).await?;
-    validate_rest_commit_request_shape(&value, true, true)?;
-    serde_json::from_value(value).map_err(|err| S3Error::from(ApiError::invalid_request(format!("invalid JSON: {err}"))))
+    read_rest_commit_table_request_with_value(input)
+        .await
+        .map(|(parsed, _)| parsed)
 }
 
+async fn read_rest_commit_table_request_with_value(input: Body) -> S3Result<(RestCommitTableRequest, serde_json::Value)> {
+    let value = read_json_body::<serde_json::Value>(input).await?;
+    validate_rest_commit_request_shape(&value, true, true)?;
+    let parsed = serde_json::from_value(value.clone())
+        .map_err(|err| S3Error::from(ApiError::invalid_request(format!("invalid JSON: {err}"))))?;
+    Ok((parsed, value))
+}
+
+#[cfg(test)]
 async fn read_rest_commit_view_request(input: Body) -> S3Result<RestCommitViewRequest> {
+    read_rest_commit_view_request_with_value(input)
+        .await
+        .map(|(parsed, _)| parsed)
+}
+
+async fn read_rest_commit_view_request_with_value(input: Body) -> S3Result<(RestCommitViewRequest, serde_json::Value)> {
     let value = read_json_body::<serde_json::Value>(input).await?;
     validate_rest_commit_request_shape(&value, false, true)?;
-    serde_json::from_value(value).map_err(|err| S3Error::from(ApiError::invalid_request(format!("invalid JSON: {err}"))))
+    let parsed = serde_json::from_value(value.clone())
+        .map_err(|err| S3Error::from(ApiError::invalid_request(format!("invalid JSON: {err}"))))?;
+    Ok((parsed, value))
 }
 
 async fn read_bounded_json_body<T: DeserializeOwned>(
@@ -2493,11 +2560,260 @@ async fn read_json_body_or_default<T>(input: Body) -> S3Result<T>
 where
     T: Default + DeserializeOwned,
 {
+    read_json_body_or_default_with_value(input).await.map(|(parsed, _)| parsed)
+}
+
+async fn read_json_body_or_default_with_value<T>(input: Body) -> S3Result<(T, Option<serde_json::Value>)>
+where
+    T: Default + DeserializeOwned,
+{
     let body = read_limited_body(input, MAX_ADMIN_REQUEST_BODY_SIZE, TABLE_CATALOG_REQUEST_BODY_TIMEOUT, None).await?;
     if body.is_empty() {
-        return Ok(T::default());
+        return Ok((T::default(), None));
     }
-    serde_json::from_slice(&body).map_err(|err| S3Error::from(ApiError::invalid_request(format!("invalid JSON: {err}"))))
+    let value = serde_json::from_slice::<serde_json::Value>(&body)
+        .map_err(|err| S3Error::from(ApiError::invalid_request(format!("invalid JSON: {err}"))))?;
+    let parsed = serde_json::from_value::<T>(value.clone())
+        .map_err(|err| S3Error::from(ApiError::invalid_request(format!("invalid JSON: {err}"))))?;
+    Ok((parsed, Some(value)))
+}
+
+const ICEBERG_IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
+
+pub(super) fn extract_rest_idempotency_key(headers: &HeaderMap) -> S3Result<Option<String>> {
+    let mut values = headers.get_all(ICEBERG_IDEMPOTENCY_KEY_HEADER).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(iceberg_rest_error(
+            ICEBERG_ERROR_BAD_REQUEST,
+            StatusCode::BAD_REQUEST,
+            "Idempotency-Key header must not be specified multiple times",
+        ));
+    }
+    let raw = first.to_str().map_err(|_| {
+        iceberg_rest_error(
+            ICEBERG_ERROR_BAD_REQUEST,
+            StatusCode::BAD_REQUEST,
+            "Idempotency-Key header must be valid ASCII",
+        )
+    })?;
+    crate::table_catalog::parse_iceberg_rest_idempotency_key(raw)
+        .map(Some)
+        .map_err(catalog_store_error)
+}
+
+pub(super) fn reconcile_header_and_body_idempotency_key(
+    header_key: Option<&str>,
+    body_key: &mut Option<String>,
+    raw_body: Option<&mut serde_json::Value>,
+) -> S3Result<()> {
+    let Some(header_key) = header_key else {
+        return Ok(());
+    };
+    if let Some(existing_body_key) = body_key.as_deref()
+        && !existing_body_key.eq_ignore_ascii_case(header_key)
+    {
+        return Err(iceberg_rest_error(
+            ICEBERG_ERROR_BAD_REQUEST,
+            StatusCode::BAD_REQUEST,
+            "Idempotency-Key header does not match request body idempotency-key",
+        ));
+    }
+    *body_key = Some(header_key.to_string());
+    if let Some(serde_json::Value::Object(object)) = raw_body {
+        object.remove("idempotency-key");
+        object.remove("idempotencyKey");
+    }
+    Ok(())
+}
+
+pub(super) struct RestMutationRequestDescriptor {
+    pub operation_label: &'static str,
+    pub idempotency_key: Option<String>,
+    pub warehouse: String,
+    pub principal_scope: String,
+    pub method: &'static str,
+    pub canonical_operation_path: String,
+    pub canonical_query: String,
+    pub body_for_fingerprint: Option<serde_json::Value>,
+    pub supervise_without_idempotency: bool,
+}
+
+pub(super) enum RestMutationResponsePayload {
+    Json(serde_json::Value),
+    EmptyNoContent,
+}
+
+fn payload_contains_sensitive_storage_credentials(body: &serde_json::Value) -> bool {
+    body.get("storage-credentials")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|items| !items.is_empty())
+}
+
+impl RestMutationResponsePayload {
+    pub(super) fn from_serializable<T: Serialize>(value: &T) -> S3Result<Self> {
+        let json =
+            serde_json::to_value(value).map_err(|err| s3_error!(InternalError, "failed to serialize response: {}", err))?;
+        Ok(Self::Json(json))
+    }
+
+    fn into_admin_response(self) -> S3Result<AdminResponse> {
+        match self {
+            Self::Json(body) if payload_contains_sensitive_storage_credentials(&body) => {
+                build_sensitive_json_response(StatusCode::OK, &body)
+            }
+            Self::Json(body) => build_json_response(StatusCode::OK, &body),
+            Self::EmptyNoContent => Ok(owned_empty_response(StatusCode::NO_CONTENT)),
+        }
+    }
+}
+
+fn rest_rejection_to_s3_error(rejection: crate::table_catalog::RestMutationRejectionKind, message: String) -> S3Error {
+    use crate::table_catalog::RestMutationRejectionKind;
+    let (error_type, status) = match rejection {
+        RestMutationRejectionKind::BadRequest => (ICEBERG_ERROR_BAD_REQUEST, StatusCode::BAD_REQUEST),
+        RestMutationRejectionKind::NoSuchResource => (ICEBERG_ERROR_NO_SUCH_RESOURCE, StatusCode::NOT_FOUND),
+        RestMutationRejectionKind::NoSuchNamespace => (ICEBERG_ERROR_NO_SUCH_NAMESPACE, StatusCode::NOT_FOUND),
+        RestMutationRejectionKind::NoSuchTable => (ICEBERG_ERROR_NO_SUCH_TABLE, StatusCode::NOT_FOUND),
+        RestMutationRejectionKind::NoSuchView => (ICEBERG_ERROR_NO_SUCH_VIEW, StatusCode::NOT_FOUND),
+        RestMutationRejectionKind::AlreadyExists => (ICEBERG_ERROR_ALREADY_EXISTS, StatusCode::CONFLICT),
+        RestMutationRejectionKind::NamespaceNotEmpty => (ICEBERG_ERROR_NAMESPACE_NOT_EMPTY, StatusCode::CONFLICT),
+        RestMutationRejectionKind::CommitFailed => (ICEBERG_ERROR_COMMIT_FAILED, StatusCode::CONFLICT),
+        RestMutationRejectionKind::UnsupportedOperation => (ICEBERG_ERROR_UNSUPPORTED_OPERATION, StatusCode::NOT_ACCEPTABLE),
+        RestMutationRejectionKind::UnprocessableEntity => (ICEBERG_ERROR_UNPROCESSABLE_ENTITY, StatusCode::UNPROCESSABLE_ENTITY),
+    };
+    iceberg_rest_error(error_type, status, message)
+}
+
+fn classify_rest_idempotency_rejection(err: &S3Error) -> Option<(crate::table_catalog::RestMutationRejectionKind, String)> {
+    use crate::table_catalog::RestMutationRejectionKind;
+    let status = err.status_code().unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    if status.is_server_error()
+        || matches!(
+            status,
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+        )
+    {
+        return None;
+    }
+    let rejection = match err.code() {
+        S3ErrorCode::Custom(code) => match code.as_ref() {
+            ICEBERG_ERROR_BAD_REQUEST => RestMutationRejectionKind::BadRequest,
+            ICEBERG_ERROR_NO_SUCH_RESOURCE => RestMutationRejectionKind::NoSuchResource,
+            ICEBERG_ERROR_NO_SUCH_NAMESPACE => RestMutationRejectionKind::NoSuchNamespace,
+            ICEBERG_ERROR_NO_SUCH_TABLE => RestMutationRejectionKind::NoSuchTable,
+            ICEBERG_ERROR_NO_SUCH_VIEW => RestMutationRejectionKind::NoSuchView,
+            ICEBERG_ERROR_ALREADY_EXISTS => RestMutationRejectionKind::AlreadyExists,
+            ICEBERG_ERROR_NAMESPACE_NOT_EMPTY => RestMutationRejectionKind::NamespaceNotEmpty,
+            ICEBERG_ERROR_COMMIT_FAILED => RestMutationRejectionKind::CommitFailed,
+            ICEBERG_ERROR_UNSUPPORTED_OPERATION => RestMutationRejectionKind::UnsupportedOperation,
+            ICEBERG_ERROR_UNPROCESSABLE_ENTITY => RestMutationRejectionKind::UnprocessableEntity,
+            _ => return None,
+        },
+        S3ErrorCode::InvalidRequest | S3ErrorCode::InvalidArgument => RestMutationRejectionKind::BadRequest,
+        S3ErrorCode::PreconditionFailed => RestMutationRejectionKind::CommitFailed,
+        _ => match status {
+            StatusCode::BAD_REQUEST => RestMutationRejectionKind::BadRequest,
+            StatusCode::NOT_ACCEPTABLE => RestMutationRejectionKind::UnsupportedOperation,
+            StatusCode::UNPROCESSABLE_ENTITY => RestMutationRejectionKind::UnprocessableEntity,
+            _ => return None,
+        },
+    };
+    let message = err.message().unwrap_or("catalog mutation failed").to_string();
+    Some((rejection, message))
+}
+
+pub(super) async fn execute_rest_catalog_mutation<S, F, Fut>(
+    store: S,
+    descriptor: RestMutationRequestDescriptor,
+    mutate: F,
+) -> S3Result<AdminResponse>
+where
+    S: crate::table_catalog::TableCatalogStore + Clone + Send + Sync + 'static,
+    F: FnOnce(S) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = S3Result<RestMutationResponsePayload>> + Send + 'static,
+{
+    let Some(idempotency_key) = descriptor.idempotency_key else {
+        let payload = if descriptor.supervise_without_idempotency {
+            crate::admin::handlers::supervise_admin_mutation(descriptor.operation_label, async move { mutate(store).await })
+                .await?
+        } else {
+            mutate(store).await?
+        };
+        return payload.into_admin_response();
+    };
+
+    let request_fingerprint = crate::table_catalog::compute_rest_idempotency_fingerprint(
+        &descriptor.warehouse,
+        &descriptor.principal_scope,
+        descriptor.method,
+        &descriptor.canonical_operation_path,
+        &descriptor.canonical_query,
+        descriptor.body_for_fingerprint.as_ref(),
+    );
+
+    let payload = crate::admin::handlers::supervise_admin_mutation(descriptor.operation_label, async move {
+        let now = OffsetDateTime::now_utc();
+        let lease = store
+            .acquire_rest_idempotency_lease(
+                &descriptor.warehouse,
+                &descriptor.principal_scope,
+                &idempotency_key,
+                now.unix_timestamp(),
+            )
+            .await
+            .map_err(catalog_store_error)?;
+        if let Some(existing) = lease.active_receipt() {
+            if existing.request_fingerprint != request_fingerprint {
+                return Err(iceberg_rest_error(
+                    ICEBERG_ERROR_UNPROCESSABLE_ENTITY,
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Idempotency-Key has already been used for a different request",
+                ));
+            }
+            return match existing.outcome.clone() {
+                crate::table_catalog::RestMutationReceiptOutcome::Payload { body } => Ok(RestMutationResponsePayload::Json(body)),
+                crate::table_catalog::RestMutationReceiptOutcome::Completed => Ok(RestMutationResponsePayload::EmptyNoContent),
+                crate::table_catalog::RestMutationReceiptOutcome::Rejected { rejection, message } => {
+                    Err(rest_rejection_to_s3_error(rejection, message))
+                }
+            };
+        }
+
+        let result = mutate(store.clone()).await;
+        let outcome = match &result {
+            Ok(RestMutationResponsePayload::Json(body)) if payload_contains_sensitive_storage_credentials(body) => None,
+            Ok(RestMutationResponsePayload::Json(body)) => {
+                Some(crate::table_catalog::RestMutationReceiptOutcome::Payload { body: body.clone() })
+            }
+            Ok(RestMutationResponsePayload::EmptyNoContent) => Some(crate::table_catalog::RestMutationReceiptOutcome::Completed),
+            Err(err) => classify_rest_idempotency_rejection(err)
+                .map(|(rejection, message)| crate::table_catalog::RestMutationReceiptOutcome::Rejected { rejection, message }),
+        };
+        if let Some(outcome) = outcome {
+            let receipt = crate::table_catalog::RestMutationIdempotencyReceipt::new_at(
+                descriptor.warehouse,
+                descriptor.principal_scope,
+                idempotency_key,
+                request_fingerprint,
+                OffsetDateTime::now_utc(),
+                outcome,
+            )
+            .map_err(catalog_store_error)?;
+            if let Err(err) = store.finalize_rest_idempotency_receipt(lease, receipt).await {
+                tracing::warn!(
+                    operation = descriptor.operation_label,
+                    error = %err,
+                    "failed to persist Iceberg REST idempotency receipt"
+                );
+            }
+        }
+        result
+    })
+    .await?;
+    payload.into_admin_response()
 }
 
 fn warehouse_from_params(params: &Params<'_, '_>) -> S3Result<String> {
@@ -3115,6 +3431,19 @@ where
     table_bucket_response(store, bucket, false).await
 }
 
+pub(super) async fn best_effort_purge_rest_idempotency_receipts<S>(store: &S, table_bucket: &str)
+where
+    S: crate::table_catalog::TableCatalogStore + ?Sized,
+{
+    if let Err(err) = store.purge_rest_idempotency_receipts(table_bucket).await {
+        tracing::warn!(
+            table_bucket = %table_bucket,
+            error = %err,
+            "failed to purge REST idempotency receipts after table bucket retirement"
+        );
+    }
+}
+
 async fn disable_table_bucket_response<S, B>(
     store: &S,
     publication: &TableCommitObjectBackend<B>,
@@ -3220,7 +3549,7 @@ where
         )));
     }
     store
-        .disable_empty_table_bucket(table_bucket_entry_from_metadata_marker(bucket))
+        .retire_empty_table_bucket(table_bucket_entry_from_metadata_marker(bucket))
         .await
         .map_err(catalog_store_error)?;
     if !crate::table_catalog::TableCommitPublication::holds_table_bucket(publication, bucket) {
@@ -4471,8 +4800,24 @@ fn apply_table_updates_at(
             "assign-uuid" => apply_assign_uuid_update(&mut metadata, update, "table-uuid", "table")?,
             "upgrade-format-version" => apply_upgrade_format_version_update(&mut metadata, update)?,
             "add-schema" => {
-                let schema_id = take_catalog_assigned_id(&mut next_schema_id, "schema-id")?;
-                apply_add_table_schema_update(&mut metadata, update, schema_id)?;
+                let candidate_schema = update
+                    .get("schema")
+                    .ok_or_else(|| s3_error!(InvalidRequest, "add-schema requires schema"))?;
+                if !candidate_schema.is_object() {
+                    return Err(s3_error!(InvalidRequest, "add-schema schema must be a JSON object"));
+                }
+                let existing_schema_id = metadata
+                    .get("schemas")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|schemas| crate::table_catalog::find_equivalent_table_schema_id(schemas, candidate_schema));
+                let schema_id = if let Some(existing_id) = existing_schema_id {
+                    apply_reuse_table_schema_update(&mut metadata, candidate_schema)?;
+                    existing_id
+                } else {
+                    let assigned_id = take_catalog_assigned_id(&mut next_schema_id, "schema-id")?;
+                    apply_add_table_schema_update(&mut metadata, update, assigned_id)?;
+                    assigned_id
+                };
                 last_added_schema_id = Some(schema_id);
             }
             "set-current-schema" => {
@@ -4480,7 +4825,10 @@ fn apply_table_updates_at(
             }
             "add-spec" => {
                 let spec_id = take_catalog_assigned_id(&mut next_spec_id, "spec-id")?;
-                apply_add_spec_update(&mut metadata, update, spec_id)?;
+                let create_fallback_schema_id = matches!(mode, TableMetadataUpdateMode::Create)
+                    .then_some(last_added_schema_id)
+                    .flatten();
+                apply_add_spec_update(&mut metadata, update, spec_id, create_fallback_schema_id)?;
                 last_added_spec_id = Some(spec_id);
             }
             "set-default-spec" => {
@@ -4488,7 +4836,15 @@ fn apply_table_updates_at(
             }
             "add-sort-order" => {
                 let sort_order_id = take_catalog_assigned_id(&mut next_sort_order_id, "sort order-id")?;
-                last_added_sort_order_id = Some(apply_add_sort_order_update(&mut metadata, update, sort_order_id)?);
+                let create_fallback_schema_id = matches!(mode, TableMetadataUpdateMode::Create)
+                    .then_some(last_added_schema_id)
+                    .flatten();
+                last_added_sort_order_id = Some(apply_add_sort_order_update(
+                    &mut metadata,
+                    update,
+                    sort_order_id,
+                    create_fallback_schema_id,
+                )?);
             }
             "set-default-sort-order" => {
                 apply_set_default_sort_order_update(&mut metadata, update, last_added_sort_order_id)?;
@@ -4883,10 +5239,7 @@ fn catalog_assigned_schema(update: &serde_json::Value, schema_id: i64) -> S3Resu
     Ok(schema)
 }
 
-fn apply_add_table_schema_update(metadata: &mut serde_json::Value, update: &serde_json::Value, schema_id: i64) -> S3Result<()> {
-    let schema = catalog_assigned_schema(update, schema_id)?;
-    let last_column_id = max_field_id(&schema);
-    ensure_array_field(metadata, "schemas")?.push(schema);
+fn update_table_last_column_id(metadata: &mut serde_json::Value, last_column_id: i64) -> S3Result<()> {
     let object = metadata_object_mut(metadata)?;
     let current_last = object
         .get("last-column-id")
@@ -4894,6 +5247,17 @@ fn apply_add_table_schema_update(metadata: &mut serde_json::Value, update: &serd
         .ok_or_else(|| s3_error!(InvalidRequest, "current table metadata is missing last-column-id"))?;
     object.insert("last-column-id".to_string(), serde_json::Value::from(current_last.max(last_column_id)));
     Ok(())
+}
+
+fn apply_reuse_table_schema_update(metadata: &mut serde_json::Value, schema: &serde_json::Value) -> S3Result<()> {
+    update_table_last_column_id(metadata, max_field_id(schema))
+}
+
+fn apply_add_table_schema_update(metadata: &mut serde_json::Value, update: &serde_json::Value, schema_id: i64) -> S3Result<()> {
+    let schema = catalog_assigned_schema(update, schema_id)?;
+    let last_column_id = max_field_id(&schema);
+    ensure_array_field(metadata, "schemas")?.push(schema);
+    update_table_last_column_id(metadata, last_column_id)
 }
 
 fn apply_add_view_schema_update(metadata: &mut serde_json::Value, update: &serde_json::Value, schema_id: i64) -> S3Result<()> {
@@ -4916,7 +5280,12 @@ fn apply_set_current_schema_update(
     Ok(())
 }
 
-fn apply_add_spec_update(metadata: &mut serde_json::Value, update: &serde_json::Value, spec_id: i64) -> S3Result<()> {
+fn apply_add_spec_update(
+    metadata: &mut serde_json::Value,
+    update: &serde_json::Value,
+    spec_id: i64,
+    create_fallback_schema_id: Option<i64>,
+) -> S3Result<()> {
     let mut spec = update
         .get("spec")
         .cloned()
@@ -4931,7 +5300,8 @@ fn apply_add_spec_update(metadata: &mut serde_json::Value, update: &serde_json::
         .unwrap_or(999);
     let existing_fields = existing_partition_field_ids(metadata)?;
     let last_partition_id = assign_partition_field_ids(&mut spec, current_last, &existing_fields)?;
-    crate::table_catalog::validate_partition_spec_sources_against_current_schema(metadata, &spec).map_err(catalog_store_error)?;
+    crate::table_catalog::validate_partition_spec_sources_against_target_schema(metadata, &spec, create_fallback_schema_id)
+        .map_err(catalog_store_error)?;
     ensure_array_field(metadata, "partition-specs")?.push(spec);
     let object = metadata_object_mut(metadata)?;
     object.insert("last-partition-id".to_string(), serde_json::Value::from(last_partition_id));
@@ -5058,6 +5428,7 @@ fn apply_add_sort_order_update(
     metadata: &mut serde_json::Value,
     update: &serde_json::Value,
     sort_order_id: i64,
+    create_fallback_schema_id: Option<i64>,
 ) -> S3Result<i64> {
     let mut sort_order = update
         .get("sort-order")
@@ -5073,7 +5444,7 @@ fn apply_add_sort_order_update(
         .is_empty();
     let assigned_id = if fields_are_empty { 0 } else { sort_order_id };
     sort_order_object.insert("order-id".to_string(), serde_json::Value::from(assigned_id));
-    crate::table_catalog::validate_sort_order_sources_against_current_schema(metadata, &sort_order)
+    crate::table_catalog::validate_sort_order_sources_against_target_schema(metadata, &sort_order, create_fallback_schema_id)
         .map_err(catalog_store_error)?;
     let sort_orders = ensure_array_field(metadata, "sort-orders")?;
     if assigned_id == 0 {
@@ -6738,7 +7109,7 @@ where
     let metadata_data = serde_json::to_vec(&metadata)
         .map_err(|err| s3_error!(InternalError, "failed to serialize initial view metadata: {}", err))?;
     metadata_backend
-        .put_object(
+        .put_object_before_publication(
             bucket,
             &entry.metadata_location,
             metadata_data,
@@ -6746,10 +7117,10 @@ where
         )
         .await
         .map_err(catalog_store_already_exists_error)?;
-    store
-        .create_view_with_publication(entry.clone(), metadata_backend)
-        .await
-        .map_err(catalog_store_already_exists_error)?;
+    if let Err(err) = store.create_view_with_publication(entry.clone(), metadata_backend).await {
+        remove_unpublished_initial_metadata(metadata_backend, bucket, &entry.metadata_location).await;
+        return Err(catalog_store_already_exists_error(err));
+    }
     Ok(load_view_response_from_entry(entry, metadata))
 }
 

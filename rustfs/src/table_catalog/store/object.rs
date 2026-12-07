@@ -458,12 +458,46 @@ pub(in crate::table_catalog) fn bounded_table_entry_objects_for_data_plane_scan(
     Ok(entries)
 }
 
+const REST_IDEMPOTENCY_OPPORTUNISTIC_REAP_MAX_DELETE: usize = 4;
+const REST_IDEMPOTENCY_OPPORTUNISTIC_REAP_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
+
+struct RegistrationEntityTarget<'a> {
+    table_bucket: &'a str,
+    namespace: &'a Namespace,
+    namespace_name: &'a str,
+    entity_name: &'a str,
+    entity_path: &'a str,
+    operation: &'static str,
+}
+
+struct PreparedRegistrationEntityLocks<'a> {
+    entity_guard: TableCatalogLockGuard,
+    _namespace_guard: TableCatalogLockGuard,
+    _publication_completion: TableCommitPublicationCompletion<'a>,
+    migration_guard: Option<TableCatalogLockGuard>,
+}
+
+impl PreparedRegistrationEntityLocks<'_> {
+    fn commit_inputs(
+        &self,
+        publication: &(dyn TableCommitPublication + Sync),
+    ) -> (TableCatalogObjectMutationFence, Vec<WriteCommitGuard>) {
+        let mut mutation_fence = publication.object_mutation_fence().unwrap_or_default();
+        mutation_fence.extend_signals([self
+            .migration_guard
+            .as_ref()
+            .and_then(TableCatalogLockGuard::lock_lost_signal)]);
+        (mutation_fence, self.entity_guard.write_commit_guards())
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct ObjectTableCatalogStore<B> {
     pub(in crate::table_catalog) backend: B,
     pub(in crate::table_catalog) paths: TableCatalogObjectPaths,
     pub(super) vector_bucket: Option<BucketHandle>,
     pub(super) vector_owner: Arc<()>,
+    rest_idempotency_reap_cooldowns: Arc<parking_lot::Mutex<BTreeMap<String, tokio::time::Instant>>>,
 }
 
 impl<B> ObjectTableCatalogStore<B>
@@ -476,6 +510,21 @@ where
             paths: TableCatalogObjectPaths::default(),
             vector_bucket: None,
             vector_owner: Arc::new(()),
+            rest_idempotency_reap_cooldowns: Arc::new(parking_lot::Mutex::new(BTreeMap::new())),
+        }
+    }
+
+    pub(in crate::table_catalog::store) fn for_vector_handle_unchecked(
+        backend: B,
+        paths: TableCatalogObjectPaths,
+        bucket: BucketHandle,
+    ) -> Self {
+        Self {
+            backend,
+            paths,
+            vector_bucket: Some(bucket),
+            vector_owner: Arc::new(()),
+            rest_idempotency_reap_cooldowns: Arc::new(parking_lot::Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -484,12 +533,120 @@ where
             return Err(TableCatalogStoreError::Invalid("Vector catalog requires a Vector bucket".to_string()));
         }
         backend.revalidate_bucket_handle(&bucket).await?;
-        Ok(Self {
-            backend,
-            paths: TableCatalogObjectPaths::for_vector(),
-            vector_bucket: Some(bucket),
-            vector_owner: Arc::new(()),
-        })
+        Ok(Self::for_vector_handle_unchecked(backend, TableCatalogObjectPaths::for_vector(), bucket))
+    }
+
+    fn claim_opportunistic_rest_idempotency_reap_slot(&self, table_bucket: &str) -> bool {
+        if let Some(cache) = self.backend.registration_cache() {
+            return cache.claim_rest_idempotency_reap_slot(table_bucket, REST_IDEMPOTENCY_OPPORTUNISTIC_REAP_COOLDOWN);
+        }
+        claim_bucket_reap_cooldown_slot(
+            &self.rest_idempotency_reap_cooldowns,
+            table_bucket,
+            REST_IDEMPOTENCY_OPPORTUNISTIC_REAP_COOLDOWN,
+        )
+    }
+
+    pub(in crate::table_catalog) async fn reap_rest_idempotency_bucket_entries(
+        &self,
+        table_bucket: &str,
+        now_unix_secs: i64,
+        max_delete: usize,
+        purge_all: bool,
+    ) -> TableCatalogStoreResult<usize> {
+        if self.paths.scope != CatalogScope::Table || table_bucket.is_empty() || (!purge_all && max_delete == 0) {
+            return Ok(0);
+        }
+        let prefix = self.paths.rest_idempotency_bucket_prefix(table_bucket);
+        let max_scan = if purge_all {
+            usize::MAX
+        } else {
+            max_delete.saturating_mul(4).clamp(8, 128)
+        };
+        let page_limit = NonZeroUsize::new(max_scan.min(TABLE_CATALOG_LIST_MAX_KEYS)).unwrap_or(NonZeroUsize::MIN);
+        let mut cursor: Option<String> = None;
+        let mut scanned = 0usize;
+        let mut deleted = 0usize;
+        loop {
+            if !purge_all && (deleted >= max_delete || scanned >= max_scan) {
+                break;
+            }
+            let page = self
+                .backend
+                .list_objects_page(self.catalog_bucket(), &prefix, cursor.as_deref(), page_limit)
+                .await?;
+            if page.objects.is_empty() {
+                break;
+            }
+            let last_key = page.objects.last().cloned();
+            for object in page.objects {
+                if !purge_all && (deleted >= max_delete || scanned >= max_scan) {
+                    break;
+                }
+                if !object.starts_with(&prefix) || !object.ends_with(".json") {
+                    continue;
+                }
+                scanned = scanned.saturating_add(1);
+                if !purge_all {
+                    match self
+                        .read_entry_unlocked::<RestMutationIdempotencyReceipt>(self.catalog_bucket(), &object)
+                        .await
+                    {
+                        Ok(None) => continue,
+                        Ok(Some((receipt, _)))
+                            if validate_rest_idempotency_receipt_object(&self.paths, &object, table_bucket, None, &receipt)
+                                .is_ok()
+                                && receipt.is_active_at(now_unix_secs) =>
+                        {
+                            continue;
+                        }
+                        Ok(Some(_)) => {}
+                        Err(_) => continue,
+                    }
+                }
+                let lock_guard = self.backend.acquire_write_lock(self.catalog_bucket(), &object).await?;
+                let fence = TableCatalogObjectMutationFence::from_signals([lock_guard.lock_lost_signal()]);
+                if !purge_all {
+                    match self
+                        .read_entry_unlocked::<RestMutationIdempotencyReceipt>(self.catalog_bucket(), &object)
+                        .await
+                    {
+                        Ok(None) => continue,
+                        Ok(Some((fresh_receipt, _)))
+                            if validate_rest_idempotency_receipt_object(
+                                &self.paths,
+                                &object,
+                                table_bucket,
+                                None,
+                                &fresh_receipt,
+                            )
+                            .is_ok()
+                                && fresh_receipt.is_active_at(now_unix_secs) =>
+                        {
+                            continue;
+                        }
+                        Ok(Some(_)) => {}
+                        Err(_) => continue,
+                    }
+                }
+                let delete_result = self
+                    .backend
+                    .delete_object_unlocked_fenced(self.catalog_bucket(), &object, lock_guard.write_commit_guards(), &fence)
+                    .await;
+                match delete_result {
+                    Ok(()) => {
+                        deleted = deleted.saturating_add(1);
+                    }
+                    Err(TableCatalogStoreError::Conflict(_) | TableCatalogStoreError::NotFound(_)) => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+            if !page.is_truncated {
+                break;
+            }
+            cursor = last_key;
+        }
+        Ok(deleted)
     }
 
     /// Builds a Vector entry position; list operations still acquire their usual protection.
@@ -3236,6 +3393,90 @@ where
         result
     }
 
+    async fn prepare_registration_entity_locks<'a>(
+        &self,
+        target: &RegistrationEntityTarget<'_>,
+        publication: &'a (dyn TableCommitPublication + Sync),
+    ) -> TableCatalogStoreResult<PreparedRegistrationEntityLocks<'a>> {
+        self.require_table_bucket(target.table_bucket).await?;
+        let migration_guard = self
+            .begin_table_bucket_with_migration_permit(target.table_bucket, publication)
+            .await?;
+        if !publication.holds_table_bucket(target.table_bucket) {
+            return Err(TableCatalogStoreError::Internal(format!(
+                "{} requires a table-bucket publication fence",
+                target.operation
+            )));
+        }
+        retain_publication_preparation_fence(publication);
+        let publication_completion = TableCommitPublicationCompletion::new(publication);
+        self.recover_active_table_rename(target.table_bucket, publication).await?;
+        let namespace_path = self.paths.namespace_entry_path(target.table_bucket, target.namespace);
+        let namespace_guard = self
+            .backend
+            .acquire_write_lock(self.catalog_bucket(), &namespace_path)
+            .await?;
+        self.require_active_namespace_unlocked(target.table_bucket, target.namespace, &namespace_path)
+            .await?;
+        let entity_guard = self
+            .backend
+            .acquire_write_lock(self.catalog_bucket(), target.entity_path)
+            .await?;
+        Ok(PreparedRegistrationEntityLocks {
+            entity_guard,
+            _namespace_guard: namespace_guard,
+            _publication_completion: publication_completion,
+            migration_guard,
+        })
+    }
+
+    async fn prepare_registration_entity_publication(
+        &self,
+        target: &RegistrationEntityTarget<'_>,
+        publication: &(dyn TableCommitPublication + Sync),
+    ) -> TableCatalogStoreResult<()> {
+        // Preserve catalog -> publication -> object lock order across rolling upgrades.
+        publication
+            .prepare(target.table_bucket, target.namespace_name, target.entity_name)
+            .await?;
+        if !publication.holds_table(target.table_bucket, target.namespace_name, target.entity_name) {
+            return Err(TableCatalogStoreError::Internal(format!(
+                "{} requires a table publication fence",
+                target.operation
+            )));
+        }
+        retain_publication_preparation_fence(publication);
+        Ok(())
+    }
+
+    async fn commit_prepared_registration_entry<T: Serialize>(
+        &self,
+        target: &RegistrationEntityTarget<'_>,
+        entry: &T,
+        precondition: TableCatalogPutPrecondition,
+        (mutation_fence, write_guards): (TableCatalogObjectMutationFence, Vec<WriteCommitGuard>),
+        publication: &(dyn TableCommitPublication + Sync),
+    ) -> TableCatalogStoreResult<()> {
+        if !publication.holds_table_bucket(target.table_bucket)
+            || !publication.holds_table(target.table_bucket, target.namespace_name, target.entity_name)
+        {
+            return Err(TableCatalogStoreError::Internal(format!(
+                "{} publication fence was lost before catalog update",
+                target.operation
+            )));
+        }
+        mutation_fence.ensure_held()?;
+        self.write_entry_unlocked_with_fence(
+            self.catalog_bucket(),
+            target.entity_path,
+            entry,
+            precondition,
+            write_guards,
+            Some(&mutation_fence),
+        )
+        .await
+    }
+
     async fn write_table_entry_with_publication(
         &self,
         entry: TableEntry,
@@ -3250,27 +3491,16 @@ where
             if self.paths.scope == CatalogScope::Table {
                 validate_table_warehouse_location(&entry.table_bucket, &entry.warehouse_location)?;
             }
-            self.require_table_bucket(&entry.table_bucket).await?;
-            let mut _migration_guard = self
-                .begin_table_bucket_with_migration_permit(&entry.table_bucket, publication)
-                .await?;
-            if !publication.holds_table_bucket(&entry.table_bucket) {
-                return Err(TableCatalogStoreError::Internal(
-                    "table registration requires a table-bucket publication fence".to_string(),
-                ));
-            }
-            retain_publication_preparation_fence(publication);
-            let _publication_completion = TableCommitPublicationCompletion::new(publication);
-            self.recover_active_table_rename(&entry.table_bucket, publication).await?;
-            let namespace_path = self.paths.namespace_entry_path(&entry.table_bucket, &namespace);
-            let _namespace_guard = self
-                .backend
-                .acquire_write_lock(self.catalog_bucket(), &namespace_path)
-                .await?;
-            self.require_active_namespace_unlocked(&entry.table_bucket, &namespace, &namespace_path)
-                .await?;
             let table_path = self.paths.table_entry_path(&entry.table_bucket, &namespace, &table);
-            let _table_guard = self.backend.acquire_write_lock(self.catalog_bucket(), &table_path).await?;
+            let target = RegistrationEntityTarget {
+                table_bucket: &entry.table_bucket,
+                namespace: &namespace,
+                namespace_name: &entry.namespace,
+                entity_name: &entry.table,
+                entity_path: &table_path,
+                operation: "table registration",
+            };
+            let mut locks = self.prepare_registration_entity_locks(&target, publication).await?;
             if self.paths.scope == CatalogScope::Table {
                 let view_path =
                     self.paths
@@ -3303,16 +3533,7 @@ where
                     .map(TableCatalogPutPrecondition::IfMatch)
                     .ok_or_else(|| TableCatalogStoreError::Internal(format!("catalog table entry has no etag: {table_path}")))?;
             }
-            // Preserve catalog -> publication -> object lock order across rolling upgrades.
-            publication
-                .prepare(&entry.table_bucket, &entry.namespace, &entry.table)
-                .await?;
-            if !publication.holds_table(&entry.table_bucket, &entry.namespace, &entry.table) {
-                return Err(TableCatalogStoreError::Internal(
-                    "table registration requires a table publication fence".to_string(),
-                ));
-            }
-            retain_publication_preparation_fence(publication);
+            self.prepare_registration_entity_publication(&target, publication).await?;
             let reservation = if self.paths.scope == CatalogScope::Table {
                 self.check_registration_ownership(&entry, &table_path, publication).await?;
                 self.reserve_table_warehouse_index(&entry, true, &table_path).await?
@@ -3340,7 +3561,7 @@ where
                         self.vector_bucket_for(&entry.table_bucket)?,
                         head.metadata(),
                         limit,
-                        _migration_guard.as_mut().ok_or_else(|| {
+                        locks.migration_guard.as_mut().ok_or_else(|| {
                             TableCatalogStoreError::Internal("Vector registration has no lifecycle guard".to_string())
                         })?,
                     )
@@ -3349,34 +3570,15 @@ where
                 head.metadata().verify_read(&object)?;
                 WarehouseIndexReservation::AlreadyReserved
             };
-            if !publication.holds_table_bucket(&entry.table_bucket)
-                || !publication.holds_table(&entry.table_bucket, &entry.namespace, &entry.table)
-            {
-                self.rollback_table_warehouse_index_reservation(&entry, reservation, "table publication fence lost")
-                    .await;
-                return Err(TableCatalogStoreError::Internal(
-                    "table registration publication fence was lost before catalog update".to_string(),
-                ));
-            }
-            let mut mutation_fence = publication.object_mutation_fence().unwrap_or_default();
-            mutation_fence.extend_signals([_migration_guard.as_ref().and_then(TableCatalogLockGuard::lock_lost_signal)]);
-            mutation_fence.ensure_held()?;
+            let commit_inputs = locks.commit_inputs(publication);
             let result = self
-                .write_entry_unlocked_with_fence(
-                    self.catalog_bucket(),
-                    &table_path,
-                    &entry,
-                    precondition,
-                    _table_guard.write_commit_guards(),
-                    Some(&mutation_fence),
-                )
+                .commit_prepared_registration_entry(&target, &entry, precondition, commit_inputs, publication)
                 .await;
             if result.is_err() {
                 self.rollback_table_warehouse_index_reservation(&entry, reservation, "table entry write failed")
                     .await;
             }
-            result?;
-            Ok(())
+            result
         });
         publication_preparation(publication, operation).await
     }
@@ -3393,54 +3595,50 @@ where
         precondition: TableCatalogPutPrecondition,
         publication: &(dyn TableCommitPublication + Sync),
     ) -> TableCatalogStoreResult<()> {
-        validate_view_entry_version_and_id(&entry)?;
-        self.require_table_bucket(&entry.table_bucket).await?;
-        let _migration_guard = self
-            .begin_table_bucket_with_migration_permit(&entry.table_bucket, publication)
-            .await?;
-        if !publication.holds_table_bucket(&entry.table_bucket) {
-            return Err(TableCatalogStoreError::Internal(
-                "view creation requires a table-bucket publication fence".to_string(),
-            ));
-        }
-        let _publication_completion = TableCommitPublicationCompletion::new(publication);
-        let namespace = parse_namespace_for_store(&entry.namespace)?;
-        let view = parse_table_for_store(&entry.view)?;
-        validate_view_warehouse_location(&entry.table_bucket, &entry.warehouse_location)?;
-        self.recover_active_table_rename(&entry.table_bucket, publication).await?;
-        let namespace_path = self.paths.namespace_entry_path(&entry.table_bucket, &namespace);
-        let _namespace_guard = self
-            .backend
-            .acquire_write_lock(self.catalog_bucket(), &namespace_path)
-            .await?;
-        self.require_active_namespace_unlocked(&entry.table_bucket, &namespace, &namespace_path)
-            .await?;
-        let view_path = self.paths.view_entry_path(&entry.table_bucket, &namespace, &view);
-        let _view_guard = self.backend.acquire_write_lock(self.catalog_bucket(), &view_path).await?;
-        let table_path = self.paths.table_entry_path(&entry.table_bucket, &namespace, &view);
-        if self
-            .read_entry_unlocked::<TableEntry>(self.catalog_bucket(), &table_path)
-            .await?
-            .is_some()
-        {
-            return Err(TableCatalogStoreError::Conflict(format!(
-                "catalog object already exists: table {}/{}/{}",
-                entry.table_bucket, entry.namespace, entry.view
-            )));
-        }
-        // Preserve catalog -> publication -> object lock order across rolling upgrades.
-        publication
-            .prepare(&entry.table_bucket, &entry.namespace, &entry.view)
-            .await?;
-        if !publication.holds_table_bucket(&entry.table_bucket)
-            || !publication.holds_table(&entry.table_bucket, &entry.namespace, &entry.view)
-        {
-            return Err(TableCatalogStoreError::Internal(
-                "view creation publication fence was lost before catalog update".to_string(),
-            ));
-        }
-        self.write_entry_unlocked(self.catalog_bucket(), &view_path, &entry, precondition, _view_guard.write_commit_guards())
-            .await
+        let operation = Box::pin(async {
+            validate_view_entry_version_and_id(&entry)?;
+            let namespace = parse_namespace_for_store(&entry.namespace)?;
+            let view = parse_table_for_store(&entry.view)?;
+            validate_view_warehouse_location(&entry.table_bucket, &entry.warehouse_location)?;
+            let view_path = self.paths.view_entry_path(&entry.table_bucket, &namespace, &view);
+            let target = RegistrationEntityTarget {
+                table_bucket: &entry.table_bucket,
+                namespace: &namespace,
+                namespace_name: &entry.namespace,
+                entity_name: &entry.view,
+                entity_path: &view_path,
+                operation: "view creation",
+            };
+            let locks = self.prepare_registration_entity_locks(&target, publication).await?;
+            let table_path = self.paths.table_entry_path(&entry.table_bucket, &namespace, &view);
+            if self
+                .read_entry_unlocked::<TableEntry>(self.catalog_bucket(), &table_path)
+                .await?
+                .is_some()
+            {
+                return Err(TableCatalogStoreError::Conflict(format!(
+                    "catalog object already exists: table {}/{}/{}",
+                    entry.table_bucket, entry.namespace, entry.view
+                )));
+            }
+            if matches!(precondition, TableCatalogPutPrecondition::IfAbsent)
+                && self
+                    .backend
+                    .read_object_unlocked_limited(self.catalog_bucket(), &view_path, TABLE_METADATA_JSON_MAX_SIZE)
+                    .await?
+                    .is_some()
+            {
+                return Err(TableCatalogStoreError::Conflict(format!(
+                    "catalog object already exists: view {}/{}/{}",
+                    entry.table_bucket, entry.namespace, entry.view
+                )));
+            }
+            self.prepare_registration_entity_publication(&target, publication).await?;
+            let commit_inputs = locks.commit_inputs(publication);
+            self.commit_prepared_registration_entry(&target, &entry, precondition, commit_inputs, publication)
+                .await
+        });
+        publication_preparation(publication, operation).await
     }
 
     pub(crate) async fn get_external_catalog_bridge(
@@ -5514,7 +5712,7 @@ where
         .await
     }
 
-    async fn disable_empty_table_bucket(&self, entry: TableBucketEntry) -> TableCatalogStoreResult<()> {
+    async fn retire_empty_table_bucket(&self, entry: TableBucketEntry) -> TableCatalogStoreResult<()> {
         let mut disablement = self.begin_table_bucket_disablement(entry, None).await?;
         // Namespace creation holds this same bucket lock. Retained table, view, and
         // maintenance records also prevent removing their data-plane protections.
@@ -5533,6 +5731,20 @@ where
             ));
         }
         self.finish_table_bucket_disablement(&mut disablement).await
+    }
+
+    #[cfg(test)]
+    async fn disable_empty_table_bucket(&self, entry: TableBucketEntry) -> TableCatalogStoreResult<()> {
+        let table_bucket = entry.table_bucket.clone();
+        self.retire_empty_table_bucket(entry).await?;
+        if let Err(err) = self.purge_rest_idempotency_receipts(&table_bucket).await {
+            tracing::warn!(
+                table_bucket = %table_bucket,
+                error = %err,
+                "failed to purge REST idempotency receipts after table bucket disablement"
+            );
+        }
+        Ok(())
     }
 
     async fn create_namespace(&self, entry: NamespaceEntry) -> TableCatalogStoreResult<()> {
@@ -6476,6 +6688,144 @@ where
                 .await
         })
         .await
+    }
+
+    async fn acquire_rest_idempotency_lease(
+        &self,
+        table_bucket: &str,
+        principal_scope: &str,
+        idempotency_key: &str,
+        now_unix_secs: i64,
+    ) -> TableCatalogStoreResult<RestIdempotencyLease> {
+        if self.paths.scope != CatalogScope::Table {
+            return Err(TableCatalogStoreError::Unsupported(
+                "REST idempotency receipts are only supported in table scope".to_string(),
+            ));
+        }
+        if table_bucket.is_empty() {
+            return Err(TableCatalogStoreError::Invalid(
+                "REST idempotency table_bucket must not be empty".to_string(),
+            ));
+        }
+        crate::table_catalog::validate_rest_idempotency_principal_scope(principal_scope)?;
+        let idempotency_key = parse_iceberg_rest_idempotency_key(idempotency_key)?;
+        let object = self
+            .paths
+            .rest_idempotency_entry_path(table_bucket, principal_scope, &idempotency_key);
+        let lock_guard = self.backend.acquire_write_lock(self.catalog_bucket(), &object).await?;
+        let existing = self
+            .read_entry_unlocked::<RestMutationIdempotencyReceipt>(self.catalog_bucket(), &object)
+            .await?;
+        match existing {
+            None => Ok(RestIdempotencyLease {
+                table_bucket: table_bucket.to_string(),
+                principal_scope: principal_scope.to_string(),
+                idempotency_key,
+                existing_receipt: None,
+                write_precondition: RestIdempotencyWritePrecondition::IfAbsent,
+                lock_guard,
+            }),
+            Some((receipt, etag)) => {
+                validate_rest_idempotency_receipt_object(&self.paths, &object, table_bucket, Some(principal_scope), &receipt)?;
+                let existing_receipt = receipt.is_active_at(now_unix_secs).then_some(receipt);
+                Ok(RestIdempotencyLease {
+                    table_bucket: table_bucket.to_string(),
+                    principal_scope: principal_scope.to_string(),
+                    idempotency_key,
+                    existing_receipt,
+                    write_precondition: RestIdempotencyWritePrecondition::Overwrite { etag },
+                    lock_guard,
+                })
+            }
+        }
+    }
+
+    async fn finalize_rest_idempotency_receipt(
+        &self,
+        lease: RestIdempotencyLease,
+        receipt: RestMutationIdempotencyReceipt,
+    ) -> TableCatalogStoreResult<()> {
+        if self.paths.scope != CatalogScope::Table {
+            return Err(TableCatalogStoreError::Unsupported(
+                "REST idempotency receipts are only supported in table scope".to_string(),
+            ));
+        }
+        let RestIdempotencyLease {
+            table_bucket: lease_bucket,
+            principal_scope: lease_principal_scope,
+            idempotency_key: lease_key,
+            existing_receipt: _,
+            write_precondition,
+            lock_guard,
+        } = lease;
+        if lock_guard.is_lock_lost() {
+            return Err(TableCatalogStoreError::Unavailable(
+                "REST idempotency lock was lost before receipt finalization".to_string(),
+            ));
+        }
+        if receipt.table_bucket != lease_bucket
+            || receipt.principal_scope != lease_principal_scope
+            || receipt.idempotency_key != lease_key
+        {
+            return Err(TableCatalogStoreError::Invalid(
+                "REST idempotency receipt identity does not match acquired lease".to_string(),
+            ));
+        }
+        let object =
+            self.paths
+                .rest_idempotency_entry_path(&receipt.table_bucket, &receipt.principal_scope, &receipt.idempotency_key);
+        validate_rest_idempotency_receipt_object(
+            &self.paths,
+            &object,
+            &receipt.table_bucket,
+            Some(&receipt.principal_scope),
+            &receipt,
+        )?;
+        let precondition = match write_precondition {
+            RestIdempotencyWritePrecondition::IfAbsent => TableCatalogPutPrecondition::IfAbsent,
+            RestIdempotencyWritePrecondition::Overwrite { etag: Some(etag) } => TableCatalogPutPrecondition::IfMatch(etag),
+            RestIdempotencyWritePrecondition::Overwrite { etag: None } => TableCatalogPutPrecondition::Any,
+        };
+        let sweep_bucket = receipt.table_bucket.clone();
+        let sweep_now_unix_secs = receipt.created_at_unix_secs;
+        let data = serde_json::to_vec(&receipt)
+            .map_err(|err| TableCatalogStoreError::Internal(format!("failed to serialize catalog entry {object}: {err}")))?;
+        self.backend
+            .put_object_unlocked(self.catalog_bucket(), &object, data, precondition, lock_guard.write_commit_guards())
+            .await?;
+        drop(lock_guard);
+        if self.claim_opportunistic_rest_idempotency_reap_slot(&sweep_bucket)
+            && let Err(err) = self
+                .reap_rest_idempotency_bucket_entries(
+                    &sweep_bucket,
+                    sweep_now_unix_secs,
+                    REST_IDEMPOTENCY_OPPORTUNISTIC_REAP_MAX_DELETE,
+                    false,
+                )
+                .await
+        {
+            tracing::debug!(
+                table_bucket = %sweep_bucket,
+                error = %err,
+                "opportunistic Iceberg REST idempotency receipt sweep skipped on transient error"
+            );
+        }
+        Ok(())
+    }
+
+    async fn reap_expired_rest_idempotency_receipts(
+        &self,
+        table_bucket: &str,
+        now_unix_secs: i64,
+        max_delete: usize,
+    ) -> TableCatalogStoreResult<usize> {
+        self.reap_rest_idempotency_bucket_entries(table_bucket, now_unix_secs, max_delete, false)
+            .await
+    }
+
+    async fn purge_rest_idempotency_receipts(&self, table_bucket: &str) -> TableCatalogStoreResult<usize> {
+        self.reap_rest_idempotency_bucket_entries(table_bucket, 0, usize::MAX, true)
+            .await
     }
 }
 

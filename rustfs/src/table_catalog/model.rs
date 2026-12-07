@@ -3728,3 +3728,106 @@ impl CatalogHead {
         })
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(crate) enum RestMutationRejectionKind {
+    BadRequest,
+    NoSuchResource,
+    NoSuchNamespace,
+    NoSuchTable,
+    NoSuchView,
+    AlreadyExists,
+    NamespaceNotEmpty,
+    CommitFailed,
+    UnsupportedOperation,
+    UnprocessableEntity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "SCREAMING_SNAKE_CASE", deny_unknown_fields)]
+pub(crate) enum RestMutationReceiptOutcome {
+    Payload {
+        body: serde_json::Value,
+    },
+    Completed,
+    Rejected {
+        rejection: RestMutationRejectionKind,
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RestMutationIdempotencyReceipt {
+    pub version: u16,
+    pub table_bucket: String,
+    pub principal_scope: String,
+    pub idempotency_key: String,
+    pub request_fingerprint: String,
+    pub created_at_unix_secs: i64,
+    pub expires_at_unix_secs: i64,
+    pub outcome: RestMutationReceiptOutcome,
+}
+
+impl RestMutationIdempotencyReceipt {
+    pub(crate) fn new_at(
+        table_bucket: String,
+        principal_scope: String,
+        idempotency_key: String,
+        request_fingerprint: String,
+        now: OffsetDateTime,
+        outcome: RestMutationReceiptOutcome,
+    ) -> TableCatalogStoreResult<Self> {
+        let created_at_unix_secs = now.unix_timestamp();
+        let expires_at_unix_secs = (now + Duration::seconds(ICEBERG_REST_IDEMPOTENCY_KEY_LIFETIME_SECONDS)).unix_timestamp();
+        let receipt = Self {
+            version: TABLE_CATALOG_ENTRY_VERSION,
+            table_bucket,
+            principal_scope,
+            idempotency_key,
+            request_fingerprint,
+            created_at_unix_secs,
+            expires_at_unix_secs,
+            outcome,
+        };
+        receipt.validate()?;
+        Ok(receipt)
+    }
+
+    pub(crate) fn validate(&self) -> TableCatalogStoreResult<()> {
+        if self.version != TABLE_CATALOG_ENTRY_VERSION {
+            return Err(TableCatalogStoreError::Invalid(format!(
+                "unsupported REST idempotency receipt version: {}",
+                self.version
+            )));
+        }
+        if self.table_bucket.is_empty() {
+            return Err(TableCatalogStoreError::Invalid(
+                "REST idempotency receipt table_bucket must not be empty".to_string(),
+            ));
+        }
+        crate::table_catalog::validate_rest_idempotency_principal_scope(&self.principal_scope)?;
+        let canonical_key = parse_iceberg_rest_idempotency_key(&self.idempotency_key)?;
+        if canonical_key != self.idempotency_key {
+            return Err(TableCatalogStoreError::Invalid(
+                "REST idempotency receipt key must be normalized lowercase".to_string(),
+            ));
+        }
+        if !crate::table_catalog::is_sha256_lowercase_hex(&self.request_fingerprint) {
+            return Err(TableCatalogStoreError::Invalid(
+                "REST idempotency receipt fingerprint must be a 64-character lowercase hex SHA-256".to_string(),
+            ));
+        }
+        if self.expires_at_unix_secs < self.created_at_unix_secs {
+            return Err(TableCatalogStoreError::Invalid(
+                "REST idempotency receipt expiration precedes creation timestamp".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_active_at(&self, now_unix_secs: i64) -> bool {
+        now_unix_secs < self.expires_at_unix_secs
+    }
+}
