@@ -644,3 +644,29 @@ async fn native_upload_part_uses_frames_and_leaves_the_prior_part_on_failure() {
     old.stream.read_to_end(&mut bytes).await.unwrap();
     assert_eq!(bytes, b"abc");
 }
+
+#[test]
+fn retain_until_with_offset_preserves_the_client_offset_and_rejects_invalid_values() {
+    let instant = time::OffsetDateTime::from_unix_timestamp(1_893_456_000).expect("fixed retain-until instant");
+    let retain_until = crate::app::dto_values::timestamp(instant);
+
+    let utc = retain_until_with_offset(Some(&retain_until), None)
+        .expect("a missing offset keeps the instant")
+        .expect("retain-until is present");
+    assert_eq!(utc, instant);
+    assert_eq!(utc.offset(), time::UtcOffset::UTC);
+
+    let offset = time::UtcOffset::from_whole_seconds(3600).expect("a valid one-hour offset");
+    let shifted = retain_until_with_offset(Some(&retain_until), Some(3600))
+        .expect("a valid offset is accepted")
+        .expect("retain-until is present");
+    assert_eq!(shifted, instant, "the retained instant must not move");
+    assert_eq!(shifted.offset(), offset, "the client offset must be preserved");
+
+    let error = retain_until_with_offset(Some(&retain_until), Some(100_000)).expect_err("an out-of-range offset is invalid");
+    assert_eq!(error.code().as_str(), "InvalidArgument");
+
+    let unrepresentable = rustfs_gateway_types::Timestamp::from_secs(i64::MAX);
+    let error = retain_until_with_offset(Some(&unrepresentable), None).expect_err("an unrepresentable instant is invalid");
+    assert_eq!(error.code().as_str(), "InvalidArgument");
+}
