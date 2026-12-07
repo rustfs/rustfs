@@ -637,26 +637,37 @@ impl PartProofReader {
         read_end: Option<u32>,
     ) -> io::Result<Arc<Self>> {
         part.validate().map_err(|_| corrupt())?;
-        let mut sources = Vec::with_capacity(disks.len());
+        let mut disk_sources =
+            smallvec::SmallVec::<[(&DiskStore, uuid::Uuid); crate::layout::disks_layout::MAX_ERASURE_SET_DRIVE_COUNT]>::new();
         let mut inline = None;
+        let part_number = usize::try_from(part.number).ok();
         for (file, disk) in files.iter().zip(disks) {
-            let part_index = usize::try_from(part.number)
-                .ok()
-                .and_then(|number| file.parts.binary_search_by_key(&number, |p| p.number).ok());
+            let part_index = part_number.and_then(|number| file.parts.binary_search_by_key(&number, |p| p.number).ok());
             if part_index.and_then(|index| file.parts[index].integrity.as_ref()) != Some(&part) {
                 continue;
             }
-            if inline.is_none() && contains_key_str(&file.metadata, SUFFIX_INLINE_INTEGRITY) {
-                let candidate = get_consistent_str(&file.metadata, SUFFIX_INLINE_INTEGRITY)
-                    .and_then(|value| decode_inline_index(&part, value));
-                if let Some(candidate) = candidate {
-                    inline = Some(candidate);
-                }
+            if contains_key_str(&file.metadata, SUFFIX_INLINE_INTEGRITY)
+                && let Some(candidate) = get_consistent_str(&file.metadata, SUFFIX_INLINE_INTEGRITY)
+                    .and_then(|value| decode_inline_index(&part, value))
+            {
+                inline = Some(candidate);
+                break;
             }
             if let (Some(disk), Some(directory)) = (disk, file.data_dir.filter(|id| !id.is_nil())) {
-                sources.push((disk.clone(), format!("{object}/{directory}/{}", part.file_name())));
+                disk_sources.push((disk, directory));
             }
         }
+
+        // An authenticated inline index supplies all records for this part.
+        let sources = if inline.is_some() || disk_sources.is_empty() {
+            Vec::new()
+        } else {
+            let file_name = part.file_name();
+            disk_sources
+                .into_iter()
+                .map(|(disk, directory)| (disk.clone(), format!("{object}/{directory}/{file_name}")))
+                .collect()
+        };
         Ok(Arc::new(Self {
             part,
             sources,
@@ -1282,6 +1293,29 @@ mod tests {
         }
         let prepared = builder.finish(160).await.expect("index");
         let bytes = prepared.inline_bytes().expect("small proof index");
+        let mut inline_file = FileInfo {
+            data_dir: Some(prepared.part.generation),
+            parts: vec![rustfs_filemeta::ObjectPartInfo {
+                number: 1,
+                integrity: Some(prepared.part.clone()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let external_file = inline_file.clone();
+        prepared
+            .set_inline_metadata(&mut inline_file)
+            .expect("attach authenticated inline index");
+        let inline_proof =
+            PartProofReader::new(prepared.part.clone(), &[external_file, inline_file], &disks, volume, "object", None)
+                .expect("inline proof reader");
+        assert!(inline_proof.sources.is_empty(), "inline proofs do not need disk paths");
+        let offset = prepared.part.record_offset(0).expect("record offset");
+        assert_eq!(
+            inline_proof.record(0).await.expect("inline record"),
+            bytes.slice(offset..offset + prepared.part.record_size())
+        );
+
         let part = prepared.part;
         let sources: Vec<_> = disks.into_iter().flatten().map(|disk| (disk, path.to_owned())).collect();
         assert_eq!(sources.len(), 2);
