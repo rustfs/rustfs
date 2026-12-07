@@ -418,6 +418,46 @@ fn normalize_encryption_metadata_case_accepts_lowercase_minio_internal_keys() {
     );
 }
 
+#[test]
+fn encryption_metadata_case_normalization_preserves_values_and_conflict_order() {
+    use crate::core::keying::metadata::normalize_encryption_metadata_case;
+    use std::borrow::Cow;
+
+    let canonical = INTERNAL_ENCRYPTION_IV_HEADER;
+    let uppercase = canonical.to_ascii_uppercase();
+    let titlecase = String::from("X-Rustfs-Encryption-Iv");
+    let unrelated = String::from("x-amz-meta-x-rustfs-encryption-iv");
+    let mut metadata = HashMap::from([
+        (uppercase, String::from("nonce")),
+        (titlecase.clone(), String::from("nonce")),
+        (unrelated.clone(), String::from("user-value")),
+    ]);
+    let normalized = normalize_encryption_metadata_case(&metadata).expect("matching aliases normalize");
+    assert_eq!(normalized.get(canonical).map(String::as_str), Some("nonce"));
+    assert_eq!(normalized.get(&unrelated).map(String::as_str), Some("user-value"));
+    assert_eq!(normalized.len(), metadata.len() + 1);
+
+    metadata.insert(canonical.to_owned(), String::from("nonce"));
+    assert!(matches!(normalize_encryption_metadata_case(&metadata), Ok(Cow::Borrowed(_))));
+    metadata.insert(titlecase, String::from("different-nonce"));
+    assert_eq!(
+        normalize_encryption_metadata_case(&metadata)
+            .expect_err("conflicting nonce")
+            .key,
+        canonical
+    );
+
+    let mode = "x-amz-server-side-encryption";
+    metadata.insert(mode.to_owned(), String::from("AES256"));
+    metadata.insert(mode.to_ascii_uppercase(), String::from("aws:kms"));
+    assert_eq!(
+        normalize_encryption_metadata_case(&metadata)
+            .expect_err("conflicting mode")
+            .key,
+        mode
+    );
+}
+
 struct UnavailableSseDekProvider;
 
 #[async_trait::async_trait]
