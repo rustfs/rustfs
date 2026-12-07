@@ -6855,16 +6855,15 @@ fn should_use_inline_fast_path_with_plan(
     opts: &ObjectOptions,
     plan: ReadPathPlan,
 ) -> bool {
-    if !object_info.is_inline_fast_path_eligible() || fi.data.is_none() || range.is_some() || opts.part_number.is_some() {
-        return false;
-    }
-
-    if plan.shape().is_none() {
-        return false;
-    }
-    // Apply the same materialization contract as metadata pre-verification.
-    // The independent direct-memory reader retains its 128 KiB gate.
-    plan.is_plain() && inline_body_buffering_miss_reason(fi).is_none() && fi.erasure.data_blocks != 0
+    // The plan already verifies the single-part shape and transform metadata.
+    object_info.inlined
+        && object_info.transitioned_object.tier.is_empty()
+        && fi.data.is_some()
+        && range.is_none()
+        && opts.part_number.is_none()
+        && plan.is_plain()
+        && inline_body_buffering_miss_reason(fi).is_none()
+        && fi.erasure.data_blocks != 0
 }
 
 enum SmallWritePath {

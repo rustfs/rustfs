@@ -6657,6 +6657,9 @@ fn inline_fast_path_rejects_part_number_requests() {
     let mut part_opts = opts;
     part_opts.part_number = Some(1);
     assert!(!should_use_inline_fast_path(&None, &object_info, &fi, &part_opts));
+
+    object_info.transitioned_object.tier = "tier".to_owned();
+    assert!(!should_use_inline_fast_path(&None, &object_info, &fi, &ObjectOptions::default()));
 }
 
 #[test]
