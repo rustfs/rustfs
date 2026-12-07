@@ -347,8 +347,9 @@ async fn flush_read_version_coalescer_pending(
     lane_key: ReadVersionCoalescerKey,
     disk: DiskStore,
     opts: ReadOptions,
-    pending: Vec<CoalescedReadVersionRequest>,
+    mut pending: Vec<CoalescedReadVersionRequest>,
 ) {
+    pending.retain(|request| !request.tx.is_closed());
     if pending.is_empty() {
         return;
     }
@@ -1870,5 +1871,66 @@ impl SetDisks {
     #[inline]
     async fn read_version_fanout_barrier(object: &str, disk_index: usize) {
         rename_fanout_barrier::checkpoint(object, disk_index, rename_fanout_barrier::PHASE_READ_VERSION).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn coalescer_skips_cancelled_items_before_batch_dispatch() {
+        let directory = tempfile::tempdir().expect("create fixture disk");
+        let endpoint = disk::endpoint::Endpoint::try_from(directory.path().to_str().expect("UTF-8 fixture path"))
+            .expect("valid local endpoint");
+        let disk = disk::new_disk(
+            &endpoint,
+            &disk::DiskOption {
+                cleanup: false,
+                health_check: false,
+            },
+        )
+        .await
+        .expect("local disk opens");
+        let bucket = "coalescer-cancel-bucket";
+        disk.make_volume(bucket).await.expect("fixture bucket");
+        let opts = ReadOptions::default();
+        let lane = ReadVersionCoalescerKey::new(&disk, &opts);
+        let cancelled = "cancelled-coalescer-object";
+        let live = "live-coalescer-object";
+        let item = |object: &str| BatchReadVersionItem {
+            org_volume: bucket.to_owned(),
+            volume: bucket.to_owned(),
+            path: object.to_owned(),
+            version_id: String::new(),
+        };
+        let cancelled_calls = disk_call_counters::observe(cancelled);
+        let live_calls = disk_call_counters::observe(live);
+        let (cancelled_tx, cancelled_rx) = oneshot::channel();
+        drop(cancelled_rx);
+        let (live_tx, live_rx) = oneshot::channel();
+
+        flush_read_version_coalescer_pending(
+            lane,
+            disk.clone(),
+            opts,
+            vec![
+                CoalescedReadVersionRequest::new(item(cancelled), cancelled_tx),
+                CoalescedReadVersionRequest::new(item(live), live_tx),
+            ],
+        )
+        .await;
+
+        assert!(matches!(
+            live_rx.await.expect("active slot receives its disk error"),
+            Err(DiskError::FileNotFound)
+        ));
+        assert_eq!(live_calls.total(disk_call_counters::KIND_BATCH_READ_VERSION), 1);
+        assert_eq!(cancelled_calls.total(disk_call_counters::KIND_BATCH_READ_VERSION), 0);
+
+        let (tx, rx) = oneshot::channel();
+        drop(rx);
+        flush_read_version_coalescer_pending(lane, disk, opts, vec![CoalescedReadVersionRequest::new(item(cancelled), tx)]).await;
+        assert_eq!(cancelled_calls.total(disk_call_counters::KIND_BATCH_READ_VERSION), 0);
     }
 }
