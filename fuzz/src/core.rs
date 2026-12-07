@@ -253,10 +253,7 @@ pub fn fuzz_filemeta_decode(data: &[u8]) {
 
 /// Exercise the persisted metadata mutation behind configuration-only deletes.
 pub fn fuzz_bucket_config_clear(data: &[u8]) {
-    use ecstore_bucket::metadata::{
-        BUCKET_ACCELERATE_CONFIG, BUCKET_LOGGING_CONFIG, BUCKET_NOTIFICATION_CONFIG, BUCKET_REQUEST_PAYMENT_CONFIG,
-        BUCKET_VERSIONING_CONFIG, BucketMetadata,
-    };
+    use ecstore_bucket::metadata::{BUCKET_LOGGING_CONFIG, BUCKET_NOTIFICATION_CONFIG, BucketMetadata};
     use time::{Duration, OffsetDateTime};
 
     let Some((&selector, payload)) = data.split_first() else {
@@ -281,13 +278,14 @@ pub fn fuzz_bucket_config_clear(data: &[u8]) {
     };
     let acceleration = b"<AccelerateConfiguration><Status>Enabled</Status></AccelerateConfiguration>";
     let request_payment = b"<RequestPaymentConfiguration><Payer>Requester</Payer></RequestPaymentConfiguration>";
-    for (name, xml) in [
-        (BUCKET_NOTIFICATION_CONFIG, notification),
-        (BUCKET_LOGGING_CONFIG, logging),
-        (BUCKET_VERSIONING_CONFIG, versioning),
-        (BUCKET_ACCELERATE_CONFIG, acceleration.as_slice()),
-        (BUCKET_REQUEST_PAYMENT_CONFIG, request_payment.as_slice()),
-    ] {
+    metadata.versioning_config_xml = versioning.to_vec();
+    metadata.versioning_config_updated_at = written;
+    metadata.accelerate_config_xml = acceleration.to_vec();
+    metadata.accelerate_config_updated_at = written;
+    metadata.request_payment_config_xml = request_payment.to_vec();
+    metadata.request_payment_config_updated_at = written;
+
+    for (name, xml) in [(BUCKET_NOTIFICATION_CONFIG, notification), (BUCKET_LOGGING_CONFIG, logging)] {
         metadata.update_config_at(name, xml.to_vec(), written).unwrap();
     }
 
