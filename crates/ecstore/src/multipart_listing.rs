@@ -72,6 +72,11 @@ pub(crate) fn paginate_multipart_listing(
             .cmp(right.key())
             .then_with(|| left.upload_id().cmp(right.upload_id()))
     });
+    entries.dedup_by(|left, right| {
+        std::mem::discriminant(left) == std::mem::discriminant(right)
+            && left.key() == right.key()
+            && left.upload_id() == right.upload_id()
+    });
 
     let is_truncated = source_truncated || entries.len() > max_uploads;
     entries.truncate(max_uploads);
