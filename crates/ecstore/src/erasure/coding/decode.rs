@@ -1141,27 +1141,13 @@ where
         let (shards, errs) = state.parts_mut();
         let read_costs = self.read_costs.as_slice();
         let locality_preference_enabled = self.locality_preference_enabled;
-        let low_cost_available = self
-            .readers
-            .iter()
-            .enumerate()
-            .filter(|(index, reader)| {
-                reader.is_some()
-                    && read_costs
-                        .get(*index)
-                        .copied()
-                        .unwrap_or(ShardReadCost::Unknown)
-                        .is_low_cost()
-            })
-            .count();
-        let remote_available = self
-            .readers
-            .iter()
-            .enumerate()
-            .filter(|(index, reader)| {
-                reader.is_some() && read_costs.get(*index).copied().unwrap_or(ShardReadCost::Unknown).is_remote()
-            })
-            .count();
+        let (mut low_cost_available, mut remote_available) = (0, 0);
+        for (&cost, reader) in read_costs.iter().zip(&self.readers) {
+            if reader.is_some() {
+                low_cost_available += usize::from(cost.is_low_cost());
+                remote_available += usize::from(cost.is_remote());
+            }
+        }
         let mut successful_costs = ShardReadCostCounts::default();
         let mut local_preferred = 0usize;
         let mut fallback_to_remote = 0usize;
