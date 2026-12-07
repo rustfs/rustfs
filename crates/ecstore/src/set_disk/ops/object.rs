@@ -11852,7 +11852,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
 
         let mut raw_lock_summary = DeleteObjectsStageSummary::new("raw_acquire", objects.len(), unique_lock_count);
         if opts.no_lock {
-            locked_objects = unique_objects.into_iter().map(str::to_owned).collect();
+            locked_objects = unique_objects.into_iter().map(Arc::from).collect();
         } else if dist_erasure {
             (failed_map, locked_objects, dist_batch_lock_ids) = self.acquire_dist_delete_object_locks_batch(&batch).await;
         } else {
@@ -11860,7 +11860,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             local_batch_guards = batch_result.guards;
 
             for key in batch_result.successful_locks {
-                locked_objects.insert(key.object.as_ref().to_string());
+                locked_objects.insert(key.object);
             }
 
             for (key, err) in batch_result.failed_locks {
@@ -12062,7 +12062,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     .await;
                     for (lock_name, clean_absent) in probed {
                         if clean_absent {
-                            keys.remove(&lock_name);
+                            keys.remove(lock_name.as_str());
                             prelock_clean_absent_keys.insert(lock_name);
                         }
                     }
@@ -12072,7 +12072,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             // Batch unresolved keys per peer under one total acquisition budget.
             // Confirmed cleanup precedes retries; each key keeps its own quorum
             // and failure result at the set layer.
-            let key_names: Vec<&str> = keys.iter().map(|key| key.as_str()).collect();
+            let key_names: Vec<&str> = keys.iter().map(AsRef::as_ref).collect();
             #[cfg(test)]
             batch_delete_miss_probe::record_transaction_lock_acquire(bucket, &key_names, prelock_clean_absent_keys.len());
             let mut transaction_summary = DeleteObjectsStageSummary::new(
@@ -12093,7 +12093,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                         Err(error) => {
                             transaction_summary.failed_group_count += 1;
                             for (index, lock_name) in lock_names.iter().enumerate() {
-                                if lock_name.as_ref() == key {
+                                if lock_name.as_ref() == key.as_ref() {
                                     del_errs[index] = Some(error.clone());
                                     transaction_summary.failed_object_count += 1;
                                 }

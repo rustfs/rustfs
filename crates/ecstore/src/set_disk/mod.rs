@@ -7357,7 +7357,7 @@ impl SetDisks {
     async fn acquire_dist_delete_object_locks_batch(
         &self,
         batch: &rustfs_lock::BatchLockRequest,
-    ) -> (DeleteLockFailures, HashSet<String>, Vec<Vec<rustfs_lock::LockId>>) {
+    ) -> (DeleteLockFailures, HashSet<Arc<str>>, Vec<Vec<rustfs_lock::LockId>>) {
         let requests: Vec<rustfs_lock::LockRequest> = batch
             .requests
             .iter()
@@ -7575,7 +7575,7 @@ impl SetDisks {
                     for (client_idx, lock_id) in lock_ids_by_object[req_idx].drain(..) {
                         held_lock_ids_by_client[client_idx].push(lock_id);
                     }
-                    locked_objects.insert(req.key.object.as_ref().to_string());
+                    locked_objects.insert(Arc::clone(&req.key.object));
                 }
                 ObjectLockResolution::Pending | ObjectLockResolution::Failed => {
                     for (client_idx, lock_id) in lock_ids_by_object[req_idx].drain(..) {
