@@ -1217,6 +1217,7 @@ impl DiskAPI for DstSimDisk {
                     self.save_delete_tx_record(volume, transaction, &rec).await?;
                 }
             }
+            DeleteRecoveryAction::AdoptHistoricalMarker { .. } => return Err(DiskError::UnsupportedDisk),
             DeleteRecoveryAction::AdoptCommit { authority } => {
                 let (backup_xl, _, _, _) = self
                     .apply_delete_requests_to_live(volume, object, &authority.requests, false)

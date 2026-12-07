@@ -263,15 +263,31 @@ pub fn fuzz_bucket_config_clear(data: &[u8]) {
     let (notification, logging) = payload.split_at(payload.len() / 2);
     let written = OffsetDateTime::UNIX_EPOCH + Duration::seconds(2);
     let cleared = written + Duration::seconds(1);
-    let mut metadata = BucketMetadata::new("config-clear-fixture");
-    metadata.created = written - Duration::seconds(1);
-    metadata.bucket_incarnation_id = uuid::Uuid::from_u128(1);
-    metadata
-        .update_config_at(BUCKET_NOTIFICATION_CONFIG, notification.to_vec(), written)
-        .unwrap();
-    metadata
-        .update_config_at(BUCKET_LOGGING_CONFIG, logging.to_vec(), written)
-        .unwrap();
+    let bucket_name = "config-clear-fixture";
+    let created = written - Duration::seconds(1);
+    let incarnation = uuid::Uuid::from_u128(1);
+    let mut metadata = BucketMetadata::default();
+    metadata.name.push_str(bucket_name);
+    metadata.created = created;
+    metadata.bucket_incarnation_id = incarnation;
+
+    let versioning = if selector & 2 == 0 {
+        b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".as_slice()
+    } else {
+        b"<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>".as_slice()
+    };
+    let acceleration = b"<AccelerateConfiguration><Status>Enabled</Status></AccelerateConfiguration>";
+    let request_payment = b"<RequestPaymentConfiguration><Payer>Requester</Payer></RequestPaymentConfiguration>";
+    metadata.versioning_config_xml = versioning.to_vec();
+    metadata.versioning_config_updated_at = written;
+    metadata.accelerate_config_xml = acceleration.to_vec();
+    metadata.accelerate_config_updated_at = written;
+    metadata.request_payment_config_xml = request_payment.to_vec();
+    metadata.request_payment_config_updated_at = written;
+
+    for (name, xml) in [(BUCKET_NOTIFICATION_CONFIG, notification), (BUCKET_LOGGING_CONFIG, logging)] {
+        metadata.update_config_at(name, xml.to_vec(), written).unwrap();
+    }
 
     let clear_notification = selector & 1 == 0;
     let config = if clear_notification {
@@ -285,9 +301,15 @@ pub fn fuzz_bucket_config_clear(data: &[u8]) {
     let mut restored = BucketMetadata::default();
     restored.decode_from(&mut bytes.as_slice()).unwrap();
 
-    assert_eq!(restored.name, metadata.name);
-    assert_eq!(restored.created, metadata.created);
-    assert_eq!(restored.bucket_incarnation_id, metadata.bucket_incarnation_id);
+    assert_eq!(restored.name, bucket_name);
+    assert_eq!(restored.created, created);
+    assert_eq!(restored.bucket_incarnation_id, incarnation);
+    assert_eq!(restored.versioning_config_xml, versioning);
+    assert_eq!(restored.versioning_config_updated_at, written);
+    assert_eq!(restored.accelerate_config_xml, acceleration);
+    assert_eq!(restored.accelerate_config_updated_at, written);
+    assert_eq!(restored.request_payment_config_xml, request_payment);
+    assert_eq!(restored.request_payment_config_updated_at, written);
     if clear_notification {
         assert!(restored.notification_config_xml.is_empty());
         assert_eq!(restored.notification_config_updated_at, cleared);

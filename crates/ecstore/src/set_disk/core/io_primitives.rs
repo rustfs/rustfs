@@ -735,9 +735,9 @@ pub(in crate::set_disk) struct BitrotReaderSetup {
     /// when another disk subsequently fails.
     pub(in crate::set_disk) deferred_reopeners: Vec<Option<DeferredReaderReopener>>,
     pub(in crate::set_disk) errors: Vec<Option<DiskError>>,
-    pub(in crate::set_disk) scheduled: Vec<bool>,
-    pub(in crate::set_disk) attempted: Vec<bool>,
-    pub(in crate::set_disk) ready: Vec<bool>,
+    pub(in crate::set_disk) scheduled: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]>,
+    pub(in crate::set_disk) attempted: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]>,
+    pub(in crate::set_disk) ready: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]>,
     pub(in crate::set_disk) scheduled_count: usize,
     pub(in crate::set_disk) attempted_count: usize,
     pub(in crate::set_disk) ready_count: usize,
@@ -869,9 +869,9 @@ impl BitrotReaderSetup {
             deferred_stripe_handles: (0..shards).map(|_| None).collect(),
             deferred_reopeners: (0..shards).map(|_| None).collect(),
             errors: vec![Some(DiskError::DiskNotFound); shards],
-            scheduled: vec![false; shards],
-            attempted: vec![false; shards],
-            ready: vec![false; shards],
+            scheduled: smallvec::smallvec![false; shards],
+            attempted: smallvec::smallvec![false; shards],
+            ready: smallvec::smallvec![false; shards],
             scheduled_count: 0,
             attempted_count: 0,
             ready_count: 0,
@@ -1006,6 +1006,13 @@ impl BitrotReaderSetup {
     }
 }
 
+fn disk_shard_path(object: &str, file: &FileInfo, part_number: usize) -> Option<String> {
+    file.data.is_none().then(|| {
+        let data_dir = file.data_dir.unwrap_or_default();
+        format!("{object}/{data_dir}/part.{part_number}")
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::set_disk) fn schedule_bitrot_reader_task_with_frame_size<'a>(
     reader_tasks: &mut FuturesUnordered<BitrotReaderTask<'a>>,
@@ -1030,16 +1037,15 @@ pub(in crate::set_disk) fn schedule_bitrot_reader_task_with_frame_size<'a>(
     }
 
     let inline_data = files[idx].data.clone();
-    let data_dir = files[idx].data_dir.unwrap_or_default();
     let disk = disks[idx].as_ref();
-    let path = format!("{object}/{data_dir}/part.{part_number}");
+    let path = disk_shard_path(object, &files[idx], part_number);
 
     reader_tasks.push(Box::pin(async move {
         let result = create_bitrot_reader_from_bytes_with_frame_size_and_stage_metrics(
             inline_data,
             disk,
             bucket,
-            &path,
+            path.as_deref().unwrap_or(object),
             read_offset,
             read_length,
             shard_size,
@@ -1148,8 +1154,11 @@ fn deferred_reader_reopener_with_frame_size(
     skip_verify_bitrot: bool,
     use_mmap_read: bool,
 ) -> DeferredReaderReopener {
-    let bucket = bucket.to_owned();
-    let path = path.to_owned();
+    let (bucket, path) = if inline_data.is_some() {
+        (String::new(), String::new())
+    } else {
+        (bucket.to_owned(), path.to_owned())
+    };
     Arc::new(move |stripe_index| {
         let (reader, handle) = create_deferred_bitrot_reader_with_stripe_handle_and_frame_size(
             inline_data.clone(),
@@ -1294,14 +1303,14 @@ fn fill_deferred_bitrot_readers_with_frame_size_and_skip(
         let skip_eager = !setup.attempted[idx] && skip_eager_deferred.get(idx).copied().unwrap_or(false);
         let inline_data = files[idx].data.clone();
         let disk = disks[idx].clone();
-        let data_dir = files[idx].data_dir.unwrap_or_default();
-        let path = format!("{object}/{data_dir}/part.{part_number}");
+        let disk_path = disk_shard_path(object, &files[idx], part_number);
+        let path = disk_path.as_deref().unwrap_or(object);
         let reopener = (demand_bound_lockstep || preserve_hedged_readers || skip_eager).then(|| {
             deferred_reader_reopener_with_frame_size(
                 inline_data.clone(),
                 disk.clone(),
                 bucket,
-                &path,
+                path,
                 read_offset,
                 read_length,
                 shard_size,
@@ -1328,7 +1337,7 @@ fn fill_deferred_bitrot_readers_with_frame_size_and_skip(
             inline_data,
             disk,
             bucket,
-            &path,
+            path,
             read_offset,
             read_length,
             shard_size,
@@ -1361,14 +1370,14 @@ fn fill_deferred_bitrot_readers_with_frame_size_and_skip(
 
         let inline_data = files[idx].data.clone();
         let disk = disks[idx].clone();
-        let data_dir = files[idx].data_dir.unwrap_or_default();
-        let path = format!("{object}/{data_dir}/part.{part_number}");
+        let disk_path = disk_shard_path(object, &files[idx], part_number);
+        let path = disk_path.as_deref().unwrap_or(object);
         let reopener = demand_bound_lockstep.then(|| {
             deferred_reader_reopener_with_frame_size(
                 inline_data.clone(),
                 disk.clone(),
                 bucket,
-                &path,
+                path,
                 read_offset,
                 read_length,
                 shard_size,
@@ -1382,7 +1391,7 @@ fn fill_deferred_bitrot_readers_with_frame_size_and_skip(
             inline_data,
             disk,
             bucket,
-            &path,
+            path,
             read_offset,
             read_length,
             shard_size,
@@ -1499,7 +1508,9 @@ async fn try_create_bitrot_readers_via_batch_pread_with_outcome(
         return BatchPreadOutcome::NotEligible;
     }
 
-    let mut batch_items: Vec<(usize, std::path::PathBuf, usize, usize)> = Vec::new();
+    let mut batch_items = Vec::new();
+    let mut shard_path = String::new();
+    let mut previous_data_dir = None;
     for (idx, disk_op) in disks.iter().enumerate() {
         if files.get(idx).is_some_and(|fi| fi.data.is_some()) {
             record_decision(LocalBatchReadDecision::InlineData);
@@ -1507,9 +1518,12 @@ async fn try_create_bitrot_readers_via_batch_pread_with_outcome(
         }
         if let Some(disk) = disk_op.as_ref() {
             let data_dir = files[idx].data_dir.unwrap_or_default();
-            let path_str = format!("{object}/{data_dir}/part.{part_number}");
-            match disk.get_object_path_for_io_if_local(bucket, &path_str) {
-                Some(Ok(p)) => batch_items.push((idx, p, adj_off, adj_len)),
+            if previous_data_dir != Some(data_dir) {
+                shard_path = format!("{object}/{data_dir}/part.{part_number}");
+                previous_data_dir = Some(data_dir);
+            }
+            match disk.get_object_path_for_io_if_local(bucket, &shard_path) {
+                Some(Ok(p)) => batch_items.push((idx, p)),
                 Some(Err(_)) => {
                     record_decision(LocalBatchReadDecision::InvalidPath);
                     return BatchPreadOutcome::NotEligible;
@@ -1521,6 +1535,8 @@ async fn try_create_bitrot_readers_via_batch_pread_with_outcome(
             }
         }
     }
+
+    drop(shard_path);
 
     if batch_items.is_empty() {
         record_decision(LocalBatchReadDecision::NoLocalShards);
@@ -1542,17 +1558,16 @@ async fn try_create_bitrot_readers_via_batch_pread_with_outcome(
         }
     }
     let mut batch_size = if data_first {
-        batch_items.iter().take_while(|(idx, _, _, _)| *idx < data_shards).count()
+        batch_items.iter().take_while(|(idx, _)| *idx < data_shards).count()
     } else {
         batch_items.len()
     };
     let mut pending = batch_items.into_iter();
     let mut selected_recorded = false;
     loop {
-        let batch_slice: Vec<_> = pending.by_ref().take(batch_size).collect();
-        if !batch_slice.is_empty() {
-            let lengths: Vec<usize> = batch_slice.iter().map(|(_, _, _, length)| *length).collect();
-            let Some(permits) = global_in_flight_read_budget().try_reserve_batch(&lengths) else {
+        let count = batch_size.min(pending.len());
+        if count != 0 {
+            let Some(permits) = global_in_flight_read_budget().try_reserve_uniform_batch(adj_len, count) else {
                 // Drop any shard readers materialized in earlier loop rounds so
                 // their permits return to the global budget before falling back
                 // to the streaming path.
@@ -1566,18 +1581,15 @@ async fn try_create_bitrot_readers_via_batch_pread_with_outcome(
                 record_decision(LocalBatchReadDecision::Selected);
                 selected_recorded = true;
             }
-            let mut indices = Vec::with_capacity(batch_slice.len());
-            let requests: Vec<_> = batch_slice
-                .into_iter()
-                .zip(permits)
-                .map(|((idx, path, offset, length), permit)| {
-                    setup.mark_scheduled(idx);
-                    indices.push(idx);
-                    #[cfg(test)]
-                    disk_call_counters::record(object, disk_call_counters::KIND_DISK_SHARD_OPEN, idx);
-                    (path, offset, length, permit)
-                })
-                .collect();
+            let mut indices = smallvec::SmallVec::<[usize; MAX_ERASURE_SET_DRIVE_COUNT]>::with_capacity(count);
+            let mut requests = Vec::with_capacity(count);
+            for ((idx, path), permit) in pending.by_ref().take(count).zip(permits) {
+                setup.mark_scheduled(idx);
+                indices.push(idx);
+                #[cfg(test)]
+                disk_call_counters::record(object, disk_call_counters::KIND_DISK_SHARD_OPEN, idx);
+                requests.push((path, adj_off, adj_len, permit));
+            }
             for (idx, result) in indices.into_iter().zip(batch_shard_pread_with_permits(requests).await) {
                 let result = result.map(|bytes| {
                     Some(BitrotReader::new_with_frame_size(
@@ -1749,7 +1761,7 @@ pub(in crate::set_disk) async fn create_bitrot_readers_until_quorum_all_shards_w
 
     record_bitrot_reader_setup_strategy(strategy, mode, attribution);
 
-    let deprioritized: Vec<bool> = disks
+    let deprioritized: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]> = disks
         .iter()
         .enumerate()
         .map(|(idx, disk)| {
@@ -2108,7 +2120,7 @@ pub(in crate::set_disk) async fn create_bitrot_readers_until_quorum_with_prefere
     record_bitrot_reader_setup_strategy(strategy, mode, attribution);
 
     let schedule_stage_start = stage_metrics.map(|_| Instant::now());
-    let deprioritized: Vec<bool> = disks
+    let deprioritized: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]> = disks
         .iter()
         .enumerate()
         .map(|(idx, disk)| {
@@ -2117,7 +2129,7 @@ pub(in crate::set_disk) async fn create_bitrot_readers_until_quorum_with_prefere
         .collect();
     let initial_target = setup.setup_target(data_shards, parity_shards, mode);
     let data_end = data_shards.min(total_shards);
-    let initial_indices: Vec<usize> = if deprioritized.iter().any(|flag| *flag) {
+    let initial_indices: smallvec::SmallVec<[usize; MAX_ERASURE_SET_DRIVE_COUNT]> = if deprioritized.iter().any(|flag| *flag) {
         (0..data_end)
             .filter(|&idx| !deprioritized[idx])
             .chain((data_shards..total_shards).filter(|&idx| !deprioritized[idx]))
@@ -10405,7 +10417,14 @@ mod tests {
             let recorder = run(async {
                 for (data_first, expected) in [("true", 2usize), ("false", 4)] {
                     temp_env::async_with_vars([(ENV_RUSTFS_GET_DATA_BLOCKS_FIRST_READER_SETUP, Some(data_first))], async {
-                        let fixture = Fixture::new("q-batch-selection", &format!("data-first-{data_first}")).await;
+                        let mut fixture = Fixture::new("q-batch-selection", &format!("data-first-{data_first}")).await;
+                        let relocated = Uuid::new_v4();
+                        let path = fixture.path(1);
+                        let old_dir = path.parent().expect("fixture data directory");
+                        tokio::fs::rename(old_dir, old_dir.with_file_name(relocated.to_string()))
+                            .await
+                            .expect("move one shard to a different data directory");
+                        fixture.files[1].data_dir = Some(relocated);
                         let calls = disk_call_counters::observe(&fixture.object);
                         let setup = fixture
                             .setup(0, fixture.plain_shards[0].len(), BitrotReaderSetupMode::ReadQuorum, true)

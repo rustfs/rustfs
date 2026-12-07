@@ -3275,6 +3275,70 @@ impl DeleteRecoveryJournal {
         })
     }
 
+    /// Only a single certified versioned marker creation supports historical replay.
+    pub(crate) fn historical_marker_request(&self) -> Option<(&FileInfo, &DeleteRecoveryVersionIdentity)> {
+        let [request] = self.requests.as_slice() else { return None };
+        let origin = self.original_versions.first()?;
+        let incarnation = self.bucket_incarnation.filter(|id| !id.is_nil())?;
+        let marker_id = request.version_id.filter(|id| !id.is_nil())?;
+        let origin_id = origin.version_id.filter(|id| !id.is_nil())?;
+        if self.protocol_version != DELETE_RECOVERY_PROTOCOL_VERSION
+            || self.original_digest.is_none()
+            || self.target_digest.is_none()
+            || !self.data_dirs.is_empty()
+            || !self.deleted_versions.is_empty()
+            || !request.mark_deleted
+            || !request.is_canonical_delete_marker()
+            || request.tier_free_version()
+            || !request.version_purge_status().is_empty()
+            || request.delete_marker_incarnation() != Some(incarnation)
+            || origin.deleted
+            || origin_id == marker_id
+            || origin.mod_time? >= request.mod_time?
+            || self
+                .original_versions
+                .iter()
+                .any(|version| version.version_id == Some(marker_id))
+        {
+            return None;
+        }
+        Some((request, origin))
+    }
+
+    pub(crate) fn historical_marker_identity(&self) -> Option<DeleteRecoveryVersionIdentity> {
+        let (request, _) = self.historical_marker_request()?;
+        let mut metadata = rustfs_filemeta::FileMeta::new();
+        if metadata.delete_version(request).ok()?.is_some() {
+            return None;
+        }
+        let [version] = metadata.versions.as_slice() else { return None };
+        let info = version.into_fileinfo(&self.volume, &self.object, true).ok()?;
+        DeleteRecoveryVersionIdentity::from_file_info(info).ok()
+    }
+
+    pub(crate) fn matches_historical_marker_source(
+        &self,
+        current: &[DeleteRecoveryVersionIdentity],
+        marker: &DeleteRecoveryVersionIdentity,
+    ) -> bool {
+        let Some((request, origin)) = self.historical_marker_request() else { return false };
+        if !marker.deleted
+            || marker.data_dir.is_some()
+            || marker.version_id != request.version_id
+            || marker.mod_time != request.mod_time
+            || !current
+                .first()
+                .and_then(|head| head.mod_time)
+                .zip(marker.mod_time)
+                .is_some_and(|(head, timestamp)| head > timestamp)
+            || !current.contains(origin)
+        {
+            return false;
+        }
+        let mut matching_id = current.iter().filter(|version| version.version_id == marker.version_id);
+        matching_id.next().is_none_or(|version| version == marker) && matching_id.next().is_none()
+    }
+
     /// Matches immutable local preparation intent against an independently
     /// inspected same-transaction commit receipt. This match is not authority
     /// by itself; the coordinator must supply the certified receipt.
@@ -3399,7 +3463,13 @@ pub enum DeleteRecoveryAction {
     FinalizeCommit,
     Rollback,
     DiscardLegacy,
-    AdoptCommit { authority: Box<DeleteRecoveryJournal> },
+    AdoptCommit {
+        authority: Box<DeleteRecoveryJournal>,
+    },
+    AdoptHistoricalMarker {
+        authority: Box<DeleteRecoveryJournal>,
+        marker: DeleteRecoveryVersionIdentity,
+    },
 }
 
 /// A complete inventory or a work-limit refusal. No public discovery cursor is allocated.
@@ -3569,7 +3639,7 @@ impl DeleteRecoveryRpcOperation {
     pub fn max_wire_payload_bytes(&self) -> usize {
         match self {
             Self::SettleBounded(BoundedDeleteRecoverySettlement {
-                action: DeleteRecoveryAction::AdoptCommit { .. },
+                action: DeleteRecoveryAction::AdoptCommit { .. } | DeleteRecoveryAction::AdoptHistoricalMarker { .. },
                 ..
             })
             | Self::ApplyVersion { .. }
@@ -3578,7 +3648,7 @@ impl DeleteRecoveryRpcOperation {
             | Self::TryPublishPreparedBatch { .. }
             | Self::TryFinishAndFinalizePreparedBatch { .. }
             | Self::Settle {
-                action: DeleteRecoveryAction::AdoptCommit { .. },
+                action: DeleteRecoveryAction::AdoptCommit { .. } | DeleteRecoveryAction::AdoptHistoricalMarker { .. },
                 ..
             } => rustfs_protos::DELETE_RECOVERY_MAX_PAYLOAD_BYTES,
             _ => rustfs_protos::DELETE_RECOVERY_MAX_CONTROL_PAYLOAD_BYTES,

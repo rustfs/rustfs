@@ -28,7 +28,8 @@ use super::super::encode_msgpack_map;
 const NODE_HEAL_STATUS_PREVIOUS_VERSION: u8 = 1;
 const NODE_HEAL_STATUS_VERSION: u8 = 2;
 const NODE_HEAL_STATUS_MAX_SIZE: usize = 64 * 1024;
-const NODE_REPLACEMENT_RECOVERY_STATUS_VERSION: u8 = 1;
+const NODE_REPLACEMENT_RECOVERY_STATUS_PREVIOUS_VERSION: u8 = 1;
+const NODE_REPLACEMENT_RECOVERY_STATUS_VERSION: u8 = 2;
 const NODE_REPLACEMENT_RECOVERY_STATUS_MAX_SIZE: usize = 64 * 1024;
 const HEAL_TOPOLOGY_FINGERPRINT_DOMAIN: &[u8] = b"rustfs-heal-topology-v1\0";
 
@@ -397,6 +398,18 @@ impl NodeReplacementRecoveryStatusSnapshot {
             snapshot,
         }
     }
+
+    /// Whether the peer answered at a version that cannot be trusted to
+    /// distinguish a transferred generation from an unrecoverable one.
+    pub(crate) fn is_legacy(&self) -> bool {
+        self.version < NODE_REPLACEMENT_RECOVERY_STATUS_VERSION
+    }
+}
+
+impl From<rustfs_heal::ReplacementRecoverySnapshot> for NodeReplacementRecoveryStatusSnapshot {
+    fn from(snapshot: rustfs_heal::ReplacementRecoverySnapshot) -> Self {
+        Self::new(snapshot)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -457,10 +470,32 @@ pub(crate) async fn capture_node_replacement_recovery_status() -> NodeReplacemen
     NodeReplacementRecoveryStatusSnapshot::new(rustfs_heal::current_replacement_recovery_snapshot().await)
 }
 
+/// Encodes the snapshot for the caller's protocol version. A caller below
+/// version 2 may predate [`rustfs_heal::ReplacementRecoveryState::Transferred`]
+/// and rejects unknown fields, so it receives `Unrecoverable` with the same
+/// record reason and no successor, which it can always decode. That projection
+/// loses the transfer, so such a snapshot is no longer definitive. It adds no
+/// snapshot reason: the coordinator reports its own reason for any
+/// non-definitive peer, and the projection must never grow past the size an
+/// older caller accepts.
 pub(crate) fn encode_node_replacement_recovery_status(
     snapshot: &NodeReplacementRecoveryStatusSnapshot,
+    protocol_version: u32,
 ) -> Result<Vec<u8>, String> {
-    encode_msgpack_map(snapshot).map_err(|err| format!("failed to encode replacement recovery status: {err}"))
+    let mut snapshot = snapshot.clone();
+    if protocol_version < rustfs_protos::REPLACEMENT_RECOVERY_STATUS_PROTOCOL_VERSION {
+        snapshot.version = NODE_REPLACEMENT_RECOVERY_STATUS_PREVIOUS_VERSION;
+        for record in &mut snapshot.snapshot.records {
+            if record.state == rustfs_heal::ReplacementRecoveryState::Transferred {
+                record.state = rustfs_heal::ReplacementRecoveryState::Unrecoverable;
+                snapshot.snapshot.definitive = false;
+            }
+            record.successor_task_id = None;
+        }
+    } else {
+        snapshot.version = NODE_REPLACEMENT_RECOVERY_STATUS_VERSION;
+    }
+    encode_msgpack_map(&snapshot).map_err(|err| format!("failed to encode replacement recovery status: {err}"))
 }
 
 pub(crate) fn decode_node_replacement_recovery_status(data: &[u8]) -> Result<NodeReplacementRecoveryStatusSnapshot, String> {
@@ -473,7 +508,10 @@ pub(crate) fn decode_node_replacement_recovery_status(data: &[u8]) -> Result<Nod
     if usize::try_from(deserializer.get_ref().position()).ok() != Some(data.len()) {
         return Err("replacement recovery status contains trailing data".to_string());
     }
-    if wire.version != NODE_REPLACEMENT_RECOVERY_STATUS_VERSION {
+    if !matches!(
+        wire.version,
+        NODE_REPLACEMENT_RECOVERY_STATUS_PREVIOUS_VERSION | NODE_REPLACEMENT_RECOVERY_STATUS_VERSION
+    ) {
         return Err(format!("unsupported replacement recovery status version: {}", wire.version));
     }
     Ok(NodeReplacementRecoveryStatusSnapshot {
@@ -893,10 +931,48 @@ mod tests {
             reason: None,
         });
 
-        let encoded = encode_node_replacement_recovery_status(&snapshot).expect("snapshot should encode");
-        let decoded = decode_node_replacement_recovery_status(&encoded).expect("snapshot should decode");
-
+        let current =
+            encode_node_replacement_recovery_status(&snapshot, rustfs_protos::REPLACEMENT_RECOVERY_STATUS_PROTOCOL_VERSION)
+                .expect("snapshot should encode");
+        let decoded = decode_node_replacement_recovery_status(&current).expect("snapshot should decode");
         assert_eq!(decoded, snapshot);
+        assert!(!decoded.is_legacy());
+        let wire: serde_json::Value = rmp_serde::from_slice(&current).expect("current payload is msgpack");
+        assert_eq!(wire["version"], 2);
+        assert_eq!(wire["snapshot"]["records"][1]["state"], "transferred");
+        assert_eq!(wire["snapshot"]["records"][1]["successorTaskId"], "33333333-3333-4333-8333-333333333333");
+
+        // A caller that predates the protocol field sends an empty request (0).
+        let previous = encode_node_replacement_recovery_status(&snapshot, 0).expect("snapshot should encode");
+        let wire: serde_json::Value = rmp_serde::from_slice(&previous).expect("previous payload is msgpack");
+        assert_eq!(wire["version"], 1, "a previous caller only accepts version 1");
+        let transferred = &wire["snapshot"]["records"][1];
+        assert_eq!(transferred["state"], "unrecoverable", "a previous caller never sees an unknown state");
+        assert_eq!(transferred["reason"], "replacement responsibility transferred");
+        assert!(transferred.get("successorTaskId").is_none(), "a previous caller rejects unknown fields");
+        assert_eq!(
+            wire["snapshot"]["definitive"], false,
+            "a previous caller must not certify a transfer as unrecoverable"
+        );
+        assert!(wire["snapshot"]["reason"].is_null());
+        assert!(
+            previous.len() <= current.len(),
+            "a previous caller must never receive more bytes than the current reply, so its size limit still holds"
+        );
+
+        let decoded = decode_node_replacement_recovery_status(&previous).expect("current callers accept version 1");
+        assert!(decoded.is_legacy());
+        assert_eq!(decoded.snapshot.records[1].state, ReplacementRecoveryState::Unrecoverable);
+
+        // Without a transfer the previous encoding loses nothing and stays definitive.
+        let mut lossless = snapshot;
+        lossless.snapshot.records.truncate(1);
+        let previous = encode_node_replacement_recovery_status(&lossless, 1).expect("snapshot should encode");
+        let decoded = decode_node_replacement_recovery_status(&previous).expect("current callers accept version 1");
+        assert!(decoded.is_legacy());
+        assert!(decoded.snapshot.definitive);
+        assert_eq!(decoded.snapshot.reason, None);
+        assert_eq!(decoded.snapshot.records, lossless.snapshot.records);
     }
 
     #[test]
@@ -906,8 +982,8 @@ mod tests {
             definitive: true,
             reason: None,
         });
-        snapshot.version += 1;
-        let encoded = encode_node_replacement_recovery_status(&snapshot).expect("snapshot should encode");
+        snapshot.version = super::NODE_REPLACEMENT_RECOVERY_STATUS_VERSION + 1;
+        let encoded = rmp_serde::to_vec_named(&snapshot).expect("snapshot should encode");
         assert!(
             decode_node_replacement_recovery_status(&encoded)
                 .expect_err("unknown version should fail closed")
@@ -915,7 +991,9 @@ mod tests {
         );
 
         snapshot.version = super::NODE_REPLACEMENT_RECOVERY_STATUS_VERSION;
-        let mut encoded = encode_node_replacement_recovery_status(&snapshot).expect("snapshot should encode");
+        let mut encoded =
+            encode_node_replacement_recovery_status(&snapshot, rustfs_protos::REPLACEMENT_RECOVERY_STATUS_PROTOCOL_VERSION)
+                .expect("snapshot should encode");
         encoded.push(0);
         assert!(
             decode_node_replacement_recovery_status(&encoded)

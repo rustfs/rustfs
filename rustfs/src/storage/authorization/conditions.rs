@@ -266,37 +266,68 @@ pub(crate) fn merge_request_object_tag_conditions(
     Ok(())
 }
 
-/// The request facts of `req` for an authorization decision about `target`, read now.
-pub(crate) fn request_authz_facts<R: AuthorizationRequest + ?Sized>(req: &R, mut target: AuthzTarget<'_>) -> AuthzFacts {
+/// Builds [`AuthzFacts`] for `req` while honoring `PostObject`'s form-only authentication
+/// boundary: `PostObject` requests unconditionally force `raw_query = None`, `s3:authType = "POST"`,
+/// and `s3:signatureversion = None` over `req.policy_headers()`, while non-`PostObject` requests
+/// never classify `multipart/form-data` or bare `Action` wire headers as `POST` or `STS`.
+fn post_aware_authz_facts<R: AuthorizationRequest + ?Sized>(
+    req: &R,
+    mut target: AuthzTarget<'_>,
+    raw_query: Option<&str>,
+) -> AuthzFacts {
     if target.action != Action::S3Action(S3Action::CreateBucketAction) {
         target.location_constraint = None;
     }
-    // A POST upload applies its form fields, not its headers, so the policy
-    // decision must read the values the handler stores. When no POST form
-    // projection is installed, a `multipart/form-data` or bare `Action` header
-    // on an S3 request must not relabel it as POST or STS.
-    let is_post_form = !std::ptr::eq(req.policy_headers(), req.headers());
-    let method = if is_post_form { http::Method::POST } else { http::Method::GET };
-    AuthzFacts::from_request_parts_with_method(
+    let is_post = req.is_post_object();
+    let (method, raw_query) = if is_post {
+        (http::Method::POST, None)
+    } else {
+        (http::Method::GET, raw_query)
+    };
+    let facts = AuthzFacts::from_request_parts_with_method(
         Some(&method),
         req.policy_headers(),
-        req.uri().query(),
+        raw_query,
         req.remote_addr(),
         req.client_info(),
         target,
         OffsetDateTime::now_utc(),
     )
-    .without_s3_header_sts()
-    .with_caller_authentication(if req.permission_probe() {
-        req.permission_probe_caller_authentication()
+    .without_s3_header_sts();
+    let facts = if is_post {
+        facts.with_post_object_authentication()
     } else {
-        None
-    })
-    .with_planned_auth_type(if req.permission_probe() {
-        req.permission_probe_auth_type()
-    } else {
-        None
-    })
+        facts
+    };
+    facts
+        .with_caller_authentication(if req.permission_probe() {
+            req.permission_probe_caller_authentication()
+        } else {
+            None
+        })
+        .with_planned_auth_type(if req.permission_probe() {
+            req.permission_probe_auth_type()
+        } else {
+            None
+        })
+}
+
+/// Forwards legacy secret headers into `conditions` only for requests whose wire HTTP headers
+/// participate in authentication; browser `PostObject` uploads authenticate multipart form
+/// fields only, so unsigned wire `Authorization`, `x-amz-security-token`, and customer-key
+/// headers must never enter policy or OPA condition inputs.
+fn forward_authenticated_secret_headers<R: AuthorizationRequest + ?Sized>(
+    req: &R,
+    conditions: &mut HashMap<String, Vec<String>>,
+) {
+    if !req.is_post_object() {
+        forward_secret_headers(req.headers(), conditions);
+    }
+}
+
+/// The request facts of `req` for an authorization decision about `target`, read now.
+pub(crate) fn request_authz_facts<R: AuthorizationRequest + ?Sized>(req: &R, target: AuthzTarget<'_>) -> AuthzFacts {
+    post_aware_authz_facts(req, target, req.uri().query())
 }
 
 pub(crate) fn request_principal<'a, R: AuthorizationRequest + ?Sized>(
@@ -336,7 +367,7 @@ pub(crate) fn authorization_conditions_with_internal<R: AuthorizationRequest + ?
     } else {
         build_conditions(principal, facts)
     };
-    if !std::ptr::eq(req.policy_headers(), req.headers())
+    if req.is_post_object()
         || req.req_info().is_some_and(|info| info.keystone_session_present.is_some())
         || req.permission_probe()
     {
@@ -345,7 +376,7 @@ pub(crate) fn authorization_conditions_with_internal<R: AuthorizationRequest + ?
         // any query signing timestamp is unverified.
         conditions.remove("signatureAge");
     }
-    forward_secret_headers(req.headers(), &mut conditions);
+    forward_authenticated_secret_headers(req, &mut conditions);
     if internal_object_authorization {
         retain_internal_object_authorization_conditions(&mut conditions, principal.claims());
     }
@@ -526,16 +557,9 @@ pub(crate) fn resource_free_condition_values<R: AuthorizationRequest + ?Sized>(
         version_id: None,
         location_constraint: None,
     };
-    let facts = AuthzFacts::from_request_parts(
-        req.headers(),
-        None,
-        req.remote_addr(),
-        req.client_info(),
-        target,
-        OffsetDateTime::now_utc(),
-    );
+    let facts = post_aware_authz_facts(req, target, None);
     let mut conditions = build_conditions(&principal, &facts);
-    forward_secret_headers(req.headers(), &mut conditions);
+    forward_authenticated_secret_headers(req, &mut conditions);
     conditions
 }
 
@@ -692,6 +716,123 @@ mod signature_age_post_tests {
             !keystone_conditions.contains_key("signatureAge"),
             "Keystone header-token request must not derive signatureAge from unverified query parameters"
         );
+    }
+
+    #[test]
+    fn post_object_conditions_isolate_form_auth_and_drop_unsigned_wire_secrets() {
+        let cred = rustfs_credentials::Credentials {
+            access_key: "ASIASTSTEST0001".to_owned(),
+            parent_user: "writer".to_owned(),
+            session_token: "verified-form-token".to_owned(),
+            expiration: Some(time::OffsetDateTime::now_utc() + time::Duration::hours(1)),
+            ..Default::default()
+        };
+        let principal = AuthzPrincipal::new(&cred, "");
+        let target = || AuthzTarget {
+            action: Action::S3Action(S3Action::PutObjectAction),
+            bucket: "vault",
+            object: "report.txt",
+            version_id: None,
+            location_constraint: None,
+        };
+        let spoofed_auth =
+            "AWS4-HMAC-SHA256 Credential=ASIASTSTEST0001/20260801/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=00";
+        let presigned_uri = "/vault?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=ASIASTSTEST0001%2F20260801%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20260801T000000Z&X-Amz-Expires=60&X-Amz-SignedHeaders=host&X-Amz-Signature=00&prefix=spoofed";
+
+        // Cover valid, missing, and duplicate Content-Type headers alongside cloned wire headers
+        // (`Authorization`, `Action: AssumeRole`, secret headers) and presigned query parameters.
+        for (shape, content_types) in [
+            ("single-multipart", &["multipart/form-data; boundary=test"][..]),
+            ("missing-content-type", &[][..]),
+            (
+                "duplicate-content-type",
+                &["multipart/form-data; boundary=one", "multipart/form-data; boundary=two"][..],
+            ),
+        ] {
+            let mut builder = request(Method::POST)
+                .uri(presigned_uri)
+                .header("action", "AssumeRole")
+                .header("authorization", spoofed_auth)
+                .header("x-amz-security-token", "forged-wire-token")
+                .header("x-amz-server-side-encryption-customer-key", "forged-customer-key")
+                .header("x-amz-copy-source-server-side-encryption-customer-key", "forged-source-key");
+            for ct in content_types {
+                builder = builder.header("content-type", *ct);
+            }
+            let mut post = builder.build();
+            post.install_post_object_marker();
+            // Simulate PostObjectFormPolicy::install cloning wire headers into policy_headers.
+            let cloned_wire = post.headers().clone();
+            post.install_post_object_policy_headers(PostObjectPolicyHeaders(cloned_wire));
+
+            let marker_facts = request_authz_facts(&post, target());
+            let marker_conditions = authorization_conditions(&post, &principal, &marker_facts).expect("POST marker conditions");
+            let list_facts = request_authz_facts(
+                &post,
+                AuthzTarget {
+                    action: Action::S3Action(S3Action::ListBucketAction),
+                    bucket: "vault",
+                    object: "",
+                    version_id: None,
+                    location_constraint: None,
+                },
+            );
+            let list_conditions = authorization_conditions(&post, &principal, &list_facts).expect("POST list conditions");
+            assert!(
+                !list_conditions.contains_key("prefix"),
+                "{shape}: POST must ignore URL query listing keys"
+            );
+            let kms_conditions = super::resource_free_condition_values(&post, &cred);
+            for (label, map) in [("s3", &marker_conditions), ("kms", &kms_conditions)] {
+                assert_eq!(map.get("authType"), Some(&vec!["POST".to_owned()]), "{shape}/{label}");
+                assert!(!map.contains_key("signatureversion"), "{shape}/{label}");
+                assert!(!map.contains_key("signatureAge"), "{shape}/{label}");
+                for secret_header in [
+                    "authorization",
+                    "x-amz-security-token",
+                    "x-amz-server-side-encryption-customer-key",
+                    "x-amz-copy-source-server-side-encryption-customer-key",
+                ] {
+                    assert!(
+                        !map.contains_key(secret_header),
+                        "{shape}/{label} conditions leaked unsigned wire header {secret_header}"
+                    );
+                }
+            }
+        }
+
+        // Anonymous and presigned non-PostObject requests carrying an unsigned `Action: AssumeRole`
+        // wire header must never classify `s3:authType` as `"STS"` in KMS resource-free conditions.
+        let anon = rustfs_credentials::Credentials::default();
+        for (case_label, req_uri, caller_cred) in [
+            ("anonymous-with-action-header", "/vault/report.txt", &anon),
+            ("presigned-with-action-header", presigned_uri, &cred),
+        ] {
+            let non_post = request(Method::GET).uri(req_uri).header("action", "AssumeRole").build();
+            let non_post_kms = super::resource_free_condition_values(&non_post, caller_cred);
+            assert_eq!(
+                non_post_kms.get("authType"),
+                Some(&vec!["Anonymous".to_owned()]),
+                "{case_label}: unsigned Action header must not classify KMS conditions as STS"
+            );
+        }
+
+        // Control: a header-signed PutObject whose payload happens to have Content-Type
+        // multipart/form-data stays REST-HEADER SigV4 and retains its signed secret headers.
+        let put = request(Method::PUT)
+            .uri("/vault/report.txt")
+            .header("content-type", "multipart/form-data; boundary=test")
+            .header("authorization", spoofed_auth)
+            .header("x-amz-security-token", "signed-header-token")
+            .build();
+        let put_facts = request_authz_facts(&put, target());
+        let put_conditions = authorization_conditions(&put, &principal, &put_facts).expect("PUT conditions");
+        let put_kms_conditions = super::resource_free_condition_values(&put, &cred);
+        for (label, map) in [("s3", &put_conditions), ("kms", &put_kms_conditions)] {
+            assert_eq!(map.get("authType"), Some(&vec!["REST-HEADER".to_owned()]), "{label}");
+            assert_eq!(map.get("signatureversion"), Some(&vec!["AWS4-HMAC-SHA256".to_owned()]), "{label}");
+            assert_eq!(map.get("x-amz-security-token"), Some(&vec!["signed-header-token".to_owned()]), "{label}");
+        }
     }
 }
 

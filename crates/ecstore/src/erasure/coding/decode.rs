@@ -279,38 +279,44 @@ fn shard_read_launch_rank(cost: ShardReadCost) -> u8 {
     }
 }
 
-#[allow(dead_code, reason = "launch ordering asserted by this file's tests (backlog#1823)")]
+#[cfg(test)]
 fn shard_read_launch_order(read_costs: &[ShardReadCost], num_readers: usize, locality_preference_enabled: bool) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..num_readers).collect();
-    if locality_preference_enabled {
-        order.sort_by_key(|index| {
-            (
-                shard_read_launch_rank(read_costs.get(*index).copied().unwrap_or(ShardReadCost::Unknown)),
-                *index,
-            )
-        });
-    }
-    order
+    let mut readers: Vec<Option<BitrotReader<std::io::Cursor<Vec<u8>>>>> =
+        std::iter::repeat_with(|| None).take(num_readers).collect();
+    ReaderLaunchIter::new(&mut readers, read_costs, locality_preference_enabled)
+        .map(|(index, _)| index)
+        .collect()
 }
+
+const INLINE_LOCALITY_READER_SLOTS: usize = 8;
+type IndexedReader<'a, R> = (usize, &'a mut Option<BitrotReader<R>>);
 
 enum ReaderLaunchIter<'a, R> {
     Original(std::iter::Enumerate<std::slice::IterMut<'a, Option<BitrotReader<R>>>>),
-    Locality(std::vec::IntoIter<(usize, &'a mut Option<BitrotReader<R>>)>),
+    Locality(smallvec::IntoIter<[IndexedReader<'a, R>; INLINE_LOCALITY_READER_SLOTS]>),
+    WideLocality(std::vec::IntoIter<IndexedReader<'a, R>>),
 }
 
 impl<'a, R> ReaderLaunchIter<'a, R> {
     fn new(readers: &'a mut [Option<BitrotReader<R>>], read_costs: &[ShardReadCost], locality_preference_enabled: bool) -> Self {
-        if !locality_preference_enabled {
+        if !locality_preference_enabled || read_costs.is_empty() {
             return Self::Original(readers.iter_mut().enumerate());
         }
 
-        let mut ordered_readers: Vec<_> = readers.iter_mut().enumerate().collect();
-        ordered_readers.sort_by_key(|(index, _)| {
+        let sort_key = |(index, _): &IndexedReader<'_, R>| {
             (
                 shard_read_launch_rank(read_costs.get(*index).copied().unwrap_or(ShardReadCost::Unknown)),
                 *index,
             )
-        });
+        };
+        if readers.len() > INLINE_LOCALITY_READER_SLOTS {
+            let mut ordered_readers: Vec<_> = readers.iter_mut().enumerate().collect();
+            ordered_readers.sort_by_key(sort_key);
+            return Self::WideLocality(ordered_readers.into_iter());
+        }
+
+        let mut ordered_readers: SmallVec<[_; INLINE_LOCALITY_READER_SLOTS]> = readers.iter_mut().enumerate().collect();
+        ordered_readers.sort_unstable_by_key(sort_key);
         Self::Locality(ordered_readers.into_iter())
     }
 }
@@ -322,6 +328,7 @@ impl<'a, R> Iterator for ReaderLaunchIter<'a, R> {
         match self {
             Self::Original(iter) => iter.next(),
             Self::Locality(iter) => iter.next(),
+            Self::WideLocality(iter) => iter.next(),
         }
     }
 }
@@ -776,14 +783,13 @@ where
         read_timeout: Duration,
         verify_reconstruction: bool,
     ) -> Self {
-        let read_costs = vec![ShardReadCost::Unknown; readers.len()];
         Self::new_with_metrics_path_read_costs_timeout_and_reconstruction_verification(
             readers,
             e,
             offset,
             total_length,
             metrics_path,
-            read_costs,
+            Vec::new(),
             read_timeout,
             verify_reconstruction,
         )
@@ -805,7 +811,7 @@ where
         let shard_file_size = e.shard_file_size(total_length as i64) as usize;
 
         let offset = (offset / e.block_size) * shard_size;
-        read_costs.resize(readers.len(), ShardReadCost::Unknown);
+        // Slots without an explicit cost use Unknown at lookup time.
         read_costs.truncate(readers.len());
 
         // Ensure offset does not exceed shard_file_size
@@ -1135,27 +1141,13 @@ where
         let (shards, errs) = state.parts_mut();
         let read_costs = self.read_costs.as_slice();
         let locality_preference_enabled = self.locality_preference_enabled;
-        let low_cost_available = self
-            .readers
-            .iter()
-            .enumerate()
-            .filter(|(index, reader)| {
-                reader.is_some()
-                    && read_costs
-                        .get(*index)
-                        .copied()
-                        .unwrap_or(ShardReadCost::Unknown)
-                        .is_low_cost()
-            })
-            .count();
-        let remote_available = self
-            .readers
-            .iter()
-            .enumerate()
-            .filter(|(index, reader)| {
-                reader.is_some() && read_costs.get(*index).copied().unwrap_or(ShardReadCost::Unknown).is_remote()
-            })
-            .count();
+        let (mut low_cost_available, mut remote_available) = (0, 0);
+        for (&cost, reader) in read_costs.iter().zip(&self.readers) {
+            if reader.is_some() {
+                low_cost_available += usize::from(cost.is_low_cost());
+                remote_available += usize::from(cost.is_remote());
+            }
+        }
         let mut successful_costs = ShardReadCostCounts::default();
         let mut local_preferred = 0usize;
         let mut fallback_to_remote = 0usize;
@@ -2712,7 +2704,6 @@ impl Erasure {
             return DecodeOutcome::default();
         }
 
-        let metrics_path = Some(GET_OBJECT_PATH_LEGACY_DUPLEX);
         let target_shard = output_offset / read_shard_size;
         let within_shard = output_offset % read_shard_size;
         // The caller has already established the normal metadata and reader-
@@ -2727,7 +2718,10 @@ impl Erasure {
             && readers.iter().flatten().all(|reader| reader.integrity_proof().is_none())
             && let Some(mut direct_reader) = readers[target_shard].take()
         {
-            let stripe_read_stage_start = get_stage_timer_if_enabled(rustfs_io_metrics::get_stage_metrics_enabled());
+            let stage_metrics_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
+            let metrics_path = (stage_metrics_enabled || rustfs_io_metrics::get_stage_local_summary_enabled())
+                .then_some(GET_OBJECT_PATH_LEGACY_DUPLEX);
+            let stripe_read_stage_start = get_stage_timer_if_enabled(stage_metrics_enabled);
             let read_cost = read_costs
                 .as_ref()
                 .and_then(|costs| costs.get(target_shard))
@@ -2753,12 +2747,12 @@ impl Erasure {
             } else {
                 Some((&mut direct_read).await.0)
             };
-            let repair = Arc::new(ShardReadRepair::default());
             let mut outcome = DecodeOutcome::default();
             let selected_data;
             match initial_result {
                 Some(Ok(data)) => selected_data = Some((data, within_shard)),
                 initial_result => {
+                    let repair = Arc::new(ShardReadRepair::default());
                     // Keep a pending target alive through its real deadline.
                     // The hedge only admits competing reconstruction; it is
                     // not evidence that this healthy source is missing.
@@ -2828,6 +2822,7 @@ impl Erasure {
                             }
                         }
                     }
+                    outcome.repair = repair.snapshot();
                 }
             }
             drop(direct_read);
@@ -2835,7 +2830,6 @@ impl Erasure {
             outcome.read_dispatch_count = outcome
                 .read_dispatch_count
                 .saturating_add(direct_reader.last_read_dispatch_count());
-            outcome.repair = repair.snapshot();
             record_get_stage_duration_if_enabled(GET_OBJECT_PATH_LEGACY_DUPLEX, GET_STAGE_STRIPE_READ, stripe_read_stage_start);
             if let Some((data, start)) = selected_data {
                 let emit_stage_start = get_stage_timer_if_enabled(rustfs_io_metrics::get_stage_metrics_enabled());
@@ -3629,6 +3623,7 @@ mod tests {
         assert_eq!(output, &data[9..11]);
         assert_eq!(outcome.frame_count, 1);
         assert_eq!(outcome.read_dispatch_count, 1);
+        assert!(!outcome.repair.needed(true), "healthy reads must not report a repair");
         for (index, counter) in counters.iter().enumerate() {
             assert_eq!(
                 counter.load(Ordering::SeqCst),
@@ -4191,7 +4186,8 @@ mod tests {
         let defaulted: ParallelReader<Cursor<Vec<u8>>> =
             ParallelReader::new_with_metrics_path_and_reconstruction_verification(vec![None, None, None], erasure, 0, 64, None);
 
-        assert_eq!(defaulted.read_costs, vec![ShardReadCost::Unknown; 3]);
+        assert!(defaulted.read_costs.is_empty());
+        assert_eq!(shard_read_launch_order(&defaulted.read_costs, 3, true), [0, 1, 2]);
         assert!(defaulted.verify_reconstruction);
 
         let quantized: ParallelReader<Cursor<Vec<u8>>> =
@@ -5683,6 +5679,16 @@ mod tests {
 
         assert_eq!(shard_read_launch_order(&read_costs, read_costs.len(), false), vec![0, 1, 2, 3, 4]);
         assert_eq!(shard_read_launch_order(&read_costs, read_costs.len(), true), vec![1, 3, 0, 4, 2]);
+        assert_eq!(
+            shard_read_launch_order(&[ShardReadCost::Remote, ShardReadCost::Local], 4, true),
+            [1, 0, 2, 3]
+        );
+        let wide_order = shard_read_launch_order(&read_costs, INLINE_LOCALITY_READER_SLOTS + 1, true);
+        let expected: Vec<_> = [1, 3, 0, 4, 2]
+            .into_iter()
+            .chain(read_costs.len()..=INLINE_LOCALITY_READER_SLOTS)
+            .collect();
+        assert_eq!(wide_order, expected);
     }
 
     #[test]

@@ -24,8 +24,9 @@ use crate::admin::storage_api::s3::{S3ErrorCode, error as admin_error};
 use crate::error::ApiError;
 use crate::server::ADMIN_PREFIX;
 use crate::storage::rpc::node_service::heal::{
-    HealControlCoordinator, NodeHealStatusSnapshot, capture_node_heal_status, decode_node_heal_status,
-    decode_node_replacement_recovery_status, heal_control_coordinator, heal_topology_fingerprint, validate_heal_selector,
+    HealControlCoordinator, NodeHealStatusSnapshot, NodeReplacementRecoveryStatusSnapshot, capture_node_heal_status,
+    decode_node_heal_status, decode_node_replacement_recovery_status, heal_control_coordinator, heal_topology_fingerprint,
+    validate_heal_selector,
 };
 #[cfg(test)]
 use crate::storage::rpc::node_service::mrf::MrfLegacyResponsibilityAction;
@@ -81,21 +82,27 @@ struct HealInitParams {
     since_seq: Option<u64>,
 }
 
+fn decode_heal_target(params: Params<'_, '_>) -> S3Result<(String, String)> {
+    // Decode captured URI bytes exactly once so a literal %2F does not alias a path separator.
+    let bucket = percent_decode_str(params.get("bucket").unwrap_or_default())
+        .decode_utf8()
+        .map_err(|_| ApiError::invalid_request("invalid bucket name encoding"))?
+        .into_owned();
+    let object = percent_decode_str(params.get("prefix").unwrap_or_default())
+        .decode_utf8()
+        .map_err(|_| ApiError::invalid_request("invalid object name encoding"))?
+        .into_owned();
+    validate_heal_target(&bucket, &object)?;
+    Ok((bucket, object))
+}
+
 fn extract_heal_init_params(body: &Bytes, uri: &Uri, params: Params<'_, '_>) -> S3Result<HealInitParams> {
-    // matchit captures the original URI bytes. Decode once before validation
-    // so literal %2F keys remain distinct from actual path separators.
+    let (bucket, obj_prefix) = decode_heal_target(params)?;
     let mut hip = HealInitParams {
-        bucket: percent_decode_str(params.get("bucket").unwrap_or_default())
-            .decode_utf8()
-            .map_err(|_| ApiError::invalid_request("invalid bucket name encoding"))?
-            .into_owned(),
-        obj_prefix: percent_decode_str(params.get("prefix").unwrap_or_default())
-            .decode_utf8()
-            .map_err(|_| ApiError::invalid_request("invalid object name encoding"))?
-            .into_owned(),
+        bucket,
+        obj_prefix,
         ..Default::default()
     };
-    validate_heal_target(&hip.bucket, &hip.obj_prefix)?;
 
     if let Some(query) = uri.query() {
         let mut seen = HashSet::with_capacity(3);
@@ -674,13 +681,13 @@ async fn query_peer_replacement_recovery_status<E>(
     host: &str,
     request: impl std::future::Future<Output = Result<Option<Vec<u8>>, E>>,
     request_timeout: Duration,
-) -> Result<Option<rustfs_heal::ReplacementRecoverySnapshot>, String>
+) -> Result<Option<NodeReplacementRecoveryStatusSnapshot>, String>
 where
     E: std::fmt::Display,
 {
     match timeout(request_timeout, request).await {
         Ok(Ok(Some(status))) => decode_node_replacement_recovery_status(&status)
-            .map(|snapshot| Some(snapshot.snapshot))
+            .map(Some)
             .map_err(|err| format!("peer {host}: {err}")),
         Ok(Ok(None)) => Ok(None),
         Ok(Err(err)) => Err(format!("peer {host}: {err}")),
@@ -688,55 +695,101 @@ where
     }
 }
 
+/// A peer on protocol version 1 may predate `Transferred` and report a retired
+/// generation as `Unrecoverable`, with its own reason and no successor. Every
+/// identity and proof field must still match the transferred copy.
+fn is_legacy_copy_of_transferred(
+    legacy: &rustfs_heal::ReplacementRecoveryRecord,
+    transferred: &rustfs_heal::ReplacementRecoveryRecord,
+) -> bool {
+    legacy.state == rustfs_heal::ReplacementRecoveryState::Unrecoverable
+        && transferred.state == rustfs_heal::ReplacementRecoveryState::Transferred
+        && legacy.task_id == transferred.task_id
+        && legacy.generation == transferred.generation
+        && legacy.set_disk_id == transferred.set_disk_id
+        && legacy.target_slots == transferred.target_slots
+        && legacy.verified_at == transferred.verified_at
+}
+
+/// Resolves every copy of one task into a single record, independent of the
+/// order the copies arrived in. Identical copies agree. A transfer explains
+/// copies that legacy peers could only report as `Unrecoverable`; any other
+/// disagreement leaves the task `Unknown`.
+fn resolve_replacement_recovery_copies(
+    copies: &[(rustfs_heal::ReplacementRecoveryRecord, bool)],
+) -> rustfs_heal::ReplacementRecoveryRecord {
+    let (first, _) = &copies[0];
+    if copies.iter().all(|(record, _)| record == first) {
+        return first.clone();
+    }
+    if let Some((transfer, _)) = copies
+        .iter()
+        .find(|(record, _)| record.state == rustfs_heal::ReplacementRecoveryState::Transferred)
+        && copies
+            .iter()
+            .all(|(record, legacy)| record == transfer || (*legacy && is_legacy_copy_of_transferred(record, transfer)))
+    {
+        return transfer.clone();
+    }
+    rustfs_heal::ReplacementRecoveryRecord {
+        task_id: first.task_id.clone(),
+        state: rustfs_heal::ReplacementRecoveryState::Unknown,
+        generation: None,
+        set_disk_id: None,
+        target_slots: Vec::new(),
+        reason: Some("peer replacement recovery records disagree".to_string()),
+        successor_task_id: None,
+        verified_at: None,
+    }
+}
+
+/// Returns the merged records, whether peers conflict, and whether an
+/// `Unrecoverable` record was reported only by legacy peers and so may be a
+/// transferred generation that their protocol cannot express.
 fn reconcile_replacement_recovery_records(
-    snapshots: Vec<rustfs_heal::ReplacementRecoverySnapshot>,
-) -> (Vec<rustfs_heal::ReplacementRecoveryRecord>, bool) {
+    snapshots: Vec<(rustfs_heal::ReplacementRecoverySnapshot, bool)>,
+) -> (Vec<rustfs_heal::ReplacementRecoveryRecord>, bool, bool) {
+    #[derive(Default)]
+    struct Copies {
+        copies: Vec<(rustfs_heal::ReplacementRecoveryRecord, bool)>,
+        sources: Vec<usize>,
+    }
     struct Observation {
         record: rustfs_heal::ReplacementRecoveryRecord,
         sources: Vec<usize>,
+        current: bool,
     }
 
-    let mut observations = BTreeMap::<String, Observation>::new();
-    for (source, snapshot) in snapshots.into_iter().enumerate() {
+    let mut grouped = BTreeMap::<String, Copies>::new();
+    for (source, (snapshot, legacy)) in snapshots.into_iter().enumerate() {
         for mut record in snapshot.records {
             record.target_slots.sort();
-            let observation = match observations.entry(record.task_id.clone()) {
-                std::collections::btree_map::Entry::Vacant(entry) => entry.insert(Observation {
-                    record,
-                    sources: Vec::new(),
-                }),
-                std::collections::btree_map::Entry::Occupied(mut entry) => {
-                    if entry.get().record != record {
-                        entry.get_mut().record = rustfs_heal::ReplacementRecoveryRecord {
-                            task_id: entry.key().clone(),
-                            state: rustfs_heal::ReplacementRecoveryState::Unknown,
-                            generation: None,
-                            set_disk_id: None,
-                            target_slots: Vec::new(),
-                            reason: Some("peer replacement recovery records disagree".to_string()),
-                            successor_task_id: None,
-                            verified_at: None,
-                        };
-                    }
-                    entry.into_mut()
-                }
-            };
+            let group = grouped.entry(record.task_id.clone()).or_default();
             // Snapshot order keeps sources sorted; repeated copies within one
             // snapshot must not duplicate a generation's provenance.
-            if snapshot.definitive && observation.sources.last() != Some(&source) {
-                observation.sources.push(source);
+            if snapshot.definitive && group.sources.last() != Some(&source) {
+                group.sources.push(source);
             }
+            group.copies.push((record, legacy));
         }
     }
+    let observations = grouped
+        .into_values()
+        .map(|group| Observation {
+            record: resolve_replacement_recovery_copies(&group.copies),
+            current: group.copies.iter().any(|(_, legacy)| !legacy),
+            sources: group.sources,
+        })
+        .collect::<Vec<_>>();
 
     let conflict = if observations
-        .values()
+        .iter()
         .any(|observation| observation.record.state == rustfs_heal::ReplacementRecoveryState::Unknown)
     {
         true
     } else {
         let mut target_sources = BTreeMap::<&str, Vec<&[usize]>>::new();
-        for observation in observations.values() {
+        for observation in &observations {
             for target in &observation.record.target_slots {
                 target_sources.entry(target).or_default().push(&observation.sources);
             }
@@ -762,12 +815,19 @@ fn reconcile_replacement_recovery_records(
             })
         })
     };
-    (observations.into_values().map(|observation| observation.record).collect(), conflict)
+    let legacy_unrecoverable = observations.iter().any(|observation| {
+        !observation.current && observation.record.state == rustfs_heal::ReplacementRecoveryState::Unrecoverable
+    });
+    (
+        observations.into_iter().map(|observation| observation.record).collect(),
+        conflict,
+        legacy_unrecoverable,
+    )
 }
 
 fn aggregate_replacement_recovery_cluster_status(
-    mut snapshots: Vec<rustfs_heal::ReplacementRecoverySnapshot>,
-    peer_statuses: Vec<Result<Option<rustfs_heal::ReplacementRecoverySnapshot>, String>>,
+    local: Vec<rustfs_heal::ReplacementRecoverySnapshot>,
+    peer_statuses: Vec<Result<Option<NodeReplacementRecoveryStatusSnapshot>, String>>,
     expected_nodes: usize,
     topology_complete: bool,
 ) -> ReplacementRecoveryClusterStatus {
@@ -776,9 +836,13 @@ fn aggregate_replacement_recovery_cluster_status(
         reason = Some("peer_topology_incomplete");
     }
 
+    let mut snapshots = local.into_iter().map(|snapshot| (snapshot, false)).collect::<Vec<_>>();
     for status in peer_statuses {
         match status {
-            Ok(Some(snapshot)) => snapshots.push(snapshot),
+            Ok(Some(peer)) => {
+                let legacy = peer.is_legacy();
+                snapshots.push((peer.snapshot, legacy));
+            }
             Ok(None) => {
                 reason.get_or_insert("peer_replacement_recovery_status_unsupported");
             }
@@ -791,7 +855,7 @@ fn aggregate_replacement_recovery_cluster_status(
     if snapshots.len() != expected_nodes {
         reason.get_or_insert("peer_replacement_recovery_status_incomplete");
     }
-    if snapshots.iter().any(|snapshot| !snapshot.definitive) {
+    if snapshots.iter().any(|(snapshot, _)| !snapshot.definitive) {
         reason.get_or_insert("peer_replacement_recovery_status_not_definitive");
     }
 
@@ -802,9 +866,15 @@ fn aggregate_replacement_recovery_cluster_status(
     // disagree about one task (the merge marks those copies `Unknown`) or
     // claim overlapping targets without a shared definitive local history.
     // Retained histories and disjoint generations can be merged.
-    let (records, conflict) = reconcile_replacement_recovery_records(snapshots);
+    let (records, conflict, legacy_unrecoverable) = reconcile_replacement_recovery_records(snapshots);
     if conflict {
         reason.get_or_insert("peer_replacement_recovery_status_conflict");
+    }
+    // During a rolling upgrade an older peer cannot tell a transferred
+    // generation from an unrecoverable one; keep its records but do not
+    // present that state as proven. A real conflict is reported first.
+    if legacy_unrecoverable {
+        reason.get_or_insert("peer_replacement_recovery_status_legacy");
     }
 
     ReplacementRecoveryClusterStatus {
@@ -1510,12 +1580,68 @@ async fn validate_heal_admin_request(req: &AdminRequest) -> S3Result<()> {
     authenticate_heal_admin_request(req).await.map(|_| ())
 }
 
+const HISTORICAL_MARKER_RECOVERY_QUERY: &str = "historicalMarkerRecovery";
+
+fn historical_marker_recovery_requested(uri: &Uri) -> S3Result<bool> {
+    let Some(query) = uri.query() else {
+        return Ok(false);
+    };
+    let mut params = url::form_urlencoded::parse(query.as_bytes());
+    let Some((key, value)) = params.next() else {
+        return Ok(false);
+    };
+    if key == HISTORICAL_MARKER_RECOVERY_QUERY {
+        if value == "true" && params.next().is_none() {
+            return Ok(true);
+        }
+    } else if !params.any(|(key, _)| key == HISTORICAL_MARKER_RECOVERY_QUERY) {
+        return Ok(false);
+    }
+    Err(s3_error!(
+        InvalidArgument,
+        "historical marker recovery requires an exclusive true selector"
+    ))
+}
+
+fn validate_historical_marker_target(bucket: &str, object: &str, request_bucket: &str, request_object: &str) -> S3Result<()> {
+    if bucket.is_empty() || object.is_empty() || object.starts_with('/') || bucket != request_bucket || object != request_object {
+        return Err(s3_error!(
+            InvalidArgument,
+            "historical marker recovery requires the exact URI object in the body"
+        ));
+    }
+    Ok(())
+}
+
+async fn recover_historical_markers(mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+    let (bucket, object) = decode_heal_target(params)?;
+    let store = crate::admin::runtime_sources::object_store_from_envelope(req.envelope())
+        .ok_or_else(|| s3_error!(ServiceUnavailable, "object store is not ready"))?;
+    let body = req
+        .take_body()
+        .store_all_limited(16 * 1024)
+        .await
+        .map_err(|_| s3_error!(InvalidRequest, "marker recovery request too large or unreadable"))?;
+    let target: crate::storage::storage_api::ecstore_admin::HistoricalMarkerHealRequest =
+        serde_json::from_slice(&body).map_err(|_| s3_error!(InvalidRequest, "invalid marker recovery request"))?;
+    validate_historical_marker_target(&bucket, &object, &target.bucket, &target.object)?;
+    let result = store
+        .heal_historical_marker_transactions(target)
+        .await
+        .map_err(ApiError::from)?;
+    let bytes = serde_json::to_vec(&result).map_err(|_| s3_error!(InternalError, "failed to encode marker recovery response"))?;
+    Ok(json_response(StatusCode::OK, bytes))
+}
+
 pub struct HealHandler {}
 
 #[async_trait::async_trait]
 impl Operation for HealHandler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         validate_heal_admin_request(&req).await?;
+        if historical_marker_recovery_requested(req.uri())? {
+            return recover_historical_markers(req, params).await;
+        }
         let client_address = req.remote_addr().map(|addr| addr.to_string()).unwrap_or_default();
         let app_context = app_context_from_envelope(req.envelope());
         let mut input = req.take_body();
@@ -1884,6 +2010,25 @@ impl Operation for ReplacementRecoveryStatusHandler {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn historical_marker_recovery_is_an_explicit_exact_key_mode() {
+        use super::{historical_marker_recovery_requested, validate_historical_marker_target};
+
+        let uri = |suffix: &str| format!("/heal/bucket/key{suffix}").parse::<http::Uri>().unwrap();
+        assert!(!historical_marker_recovery_requested(&uri("")).unwrap());
+        assert!(!historical_marker_recovery_requested(&uri("?forceStart=true")).unwrap());
+        assert!(historical_marker_recovery_requested(&uri("?historicalMarkerRecovery=true")).unwrap());
+        assert!(historical_marker_recovery_requested(&uri("?historicalMarkerRecovery=false")).is_err());
+        assert!(historical_marker_recovery_requested(&uri("?historicalMarkerRecovery=true&forceStop=true")).is_err());
+        assert!(historical_marker_recovery_requested(&uri("?forceStop=true&historicalMarkerRecovery=true")).is_err());
+        assert!(
+            historical_marker_recovery_requested(&uri("?historicalMarkerRecovery=true&historicalMarkerRecovery=true")).is_err()
+        );
+        assert!(validate_historical_marker_target("bucket", "nested/key", "bucket", "nested/key").is_ok());
+        assert!(validate_historical_marker_target("bucket", "nested/key", "bucket", "nested%2Fkey").is_err());
+        assert!(validate_historical_marker_target("bucket", "", "bucket", "").is_err());
+    }
+
     use super::extract_heal_init_params;
     use super::{
         BackgroundHealCoverage, BackgroundHealCoverageReason, BackgroundHealProgress, HealInitParams, HealResp, HealRuntimeState,
@@ -2487,7 +2632,7 @@ mod tests {
         // describe compatible historical replacement instances.
         let local = replacement_snapshot("11111111-1111-4111-8111-111111111111");
         let peer = replacement_snapshot("22222222-2222-4222-8222-222222222222");
-        let cluster = aggregate_replacement_recovery_cluster_status(vec![local], vec![Ok(Some(peer))], 2, true);
+        let cluster = aggregate_replacement_recovery_cluster_status(vec![local], vec![Ok(Some(peer.into()))], 2, true);
 
         assert!(!cluster.definitive);
         assert_eq!(cluster.reason.as_deref(), Some("peer_replacement_recovery_status_conflict"));
@@ -2518,8 +2663,12 @@ mod tests {
             definitive: true,
             reason: None,
         };
-        let cluster =
-            aggregate_replacement_recovery_cluster_status(vec![rebuilt], vec![Ok(Some(anchor)), Ok(Some(empty))], 3, true);
+        let cluster = aggregate_replacement_recovery_cluster_status(
+            vec![rebuilt],
+            vec![Ok(Some(anchor.into())), Ok(Some(empty.into()))],
+            3,
+            true,
+        );
 
         assert!(cluster.definitive);
         assert!(cluster.reason.is_none());
@@ -2542,7 +2691,7 @@ mod tests {
             definitive: true,
             reason: None,
         };
-        let cluster = aggregate_replacement_recovery_cluster_status(vec![local], vec![Ok(Some(peer))], 2, true);
+        let cluster = aggregate_replacement_recovery_cluster_status(vec![local], vec![Ok(Some(peer.into()))], 2, true);
 
         assert!(!cluster.definitive);
         assert_eq!(cluster.reason.as_deref(), Some("peer_replacement_recovery_status_conflict"));
@@ -2557,7 +2706,7 @@ mod tests {
             definitive: true,
             reason: None,
         };
-        let cluster = aggregate_replacement_recovery_cluster_status(vec![local.clone()], vec![Ok(Some(empty))], 2, true);
+        let cluster = aggregate_replacement_recovery_cluster_status(vec![local.clone()], vec![Ok(Some(empty.into()))], 2, true);
 
         assert!(cluster.definitive);
         assert!(cluster.reason.is_none());
@@ -2567,7 +2716,8 @@ mod tests {
     #[test]
     fn replacement_recovery_cluster_accepts_matching_retained_histories() {
         let local = replacement_snapshot_with_retained_history();
-        let cluster = aggregate_replacement_recovery_cluster_status(vec![local.clone()], vec![Ok(Some(local.clone()))], 2, true);
+        let cluster =
+            aggregate_replacement_recovery_cluster_status(vec![local.clone()], vec![Ok(Some(local.clone().into()))], 2, true);
 
         assert!(cluster.definitive);
         assert!(cluster.reason.is_none());
@@ -2576,18 +2726,176 @@ mod tests {
 
     #[test]
     fn replacement_recovery_cluster_accepts_committed_handoff_history() {
-        let mut local = replacement_snapshot_with_retained_history();
-        let successor = local.records[1].task_id.clone();
-        let predecessor = &mut local.records[0];
-        predecessor.state = rustfs_heal::ReplacementRecoveryState::Transferred;
-        predecessor.reason = Some(format!("replacement responsibility transferred to {successor}"));
-        predecessor.successor_task_id = Some(successor);
-        predecessor.verified_at = None;
+        let local = committed_handoff_history();
         let cluster = aggregate_replacement_recovery_cluster_status(vec![local.clone()], Vec::new(), 1, true);
 
         assert!(cluster.definitive);
         assert!(cluster.reason.is_none());
         assert_eq!(cluster.records, local.records);
+        let value = serde_json::to_value(&cluster).expect("cluster status should serialize");
+        assert_eq!(value["records"][0]["state"], "transferred");
+        assert_eq!(value["records"][0]["successorTaskId"], "22222222-2222-4222-8222-222222222222");
+    }
+
+    fn committed_handoff_history() -> rustfs_heal::ReplacementRecoverySnapshot {
+        let mut snapshot = replacement_snapshot_with_retained_history();
+        let successor = snapshot.records[1].task_id.clone();
+        let predecessor = &mut snapshot.records[0];
+        predecessor.state = rustfs_heal::ReplacementRecoveryState::Transferred;
+        predecessor.reason = Some(format!("replacement responsibility transferred to {successor}"));
+        predecessor.successor_task_id = Some(successor);
+        predecessor.verified_at = None;
+        snapshot
+    }
+
+    /// The same history as a peer that predates `Transferred` reports it.
+    fn legacy_handoff_history() -> rustfs_heal::ReplacementRecoverySnapshot {
+        let mut snapshot = committed_handoff_history();
+        let predecessor = &mut snapshot.records[0];
+        predecessor.state = rustfs_heal::ReplacementRecoveryState::Unrecoverable;
+        predecessor.reason = Some("replacement generation was abandoned".to_string());
+        predecessor.successor_task_id = None;
+        snapshot
+    }
+
+    async fn peer_reply(
+        snapshot: rustfs_heal::ReplacementRecoverySnapshot,
+        protocol_version: u32,
+    ) -> Result<Option<NodeReplacementRecoveryStatusSnapshot>, String> {
+        let payload =
+            encode_node_replacement_recovery_status(&NodeReplacementRecoveryStatusSnapshot::new(snapshot), protocol_version)
+                .expect("peer status should encode");
+        query_peer_replacement_recovery_status("node-a", async { Ok::<_, String>(Some(payload)) }, Duration::from_secs(1)).await
+    }
+
+    fn empty_replacement_snapshot() -> rustfs_heal::ReplacementRecoverySnapshot {
+        rustfs_heal::ReplacementRecoverySnapshot {
+            records: Vec::new(),
+            definitive: true,
+            reason: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn replacement_recovery_cluster_does_not_prove_unrecoverable_from_legacy_peers_alone() {
+        let legacy = legacy_handoff_history();
+        let cluster = aggregate_replacement_recovery_cluster_status(
+            vec![empty_replacement_snapshot()],
+            vec![peer_reply(legacy.clone(), 0).await],
+            2,
+            true,
+        );
+
+        assert!(!cluster.definitive);
+        assert_eq!(cluster.reason.as_deref(), Some("peer_replacement_recovery_status_legacy"));
+        assert_eq!(cluster.records, legacy.records);
+    }
+
+    #[tokio::test]
+    async fn replacement_recovery_cluster_accepts_lossless_legacy_peers() {
+        let peer = replacement_snapshot("11111111-1111-4111-8111-111111111111");
+        let cluster = aggregate_replacement_recovery_cluster_status(
+            vec![empty_replacement_snapshot()],
+            vec![peer_reply(peer.clone(), 0).await],
+            2,
+            true,
+        );
+
+        assert!(cluster.definitive);
+        assert!(cluster.reason.is_none());
+        assert_eq!(cluster.records, peer.records);
+    }
+
+    #[tokio::test]
+    async fn replacement_recovery_cluster_resolves_legacy_copies_of_a_transfer() {
+        let current = committed_handoff_history();
+        let current_reply = peer_reply(current.clone(), rustfs_protos::REPLACEMENT_RECOVERY_STATUS_PROTOCOL_VERSION).await;
+        let legacy_reply = peer_reply(legacy_handoff_history(), 0).await;
+        for peers in [
+            vec![legacy_reply.clone(), current_reply.clone()],
+            vec![current_reply, legacy_reply],
+        ] {
+            let cluster = aggregate_replacement_recovery_cluster_status(vec![empty_replacement_snapshot()], peers, 3, true);
+
+            assert!(cluster.definitive, "{:?}", cluster.reason);
+            assert!(cluster.reason.is_none());
+            assert_eq!(cluster.records, current.records);
+        }
+    }
+
+    #[tokio::test]
+    async fn replacement_recovery_cluster_keeps_legacy_disagreement_a_conflict() {
+        let mut legacy = legacy_handoff_history();
+        legacy.records[0].set_disk_id = Some("pool_0_set_1".to_string());
+        let cluster = aggregate_replacement_recovery_cluster_status(
+            vec![committed_handoff_history()],
+            vec![peer_reply(legacy, 0).await],
+            2,
+            true,
+        );
+
+        assert!(!cluster.definitive);
+        assert_eq!(cluster.reason.as_deref(), Some("peer_replacement_recovery_status_conflict"));
+        assert_eq!(cluster.records[0].state, rustfs_heal::ReplacementRecoveryState::Unknown);
+    }
+
+    const PEER_ORDERS: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+
+    #[tokio::test]
+    async fn replacement_recovery_cluster_resolves_many_legacy_copies_in_any_order() {
+        let current = committed_handoff_history();
+        let mut other_legacy = legacy_handoff_history();
+        other_legacy.records[0].reason = Some("replacement retry budget exhausted".to_string());
+        let replies = [
+            peer_reply(legacy_handoff_history(), 0).await,
+            peer_reply(other_legacy, 0).await,
+            peer_reply(current.clone(), rustfs_protos::REPLACEMENT_RECOVERY_STATUS_PROTOCOL_VERSION).await,
+        ];
+        for order in PEER_ORDERS {
+            let peers = order.iter().map(|index| replies[*index].clone()).collect();
+            let cluster = aggregate_replacement_recovery_cluster_status(vec![empty_replacement_snapshot()], peers, 4, true);
+
+            assert!(cluster.definitive, "{order:?}: {:?}", cluster.reason);
+            assert_eq!(cluster.records, current.records, "{order:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn replacement_recovery_cluster_keeps_a_mismatched_legacy_copy_a_conflict_in_any_order() {
+        let mut mismatched = legacy_handoff_history();
+        mismatched.records[0].target_slots = vec!["http://node-b:9000/mnt/disk1".to_string()];
+        let replies = [
+            peer_reply(legacy_handoff_history(), 0).await,
+            peer_reply(mismatched, 0).await,
+            peer_reply(committed_handoff_history(), rustfs_protos::REPLACEMENT_RECOVERY_STATUS_PROTOCOL_VERSION).await,
+        ];
+        for order in PEER_ORDERS {
+            let peers = order.iter().map(|index| replies[*index].clone()).collect();
+            let cluster = aggregate_replacement_recovery_cluster_status(vec![empty_replacement_snapshot()], peers, 4, true);
+
+            assert!(!cluster.definitive, "{order:?}");
+            assert_eq!(cluster.reason.as_deref(), Some("peer_replacement_recovery_status_conflict"), "{order:?}");
+            assert_eq!(cluster.records[0].state, rustfs_heal::ReplacementRecoveryState::Unknown, "{order:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn replacement_recovery_cluster_reports_a_conflict_alongside_legacy_records() {
+        let mut legacy_only = replacement_snapshot("33333333-3333-4333-8333-333333333333");
+        legacy_only.records[0].state = rustfs_heal::ReplacementRecoveryState::Unrecoverable;
+        legacy_only.records[0].target_slots = vec!["http://node-a:9000/mnt/disk2".to_string()];
+        let cluster = aggregate_replacement_recovery_cluster_status(
+            vec![replacement_snapshot("11111111-1111-4111-8111-111111111111")],
+            vec![
+                Ok(Some(replacement_snapshot("22222222-2222-4222-8222-222222222222").into())),
+                peer_reply(legacy_only, 0).await,
+            ],
+            3,
+            true,
+        );
+
+        assert!(!cluster.definitive);
+        assert_eq!(cluster.reason.as_deref(), Some("peer_replacement_recovery_status_conflict"));
     }
 
     #[test]
@@ -2597,7 +2905,7 @@ mod tests {
         peer.records[0].target_slots = vec!["http://node-a:9000/mnt/disk2".to_string()];
         let mut expected = local.records.clone();
         expected.extend(peer.records.clone());
-        let cluster = aggregate_replacement_recovery_cluster_status(vec![local], vec![Ok(Some(peer))], 2, true);
+        let cluster = aggregate_replacement_recovery_cluster_status(vec![local], vec![Ok(Some(peer.into()))], 2, true);
 
         assert!(cluster.definitive);
         assert!(cluster.reason.is_none());
@@ -2609,7 +2917,7 @@ mod tests {
         let local = replacement_snapshot("11111111-1111-4111-8111-111111111111");
         let peer = replacement_snapshot_with_retained_history();
         let expected = peer.records.clone();
-        let cluster = aggregate_replacement_recovery_cluster_status(vec![local], vec![Ok(Some(peer))], 2, true);
+        let cluster = aggregate_replacement_recovery_cluster_status(vec![local], vec![Ok(Some(peer.into()))], 2, true);
 
         assert!(cluster.definitive);
         assert!(cluster.reason.is_none());
@@ -2620,7 +2928,7 @@ mod tests {
     fn replacement_recovery_cluster_rejects_overlap_outside_retained_history() {
         let local = replacement_snapshot_with_retained_history();
         let peer = replacement_snapshot("33333333-3333-4333-8333-333333333333");
-        let cluster = aggregate_replacement_recovery_cluster_status(vec![local], vec![Ok(Some(peer))], 2, true);
+        let cluster = aggregate_replacement_recovery_cluster_status(vec![local], vec![Ok(Some(peer.into()))], 2, true);
 
         assert!(!cluster.definitive);
         assert_eq!(cluster.reason.as_deref(), Some("peer_replacement_recovery_status_conflict"));
@@ -2632,7 +2940,7 @@ mod tests {
         let local = replacement_snapshot_with_retained_history();
         let mut peer = local.clone();
         peer.records[0].verified_at = Some(43);
-        let cluster = aggregate_replacement_recovery_cluster_status(vec![local], vec![Ok(Some(peer))], 2, true);
+        let cluster = aggregate_replacement_recovery_cluster_status(vec![local], vec![Ok(Some(peer.into()))], 2, true);
 
         assert!(!cluster.definitive);
         assert_eq!(cluster.reason.as_deref(), Some("peer_replacement_recovery_status_conflict"));
@@ -2677,7 +2985,7 @@ mod tests {
                         let local = snapshots.next().expect("three source snapshots");
                         let cluster = aggregate_replacement_recovery_cluster_status(
                             vec![local],
-                            snapshots.map(|snapshot| Ok(Some(snapshot))).collect(),
+                            snapshots.map(|snapshot| Ok(Some(snapshot.into()))).collect(),
                             3,
                             true,
                         );
@@ -2697,7 +3005,7 @@ mod tests {
         local.records[0].target_slots.push("http://node-a:9000/mnt/disk2".to_string());
         let mut peer = replacement_snapshot("33333333-3333-4333-8333-333333333333");
         peer.records[0].target_slots = vec!["http://node-a:9000/mnt/disk2".to_string()];
-        let cluster = aggregate_replacement_recovery_cluster_status(vec![local], vec![Ok(Some(peer))], 2, true);
+        let cluster = aggregate_replacement_recovery_cluster_status(vec![local], vec![Ok(Some(peer.into()))], 2, true);
 
         assert!(!cluster.definitive);
         assert_eq!(cluster.reason.as_deref(), Some("peer_replacement_recovery_status_conflict"));
@@ -2711,7 +3019,7 @@ mod tests {
         let mut peer = local.clone();
         peer.records[0].target_slots.reverse();
         let expected = local.records.clone();
-        let cluster = aggregate_replacement_recovery_cluster_status(vec![local], vec![Ok(Some(peer))], 2, true);
+        let cluster = aggregate_replacement_recovery_cluster_status(vec![local], vec![Ok(Some(peer.into()))], 2, true);
 
         assert!(cluster.definitive);
         assert!(cluster.reason.is_none());
@@ -2725,10 +3033,10 @@ mod tests {
             definitive: true,
             reason: None,
         };
-        let mut peers = vec![Ok(Some(empty.clone())); 80];
+        let mut peers = vec![Ok(Some(empty.clone().into())); 80];
         let history = replacement_snapshot_with_retained_history();
         let expected = history.records.clone();
-        peers.push(Ok(Some(history)));
+        peers.push(Ok(Some(history.into())));
         let cluster = aggregate_replacement_recovery_cluster_status(vec![empty], peers, 82, true);
 
         assert!(cluster.definitive);
@@ -2744,7 +3052,7 @@ mod tests {
             reason: None,
         };
         let peer = replacement_snapshot("11111111-1111-4111-8111-111111111111");
-        let cluster = aggregate_replacement_recovery_cluster_status(vec![local], vec![Ok(Some(peer))], 2, true);
+        let cluster = aggregate_replacement_recovery_cluster_status(vec![local], vec![Ok(Some(peer.into()))], 2, true);
 
         assert!(cluster.definitive);
         assert!(cluster.reason.is_none());
@@ -2769,7 +3077,7 @@ mod tests {
     fn replacement_recovery_cluster_is_definitive_when_peers_match() {
         let local = replacement_snapshot("11111111-1111-4111-8111-111111111111");
         let peer = replacement_snapshot("11111111-1111-4111-8111-111111111111");
-        let cluster = aggregate_replacement_recovery_cluster_status(vec![local], vec![Ok(Some(peer))], 2, true);
+        let cluster = aggregate_replacement_recovery_cluster_status(vec![local], vec![Ok(Some(peer.into()))], 2, true);
 
         assert!(cluster.definitive);
         assert!(cluster.reason.is_none());
@@ -2779,9 +3087,10 @@ mod tests {
 
     #[tokio::test]
     async fn peer_replacement_recovery_status_decodes_supported_peers() {
-        let payload = encode_node_replacement_recovery_status(&NodeReplacementRecoveryStatusSnapshot::new(replacement_snapshot(
-            "11111111-1111-4111-8111-111111111111",
-        )))
+        let payload = encode_node_replacement_recovery_status(
+            &NodeReplacementRecoveryStatusSnapshot::new(replacement_snapshot("11111111-1111-4111-8111-111111111111")),
+            rustfs_protos::REPLACEMENT_RECOVERY_STATUS_PROTOCOL_VERSION,
+        )
         .expect("peer status should encode");
         let decoded =
             query_peer_replacement_recovery_status("node-a", async { Ok::<_, String>(Some(payload)) }, Duration::from_secs(1))
@@ -2789,7 +3098,8 @@ mod tests {
                 .expect("peer query should succeed")
                 .expect("peer should support status");
 
-        assert_eq!(decoded.records[0].state, rustfs_heal::ReplacementRecoveryState::Completed);
+        assert!(!decoded.is_legacy());
+        assert_eq!(decoded.snapshot.records[0].state, rustfs_heal::ReplacementRecoveryState::Completed);
     }
 
     #[tokio::test]

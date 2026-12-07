@@ -2046,6 +2046,27 @@ mod lifecycle_delete_all_plan_tests {
         );
     }
 
+    #[test]
+    fn put_layout_marker_cleanup_preserves_revision_only_during_data_movement() {
+        use crate::object_api::{ENCRYPTED_FRAME_LAYOUT_FIXED8K_SUFFIX, LOGICAL_BODY_REVISION_SUFFIX};
+        use rustfs_utils::http::metadata_compat::{MINIO_INTERNAL_PREFIX, RUSTFS_INTERNAL_PREFIX};
+
+        let layout = format!("{MINIO_INTERNAL_PREFIX}{ENCRYPTED_FRAME_LAYOUT_FIXED8K_SUFFIX}").to_ascii_uppercase();
+        let revision = format!("{RUSTFS_INTERNAL_PREFIX}{LOGICAL_BODY_REVISION_SUFFIX}");
+        let user_key = format!("x-amz-meta-{LOGICAL_BODY_REVISION_SUFFIX}");
+        for data_movement in [false, true] {
+            let mut metadata = HashMap::from([
+                (layout.clone(), "old-layout".to_owned()),
+                (revision.clone(), "old-revision".to_owned()),
+                (user_key.clone(), "user-value".to_owned()),
+            ]);
+            clear_inherited_put_layout_markers(&mut metadata, data_movement);
+            assert!(!metadata.contains_key(&layout));
+            assert_eq!(metadata.get(&revision).map(String::as_str), data_movement.then_some("old-revision"));
+            assert_eq!(metadata.get(&user_key).map(String::as_str), Some("user-value"));
+        }
+    }
+
     #[cfg(not(feature = "m-compatible"))]
     #[tokio::test]
     async fn put_object_stamps_the_v2_frame_layout_marker_only_when_enabled() {
@@ -2564,6 +2585,24 @@ mod restore_metadata_update_tests {
         replacement.remove(metadata_keys::RESTORE);
         assert!(restore_metadata_update_preserves_protected_metadata(&existing, &replacement));
     }
+}
+
+fn clear_inherited_put_layout_markers(metadata: &mut HashMap<String, String>, preserve_body_revision: bool) {
+    use rustfs_utils::http::metadata_compat::{remove_str, strip_internal_prefix_preserving_case};
+
+    if preserve_body_revision {
+        remove_str(metadata, crate::object_api::ENCRYPTED_FRAME_LAYOUT_FIXED8K_SUFFIX);
+        return;
+    }
+    if metadata.is_empty() {
+        return;
+    }
+    metadata.retain(|key, _| {
+        strip_internal_prefix_preserving_case(key).is_none_or(|suffix| {
+            !suffix.eq_ignore_ascii_case(crate::object_api::ENCRYPTED_FRAME_LAYOUT_FIXED8K_SUFFIX)
+                && !suffix.eq_ignore_ascii_case(crate::object_api::LOGICAL_BODY_REVISION_SUFFIX)
+        })
+    });
 }
 
 async fn get_object_reader_with_context(
@@ -5023,7 +5062,10 @@ impl SetDisks {
         // object metadata, even when the caller supplied it through an
         // internal path.
         rustfs_utils::http::metadata_compat::remove_str(&mut user_defined, crate::object_api::EC_BLOCK_SIZE_INFO_INTERNAL_SUFFIX);
-        rustfs_filemeta::shard_integrity::clear_integrity_metadata(&mut user_defined);
+        if protect_write {
+            // Protected writes replace inherited proofs here. Legacy writes clear them in persist_shard_integrity.
+            rustfs_filemeta::shard_integrity::clear_integrity_metadata(&mut user_defined);
+        }
         if let Some(eval_metadata) = &opts.eval_metadata {
             merge_evaluated_metadata(&mut user_defined, eval_metadata)?;
         }
@@ -5095,13 +5137,7 @@ impl SetDisks {
         // passthrough, data movement) describes some other object identity and
         // this write mints a fresh data_dir. Stamp only when this put actually
         // encrypts its stream locally, which is when the v2 write switch is on.
-        rustfs_utils::http::metadata_compat::remove_str(
-            &mut user_defined,
-            crate::object_api::ENCRYPTED_FRAME_LAYOUT_FIXED8K_SUFFIX,
-        );
-        if !opts.data_movement {
-            rustfs_utils::http::metadata_compat::remove_str(&mut user_defined, crate::object_api::LOGICAL_BODY_REVISION_SUFFIX);
-        }
+        clear_inherited_put_layout_markers(&mut user_defined, opts.data_movement);
         if crate::io_support::rio::encryption_frame_v2_enabled()
             && !opts.preserve_ciphertext
             && !opts.data_movement
@@ -5118,7 +5154,8 @@ impl SetDisks {
         let mut shuffle_disks = Self::shuffle_disks_owned(disks, &fi.erasure.distribution);
 
         let tmp_id = Uuid::new_v4();
-        let tmp_dir = tmp_id.to_string();
+        let mut tmp_dir_buffer = Uuid::encode_buffer();
+        let tmp_dir: &str = tmp_id.as_hyphenated().encode_lower(&mut tmp_dir_buffer);
 
         let (operation_cancellation, mut commit_cancellation_handoff_tx, cancellation_wait) =
             if let Some(cancellation) = opts.put_object_cancellation.clone() {
@@ -5130,7 +5167,7 @@ impl SetDisks {
         let mut tmp_cleanup_owned = false;
         let mut staging_cleanup = PutObjectStagingCleanup {
             set: self,
-            tmp_dir: &tmp_dir,
+            tmp_dir,
             reservation: &cleanup_reservation,
             runtime: None,
         };
@@ -5188,7 +5225,7 @@ impl SetDisks {
             } else {
                 let mut uuid_buffer = Uuid::encode_buffer();
                 let data_dir = data_dir.as_hyphenated().encode_lower(&mut uuid_buffer);
-                [tmp_dir.as_str(), "/", data_dir, part_suffix].concat()
+                [tmp_dir, "/", data_dir, part_suffix].concat()
             };
             let tmp_data_dir = tmp_object.strip_suffix(part_suffix).unwrap_or_default();
             rustfs_io_metrics::record_put_object_path(write_path.metric_label());
@@ -5197,18 +5234,14 @@ impl SetDisks {
                 const INLINE_ONLINE_CHECK_POST_QUORUM_GRACE: Duration = Duration::from_millis(100);
                 let disk_count = shuffle_disks.len();
                 let mut errors: Vec<Option<DiskError>> = vec![Some(DiskError::Timeout); disk_count];
-                let mut pending: futures::stream::FuturesUnordered<_> = shuffle_disks
-                    .iter()
-                    .enumerate()
-                    .map(|(slot_idx, disk_op)| async move {
-                        let is_online = if let Some(disk) = disk_op {
-                            disk.is_online().await
-                        } else {
-                            false
-                        };
-                        (slot_idx, is_online)
-                    })
-                    .collect();
+                let mut pending = futures::stream::FuturesUnordered::new();
+                for (slot_idx, disk_op) in shuffle_disks.iter().enumerate() {
+                    let Some(disk) = disk_op else {
+                        errors[slot_idx] = Some(DiskError::DiskNotFound);
+                        continue;
+                    };
+                    pending.push(async move { (slot_idx, disk.is_online().await) });
+                }
                 let mut ready_count = 0usize;
                 let grace_sleep = None;
                 tokio::pin!(grace_sleep);
@@ -5250,13 +5283,14 @@ impl SetDisks {
                 let mut writers: Vec<Option<crate::erasure::coding::BitrotWriterWrapper>> =
                     std::iter::repeat_with(|| None).take(disk_count).collect();
                 let mut errors: Vec<Option<DiskError>> = vec![Some(DiskError::Timeout); disk_count];
-                let mut pending: futures::stream::FuturesUnordered<_> = shuffle_disks
-                    .iter()
-                    .enumerate()
-                    .map(|(slot_idx, disk_op)| async move {
-                        let outcome = if let Some(disk) = disk_op
-                            && disk.is_online().await
-                        {
+                let mut pending = futures::stream::FuturesUnordered::new();
+                for (slot_idx, disk_op) in shuffle_disks.iter().enumerate() {
+                    let Some(disk) = disk_op else {
+                        errors[slot_idx] = Some(DiskError::DiskNotFound);
+                        continue;
+                    };
+                    pending.push(async move {
+                        let outcome = if disk.is_online().await {
                             match create_bitrot_writer_with_orig_volume(
                                 is_inline_buffer,
                                 Some(disk),
@@ -5287,8 +5321,8 @@ impl SetDisks {
                             (None, Some(DiskError::DiskNotFound))
                         };
                         (slot_idx, outcome)
-                    })
-                    .collect();
+                    });
+                }
                 let mut ready_count = 0usize;
                 let grace_sleep = None;
                 tokio::pin!(grace_sleep);
@@ -5357,10 +5391,7 @@ impl SetDisks {
                 return Err(Error::other(format!("not enough disks to write: {errors:?}")));
             }
 
-            let stream = mem::replace(
-                &mut data.stream,
-                HashReader::from_stream(Cursor::new(Vec::new()), 0, 0, None, None, true)?,
-            );
+            let stream = mem::replace(&mut data.stream, HashReader::from_stream(tokio::io::empty(), 0, 0, None, None, true)?);
 
             let small_size_hint = if matches!(write_path, SmallWritePath::Inline | SmallWritePath::SingleBlockNonInline) {
                 usize::try_from(put_object_size).map_err(Error::other)?
@@ -5419,7 +5450,8 @@ impl SetDisks {
                 )));
             }
 
-            if contains_key_str(&user_defined, SUFFIX_COMPRESSION) {
+            let is_compressed = contains_key_str(&user_defined, SUFFIX_COMPRESSION);
+            if is_compressed {
                 insert_str(&mut user_defined, SUFFIX_COMPRESSION_SIZE, w_size.to_string());
             }
 
@@ -5499,6 +5531,7 @@ impl SetDisks {
                 }
             }
 
+            fi.metadata = user_defined;
             let part_integrity = if let Some(integrity) = integrity {
                 Some(if is_inline_buffer {
                     integrity.set_inline_metadata(&mut fi)?;
@@ -5515,23 +5548,13 @@ impl SetDisks {
             } else {
                 None
             };
-            if let Some(inline_proof) =
-                rustfs_utils::http::get_consistent_str(&fi.metadata, rustfs_filemeta::shard_integrity::SUFFIX_INLINE_INTEGRITY)
-            {
-                insert_str(
-                    &mut user_defined,
-                    rustfs_filemeta::shard_integrity::SUFFIX_INLINE_INTEGRITY,
-                    inline_proof.to_owned(),
-                );
-            }
             if opts.restore_copyback {
                 insert_str(
-                    &mut user_defined,
+                    &mut fi.metadata,
                     SUFFIX_RESTORE_COPYBACK,
                     rustfs_utils::http::metadata_compat::RESTORE_COPYBACK_PROTOCOL_V1.to_string(),
                 );
             }
-            fi.metadata = user_defined;
             let put_tier_free_version_id = if fi.version_id.is_none_or(|id| id.is_nil())
                 && !opts.data_movement
                 && expected_restore_operation_id.is_none()
@@ -5552,16 +5575,15 @@ impl SetDisks {
             fi.versioned = opts.versioned || opts.version_suspended;
             let actual_size_prepopulated = if !opts.replication_request && actual_size >= 0 {
                 let observed_size = u64::try_from(actual_size).map_err(|_| Error::PartMissingOrCorrupt)?;
-                let transformed =
-                    contains_key_str(&fi.metadata, SUFFIX_COMPRESSION) || should_persist_encryption_original_size(&fi.metadata);
-                let server_observed_size = if transformed {
+                let persist_encryption_original_size = should_persist_encryption_original_size(&fi.metadata);
+                let server_observed_size = if is_compressed || persist_encryption_original_size {
                     observed_size
                 } else {
                     observed_size.max(u64::try_from(w_size).map_err(|_| Error::PartMissingOrCorrupt)?)
                 };
                 actual_size = i64::try_from(server_observed_size).map_err(|_| Error::PartMissingOrCorrupt)?;
                 let size_str = server_observed_size.to_string();
-                if should_persist_encryption_original_size(&fi.metadata) {
+                if persist_encryption_original_size {
                     fi.metadata
                         .insert("x-rustfs-encryption-original-size".to_string(), size_str.clone());
                 }
@@ -5617,7 +5639,6 @@ impl SetDisks {
             }
             let committed_version_id = parts_metadatas[response_metadata_slot].version_id;
             let committed_data_dir = parts_metadatas[response_metadata_slot].data_dir;
-            let is_compressed = parts_metadatas[response_metadata_slot].is_compressed();
 
             drop(writers); // drop writers to close all files, this is to prevent FileAccessDenied errors when renaming data
 
@@ -5905,7 +5926,8 @@ impl SetDisks {
                         Err(err) => return Err(err),
                     },
                 };
-                if current_version.map(|version| version.to_string()).as_deref() != Some(expected) {
+                let mut version_buffer = Uuid::encode_buffer();
+                if !current_version.is_some_and(|version| version.as_hyphenated().encode_lower(&mut version_buffer) == expected) {
                     return Err(StorageError::PreconditionFailed);
                 }
                 rustfs_io_metrics::record_put_object_stage_duration_from(
@@ -5919,15 +5941,16 @@ impl SetDisks {
             // that version too. The request-layer pre-check reads the latest
             // version, which is not the one replaced when a UUID version or a
             // delete marker sits above a retained null version.
-            let worm_gate_version_id = opts.version_id.clone().or_else(|| {
+            const NIL_VERSION_UUID: &str = "00000000-0000-0000-0000-000000000000";
+            let worm_gate_version_id = opts.version_id.as_deref().or_else(|| {
                 (!opts.versioned
                     && opts
                         .object_lock_config_snapshot
                         .as_ref()
                         .is_some_and(|snapshot| !matches!(snapshot.state(), ObjectLockConfigState::ConfirmedAbsent)))
-                .then(|| Uuid::nil().to_string())
+                .then_some(NIL_VERSION_UUID)
             });
-            if let Some(version_id) = worm_gate_version_id.as_deref()
+            if let Some(version_id) = worm_gate_version_id
                 && !is_meta_bucketname(bucket)
             {
                 let explicit_version_lookup_started = rustfs_io_metrics::put_stage_timer();
@@ -6077,7 +6100,7 @@ impl SetDisks {
                             if !direct_inline_commit {
                                 staging_cleanup.runtime = None;
                                 tmp_cleanup_owned = true;
-                                if let Err(cleanup_err) = self.delete_put_tmp_with_budget(&tmp_dir, &cleanup_reservation).await {
+                                if let Err(cleanup_err) = self.delete_put_tmp_with_budget(tmp_dir, &cleanup_reservation).await {
                                     warn!(
                                         tmp_dir = %tmp_dir,
                                         error = ?cleanup_err,
@@ -6116,7 +6139,7 @@ impl SetDisks {
                     }
                     Ok(None) => {}
                     // A null delete marker has no protected payload to replace.
-                    Err(StorageError::MethodNotAllowed) if version_id == Uuid::nil().to_string() => {}
+                    Err(StorageError::MethodNotAllowed) if version_id == NIL_VERSION_UUID => {}
                     Err(err) if is_err_object_not_found(&err) || is_err_version_not_found(&err) => {}
                     Err(err) => return Err(err),
                 }
@@ -6376,7 +6399,6 @@ impl SetDisks {
             let commit_set = self.clone();
             let commit_bucket = bucket.to_owned();
             let commit_object = object.to_owned();
-            let commit_tmp_dir = tmp_dir.clone();
             let commit_rollback_receipt = rollback_receipt.clone();
             let commit_lock_telemetry = object_lock_guard
                 .as_ref()
@@ -6418,7 +6440,7 @@ impl SetDisks {
             let commit_is_versioned = opts.versioned || opts.version_suspended;
             let commit_versioned = opts.versioned;
             let commit_version_suspended = opts.version_suspended;
-            let commit_version_id = opts.version_id.clone();
+            let commit_restore_version_id = expected_restore_operation_id.and_then(|_| opts.version_id.clone());
             let commit_namespace_lock_fence = opts.namespace_lock_fence.clone();
             let commit_bucket_lifecycle_lock_fence = opts.bucket_lifecycle_lock_fence.clone();
             let commit_capacity_scope_token = opts.capacity_scope_token;
@@ -6458,6 +6480,8 @@ impl SetDisks {
                     commit_submit_to_closure_enter_started,
                 );
                 let commit_closure_enter_to_first_await_started = rustfs_io_metrics::put_stage_timer();
+                let mut commit_tmp_dir_buffer = Uuid::encode_buffer();
+                let commit_tmp_dir: &str = tmp_id.as_hyphenated().encode_lower(&mut commit_tmp_dir_buffer);
                 let mut _object_lock_guard = commit_object_lock_guard;
                 let mut _decommission_object_lock_guard = commit_decommission_object_lock_guard;
                 let mut _publication_guard = commit_publication_guard;
@@ -6512,23 +6536,25 @@ impl SetDisks {
                         rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_PRE_RENAME_FIRST_FENCE_CHECK,
                         first_fence_check_started,
                     );
-                    let restore_opts = ObjectOptions {
-                        version_id: commit_version_id.clone(),
-                        versioned: commit_versioned,
-                        version_suspended: commit_version_suspended,
-                        no_lock: true,
-                        ..Default::default()
-                    };
                     let restore_verify_started = rustfs_io_metrics::put_stage_timer();
-                    commit_set
-                        .require_current_restore_operation_id(
-                            &commit_bucket,
-                            &commit_object,
-                            &restore_opts,
-                            expected_restore_operation_id,
-                            "put_object_quota_reservation",
-                        )
-                        .await?;
+                    if let Some(operation_id) = expected_restore_operation_id {
+                        let restore_opts = ObjectOptions {
+                            version_id: commit_restore_version_id,
+                            versioned: commit_versioned,
+                            version_suspended: commit_version_suspended,
+                            no_lock: true,
+                            ..Default::default()
+                        };
+                        commit_set
+                            .require_current_restore_operation_id(
+                                &commit_bucket,
+                                &commit_object,
+                                &restore_opts,
+                                Some(operation_id),
+                                "put_object_quota_reservation",
+                            )
+                            .await?;
+                    }
                     rustfs_io_metrics::record_put_object_stage_duration_from(
                         rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_PRE_RENAME_RESTORE_VERIFY,
                         restore_verify_started,
@@ -6640,7 +6666,7 @@ impl SetDisks {
                     )
                     .await;
                     if let Err(cleanup_err) = commit_set
-                        .delete_put_tmp_with_budget(&commit_tmp_dir, &commit_cleanup_reservation)
+                        .delete_put_tmp_with_budget(commit_tmp_dir, &commit_cleanup_reservation)
                         .await
                     {
                         warn!(tmp_dir = %commit_tmp_dir, error = ?cleanup_err, "failed to cleanup put_object temporary data");
@@ -6730,7 +6756,7 @@ impl SetDisks {
                 let commit_rename_started = Instant::now();
                 let mut rename_result = SetDisks::rename_data_owned_with_fence(
                     &commit_disks,
-                    (RUSTFS_META_TMP_BUCKET, commit_tmp_dir.as_str()),
+                    (RUSTFS_META_TMP_BUCKET, commit_tmp_dir),
                     parts_metadatas,
                     (&commit_bucket, &commit_object),
                     commit_allows_early_ack,
@@ -6818,7 +6844,6 @@ impl SetDisks {
                         let decommission_capacity_guard = _decommission_capacity_guard.take();
                         let heal_set = commit_set.clone();
                         let cleanup_set = commit_set.clone();
-                        let cleanup_tmp_dir = commit_tmp_dir.clone();
                         let tail_quota_fences = quota_mutation_fence.then(|| {
                             (
                                 commit_disks.clone(),
@@ -6877,6 +6902,8 @@ impl SetDisks {
                                 drop(bucket_lifecycle_guard);
                                 drop(object_lock_config_snapshot);
                                 cleanup_runtime::run(cleanup_reservation, async move {
+                                    let mut cleanup_tmp_dir_buffer = Uuid::encode_buffer();
+                                    let cleanup_tmp_dir = tmp_id.as_hyphenated().encode_lower(&mut cleanup_tmp_dir_buffer);
                                     let zero_target_cleanup = targets.is_empty();
                                     rustfs_io_metrics::record_put_object_stage_duration(
                                         rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_TAIL_CLEANUP_TARGET_COUNT,
@@ -6906,8 +6933,7 @@ impl SetDisks {
                                             rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_TAIL_CLEANUP_TMP_DELETE_COUNTERFACTUAL_SKIP,
                                             1.0,
                                         );
-                                    } else if let Err(err) =
-                                        cleanup_set.delete_all(RUSTFS_META_TMP_BUCKET, &cleanup_tmp_dir).await
+                                    } else if let Err(err) = cleanup_set.delete_all(RUSTFS_META_TMP_BUCKET, cleanup_tmp_dir).await
                                     {
                                         warn!(tmp_dir = %cleanup_tmp_dir, error = ?err, "failed to cleanup put_object temporary data");
                                     } else if issue3031_diag_enabled() {
@@ -6995,7 +7021,7 @@ impl SetDisks {
                             return Err(err.into());
                         }
                         if let Err(cleanup_err) = commit_set
-                            .delete_put_tmp_with_budget(&commit_tmp_dir, &commit_cleanup_reservation)
+                            .delete_put_tmp_with_budget(commit_tmp_dir, &commit_cleanup_reservation)
                             .await
                         {
                             warn!(tmp_dir = %commit_tmp_dir, error = ?cleanup_err, "failed to cleanup put_object temporary data");
@@ -7294,9 +7320,10 @@ impl SetDisks {
                     && !issue3031_diag_enabled();
                 if !tail_owns_tmp_cleanup && !all_local_disks_cleaned_tmp {
                     let cleanup_set = commit_set.clone();
-                    let cleanup_tmp_dir = commit_tmp_dir.clone();
                     cleanup_runtime::spawn(commit_cleanup_reservation.clone(), async move {
-                        if let Err(err) = cleanup_set.delete_all(RUSTFS_META_TMP_BUCKET, &cleanup_tmp_dir).await {
+                        let mut cleanup_tmp_dir_buffer = Uuid::encode_buffer();
+                        let cleanup_tmp_dir = tmp_id.as_hyphenated().encode_lower(&mut cleanup_tmp_dir_buffer);
+                        if let Err(err) = cleanup_set.delete_all(RUSTFS_META_TMP_BUCKET, cleanup_tmp_dir).await {
                             warn!(tmp_dir = %cleanup_tmp_dir, error = ?err, "failed to cleanup put_object temporary data");
                         } else if issue3031_diag_enabled() {
                             warn!(
@@ -7310,7 +7337,8 @@ impl SetDisks {
 
                 let completion = repair_result.map(|()| {
                     let object_info_build_started = rustfs_io_metrics::put_stage_timer();
-                    let mut object_info = ObjectInfo::from_file_info(&fi, &commit_bucket, &commit_object, commit_is_versioned);
+                    let mut object_info =
+                        ObjectInfo::from_owned_file_info(fi, &commit_bucket, &commit_object, commit_is_versioned);
                     object_info.put_usage = put_usage;
                     rustfs_io_metrics::record_put_object_stage_duration_from(
                         rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_NAMESPACE_LOCK_HELD_OBJECT_INFO_BUILD,
@@ -7448,6 +7476,7 @@ impl SetDisks {
             // entry is reclaimed by cleanup_stale_tmp_objects (24h expiry,
             // 5-minute background loop).
             let set_disks = self.clone();
+            let tmp_dir = tmp_dir.to_owned();
             cleanup_runtime::spawn(cleanup_reservation.clone(), async move {
                 if let Err(err) = set_disks.delete_all(RUSTFS_META_TMP_BUCKET, &tmp_dir).await {
                     warn!(tmp_dir = %tmp_dir, error = ?err, "failed to cleanup put_object temporary data");
@@ -7463,7 +7492,7 @@ impl SetDisks {
             // Failure path (quorum loss / rollback): keep the cleanup inline so
             // a failed PUT never returns while its tmp shards are still on disk
             // (state-residue hardening tracked by backlog#864 / backlog#898).
-            if let Err(err) = self.delete_put_tmp_with_budget(&tmp_dir, &cleanup_reservation).await {
+            if let Err(err) = self.delete_put_tmp_with_budget(tmp_dir, &cleanup_reservation).await {
                 warn!(tmp_dir = %tmp_dir, error = ?err, "failed to cleanup put_object temporary data");
             } else if issue3031_diag_enabled() {
                 warn!(
@@ -16169,9 +16198,10 @@ mod replication_quota_safety_tests {
             let mut opts = ObjectOptions::default();
             opts.user_defined
                 .insert(crate::object_api::EC_BLOCK_SIZE_HINT_INTERNAL_KEY.to_string(), block_size.to_string());
+            opts.user_defined.insert("x-amz-meta-response".into(), "preserved".into());
             let payload = vec![0x61; 4096];
             let mut reader = PutObjReader::from_vec(payload.clone());
-            set_disks
+            let put_response = set_disks
                 .put_object(bucket, &object, &mut reader, &opts)
                 .await
                 .expect("object with a supported block-size marker should be written");
@@ -16181,6 +16211,21 @@ mod replication_quota_safety_tests {
                 .await
                 .expect("written object metadata should be readable");
             assert_eq!(info.effective_ec_block_size(), Some(block_size));
+            assert_eq!(put_response.effective_ec_block_size(), Some(block_size));
+            assert_eq!(put_response.etag, info.etag);
+            assert_eq!(put_response.parts.len(), 1);
+            assert_eq!(info.parts.len(), 1);
+            let put_part = &put_response.parts[0];
+            let stored_part = &info.parts[0];
+            assert_eq!(put_part.number, stored_part.number);
+            assert_eq!(put_part.size, stored_part.size);
+            assert_eq!(put_part.actual_size, stored_part.actual_size);
+            assert_eq!(put_part.etag, stored_part.etag);
+            assert!(put_part.mod_time.is_some(), "PUT returns its committed part timestamp");
+            assert_eq!(
+                put_response.user_defined.get("x-amz-meta-response").map(String::as_str),
+                Some("preserved")
+            );
             assert!(
                 !info
                     .user_defined
@@ -16224,6 +16269,66 @@ mod replication_quota_safety_tests {
             future_size <= 1024,
             "put_object_with_old_current_size future must stay stack-bounded, got {future_size} bytes"
         );
+    }
+
+    #[tokio::test]
+    async fn put_expected_current_version_requires_canonical_text() {
+        let (_temp_dirs, disks, set_disks) = hermetic_set_disks(4).await;
+        let bucket = "put-version-precondition";
+        let object = "object";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("bucket volume should be created");
+        }
+
+        let version = "315ced55-21a5-472f-9bdb-3806bddbaed1";
+        let mut input = PutObjReader::from_vec(b"previous".to_vec());
+        let original = set_disks
+            .put_object(
+                bucket,
+                object,
+                &mut input,
+                &ObjectOptions {
+                    versioned: true,
+                    version_id: Some(version.to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("write original version");
+        assert_eq!(original.version_id.expect("original version").to_string(), version);
+
+        for (key, expected) in [("missing", version.to_owned()), (object, version.to_ascii_uppercase())] {
+            let mut input = PutObjReader::from_vec(b"update".to_vec());
+            let result = set_disks
+                .put_object(
+                    bucket,
+                    key,
+                    &mut input,
+                    &ObjectOptions {
+                        versioned: true,
+                        expected_current_version_id: Some(expected),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            assert!(matches!(result, Err(StorageError::PreconditionFailed)));
+        }
+
+        let mut input = PutObjReader::from_vec(b"replacement".to_vec());
+        let replacement = set_disks
+            .put_object(
+                bucket,
+                object,
+                &mut input,
+                &ObjectOptions {
+                    versioned: true,
+                    expected_current_version_id: Some(version.to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("canonical version admits replacement");
+        assert_ne!(replacement.version_id, original.version_id);
     }
 
     #[tokio::test]
@@ -17736,6 +17841,15 @@ mod inline_put_commit_path_tests {
         make_bucket(&disk_stores, bucket).await;
 
         let mut reader = PutObjReader::from_vec(payload.clone());
+        let inherited_integrity_suffixes = [
+            rustfs_filemeta::shard_integrity::SUFFIX_SHARD_INTEGRITY,
+            rustfs_filemeta::shard_integrity::SUFFIX_INLINE_INTEGRITY,
+            rustfs_filemeta::shard_integrity::SUFFIX_UPLOAD_INTEGRITY,
+        ];
+        let mut user_defined = HashMap::new();
+        for suffix in inherited_integrity_suffixes {
+            insert_str(&mut user_defined, suffix, "stale proof".to_owned());
+        }
         // This test asserts the committed inline shard on every individual
         // disk. A lock-owning PUT may quorum-ack before its rename tail
         // drains, so keep the setup on the full-fanout commit path.
@@ -17746,6 +17860,8 @@ mod inline_put_commit_path_tests {
                 &mut reader,
                 &ObjectOptions {
                     no_lock: true,
+                    user_defined,
+                    shard_integrity_write_mode: Some(crate::object_api::ShardIntegrityWriteMode::Legacy),
                     ..Default::default()
                 },
             )
@@ -17762,6 +17878,10 @@ mod inline_put_commit_path_tests {
                 .await
                 .unwrap_or_else(|err| panic!("disk {disk_index} should persist inline metadata: {err}"));
             assert!(file_info.inline_data(), "disk {disk_index} should mark the shard inline");
+            assert!(file_info.parts[0].integrity.is_none());
+            for suffix in inherited_integrity_suffixes {
+                assert!(!contains_key_str(&file_info.metadata, suffix), "disk {disk_index} retained {suffix}");
+            }
             let inline_data = file_info
                 .data
                 .as_ref()
@@ -18701,6 +18821,9 @@ mod inline_put_commit_path_tests {
         .await
         .expect("write protected inline object");
         let mut changed = false;
+        let suffix = rustfs_filemeta::shard_integrity::SUFFIX_INLINE_INTEGRITY;
+        let rustfs_key = rustfs_utils::http::metadata_compat::internal_key_rustfs(suffix);
+        let minio_key = format!("{}{suffix}", rustfs_utils::http::MINIO_INTERNAL_PREFIX);
         for disk in &disks {
             let mut info = disk
                 .read_version(
@@ -18716,6 +18839,9 @@ mod inline_put_commit_path_tests {
                 .await
                 .expect("read inline shard");
             assert!(info.parts[0].integrity.is_some());
+            let proof = info.metadata.get(&rustfs_key).expect("RustFS inline proof");
+            assert!(!proof.is_empty());
+            assert_eq!(info.metadata.get(&minio_key), Some(proof));
             if info.erasure.index != 1 {
                 continue;
             }

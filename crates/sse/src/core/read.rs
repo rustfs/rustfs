@@ -25,7 +25,7 @@ use crate::core::request::{SseKmsPrincipal, operation_host};
 use crate::core::s3::authorization::authorize_sse_kms_key;
 use crate::core::s3::headers::{SseReadResponseHeaders, managed_sse_public_header};
 use crate::core::s3::scheme::resolve_stored_kms_key_id;
-use crate::core::s3::ssec::{SsecParams, require_matching_ssec_key, stored_ssec_algorithm, validate_ssec_params};
+use crate::core::s3::ssec::{require_matching_ssec_key, stored_ssec_algorithm, validate_ssec_params};
 use crate::error::SseError;
 use crate::host::SseHost;
 use rustfs_policy::policy::action::KmsAction;
@@ -144,11 +144,7 @@ pub async fn classify_sse_read_response(
         let (key, key_md5) = require_matching_ssec_key(request.metadata, request.sse_customer_key, request.sse_customer_key_md5)?;
 
         let algorithm = stored_ssec_algorithm(request.metadata);
-        validate_ssec_params(SsecParams {
-            algorithm: algorithm.to_string(),
-            key: key.to_string(),
-            key_md5: key_md5.to_string(),
-        })?;
+        validate_ssec_params(algorithm, key, key_md5)?;
 
         return Ok(Some(SseReadResponseHeaders {
             server_side_encryption: String::from(AMZ_ENCRYPTION_AES),
@@ -347,17 +343,9 @@ pub(crate) async fn apply_ssec_decryption_material(
     sse_key: &str,
     sse_key_md5: &str,
 ) -> Result<DecryptionMaterial, SseError> {
-    // Validate provided key
     let algorithm = stored_ssec_algorithm(metadata);
-
-    let params = SsecParams {
-        algorithm: algorithm.to_string(),
-        key: sse_key.to_string(),
-        key_md5: sse_key_md5.to_string(),
-    };
-
-    let validated = validate_ssec_params(params)?;
-    let opened = open_under_customer_key(metadata, validated.key_bytes, bucket, key)?;
+    let key_bytes = validate_ssec_params(algorithm, sse_key, sse_key_md5)?;
+    let opened = open_under_customer_key(metadata, key_bytes, bucket, key)?;
 
     Ok(DecryptionMaterial {
         sse_type: SSEType::SseC,

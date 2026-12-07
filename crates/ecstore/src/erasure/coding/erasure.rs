@@ -122,9 +122,10 @@ impl MutableEncodedBlock {
             hash.copy_from_slice(hash_algorithm.hash_encode(payload).as_ref());
         }
 
+        let mut data = data.freeze();
         let mut shards = Vec::with_capacity(shard_count);
         for _ in 0..shard_count {
-            shards.push(data.split_to(frame_size).freeze());
+            shards.push(data.split_to(frame_size));
         }
         Ok(shards)
     }
@@ -2826,7 +2827,11 @@ mod tests {
             let shards = block.into_inline_shards().expect("inline framing must succeed");
 
             assert_eq!(shards.len(), erasure.total_shard_count());
-            assert_eq!(shards[0].as_ptr(), allocation, "inline framing must retain the encoded allocation");
+            let frame_len = frame_size / shards.len();
+            for (index, shard) in shards.iter().enumerate() {
+                assert_eq!(shard.as_ptr(), allocation.wrapping_add(index * frame_len));
+                assert_eq!(shard.len(), frame_len);
+            }
             assert_eq!(shards.iter().map(Bytes::len).sum::<usize>(), frame_size);
         }
     }

@@ -2277,7 +2277,7 @@ impl SetDisks {
                         &disks,
                         bucket,
                         object,
-                        sync_spec.clone(),
+                        &sync_spec,
                         erasure.shard_size(),
                         erasure.data_shards,
                         erasure.parity_shards,
@@ -2318,7 +2318,7 @@ impl SetDisks {
                             &disks,
                             bucket,
                             object,
-                            sync_spec,
+                            &sync_spec,
                             erasure.shard_size(),
                             erasure.data_shards,
                             erasure.parity_shards,
@@ -2366,7 +2366,7 @@ impl SetDisks {
                         &disks,
                         &bucket,
                         &object,
-                        spec,
+                        &spec,
                         shard_size,
                         data_shards,
                         parity_shards,
@@ -2897,7 +2897,7 @@ impl SetDisks {
                     disks,
                     bucket,
                     object,
-                    spec,
+                    &spec,
                     logical_shard_size,
                     erasure.data_shards,
                     erasure.parity_shards,
@@ -3691,7 +3691,6 @@ impl AsyncRead for RepairReportingReader {
 }
 
 /// Per-part parameters for a multipart bitrot reader setup.
-#[derive(Clone)]
 struct PartReaderSetupSpec {
     integrity: Option<rustfs_filemeta::shard_integrity::PartIntegrity>,
     part_number: usize,
@@ -3852,7 +3851,7 @@ async fn setup_multipart_part_readers(
     disks: &[Option<DiskStore>],
     bucket: &str,
     object: &str,
-    spec: PartReaderSetupSpec,
+    spec: &PartReaderSetupSpec,
     shard_size: usize,
     data_shards: usize,
     parity_shards: usize,
@@ -3874,7 +3873,7 @@ async fn setup_multipart_part_readers(
         spec.read_length,
         shard_size,
         spec.frame_size,
-        spec.checksum_algo,
+        spec.checksum_algo.clone(),
         skip_verify_bitrot,
         use_mmap_read,
         data_shards,

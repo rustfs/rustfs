@@ -1,7 +1,7 @@
 # Replacement generation recovery
 
 Automatic replacement intents use schema 7 and completion proofs use schema 2.
-The external recovery status and peer RPC fields are unchanged. A persisted
+The peer replacement recovery status RPC is at protocol version 2. A persisted
 `rebuilding` phase is reported as running only while the same generation has a
 live local executor.
 
@@ -63,6 +63,22 @@ successor's task ID in `successorTaskId`; an `abandoned` generation without a
 committed transfer stays `unrecoverable`. A successor that has since been
 collected does not make its predecessor look like unfinished work, because the
 predecessor still names the generation its responsibility moved to.
+
+During a rolling upgrade, a node answers a caller below protocol version 2 with
+`unrecoverable` in place of `transferred` and without `successorTaskId`, which
+an older decoder rejects. That answer has lost the transfer, so it is marked
+`definitive: false` and the older coordinator does not certify the generation
+as unrecoverable. An upgraded coordinator cannot tell whether a version 1
+peer's `unrecoverable` record is a transferred generation, so while only such
+peers report one, the cluster status keeps the record but sets
+`definitive: false` with reason `peer_replacement_recovery_status_legacy`. A
+`transferred` record from an upgraded peer with the same task, generation, set,
+target slots and verification resolves every such copy, whatever order peers
+answer in. A real peer conflict takes precedence over the legacy reason and is
+still reported as `peer_replacement_recovery_status_conflict`; topology,
+availability and non-definitive reasons keep their earlier precedence. An older
+coordinator still classifies its own local records with its own rules, so query
+replacement status through an upgraded node until the rollout completes.
 
 Discovery blocks one generation at a time, never a whole set. A record whose
 durable copies diverge at the same revision, that cannot be loaded, that binds
@@ -147,6 +163,14 @@ The gate keeps at most 4096 identities and resets on process restart. At
 capacity it preserves existing suppression windows and demotes further new
 identities, with one aggregate capacity warning per 15 minutes; those failures
 remain visible in task status and counters.
+
+## Recover selected historical delete markers
+
+Use `POST /rustfs/admin/v3/heal/{bucket}/{object}?historicalMarkerRecovery=true` with the heal administrative permission. The bucket and object in the JSON body must match the URI exactly. The JSON body identifies the exact `bucket`, `object`, `pool`, `set`, bucket `incarnation`, and one to sixteen distinct `transactionIds`. These UUIDs identify delete transactions, independently of S3 version IDs.
+
+Set `dryRun` to `true` for preflight. The response reports each selected UUID as ready, finished, or blocked with a reason. It includes a `fingerprint` only when every selected UUID has sufficient evidence. Apply the same selection with `dryRun: false` and that value in `expectedFingerprint`. Changed evidence requires a new dry run. When the historical marker approval file is configured, each selected transaction that needs a write also requires its exact incarnation and UUID entry.
+
+Recovery checks every disk and reads sibling journals to account for purge evidence. An unselected sibling in the prepared or quorum-committed state on any disk blocks recovery until ordinary delete recovery settles it. Only selected transactions can be finished. The merge preserves the current version and every other generation, and retains commit receipts until ordinary recovery can safely reclaim them. A disk or transport failure during apply can leave partial progress. Run another dry-run to check the current evidence and resume the same selection.
 
 ## Schema 5/6 maintenance migration
 
