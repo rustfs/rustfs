@@ -156,6 +156,64 @@ async fn usage_floor_load_failure_rebuilds_and_recovers_without_restart() {
     crate::runtime_config::refresh_scanner_runtime_config_for_tests();
 }
 
+#[tokio::test]
+#[serial]
+async fn scanner_supervisor_replaces_beta_usage_with_a_measured_snapshot() {
+    temp_env::async_with_vars(SUPERVISOR_ENV, async {
+        crate::runtime_config::refresh_scanner_runtime_config_for_tests();
+        for pending in [false, true] {
+            crate::scanner_io::clear_dirty_usage_buckets_for_tests();
+            reset_recovery_status();
+            let (_dir, store) = setup_scanner_cycle_store_with_usage_baseline(false).await;
+            let legacy = beta11_legacy_usage_snapshot();
+            save_config(store.clone(), LEGACY_DATA_USAGE_OBJ_NAME_PATH.as_str(), legacy.clone())
+                .await
+                .expect("persist old usage snapshot");
+            let cycle = CurrentCycle {
+                next: 23,
+                ..Default::default()
+            };
+            let mut counter = cycle.next.to_le_bytes().to_vec();
+            counter.extend(cycle.marshal().expect("encode old scanner counter"));
+            save_config(store.clone(), DATA_USAGE_BLOOM_NAME_PATH.as_str(), counter)
+                .await
+                .expect("persist old bloom cycle");
+            if pending {
+                let marker = scanner_usage_bootstrap_marker(std::time::SystemTime::now(), None);
+                save_config(
+                    store.clone(),
+                    DATA_USAGE_OBJ_NAME_PATH.as_str(),
+                    serde_json::to_vec(&marker).expect("encode unfenced v2 recovery marker"),
+                )
+                .await
+                .expect("persist intermediate state");
+            }
+
+            let ctx = CancellationToken::new();
+            let _cancel_on_drop = ctx.clone().drop_guard();
+            init_data_scanner_with_storage(ctx.clone(), store.clone(), ScannerRuntimeGuard::new()).await;
+            let (cycle, epoch) = wait_for_persisted_cycle(&store, |cycle, epoch| cycle.next > 23 && epoch > 0).await;
+            assert!(cycle.next > 23);
+            let floor = persisted_usage_floor(store.clone())
+                .await
+                .expect("a real completed cycle must replace the marker");
+            assert_eq!(floor.leader_epoch, epoch);
+            assert!(floor.next_cycle > 23);
+            assert_eq!(
+                read_config(store, LEGACY_DATA_USAGE_OBJ_NAME_PATH.as_str())
+                    .await
+                    .expect("old usage preserved"),
+                legacy
+            );
+            stop_supervisor(ctx).await;
+            global_metrics().set_cycle(None).await;
+        }
+        crate::scanner_io::clear_dirty_usage_buckets_for_tests();
+    })
+    .await;
+    crate::runtime_config::refresh_scanner_runtime_config_for_tests();
+}
+
 async fn seed_transient_cycle_read_failure() -> ScannerCycleRecoveryStatus {
     let store = Arc::new(MemoryConfigStore::default());
     store.read_errors.lock().await.insert(

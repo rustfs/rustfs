@@ -3496,6 +3496,216 @@ fn rc3_legacy_non_empty_usage_fence(epoch: Option<u64>) -> Vec<u8> {
     serde_json::to_vec(&value).expect("rc.3 legacy non-empty usage fence fixture should encode")
 }
 
+fn beta11_legacy_usage_snapshot() -> Vec<u8> {
+    let mut sample: serde_json::Value =
+        serde_json::from_slice(&rc3_legacy_non_empty_usage_fence(None)).expect("legacy usage wire");
+    let fields = sample.as_object_mut().expect("legacy usage object");
+    fields.remove("usage_snapshot_complete");
+    // The beta scanner wrote no deprecated size map and could publish before
+    // every bucket had a readable entry.
+    fields.insert("bucket_sizes".to_string(), serde_json::json!({}));
+    fields.insert("buckets_count".to_string(), serde_json::json!(2));
+    serde_json::to_vec(&sample).expect("beta usage snapshot")
+}
+
+#[tokio::test]
+async fn scanner_usage_floor_bootstraps_and_fences_beta_usage_in_place() {
+    use crate::data_usage_define::LEGACY_QUOTA_BOOTSTRAP_PATH;
+    use rustfs_data_usage::legacy_usage::LegacyQuotaBootstrap;
+
+    for (has_pending_marker, only_backup) in [(false, false), (false, true), (true, false), (true, true)] {
+        let store = Arc::new(MemoryConfigStore::default());
+        let v2_path = DATA_USAGE_OBJ_NAME_PATH.as_str();
+        let legacy_path = if only_backup {
+            format!("{}.bkp", LEGACY_DATA_USAGE_OBJ_NAME_PATH.as_str())
+        } else {
+            LEGACY_DATA_USAGE_OBJ_NAME_PATH.as_str().to_string()
+        };
+        let original = beta11_legacy_usage_snapshot();
+        save_config(store.clone(), &legacy_path, original.clone())
+            .await
+            .expect("seed pre-fence usage");
+        if has_pending_marker {
+            let marker = scanner_usage_bootstrap_marker(std::time::SystemTime::now(), None);
+            save_config(store.clone(), v2_path, serde_json::to_vec(&marker).expect("encode old recovery marker"))
+                .await
+                .expect("seed half-migrated v2 slot");
+        }
+
+        assert!(
+            persisted_usage_floor(store.clone()).await.is_err(),
+            "pre-fence measurements are not authority"
+        );
+        let (floor, state) = persisted_usage_floor_for_startup(store.clone(), true)
+            .await
+            .expect("old stats should allow a v2 rescan");
+        assert_eq!(floor, PersistedUsageFloor::default());
+        assert_eq!(state, PersistedUsageFloorStartup::LegacyUpgradeBootstrapPending);
+        let mut cycle = CurrentCycle {
+            next: 23,
+            ..Default::default()
+        };
+        let (allow, reset_policy) = prepare_cycle_for_usage_floor_bootstrap(&mut cycle, floor, state);
+        let mut revision = DataUsageCacheRevision::Missing;
+        let mut epoch = 7;
+        assert!(
+            claim_scanner_leadership(
+                &CancellationToken::new(),
+                store.clone(),
+                &mut cycle,
+                &mut revision,
+                &mut epoch,
+                allow,
+                reset_policy
+            )
+            .await,
+            "epoch claim must succeed with compatible beta usage and a v2 marker"
+        );
+        assert_eq!(epoch, 8, "pre-fence usage cannot replace a newer cycle leadership epoch");
+        assert_eq!(cycle.next, 23, "old cache counters must not regress");
+        assert_eq!(cycle.current, 0, "old cycle coverage must be scanned again");
+        let (reopened, state) = persisted_usage_floor_for_startup(store.clone(), true)
+            .await
+            .expect("a restarted leader can resume this v2 bootstrap");
+        assert_eq!(reopened.leader_epoch, 8);
+        assert_eq!(state, PersistedUsageFloorStartup::LegacyUpgradeBootstrapPending);
+        let marker: DataUsageInfo = serde_json::from_slice(&read_config(store.clone(), v2_path).await.expect("v2 marker"))
+            .expect("decode fenced v2 marker");
+        assert!(data_usage_info_is_bootstrap_pending(&marker));
+        let archive: LegacyQuotaBootstrap = serde_json::from_slice(
+            &read_config(store.clone(), LEGACY_QUOTA_BOOTSTRAP_PATH.as_str())
+                .await
+                .expect("quota sidecar"),
+        )
+        .expect("decode frozen quota baseline");
+        assert!(archive.matches_marker(&marker));
+        assert_eq!(archive.estimate.expect("known beta estimate").sizes.get("photos"), Some(&987654321));
+        assert!(marker.buckets_usage.is_empty());
+        assert_eq!(read_config(store, &legacy_path).await.expect("legacy usage preserved"), original);
+    }
+}
+
+#[tokio::test]
+async fn legacy_quota_bootstrap_survives_interrupted_marker_publication() {
+    use crate::data_usage_define::LEGACY_QUOTA_BOOTSTRAP_PATH;
+
+    let store = Arc::new(MemoryConfigStore::default());
+    let v2_path = DATA_USAGE_OBJ_NAME_PATH.as_str();
+    let legacy_path = LEGACY_DATA_USAGE_OBJ_NAME_PATH.as_str();
+    let marker = scanner_usage_bootstrap_marker(std::time::SystemTime::now(), None);
+    let original_marker = serde_json::to_vec(&marker).expect("serialize the old marker");
+    save_config(store.clone(), v2_path, original_marker.clone())
+        .await
+        .expect("half-migrated marker");
+    save_config(store.clone(), legacy_path, beta11_legacy_usage_snapshot())
+        .await
+        .expect("seed old usage");
+
+    let own_checks = AtomicU64::new(0);
+    assert!(
+        persisted_usage_floor_for_startup_with_owner(store.clone(), true, || own_checks.fetch_add(1, Ordering::Relaxed) == 0)
+            .await
+            .is_err(),
+        "a leader that loses its lock after freezing the estimate cannot republish the marker"
+    );
+    assert_eq!(read_config(store.clone(), v2_path).await.expect("retained marker"), original_marker);
+    let archive = read_config(store.clone(), LEGACY_QUOTA_BOOTSTRAP_PATH.as_str())
+        .await
+        .expect("durable prepared estimate");
+    let mut rollover: serde_json::Value = serde_json::from_slice(&beta11_legacy_usage_snapshot()).expect("old usage wire");
+    rollover["last_update"] =
+        serde_json::to_value(marker.last_update.unwrap() + std::time::Duration::from_secs(1)).expect("serialize later update");
+    save_config(
+        store.clone(),
+        legacy_path,
+        serde_json::to_vec(&rollover).expect("serialize older writer update"),
+    )
+    .await
+    .expect("older node wrote its slot after the frozen estimate");
+    let (_, startup) = persisted_usage_floor_for_startup(store.clone(), true)
+        .await
+        .expect("resume prepared bootstrap");
+    assert_eq!(startup, PersistedUsageFloorStartup::LegacyUpgradeBootstrapPending);
+    assert_eq!(
+        read_config(store, LEGACY_QUOTA_BOOTSTRAP_PATH.as_str())
+            .await
+            .expect("retained estimate"),
+        archive
+    );
+}
+
+#[tokio::test]
+async fn usage_state_reset_replaces_legacy_upgrade_generation() {
+    use crate::data_usage_define::LEGACY_QUOTA_BOOTSTRAP_PATH;
+    use rustfs_data_usage::legacy_usage::LegacyQuotaBootstrap;
+
+    let store = Arc::new(MemoryConfigStore::default());
+    let epoch = scanner_publication_epoch(store.clone()).await.expect("publication epoch");
+    let marker = scanner_usage_bootstrap_marker(std::time::SystemTime::now(), Some(3));
+    save_config(
+        store.clone(),
+        DATA_USAGE_OBJ_NAME_PATH.as_str(),
+        serde_json::to_vec(&marker).expect("encode upgrade marker"),
+    )
+    .await
+    .expect("persist upgrade marker");
+    let archive = LegacyQuotaBootstrap::for_marker(&marker, None).expect("bind upgrade sidecar");
+    save_config(
+        store.clone(),
+        LEGACY_QUOTA_BOOTSTRAP_PATH.as_str(),
+        serde_json::to_vec(&archive).expect("encode upgrade sidecar"),
+    )
+    .await
+    .expect("persist upgrade sidecar");
+    let slots = read_usage_state_reset_slots(store.clone())
+        .await
+        .expect("inspect reset slots");
+    let paths = reset_scanner_usage_state_slots_for_full_rebuild(store.clone(), &slots, epoch, 4, || true)
+        .await
+        .expect("reset must supersede an upgrade marker");
+    assert!(paths.iter().any(|path| path == LEGACY_QUOTA_BOOTSTRAP_PATH.as_str()));
+    let marker: DataUsageInfo = serde_json::from_slice(
+        &read_config(store, DATA_USAGE_OBJ_NAME_PATH.as_str())
+            .await
+            .expect("reset marker"),
+    )
+    .expect("decode reset marker");
+    assert!(!archive.matches_marker(&marker));
+    assert_eq!(marker.scanner_epoch, Some(4));
+}
+
+#[tokio::test]
+async fn scanner_usage_floor_preserves_unrecognized_or_newer_slots_beside_beta_usage() {
+    let store = Arc::new(MemoryConfigStore::default());
+    let v2_path = DATA_USAGE_OBJ_NAME_PATH.as_str();
+    let legacy_path = LEGACY_DATA_USAGE_OBJ_NAME_PATH.as_str();
+    let original = beta11_legacy_usage_snapshot();
+    save_config(store.clone(), legacy_path, original.clone())
+        .await
+        .expect("seed pre-fence usage");
+    let newer = DataUsageInfo {
+        scanner_epoch: Some(91),
+        scanner_cycle: Some(20),
+        ..Default::default()
+    };
+    let mut unknown_marker =
+        serde_json::to_value(scanner_usage_bootstrap_marker(std::time::SystemTime::now(), None)).expect("encode unfenced marker");
+    unknown_marker["unknown_proof"] = serde_json::json!(true);
+    for bytes in [
+        serde_json::to_vec(&newer).expect("encode new incomplete head"),
+        serde_json::to_vec(&unknown_marker).expect("encode unknown marker"),
+        b"invalid json".to_vec(),
+    ] {
+        save_config(store.clone(), v2_path, bytes.clone())
+            .await
+            .expect("seed unreadable or untrusted v2 slot");
+        assert!(persisted_usage_floor_for_startup(store.clone(), true).await.is_err());
+        assert!(rebuild_unreadable_usage_floor(store.clone()).await.is_err());
+        assert_eq!(read_config(store.clone(), v2_path).await.expect("v2 slot preserved"), bytes);
+    }
+    assert_eq!(read_config(store, legacy_path).await.expect("old slot preserved"), original);
+}
+
 #[tokio::test]
 async fn scanner_usage_floor_recovers_rc3_empty_fences_and_preserves_cycle_number() {
     let store = Arc::new(MemoryConfigStore::default());

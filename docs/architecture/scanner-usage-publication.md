@@ -202,6 +202,10 @@ writes do not advance the floor, and overrun is bounded only by writes accepted
 before the next complete scanner publication. If no valid persisted floor is
 available, quota remains unavailable and fails closed.
 
+A recognized pre-fence usage object can start a v2 rebuild on direct upgrade or resume it when an unfenced v2 bootstrap marker survives a partial upgrade. Before publishing the marker, the scanner freezes the selected legacy quota estimate in `buckets/.usage.legacy-quota.json` and binds it to the existing rebuild UUID. A previous v2 writer preserves that UUID when it takes leadership. A pre-v2 writer can continue writing its original usage slots during an upgrade or rollback. The sidecar requires a matching pending rebuild, a surviving legacy usage slot, and current bucket creation metadata that predates the sample. The legacy quota check verifies slot presence even on cache hits and reads byte estimates from the frozen sample. The reservation ledger and authoritative statistics keep their existing measurement requirements. The rebuild preserves the cycle high-water mark and publishes authoritative usage through the existing leader epoch and conditional write fences.
+
+An explicit reset on a version that understands the sidecar replaces the rebuild UUID and removes the sidecar with the usage slots. The first measured v2 publication also ends the estimate's use, and a later bootstrap can replace the single sidecar. A previous v2 reset can keep the UUID while removing both legacy usage slots. When both slots are absent, quota admission reports unavailable. If a pre-v2 writer subsequently recreates a slot, the stored protocol has no record that distinguishes the recreation from a normal legacy write during the pending rebuild. Mixed-version rollout and rollback acceptance must validate this window with the actual source binaries and the supported version pairs.
+
 ## Availability Decision
 
 Decision date: 2026-10-19, superseding 2026-09-03; the record is

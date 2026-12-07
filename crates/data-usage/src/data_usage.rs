@@ -59,8 +59,8 @@ pub const DATA_USAGE_OBSERVED_OBJECT_NAME: &str = ".usage.observed.json";
 pub const DATA_USAGE_CERTIFIED_BUCKETS_OBJECT_NAME: &str = ".usage.buckets.json";
 
 /// Usage snapshot written by scanner implementations predating distributed
-/// leadership fencing. It is read only when neither authoritative snapshot
-/// copy exists.
+/// leadership fencing. Readers can consult it when no authoritative snapshot
+/// exists, including the legacy quota compatibility window during v2 bootstrap.
 // RUSTFS_COMPAT_TODO(scanner-usage-v2): keep .usage.json readable and removable during rolling upgrades from pre-v2 scanners. Remove after supported direct-upgrade sources all write .usage.v2.json.
 pub const LEGACY_DATA_USAGE_OBJECT_NAME: &str = ".usage.json";
 

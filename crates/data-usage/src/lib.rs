@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub mod data_usage;
+pub mod legacy_usage;
 pub mod scan_progress;
 pub mod usage_observation;
 
