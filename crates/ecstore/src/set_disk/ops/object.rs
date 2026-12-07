@@ -3103,7 +3103,7 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
         }
 
         if let Some(error) = object_info.replication_purge_read_error(opts.version_id.is_some()) {
-            if read_lock_guard.as_ref().is_some_and(ObjectLockDiagGuard::is_lock_lost) {
+            if read_lock_guard.as_ref().is_some_and(|guard| guard.is_lock_lost()) {
                 return Err(StorageError::SlowDown);
             }
             return Err(error);

@@ -3718,7 +3718,7 @@ impl ECStore {
                     .get(pool_idx)
                     .cloned()
                     .ok_or_else(|| Error::other(format!("resolved GET pool index {pool_idx} is out of bounds")))?;
-                Ok((metadata, pool))
+                Ok::<_, Error>((metadata, pool))
             })
             .await?
         };
