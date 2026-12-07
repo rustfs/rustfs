@@ -4807,7 +4807,8 @@ impl RemoteDisk {
             self.execute_with_timeout_for_op(
                 "batch_read_version",
                 || async {
-                    let disk = self.disk_ref().await;
+                    let mut uuid_buffer = Uuid::encode_buffer();
+                    let disk = self.disk_ref_with_buffer(&mut uuid_buffer).await;
                     let disk_len = disk.len();
                     let (mut client, mut policy) = self.get_bulk_client_with_msgpack_policy().await?;
                     let mut retried_dual_write = false;
@@ -4817,7 +4818,7 @@ impl RemoteDisk {
                             batch_read_version_request_payload_len(&req, &batch_read_version_req, &batch_read_version_req_bin)
                         });
                         let mut request = Request::new(BatchReadVersionRequest {
-                            disk: disk.clone(),
+                            disk: disk.as_ref().to_owned(),
                             batch_read_version_req,
                             batch_read_version_req_bin: batch_read_version_req_bin.clone(),
                         });
