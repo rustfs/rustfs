@@ -229,7 +229,13 @@ impl ReadVersionCoalescerKey {
 
 #[derive(Default)]
 struct ReadVersionCoalescer {
-    lanes: HashMap<ReadVersionCoalescerKey, Vec<CoalescedReadVersionRequest>>,
+    lanes: HashMap<ReadVersionCoalescerKey, ReadVersionCoalescerLane>,
+}
+
+#[derive(Default)]
+struct ReadVersionCoalescerLane {
+    pending: Vec<CoalescedReadVersionRequest>,
+    delayed_flush: Option<tokio::task::Id>,
 }
 
 fn read_version_coalescer() -> &'static Mutex<ReadVersionCoalescer> {
@@ -307,19 +313,20 @@ pub(super) async fn enqueue_coalesced_read_version(
     let pending = {
         let mut coalescer = read_version_coalescer().lock().await;
         let lane = coalescer.lanes.entry(lane_key).or_default();
-        let schedule_delayed_flush = lane.is_empty();
-        lane.push(request);
-        if lane.len() >= BATCH_READ_VERSION_MAX_ITEMS {
-            coalescer.lanes.remove(&lane_key)
-        } else if schedule_delayed_flush {
-            let disk = disk.clone();
-            let task_opts = *opts;
-            tokio::spawn(async move {
-                tokio::time::sleep(read_version_coalescing_delay()).await;
-                flush_read_version_coalescer_lane(lane_key, disk, task_opts).await;
-            });
-            None
+        lane.pending.push(request);
+        if lane.pending.len() >= BATCH_READ_VERSION_MAX_ITEMS {
+            coalescer.lanes.remove(&lane_key).map(|lane| lane.pending)
         } else {
+            if lane.delayed_flush.is_none() {
+                let disk = disk.clone();
+                let task_opts = *opts;
+                let delay = tokio::time::sleep(read_version_coalescing_delay());
+                let task = tokio::spawn(async move {
+                    delay.await;
+                    flush_read_version_coalescer_lane(lane_key, tokio::task::id(), disk, task_opts).await;
+                });
+                lane.delayed_flush = Some(task.id());
+            }
             None
         }
     };
@@ -336,10 +343,21 @@ pub(super) async fn enqueue_coalesced_read_version(
     response
 }
 
-async fn flush_read_version_coalescer_lane(lane_key: ReadVersionCoalescerKey, disk: DiskStore, opts: ReadOptions) {
+async fn flush_read_version_coalescer_lane(
+    lane_key: ReadVersionCoalescerKey,
+    task_id: tokio::task::Id,
+    disk: DiskStore,
+    opts: ReadOptions,
+) {
     let pending = {
         let mut coalescer = read_version_coalescer().lock().await;
-        coalescer.lanes.remove(&lane_key).unwrap_or_default()
+        // A full batch may have drained this lane and another may use its key.
+        match coalescer.lanes.entry(lane_key) {
+            std::collections::hash_map::Entry::Occupied(lane) if lane.get().delayed_flush == Some(task_id) => {
+                lane.remove().pending
+            }
+            _ => return,
+        }
     };
     flush_read_version_coalescer_pending(lane_key, disk, opts, pending).await;
 }
@@ -1934,5 +1952,61 @@ mod tests {
         drop(rx);
         flush_read_version_coalescer_pending(lane, disk, opts, vec![CoalescedReadVersionRequest::new(item(cancelled), tx)]).await;
         assert_eq!(cancelled_calls.total(disk_call_counters::KIND_BATCH_READ_VERSION), 0);
+    }
+    #[tokio::test]
+    async fn coalescer_deadline_starts_at_admission_and_skips_replaced_lane() {
+        let directory = tempfile::tempdir().expect("create fixture disk");
+        let endpoint = disk::endpoint::Endpoint::try_from(directory.path().to_str().expect("UTF-8 fixture path"))
+            .expect("valid local endpoint");
+        let disk = disk::new_disk(
+            &endpoint,
+            &disk::DiskOption {
+                cleanup: false,
+                health_check: false,
+            },
+        )
+        .await
+        .expect("fixture disk");
+        let opts = ReadOptions::default();
+        let key = ReadVersionCoalescerKey::new(&disk, &opts);
+        let item = || BatchReadVersionItem {
+            org_volume: "coalescer-deadline-bucket".to_owned(),
+            volume: "coalescer-deadline-bucket".to_owned(),
+            path: "coalescer-deadline-object".to_owned(),
+            version_id: String::new(),
+        };
+
+        temp_env::async_with_vars([(ENV_RUSTFS_GET_METADATA_READ_VERSION_COALESCE_DELAY_MICROS, Some("1000000"))], async {
+            tokio::time::pause();
+            let delay = Duration::from_secs(1);
+            let mut queued = Box::pin(enqueue_coalesced_read_version(disk.clone(), item(), &opts));
+            assert!(futures::poll!(queued.as_mut()).is_pending());
+            drop(queued);
+            // Advance before the spawned flusher has had a chance to poll.
+            tokio::time::advance(delay + Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
+            assert!(!read_version_coalescer().lock().await.lanes.contains_key(&key));
+
+            let mut old = Box::pin(enqueue_coalesced_read_version(disk.clone(), item(), &opts));
+            assert!(futures::poll!(old.as_mut()).is_pending());
+            drop(old);
+            read_version_coalescer()
+                .lock()
+                .await
+                .lanes
+                .remove(&key)
+                .expect("simulate the original lane draining at capacity");
+            tokio::time::advance(delay / 2).await;
+            let mut replacement = Box::pin(enqueue_coalesced_read_version(disk, item(), &opts));
+            assert!(futures::poll!(replacement.as_mut()).is_pending());
+            drop(replacement);
+            tokio::time::advance(delay / 2 + Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
+            assert!(read_version_coalescer().lock().await.lanes.contains_key(&key));
+            tokio::time::advance(delay).await;
+            tokio::task::yield_now().await;
+            assert!(!read_version_coalescer().lock().await.lanes.contains_key(&key));
+        })
+        .await;
     }
 }
