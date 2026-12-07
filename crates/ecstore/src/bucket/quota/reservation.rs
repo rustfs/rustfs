@@ -3700,7 +3700,11 @@ mod tests {
             .expect("suspend versioning");
         drain_reconciliation_scheduler(&job).await;
         expire_reconciliation_backoff(&job).await;
-        assert_eq!(read_test_ledger(&job).await.accounted_usage, 1_037, "stale balance before the walk");
+        assert_eq!(
+            read_test_ledger_synchronized(&job).await.accounted_usage,
+            1_037,
+            "stale balance before the walk"
+        );
 
         let pause = ReconcilePauseGuard::install_after(&job.bucket, ReconcilePauseStage::DuringScan, 1_000);
         let worker = tokio::spawn({
@@ -3717,7 +3721,7 @@ mod tests {
         pause.0.release.notify_one();
         worker.await.expect("worker join").expect("recount publishes");
 
-        let ledger = read_test_ledger(&job).await;
+        let ledger = read_test_ledger_synchronized(&job).await;
         assert!(ledger.scan_seed.is_none(), "the overlapping recount published");
         // seed 10 + 999 fillers + null 20 + M 1
         assert_eq!(ledger.accounted_usage, 1_030, "every live version of k is counted");
@@ -3741,7 +3745,7 @@ mod tests {
             .abort()
             .await;
         in_flight.abort().await;
-        assert_eq!(read_test_ledger(&job).await.accounted_usage, 10);
+        assert_eq!(read_test_ledger_synchronized(&job).await.accounted_usage, 10);
     }
 
     #[tokio::test]
@@ -3757,7 +3761,7 @@ mod tests {
         // 60 -> 90 crosses the high-water mark without any refused write.
         put_test_object(&job, "b", 30, &plain).await.expect("b");
         drain_reconciliation_scheduler(&job).await;
-        let accounted = read_test_ledger(&job).await.accounted_usage;
+        let accounted = read_test_ledger_synchronized(&job).await.accounted_usage;
         // 40 bytes are live; the triggering PUT may also count as growth since the seed.
         assert!((40..=70).contains(&accounted), "stale balance 90 was not reclaimed: {accounted}");
         put_test_object(&job, "c", 25, &plain)
@@ -3789,7 +3793,7 @@ mod tests {
             .expect("91 -> 92 fits");
         drain_reconciliation_scheduler(&job).await;
         assert_eq!(
-            read_test_ledger(&job).await.accounted_usage,
+            read_test_ledger_synchronized(&job).await.accounted_usage,
             92,
             "an admission that starts above 90% does not schedule a recount"
         );
