@@ -5068,25 +5068,30 @@ impl ECStore {
         check_get_obj_args(bucket, object)?;
 
         let object = rustfs_utils::path::encode_dir_object_ref(object);
-        let mut opts = opts.clone();
-        let read_lock_guard = self
-            .acquire_object_read_lock_if_needed("get_object", bucket, &object, &mut opts)
-            .await?;
+        let mut lock_opts = (!opts.no_lock).then(|| opts.clone());
+        let read_lock_guard = match lock_opts.as_mut() {
+            Some(lock_opts) => {
+                self.acquire_object_read_lock_if_needed("get_object", bucket, &object, lock_opts)
+                    .await?
+            }
+            None => None,
+        };
+        let opts = lock_opts.as_ref().unwrap_or(opts);
 
         let reader = if self.single_pool() {
             self.pools[0]
-                .get_object_reader(bucket, object.as_ref(), range, h, &opts)
+                .get_object_reader(bucket, object.as_ref(), range, h, opts)
                 .await?
         } else {
             // Keep selection plus prepared-open state off the caller stack.
             // Debug builds otherwise exceed the common 2 MiB worker stack.
             Box::pin(async {
-                let (metadata, idx) = self.prepare_latest_object_metadata_with_idx(bucket, &object, &opts).await?;
-                if let Some(error) = latest_object_access_delete_marker_error(bucket, &object, metadata.object_info(), &opts) {
+                let (metadata, idx) = self.prepare_latest_object_metadata_with_idx(bucket, &object, opts).await?;
+                if let Some(error) = latest_object_access_delete_marker_error(bucket, &object, metadata.object_info(), opts) {
                     return Err(error);
                 }
                 self.pools[idx]
-                    .get_object_reader_with_prepared_metadata(bucket, object.as_ref(), range, h, &opts, metadata)
+                    .get_object_reader_with_prepared_metadata(bucket, object.as_ref(), range, h, opts, metadata)
                     .await
             })
             .await?
