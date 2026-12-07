@@ -84,11 +84,20 @@ impl GatewayBackend {
             .map_err(handler_error)?;
         let authorized = O::authorize(&mut envelope, &request).await;
         let deferred = request.sse().deferred_refusal().map(|refusal| refusal.error().clone());
+        let extracts_archive = matches!(O::METRIC, S3Operation::PutObject)
+            && crate::app::object::is_put_object_extract_requested(envelope.headers());
         authorized_then(authorized, deferred, || {
             record_s3_op(O::METRIC);
             O::execute(self.server_ctx.app_context(), envelope, request)
         })
         .await
+        .map_err(|error| {
+            if extracts_archive && matches!(error.code().as_str(), "AccessDenied" | "InvalidArgument" | "InvalidRequest") {
+                error.with_partial_body_refusal()
+            } else {
+                error
+            }
+        })
     }
 }
 
