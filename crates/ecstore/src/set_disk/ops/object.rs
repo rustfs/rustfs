@@ -4511,6 +4511,28 @@ impl SetDisks {
         }
     }
 
+    async fn reclaim_put_old_data_dir(
+        &self,
+        disks: &[Option<DiskStore>],
+        bucket: &str,
+        object: &str,
+        old_dir: Uuid,
+        committed_data_dir: Option<Uuid>,
+        write_quorum: usize,
+    ) {
+        let mut old_dir_buffer = Uuid::encode_buffer();
+        let mut committed_dir_buffer = Uuid::encode_buffer();
+        let old_dir: &str = old_dir.hyphenated().encode_lower(&mut old_dir_buffer);
+        let committed_dir = committed_data_dir
+            .unwrap_or_default()
+            .hyphenated()
+            .encode_lower(&mut committed_dir_buffer);
+        let cleanup = self
+            .commit_rename_data_dir_and_mark_capacity(disks, bucket, object, old_dir, committed_dir, write_quorum)
+            .await;
+        self.report_old_data_dir_cleanup(bucket, object, old_dir, &cleanup);
+    }
+
     async fn cleanup_rename_tail_target(
         &self,
         target: RenameTailCleanup,
@@ -4555,22 +4577,22 @@ impl SetDisks {
             receipt_started,
         );
         let commit_capacity_started = rustfs_io_metrics::put_stage_timer();
+        let mut old_dir_buffer = Uuid::encode_buffer();
+        let mut committed_dir_buffer = Uuid::encode_buffer();
+        let old_dir: &str = target.old_data_dir.hyphenated().encode_lower(&mut old_dir_buffer);
+        let committed_dir = committed_data_dir
+            .unwrap_or_default()
+            .hyphenated()
+            .encode_lower(&mut committed_dir_buffer);
         let cleanup = self
-            .commit_rename_data_dir_and_mark_capacity(
-                &disks,
-                bucket,
-                object,
-                &target.old_data_dir.to_string(),
-                &committed_data_dir.unwrap_or_default().to_string(),
-                1,
-            )
+            .commit_rename_data_dir_and_mark_capacity(&disks, bucket, object, old_dir, committed_dir, 1)
             .await;
         rustfs_io_metrics::record_put_object_stage_duration_from(
             rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_TAIL_CLEANUP_TARGET_COMMIT_CAPACITY,
             commit_capacity_started,
         );
         let report_started = rustfs_io_metrics::put_stage_timer();
-        self.report_old_data_dir_cleanup(bucket, object, &target.old_data_dir.to_string(), &cleanup);
+        self.report_old_data_dir_cleanup(bucket, object, old_dir, &cleanup);
         rustfs_io_metrics::record_put_object_stage_duration_from(
             rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_TAIL_CLEANUP_TARGET_REPORT,
             report_started,
@@ -4599,7 +4621,10 @@ impl SetDisks {
             return;
         };
         let path = old_data_cleanup_receipt_path(object, old_data_dir);
-        let futures = disks.iter().flatten().map(|disk| disk.write_all(bucket, &path, encoded.clone()));
+        let futures = disks
+            .iter()
+            .flatten()
+            .map(|disk| disk.write_all(bucket, &path, encoded.clone()));
         for result in join_all(futures).await {
             if let Err(err) = result {
                 debug!(
@@ -6978,7 +7003,6 @@ impl SetDisks {
 
                 let mut cleanup_stage_ms: Option<u64> = None;
                 if let Some(old_dir) = op_old_dir {
-                    let committed_dir = committed_data_dir.unwrap_or_default().to_string();
                     let cleanup_stage_start = Instant::now();
                     // backlog#898: reclaiming the dereferenced old data dir is
                     // best-effort and returns a receipt (never `Err`). A failed GC
@@ -6986,38 +7010,31 @@ impl SetDisks {
                     // deliberately do NOT `?`-propagate it into a 503. On residue the
                     // report path emits the leak metric and enqueues a heal.
                     if commit_cleanup_reservation.is_none() {
-                        let cleanup = commit_set
-                            .commit_rename_data_dir_and_mark_capacity(
+                        commit_set
+                            .reclaim_put_old_data_dir(
                                 &cleanup_disks,
                                 &commit_bucket,
                                 &commit_object,
-                                &old_dir.to_string(),
-                                &committed_dir,
+                                old_dir,
+                                committed_data_dir,
                                 write_quorum,
                             )
                             .await;
-                        commit_set.report_old_data_dir_cleanup(&commit_bucket, &commit_object, &old_dir.to_string(), &cleanup);
                     } else {
                         let cleanup_set = commit_set.clone();
                         let cleanup_bucket = commit_bucket.clone();
                         let cleanup_object = commit_object.clone();
                         cleanup_runtime::run(commit_cleanup_reservation.clone(), async move {
-                            let cleanup = cleanup_set
-                                .commit_rename_data_dir_and_mark_capacity(
+                            cleanup_set
+                                .reclaim_put_old_data_dir(
                                     &cleanup_disks,
                                     &cleanup_bucket,
                                     &cleanup_object,
-                                    &old_dir.to_string(),
-                                    &committed_dir,
+                                    old_dir,
+                                    committed_data_dir,
                                     write_quorum,
                                 )
                                 .await;
-                            cleanup_set.report_old_data_dir_cleanup(
-                                &cleanup_bucket,
-                                &cleanup_object,
-                                &old_dir.to_string(),
-                                &cleanup,
-                            );
                         })
                         .await;
                     }
