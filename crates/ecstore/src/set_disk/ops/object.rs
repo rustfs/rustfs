@@ -2566,11 +2566,6 @@ mod restore_metadata_update_tests {
     }
 }
 
-fn erasure_from_file_info(fi: &FileInfo, uses_legacy: bool) -> Result<coding::Erasure> {
-    coding::Erasure::try_new_with_options(fi.erasure.data_blocks, fi.erasure.parity_blocks, fi.erasure.block_size, uses_legacy)
-        .map_err(Error::from)
-}
-
 async fn get_object_reader_with_context(
     ctx: &InstanceContext,
     reader: Box<dyn AsyncRead + Unpin + Send + Sync>,
@@ -4987,7 +4982,7 @@ impl SetDisks {
                 operation_first_poll_delay_started,
             );
             let operation_body_to_commit_submit_started = rustfs_io_metrics::put_stage_timer();
-            let erasure = Arc::new(erasure_from_file_info(&fi, false)?);
+            let erasure = self.erasure_cache.get_for_file_info_with_codec(&fi, false)?;
 
             let put_object_size = known_put_object_storage_size(data.size());
             let shard_file_size_raw = erasure.shard_file_size(put_object_size);
@@ -15062,7 +15057,7 @@ mod erasure_construction_tests {
         let mut fi = FileInfo::new("object", 2, 2);
         fi.erasure.block_size = 0;
 
-        let error = match erasure_from_file_info(&fi, false) {
+        let error = match crate::set_disk::ErasureCache::new().get_for_file_info_with_codec(&fi, false) {
             Ok(_) => panic!("invalid object erasure metadata must be rejected"),
             Err(error) => error,
         };
@@ -17055,7 +17050,10 @@ mod inline_put_commit_path_tests {
                 .data
                 .as_ref()
                 .unwrap_or_else(|| panic!("disk {disk_index} should persist inline bitrot bytes"));
-            let erasure = erasure_from_file_info(&file_info, false).expect("persisted erasure layout should be valid");
+            let erasure = set_disks
+                .erasure_cache
+                .get_for_file_info(&file_info)
+                .expect("persisted erasure layout should be valid");
             let logical_shard_size =
                 usize::try_from(erasure.shard_file_size(payload.len() as i64)).expect("logical shard size should fit usize");
             coding::bitrot_verify(
@@ -17539,7 +17537,7 @@ mod inline_put_commit_path_tests {
     }
 
     #[tokio::test]
-    async fn repeated_gets_reuse_the_set_erasure_shell() {
+    async fn puts_and_gets_reuse_the_set_erasure_shell() {
         let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
         let bucket = "get-erasure-shell-cache";
         let object = "object.bin";
@@ -17551,7 +17549,11 @@ mod inline_put_commit_path_tests {
             .put_object(bucket, object, &mut reader, &ObjectOptions::default())
             .await
             .expect("non-inline object should commit");
-        assert!(set_disks.erasure_cache.entries.read().is_empty());
+        let write_shell = {
+            let entries = set_disks.erasure_cache.entries.read();
+            assert_eq!(entries.len(), 1);
+            Arc::clone(entries.values().next().expect("PUT should populate the layout cache"))
+        };
 
         for _ in 0..2 {
             let mut object_reader = set_disks
@@ -17565,7 +17567,12 @@ mod inline_put_commit_path_tests {
                 .await
                 .expect("cached-shell GET should stream");
             assert_eq!(restored, payload);
-            assert_eq!(set_disks.erasure_cache.entries.read().len(), 1);
+            let entries = set_disks.erasure_cache.entries.read();
+            assert_eq!(entries.len(), 1);
+            assert!(Arc::ptr_eq(
+                &write_shell,
+                entries.values().next().expect("GET should use the cached layout")
+            ));
         }
     }
 
