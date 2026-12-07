@@ -63,11 +63,22 @@ impl Operation for DisableTableBucketHandler {
         let store = table_catalog_store_from_backend(backend.clone())?;
         install_table_catalog_s3_request_info(&mut req, &principal)?;
         let publication = TableCommitObjectBackend::for_request(backend, req);
-        let response = if cleanup {
-            cleanup_empty_table_bucket_response(&store, &publication, object_store.as_ref(), &warehouse).await?
-        } else {
-            disable_table_bucket_response(&store, &publication, object_store.as_ref(), &warehouse).await?
-        };
+        // Serialize disablement with the S3 Tables control-plane create/delete and
+        // with same-name bucket namespace mutations, so a delete cannot observe an
+        // enabled bucket and then race this disable into an ordinary S3 bucket.
+        let lock_bucket = warehouse.clone();
+        let response = crate::site_replication::with_site_replication_bucket_mutation_lock(
+            object_store.clone(),
+            &warehouse,
+            move || async move {
+                if cleanup {
+                    cleanup_empty_table_bucket_response(&store, &publication, object_store.as_ref(), &lock_bucket).await
+                } else {
+                    disable_table_bucket_response(&store, &publication, object_store.as_ref(), &lock_bucket).await
+                }
+            },
+        )
+        .await??;
         crate::app::bucket_usecase::notify_table_bucket_metadata_reload(warehouse.clone(), "disable table bucket", app_context)
             .await;
         build_json_response(StatusCode::OK, &response)

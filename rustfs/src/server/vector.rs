@@ -283,7 +283,14 @@ where
 /// The credential scope is an untrusted routing hint; Gateway verifies it before dispatch.
 /// Tag paths alone cannot identify the service because `tags` is a valid S3 bucket name.
 fn claims_vector_service<B>(request: &http::Request<B>) -> bool {
-    fn vector_scope(credential: &str) -> bool {
+    claims_scope_service(request, "s3vectors")
+}
+
+/// Whether the request's credential scope names `service`, as the header or presigned form spells
+/// it. The dispatchers for the independent non-S3 services route on this hint and let the gateway
+/// verify the signature before any handler runs.
+pub(crate) fn claims_scope_service<B>(request: &http::Request<B>, service: &str) -> bool {
+    fn names_service(credential: &str, service: &str) -> bool {
         let mut components = credential.split('/');
         matches!(
             (
@@ -294,7 +301,7 @@ fn claims_vector_service<B>(request: &http::Request<B>) -> bool {
                 components.next(),
                 components.next()
             ),
-            (Some(_), Some(_), Some(_), Some("s3vectors"), Some("aws4_request"), None)
+            (Some(_), Some(_), Some(_), Some(found), Some("aws4_request"), None) if found == service
         )
     }
     if request.headers().contains_key(http::header::AUTHORIZATION) {
@@ -304,9 +311,12 @@ fn claims_vector_service<B>(request: &http::Request<B>) -> bool {
                 .ok()
                 .and_then(|value| value.strip_prefix("AWS4-HMAC-SHA256 "))
                 .is_some_and(|value| {
-                    value
-                        .split(',')
-                        .any(|field| field.trim().strip_prefix("Credential=").is_some_and(vector_scope))
+                    value.split(',').any(|field| {
+                        field
+                            .trim()
+                            .strip_prefix("Credential=")
+                            .is_some_and(|credential| names_service(credential, service))
+                    })
                 })
         });
     }
@@ -319,7 +329,7 @@ fn claims_vector_service<B>(request: &http::Request<B>) -> bool {
                     .ok()
                     .flatten()
                     .as_deref()
-                    .is_some_and(vector_scope)
+                    .is_some_and(|credential| names_service(credential, service))
         })
     })
 }
