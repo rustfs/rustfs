@@ -280,6 +280,14 @@ doc = false
 bench = false
 
 [[bin]]
+name = "fuzz_list_objects_v1_marker"
+path = "fuzz_targets/fuzz_list_objects_v1_marker.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "fuzz_multipart_checksum"
 path = "fuzz_targets/fuzz_multipart_checksum.rs"
 required-features = ["core"]
@@ -309,6 +317,14 @@ bench = false
 [[bin]]
 name = "peer_ip_snapshot"
 path = "fuzz_targets/peer_ip_snapshot.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_extract_quota"
+path = "fuzz_targets/fuzz_extract_quota.rs"
+required-features = ["core"]
 test = false
 doc = false
 bench = false

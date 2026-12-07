@@ -232,17 +232,20 @@ fn checked_calc_shard_size(block_size: usize, data_shards: usize) -> Option<usiz
 }
 
 impl ErasureInfo {
-    pub fn get_checksum_info(&self, part_number: usize) -> ChecksumInfo {
-        for sum in &self.checksums {
-            if sum.part_number == part_number {
-                return sum.clone();
-            }
-        }
+    fn checksum_for_part(&self, part_number: usize) -> Option<&ChecksumInfo> {
+        self.checksums.iter().find(|sum| sum.part_number == part_number)
+    }
 
-        ChecksumInfo {
-            algorithm: HashAlgorithm::HighwayHash256S,
-            ..Default::default()
-        }
+    pub fn get_checksum_info(&self, part_number: usize) -> ChecksumInfo {
+        self.checksum_for_part(part_number).cloned().unwrap_or_default()
+    }
+
+    /// Resolve the bitrot algorithm without cloning the stored digest.
+    #[inline]
+    pub fn get_checksum_algorithm(&self, part_number: usize) -> HashAlgorithm {
+        self.checksum_for_part(part_number)
+            .map(|sum| sum.algorithm.clone())
+            .unwrap_or_default()
     }
 
     /// Calculate the size of each shard.
@@ -754,6 +757,21 @@ pub struct ValidatedErasureLayout {
 }
 
 impl ValidatedErasureLayout {
+    fn validate_part(&self, part: &ObjectPartInfo) -> Result<()> {
+        i64::try_from(part.size).map_err(|_| Error::FileCorrupt)?;
+        self.shard_file_size(part.size).ok_or(Error::FileCorrupt)?;
+
+        // A negative `actual_size` is the documented "unknown size" sentinel for
+        // compressed streaming objects (see `ObjectPartInfo::actual_size` /
+        // `ObjectInfo::get_actual_size`), written to xl.meta by both RustFS and
+        // MinIO. Only shard-validate a real, non-negative size; rejecting the
+        // sentinel would make legitimate compressed objects unreadable.
+        if let Ok(actual_size) = usize::try_from(part.actual_size) {
+            self.shard_file_size(actual_size).ok_or(Error::FileCorrupt)?;
+        }
+        Ok(())
+    }
+
     /// Calculates a shard file size without overflowing the metadata's integer format.
     pub fn shard_file_size(&self, total_length: usize) -> Option<i64> {
         let full_blocks = total_length / self.block_size;
@@ -909,20 +927,24 @@ impl FileInfo {
             return Err(Error::FileCorrupt);
         }
 
+        if let [part] = self.parts.as_slice() {
+            if let Some(layout) = layout {
+                layout.validate_part(part)?;
+            }
+            if !(1..=MAX_FILEINFO_PARTS).contains(&part.number) {
+                return Err(Error::FileCorrupt);
+            }
+            return match self.erasure.checksums.as_slice() {
+                [] => Ok(()),
+                [checksum] if checksum.part_number == part.number => Ok(()),
+                _ => Err(Error::FileCorrupt),
+            };
+        }
+
         let mut part_numbers = [0u64; FILEINFO_PART_BITMAP_WORDS];
         for part in &self.parts {
             if let Some(layout) = layout {
-                i64::try_from(part.size).map_err(|_| Error::FileCorrupt)?;
-                layout.shard_file_size(part.size).ok_or(Error::FileCorrupt)?;
-
-                // A negative `actual_size` is the documented "unknown size" sentinel for
-                // compressed streaming objects (see `ObjectPartInfo::actual_size` /
-                // `ObjectInfo::get_actual_size`), written to xl.meta by both RustFS and
-                // MinIO. Only shard-validate a real, non-negative size; rejecting the
-                // sentinel would make legitimate compressed objects unreadable.
-                if let Ok(actual_size) = usize::try_from(part.actual_size) {
-                    layout.shard_file_size(actual_size).ok_or(Error::FileCorrupt)?;
-                }
+                layout.validate_part(part)?;
             }
             if !mark_fileinfo_part(&mut part_numbers, part.number) {
                 return Err(Error::FileCorrupt);
@@ -1697,6 +1719,8 @@ mod tests {
         assert_eq!(ei.get_checksum_info(2).algorithm, HashAlgorithm::SHA256);
         // A part_number with no entry still falls back to the streaming default.
         assert_eq!(ei.get_checksum_info(99).algorithm, HashAlgorithm::HighwayHash256S);
+        assert_eq!(ei.get_checksum_algorithm(2), HashAlgorithm::SHA256);
+        assert_eq!(ei.get_checksum_algorithm(99), HashAlgorithm::HighwayHash256S);
     }
 
     #[test]
@@ -2199,6 +2223,29 @@ mod tests {
             .expect("exact collection limits must remain valid");
         fi.validate_for_delete_operation()
             .expect("non-marker delete requests must accept exact collection limits");
+    }
+
+    #[test]
+    fn single_part_validation_preserves_checksum_and_number_boundaries() {
+        for part_number in [0, 1, MAX_FILEINFO_PARTS, MAX_FILEINFO_PARTS + 1] {
+            let mut fi = validation_test_fileinfo();
+            fi.parts.truncate(1);
+            fi.parts[0].number = part_number;
+            fi.parts[0].actual_size = -1;
+            for checksum_parts in [vec![], vec![part_number], vec![part_number + 1], vec![part_number; 2]] {
+                fi.erasure.checksums = checksum_parts
+                    .iter()
+                    .map(|&part_number| ChecksumInfo {
+                        part_number,
+                        ..Default::default()
+                    })
+                    .collect();
+                let valid = (1..=MAX_FILEINFO_PARTS).contains(&part_number)
+                    && (checksum_parts.is_empty() || checksum_parts == [part_number]);
+                assert_eq!(fi.validate_for_metadata_read().is_ok(), valid, "{part_number}, {checksum_parts:?}");
+                assert_eq!(fi.validate_for_delete_operation().is_ok(), valid, "{part_number}, {checksum_parts:?}");
+            }
+        }
     }
 
     #[test]

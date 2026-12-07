@@ -30,6 +30,32 @@ use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result};
 
 type ListObjectsV2Info = StorageListObjectsV2Info<ObjectInfo>;
 
+const LIST_CACHE_MARKER_PREFIX: &str = "[rustfs_cache:";
+const LIST_SCAN_MARKER_TAG_PREFIX: &str = "rustfs_cache:v2,scan:1,payload:";
+const LIST_RETURN_ESCAPE_SUFFIX: &str = "[rustfs_cache:v2,return:]";
+
+fn has_trailing_listing_scan_tag(marker: &str) -> bool {
+    marker
+        .rfind(LIST_CACHE_MARKER_PREFIX)
+        .and_then(|start| marker[start..].strip_suffix(']').map(|tag| &tag[1..]))
+        .is_some_and(|tag| tag.starts_with(LIST_SCAN_MARKER_TAG_PREFIX))
+}
+
+/// Whether a ListObjects V1 `marker` must bypass V2 `StartAfter` literal escaping.
+///
+/// Genuine hidden-scan continuations end in `[rustfs_cache:v2,scan:1,payload:...]`.
+/// Literal keys whose names end in that tag (plus `k >= 0` trailing
+/// `[rustfs_cache:v2,return:]` suffixes) are emitted by V1 with one extra outer
+/// `[rustfs_cache:v2,return:]` escape so both forms round-trip bijectively through
+/// `ListPathOptions::parse_object_marker` without colliding or nesting.
+fn is_v1_passthrough_cursor(marker: &str) -> bool {
+    let mut stem = marker;
+    while let Some(stripped) = stem.strip_suffix(LIST_RETURN_ESCAPE_SUFFIX) {
+        stem = stripped;
+    }
+    has_trailing_listing_scan_tag(stem)
+}
+
 /// What one page of a ListObjectsV2-shaped listing asked for, from either listing's input.
 struct PageRequest {
     bucket: String,
@@ -38,6 +64,10 @@ struct PageRequest {
     /// Whether an on-demand migration source may be merged in. ListObjects markers are plain keys
     /// and cannot carry the merged cursor, so only ListObjectsV2 merges.
     list_through: bool,
+    /// Whether `start_after_for_query` is a ListObjects V1 `marker` that may carry a resumable
+    /// `[rustfs_cache:v2,scan:1,payload:...]` hidden-scan cursor (or its escaped literal-key
+    /// counterpart) rather than a strictly literal V2 `StartAfter`.
+    allow_v1_scan_marker: bool,
 }
 
 /// One page as the store returned it.
@@ -72,6 +102,7 @@ impl DefaultBucketUsecase {
             )?,
             fetch_owner: input.fetch_owner.unwrap_or_default(),
             list_through: true,
+            allow_v1_scan_marker: false,
         };
         let page = self.list_objects_page(&mut envelope, &request).await?;
         list_objects_v2_output(page.info, &request.bucket, request.params, request.fetch_owner, input.encoding_type).map(
@@ -100,6 +131,7 @@ impl DefaultBucketUsecase {
             params: parse_list_objects_v2_params(input.prefix, input.delimiter, input.max_keys, None, input.marker.clone())?,
             fetch_owner: false,
             list_through: false,
+            allow_v1_scan_marker: true,
         };
         let page = self.list_objects_page(&mut envelope, &request).await?;
         // A protected table listing's cursor is sealed; ListObjects exposes a key instead.
@@ -191,22 +223,32 @@ impl DefaultBucketUsecase {
                     source_left_out: false,
                 }
             }
-            (None, None) => Page {
-                info: store
-                    .list_objects_v2(
-                        bucket,
-                        &params.prefix,
-                        params.decoded_continuation_token.clone(),
-                        params.delimiter.clone(),
-                        params.max_keys,
-                        request.fetch_owner,
-                        params.start_after_for_query.clone(),
-                        incl_deleted,
-                    )
-                    .await
-                    .map_err(ApiError::from)?,
-                source_left_out: false,
-            },
+            (None, None) => {
+                let (continuation_token, start_after) = if request.allow_v1_scan_marker
+                    && params.decoded_continuation_token.is_none()
+                    && params.start_after_for_query.as_deref().is_some_and(is_v1_passthrough_cursor)
+                {
+                    (params.start_after_for_query.clone(), None)
+                } else {
+                    (params.decoded_continuation_token.clone(), params.start_after_for_query.clone())
+                };
+                Page {
+                    info: store
+                        .list_objects_v2(
+                            bucket,
+                            &params.prefix,
+                            continuation_token,
+                            params.delimiter.clone(),
+                            params.max_keys,
+                            request.fetch_owner,
+                            start_after,
+                            incl_deleted,
+                        )
+                        .await
+                        .map_err(ApiError::from)?,
+                    source_left_out: false,
+                }
+            }
             (state, token) => {
                 let outcome = list_through::merged_list_objects_v2(
                     &store,
@@ -375,11 +417,18 @@ fn list_objects_next_marker(info: &ListObjectsV2Info, cursor: Option<&str>) -> O
     }
     if let Some(cursor) = cursor {
         // V2 cursors protect literal cache-shaped keys with an outer tag. V1 exposes the key
-        // itself, which is sent back as a literal marker.
+        // itself, which is sent back as a literal marker — except when stripping the outer
+        // return tag would expose a scan-continuation stem (`[rustfs_cache:v2,scan:1,payload:...]`),
+        // where keeping the outer escape preserves lossless literal-key round trips without
+        // colliding with scan-cursor resumption.
         // RUSTFS_COMPAT_TODO(listing-cursor-legacy-tag): Remove after supported upgrade sources stop issuing tagged V2 cursors.
         let key = cursor
-            .strip_suffix("[rustfs_cache:v2,return:]")
-            .filter(|key| key.rfind("[rustfs_cache:").is_some_and(|start| key[start..].contains(']')))
+            .strip_suffix(LIST_RETURN_ESCAPE_SUFFIX)
+            .filter(|key| {
+                key.rfind(LIST_CACHE_MARKER_PREFIX)
+                    .is_some_and(|start| key[start..].contains(']'))
+                    && !is_v1_passthrough_cursor(key)
+            })
             .unwrap_or(cursor);
         return Some(key.to_owned());
     }
@@ -830,6 +879,251 @@ mod tests {
                 .await
                 .expect_err("unfiltered ListObjects on table bucket must fail closed");
             assert_eq!(v1_err.code(), &S3ErrorCode::AccessDenied);
+        });
+    }
+
+    #[test]
+    fn list_objects_next_marker_preserves_scan_cursor_and_escaped_scan_shaped_literal_keys() {
+        let truncated = |cursor: &str| ListObjectsV2Info {
+            is_truncated: true,
+            next_continuation_token: Some(cursor.to_owned()),
+            ..page(vec![], &[])
+        };
+        let scan_cursor = "p/A/[rustfs_cache:v2,scan:1,payload:eyJ2ZXJzaW9uIjoxfQ]";
+        let escaped_literal_scan = format!("{scan_cursor}{LIST_RETURN_ESCAPE_SUFFIX}");
+        let double_escaped_literal_scan = format!("{escaped_literal_scan}{LIST_RETURN_ESCAPE_SUFFIX}");
+
+        assert_eq!(v1_next_marker(truncated(scan_cursor)).as_deref(), Some(scan_cursor));
+        assert_eq!(
+            v1_next_marker(truncated(&escaped_literal_scan)).as_deref(),
+            Some(escaped_literal_scan.as_str()),
+            "V1 must keep one outer escape on a literal key shaped like a scan cursor"
+        );
+        assert_eq!(
+            v1_next_marker(truncated(&double_escaped_literal_scan)).as_deref(),
+            Some(double_escaped_literal_scan.as_str()),
+            "V1 must keep the outer escape when a literal key already carries trailing return tags after a scan stem"
+        );
+        assert!(is_v1_passthrough_cursor(scan_cursor));
+        assert!(is_v1_passthrough_cursor(&escaped_literal_scan));
+        assert!(is_v1_passthrough_cursor(&double_escaped_literal_scan));
+        assert!(!is_v1_passthrough_cursor("key[rustfs_cache:v1,return:]"));
+        assert!(!is_v1_passthrough_cursor("key[rustfs_cache:v2,id:x]suffix"));
+        assert!(!is_v1_passthrough_cursor("key[rustfs_cache:v2,return:]"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn list_objects_v1_delimiter_resumes_scan_cursor_past_many_delete_markers() {
+        use crate::app::gating_test_env::{run_large_stack_test, shared_gating_ambient, shared_gating_ecstore};
+        use crate::app::storage_api::test::contract::object::{ObjectIO as _, ObjectOperations as _};
+        use crate::app::storage_api::test::{StorageObjectOptions, StoragePutObjReader};
+
+        run_large_stack_test("list-v1-scan-marker-10053", || async {
+            let usecase = DefaultBucketUsecase::with_context(Some(shared_gating_ambient().await));
+            let store = shared_gating_ecstore().await;
+            let bucket = BucketName::new(format!("list-v1-10053-{}", uuid::Uuid::new_v4().simple())).expect("bucket");
+            store
+                .make_bucket(bucket.as_str(), &MakeBucketOptions::default())
+                .await
+                .expect("create bucket");
+            store
+                .update_bucket_metadata_config(
+                    bucket.as_str(),
+                    BUCKET_VERSIONING_CONFIG,
+                    b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec(),
+                )
+                .await
+                .expect("enable versioning");
+
+            let versioned_opts = StorageObjectOptions {
+                versioned: true,
+                ..Default::default()
+            };
+            let put_key = |key: &str| {
+                let store = Arc::clone(&store);
+                let bucket = bucket.as_str().to_owned();
+                let key = key.to_owned();
+                let opts = versioned_opts.clone();
+                async move {
+                    let mut reader = StoragePutObjReader::from_vec(b"v".to_vec());
+                    store
+                        .put_object(&bucket, &key, &mut reader, &opts)
+                        .await
+                        .expect("put live object");
+                }
+            };
+
+            // Reproduce issue #10053 layout for both `/` and `-` delimiters:
+            // - p/A/x (live)
+            // - p/C/0000..0249 (250 delete markers sorting before live1; exceeds hidden_budget=100)
+            // - p/C/live1, p/C/live2 (live)
+            // - p/D/0000..0249 (250 delete markers, NO live objects)
+            // - p/G/y (live)
+            for key in ["p/A/x", "p/C/live1", "p/C/live2", "p/G/y", "q-A-x", "q-C-live1", "q-G-y"] {
+                put_key(key).await;
+            }
+            for i in 0..250 {
+                for key in [format!("p/C/{i:04}"), format!("p/D/{i:04}"), format!("q-C-{i:04}")] {
+                    store
+                        .delete_object(bucket.as_str(), &key, versioned_opts.clone())
+                        .await
+                        .expect("seed delete marker");
+                }
+            }
+
+            // 1. V1 listing with prefix="p/" and delimiter="/" must converge without re-wrapping NextMarker.
+            let mut marker: Option<String> = None;
+            let mut prefixes = Vec::new();
+            let mut scan_pages = 0usize;
+            let mut pages = 0usize;
+            let mut max_marker_len = 0usize;
+            loop {
+                pages += 1;
+                assert!(pages <= 20, "V1 delimiter pagination with delete markers did not terminate");
+                let out = usecase
+                    .execute_list_objects(
+                        envelope(),
+                        gateway_dto::ListObjectsInput {
+                            bucket: bucket.clone(),
+                            prefix: Some("p/".to_owned()),
+                            delimiter: Some("/".to_owned()),
+                            marker: marker.clone(),
+                            max_keys: Some(5),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("V1 list_objects page should succeed");
+                assert!(out.contents.is_empty());
+                prefixes.extend(out.common_prefixes.into_iter().map(|cp| cp.prefix));
+                if !out.is_truncated {
+                    assert!(out.next_marker.is_none());
+                    break;
+                }
+                let next = out.next_marker.expect("truncated V1 page must return NextMarker");
+                assert_ne!(marker.as_deref(), Some(next.as_str()), "V1 NextMarker must strictly advance");
+                let tag_count = next.matches(LIST_CACHE_MARKER_PREFIX).count();
+                assert!(tag_count <= 1, "V1 NextMarker must never nest rustfs_cache cursor tags: {next}");
+                if tag_count == 1 {
+                    scan_pages += 1;
+                }
+                max_marker_len = max_marker_len.max(next.len());
+                assert!(
+                    next.len() < 1024,
+                    "V1 NextMarker length must stay bounded (got {} bytes): {next}",
+                    next.len()
+                );
+                marker = Some(next);
+            }
+            assert!(scan_pages >= 2, "expected multiple resumed scan-cursor pages, got {scan_pages}");
+            assert_eq!(prefixes, vec!["p/A/", "p/C/", "p/G/"]);
+            assert!(max_marker_len < 1024);
+
+            // 2. V1 listing with custom delimiter="-" and prefix="q-" must also advance cleanly.
+            let mut dash_marker: Option<String> = None;
+            let mut dash_prefixes = Vec::new();
+            let mut dash_pages = 0usize;
+            loop {
+                dash_pages += 1;
+                assert!(dash_pages <= 20, "V1 custom delimiter pagination did not terminate");
+                let out = usecase
+                    .execute_list_objects(
+                        envelope(),
+                        gateway_dto::ListObjectsInput {
+                            bucket: bucket.clone(),
+                            prefix: Some("q-".to_owned()),
+                            delimiter: Some("-".to_owned()),
+                            marker: dash_marker.clone(),
+                            max_keys: Some(5),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("V1 custom delimiter page should succeed");
+                dash_prefixes.extend(out.common_prefixes.into_iter().map(|cp| cp.prefix));
+                if !out.is_truncated {
+                    break;
+                }
+                let next = out.next_marker.expect("truncated page needs NextMarker");
+                assert!(
+                    next.matches(LIST_CACHE_MARKER_PREFIX).count() <= 1,
+                    "custom delimiter NextMarker must not nest cursor tags: {next}"
+                );
+                dash_marker = Some(next);
+            }
+            assert_eq!(dash_prefixes, vec!["q-A-", "q-C-", "q-G-"]);
+
+            // 3. A tampered/mismatched V1 scan cursor must fail closed with InvalidArgument.
+            let bad_scan = "p/A/[rustfs_cache:v2,scan:1,payload:not-valid-base64!!!]";
+            let err = usecase
+                .execute_list_objects(
+                    envelope(),
+                    gateway_dto::ListObjectsInput {
+                        bucket: bucket.clone(),
+                        prefix: Some("p/".to_owned()),
+                        delimiter: Some("/".to_owned()),
+                        marker: Some(bad_scan.to_owned()),
+                        max_keys: Some(5),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect_err("forged V1 scan cursor must be rejected");
+            assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
+
+            // 4. V2 StartAfter remains strictly literal even when shaped like a scan cursor.
+            let v2_literal_start_after = usecase
+                .execute_list_objects_v2(
+                    envelope(),
+                    gateway_dto::ListObjectsV2Input {
+                        bucket: bucket.clone(),
+                        prefix: Some("p/".to_owned()),
+                        delimiter: Some("/".to_owned()),
+                        start_after: Some(bad_scan.to_owned()),
+                        max_keys: Some(5),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("V2 StartAfter must remain a literal key");
+            assert!(v2_literal_start_after.contents.is_empty());
+
+            // 5. Literal keys containing cache tags (including scan:1-shaped literal keys) paginate losslessly on V1.
+            let lit_keys = [
+                "lit/01",
+                "lit/02[rustfs_cache:v1,return:]",
+                "lit/03[rustfs_cache:v2,id:x]suffix",
+                "lit/04[rustfs_cache:v2,scan:1,payload:literal]",
+                "lit/05[rustfs_cache:v2,scan:1,payload:literal][rustfs_cache:v2,return:]",
+                "lit/06",
+            ];
+            for key in lit_keys {
+                put_key(key).await;
+            }
+            let mut lit_marker: Option<String> = None;
+            let mut seen_lit = Vec::new();
+            for _ in 0..20 {
+                let out = usecase
+                    .execute_list_objects(
+                        envelope(),
+                        gateway_dto::ListObjectsInput {
+                            bucket: bucket.clone(),
+                            prefix: Some("lit/".to_owned()),
+                            marker: lit_marker.clone(),
+                            max_keys: Some(1),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("V1 literal cache-shaped key page should succeed");
+                seen_lit.extend(out.contents.into_iter().map(|obj| obj.key.as_str().to_owned()));
+                if !out.is_truncated {
+                    break;
+                }
+                lit_marker = out.next_marker;
+            }
+            assert_eq!(seen_lit, lit_keys);
         });
     }
 }

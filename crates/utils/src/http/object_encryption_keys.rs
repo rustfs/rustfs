@@ -26,6 +26,7 @@
 // persists. The read-path SSE-C check is case-sensitive, so restoring under any
 // other casing would classify the replica as managed-SSE and reject SSE-C GETs.
 use super::headers::{AMZ_ENCRYPTION_KMS, SSEC_ALGORITHM_HEADER, SSEC_KEY_HEADER, SSEC_KEY_MD5_HEADER};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 pub const INTERNAL_ENCRYPTION_KEY_ID_HEADER: &str = "x-rustfs-encryption-key-id";
@@ -79,10 +80,24 @@ pub const SUFFIX_SSE_S3_ETAG: &str = "server-side-encryption-s3-etag";
 /// Keyless listings require a writer marker for an opaque ETag or for the SSE-S3 content ETag.
 /// Legacy multipart original-size fields alone do not establish encryption.
 pub fn etag_can_be_listed(metadata: &HashMap<String, String>) -> bool {
+    // A small map costs less to scan directly. Larger maps can skip user fields.
+    if metadata.len() < 8 {
+        listing_etag_policy::<false>(metadata)
+    } else {
+        listing_etag_policy::<true>(metadata)
+    }
+}
+
+#[inline]
+fn listing_etag_policy<const SKIP_USER_FIELDS: bool>(metadata: &HashMap<String, String>) -> bool {
     let mut requires_proof = false;
     let mut protected_format_seen = false;
     let mut s3_format_seen = false;
     for (key, value) in metadata {
+        // User metadata cannot carry an encryption proof or a scheme marker.
+        if SKIP_USER_FIELDS && key.starts_with("x-amz-meta-") {
+            continue;
+        }
         if super::metadata_compat::matches_either_internal_key_ignore_ascii_case(key, SUFFIX_OPAQUE_ENCRYPTED_ETAG) {
             // Every alias must attest the same protected format, even after a valid one.
             if value != "v1" {
@@ -109,7 +124,7 @@ pub fn etag_can_be_listed(metadata: &HashMap<String, String>) -> bool {
                 .get("x-amz-server-side-encryption")
                 .is_some_and(|value| value == "AES256")
             && contains_managed_encryption_metadata(metadata)
-            && !metadata.keys().any(|key| {
+            && !metadata.keys().filter(|key| !SKIP_USER_FIELDS || !key.starts_with("x-amz-meta-")).any(|key| {
                 super::starts_with_ignore_ascii_case(key, "x-amz-server-side-encryption-customer-")
                     || key.eq_ignore_ascii_case(MINIO_INTERNAL_ENCRYPTION_SSEC_SEALED_KEY_HEADER)
                     || key.eq_ignore_ascii_case("x-amz-server-side-encryption-aws-kms-key-id")
@@ -271,6 +286,49 @@ pub fn contains_managed_encryption_metadata(metadata: &HashMap<String, String>) 
         || metadata.contains_key(MINIO_INTERNAL_ENCRYPTION_KMS_CONTEXT_HEADER)
 }
 
+/// Borrow a stored managed-SSE field using the canonical RustFS header and its
+/// exact-case MinIO aliases. Context values requiring a recoder are resolved by
+/// the metadata normalizer.
+pub fn managed_encryption_metadata_value<'a>(metadata: &'a HashMap<String, String>, header: &str) -> Option<&'a str> {
+    metadata
+        .get(header)
+        .map(String::as_str)
+        .or_else(|| minio_managed_encryption_metadata_value(metadata, header))
+}
+
+fn minio_managed_encryption_metadata_value<'a>(metadata: &'a HashMap<String, String>, header: &str) -> Option<&'a str> {
+    match header {
+        INTERNAL_ENCRYPTION_KEY_HEADER => metadata
+            .get(MINIO_INTERNAL_ENCRYPTION_KMS_DATA_KEY_HEADER)
+            .or_else(|| metadata.get(MINIO_INTERNAL_ENCRYPTION_KMS_SEALED_KEY_HEADER))
+            .or_else(|| metadata.get(MINIO_INTERNAL_ENCRYPTION_S3_SEALED_KEY_HEADER))
+            .or_else(|| metadata.get(MINIO_INTERNAL_ENCRYPTION_SSEC_SEALED_KEY_HEADER)),
+        INTERNAL_ENCRYPTION_IV_HEADER => metadata.get(MINIO_INTERNAL_ENCRYPTION_IV_HEADER),
+        INTERNAL_ENCRYPTION_ALGORITHM_HEADER => metadata.get(MINIO_INTERNAL_ENCRYPTION_ALGORITHM_HEADER),
+        INTERNAL_ENCRYPTION_KEY_ID_HEADER => metadata.get(MINIO_INTERNAL_ENCRYPTION_KMS_KEY_ID_HEADER),
+        _ => None,
+    }
+    .map(String::as_str)
+}
+
+/// Borrow the object's recorded KMS key ID, preferring the internal headers
+/// over the public S3 header.
+pub fn recorded_managed_kms_key_id(metadata: &HashMap<String, String>) -> Option<&str> {
+    managed_encryption_metadata_value(metadata, INTERNAL_ENCRYPTION_KEY_ID_HEADER).or_else(|| {
+        metadata
+            .get("x-amz-server-side-encryption-aws-kms-key-id")
+            .map(String::as_str)
+    })
+}
+
+/// Resolve the canonical stored JSON context or recode its exact-case MinIO alias.
+pub fn managed_encryption_context<'a>(metadata: &'a HashMap<String, String>, recode: KmsContextRecoder) -> Option<Cow<'a, str>> {
+    metadata
+        .get(INTERNAL_ENCRYPTION_CONTEXT_HEADER)
+        .map(|value| Cow::Borrowed(value.as_str()))
+        .or_else(|| recode(metadata.get(MINIO_INTERNAL_ENCRYPTION_KMS_CONTEXT_HEADER)?).map(Cow::Owned))
+}
+
 /// Maps the MinIO-branded internal SSE keys onto the RustFS-branded stored
 /// keys (the dual internal metadata keys invariant). RustFS-branded keys
 /// already present always win; every source lookup is a case-sensitive exact
@@ -281,40 +339,23 @@ pub fn normalize_managed_metadata(
 ) -> HashMap<String, String> {
     let mut normalized = metadata.clone();
 
-    if !normalized.contains_key(INTERNAL_ENCRYPTION_KEY_HEADER)
-        && let Some(value) = metadata
-            .get(MINIO_INTERNAL_ENCRYPTION_KMS_DATA_KEY_HEADER)
-            .or_else(|| metadata.get(MINIO_INTERNAL_ENCRYPTION_KMS_SEALED_KEY_HEADER))
-            .or_else(|| metadata.get(MINIO_INTERNAL_ENCRYPTION_S3_SEALED_KEY_HEADER))
-            .or_else(|| metadata.get(MINIO_INTERNAL_ENCRYPTION_SSEC_SEALED_KEY_HEADER))
-    {
-        normalized.insert(INTERNAL_ENCRYPTION_KEY_HEADER.to_string(), value.clone());
+    for header in [
+        INTERNAL_ENCRYPTION_KEY_HEADER,
+        INTERNAL_ENCRYPTION_IV_HEADER,
+        INTERNAL_ENCRYPTION_ALGORITHM_HEADER,
+        INTERNAL_ENCRYPTION_KEY_ID_HEADER,
+    ] {
+        if !metadata.contains_key(header)
+            && let Some(value) = minio_managed_encryption_metadata_value(metadata, header)
+        {
+            normalized.insert(header.to_owned(), value.to_owned());
+        }
     }
 
-    if !normalized.contains_key(INTERNAL_ENCRYPTION_IV_HEADER)
-        && let Some(value) = metadata.get(MINIO_INTERNAL_ENCRYPTION_IV_HEADER)
+    if let Some(recode) = recode_kms_context
+        && let Some(Cow::Owned(context)) = managed_encryption_context(metadata, recode)
     {
-        normalized.insert(INTERNAL_ENCRYPTION_IV_HEADER.to_string(), value.clone());
-    }
-
-    if !normalized.contains_key(INTERNAL_ENCRYPTION_ALGORITHM_HEADER)
-        && let Some(value) = metadata.get(MINIO_INTERNAL_ENCRYPTION_ALGORITHM_HEADER)
-    {
-        normalized.insert(INTERNAL_ENCRYPTION_ALGORITHM_HEADER.to_string(), value.clone());
-    }
-
-    if !normalized.contains_key(INTERNAL_ENCRYPTION_KEY_ID_HEADER)
-        && let Some(value) = metadata.get(MINIO_INTERNAL_ENCRYPTION_KMS_KEY_ID_HEADER)
-    {
-        normalized.insert(INTERNAL_ENCRYPTION_KEY_ID_HEADER.to_string(), value.clone());
-    }
-
-    if !normalized.contains_key(INTERNAL_ENCRYPTION_CONTEXT_HEADER)
-        && let Some(value) = metadata.get(MINIO_INTERNAL_ENCRYPTION_KMS_CONTEXT_HEADER)
-        && let Some(recode) = recode_kms_context
-        && let Some(encoded) = recode(value)
-    {
-        normalized.insert(INTERNAL_ENCRYPTION_CONTEXT_HEADER.to_string(), encoded);
+        normalized.insert(INTERNAL_ENCRYPTION_CONTEXT_HEADER.to_owned(), context);
     }
 
     normalized
@@ -339,11 +380,7 @@ pub fn stored_managed_encryption_key(metadata: &HashMap<String, String>) -> Opti
         AMZ_ENCRYPTION_KMS => SSEType::SseKms,
         _ => SSEType::SseS3,
     };
-    let key_id = normalize_managed_metadata(metadata, None)
-        .get(INTERNAL_ENCRYPTION_KEY_ID_HEADER)
-        .or_else(|| metadata.get("x-amz-server-side-encryption-aws-kms-key-id"))
-        .cloned()
-        .unwrap_or_else(|| "default".to_string());
+    let key_id = recorded_managed_kms_key_id(metadata).unwrap_or("default").to_owned();
 
     Some((sse_type, key_id))
 }
@@ -488,18 +525,44 @@ mod tests {
                         "x-rustfs-internal-server-side-encryption-opaque-etag".to_owned(),
                         "x-minio-internal-server-side-encryption-opaque-etag".to_owned(),
                         "X-RUSTFS-INTERNAL-SERVER-SIDE-ENCRYPTION-OPAQUE-ETAG".to_owned(),
+                        "x-rustfs-internal-server-side-encryption-s3-etag".to_owned(),
+                        "X-MINIO-INTERNAL-SERVER-SIDE-ENCRYPTION-S3-ETAG".to_owned(),
+                        "x-amz-server-side-encryption".to_owned(),
+                        "X-Amz-Server-Side-Encryption-Aws-Kms-Key-Id".to_owned(),
+                        MINIO_INTERNAL_ENCRYPTION_SSEC_SEALED_KEY_HEADER.to_owned(),
+                        "x-amz-meta-server-side-encryption-customer-key".to_owned(),
+                        "x-amz-meta-Key".to_owned(),
                     ]),
                     ".{0,80}",
                 ],
-                proptest::prop_oneof![proptest::sample::select(vec![String::new(), "v1".to_owned(), "unknown".to_owned()]), ".{0,40}"],
+                proptest::prop_oneof![proptest::sample::select(vec![
+                    String::new(), "v1".to_owned(), "unknown".to_owned(), "AES256".to_owned(), "aws:kms".to_owned(),
+                ]), ".{0,40}"],
                 0..24,
             )
         ) {
-            let expected = !metadata.keys().any(|key| {
+            use super::super::metadata_compat::matches_either_internal_key_ignore_ascii_case;
+            let has_proof = |suffix| metadata.keys().any(|key| matches_either_internal_key_ignore_ascii_case(key, suffix));
+            let invalid_proof = metadata.iter().any(|(key, value)| {
+                value != "v1"
+                    && [SUFFIX_OPAQUE_ENCRYPTED_ETAG, SUFFIX_SSE_S3_ETAG]
+                        .into_iter()
+                        .any(|suffix| matches_either_internal_key_ignore_ascii_case(key, suffix))
+            });
+            let encrypted = metadata.keys().any(|key| {
                 super::super::is_object_encryption_marker(key)
                     || key.eq_ignore_ascii_case(SSEC_ORIGINAL_SIZE_HEADER)
                     || super::super::starts_with_ignore_ascii_case(key, RUSTFS_INTERNAL_ENCRYPTION_PREFIX)
-            }) || super::super::metadata_compat::get_consistent_str(&metadata, SUFFIX_OPAQUE_ENCRYPTED_ETAG) == Some("v1");
+            }) || has_proof(SUFFIX_SSE_S3_ETAG);
+            let content_etag = has_proof(SUFFIX_SSE_S3_ETAG)
+                && metadata.get("x-amz-server-side-encryption").is_some_and(|value| value == "AES256")
+                && contains_managed_encryption_metadata(&metadata)
+                && !metadata.keys().any(|key| {
+                    super::super::starts_with_ignore_ascii_case(key, "x-amz-server-side-encryption-customer-")
+                        || key.eq_ignore_ascii_case(MINIO_INTERNAL_ENCRYPTION_SSEC_SEALED_KEY_HEADER)
+                        || key.eq_ignore_ascii_case("x-amz-server-side-encryption-aws-kms-key-id")
+                });
+            let expected = !invalid_proof && (!encrypted || has_proof(SUFFIX_OPAQUE_ENCRYPTED_ETAG) || content_etag);
             proptest::prop_assert_eq!(etag_can_be_listed(&metadata), expected);
         }
     }
@@ -663,6 +726,26 @@ mod tests {
     }
 
     #[test]
+    fn managed_dek_lookup_preserves_stored_header_precedence() {
+        let headers = [
+            (INTERNAL_ENCRYPTION_KEY_HEADER, "rustfs"),
+            (MINIO_INTERNAL_ENCRYPTION_KMS_DATA_KEY_HEADER, "minio-dek"),
+            (MINIO_INTERNAL_ENCRYPTION_KMS_SEALED_KEY_HEADER, "minio-kms"),
+            (MINIO_INTERNAL_ENCRYPTION_S3_SEALED_KEY_HEADER, "minio-s3"),
+            (MINIO_INTERNAL_ENCRYPTION_SSEC_SEALED_KEY_HEADER, "minio-customer"),
+        ];
+        let mut metadata = headers
+            .iter()
+            .map(|(header, value)| ((*header).to_owned(), (*value).to_owned()))
+            .collect::<HashMap<_, _>>();
+        for (header, value) in headers {
+            assert_eq!(managed_encryption_metadata_value(&metadata, INTERNAL_ENCRYPTION_KEY_HEADER), Some(value));
+            metadata.remove(header);
+        }
+        assert_eq!(managed_encryption_metadata_value(&metadata, INTERNAL_ENCRYPTION_KEY_HEADER), None);
+    }
+
+    #[test]
     fn normalize_recodes_kms_context_only_through_the_injected_codec() {
         let metadata = HashMap::from([(MINIO_INTERNAL_ENCRYPTION_KMS_CONTEXT_HEADER.to_string(), "encoded-context".to_string())]);
 
@@ -685,9 +768,16 @@ mod tests {
             Some("recoded:encoded-context")
         );
 
+        assert!(matches!(
+            managed_encryption_context(&metadata, recode),
+            Some(Cow::Owned(value)) if value == "recoded:encoded-context"
+        ));
+        assert!(managed_encryption_context(&metadata, reject).is_none());
+
         // A stored RustFS context wins without invoking the codec.
         let mut both = metadata;
         both.insert(INTERNAL_ENCRYPTION_CONTEXT_HEADER.to_string(), "stored-context".to_string());
+        assert!(matches!(managed_encryption_context(&both, reject), Some(Cow::Borrowed("stored-context"))));
         assert_eq!(
             normalize_managed_metadata(&both, Some(recode))
                 .get(INTERNAL_ENCRYPTION_CONTEXT_HEADER)

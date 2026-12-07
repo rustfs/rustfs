@@ -16,6 +16,7 @@
 
 #[cfg(not(feature = "m-compatible"))]
 use crate::core::keying::material::EncryptionKeyKind;
+use crate::core::keying::metadata::recode_minio_kms_context;
 #[cfg(not(feature = "m-compatible"))]
 use crate::core::keying::{NewObjectKey, SealedEtag};
 use crate::core::keying::{StoredDataKey, StoredKeyMode};
@@ -30,9 +31,11 @@ use rustfs_kms::DataKey;
 #[cfg(not(feature = "m-compatible"))]
 use rustfs_utils::http::object_encryption_keys::SSEType;
 use rustfs_utils::http::object_encryption_keys::{
-    INTERNAL_ENCRYPTION_ALGORITHM_HEADER, INTERNAL_ENCRYPTION_IV_HEADER, INTERNAL_ENCRYPTION_KEY_HEADER,
-    MINIO_INTERNAL_ENCRYPTION_IV_HEADER,
+    INTERNAL_ENCRYPTION_ALGORITHM_HEADER, INTERNAL_ENCRYPTION_CONTEXT_HEADER, INTERNAL_ENCRYPTION_IV_HEADER,
+    INTERNAL_ENCRYPTION_KEY_HEADER, MINIO_INTERNAL_ENCRYPTION_IV_HEADER, managed_encryption_context,
+    managed_encryption_metadata_value,
 };
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// SSE-C: record the base nonce the object is encrypted under.
@@ -65,39 +68,38 @@ pub(crate) fn record_wrapped_data_key(
 }
 
 /// Managed SSE: read back what [`record_wrapped_data_key`] stored.
-///
-/// `normalized_metadata` is the object's metadata with the managed keys normalized.
 pub(crate) async fn read_wrapped_data_key(
     host: &dyn SseHost,
-    normalized_metadata: &HashMap<String, String>,
+    metadata: &HashMap<String, String>,
 ) -> Result<StoredDataKey, SseError> {
+    let get = |header: &str| managed_encryption_metadata_value(metadata, header);
     let (wrapped, iv, algorithm) = if let Some(service) = host.encryption_service().await {
-        // Production mode: use service for metadata parsing
+        // A running service applies the strict KMS header contract.
         let parsed = service
-            .headers_to_metadata(normalized_metadata)
+            .parse_encryption_headers(|header| {
+                if header == INTERNAL_ENCRYPTION_CONTEXT_HEADER {
+                    managed_encryption_context(metadata, recode_minio_kms_context)
+                } else {
+                    get(header).map(Cow::Borrowed)
+                }
+            })
             .map_err(|e| SseError::internal(format!("Failed to parse encryption metadata: {e}")))?;
 
         (parsed.encrypted_data_key, parsed.iv, parsed.algorithm)
     } else {
-        // Test mode: parse metadata manually
-        let encrypted_key_b64 = normalized_metadata
-            .get(INTERNAL_ENCRYPTION_KEY_HEADER)
-            .ok_or_else(|| SseError::internal("Missing encrypted key in metadata"))?;
+        // Local-only objects need the wrapped key, IV, and recorded cipher.
+        let encrypted_key_b64 =
+            get(INTERNAL_ENCRYPTION_KEY_HEADER).ok_or_else(|| SseError::internal("Missing encrypted key in metadata"))?;
         let encrypted_data_key = BASE64_STANDARD
             .decode_to_vec(encrypted_key_b64)
             .map_err(|e| SseError::internal(format!("Failed to decode encrypted key: {e}")))?;
 
-        let iv_b64 = normalized_metadata
-            .get(INTERNAL_ENCRYPTION_IV_HEADER)
-            .ok_or_else(|| SseError::internal("Missing IV in metadata"))?;
+        let iv_b64 = get(INTERNAL_ENCRYPTION_IV_HEADER).ok_or_else(|| SseError::internal("Missing IV in metadata"))?;
         let iv = BASE64_STANDARD
             .decode_to_vec(iv_b64)
             .map_err(|e| SseError::internal(format!("Failed to decode IV: {e}")))?;
 
-        let algorithm = normalized_metadata
-            .get(INTERNAL_ENCRYPTION_ALGORITHM_HEADER)
-            .cloned()
-            .unwrap_or_else(|| "AES256".to_string());
+        let algorithm = get(INTERNAL_ENCRYPTION_ALGORITHM_HEADER).unwrap_or("AES256").to_owned();
 
         (encrypted_data_key, iv, algorithm)
     };

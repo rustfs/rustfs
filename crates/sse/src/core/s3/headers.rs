@@ -26,30 +26,33 @@ use rustfs_utils::http::headers::{
     SSEC_ALGORITHM_HEADER, SSEC_KEY_MD5_HEADER,
 };
 use rustfs_utils::http::object_encryption_keys::{
-    INTERNAL_ENCRYPTION_CONTEXT_HEADER, INTERNAL_ENCRYPTION_KEY_ID_HEADER, MINIO_INTERNAL_ENCRYPTION_KMS_CONTEXT_HEADER,
-    MINIO_INTERNAL_ENCRYPTION_KMS_KEY_ID_HEADER, MINIO_INTERNAL_ENCRYPTION_KMS_SEALED_KEY_HEADER,
-    MINIO_INTERNAL_ENCRYPTION_S3_SEALED_KEY_HEADER, MINIO_INTERNAL_ENCRYPTION_SSEC_SEALED_KEY_HEADER, SSEType,
-    normalize_managed_metadata,
+    INTERNAL_ENCRYPTION_KEY_ID_HEADER, MINIO_INTERNAL_ENCRYPTION_KMS_CONTEXT_HEADER, MINIO_INTERNAL_ENCRYPTION_KMS_KEY_ID_HEADER,
+    MINIO_INTERNAL_ENCRYPTION_KMS_SEALED_KEY_HEADER, MINIO_INTERNAL_ENCRYPTION_S3_SEALED_KEY_HEADER,
+    MINIO_INTERNAL_ENCRYPTION_SSEC_SEALED_KEY_HEADER, SSEType, managed_encryption_context,
 };
 use std::collections::HashMap;
 
+const SSE_HEADER_NAME: &str = "x-amz-server-side-encryption";
+const SSE_KMS_KEY_ID_HEADER_NAME: &str = "x-amz-server-side-encryption-aws-kms-key-id";
+const SSE_KMS_CONTEXT_HEADER_NAME: &str = "x-amz-server-side-encryption-context";
+const SSE_CUSTOMER_ALGORITHM_HEADER_NAME: &str = "x-amz-server-side-encryption-customer-algorithm";
+const SSE_CUSTOMER_KEY_HEADER_NAME: &str = "x-amz-server-side-encryption-customer-key";
+const SSE_CUSTOMER_KEY_MD5_HEADER_NAME: &str = "x-amz-server-side-encryption-customer-key-md5";
+
 // The same header names s3s publishes. Owned so this module does not import s3s.
-pub(crate) const X_AMZ_SERVER_SIDE_ENCRYPTION: HeaderName = HeaderName::from_static("x-amz-server-side-encryption");
+pub(crate) const X_AMZ_SERVER_SIDE_ENCRYPTION: HeaderName = HeaderName::from_static(SSE_HEADER_NAME);
 
-pub(crate) const X_AMZ_SERVER_SIDE_ENCRYPTION_AWS_KMS_KEY_ID: HeaderName =
-    HeaderName::from_static("x-amz-server-side-encryption-aws-kms-key-id");
+pub(crate) const X_AMZ_SERVER_SIDE_ENCRYPTION_AWS_KMS_KEY_ID: HeaderName = HeaderName::from_static(SSE_KMS_KEY_ID_HEADER_NAME);
 
-pub(crate) const X_AMZ_SERVER_SIDE_ENCRYPTION_CONTEXT: HeaderName =
-    HeaderName::from_static("x-amz-server-side-encryption-context");
+pub(crate) const X_AMZ_SERVER_SIDE_ENCRYPTION_CONTEXT: HeaderName = HeaderName::from_static(SSE_KMS_CONTEXT_HEADER_NAME);
 
 pub(crate) const X_AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_ALGORITHM: HeaderName =
-    HeaderName::from_static("x-amz-server-side-encryption-customer-algorithm");
+    HeaderName::from_static(SSE_CUSTOMER_ALGORITHM_HEADER_NAME);
 
-pub(crate) const X_AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY: HeaderName =
-    HeaderName::from_static("x-amz-server-side-encryption-customer-key");
+pub(crate) const X_AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY: HeaderName = HeaderName::from_static(SSE_CUSTOMER_KEY_HEADER_NAME);
 
 pub(crate) const X_AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY_MD5: HeaderName =
-    HeaderName::from_static("x-amz-server-side-encryption-customer-key-md5");
+    HeaderName::from_static(SSE_CUSTOMER_KEY_MD5_HEADER_NAME);
 
 #[inline]
 pub(crate) fn sse_invalid_argument(message: &str) -> SseError {
@@ -281,51 +284,61 @@ pub fn validate_sse_headers_for_write(
 
 #[inline]
 pub fn validate_sse_headers_for_read(metadata: &HashMap<String, String>, headers: &HeaderMap) -> Result<(), SseError> {
-    if metadata.is_empty() && headers.is_empty() {
+    if headers.is_empty() {
         return Ok(());
     }
 
-    let has_req_ssec = !headers.is_empty()
-        && (headers.contains_key(X_AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_ALGORITHM)
-            || headers.contains_key(X_AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY)
-            || headers.contains_key(X_AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY_MD5));
-
-    let has_req_sse = !headers.is_empty()
-        && (headers.contains_key(X_AMZ_SERVER_SIDE_ENCRYPTION)
-            || headers.contains_key(X_AMZ_SERVER_SIDE_ENCRYPTION_AWS_KMS_KEY_ID)
-            || headers.contains_key(X_AMZ_SERVER_SIDE_ENCRYPTION_CONTEXT));
-
-    let is_object_ssec = stored_ssec_metadata(metadata);
-    let is_object_sse = !metadata.is_empty() && metadata.contains_key("x-amz-server-side-encryption");
-
-    if is_object_ssec {
-        if has_req_sse {
-            return Err(sse_invalid_argument(
-                "Server-side encryption headers cannot be used with an object encrypted using SSE-C.",
-            ));
+    // A short scan avoids hashing for small requests and bounds work for larger maps.
+    let (has_req_ssec, has_req_sse) = if headers.keys_len() <= 64 {
+        let mut customer = false;
+        let mut managed = false;
+        for name in headers.keys() {
+            match name.as_str() {
+                SSE_CUSTOMER_ALGORITHM_HEADER_NAME | SSE_CUSTOMER_KEY_HEADER_NAME | SSE_CUSTOMER_KEY_MD5_HEADER_NAME => {
+                    customer = true
+                }
+                SSE_HEADER_NAME | SSE_KMS_KEY_ID_HEADER_NAME | SSE_KMS_CONTEXT_HEADER_NAME => managed = true,
+                _ => {}
+            }
         }
+        (customer, managed)
+    } else {
+        let has_req_ssec = headers.contains_key(X_AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_ALGORITHM)
+            || headers.contains_key(X_AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY)
+            || headers.contains_key(X_AMZ_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY_MD5);
+        let has_req_sse = headers.contains_key(X_AMZ_SERVER_SIDE_ENCRYPTION)
+            || headers.contains_key(X_AMZ_SERVER_SIDE_ENCRYPTION_AWS_KMS_KEY_ID)
+            || headers.contains_key(X_AMZ_SERVER_SIDE_ENCRYPTION_CONTEXT);
+        (has_req_ssec, has_req_sse)
+    };
+    if !has_req_ssec && !has_req_sse {
         return Ok(());
     }
 
-    if is_object_sse && has_req_ssec {
-        return Err(sse_invalid_argument(
-            "SSE-C headers cannot be used with an object encrypted using server-side managed encryption.",
-        ));
+    if stored_ssec_metadata(metadata) {
+        return if has_req_sse {
+            Err(sse_invalid_argument(
+                "Server-side encryption headers cannot be used with an object encrypted using SSE-C.",
+            ))
+        } else {
+            Ok(())
+        };
     }
 
     if has_req_ssec {
+        if metadata.contains_key("x-amz-server-side-encryption") {
+            return Err(sse_invalid_argument(
+                "SSE-C headers cannot be used with an object encrypted using server-side managed encryption.",
+            ));
+        }
         return Err(ssec_invalid_request(
             "The object was stored without SSE-C. The correct SSE-C parameters must not be provided.",
         ));
     }
 
-    if has_req_sse {
-        return Err(sse_invalid_argument(
-            "The object is not encrypted with server-side encryption. Do not provide server-side encryption headers.",
-        ));
-    }
-
-    Ok(())
+    Err(sse_invalid_argument(
+        "The object is not encrypted with server-side encryption. Do not provide server-side encryption headers.",
+    ))
 }
 
 /// The public `x-amz-server-side-encryption` value a managed scheme reports.
@@ -471,7 +484,6 @@ pub fn project_sse_read_response_headers(
         key_id = Some(value);
     }
 
-    let normalized_managed = normalize_managed_metadata(metadata.as_ref(), Some(recode_minio_kms_context));
     let mut response_headers = HeaderMap::with_capacity(3);
     match mode {
         SSEType::SseS3 => {
@@ -492,19 +504,16 @@ pub fn project_sse_read_response_headers(
             response_headers.insert(X_AMZ_SERVER_SIDE_ENCRYPTION, HeaderValue::from_static(AMZ_ENCRYPTION_KMS));
             insert_sse_response_header(&mut response_headers, X_AMZ_SERVER_SIDE_ENCRYPTION_AWS_KMS_KEY_ID, key_id)?;
 
-            if metadata.contains_key(MINIO_INTERNAL_ENCRYPTION_KMS_CONTEXT_HEADER)
-                && !normalized_managed.contains_key(INTERNAL_ENCRYPTION_CONTEXT_HEADER)
-            {
-                return Err(invalid_sse_response_metadata());
-            }
-            if let Some(context) = normalized_managed.get(INTERNAL_ENCRYPTION_CONTEXT_HEADER) {
-                serde_json::from_str::<HashMap<String, String>>(context).map_err(|_| invalid_sse_response_metadata())?;
-                let encoded = BASE64_STANDARD.encode_to_string(context);
+            if let Some(context) = managed_encryption_context(metadata.as_ref(), recode_minio_kms_context) {
+                serde_json::from_str::<HashMap<String, String>>(&context).map_err(|_| invalid_sse_response_metadata())?;
+                let encoded = BASE64_STANDARD.encode_to_string(context.as_bytes());
                 insert_sse_response_header(&mut response_headers, X_AMZ_SERVER_SIDE_ENCRYPTION_CONTEXT, &encoded)?;
+            } else if metadata.contains_key(MINIO_INTERNAL_ENCRYPTION_KMS_CONTEXT_HEADER) {
+                return Err(invalid_sse_response_metadata());
             }
         }
         SSEType::SseC => {
-            if key_id.is_some() || normalized_managed.contains_key(INTERNAL_ENCRYPTION_CONTEXT_HEADER) {
+            if key_id.is_some() || managed_encryption_context(metadata.as_ref(), recode_minio_kms_context).is_some() {
                 return Err(invalid_sse_response_metadata());
             }
             let algorithm = sse_customer_algorithm
