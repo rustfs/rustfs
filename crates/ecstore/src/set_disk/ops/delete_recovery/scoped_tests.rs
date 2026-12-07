@@ -81,6 +81,26 @@ async fn delete_recovery_operator_finishes_only_selected_historical_markers() {
             })
             .next()
             .unwrap();
+        // Keep committed receipts as historical witnesses and settle every
+        // live copy explicitly, independently of foreground delete cleanup.
+        for disk in &disks[1..] {
+            let copy = disk.inspect_delete_transaction(bucket, object, record.transaction).await.unwrap();
+            let state = match copy.state {
+                DeleteRecoveryState::QuorumCommitted => disk
+                    .settle_delete_transaction(
+                        bucket,
+                        object,
+                        record.transaction,
+                        copy.fingerprint,
+                        DeleteRecoveryAction::FinishCommit,
+                    )
+                    .await
+                    .unwrap()
+                    .state,
+                state => state,
+            };
+            assert_eq!(state, DeleteRecoveryState::CommitFinished);
+        }
         group_ids.push(record.transaction);
         markers.push(marker);
     }
@@ -119,7 +139,9 @@ async fn delete_recovery_operator_finishes_only_selected_historical_markers() {
         blocked
             .transactions
             .iter()
-            .any(|row| row.state == "historical_marker_unproven")
+            .any(|row| row.state == "historical_marker_unproven"),
+        "unexpected preflight states: {:?}",
+        blocked.transactions
     );
     assert!(
         store
