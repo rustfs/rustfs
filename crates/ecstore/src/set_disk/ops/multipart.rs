@@ -6822,8 +6822,7 @@ impl SetDisks {
                         }
                     }
                     if replication_lww_applicable {
-                        let stored = crate::set_disk::ops::object::stored_replication_category_metadata(existing);
-                        crate::set_disk::ops::object::merge_replication_metadata_lww(&mut fi.metadata, &stored, opts);
+                        crate::set_disk::ops::object::merge_replication_metadata_lww(&mut fi.metadata, Some(existing), opts);
                     }
                 }
                 Ok(None) => {}

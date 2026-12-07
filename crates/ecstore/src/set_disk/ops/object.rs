@@ -4232,18 +4232,6 @@ pub(in crate::set_disk) fn replication_lww_applicable(opts: &ObjectOptions) -> b
             || opts.replication_legalhold_timestamp.is_some())
 }
 
-/// The stored per-category state of a destination version, as compared by
-/// [`merge_replication_metadata_lww`]. `ObjectInfo::from_file_info`
-/// externalizes tags into `user_tags` (stripping the metadata key), so the
-/// tag value is folded back into map form here.
-pub(in crate::set_disk) fn stored_replication_category_metadata(existing: &ObjectInfo) -> HashMap<String, String> {
-    let mut stored = (*existing.user_defined).clone();
-    if !existing.user_tags.is_empty() {
-        stored.insert(rustfs_utils::http::headers::AMZ_OBJECT_TAGGING.to_string(), (*existing.user_tags).clone());
-    }
-    stored
-}
-
 /// Receiver-side last-writer-wins for authorized replication writes
 /// (rustfs/backlog#1953, audit A4/P1-6). Metadata-only replication reuses the
 /// whole-object transports, so in active-active topologies an inbound write
@@ -4270,7 +4258,7 @@ pub(in crate::set_disk) fn stored_replication_category_metadata(existing: &Objec
 /// lock so the stored values compared here are the ones being replaced.
 pub(in crate::set_disk) fn merge_replication_metadata_lww(
     inbound: &mut HashMap<String, String>,
-    existing: &HashMap<String, String>,
+    existing: Option<&ObjectInfo>,
     opts: &ObjectOptions,
 ) -> bool {
     use rustfs_utils::http::headers::AMZ_OBJECT_TAGGING;
@@ -4298,15 +4286,20 @@ pub(in crate::set_disk) fn merge_replication_metadata_lww(
     for (inbound_timestamp, timestamp_suffix, value_keys) in categories {
         let Some(inbound_timestamp) = inbound_timestamp else { continue };
         let is_category_value_key = |key: &str| value_keys.iter().any(|value_key| key.eq_ignore_ascii_case(value_key));
-        if let Some(stored_value) = get_str_ref(existing, timestamp_suffix)
+        if let Some(existing) = existing
+            && let Some(stored_value) = get_str_ref(&existing.user_defined, timestamp_suffix)
             && OffsetDateTime::parse(stored_value, &Rfc3339).is_ok_and(|stored| stored > inbound_timestamp)
         {
             inbound.retain(|key, _| !is_category_value_key(key));
             remove_str(inbound, timestamp_suffix);
-            for (key, value) in existing {
+            for (key, value) in existing.user_defined.iter() {
                 if is_category_value_key(key) {
                     inbound.insert(key.clone(), value.clone());
                 }
+            }
+            // ObjectInfo extracts the canonical tag value out of user_defined.
+            if timestamp_suffix == SUFFIX_TAGGING_TIMESTAMP && !existing.user_tags.is_empty() {
+                inbound.insert(AMZ_OBJECT_TAGGING.to_owned(), existing.user_tags.as_str().to_owned());
             }
             // Restore the winning timestamp via insert_str, not a verbatim key
             // copy: a MinIO-written version may carry only the
@@ -4915,7 +4908,7 @@ impl SetDisks {
             // before the first copy of a version is committed; the existing-
             // version branch below may still replace them with newer local
             // state.
-            merge_replication_metadata_lww(&mut user_defined, &HashMap::new(), opts);
+            merge_replication_metadata_lww(&mut user_defined, None, opts);
         }
         // Pending copy-back keeps its recovery identity until finalization.
         if expected_restore_operation_id.is_some()
@@ -5965,10 +5958,9 @@ impl SetDisks {
                         // more recently on this site is kept instead of being
                         // overwritten by the inbound replication metadata.
                         if replication_lww_applicable(opts) {
-                            let stored = stored_replication_category_metadata(existing);
                             let (earlier_slots, response_and_later) = parts_metadatas.split_at_mut(response_metadata_slot);
                             let response_metadata = &mut response_and_later[0].metadata;
-                            if merge_replication_metadata_lww(response_metadata, &stored, opts) {
+                            if merge_replication_metadata_lww(response_metadata, Some(existing), opts) {
                                 // The response slot is the last online disk in this layout.
                                 for (pfi, disk) in earlier_slots.iter_mut().zip(&shuffle_disks) {
                                     if disk.is_some() {
@@ -16551,17 +16543,21 @@ mod replication_lww_tests {
         let mut inbound = HashMap::new();
         inbound.insert(AMZ_OBJECT_TAGGING.to_string(), "site=remote".to_string());
         insert_str(&mut inbound, SUFFIX_TAGGING_TIMESTAMP, T_OLD.to_string());
-        let existing = HashMap::from([
-            (AMZ_OBJECT_TAGGING.to_string(), "site=local".to_string()),
-            ("X-Minio-Internal-Tagging-Timestamp".to_string(), T_LOCAL.to_string()),
-        ]);
+        let existing = ObjectInfo {
+            user_defined: Arc::new(HashMap::from([
+                (AMZ_OBJECT_TAGGING.to_owned(), "site=shadowed".to_owned()),
+                ("X-Minio-Internal-Tagging-Timestamp".to_owned(), T_LOCAL.to_owned()),
+            ])),
+            user_tags: Arc::new("site=local".to_owned()),
+            ..Default::default()
+        };
         let opts = ObjectOptions {
             replication_request: true,
             replication_tagging_timestamp: Some(parse_ts(T_OLD)),
             ..Default::default()
         };
 
-        assert!(merge_replication_metadata_lww(&mut inbound, &existing, &opts));
+        assert!(merge_replication_metadata_lww(&mut inbound, Some(&existing), &opts));
         assert_eq!(inbound.get(AMZ_OBJECT_TAGGING).map(String::as_str), Some("site=local"));
         assert_eq!(
             inbound.get("x-rustfs-internal-tagging-timestamp").map(String::as_str),
