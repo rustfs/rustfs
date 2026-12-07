@@ -153,7 +153,6 @@ test_delete_objects_if_match_size
 test_delete_objects_version_if_match
 test_delete_objects_version_if_match_last_modified_time
 test_delete_objects_version_if_match_size
-test_get_multipart_checksum_object_attributes
 test_head_bucket_usage
 # -----------------------------------------------------------------------------
 # Lifecycle behavior (backlog#1148 ilm-10, master plan #1155)
