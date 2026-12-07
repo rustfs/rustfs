@@ -294,6 +294,17 @@ fn lifecycle_event_allowed(resolution: &SizeResolution, event: &Event, lifecycle
     }
 }
 
+/// Split one evaluated batch into ILM-checked versions and versions skipped
+/// because their remote copy is already transitioned under a transition-only
+/// policy.
+pub(super) fn lifecycle_source_work(total: usize, skipped: usize) -> ScannerSourceWorkUpdate {
+    ScannerSourceWorkUpdate {
+        checked: total.saturating_sub(skipped) as u64,
+        skipped: skipped as u64,
+        ..Default::default()
+    }
+}
+
 /// A successful newer-noncurrent batch consumes both known and unresolved
 /// versions from the retained-version alert count. The two accounting paths
 /// are separate because only known sizes can contribute byte totals.
@@ -770,13 +781,19 @@ impl ScannerItem {
             })
             .collect::<Vec<ObjectOpts>>();
 
-        let events = match Evaluator::new(lifecycle.clone())
+        let evaluator = Evaluator::new(lifecycle.clone())
             .with_hourly(self.hourly_lifecycle.clone())
             .with_lock_retention(lock_retention)
-            .with_replication_config(scanner_replication_config_for_lifecycle_eval(self.replication.clone()))
-            .eval(&object_opts)
-            .await
-        {
+            .with_replication_config(scanner_replication_config_for_lifecycle_eval(self.replication.clone()));
+        // Under transition-only rules an already-transitioned version has
+        // nothing left to evaluate; keep paying for it only when a rule or a
+        // restore can still change the outcome.
+        let skipped_already_transitioned = object_opts
+            .iter()
+            .filter(|object| evaluator.skips_already_transitioned(object))
+            .count();
+
+        let events = match evaluator.eval(&object_opts).await {
             Ok(events) => events,
             Err(e) => {
                 warn!(
@@ -797,12 +814,16 @@ impl ScannerItem {
             return;
         }
 
-        // Every version handed to the evaluator counts as an ILM-checked
-        // version, whether or not a rule matched (NoneAction included). This is
-        // reached only for buckets with lifecycle rules; it feeds
-        // rustfs_ilm_versions_scanned_total via the Lifecycle source's checked
-        // counter.
-        global_metrics().record_scanner_source_checked(ScannerWorkSource::Lifecycle, object_opts.len() as u64);
+        // Versions skipped by the already-transitioned fast path are reported
+        // separately. Every other version handed to the evaluator counts as an
+        // ILM-checked version, whether or not a rule matched (NoneAction
+        // included). This is reached only for buckets with lifecycle rules; it
+        // feeds rustfs_ilm_versions_scanned_total via the Lifecycle source's
+        // checked counter.
+        global_metrics().record_scanner_source_work(
+            ScannerWorkSource::Lifecycle,
+            lifecycle_source_work(object_opts.len(), skipped_already_transitioned),
+        );
 
         let mut to_delete_objs: Vec<ObjectToDelete> = Vec::new();
         let mut noncurrent_events: Vec<Event> = Vec::new();

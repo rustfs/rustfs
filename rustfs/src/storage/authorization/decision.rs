@@ -438,7 +438,7 @@ fn can_take_owner_read_fast_path<R: AuthorizationRequest + ?Sized>(
     let bucket = req_info.bucket.as_deref().unwrap_or_default();
     !bucket.is_empty()
         && !is_reserved_meta_bucket(bucket)
-        && !bucket.starts_with(crate::storage::storage_api::managed::BUCKET_VECTOR_STORAGE_PREFIX)
+        && !crate::storage::storage_api::managed::BucketMetadata::is_canonical_vector_storage_bucket_id(bucket)
 }
 
 async fn try_owner_read_fast_path<R: AuthorizationRequest + ?Sized>(req: &R) -> S3Result<bool> {
@@ -551,7 +551,7 @@ async fn authorize_request_with_facts<R: AuthorizationRequest + ?Sized>(
         return Err(denial.deny(req, "reserved_bucket", action));
     }
 
-    if bucket.starts_with(crate::storage::storage_api::managed::BUCKET_VECTOR_STORAGE_PREFIX) {
+    if crate::storage::storage_api::managed::BucketMetadata::is_canonical_vector_storage_bucket_id(bucket.as_str()) {
         return Err(denial.deny(req, "managed_bucket_requires_managed_access", action));
     }
 
@@ -1103,9 +1103,17 @@ mod owner_fast_path_tests {
             false
         ));
 
-        // Reserved and S3 Vectors storage buckets must never take the owner fast path.
-        let vector_bucket = format!("{}b1", crate::storage::storage_api::managed::BUCKET_VECTOR_STORAGE_PREFIX);
-        for forbidden_bucket in [".rustfs.sys", ".minio.sys", vector_bucket.as_str()] {
+        // Reserved and canonical S3 Vectors storage buckets must never take the owner fast path,
+        // while pre-existing non-canonical `rustfs-v-*` general S3 buckets retain it.
+        let legacy_general = owner_req("rustfs-v-legacy-general", None);
+        assert!(can_take_owner_read_fast_path(
+            &legacy_general,
+            Action::S3Action(S3Action::GetObjectAction),
+            None,
+            false
+        ));
+        let vector_bucket = "rustfs-v-0123456789abcdef0123456789abcdef";
+        for forbidden_bucket in [".rustfs.sys", ".minio.sys", vector_bucket] {
             let mut forbidden = owner_req(forbidden_bucket, Some("partNumber=1&uploadId=u1"));
             for action in [
                 S3Action::GetObjectAction,

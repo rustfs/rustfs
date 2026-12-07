@@ -4024,6 +4024,7 @@ impl SetDisks {
                         false,
                     )
                     .await?;
+                    let metadata_read_quorum = multipart_metadata_read_quorum(disks.len(), self.default_parity_count);
                     match classify_multipart_listing_candidate(
                         disks.len(),
                         self.default_parity_count,
@@ -4064,11 +4065,24 @@ impl SetDisks {
                             );
                             return Ok(None);
                         }
+                        MultipartListingCandidateDisposition::InsufficientReadQuorum => {
+                            return Err(DiskError::ErasureReadQuorum);
+                        }
                         MultipartListingCandidateDisposition::ReadQuorumCandidate => {}
                     }
                     let decoded: disk::error::Result<Option<(FileInfo, String)>> = (|| {
-                        let (read_quorum, _) = Self::object_quorum_from_meta(&parts_metadata, &errs, self.default_parity_count)?;
-                        let read_quorum = usize::try_from(read_quorum).map_err(|_| DiskError::ErasureReadQuorum)?;
+                        // Upload `xl.meta` is replicated zero-size metadata whose listing
+                        // read quorum is `multipart_metadata_read_quorum` (`ceil(N / 2)`
+                        // when parity > 0). Validate parity consistency across healthy
+                        // replies via `object_quorum_from_meta`, but do not fail a
+                        // healthy mid-create/abort/complete candidate whose live copies
+                        // sit between `metadata_read_quorum` and `data_blocks` (e.g.
+                        // `8..=14` heads on a 16-drive `EC:1` set).
+                        match Self::object_quorum_from_meta(&parts_metadata, &errs, self.default_parity_count) {
+                            Ok(_) | Err(DiskError::ErasureReadQuorum) => {}
+                            Err(err) => return Err(err),
+                        }
+                        let read_quorum = metadata_read_quorum;
                         if let Some(err) = reduce_read_quorum_errs(&errs, OBJECT_OP_IGNORED_ERRS, read_quorum) {
                             return Err(err);
                         }
@@ -4091,7 +4105,7 @@ impl SetDisks {
                             file_info.metadata.get(RUSTFS_MULTIPART_OBJECT_KEY),
                         ) {
                             (Some(stored_bucket), Some(object)) if stored_bucket == bucket && !object.is_empty() => {
-                                object.clone()
+                                decode_dir_object(object)
                             }
                             // A healthy upload that belongs to another bucket:
                             // not ours to list, and not corruption.
@@ -4121,7 +4135,6 @@ impl SetDisks {
                         // retry instead of silently losing entries.
                         Err(err) => return Err(err),
                     };
-                    let object = decode_dir_object(&object);
                     if (exact_key && object != prefix) || !object.starts_with(prefix) {
                         return Ok(None);
                     }
@@ -4151,30 +4164,27 @@ impl SetDisks {
                     }))
                 }
             })
-            .buffer_unordered(MULTIPART_LIST_IO_CONCURRENCY)
-            .collect::<Vec<disk::error::Result<Option<MultipartInfo>>>>()
-            .await;
-
-        let mut uploads = Vec::with_capacity(listed_uploads.len());
-        for result in listed_uploads {
-            if let Some(upload) = result.map_err(Error::from)? {
-                uploads.push(upload);
-            }
-        }
+            .buffer_unordered(MULTIPART_LIST_IO_CONCURRENCY);
 
         let mut common_prefixes = HashSet::new();
-        let mut unfolded_uploads = Vec::with_capacity(uploads.len());
+        let mut unfolded_uploads = Vec::new();
         let delimiter_value = delimiter.as_deref().filter(|delimiter| !delimiter.is_empty());
-        for upload in uploads {
-            let Some(delimiter) = delimiter_value else {
-                unfolded_uploads.push(upload);
-                continue;
-            };
-            let suffix = upload.object.strip_prefix(prefix).ok_or(DiskError::CorruptedFormat)?;
-            if let Some((common_prefix, _)) = suffix.split_once(delimiter) {
-                common_prefixes.insert(format!("{prefix}{common_prefix}{delimiter}"));
-            } else {
-                unfolded_uploads.push(upload);
+        {
+            tokio::pin!(listed_uploads);
+            while let Some(result) = listed_uploads.next().await {
+                let Some(upload) = result.map_err(Error::from)? else {
+                    continue;
+                };
+                let Some(delimiter) = delimiter_value else {
+                    unfolded_uploads.push(upload);
+                    continue;
+                };
+                let suffix = upload.object.strip_prefix(prefix).ok_or(DiskError::CorruptedFormat)?;
+                if let Some((common_prefix, _)) = suffix.split_once(delimiter) {
+                    common_prefixes.insert(format!("{prefix}{common_prefix}{delimiter}"));
+                } else {
+                    unfolded_uploads.push(upload);
+                }
             }
         }
 

@@ -75,7 +75,7 @@ rustfs-s3-types = { workspace = true }
 # `rustls` named explicitly: `reqwest::Identity::from_pem` (Vault mTLS) is only
 # available on the rustls TLS backend, and relying on another crate's feature
 # unification to enable it would break silently if that crate changed.
-reqwest = { workspace = true, features = ["rustls"], optional = true }
+reqwest = { workspace = true, features = ["rustls", "http2", "system-proxy"], optional = true }
 vaultrs = { workspace = true, optional = true }
 # vaultrs surfaces transport-level failures as wrapped rustify errors; the
 # operation policy needs the concrete type to classify them for retry decisions.

@@ -540,6 +540,7 @@ pub async fn current_replacement_recovery_snapshot() -> ReplacementRecoverySnaps
                                 set_disk_id: None,
                                 target_slots: Vec::new(),
                                 reason: Some("conflicting durable replacement records across survivor disks".to_string()),
+                                successor_task_id: None,
                                 verified_at: None,
                             });
                             reason.get_or_insert_with(|| "conflicting durable replacement records".to_string());

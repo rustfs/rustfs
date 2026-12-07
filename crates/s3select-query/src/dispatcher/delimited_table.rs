@@ -146,7 +146,7 @@ impl TableProvider for DelimitedSelectTable {
         ));
         let config = FileScanConfigBuilder::new(self.object_store_url.clone(), file_source)
             .with_file(PartitionedFile::new(self.object_path.clone(), self.object_size))
-            .with_projection_indices(projection.cloned())?
+            .with_projection_indices(projection.map(ToOwned::to_owned))?
             .with_limit(scan_limit)
             .build();
         let plan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(config);

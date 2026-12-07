@@ -3,7 +3,8 @@
 use libfuzzer_sys::fuzz_target;
 mod bucket_validation_storage_api;
 use bucket_validation_storage_api::{
-    check_bucket_and_object_names, check_list_objs_args, check_valid_bucket_name_strict, is_meta_bucketname,
+    BUCKET_VECTOR_STORAGE_PREFIX, BucketMetadata, check_bucket_and_object_names, check_list_objs_args,
+    check_valid_bucket_name_strict, is_meta_bucketname,
 };
 
 fn parse_case(data: &[u8]) -> (String, String) {
@@ -60,6 +61,29 @@ fuzz_target!(|data: &[u8]| {
         assert!(
             valid_bucket_for_object_ops,
             "accepted list-object args must satisfy strict bucket validation or meta bucket compatibility"
+        );
+    }
+
+    if BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket) {
+        assert!(
+            strict_bucket_ok,
+            "canonical vector storage bucket ID must also be a valid strict S3 bucket name"
+        );
+        let hex = bucket
+            .strip_prefix(BUCKET_VECTOR_STORAGE_PREFIX)
+            .expect("canonical vector storage bucket ID must start with rustfs-v-");
+        assert!(
+            matches!(hex.len(), 32 | 48) && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "canonical vector storage bucket ID suffix must be 32 or 48 lowercase hex chars"
+        );
+        assert!(
+            BucketMetadata::new(&bucket).bucket_kind().is_err(),
+            "unconfigured canonical vector storage bucket metadata must fail closed"
+        );
+    } else {
+        assert!(
+            BucketMetadata::new(&bucket).bucket_kind().is_ok(),
+            "non-canonical bucket metadata without identity JSON must resolve as General"
         );
     }
 });

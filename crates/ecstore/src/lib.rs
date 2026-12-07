@@ -40,6 +40,7 @@ mod crash_inject;
 mod data_movement;
 mod data_usage;
 mod diagnostics;
+pub use diagnostics::admin_server_info::set_build_commit_id;
 mod disk;
 mod erasure;
 mod error;
@@ -93,9 +94,32 @@ pub fn mark_get_metadata_read_version_coalescing_service_ready() {
 
 #[cfg(feature = "fuzzing")]
 pub mod fuzz_exports {
+    pub use crate::cluster::fleet_capabilities::{
+        BootstrapOrigin, CLUSTER_CAPABILITIES_SCHEMA_VERSION, CapabilityActivationTrigger, CapabilityBits,
+        CapabilityHistoryEntry, ClusterCapabilityManifest, FleetCapabilityError, FleetCapabilityRuntime, TriStateOverride,
+        required_reader_floor_for_format_bits, resolve_effective,
+    };
+    pub use crate::cluster::rpc::http_auth::{
+        AuthenticatedPeerCapabilityBitset, CapabilityBitsetAdvertisement, PeerCapabilityBitsetObservation,
+        RPC_CAPABILITY_BITSET_HEADER, RPC_CAPABILITY_BITSET_PROOF_HEADER, RPC_CAPABILITY_BITSET_VERSION_V1,
+        fuzz_generate_capability_bitset_headers, fuzz_parse_capability_bitset_header, fuzz_verify_capability_bitset_headers,
+    };
+    pub use crate::disk::DeleteOptions;
     pub use crate::erasure::coding::{BitrotReader, BitrotWriter, ShardChunkRead, ShardSource, bitrot_verify};
     pub use crate::set_disk::multipart_object_checksum_record;
-    pub use rustfs_gateway_types::{cors_tagging, persistence};
+    pub use rustfs_gateway_core::{CodecError, DocumentReading, MetaView, OperationCodec, RequestBody, TargetKind};
+    pub use rustfs_gateway_http::{Limits, WireRequest};
+    pub use rustfs_gateway_types::{ErrorCode, cors_tagging, dto, persistence};
+
+    /// Encode [`DeleteOptions`] as named-map MessagePack matching the remote-disk wire codec.
+    pub fn encode_delete_options_msgpack(opts: &DeleteOptions) -> std::result::Result<Vec<u8>, String> {
+        rmp_serde::to_vec_named(opts).map_err(|err| err.to_string())
+    }
+
+    /// Decode [`DeleteOptions`] from untrusted MessagePack bytes without panicking.
+    pub fn decode_delete_options_msgpack(bytes: &[u8]) -> std::result::Result<DeleteOptions, String> {
+        rmp_serde::from_slice(bytes).map_err(|err| err.to_string())
+    }
 }
 
 #[cfg(test)]

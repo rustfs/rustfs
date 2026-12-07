@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::Duration;
+use tokio::{sync::watch, time::Instant};
 
 /// Represents the various stages of system startup
 #[repr(u8)]
@@ -28,6 +30,7 @@ pub enum SystemStage {
 /// of the service in a thread-safe manner.
 pub struct GlobalReadiness {
     status: AtomicU8,
+    startup_hold: watch::Sender<Option<Instant>>,
 }
 
 impl Default for GlobalReadiness {
@@ -43,6 +46,7 @@ impl GlobalReadiness {
     pub fn new() -> Self {
         Self {
             status: AtomicU8::new(SystemStage::Booting as u8),
+            startup_hold: watch::Sender::new(None),
         }
     }
 
@@ -51,7 +55,46 @@ impl GlobalReadiness {
     /// # Arguments
     /// * `step` - The SystemStage step to mark as ready
     pub fn mark_stage(&self, step: SystemStage) {
-        self.status.fetch_max(step as u8, Ordering::SeqCst);
+        let stage = step as u8;
+        self.status.fetch_max(stage, Ordering::SeqCst);
+        if stage == SystemStage::FullReady as u8 {
+            self.disarm_startup_hold();
+        }
+    }
+
+    /// Arm a bounded startup hold for new requests. Replacing the deadline releases
+    /// existing waiters. A zero duration or a ready instance leaves the hold disarmed.
+    pub fn arm_startup_hold(&self, duration: Duration) {
+        let deadline = Instant::now().checked_add(duration).filter(|_| !duration.is_zero());
+        self.startup_hold.send_if_modified(|hold| {
+            let next = if self.is_ready() { None } else { deadline };
+            let changed = hold.is_some() || next.is_some();
+            *hold = next;
+            changed
+        });
+    }
+
+    /// Release requests still waiting on this instance's startup hold.
+    pub fn disarm_startup_hold(&self) {
+        self.startup_hold.send_if_modified(|hold| hold.take().is_some());
+    }
+
+    /// Wait until the current hold is released or its deadline expires.
+    /// An unarmed or already-ready instance returns immediately.
+    pub async fn wait_until_ready_or_disarmed(&self) {
+        if self.is_ready() {
+            return;
+        }
+        let mut hold = self.startup_hold.subscribe();
+        let deadline = *hold.borrow_and_update();
+        if let Some(deadline) = deadline
+            && deadline > Instant::now()
+        {
+            tokio::select! {
+                _ = hold.changed() => {}
+                _ = tokio::time::sleep_until(deadline) => {}
+            }
+        }
     }
 
     /// Check if the service is fully ready
@@ -151,5 +194,50 @@ mod tests {
 
         readiness.mark_stage(SystemStage::FullReady);
         assert!(readiness.is_ready());
+    }
+    #[tokio::test(start_paused = true)]
+    async fn startup_hold_waiter_cannot_clear_a_replacement_or_another_instance() {
+        use std::future::Future as _;
+        use std::task::{Context, Waker};
+
+        let readiness = GlobalReadiness::new();
+        let other = GlobalReadiness::new();
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(
+            std::pin::pin!(readiness.wait_until_ready_or_disarmed())
+                .as_mut()
+                .poll(&mut cx)
+                .is_ready()
+        );
+
+        readiness.arm_startup_hold(Duration::from_secs(2));
+        let mut first = std::pin::pin!(readiness.wait_until_ready_or_disarmed());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        readiness.arm_startup_hold(Duration::from_secs(5));
+        assert!(first.as_mut().poll(&mut cx).is_ready());
+        let mut second = std::pin::pin!(readiness.wait_until_ready_or_disarmed());
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+
+        other.arm_startup_hold(Duration::from_secs(5));
+        let mut other_wait = std::pin::pin!(other.wait_until_ready_or_disarmed());
+        assert!(other_wait.as_mut().poll(&mut cx).is_pending());
+        readiness.mark_stage(SystemStage::FullReady);
+        assert!(second.as_mut().poll(&mut cx).is_ready());
+        assert!(other_wait.as_mut().poll(&mut cx).is_pending());
+        other.disarm_startup_hold();
+        assert!(other_wait.as_mut().poll(&mut cx).is_ready());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_hold_expires_at_its_original_deadline() {
+        let readiness = GlobalReadiness::new();
+        let start = Instant::now();
+        readiness.arm_startup_hold(Duration::from_secs(5));
+        tokio::time::advance(Duration::from_secs(2)).await;
+        readiness.wait_until_ready_or_disarmed().await;
+        assert_eq!(Instant::now().duration_since(start), Duration::from_secs(5));
+        readiness.wait_until_ready_or_disarmed().await;
+        assert_eq!(Instant::now().duration_since(start), Duration::from_secs(5));
+        assert!(!readiness.is_ready());
     }
 }

@@ -167,7 +167,7 @@ fn is_probe_path(path: &str) -> bool {
 }
 
 fn readiness_gate_blocks_path(path: &str, readiness: &GlobalReadiness) -> bool {
-    !is_probe_path(path) && !readiness.is_ready()
+    !readiness.is_ready() && !is_probe_path(path)
 }
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -235,22 +235,16 @@ where
         let mut inner = std::mem::replace(&mut self.inner, clone);
         let readiness = self.readiness.clone();
         Box::pin(async move {
+            let path = req.uri().path();
+            debug!("ReadinessGateService: Received request for path: {}", path);
             // Control services must reach the authenticated gRPC router while
             // their storage owners are still initializing.
-            let grpc_request = crate::server::hybrid::is_grpc_request(&req);
-            let probe_path = {
-                let path = req.uri().path();
-                debug!("ReadinessGateService: Received request for path: {}", path);
-                is_probe_path(path)
-            };
-            if !grpc_request && readiness_gate_blocks_path(req.uri().path(), &readiness) {
+            if readiness_gate_blocks_path(path, &readiness) && !crate::server::hybrid::is_grpc_request(&req) {
                 readiness.wait_until_ready_or_disarmed().await;
-                if readiness_gate_blocks_path(req.uri().path(), &readiness) {
-                    return Ok(service_not_ready_response(readiness.current_stage()));
+                let stage = readiness.current_stage();
+                if !matches!(stage, rustfs_common::SystemStage::FullReady) {
+                    return Ok(service_not_ready_response(stage));
                 }
-            }
-            if !grpc_request && !probe_path && readiness.is_ready() {
-                mark_get_metadata_read_version_coalescing_service_ready();
             }
             let resp = inner.call(req).await?;
             // System is ready, forward to the actual S3/RPC handlers
@@ -320,9 +314,9 @@ where
     let cross_pool_fence_fleet_proof_warmed = warm_fleet_proof(startup_deadline).await;
 
     let dependency_readiness = local_readiness.unwrap_or_default();
-    readiness.mark_stage(rustfs_common::SystemStage::FullReady);
-    readiness.disarm_startup_hold();
+    // Publish coalescing before FullReady wakes requests that can use it.
     mark_get_metadata_read_version_coalescing_service_ready();
+    readiness.mark_stage(rustfs_common::SystemStage::FullReady);
     if let Some(state_manager) = state_manager {
         state_manager.update(ServiceState::Ready);
     }
@@ -684,17 +678,14 @@ fn pool_erasure_layout(info: &StorageInfo, pool_idx: usize, set_drive_count: usi
     Some((data_drives, parity_drives))
 }
 
-fn pool_write_quorum(info: &StorageInfo, pool_idx: usize, set_drive_count: usize) -> Option<usize> {
+fn pool_quorum_thresholds(info: &StorageInfo, pool_idx: usize, set_drive_count: usize) -> Option<(usize, usize)> {
     let (data_drives, parity_drives) = pool_erasure_layout(info, pool_idx, set_drive_count)?;
-    if data_drives == parity_drives {
-        data_drives.checked_add(1)
+    let write_quorum = if data_drives == parity_drives {
+        data_drives.checked_add(1)?
     } else {
-        Some(data_drives)
-    }
-}
-
-fn pool_read_quorum(info: &StorageInfo, pool_idx: usize, set_drive_count: usize) -> Option<usize> {
-    pool_erasure_layout(info, pool_idx, set_drive_count).map(|(data_drives, _)| data_drives)
+        data_drives
+    };
+    Some((data_drives, write_quorum))
 }
 
 /// Exclusive namespace locks use a strict majority of lock clients.
@@ -723,19 +714,17 @@ fn configured_readiness_topology(info: &StorageInfo) -> Option<(&[usize], &[usiz
     Some((&info.backend.total_sets, &info.backend.drives_per_set))
 }
 
-fn storage_ready_from_runtime_state_with_quorum<F>(info: &StorageInfo, quorum_for_set: F) -> bool
-where
-    F: Fn(&StorageInfo, usize, usize) -> Option<usize>,
-{
-    if info.disks.is_empty() {
-        return false;
-    }
+#[derive(Debug, Default, PartialEq, Eq)]
+struct StorageQuorums {
+    read_ready: bool,
+    write_ready: bool,
+}
 
+fn storage_quorums_from_runtime_state(info: &StorageInfo) -> StorageQuorums {
     let configured_topology_present = !info.backend.total_sets.is_empty() || !info.backend.drives_per_set.is_empty();
-    let mut total_online = 0usize;
     let mut set_online_counts: HashMap<(usize, usize), usize> = HashMap::new();
     let mut observed_set_drive_counts: HashMap<(usize, usize), usize> = HashMap::new();
-    let mut seen_disks: HashSet<(String, String, i32, i32, i32)> = HashSet::new();
+    let mut seen_disks = HashSet::new();
 
     for disk in &info.disks {
         if disk.pool_index < 0 || disk.set_index < 0 {
@@ -743,8 +732,8 @@ where
         }
 
         let dedup_key = (
-            disk.endpoint.clone(),
-            disk.drive_path.clone(),
+            disk.endpoint.as_str(),
+            disk.drive_path.as_str(),
             disk.pool_index,
             disk.set_index,
             disk.disk_index,
@@ -753,68 +742,51 @@ where
             continue;
         }
 
-        let pool_idx = disk.pool_index as usize;
-        let set_idx = disk.set_index as usize;
-        let key = (pool_idx, set_idx);
+        let key = (disk.pool_index as usize, disk.set_index as usize);
         if !configured_topology_present {
             *observed_set_drive_counts.entry(key).or_default() += 1;
         }
-
         if disk_is_online_for_readiness(disk) {
-            total_online += 1;
             *set_online_counts.entry(key).or_default() += 1;
         }
     }
 
-    if total_online == 0 {
-        return false;
+    if set_online_counts.is_empty() {
+        return StorageQuorums::default();
     }
 
-    if configured_topology_present {
-        let Some((total_sets, drives_per_set)) = configured_readiness_topology(info) else {
+    let mut write_ready = true;
+    let mut set_has_read_quorum = |pool_idx, set_idx, drive_count| {
+        let Some((read_quorum, write_quorum)) = pool_quorum_thresholds(info, pool_idx, drive_count) else {
             return false;
         };
-
-        return total_sets
+        let online = set_online_counts.get(&(pool_idx, set_idx)).copied().unwrap_or_default();
+        write_ready &= online >= write_quorum;
+        online >= read_quorum
+    };
+    let read_ready = if configured_topology_present {
+        let Some((total_sets, drives_per_set)) = configured_readiness_topology(info) else {
+            return StorageQuorums::default();
+        };
+        total_sets
             .iter()
             .zip(drives_per_set)
             .enumerate()
-            .all(|(pool_idx, (&set_count, &configured_drive_count))| {
-                (0..set_count).all(|set_idx| {
-                    let online = set_online_counts.get(&(pool_idx, set_idx)).copied().unwrap_or_default();
-                    quorum_for_set(info, pool_idx, configured_drive_count).is_some_and(|quorum| online >= quorum)
-                })
-            });
+            .all(|(pool_idx, (&set_count, &drive_count))| {
+                (0..set_count).all(|set_idx| set_has_read_quorum(pool_idx, set_idx, drive_count))
+            })
+    } else {
+        observed_set_drive_counts
+            .into_iter()
+            .all(|((pool_idx, set_idx), drive_count)| set_has_read_quorum(pool_idx, set_idx, drive_count))
+    };
+
+    // The write threshold is never lower than the read threshold, so a read
+    // failure can stop the traversal and rules out write readiness as well.
+    StorageQuorums {
+        read_ready,
+        write_ready: read_ready && write_ready,
     }
-
-    if observed_set_drive_counts.is_empty() {
-        return false;
-    }
-
-    observed_set_drive_counts
-        .into_iter()
-        .all(|((pool_idx, set_idx), observed_drive_count)| {
-            let online = set_online_counts.get(&(pool_idx, set_idx)).copied().unwrap_or_default();
-            let layout_drive_count = info
-                .backend
-                .drives_per_set
-                .get(pool_idx)
-                .copied()
-                .unwrap_or(observed_drive_count);
-            quorum_for_set(info, pool_idx, layout_drive_count).is_some_and(|quorum| online >= quorum)
-        })
-}
-
-fn storage_ready_from_runtime_state(info: &StorageInfo) -> bool {
-    storage_ready_from_runtime_state_with_pool_meta(info, true)
-}
-
-fn storage_ready_from_runtime_state_with_pool_meta(info: &StorageInfo, pool_meta_ready: bool) -> bool {
-    pool_meta_ready && storage_ready_from_runtime_state_with_quorum(info, pool_write_quorum)
-}
-
-fn storage_read_ready_from_runtime_state(info: &StorageInfo) -> bool {
-    storage_ready_from_runtime_state_with_quorum(info, pool_read_quorum)
 }
 
 fn peer_health_ready_check_enabled() -> bool {
@@ -984,8 +956,9 @@ pub async fn collect_node_readiness_report() -> DependencyReadinessReport {
             Ok((info, unavailable_drives, missing_drives)) => {
                 details.unavailable_drives = unavailable_drives;
                 details.missing_drives = missing_drives;
-                details.read_quorum_ready = storage_read_ready_from_runtime_state(&info);
-                details.write_quorum_ready = storage_ready_from_runtime_state(&info);
+                let quorums = storage_quorums_from_runtime_state(&info);
+                details.read_quorum_ready = quorums.read_ready;
+                details.write_quorum_ready = quorums.write_ready;
             }
             Err(StorageError::Timeout) => storage_check_timed_out = true,
             Err(_) => {}
@@ -1218,10 +1191,13 @@ async fn lock_host_is_online_for_readmission(host: &str) -> bool {
     }
     // A returning host can recover before the cached negative result expires.
     // A single host observation cannot refresh the aggregate quorum snapshot.
-    let Some(client) = runtime_sources::current_lock_clients_handle().and_then(|mut clients| clients.remove(host)) else {
+    let Some(clients) = runtime_sources::current_lock_clients_snapshot() else {
         return false;
     };
-    client.is_online().await
+    match clients.get(host) {
+        Some(client) => client.is_online().await,
+        None => false,
+    }
 }
 
 async fn collect_storage_write_readiness_uncached() -> StorageWriteReadinessStatus {
@@ -1232,7 +1208,7 @@ async fn collect_storage_write_readiness_uncached() -> StorageWriteReadinessStat
         }
         let storage_info = StorageAdminApi::storage_info(store.as_ref()).await;
         StorageWriteReadinessStatus {
-            ready: storage_ready_from_runtime_state(&storage_info),
+            ready: storage_quorums_from_runtime_state(&storage_info).write_ready,
             pool_metadata_reason: None,
         }
     } else {
@@ -1335,18 +1311,19 @@ async fn collect_lock_quorum_observation_uncached() -> LockQuorumObservation {
     let Some(pool_endpoints) = runtime_sources::current_endpoints_handle() else {
         return LockQuorumObservation::default();
     };
-    let Some(lock_clients) = runtime_sources::current_lock_clients_handle() else {
+    let Some(lock_clients) = runtime_sources::current_lock_clients_snapshot() else {
         return LockQuorumObservation::default();
     };
 
     let online_hosts = futures::future::join_all(
         lock_clients
-            .into_iter()
-            .map(|(host, client)| async move { (host, client.is_online().await) }),
+            .iter()
+            .map(|(host, client)| async move { (host.as_str(), client.is_online().await) }),
     )
     .await
     .into_iter()
-    .filter_map(|(host, online)| online.then_some(host))
+    .filter(|(_, online)| *online)
+    .map(|(host, _)| host.to_owned())
     .collect::<HashSet<_>>();
 
     LockQuorumObservation {
@@ -1456,6 +1433,14 @@ mod tests {
     use std::future;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use temp_env::{async_with_vars, with_var};
+
+    fn storage_ready_from_runtime_state(info: &StorageInfo) -> bool {
+        storage_quorums_from_runtime_state(info).write_ready
+    }
+
+    fn storage_read_ready_from_runtime_state(info: &StorageInfo) -> bool {
+        storage_quorums_from_runtime_state(info).read_ready
+    }
 
     #[derive(Debug, Default)]
     struct RuntimeInventory {
@@ -2581,16 +2566,30 @@ mod tests {
         assert!(!readiness_gate_blocks_path("/bucket/object", &readiness));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn grpc_bootstrap_follows_protocol_routing_without_opening_rest() {
         let readiness = Arc::new(GlobalReadiness::new());
+        readiness.arm_startup_hold(Duration::from_secs(5));
+        let started = tokio::time::Instant::now();
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observed = Arc::clone(&calls);
         let inner = tower::service_fn(move |_: HttpRequest<Full<Bytes>>| {
             observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             async { Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::new()))) }
         });
-        let mut service = ReadinessGateLayer::new(readiness).layer(inner);
+        let mut service = ReadinessGateLayer::new(Arc::clone(&readiness)).layer(inner);
+        for path in [crate::server::HEALTH_READY_PATH, "/minio/admin/v3/info"] {
+            let response = service
+                .call(
+                    HttpRequest::builder()
+                        .uri(path)
+                        .body(Full::new(Bytes::new()))
+                        .expect("probe request"),
+                )
+                .await
+                .expect("probe routing");
+            assert_eq!(response.status(), StatusCode::OK, "probes must bypass the armed hold");
+        }
         for path in [
             "/node_service.HealControlService/HealControl",
             "/node_service.ScannerControlService/ScannerScopedDirtyUsageAck",
@@ -2611,7 +2610,9 @@ mod tests {
                 .expect("control routing");
             assert_eq!(response.status(), StatusCode::OK, "gRPC bootstrap must reach the authenticated router");
         }
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 6);
+        assert_eq!(started.elapsed(), Duration::ZERO, "control requests must bypass the armed hold");
+        readiness.disarm_startup_hold();
         for (version, content_type, path) in [
             (
                 http::Version::HTTP_11,
@@ -2644,7 +2645,7 @@ mod tests {
         }
         assert_eq!(
             calls.load(std::sync::atomic::Ordering::SeqCst),
-            4,
+            6,
             "REST requests must remain outside their handlers"
         );
     }
@@ -2716,10 +2717,8 @@ mod tests {
 
         assert_eq!(pool_erasure_layout(&info, 0, 4), Some((2, 2)));
         assert_eq!(pool_erasure_layout(&info, 1, 2), Some((1, 1)));
-        assert_eq!(pool_write_quorum(&info, 0, 4), Some(3));
-        assert_eq!(pool_write_quorum(&info, 1, 2), Some(2));
-        assert_eq!(pool_read_quorum(&info, 0, 4), Some(2));
-        assert_eq!(pool_read_quorum(&info, 1, 2), Some(1));
+        assert_eq!(pool_quorum_thresholds(&info, 0, 4), Some((2, 3)));
+        assert_eq!(pool_quorum_thresholds(&info, 1, 2), Some((1, 2)));
     }
 
     #[test]
@@ -2735,7 +2734,7 @@ mod tests {
             ..Default::default()
         };
 
-        assert_eq!(pool_write_quorum(&info, 0, 8), Some(6));
+        assert_eq!(pool_quorum_thresholds(&info, 0, 8).map(|(_, write)| write), Some(6));
     }
 
     #[test]
@@ -2791,8 +2790,7 @@ mod tests {
         };
 
         assert_eq!(pool_erasure_layout(&info, 0, 4), Some((3, 1)));
-        assert_eq!(pool_write_quorum(&info, 0, 4), Some(3));
-        assert_eq!(pool_read_quorum(&info, 0, 4), Some(3));
+        assert_eq!(pool_quorum_thresholds(&info, 0, 4), Some((3, 3)));
     }
 
     #[test]
@@ -2956,7 +2954,6 @@ mod tests {
         };
 
         assert!(storage_ready_from_runtime_state(&info));
-        assert!(!storage_ready_from_runtime_state_with_pool_meta(&info, false));
     }
 
     #[test]
@@ -3017,8 +3014,7 @@ mod tests {
         }
         assert!(storage_read_ready_from_runtime_state(&info));
         assert!(!storage_ready_from_runtime_state(&info));
-        assert_eq!(pool_read_quorum(&info, 0, 4), Some(2));
-        assert_eq!(pool_write_quorum(&info, 0, 4), Some(3));
+        assert_eq!(pool_quorum_thresholds(&info, 0, 4), Some((2, 3)));
         assert!(info.disks.iter().all(|disk| disk.state != rustfs_madmin::ITEM_OFFLINE));
     }
 
@@ -3045,7 +3041,14 @@ mod tests {
             ..Default::default()
         };
 
-        assert!(!storage_ready_from_runtime_state(&info), "duplicate rows must not satisfy write quorum");
+        assert_eq!(
+            storage_quorums_from_runtime_state(&info),
+            StorageQuorums {
+                read_ready: true,
+                write_ready: false,
+            },
+            "the duplicate row supplies a single vote to both thresholds"
+        );
     }
 
     #[test]
@@ -3485,7 +3488,7 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn armed_startup_hold_waits_for_full_ready_and_returns_503_on_expiry() {
         let readiness = Arc::new(GlobalReadiness::new());
         readiness.arm_startup_hold(Duration::from_secs(5));
@@ -3503,15 +3506,10 @@ mod tests {
                 .body(Full::new(Bytes::new()))
                 .expect("S3 GET request"),
         );
-        let response_task = tokio::spawn(call_fut);
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        assert!(!response_task.is_finished(), "armed gate must hold non-probe S3 GET");
+        tokio::pin!(call_fut);
+        assert!(futures::poll!(call_fut.as_mut()).is_pending(), "armed gate must hold non-probe S3 GET");
         readiness.mark_stage(rustfs_common::SystemStage::FullReady);
-        readiness.disarm_startup_hold();
-        let response = response_task
-            .await
-            .expect("request task join")
-            .expect("inner service response");
+        let response = call_fut.await.expect("inner service response");
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 

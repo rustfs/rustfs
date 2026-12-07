@@ -233,6 +233,12 @@ BIN
                         self.assertEqual(zf.namelist(), ['rustfs.pdb'])
 
     def test_upload_artifacts_separates_debug_symbols_from_release_packages(self):
+        step_order = list(STEPS.keys())
+        self.assertLess(
+            step_order.index('Upload debug symbols to GitHub artifacts'),
+            step_order.index('Upload to GitHub artifacts'),
+            'debug symbols must upload before the candidate package marks the platform reusable',
+        )
         upload_pkg = '\n'.join(STEPS['Upload to GitHub artifacts'])
         self.assertIn('!rustfs-debug-symbols-*', upload_pkg)
         upload_dbg = '\n'.join(STEPS['Upload debug symbols to GitHub artifacts'])
@@ -241,6 +247,7 @@ BIN
         self.assertIn("needs.build-check.outputs.build_type == 'prerelease'", upload_dbg)
         self.assertIn('name: debug-symbols-${{ matrix.target_id }}-${{ needs.build-check.outputs.version }}', upload_dbg)
         self.assertIn('path: rustfs-debug-symbols-*', upload_dbg)
+        self.assertIn('overwrite: true', upload_dbg)
         self.assertIn('retention-days: 30', upload_dbg)
 
     def test_packaged_linux_server_and_catalog_members(self):

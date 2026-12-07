@@ -13,13 +13,18 @@
 // limitations under the License.
 
 use crate::{
-    GlobalLockManager, ObjectKey,
+    GlobalLockManager, LockManager, ObjectKey,
     error::Result,
     fast_lock::{FastLockGuard, LockMode, LockResult, ObjectLockRequest},
     types::{LockPriority, LockRequest, LockType},
 };
 use std::sync::Arc;
 use std::time::Duration;
+use tracing::warn;
+
+const EVENT_NAMESPACE_LOCK_ACQUIRE: &str = "namespace_lock_acquire";
+const LOG_COMPONENT_LOCK: &str = "lock";
+const LOG_SUBSYSTEM_NAMESPACE: &str = "namespace";
 
 /// Local lock handler using GlobalLockManager
 /// Directly uses FastObjectLockManager for high-performance local locking
@@ -89,8 +94,37 @@ impl LocalLock {
 
         match self.manager.acquire_lock_fast(object_request).await {
             Ok(guard) => Ok(Some(guard)),
-            Err(_) => Ok(None),
+            Err(err) => {
+                if !request.suppress_contention_logs {
+                    self.log_timeout_with_holder(
+                        &request.resource,
+                        request.lock_type,
+                        &request.owner,
+                        request.acquire_timeout,
+                        &err,
+                    );
+                }
+                Ok(None)
+            }
         }
+    }
+
+    fn log_timeout_with_holder(&self, resource: &ObjectKey, mode: LockType, owner: &str, timeout: Duration, err: &LockResult) {
+        let local_holder = crate::client::format_lock_holder_diagnostic(self.manager.get_lock_info(resource).as_ref());
+        warn!(
+            event = EVENT_NAMESPACE_LOCK_ACQUIRE,
+            component = LOG_COMPONENT_LOCK,
+            subsystem = LOG_SUBSYSTEM_NAMESPACE,
+            state = "timeout",
+            namespace = %self.namespace,
+            resource = %resource,
+            mode = ?mode,
+            owner = %owner,
+            timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            failure = ?err,
+            local_holder = %local_holder,
+            "Local namespace lock acquisition timed out"
+        );
     }
 
     /// Convenience: acquire exclusive lock as a guard
@@ -101,12 +135,16 @@ impl LocalLock {
         timeout: Duration,
         ttl: Duration,
     ) -> Result<Option<FastLockGuard>> {
+        let diag_resource = resource.clone();
         let object_request = ObjectLockRequest::new_write(resource, owner)
             .with_acquire_timeout(timeout)
             .with_lock_timeout(ttl);
         match self.manager.acquire_lock_fast(object_request).await {
             Ok(guard) => Ok(Some(guard)),
-            Err(_) => Ok(None),
+            Err(err) => {
+                self.log_timeout_with_holder(&diag_resource, LockType::Exclusive, owner, timeout, &err);
+                Ok(None)
+            }
         }
     }
 
@@ -118,12 +156,16 @@ impl LocalLock {
         timeout: Duration,
         ttl: Duration,
     ) -> Result<Option<FastLockGuard>> {
+        let diag_resource = resource.clone();
         let object_request = ObjectLockRequest::new_read(resource, owner)
             .with_acquire_timeout(timeout)
             .with_lock_timeout(ttl);
         match self.manager.acquire_lock_fast(object_request).await {
             Ok(guard) => Ok(Some(guard)),
-            Err(_) => Ok(None),
+            Err(err) => {
+                self.log_timeout_with_holder(&diag_resource, LockType::Shared, owner, timeout, &err);
+                Ok(None)
+            }
         }
     }
 

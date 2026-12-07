@@ -41,6 +41,7 @@ pub use io_admission::{
     RemoteBackgroundIo, spawn_blocking_with_resource_ownership, with_background_disk_io, with_background_resource_set,
     with_background_resource_unit, with_remote_background_io,
 };
+pub(crate) use local::delete_recovery::{LocalPublishedDeleteState, PreparedDeleteBatchFinalizeOutcome};
 pub use local::pool_meta_native::{PoolMetaNativeCasCondition, PoolMetaNativeFileIdentity};
 
 #[cfg(test)]
@@ -513,6 +514,14 @@ impl Disk {
         }
     }
 
+    pub(crate) fn supports_prepared_delete_fast_path(&self) -> bool {
+        match self {
+            Self::Local(_) | Self::Remote(_) => true,
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => false,
+        }
+    }
+
     pub(crate) async fn try_publish_prepared_delete_local(
         &self,
         volume: &str,
@@ -533,10 +542,22 @@ impl Disk {
                 disk.try_publish_prepared_delete_local(volume, object, transaction, namespace_owner, work_budget)
                     .await
             }
-            Self::Remote(disk) => disk
-                .try_publish_prepared_delete(volume, object, transaction)
-                .await
-                .map(|opt| opt.map(|(journal, sole, satisfied)| (journal, sole, satisfied, None))),
+            Self::Remote(disk) => {
+                let item = PreparedDeleteBatchItem {
+                    object: object.to_owned(),
+                    transaction,
+                };
+                let (mut results, work_limit_exceeded) = disk
+                    .try_publish_prepared_delete_batch(volume, &[item], work_budget.as_deref())
+                    .await?;
+                if work_limit_exceeded && results.first().is_none_or(Option::is_none) {
+                    return Err(DiskError::DeleteRecoveryWorkLimit);
+                }
+                Ok(results
+                    .pop()
+                    .flatten()
+                    .map(|entry| (entry.journal, entry.sole, entry.satisfied, None)))
+            }
             #[cfg(feature = "dst")]
             Self::Sim(_) => Ok(None),
         }
@@ -567,11 +588,91 @@ impl Disk {
                 .await
             }
             Self::Remote(disk) => {
-                disk.try_finish_and_finalize_prepared_delete(volume, object, transaction, journal)
-                    .await
+                drop(published_state);
+                let item = FinishPreparedDeleteBatchItem {
+                    object: object.to_owned(),
+                    transaction,
+                    journal: journal.clone(),
+                };
+                let (mut results, work_limit_exceeded) = disk
+                    .try_finish_and_finalize_prepared_delete_batch(volume, &[item], work_budget.as_deref())
+                    .await?;
+                if work_limit_exceeded && !results.first().copied().unwrap_or(false) {
+                    return Err(DiskError::DeleteRecoveryWorkLimit);
+                }
+                Ok(results.pop().unwrap_or(false))
             }
             #[cfg(feature = "dst")]
-            Self::Sim(_) => Ok(false),
+            Self::Sim(_) => {
+                drop(published_state);
+                Ok(false)
+            }
+        }
+    }
+
+    pub(crate) async fn try_publish_prepared_delete_batch(
+        &self,
+        volume: &str,
+        items: &[PreparedDeleteBatchItem],
+        namespace_owner: Option<Arc<dyn Send + Sync>>,
+        work_budget: Option<Arc<crate::object_api::DeleteRecoveryWorkBudget>>,
+    ) -> Result<local::delete_recovery::PreparedDeleteBatchPublishOutcome> {
+        match self {
+            Self::Local(disk) => {
+                disk.try_publish_prepared_delete_batch(volume, items, namespace_owner, work_budget)
+                    .await
+            }
+            Self::Remote(disk) => {
+                let (results, work_limit_exceeded) = disk
+                    .try_publish_prepared_delete_batch(volume, items, work_budget.as_deref())
+                    .await?;
+                Ok(local::delete_recovery::PreparedDeleteBatchPublishOutcome {
+                    results: results
+                        .into_iter()
+                        .map(|opt| opt.map(|entry| (entry.journal, entry.sole, entry.satisfied, None)))
+                        .collect(),
+                    work_limit_exceeded,
+                })
+            }
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => Ok(local::delete_recovery::PreparedDeleteBatchPublishOutcome {
+                results: (0..items.len()).map(|_| None).collect(),
+                work_limit_exceeded: false,
+            }),
+        }
+    }
+
+    pub(crate) async fn try_finish_and_finalize_prepared_delete_batch(
+        &self,
+        volume: &str,
+        items: &[FinishPreparedDeleteBatchItem],
+        namespace_owner: Option<Arc<dyn Send + Sync>>,
+        work_budget: Option<Arc<crate::object_api::DeleteRecoveryWorkBudget>>,
+        published_states: Vec<Option<local::delete_recovery::LocalPublishedDeleteState>>,
+    ) -> Result<local::delete_recovery::PreparedDeleteBatchFinalizeOutcome> {
+        match self {
+            Self::Local(disk) => {
+                disk.try_finish_and_finalize_prepared_delete_batch(volume, items, namespace_owner, work_budget, published_states)
+                    .await
+            }
+            Self::Remote(disk) => {
+                drop(published_states);
+                let (results, work_limit_exceeded) = disk
+                    .try_finish_and_finalize_prepared_delete_batch(volume, items, work_budget.as_deref())
+                    .await?;
+                Ok(local::delete_recovery::PreparedDeleteBatchFinalizeOutcome {
+                    results,
+                    work_limit_exceeded,
+                })
+            }
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => {
+                drop(published_states);
+                Ok(local::delete_recovery::PreparedDeleteBatchFinalizeOutcome {
+                    results: vec![false; items.len()],
+                    work_limit_exceeded: false,
+                })
+            }
         }
     }
 
@@ -600,6 +701,75 @@ impl Disk {
     ) -> Result<bool> {
         self.try_finish_and_finalize_prepared_delete_local(volume, object, transaction, journal, None, None, None)
             .await
+    }
+
+    pub async fn try_publish_prepared_delete_batch_for_rpc(
+        &self,
+        volume: &str,
+        items: Vec<PreparedDeleteBatchItem>,
+        max_entries: Option<u32>,
+    ) -> Result<DeleteRecoveryRpcReply> {
+        if let Some(limit) = max_entries
+            && limit > DELETE_RECOVERY_MAX_INSPECTION_ENTRIES
+        {
+            return Err(DiskError::InvalidPath);
+        }
+        let local_budget = max_entries.map(|limit| Arc::new(crate::object_api::DeleteRecoveryWorkBudget::new(limit)));
+        let outcome = self
+            .try_publish_prepared_delete_batch(volume, &items, None, local_budget.clone())
+            .await?;
+        let visited = match (max_entries, local_budget) {
+            (Some(limit), Some(budget)) => limit.saturating_sub(budget.remaining()),
+            _ => 0,
+        };
+        let results = outcome
+            .results
+            .into_iter()
+            .map(|entry| {
+                entry.map(|(journal, sole, satisfied, state)| {
+                    // Dropping `state` flushes the Stage 2 published receipt into the node's
+                    // in-memory `PUBLISHED_DELETE_RECEIPTS` cache for the follow-up Stage 3 RPC.
+                    drop(state);
+                    TryPublishedPreparedBatchEntry {
+                        journal,
+                        sole,
+                        satisfied,
+                    }
+                })
+            })
+            .collect();
+        Ok(DeleteRecoveryRpcReply::TryPublishedPreparedBatch {
+            results,
+            visited,
+            work_limit_exceeded: outcome.work_limit_exceeded,
+        })
+    }
+
+    pub async fn try_finish_and_finalize_prepared_delete_batch_for_rpc(
+        &self,
+        volume: &str,
+        items: Vec<FinishPreparedDeleteBatchItem>,
+        max_entries: Option<u32>,
+    ) -> Result<DeleteRecoveryRpcReply> {
+        if let Some(limit) = max_entries
+            && limit > DELETE_RECOVERY_MAX_INSPECTION_ENTRIES
+        {
+            return Err(DiskError::InvalidPath);
+        }
+        let local_budget = max_entries.map(|limit| Arc::new(crate::object_api::DeleteRecoveryWorkBudget::new(limit)));
+        let states = (0..items.len()).map(|_| None).collect();
+        let outcome = self
+            .try_finish_and_finalize_prepared_delete_batch(volume, &items, None, local_budget.clone(), states)
+            .await?;
+        let visited = match (max_entries, local_budget) {
+            (Some(limit), Some(budget)) => limit.saturating_sub(budget.remaining()),
+            _ => 0,
+        };
+        Ok(DeleteRecoveryRpcReply::TryFinishedAndFinalizedPreparedBatch {
+            results: outcome.results,
+            visited,
+            work_limit_exceeded: outcome.work_limit_exceeded,
+        })
     }
 
     pub(crate) async fn delete_version_recoverable_with_namespace_owner(
@@ -1641,6 +1811,10 @@ impl Disk {
             #[cfg(feature = "dst")]
             Self::Sim(disk) => {
                 let _owner = namespace_owner;
+                if opts.original_overwrite.is_some() || opts.expected_overwrite.is_some() {
+                    // The simulation adapter exposes only unconditional DeleteVersion.
+                    return Err(error::DiskError::UnsupportedDisk);
+                }
                 disk.delete_version(volume, path, fi, false, opts).await
             }
         }
@@ -2868,6 +3042,44 @@ pub struct RenameDataResp {
     pub old_current_source: Option<FileInfo>,
 }
 
+/// Produced only by a coordinator whose successful and indeterminate rename slots
+/// together fell short of write quorum. The raw digests also fence changes to other
+/// versions and to the inline data carried inside xl.meta.
+pub const OVERWRITE_ABORT_RECEIPT: &str = "xl.meta.overwrite-aborted";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverwriteRollbackProof {
+    live: [u8; 32],
+    backup: [u8; 32],
+}
+
+impl OverwriteRollbackProof {
+    pub fn from_metadata(live: &[u8], backup: &[u8]) -> Self {
+        use sha2::{Digest, Sha256};
+        Self {
+            live: Sha256::digest(live).into(),
+            backup: Sha256::digest(backup).into(),
+        }
+    }
+
+    pub fn receipt(&self) -> [u8; 64] {
+        let mut bytes = [0; 64];
+        bytes[..32].copy_from_slice(&self.live);
+        bytes[32..].copy_from_slice(&self.backup);
+        bytes
+    }
+}
+
+/// An acknowledged rename slot always checks its generation before Undo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OriginalOverwriteUndo {
+    /// Indeterminate peers may have reached write quorum. Issue no retry evidence.
+    CheckGeneration,
+    /// Every possible publication together was below write quorum.
+    RecordAbort,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DeleteOptions {
     pub recursive: bool,
@@ -2891,6 +3103,11 @@ pub struct DeleteOptions {
     /// Keep `recursive` false so an older peer cannot widen this operation.
     #[serde(default)]
     pub orphan_data_dir: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_overwrite: Option<OriginalOverwriteUndo>,
+    /// Deferred repair must compare both full metadata files under the publication lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_overwrite: Option<OverwriteRollbackProof>,
 }
 
 pub const DELETE_RECOVERY_PROTOCOL_VERSION: u32 = 1;
@@ -2925,6 +3142,8 @@ pub(crate) fn validate_delete_recovery_options(opts: &DeleteOptions) -> Result<(
         || opts.immediate
         || opts.orphan_data_dir
         || opts.expected_delete_marker.is_some()
+        || opts.original_overwrite.is_some()
+        || opts.expected_overwrite.is_some()
         || opts.delete_recovery_bucket_incarnation.is_some_and(|id| id.is_nil())
     {
         return Err(DiskError::FileCorrupt);
@@ -3221,6 +3440,29 @@ pub struct BoundedDeleteRecoveryInspection {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct PreparedDeleteBatchItem {
+    pub object: String,
+    pub transaction: Uuid,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FinishPreparedDeleteBatchItem {
+    pub object: String,
+    pub transaction: Uuid,
+    pub journal: DeleteRecoveryJournal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TryPublishedPreparedBatchEntry {
+    pub journal: DeleteRecoveryJournal,
+    pub sole: bool,
+    pub satisfied: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum DeleteRecoveryRpcOperation {
     SettleBounded(BoundedDeleteRecoverySettlement),
     InspectBounded {
@@ -3272,9 +3514,44 @@ pub enum DeleteRecoveryRpcOperation {
         transaction: Uuid,
         journal: Box<DeleteRecoveryJournal>,
     },
+    TryPublishPreparedBatch {
+        items: Vec<PreparedDeleteBatchItem>,
+        max_entries: Option<u32>,
+    },
+    TryFinishAndFinalizePreparedBatch {
+        items: Vec<FinishPreparedDeleteBatchItem>,
+        max_entries: Option<u32>,
+    },
 }
 
 impl DeleteRecoveryRpcOperation {
+    pub fn try_publish_prepared_batch(items: Vec<(String, Uuid)>, max_entries: Option<u32>) -> Self {
+        Self::TryPublishPreparedBatch {
+            items: items
+                .into_iter()
+                .map(|(object, transaction)| PreparedDeleteBatchItem { object, transaction })
+                .collect(),
+            max_entries,
+        }
+    }
+
+    pub fn try_finish_and_finalize_prepared_batch(
+        items: Vec<(String, Uuid, DeleteRecoveryJournal)>,
+        max_entries: Option<u32>,
+    ) -> Self {
+        Self::TryFinishAndFinalizePreparedBatch {
+            items: items
+                .into_iter()
+                .map(|(object, transaction, journal)| FinishPreparedDeleteBatchItem {
+                    object,
+                    transaction,
+                    journal,
+                })
+                .collect(),
+            max_entries,
+        }
+    }
+
     /// Full metadata application and adoption share the existing mutation envelope.
     pub fn max_wire_payload_bytes(&self) -> usize {
         match self {
@@ -3285,6 +3562,8 @@ impl DeleteRecoveryRpcOperation {
             | Self::ApplyVersion { .. }
             | Self::ApplyVersions { .. }
             | Self::TryFinishAndFinalizePrepared { .. }
+            | Self::TryPublishPreparedBatch { .. }
+            | Self::TryFinishAndFinalizePreparedBatch { .. }
             | Self::Settle {
                 action: DeleteRecoveryAction::AdoptCommit { .. },
                 ..
@@ -3297,7 +3576,9 @@ impl DeleteRecoveryRpcOperation {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum DeleteRecoveryRpcReply {
-    OrphanDataDir { plain: bool },
+    OrphanDataDir {
+        plain: bool,
+    },
     Discovered(DeleteRecoveryPage),
     DiscoveredBounded(BoundedDeleteRecoveryDiscovery),
     Inspected(DeleteRecoveryInspection),
@@ -3306,9 +3587,21 @@ pub enum DeleteRecoveryRpcReply {
     SettledBounded(BoundedDeleteRecoverySettlementReply),
     AppliedVersion,
     AppliedVersions(Vec<Option<u32>>),
-    Evidence { present: bool },
+    Evidence {
+        present: bool,
+    },
     TryPublishedPrepared(Option<(Box<DeleteRecoveryJournal>, bool, bool)>),
     TryFinishedAndFinalizedPrepared(bool),
+    TryPublishedPreparedBatch {
+        results: Vec<Option<TryPublishedPreparedBatchEntry>>,
+        visited: u32,
+        work_limit_exceeded: bool,
+    },
+    TryFinishedAndFinalizedPreparedBatch {
+        results: Vec<bool>,
+        visited: u32,
+        work_limit_exceeded: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4010,6 +4303,28 @@ mod tests {
         assert_eq!(from_messagepack.base_dir, options.base_dir);
     }
 
+    #[test]
+    fn overwrite_rollback_proof_binds_both_metadata_files_on_json_and_msgpack() {
+        let proof = OverwriteRollbackProof::from_metadata(b"current", b"predecessor");
+        let opts = DeleteOptions {
+            undo_write: true,
+            old_data_dir: Some(Uuid::new_v4()),
+            expected_overwrite: Some(proof.clone()),
+            ..Default::default()
+        };
+        let json: DeleteOptions = serde_json::from_slice(&serde_json::to_vec(&opts).expect("write JSON")).expect("read JSON");
+        let packed: DeleteOptions =
+            rmp_serde::from_slice(&rmp_serde::to_vec_named(&opts).expect("write msgpack")).expect("read msgpack");
+        assert_eq!(json.expected_overwrite.as_ref(), Some(&proof));
+        assert_eq!(packed.expected_overwrite.as_ref(), Some(&proof));
+        assert_ne!(proof, OverwriteRollbackProof::from_metadata(b"concurrent PUT", b"predecessor"));
+        assert_ne!(proof, OverwriteRollbackProof::from_metadata(b"current", b"other backup"));
+        let old = serde_json::to_value(DeleteOptions::default()).expect("legacy fields");
+        assert!(old.get("original_overwrite").is_none() && old.get("expected_overwrite").is_none());
+        let legacy: DeleteOptions = serde_json::from_value(old).expect("read legacy opts");
+        assert!(legacy.original_overwrite.is_none() && legacy.expected_overwrite.is_none());
+    }
+
     /// Test DeleteOptions structure
     #[test]
     fn test_delete_options() {
@@ -4024,6 +4339,7 @@ mod tests {
             recoverable_delete: false,
             requires_bounded_delete_recovery: true,
             orphan_data_dir: false,
+            ..Default::default()
         };
 
         let wire = serde_json::to_value(&opts).expect("encode legacy wire options");
@@ -5000,6 +5316,98 @@ mod pool_meta_native_inventory_tests {
                 decoded.is_err(),
                 "invalid native recovery payload was accepted: {value}; decoded={decoded:?}"
             );
+        }
+    }
+
+    #[test]
+    fn batched_prepared_delete_rpc_envelopes_and_roundtrip() {
+        let tx = Uuid::new_v4();
+        let journal = DeleteRecoveryJournal {
+            protocol_version: DELETE_RECOVERY_PROTOCOL_VERSION,
+            volume: "bucket".into(),
+            object: "key-1".into(),
+            transaction: tx,
+            bucket_incarnation: None,
+            original_digest: None,
+            target_digest: None,
+            data_dirs: Vec::new(),
+            deleted_versions: Vec::new(),
+            requests: Vec::new(),
+            original_versions: Vec::new(),
+            predecessors: Vec::new(),
+        };
+        let publish_op = DeleteRecoveryRpcOperation::TryPublishPreparedBatch {
+            items: vec![PreparedDeleteBatchItem {
+                object: "key-1".into(),
+                transaction: tx,
+            }],
+            max_entries: Some(1024),
+        };
+        assert_eq!(publish_op.max_wire_payload_bytes(), rustfs_protos::DELETE_RECOVERY_MAX_PAYLOAD_BYTES);
+        let encoded_pub = rmp_serde::to_vec_named(&publish_op).expect("encode publish batch");
+        let decoded_pub: DeleteRecoveryRpcOperation =
+            rustfs_protos::decode_delete_recovery_payload(&encoded_pub).expect("decode publish batch");
+        assert_eq!(decoded_pub.max_wire_payload_bytes(), rustfs_protos::DELETE_RECOVERY_MAX_PAYLOAD_BYTES);
+
+        let finalize_op = DeleteRecoveryRpcOperation::TryFinishAndFinalizePreparedBatch {
+            items: vec![FinishPreparedDeleteBatchItem {
+                object: "key-1".into(),
+                transaction: tx,
+                journal: journal.clone(),
+            }],
+            max_entries: Some(512),
+        };
+        assert_eq!(finalize_op.max_wire_payload_bytes(), rustfs_protos::DELETE_RECOVERY_MAX_PAYLOAD_BYTES);
+        let encoded_fin = rmp_serde::to_vec_named(&finalize_op).expect("encode finalize batch");
+        let decoded_fin: DeleteRecoveryRpcOperation =
+            rustfs_protos::decode_delete_recovery_payload(&encoded_fin).expect("decode finalize batch");
+        assert_eq!(decoded_fin.max_wire_payload_bytes(), rustfs_protos::DELETE_RECOVERY_MAX_PAYLOAD_BYTES);
+
+        let pub_reply = DeleteRecoveryRpcReply::TryPublishedPreparedBatch {
+            results: vec![Some(TryPublishedPreparedBatchEntry {
+                journal,
+                sole: true,
+                satisfied: true,
+            })],
+            visited: 7,
+            work_limit_exceeded: false,
+        };
+        let encoded_pub_reply = rmp_serde::to_vec_named(&pub_reply).expect("encode publish batch reply");
+        let decoded_pub_reply: DeleteRecoveryRpcReply =
+            rustfs_protos::decode_delete_recovery_payload(&encoded_pub_reply).expect("decode publish batch reply");
+        match decoded_pub_reply {
+            DeleteRecoveryRpcReply::TryPublishedPreparedBatch {
+                results,
+                visited,
+                work_limit_exceeded,
+            } => {
+                assert_eq!(results.len(), 1);
+                assert!(results[0].as_ref().is_some_and(|entry| entry.sole && entry.satisfied));
+                assert_eq!(visited, 7);
+                assert!(!work_limit_exceeded);
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        }
+
+        let fin_reply = DeleteRecoveryRpcReply::TryFinishedAndFinalizedPreparedBatch {
+            results: vec![true, false],
+            visited: 12,
+            work_limit_exceeded: true,
+        };
+        let encoded_fin_reply = rmp_serde::to_vec_named(&fin_reply).expect("encode finalize batch reply");
+        let decoded_fin_reply: DeleteRecoveryRpcReply =
+            rustfs_protos::decode_delete_recovery_payload(&encoded_fin_reply).expect("decode finalize batch reply");
+        match decoded_fin_reply {
+            DeleteRecoveryRpcReply::TryFinishedAndFinalizedPreparedBatch {
+                results,
+                visited,
+                work_limit_exceeded,
+            } => {
+                assert_eq!(results, vec![true, false]);
+                assert_eq!(visited, 12);
+                assert!(work_limit_exceeded);
+            }
+            other => panic!("unexpected reply: {other:?}"),
         }
     }
 }

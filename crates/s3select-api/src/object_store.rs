@@ -28,7 +28,9 @@ use crate::{
     },
     query::{
         ast::{JsonPathSegment, JsonSource},
-        parser::{BoundedRustFsDialect, validate_compound_identifier_depth, validate_set_operator_budget},
+        parser::{
+            BoundedRustFsDialect, SELECT_SQL_RECURSION_LIMIT, validate_compound_identifier_depth, validate_set_operator_budget,
+        },
         session::QueryExecutionTracker,
     },
     resolve_select_object_store_handle, select_is_err_bucket_not_found, select_is_err_object_not_found,
@@ -566,7 +568,11 @@ pub(crate) fn legacy_json_source_from_input(input: &SelectObjectContentInput) ->
     if validate_set_operator_budget(&tokens).is_err() {
         return JsonSource::default();
     }
-    let Ok(statements) = SqlParser::new(&dialect).with_tokens(tokens).parse_statements() else {
+    let Ok(statements) = SqlParser::new(&dialect)
+        .with_tokens(tokens)
+        .with_recursion_limit(SELECT_SQL_RECURSION_LIMIT)
+        .parse_statements()
+    else {
         return JsonSource::default();
     };
     let [statement] = statements.as_slice() else {
@@ -1689,6 +1695,19 @@ mod test {
     }
 
     #[test]
+    fn legacy_source_adapter_retains_source_with_maximum_dotted_projection() {
+        use crate::query::parser::MAX_SELECT_FIELD_ACCESS_DEPTH;
+
+        let projection = vec!["a"; MAX_SELECT_FIELD_ACCESS_DEPTH].join(".");
+        let expression = format!("SELECT {projection} FROM S3Object.employees");
+        let input = json_document_input("bucket", "input.json", &expression);
+        assert_eq!(
+            legacy_json_source_from_input(&input),
+            JsonSource::new(vec![source_key("employees")], Some("employees".to_owned()))
+        );
+    }
+
+    #[test]
     fn legacy_source_adapter_bounds_sql_chains_on_small_stack() {
         use crate::query::parser::MAX_SELECT_FIELD_ACCESS_DEPTH;
 
@@ -1699,7 +1718,8 @@ mod test {
             "SELECT {} FROM S3Object.employees",
             vec!["a"; MAX_SELECT_FIELD_ACCESS_DEPTH + 1].join(".")
         );
-        for expression in [plus_chain, trailing_err, union_chain, dotted_chain] {
+        let nested = format!("SELECT {}1{} FROM S3Object.employees", "(".repeat(96), ")".repeat(96));
+        for expression in [plus_chain, trailing_err, union_chain, dotted_chain, nested] {
             let input = json_document_input("bucket", "input.json", &expression);
             let source = std::thread::Builder::new()
                 .stack_size(1024 * 1024)
@@ -2578,18 +2598,11 @@ mod test {
 
             fn get_metadata<'a>(
                 &'a mut self,
-                options: Option<&'a ArrowReaderOptions>,
+                _options: Option<&'a ArrowReaderOptions>,
             ) -> BoxFuture<'a, ParquetResult<Arc<ParquetMetaData>>> {
                 Box::pin(async move {
                     let file_size = self.file_size;
-                    let metadata_options = options.map(|options| options.metadata_options().clone());
-                    let mut metadata_reader = ParquetMetaDataReader::new().with_metadata_options(metadata_options);
-                    if let Some(options) = options {
-                        metadata_reader = metadata_reader
-                            .with_column_index_policy(options.column_index_policy())
-                            .with_offset_index_policy(options.offset_index_policy());
-                    }
-                    let metadata = metadata_reader.load_and_finish(self, file_size).await?;
+                    let metadata = ParquetMetaDataReader::new().load_and_finish(self, file_size).await?;
                     Ok(Arc::new(metadata))
                 })
             }

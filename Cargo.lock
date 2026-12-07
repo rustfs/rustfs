@@ -392,17 +392,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce9b5f662ac9c10caf883ee54663d0f8352e629f8838c87c014f00b9411e18aa"
 dependencies = [
  "arrow-arith",
- "arrow-array 58.4.2",
- "arrow-buffer 58.4.2",
+ "arrow-array",
+ "arrow-buffer",
  "arrow-cast",
  "arrow-csv",
- "arrow-data 58.4.2",
- "arrow-ipc 58.4.2",
+ "arrow-data",
+ "arrow-ipc",
  "arrow-json",
  "arrow-ord",
  "arrow-row",
- "arrow-schema 58.4.2",
- "arrow-select 58.4.2",
+ "arrow-schema",
+ "arrow-select",
  "arrow-string",
 ]
 
@@ -412,10 +412,10 @@ version = "58.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2c805022d08328df96cc40415710a48e92cf5c078c1cf80ede41e3ca935b6a6"
 dependencies = [
- "arrow-array 58.4.2",
- "arrow-buffer 58.4.2",
- "arrow-data 58.4.2",
- "arrow-schema 58.4.2",
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-data",
+ "arrow-schema",
  "chrono",
  "num-traits",
 ]
@@ -427,29 +427,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "74304824ded12782d8977cf2bd6069644657e4af32ce27b91137cc3ec32be7e4"
 dependencies = [
  "ahash",
- "arrow-buffer 58.4.2",
- "arrow-data 58.4.2",
- "arrow-schema 58.4.2",
+ "arrow-buffer",
+ "arrow-data",
+ "arrow-schema",
  "chrono",
  "chrono-tz",
- "half",
- "hashbrown 0.17.2",
- "num-complex",
- "num-integer",
- "num-traits",
-]
-
-[[package]]
-name = "arrow-array"
-version = "60.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7a75080e8066219ed2d1e3b8fd2eb0b1a4b35d03b6fa87fb1035e93bd8dac95"
-dependencies = [
- "ahash",
- "arrow-buffer 60.2.0",
- "arrow-data 60.2.0",
- "arrow-schema 60.2.0",
- "chrono",
  "half",
  "hashbrown 0.17.2",
  "num-complex",
@@ -470,29 +452,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "arrow-buffer"
-version = "60.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c6bf2edf52662586214410c6030204215453eb86b8715037e8951326e173b19"
-dependencies = [
- "bytes",
- "half",
- "num-bigint 0.5.1",
- "num-traits",
-]
-
-[[package]]
 name = "arrow-cast"
 version = "58.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "18586c2c7c16b3509f567bd9af260bc34db24a304829e14bcdaf5e96785e40f2"
 dependencies = [
- "arrow-array 58.4.2",
- "arrow-buffer 58.4.2",
- "arrow-data 58.4.2",
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-data",
  "arrow-ord",
- "arrow-schema 58.4.2",
- "arrow-select 58.4.2",
+ "arrow-schema",
+ "arrow-select",
  "atoi 2.0.0",
  "base64 0.22.1",
  "chrono",
@@ -504,25 +474,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "arrow-cmp"
-version = "60.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7e23e1092a61d7addfe57a69bf5cde7628b7b6685adea11731c19acdfd86695"
-dependencies = [
- "arrow-array 60.2.0",
- "arrow-buffer 60.2.0",
- "arrow-schema 60.2.0",
-]
-
-[[package]]
 name = "arrow-csv"
 version = "58.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "98988aaea75f2c3903dc385318477a71a01e9f91aaa7d8b64e9bbe6897427f3c"
 dependencies = [
- "arrow-array 58.4.2",
+ "arrow-array",
  "arrow-cast",
- "arrow-schema 58.4.2",
+ "arrow-schema",
  "chrono",
  "csv",
  "csv-core",
@@ -535,21 +494,8 @@ version = "58.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "46e5e6926e8f3926795e49792034909be9e38cf16daf06e0754a598ddb65edf9"
 dependencies = [
- "arrow-buffer 58.4.2",
- "arrow-schema 58.4.2",
- "half",
- "num-integer",
- "num-traits",
-]
-
-[[package]]
-name = "arrow-data"
-version = "60.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d0a7becabdb9bf3fa058b55845c52e0f792bedc88fd0e28d6580c9730a902b60"
-dependencies = [
- "arrow-buffer 60.2.0",
- "arrow-schema 60.2.0",
+ "arrow-buffer",
+ "arrow-schema",
  "half",
  "num-integer",
  "num-traits",
@@ -561,29 +507,14 @@ version = "58.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5f92a5b194d0d0d263e4f72f7ce3aed3749578a943efd954d7a1e2400987347b"
 dependencies = [
- "arrow-array 58.4.2",
- "arrow-buffer 58.4.2",
- "arrow-data 58.4.2",
- "arrow-schema 58.4.2",
- "arrow-select 58.4.2",
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-data",
+ "arrow-schema",
+ "arrow-select",
  "flatbuffers",
  "lz4_flex 0.13.2",
  "zstd 0.13.4",
-]
-
-[[package]]
-name = "arrow-ipc"
-version = "60.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d6fe9198046b67abf4e3e3ef70de2d705099975bdc2a7d9f0661675a978a083"
-dependencies = [
- "arrow-array 60.2.0",
- "arrow-buffer 60.2.0",
- "arrow-data 60.2.0",
- "arrow-schema 60.2.0",
- "arrow-select 60.2.0",
- "flatbuffers",
- "zstd 0.14.5",
 ]
 
 [[package]]
@@ -592,12 +523,12 @@ version = "58.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "540c63c5ae9fbad75f90077b5f6bb8581713b9bfc1e19b906658b263ca742c96"
 dependencies = [
- "arrow-array 58.4.2",
- "arrow-buffer 58.4.2",
+ "arrow-array",
+ "arrow-buffer",
  "arrow-cast",
  "arrow-ord",
- "arrow-schema 58.4.2",
- "arrow-select 58.4.2",
+ "arrow-schema",
+ "arrow-select",
  "chrono",
  "half",
  "indexmap 2.14.2",
@@ -617,11 +548,11 @@ version = "58.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "37e905754972947fe8579e6e8fe50f49d55e0782b7934a585dad5f4f4266ec3b"
 dependencies = [
- "arrow-array 58.4.2",
- "arrow-buffer 58.4.2",
- "arrow-data 58.4.2",
- "arrow-schema 58.4.2",
- "arrow-select 58.4.2",
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-data",
+ "arrow-schema",
+ "arrow-select",
 ]
 
 [[package]]
@@ -630,10 +561,10 @@ version = "58.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5a3157fe4d0ed4395099d46b117186e07eaea8919c1bf81ba0d3ede38c03e0cc"
 dependencies = [
- "arrow-array 58.4.2",
- "arrow-buffer 58.4.2",
- "arrow-data 58.4.2",
- "arrow-schema 58.4.2",
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-data",
+ "arrow-schema",
  "half",
 ]
 
@@ -649,37 +580,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "arrow-schema"
-version = "60.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e7574c4175cc731e0d26a8384bc25d455c5e220250988a772c1af843592444b"
-
-[[package]]
 name = "arrow-select"
 version = "58.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7b8ec5029d5172a40e5a165f0d1bae144dcd68ce40807b29c80cc5216890049b"
 dependencies = [
  "ahash",
- "arrow-array 58.4.2",
- "arrow-buffer 58.4.2",
- "arrow-data 58.4.2",
- "arrow-schema 58.4.2",
- "num-traits",
-]
-
-[[package]]
-name = "arrow-select"
-version = "60.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8d6a571e56e54b485b9f2d1dac4c3c34edcaffaa2668a23a7204108b66ef163d"
-dependencies = [
- "ahash",
- "arrow-array 60.2.0",
- "arrow-buffer 60.2.0",
- "arrow-cmp",
- "arrow-data 60.2.0",
- "arrow-schema 60.2.0",
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-data",
+ "arrow-schema",
  "num-traits",
 ]
 
@@ -689,11 +599,11 @@ version = "58.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "75e17965a914268a0466f92fd2dd313684b3ab30e1bdd0b2d8292f8aeb112456"
 dependencies = [
- "arrow-array 58.4.2",
- "arrow-buffer 58.4.2",
- "arrow-data 58.4.2",
- "arrow-schema 58.4.2",
- "arrow-select 58.4.2",
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-data",
+ "arrow-schema",
+ "arrow-select",
  "memchr",
  "num-traits",
  "regex",
@@ -1715,7 +1625,7 @@ dependencies = [
  "cexpr",
  "clang-sys",
  "log",
- "prettyplease 0.2.37",
+ "prettyplease 0.3.0",
  "proc-macro2",
  "quote",
  "regex",
@@ -3156,7 +3066,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0371fbfe3821e36f8fc43d745f130e665631f76c67a28a692cce1f7892ad68a4"
 dependencies = [
  "arrow",
- "arrow-schema 58.4.2",
+ "arrow-schema",
  "async-trait",
  "chrono",
  "datafusion-catalog",
@@ -3190,7 +3100,7 @@ dependencies = [
  "log",
  "object_store 0.13.2",
  "parking_lot 0.12.5",
- "parquet 58.4.2",
+ "parquet",
  "sqlparser",
  "tempfile",
  "tokio",
@@ -3253,8 +3163,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "53ce69f1b03117611364ba9d0ef200aa15f1f911cde7ea0bd7443c20f8b9f0c0"
 dependencies = [
  "arrow",
- "arrow-ipc 58.4.2",
- "arrow-schema 58.4.2",
+ "arrow-ipc",
+ "arrow-schema",
  "chrono",
  "foldhash 0.2.0",
  "half",
@@ -3264,7 +3174,7 @@ dependencies = [
  "libc",
  "log",
  "object_store 0.13.2",
- "parquet 58.4.2",
+ "parquet",
  "recursive",
  "sqlparser",
  "tokio",
@@ -3320,7 +3230,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ad0fa71d9f56a73ccb13f57b51c2375afe8bed2778330844e88dd311f9b21fb5"
 dependencies = [
  "arrow",
- "arrow-ipc 58.4.2",
+ "arrow-ipc",
  "async-trait",
  "bytes",
  "datafusion-common",
@@ -3410,7 +3320,7 @@ dependencies = [
  "log",
  "object_store 0.13.2",
  "parking_lot 0.12.5",
- "parquet 58.4.2",
+ "parquet",
  "tokio",
 ]
 
@@ -3427,7 +3337,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f9475262eeac1de2539febb7047306eb8459662e7c49cdfcb7a4751ffea976b1"
 dependencies = [
  "arrow",
- "arrow-buffer 58.4.2",
+ "arrow-buffer",
  "async-trait",
  "dashmap",
  "datafusion-common",
@@ -3449,7 +3359,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a211268d1b204af6a94dfd2249dae8e8aac7d8e0c58308b6e06e5808c4989a3"
 dependencies = [
  "arrow",
- "arrow-schema 58.4.2",
+ "arrow-schema",
  "async-trait",
  "chrono",
  "datafusion-common",
@@ -3484,7 +3394,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "446209959264b35bf1a534b924a7394f09581299afdfe7579bee17aaa6e48f1c"
 dependencies = [
  "arrow",
- "arrow-buffer 58.4.2",
+ "arrow-buffer",
  "base64 0.22.1",
  "blake2 0.10.6",
  "blake3",
@@ -3721,10 +3631,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7b9ce25fd82b73839d512fd36fa340afb6d065a0f774f86d210e894092c202f1"
 dependencies = [
  "arrow",
- "arrow-data 58.4.2",
- "arrow-ipc 58.4.2",
+ "arrow-data",
+ "arrow-ipc",
  "arrow-ord",
- "arrow-schema 58.4.2",
+ "arrow-schema",
  "async-trait",
  "datafusion-common",
  "datafusion-common-runtime",
@@ -4312,7 +4222,6 @@ dependencies = [
  "futures",
  "hex-simd",
  "hmac 0.13.0",
- "hotpath",
  "http 1.6.0",
  "http-body-util",
  "hyper",
@@ -4769,7 +4678,7 @@ version = "14.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c16c4132156d3d563ecd127330b752843cf732d319018c70ac8cb50f2181ee19"
 dependencies = [
- "arrow-array 58.4.2",
+ "arrow-array",
  "rand 0.9.5",
 ]
 
@@ -6425,14 +6334,14 @@ dependencies = [
  "arc-swap",
  "arrow",
  "arrow-arith",
- "arrow-array 58.4.2",
- "arrow-buffer 58.4.2",
+ "arrow-array",
+ "arrow-buffer",
  "arrow-cast",
- "arrow-ipc 58.4.2",
+ "arrow-ipc",
  "arrow-ord",
  "arrow-row",
- "arrow-schema 58.4.2",
- "arrow-select 58.4.2",
+ "arrow-schema",
+ "arrow-select",
  "async-recursion",
  "async-trait",
  "async_cell",
@@ -6498,13 +6407,13 @@ version = "14.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "17ea62150074a80309968f77456f51c43501a78fec604e01e5713d76acb70490"
 dependencies = [
- "arrow-array 58.4.2",
- "arrow-buffer 58.4.2",
- "arrow-data 58.4.2",
- "arrow-ipc 58.4.2",
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-data",
+ "arrow-ipc",
  "arrow-ord",
- "arrow-schema 58.4.2",
- "arrow-select 58.4.2",
+ "arrow-schema",
+ "arrow-select",
  "bytemuck",
  "bytes",
  "futures",
@@ -6521,12 +6430,12 @@ version = "58.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "771f68b04b47f3addf781116f65061808de94b05e1e9411c23c18f32d14ebe79"
 dependencies = [
- "arrow-array 58.4.2",
- "arrow-buffer 58.4.2",
+ "arrow-array",
+ "arrow-buffer",
  "arrow-cast",
- "arrow-data 58.4.2",
+ "arrow-data",
  "arrow-row",
- "arrow-schema 58.4.2",
+ "arrow-schema",
  "half",
 ]
 
@@ -6536,8 +6445,8 @@ version = "58.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dd47ec33c90bf29f688fd02118e37d3a5ad5c339caa3163f89e417dc0867001f"
 dependencies = [
- "arrow-array 58.4.2",
- "arrow-schema 58.4.2",
+ "arrow-array",
+ "arrow-schema",
  "half",
  "lance-arrow-scalar",
 ]
@@ -6560,10 +6469,10 @@ version = "14.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "874fd0494c0b3357a258c0614bbaff3d1654382613ba4cf76a758c399eed7f15"
 dependencies = [
- "arrow-array 58.4.2",
- "arrow-buffer 58.4.2",
- "arrow-data 58.4.2",
- "arrow-schema 58.4.2",
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-data",
+ "arrow-schema",
  "async-trait",
  "blake3",
  "bytes",
@@ -6600,12 +6509,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2df1f26d0a01b1103d587bd46226979b5a03b1117f63d6fb0503a496708a6e38"
 dependencies = [
  "arrow",
- "arrow-array 58.4.2",
- "arrow-buffer 58.4.2",
+ "arrow-array",
+ "arrow-buffer",
  "arrow-cast",
  "arrow-ord",
- "arrow-schema 58.4.2",
- "arrow-select 58.4.2",
+ "arrow-schema",
+ "arrow-select",
  "async-trait",
  "chrono",
  "datafusion",
@@ -6643,12 +6552,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "acc812903e6daaa4ab2a925350a96ab04d06a83deeceac0f026355a4dccbfd0a"
 dependencies = [
  "arrow-arith",
- "arrow-array 58.4.2",
- "arrow-buffer 58.4.2",
+ "arrow-array",
+ "arrow-buffer",
  "arrow-cast",
- "arrow-data 58.4.2",
- "arrow-schema 58.4.2",
- "arrow-select 58.4.2",
+ "arrow-data",
+ "arrow-schema",
+ "arrow-select",
  "bytemuck",
  "byteorder",
  "bytes",
@@ -6678,12 +6587,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23f909cbffa69e3287fe8bbcbb2b004e3b9c3a8f013b4d0ad0ae751a38128ab8"
 dependencies = [
  "arrow-arith",
- "arrow-array 58.4.2",
- "arrow-buffer 58.4.2",
+ "arrow-array",
+ "arrow-buffer",
  "arrow-cast",
- "arrow-data 58.4.2",
- "arrow-schema 58.4.2",
- "arrow-select 58.4.2",
+ "arrow-data",
+ "arrow-schema",
+ "arrow-select",
  "async-recursion",
  "async-trait",
  "byteorder",
@@ -6714,11 +6623,11 @@ dependencies = [
  "arc-swap",
  "arrow",
  "arrow-arith",
- "arrow-array 58.4.2",
- "arrow-ipc 58.4.2",
+ "arrow-array",
+ "arrow-ipc",
  "arrow-ord",
- "arrow-schema 58.4.2",
- "arrow-select 58.4.2",
+ "arrow-schema",
+ "arrow-select",
  "async-channel",
  "async-recursion",
  "async-trait",
@@ -6781,9 +6690,9 @@ version = "14.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cc6ab34b812d49209a8772809e24897d43c713115e11dfd2bb6d48a81beab39c"
 dependencies = [
- "arrow-array 58.4.2",
- "arrow-schema 58.4.2",
- "arrow-select 58.4.2",
+ "arrow-array",
+ "arrow-schema",
+ "arrow-select",
  "async-trait",
  "bytes",
  "datafusion",
@@ -6807,8 +6716,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f5bbdcf364df034775ebbe50f01248e724146b647ee88276f2e204528e1c6621"
 dependencies = [
  "arrow",
- "arrow-array 58.4.2",
- "arrow-schema 58.4.2",
+ "arrow-array",
+ "arrow-schema",
  "async-trait",
  "byteorder",
  "bytes",
@@ -6858,8 +6767,8 @@ version = "14.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "98d1d007dc0aa3e1120dfdd1a6b0301122c2ad7b889512fce0aceecef190b86e"
 dependencies = [
- "arrow-array 58.4.2",
- "arrow-schema 58.4.2",
+ "arrow-array",
+ "arrow-schema",
  "cc",
  "half",
  "lance-arrow",
@@ -6904,9 +6813,9 @@ version = "14.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dc463e3448a8734d82a0257807bbddb8d618b07981e134682571ebe3d7e1f0e9"
 dependencies = [
- "arrow-array 58.4.2",
- "arrow-buffer 58.4.2",
- "arrow-schema 58.4.2",
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-schema",
  "byteorder",
  "itertools 0.14.0",
  "lance-core",
@@ -6921,10 +6830,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39f2c0958a433c2b19c8db4b0187a972a758de3ab984c93cb764cd19bfa76caf"
 dependencies = [
  "arrow",
- "arrow-array 58.4.2",
- "arrow-buffer 58.4.2",
- "arrow-ipc 58.4.2",
- "arrow-schema 58.4.2",
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-ipc",
+ "arrow-schema",
  "async-trait",
  "blake3",
  "byteorder",
@@ -8780,12 +8689,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "22a6d70bbb0492cb52202f786ef0435d763dbaa577d7658db929321cec7930b3"
 dependencies = [
  "ahash",
- "arrow-array 58.4.2",
- "arrow-buffer 58.4.2",
- "arrow-data 58.4.2",
- "arrow-ipc 58.4.2",
- "arrow-schema 58.4.2",
- "arrow-select 58.4.2",
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-data",
+ "arrow-ipc",
+ "arrow-schema",
+ "arrow-select",
  "base64 0.22.1",
  "brotli 8.0.4",
  "bytes",
@@ -8807,32 +8716,6 @@ dependencies = [
  "tokio",
  "twox-hash",
  "zstd 0.13.4",
-]
-
-[[package]]
-name = "parquet"
-version = "60.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6701f0dd63f5ee23a0f1f2865ff76825c301759d6ab649e3e5686cc32d066957"
-dependencies = [
- "ahash",
- "arrow-array 60.2.0",
- "arrow-buffer 60.2.0",
- "arrow-data 60.2.0",
- "arrow-ipc 60.2.0",
- "arrow-schema 60.2.0",
- "arrow-select 60.2.0",
- "base64 0.23.1",
- "bytes",
- "chrono",
- "half",
- "hashbrown 0.17.2",
- "num-bigint 0.5.1",
- "num-integer",
- "num-traits",
- "seq-macro",
- "twox-hash",
- "zstd 0.14.5",
 ]
 
 [[package]]
@@ -10912,7 +10795,6 @@ dependencies = [
  "const-str",
  "futures",
  "hashbrown 0.17.2",
- "hotpath",
  "jiff 1.1.0",
  "metrics 0.25.1",
  "rustfs-config",
@@ -11149,6 +11031,8 @@ dependencies = [
  "rustfs-dst-runtime",
  "rustfs-erasure-codec",
  "rustfs-filemeta",
+ "rustfs-gateway-core",
+ "rustfs-gateway-http",
  "rustfs-gateway-types",
  "rustfs-heal-contracts",
  "rustfs-io-metrics",
@@ -11178,7 +11062,6 @@ dependencies = [
  "serde_json",
  "serial_test",
  "sha2 0.11.3",
- "shadow-rs",
  "slab",
  "smallvec",
  "temp-env",
@@ -11712,7 +11595,6 @@ name = "rustfs-lifecycle"
 version = "1.1.0"
 dependencies = [
  "async-trait",
- "hotpath",
  "metrics 0.25.1",
  "metrics-util 0.21.0",
  "proptest",
@@ -11841,7 +11723,6 @@ dependencies = [
  "criterion",
  "form_urlencoded",
  "hashbrown 0.17.2",
- "hotpath",
  "jiff 1.1.0",
  "metrics 0.25.1",
  "percent-encoding",
@@ -11913,7 +11794,6 @@ dependencies = [
  "flate2",
  "futures-util",
  "glob",
- "hotpath",
  "jiff 1.1.0",
  "libc",
  "log",
@@ -12009,7 +11889,6 @@ dependencies = [
  "futures-util",
  "hex-simd",
  "hmac 0.13.0",
- "hotpath",
  "http 1.6.0",
  "http-body-util",
  "hyper",
@@ -12269,7 +12148,6 @@ dependencies = [
  "flate2",
  "futures",
  "futures-core",
- "hotpath",
  "http 1.6.0",
  "jiff 1.1.0",
  "lz4",
@@ -12306,7 +12184,6 @@ dependencies = [
  "derive_builder",
  "flate2",
  "futures",
- "hotpath",
  "parking_lot 0.13.0",
  "rustfs-s3select-api",
  "rustfs-test-utils",
@@ -12443,7 +12320,6 @@ name = "rustfs-storage-api"
 version = "1.1.0"
 dependencies = [
  "async-trait",
- "hotpath",
  "insta",
  "rustfs-filemeta",
  "serde",
@@ -12510,7 +12386,6 @@ dependencies = [
 name = "rustfs-test-utils"
 version = "1.1.0"
 dependencies = [
- "hotpath",
  "rustfs-data-usage",
  "rustfs-ecstore",
  "rustfs-storage-api",
@@ -16147,12 +16022,12 @@ name = "zstd"
 version = "0.13.4"
 dependencies = [
  "apache-avro",
- "arrow-array 60.2.0",
- "arrow-ipc 60.2.0",
- "arrow-schema 60.2.0",
+ "arrow-array",
+ "arrow-ipc",
+ "arrow-schema",
  "bytes",
  "kafka-protocol",
- "parquet 60.2.0",
+ "parquet",
  "semver",
  "toml",
  "zstd 0.14.5",

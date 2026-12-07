@@ -379,3 +379,144 @@ async fn sdk_conditional_delete_objects_versioning_current_markers_and_explicit_
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn sdk_unconditional_delete_objects_preserves_dir_null_and_duplicate_precondition_rows() -> TestResult {
+    let mut env = RustFSTestEnvironment::new().await?;
+    env.start_rustfs_server(vec![]).await?;
+    let client = env.create_s3_client();
+
+    // Part 1: Unconditional DeleteObjects mixing `("dir/", None)` (synthetic null directory
+    // removal) and `("dir/", Some("null"))` (explicit null version removal) in BOTH orders
+    // must preserve each row's distinct response semantics and purge the directory null version.
+    let versioned_bucket = "unconditional-bulk-dir-null-orders";
+    client.create_bucket().bucket(versioned_bucket).send().await?;
+    client
+        .put_bucket_versioning()
+        .bucket(versioned_bucket)
+        .versioning_configuration(
+            VersioningConfiguration::builder()
+                .status(BucketVersioningStatus::Enabled)
+                .build(),
+        )
+        .send()
+        .await?;
+
+    for (order_label, versions_order) in [
+        ("none-then-explicit-null", [None, Some("null")]),
+        ("explicit-null-then-none", [Some("null"), None]),
+    ] {
+        put(&client, versioned_bucket, "dir/", b"directory null-version payload").await?;
+        assert_eq!(
+            versions(&client, versioned_bucket, "dir/").await?,
+            BTreeSet::from([("null".to_string(), false)]),
+            "{order_label}: directory PUT must create the synthetic null data version"
+        );
+
+        let batch = vec![
+            identifier("dir/", None, versions_order[0])?,
+            identifier("dir/", None, versions_order[1])?,
+        ];
+        let result = delete_batch(&client, versioned_bucket, batch, false).await?;
+        assert!(
+            result.errors().is_empty(),
+            "{order_label}: both unconditional directory actions must succeed without error: {:?}",
+            result.errors()
+        );
+        assert_eq!(
+            result.deleted().len(),
+            2,
+            "{order_label}: both directory rows must be reported in Deleted: {:?}",
+            result.deleted()
+        );
+
+        for (slot, expected_version) in versions_order.iter().enumerate() {
+            let entry = &result.deleted()[slot];
+            assert_eq!(entry.key(), Some("dir/"), "{order_label}: slot {slot} key");
+            assert_eq!(
+                entry.delete_marker(),
+                None,
+                "{order_label}: slot {slot} must not create a delete marker: {entry:?}"
+            );
+            assert_eq!(
+                entry.delete_marker_version_id(),
+                None,
+                "{order_label}: slot {slot} must not report a delete marker version id: {entry:?}"
+            );
+            assert_eq!(
+                entry.version_id(),
+                *expected_version,
+                "{order_label}: slot {slot} must preserve synthetic None vs explicit Some(\"null\") wire identity: {entry:?}"
+            );
+        }
+
+        assert!(
+            versions(&client, versioned_bucket, "dir/").await?.is_empty(),
+            "{order_label}: directory null version must be completely removed without leaving a delete marker"
+        );
+    }
+
+    // Part 2: Duplicate keys carrying `[valid ETag, stale ETag]` in BOTH orders must preserve
+    // both the successful deletion row and the PreconditionFailed error row regardless of order
+    // (across both unversioned and versioned buckets).
+    let unversioned_bucket = "unconditional-bulk-dup-preconditions";
+    client.create_bucket().bucket(unversioned_bucket).send().await?;
+
+    for (bucket, is_versioned) in [(unversioned_bucket, false), (versioned_bucket, true)] {
+        for (order_label, key, valid_first) in [
+            ("valid-then-stale", "dup-valid-first", true),
+            ("stale-then-valid", "dup-stale-first", false),
+        ] {
+            let uploaded = put(&client, bucket, key, b"duplicate precondition payload").await?;
+            let valid_etag = uploaded.e_tag().expect("PUT supplies an ETag");
+            let objects = if valid_first {
+                vec![
+                    identifier(key, Some(valid_etag), None)?,
+                    identifier(key, Some("stale-etag"), None)?,
+                ]
+            } else {
+                vec![
+                    identifier(key, Some("stale-etag"), None)?,
+                    identifier(key, Some(valid_etag), None)?,
+                ]
+            };
+
+            let result = delete_batch(&client, bucket, objects, false).await?;
+            assert_eq!(
+                result.deleted().len(),
+                1,
+                "{bucket}/{order_label}: matching ETag row must succeed: deleted={:?} errors={:?}",
+                result.deleted(),
+                result.errors()
+            );
+            assert_eq!(result.deleted()[0].key(), Some(key));
+            assert_eq!(
+                result
+                    .errors()
+                    .iter()
+                    .map(|error| (error.key(), error.code()))
+                    .collect::<Vec<_>>(),
+                vec![(Some(key), Some("PreconditionFailed"))],
+                "{bucket}/{order_label}: stale ETag row must remain PreconditionFailed"
+            );
+
+            if is_versioned {
+                assert_eq!(result.deleted()[0].delete_marker(), Some(true));
+                let marker = result.deleted()[0]
+                    .delete_marker_version_id()
+                    .expect("versioned conditional delete creates a marker");
+                let snapshot = versions(&client, bucket, key).await?;
+                assert_eq!(
+                    snapshot.iter().filter(|(_, is_marker)| *is_marker).count(),
+                    1,
+                    "{bucket}/{order_label}: exactly one delete marker must be persisted"
+                );
+                assert!(snapshot.contains(&(marker.to_string(), true)));
+            } else {
+                assert_absent(&client, bucket, key).await;
+            }
+        }
+    }
+
+    Ok(())
+}

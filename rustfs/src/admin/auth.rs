@@ -509,7 +509,9 @@ impl<S: Store> UsageSnapshotAccess<S> {
     }
 
     pub(crate) async fn allows(&self, req: &AdminRequest, bucket: &str) -> bool {
-        self.global || self.check(req, DATA_USAGE_INFO_ACTIONS[1], bucket).await.is_ok()
+        self.global
+            || (!crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(bucket)
+                && self.check(req, DATA_USAGE_INFO_ACTIONS[1], bucket).await.is_ok())
     }
 }
 
@@ -1314,7 +1316,13 @@ mod tests {
             if let Some(see_private) = expected {
                 let filter = result.expect("global inventory grant");
                 assert!(filter.allows(&req, "public").await);
+                assert!(filter.allows(&req, "rustfs-v-legacy-general").await);
                 assert_eq!(filter.allows(&req, "private").await, see_private);
+                assert_eq!(
+                    filter.allows(&req, "rustfs-v-0123456789abcdef0123456789abcdef").await,
+                    see_private,
+                    "list-only S3 callers must not discover canonical vector storage buckets"
+                );
             } else {
                 assert!(matches!(result, Err(err) if err.code() == &rustfs_s3_types::S3ErrorCode::AccessDenied));
             }

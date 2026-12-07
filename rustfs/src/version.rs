@@ -58,6 +58,19 @@ pub fn get_version() -> String {
     version_ref(DISPLAY_VERSION)
 }
 
+#[allow(clippy::const_is_empty)]
+pub fn get_commit_id() -> String {
+    let ver = if !build::TAG.is_empty() {
+        build::TAG
+    } else if !build::SHORT_COMMIT.is_empty() {
+        build::SHORT_COMMIT
+    } else {
+        build::PKG_VERSION
+    };
+
+    format!("{}@{}", build::COMMIT_DATE_3339, ver)
+}
+
 /// Parse version number
 pub fn parse_version(version: &str) -> VersionParseResult {
     let parts: Vec<&str> = version.split('-').collect();

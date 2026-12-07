@@ -33,10 +33,6 @@ diagnostic-local-batch = []
 # Hyper's unstable tracing event in rustfs-protos.
 diagnostic-internode-http2-ping = ["rustfs-io-metrics/diagnostic-internode-http2-ping"]
 hotpath = [
-    "hotpath/hotpath",
-    "hotpath/tokio",
-    "hotpath/futures",
-    "hotpath/crossbeam",
     "rustfs-audit/hotpath",
     "rustfs-common/hotpath",
     "rustfs-config/hotpath",
@@ -50,7 +46,6 @@ hotpath = [
 ]
 hotpath-alloc = [
     "hotpath",
-    "hotpath/hotpath-alloc",
     "rustfs-audit/hotpath-alloc",
     "rustfs-common/hotpath-alloc",
     "rustfs-config/hotpath-alloc",
@@ -64,7 +59,6 @@ hotpath-alloc = [
 ]
 hotpath-cpu = [
     "hotpath",
-    "hotpath/hotpath-cpu",
     "rustfs-audit/hotpath-cpu",
     "rustfs-common/hotpath-cpu",
     "rustfs-config/hotpath-cpu",
@@ -107,7 +101,6 @@ required-features = ["dial9"]
 workspace = true
 
 [dependencies]
-hotpath.workspace = true
 rustfs-audit = { workspace = true }
 rustfs-common = { workspace = true }
 rustfs-heal-contracts = { workspace = true }
@@ -144,7 +137,7 @@ opentelemetry-stdout = { workspace = true }
 opentelemetry-otlp = { workspace = true, features = ["gzip-http", "reqwest-rustls"] }
 opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"] }
 percent-encoding = { workspace = true }
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["rustls", "http2", "blocking", "system-proxy"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 tracing = { workspace = true, features = ["std", "attributes"] }
