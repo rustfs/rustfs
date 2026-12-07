@@ -3480,6 +3480,9 @@ impl SetDisks {
                 metrics_path,
             ))
         };
+        if suppress_read_repair {
+            return Ok(GetCodecStreamingReaderBuildOutcome::Reader(inner));
+        }
         Ok(GetCodecStreamingReaderBuildOutcome::Reader(Box::new(RepairReportingReader {
             inner,
             evidence: repair,
@@ -3492,7 +3495,7 @@ impl SetDisks {
                 pool_index,
                 set_index,
                 part_number,
-                suppress_read_repair,
+                false,
             )),
         })))
     }
