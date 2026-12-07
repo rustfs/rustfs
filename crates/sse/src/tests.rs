@@ -401,7 +401,7 @@ async fn configure_test_global_local_kms() -> Arc<rustfs_kms::KmsServiceManager>
 
 #[tokio::test]
 async fn resolve_stored_kms_key_id_prefers_the_stored_id() {
-    assert_eq!(resolve_stored_kms_key_id(&HOST, Some("app-key".to_string())).await, "app-key");
+    assert_eq!(resolve_stored_kms_key_id(&HOST, Some("app-key")).await, "app-key");
 }
 
 #[test]
@@ -4035,6 +4035,14 @@ fn stored_envelope_master_key_version_reads_both_metadata_families() {
         envelope,
     )]);
     assert_eq!(crate::core::audit::stored_envelope_master_key_version(&metadata), Some(2));
+
+    let mut conflicting = metadata;
+    conflicting.insert(INTERNAL_ENCRYPTION_KEY_HEADER.to_owned(), "not a DEK envelope".to_owned());
+    assert_eq!(
+        crate::core::audit::stored_envelope_master_key_version(&conflicting),
+        None,
+        "a present RustFS header takes precedence over a valid MinIO alias",
+    );
 
     assert_eq!(crate::core::audit::stored_envelope_master_key_version(&HashMap::new()), None);
 }

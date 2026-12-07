@@ -20,6 +20,7 @@ use crate::host::SseHost;
 use crate::{LOG_COMPONENT_STORAGE, LOG_SUBSYSTEM_SSE};
 use rustfs_utils::http::headers::{AMZ_ENCRYPTION_AES, AMZ_ENCRYPTION_KMS};
 use rustfs_utils::http::object_encryption_keys::SSEType;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use tracing::debug;
 
@@ -269,16 +270,16 @@ pub(crate) fn managed_sse_type(server_side_encryption: &str) -> SSEType {
 /// literal `default` would silently escape any policy narrowed to real key
 /// ids. The literal remains only as the last resort when no service is
 /// running, matching what the legacy write path recorded implicitly.
-pub(crate) async fn resolve_stored_kms_key_id(host: &dyn SseHost, stored: Option<String>) -> String {
+pub(crate) async fn resolve_stored_kms_key_id<'a>(host: &dyn SseHost, stored: Option<&'a str>) -> Cow<'a, str> {
     if let Some(key_id) = stored {
-        return key_id;
+        return Cow::Borrowed(key_id);
     }
     if let Some(service) = host.encryption_service().await
         && let Some(key_id) = service.get_default_key_id()
     {
-        return key_id.clone();
+        return Cow::Owned(key_id.clone());
     }
-    "default".to_string()
+    Cow::Borrowed("default")
 }
 
 /// Check if the server_side_encryption is a managed SSE type (SSE-S3 or SSE-KMS)

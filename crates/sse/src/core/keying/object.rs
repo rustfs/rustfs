@@ -30,6 +30,7 @@ use rustfs_utils::http::object_encryption_keys::{
     MINIO_INTERNAL_ENCRYPTION_KMS_DATA_KEY_HEADER, MINIO_INTERNAL_ENCRYPTION_KMS_KEY_ID_HEADER,
     MINIO_INTERNAL_ENCRYPTION_KMS_SEALED_KEY_HEADER, MINIO_INTERNAL_ENCRYPTION_MULTIPART_HEADER,
     MINIO_INTERNAL_ENCRYPTION_S3_SEALED_KEY_HEADER, MINIO_INTERNAL_ENCRYPTION_SSEC_SEALED_KEY_HEADER, SSEType,
+    managed_encryption_metadata_value,
 };
 use sha2::Sha256;
 use std::collections::HashMap;
@@ -307,8 +308,8 @@ fn try_decode_minio_sealing_iv(bytes: &str) -> Result<Option<[u8; SEALED_KEY_IV_
 }
 
 pub(crate) fn is_legacy_rustfs_managed_metadata(metadata: &HashMap<String, String>) -> bool {
-    metadata.contains_key(INTERNAL_ENCRYPTION_KEY_HEADER)
-        && metadata.contains_key(INTERNAL_ENCRYPTION_IV_HEADER)
+    managed_encryption_metadata_value(metadata, INTERNAL_ENCRYPTION_KEY_HEADER).is_some()
+        && managed_encryption_metadata_value(metadata, INTERNAL_ENCRYPTION_IV_HEADER).is_some()
         && !metadata.contains_key(MINIO_INTERNAL_ENCRYPTION_S3_SEALED_KEY_HEADER)
         && !metadata.contains_key(MINIO_INTERNAL_ENCRYPTION_KMS_SEALED_KEY_HEADER)
 }
@@ -443,16 +444,11 @@ pub(crate) fn record_data_key_in_minio_slots(
 }
 
 /// Managed SSE: read back the wrapped data key that seals `sealed_key`.
-///
-/// `normalized_metadata` is `metadata` with the managed keys normalized.
 pub(crate) fn read_sealed_data_key(
     metadata: &HashMap<String, String>,
-    normalized_metadata: &HashMap<String, String>,
     sealed_key: ManagedSealedKey,
 ) -> Result<StoredDataKey, SseError> {
-    let encrypted_key_b64 = normalized_metadata
-        .get(INTERNAL_ENCRYPTION_KEY_HEADER)
-        .or_else(|| metadata.get(MINIO_INTERNAL_ENCRYPTION_KMS_DATA_KEY_HEADER))
+    let encrypted_key_b64 = managed_encryption_metadata_value(metadata, INTERNAL_ENCRYPTION_KEY_HEADER)
         .ok_or_else(|| SseError::internal("Missing encrypted key in metadata"))?;
     let wrapped = BASE64_STANDARD
         .decode_to_vec(encrypted_key_b64)
@@ -460,10 +456,9 @@ pub(crate) fn read_sealed_data_key(
 
     Ok(StoredDataKey {
         wrapped,
-        algorithm: normalized_metadata
-            .get(INTERNAL_ENCRYPTION_ALGORITHM_HEADER)
-            .cloned()
-            .unwrap_or_else(|| "AES256".to_string()),
+        algorithm: managed_encryption_metadata_value(metadata, INTERNAL_ENCRYPTION_ALGORITHM_HEADER)
+            .unwrap_or("AES256")
+            .to_owned(),
         mode: StoredKeyMode::Object { sealed_key },
     })
 }
