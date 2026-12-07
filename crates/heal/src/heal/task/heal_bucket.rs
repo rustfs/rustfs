@@ -349,7 +349,7 @@ impl HealTask {
                     .await?
                 {
                     let incarnation = self
-                        .await_with_control(self.storage.admit_bucket_incarnation(&bucket.name))
+                        .await_with_control(self.storage.admit_bucket_heal(&bucket.name, !self.options.no_lock))
                         .await?;
                     buckets.insert(bucket.name, incarnation);
                 }
@@ -642,9 +642,10 @@ impl HealTask {
         // a deleted candidate must never be repaired or certified in a successor bucket.
         let traversal_incarnation_id = match self.bucket_incarnation_id {
             Some(expected) => Some(expected),
-            None if self.source == HealRequestSource::Admin && !heal_opts.dry_run => {
-                Some(self.await_with_control(self.storage.admit_bucket_incarnation(bucket)).await?)
-            }
+            None if self.source == HealRequestSource::Admin && !heal_opts.dry_run => Some(
+                self.await_with_control(self.storage.admit_bucket_heal(bucket, !heal_opts.no_lock))
+                    .await?,
+            ),
             None => None,
         };
 
