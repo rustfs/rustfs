@@ -2977,13 +2977,14 @@ impl DefaultBucketUsecase {
 
     #[instrument(level = "trace", skip(self, req))]
     pub async fn execute_list_objects_v2(&self, req: S3Request<ListObjectsV2Input>) -> S3Result<S3Response<ListObjectsV2Output>> {
-        self.execute_list_objects_v2_inner(req, true).await
+        self.execute_list_objects_v2_inner(req, true, false).await
     }
 
     async fn execute_list_objects_v2_inner(
         &self,
         mut req: S3Request<ListObjectsV2Input>,
         allow_list_through: bool,
+        v1_marker: bool,
     ) -> S3Result<S3Response<ListObjectsV2Output>> {
         let ListObjectsV2Input {
             bucket,
@@ -3068,19 +3069,36 @@ impl DefaultBucketUsecase {
                     )
                 }
                 (None, None) => {
-                    let infos = store
-                        .list_objects_v2(
-                            &bucket,
-                            &params.prefix,
-                            params.decoded_continuation_token.clone(),
-                            params.delimiter.clone(),
-                            params.max_keys,
-                            fetch_owner.unwrap_or_default(),
-                            params.start_after_for_query.clone(),
-                            incl_deleted,
-                        )
-                        .await
-                        .map_err(ApiError::from)?;
+                    let infos = if v1_marker {
+                        // ListObjects V1 may echo the store's scan cursor as its marker; parse it
+                        // as a cursor instead of applying the literal-key escape (issue #10053).
+                        store
+                            .clone()
+                            .inner_list_objects_v1_marker(
+                                &bucket,
+                                &params.prefix,
+                                params.start_after_for_query.clone(),
+                                params.delimiter.clone(),
+                                params.max_keys,
+                                incl_deleted,
+                            )
+                            .await
+                            .map_err(ApiError::from)?
+                    } else {
+                        store
+                            .list_objects_v2(
+                                &bucket,
+                                &params.prefix,
+                                params.decoded_continuation_token.clone(),
+                                params.delimiter.clone(),
+                                params.max_keys,
+                                fetch_owner.unwrap_or_default(),
+                                params.start_after_for_query.clone(),
+                                incl_deleted,
+                            )
+                            .await
+                            .map_err(ApiError::from)?
+                    };
                     (infos, false)
                 }
                 (state, token) => {
@@ -3305,7 +3323,9 @@ impl DefaultBucketUsecase {
         let protected_table_list = req.extensions.get::<TableDataPlaneListAccess>().is_some();
         // V1 markers are object keys, so they cannot carry the opaque merged
         // pagination state used by V2 list-through.
-        let mut v2_resp = self.execute_list_objects_v2_inner(req.map_input(Into::into), false).await?;
+        let mut v2_resp = self
+            .execute_list_objects_v2_inner(req.map_input(Into::into), false, true)
+            .await?;
         if protected_table_list {
             v2_resp.output.next_continuation_token = None;
         }

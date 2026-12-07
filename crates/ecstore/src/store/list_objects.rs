@@ -519,6 +519,10 @@ pub struct ListPathOptions {
     pub pending_prefix: Option<String>,
     pub scan_marker: bool,
     pub logical_marker: Option<String>,
+    /// ListObjects V1 exposes the store's own scan cursor as its marker, so the
+    /// marker is parsed as a cursor before the literal-key escape. V2 start
+    /// positions keep the escape and never unwrap it.
+    pub v1_marker: bool,
 
     // Scan recursively.
     // If false only main directory will be scanned.
@@ -1131,54 +1135,78 @@ impl ListPathOptions {
     /// Newly issued cursors protect cache-shaped literal keys with one legacy
     /// outer tag. Parse only at the listing entry point; parsing the resulting
     /// literal key again would move the walker back to its stem.
+    ///
+    /// A ListObjects V1 marker may be the scan cursor this store issued as the
+    /// previous page's `NextMarker`, so V1 listings parse it as a cursor before
+    /// applying the literal-key escape. V2 start positions never unwrap that
+    /// escape: their values may be literal keys.
     // RUSTFS_COMPAT_TODO(listing-cursor-legacy-tag): accept markers tagged by 1.0.x servers. Remove after every supported
     // direct-upgrade release issues plain key markers, so no client can still hold a tagged cursor.
     fn parse_object_marker(&mut self) -> Result<()> {
-        let marker = self.marker.as_deref().unwrap_or_default();
-        let new_cursor = marker
-            .rfind(LIST_CACHE_MARKER_PREFIX)
-            .and_then(|start| marker[start..].strip_suffix(']').map(|tag| (start, &tag[1..])))
-            .filter(|(_, tag)| tag.starts_with("rustfs_cache:v2,scan:1,payload:"));
-        if let Some((start, tag)) = new_cursor {
-            if marker.len() > 16 * 1024 {
-                return Err(scan_cursor_error());
-            }
-            let encoded = tag
-                .strip_prefix("rustfs_cache:v2,scan:1,payload:")
-                .ok_or_else(scan_cursor_error)?;
-            let bytes = base64_simd::URL_SAFE_NO_PAD
-                .decode_to_vec(encoded.as_bytes())
-                .map_err(|_| scan_cursor_error())?;
-            let cursor: ListingScanContinuation = serde_json::from_slice(&bytes).map_err(|_| scan_cursor_error())?;
-            let delimiter = self.separator.as_deref().unwrap_or_default();
-            let expected_pending = folded_listing_prefix(&cursor.after, &self.prefix, delimiter)
-                .filter(|prefix| cursor.fallback.as_deref().is_none_or(|marker| *prefix > marker));
-            if cursor.version != 1
-                || cursor.bucket != self.bucket
-                || cursor.prefix != self.prefix
-                || delimiter.is_empty()
-                || cursor.delimiter != delimiter
-                || cursor.after.len() > 1024
-                || !cursor.after.starts_with(&self.prefix)
-                || cursor.after.is_empty()
-                || cursor.after.contains('\0')
-                || cursor.fallback.as_deref().unwrap_or_default() != &marker[..start]
-                || cursor.fallback.as_ref().is_some_and(|fallback| {
-                    fallback.len() > 1024 || !fallback.starts_with(&self.prefix) || fallback > &cursor.after
-                })
-                || cursor.pending_prefix.as_deref() != expected_pending
-            {
-                return Err(scan_cursor_error());
-            }
-            self.marker = Some(cursor.after);
-            self.logical_marker = cursor.fallback;
-            self.pending_prefix = cursor.pending_prefix;
-            self.scan_marker = true;
+        let Some(marker) = self.marker.clone() else {
+            self.logical_marker = None;
             return Ok(());
+        };
+        if self.parse_scan_cursor(&marker)? {
+            return Ok(());
+        }
+        if self.v1_marker {
+            // A V1 marker that is not a scan cursor is a literal key. Protect a
+            // cache-shaped key from the legacy tag parser exactly as V2
+            // `start_after` does; V2 inputs never reach this branch.
+            self.marker = Some(escape_list_marker(marker));
         }
         self.parse_marker();
         self.logical_marker = self.marker.clone();
         Ok(())
+    }
+
+    /// Applies a scan cursor carried by `marker`. Returns `false` when the
+    /// marker does not end in a scan tag; a malformed scan tag is an error.
+    fn parse_scan_cursor(&mut self, marker: &str) -> Result<bool> {
+        let Some((start, tag)) = marker
+            .rfind(LIST_CACHE_MARKER_PREFIX)
+            .and_then(|start| marker[start..].strip_suffix(']').map(|tag| (start, &tag[1..])))
+            .filter(|(_, tag)| tag.starts_with("rustfs_cache:v2,scan:1,payload:"))
+        else {
+            return Ok(false);
+        };
+        if marker.len() > 16 * 1024 {
+            return Err(scan_cursor_error());
+        }
+        let encoded = tag
+            .strip_prefix("rustfs_cache:v2,scan:1,payload:")
+            .ok_or_else(scan_cursor_error)?;
+        let bytes = base64_simd::URL_SAFE_NO_PAD
+            .decode_to_vec(encoded.as_bytes())
+            .map_err(|_| scan_cursor_error())?;
+        let cursor: ListingScanContinuation = serde_json::from_slice(&bytes).map_err(|_| scan_cursor_error())?;
+        let delimiter = self.separator.as_deref().unwrap_or_default();
+        let expected_pending = folded_listing_prefix(&cursor.after, &self.prefix, delimiter)
+            .filter(|prefix| cursor.fallback.as_deref().is_none_or(|marker| *prefix > marker));
+        if cursor.version != 1
+            || cursor.bucket != self.bucket
+            || cursor.prefix != self.prefix
+            || delimiter.is_empty()
+            || cursor.delimiter != delimiter
+            || cursor.after.len() > 1024
+            || !cursor.after.starts_with(&self.prefix)
+            || cursor.after.is_empty()
+            || cursor.after.contains('\0')
+            || cursor.fallback.as_deref().unwrap_or_default() != &marker[..start]
+            || cursor
+                .fallback
+                .as_ref()
+                .is_some_and(|fallback| fallback.len() > 1024 || !fallback.starts_with(&self.prefix) || fallback > &cursor.after)
+            || cursor.pending_prefix.as_deref() != expected_pending
+        {
+            return Err(scan_cursor_error());
+        }
+        self.marker = Some(cursor.after);
+        self.logical_marker = cursor.fallback;
+        self.pending_prefix = cursor.pending_prefix;
+        self.scan_marker = true;
+        Ok(true)
     }
 
     pub fn parse_marker(&mut self) {
@@ -1292,6 +1320,45 @@ impl ECStore {
         max_keys: i32,
         incl_deleted: bool,
     ) -> Result<ListObjectsInfo> {
+        self.list_objects_generic_with_marker_kind(bucket, prefix, marker, delimiter, max_keys, incl_deleted, false)
+            .await
+    }
+
+    /// One ListObjects V1 page: the V2 page shape from the V1 marker, parsed as
+    /// the scan cursor the store may have issued for the previous page. Its
+    /// other markers keep the literal-key escape.
+    pub async fn inner_list_objects_v1_marker(
+        self: Arc<Self>,
+        bucket: &str,
+        prefix: &str,
+        marker: Option<String>,
+        delimiter: Option<String>,
+        max_keys: i32,
+        incl_deleted: bool,
+    ) -> Result<ListObjectsV2Info> {
+        let loi = self
+            .list_objects_generic_with_marker_kind(bucket, prefix, marker, delimiter, max_keys, incl_deleted, true)
+            .await?;
+        Ok(ListObjectsV2Info {
+            is_truncated: loi.is_truncated,
+            continuation_token: None,
+            next_continuation_token: loi.next_marker,
+            objects: loi.objects,
+            prefixes: loi.prefixes,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn list_objects_generic_with_marker_kind(
+        self: Arc<Self>,
+        bucket: &str,
+        prefix: &str,
+        marker: Option<String>,
+        delimiter: Option<String>,
+        max_keys: i32,
+        incl_deleted: bool,
+        v1_marker: bool,
+    ) -> Result<ListObjectsInfo> {
         // Stored keys cannot contain repeated separators. Keep the query literal
         // and avoid walking or cleaning up an aliased filesystem path.
         if prefix.contains("//") && !has_bad_path_component(prefix) && !prefix.contains('\0') {
@@ -1309,6 +1376,7 @@ impl ECStore {
             limit: effective_max_keys,
             marker,
             incl_deleted,
+            v1_marker,
             ask_disks: list_objects_quorum_from_env(),
             ..Default::default()
         };
@@ -6181,27 +6249,49 @@ mod test {
                         .expect("metadata");
                 }
             }
-            for v2 in [false, true] {
+            for mode in ["v2_continuation", "v1_marker", "list_generic"] {
                 let mut marker = None;
                 let mut objects = Vec::new();
                 let mut prefixes = Vec::new();
                 let mut finished = false;
                 let mut empty_pages = 0;
                 for _ in 0..12 {
-                    let (found_objects, found_prefixes, truncated, next) = if v2 {
-                        let page = store
-                            .clone()
-                            .inner_list_objects_v2(bucket, "", marker.clone(), Some(delimiter.to_owned()), 2, false, None, false)
-                            .await
-                            .expect("V2 page");
-                        (page.objects, page.prefixes, page.is_truncated, page.next_continuation_token)
-                    } else {
-                        let page = store
-                            .clone()
-                            .list_objects_generic(bucket, "", marker.clone(), Some(delimiter.to_owned()), 2, false)
-                            .await
-                            .expect("V1 page");
-                        (page.objects, page.prefixes, page.is_truncated, page.next_marker)
+                    // ListObjects V1 exposes the store's scan cursor as its marker; the V1 entry
+                    // point parses it before the literal-key escape (issue #10053).
+                    let (found_objects, found_prefixes, truncated, next) = match mode {
+                        "v2_continuation" => {
+                            let page = store
+                                .clone()
+                                .inner_list_objects_v2(
+                                    bucket,
+                                    "",
+                                    marker.clone(),
+                                    Some(delimiter.to_owned()),
+                                    2,
+                                    false,
+                                    None,
+                                    false,
+                                )
+                                .await
+                                .expect("V2 page");
+                            (page.objects, page.prefixes, page.is_truncated, page.next_continuation_token)
+                        }
+                        "v1_marker" => {
+                            let page = store
+                                .clone()
+                                .inner_list_objects_v1_marker(bucket, "", marker.clone(), Some(delimiter.to_owned()), 2, false)
+                                .await
+                                .expect("V1 page");
+                            (page.objects, page.prefixes, page.is_truncated, page.next_continuation_token)
+                        }
+                        _ => {
+                            let page = store
+                                .clone()
+                                .list_objects_generic(bucket, "", marker.clone(), Some(delimiter.to_owned()), 2, false)
+                                .await
+                                .expect("generic page");
+                            (page.objects, page.prefixes, page.is_truncated, page.next_marker)
+                        }
                     };
                     if found_objects.is_empty() && found_prefixes.is_empty() && truncated {
                         empty_pages += 1;
@@ -6213,13 +6303,14 @@ mod test {
                         break;
                     }
                     let next = next.expect("truncated pages have cursors");
+                    assert!(next.len() < 4096, "listing cursor must not re-wrap itself: mode={mode}");
                     assert_ne!(marker.as_ref(), Some(&next), "cursor must advance");
                     marker = Some(next);
                 }
                 assert!(finished);
                 assert!(
                     empty_pages > 0,
-                    "hidden prefix must exhaust the scan budget: delimiter={delimiter}, v2={v2}"
+                    "hidden prefix must exhaust the scan budget: delimiter={delimiter}, mode={mode}"
                 );
                 assert_eq!(prefixes, [format!("a{delimiter}"), format!("b{delimiter}"), format!("c{delimiter}")]);
                 assert_eq!(objects, if delimiter == "/" { vec!["a.0", "tail"] } else { vec!["tail"] });
@@ -6303,14 +6394,65 @@ mod test {
             outside.parse_object_marker().is_err(),
             "a forged scan boundary cannot escape the requested prefix"
         );
-        let mut literal = ListPathOptions {
+        // A V2 start position that carries the literal-key escape stays literal,
+        // even when its text is a valid scan cursor: V2 inputs are literal keys.
+        let mut v2_literal = ListPathOptions {
             marker: Some(escape_list_marker(marker.clone())),
+            ..opts.clone()
+        };
+        v2_literal.parse_object_marker().expect("escaped V2 literal key");
+        assert_eq!(v2_literal.marker.as_deref(), Some(marker.as_str()));
+        assert!(!v2_literal.scan_marker);
+        assert!(v2_literal.pending_prefix.is_none());
+        // The V1 marker channel accepts the scan cursor the store issued.
+        let mut v1_cursor = ListPathOptions {
+            marker: Some(marker),
+            v1_marker: true,
+            ..opts.clone()
+        };
+        v1_cursor.parse_object_marker().expect("V1 scan cursor");
+        assert_eq!(v1_cursor.marker.as_deref(), Some("allowed/pending/099"));
+        assert_eq!(v1_cursor.pending_prefix.as_deref(), Some("allowed/pending/"));
+        assert!(v1_cursor.logical_marker.is_none());
+        assert!(v1_cursor.scan_marker);
+        // A corrupted or cross-scope scan-shaped V1 marker must fail instead of
+        // silently becoming a literal key.
+        let mut corrupted_v1 = ListPathOptions {
+            marker: Some("[rustfs_cache:v2,scan:1,payload:not-base64]".to_owned()),
+            v1_marker: true,
+            ..opts.clone()
+        };
+        assert!(corrupted_v1.parse_object_marker().is_err(), "a corrupted V1 scan cursor must be rejected");
+        let cross_scope = encode_listing_scan_marker(
+            &ListPathOptions {
+                bucket: "other".to_owned(),
+                ..opts.clone()
+            },
+            "allowed/pending/099",
+            &[],
+            &[],
+        )
+        .expect("cross-scope cursor");
+        let mut cross_scope_v1 = ListPathOptions {
+            marker: Some(cross_scope),
+            v1_marker: true,
+            ..opts.clone()
+        };
+        assert!(
+            cross_scope_v1.parse_object_marker().is_err(),
+            "a cross-scope V1 scan cursor must be rejected"
+        );
+        // A V1 marker that is not a scan cursor keeps the literal-key escape.
+        let literal_key = "allowed/f[rustfs_cache:v1,id:x]";
+        let mut v1_literal = ListPathOptions {
+            marker: Some(literal_key.to_owned()),
+            v1_marker: true,
             ..opts
         };
-        literal.parse_object_marker().expect("escaped literal key");
-        assert_eq!(literal.marker, Some(marker));
-        assert!(!literal.scan_marker);
-        assert!(literal.pending_prefix.is_none());
+        v1_literal.parse_object_marker().expect("V1 literal key");
+        assert_eq!(v1_literal.marker.as_deref(), Some(literal_key));
+        assert!(!v1_literal.scan_marker);
+        assert!(v1_literal.pending_prefix.is_none());
     }
 
     #[tokio::test]
