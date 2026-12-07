@@ -11827,13 +11827,16 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             .iter()
             .map(|dobj| object_name_disk_identity(&dobj.object_name))
             .collect();
-        let mut unique_objects: HashSet<String> = HashSet::new();
+        let mut unique_objects = HashSet::new();
+        let lock_bucket: Option<Arc<str>> = (!opts.no_lock).then(|| Arc::from(bucket));
         for lock_name in &lock_names {
-            if unique_objects.insert(lock_name.to_string()) {
-                batch = batch.add_write_lock(ObjectKey::new(bucket, lock_name.to_string()));
+            if unique_objects.insert(lock_name.as_ref())
+                && let Some(lock_bucket) = &lock_bucket
+            {
+                batch = batch.add_write_lock(ObjectKey::new(Arc::clone(lock_bucket), lock_name.as_ref()));
             }
         }
-        let unique_lock_count = batch.requests.len();
+        let unique_lock_count = unique_objects.len();
 
         let mut failed_map = HashMap::new();
         let mut local_batch_guards: Vec<FastLockGuard> = Vec::with_capacity(batch.requests.len());
@@ -11849,7 +11852,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
 
         let mut raw_lock_summary = DeleteObjectsStageSummary::new("raw_acquire", objects.len(), unique_lock_count);
         if opts.no_lock {
-            locked_objects = unique_objects;
+            locked_objects = unique_objects.into_iter().map(str::to_owned).collect();
         } else if dist_erasure {
             (failed_map, locked_objects, dist_batch_lock_ids) = self.acquire_dist_delete_object_locks_batch(&batch).await;
         } else {
@@ -11883,11 +11886,13 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             );
         }
 
-        // Mark failures for objects that could not be locked
-        for (i, lock_name) in lock_names.iter().enumerate() {
-            if let Some(err) = failed_map.get(&(bucket.to_string(), lock_name.to_string())) {
-                del_errs[i] = Some(Error::other(err.to_string()));
-                raw_lock_summary.failed_object_count += 1;
+        // Mark failures for objects that could not be locked.
+        if !failed_map.is_empty() {
+            for (i, lock_name) in lock_names.iter().enumerate() {
+                if let Some(err) = failed_map.get(&(bucket.to_string(), lock_name.to_string())) {
+                    del_errs[i] = Some(Error::other(err.to_string()));
+                    raw_lock_summary.failed_object_count += 1;
+                }
             }
         }
         if !opts.no_lock {
