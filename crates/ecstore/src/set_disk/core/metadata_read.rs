@@ -774,8 +774,7 @@ fn data_read_inline_missing_shards_are_pending(
     candidate: &FileInfo,
     slots: &[MetadataDiskObservation],
     disks: &[Option<DiskStore>],
-    fanout_order: &[usize],
-    scheduled_fanout_len: usize,
+    is_scheduled: impl Fn(usize) -> bool,
 ) -> bool {
     let data_shards = candidate.erasure.data_blocks;
     if data_shards == 0
@@ -806,11 +805,7 @@ fn data_read_inline_missing_shards_are_pending(
 
         let data_slot = block_index - 1;
         if slot.file_info().is_none_or(|metadata| metadata.name.is_empty()) {
-            let scheduled_and_not_failed = fanout_order
-                .get(..scheduled_fanout_len)
-                .is_some_and(|scheduled_disks| scheduled_disks.contains(&disk_index))
-                && slot.result.is_none();
-            if scheduled_and_not_failed {
+            if slot.result.is_none() && is_scheduled(disk_index) {
                 data_shards_seen_or_pending[data_slot] = true;
                 missing_pending_data_shards = missing_pending_data_shards.saturating_add(1);
                 continue;
@@ -1666,13 +1661,9 @@ impl SetDisks {
                                 final_miss_reason_override = Some(reason);
                                 if bounded_fanout
                                     && reason == GET_METADATA_EARLY_STOP_REASON_DATA_READ_INLINE_MISSING_SHARD
-                                    && data_read_inline_missing_shards_are_pending(
-                                        candidate,
-                                        &slots,
-                                        disks,
-                                        &fanout_order,
-                                        next_fanout_index,
-                                    )
+                                    && data_read_inline_missing_shards_are_pending(candidate, &slots, disks, |index| {
+                                        tasks.get(index).is_some_and(Option::is_some)
+                                    })
                                 {
                                     defer_pending_inline_data_shard = true;
                                 } else {
