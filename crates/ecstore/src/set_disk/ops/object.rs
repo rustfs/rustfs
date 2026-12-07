@@ -3289,9 +3289,9 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
             record_get_codec_streaming_gate_decision(object_class, decision, size_bucket);
             rustfs_io_metrics::record_get_object_codec_streaming_fallback(GetCodecStreamingFallbackReason::Remote.as_str());
             record_get_object_reader_path_observation(GET_OBJECT_PATH_REMOTE_TRANSITION, object_class, size_bucket);
-            let mut opts = opts.clone();
-            if object_info.parts.len() == 1 {
-                opts.part_number = Some(1);
+            let mut opts = Cow::Borrowed(opts);
+            if object_info.parts.len() == 1 && opts.part_number != Some(1) {
+                opts.to_mut().part_number = Some(1);
             }
             let gr = get_transitioned_object_reader_with_tier_manager(
                 bucket,
@@ -23491,6 +23491,14 @@ mod transition_upload_integrity_tests {
         let (ranged_body, ranged_size) = read_transitioned(&set_disks, bucket, object, Some(range), &opts).await;
         assert_eq!(ranged_body, &payload[100..=611]);
         assert_eq!(ranged_size, payload.len() as i64, "a plain ranged read keeps publishing the object size");
+
+        let explicit_part = ObjectOptions {
+            part_number: Some(1),
+            ..opts
+        };
+        let (part_body, part_size) = read_transitioned(&set_disks, bucket, object, None, &explicit_part).await;
+        assert_eq!(part_body, payload);
+        assert_eq!(part_size, payload.len() as i64);
     }
 
     async fn corrupt_beyond_read_quorum(
