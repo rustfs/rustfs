@@ -14,6 +14,7 @@ signed() {
 }
 cleanup() {
   if [[ $created == true ]]; then
+    signed -X DELETE "$url/control" >/dev/null || true
     signed -X DELETE "$url/object" >/dev/null || true
     signed -X DELETE "$url" >/dev/null || true
   fi
@@ -22,12 +23,15 @@ cleanup() {
 trap cleanup EXIT
 signed --fail -X PUT "$url"
 created=true
-printf 'known length control' > "$tmp/original"
+printf 'original object' > "$tmp/original"
 printf 'replacement with an unknown length' > "$tmp/replacement"
 signed --fail --upload-file "$tmp/original" "$url/object"
 signed --fail "$url/object" > "$tmp/result"
 cmp "$tmp/original" "$tmp/result"
 hash=$(openssl dgst -sha256 -r "$tmp/replacement" | awk '{print $1}')
+signed --fail --upload-file "$tmp/replacement" -H "x-amz-content-sha256: $hash" "$url/control"
+signed --fail "$url/control" > "$tmp/result"
+cmp "$tmp/replacement" "$tmp/result"
 status=$(signed --upload-file - -H 'Transfer-Encoding: chunked' -H 'Content-Length:' \
   -H "x-amz-content-sha256: $hash" -o "$tmp/response" -w '%{http_code}' \
   "$url/object" < "$tmp/replacement")
