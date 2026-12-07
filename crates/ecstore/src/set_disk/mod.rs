@@ -7304,6 +7304,7 @@ fn collect_inline_data_shard_fileinfos_from_observations<'a>(
     }
     let mut data_files: smallvec::SmallVec<[Option<&FileInfo>; shard_source::INLINE_SHARD_SLOTS]> =
         smallvec::smallvec![None; data_shards];
+    let mut geometry_validated = false;
 
     for (disk_index, file_info) in observations {
         if !disk_is_online(disk_index) {
@@ -7321,11 +7322,19 @@ fn collect_inline_data_shard_fileinfos_from_observations<'a>(
         if file_info.erasure.index != block_index {
             return Err(GET_METADATA_EARLY_STOP_REASON_DATA_READ_INLINE_IDENTITY_MISMATCH);
         }
-        if !file_info.has_valid_erasure_geometry() {
-            return Err(GET_METADATA_EARLY_STOP_REASON_DATA_READ_INLINE_GEOMETRY);
-        }
         if !core::io_primitives::metadata_early_stop_candidate_matches(file_info, fi) {
-            return Err(GET_METADATA_EARLY_STOP_REASON_DATA_READ_INLINE_IDENTITY_MISMATCH);
+            return Err(if file_info.has_valid_erasure_geometry() {
+                GET_METADATA_EARLY_STOP_REASON_DATA_READ_INLINE_IDENTITY_MISMATCH
+            } else {
+                GET_METADATA_EARLY_STOP_REASON_DATA_READ_INLINE_GEOMETRY
+            });
+        }
+        // Identity matches all geometry fields other than the checked shard index.
+        if !geometry_validated {
+            if !file_info.has_valid_erasure_geometry() {
+                return Err(GET_METADATA_EARLY_STOP_REASON_DATA_READ_INLINE_GEOMETRY);
+            }
+            geometry_validated = true;
         }
         if file_info.data.as_ref().is_none_or(|data| data.is_empty()) {
             return Err(GET_METADATA_EARLY_STOP_REASON_DATA_READ_INLINE_MISSING_PAYLOAD);

@@ -7113,7 +7113,7 @@ fn collect_inline_data_shards_by_index_rejects_missing_data_shard() {
     let mut fi = inline_data_shard_fileinfo(2, 2, 1, &distribution, Some(b"x"));
     fi.erasure.index = 1;
     fi.erasure.distribution = distribution.clone();
-    let files = vec![
+    let mut files = vec![
         inline_data_shard_fileinfo(2, 2, 1, &distribution, Some(b"a")),
         inline_data_shard_fileinfo(2, 2, 2, &distribution, None),
         inline_data_shard_fileinfo(2, 2, 3, &distribution, Some(b"p")),
@@ -7124,6 +7124,20 @@ fn collect_inline_data_shards_by_index_rejects_missing_data_shard() {
     assert_eq!(
         collect_inline_data_shard_fileinfos_by_index_or_reason(&files, &fi, usize::MAX, |_| true).expect_err("invalid count"),
         GET_METADATA_EARLY_STOP_REASON_DATA_READ_INLINE_GEOMETRY,
+    );
+
+    files[1].erasure.distribution[1] = 1;
+    assert_eq!(
+        collect_inline_data_shard_fileinfos_by_index_or_reason(&files, &fi, 2, |_| true)
+            .expect_err("invalid geometry in the second shard"),
+        GET_METADATA_EARLY_STOP_REASON_DATA_READ_INLINE_GEOMETRY,
+    );
+    files[1].erasure.distribution[1] = 2;
+    files[1].data_dir = Some(Uuid::new_v4());
+    assert_eq!(
+        collect_inline_data_shard_fileinfos_by_index_or_reason(&files, &fi, 2, |_| true)
+            .expect_err("a different generation must be rejected"),
+        GET_METADATA_EARLY_STOP_REASON_DATA_READ_INLINE_IDENTITY_MISMATCH,
     );
 }
 
