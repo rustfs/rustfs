@@ -288,6 +288,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     mod linux_privileged_tests {
         use super::*;
+        use crate::heal::DiskError;
         use std::error::Error;
         use std::process::Command;
         use std::{fs, path::Path};
@@ -477,6 +478,7 @@ mod tests {
                     ],
                     async {
                         assert!(!directory_backed_replacement_fallback_enabled());
+                        new_disk(&target_endpoint, &options).await?;
                         let identities = probe_replacement_mounts(std::slice::from_ref(&disk), &[])
                             .await
                             .expect("data directory on its configured independent mount should be admitted");
@@ -487,11 +489,12 @@ mod tests {
                         run_command("umount", &["-l", &path_to_string(&target, "replacement mount")?])?;
                         assert!(!auto_replacement_target_ready(&disk, &[]).await);
 
-                        let exposed_disk = new_disk(&endpoint, &options).await?;
+                        assert!(matches!(new_disk(&target_endpoint, &options).await, Err(DiskError::VolumeNotFound)));
                         assert!(
-                            !auto_replacement_target_ready(&exposed_disk, &[]).await,
-                            "a new handle on the exposed parent filesystem must also be rejected"
+                            matches!(new_disk(&endpoint, &options).await, Err(DiskError::VolumeNotFound)),
+                            "opening the exposed parent filesystem must be rejected before initialization"
                         );
+                        assert!(fs::read_dir(&data)?.next().is_none(), "the fallback directory must stay untouched");
                         Ok(())
                     },
                 )

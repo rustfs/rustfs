@@ -15,3 +15,6 @@
 pub(crate) use rustfs_ecstore::api::bucket::utils::{
     check_object_name_for_length_and_slash, has_bad_path_component, is_valid_object_prefix,
 };
+
+#[cfg(unix)]
+pub(crate) use rustfs_ecstore::fuzz_exports::fuzz_configured_mount_root;
