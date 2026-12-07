@@ -5305,11 +5305,15 @@ impl ErasureCache {
     }
 
     fn get_for_file_info(&self, fi: &FileInfo) -> Result<Arc<coding::Erasure>> {
+        self.get_for_file_info_with_codec(fi, fi.uses_legacy_checksum)
+    }
+
+    fn get_for_file_info_with_codec(&self, fi: &FileInfo, uses_legacy: bool) -> Result<Arc<coding::Erasure>> {
         self.get_or_try_insert(ErasureCacheKey {
             data_shards: fi.erasure.data_blocks,
             parity_shards: fi.erasure.parity_blocks,
             block_size: fi.erasure.block_size,
-            uses_legacy: fi.uses_legacy_checksum,
+            uses_legacy,
         })
         .map_err(Error::from)
     }
@@ -5351,6 +5355,20 @@ mod erasure_cache_tests {
             assert!(!Arc::ptr_eq(&first, &shell));
         }
         assert_eq!(cache.entries.read().len(), 5);
+    }
+
+    #[test]
+    fn explicit_modern_codec_does_not_reuse_a_legacy_shell() {
+        let cache = ErasureCache::new();
+        let mut fi = FileInfo::new("object", 4, 2);
+        fi.uses_legacy_checksum = true;
+        let legacy = cache.get_for_file_info(&fi).expect("legacy read shell");
+        let modern = cache.get_for_file_info_with_codec(&fi, false).expect("modern write shell");
+
+        assert!(legacy.uses_legacy_codec());
+        assert!(!modern.uses_legacy_codec());
+        assert!(Arc::ptr_eq(&modern, &cache.get_for_file_info_with_codec(&fi, false).unwrap()));
+        assert_eq!(cache.entries.read().len(), 2);
     }
 
     #[test]
