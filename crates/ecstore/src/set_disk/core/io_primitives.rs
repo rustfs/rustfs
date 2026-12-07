@@ -4367,8 +4367,8 @@ fn rename_provably_below_quorum(
 async fn rollback_failed_rename(
     disks: &[Option<DiskStore>],
     file_infos: Vec<FileInfo>,
-    errs: &[Option<DiskError>],
-    dispatch_states: &[RenameDispatchState],
+    errs: Vec<Option<DiskError>>,
+    dispatch_states: smallvec::SmallVec<[RenameDispatchState; MAX_ERASURE_SET_DRIVE_COUNT]>,
     rollback_dirs: Vec<Option<Uuid>>,
     dst: (&str, &str),
     ownership: RenameRollbackOwnership,
@@ -4378,18 +4378,14 @@ async fn rollback_failed_rename(
         receipt,
         namespace_commit_guard,
     } = ownership;
-    let definitively_failed = rename_provably_below_quorum(disks.len(), errs, dispatch_states, write_quorum);
+    let definitively_failed = rename_provably_below_quorum(disks.len(), &errs, &dispatch_states, write_quorum);
     let owned_disks = disks.to_vec();
-    let owned_errs = errs.to_vec();
-    let owned_dispatch_states = dispatch_states.to_vec();
     let owned_dst = (dst.0.to_string(), dst.1.to_string());
     let coordinator_failure_receipt = receipt.clone();
     // Own both undo mutations and their accounting: a cancelled requester must
     // not leave detached disk tasks without the recovery evidence they produce.
     let rollback = tokio::spawn(async move {
         let disks = owned_disks.as_slice();
-        let errs = owned_errs.as_slice();
-        let dispatch_states = owned_dispatch_states.as_slice();
         let dst = (owned_dst.0.as_str(), owned_dst.1.as_str());
         let mut file_infos = file_infos;
 
@@ -5869,8 +5865,8 @@ impl SetDisks {
                     rollback_failed_rename(
                         &coordinator_disks,
                         file_infos,
-                        &errs,
-                        &dispatch_states,
+                        errs,
+                        dispatch_states,
                         data_dirs,
                         (&paths.dst_bucket, &paths.dst_object),
                         RenameRollbackOwnership {
@@ -6495,8 +6491,8 @@ impl SetDisks {
                 rollback_failed_rename(
                     disks,
                     Arc::unwrap_or_clone(file_infos),
-                    &errs,
-                    &dispatch_states,
+                    errs,
+                    dispatch_states,
                     data_dirs,
                     (dst_bucket, dst_object),
                     RenameRollbackOwnership {
