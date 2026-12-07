@@ -227,7 +227,10 @@ impl FolderScanner {
                         work.compacted_total.merge(&child.entry);
                         work.acknowledge(&folder_item.name, false, true);
                     } else if child.entry.failed_objects != 0 {
-                        self.coverage_gap = true;
+                        // Object failure debt is scoped to this compacted
+                        // directory: suppress its aggregate without pinning
+                        // the bucket-wide frontier for healthy siblings.
+                        work.gap = true;
                     }
                 }
                 outcome
@@ -324,5 +327,261 @@ impl FolderScanner {
             self.send_update().await;
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data_usage_define::{DataUsageScanIdentity, DataUsageScanPlanDigest};
+    use crate::{DiskOption, Endpoint, SCANNER_SLEEPER, new_disk};
+
+    #[tokio::test]
+    async fn compacted_directory_work_scopes_object_failure_debt_without_bucket_coverage_gap() {
+        use super::super::directory_cursor::{DirectoryScope, ScannerDirectory};
+
+        let temp_dir = tempfile::tempdir().expect("create temp scanner dir");
+        std::fs::create_dir_all(temp_dir.path().join("bucket/b")).expect("create failed child dir");
+        std::fs::create_dir_all(temp_dir.path().join("bucket/z")).expect("create healthy child dir");
+        let mut endpoint = Endpoint::try_from(temp_dir.path().to_string_lossy().as_ref()).expect("parse local endpoint");
+        endpoint.set_pool_index(0);
+        endpoint.set_set_index(0);
+        endpoint.set_disk_index(0);
+        let disk = new_disk(
+            &endpoint,
+            &DiskOption {
+                cleanup: false,
+                health_check: false,
+            },
+        )
+        .await
+        .expect("create local disk");
+
+        let source = DataUsageCacheSource::new(0, 0);
+        let plan_digest = DataUsageScanPlanDigest([7; 32]);
+        let identity = DataUsageScanIdentity {
+            version: 1,
+            bucket_incarnation: uuid::Uuid::from_u128(1),
+            set_layout: DataUsageScanPlanDigest([9; 32]),
+            publication_epoch: 1,
+            tier_registry_generation: 0,
+            scan_mode: HealScanMode::Normal,
+        };
+        let mut cache = DataUsageCache::default();
+        cache.prepare_bucket_checkpoint("bucket", 1, 1, source, plan_digest, identity);
+        cache.info.scan_progress = Some(crate::DataUsageScanProgress {
+            started_plan: plan_digest,
+            requested_plan: plan_digest,
+        });
+
+        let (update_tx, _update_rx) = mpsc::channel(4);
+        let update_current_path: UpdateCurrentPathFn = Arc::new(|_: &str| Box::pin(async {}));
+        let mut scanner = FolderScanner {
+            root: temp_dir.path().to_string_lossy().to_string(),
+            old_cache: cache.clone(),
+            new_cache: cache.clone(),
+            data_usage_scanner_debug: false,
+            heal_object_select: 0,
+            scan_mode: HealScanMode::Normal,
+            is_erasure_mode: false,
+            prefix_scan_scope: None,
+            failed_object_ttl_secs: u64::MAX,
+            failed_objects_max: usize::MAX,
+            failed_object_paths_seen: HashSet::new(),
+            resolved_failed_object_paths: HashSet::new(),
+            sleeper: SCANNER_SLEEPER.clone(),
+            pacing_debt: PacingDebt::default(),
+            node_admission: None,
+            disks: Vec::new(),
+            disks_quorum: 0,
+            usage_updates: Some(ScannerUsageUpdates::new(update_tx, "bucket".to_string())),
+            checkpoint_tx: None,
+            checkpoint_ancestors: Vec::new(),
+            checkpoint_depth: 0,
+            checkpoint_objects: 0,
+            object_metadata_visits: metrics::Counter::noop(),
+            #[cfg(feature = "diagnostic-prefix-attribution")]
+            prefix_attribution: None,
+            last_checkpoint_objects: 0,
+            last_checkpoint_at: Instant::now(),
+            last_checkpoint_build_time: Duration::ZERO,
+            update_current_path,
+            budget: ScannerCycleBudget::new(&CancellationToken::new(), Default::default()),
+            skip_heal: Arc::new(AtomicBool::new(false)),
+            local_disk: disk.clone(),
+            notification_bucket_incarnation: None,
+            local_stop: None,
+            tier_registry: TierRegistrySnapshot {
+                generation: 0,
+                names: Arc::new([]),
+                refresh_failed: false,
+            },
+            pending_heals_changed: false,
+            coverage_frontier: None,
+            resume_frontier: None,
+            resume_failed_paths: Vec::new(),
+            coverage_gap: false,
+            raw_enumeration_progress: Vec::new(),
+            directory_checkpoints: HashMap::new(),
+            pending_size_reconciliation_keys: HashSet::new(),
+            pending_size_reconciliation_scopes: HashSet::new(),
+            pending_size_reconciliation_truncated: false,
+            list_path_raw_options_observer: None,
+            defer_abandoned_entries_until_finished: false,
+            partial_heal_candidate_limit: None,
+            partial_heal_discovery_observer: None,
+        };
+
+        let scope = DirectoryScope::new(&disk, &cache, FolderScanMode::Namespace, None).expect("directory scope from cache");
+        let bucket_path = temp_dir.path().join("bucket");
+        let budget = ScannerCycleBudget::new(&CancellationToken::new(), Default::default());
+        let saved = Arc::new(std::sync::Mutex::new(None));
+        let mut directory = ScannerDirectory::open(
+            bucket_path.to_str().expect("fixture path"),
+            "bucket",
+            Some(scope),
+            budget,
+            Some(saved.clone()),
+        )
+        .await
+        .expect("open indexed bucket directory");
+        while directory.peek_entry().await.expect("read bucket entry").is_some() {
+            directory.accept_entry();
+        }
+
+        let mut listing = FolderListing {
+            dir_reader: Some(directory),
+            queued_folders: Vec::new().into_iter(),
+            acknowledge_previous: None,
+            force_compact: false,
+            isolate_compacted_children: false,
+            found_object_metadata: false,
+            forward_sweep: true,
+            active_life_cycle: None,
+            abandoned_children: DataUsageHashMap::new(),
+            healing: None,
+        };
+        let bucket_hash = hash_path("bucket");
+        let mut parent_frame = FolderFrame {
+            folder: CachedFolder {
+                name: "bucket".to_string(),
+                parent: None,
+                object_heal_prob_div: 1,
+            },
+            mode: FolderScanMode::Namespace,
+            hash: bucket_hash.clone(),
+            entry: DataUsageEntry {
+                compacted: true,
+                ..Default::default()
+            },
+            was_compacted: false,
+            started: Instant::now(),
+            trace_started_at: None,
+        };
+
+        let ctx = CancellationToken::new();
+        let failed = scanner
+            .next_queued_child(&ctx, &mut parent_frame, &mut listing)
+            .await
+            .expect("queue failed child")
+            .expect("queued failed child");
+        assert_eq!(failed.folder.name, "bucket/b");
+        assert!(matches!(failed.accounting, ChildAccounting::Summary { isolated: false }));
+
+        let failed_frame = FolderFrame {
+            folder: failed.folder.clone(),
+            mode: failed.mode,
+            hash: hash_path(&failed.folder.name),
+            entry: DataUsageEntry {
+                failed_objects: 1,
+                ..Default::default()
+            },
+            was_compacted: false,
+            started: Instant::now(),
+            trace_started_at: None,
+        };
+        assert!(
+            scanner
+                .accept_queued_child(
+                    &ctx,
+                    &mut parent_frame,
+                    &mut listing,
+                    &failed_frame,
+                    failed.accounting,
+                    Ok(FolderScanOutcome::Namespace),
+                )
+                .await
+                .expect("accept failed child")
+        );
+        assert_eq!(parent_frame.entry.failed_objects, 1, "object debt must stay in the parent entry");
+        assert!(
+            !scanner.coverage_gap,
+            "object debt inside indexed work must stay directory-scoped, not become a bucket coverage gap"
+        );
+        assert!(
+            listing
+                .dir_reader
+                .as_mut()
+                .and_then(ScannerDirectory::work)
+                .expect("indexed work")
+                .gap,
+            "failed child must suppress the compacted aggregate through work.gap"
+        );
+
+        let healthy = scanner
+            .next_queued_child(&ctx, &mut parent_frame, &mut listing)
+            .await
+            .expect("queue healthy sibling")
+            .expect("queued healthy sibling");
+        assert_eq!(healthy.folder.name, "bucket/z");
+        let healthy_frame = FolderFrame {
+            folder: healthy.folder.clone(),
+            mode: healthy.mode,
+            hash: hash_path(&healthy.folder.name),
+            entry: DataUsageEntry {
+                objects: 1,
+                size: 1,
+                ..Default::default()
+            },
+            was_compacted: false,
+            started: Instant::now(),
+            trace_started_at: None,
+        };
+        assert!(
+            scanner
+                .accept_queued_child(
+                    &ctx,
+                    &mut parent_frame,
+                    &mut listing,
+                    &healthy_frame,
+                    healthy.accounting,
+                    Ok(FolderScanOutcome::Namespace),
+                )
+                .await
+                .expect("accept healthy sibling")
+        );
+        assert_eq!(
+            scanner.coverage_frontier.as_deref(),
+            Some("bucket/z"),
+            "healthy siblings after scoped debt must still advance the checkpoint frontier"
+        );
+        assert_eq!(
+            scanner.new_cache.info.scan_resume_after.as_deref(),
+            Some("bucket/z"),
+            "the live resume hint must follow the healthy sibling"
+        );
+
+        listing
+            .dir_reader
+            .as_mut()
+            .and_then(ScannerDirectory::work)
+            .expect("indexed work")
+            .checkpoint();
+        let guard = saved.lock().expect("directory checkpoint slot");
+        let checkpoint = guard.as_ref().expect("saved directory checkpoint");
+        assert!(
+            checkpoint.scheduling_progress(&cache.info).1.is_none(),
+            "failed object debt must keep the compacted directory aggregate uncertified"
+        );
     }
 }
