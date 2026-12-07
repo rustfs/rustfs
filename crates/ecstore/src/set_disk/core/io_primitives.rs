@@ -1006,6 +1006,13 @@ impl BitrotReaderSetup {
     }
 }
 
+fn disk_shard_path(object: &str, file: &FileInfo, part_number: usize) -> Option<String> {
+    file.data.is_none().then(|| {
+        let data_dir = file.data_dir.unwrap_or_default();
+        format!("{object}/{data_dir}/part.{part_number}")
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::set_disk) fn schedule_bitrot_reader_task_with_frame_size<'a>(
     reader_tasks: &mut FuturesUnordered<BitrotReaderTask<'a>>,
@@ -1030,16 +1037,15 @@ pub(in crate::set_disk) fn schedule_bitrot_reader_task_with_frame_size<'a>(
     }
 
     let inline_data = files[idx].data.clone();
-    let data_dir = files[idx].data_dir.unwrap_or_default();
     let disk = disks[idx].as_ref();
-    let path = format!("{object}/{data_dir}/part.{part_number}");
+    let path = disk_shard_path(object, &files[idx], part_number);
 
     reader_tasks.push(Box::pin(async move {
         let result = create_bitrot_reader_from_bytes_with_frame_size_and_stage_metrics(
             inline_data,
             disk,
             bucket,
-            &path,
+            path.as_deref().unwrap_or(object),
             read_offset,
             read_length,
             shard_size,
@@ -1148,8 +1154,11 @@ fn deferred_reader_reopener_with_frame_size(
     skip_verify_bitrot: bool,
     use_mmap_read: bool,
 ) -> DeferredReaderReopener {
-    let bucket = bucket.to_owned();
-    let path = path.to_owned();
+    let (bucket, path) = if inline_data.is_some() {
+        (String::new(), String::new())
+    } else {
+        (bucket.to_owned(), path.to_owned())
+    };
     Arc::new(move |stripe_index| {
         let (reader, handle) = create_deferred_bitrot_reader_with_stripe_handle_and_frame_size(
             inline_data.clone(),
@@ -1294,14 +1303,14 @@ fn fill_deferred_bitrot_readers_with_frame_size_and_skip(
         let skip_eager = !setup.attempted[idx] && skip_eager_deferred.get(idx).copied().unwrap_or(false);
         let inline_data = files[idx].data.clone();
         let disk = disks[idx].clone();
-        let data_dir = files[idx].data_dir.unwrap_or_default();
-        let path = format!("{object}/{data_dir}/part.{part_number}");
+        let disk_path = disk_shard_path(object, &files[idx], part_number);
+        let path = disk_path.as_deref().unwrap_or(object);
         let reopener = (demand_bound_lockstep || preserve_hedged_readers || skip_eager).then(|| {
             deferred_reader_reopener_with_frame_size(
                 inline_data.clone(),
                 disk.clone(),
                 bucket,
-                &path,
+                path,
                 read_offset,
                 read_length,
                 shard_size,
@@ -1328,7 +1337,7 @@ fn fill_deferred_bitrot_readers_with_frame_size_and_skip(
             inline_data,
             disk,
             bucket,
-            &path,
+            path,
             read_offset,
             read_length,
             shard_size,
@@ -1361,14 +1370,14 @@ fn fill_deferred_bitrot_readers_with_frame_size_and_skip(
 
         let inline_data = files[idx].data.clone();
         let disk = disks[idx].clone();
-        let data_dir = files[idx].data_dir.unwrap_or_default();
-        let path = format!("{object}/{data_dir}/part.{part_number}");
+        let disk_path = disk_shard_path(object, &files[idx], part_number);
+        let path = disk_path.as_deref().unwrap_or(object);
         let reopener = demand_bound_lockstep.then(|| {
             deferred_reader_reopener_with_frame_size(
                 inline_data.clone(),
                 disk.clone(),
                 bucket,
-                &path,
+                path,
                 read_offset,
                 read_length,
                 shard_size,
@@ -1382,7 +1391,7 @@ fn fill_deferred_bitrot_readers_with_frame_size_and_skip(
             inline_data,
             disk,
             bucket,
-            &path,
+            path,
             read_offset,
             read_length,
             shard_size,
