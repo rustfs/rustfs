@@ -1491,6 +1491,7 @@ impl SetDisks {
             PostQuorumStragglerGrace,
         }
 
+        let mut wait_sleep = std::pin::pin!(None::<tokio::time::Sleep>);
         loop {
             let mut defer_pending_inline_data_shard = false;
             let active_timer = [
@@ -1503,10 +1504,21 @@ impl SetDisks {
             .min_by_key(|(deadline, _)| *deadline);
 
             let result = if let Some((deadline, timer_kind)) = active_timer {
+                if let Some(mut sleep) = wait_sleep.as_mut().as_pin_mut() {
+                    if sleep.deadline() != deadline {
+                        sleep.as_mut().reset(deadline);
+                    }
+                } else {
+                    wait_sleep.set(Some(tokio::time::sleep_until(deadline)));
+                }
+                let sleep = wait_sleep
+                    .as_mut()
+                    .as_pin_mut()
+                    .expect("active metadata deadline has a timer");
                 tokio::select! {
                     result = join_set.join_next_with_id() => result,
                     _ = async {
-                        tokio::time::sleep_until(deadline).await;
+                        sleep.await;
                         #[cfg(test)]
                         if matches!(
                             timer_kind,
@@ -1610,6 +1622,7 @@ impl SetDisks {
                     }
                 }
             } else {
+                wait_sleep.set(None);
                 join_set.join_next_with_id().await
             };
             let Some(result) = result else { break };
