@@ -16,7 +16,32 @@
 //! property fuzz target entrypoints on stable `cargo test` without requiring
 //! nightly `cargo-fuzz` / `-Zsanitizer=fuzzer`.
 
+use std::fs;
+use std::path::Path;
+
 use serde_json::json;
+
+fn replay_checked_in_corpus(target: &str, exercise: fn(&[u8])) {
+    let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("corpus").join(target);
+    let mut seeds: Vec<_> = fs::read_dir(corpus)
+        .expect("open checked-in fuzz corpus")
+        .map(|entry| entry.expect("read corpus entry").path())
+        .filter(|path| path.is_file())
+        .collect();
+    seeds.sort_unstable();
+    assert!(!seeds.is_empty(), "no seeds for {target}");
+
+    for seed in seeds {
+        let input = fs::read(&seed).expect("read checked-in seed");
+        assert!(!input.is_empty(), "empty seed: {}", seed.display());
+        exercise(&input);
+    }
+}
+
+#[test]
+fn smoke_fuzz_extract_quota() {
+    replay_checked_in_corpus("fuzz_extract_quota", rustfs_fuzz::fuzz_extract_quota);
+}
 
 /// Simple SplitMix64 deterministic PRNG for reproducible synthetic fuzz buffers.
 struct SplitMix64(u64);

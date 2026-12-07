@@ -17,6 +17,8 @@
 
 #[cfg(feature = "core")]
 mod core;
+#[cfg(feature = "core")]
+mod extract_quota;
 #[cfg(feature = "s3-select")]
 mod s3_select;
 #[cfg(feature = "core")]
@@ -24,6 +26,8 @@ pub use core::{
     fuzz_bitrot_framing, fuzz_filemeta_decode, fuzz_iam_policy_eval, fuzz_kms_envelope, fuzz_s3_sigv4_and_xml,
     validate_xml_envelope_bounds,
 };
+#[cfg(feature = "core")]
+pub use extract_quota::fuzz_extract_quota;
 #[cfg(feature = "s3-select")]
 pub use s3_select::{fuzz_s3_select_sql, verify_s3_select_dos_guards};
 
