@@ -1267,7 +1267,7 @@ impl SetDisks {
                     return Err(err);
                 }
             };
-        if Self::is_null_version_request(&vid) && metadata_fanout_complete && !crate::bucket::utils::is_meta_bucketname(bucket) {
+        if Self::is_null_version_request(vid) && metadata_fanout_complete && !crate::bucket::utils::is_meta_bucketname(bucket) {
             match self
                 .inspect_sub_write_quorum_overwrite_evidence(&disks, bucket, object, vid, &parts_metadata, &errs, &fi)
                 .await
