@@ -4885,6 +4885,74 @@ mod resume_loop_tests {
     }
 
     #[tokio::test]
+    async fn auto_replacement_rejects_unverified_absence_receipts() {
+        use crate::heal::outcome::HealObjectDisposition;
+
+        let absent = Some(HealObjectDisposition::AuthoritativelyAbsent);
+        for (case, disposition, mismatch) in [
+            ("missing receipt", None, None),
+            ("non-absent disposition", Some(HealObjectDisposition::Repaired), None),
+            ("mismatched bucket", absent.clone(), Some("bucket")),
+            ("mismatched object", absent.clone(), Some("object")),
+            ("mismatched version", absent.clone(), Some("version")),
+            ("mismatched incarnation", absent.clone(), Some("incarnation")),
+            ("mismatched pool", absent.clone(), Some("pool")),
+            ("mismatched set", absent, Some("set")),
+        ] {
+            let mut env = make_env_with_targets(vec!["replacement-a".to_string()]).await;
+            env.healer.source = HealRequestSource::AutoHeal;
+            env.healer = env
+                .healer
+                .with_replacement_targets(vec!["replacement-a".to_string()], Some(env.task_id.clone()))
+                .with_replacement_execution(Some(crate::heal::storage::ReplacementExecution::for_test(Vec::new(), Vec::new())));
+
+            let object = "deleted-after-listing";
+            let version = uuid::Uuid::nil().to_string();
+            env.storage.set_page(
+                None,
+                Page {
+                    items: vec![item(object, Some(&version), false)],
+                    next: None,
+                    truncated: false,
+                },
+            );
+            env.storage.set_result(
+                object,
+                Some(&version),
+                HealResultItem {
+                    object: object.to_string(),
+                    after: Infos {
+                        drives: vec![HealDriveInfo {
+                            endpoint: "replacement-a".to_string(),
+                            state: "missing".to_string(),
+                            ..Default::default()
+                        }],
+                    },
+                    ..Default::default()
+                },
+            );
+            env.storage
+                .receipts
+                .lock()
+                .expect("receipt fixture lock")
+                .insert(compose_key(object, Some(&version)), disposition);
+            *env.storage.receipt_mismatch.lock().expect("receipt mismatch fixture lock") = mismatch;
+
+            let (processed, successful, failed, skipped, result) = run(&env).await;
+            result.expect("the test page should finish");
+            assert_eq!(
+                (processed, successful, failed, skipped),
+                (1, 0, 0, 1),
+                "{case} must not settle an uncommitted replacement target"
+            );
+            assert!(
+                env.storage.calls().len() > 1,
+                "{case} should retry as a transient skip instead of settling on the first attempt"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn replacement_target_missing_from_success_result_retries_the_full_pass() {
         let env = make_env_with_targets(vec!["replacement-a".to_string()]).await;
         env.storage.set_page(

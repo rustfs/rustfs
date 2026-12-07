@@ -26,10 +26,9 @@ use rustfs_utils::http::headers::{
     SSEC_ALGORITHM_HEADER, SSEC_KEY_MD5_HEADER,
 };
 use rustfs_utils::http::object_encryption_keys::{
-    INTERNAL_ENCRYPTION_CONTEXT_HEADER, INTERNAL_ENCRYPTION_KEY_ID_HEADER, MINIO_INTERNAL_ENCRYPTION_KMS_CONTEXT_HEADER,
-    MINIO_INTERNAL_ENCRYPTION_KMS_KEY_ID_HEADER, MINIO_INTERNAL_ENCRYPTION_KMS_SEALED_KEY_HEADER,
-    MINIO_INTERNAL_ENCRYPTION_S3_SEALED_KEY_HEADER, MINIO_INTERNAL_ENCRYPTION_SSEC_SEALED_KEY_HEADER, SSEType,
-    normalize_managed_metadata,
+    INTERNAL_ENCRYPTION_KEY_ID_HEADER, MINIO_INTERNAL_ENCRYPTION_KMS_CONTEXT_HEADER, MINIO_INTERNAL_ENCRYPTION_KMS_KEY_ID_HEADER,
+    MINIO_INTERNAL_ENCRYPTION_KMS_SEALED_KEY_HEADER, MINIO_INTERNAL_ENCRYPTION_S3_SEALED_KEY_HEADER,
+    MINIO_INTERNAL_ENCRYPTION_SSEC_SEALED_KEY_HEADER, SSEType, managed_encryption_context,
 };
 use std::collections::HashMap;
 
@@ -471,7 +470,6 @@ pub fn project_sse_read_response_headers(
         key_id = Some(value);
     }
 
-    let normalized_managed = normalize_managed_metadata(metadata.as_ref(), Some(recode_minio_kms_context));
     let mut response_headers = HeaderMap::with_capacity(3);
     match mode {
         SSEType::SseS3 => {
@@ -492,19 +490,16 @@ pub fn project_sse_read_response_headers(
             response_headers.insert(X_AMZ_SERVER_SIDE_ENCRYPTION, HeaderValue::from_static(AMZ_ENCRYPTION_KMS));
             insert_sse_response_header(&mut response_headers, X_AMZ_SERVER_SIDE_ENCRYPTION_AWS_KMS_KEY_ID, key_id)?;
 
-            if metadata.contains_key(MINIO_INTERNAL_ENCRYPTION_KMS_CONTEXT_HEADER)
-                && !normalized_managed.contains_key(INTERNAL_ENCRYPTION_CONTEXT_HEADER)
-            {
-                return Err(invalid_sse_response_metadata());
-            }
-            if let Some(context) = normalized_managed.get(INTERNAL_ENCRYPTION_CONTEXT_HEADER) {
-                serde_json::from_str::<HashMap<String, String>>(context).map_err(|_| invalid_sse_response_metadata())?;
-                let encoded = BASE64_STANDARD.encode_to_string(context);
+            if let Some(context) = managed_encryption_context(metadata.as_ref(), recode_minio_kms_context) {
+                serde_json::from_str::<HashMap<String, String>>(&context).map_err(|_| invalid_sse_response_metadata())?;
+                let encoded = BASE64_STANDARD.encode_to_string(context.as_bytes());
                 insert_sse_response_header(&mut response_headers, X_AMZ_SERVER_SIDE_ENCRYPTION_CONTEXT, &encoded)?;
+            } else if metadata.contains_key(MINIO_INTERNAL_ENCRYPTION_KMS_CONTEXT_HEADER) {
+                return Err(invalid_sse_response_metadata());
             }
         }
         SSEType::SseC => {
-            if key_id.is_some() || normalized_managed.contains_key(INTERNAL_ENCRYPTION_CONTEXT_HEADER) {
+            if key_id.is_some() || managed_encryption_context(metadata.as_ref(), recode_minio_kms_context).is_some() {
                 return Err(invalid_sse_response_metadata());
             }
             let algorithm = sse_customer_algorithm

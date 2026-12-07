@@ -2566,11 +2566,6 @@ mod restore_metadata_update_tests {
     }
 }
 
-fn erasure_from_file_info(fi: &FileInfo, uses_legacy: bool) -> Result<coding::Erasure> {
-    coding::Erasure::try_new_with_options(fi.erasure.data_blocks, fi.erasure.parity_blocks, fi.erasure.block_size, uses_legacy)
-        .map_err(Error::from)
-}
-
 async fn get_object_reader_with_context(
     ctx: &InstanceContext,
     reader: Box<dyn AsyncRead + Unpin + Send + Sync>,
@@ -4511,6 +4506,28 @@ impl SetDisks {
         }
     }
 
+    async fn reclaim_put_old_data_dir(
+        &self,
+        disks: &[Option<DiskStore>],
+        bucket: &str,
+        object: &str,
+        old_dir: Uuid,
+        committed_data_dir: Option<Uuid>,
+        write_quorum: usize,
+    ) {
+        let mut old_dir_buffer = Uuid::encode_buffer();
+        let mut committed_dir_buffer = Uuid::encode_buffer();
+        let old_dir: &str = old_dir.hyphenated().encode_lower(&mut old_dir_buffer);
+        let committed_dir = committed_data_dir
+            .unwrap_or_default()
+            .hyphenated()
+            .encode_lower(&mut committed_dir_buffer);
+        let cleanup = self
+            .commit_rename_data_dir_and_mark_capacity(disks, bucket, object, old_dir, committed_dir, write_quorum)
+            .await;
+        self.report_old_data_dir_cleanup(bucket, object, old_dir, &cleanup);
+    }
+
     async fn cleanup_rename_tail_target(
         &self,
         target: RenameTailCleanup,
@@ -4555,22 +4572,22 @@ impl SetDisks {
             receipt_started,
         );
         let commit_capacity_started = rustfs_io_metrics::put_stage_timer();
+        let mut old_dir_buffer = Uuid::encode_buffer();
+        let mut committed_dir_buffer = Uuid::encode_buffer();
+        let old_dir: &str = target.old_data_dir.hyphenated().encode_lower(&mut old_dir_buffer);
+        let committed_dir = committed_data_dir
+            .unwrap_or_default()
+            .hyphenated()
+            .encode_lower(&mut committed_dir_buffer);
         let cleanup = self
-            .commit_rename_data_dir_and_mark_capacity(
-                &disks,
-                bucket,
-                object,
-                &target.old_data_dir.to_string(),
-                &committed_data_dir.unwrap_or_default().to_string(),
-                1,
-            )
+            .commit_rename_data_dir_and_mark_capacity(&disks, bucket, object, old_dir, committed_dir, 1)
             .await;
         rustfs_io_metrics::record_put_object_stage_duration_from(
             rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_TAIL_CLEANUP_TARGET_COMMIT_CAPACITY,
             commit_capacity_started,
         );
         let report_started = rustfs_io_metrics::put_stage_timer();
-        self.report_old_data_dir_cleanup(bucket, object, &target.old_data_dir.to_string(), &cleanup);
+        self.report_old_data_dir_cleanup(bucket, object, old_dir, &cleanup);
         rustfs_io_metrics::record_put_object_stage_duration_from(
             rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_TAIL_CLEANUP_TARGET_REPORT,
             report_started,
@@ -4599,15 +4616,10 @@ impl SetDisks {
             return;
         };
         let path = old_data_cleanup_receipt_path(object, old_data_dir);
-        let futures = disks.iter().filter_map(|disk| {
-            disk.as_ref().map(|disk| {
-                let disk = disk.clone();
-                let encoded = encoded.clone();
-                let bucket = bucket.to_owned();
-                let path = path.clone();
-                async move { disk.write_all(&bucket, &path, encoded).await }
-            })
-        });
+        let futures = disks
+            .iter()
+            .flatten()
+            .map(|disk| disk.write_all(bucket, &path, encoded.clone()));
         for result in join_all(futures).await {
             if let Err(err) = result {
                 debug!(
@@ -4970,7 +4982,7 @@ impl SetDisks {
                 operation_first_poll_delay_started,
             );
             let operation_body_to_commit_submit_started = rustfs_io_metrics::put_stage_timer();
-            let erasure = Arc::new(erasure_from_file_info(&fi, false)?);
+            let erasure = self.erasure_cache.get_for_file_info_with_codec(&fi, false)?;
 
             let put_object_size = known_put_object_storage_size(data.size());
             let shard_file_size_raw = erasure.shard_file_size(put_object_size);
@@ -5021,10 +5033,9 @@ impl SetDisks {
             let tmp_data_dir = tmp_object.strip_suffix(part_suffix).unwrap_or_default();
             rustfs_io_metrics::record_put_object_path(write_path.metric_label());
             let writer_setup_stage_start = collect_stage_timing.then(Instant::now);
-            let (mut writers, errors) = if direct_inline_commit {
+            let (mut writers, errors, ready_count) = if direct_inline_commit {
                 const INLINE_ONLINE_CHECK_POST_QUORUM_GRACE: Duration = Duration::from_millis(100);
                 let disk_count = shuffle_disks.len();
-                let mut online = vec![false; disk_count];
                 let mut errors: Vec<Option<DiskError>> = vec![Some(DiskError::Timeout); disk_count];
                 let mut pending: futures::stream::FuturesUnordered<_> = shuffle_disks
                     .iter()
@@ -5039,13 +5050,14 @@ impl SetDisks {
                     })
                     .collect();
                 let mut ready_count = 0usize;
-                let mut grace_deadline: Option<tokio::time::Instant> = None;
+                let grace_sleep = None;
+                tokio::pin!(grace_sleep);
                 loop {
-                    let next = if let Some(deadline) = grace_deadline {
+                    let next = if let Some(sleep) = grace_sleep.as_mut().as_pin_mut() {
                         tokio::select! {
                             biased;
                             item = futures::StreamExt::next(&mut pending) => item,
-                            _ = tokio::time::sleep_until(deadline) => None,
+                            _ = sleep => None,
                         }
                     } else {
                         futures::StreamExt::next(&mut pending).await
@@ -5053,24 +5065,24 @@ impl SetDisks {
                     let Some((slot_idx, is_online)) = next else {
                         break;
                     };
-                    online[slot_idx] = is_online;
                     if is_online {
                         ready_count = ready_count.saturating_add(1);
                         errors[slot_idx] = None;
                     } else {
                         errors[slot_idx] = Some(DiskError::DiskNotFound);
                     }
-                    if grace_deadline.is_none() && ready_count >= write_quorum && !pending.is_empty() {
-                        grace_deadline = Some(tokio::time::Instant::now() + INLINE_ONLINE_CHECK_POST_QUORUM_GRACE);
+                    if grace_sleep.is_none() && ready_count >= write_quorum && !pending.is_empty() {
+                        grace_sleep.set(Some(tokio::time::sleep(INLINE_ONLINE_CHECK_POST_QUORUM_GRACE)));
                     }
                 }
                 drop(pending);
-                for (disk, is_online) in shuffle_disks.iter_mut().zip(online) {
-                    if !is_online {
+                for (disk, error) in shuffle_disks.iter_mut().zip(&errors) {
+                    if error.is_some() {
                         *disk = None;
                     }
                 }
-                (std::iter::repeat_with(|| None).take(disk_count).collect(), errors)
+                // The inline encoder returns encoded shards directly.
+                (Vec::new(), errors, ready_count)
             } else {
                 const WRITER_SETUP_POST_QUORUM_GRACE: Duration = Duration::from_millis(150);
                 let tmp_object = tmp_object.as_str();
@@ -5118,13 +5130,14 @@ impl SetDisks {
                     })
                     .collect();
                 let mut ready_count = 0usize;
-                let mut grace_deadline: Option<tokio::time::Instant> = None;
+                let grace_sleep = None;
+                tokio::pin!(grace_sleep);
                 loop {
-                    let next = if let Some(deadline) = grace_deadline {
+                    let next = if let Some(sleep) = grace_sleep.as_mut().as_pin_mut() {
                         tokio::select! {
                             biased;
                             item = futures::StreamExt::next(&mut pending) => item,
-                            _ = tokio::time::sleep_until(deadline) => None,
+                            _ = sleep => None,
                         }
                     } else {
                         futures::StreamExt::next(&mut pending).await
@@ -5137,12 +5150,12 @@ impl SetDisks {
                     }
                     writers[slot_idx] = writer;
                     errors[slot_idx] = error;
-                    if grace_deadline.is_none() && ready_count >= write_quorum && !pending.is_empty() {
-                        grace_deadline = Some(tokio::time::Instant::now() + WRITER_SETUP_POST_QUORUM_GRACE);
+                    if grace_sleep.is_none() && ready_count >= write_quorum && !pending.is_empty() {
+                        grace_sleep.set(Some(tokio::time::sleep(WRITER_SETUP_POST_QUORUM_GRACE)));
                     }
                 }
                 drop(pending);
-                (writers, errors)
+                (writers, errors, ready_count)
             };
             let writer_setup_elapsed = writer_setup_stage_start.map(|stage_start| stage_start.elapsed());
             let writer_setup_ms = writer_setup_elapsed
@@ -5155,8 +5168,7 @@ impl SetDisks {
                 );
             }
 
-            let nil_count = errors.iter().filter(|&e| e.is_none()).count();
-            if nil_count < write_quorum {
+            if ready_count < write_quorum {
                 error!(
                     event = EVENT_SET_DISK_WRITE,
                     component = LOG_COMPONENT_ECSTORE,
@@ -5164,7 +5176,7 @@ impl SetDisks {
                     bucket,
                     object,
                     write_quorum,
-                    available_writers = nil_count,
+                    available_writers = ready_count,
                     state = "write_quorum_unavailable",
                     error = ?errors,
                     "Set disk write quorum unavailable"
@@ -5204,7 +5216,7 @@ impl SetDisks {
                 SmallWritePath::PipelineBatchedLarge => IntegrityEncodeMode::Batched,
                 SmallWritePath::Pipeline => IntegrityEncodeMode::Streaming,
             };
-            let (reader, w_size, inline_shards, integrity) = Arc::clone(&erasure)
+            let (reader, w_size, mut inline_shards, integrity) = Arc::clone(&erasure)
                 .encode_with_shard_integrity(
                     stream,
                     &mut writers,
@@ -5410,6 +5422,10 @@ impl SetDisks {
                 .iter()
                 .rposition(Option::is_some)
                 .ok_or_else(|| Error::other("put_object write quorum unavailable after encode"))?;
+            // The new encoding owns the layout marker for every shard.
+            if !is_inline_buffer {
+                rustfs_utils::http::remove_str(&mut fi.metadata, rustfs_utils::http::SUFFIX_INLINE_DATA);
+            }
             let mut base_file_info = fi;
             let mut parts_metadatas = Vec::with_capacity(shuffle_disks.len());
             for (i, disk) in shuffle_disks.iter().enumerate() {
@@ -5424,21 +5440,18 @@ impl SetDisks {
                     base_file_info.clone()
                 };
                 if is_inline_buffer {
-                    if let Some(shards) = inline_shards.as_ref() {
+                    if let Some(shards) = inline_shards.as_mut() {
                         pfi.data = Some(
                             shards
-                                .get(i)
-                                .cloned()
+                                .get_mut(i)
+                                .map(std::mem::take)
                                 .ok_or_else(|| Error::other(format!("inline encoder omitted disk shard {i}")))?,
                         );
-                    } else if let Some(writer) = writers[i].take() {
+                    } else if let Some(writer) = writers.get_mut(i).and_then(Option::take) {
                         pfi.data = Some(writer.into_inline_data().unwrap_or_default());
                     }
 
                     pfi.set_inline_data();
-                } else {
-                    // Layout belongs to this encoding, not to inherited source metadata.
-                    rustfs_utils::http::remove_str(&mut pfi.metadata, rustfs_utils::http::SUFFIX_INLINE_DATA);
                 }
                 parts_metadatas.push(pfi);
             }
@@ -6986,7 +6999,6 @@ impl SetDisks {
 
                 let mut cleanup_stage_ms: Option<u64> = None;
                 if let Some(old_dir) = op_old_dir {
-                    let committed_dir = committed_data_dir.unwrap_or_default().to_string();
                     let cleanup_stage_start = Instant::now();
                     // backlog#898: reclaiming the dereferenced old data dir is
                     // best-effort and returns a receipt (never `Err`). A failed GC
@@ -6994,38 +7006,31 @@ impl SetDisks {
                     // deliberately do NOT `?`-propagate it into a 503. On residue the
                     // report path emits the leak metric and enqueues a heal.
                     if commit_cleanup_reservation.is_none() {
-                        let cleanup = commit_set
-                            .commit_rename_data_dir_and_mark_capacity(
+                        commit_set
+                            .reclaim_put_old_data_dir(
                                 &cleanup_disks,
                                 &commit_bucket,
                                 &commit_object,
-                                &old_dir.to_string(),
-                                &committed_dir,
+                                old_dir,
+                                committed_data_dir,
                                 write_quorum,
                             )
                             .await;
-                        commit_set.report_old_data_dir_cleanup(&commit_bucket, &commit_object, &old_dir.to_string(), &cleanup);
                     } else {
                         let cleanup_set = commit_set.clone();
                         let cleanup_bucket = commit_bucket.clone();
                         let cleanup_object = commit_object.clone();
                         cleanup_runtime::run(commit_cleanup_reservation.clone(), async move {
-                            let cleanup = cleanup_set
-                                .commit_rename_data_dir_and_mark_capacity(
+                            cleanup_set
+                                .reclaim_put_old_data_dir(
                                     &cleanup_disks,
                                     &cleanup_bucket,
                                     &cleanup_object,
-                                    &old_dir.to_string(),
-                                    &committed_dir,
+                                    old_dir,
+                                    committed_data_dir,
                                     write_quorum,
                                 )
                                 .await;
-                            cleanup_set.report_old_data_dir_cleanup(
-                                &cleanup_bucket,
-                                &cleanup_object,
-                                &old_dir.to_string(),
-                                &cleanup,
-                            );
                         })
                         .await;
                     }
@@ -15053,7 +15058,7 @@ mod erasure_construction_tests {
         let mut fi = FileInfo::new("object", 2, 2);
         fi.erasure.block_size = 0;
 
-        let error = match erasure_from_file_info(&fi, false) {
+        let error = match crate::set_disk::ErasureCache::new().get_for_file_info_with_codec(&fi, false) {
             Ok(_) => panic!("invalid object erasure metadata must be rejected"),
             Err(error) => error,
         };
@@ -17046,7 +17051,10 @@ mod inline_put_commit_path_tests {
                 .data
                 .as_ref()
                 .unwrap_or_else(|| panic!("disk {disk_index} should persist inline bitrot bytes"));
-            let erasure = erasure_from_file_info(&file_info, false).expect("persisted erasure layout should be valid");
+            let erasure = set_disks
+                .erasure_cache
+                .get_for_file_info(&file_info)
+                .expect("persisted erasure layout should be valid");
             let logical_shard_size =
                 usize::try_from(erasure.shard_file_size(payload.len() as i64)).expect("logical shard size should fit usize");
             coding::bitrot_verify(
@@ -17314,6 +17322,10 @@ mod inline_put_commit_path_tests {
                     .await
                     .expect("read persisted layout");
                 assert!(!fi.inline_data(), "external shards must not inherit the inline marker");
+                assert!(
+                    !rustfs_utils::http::contains_key_str(&fi.metadata, rustfs_utils::http::SUFFIX_INLINE_DATA),
+                    "external shards must clear every spelling of the inline marker"
+                );
                 let generation = fi.data_dir.expect("external metadata must name its data directory");
                 let dir = root.path().join(bucket).join(object).join(generation.to_string());
                 assert!(dir.join("part.1").is_file(), "current generation must retain its shard");
@@ -17530,7 +17542,7 @@ mod inline_put_commit_path_tests {
     }
 
     #[tokio::test]
-    async fn repeated_gets_reuse_the_set_erasure_shell() {
+    async fn puts_and_gets_reuse_the_set_erasure_shell() {
         let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
         let bucket = "get-erasure-shell-cache";
         let object = "object.bin";
@@ -17542,7 +17554,11 @@ mod inline_put_commit_path_tests {
             .put_object(bucket, object, &mut reader, &ObjectOptions::default())
             .await
             .expect("non-inline object should commit");
-        assert!(set_disks.erasure_cache.entries.read().is_empty());
+        let write_shell = {
+            let entries = set_disks.erasure_cache.entries.read();
+            assert_eq!(entries.len(), 1);
+            Arc::clone(entries.values().next().expect("PUT should populate the layout cache"))
+        };
 
         for _ in 0..2 {
             let mut object_reader = set_disks
@@ -17556,7 +17572,12 @@ mod inline_put_commit_path_tests {
                 .await
                 .expect("cached-shell GET should stream");
             assert_eq!(restored, payload);
-            assert_eq!(set_disks.erasure_cache.entries.read().len(), 1);
+            let entries = set_disks.erasure_cache.entries.read();
+            assert_eq!(entries.len(), 1);
+            assert!(Arc::ptr_eq(
+                &write_shell,
+                entries.values().next().expect("GET should use the cached layout")
+            ));
         }
     }
 

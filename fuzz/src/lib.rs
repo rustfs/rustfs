@@ -18,7 +18,11 @@
 #[cfg(feature = "core")]
 mod core;
 #[cfg(feature = "core")]
+mod extract_quota;
+#[cfg(feature = "core")]
 mod filemeta_version_history;
+#[cfg(feature = "core")]
+mod fleet_capability_protocol;
 #[cfg(feature = "core")]
 mod lifecycle_version_selection;
 #[cfg(feature = "s3-select")]
@@ -34,7 +38,11 @@ pub use core::{
     fuzz_kms_envelope, fuzz_s3_sigv4_and_xml, validate_xml_envelope_bounds,
 };
 #[cfg(feature = "core")]
+pub use extract_quota::fuzz_extract_quota;
+#[cfg(feature = "core")]
 pub use filemeta_version_history::fuzz_filemeta_version_history;
+#[cfg(feature = "core")]
+pub use fleet_capability_protocol::fuzz_fleet_capability_protocol;
 #[cfg(feature = "core")]
 pub use lifecycle_version_selection::fuzz_lifecycle_version_selection;
 #[cfg(feature = "s3-select")]
