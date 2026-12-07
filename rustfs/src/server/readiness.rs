@@ -1751,9 +1751,10 @@ mod tests {
     /// predicate counts node-2's drive online, then publish.
     #[tokio::test(start_paused = true)]
     async fn restarted_node_stays_unready_until_survivor_counts_its_drive_online() {
+        use crate::storage_api::server::readiness::PeerDriveAdmissionView;
         use futures::StreamExt;
         use peer_readmission::{
-            PeerDriveView, PeerProbe, ReadmissionOutcome, UNREACHABLE_PEER_GRACE, host_drive_observations, readmission_plan,
+            PeerProbe, ReadmissionOutcome, UNREACHABLE_PEER_GRACE, host_drive_observations, readmission_plan,
             wait_for_peer_readmission_with,
         };
         use std::sync::atomic::AtomicBool;
@@ -1799,7 +1800,7 @@ mod tests {
                     let view = PeerProbe::Answered(
                         drives
                             .into_iter()
-                            .map(|drive| PeerDriveView {
+                            .map(|drive| PeerDriveAdmissionView {
                                 pool_index: drive.pool_index,
                                 set_index: drive.set_index,
                                 disk_index: drive.disk_index,

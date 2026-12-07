@@ -40,11 +40,11 @@ use super::{
 use crate::storage_api::error::StorageError;
 use crate::storage_api::server::readiness::contract::admin::{DiskSetSelector, StorageAdminApi};
 use crate::storage_api::server::readiness::{
-    DiskStore, Endpoint, EndpointServerPools, PeerRestClient, disk_endpoint_snapshot, get_global_notification_sys,
-    is_dist_erasure,
+    DiskStore, Endpoint, EndpointServerPools, PeerDriveAdmissionView, PeerRestClient, disk_endpoint_snapshot,
+    get_global_notification_sys, is_dist_erasure,
 };
 use futures::{Stream, StreamExt, stream::FuturesUnordered};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::time::Duration;
 use tracing::{debug, info, warn};
@@ -265,18 +265,10 @@ pub(super) fn readmission_plan(endpoint_pools: &EndpointServerPools) -> Result<R
     Ok(ReadmissionPlan { local_host, sets })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct PeerDriveView {
-    pub(super) pool_index: i32,
-    pub(super) set_index: i32,
-    pub(super) disk_index: i32,
-    pub(super) online: bool,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum PeerProbe {
     /// The peer answered with its view of this node's drives.
-    Answered(Vec<PeerDriveView>),
+    Answered(Vec<PeerDriveAdmissionView>),
     /// The peer predates the RPC and will never answer.
     Unsupported,
     /// The RPC failed or timed out; the peer may answer later.
@@ -382,13 +374,24 @@ struct ReadmissionRound<'a> {
     plan: &'a ReadmissionPlan,
     memberships: HashMap<&'a str, Vec<(usize, PeerVote)>>,
     sets: Vec<SetVotes>,
+    local_slot_indices: HashMap<(i32, i32, i32), usize>,
+    local_slot_offsets: Vec<usize>,
+    online_slots: Vec<bool>,
     progress: ReadmissionProgress,
 }
 
 impl<'a> ReadmissionRound<'a> {
     fn new(plan: &'a ReadmissionPlan) -> Self {
         let mut memberships: HashMap<&str, Vec<(usize, PeerVote)>> = HashMap::new();
+        let mut local_slot_indices = HashMap::new();
+        let mut local_slot_offsets = Vec::with_capacity(plan.sets.len() + 1);
+        let mut slot_count = 0;
         for (index, set) in plan.sets.iter().enumerate() {
+            local_slot_offsets.push(slot_count);
+            for &disk_index in &set.local_disks {
+                local_slot_indices.insert((set.pool_index, set.set_index, disk_index), slot_count);
+                slot_count += 1;
+            }
             for host in &set.peers {
                 memberships
                     .entry(host.as_str())
@@ -396,10 +399,14 @@ impl<'a> ReadmissionRound<'a> {
                     .push((index, PeerVote::Unreachable));
             }
         }
+        local_slot_offsets.push(slot_count);
         Self {
             plan,
             memberships,
             sets: vec![SetVotes::default(); plan.sets.len()],
+            local_slot_indices,
+            local_slot_offsets,
+            online_slots: vec![false; slot_count],
             progress: ReadmissionProgress::unobserved(plan.sets.len()),
         }
     }
@@ -414,35 +421,38 @@ impl<'a> ReadmissionRound<'a> {
         self.progress = ReadmissionProgress::unobserved(self.plan.sets.len());
     }
 
-    fn update_peer(&mut self, host: &str, mut classify: impl FnMut(&ReadmissionSet) -> PeerVote) {
+    fn update_peer(&mut self, host: &str, mut classify: impl FnMut(&[bool]) -> PeerVote) {
         let Some(edges) = self.memberships.get_mut(host) else { return };
         for (index, vote) in edges {
             // Indices and previous votes come only from the configured plan.
             let set = &self.plan.sets[*index];
             let counts = &mut self.sets[*index];
             let before = counts.state(set);
-            let next = classify(set);
+            let slots = self.local_slot_offsets[*index]..self.local_slot_offsets[*index + 1];
+            let next = classify(&self.online_slots[slots]);
             counts.replace(*vote, next);
             *vote = next;
             self.progress.replace(before, counts.state(set));
         }
     }
 
-    fn observe_drives(&mut self, host: &str, drives: impl IntoIterator<Item = PeerDriveView>) {
+    fn observe_drives(&mut self, host: &str, drives: impl IntoIterator<Item = PeerDriveAdmissionView>) {
         if !self.memberships.contains_key(host) {
             return;
         }
-        let online = drives
-            .into_iter()
-            .filter(|drive| drive.online)
-            .map(|drive| (drive.pool_index, drive.set_index, drive.disk_index))
-            .collect::<HashSet<_>>();
-        self.update_peer(host, |set| {
-            if set
-                .local_disks
-                .iter()
-                .all(|disk| online.contains(&(set.pool_index, set.set_index, *disk)))
+        // Scratch space belongs to one reply and is bounded by the local plan.
+        self.online_slots.fill(false);
+        for drive in drives {
+            if drive.online
+                && let Some(&index) = self
+                    .local_slot_indices
+                    .get(&(drive.pool_index, drive.set_index, drive.disk_index))
             {
+                self.online_slots[index] = true;
+            }
+        }
+        self.update_peer(host, |slots| {
+            if slots.iter().all(|online| *online) {
                 PeerVote::Admitted
             } else {
                 PeerVote::Waiting
@@ -495,7 +505,7 @@ pub(super) enum ReadmissionOutcome {
 /// grace while polling RPCs and sleeping. Pending read-only RPCs are cancelled
 /// once all sets have quorum, an unsupported fleet cannot supply it, or a bound
 /// expires. Votes are never carried between rounds.
-pub(super) async fn wait_for_peer_readmission_with<P, S>(
+pub(super) async fn wait_for_peer_readmission_with<P, S, H>(
     plan: &ReadmissionPlan,
     deadline: tokio::time::Instant,
     poll_interval: Duration,
@@ -504,7 +514,8 @@ pub(super) async fn wait_for_peer_readmission_with<P, S>(
 ) -> ReadmissionOutcome
 where
     P: FnMut() -> S,
-    S: Stream<Item = (String, PeerProbe)>,
+    S: Stream<Item = (H, PeerProbe)>,
+    H: AsRef<str>,
 {
     let started = tokio::time::Instant::now();
     let mut unreachable_since: Option<tokio::time::Instant> = None;
@@ -541,7 +552,7 @@ where
                 next = round.next() => next,
             };
             let complete = if let Some((host, reply)) = next {
-                votes.observe(&host, reply);
+                votes.observe(host.as_ref(), reply);
                 false
             } else {
                 true
@@ -599,25 +610,16 @@ where
 }
 
 fn probe_peers<'a>(
-    clients: &'a [(String, PeerRestClient)],
+    clients: &'a [&'a PeerRestClient],
     local_host: &'a str,
     timeout: Duration,
-) -> impl Stream<Item = (String, PeerProbe)> + 'a {
+) -> impl Stream<Item = (&'a str, PeerProbe)> + 'a {
     clients
         .iter()
-        .map(|(host, client)| async move {
+        .map(|client| async move {
+            let host = client.topology_member();
             let probe = match tokio::time::timeout(timeout, client.peer_drive_admission(local_host)).await {
-                Ok(Ok(Some(drives))) => PeerProbe::Answered(
-                    drives
-                        .into_iter()
-                        .map(|drive| PeerDriveView {
-                            pool_index: drive.pool_index,
-                            set_index: drive.set_index,
-                            disk_index: drive.disk_index,
-                            online: drive.online,
-                        })
-                        .collect(),
-                ),
+                Ok(Ok(Some(drives))) => PeerProbe::Answered(drives),
                 Ok(Ok(None)) => PeerProbe::Unsupported,
                 Ok(Err(err)) => {
                     debug!(
@@ -633,7 +635,7 @@ fn probe_peers<'a>(
                 }
                 Err(_) => PeerProbe::Unreachable,
             };
-            (host.clone(), probe)
+            (host, probe)
         })
         .collect::<FuturesUnordered<_>>()
 }
@@ -663,7 +665,6 @@ pub(super) async fn wait_for_startup_peer_readmission(deadline: tokio::time::Ins
         .iter()
         .flatten()
         .filter(|client| peers.contains(client.topology_member()))
-        .map(|client| (client.topology_member().to_string(), client.clone()))
         .collect::<Vec<_>>();
     let timeout = health_cluster_timeout();
     let local_host = plan.local_host.as_str();
@@ -772,7 +773,7 @@ mod tests {
     }
 
     fn answered(online: bool) -> PeerProbe {
-        PeerProbe::Answered(vec![PeerDriveView {
+        PeerProbe::Answered(vec![PeerDriveAdmissionView {
             pool_index: 0,
             set_index: 0,
             disk_index: 2,
@@ -1148,7 +1149,7 @@ mod tests {
         ))
         .expect("two shared sets");
         let second_set = || {
-            PeerProbe::Answered(vec![PeerDriveView {
+            PeerProbe::Answered(vec![PeerDriveAdmissionView {
                 pool_index: 0,
                 set_index: 1,
                 disk_index: 1,
@@ -1159,13 +1160,13 @@ mod tests {
         // never let their replies supply votes for set 1.
         let first_set_with_extra_views = || {
             PeerProbe::Answered(vec![
-                PeerDriveView {
+                PeerDriveAdmissionView {
                     pool_index: 0,
                     set_index: 0,
                     disk_index: 2,
                     online: true,
                 },
-                PeerDriveView {
+                PeerDriveAdmissionView {
                     pool_index: 0,
                     set_index: 1,
                     disk_index: 1,
@@ -1388,7 +1389,7 @@ mod tests {
         second.pool_index = 1;
         plan.sets.push(second);
         let mut round = ReadmissionRound::new(&plan);
-        let drive = |pool_index, disk_index, online| PeerDriveView {
+        let drive = |pool_index, disk_index, online| PeerDriveAdmissionView {
             pool_index,
             set_index: 0,
             disk_index,
@@ -1440,6 +1441,17 @@ mod tests {
                 ..Default::default()
             }
         );
+
+        round.observe_drives("node-0:9000", [drive(0, 2, true), drive(9, 3, true)]);
+        assert_eq!(
+            round.progress,
+            ReadmissionProgress {
+                total_sets: 2,
+                waiting_sets: 2,
+                ..Default::default()
+            },
+            "a new reply cannot reuse online slots from the previous reply"
+        );
     }
 
     #[test]
@@ -1460,7 +1472,7 @@ mod tests {
         for peer in 1..16 {
             let drives = (0..64).map(|set_index| {
                 visited.set(visited.get() + 1);
-                PeerDriveView {
+                PeerDriveAdmissionView {
                     pool_index: 0,
                     set_index,
                     disk_index: 0,
