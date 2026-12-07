@@ -569,7 +569,8 @@ struct ProofWindow {
 
 #[derive(Default)]
 struct ProofCache {
-    records: std::collections::VecDeque<(u32, Bytes)>,
+    records: [Option<(u32, Bytes)>; 2],
+    next_record: usize,
     preferred: usize,
     window: Option<ProofWindow>,
 }
@@ -690,7 +691,7 @@ impl PartProofReader {
             return Ok(inline.slice(offset..offset + size));
         }
         let mut cached = self.cached.lock().await;
-        if let Some((_, bytes)) = cached.records.iter().find(|(number, _)| *number == stripe) {
+        if let Some((_, bytes)) = cached.records.iter().flatten().find(|(number, _)| *number == stripe) {
             return Ok(bytes.clone());
         }
         let share = self.part.stripes <= MAX_SHARED_CACHE_STRIPES;
@@ -718,10 +719,9 @@ impl PartProofReader {
             }
             record
         };
-        if cached.records.len() == 2 {
-            cached.records.pop_front();
-        }
-        cached.records.push_back((stripe, record.clone()));
+        let slot = cached.next_record;
+        cached.records[slot] = Some((stripe, record.clone()));
+        cached.next_record ^= 1;
         Ok(record)
     }
 
@@ -1338,7 +1338,18 @@ mod tests {
         for stripe in 2..19 {
             proof.verify(stripe, 0, b"abcdefgh").await.expect("verify requested stripe");
         }
-        assert!(proof.cached.lock().await.window.is_none(), "the range ends inside the part");
+        {
+            let cached = proof.cached.lock().await;
+            assert!(cached.window.is_none(), "the range ends inside the part");
+            assert_eq!(
+                [cached.next_record, cached.next_record ^ 1].map(|slot| cached.records[slot].as_ref().map(|(stripe, _)| *stripe)),
+                [Some(17), Some(18)],
+            );
+        }
+        proof
+            .verify(17, 0, b"abcdefgh")
+            .await
+            .expect("the older retained stripe should still verify");
         assert!(proof.record(19).await.is_err(), "the request must not fetch a stripe outside its range");
         assert_eq!(calls.total(disk_call_counters::KIND_PROOF_STREAM_OPEN), 2, "17 stripes need two streams");
         drop(calls);
