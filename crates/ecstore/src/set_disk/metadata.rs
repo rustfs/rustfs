@@ -2047,6 +2047,14 @@ impl SetDisks {
         Ok((fi, max_count))
     }
 
+    fn cyclic_distribution_offset(distribution: &[usize], disk_count: usize) -> Option<usize> {
+        if distribution.len() != disk_count {
+            return None;
+        }
+        let offset = distribution.first()?.checked_sub(1)?;
+        (offset < disk_count && distribution.iter().copied().eq((offset + 1..=disk_count).chain(1..=offset))).then_some(offset)
+    }
+
     /// Ownership-taking variant of `shuffle_disks_and_parts_metadata_by_index`
     /// (backlog#873): callers that already own the vectors avoid one deep
     /// `FileInfo` clone per disk by moving entries into their shuffled slots.
@@ -2073,10 +2081,7 @@ impl SetDisks {
         // eligible, rotate both owned buffers to the logical shard order.
         if inconsistent == 0
             && disks.len() == parts_metadata.len()
-            && distribution.len() == disks.len()
-            && let Some(offset) = distribution.first().and_then(|&slot| slot.checked_sub(1))
-            && offset < disks.len()
-            && distribution.iter().copied().eq((offset + 1..=disks.len()).chain(1..=offset))
+            && let Some(offset) = Self::cyclic_distribution_offset(distribution, disks.len())
         {
             disks.rotate_right(offset);
             parts_metadata.rotate_right(offset);
@@ -2259,6 +2264,14 @@ impl SetDisks {
         if distribution.is_empty() {
             return disks;
         }
+        // A verified rotation is cheaper than scattering for wider layouts.
+        if disks.len() >= 8
+            && let Some(offset) = Self::cyclic_distribution_offset(distribution, disks.len())
+        {
+            disks.rotate_right(offset);
+            return disks;
+        }
+
         let scatter = |disks: &mut [Option<DiskStore>], shuffled: &mut [Option<DiskStore>]| {
             for (index, disk) in disks.iter_mut().enumerate() {
                 let Some(slot) = distribution
@@ -2925,14 +2938,17 @@ mod tests {
         let first = shuffle_test_disks(&first_dir, 1).await.pop().unwrap();
         let second = shuffle_test_disks(&second_dir, 1).await.pop().unwrap();
 
-        for len in [4, MAX_ERASURE_SET_DRIVE_COUNT, MAX_ERASURE_SET_DRIVE_COUNT + 1] {
+        for len in [4, 8, MAX_ERASURE_SET_DRIVE_COUNT, MAX_ERASURE_SET_DRIVE_COUNT + 1] {
             let mut disks = vec![None; len];
             disks[0].clone_from(&first);
             disks[2].clone_from(&second);
             let rotation: Vec<_> = (3..=len).chain(1..=2).collect();
+            let identity: Vec<_> = (1..=len).collect();
+            let mut non_cyclic = identity.clone();
+            non_cyclic.swap(0, 2);
             let invalid = [3, 3, 0, len + 1];
 
-            for distribution in [&[][..], &rotation, &invalid] {
+            for distribution in [&[][..], &identity, &rotation, &non_cyclic, &invalid] {
                 let expected = SetDisks::shuffle_disks(&disks, distribution);
                 let input = disks.clone();
                 let input_allocation = input.as_ptr();

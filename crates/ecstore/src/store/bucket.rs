@@ -2405,7 +2405,7 @@ impl ECStore {
         opts: &DeleteBucketOptions,
         diagnostic_budget: BucketDeleteDiagnosticBudget,
     ) -> Result<()> {
-        self.delete_bucket_capturing_notification(bucket, opts, diagnostic_budget, false)
+        self.delete_bucket_capturing_notification(bucket, opts, diagnostic_budget, false, false)
             .await
             .map(|_| ())
     }
@@ -2422,6 +2422,27 @@ impl ECStore {
         bucket: &'a str,
         force: bool,
     ) -> futures::future::BoxFuture<'a, Result<Option<Arc<crate::bucket::metadata::BucketMetadata>>>> {
+        self.delete_bucket_with_notification_inner(bucket, force, false)
+    }
+
+    /// Deletes a bucket and captures its final notification metadata while the
+    /// caller already holds the table-bucket publication write lock. The
+    /// physical delete skips re-acquiring that lock, so the caller's fence must
+    /// span the whole operation.
+    pub fn delete_bucket_with_notification_under_publication_lock<'a>(
+        &'a self,
+        bucket: &'a str,
+        force: bool,
+    ) -> futures::future::BoxFuture<'a, Result<Option<Arc<crate::bucket::metadata::BucketMetadata>>>> {
+        self.delete_bucket_with_notification_inner(bucket, force, true)
+    }
+
+    fn delete_bucket_with_notification_inner<'a>(
+        &'a self,
+        bucket: &'a str,
+        force: bool,
+        publication_lock_held: bool,
+    ) -> futures::future::BoxFuture<'a, Result<Option<Arc<crate::bucket::metadata::BucketMetadata>>>> {
         // Preserve the boxed native-operation boundary instead of propagating the
         // deletion state machine through request and gateway futures.
         Box::pin(async move {
@@ -2433,6 +2454,7 @@ impl ECStore {
                 },
                 BucketDeleteDiagnosticBudget::new(),
                 true,
+                publication_lock_held,
             )
             .await
         })
@@ -2444,6 +2466,7 @@ impl ECStore {
         opts: &DeleteBucketOptions,
         diagnostic_budget: BucketDeleteDiagnosticBudget,
         capture_notification: bool,
+        publication_lock_held: bool,
     ) -> Result<Option<Arc<crate::bucket::metadata::BucketMetadata>>> {
         if is_meta_bucketname(bucket) {
             return Err(StorageError::BucketNameInvalid(bucket.to_string()));
@@ -2458,8 +2481,10 @@ impl ECStore {
         // containing bucket is being physically removed. Acquire this fence
         // before the lifecycle and namespace locks to match object writers.
         // `no_lock` is reserved for callers that already own the enclosing
-        // mutation locks (for example, failed bucket-creation rollback).
-        let publication_guard = if !opts.no_lock {
+        // mutation locks (for example, failed bucket-creation rollback), and
+        // `publication_lock_held` for callers that own exactly this fence (the
+        // table-catalog delete holds it across retirement and removal).
+        let publication_guard = if !opts.no_lock && !publication_lock_held {
             Some(self.acquire_bucket_publication_write_lock(bucket).await?)
         } else {
             None
@@ -4640,6 +4665,31 @@ mod tests {
             .expect("delete bucket")
             .expect("metadata snapshot");
         assert_eq!(removed.notification_config_xml, xml);
+    }
+
+    #[tokio::test]
+    async fn delete_bucket_with_notification_under_publication_lock_does_not_reacquire_the_callers_fence() {
+        let (_dirs, store) = metadata_sys::test_support::isolated_store_over_temp_disks().await;
+        metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "delete-under-publication-lock";
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let lock = store
+            .new_ns_lock(bucket, rustfs_common::table_catalog::TABLE_BUCKET_PUBLICATION_LOCK_PATH)
+            .await
+            .expect("publication lock");
+        let guard = lock
+            .get_write_lock(get_lock_acquire_timeout())
+            .await
+            .expect("hold the caller's publication fence");
+        store
+            .delete_bucket_with_notification_under_publication_lock(bucket, false)
+            .await
+            .expect("the delete must run under the caller's fence without re-acquiring it")
+            .expect("metadata snapshot");
+        drop(guard);
     }
 
     async fn setup_bucket_delete_test_env() -> (Vec<PathBuf>, Arc<ECStore>) {

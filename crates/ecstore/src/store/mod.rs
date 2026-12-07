@@ -437,6 +437,7 @@ pub(crate) use bucket::await_bucket_namespace_operation;
 pub use bucket_fence::BucketIncarnationFenceGuard;
 pub(crate) mod delete_recovery_runtime;
 mod heal;
+pub use crate::set_disk::{HistoricalMarkerHealReport, HistoricalMarkerHealRequest, HistoricalMarkerHealTransaction};
 pub use heal::{HealObjectAbsenceProof, HealObjectStorageResult};
 pub(crate) use heal::{bucket_heal_scope, bucket_heal_scope_for_object};
 mod heal_walk;

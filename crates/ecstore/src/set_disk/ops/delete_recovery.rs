@@ -30,6 +30,8 @@ use std::future::Future;
 use std::sync::Arc;
 use uuid::Uuid;
 
+pub(crate) mod scoped;
+
 const DISCOVERY_PAGE_SIZE: u32 = 128;
 const MAX_DISCOVERED_TRANSACTIONS: usize = 1_000_000;
 /// Inline cleanup attempts after a certified decision. Later attempts start
@@ -697,7 +699,12 @@ async fn settle_outcome(
     }
     let outcome = if let Some(budget) = scope.budget {
         let admitted = budget.admit(crate::disk::DELETE_RECOVERY_MAX_INSPECTION_ENTRIES)?;
-        let may_publish = matches!(&action, DeleteRecoveryAction::PublishCommit | DeleteRecoveryAction::AdoptCommit { .. });
+        let may_publish = matches!(
+            &action,
+            DeleteRecoveryAction::PublishCommit
+                | DeleteRecoveryAction::AdoptCommit { .. }
+                | DeleteRecoveryAction::AdoptHistoricalMarker { .. }
+        );
         let reply = disk
             .settle_delete_transaction_bounded(
                 bucket,
@@ -2435,6 +2442,8 @@ fn unavailable(error: &DiskError) -> bool {
 
 #[cfg(test)]
 mod tests {
+    include!("delete_recovery/scoped_tests.rs");
+
     use super::*;
     use crate::bucket::metadata_sys::{self, init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks};
 

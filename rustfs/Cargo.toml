@@ -433,6 +433,7 @@ symbolic-demangle = { version = "=13.9.0", default-features = false, features = 
 [dev-dependencies]
 h2.workspace = true
 aws-sdk-s3vectors = { workspace = true, features = ["rt-tokio"] }
+aws-sdk-s3tables = { workspace = true, features = ["rt-tokio"] }
 aws-smithy-http-client = { workspace = true, features = ["default-client", "rt-tokio"] }
 rustfs-targets = { workspace = true, features = ["test-support"] }
 uuid = { workspace = true, features = ["v4", "v5", "fast-rng", "macro-diagnostics"] }

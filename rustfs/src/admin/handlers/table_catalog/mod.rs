@@ -59,6 +59,7 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 mod config;
+pub(crate) mod control_plane;
 mod credentials;
 mod maintenance;
 mod namespace;
@@ -1414,7 +1415,7 @@ struct TableCommitReadLease {
 }
 
 #[derive(Clone)]
-struct TableCommitObjectBackend<B> {
+pub(crate) struct TableCommitObjectBackend<B> {
     backend: B,
     authorization: TableCommitObjectAuthorization,
     authorization_error: Arc<tokio::sync::Mutex<Option<S3Error>>>,
@@ -3124,10 +3125,80 @@ where
     S: crate::table_catalog::TableCatalogStore + ?Sized,
     B: crate::table_catalog::TableCatalogObjectBackend,
 {
+    disable_table_bucket_entry(store, publication, object_store, bucket, true).await
+}
+
+/// Keeps the table-bucket publication fence alive after the catalog entry is
+/// retired, so a delete cannot race an enable or a new publication between
+/// retirement and the physical bucket removal.
+pub(crate) struct TableBucketDeleteFence<'a> {
+    _completion: crate::table_catalog::TableCommitPublicationCompletion<'a>,
+}
+
+/// Begin the publication fence a table-bucket delete holds until the bucket is
+/// physically gone.
+pub(crate) async fn begin_table_bucket_delete_fence<'a, B>(
+    publication: &'a TableCommitObjectBackend<B>,
+    bucket: &str,
+) -> S3Result<TableBucketDeleteFence<'a>>
+where
+    B: crate::table_catalog::TableCatalogObjectBackend,
+{
     crate::table_catalog::TableCommitPublication::begin_table_bucket(publication, bucket)
         .await
         .map_err(catalog_store_error)?;
-    let _publication_completion = crate::table_catalog::TableCommitPublicationCompletion::new(publication);
+    let completion = crate::table_catalog::TableCommitPublicationCompletion::new(publication);
+    if !crate::table_catalog::TableCommitPublication::holds_table_bucket(publication, bucket) {
+        return Err(ApiError::other("table bucket disablement requires a publication fence").into());
+    }
+    Ok(TableBucketDeleteFence { _completion: completion })
+}
+
+/// Retire the catalog entry for a table-bucket delete without clearing the
+/// marker: the marker keeps table data-plane authorization active until the
+/// physical delete removes it together with the bucket. The caller must hold
+/// the fence from [`begin_table_bucket_delete_fence`] across the delete.
+pub(crate) async fn retire_table_bucket_entry_for_delete<S, B>(
+    store: &S,
+    publication: &TableCommitObjectBackend<B>,
+    object_store: &ECStore,
+    bucket: &str,
+) -> S3Result<()>
+where
+    S: crate::table_catalog::TableCatalogStore + ?Sized,
+    B: crate::table_catalog::TableCatalogObjectBackend,
+{
+    retire_table_bucket_entry_locked(store, publication, object_store, bucket, false).await
+}
+
+async fn disable_table_bucket_entry<S, B>(
+    store: &S,
+    publication: &TableCommitObjectBackend<B>,
+    object_store: &ECStore,
+    bucket: &str,
+    clear_marker: bool,
+) -> S3Result<TableBucketResponse>
+where
+    S: crate::table_catalog::TableCatalogStore + ?Sized,
+    B: crate::table_catalog::TableCatalogObjectBackend,
+{
+    let _delete_fence = begin_table_bucket_delete_fence(publication, bucket).await?;
+    retire_table_bucket_entry_locked(store, publication, object_store, bucket, clear_marker).await?;
+    table_bucket_response(store, bucket, false).await
+}
+
+/// Retire the catalog entry while the caller holds the publication fence.
+async fn retire_table_bucket_entry_locked<S, B>(
+    store: &S,
+    publication: &TableCommitObjectBackend<B>,
+    object_store: &ECStore,
+    bucket: &str,
+    clear_marker: bool,
+) -> S3Result<()>
+where
+    S: crate::table_catalog::TableCatalogStore + ?Sized,
+    B: crate::table_catalog::TableCatalogObjectBackend,
+{
     if !crate::table_catalog::TableCommitPublication::holds_table_bucket(publication, bucket) {
         return Err(ApiError::other("table bucket disablement requires a publication fence").into());
     }
@@ -3161,19 +3232,22 @@ where
     }
     // Persist the inactive entry before clearing the marker. A failed metadata
     // update leaves S3 protections enabled and can be retried without deleting data.
-    object_store
-        .update_bucket_metadata_config_validated(bucket, crate::table_catalog::TABLE_BUCKET_MARKER_CONFIG, Vec::new(), || {
-            if crate::table_catalog::TableCommitPublication::holds_table_bucket(publication, bucket) {
-                Ok(())
-            } else {
-                Err(crate::admin::storage_api::error::StorageError::other(
-                    "table bucket publication fence was lost",
-                ))
-            }
-        })
-        .await
-        .map_err(|err| ApiError::other(format!("failed to disable table bucket: {err}")))?;
-    table_bucket_response(store, bucket, false).await
+    // A delete keeps the marker until the bucket is physically gone.
+    if clear_marker {
+        object_store
+            .update_bucket_metadata_config_validated(bucket, crate::table_catalog::TABLE_BUCKET_MARKER_CONFIG, Vec::new(), || {
+                if crate::table_catalog::TableCommitPublication::holds_table_bucket(publication, bucket) {
+                    Ok(())
+                } else {
+                    Err(crate::admin::storage_api::error::StorageError::other(
+                        "table bucket publication fence was lost",
+                    ))
+                }
+            })
+            .await
+            .map_err(|err| ApiError::other(format!("failed to disable table bucket: {err}")))?;
+    }
+    Ok(())
 }
 
 fn namespace_segments(namespace: &crate::table_catalog::Namespace) -> Vec<String> {

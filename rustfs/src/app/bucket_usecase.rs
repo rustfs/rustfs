@@ -396,7 +396,7 @@ fn record_local_scanner_maintenance_reload(bucket: &str, scanner_maintenance_cha
 /// Notify peers to drop their cached metadata for a bucket that was just deleted,
 /// so they stop serving stale bucket configuration. Runs in the background to
 /// avoid blocking the delete response.
-fn notify_bucket_metadata_delete(bucket: String, request_context: Option<request_context::RequestContext>) {
+pub(crate) fn notify_bucket_metadata_delete(bucket: String, request_context: Option<request_context::RequestContext>) {
     spawn_background_with_context(request_context, async move {
         if let Some(notification_sys) = current_notification_system() {
             for peer_err in notification_sys

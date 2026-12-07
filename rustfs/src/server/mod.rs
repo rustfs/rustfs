@@ -24,6 +24,7 @@ pub(crate) mod gateway_stack;
 mod gateway_stack;
 mod health;
 mod http;
+pub(crate) mod s3tables;
 pub(crate) mod vector;
 #[cfg(test)]
 pub(crate) use http::{EdgeBody, EdgeError, IAMAuth, iam_lookup_error_to_s3_error, legacy_s3_code_name};

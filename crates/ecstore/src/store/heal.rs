@@ -425,6 +425,56 @@ impl ECStore {
         .map_err(|error| Error::other_with_context("bucket heal owner task failed", error))?
     }
 
+    /// Preflight or finish selected historical delete-marker transactions for one object.
+    ///
+    /// Apply requires the fingerprint of a complete dry-run. If a disk operation fails partway
+    /// through apply, inspect a fresh dry-run before repeating. The completed groups retain receipts.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid targets and stale or unsafe evidence before applying any group.
+    /// Disk and quorum errors can require a fresh dry-run after a partially completed apply.
+    pub async fn heal_historical_marker_transactions(
+        self: &Arc<Self>,
+        mut request: super::HistoricalMarkerHealRequest,
+    ) -> Result<super::HistoricalMarkerHealReport> {
+        request.validate()?;
+        check_valid_bucket_name_strict(&request.bucket)?;
+        check_object_args(&request.bucket, &request.object)?;
+        if crate::bucket::utils::is_meta_bucketname(&request.bucket) || request.object.ends_with('/') {
+            return Err(StorageError::PreconditionFailed);
+        }
+        let bucket = request.bucket.clone();
+        let incarnation = request.incarnation;
+        self.run_bucket_heal_at_incarnation(&bucket, incarnation, &HealOpts::default(), move |store, bucket, _| async move {
+            let scope = bucket_heal_scope(&bucket).ok_or(StorageError::PreconditionFailed)?;
+            let gate = store.ctx.data_movement_operation_gate();
+            let _movement_guard = gate.read().await;
+            let pool = store
+                .pools
+                .get(request.pool)
+                .ok_or_else(|| invalid_heal_pool_index(request.pool, store.pools.len()))?;
+            if store.is_suspended(request.pool).await || store.is_pool_rebalancing(request.pool).await {
+                return Err(StorageError::SlowDown);
+            }
+            let object = encode_dir_object(&request.object);
+            let set = pool
+                .disk_set
+                .get(request.set)
+                .filter(|set| Arc::ptr_eq(set, &pool.get_disks_by_key(&object)))
+                .ok_or(StorageError::PreconditionFailed)?;
+            let disks = pool
+                .format
+                .erasure
+                .sets
+                .get(request.set)
+                .ok_or(StorageError::PreconditionFailed)?;
+            set.recover_historical_markers(&object, request, disks, scope.clone(), &|| scope.check().is_ok())
+                .await
+        })
+        .await
+    }
+
     /// Recover hidden delete journals through the lifecycle-owned heal boundary.
     pub async fn recover_delete_transactions(self: &Arc<Self>, bucket: &str, opts: &HealOpts) -> Result<HealResultItem> {
         Ok(self
