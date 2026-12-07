@@ -235,7 +235,7 @@ struct ReadVersionCoalescer {
 #[derive(Default)]
 struct ReadVersionCoalescerLane {
     pending: Vec<CoalescedReadVersionRequest>,
-    delayed_flush: Option<tokio::task::Id>,
+    delayed_flush: Option<tokio::task::AbortHandle>,
 }
 
 fn read_version_coalescer() -> &'static Mutex<ReadVersionCoalescer> {
@@ -315,7 +315,12 @@ pub(super) async fn enqueue_coalesced_read_version(
         let lane = coalescer.lanes.entry(lane_key).or_default();
         lane.pending.push(request);
         if lane.pending.len() >= BATCH_READ_VERSION_MAX_ITEMS {
-            coalescer.lanes.remove(&lane_key).map(|lane| lane.pending)
+            coalescer.lanes.remove(&lane_key).map(|lane| {
+                if let Some(delayed_flush) = lane.delayed_flush {
+                    delayed_flush.abort();
+                }
+                lane.pending
+            })
         } else {
             if lane.delayed_flush.is_none() {
                 let disk = disk.clone();
@@ -325,7 +330,7 @@ pub(super) async fn enqueue_coalesced_read_version(
                     delay.await;
                     flush_read_version_coalescer_lane(lane_key, tokio::task::id(), disk, task_opts).await;
                 });
-                lane.delayed_flush = Some(task.id());
+                lane.delayed_flush = Some(task.abort_handle());
             }
             None
         }
@@ -353,7 +358,9 @@ async fn flush_read_version_coalescer_lane(
         let mut coalescer = read_version_coalescer().lock().await;
         // A full batch may have drained this lane and another may use its key.
         match coalescer.lanes.entry(lane_key) {
-            std::collections::hash_map::Entry::Occupied(lane) if lane.get().delayed_flush == Some(task_id) => {
+            std::collections::hash_map::Entry::Occupied(lane)
+                if lane.get().delayed_flush.as_ref().is_some_and(|flush| flush.id() == task_id) =>
+            {
                 lane.remove().pending
             }
             _ => return,
@@ -1997,7 +2004,7 @@ mod tests {
                 .remove(&key)
                 .expect("simulate the original lane draining at capacity");
             tokio::time::advance(delay / 2).await;
-            let mut replacement = Box::pin(enqueue_coalesced_read_version(disk, item(), &opts));
+            let mut replacement = Box::pin(enqueue_coalesced_read_version(disk.clone(), item(), &opts));
             assert!(futures::poll!(replacement.as_mut()).is_pending());
             drop(replacement);
             tokio::time::advance(delay / 2 + Duration::from_millis(1)).await;
@@ -2006,6 +2013,32 @@ mod tests {
             tokio::time::advance(delay).await;
             tokio::task::yield_now().await;
             assert!(!read_version_coalescer().lock().await.lanes.contains_key(&key));
+
+            let mut queued = Box::pin(enqueue_coalesced_read_version(disk.clone(), item(), &opts));
+            assert!(futures::poll!(queued.as_mut()).is_pending());
+            drop(queued);
+            let delayed_flush = {
+                let mut coalescer = read_version_coalescer().lock().await;
+                let lane = coalescer.lanes.get_mut(&key).expect("queued lane");
+                for _ in 0..BATCH_READ_VERSION_MAX_ITEMS - 2 {
+                    let (tx, rx) = oneshot::channel();
+                    drop(rx);
+                    lane.pending.push(CoalescedReadVersionRequest::new(item(), tx));
+                }
+                lane.delayed_flush.as_ref().expect("scheduled delay").clone()
+            };
+
+            let before_fill = tokio::time::Instant::now();
+            let mut last = Box::pin(enqueue_coalesced_read_version(disk, item(), &opts));
+            let _ = futures::poll!(last.as_mut());
+            for _ in 0..4 {
+                if delayed_flush.is_finished() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(delayed_flush.is_finished(), "a full batch cancels its delayed task");
+            assert!(before_fill.elapsed() < delay);
         })
         .await;
     }
