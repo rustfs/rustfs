@@ -444,13 +444,15 @@ impl SetDisks {
     /// peers become ready. Refresh those slots before taking the GET metadata
     /// snapshot, without waiting for the periodic reconnect loop.
     pub(crate) async fn get_disks_for_data_read(&self) -> Vec<Option<DiskStore>> {
-        let disks = self.get_disks_internal().await;
-        if !disks
-            .iter()
-            .enumerate()
-            .any(|(index, disk)| disk.is_none() && self.set_endpoints.get(index).is_some_and(|endpoint| !endpoint.is_local))
         {
-            return disks;
+            let disks = self.disks.read().await;
+            if !disks
+                .iter()
+                .zip(&self.set_endpoints)
+                .any(|(disk, endpoint)| disk.is_none() && !endpoint.is_local)
+            {
+                return disks.clone();
+            }
         }
 
         let timeout = crate::disk::disk_store::get_drive_active_check_timeout();
@@ -465,7 +467,7 @@ impl SetDisks {
             if last_attempt.is_some_and(|at| at.elapsed() < crate::disk::health_state::get_drive_returning_probe_interval()) {
                 return false;
             }
-            let current = self.get_disks_internal().await;
+            let current = self.disks.read().await;
             // Timeout polls its inner future before its timer. Lock/snapshot
             // waits must not admit a new probe after the request budget expires.
             if tokio::time::Instant::now() >= deadline {
@@ -483,6 +485,7 @@ impl SetDisks {
                 .filter(|(index, endpoint)| !endpoint.is_local && current.get(*index).is_some_and(Option::is_none))
                 .map(|(index, endpoint)| async move { (index, self.probe_missing_read_disk(index, endpoint).await) })
                 .collect::<FuturesUnordered<_>>();
+            drop(current);
             while let Some((index, result)) = probes.next().await {
                 let Ok(disk) = result else {
                     continue;
@@ -4319,6 +4322,32 @@ mod metadata_cache_tests {
         ))));
         disk.make_volume(bucket).await.expect("bucket volume should be created");
         (dir, disk)
+    }
+
+    #[tokio::test]
+    async fn get_disk_snapshot_preserves_live_slots_when_remote_probe_is_rejected() {
+        let (_dir, disk) = new_read_version_test_disk("snapshot-bucket").await;
+        let local = disk.endpoint();
+        let mut wrong_pool = Endpoint::try_from("http://127.0.0.1:9000/unregistered").expect("parse remote test endpoint");
+        wrong_pool.is_local = false;
+        wrong_pool.set_pool_index(1);
+        let set = SetDisks::new(
+            "get-snapshot".to_owned(),
+            Arc::new(RwLock::new(vec![Some(Arc::clone(&disk)), None])),
+            2,
+            1,
+            0,
+            0,
+            vec![local, wrong_pool],
+            FormatV3::new(1, 2),
+            Vec::new(),
+        )
+        .await;
+
+        let snapshot = set.get_disks_for_data_read().await;
+        assert!(snapshot[0].as_ref().is_some_and(|live| Arc::ptr_eq(live, &disk)));
+        assert!(snapshot[1].is_none());
+        assert!(set.read_reconnect.lock().await.is_some(), "the rejected probe must complete its sweep");
     }
 
     async fn read_version_quorum_test_set(
