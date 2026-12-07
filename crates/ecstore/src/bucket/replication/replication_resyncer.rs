@@ -5741,7 +5741,12 @@ async fn resolve_replicate_all_action(
                     ledger_version_id: ledger_version_id.as_deref(),
                     origin_replay_object: (roi.op_type == ReplicationType::Heal
                         || rinfo.prev_replication_status == ReplicationStatusType::Failed)
-                        .then_some(&object_info),
+                        .then_some(&object_info)
+                        .filter(|obj| {
+                            roi.version_id.filter(|id| !id.is_nil()).is_some_and(|version| {
+                                contains_key_str(&obj.user_defined, &replica_history_suffix(&tgt_client.arn, version))
+                            })
+                        }),
                 },
                 Some(siblings),
                 &e,
