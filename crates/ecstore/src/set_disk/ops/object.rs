@@ -11980,10 +11980,6 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         let mut prelock_clean_absent_keys: HashSet<String> = HashSet::new();
         let mut transaction_guards = std::collections::BTreeMap::new();
         if !is_meta_bucketname(bucket) {
-            // Every raw batch lock is acquired first. Canonical sorting also
-            // gives aliases of one disk key exactly one transaction owner.
-            let mut keys: std::collections::BTreeSet<_> = locked_objects.iter().cloned().collect();
-
             if opts.no_lock
                 && !opts.data_movement
                 && !opts.replication_request
@@ -12006,7 +12002,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                         continue;
                     }
                     let lock_name = lock_names[i].as_ref();
-                    if !keys.contains(lock_name) {
+                    if !locked_objects.contains(lock_name) {
                         continue;
                     }
                     let guarded = current_generations.is_some_and(|generations| generations.contains_key(&dobj.object_name));
@@ -12062,7 +12058,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     .await;
                     for (lock_name, clean_absent) in probed {
                         if clean_absent {
-                            keys.remove(lock_name.as_str());
+                            locked_objects.remove(lock_name.as_str());
                             prelock_clean_absent_keys.insert(lock_name);
                         }
                     }
@@ -12072,12 +12068,19 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             // Batch unresolved keys per peer under one total acquisition budget.
             // Confirmed cleanup precedes retries; each key keeps its own quorum
             // and failure result at the set layer.
-            let key_names: Vec<&str> = keys.iter().map(AsRef::as_ref).collect();
+            // Raw locks already deduplicate the disk identity. Sort the
+            // remaining names so transaction locks keep their canonical order.
+            let mut keys: Vec<_> = locked_objects.iter().collect();
+            keys.sort_unstable();
+            let key_names: Vec<&str> = keys.iter().map(|key| key.as_ref()).collect();
             #[cfg(test)]
             batch_delete_miss_probe::record_transaction_lock_acquire(bucket, &key_names, prelock_clean_absent_keys.len());
             let mut transaction_summary = DeleteObjectsStageSummary::new(
                 "transaction_acquire",
-                lock_names.iter().filter(|name| keys.contains(name.as_ref())).count(),
+                lock_names
+                    .iter()
+                    .filter(|name| locked_objects.contains(name.as_ref()))
+                    .count(),
                 key_names.len(),
             );
             if !key_names.is_empty() {
@@ -12088,7 +12091,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     match result {
                         Ok(guard) => {
                             opts.add_namespace_lock_guard(&guard);
-                            transaction_guards.insert(key, guard);
+                            transaction_guards.insert(Arc::clone(key), guard);
                         }
                         Err(error) => {
                             transaction_summary.failed_group_count += 1;
@@ -12573,8 +12576,9 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 older_null_delete_marker,
             });
 
-            // One raw and transaction lock protect one disk identity.
-            if locked_objects.contains(lock_names[i].as_ref()) {
+            // A confirmed clean miss still has the caller's raw lock.
+            let lock_name = lock_names[i].as_ref();
+            if locked_objects.contains(lock_name) || prelock_clean_absent_keys.contains(lock_name) {
                 if skip_vers_map_clean_miss {
                     skipped_clean_missing[i] = true;
                 } else {
