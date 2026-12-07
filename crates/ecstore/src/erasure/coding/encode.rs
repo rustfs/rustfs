@@ -706,7 +706,7 @@ impl<'a> MultiWriter<'a> {
     async fn write_shard_bytes(
         writer_opt: &mut Option<BitrotWriterWrapper>,
         err: &mut Option<Error>,
-        digest_slot: &mut Option<[u8; 32]>,
+        digest_slot: Option<&mut Option<[u8; 32]>>,
         shard: Bytes,
         integrity_spec: Option<(rustfs_filemeta::shard_integrity::PartIntegrity, u32, usize)>,
     ) {
@@ -714,7 +714,9 @@ impl<'a> MultiWriter<'a> {
         match writer_opt {
             Some(writer) => match writer.write_shard_bytes(shard, integrity_spec).await {
                 Ok((n, digest)) => {
-                    *digest_slot = digest;
+                    if let Some(slot) = digest_slot {
+                        *slot = digest;
+                    }
                     if n < shard_len {
                         *err = Some(Error::ShortWrite);
                         *writer_opt = None; // Mark as failed
@@ -734,23 +736,26 @@ impl<'a> MultiWriter<'a> {
     }
 
     pub async fn write(&mut self, data: Vec<Bytes>) -> std::io::Result<()> {
-        let mut digests = vec![None; self.writers.len()];
-        self.write_shards_bytes(data.into_iter(), &mut digests, None).await
+        self.write_shards_bytes(data.into_iter(), (0..self.writers.len()).map(|_| None), None)
+            .await
     }
 
     async fn write_block(&mut self, block: &EncodedBlock) -> std::io::Result<()> {
-        if let Some(integrity) = &self.integrity
-            && block.shards().len() != integrity.part().layout.shards()
-        {
+        let Some(integrity_part) = self.integrity.as_ref().map(|builder| builder.part().clone()) else {
+            return self
+                .write_shards_bytes(block.shards_bytes(), (0..self.writers.len()).map(|_| None), None)
+                .await;
+        };
+        if block.shards().len() != integrity_part.layout.shards() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "shard integrity verification failed",
             ));
         }
+
         let mut digests = vec![None; self.writers.len()];
-        let integrity_part = self.integrity.as_ref().map(|b| b.part().clone());
         let write_res = self
-            .write_shards_bytes(block.shards_bytes(), &mut digests, integrity_part.as_ref())
+            .write_shards_bytes(block.shards_bytes(), digests.iter_mut().map(Some), Some(&integrity_part))
             .await;
         if let Some(integrity) = &mut self.integrity {
             // Commit every coding index, including disks absent from the write.
@@ -759,14 +764,14 @@ impl<'a> MultiWriter<'a> {
         write_res
     }
 
-    async fn write_shards_bytes(
+    async fn write_shards_bytes<'digest>(
         &mut self,
         shards: impl ExactSizeIterator<Item = Bytes>,
-        digests: &mut [Option<[u8; 32]>],
+        digest_slots: impl ExactSizeIterator<Item = Option<&'digest mut Option<[u8; 32]>>>,
         integrity_part: Option<&rustfs_filemeta::shard_integrity::PartIntegrity>,
     ) -> std::io::Result<()> {
         assert_eq!(shards.len(), self.writers.len());
-        assert_eq!(digests.len(), self.writers.len());
+        assert_eq!(digest_slots.len(), self.writers.len());
 
         let budget = self.next_progress_budget();
         let stall_timeout = self.policy.stall_timeout;
@@ -778,7 +783,7 @@ impl<'a> MultiWriter<'a> {
                 .writers
                 .iter_mut()
                 .zip(self.errs.iter_mut())
-                .zip(digests.iter_mut())
+                .zip(digest_slots)
                 .zip(shards)
                 .enumerate()
             {
