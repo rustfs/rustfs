@@ -2704,7 +2704,6 @@ impl Erasure {
             return DecodeOutcome::default();
         }
 
-        let metrics_path = Some(GET_OBJECT_PATH_LEGACY_DUPLEX);
         let target_shard = output_offset / read_shard_size;
         let within_shard = output_offset % read_shard_size;
         // The caller has already established the normal metadata and reader-
@@ -2719,7 +2718,10 @@ impl Erasure {
             && readers.iter().flatten().all(|reader| reader.integrity_proof().is_none())
             && let Some(mut direct_reader) = readers[target_shard].take()
         {
-            let stripe_read_stage_start = get_stage_timer_if_enabled(rustfs_io_metrics::get_stage_metrics_enabled());
+            let stage_metrics_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
+            let metrics_path = (stage_metrics_enabled || rustfs_io_metrics::get_stage_local_summary_enabled())
+                .then_some(GET_OBJECT_PATH_LEGACY_DUPLEX);
+            let stripe_read_stage_start = get_stage_timer_if_enabled(stage_metrics_enabled);
             let read_cost = read_costs
                 .as_ref()
                 .and_then(|costs| costs.get(target_shard))
