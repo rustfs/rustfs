@@ -134,17 +134,17 @@ where
     }
 }
 
-#[derive(Clone)]
-struct MetadataCacheAuthority {
-    proof: Arc<rustfs_lock::CacheFenceProof>,
-    fence: crate::object_api::NamespaceLockFence,
+#[derive(Clone, Copy)]
+struct MetadataCacheAuthority<'a> {
+    proof: &'a Arc<rustfs_lock::CacheFenceProof>,
+    fence: &'a crate::object_api::NamespaceLockFence,
 }
 
-impl MetadataCacheAuthority {
-    fn from_options(opts: &ObjectOptions) -> Option<Self> {
+impl<'a> MetadataCacheAuthority<'a> {
+    fn from_options(opts: &'a ObjectOptions) -> Option<Self> {
         Some(Self {
-            proof: opts.metadata_cache_fence_proof.clone()?,
-            fence: opts.namespace_lock_fence.clone()?,
+            proof: opts.metadata_cache_fence_proof.as_ref()?,
+            fence: opts.namespace_lock_fence.as_ref()?,
         })
     }
 
@@ -153,11 +153,11 @@ impl MetadataCacheAuthority {
     }
 }
 
-struct MetadataCachePublication {
+struct MetadataCachePublication<'a> {
     fi: FileInfo,
     capability: GetObjectMetadataCacheCapability,
     verified_inline_body: Option<Bytes>,
-    authority: Option<MetadataCacheAuthority>,
+    authority: Option<MetadataCacheAuthority<'a>>,
 }
 
 #[cfg(test)]
@@ -594,7 +594,7 @@ impl SetDisks {
         bucket: &str,
         object: &str,
         hash: u64,
-        authority: Option<&MetadataCacheAuthority>,
+        authority: Option<&MetadataCacheAuthority<'_>>,
         after_get: impl FnOnce(),
     ) -> MetadataCacheLookup {
         let Some(generation) = self.get_object_metadata_cache_generation_for_hash(hash) else {
@@ -667,7 +667,7 @@ impl SetDisks {
         &self,
         identity: (&str, &str),
         generation: Option<GetObjectMetadataCacheGeneration>,
-        publication: MetadataCachePublication,
+        publication: MetadataCachePublication<'_>,
         parts_metadata: Vec<FileInfo>,
         online_disks: Vec<Option<DiskStore>>,
         read_quorum: usize,
@@ -717,7 +717,7 @@ impl SetDisks {
             read_quorum,
             capability,
             verified_inline_body,
-            distributed_fence_proof: authority.as_ref().map(|authority| Arc::clone(&authority.proof)),
+            distributed_fence_proof: authority.as_ref().map(|authority| Arc::clone(authority.proof)),
         });
         self.insert_get_object_metadata_cache_entry_with_authority_after_insert(
             key,
@@ -747,7 +747,7 @@ impl SetDisks {
         key: GetObjectMetadataCacheKey,
         generation: GetObjectMetadataCacheGeneration,
         entry: Arc<GetObjectMetadataCacheEntry>,
-        authority: Option<MetadataCacheAuthority>,
+        authority: Option<MetadataCacheAuthority<'_>>,
         after_insert: impl FnOnce(),
     ) {
         // Every publisher shares Moka's per-key compute lock. A partial snapshot
@@ -6908,7 +6908,7 @@ mod metadata_cache_tests {
                 fi: fi.clone(),
                 capability: GetObjectMetadataCacheCapability::Full,
                 verified_inline_body: None,
-                authority: Some(authority.clone()),
+                authority: Some(authority),
             },
             vec![fi],
             Vec::new(),
