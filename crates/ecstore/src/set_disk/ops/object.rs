@@ -5781,15 +5781,16 @@ impl SetDisks {
             // that version too. The request-layer pre-check reads the latest
             // version, which is not the one replaced when a UUID version or a
             // delete marker sits above a retained null version.
-            let worm_gate_version_id = opts.version_id.clone().or_else(|| {
+            const NIL_VERSION_UUID: &str = "00000000-0000-0000-0000-000000000000";
+            let worm_gate_version_id = opts.version_id.as_deref().or_else(|| {
                 (!opts.versioned
                     && opts
                         .object_lock_config_snapshot
                         .as_ref()
                         .is_some_and(|snapshot| !matches!(snapshot.state(), ObjectLockConfigState::ConfirmedAbsent)))
-                .then(|| Uuid::nil().to_string())
+                .then_some(NIL_VERSION_UUID)
             });
-            if let Some(version_id) = worm_gate_version_id.as_deref()
+            if let Some(version_id) = worm_gate_version_id
                 && !is_meta_bucketname(bucket)
             {
                 let explicit_version_lookup_started = rustfs_io_metrics::put_stage_timer();
@@ -5978,7 +5979,7 @@ impl SetDisks {
                     }
                     Ok(None) => {}
                     // A null delete marker has no protected payload to replace.
-                    Err(StorageError::MethodNotAllowed) if version_id == Uuid::nil().to_string() => {}
+                    Err(StorageError::MethodNotAllowed) if version_id == NIL_VERSION_UUID => {}
                     Err(err) if is_err_object_not_found(&err) || is_err_version_not_found(&err) => {}
                     Err(err) => return Err(err),
                 }
