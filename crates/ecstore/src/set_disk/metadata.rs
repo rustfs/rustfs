@@ -2088,8 +2088,8 @@ impl SetDisks {
         parts_metadata: &[FileInfo],
         fi: &FileInfo,
     ) -> (Vec<Option<DiskStore>>, Vec<FileInfo>) {
-        let mut shuffled_disks = vec![None; disks.len()];
-        let mut shuffled_parts_metadata = vec![FileInfo::default(); parts_metadata.len()];
+        let slots = disks.len().max(parts_metadata.len());
+        let mut sources: SmallVec<[Option<usize>; MAX_ERASURE_SET_DRIVE_COUNT]> = smallvec::smallvec![None; slots];
         let distribution = &fi.erasure.distribution;
 
         let mut inconsistent = 0;
@@ -2113,20 +2113,28 @@ impl SetDisks {
             // underflowing/indexing out of bounds (backlog#949).
             let Some(slot) = distribution[k]
                 .checked_sub(1)
-                .filter(|slot| *slot < shuffled_parts_metadata.len() && *slot < shuffled_disks.len())
+                .filter(|slot| *slot < parts_metadata.len() && *slot < disks.len())
             else {
                 inconsistent += 1;
                 continue;
             };
-            shuffled_parts_metadata[slot] = parts_metadata[k].clone();
-            shuffled_disks[slot].clone_from(&disks[k]);
+            sources[slot] = Some(k);
         }
 
-        if inconsistent < fi.erasure.parity_blocks {
-            return (shuffled_disks, shuffled_parts_metadata);
+        if inconsistent >= fi.erasure.parity_blocks {
+            return Self::shuffle_disks_and_parts_metadata(disks, parts_metadata, fi);
         }
 
-        Self::shuffle_disks_and_parts_metadata(disks, parts_metadata, fi)
+        // Decide which placement to use before cloning any per-shard metadata.
+        let shuffled_disks = sources[..disks.len()]
+            .iter()
+            .map(|source| source.and_then(|index| disks[index].clone()))
+            .collect();
+        let shuffled_parts_metadata = sources[..parts_metadata.len()]
+            .iter()
+            .map(|source| source.map(|index| parts_metadata[index].clone()).unwrap_or_default())
+            .collect();
+        (shuffled_disks, shuffled_parts_metadata)
     }
 
     pub(super) fn shuffle_disks_and_parts_metadata(
