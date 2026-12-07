@@ -606,6 +606,32 @@ pub(crate) async fn find_bucket_incarnation_id_in(
     sys.find_bucket_incarnation_id_from_disk(bucket).await
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct DataMovementBucketConfigs {
+    pub(crate) bucket_incarnation_id: Option<Uuid>,
+    pub(crate) lifecycle_config: Option<PersistedLifecycleConfiguration>,
+    pub(crate) object_lock_config: Option<ObjectLockConfiguration>,
+    pub(crate) replication_config: Option<(PersistedReplicationConfiguration, OffsetDateTime)>,
+}
+
+/// Admit a bucket to pool movement with its durable identity and configuration
+/// from a single fenced snapshot. Legacy identity initialization is reserved
+/// for this mutating admission path. Readers and later entry fences stay read-only.
+pub(crate) async fn load_data_movement_bucket_configs(api: &ECStore, bucket: &str) -> Result<DataMovementBucketConfigs> {
+    if bucket == RUSTFS_META_BUCKET {
+        return Ok(DataMovementBucketConfigs::default());
+    }
+    // Hot topology cutover rebinds the metadata system's store. A worker
+    // admitted against the previous store cannot initialize the new one.
+    let topology = api.ctx.bucket_topology_gate();
+    let _topology_guard = topology.read().await;
+    let sys = require_bucket_metadata_sys_in(&api.ctx)?.read().await.clone();
+    if !std::ptr::eq(api, sys.object_store().as_ref()) {
+        return Err(Error::PreconditionFailed);
+    }
+    Box::pin(sys.load_data_movement_bucket_configs(bucket)).await
+}
+
 /// Directory loss is recoverable only for a committed, non-retired generation.
 /// The caller retains the bucket lifecycle fence through the ensuing reconstruction.
 pub(crate) async fn validate_bucket_reconstruction_in(
@@ -3920,6 +3946,131 @@ impl BucketMetadataSys {
         Ok(authority)
     }
 
+    async fn load_data_movement_bucket_configs(&self, bucket: &str) -> Result<DataMovementBucketConfigs> {
+        // Match bucket creation and deletion: lifecycle, metadata transaction,
+        // then bucket namespace. Keep the lifecycle fence across the read-to-
+        // write handoff to the existing legacy initialization transaction.
+        let lifecycle_guard = self.object_store().acquire_bucket_lifecycle_read_lock(bucket).await?;
+        if let Some(configs) = Box::pin(self.read_data_movement_bucket_configs(bucket, &lifecycle_guard)).await? {
+            return Ok(configs);
+        }
+
+        let authority = await_bucket_namespace_operation(
+            Some(&lifecycle_guard),
+            bucket,
+            "initialize legacy bucket metadata for data movement",
+            Box::pin(self.migrate_legacy_metadata(bucket)),
+        )
+        .await?;
+        match authority {
+            BucketMetadataAuthority::Authoritative(metadata) if metadata.needs_bucket_creation_commit() => {
+                await_bucket_namespace_operation(
+                    Some(&lifecycle_guard),
+                    bucket,
+                    "confirm legacy bucket creation for data movement",
+                    Box::pin(self.migrate_bucket_creation_commit(bucket)),
+                )
+                .await?;
+            }
+            BucketMetadataAuthority::Authoritative(_) => {}
+            BucketMetadataAuthority::Fabricated => return Err(Error::PreconditionFailed),
+            BucketMetadataAuthority::MissingBucket => return Err(Error::BucketNotFound(bucket.to_owned())),
+        }
+
+        Box::pin(self.read_data_movement_bucket_configs(bucket, &lifecycle_guard))
+            .await?
+            .ok_or(Error::PreconditionFailed)
+    }
+
+    async fn read_data_movement_bucket_configs(
+        &self,
+        bucket: &str,
+        lifecycle_guard: &rustfs_lock::NamespaceLockGuard,
+    ) -> Result<Option<DataMovementBucketConfigs>> {
+        let store = self.object_store();
+        let transaction_guard = acquire_metadata_transaction_guard(
+            store.clone(),
+            bucket,
+            "data_movement_bucket_config_read",
+            rustfs_lock::LockType::Shared,
+        )
+        .await?;
+        let namespace_lock = store.new_ns_lock(bucket, bucket).await?;
+        let namespace_guard = namespace_lock
+            .get_read_lock(crate::set_disk::get_lock_acquire_timeout())
+            .await?;
+        let Some((metadata, persisted)) =
+            Box::pin(Self::read_present_bucket_metadata_under_guard(&store, bucket, &namespace_guard, true)).await?
+        else {
+            return Err(Error::BucketNotFound(bucket.to_owned()));
+        };
+        for config in [
+            super::metadata::BUCKET_VERSIONING_CONFIG,
+            BUCKET_LIFECYCLE_CONFIG,
+            super::metadata::BUCKET_REPLICATION_CONFIG,
+        ] {
+            if let Some(raw_len) = metadata.xml_config_unreadable_len(config) {
+                return Err(unreadable_config_error(bucket, config, raw_len));
+            }
+        }
+
+        let incarnation = if metadata.bucket_incarnation_sidecar {
+            Some(metadata.bucket_incarnation_id)
+        } else if !persisted {
+            // The sidecar may be the only completed write of an interrupted
+            // migration. Keep it fenced and distinguish a retired identity.
+            if super::metadata::is_canonical_vector_storage_bucket_id(bucket) {
+                return Err(Error::PreconditionFailed);
+            }
+            load_bucket_incarnation(store.clone(), bucket).await?
+        } else {
+            None
+        };
+        if let Some(incarnation) = incarnation
+            && super::retirement::is_retired(store.clone(), bucket, incarnation).await?
+        {
+            return Err(Error::other(format!("bucket incarnation is retired: {bucket}")));
+        }
+
+        let configs = if metadata.bucket_incarnation_sidecar && !metadata.needs_bucket_creation_commit() {
+            let hourly = hourly_lifecycle::read_config(store, bucket, metadata.bucket_incarnation_id).await?;
+            Some(Self::data_movement_bucket_configs(metadata, hourly.has_active_rules(""))?)
+        } else {
+            None
+        };
+        if [lifecycle_guard, &transaction_guard, &namespace_guard]
+            .iter()
+            .any(|guard| guard.is_lock_lost())
+        {
+            return Err(Error::PreconditionFailed);
+        }
+        Ok(configs)
+    }
+
+    fn data_movement_bucket_configs(
+        mut metadata: BucketMetadata,
+        active_hourly_rules: bool,
+    ) -> Result<DataMovementBucketConfigs> {
+        let lifecycle_config = metadata.lifecycle_config.take().filter(|config| !config.rules.is_empty());
+        let object_lock_config = if lifecycle_config.is_some() || active_hourly_rules {
+            match object_lock_config_state_from_authoritative_metadata(&metadata)? {
+                ObjectLockConfigState::Configured { config, .. } => Some(config),
+                ObjectLockConfigState::ConfirmedAbsent => None,
+                ObjectLockConfigState::Fabricated => return Err(Error::PreconditionFailed),
+            }
+        } else {
+            None
+        };
+        Ok(DataMovementBucketConfigs {
+            bucket_incarnation_id: Some(metadata.bucket_incarnation_id),
+            lifecycle_config,
+            object_lock_config,
+            replication_config: metadata
+                .replication_config
+                .map(|config| (config, metadata.replication_config_updated_at)),
+        })
+    }
+
     async fn load_authoritative_metadata_from_disk_under_transaction_lock(
         &self,
         bucket: &str,
@@ -4120,27 +4271,11 @@ impl BucketMetadataSys {
         #[cfg(test)]
         self.authority_disk_loads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-        let (bucket_presence_res, metadata_res) = tokio::join!(
-            Box::pin(await_bucket_namespace_operation(
-                Some(guard),
-                bucket,
-                "bucket metadata snapshot existence check",
-                store.check_bucket_presence_at_read_quorum(bucket),
-            )),
-            Box::pin(await_bucket_namespace_operation(
-                Some(guard),
-                bucket,
-                "bucket metadata authoritative snapshot",
-                load_bucket_metadata_parse_with_presence(Arc::clone(&store), bucket, false),
-            )),
-        );
-        match bucket_presence_res {
-            Ok(()) => {}
-            Err(Error::VolumeNotFound) => return Ok(BucketMetadataAuthority::MissingBucket),
-            Err(err) => return Err(err),
-        }
-
-        let (mut metadata, persisted) = metadata_res?;
+        let Some((mut metadata, persisted)) =
+            Box::pin(Self::read_present_bucket_metadata_under_guard(&store, bucket, guard, false)).await?
+        else {
+            return Ok(BucketMetadataAuthority::MissingBucket);
+        };
         if persisted
             && (metadata.lock_enabled || metadata.bucket_kind()? == crate::storage_api_contracts::bucket::BucketKind::Vector)
             && !metadata.bucket_creation_committed
@@ -4164,6 +4299,33 @@ impl BucketMetadataSys {
             Ok(BucketMetadataAuthority::Authoritative(metadata))
         } else {
             Ok(BucketMetadataAuthority::Fabricated)
+        }
+    }
+
+    async fn read_present_bucket_metadata_under_guard(
+        store: &Arc<ECStore>,
+        bucket: &str,
+        guard: &rustfs_lock::NamespaceLockGuard,
+        parse: bool,
+    ) -> Result<Option<(BucketMetadata, bool)>> {
+        let (bucket_presence, metadata) = tokio::join!(
+            Box::pin(await_bucket_namespace_operation(
+                Some(guard),
+                bucket,
+                "bucket metadata snapshot existence check",
+                store.check_bucket_presence_at_read_quorum(bucket),
+            )),
+            Box::pin(await_bucket_namespace_operation(
+                Some(guard),
+                bucket,
+                "bucket metadata authoritative snapshot",
+                load_bucket_metadata_parse_with_presence(Arc::clone(store), bucket, parse),
+            )),
+        );
+        match bucket_presence {
+            Ok(()) => metadata.map(Some),
+            Err(Error::VolumeNotFound) => Ok(None),
+            Err(err) => Err(err),
         }
     }
 
@@ -5284,6 +5446,146 @@ mod tests {
                 .is_nil(),
             "a failed migration must not fabricate authority in memory or on disk"
         );
+    }
+
+    #[tokio::test]
+    async fn data_movement_bucket_configs_adopt_interrupted_initialization_once() {
+        let (dirs, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "movement-interrupted-bucket";
+        for dir in &dirs {
+            std::fs::create_dir_all(dir.path().join(bucket)).expect("create legacy bucket");
+        }
+        let stored = Uuid::new_v4();
+        save_bucket_incarnation(store.clone(), bucket, stored)
+            .await
+            .expect("stage the sidecar from an interrupted legacy initialization");
+
+        let (left, right) = tokio::join!(
+            load_data_movement_bucket_configs(&store, bucket),
+            load_data_movement_bucket_configs(&store, bucket),
+        );
+        assert_eq!(left.expect("first admission").bucket_incarnation_id, Some(stored));
+        assert_eq!(right.expect("concurrent admission").bucket_incarnation_id, Some(stored));
+        let (metadata, persisted) = load_bucket_metadata_parse_with_presence(store.clone(), bucket, true)
+            .await
+            .expect("read completed metadata");
+        assert!(persisted, "both the metadata and sidecar must now be durable");
+        assert_eq!(metadata.bucket_incarnation_id, stored);
+    }
+
+    #[tokio::test]
+    async fn data_movement_bucket_configs_refuse_retired_or_corrupt_identity() {
+        use crate::config::com::{read_config_preserve_empty, save_config};
+
+        let (dirs, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let retired_bucket = "movement-retired-bucket";
+        let corrupt_bucket = "movement-empty-bucket-metadata";
+        let malformed_bucket = "movement-unreadable-versioning";
+        for dir in &dirs {
+            for bucket in [retired_bucket, corrupt_bucket, malformed_bucket] {
+                std::fs::create_dir_all(dir.path().join(bucket)).expect("create physical bucket");
+            }
+        }
+        let retired_id = Uuid::new_v4();
+        let mut legacy = BucketMetadata::new(retired_bucket);
+        legacy.bucket_incarnation_id = Uuid::nil();
+        legacy
+            .save_with_store(store.clone())
+            .await
+            .expect("write legacy metadata with a nil identity");
+        save_bucket_incarnation(store.clone(), retired_bucket, retired_id)
+            .await
+            .expect("write sidecar");
+        super::super::retirement::commit_retirement(store.clone(), retired_bucket, retired_id, &ObjectOptions::default())
+            .await
+            .expect("persist retirement");
+        let err = load_data_movement_bucket_configs(&store, retired_bucket)
+            .await
+            .expect_err("an existing sidecar cannot revive a retired identity");
+        assert!(err.to_string().contains("incarnation is retired"));
+        assert_eq!(
+            load_bucket_incarnation(store.clone(), retired_bucket)
+                .await
+                .expect("inspect sidecar"),
+            Some(retired_id)
+        );
+
+        let corrupt_key = BucketMetadata::new(corrupt_bucket).save_file_path();
+        save_config(store.clone(), &corrupt_key, Vec::new())
+            .await
+            .expect("write an existing empty metadata object");
+        assert!(
+            load_data_movement_bucket_configs(&store, corrupt_bucket).await.is_err(),
+            "an empty metadata record does not prove the bucket is legacy"
+        );
+        assert_eq!(
+            load_bucket_incarnation(store.clone(), corrupt_bucket)
+                .await
+                .expect("inspect sidecar"),
+            None
+        );
+        assert!(
+            read_config_preserve_empty(store.clone(), &corrupt_key)
+                .await
+                .expect("original remains present")
+                .is_empty()
+        );
+
+        let mut unreadable = BucketMetadata::new(malformed_bucket);
+        unreadable.bucket_incarnation_id = Uuid::nil();
+        unreadable.versioning_config_xml = b"<VersioningConfiguration".to_vec();
+        unreadable
+            .save_with_store(store.clone())
+            .await
+            .expect("preserve the original unreadable versioning configuration");
+        assert!(
+            load_data_movement_bucket_configs(&store, malformed_bucket).await.is_err(),
+            "an unreadable versioning configuration blocks movement"
+        );
+        assert_eq!(
+            load_bucket_incarnation(store.clone(), malformed_bucket)
+                .await
+                .expect("inspect sidecar"),
+            None,
+            "malformed configuration must not trigger legacy identity migration"
+        );
+    }
+
+    #[tokio::test]
+    async fn data_movement_bucket_configs_read_only_the_hourly_rules_of_the_admitted_generation() {
+        let (dirs, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "movement-hourly-generation";
+        for dir in &dirs {
+            std::fs::create_dir_all(dir.path().join(bucket)).expect("create legacy bucket");
+        }
+        let mut legacy = BucketMetadata::new(bucket);
+        legacy.bucket_incarnation_id = Uuid::nil();
+        legacy.save_with_store(store.clone()).await.expect("write legacy metadata");
+        let incarnation = Uuid::new_v4();
+        save_bucket_incarnation(store.clone(), bucket, incarnation)
+            .await
+            .expect("write existing sidecar");
+        let invalid = b"not hourly JSON".to_vec();
+        let prefix = format!("{}/{bucket}/{HOURLY_LIFECYCLE_CONFIG_PREFIX}", crate::disk::BUCKET_META_PREFIX);
+        crate::config::com::save_config(store.clone(), &format!("{prefix}/{}.json", Uuid::new_v4()), invalid.clone())
+            .await
+            .expect("persist malformed hourly rules for a different generation");
+        let configs = load_data_movement_bucket_configs(&store, bucket)
+            .await
+            .expect("admit current generation");
+        assert_eq!(configs.bucket_incarnation_id, Some(incarnation));
+        assert!(configs.lifecycle_config.is_none());
+
+        crate::config::com::save_config(store.clone(), &format!("{prefix}/{incarnation}.json"), invalid)
+            .await
+            .expect("persist malformed rules for the current generation");
+        let error = load_data_movement_bucket_configs(&store, bucket)
+            .await
+            .expect_err("an unreadable hourly policy on the admitted generation must block movement");
+        assert!(error.to_string().contains("invalid stored hourly lifecycle"));
     }
 
     #[tokio::test]

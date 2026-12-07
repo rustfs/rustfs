@@ -20706,30 +20706,12 @@ impl ECStore {
         let generation = self.active_decommission_generation(idx).await?;
         let mut listing_workers = Vec::with_capacity(pool.disk_set.len());
 
-        let mut lifecycle_config = None;
-        let mut object_lock_config = None;
-        let mut replication_config = None;
-        let expected_bucket_incarnation_id = if bi.name == RUSTFS_META_BUCKET {
-            None
-        } else {
-            Some(self.bucket_incarnation_id_from_disk(&bi.name).await?)
-        };
-
-        if bi.name != RUSTFS_META_BUCKET {
-            let _ = resolve_decommission_optional_bucket_config_result(
-                &bi.name,
-                "versioning",
-                BucketVersioningSys::get_in(&self.ctx, &bi.name).await,
-            )?;
-            let expiry_configs = get_expiry_configs(self, &bi.name).await?;
-            lifecycle_config = expiry_configs.lifecycle.map(|config| (*config).clone());
-            object_lock_config = expiry_configs.object_lock.map(|config| (*config).clone());
-            replication_config = resolve_decommission_optional_bucket_config_result(
-                &bi.name,
-                "replication",
-                metadata_sys::get_replication_config_in(&self.ctx, &bi.name).await,
-            )?;
-        }
+        let metadata_sys::DataMovementBucketConfigs {
+            bucket_incarnation_id: expected_bucket_incarnation_id,
+            lifecycle_config,
+            object_lock_config,
+            replication_config,
+        } = metadata_sys::load_data_movement_bucket_configs(self, &bi.name).await?;
 
         for (set_idx, set) in pool.disk_set.iter().enumerate() {
             debug!(

@@ -49,6 +49,7 @@ mod runtime;
 mod types;
 mod worker;
 
+use crate::bucket::metadata_sys::DataMovementBucketConfigs as RebalanceBucketConfigs;
 #[cfg(feature = "test-util")]
 pub use entry::test_util::PausedRebalanceEntryTestFixture;
 pub use meta::{decode_rebalance_stop_propagation_record, encode_rebalance_stop_propagation_record};
@@ -57,7 +58,7 @@ pub use types::{
     DiskStat, RebalSaveOpt, RebalStatus, RebalanceCleanupWarningEntry, RebalanceCleanupWarnings, RebalanceInfo, RebalanceMeta,
     RebalanceStats, RebalanceStopPropagationRecord,
 };
-use types::{RebalanceBucketConfigs, RebalanceBucketOutcome, RebalanceDeferKind, RebalanceEntryOutcome};
+use types::{RebalanceBucketOutcome, RebalanceDeferKind, RebalanceEntryOutcome};
 pub(crate) use worker::is_transient_rebalance_error;
 
 #[cfg(any(test, feature = "test-util"))]

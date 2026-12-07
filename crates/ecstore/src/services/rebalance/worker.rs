@@ -3,7 +3,7 @@ use super::{
     DEFAULT_REBALANCE_MAX_ATTEMPTS, EVENT_REBALANCE_LISTING, LOG_COMPONENT_ECSTORE, LOG_SUBSYSTEM_REBALANCE, REBAL_META_NAME,
     REBALANCE_DEFERRED_ENTRY_ERROR_PREFIX, REBALANCE_LISTING_RETRY_BASE_DELAY, REBALANCE_MAX_ATTEMPTS_ENV,
     REBALANCE_MIGRATION_LOCK_RETRY_CAP, REBALANCE_MIGRATION_RETRY_BASE_DELAY, REBALANCE_SOURCE_CLEANUP_DEFERRED_ERROR_PREFIX,
-    RebalanceBucketConfigs, RebalanceBucketOutcome, RebalanceDeferKind, RebalanceEntryOutcome, Result,
+    RebalanceBucketOutcome, RebalanceDeferKind, RebalanceEntryOutcome, Result,
 };
 use crate::cache_value::metacache_set::{ListPathRawOptions, list_path_raw};
 use crate::core::pools::ListCallback;
@@ -579,42 +579,6 @@ pub(super) fn should_skip_rebalance_delete_marker(
     replication_configured: bool,
 ) -> bool {
     version.deleted && remaining_versions == 1 && !replication_configured
-}
-
-pub(super) fn resolve_rebalance_optional_bucket_config_result<T>(
-    bucket: &str,
-    stage: &str,
-    result: Result<T>,
-) -> Result<Option<T>> {
-    match result {
-        Ok(config) => Ok(Some(config)),
-        Err(Error::ConfigNotFound) => Ok(None),
-        Err(err) => Err(Error::other(format!("rebalance {stage} config load failed for bucket {bucket}: {err}"))),
-    }
-}
-
-pub(super) async fn load_rebalance_bucket_configs(api: &ECStore, bucket: &str) -> Result<RebalanceBucketConfigs> {
-    if bucket == crate::disk::RUSTFS_META_BUCKET {
-        return Ok(RebalanceBucketConfigs::default());
-    }
-
-    let _ = resolve_rebalance_optional_bucket_config_result(
-        bucket,
-        "versioning",
-        crate::bucket::versioning_sys::BucketVersioningSys::get(bucket).await,
-    )?;
-
-    let expiry_configs = crate::bucket::lifecycle::get_expiry_configs(api, bucket).await?;
-    Ok(RebalanceBucketConfigs {
-        bucket_incarnation_id: Some(api.bucket_incarnation_id_from_disk(bucket).await?),
-        lifecycle_config: expiry_configs.lifecycle.map(|config| (*config).clone()),
-        object_lock_config: expiry_configs.object_lock.map(|config| (*config).clone()),
-        replication_config: resolve_rebalance_optional_bucket_config_result(
-            bucket,
-            "replication",
-            crate::bucket::metadata_sys::get_replication_config(bucket).await,
-        )?,
-    })
 }
 
 pub(super) async fn run_rebalance_listing_with_retry<List, ListFuture>(
