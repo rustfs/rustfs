@@ -5902,7 +5902,7 @@ impl SetDisks {
             hash,
         };
         self.get_object_metadata_cache
-            .invalidate(&GetObjectMetadataCacheKey::new(bucket, object, previous))
+            .invalidate(&GetObjectMetadataCacheLookupKey::new(bucket, object, previous))
             .await;
         #[cfg(test)]
         record_metadata_cache_invalidation(bucket, object);
