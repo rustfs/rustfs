@@ -1749,7 +1749,7 @@ pub(in crate::set_disk) async fn create_bitrot_readers_until_quorum_all_shards_w
 
     record_bitrot_reader_setup_strategy(strategy, mode, attribution);
 
-    let deprioritized: Vec<bool> = disks
+    let deprioritized: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]> = disks
         .iter()
         .enumerate()
         .map(|(idx, disk)| {
@@ -2108,7 +2108,7 @@ pub(in crate::set_disk) async fn create_bitrot_readers_until_quorum_with_prefere
     record_bitrot_reader_setup_strategy(strategy, mode, attribution);
 
     let schedule_stage_start = stage_metrics.map(|_| Instant::now());
-    let deprioritized: Vec<bool> = disks
+    let deprioritized: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]> = disks
         .iter()
         .enumerate()
         .map(|(idx, disk)| {
@@ -2117,7 +2117,7 @@ pub(in crate::set_disk) async fn create_bitrot_readers_until_quorum_with_prefere
         .collect();
     let initial_target = setup.setup_target(data_shards, parity_shards, mode);
     let data_end = data_shards.min(total_shards);
-    let initial_indices: Vec<usize> = if deprioritized.iter().any(|flag| *flag) {
+    let initial_indices: smallvec::SmallVec<[usize; MAX_ERASURE_SET_DRIVE_COUNT]> = if deprioritized.iter().any(|flag| *flag) {
         (0..data_end)
             .filter(|&idx| !deprioritized[idx])
             .chain((data_shards..total_shards).filter(|&idx| !deprioritized[idx]))
