@@ -517,6 +517,39 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn malformed_bucket_policy_documents_are_reported_as_malformed_policy() {
+        use crate::app::gating_test_env::{run_large_stack_test, shared_gating_ambient, shared_gating_ecstore};
+        use rustfs_s3_types::S3ErrorCode;
+        use rustfs_storage_api::{BucketOperations as _, MakeBucketOptions};
+
+        run_large_stack_test("put-bucket-policy-malformed", || async {
+            let usecase = DefaultBucketUsecase::with_context(Some(shared_gating_ambient().await));
+            let store = shared_gating_ecstore().await;
+            let bucket = format!("policy-malformed-{}", uuid::Uuid::new_v4().simple());
+            store
+                .make_bucket(&bucket, &MakeBucketOptions::default())
+                .await
+                .expect("create the policy test bucket");
+
+            // Invalid JSON, JSON that is not a policy object, and a policy with an
+            // unsupported version must all report MalformedPolicy.
+            for document in ["{", "[]", r#"{"Version":"2008-10-17","Statement":[]}"#] {
+                let error = usecase
+                    .execute_put_bucket_policy(owned_envelope(Method::PUT), &bucket, document)
+                    .await
+                    .expect_err("a malformed policy document must fail");
+                assert_eq!(error.code(), &S3ErrorCode::MalformedPolicy, "document {document:?}");
+            }
+
+            assert!(
+                matches!(metadata_sys::get_bucket_policy_raw(&bucket).await, Err(StorageError::ConfigNotFound)),
+                "a rejected policy document must not be stored"
+            );
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn block_public_policy_rejects_anonymous_matching_principals() {
         use crate::app::gating_test_env::{run_large_stack_test, shared_gating_ambient};
         use crate::app::runtime_sources::ServerContextSlot;
