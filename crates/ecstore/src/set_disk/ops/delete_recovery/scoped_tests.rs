@@ -190,4 +190,61 @@ async fn delete_recovery_operator_finishes_only_selected_historical_markers() {
         .unwrap();
     assert_eq!(lab_metadata(&roots), after);
     assert_eq!(lab_journal_files(&roots, &group_ids), finished);
+
+    // A third historical marker still needs adoption on disk 0.
+    let remaining = [group_ids[2]];
+    let preview = store
+        .heal_historical_marker_transactions(request(&remaining, true, None))
+        .await
+        .unwrap();
+    assert_eq!(preview.transactions[0].state, "ready");
+    let fingerprint = preview.fingerprint.unwrap();
+
+    let sibling = Uuid::new_v4();
+    disks[0]
+        .delete_version_recoverable(
+            bucket,
+            object,
+            FileInfo {
+                name: object.into(),
+                version_id: Some(Uuid::new_v4()),
+                mod_time: Some(time::OffsetDateTime::now_utc()),
+                deleted: true,
+                mark_deleted: true,
+                ..Default::default()
+            },
+            false,
+            DeleteOptions {
+                old_data_dir: Some(sibling),
+                delete_recovery_bucket_incarnation: Some(incarnation),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    group_ids.push(sibling);
+    for state in [DeleteRecoveryState::NewPrepared, DeleteRecoveryState::QuorumCommitted] {
+        let copy = disks[0].inspect_delete_transaction(bucket, object, sibling).await.unwrap();
+        assert_eq!(copy.state, state);
+        let before = lab_metadata(&roots);
+        let journals = lab_journal_files(&roots, &group_ids);
+        let blocked = store
+            .heal_historical_marker_transactions(request(&remaining, true, None))
+            .await
+            .unwrap();
+        assert_eq!(blocked.transactions[0].state, "conflicting_sibling_history");
+        assert!(blocked.fingerprint.is_none());
+        assert!(matches!(
+            store
+                .heal_historical_marker_transactions(request(&remaining, false, Some(fingerprint.clone())))
+                .await,
+            Err(crate::error::StorageError::PreconditionFailed)
+        ));
+        assert_eq!(lab_metadata(&roots), before);
+        assert_eq!(lab_journal_files(&roots, &group_ids), journals);
+
+        if state == DeleteRecoveryState::NewPrepared {
+            publish(&disks[0], bucket, sibling).await;
+        }
+    }
 }

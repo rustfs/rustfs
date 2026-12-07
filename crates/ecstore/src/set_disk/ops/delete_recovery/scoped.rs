@@ -230,17 +230,24 @@ impl SetDisks {
         let mut purge_targets = HashSet::new();
         let mut safe_siblings = true;
         for id in ids {
+            let is_selected = request.transaction_ids.binary_search(&id).is_ok();
             let mut copies = inspect_group(&inventory, bucket, object, id, &budget).await?;
             digest.update(id.as_bytes());
             for copy in &copies {
                 digest.update(copy.fingerprint);
-                safe_siblings &= copy.state != DeleteRecoveryState::LegacyAmbiguous;
+                // Historical adoption changes xl.meta. An unfinished sibling can
+                // still depend on its original or target digest on any disk.
+                safe_siblings &= match copy.state {
+                    DeleteRecoveryState::Absent | DeleteRecoveryState::CommitFinished => true,
+                    DeleteRecoveryState::NewPrepared | DeleteRecoveryState::QuorumCommitted => is_selected,
+                    DeleteRecoveryState::LegacyAmbiguous => false,
+                };
                 if let Some(journal) = &copy.journal {
                     safe_siblings &= journal.bucket_incarnation == Some(request.incarnation);
                     purge_targets.extend(journal.deleted_versions.iter().copied());
                 }
             }
-            if request.transaction_ids.binary_search(&id).is_ok() {
+            if is_selected {
                 selected.insert(id, copies.clone());
             }
             for copy in &mut copies {

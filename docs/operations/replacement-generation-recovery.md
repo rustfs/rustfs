@@ -154,7 +154,7 @@ Use `POST /rustfs/admin/v3/heal/{bucket}/{object}?historicalMarkerRecovery=true`
 
 Set `dryRun` to `true` for preflight. The response reports each selected UUID as ready, finished, or blocked with a reason. It includes a `fingerprint` only when every selected UUID has sufficient evidence. Apply the same selection with `dryRun: false` and that value in `expectedFingerprint`. Changed evidence requires a new dry run. When the historical marker approval file is configured, each selected transaction that needs a write also requires its exact incarnation and UUID entry.
 
-Recovery checks every disk and reads sibling journals to account for purge evidence. Only selected transactions can be finished. The merge preserves the current version and every other generation, and retains commit receipts until ordinary recovery can safely reclaim them. A disk or transport failure during apply can leave partial progress. Run another dry-run to check the current evidence and resume the same selection.
+Recovery checks every disk and reads sibling journals to account for purge evidence. An unselected sibling in the prepared or quorum-committed state on any disk blocks recovery until ordinary delete recovery settles it. Only selected transactions can be finished. The merge preserves the current version and every other generation, and retains commit receipts until ordinary recovery can safely reclaim them. A disk or transport failure during apply can leave partial progress. Run another dry-run to check the current evidence and resume the same selection.
 
 ## Schema 5/6 maintenance migration
 
