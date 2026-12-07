@@ -16,14 +16,15 @@ use super::{
     ClusterHealthProbeKind, DependencyReadiness, DependencyReadinessReport, DiskSetSelector, EndpointServerPools,
     StorageAdminApi, StorageWriteReadinessStatus, collect_peer_health_readiness, configured_readiness_topology,
     dependency_readiness_report_from_write_status, disk_is_online_for_readiness, exclusive_lock_quorum, is_dist_erasure,
-    pool_metadata_write_readiness, pool_read_quorum, pool_write_quorum, runtime_sources,
+    pool_metadata_write_readiness, pool_quorum_thresholds, runtime_sources,
 };
-use futures::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
+use futures::{FutureExt, Stream, StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use rustfs_madmin::{BackendInfo, Disk, StorageInfo};
 use std::collections::{HashMap, HashSet};
 
 type DiskSlot = (i32, i32, i32);
 type StorageProbes = FuturesUnordered<BoxFuture<'static, StorageObservation>>;
+#[cfg(test)]
 type LockProbes = FuturesUnordered<BoxFuture<'static, (String, bool)>>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -180,10 +181,11 @@ fn configured_storage_quorum(
         {
             return None;
         }
+        let (read_quorum, write_quorum) = pool_quorum_thresholds(&shape, pool_idx, drive_count)?;
         let quorum = match kind {
-            ClusterHealthProbeKind::Write => pool_write_quorum(&shape, pool_idx, drive_count),
-            ClusterHealthProbeKind::Read => pool_read_quorum(&shape, pool_idx, drive_count),
-        }?;
+            ClusterHealthProbeKind::Write => write_quorum,
+            ClusterHealthProbeKind::Read => read_quorum,
+        };
         let set_offset = votes_needed.len();
         votes_needed.resize(set_offset.checked_add(set_count)?, quorum);
         for endpoint in pool.endpoints.as_ref() {
@@ -304,17 +306,20 @@ async fn collect_lock_quorum(endpoints: &EndpointServerPools) -> bool {
     if !is_dist_erasure().await {
         return true;
     }
-    let Some(clients) = runtime_sources::current_lock_clients_handle() else {
+    let Some(clients) = runtime_sources::current_lock_clients_snapshot() else {
         return false;
     };
-    let probes: LockProbes = clients
-        .into_iter()
-        .map(|(host, client)| async move { (host, client.is_online().await) }.boxed())
-        .collect();
+    let probes = clients
+        .iter()
+        .map(|(host, client)| async move { (host.as_str(), client.is_online().await) })
+        .collect::<FuturesUnordered<_>>();
     collect_lock_quorum_with(endpoints, probes).await
 }
 
-async fn collect_lock_quorum_with(endpoints: &EndpointServerPools, mut probes: LockProbes) -> bool {
+async fn collect_lock_quorum_with<Host: AsRef<str>>(
+    endpoints: &EndpointServerPools,
+    mut probes: impl Stream<Item = (Host, bool)> + Unpin,
+) -> bool {
     let mut host_sets: HashMap<String, Vec<usize>> = HashMap::new();
     let mut votes_needed = Vec::new();
     for pool in endpoints.as_ref() {
@@ -354,7 +359,7 @@ async fn collect_lock_quorum_with(endpoints: &EndpointServerPools, mut probes: L
         if !online {
             continue;
         }
-        let Some(sets) = host_sets.remove(&host) else {
+        let Some(sets) = host_sets.remove(host.as_ref()) else {
             continue;
         };
         for set_index in sets {
@@ -369,7 +374,7 @@ async fn collect_lock_quorum_with(endpoints: &EndpointServerPools, mut probes: L
 
 #[cfg(test)]
 mod tests {
-    use super::super::{aggregate_lock_quorum_status, storage_read_ready_from_runtime_state, storage_ready_from_runtime_state};
+    use super::super::{aggregate_lock_quorum_status, storage_quorums_from_runtime_state};
     use super::*;
     use crate::storage_api::server::readiness::{Endpoint, Endpoints, PoolEndpoints};
     use std::future;
@@ -618,9 +623,10 @@ mod tests {
                         }
                         inventory.disks.extend(disks.iter().cloned());
                         accept_storage_observation(reply, &mut quorum);
+                        let reference = storage_quorums_from_runtime_state(&inventory);
                         let expected = match kind {
-                            ClusterHealthProbeKind::Read => storage_read_ready_from_runtime_state(&inventory),
-                            ClusterHealthProbeKind::Write => storage_ready_from_runtime_state(&inventory),
+                            ClusterHealthProbeKind::Read => reference.read_ready,
+                            ClusterHealthProbeKind::Write => reference.write_ready,
                         };
                         assert_eq!(
                             quorum.unsatisfied_sets == 0,

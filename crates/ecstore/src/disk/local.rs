@@ -590,7 +590,14 @@ fn read_listing_metadata_entry_std(
 }
 
 pub(crate) fn inline_metadata_rollback_dir(version_id: Uuid, meta: &FileMeta) -> Uuid {
-    let data_dirs = meta.get_data_dirs().unwrap_or_default();
+    let mut data_dirs = smallvec::SmallVec::<[_; 4]>::with_capacity(meta.versions.len());
+    if meta
+        .iter_data_dirs()
+        .try_for_each(|dir| dir.map(|dir| data_dirs.push(dir)))
+        .is_err()
+    {
+        data_dirs.clear();
+    }
     let first_candidate = Uuid::from_u128(version_id.as_u128() ^ INLINE_METADATA_ROLLBACK_DIR_XOR);
     if !first_candidate.is_nil() && !data_dirs.contains(&Some(first_candidate)) {
         return first_candidate;
@@ -3568,6 +3575,10 @@ fn set_destination_commit_directory_preparation(path: &Path, hook: impl FnOnce()
         .expect("test destination preparation hook lock should not be poisoned")
         .insert(path.to_path_buf(), Box::new(hook));
 }
+
+#[cfg(test)]
+pub(crate) static INTERRUPT_OVERWRITE_UNDO_AFTER_RECEIPT: std::sync::LazyLock<std::sync::Mutex<HashSet<PathBuf>>> =
+    std::sync::LazyLock::new(Default::default);
 
 #[cfg(test)]
 fn set_delete_version_fail_after_data_staged(path: &str) {
@@ -10494,6 +10505,23 @@ impl LocalDisk {
             opts,
             namespace_owner,
         } = mutation;
+        if (opts.original_overwrite.is_some() || opts.expected_overwrite.is_some())
+            && (!opts.undo_write
+                || opts.undo_delete
+                || opts.old_data_dir.is_none()
+                || opts.recursive
+                || opts.immediate
+                || opts.recoverable_delete
+                || opts.expected_delete_marker.is_some()
+                || force_del_marker
+                || fi.deleted
+                || fi.version_id.is_some_and(|id| !id.is_nil())
+                || path.starts_with(SLASH_SEPARATOR)
+                || crate::bucket::utils::is_meta_bucketname(volume)
+                || (opts.original_overwrite.is_some() && opts.expected_overwrite.is_some()))
+        {
+            return Err(DiskError::FileCorrupt);
+        }
         if let Some(expected) = opts.expected_delete_marker.as_ref() {
             let expected_info = expected.into_fileinfo(volume, path, false)?;
             if force_del_marker
@@ -10551,7 +10579,7 @@ impl LocalDisk {
         let mut namespace_owner: Option<Arc<dyn Send + Sync>> =
             Some(os::acquire_metadata_mutation_lease_with_lock(&metadata_lock, namespace_owner).await);
         let mut volume_lock_opt = None;
-        if opts.recoverable_delete || (opts.undo_write && opts.undo_delete) {
+        if opts.recoverable_delete || (opts.undo_write && opts.undo_delete) || opts.expected_overwrite.is_some() {
             let volume_lock = os::disk_volume_mutation_lock(&self.root, volume);
             let volume_guard = volume_lock.clone().read_owned().await;
             volume_lock_opt = Some(volume_lock);
@@ -10584,6 +10612,108 @@ impl LocalDisk {
                     .rollback_prepared_delete(volume, path, transaction, namespace_owner.clone())
                     .await?
             {
+                return Ok(());
+            }
+            if let Some(dir) = opts
+                .old_data_dir
+                .filter(|_| opts.original_overwrite.is_some() || opts.expected_overwrite.is_some())
+            {
+                // The object metadata lease above excludes PUT and every other
+                // metadata mutation through the restore, including detached IO.
+                let backup_dir = file_path.join(dir.to_string());
+                let backup_path = backup_dir.join(STORAGE_FORMAT_FILE_BACKUP);
+                if let Some(expected) = &opts.expected_overwrite {
+                    let live = self.read_all_data(volume, &volume_dir, &xl_path).await?;
+                    let backup = self.read_all_data(volume, &volume_dir, &backup_path).await?;
+                    let proof = super::OverwriteRollbackProof::from_metadata(&live, &backup);
+                    let receipt = self
+                        .read_all_data(volume, &volume_dir, &backup_dir.join(super::OVERWRITE_ABORT_RECEIPT))
+                        .await?;
+                    if expected != &proof || receipt.as_slice() != proof.receipt() {
+                        return Err(DiskError::DiskOngoingReq);
+                    }
+                } else {
+                    let live = self.read_all_data(volume, &volume_dir, &xl_path).await?;
+                    let mut current = rustfs_filemeta::get_file_info(
+                        &live,
+                        volume,
+                        path,
+                        "",
+                        rustfs_filemeta::FileInfoOpts {
+                            data: false,
+                            include_free_versions: false,
+                            include_part_checksums: true,
+                        },
+                    )?;
+                    // A shared data_dir is deliberately cleared on Undo to keep
+                    // the predecessor's parts. Check the other generation fields
+                    // even when the two versions legitimately share that dir.
+                    let same_dir = current.data_dir == fi.data_dir || (fi.data_dir.is_none() && current.data_dir == Some(dir));
+                    if current.version_id.unwrap_or_default() != fi.version_id.unwrap_or_default()
+                        || fi.mod_time.is_none()
+                        || current.mod_time != fi.mod_time
+                        || current.size != fi.size
+                        || current.get_etag() != fi.get_etag()
+                        || !same_dir
+                        || current.deleted
+                    {
+                        return Err(DiskError::DiskOngoingReq);
+                    }
+                    let mut intent = fi.clone();
+                    intent.data_dir = current.data_dir;
+                    intent.version_id = Some(intent.version_id.unwrap_or_default());
+                    current.version_id = Some(current.version_id.unwrap_or_default());
+                    rustfs_utils::http::metadata_compat::remove_str(
+                        &mut intent.metadata,
+                        super::QUOTA_MUTATION_FENCE_METADATA_SUFFIX,
+                    );
+                    rustfs_utils::http::remove_str(&mut intent.metadata, rustfs_utils::http::SUFFIX_TIER_FV_ID);
+                    let version_count = current.num_versions;
+                    // A tag/metadata-only mutation can keep the same payload,
+                    // data_dir and mod_time. Compare the actual stored version
+                    // fields before spending the failed writer's undo authority.
+                    if rustfs_filemeta::FileMetaVersion::from(current) != rustfs_filemeta::FileMetaVersion::from(intent) {
+                        return Err(DiskError::DiskOngoingReq);
+                    }
+                    if opts.original_overwrite == Some(super::OriginalOverwriteUndo::RecordAbort)
+                        && version_count <= 1
+                        && let Ok(backup) = self.read_all_data(volume, &volume_dir, &backup_path).await
+                    {
+                        let proof = super::OverwriteRollbackProof::from_metadata(&live, &backup);
+                        // The incumbent coordinator owns the original undo. A missing
+                        // hint can only prevent a later replay of that undo.
+                        let _ = write_delete_rollback_file(
+                            &self.publication_root,
+                            volume,
+                            &file_path,
+                            dir,
+                            super::OVERWRITE_ABORT_RECEIPT,
+                            &proof.receipt(),
+                            namespace_owner.clone(),
+                        )
+                        .await;
+                        #[cfg(test)]
+                        if INTERRUPT_OVERWRITE_UNDO_AFTER_RECEIPT
+                            .lock()
+                            .expect("overwrite undo hook")
+                            .remove(&object_path)
+                        {
+                            return Err(DiskError::DiskOngoingReq);
+                        }
+                    }
+                }
+                if let Some(scope) = crate::store::bucket_heal_scope_for_object(volume, path) {
+                    scope.check()?;
+                }
+                if fi.data_dir == Some(dir) {
+                    // The restored metadata still owns these parts.
+                    fi.data_dir = None;
+                }
+                self.undo_write(volume, file_path.as_path(), &fi, &opts, namespace_owner.clone())
+                    .await?;
+                let _ =
+                    os::remove_file_with_owner(backup_dir.join(super::OVERWRITE_ABORT_RECEIPT), namespace_owner.clone()).await;
+                let _ = os::remove_dir_with_owner(&backup_dir, namespace_owner).await;
                 return Ok(());
             }
             return self
@@ -14484,12 +14614,16 @@ fn observe_old_current(
     if xlmeta.versions.is_empty() {
         return (Some(OldCurrentSize::Present(0)), false, None);
     }
-    match xlmeta.into_fileinfo(volume, path, "", false, false, true) {
-        Ok(old_current) => {
+    match xlmeta.into_fileinfo("", "", "", false, false, true) {
+        Ok(mut old_current) => {
             let size = Some(OldCurrentSize::Present(old_current.size));
             let source = (old_current.version_id.unwrap_or_default() == version_id
                 && old_current.transition_status == rustfs_filemeta::TRANSITION_COMPLETE)
-                .then_some(old_current);
+                .then(|| {
+                    old_current.volume = volume.to_owned();
+                    old_current.name = path.to_owned();
+                    old_current
+                });
             (size, true, source)
         }
         Err(rustfs_filemeta::Error::FileNotFound) => (Some(OldCurrentSize::Absent), false, None),

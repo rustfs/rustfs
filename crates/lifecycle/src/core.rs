@@ -449,6 +449,9 @@ fn filter_rules_refs<'a>(
 pub trait Lifecycle {
     async fn has_transition(&self) -> bool;
     fn has_expiry(&self) -> bool;
+    /// Whether every rule that is not disabled carries only transition
+    /// actions, so a completed transition leaves nothing to evaluate.
+    fn has_only_transition_actions(&self) -> bool;
     fn has_active_rules(&self, prefix: &str) -> bool;
     async fn validate(&self, lr: &ObjectLockConfiguration) -> Result<(), std::io::Error>;
     async fn filter_rules(&self, obj: &ObjectOpts) -> Option<Vec<PersistedLifecycleRule>>;
@@ -477,6 +480,17 @@ impl Lifecycle for PersistedLifecycleConfiguration {
             }
         }
         false
+    }
+
+    fn has_only_transition_actions(&self) -> bool {
+        self.rules.iter().all(|rule| {
+            // `filter_rules_refs` treats every status except "Disabled" as
+            // active, so an unknown status must keep the conservative answer.
+            rule.status.as_str() == "Disabled"
+                || (rule.expiration.is_none()
+                    && rule.noncurrent_version_expiration.is_none()
+                    && rule.del_marker_expiration.is_none())
+        })
     }
 
     fn has_active_rules(&self, prefix: &str) -> bool {

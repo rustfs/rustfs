@@ -2475,7 +2475,7 @@ mod native_abort_closure_tests {
             (7, 9, 0, 0, Disposition::AbsentOrPostCompletion),
             (5, 9, 2, 0, Disposition::AbsentOrPostCompletion),
             (4, 11, 1, 0, Disposition::AbsentOrPostCompletion),
-            (7, 7, 2, 0, Disposition::ReadQuorumCandidate),
+            (7, 7, 2, 0, Disposition::InsufficientReadQuorum),
             (7, 5, 0, 4, Disposition::CorruptBelowQuorum),
         ] {
             let (metadata, errors) = metadata_replies(&native, heads, missing, offline, corrupt);
@@ -2493,9 +2493,8 @@ mod native_abort_closure_tests {
         metadata[3].erasure.distribution.reverse();
         assert_eq!(classify(16, 4, &metadata, &errors), Disposition::AbsentOrPostCompletion);
 
-        // (b) Exhaustive zero-regression property across every writable geometry: the classifier keeps
-        // the read-quorum visibility decision, and `QuorumRetiredNative` only relabels an omission when
-        // the shared write-quorum retirement predicate holds. It never turns a listing into an error.
+        // (b) Verify the read and absence thresholds across every writable geometry.
+        // `QuorumRetiredNative` only relabels an omission with write-quorum retirement proof.
         for n in 1usize..=16 {
             for parity in 0..=(n / 2) {
                 let data = n - parity;
@@ -2510,19 +2509,21 @@ mod native_abort_closure_tests {
                 head.erasure.parity_blocks = parity;
                 head.erasure.distribution = geometry.distribution.clone();
                 let read_quorum = multipart_metadata_read_quorum(n, parity);
-                for heads in 1..=n {
+                for heads in 0..=n {
                     for missing in 0..=(n - heads) {
                         let (metadata, errors) = metadata_replies(&head, heads, missing, n - heads - missing, 0);
-                        let previous = if heads >= read_quorum || missing < read_quorum {
+                        let visibility = if heads >= read_quorum {
                             Disposition::ReadQuorumCandidate
-                        } else {
+                        } else if missing >= read_quorum {
                             Disposition::AbsentOrPostCompletion
+                        } else {
+                            Disposition::InsufficientReadQuorum
                         };
-                        let expected = if heads < read_quorum && geometry.is_quorum_retired(heads, missing) {
-                            assert_eq!(previous, Disposition::AbsentOrPostCompletion);
+                        let expected = if heads > 0 && heads < read_quorum && geometry.is_quorum_retired(heads, missing) {
+                            assert_eq!(visibility, Disposition::AbsentOrPostCompletion);
                             Disposition::QuorumRetiredNative
                         } else {
-                            previous
+                            visibility
                         };
                         assert_eq!(
                             classify(n, parity, &metadata, &errors),
@@ -2533,6 +2534,96 @@ mod native_abort_closure_tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn list_multipart_uploads_requires_quorum_before_reporting_missing_metadata() {
+        let (dirs, disks, set) = hermetic_set_disks_for_pool_with_default_parity_isolated(3, 0, 1).await;
+        let bucket = "multipart-list-read-quorum";
+        let key = "registry/upload/data";
+        make_bucket_on_all(&disks, bucket).await;
+        let upload = set
+            .new_multipart_upload(bucket, key, &ObjectOptions::default())
+            .await
+            .expect("create target upload");
+        let source = SetDisks::get_upload_id_dir(bucket, key, &upload.upload_id);
+        tokio::fs::remove_file(dirs[0].path().join(RUSTFS_META_MULTIPART_BUCKET).join(source).join("xl.meta"))
+            .await
+            .expect("leave a discoverable directory without metadata on the reachable disk");
+        let offline = {
+            let mut slots = set.disks.write().await;
+            [slots[1].take(), slots[2].take()]
+        };
+
+        let error = set
+            .list_multipart_uploads_for_incarnation(bucket, key, None, None, None, 100, None)
+            .await
+            .expect_err("one missing head with two unavailable disks cannot prove absence");
+        assert!(matches!(error, StorageError::ErasureReadQuorum), "unexpected error: {error:?}");
+
+        set.disks.write().await[1..].clone_from_slice(&offline);
+        let listed = set
+            .list_multipart_uploads_for_incarnation(bucket, key, None, None, None, 100, None)
+            .await
+            .expect("two surviving heads make the upload readable again");
+        assert_eq!(listed.uploads.len(), 1);
+        assert_eq!(listed.uploads[0].upload_id, upload.upload_id);
+    }
+
+    #[tokio::test]
+    async fn list_multipart_uploads_decodes_read_quorum_candidates_below_data_blocks_on_low_parity_sets() {
+        // 8-drive EC:1 set: data_blocks = 7, metadata_read_quorum = ceil(8 / 2) = 4.
+        // A concurrent mid-create/abort/complete sibling upload with 5 surviving heads and 3
+        // FileNotFound replies satisfies metadata_read_quorum (5 >= 4) while sitting below
+        // data_blocks (5 < 7). Listing must decode it cleanly instead of failing with 503.
+        let (dirs, disks, set) = hermetic_set_disks_for_pool_with_default_parity_isolated(8, 0, 1).await;
+        let bucket = "multipart-list-low-parity-churn";
+        let target_key = "registry/target/data";
+        let churn_key = "registry/churn/data";
+        make_bucket_on_all(&disks, bucket).await;
+
+        let target = set
+            .new_multipart_upload(bucket, target_key, &ObjectOptions::default())
+            .await
+            .expect("create target upload");
+        let churn = set
+            .new_multipart_upload(bucket, churn_key, &ObjectOptions::default())
+            .await
+            .expect("create concurrent churn upload");
+
+        let churn_source = SetDisks::get_upload_id_dir(bucket, churn_key, &churn.upload_id);
+        for dir in &dirs[..3] {
+            tokio::fs::remove_file(dir.path().join(RUSTFS_META_MULTIPART_BUCKET).join(&churn_source).join("xl.meta"))
+                .await
+                .expect("remove churn metadata on 3 disks to leave 5 heads (< data_blocks=7, >= metadata_read_quorum=4)");
+        }
+
+        let target_only = set
+            .list_multipart_uploads_for_incarnation(bucket, target_key, None, None, None, 100, None)
+            .await
+            .expect("mid-churn sibling upload must not cause 503 ErasureReadQuorum on prefix listing");
+        assert_eq!(target_only.uploads.len(), 1);
+        assert_eq!(target_only.uploads[0].upload_id, target.upload_id);
+
+        let all_listed = set
+            .list_multipart_uploads_for_incarnation(bucket, "", None, None, None, 100, None)
+            .await
+            .expect("bucket-wide listing must decode 5-head candidate at metadata_read_quorum=4");
+        assert_eq!(all_listed.uploads.len(), 2);
+
+        // Once 2 more disks drop xl.meta (3 heads, 5 missing >= metadata_read_quorum=4), the
+        // churn upload is cleanly omitted while the target upload stays listed.
+        for dir in &dirs[3..5] {
+            tokio::fs::remove_file(dir.path().join(RUSTFS_META_MULTIPART_BUCKET).join(&churn_source).join("xl.meta"))
+                .await
+                .expect("remove churn metadata on 2 more disks to cross absence quorum");
+        }
+        let after_absence = set
+            .list_multipart_uploads_for_incarnation(bucket, "", None, None, None, 100, None)
+            .await
+            .expect("listing must omit absent churn upload once missing >= metadata_read_quorum");
+        assert_eq!(after_absence.uploads.len(), 1);
+        assert_eq!(after_absence.uploads[0].upload_id, target.upload_id);
     }
 
     #[tokio::test]

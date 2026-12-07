@@ -39,7 +39,7 @@ pub(crate) use context::{
     resolve_iam_ready as current_iam_ready, resolve_internode_metrics as current_internode_metrics,
     resolve_kms_runtime_service_manager as current_kms_runtime_service_manager,
     resolve_local_node_name as current_local_node_name, resolve_lock_client as current_lock_client,
-    resolve_lock_clients_handle as current_lock_clients_handle, resolve_notification_system as current_notification_system,
+    resolve_lock_clients_snapshot as current_lock_clients_snapshot, resolve_notification_system as current_notification_system,
     resolve_notification_system_for_context as current_notification_system_for_context,
     resolve_notify_interface as current_notify_interface,
     resolve_notify_interface_for_context as current_notify_interface_for_context,
