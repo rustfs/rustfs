@@ -519,8 +519,8 @@ mod tests {
     #[serial_test::serial]
     fn malformed_bucket_policy_documents_are_reported_as_malformed_policy() {
         use crate::app::gating_test_env::{run_large_stack_test, shared_gating_ambient, shared_gating_ecstore};
+        use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
         use rustfs_s3_types::S3ErrorCode;
-        use rustfs_storage_api::{BucketOperations as _, MakeBucketOptions};
 
         run_large_stack_test("put-bucket-policy-malformed", || async {
             let usecase = DefaultBucketUsecase::with_context(Some(shared_gating_ambient().await));

@@ -3831,7 +3831,6 @@ struct RenameFanoutPlan {
 }
 
 struct RenameBatchGroup {
-    addr: String,
     representative: DiskStore,
     slots: Vec<usize>,
 }
@@ -5339,7 +5338,12 @@ impl SetDisks {
         }
         let multipart = src_bucket == crate::disk::RUSTFS_META_MULTIPART_BUCKET;
         let incarnation_bound = crate::store::bucket_heal_scope_for_object(dst_bucket, dst_object).is_some();
-        let mut groups: Vec<RenameBatchGroup> = Vec::new();
+        struct BatchCandidate<'a> {
+            addr: &'a str,
+            representative: &'a DiskStore,
+            slots: smallvec::SmallVec<[usize; 4]>,
+        }
+        let mut candidates = smallvec::SmallVec::<[BatchCandidate<'_>; MAX_ERASURE_SET_DRIVE_COUNT]>::new();
         for (slot, (disk, file_info)) in disks.iter().zip(file_infos.iter()).enumerate() {
             let Some(disk) = disk.as_ref() else {
                 continue;
@@ -5353,17 +5357,25 @@ impl SetDisks {
             {
                 continue;
             }
-            if let Some(group) = groups.iter_mut().find(|group| group.addr == remote.addr) {
-                group.slots.push(slot);
+            if let Some(candidate) = candidates.iter_mut().find(|candidate| candidate.addr == remote.addr) {
+                candidate.slots.push(slot);
             } else {
-                groups.push(RenameBatchGroup {
-                    addr: remote.addr.clone(),
-                    representative: disk.clone(),
-                    slots: vec![slot],
+                candidates.push(BatchCandidate {
+                    addr: &remote.addr,
+                    representative: disk,
+                    slots: smallvec::smallvec![slot],
                 });
             }
         }
-        groups.retain(|group| group.slots.len() >= 2);
+        // Only multi-slot peers need an owned dispatch group.
+        let groups: Vec<_> = candidates
+            .into_iter()
+            .filter(|candidate| candidate.slots.len() >= 2)
+            .map(|candidate| RenameBatchGroup {
+                representative: candidate.representative.clone(),
+                slots: candidate.slots.into_vec(),
+            })
+            .collect();
         debug_assert!(groups.iter().all(|group| !group.representative.is_local()));
         let batch_slot_mask = groups
             .iter()
@@ -9710,6 +9722,11 @@ mod tests {
             assert_eq!(plan.batch_slot_mask, 0b0111);
             assert_eq!(plan.batch_groups.len(), 1);
             assert_eq!(plan.batch_groups[0].slots, vec![0, 1, 2]);
+
+            let singleton_peers = [disks[0].clone(), None, None, disks[3].clone()];
+            let unary = SetDisks::plan_rename_fanout(&singleton_peers, &file_infos, None, "src", "dst", "object");
+            assert_eq!(unary.batch_slot_mask, 0);
+            assert!(unary.batch_groups.is_empty());
 
             let mut sparse_disks = disks.clone();
             sparse_disks[1] = None;

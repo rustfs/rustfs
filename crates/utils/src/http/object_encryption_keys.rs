@@ -26,6 +26,7 @@
 // persists. The read-path SSE-C check is case-sensitive, so restoring under any
 // other casing would classify the replica as managed-SSE and reject SSE-C GETs.
 use super::headers::{AMZ_ENCRYPTION_KMS, SSEC_ALGORITHM_HEADER, SSEC_KEY_HEADER, SSEC_KEY_MD5_HEADER};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 pub const INTERNAL_ENCRYPTION_KEY_ID_HEADER: &str = "x-rustfs-encryption-key-id";
@@ -320,6 +321,14 @@ pub fn recorded_managed_kms_key_id(metadata: &HashMap<String, String>) -> Option
     })
 }
 
+/// Resolve the canonical stored JSON context or recode its exact-case MinIO alias.
+pub fn managed_encryption_context<'a>(metadata: &'a HashMap<String, String>, recode: KmsContextRecoder) -> Option<Cow<'a, str>> {
+    metadata
+        .get(INTERNAL_ENCRYPTION_CONTEXT_HEADER)
+        .map(|value| Cow::Borrowed(value.as_str()))
+        .or_else(|| recode(metadata.get(MINIO_INTERNAL_ENCRYPTION_KMS_CONTEXT_HEADER)?).map(Cow::Owned))
+}
+
 /// Maps the MinIO-branded internal SSE keys onto the RustFS-branded stored
 /// keys (the dual internal metadata keys invariant). RustFS-branded keys
 /// already present always win; every source lookup is a case-sensitive exact
@@ -343,12 +352,10 @@ pub fn normalize_managed_metadata(
         }
     }
 
-    if !normalized.contains_key(INTERNAL_ENCRYPTION_CONTEXT_HEADER)
-        && let Some(value) = metadata.get(MINIO_INTERNAL_ENCRYPTION_KMS_CONTEXT_HEADER)
-        && let Some(recode) = recode_kms_context
-        && let Some(encoded) = recode(value)
+    if let Some(recode) = recode_kms_context
+        && let Some(Cow::Owned(context)) = managed_encryption_context(metadata, recode)
     {
-        normalized.insert(INTERNAL_ENCRYPTION_CONTEXT_HEADER.to_string(), encoded);
+        normalized.insert(INTERNAL_ENCRYPTION_CONTEXT_HEADER.to_owned(), context);
     }
 
     normalized
@@ -761,9 +768,16 @@ mod tests {
             Some("recoded:encoded-context")
         );
 
+        assert!(matches!(
+            managed_encryption_context(&metadata, recode),
+            Some(Cow::Owned(value)) if value == "recoded:encoded-context"
+        ));
+        assert!(managed_encryption_context(&metadata, reject).is_none());
+
         // A stored RustFS context wins without invoking the codec.
         let mut both = metadata;
         both.insert(INTERNAL_ENCRYPTION_CONTEXT_HEADER.to_string(), "stored-context".to_string());
+        assert!(matches!(managed_encryption_context(&both, reject), Some(Cow::Borrowed("stored-context"))));
         assert_eq!(
             normalize_managed_metadata(&both, Some(recode))
                 .get(INTERNAL_ENCRYPTION_CONTEXT_HEADER)
