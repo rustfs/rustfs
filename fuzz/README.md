@@ -152,7 +152,7 @@ The `corpus_smoke` integration test replays each of these targets' checked-in se
 
 | Target | Observable result |
 | --- | --- |
-| `fuzz_erasure_range_decode` | Reads return the requested bytes under the configured reconstruction policy. A late bitrot failure after parity loss can emit only the verified prefix. |
+| `fuzz_erasure_range_decode` | Reads return the requested bytes under the configured reconstruction policy. When no parity is available, including EC:0, a late bitrot failure can emit only the verified prefix. |
 | `fuzz_multipart_read_ranges` | Closed, open-ended and suffix ranges select the expected bytes and map their endpoints to the correct parts. |
 | `fuzz_multipart_checksum` | The record written by multipart completion returns the expected FULL_OBJECT or COMPOSITE digest and the checksum of each numbered part. |
 | `fuzz_compression_stream` | Short reads and backpressure preserve all bytes across compressed multipart streams. Truncating the last frame yields a persistent read error. |
