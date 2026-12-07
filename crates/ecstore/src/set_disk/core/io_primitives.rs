@@ -5680,7 +5680,7 @@ impl SetDisks {
                     smallvec::smallvec![RenameDispatchState::MayHavePublished; disk_count];
                 let mut disk_versions = vec![None; disk_count];
                 let mut data_dirs = vec![None; disk_count];
-                let mut cleanup_data_dirs = vec![None; disk_count];
+                let mut cleanup_data_dirs = Vec::new();
                 let mut old_current_sizes = vec![None; disk_count];
                 let mut old_current_source_checked_count = 0usize;
                 let mut old_current_sources = Vec::new();
@@ -5717,7 +5717,10 @@ impl SetDisks {
                                 Ok(Ok(res)) => {
                                     dispatch_states[idx] = dispatch_state;
                                     data_dirs[idx] = res.rollback_data_dir.or(res.old_data_dir);
-                                    cleanup_data_dirs[idx] = res.cleanup_data_dir;
+                                    if let Some(cleanup_dir) = res.cleanup_data_dir {
+                                        cleanup_data_dirs.resize_with(disk_count, || None);
+                                        cleanup_data_dirs[idx] = Some(cleanup_dir);
+                                    }
                                     disk_versions[idx] = res.sign;
                                     old_current_sizes[idx] = res.old_current_size;
                                     old_current_source_checked_count += usize::from(res.old_current_source_checked);
@@ -5879,7 +5882,7 @@ impl SetDisks {
                     let Some(rollback_dir) = data_dirs[idx] else {
                         continue;
                     };
-                    if cleanup_data_dirs[idx] == Some(rollback_dir)
+                    if cleanup_data_dirs.get(idx).copied().flatten() == Some(rollback_dir)
                         && (cleanup_was_scheduled(idx) || final_data_dir == Some(rollback_dir))
                     {
                         continue;
@@ -6271,7 +6274,7 @@ impl SetDisks {
 
         let mut disk_versions = vec![None; disk_count];
         let mut data_dirs = vec![None; disk_count];
-        let mut cleanup_data_dirs = vec![None; disk_count];
+        let mut cleanup_data_dirs = Vec::new();
         let mut old_current_sizes = vec![None; disk_count];
         let mut old_current_source_checked_count = 0usize;
         let mut old_current_source_all_successful_checked = true;
@@ -6371,7 +6374,10 @@ impl SetDisks {
                         owner.publications[idx] = publication;
                     }
                     data_dirs[idx] = res.rollback_data_dir.or(res.old_data_dir);
-                    cleanup_data_dirs[idx] = res.cleanup_data_dir;
+                    if let Some(cleanup_dir) = res.cleanup_data_dir {
+                        cleanup_data_dirs.resize_with(disk_count, || None);
+                        cleanup_data_dirs[idx] = Some(cleanup_dir);
+                    }
                     disk_versions[idx] = res.sign;
                     old_current_sizes[idx] = res.old_current_size;
                     old_current_source_checked_count += usize::from(res.old_current_source_checked);
@@ -6498,7 +6504,7 @@ impl SetDisks {
             let Some(rollback_dir) = data_dirs[idx] else {
                 continue;
             };
-            if cleanup_data_dirs[idx] == Some(rollback_dir) && data_dir == Some(rollback_dir) {
+            if cleanup_data_dirs.get(idx).copied().flatten() == Some(rollback_dir) && data_dir == Some(rollback_dir) {
                 continue;
             }
             let Some(disk) = disk.clone() else {
