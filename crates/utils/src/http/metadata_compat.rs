@@ -496,6 +496,17 @@ pub fn contains_key_str(map: &HashMap<String, String>, suffix: &str) -> bool {
         .any(|key| matches_either_internal_key_ignore_ascii_case(key, suffix))
 }
 
+/// Remove all case-insensitive aliases and return their value if they agree and are non-empty.
+pub fn take_consistent_str(map: &mut HashMap<String, String>, suffix: &str) -> Option<String> {
+    let mut aliases = map.extract_if(|key, _| matches_either_internal_key_ignore_ascii_case(key, suffix));
+    let (_, value) = aliases.next()?;
+    let mut consistent = !value.is_empty();
+    for (_, alias) in aliases {
+        consistent &= alias == value;
+    }
+    consistent.then_some(value)
+}
+
 pub fn remove_str(map: &mut HashMap<String, String>, suffix: &str) {
     if map.is_empty() {
         return;
