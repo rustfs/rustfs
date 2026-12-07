@@ -580,6 +580,15 @@ pub(in crate::set_disk) struct MetadataFanoutDiagnostics {
     pub(in crate::set_disk) observations: Vec<MetadataFanoutObservation>,
 }
 
+pub(in crate::set_disk) struct MetadataFanoutSummary {
+    pub(in crate::set_disk) first_response_latency: Option<Duration>,
+    pub(in crate::set_disk) first_valid_response_latency: Option<Duration>,
+    pub(in crate::set_disk) slowest_response_latency: Option<Duration>,
+    pub(in crate::set_disk) valid_responses: usize,
+    pub(in crate::set_disk) ignored_responses: usize,
+    pub(in crate::set_disk) non_valid_responses: usize,
+}
+
 impl MetadataFanoutDiagnostics {
     pub(in crate::set_disk) fn new(fanout_duration: Duration, observations: Vec<MetadataFanoutObservation>) -> Self {
         Self {
@@ -596,28 +605,30 @@ impl MetadataFanoutDiagnostics {
         self.observations.iter().filter(|observation| observation.valid).count()
     }
 
-    pub(in crate::set_disk) fn ignored_responses(&self) -> usize {
-        self.observations.iter().filter(|observation| observation.ignored).count()
-    }
+    pub(in crate::set_disk) fn summary(&self) -> MetadataFanoutSummary {
+        let mut first_response = Duration::MAX;
+        let mut first_valid_response = Duration::MAX;
+        let mut slowest_response = Duration::ZERO;
+        let mut valid = 0;
+        let mut ignored = 0;
+        for observation in &self.observations {
+            first_response = first_response.min(observation.elapsed);
+            slowest_response = slowest_response.max(observation.elapsed);
+            if observation.valid {
+                first_valid_response = first_valid_response.min(observation.elapsed);
+                valid += 1;
+            }
+            ignored += usize::from(observation.ignored);
+        }
 
-    pub(in crate::set_disk) fn non_valid_responses(&self) -> usize {
-        self.total_responses().saturating_sub(self.valid_responses())
-    }
-
-    pub(in crate::set_disk) fn first_response_latency(&self) -> Option<Duration> {
-        self.observations.iter().map(|observation| observation.elapsed).min()
-    }
-
-    pub(in crate::set_disk) fn first_valid_response_latency(&self) -> Option<Duration> {
-        self.observations
-            .iter()
-            .filter(|observation| observation.valid)
-            .map(|observation| observation.elapsed)
-            .min()
-    }
-
-    pub(in crate::set_disk) fn slowest_response_latency(&self) -> Option<Duration> {
-        self.observations.iter().map(|observation| observation.elapsed).max()
+        MetadataFanoutSummary {
+            first_response_latency: (!self.observations.is_empty()).then_some(first_response),
+            first_valid_response_latency: (valid != 0).then_some(first_valid_response),
+            slowest_response_latency: (!self.observations.is_empty()).then_some(slowest_response),
+            valid_responses: valid,
+            ignored_responses: ignored,
+            non_valid_responses: self.total_responses() - valid,
+        }
     }
 
     pub(in crate::set_disk) fn quorum_candidate_latency(&self, read_quorum: usize) -> Option<Duration> {
@@ -643,21 +654,22 @@ impl MetadataFanoutDiagnostics {
             return;
         }
         rustfs_io_metrics::record_get_object_metadata_fanout_duration(path, self.fanout_duration.as_secs_f64());
-        if let Some(latency) = self.first_response_latency() {
+        let summary = self.summary();
+        if let Some(latency) = summary.first_response_latency {
             rustfs_io_metrics::record_get_object_first_metadata_response_latency(path, latency.as_secs_f64());
         }
-        if let Some(latency) = self.first_valid_response_latency() {
+        if let Some(latency) = summary.first_valid_response_latency {
             rustfs_io_metrics::record_get_object_first_valid_metadata_response_latency(path, latency.as_secs_f64());
         }
-        if let Some(latency) = self.slowest_response_latency() {
+        if let Some(latency) = summary.slowest_response_latency {
             rustfs_io_metrics::record_get_object_slowest_metadata_response_latency(path, latency.as_secs_f64());
         }
         rustfs_io_metrics::record_get_object_metadata_fanout_shape(
             path,
             self.total_responses(),
-            self.valid_responses(),
-            self.ignored_responses(),
-            self.non_valid_responses(),
+            summary.valid_responses,
+            summary.ignored_responses,
+            summary.non_valid_responses,
         );
         for observation in &self.observations {
             rustfs_io_metrics::record_get_object_metadata_response(path, observation.outcome);
