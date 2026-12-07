@@ -407,6 +407,27 @@ class PromotionTests(unittest.TestCase):
             api.assert_not_called()
             images.assert_not_called()
 
+    def test_helm_oci_push_is_idempotent_and_read_back_verified(self):
+        value = inputs()
+        package = Path("rustfs-1.2.3.tgz")
+        digest = "a" * 64
+        with patch.dict(os.environ, REGISTRY_AUTH_FILE="auth.json"), patch.object(publish, "helm_oci_digest", return_value=digest), patch.object(subprocess, "run") as command:
+            publish.helm_oci(value, package, digest)
+            command.assert_not_called()
+        with patch.dict(os.environ, REGISTRY_AUTH_FILE="auth.json"), patch.object(publish, "helm_oci_digest", return_value="b" * 64), patch.object(subprocess, "run") as command:
+            with self.assertRaisesRegex(ValueError, "never replace"):
+                publish.helm_oci(value, package, digest)
+            command.assert_not_called()
+        with patch.dict(os.environ, REGISTRY_AUTH_FILE="auth.json"), patch.object(publish, "helm_oci_digest", side_effect=[None, digest]), patch.object(subprocess, "run") as command:
+            publish.helm_oci(value, package, digest)
+            self.assertEqual(command.call_args.args[0], ["helm", "push", str(package), publish.HELM_OCI_REPOSITORY])
+            self.assertEqual(command.call_args.kwargs["env"]["HELM_REGISTRY_CONFIG"], "auth.json")
+        with patch.dict(os.environ, REGISTRY_AUTH_FILE="auth.json"), patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1, b"", b"Error: 401 unauthorized")):
+            with self.assertRaisesRegex(ValueError, "cannot verify Helm OCI chart"):
+                publish.helm_oci_digest("1.2.3", package.name, missing=True)
+        with patch.dict(os.environ, REGISTRY_AUTH_FILE="auth.json"), patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1, b"", b"Error: manifest unknown")):
+            self.assertIsNone(publish.helm_oci_digest("1.2.3", package.name, missing=True))
+
     def test_r2_retry_checks_bytes_and_uses_conditional_creation(self):
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, R2_BUCKET="releases"):
             path = Path(temp) / "asset.zip"; path.write_bytes(b"accepted")
