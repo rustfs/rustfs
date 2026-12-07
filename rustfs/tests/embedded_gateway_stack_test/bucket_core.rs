@@ -639,55 +639,78 @@ fn the_gateway_stack_mutates_bucket_logging() {
 #[test]
 fn bucket_delete_rejects_unsupported_configuration_operations() {
     with_stack(GATEWAY, |server| async move {
-        const BUCKET: &str = "protected-bucket-config";
+        const EMPTY_BUCKET: &str = "protected-bucket-config-empty";
+        const NONEMPTY_BUCKET: &str = "protected-bucket-config";
         const KEY: &str = "retained-object";
         let root = s3_client(&server.endpoint(), server.access_key(), server.secret_key());
-        create_bucket_in_the_store(BUCKET).await;
-        put_object_in_the_store(BUCKET, KEY).await;
+        create_bucket_in_the_store(EMPTY_BUCKET).await;
+        create_bucket_in_the_store(NONEMPTY_BUCKET).await;
+        put_object_in_the_store(NONEMPTY_BUCKET, KEY).await;
 
-        for query in [
-            "notification",
-            "notification=",
-            "logging",
-            "logging=",
-            "requestPayment",
-            "requestPayment=",
-            "accelerate",
-            "accelerate=",
-        ] {
-            let refused = root
-                .delete_bucket()
-                .bucket(BUCKET)
-                .customize()
-                .mutate_request(move |request| {
-                    let uri = request.uri();
-                    let path = uri.split_once('?').map_or(uri, |(path, _)| path);
-                    request.set_uri(format!("{path}?{query}")).expect("bucket configuration URI");
-                })
+        let unsupported_queries = [
+            ("notification", "NotImplemented", 501),
+            ("notification=", "NotImplemented", 501),
+            ("logging", "NotImplemented", 501),
+            ("logging=", "NotImplemented", 501),
+            ("requestPayment", "NotImplemented", 501),
+            ("requestPayment=", "NotImplemented", 501),
+            ("accelerate", "NotImplemented", 501),
+            ("accelerate=", "NotImplemented", 501),
+            ("notification&logging", "NotImplemented", 501),
+            ("versioning", "NotImplemented", 501),
+            ("acl", "MethodNotAllowed", 405),
+            ("location", "NotImplemented", 501),
+            ("object-lock", "NotImplemented", 501),
+            ("uploads", "NotImplemented", 501),
+            ("events", "NotImplemented", 501),
+            ("unknown-subresource", "NotImplemented", 501),
+        ];
+
+        for bucket in [EMPTY_BUCKET, NONEMPTY_BUCKET] {
+            for (query, expected_code, expected_status) in unsupported_queries {
+                let refused = root
+                    .delete_bucket()
+                    .bucket(bucket)
+                    .customize()
+                    .mutate_request(move |request| {
+                        let uri = request.uri();
+                        let path = uri.split_once('?').map_or(uri, |(path, _)| path);
+                        request.set_uri(format!("{path}?{query}")).expect("bucket configuration URI");
+                    })
+                    .send()
+                    .await
+                    .expect_err("unsupported bucket configuration operation");
+                assert_eq!(refusal(&refused), (Some(expected_code.into()), Some(expected_status)), "{bucket}?{query}");
+            }
+            root.head_bucket()
+                .bucket(bucket)
                 .send()
                 .await
-                .expect_err("unsupported bucket configuration operation");
-            assert_eq!(refusal(&refused), (Some("NotImplemented".into()), Some(501)), "{query}");
+                .expect("bucket remains after unsupported subresource DELETE");
         }
 
-        root.head_bucket().bucket(BUCKET).send().await.expect("bucket remains");
         root.head_object()
-            .bucket(BUCKET)
+            .bucket(NONEMPTY_BUCKET)
             .key(KEY)
             .send()
             .await
             .expect("object remains");
         root.delete_object()
-            .bucket(BUCKET)
+            .bucket(NONEMPTY_BUCKET)
             .key(KEY)
             .send()
             .await
             .expect("remove fixture object");
         root.delete_bucket()
-            .bucket(BUCKET)
+            .bucket(NONEMPTY_BUCKET)
             .send()
             .await
             .expect("ordinary bucket delete");
+        root.delete_bucket()
+            .bucket(EMPTY_BUCKET)
+            .send()
+            .await
+            .expect("ordinary empty bucket delete");
         server.shutdown().await;
     });
 }
