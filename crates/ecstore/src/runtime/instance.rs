@@ -273,6 +273,9 @@ pub struct InstanceContext {
     endpoints: ArcSwapOption<EndpointServerPools>,
     /// Monotonic topology generation counter incremented on each live hot-reload.
     topology_generation: AtomicU64,
+    /// Monotonic watch channel broadcasting live topology hot-reload generations
+    /// so long-lived background tasks wake immediately on hot-reload.
+    topology_generation_tx: tokio::sync::watch::Sender<u64>,
     /// Weak pointer to the currently active `ECStore` generation for this
     /// instance context, updated on startup and on every live hot-reload so
     /// long-lived background subsystems resolve the live generation without
@@ -522,6 +525,7 @@ impl InstanceContext {
             deployment_id: OnceLock::new(),
             endpoints: ArcSwapOption::empty(),
             topology_generation: AtomicU64::new(0),
+            topology_generation_tx: tokio::sync::watch::channel(0).0,
             live_store: std::sync::RwLock::new(std::sync::Weak::new()),
             rebindable_store_cells: std::sync::Mutex::new(Vec::new()),
             active_store_ptr: std::sync::atomic::AtomicUsize::new(0),
@@ -1063,9 +1067,23 @@ impl InstanceContext {
         self.topology_generation.load(Ordering::Acquire)
     }
 
+    /// Subscribe to monotonic topology hot-reload generation updates for this instance.
+    pub fn subscribe_topology_generation(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.topology_generation_tx.subscribe()
+    }
+
     /// Increment and return the new topology generation after a live hot-reload commit.
     pub(crate) fn advance_topology_generation(&self) -> u64 {
-        self.topology_generation.fetch_add(1, Ordering::AcqRel).saturating_add(1)
+        let next = self.topology_generation.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+        self.topology_generation_tx.send_if_modified(|watched| {
+            if *watched < next {
+                *watched = next;
+                true
+            } else {
+                false
+            }
+        });
+        next
     }
 
     pub(crate) fn sync_topology_generation_at_least(&self, min_generation: u64) -> u64 {
@@ -1075,7 +1093,17 @@ impl InstanceContext {
                 .topology_generation
                 .compare_exchange_weak(current, min_generation, Ordering::AcqRel, Ordering::Acquire)
             {
-                Ok(_) => return min_generation,
+                Ok(_) => {
+                    self.topology_generation_tx.send_if_modified(|watched| {
+                        if *watched < min_generation {
+                            *watched = min_generation;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    return min_generation;
+                }
                 Err(observed) => current = observed,
             }
         }
@@ -1165,9 +1193,14 @@ impl InstanceContext {
         self.pool_join_wakeup.notified().await;
     }
 
+    /// Pin this instance's published endpoint topology, if it has been set.
+    pub fn endpoint_snapshot(&self) -> Option<Arc<EndpointServerPools>> {
+        self.endpoints.load_full()
+    }
+
     /// This instance's endpoint topology, if it has been set.
     pub fn endpoints(&self) -> Option<EndpointServerPools> {
-        self.endpoints.load_full().map(|eps| eps.as_ref().clone())
+        self.endpoint_snapshot().map(|eps| eps.as_ref().clone())
     }
 
     /// Keep one authority identity across complete local registry reinitializations.

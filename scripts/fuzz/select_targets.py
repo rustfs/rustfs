@@ -55,6 +55,7 @@ ALL_TARGETS = (
     "local_metadata",
     "notify_xml",
     "path_containment",
+    "peer_ip_snapshot",
     "policy_ingress",
     "sigv4_request",
 )
@@ -96,6 +97,7 @@ TARGET_PATH_RULES: dict[str, tuple[str, ...]] = {
     "local_metadata": ("crates/filemeta/**", "crates/utils/**"),
     "notify_xml": ("crates/notify/**",),
     "path_containment": ("crates/ecstore/**", "crates/utils/**"),
+    "peer_ip_snapshot": ("rustfs/src/server/http/cluster_peer_ips.rs", "rustfs/src/server/http/cluster_peer_ips/**"),
     "policy_ingress": ("crates/policy/**", "crates/security-governance/**", "rustfs/src/vector/**"),
     "sigv4_request": ("crates/signer/**", "crates/utils/**", "rustfs/src/auth.rs"),
 }
@@ -395,6 +397,18 @@ class SelectTargetsTests(unittest.TestCase):
                 self.assertTrue(result["applicable"])
                 self.assertEqual(result["targets"], expected_targets)
                 self.assertTrue(result["run_mutants"])
+
+    def test_peer_snapshot_selects_its_fuzz_target(self) -> None:
+        result = select_from_changed_files(
+            event_name="pull_request",
+            mode="smoke",
+            max_total_time=60,
+            registered=list(ALL_TARGETS),
+            changed_files=["rustfs/src/server/http/cluster_peer_ips/snapshot.rs"],
+        )
+        self.assertTrue(result["applicable"])
+        self.assertEqual(result["targets"], ["peer_ip_snapshot"])
+        self.assertFalse(result["run_mutants"])
 
     def test_heal_contracts_changes_select_background_admission(self) -> None:
         result = select_from_changed_files(
