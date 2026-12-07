@@ -310,6 +310,10 @@ pub struct LockClientsHandle;
 
 impl LockClientsInterface for LockClientsHandle {
     fn handle(&self) -> Option<HashMap<String, Arc<dyn LockClient>>> {
+        self.snapshot().map(Arc::unwrap_or_clone)
+    }
+
+    fn snapshot(&self) -> Option<Arc<HashMap<String, Arc<dyn LockClient>>>> {
         runtime_sources::lock_clients()
     }
 }

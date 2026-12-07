@@ -391,12 +391,20 @@ pub mod object_api_utils {
 
 pub mod cluster {
     pub use crate::cluster::{
-        ClusterControlPlane, ClusterControlPlaneSnapshot, ClusterDriveMembership, ClusterEndpointType, ClusterLocalNodeStorage,
-        ClusterLocalNodeStorageSnapshot, ClusterMembershipSnapshot, ClusterNodeMembership, ClusterPeerHealth,
-        ClusterPeerHealthSnapshot, ClusterPoolState, ClusterPoolStateSnapshot, ClusterRpcBoundarySnapshot,
-        ClusterRpcChannelSnapshot, ClusterRpcPlane, ClusterRpcTransport, local_node_storage_snapshot_from_membership,
+        ACTIVATABLE_V1_MASK, BootstrapOrigin, CAP_KMS_ENVELOPE_AAD_READ_V1, CAP_KMS_ENVELOPE_AAD_WRITE_V1,
+        CAP_MULTIPART_SEGMENT_NONCE_READ_V1, CAP_MULTIPART_SEGMENT_NONCE_WRITE_V1, CAP_POLICY_BUCKET_CONFIG_PARSE_STRICT,
+        CAP_POLICY_DISABLE_LEGACY_NONCE_FALLBACK, CAP_POLICY_KMS_ENFORCE_SSE_KEY_POLICY, CAP_RPC_BODY_DIGEST_SIGN_V1,
+        CAP_RPC_BODY_DIGEST_STRICT_V1, CAP_SHARD_INTEGRITY_READ_REPAIR_V1, CAP_SHARD_INTEGRITY_WRITE_V1,
+        CLUSTER_CAPABILITIES_META_PATH, CLUSTER_CAPABILITIES_SCHEMA_VERSION, CapabilityActivationTrigger, CapabilityBits,
+        CapabilityHistoryEntry, ClusterCapabilityManifest, ClusterControlPlane, ClusterControlPlaneSnapshot,
+        ClusterDriveMembership, ClusterEndpointType, ClusterLocalNodeStorage, ClusterLocalNodeStorageSnapshot,
+        ClusterMembershipSnapshot, ClusterNodeMembership, ClusterPeerHealth, ClusterPeerHealthSnapshot, ClusterPoolState,
+        ClusterPoolStateSnapshot, ClusterRpcBoundarySnapshot, ClusterRpcChannelSnapshot, ClusterRpcPlane, ClusterRpcTransport,
+        FRESH_DEFAULT_ACTIVATED_MASK, FleetCapabilityError, FleetCapabilityRuntime, KNOWN_V1_MASK, LOCAL_SUPPORTED_READER_MASK,
+        PERSISTENT_FORMAT_WRITE_MASK, TriStateOverride, fleet_capability_runtime, local_node_storage_snapshot_from_membership,
         membership_snapshot_from_endpoint_pools, peer_health_snapshot_from_membership, pool_state_snapshot_from_endpoint_pools,
-        rpc_boundary_snapshot, topology_snapshot_from_endpoint_pools, topology_snapshot_from_endpoint_pools_with_capabilities,
+        required_reader_floor_for_format_bits, resolve_effective, rpc_boundary_snapshot, topology_snapshot_from_endpoint_pools,
+        topology_snapshot_from_endpoint_pools_with_capabilities,
     };
 }
 
@@ -482,7 +490,6 @@ pub mod disk {
     pub use crate::cluster::rpc::background_pipe::{BackgroundPipeReader, BackgroundPipeWriter, background_pipe};
     pub use crate::cluster::rpc::background_reader_stream::BackgroundReaderStream;
     pub use crate::disk::BOUNDED_DELETE_PREPARE_PROTOCOL_VERSION;
-    pub use crate::disk::ReplacementMount;
     pub use crate::disk::background_memory::BackgroundEncodeBuffer;
     pub use crate::disk::disk_store::get_object_disk_read_timeout;
     #[cfg(feature = "test-util")]
@@ -526,6 +533,7 @@ pub mod disk {
         BackgroundMemoryBudget, PhysicalDiskBinding, PhysicalDiskPlan, PhysicalDiskSample, PhysicalDiskSampler,
         PhysicalResourcePlan, RemoteBackgroundIo, with_background_resource_unit, with_remote_background_io,
     };
+    pub use crate::disk::{OriginalOverwriteUndo, ReplacementMount};
     pub use bytes::Bytes;
     pub use endpoint::Endpoint;
     pub use error::DiskError;
@@ -723,22 +731,26 @@ pub mod rpc {
         };
     }
     pub use crate::cluster::rpc::{
-        AuthenticatedChannel, KMS_SIGNAL_SUBSYSTEM, LocalPeerS3Client, MAX_NETWORK_PROBE_BYTES, MAX_NETWORK_PROBE_DURATION,
-        NetworkPeerProbeClient, NetworkPeerProbeError, NetworkPeerProbeMeasurement, NetworkPeerTarget, PEER_REST_POOL_RELOAD_OP,
-        PEER_REST_POOL_RELOAD_PAYLOAD, PEER_RESTDRY_RUN, PEER_RESTSIGNAL, PEER_RESTSUB_SYS, POOL_RELOAD_SIGNAL_SUBSYSTEM,
-        PeerRestClient, PeerS3Client, RpcReplayCacheAdmissionError, S3PeerSys, SERVICE_SIGNAL_REFRESH_CONFIG,
-        SERVICE_SIGNAL_RELOAD_DYNAMIC, ScannerBucketListing, ScannerDirtyUsageAcknowledgement, ScannerPeerActivity,
-        ScannerPeerDirtyUsageBucket, ScannerPeerDirtyUsageSnapshot, ScannerPublicationLease, ScannerScopedDirtyUsageAckEntry,
-        StreamResponseAuthDomain, TONIC_RPC_PREFIX, TonicInterceptor, build_put_file_auth_trailer,
-        check_and_record_signed_rpc_nonce, check_and_record_signed_rpc_nonce_for_peer, decode_heal_bucket_rpc_options,
-        encode_heal_bucket_rpc_options, encode_stream_auth_data_frame, encode_stream_auth_eof_frame, gen_signature_headers,
-        gen_tonic_replay_scope_headers, gen_tonic_signature_headers, gen_tonic_signature_interceptor,
-        node_service_time_out_client, node_service_time_out_client_no_auth, normalize_tonic_rpc_audience,
-        rpc_auth_is_resource_exhausted, rpc_background_admission, set_tonic_canonical_body_digest, sign_ns_scanner_capability,
-        sign_ns_scanner_capability_with_checkpoint_coverage, sign_ns_scanner_capability_with_durable_progress,
-        sign_ns_scanner_capability_with_tier_registry_generation, sign_ns_scanner_capability_with_usage_capabilities,
-        sign_ns_scanner_tier_registry_preflight_capability, sign_ns_scanner_usage_watch_capability, sign_put_file_capability,
-        sign_tonic_rpc_response_proof, tonic_boot_epoch_challenge, tonic_boot_epoch_response_headers,
+        AuthenticatedChannel, AuthenticatedPeerCapabilityBitset, CapabilityBitsetAdvertisement, KMS_SIGNAL_SUBSYSTEM,
+        LocalPeerS3Client, MAX_NETWORK_PROBE_BYTES, MAX_NETWORK_PROBE_DURATION, NetworkPeerProbeClient, NetworkPeerProbeError,
+        NetworkPeerProbeMeasurement, NetworkPeerTarget, PEER_REST_POOL_RELOAD_OP, PEER_REST_POOL_RELOAD_PAYLOAD,
+        PEER_RESTDRY_RUN, PEER_RESTSIGNAL, PEER_RESTSUB_SYS, POOL_RELOAD_SIGNAL_SUBSYSTEM, PeerCapabilityBitsetObservation,
+        PeerFleetCapabilityObservation, PeerRestClient, PeerS3Client, RPC_CAPABILITY_BITSET_HEADER,
+        RPC_CAPABILITY_BITSET_PROOF_HEADER, RPC_CAPABILITY_BITSET_VERSION_V1, RpcReplayCacheAdmissionError, S3PeerSys,
+        SERVICE_SIGNAL_REFRESH_CONFIG, SERVICE_SIGNAL_RELOAD_DYNAMIC, ScannerBucketListing, ScannerDirtyUsageAcknowledgement,
+        ScannerPeerActivity, ScannerPeerDirtyUsageBucket, ScannerPeerDirtyUsageSnapshot, ScannerPublicationLease,
+        ScannerScopedDirtyUsageAckEntry, StreamResponseAuthDomain, TONIC_RPC_PREFIX, TonicInterceptor,
+        build_put_file_auth_trailer, check_and_record_signed_rpc_nonce, check_and_record_signed_rpc_nonce_for_peer,
+        decode_heal_bucket_rpc_options, encode_heal_bucket_rpc_options, encode_stream_auth_data_frame,
+        encode_stream_auth_eof_frame, gen_signature_headers, gen_tonic_replay_scope_headers, gen_tonic_signature_headers,
+        gen_tonic_signature_interceptor, node_service_time_out_client, node_service_time_out_client_no_auth,
+        normalize_tonic_rpc_audience, peer_observed_fleet_capability, rpc_auth_is_resource_exhausted, rpc_background_admission,
+        set_tonic_canonical_body_digest, sign_ns_scanner_capability, sign_ns_scanner_capability_with_checkpoint_coverage,
+        sign_ns_scanner_capability_with_durable_progress, sign_ns_scanner_capability_with_tier_registry_generation,
+        sign_ns_scanner_capability_with_usage_capabilities, sign_ns_scanner_tier_registry_preflight_capability,
+        sign_ns_scanner_usage_watch_capability, sign_put_file_capability, sign_tonic_rpc_response_proof,
+        tonic_boot_epoch_challenge, tonic_boot_epoch_response_headers, tonic_boot_epoch_response_headers_with_capabilities,
+        tonic_boot_epoch_response_headers_with_local_fleet_capabilities,
         tonic_boot_epoch_response_headers_with_msgpack_capability, tonic_msgpack_manifest_capability_requested,
         tonic_rpc_auth_failure_reason, verify_ns_scanner_capability, verify_ns_scanner_capability_with_checkpoint_coverage,
         verify_ns_scanner_capability_with_durable_progress, verify_ns_scanner_capability_with_tier_registry_generation,
@@ -746,6 +758,7 @@ pub mod rpc {
         verify_ns_scanner_usage_watch_capability, verify_put_file_auth_trailer, verify_put_file_capability, verify_rpc_signature,
         verify_stream_auth_data_frame, verify_stream_auth_eof_frame, verify_tonic_boot_epoch_response,
         verify_tonic_canonical_body_digest, verify_tonic_mutation_body_digest, verify_tonic_mutation_body_digest_reject_unsigned,
+        verify_tonic_peer_capability_bitset_for_authenticated_epoch, verify_tonic_peer_capability_bitset_response,
         verify_tonic_rpc_response_proof, verify_tonic_rpc_signature, verify_tonic_rpc_signature_with_bootstrap,
         verify_tonic_rpc_signature_with_bootstrap_and_peer,
     };

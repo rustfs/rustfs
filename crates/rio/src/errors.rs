@@ -74,6 +74,19 @@ pub struct IncompleteBody {
 #[error("invalid checksum")]
 pub struct InvalidChecksum;
 
+/// Error decoding serialized checksum metadata.
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
+pub enum ChecksumError {
+    #[error("truncated checksum buffer")]
+    Truncated,
+    #[error("invalid or overflowing checksum type")]
+    InvalidType,
+    #[error("checksum buffer length overflow")]
+    LengthOverflow,
+    #[error("multipart checksum part count mismatch: expected {expected}, got {got}")]
+    PartCountMismatch { expected: usize, got: usize },
+}
+
 /// Check if an error is a checksum mismatch
 pub fn is_checksum_mismatch(err: &(dyn std::error::Error + 'static)) -> bool {
     err.downcast_ref::<ChecksumMismatch>().is_some()

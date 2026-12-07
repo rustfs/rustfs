@@ -35,7 +35,7 @@ pub const ERASURE_ALGORITHM: &str = "rs-vandermonde";
 pub const BLOCK_SIZE_V2: usize = 1024 * 1024; // 1M
 
 /// Bucket holding RustFS's own metadata objects; they always use `BLOCK_SIZE_V2`.
-const SYSTEM_META_BUCKET_PREFIX: &str = ".rustfs.sys/";
+const SYSTEM_META_BUCKET: &str = ".rustfs.sys";
 
 static CONFIGURED_ERASURE_SHARD_BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
@@ -63,11 +63,14 @@ pub fn configured_erasure_shard_bytes() -> usize {
 /// or `BLOCK_SIZE_V2` when no shard size is configured or the object is system
 /// metadata.
 pub fn erasure_block_size_for(object: &str, data_blocks: usize) -> usize {
-    erasure_block_size_with(configured_erasure_shard_bytes(), object, data_blocks)
+    let system_metadata = object
+        .strip_prefix(SYSTEM_META_BUCKET)
+        .is_some_and(|suffix| suffix.starts_with('/'));
+    erasure_block_size_with(configured_erasure_shard_bytes(), data_blocks, system_metadata)
 }
 
-fn erasure_block_size_with(shard_bytes: usize, object: &str, data_blocks: usize) -> usize {
-    if shard_bytes == 0 || data_blocks == 0 || object.starts_with(SYSTEM_META_BUCKET_PREFIX) {
+fn erasure_block_size_with(shard_bytes: usize, data_blocks: usize, system_metadata: bool) -> usize {
+    if shard_bytes == 0 || data_blocks == 0 || system_metadata {
         return BLOCK_SIZE_V2;
     }
     shard_bytes.saturating_mul(data_blocks)
@@ -229,17 +232,20 @@ fn checked_calc_shard_size(block_size: usize, data_shards: usize) -> Option<usiz
 }
 
 impl ErasureInfo {
-    pub fn get_checksum_info(&self, part_number: usize) -> ChecksumInfo {
-        for sum in &self.checksums {
-            if sum.part_number == part_number {
-                return sum.clone();
-            }
-        }
+    fn checksum_for_part(&self, part_number: usize) -> Option<&ChecksumInfo> {
+        self.checksums.iter().find(|sum| sum.part_number == part_number)
+    }
 
-        ChecksumInfo {
-            algorithm: HashAlgorithm::HighwayHash256S,
-            ..Default::default()
-        }
+    pub fn get_checksum_info(&self, part_number: usize) -> ChecksumInfo {
+        self.checksum_for_part(part_number).cloned().unwrap_or_default()
+    }
+
+    /// Resolve the bitrot algorithm without cloning the stored digest.
+    #[inline]
+    pub fn get_checksum_algorithm(&self, part_number: usize) -> HashAlgorithm {
+        self.checksum_for_part(part_number)
+            .map(|sum| sum.algorithm.clone())
+            .unwrap_or_default()
     }
 
     /// Calculate the size of each shard.
@@ -751,6 +757,21 @@ pub struct ValidatedErasureLayout {
 }
 
 impl ValidatedErasureLayout {
+    fn validate_part(&self, part: &ObjectPartInfo) -> Result<()> {
+        i64::try_from(part.size).map_err(|_| Error::FileCorrupt)?;
+        self.shard_file_size(part.size).ok_or(Error::FileCorrupt)?;
+
+        // A negative `actual_size` is the documented "unknown size" sentinel for
+        // compressed streaming objects (see `ObjectPartInfo::actual_size` /
+        // `ObjectInfo::get_actual_size`), written to xl.meta by both RustFS and
+        // MinIO. Only shard-validate a real, non-negative size; rejecting the
+        // sentinel would make legitimate compressed objects unreadable.
+        if let Ok(actual_size) = usize::try_from(part.actual_size) {
+            self.shard_file_size(actual_size).ok_or(Error::FileCorrupt)?;
+        }
+        Ok(())
+    }
+
     /// Calculates a shard file size without overflowing the metadata's integer format.
     pub fn shard_file_size(&self, total_length: usize) -> Option<i64> {
         let full_blocks = total_length / self.block_size;
@@ -822,29 +843,32 @@ impl FileInfo {
     }
 
     pub fn new(object: &str, data_blocks: usize, parity_blocks: usize) -> Self {
-        let indices = {
-            let cardinality = data_blocks + parity_blocks;
-            let mut nums = vec![0; cardinality];
-            let key_crc = {
-                let mut hasher = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32IsoHdlc);
-                hasher.update(object.as_bytes());
-                hasher.finalize() as u32
-            };
+        let mut hasher = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32IsoHdlc);
+        hasher.update(object.as_bytes());
+        let start = hasher.finalize() as u32 as usize % (data_blocks + parity_blocks);
+        Self::with_erasure_layout(start, data_blocks, parity_blocks, erasure_block_size_for(object, data_blocks))
+    }
 
-            let start = key_crc as usize % cardinality;
-            for i in 1..=cardinality {
-                nums[i - 1] = 1 + ((start + i) % cardinality);
-            }
+    /// Build the same erasure metadata as a `bucket/object` key without joining the names.
+    pub fn new_for_object(bucket: &str, object: &str, data_blocks: usize, parity_blocks: usize) -> Self {
+        let start = Self::distribution_start(bucket, object, data_blocks + parity_blocks);
+        let system_metadata = bucket
+            .strip_prefix(SYSTEM_META_BUCKET)
+            .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'));
+        let block_size = erasure_block_size_with(configured_erasure_shard_bytes(), data_blocks, system_metadata);
+        Self::with_erasure_layout(start, data_blocks, parity_blocks, block_size)
+    }
 
-            nums
-        };
+    fn with_erasure_layout(start: usize, data_blocks: usize, parity_blocks: usize, block_size: usize) -> Self {
+        let cardinality = data_blocks + parity_blocks;
+        let distribution = (1..=cardinality).map(|index| 1 + ((start + index) % cardinality)).collect();
         Self {
             erasure: ErasureInfo {
                 algorithm: String::from(ERASURE_ALGORITHM),
                 data_blocks,
                 parity_blocks,
-                block_size: erasure_block_size_for(object, data_blocks),
-                distribution: indices,
+                block_size,
+                distribution,
                 ..Default::default()
             },
             ..Default::default()
@@ -903,20 +927,24 @@ impl FileInfo {
             return Err(Error::FileCorrupt);
         }
 
+        if let [part] = self.parts.as_slice() {
+            if let Some(layout) = layout {
+                layout.validate_part(part)?;
+            }
+            if !(1..=MAX_FILEINFO_PARTS).contains(&part.number) {
+                return Err(Error::FileCorrupt);
+            }
+            return match self.erasure.checksums.as_slice() {
+                [] => Ok(()),
+                [checksum] if checksum.part_number == part.number => Ok(()),
+                _ => Err(Error::FileCorrupt),
+            };
+        }
+
         let mut part_numbers = [0u64; FILEINFO_PART_BITMAP_WORDS];
         for part in &self.parts {
             if let Some(layout) = layout {
-                i64::try_from(part.size).map_err(|_| Error::FileCorrupt)?;
-                layout.shard_file_size(part.size).ok_or(Error::FileCorrupt)?;
-
-                // A negative `actual_size` is the documented "unknown size" sentinel for
-                // compressed streaming objects (see `ObjectPartInfo::actual_size` /
-                // `ObjectInfo::get_actual_size`), written to xl.meta by both RustFS and
-                // MinIO. Only shard-validate a real, non-negative size; rejecting the
-                // sentinel would make legitimate compressed objects unreadable.
-                if let Ok(actual_size) = usize::try_from(part.actual_size) {
-                    layout.shard_file_size(actual_size).ok_or(Error::FileCorrupt)?;
-                }
+                layout.validate_part(part)?;
             }
             if !mark_fileinfo_part(&mut part_numbers, part.number) {
                 return Err(Error::FileCorrupt);
@@ -1628,19 +1656,32 @@ pub fn is_restored_object_on_disk(meta: &HashMap<String, String>) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn split_object_names_produce_the_same_erasure_layout_as_joined_keys() {
+        for bucket in ["", "bucket", ".rustfs.sys", ".rustfs.sys/sub", ".rustfs.sys-shadow", "é"] {
+            for key in ["", "object", "/object/a", "path/对象"] {
+                for (data, parity) in [(1, 0), (2, 2), (12, 4), (16, 0)] {
+                    let joined = FileInfo::new(&format!("{bucket}/{key}"), data, parity);
+                    let split = FileInfo::new_for_object(bucket, key, data, parity);
+                    assert_eq!(split.erasure, joined.erasure, "{bucket}/{key} with {data}+{parity} shards");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn configured_shard_bytes_derive_the_block_and_keep_shards_aligned() {
         let shard = 4 * 1024 * 1024;
-        assert_eq!(super::erasure_block_size_with(shard, "bucket/object", 12), 48 * 1024 * 1024);
-        assert_eq!(calc_shard_size(super::erasure_block_size_with(shard, "bucket/object", 12), 12), shard);
-        assert_eq!(super::erasure_block_size_with(shard, "bucket/object", 14), 56 * 1024 * 1024);
-        assert_eq!(calc_shard_size(super::erasure_block_size_with(shard, "bucket/object", 14), 14), shard);
+        assert_eq!(super::erasure_block_size_with(shard, 12, false), 48 * 1024 * 1024);
+        assert_eq!(calc_shard_size(super::erasure_block_size_with(shard, 12, false), 12), shard);
+        assert_eq!(super::erasure_block_size_with(shard, 14, false), 56 * 1024 * 1024);
+        assert_eq!(calc_shard_size(super::erasure_block_size_with(shard, 14, false), 14), shard);
     }
 
     #[test]
     fn unset_shard_bytes_and_system_metadata_keep_the_legacy_block() {
-        assert_eq!(super::erasure_block_size_with(0, "bucket/object", 12), BLOCK_SIZE_V2);
-        assert_eq!(super::erasure_block_size_with(4 * 1024 * 1024, ".rustfs.sys/pool.bin", 2), BLOCK_SIZE_V2);
-        assert_eq!(super::erasure_block_size_with(4 * 1024 * 1024, "bucket/object", 0), BLOCK_SIZE_V2);
+        assert_eq!(super::erasure_block_size_with(0, 12, false), BLOCK_SIZE_V2);
+        assert_eq!(super::erasure_block_size_with(4 * 1024 * 1024, 2, true), BLOCK_SIZE_V2);
+        assert_eq!(super::erasure_block_size_with(4 * 1024 * 1024, 0, false), BLOCK_SIZE_V2);
     }
 
     use super::*;
@@ -1678,6 +1719,8 @@ mod tests {
         assert_eq!(ei.get_checksum_info(2).algorithm, HashAlgorithm::SHA256);
         // A part_number with no entry still falls back to the streaming default.
         assert_eq!(ei.get_checksum_info(99).algorithm, HashAlgorithm::HighwayHash256S);
+        assert_eq!(ei.get_checksum_algorithm(2), HashAlgorithm::SHA256);
+        assert_eq!(ei.get_checksum_algorithm(99), HashAlgorithm::HighwayHash256S);
     }
 
     #[test]
@@ -2180,6 +2223,29 @@ mod tests {
             .expect("exact collection limits must remain valid");
         fi.validate_for_delete_operation()
             .expect("non-marker delete requests must accept exact collection limits");
+    }
+
+    #[test]
+    fn single_part_validation_preserves_checksum_and_number_boundaries() {
+        for part_number in [0, 1, MAX_FILEINFO_PARTS, MAX_FILEINFO_PARTS + 1] {
+            let mut fi = validation_test_fileinfo();
+            fi.parts.truncate(1);
+            fi.parts[0].number = part_number;
+            fi.parts[0].actual_size = -1;
+            for checksum_parts in [vec![], vec![part_number], vec![part_number + 1], vec![part_number; 2]] {
+                fi.erasure.checksums = checksum_parts
+                    .iter()
+                    .map(|&part_number| ChecksumInfo {
+                        part_number,
+                        ..Default::default()
+                    })
+                    .collect();
+                let valid = (1..=MAX_FILEINFO_PARTS).contains(&part_number)
+                    && (checksum_parts.is_empty() || checksum_parts == [part_number]);
+                assert_eq!(fi.validate_for_metadata_read().is_ok(), valid, "{part_number}, {checksum_parts:?}");
+                assert_eq!(fi.validate_for_delete_operation().is_ok(), valid, "{part_number}, {checksum_parts:?}");
+            }
+        }
     }
 
     #[test]

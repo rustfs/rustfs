@@ -5,6 +5,37 @@ RustFS helm chart supports **standalone** and **distributed** mode.
 - **Standalone mode**: one pod with one PVC (single node, single disk).
 - **Distributed mode** (**default**): multiple pods with multiple PVCs (multiple nodes, multiple disks).
 
+## Chart distribution
+
+The official RustFS Helm chart is published to both an OCI registry (GHCR) and the HTTPS Helm repository with identical chart names and versions:
+
+- **OCI registry (recommended for `Chart.yaml` dependencies and OCI mirroring)**: `oci://ghcr.io/rustfs/charts/rustfs`
+- **HTTPS Helm repository**: `https://charts.rustfs.com`
+
+### Install from OCI (GHCR)
+
+```bash
+helm install rustfs oci://ghcr.io/rustfs/charts/rustfs --version <version> \
+  -n rustfs --create-namespace
+```
+
+To declare RustFS as a subchart dependency in `Chart.yaml`:
+
+```yaml
+dependencies:
+  - name: rustfs
+    version: "<version>"
+    repository: "oci://ghcr.io/rustfs/charts"
+```
+
+### Install from HTTPS repository
+
+```bash
+helm repo add rustfs https://charts.rustfs.com
+helm repo update
+helm install rustfs rustfs/rustfs -n rustfs --create-namespace
+```
+
 ## Distributed topology
 
 The distributed topology is defined by two parameters:

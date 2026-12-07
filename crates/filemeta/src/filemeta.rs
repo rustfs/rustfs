@@ -364,15 +364,25 @@ impl FileMeta {
 
     // Find version
     pub fn find_version(&self, vid: Option<Uuid>) -> Result<(usize, FileMetaVersion)> {
-        let vid = vid.unwrap_or_default();
-        for (i, fver) in self.versions.iter().enumerate() {
-            if fver.header.version_id == Some(vid) {
-                let version = self.get_idx(i)?;
-                return Ok((i, version));
-            }
-        }
+        let index = self.find_version_index(vid).ok_or(Error::FileVersionNotFound)?;
+        Ok((index, self.get_idx(index)?))
+    }
 
-        Err(Error::FileVersionNotFound)
+    /// Checks whether the first matching version body can be decoded.
+    pub fn has_decodable_version(&self, vid: Option<Uuid>) -> bool {
+        self.find_version_index(vid).is_some_and(|index| {
+            let version = &self.versions[index];
+            (version.header.version_type == VersionType::Object
+                && FileMetaVersion::inspect_v2_object_slice(&version.meta).is_ok())
+                || version.parse_version_meta().is_ok()
+        })
+    }
+
+    fn find_version_index(&self, vid: Option<Uuid>) -> Option<usize> {
+        let vid = vid.unwrap_or_default();
+        self.versions
+            .iter()
+            .position(|version| version.header.version_id == Some(vid))
     }
 
     pub fn update_object_version(&mut self, fi: FileInfo) -> Result<()> {
@@ -480,8 +490,19 @@ impl FileMeta {
         Ok(())
     }
 
-    pub fn add_version(&mut self, fi: FileInfo) -> Result<()> {
-        if let Some(free_version) = self.overwritten_tier_free_version(&fi)? {
+    pub fn add_version(&mut self, mut fi: FileInfo) -> Result<()> {
+        let version_is_null = fi.version_id.is_none_or(|id| id.is_nil());
+        let has_legacy_tier_hint = version_is_null && contains_key_str(&fi.metadata, rustfs_utils::http::SUFFIX_TIER_FV_ID);
+        let free_version = if version_is_null {
+            self.overwritten_tier_free_version(&fi, has_legacy_tier_hint)?
+        } else {
+            None
+        };
+
+        if !version_is_null || has_legacy_tier_hint {
+            rustfs_utils::http::remove_str(&mut fi.metadata, rustfs_utils::http::SUFFIX_TIER_FV_ID);
+        }
+        if let Some(free_version) = free_version {
             // The replacement and its cleanup owner must share one xl.meta
             // commit. Keep the original intact if either insertion fails.
             let mut next = self.clone();
@@ -493,17 +514,14 @@ impl FileMeta {
         self.add_version_inner(fi)
     }
 
-    fn overwritten_tier_free_version(&self, fi: &FileInfo) -> Result<Option<FileMetaVersion>> {
+    fn overwritten_tier_free_version(&self, fi: &FileInfo, has_legacy_tier_hint: bool) -> Result<Option<FileMetaVersion>> {
         use rustfs_utils::http::{
             SUFFIX_TIER_FV_ID, SUFFIX_TRANSITION_STATUS, SUFFIX_TRANSITION_TIER, SUFFIX_TRANSITION_TIER_DESTINATION_ID,
             SUFFIX_TRANSITIONED_OBJECTNAME, SUFFIX_TRANSITIONED_VERSION_ID, SUFFIX_TRANSITIONED_VERSION_STATE,
             get_consistent_bytes, get_consistent_str, has_internal_suffix, strip_internal_prefix_preserving_case,
         };
 
-        if fi.version_id.is_some_and(|id| !id.is_nil()) {
-            return Ok(None);
-        }
-        let legacy_id = if contains_key_str(&fi.metadata, rustfs_utils::http::SUFFIX_TIER_FV_ID) {
+        let legacy_id = if has_legacy_tier_hint {
             Some(Uuid::parse_str(
                 get_consistent_str(&fi.metadata, SUFFIX_TIER_FV_ID).ok_or(Error::FileCorrupt)?,
             )?)
@@ -596,7 +614,6 @@ impl FileMeta {
     }
 
     fn add_version_inner(&mut self, mut fi: FileInfo) -> Result<()> {
-        rustfs_utils::http::remove_str(&mut fi.metadata, rustfs_utils::http::SUFFIX_TIER_FV_ID);
         // empty version_id means "null" (versioning disabled/suspended)
         if fi.version_id.is_none() {
             fi.version_id = Some(Uuid::nil());
@@ -2131,6 +2148,28 @@ mod test {
             &transitioned.marshal_msg().expect("marshal free + live object")
         ));
         assert!(FileMeta::bytes_count_toward_listing_limit(b"corrupt-xl-meta"));
+    }
+
+    #[test]
+    fn has_decodable_version_requires_a_readable_matching_body() {
+        let time = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("valid test timestamp");
+        let mut meta = FileMeta::new();
+        let id = Uuid::from_u128(1);
+        let marker = Uuid::from_u128(2);
+        meta.add_version_filemata(version_for_ordering(VersionType::Object, id, time, 1))
+            .expect("add live version");
+        meta.add_version_filemata(version_for_ordering(VersionType::Delete, marker, time, 2))
+            .expect("add delete marker");
+
+        assert!(meta.has_decodable_version(Some(id)));
+        assert!(meta.has_decodable_version(Some(marker)));
+        assert!(!meta.has_decodable_version(Some(Uuid::from_u128(3))));
+        assert!(!meta.has_decodable_version(None));
+
+        let (index, _) = meta.find_version(Some(id)).expect("find original live version");
+        meta.versions[index].meta = vec![0xc1];
+        assert!(!meta.has_decodable_version(Some(id)));
+        assert!(meta.has_decodable_version(Some(marker)));
     }
 
     #[test]
@@ -3987,6 +4026,39 @@ mod test {
 
         // Verify integrity under normal conditions
         assert!(fm.validate_integrity().is_ok());
+    }
+
+    #[test]
+    fn inline_replacement_load_skips_only_the_canonical_replaced_entry() {
+        let time = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("valid timestamp");
+        let mut original = FileInfo::new("bucket/object", 2, 2);
+        original.mod_time = Some(time);
+        original.data = Some(Bytes::from_static(b"old"));
+        original.set_inline_data();
+        let mut replacement = original.clone();
+        replacement.mod_time = Some(time + time::Duration::seconds(1));
+        replacement.data = Some(Bytes::from_static(b"new"));
+
+        let mut source = FileMeta::new();
+        source.add_version(original).expect("seed inline object");
+        for preserve_other_key in [false, true] {
+            let mut source = source.clone();
+            if preserve_other_key {
+                source
+                    .data
+                    .replace("other-version", b"keep".to_vec())
+                    .expect("seed other inline key");
+            }
+            let raw = source.marshal_msg().expect("encode old inline object");
+            let mut old = FileMeta::load(&raw).expect("load owned inline data");
+            let mut next = FileMeta::load_for_inline_replacement(&raw, &replacement).expect("load replacement predecessor");
+            assert_eq!(next.data.as_slice().is_empty(), !preserve_other_key);
+
+            old.add_version(replacement.clone()).expect("replace from owned data");
+            next.add_version(replacement.clone())
+                .expect("replace from borrowed predecessor");
+            assert_eq!(next, old);
+        }
     }
 
     #[test]

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::core::keying::context::{build_kms_request_context, encode_minio_kms_context};
+use crate::core::keying::context::encode_minio_kms_context;
 use crate::core::keying::direct::generate_ssec_nonce;
 use crate::core::keying::material::{DecryptionMaterial, EncryptionKeyKind, EncryptionMaterial};
 use crate::core::keying::metadata::{
@@ -401,7 +401,7 @@ async fn configure_test_global_local_kms() -> Arc<rustfs_kms::KmsServiceManager>
 
 #[tokio::test]
 async fn resolve_stored_kms_key_id_prefers_the_stored_id() {
-    assert_eq!(resolve_stored_kms_key_id(&HOST, Some("app-key".to_string())).await, "app-key");
+    assert_eq!(resolve_stored_kms_key_id(&HOST, Some("app-key")).await, "app-key");
 }
 
 #[test]
@@ -415,6 +415,46 @@ fn normalize_encryption_metadata_case_accepts_lowercase_minio_internal_keys() {
     assert_eq!(
         normalized.get(MINIO_INTERNAL_ENCRYPTION_S3_SEALED_KEY_HEADER),
         Some(&"sealed-key".to_string())
+    );
+}
+
+#[test]
+fn encryption_metadata_case_normalization_preserves_values_and_conflict_order() {
+    use crate::core::keying::metadata::normalize_encryption_metadata_case;
+    use std::borrow::Cow;
+
+    let canonical = INTERNAL_ENCRYPTION_IV_HEADER;
+    let uppercase = canonical.to_ascii_uppercase();
+    let titlecase = String::from("X-Rustfs-Encryption-Iv");
+    let unrelated = String::from("x-amz-meta-x-rustfs-encryption-iv");
+    let mut metadata = HashMap::from([
+        (uppercase, String::from("nonce")),
+        (titlecase.clone(), String::from("nonce")),
+        (unrelated.clone(), String::from("user-value")),
+    ]);
+    let normalized = normalize_encryption_metadata_case(&metadata).expect("matching aliases normalize");
+    assert_eq!(normalized.get(canonical).map(String::as_str), Some("nonce"));
+    assert_eq!(normalized.get(&unrelated).map(String::as_str), Some("user-value"));
+    assert_eq!(normalized.len(), metadata.len() + 1);
+
+    metadata.insert(canonical.to_owned(), String::from("nonce"));
+    assert!(matches!(normalize_encryption_metadata_case(&metadata), Ok(Cow::Borrowed(_))));
+    metadata.insert(titlecase, String::from("different-nonce"));
+    assert_eq!(
+        normalize_encryption_metadata_case(&metadata)
+            .expect_err("conflicting nonce")
+            .key,
+        canonical
+    );
+
+    let mode = "x-amz-server-side-encryption";
+    metadata.insert(mode.to_owned(), String::from("AES256"));
+    metadata.insert(mode.to_ascii_uppercase(), String::from("aws:kms"));
+    assert_eq!(
+        normalize_encryption_metadata_case(&metadata)
+            .expect_err("conflicting mode")
+            .key,
+        mode
     );
 }
 
@@ -1211,11 +1251,9 @@ async fn rewrap_object_metadata_replaces_every_stored_envelope_copy() {
     assert_eq!(*sent_envelope, envelope, "the decoded stored envelope must reach the provider");
     assert_eq!(bucket, "bucket");
     assert_eq!(object_key, "dir/object");
-    assert_eq!(
-        *sent_context,
-        build_kms_request_context("bucket", "dir/object", Some(&client_context)),
-        "the context must be rebuilt exactly as the managed decrypt path rebuilds it"
-    );
+    let mut expected_context = client_context;
+    expected_context.insert("bucket".to_owned(), "bucket/dir/object".to_owned());
+    assert_eq!(*sent_context, expected_context, "rewrap must preserve the object and caller context");
 
     reset_sse_dek_provider();
 }
@@ -1783,9 +1821,49 @@ fn test_encrypt_dek_writes_json_with_random_nonces() {
     assert_eq!(envelope_a.version, crate::kms::local::LOCAL_SSE_DEK_FORMAT_VERSION);
     assert_eq!(envelope_b.version, crate::kms::local::LOCAL_SSE_DEK_FORMAT_VERSION);
     assert_ne!(envelope_a.nonce, envelope_b.nonce, "each DEK wrap should use a distinct nonce");
+    let nonce: [u8; 12] = BASE64_STANDARD
+        .decode_to_vec(envelope_a.nonce)
+        .expect("base64 nonce")
+        .try_into()
+        .expect("12-byte nonce");
+    let wire: serde_json::Value = serde_json::from_str(&encrypted_a).expect("local DEK envelope");
+    let ciphertext = wire["ciphertext"].as_str().expect("ciphertext field");
+    let previous_format = Aes256Gcm::new(&Key::<Aes256Gcm>::from(cmk))
+        .encrypt(&Nonce::from(nonce), dek.as_slice())
+        .expect("encrypt with appended tag");
+    assert_eq!(
+        BASE64_STANDARD.decode_to_vec(ciphertext).expect("base64 ciphertext"),
+        previous_format,
+        "the persisted envelope must still contain ciphertext followed by the authentication tag",
+    );
     assert_eq!(
         TestSseDekProvider::decrypt_dek(&encrypted_a, cmk).expect("first JSON envelope should decrypt"),
         dek
+    );
+}
+
+#[tokio::test]
+async fn local_provider_cipher_stays_bound_to_its_master_key() {
+    let context = ObjectEncryptionContext::new("bucket".to_owned(), "object".to_owned());
+    let key_a = [0x31; 32];
+    let writer = TestSseDekProvider::new_with_key(key_a);
+    let other = TestSseDekProvider::new_with_key([0x42; 32]);
+
+    let (data_key, envelope) = writer.generate_sse_dek(&context, "default").await.expect("wrap with key A");
+    let stored_envelope = std::str::from_utf8(&envelope).expect("stored JSON envelope");
+    assert_eq!(
+        TestSseDekProvider::decrypt_dek(stored_envelope, key_a).expect("open with stateless API"),
+        data_key.plaintext_key,
+    );
+    assert!(other.decrypt_sse_dek(&envelope, "default", &context).await.is_err());
+
+    let old_envelope = TestSseDekProvider::encrypt_dek(data_key.plaintext_key, key_a).expect("wrap with stateless API");
+    assert_eq!(
+        writer
+            .decrypt_sse_dek(old_envelope.as_bytes(), "default", &context)
+            .await
+            .expect("open with cached cipher"),
+        data_key.plaintext_key,
     );
 }
 
@@ -1806,6 +1884,43 @@ fn test_decrypt_dek_accepts_legacy_zero_nonce_payload() {
 
     let decrypted = TestSseDekProvider::decrypt_dek(&legacy_payload, cmk).expect("legacy payload should remain decryptable");
     assert_eq!(decrypted, dek);
+}
+
+#[test]
+fn test_decrypt_dek_rejects_invalid_lengths_and_wrong_key() {
+    for (nonce_len, ciphertext_len, field) in [
+        (11, 48, "nonce"),
+        (13, 48, "nonce"),
+        (12, 47, "ciphertext"),
+        (12, 49, "ciphertext"),
+    ] {
+        let envelope = serde_json::json!({
+            "version": crate::kms::local::LOCAL_SSE_DEK_FORMAT_VERSION,
+            "nonce": BASE64_STANDARD.encode_to_string(vec![0; nonce_len]),
+            "ciphertext": BASE64_STANDARD.encode_to_string(vec![0; ciphertext_len]),
+        })
+        .to_string();
+        let error = TestSseDekProvider::decrypt_dek(&envelope, [0x55; 32]).expect_err("invalid field length");
+        assert_eq!(error.code, S3ErrorCode::InternalError);
+        assert_eq!(error.message, INTERNAL_ERROR_MESSAGE);
+        assert_eq!(
+            error.source.as_deref().expect("length error source").to_string(),
+            format!("Invalid {field} length"),
+        );
+    }
+
+    let envelope = TestSseDekProvider::encrypt_dek([0x33; 32], [0x44; 32]).expect("wrap with the correct key");
+    let error = TestSseDekProvider::decrypt_dek(&envelope, [0x55; 32]).expect_err("wrong key must fail authentication");
+    assert_eq!(error.code, S3ErrorCode::InternalError);
+    assert_eq!(error.message, INTERNAL_ERROR_MESSAGE);
+    assert!(
+        error
+            .source
+            .as_deref()
+            .expect("authentication error source")
+            .to_string()
+            .contains("Failed to decrypt DEK")
+    );
 }
 
 #[test]
@@ -1835,6 +1950,8 @@ async fn test_sse_encryption_fails_closed_without_local_sse_master_key() {
             ("RUSTFS_SSE_S3_MASTER_KEY", None::<&str>),
         ],
         async {
+            let config_error = TestSseDekProvider::validate_config().expect_err("missing local SSE master key");
+            assert_eq!(config_error.code, S3ErrorCode::InvalidRequest);
             let err = sse_encryption(
                 &HOST,
                 EncryptionRequest {
@@ -1875,6 +1992,8 @@ async fn test_sse_encryption_fails_closed_with_invalid_local_sse_master_key() {
             ("RUSTFS_SSE_S3_MASTER_KEY", Some("not-base64")),
         ],
         async {
+            let config_error = TestSseDekProvider::validate_config().expect_err("invalid local SSE master key");
+            assert_eq!(config_error.code, S3ErrorCode::InvalidRequest);
             let err = sse_encryption(
                 &HOST,
                 EncryptionRequest {
@@ -3570,7 +3689,7 @@ fn read_response_projection_uses_shared_managed_metadata_compatibility() {
     let context_json = r#"{"tenant":"s3-select"}"#;
     let context = BASE64_STANDARD.encode_to_string(context_json);
     let key_id = "arn:aws:kms:us-east-1:123456789012:key/select";
-    let kms_metadata = HashMap::from([
+    let mut kms_metadata = HashMap::from([
         (
             rustfs_utils::http::headers::AMZ_SERVER_SIDE_ENCRYPTION.to_string(),
             rustfs_utils::http::headers::AMZ_ENCRYPTION_KMS.to_string(),
@@ -3603,6 +3722,22 @@ fn read_response_projection_uses_shared_managed_metadata_compatibility() {
             .get(crate::core::s3::headers::X_AMZ_SERVER_SIDE_ENCRYPTION_CONTEXT)
             .expect("SSE-KMS context"),
         context.as_str()
+    );
+
+    // Keep the canonical JSON bytes when there is also a malformed MinIO alias.
+    let canonical_context = r#"{ "tenant": "native" }"#;
+    kms_metadata.insert(
+        rustfs_utils::http::object_encryption_keys::INTERNAL_ENCRYPTION_CONTEXT_HEADER.to_owned(),
+        canonical_context.to_owned(),
+    );
+    kms_metadata.insert(MINIO_INTERNAL_ENCRYPTION_KMS_CONTEXT_HEADER.to_owned(), "invalid-base64!".to_owned());
+    let headers = project_sse_read_response_headers(&kms_metadata, None, None)
+        .expect("canonical context takes precedence over a malformed alias");
+    assert_eq!(
+        headers
+            .get(crate::core::s3::headers::X_AMZ_SERVER_SIDE_ENCRYPTION_CONTEXT)
+            .expect("SSE-KMS context"),
+        BASE64_STANDARD.encode_to_string(canonical_context).as_str()
     );
 
     let s3_metadata = HashMap::from([
@@ -3956,6 +4091,14 @@ fn stored_envelope_master_key_version_reads_both_metadata_families() {
         envelope,
     )]);
     assert_eq!(crate::core::audit::stored_envelope_master_key_version(&metadata), Some(2));
+
+    let mut conflicting = metadata;
+    conflicting.insert(INTERNAL_ENCRYPTION_KEY_HEADER.to_owned(), "not a DEK envelope".to_owned());
+    assert_eq!(
+        crate::core::audit::stored_envelope_master_key_version(&conflicting),
+        None,
+        "a present RustFS header takes precedence over a valid MinIO alias",
+    );
 
     assert_eq!(crate::core::audit::stored_envelope_master_key_version(&HashMap::new()), None);
 }

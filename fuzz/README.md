@@ -60,13 +60,15 @@ Crash reproducers are written under `fuzz/artifacts/<target>/`.
 - `fuzz_kms_envelope`
   - Exercises KMS `DataKeyEnvelope` AAD and bindings, SSE metadata case conflicts, and `rio` `EncryptReader`/`DecryptReader` v1/v2/multipart `0x03` AEAD round-trip and tamper detection.
 - `fuzz_s3_sigv4_and_xml`
-  - Exercises SigV4 sign/presign and key-domain separation, S3 XML DOCTYPE/XXE/depth bounds, lifecycle negative retention, and SHA256/CRC32 UploadPart reader acceptance and rejection.
+  - Exercises SigV4 sign/presign and key-domain separation, S3 XML DOCTYPE/XXE/depth bounds, lifecycle negative retention, SHA256/CRC32 UploadPart reader acceptance and rejection, and Fleet Capability Protocol ledger schema/CAS invariants plus `x-rustfs-rpc-capability-bitset` HMAC-SHA256 proof verification (`fuzz_fleet_capability_protocol`).
 - `fuzz_s3_select_sql`
   - Exercises `DefaultParser` versus `ExtParser`, the 256 KiB / 1024-column DoS guards, CSV normalization, and DataFusion execution.
 - `fuzz_compression_stream`
   - Exercises concatenated compressed multipart streams, short reads, backpressure, and a persistent read error after the last frame is truncated.
 - `fuzz_erasure_range_decode`
   - Exercises erasure-coded range reads, fail-closed quorum loss, and the verified prefix emitted before a late bitrot error.
+- `fuzz_extract_quota`
+  - Exercises `BucketQuota` wire round-trips, single-member and overflowing quota bounds for Snowball extraction, and path containment.
 - `fuzz_filemeta_version_history`
   - Exercises `xl.meta` version identity, order, delete markers, and reclaim of a shared data directory after the last owner is deleted.
 - `fuzz_lifecycle_version_selection`
@@ -154,5 +156,6 @@ The `corpus_smoke` integration test replays each of these targets' checked-in se
 | `fuzz_multipart_read_ranges` | Closed, open-ended and suffix ranges select the expected bytes and map their endpoints to the correct parts. |
 | `fuzz_multipart_checksum` | The record written by multipart completion returns the expected FULL_OBJECT or COMPOSITE digest and the checksum of each numbered part. |
 | `fuzz_compression_stream` | Short reads and backpressure preserve all bytes across compressed multipart streams. Truncating the last frame yields a persistent read error. |
+| `fuzz_extract_quota` | Bucket quota wire round-trips preserve protocol and limits; single archive members above the bucket limit and overflowing cumulative sizes are never admitted alongside path containment invariants. |
 | `fuzz_filemeta_version_history` | Writes, markers and exact-version deletes preserve version identity and ordering after reload. A shared data directory can be reclaimed only after the last owner is deleted. |
 | `fuzz_lifecycle_version_selection` | Noncurrent expiry respects retention, filters, replication, and legal hold. Changing or removing the rule invalidates its previously issued expiry decision. |

@@ -61,10 +61,12 @@ pub(crate) const MATRIX: &[super::MatrixRow] = &[
     },
 ];
 
+mod snowball;
+
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 const POST_BOUNDARY: &str = "native-put-form";
 
@@ -135,10 +137,13 @@ impl WireClient<'_> {
         mut headers: BTreeMap<String, String>,
         body: &[u8],
         declared: Option<usize>,
+        half_close_short_body: bool,
     ) -> WireAnswer {
         let host = self.endpoint.strip_prefix("http://").expect("local HTTP listener");
         headers.insert("host".to_owned(), host.to_owned());
-        headers.insert("connection".to_owned(), "close".to_owned());
+        if half_close_short_body {
+            headers.insert("connection".to_owned(), "close".to_owned());
+        }
         let wire_body = if let Some(length) = declared {
             headers.insert("content-length".to_owned(), length.to_string());
             body.to_vec()
@@ -158,15 +163,25 @@ impl WireClient<'_> {
             let mut socket = tokio::net::TcpStream::connect(host).await.expect("connect test listener");
             socket.write_all(head.as_bytes()).await.expect("write request headers");
             socket.write_all(&wire_body).await.expect("write request body");
-            if declared.is_some_and(|length| length > body.len()) {
+            if half_close_short_body && declared.is_some_and(|length| length > body.len()) {
                 socket.shutdown().await.expect("half-close a short body");
             }
+            let mut response = BufReader::new(socket.take(128 * 1024));
             let mut bytes = Vec::new();
-            socket
-                .take(128 * 1024)
-                .read_to_end(&mut bytes)
-                .await
-                .expect("read wire response");
+            if !half_close_short_body {
+                // The host can drain a refused request after sending its answer. End the
+                // upload only once the response headers have reached the client.
+                loop {
+                    let start = bytes.len();
+                    let read = response.read_until(b'\n', &mut bytes).await.expect("read response header");
+                    assert_ne!(read, 0, "response ended before the headers were complete");
+                    if &bytes[start..] == b"\r\n" {
+                        break;
+                    }
+                }
+                response.get_mut().get_mut().shutdown().await.expect("end the refused upload");
+            }
+            response.read_to_end(&mut bytes).await.expect("read wire response");
             bytes
         })
         .await
@@ -194,6 +209,24 @@ impl WireClient<'_> {
         extra: &[(&str, &str)],
         declared: Option<usize>,
     ) -> WireAnswer {
+        let headers = self.signed_headers_for_service(service, method, path, body, extra, declared);
+        self.exchange(method, path, headers, body, declared, true).await
+    }
+
+    async fn put_prefix(&self, path: &str, prefix: &[u8], extra: &[(&str, &str)], declared: usize) -> WireAnswer {
+        let headers = self.signed_headers_for_service("s3", "PUT", path, prefix, extra, Some(declared));
+        self.exchange("PUT", path, headers, prefix, Some(declared), false).await
+    }
+
+    fn signed_headers_for_service(
+        &self,
+        service: &str,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        extra: &[(&str, &str)],
+        declared: Option<usize>,
+    ) -> BTreeMap<String, String> {
         let format = time::format_description::parse_borrowed::<2>("[year][month][day]T[hour][minute][second]Z")
             .expect("fixed date format");
         let stamp = time::OffsetDateTime::now_utc().format(&format).expect("request date");
@@ -255,7 +288,7 @@ impl WireClient<'_> {
                 self.access_key
             ),
         );
-        self.exchange(method, path, headers, body, declared).await
+        headers
     }
 
     async fn post_form(
@@ -293,6 +326,7 @@ impl WireClient<'_> {
             wire_headers,
             body.as_bytes(),
             known_length.then_some(body.len()),
+            true,
         )
         .await
     }

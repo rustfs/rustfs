@@ -447,4 +447,235 @@ mod tests {
 
         info!("✅ TEST PASSED: All {} delete markers are immediately visible", keys.len());
     }
+
+    /// Verifies platform-specific backslash alias semantics during bulk `DeleteObjects`:
+    /// - On non-Windows (Linux/macOS), `nested/object` and `nested\object` are distinct keys.
+    /// - On Windows, `nested\object` aliases `nested/object` on disk and shares its namespace lock
+    ///   without self-deadlocking when both appear in the same `DeleteObjects` request.
+    #[tokio::test]
+    async fn test_bulk_delete_backslash_alias_semantics() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        init_logging();
+        let mut env = RustFSTestEnvironment::new().await?;
+        env.start_rustfs_server(vec![]).await?;
+        let client = create_s3_client(&env);
+
+        let slash_key = "nested/object";
+        let backslash_key = "nested\\object";
+
+        // 1. Unversioned bucket behavior
+        let unv_bucket = "test-backslash-alias-unversioned";
+        client.create_bucket().bucket(unv_bucket).send().await?;
+
+        client
+            .put_object()
+            .bucket(unv_bucket)
+            .key(slash_key)
+            .body(aws_sdk_s3::primitives::ByteStream::from_static(b"slash-payload"))
+            .send()
+            .await?;
+
+        #[cfg(not(windows))]
+        {
+            client
+                .put_object()
+                .bucket(unv_bucket)
+                .key(backslash_key)
+                .body(aws_sdk_s3::primitives::ByteStream::from_static(b"backslash-payload"))
+                .send()
+                .await?;
+
+            // Deleting only `nested\object` must leave `nested/object` completely untouched on Unix.
+            let single_del = client
+                .delete_objects()
+                .bucket(unv_bucket)
+                .delete(
+                    Delete::builder()
+                        .objects(ObjectIdentifier::builder().key(backslash_key).build()?)
+                        .build()?,
+                )
+                .send()
+                .await?;
+            assert!(single_del.errors().is_empty(), "single backslash delete errored: {single_del:?}");
+            assert_eq!(single_del.deleted().len(), 1);
+            assert_eq!(single_del.deleted()[0].key(), Some(backslash_key));
+
+            let surviving = client.get_object().bucket(unv_bucket).key(slash_key).send().await?;
+            assert_eq!(surviving.body.collect().await?.into_bytes().as_ref(), b"slash-payload");
+            assert!(
+                client
+                    .head_object()
+                    .bucket(unv_bucket)
+                    .key(backslash_key)
+                    .send()
+                    .await
+                    .is_err(),
+                "nested\\object must be gone after deletion on Unix"
+            );
+
+            // Re-put `nested\object` and delete both in one batch: both distinct keys succeed.
+            client
+                .put_object()
+                .bucket(unv_bucket)
+                .key(backslash_key)
+                .body(aws_sdk_s3::primitives::ByteStream::from_static(b"backslash-payload-2"))
+                .send()
+                .await?;
+            let both_del = client
+                .delete_objects()
+                .bucket(unv_bucket)
+                .delete(
+                    Delete::builder()
+                        .objects(ObjectIdentifier::builder().key(slash_key).build()?)
+                        .objects(ObjectIdentifier::builder().key(backslash_key).build()?)
+                        .build()?,
+                )
+                .send()
+                .await?;
+            assert!(both_del.errors().is_empty(), "combined delete errored: {both_del:?}");
+            assert_eq!(both_del.deleted().len(), 2);
+            assert!(client.head_object().bucket(unv_bucket).key(slash_key).send().await.is_err());
+            assert!(
+                client
+                    .head_object()
+                    .bucket(unv_bucket)
+                    .key(backslash_key)
+                    .send()
+                    .await
+                    .is_err()
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            // On Windows, `nested\object` aliases `nested/object`: deleting both in one batch
+            // must coalesce on the shared disk-identity lock without self-deadlock and remove the object.
+            let both_del = client
+                .delete_objects()
+                .bucket(unv_bucket)
+                .delete(
+                    Delete::builder()
+                        .objects(ObjectIdentifier::builder().key(slash_key).build()?)
+                        .objects(ObjectIdentifier::builder().key(backslash_key).build()?)
+                        .build()?,
+                )
+                .send()
+                .await?;
+            assert!(both_del.errors().is_empty(), "Windows alias batch delete errored: {both_del:?}");
+            assert_eq!(both_del.deleted().len(), 2);
+            assert!(client.head_object().bucket(unv_bucket).key(slash_key).send().await.is_err());
+        }
+
+        // 2. Versioned bucket behavior
+        let ver_bucket = "test-backslash-alias-versioned";
+        client.create_bucket().bucket(ver_bucket).send().await?;
+        client
+            .put_bucket_versioning()
+            .bucket(ver_bucket)
+            .versioning_configuration(
+                VersioningConfiguration::builder()
+                    .status(BucketVersioningStatus::Enabled)
+                    .build(),
+            )
+            .send()
+            .await?;
+
+        let slash_vid = client
+            .put_object()
+            .bucket(ver_bucket)
+            .key(slash_key)
+            .body(aws_sdk_s3::primitives::ByteStream::from_static(b"v-slash"))
+            .send()
+            .await?
+            .version_id()
+            .ok_or("slash PUT omitted version_id")?
+            .to_string();
+
+        #[cfg(not(windows))]
+        {
+            let backslash_vid = client
+                .put_object()
+                .bucket(ver_bucket)
+                .key(backslash_key)
+                .body(aws_sdk_s3::primitives::ByteStream::from_static(b"v-backslash"))
+                .send()
+                .await?
+                .version_id()
+                .ok_or("backslash PUT omitted version_id")?
+                .to_string();
+
+            let ver_del = client
+                .delete_objects()
+                .bucket(ver_bucket)
+                .delete(
+                    Delete::builder()
+                        .objects(ObjectIdentifier::builder().key(slash_key).build()?)
+                        .objects(ObjectIdentifier::builder().key(backslash_key).build()?)
+                        .build()?,
+                )
+                .send()
+                .await?;
+            assert!(ver_del.errors().is_empty(), "versioned bulk delete errored: {ver_del:?}");
+            assert_eq!(ver_del.deleted().len(), 2);
+
+            let marker_a = ver_del.deleted()[0]
+                .delete_marker_version_id()
+                .ok_or("nested/object missing delete_marker_version_id")?;
+            let marker_b = ver_del.deleted()[1]
+                .delete_marker_version_id()
+                .ok_or("nested\\object missing delete_marker_version_id")?;
+            assert_ne!(
+                marker_a, marker_b,
+                "distinct Unix keys nested/object and nested\\object must receive distinct delete markers"
+            );
+
+            let listed = client.list_object_versions().bucket(ver_bucket).send().await?;
+            assert_eq!(listed.delete_markers().len(), 2, "expected 1 marker per distinct key: {listed:?}");
+            assert_eq!(listed.versions().len(), 2, "both historical versions must remain: {listed:?}");
+
+            let got_slash = client
+                .get_object()
+                .bucket(ver_bucket)
+                .key(slash_key)
+                .version_id(&slash_vid)
+                .send()
+                .await?;
+            assert_eq!(got_slash.body.collect().await?.into_bytes().as_ref(), b"v-slash");
+            let got_backslash = client
+                .get_object()
+                .bucket(ver_bucket)
+                .key(backslash_key)
+                .version_id(&backslash_vid)
+                .send()
+                .await?;
+            assert_eq!(got_backslash.body.collect().await?.into_bytes().as_ref(), b"v-backslash");
+        }
+
+        #[cfg(windows)]
+        {
+            let ver_del = client
+                .delete_objects()
+                .bucket(ver_bucket)
+                .delete(
+                    Delete::builder()
+                        .objects(ObjectIdentifier::builder().key(slash_key).build()?)
+                        .objects(ObjectIdentifier::builder().key(backslash_key).build()?)
+                        .build()?,
+                )
+                .send()
+                .await?;
+            assert!(ver_del.errors().is_empty(), "Windows versioned alias batch delete errored: {ver_del:?}");
+            assert_eq!(ver_del.deleted().len(), 2);
+            let got_slash = client
+                .get_object()
+                .bucket(ver_bucket)
+                .key(slash_key)
+                .version_id(&slash_vid)
+                .send()
+                .await?;
+            assert_eq!(got_slash.body.collect().await?.into_bytes().as_ref(), b"v-slash");
+        }
+
+        env.stop_server();
+        Ok(())
+    }
 }
