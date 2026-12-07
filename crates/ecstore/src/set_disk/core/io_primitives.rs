@@ -6273,7 +6273,8 @@ impl SetDisks {
         let mut data_dirs = vec![None; disk_count];
         let mut cleanup_data_dirs = vec![None; disk_count];
         let mut old_current_sizes = vec![None; disk_count];
-        let mut old_current_source_checked = vec![false; disk_count];
+        let mut old_current_source_checked_count = 0usize;
+        let mut old_current_source_all_successful_checked = true;
         let mut old_current_sources = Vec::new();
 
         let quorum_wait_started = rustfs_io_metrics::put_stage_timer();
@@ -6373,7 +6374,8 @@ impl SetDisks {
                     cleanup_data_dirs[idx] = res.cleanup_data_dir;
                     disk_versions[idx] = res.sign;
                     old_current_sizes[idx] = res.old_current_size;
-                    old_current_source_checked[idx] = res.old_current_source_checked;
+                    old_current_source_checked_count += usize::from(res.old_current_source_checked);
+                    old_current_source_all_successful_checked &= res.old_current_source_checked;
                     if let Some(source) = res.old_current_source {
                         old_current_sources.resize_with(disk_count, || None);
                         old_current_sources[idx] = Some(source);
@@ -6533,13 +6535,7 @@ impl SetDisks {
 
         let convergence = Self::classify_rename_convergence(&disk_versions, &errs);
         let old_current_size = Self::reduce_common_old_current_size(&old_current_sizes, write_quorum);
-        let old_current_source_quorum_checked =
-            old_current_source_checked.iter().filter(|checked| **checked).count() >= write_quorum;
-        let old_current_source_all_successful_checked = errs
-            .iter()
-            .enumerate()
-            .filter(|(_, err)| err.is_none())
-            .all(|(idx, _)| old_current_source_checked.get(idx).copied().unwrap_or(false));
+        let old_current_source_quorum_checked = old_current_source_checked_count >= write_quorum;
         let old_current_source = if old_current_source_quorum_checked {
             Self::common_old_current_source_index(&old_current_sources, write_quorum)
                 .and_then(|slot| old_current_sources[slot].take())
@@ -14561,6 +14557,7 @@ mod tests {
                 .await
                 .expect("overwrite must commit");
                 assert!(commit.old_current_source_checked);
+                assert!(commit.old_current_source_all_successful_checked);
                 let prior = commit
                     .old_current_source
                     .expect("transitioned source must reach write quorum");
