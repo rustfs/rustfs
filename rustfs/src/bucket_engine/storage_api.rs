@@ -16,6 +16,6 @@
 
 pub(super) use crate::storage_api::bucket_engine::{
     BUCKET_ENGINE_CONFIG, BucketMetadata, ECStore, ListOperations, StorageError, capture_bucket_metadata_incarnation,
-    get_bucket_metadata, get_bucket_sse_config, get_global_endpoints_opt, get_global_notification_sys,
+    delete_if_incarnation, get_bucket_metadata, get_bucket_sse_config, get_global_endpoints_opt, get_global_notification_sys,
     register_bucket_config_subscriber, update_if_incarnation,
 };

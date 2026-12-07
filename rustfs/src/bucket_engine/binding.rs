@@ -14,7 +14,8 @@
 
 //! Binding a bucket to an engine: validation against the engine and the
 //! bucket, the empty-bucket rule, and the `engine.json` metadata write.
-//! Used by CreateBucket's `x-rustfs-bucket-engine` header.
+//! Shared by the admin API and CreateBucket's `x-rustfs-bucket-engine`
+//! header.
 
 use std::sync::Arc;
 
@@ -22,10 +23,11 @@ use rustfs_bucket_engine::{BucketContext, BucketEngine, BucketEngineBinding, Buc
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 
 use super::storage_api::{
-    BUCKET_ENGINE_CONFIG, BucketMetadata, ECStore, ListOperations as _, capture_bucket_metadata_incarnation, get_bucket_metadata,
-    update_if_incarnation,
+    BUCKET_ENGINE_CONFIG, BucketMetadata, ECStore, ListOperations as _, capture_bucket_metadata_incarnation,
+    delete_if_incarnation, get_bucket_metadata, update_if_incarnation,
 };
 use super::{EngineRegistry, peer};
+use crate::bucket_engine::EngineRoute;
 
 /// Bucket state a binding change is checked against.
 #[derive(Debug, Default)]
@@ -81,6 +83,12 @@ pub(crate) enum BindPlan {
 pub(crate) struct RequestedBinding {
     pub binding: BucketEngineBinding,
     pub engine: Arc<dyn BucketEngine>,
+}
+
+/// Parses a binding from a client and checks it against the engine
+/// registered under its name.
+pub(crate) fn requested_binding(registry: &EngineRegistry, bytes: &[u8]) -> S3Result<RequestedBinding> {
+    resolve_binding(registry, BucketEngineBinding::from_slice(bytes).map_err(engine_error)?)
 }
 
 /// Checks a binding against the engine registered under its name.
@@ -214,6 +222,50 @@ pub(crate) async fn set_binding(store: Arc<ECStore>, bucket: &str, requested: Re
     Ok(true)
 }
 
+/// Returns `bucket` to the object engine. Refused while this node cannot
+/// prove, through the attached engine, that the engine holds no data for it.
+/// Returns the removed binding, `None` when the bucket had none.
+pub(crate) async fn clear_binding(registry: &EngineRegistry, bucket: &str) -> S3Result<Option<BucketEngineBinding>> {
+    let expected_incarnation_id = capture_bucket_metadata_incarnation(bucket)
+        .await
+        .map_err(|e| s3_error!(InternalError, "failed to capture bucket incarnation: {}", e))?;
+    let Some(current) = bucket_state(bucket).await?.current else {
+        return Ok(None);
+    };
+
+    match registry.route(bucket) {
+        EngineRoute::Engine(bound) if bound.context.incarnation == expected_incarnation_id.as_u128() => {
+            if bound.engine.holds_data(&bound.context).await.map_err(engine_error)? {
+                return Err(s3_error!(
+                    BucketNotEmpty,
+                    "engine {} still holds data for this bucket",
+                    current.engine.as_str()
+                ));
+            }
+        }
+        EngineRoute::Unavailable { reason, .. } => {
+            return Err(s3_error!(
+                ServiceUnavailable,
+                "engine {} is unavailable on this node: {}",
+                current.engine.as_str(),
+                reason
+            ));
+        }
+        _ => {
+            return Err(s3_error!(
+                ServiceUnavailable,
+                "engine {} is not attached for this bucket on this node yet",
+                current.engine.as_str()
+            ));
+        }
+    }
+
+    delete_if_incarnation(bucket, BUCKET_ENGINE_CONFIG, expected_incarnation_id)
+        .await
+        .map_err(|e| s3_error!(InternalError, "failed to clear bucket engine binding: {}", e))?;
+    Ok(Some(current))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,7 +325,7 @@ mod tests {
     }
 
     fn request(registry: &EngineRegistry, body: &str) -> S3Result<RequestedBinding> {
-        resolve_binding(registry, BucketEngineBinding::from_slice(body.as_bytes()).map_err(engine_error)?)
+        requested_binding(registry, body.as_bytes())
     }
 
     fn code(err: S3Error) -> S3ErrorCode {
