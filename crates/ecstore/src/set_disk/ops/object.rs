@@ -4599,15 +4599,7 @@ impl SetDisks {
             return;
         };
         let path = old_data_cleanup_receipt_path(object, old_data_dir);
-        let futures = disks.iter().filter_map(|disk| {
-            disk.as_ref().map(|disk| {
-                let disk = disk.clone();
-                let encoded = encoded.clone();
-                let bucket = bucket.to_owned();
-                let path = path.clone();
-                async move { disk.write_all(&bucket, &path, encoded).await }
-            })
-        });
+        let futures = disks.iter().flatten().map(|disk| disk.write_all(bucket, &path, encoded.clone()));
         for result in join_all(futures).await {
             if let Err(err) = result {
                 debug!(
