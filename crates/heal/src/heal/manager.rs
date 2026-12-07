@@ -41,7 +41,7 @@ use std::future::Future;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
-    collections::{BinaryHeap, HashMap, HashSet},
+    collections::{BTreeSet, BinaryHeap, HashMap, HashSet},
     sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard},
     time::{Duration, Instant, SystemTime},
 };
@@ -830,6 +830,7 @@ fn request_matches_task(request: &HealRequest, task: &HealTask) -> bool {
         && request.source == task.source
         && request.retry_attempts == task.retry_attempts
         && request.heal_endpoints == task.heal_endpoints
+        && task.unclean_pool_metadata_disks.is_empty()
 }
 
 fn request_matches_request(request: &HealRequest, existing: &HealRequest) -> bool {
@@ -1234,6 +1235,59 @@ pub struct HealState {
     pub active_heal_count: usize,
 }
 
+type PoolMetadataDisks = Vec<(String, Uuid)>;
+
+/// Recovery payloads follow private queue and retry ownership without changing
+/// the public request type. Active tasks take their payload out of this map.
+#[derive(Clone, Default)]
+struct QueuedPoolMetadata(Arc<StdMutex<PoolMetadataRequests>>);
+
+#[derive(Default)]
+struct PoolMetadataRequests {
+    disks: HashMap<String, PoolMetadataDisks>,
+    deferred: BTreeSet<String>,
+}
+
+impl PoolMetadataRequests {
+    fn insert(&mut self, id: String, disks: PoolMetadataDisks) {
+        self.disks.insert(id, disks);
+    }
+
+    fn remove(&mut self, id: &str) -> Option<PoolMetadataDisks> {
+        self.deferred.remove(id);
+        self.disks.remove(id)
+    }
+
+    fn contains_key(&self, id: &str) -> bool {
+        self.disks.contains_key(id)
+    }
+}
+
+impl QueuedPoolMetadata {
+    fn lock(&self) -> StdMutexGuard<'_, PoolMetadataRequests> {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A displaced startup repair still needs to run. Hold the same request
+    /// in the retry queue until there is capacity, without charging a retry.
+    fn defer_displaced(&self, request: &HealRequest, retrying: &mut HashMap<String, RetryingHeal>) -> bool {
+        let mut pending = self.lock();
+        if !pending.contains_key(&request.id) {
+            return false;
+        }
+        pending.deferred.insert(request.id.clone());
+        retrying.insert(
+            request.id.clone(),
+            RetryingHeal {
+                request: request.clone(),
+                error: "Waiting for heal queue capacity after displacement".to_string(),
+                cancel_token: CancellationToken::new(),
+            },
+        );
+        true
+    }
+}
+
 /// Heal manager
 pub struct HealManager {
     workers: HealWorkers,
@@ -1261,6 +1315,7 @@ pub struct HealManager {
     task_aliases: Arc<Mutex<HashMap<String, HealTaskAlias>>>,
     /// Heal tasks waiting for a retry backoff to expire.
     retrying_heals: Arc<Mutex<HashMap<String, RetryingHeal>>>,
+    queued_pool_metadata: QueuedPoolMetadata,
     /// MRF repaired-event targets keyed by canonical heal task id. Admission
     /// only registers ownership; the scheduler emits the event after a real
     /// successful completion.
@@ -1315,6 +1370,7 @@ struct HealQueueContext<'a> {
     displaced_terminals: &'a Arc<StdMutex<HashMap<String, Arc<CompletedHealStatus>>>>,
     task_aliases: &'a Arc<Mutex<HashMap<String, HealTaskAlias>>>,
     retrying_heals: &'a Arc<Mutex<HashMap<String, RetryingHeal>>>,
+    queued_pool_metadata: &'a QueuedPoolMetadata,
     mrf_repair_notice_targets: &'a Arc<StdMutex<HashMap<String, Vec<MrfRepairNoticeTarget>>>>,
     replacement_recovery_anchors: &'a Arc<std::sync::Mutex<HashMap<String, String>>>,
     root_recovery: &'a Arc<root_recovery::RootHealRecovery>,
@@ -1961,6 +2017,7 @@ impl HealManager {
             displaced_terminals: Arc::new(StdMutex::new(HashMap::new())),
             task_aliases: Arc::new(Mutex::new(HashMap::new())),
             retrying_heals: Arc::new(Mutex::new(HashMap::new())),
+            queued_pool_metadata: QueuedPoolMetadata::default(),
             mrf_repair_notice_targets: Arc::new(StdMutex::new(HashMap::new())),
             replacement_recovery_anchors: Arc::new(std::sync::Mutex::new(HashMap::new())),
             replacement_recovery_blocks: ReplacementRecoveryBlocks::default(),
@@ -2052,7 +2109,7 @@ impl HealManager {
 
         // Recover durable replacement intents before the scanner can admit a
         // competing task for the same set.
-        self.process_unclean_shutdown().await;
+        self.process_unclean_shutdown(&starting.work).await;
 
         // Inspect resume artifacts in a bounded, fail-closed background task.
         self.start_resume_gc().await?;
@@ -2146,6 +2203,7 @@ impl HealManager {
             }
             self.workers.close()?;
             self.cancel_token.cancel();
+            *self.queued_pool_metadata.lock() = PoolMetadataRequests::default();
         }
         drop(retrying);
         drop(queue);
@@ -2423,7 +2481,7 @@ impl HealManager {
                     .map(|_| (false, "durable"))
             });
         if let Some((matches_existing, duplicate_state)) = request_id_admission {
-            let admission = if matches_existing {
+            let admission = if matches_existing && !self.queued_pool_metadata.lock().contains_key(&request.id) {
                 if accept_same_request_id_replay {
                     HealAdmissionResult::Accepted
                 } else {
@@ -2575,12 +2633,19 @@ impl HealManager {
             // HS-06: under the minio_error overlap policy an exact duplicate
             // admin start reports the typed AlreadyRunning rejection instead
             // of the silent merge (MinIO's ErrHealAlreadyRunning).
-            let mut admission = if (request.source == HealRequestSource::Admin
-                && config.overlap_policy == HealOverlapPolicy::MinioError)
+            let metadata_only_owner = match duplicate_state {
+                "active" => active_heals
+                    .get(&merged_task_id)
+                    .is_some_and(|owner| !owner.unclean_pool_metadata_disks.is_empty()),
+                "queued" | "retrying" => self.queued_pool_metadata.lock().contains_key(&merged_task_id),
+                _ => false,
+            };
+            let mut admission = if metadata_only_owner
+                || (request.source == HealRequestSource::Admin && config.overlap_policy == HealOverlapPolicy::MinioError)
                 || (duplicate_state != "queued" && mrf_notice_target.as_ref().is_some_and(|target| target.kind.is_durable()))
             {
-                // A running/retrying task may have observed the object before
-                // this write committed. Its receipt cannot prove the new lease.
+                // A metadata-only owner cannot certify an ordinary set sweep.
+                // A running/retrying MRF task cannot certify a later write's lease.
                 HealAdmissionResult::Dropped(HealAdmissionDropReason::AlreadyRunning)
             } else {
                 Self::duplicate_admission_for_request(&request, &config)
@@ -2825,11 +2890,12 @@ impl HealManager {
             task_id = queued_id.to_owned();
         }
         let should_notify = matches!(admission, HealAdmissionResult::Accepted) && config.event_driven_scheduler_enable;
-        let displaced_task_id = admission_decision.displaced_task_id().map(ToOwned::to_owned);
-        let displaced_terminal = admission_decision
+        let displaced_request = admission_decision
             .displaced_request
             .as_ref()
-            .map(|request| record_displaced_terminal(&self.displaced_terminals, request));
+            .filter(|request| !self.queued_pool_metadata.defer_displaced(request, &mut retrying_heals));
+        let displaced_task_id = displaced_request.map(|request| request.id.clone());
+        let displaced_terminal = displaced_request.map(|request| record_displaced_terminal(&self.displaced_terminals, request));
         if matches!(admission, HealAdmissionResult::Accepted | HealAdmissionResult::Merged)
             && let Some(target) = mrf_notice_target
         {
@@ -3271,6 +3337,7 @@ impl HealManager {
             }
             if let Some(retrying) = retrying_heals.remove(&canonical_task_id) {
                 retrying.cancel_token.cancel();
+                self.queued_pool_metadata.lock().remove(&canonical_task_id);
                 drop(retrying_heals);
                 drop(queue);
                 drop(active_heals);
@@ -3298,6 +3365,7 @@ impl HealManager {
                 .await?;
         }
         if queue.remove_request_id(&canonical_task_id).is_some() {
+            self.queued_pool_metadata.lock().remove(&canonical_task_id);
             publish_heal_queue_length(&queue);
             info!(
                 target: "rustfs::heal::manager",
@@ -3386,6 +3454,7 @@ impl HealManager {
                 }
                 if let Some(retrying) = retrying_heals.remove(task_id) {
                     retrying.cancel_token.cancel();
+                    self.queued_pool_metadata.lock().remove(task_id);
                     cancelled += 1;
                 }
             }
@@ -3423,6 +3492,10 @@ impl HealManager {
         let mut queue = self.heal_queue.lock().await;
         let queued_cancelled = queue.remove_matching(|request| heal_type_matches_path(&request.heal_type, heal_path));
         if !queued_cancelled.is_empty() {
+            let mut metadata = self.queued_pool_metadata.lock();
+            for request in &queued_cancelled {
+                metadata.remove(&request.id);
+            }
             publish_heal_queue_length(&queue);
             cancelled += queued_cancelled.len();
         }

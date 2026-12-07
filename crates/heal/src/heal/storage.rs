@@ -688,6 +688,16 @@ pub trait HealStorageAPI: Send + Sync {
         Err(Error::other("replacement pool metadata placement is unsupported"))
     }
 
+    /// Inspect locally admitted pool metadata shards without repairing them.
+    async fn unclean_pool_metadata_needs_repair(&self, _pool: usize, _set: usize, _disks: &[(String, Uuid)]) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Verify and restore absent pool metadata after an unclean set rejoin.
+    async fn repair_unclean_pool_metadata(&self, _pool: usize, _set: usize, _disks: Vec<(String, Uuid)>) -> Result<()> {
+        Err(Error::Storage(StorageError::PreconditionFailed))
+    }
+
     /// Heal and physically verify bucket configuration on its replacement targets.
     async fn heal_replacement_bucket_metadata(&self, _bucket: &str, _opts: &HealOpts, _targets: &[String]) -> Result<()> {
         Err(Error::Storage(StorageError::PreconditionFailed))
@@ -2060,6 +2070,20 @@ impl HealStorageAPI for ECStoreHealStorage {
             .ok_or_else(|| Error::other("replacement pool metadata placement is missing set scope"))?;
         self.live_ecstore()
             .replacement_pool_metadata_required(pool_index, set_index)
+            .map_err(Error::Storage)
+    }
+
+    async fn unclean_pool_metadata_needs_repair(&self, pool: usize, set: usize, disks: &[(String, Uuid)]) -> Result<bool> {
+        self.live_ecstore()
+            .unclean_pool_metadata_needs_repair(pool, set, disks)
+            .await
+            .map_err(Error::Storage)
+    }
+
+    async fn repair_unclean_pool_metadata(&self, pool: usize, set: usize, disks: Vec<(String, Uuid)>) -> Result<()> {
+        self.live_ecstore()
+            .repair_unclean_pool_metadata(pool, set, disks)
+            .await
             .map_err(Error::Storage)
     }
 

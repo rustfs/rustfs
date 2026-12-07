@@ -704,6 +704,7 @@ fn reconcile_replacement_recovery_records(
                             set_disk_id: None,
                             target_slots: Vec::new(),
                             reason: Some("peer replacement recovery records disagree".to_string()),
+                            successor_task_id: None,
                             verified_at: None,
                         };
                     }
@@ -2201,6 +2202,7 @@ mod tests {
             set_disk_id: Some("pool_0_set_0".to_string()),
             target_slots: vec!["http://node-a:9000/mnt/disk1".to_string()],
             reason: None,
+            successor_task_id: None,
             verified_at: Some(42),
         }
     }
@@ -2550,8 +2552,9 @@ mod tests {
         let mut local = replacement_snapshot_with_retained_history();
         let successor = local.records[1].task_id.clone();
         let predecessor = &mut local.records[0];
-        predecessor.state = rustfs_heal::ReplacementRecoveryState::Unrecoverable;
+        predecessor.state = rustfs_heal::ReplacementRecoveryState::Transferred;
         predecessor.reason = Some(format!("replacement responsibility transferred to {successor}"));
+        predecessor.successor_task_id = Some(successor);
         predecessor.verified_at = None;
         let cluster = aggregate_replacement_recovery_cluster_status(vec![local.clone()], Vec::new(), 1, true);
 

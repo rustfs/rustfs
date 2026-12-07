@@ -63,6 +63,7 @@ impl HealManager {
         let displaced_terminals = self.displaced_terminals.clone();
         let task_aliases = self.task_aliases.clone();
         let retrying_heals = self.retrying_heals.clone();
+        let queued_pool_metadata = self.queued_pool_metadata.clone();
         let mrf_repair_notice_targets = self.mrf_repair_notice_targets.clone();
         let replacement_recovery_anchors = self.replacement_recovery_anchors.clone();
         let root_recovery = self.root_recovery.clone();
@@ -98,6 +99,7 @@ impl HealManager {
                             displaced_terminals: &displaced_terminals,
                             task_aliases: &task_aliases,
                             retrying_heals: &retrying_heals,
+                            queued_pool_metadata: &queued_pool_metadata,
                             mrf_repair_notice_targets: &mrf_repair_notice_targets,
                             replacement_recovery_anchors: &replacement_recovery_anchors,
                             root_recovery: &root_recovery,
@@ -119,6 +121,7 @@ impl HealManager {
                             displaced_terminals: &displaced_terminals,
                             task_aliases: &task_aliases,
                             retrying_heals: &retrying_heals,
+                            queued_pool_metadata: &queued_pool_metadata,
                             mrf_repair_notice_targets: &mrf_repair_notice_targets,
                             replacement_recovery_anchors: &replacement_recovery_anchors,
                             root_recovery: &root_recovery,
@@ -158,6 +161,7 @@ impl HealManager {
             displaced_terminals,
             task_aliases,
             retrying_heals,
+            queued_pool_metadata,
             mrf_repair_notice_targets,
             replacement_recovery_anchors,
             root_recovery,
@@ -188,6 +192,11 @@ impl HealManager {
         let available_slots = config.max_concurrent_heals - active_count;
 
         let mut queue = heal_queue.lock().await;
+        let has_deferred_metadata = !queued_pool_metadata.lock().deferred.is_empty();
+        if has_deferred_metadata {
+            let mut retrying = retrying_heals.lock().await;
+            restore_displaced_pool_metadata(&config, &active_heals_guard, &mut queue, &mut retrying, queued_pool_metadata);
+        }
         let queue_len = queue.len();
         publish_heal_queue_length(&queue);
 
@@ -196,37 +205,49 @@ impl HealManager {
         }
 
         let mut running_per_set = running_heal_set_counts(&active_heals_guard);
+        let mut metadata_repairs = active_heals_guard
+            .values()
+            .filter(|task| !task.unclean_pool_metadata_disks.is_empty())
+            .filter_map(|task| heal_request_set_key_for_task(task))
+            .collect::<HashSet<_>>();
         let mut tasks_started = 0usize;
         let mut delayed_by_mainline_throttle = false;
 
         for _ in 0..available_slots {
-            let selected_request = if config.set_bulkhead_enable || mainline_pressure.is_some() {
-                let max_concurrent_per_set = config.max_concurrent_per_set;
+            let (selected_request, skipped_sets, metadata_disks) = {
+                let mut metadata_payloads = queued_pool_metadata.lock();
                 let (selected_request, skipped_sets) = queue.pop_runnable_with_fairness(
                     |request| {
-                        let set_allowed = !config.set_bulkhead_enable
-                            || can_schedule_request(request, &running_per_set, max_concurrent_per_set);
+                        // Physical metadata repair requires exclusive use of its set
+                        // even when the configurable user-object bulkhead is off.
+                        let is_metadata_repair = metadata_payloads.contains_key(&request.id);
+                        let set_allowed = heal_request_set_key(request).is_none_or(|set| {
+                            !metadata_repairs.contains(&set) && (!is_metadata_repair || !running_per_set.contains_key(&set))
+                        }) && (!config.set_bulkhead_enable
+                            || can_schedule_request(request, &running_per_set, config.max_concurrent_per_set));
                         let mainline_allowed = mainline_pressure.is_none() || Self::request_bypasses_mainline_throttle(request);
                         set_allowed && mainline_allowed
                     },
                     |request| heal_request_set_key(request).map(|_| heal_request_set_metric_label(request)),
                 );
-                for skipped_set in skipped_sets {
-                    record_scheduler_skip(&skipped_set);
-                }
-                selected_request
-            } else {
-                queue.pop_runnable_with_fairness(|_| true, |_| None).0
+                let metadata_disks = selected_request
+                    .as_ref()
+                    .and_then(|request| metadata_payloads.remove(&request.id));
+                (selected_request, skipped_sets, metadata_disks)
             };
+            for skipped_set in skipped_sets {
+                record_scheduler_skip(&skipped_set);
+            }
 
             if let Some(mut request) = selected_request {
                 request.options.timeout.get_or_insert(config.task_timeout);
                 let task_priority = request.priority;
                 let task_type_label = heal_request_type_label(&request).to_string();
                 let task_set_label = heal_request_set_metric_label(&request);
-                if config.set_bulkhead_enable
-                    && let Some(set_key) = heal_request_set_key(&request)
-                {
+                if let Some(set_key) = heal_request_set_key(&request) {
+                    if metadata_disks.is_some() {
+                        metadata_repairs.insert(set_key.clone());
+                    }
                     *running_per_set.entry(set_key).or_insert(0) += 1;
                 }
                 let replacement_resume_endpoint = replacement_recovery_anchors
@@ -235,11 +256,11 @@ impl HealManager {
                     .get(&request.id)
                     .cloned();
                 let mainline_pacer = running_mainline_pacer(&request, &config, workload_provider);
-                let task = Arc::new(
-                    HealTask::from_replacement_recovery_request(request, storage.clone(), replacement_resume_endpoint)
-                        .with_mainline_pacer(mainline_pacer)
-                        .with_admin_recovery(root_recovery.clone()),
-                );
+                let mut task = HealTask::from_replacement_recovery_request(request, storage.clone(), replacement_resume_endpoint)
+                    .with_mainline_pacer(mainline_pacer)
+                    .with_admin_recovery(root_recovery.clone());
+                task.unclean_pool_metadata_disks = metadata_disks.unwrap_or_default();
+                let task = Arc::new(task);
                 let task_id = task.id.clone();
                 active_heals_guard.insert(task_id.clone(), task.clone());
                 publish_active_heal_count(&active_heals_guard);
@@ -250,6 +271,7 @@ impl HealManager {
                 let displaced_terminals_clone = displaced_terminals.clone();
                 let task_aliases_clone = task_aliases.clone();
                 let retrying_heals_clone = retrying_heals.clone();
+                let queued_pool_metadata = queued_pool_metadata.clone();
                 let mrf_repair_notice_targets_clone = mrf_repair_notice_targets.clone();
                 let replacement_recovery_anchors_clone = replacement_recovery_anchors.clone();
                 let disposition_cache_clone = disposition_cache.clone();
@@ -379,14 +401,17 @@ impl HealManager {
                     #[cfg(test)]
                     tests::pause_completed_retention_before_publish(&task_id, &completed_status).await;
                     let mut active_heals_guard = active_heals_clone.lock().await;
-                    let owns_completion = active_heals_guard.contains_key(&task_id);
-                    let cancelled_snapshot = if owns_completion {
+                    let current_owner = active_heals_guard.get(&task_id);
+                    let owns_completion = current_owner.is_some_and(|owner| Arc::ptr_eq(owner, &task));
+                    if !owns_completion {
+                        retry_request_for_queue = None;
+                    }
+                    let cancelled_snapshot = if current_owner.is_some() {
                         None
                     } else {
                         // Cancellation can win while a finished worker waits
                         // for active ownership. It must not resurrect a retry
                         // or replace an acknowledged cancellation with success.
-                        retry_request_for_queue = None;
                         completed_heals_clone
                             .lock()
                             .await
@@ -470,7 +495,12 @@ impl HealManager {
                         (retry_request_for_queue.as_ref(), retry_cancel_token.as_ref())
                     {
                         let mut retrying = retrying_heals_clone.lock().await;
-                        if active_heals_guard.contains_key(&task_id) {
+                        if owns_completion {
+                            if !task.unclean_pool_metadata_disks.is_empty() {
+                                queued_pool_metadata
+                                    .lock()
+                                    .insert(task_id.clone(), task.unclean_pool_metadata_disks.clone());
+                            }
                             retrying.insert(
                                 request.id.clone(),
                                 RetryingHeal {
@@ -496,7 +526,7 @@ impl HealManager {
                         )
                         .await;
                     }
-                    let completed_task = active_heals_guard.remove(&task_id);
+                    let completed_task = owns_completion.then(|| active_heals_guard.remove(&task_id)).flatten();
                     if let Some(completed_task) = completed_task.as_ref() {
                         publish_active_heal_count(&active_heals_guard);
                         update_task_running_metric_for_task(&active_heals_guard, completed_task.as_ref());
@@ -591,6 +621,7 @@ impl HealManager {
                         let retry_notify = notify_clone.clone();
                         let retry_manager_cancel_token = manager_cancel_token.clone();
                         let retry_config = config_for_spawn.clone();
+                        let is_metadata_retry = !task.unclean_pool_metadata_disks.is_empty();
                         spawn_heal_work(parent.as_ref(), move |_parent| async move {
                             let mut grace_admission_backoff = Duration::ZERO;
                             loop {
@@ -601,7 +632,10 @@ impl HealManager {
                                 let Some(admission_delay) =
                                     retry_admission_delay(grace_deadline, retry_delay, grace_admission_backoff, now)
                                 else {
-                                    retrying_heals_for_spawn.lock().await.remove(&retry_request_id);
+                                    let mut retrying = retrying_heals_for_spawn.lock().await;
+                                    if retrying.remove(&retry_request_id).is_some() {
+                                        queued_pool_metadata.lock().remove(&retry_request_id);
+                                    }
                                     return;
                                 };
                                 tokio::select! {
@@ -620,7 +654,10 @@ impl HealManager {
                                         return;
                                     }
                                     _ = retry_manager_cancel_token.cancelled() => {
-                                        retrying_heals_for_spawn.lock().await.remove(&retry_request_id);
+                                        let mut retrying = retrying_heals_for_spawn.lock().await;
+                                        if retrying.remove(&retry_request_id).is_some() {
+                                            queued_pool_metadata.lock().remove(&retry_request_id);
+                                        }
                                         return;
                                     }
                                     _ = sleep(admission_delay) => {}
@@ -645,10 +682,23 @@ impl HealManager {
 
                                 let active_duplicate_task_id = {
                                     let active_heals_guard = retry_active_heals.lock().await;
-                                    active_heal_for_dedup_key(&active_heals_guard, &retry_key)
+                                    active_heal_for_dedup_key(&active_heals_guard, &retry_key).map(|id| {
+                                        let metadata_owner = active_heals_guard
+                                            .get(&id)
+                                            .is_some_and(|task| !task.unclean_pool_metadata_disks.is_empty());
+                                        (id, metadata_owner)
+                                    })
                                 };
-                                if let Some(active_duplicate_task_id) = active_duplicate_task_id {
-                                    retrying_heals_for_spawn.lock().await.remove(&retry_request_id);
+                                if let Some((active_duplicate_task_id, metadata_owner)) = active_duplicate_task_id {
+                                    if is_metadata_retry || metadata_owner {
+                                        continue;
+                                    }
+                                    {
+                                        let mut retrying = retrying_heals_for_spawn.lock().await;
+                                        if retry_cancel_token.is_cancelled() || retrying.remove(&retry_request_id).is_none() {
+                                            return;
+                                        }
+                                    }
                                     move_mrf_repair_notice_targets(
                                         &retry_mrf_repair_notice_targets,
                                         &retry_request_id,
@@ -678,6 +728,11 @@ impl HealManager {
                                 if retry_cancel_token.is_cancelled() || !retrying.contains_key(&retry_request_id) {
                                     return;
                                 }
+                                if let Some(owner_id) = queue.queued_request_id_for_dedup_key(&retry_key)
+                                    && (is_metadata_retry || queued_pool_metadata.lock().contains_key(owner_id))
+                                {
+                                    continue;
+                                }
                                 let admission_decision =
                                     Self::admit_request_to_queue(&mut queue, retry_request.clone(), &retry_config, "retry", true);
                                 let admission = admission_decision.result;
@@ -687,9 +742,11 @@ impl HealManager {
                                 // queue transition is protected. The subsequent
                                 // queue -> retrying handoff retains the lock order
                                 // used by operations_snapshot.
-                                let displaced_terminal = admission_decision
+                                let displaced_request = admission_decision
                                     .displaced_request
                                     .as_ref()
+                                    .filter(|request| !queued_pool_metadata.defer_displaced(request, &mut retrying));
+                                let displaced_terminal = displaced_request
                                     .map(|request| record_displaced_terminal(&retry_displaced_terminals, request));
                                 match admission {
                                     HealAdmissionResult::Accepted => {
@@ -699,7 +756,7 @@ impl HealManager {
                                         pause_retry_ownership_transition(&retry_request_id, true).await;
                                         retrying.remove(&retry_request_id);
                                         drop(retrying);
-                                        let displaced_task_id = admission_decision.displaced_task_id().map(ToOwned::to_owned);
+                                        let displaced_task_id = displaced_request.map(|request| request.id.clone());
                                         drop(queue);
                                         if let (Some(displaced_task_id), Some(displaced_terminal)) =
                                             (displaced_task_id, displaced_terminal)
@@ -841,6 +898,37 @@ impl HealManager {
         }
     }
 }
+pub(super) fn restore_displaced_pool_metadata(
+    config: &HealConfig,
+    active: &HashMap<String, Arc<HealTask>>,
+    queue: &mut PriorityHealQueue,
+    retrying: &mut HashMap<String, RetryingHeal>,
+    metadata: &QueuedPoolMetadata,
+) {
+    let mut pending = metadata.lock();
+    pending.deferred.retain(|id| {
+        let Some(entry) = retrying.get(id) else {
+            return false;
+        };
+        let set = heal_request_set_key(&entry.request);
+        if queue.len() >= config.queue_size
+            || active.values().any(|task| heal_request_set_key_for_task(task) == set)
+            || queue.requests().any(|request| heal_request_set_key(request) == set)
+            || retrying
+                .values()
+                .any(|other| other.request.id != *id && heal_request_set_key(&other.request) == set)
+        {
+            return true;
+        }
+        let admitted = HealManager::admit_request_to_queue(queue, entry.request.clone(), config, "unclean_pool_metadata", true);
+        if admitted.result == HealAdmissionResult::Accepted {
+            retrying.remove(id);
+            return false;
+        }
+        true
+    });
+}
+
 pub(super) fn heal_request_set_key(request: &HealRequest) -> Option<String> {
     match &request.heal_type {
         HealType::ErasureSet { set_disk_id, .. } => Some(set_disk_id.clone()),

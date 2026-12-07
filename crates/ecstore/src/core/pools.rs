@@ -41,8 +41,8 @@ use crate::bucket::{
 use crate::cache_value::metacache_set::{ListPathRawOptions, list_path_raw};
 use crate::config::com::{
     CONFIG_PREFIX, delete_config, read_config_limited_preserve_empty, read_config_limited_preserve_empty_with_metadata,
-    read_config_no_lock_preserve_empty_with_metadata, read_config_preserve_empty, save_config_with_opts,
-    save_config_with_opts_and_metadata,
+    read_config_no_lock_preserve_empty_with_metadata, read_config_no_lock_preserve_empty_with_metadata_no_repair,
+    read_config_preserve_empty, save_config_with_opts, save_config_with_opts_and_metadata,
 };
 use crate::data_movement;
 use crate::data_movement::backpressure::{self, DataMovementOperation};
@@ -14964,6 +14964,35 @@ impl ECStore {
         self.pool_meta_save_gate
             .published()
             .ensure_write_safe("pool metadata readiness")
+    }
+
+    /// Build missing physical shards without changing the committed pool metadata.
+    pub(crate) async fn rebuild_unclean_pool_metadata_slots(
+        &self,
+        pool: &Arc<Sets>,
+        state: &mut PoolMetaWriteState,
+        shards: &[Option<bytes::Bytes>],
+        slots: &[usize],
+    ) -> Result<Vec<bytes::Bytes>> {
+        let selection = load_pool_meta_replicas_observing(self.pools.clone(), true, state).await?;
+        selection.replica_state.ensure_write_safe("unclean pool metadata repair")?;
+        let canonical = if selection.revision.is_generation_protocol() {
+            selection.canonical.as_ref()
+        } else if !selection.generation_protocol_observed && !selection.legacy_has_unsafe_flag {
+            selection.legacy_raw.as_ref()
+        } else {
+            None
+        }
+        .ok_or(Error::PreconditionFailed)?;
+        let (bytes, authority) =
+            read_config_no_lock_preserve_empty_with_metadata_no_repair(Arc::clone(pool), POOL_META_NAME).await?;
+        if &bytes != canonical {
+            return Err(Error::PreconditionFailed);
+        }
+
+        pool_meta_recovery_codec::rebuild_missing_committed_slots(shards, &bytes, &authority, slots)
+            .await
+            .map_err(Error::other)
     }
 
     pub(crate) async fn heal_pool_meta_replica_under_fence(
