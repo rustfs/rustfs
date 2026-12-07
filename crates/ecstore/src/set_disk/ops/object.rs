@@ -5766,7 +5766,8 @@ impl SetDisks {
                         Err(err) => return Err(err),
                     },
                 };
-                if current_version.map(|version| version.to_string()).as_deref() != Some(expected) {
+                let mut version_buffer = Uuid::encode_buffer();
+                if !current_version.is_some_and(|version| version.as_hyphenated().encode_lower(&mut version_buffer) == expected) {
                     return Err(StorageError::PreconditionFailed);
                 }
                 rustfs_io_metrics::record_put_object_stage_duration_from(
@@ -15942,6 +15943,66 @@ mod replication_quota_safety_tests {
             future_size <= 1024,
             "put_object_with_old_current_size future must stay stack-bounded, got {future_size} bytes"
         );
+    }
+
+    #[tokio::test]
+    async fn put_expected_current_version_requires_canonical_text() {
+        let (_temp_dirs, disks, set_disks) = hermetic_set_disks(4).await;
+        let bucket = "put-version-precondition";
+        let object = "object";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("bucket volume should be created");
+        }
+
+        let version = "315ced55-21a5-472f-9bdb-3806bddbaed1";
+        let mut input = PutObjReader::from_vec(b"previous".to_vec());
+        let original = set_disks
+            .put_object(
+                bucket,
+                object,
+                &mut input,
+                &ObjectOptions {
+                    versioned: true,
+                    version_id: Some(version.to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("write original version");
+        assert_eq!(original.version_id.expect("original version").to_string(), version);
+
+        for (key, expected) in [("missing", version.to_owned()), (object, version.to_ascii_uppercase())] {
+            let mut input = PutObjReader::from_vec(b"update".to_vec());
+            let result = set_disks
+                .put_object(
+                    bucket,
+                    key,
+                    &mut input,
+                    &ObjectOptions {
+                        versioned: true,
+                        expected_current_version_id: Some(expected),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            assert!(matches!(result, Err(StorageError::PreconditionFailed)));
+        }
+
+        let mut input = PutObjReader::from_vec(b"replacement".to_vec());
+        let replacement = set_disks
+            .put_object(
+                bucket,
+                object,
+                &mut input,
+                &ObjectOptions {
+                    versioned: true,
+                    expected_current_version_id: Some(version.to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("canonical version admits replacement");
+        assert_ne!(replacement.version_id, original.version_id);
     }
 
     #[tokio::test]
