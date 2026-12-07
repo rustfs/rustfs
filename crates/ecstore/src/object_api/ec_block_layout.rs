@@ -297,13 +297,10 @@ pub fn persisted_ec_read_quantum(
     data_shards: usize,
     shard_size: usize,
 ) -> Result<Option<usize>, EcReadQuantumMetadataError> {
-    let Some(value) = rustfs_utils::http::metadata_compat::get_consistent_str(metadata, EC_READ_QUANTUM_INFO_INTERNAL_SUFFIX)
+    let Some(value) = rustfs_utils::http::metadata_compat::try_get_consistent_str(metadata, EC_READ_QUANTUM_INFO_INTERNAL_SUFFIX)
+        .map_err(|_| EcReadQuantumMetadataError::ConflictingValues)?
     else {
-        return if rustfs_utils::http::metadata_compat::contains_key_str(metadata, EC_READ_QUANTUM_INFO_INTERNAL_SUFFIX) {
-            Err(EcReadQuantumMetadataError::ConflictingValues)
-        } else {
-            Ok(None)
-        };
+        return Ok(None);
     };
     let quantum = value.parse::<usize>().map_err(|_| EcReadQuantumMetadataError::InvalidValue)?;
     // Accept markers written by the previous selector as well as the current

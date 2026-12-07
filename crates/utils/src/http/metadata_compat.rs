@@ -427,9 +427,24 @@ pub fn get_str(map: &HashMap<String, String>, suffix: &str) -> Option<String> {
         .map(|(_, value)| value.clone())
 }
 
-fn get_consistent_value<'a, V: AsRef<[u8]>>(map: &'a HashMap<String, V>, suffix: &str) -> Option<&'a V> {
+/// One or more internal metadata aliases have empty or conflicting values.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InconsistentMetadataAliases;
+
+impl std::fmt::Display for InconsistentMetadataAliases {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("internal metadata aliases are empty or disagree")
+    }
+}
+
+impl std::error::Error for InconsistentMetadataAliases {}
+
+fn get_consistent_value<'a, V: AsRef<[u8]>>(
+    map: &'a HashMap<String, V>,
+    suffix: &str,
+) -> Result<Option<&'a V>, InconsistentMetadataAliases> {
     if map.is_empty() {
-        return None;
+        return Ok(None);
     }
     let mut value = None;
     for (key, candidate) in map {
@@ -437,18 +452,29 @@ fn get_consistent_value<'a, V: AsRef<[u8]>>(map: &'a HashMap<String, V>, suffix:
             continue;
         }
         if candidate.as_ref().is_empty() || value.is_some_and(|current: &V| current.as_ref() != candidate.as_ref()) {
-            return None;
+            return Err(InconsistentMetadataAliases);
         }
         value = Some(candidate);
     }
-    value
+    Ok(value)
 }
 
 /// Returns a non-empty value when every compatibility key present for `suffix` agrees.
 /// A single RustFS or MinIO key is accepted for backward compatibility; conflicting or empty
 /// values return `None` so callers at destructive boundaries can fail closed.
 pub fn get_consistent_str<'a>(map: &'a HashMap<String, String>, suffix: &str) -> Option<&'a str> {
-    get_consistent_value(map, suffix).map(String::as_str)
+    try_get_consistent_str(map, suffix).ok().flatten()
+}
+
+/// Read matching non-empty alias values, returning `Ok(None)` for an absent suffix.
+///
+/// # Errors
+/// Returns an error when any matching alias is empty or matching aliases disagree.
+pub fn try_get_consistent_str<'a>(
+    map: &'a HashMap<String, String>,
+    suffix: &str,
+) -> Result<Option<&'a str>, InconsistentMetadataAliases> {
+    get_consistent_value(map, suffix).map(|value| value.map(String::as_str))
 }
 
 pub fn contains_key_str(map: &HashMap<String, String>, suffix: &str) -> bool {
@@ -492,7 +518,7 @@ pub fn get_bytes(map: &HashMap<String, Vec<u8>>, suffix: &str) -> Option<Vec<u8>
 
 /// Byte-valued counterpart of [`get_consistent_str`].
 pub fn get_consistent_bytes<'a>(map: &'a HashMap<String, Vec<u8>>, suffix: &str) -> Option<&'a [u8]> {
-    get_consistent_value(map, suffix).map(Vec::as_slice)
+    get_consistent_value(map, suffix).ok().flatten().map(Vec::as_slice)
 }
 
 pub fn contains_key_bytes(map: &HashMap<String, Vec<u8>>, suffix: &str) -> bool {
@@ -711,6 +737,20 @@ mod tests {
             "identity-b".to_string(),
         );
         assert_eq!(get_consistent_str(&metadata, SUFFIX_TRANSITION_TIER_DESTINATION_ID), None);
+    }
+
+    #[test]
+    fn strict_consistent_str_distinguishes_absent_and_invalid_aliases() {
+        let suffix = SUFFIX_TRANSITION_TIER_DESTINATION_ID;
+        let mut metadata = HashMap::from([("x-amz-meta-transition-tier-destination-id".to_owned(), String::new())]);
+        assert_eq!(try_get_consistent_str(&metadata, suffix), Ok(None));
+        let minio_key = "X-Minio-Internal-Transition-Tier-Destination-Id".to_owned();
+        metadata.insert(minio_key.clone(), String::new());
+        assert_eq!(try_get_consistent_str(&metadata, suffix), Err(InconsistentMetadataAliases));
+        metadata.insert(minio_key, "identity-a".to_owned());
+        assert_eq!(try_get_consistent_str(&metadata, suffix), Ok(Some("identity-a")));
+        metadata.insert(internal_key_rustfs(suffix), "identity-b".to_owned());
+        assert_eq!(try_get_consistent_str(&metadata, suffix), Err(InconsistentMetadataAliases));
     }
 
     #[test]
