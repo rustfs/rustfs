@@ -55,11 +55,16 @@ pub fn reduce_read_quorum_errs(errors: &[Option<Error>], ignored_errs: &[Error],
 }
 
 pub fn reduce_quorum_errs(errors: &[Option<Error>], ignored_errs: &[Error], quorun: usize, quorun_err: Error) -> Option<Error> {
-    let (max_count, err) = reduce_errs(errors, ignored_errs);
-    if max_count >= quorun { err } else { Some(quorun_err) }
+    let (max_count, err) = reduce_errs_ref(errors, ignored_errs);
+    if max_count >= quorun { err.cloned() } else { Some(quorun_err) }
 }
 
 pub fn reduce_errs(errors: &[Option<Error>], ignored_errs: &[Error]) -> (usize, Option<Error>) {
+    let (count, err) = reduce_errs_ref(errors, ignored_errs);
+    (count, err.cloned())
+}
+
+fn reduce_errs_ref<'a>(errors: &'a [Option<Error>], ignored_errs: &[Error]) -> (usize, Option<&'a Error>) {
     let successes = errors.iter().filter(|error| error.is_none()).count();
     // Success wins ties, so even identical failures cannot win from here.
     if successes >= errors.len() - successes {
@@ -78,7 +83,7 @@ pub fn reduce_errs(errors: &[Option<Error>], ignored_errs: &[Error]) -> (usize, 
         });
 
     match err_counts.into_iter().max_by_key(|(_, count)| *count) {
-        Some((error, count)) if count > successes => (count, Some(error.clone())),
+        Some((error, count)) if count > successes => (count, Some(error)),
         _ => (successes, None),
     }
 }

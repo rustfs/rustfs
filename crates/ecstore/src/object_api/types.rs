@@ -3228,7 +3228,7 @@ mod tests {
         let borrowed = opts.put_replication_state_ref();
         assert!(matches!(&borrowed, Cow::Borrowed(value) if std::ptr::eq(*value, opts.delete_replication.as_ref().unwrap())));
         let filemeta = crate::bucket::replication::replication_state_to_filemeta(&borrowed);
-        assert_eq!(filemeta.replica_status, rustfs_filemeta::ReplicationStatusType::Replica);
+        assert_eq!(filemeta.replica_status.as_str(), ReplicationStatusType::Replica.as_str());
     }
 
     #[test]
