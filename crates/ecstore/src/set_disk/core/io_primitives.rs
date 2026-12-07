@@ -1508,7 +1508,7 @@ async fn try_create_bitrot_readers_via_batch_pread_with_outcome(
         return BatchPreadOutcome::NotEligible;
     }
 
-    let mut batch_items: Vec<(usize, std::path::PathBuf, usize, usize)> = Vec::new();
+    let mut batch_items = Vec::new();
     for (idx, disk_op) in disks.iter().enumerate() {
         if files.get(idx).is_some_and(|fi| fi.data.is_some()) {
             record_decision(LocalBatchReadDecision::InlineData);
@@ -1518,7 +1518,7 @@ async fn try_create_bitrot_readers_via_batch_pread_with_outcome(
             let data_dir = files[idx].data_dir.unwrap_or_default();
             let path_str = format!("{object}/{data_dir}/part.{part_number}");
             match disk.get_object_path_for_io_if_local(bucket, &path_str) {
-                Some(Ok(p)) => batch_items.push((idx, p, adj_off, adj_len)),
+                Some(Ok(p)) => batch_items.push((idx, p)),
                 Some(Err(_)) => {
                     record_decision(LocalBatchReadDecision::InvalidPath);
                     return BatchPreadOutcome::NotEligible;
@@ -1551,17 +1551,20 @@ async fn try_create_bitrot_readers_via_batch_pread_with_outcome(
         }
     }
     let mut batch_size = if data_first {
-        batch_items.iter().take_while(|(idx, _, _, _)| *idx < data_shards).count()
+        batch_items.iter().take_while(|(idx, _)| *idx < data_shards).count()
     } else {
         batch_items.len()
     };
     let mut pending = batch_items.into_iter();
     let mut selected_recorded = false;
     loop {
-        let batch_slice: Vec<_> = pending.by_ref().take(batch_size).collect();
-        if !batch_slice.is_empty() {
-            let lengths: Vec<usize> = batch_slice.iter().map(|(_, _, _, length)| *length).collect();
-            let Some(permits) = global_in_flight_read_budget().try_reserve_batch(&lengths) else {
+        let count = batch_size.min(pending.len());
+        if count != 0 {
+            let permits = {
+                let lengths: smallvec::SmallVec<[usize; MAX_ERASURE_SET_DRIVE_COUNT]> = smallvec::smallvec![adj_len; count];
+                global_in_flight_read_budget().try_reserve_batch(&lengths)
+            };
+            let Some(permits) = permits else {
                 // Drop any shard readers materialized in earlier loop rounds so
                 // their permits return to the global budget before falling back
                 // to the streaming path.
@@ -1575,16 +1578,17 @@ async fn try_create_bitrot_readers_via_batch_pread_with_outcome(
                 record_decision(LocalBatchReadDecision::Selected);
                 selected_recorded = true;
             }
-            let mut indices = Vec::with_capacity(batch_slice.len());
-            let requests: Vec<_> = batch_slice
-                .into_iter()
+            let mut indices = smallvec::SmallVec::<[usize; MAX_ERASURE_SET_DRIVE_COUNT]>::with_capacity(count);
+            let requests: Vec<_> = pending
+                .by_ref()
+                .take(count)
                 .zip(permits)
-                .map(|((idx, path, offset, length), permit)| {
+                .map(|((idx, path), permit)| {
                     setup.mark_scheduled(idx);
                     indices.push(idx);
                     #[cfg(test)]
                     disk_call_counters::record(object, disk_call_counters::KIND_DISK_SHARD_OPEN, idx);
-                    (path, offset, length, permit)
+                    (path, adj_off, adj_len, permit)
                 })
                 .collect();
             for (idx, result) in indices.into_iter().zip(batch_shard_pread_with_permits(requests).await) {
