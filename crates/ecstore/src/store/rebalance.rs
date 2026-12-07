@@ -311,6 +311,13 @@ fn build_backend_info(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LatestObjectInfoPolicy {
+    Read,
+    ConditionalWrite,
+    ReplicationProxy,
+}
+
 impl ECStore {
     #[instrument(level = "debug", skip(self))]
     pub(super) async fn delete_all(&self, bucket: &str, prefix: &str) -> Result<()> {
@@ -872,7 +879,7 @@ impl ECStore {
         object: &str,
         opts: &ObjectOptions,
     ) -> Result<(ObjectInfo, usize)> {
-        self.get_latest_object_info_with_pool_policy(bucket, object, opts, false)
+        self.get_latest_object_info_with_pool_policy(bucket, object, opts, LatestObjectInfoPolicy::Read)
             .await
     }
 
@@ -903,7 +910,19 @@ impl ECStore {
         object: &str,
         opts: &ObjectOptions,
     ) -> Result<(ObjectInfo, usize)> {
-        self.get_latest_object_info_with_pool_policy(bucket, object, opts, true).await
+        self.get_latest_object_info_with_pool_policy(bucket, object, opts, LatestObjectInfoPolicy::ConditionalWrite)
+            .await
+    }
+
+    pub(super) async fn get_latest_object_info_for_replication_proxy(
+        &self,
+        bucket: &str,
+        object: &str,
+        opts: &ObjectOptions,
+    ) -> Result<ObjectInfo> {
+        self.get_latest_object_info_with_pool_policy(bucket, object, opts, LatestObjectInfoPolicy::ReplicationProxy)
+            .await
+            .map(|(info, _)| info)
     }
 
     async fn get_latest_object_info_with_pool_policy(
@@ -911,8 +930,9 @@ impl ECStore {
         bucket: &str,
         object: &str,
         opts: &ObjectOptions,
-        require_all_pools: bool,
+        policy: LatestObjectInfoPolicy,
     ) -> Result<(ObjectInfo, usize)> {
+        let require_all_pools = policy != LatestObjectInfoPolicy::Read;
         let suspended_pools = if opts.skip_decommissioned && !require_all_pools {
             let pool_meta = self.pool_meta.read().await;
             Some(
@@ -938,7 +958,15 @@ impl ECStore {
                 continue;
             }
 
-            futures.push(async move { (idx, pool.get_object_info(bucket, object, opts).await) });
+            futures.push(async move {
+                let result = if policy == LatestObjectInfoPolicy::ReplicationProxy {
+                    let set = pool.get_disks_by_key(object);
+                    set.get_object_info_for_replication_proxy(bucket, object, opts).await
+                } else {
+                    pool.get_object_info(bucket, object, opts).await
+                };
+                (idx, result)
+            });
         }
 
         let results = join_all(futures).await;

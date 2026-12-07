@@ -10733,6 +10733,7 @@ async fn test_scanner_never_compensates_when_existing_object_replication_disable
 async fn start_read_proxy_lab(
     source_bucket: &str,
     target_bucket: &str,
+    version_delete_status: Option<&str>,
 ) -> Result<(FakeS3Target, RustFSTestEnvironment, Client, Client), Box<dyn Error + Send + Sync>> {
     let target = FakeS3Target::start().await?;
     target.create_bucket(target_bucket);
@@ -10766,7 +10767,8 @@ async fn start_read_proxy_lab(
         },
     )
     .await?;
-    put_bucket_replication(&source_env, source_bucket, &target_arn).await?;
+    put_bucket_replication_with_delete_statuses(&source_env, source_bucket, &target_arn, "Enabled", version_delete_status)
+        .await?;
 
     let target_client = Client::from_conf(crate::common::build_test_s3_config(
         target.endpoint(),
@@ -10792,7 +10794,7 @@ async fn test_get_and_head_proxy_unreplicated_object_to_replication_target() -> 
 
     let source_bucket = "proxy-read-src";
     let target_bucket = "proxy-read-dst";
-    let (target, source_env, source_client, target_client) = start_read_proxy_lab(source_bucket, target_bucket).await?;
+    let (target, source_env, source_client, target_client) = start_read_proxy_lab(source_bucket, target_bucket, None).await?;
 
     let payload = b"proxy payload".to_vec();
     target_client
@@ -10965,6 +10967,281 @@ async fn test_get_and_head_proxy_unreplicated_object_to_replication_target() -> 
     Ok(())
 }
 
+const READ_PROXY_OLD_BODY: &str = "original replica body";
+
+async fn seed_read_proxy_stale_version(
+    target: &FakeS3Target,
+    source: &Client,
+    replica: &Client,
+    source_bucket: &str,
+    target_bucket: &str,
+    key: &str,
+) -> Result<String, Box<dyn Error + Send + Sync>> {
+    target.assign_own_version_ids(false);
+    let put = source
+        .put_object()
+        .bucket(source_bucket)
+        .key(key)
+        .body(ByteStream::from_static(READ_PROXY_OLD_BODY.as_bytes()))
+        .send()
+        .await?;
+    wait_for_replicated_object(replica, target_bucket, key, READ_PROXY_OLD_BODY).await?;
+    // Keep the target responsive to proxy reads while its delete cannot converge.
+    target.inject_for_key(
+        FakeTargetOperation::DeleteObject,
+        key,
+        FakeTargetFault::Status(StatusCode::FORBIDDEN),
+        100,
+    );
+    put.version_id.ok_or_else(|| "source PUT left no version identity".into())
+}
+
+#[tokio::test]
+async fn test_replication_proxy_keeps_local_delete_marker() -> TestResult {
+    init_logging();
+    let source_bucket = "proxy-marker-src";
+    let target_bucket = "proxy-marker-dst";
+    let (target, _source_env, source, replica) = start_read_proxy_lab(source_bucket, target_bucket, None).await?;
+    let old_version = seed_read_proxy_stale_version(&target, &source, &replica, source_bucket, target_bucket, "marker").await?;
+    let marker = source.delete_object().bucket(source_bucket).key("marker").send().await?;
+    let marker_id = marker.version_id().ok_or("source DELETE left no marker identity")?;
+
+    let current = source.get_object().bucket(source_bucket).key("marker").send().await;
+    let current = current.expect_err("GET must honor the source marker even with a live target copy");
+    assert_eq!(current.as_service_error().and_then(|error| error.code()), Some("NoSuchKey"));
+    let response = current.raw_response().ok_or("missing GET marker response")?;
+    assert_eq!(response.headers().get("x-amz-delete-marker"), Some("true"));
+    assert_eq!(response.headers().get("x-amz-version-id"), Some(marker_id));
+    for (selector, status) in [(None, 404), (Some(marker_id), 405)] {
+        let head = source
+            .head_object()
+            .bucket(source_bucket)
+            .key("marker")
+            .set_version_id(selector.map(str::to_owned))
+            .send()
+            .await
+            .expect_err("HEAD must honor the source marker");
+        let response = head.raw_response().ok_or("missing HEAD marker response")?;
+        assert_eq!(response.status().as_u16(), status);
+        assert_eq!(response.headers().get("x-amz-delete-marker"), Some("true"));
+        assert_eq!(response.headers().get("x-amz-version-id"), Some(marker_id));
+        if selector.is_some() {
+            assert!(response.headers().get("last-modified").is_some());
+        }
+    }
+
+    let replacement_tags = aws_sdk_s3::types::Tagging::builder()
+        .tag_set(aws_sdk_s3::types::Tag::builder().key("team").value("unexpected").build()?)
+        .build()?;
+    for (selector, expected) in [(None, "NoSuchKey"), (Some(marker_id), "MethodNotAllowed")] {
+        let version = selector.map(str::to_owned);
+        let get = source
+            .get_object_tagging()
+            .bucket(source_bucket)
+            .key("marker")
+            .set_version_id(version.clone())
+            .send()
+            .await
+            .expect_err("a local marker must block a tag read");
+        let put = source
+            .put_object_tagging()
+            .bucket(source_bucket)
+            .key("marker")
+            .set_version_id(version.clone())
+            .tagging(replacement_tags.clone())
+            .send()
+            .await
+            .expect_err("a local marker must block a tag update");
+        let delete = source
+            .delete_object_tagging()
+            .bucket(source_bucket)
+            .key("marker")
+            .set_version_id(version)
+            .send()
+            .await
+            .expect_err("a local marker must block a tag deletion");
+        assert_eq!(get.as_service_error().and_then(|error| error.code()), Some(expected));
+        assert_eq!(put.as_service_error().and_then(|error| error.code()), Some(expected));
+        assert_eq!(delete.as_service_error().and_then(|error| error.code()), Some(expected));
+    }
+    assert!(target.requests().iter().all(|request| {
+        request.key.as_deref() != Some("marker") || request.proxy_headers.source_proxy_request.as_deref() != Some("true")
+    }));
+    let historical = source
+        .get_object()
+        .bucket(source_bucket)
+        .key("marker")
+        .version_id(old_version)
+        .send()
+        .await?;
+    assert_eq!(historical.body.collect().await?.into_bytes().as_ref(), READ_PROXY_OLD_BODY.as_bytes());
+    wait_for_replicated_object(&replica, target_bucket, "marker", READ_PROXY_OLD_BODY).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_replication_proxy_does_not_read_or_tag_a_purged_version() -> TestResult {
+    init_logging();
+    let source_bucket = "proxy-purged-src";
+    let target_bucket = "proxy-purged-dst";
+    let (target, _source_env, source, replica) = start_read_proxy_lab(source_bucket, target_bucket, Some("Enabled")).await?;
+    let purged_version = seed_read_proxy_stale_version(&target, &source, &replica, source_bucket, target_bucket, "purge").await?;
+    let purged_version = purged_version.as_str();
+    // The fake target only persists tags through its tagging operation.
+    // Set a known tag on exactly the retained replica version before purging.
+    let original_tag = aws_sdk_s3::types::Tag::builder().key("team").value("storage").build()?;
+    replica
+        .put_object_tagging()
+        .bucket(target_bucket)
+        .key("purge")
+        .version_id(purged_version)
+        .tagging(aws_sdk_s3::types::Tagging::builder().tag_set(original_tag.clone()).build()?)
+        .send()
+        .await?;
+    let original_tags = replica
+        .get_object_tagging()
+        .bucket(target_bucket)
+        .key("purge")
+        .version_id(purged_version)
+        .send()
+        .await?;
+    assert_eq!(original_tags.tag_set(), &[original_tag]);
+    source
+        .put_object()
+        .bucket(source_bucket)
+        .key("purge")
+        .body(ByteStream::from_static(b"keep the newer source version"))
+        .send()
+        .await?;
+    source
+        .delete_object()
+        .bucket(source_bucket)
+        .key("purge")
+        .version_id(purged_version)
+        .send()
+        .await?;
+
+    let get = source
+        .get_object()
+        .bucket(source_bucket)
+        .key("purge")
+        .version_id(purged_version)
+        .send()
+        .await;
+    let conditional_get = source
+        .get_object()
+        .bucket(source_bucket)
+        .key("purge")
+        .version_id(purged_version)
+        .if_match("*")
+        .send()
+        .await;
+    let head = source
+        .head_object()
+        .bucket(source_bucket)
+        .key("purge")
+        .version_id(purged_version)
+        .send()
+        .await;
+    let tags = source
+        .get_object_tagging()
+        .bucket(source_bucket)
+        .key("purge")
+        .version_id(purged_version)
+        .send()
+        .await;
+    let tagging = aws_sdk_s3::types::Tagging::builder()
+        .tag_set(aws_sdk_s3::types::Tag::builder().key("team").value("changed").build()?)
+        .build()?;
+    let put_tags = source
+        .put_object_tagging()
+        .bucket(source_bucket)
+        .key("purge")
+        .version_id(purged_version)
+        .tagging(tagging)
+        .send()
+        .await;
+    let delete_tags = source
+        .delete_object_tagging()
+        .bucket(source_bucket)
+        .key("purge")
+        .version_id(purged_version)
+        .send()
+        .await;
+
+    // Verify the target is still stale and no source tagging mutation reached it.
+    let replica_body = replica
+        .get_object()
+        .bucket(target_bucket)
+        .key("purge")
+        .version_id(purged_version)
+        .send()
+        .await?;
+    assert_eq!(replica_body.body.collect().await?.into_bytes().as_ref(), READ_PROXY_OLD_BODY.as_bytes());
+    let stale_tags = replica
+        .get_object_tagging()
+        .bucket(target_bucket)
+        .key("purge")
+        .version_id(purged_version)
+        .send()
+        .await?;
+    assert_eq!(stale_tags.tag_set(), original_tags.tag_set());
+    for (operation, result) in [("GET", get), ("conditional GET", conditional_get)] {
+        let error = result.expect_err("purged GET must fail");
+        let response = error.raw_response().ok_or("missing purged GET response")?;
+        assert_eq!(response.status().as_u16(), 404, "{operation}");
+        assert_eq!(
+            error.as_service_error().and_then(|error| error.code()),
+            Some("NoSuchVersion"),
+            "{operation}"
+        );
+        assert!(response.headers().get("x-amz-delete-marker").is_none(), "{operation}");
+        assert!(response.headers().get("x-amz-version-id").is_none(), "{operation}");
+    }
+    assert!(target.requests().iter().all(|request| {
+        request.key.as_deref() != Some("purge") || request.proxy_headers.source_proxy_request.as_deref() != Some("true")
+    }));
+    for (operation, code) in [
+        (
+            "GetObjectTagging",
+            tags.expect_err("purged tag read must fail")
+                .into_service_error()
+                .code()
+                .map(str::to_owned),
+        ),
+        (
+            "PutObjectTagging",
+            put_tags
+                .expect_err("purged tag write must fail")
+                .into_service_error()
+                .code()
+                .map(str::to_owned),
+        ),
+        (
+            "DeleteObjectTagging",
+            delete_tags
+                .expect_err("purged tag delete must fail")
+                .into_service_error()
+                .code()
+                .map(str::to_owned),
+        ),
+    ] {
+        assert_eq!(
+            code.as_deref(),
+            Some("NoSuchVersion"),
+            "{operation} returned the wrong error for an accepted purge"
+        );
+    }
+    let head = head.expect_err("purged HEAD must fail");
+    let response = head.raw_response().ok_or("missing purged HEAD response")?;
+    assert_eq!(response.status().as_u16(), 404);
+    assert!(
+        response.headers().get("x-amz-delete-marker").is_none(),
+        "a purged data version is not a marker"
+    );
+    Ok(())
+}
+
 /// P1-5 (backlog#1675): GetObjectTagging for an object missing locally is
 /// proxied to the replication target with the anti-loop marker, mirroring
 /// MinIO `proxyGetTaggingToRepTarget`.
@@ -10974,7 +11251,7 @@ async fn test_get_object_tagging_proxies_unreplicated_object_to_replication_targ
 
     let source_bucket = "proxy-tag-src";
     let target_bucket = "proxy-tag-dst";
-    let (target, source_env, source_client, target_client) = start_read_proxy_lab(source_bucket, target_bucket).await?;
+    let (target, source_env, source_client, target_client) = start_read_proxy_lab(source_bucket, target_bucket, None).await?;
 
     let tagged = target_client
         .put_object()
