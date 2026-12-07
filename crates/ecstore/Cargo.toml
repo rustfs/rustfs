@@ -304,5 +304,9 @@ harness = false
 name = "local_walk_dir_benchmark"
 harness = false
 
+[[bench]]
+name = "local_read_copy_benchmark"
+harness = false
+
 [lib]
 doctest = false
