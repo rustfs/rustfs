@@ -2200,23 +2200,18 @@ impl SetDisks {
             // or `Offline` (e.g. immediately after a peer restarted in a rolling upgrade/rollback),
             // probe those faulty drives on demand once before failing with 503.
             if reader_setup.available_shards() < erasure.data_shards {
-                let faulty_disks: Vec<DiskStore> = reader_setup
-                    .errors
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(idx, err)| {
-                        if matches!(err, Some(DiskError::FaultyDisk | DiskError::FaultyRemoteDisk)) {
-                            disks.get(idx).and_then(|d| d.as_ref()).filter(|d| d.is_faulty()).cloned()
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                if !faulty_disks.is_empty() {
-                    let mut probes: FuturesUnordered<_> = faulty_disks
-                        .into_iter()
-                        .map(|disk| async move { disk.probe_quorum_recovery_if_faulty().await })
-                        .collect();
+                let mut probes = None;
+                for (index, err) in reader_setup.errors.iter().enumerate() {
+                    if matches!(err, Some(DiskError::FaultyDisk | DiskError::FaultyRemoteDisk))
+                        && let Some(disk) = disks.get(index).and_then(Option::as_ref)
+                        && disk.is_faulty()
+                    {
+                        probes
+                            .get_or_insert_with(FuturesUnordered::new)
+                            .push(disk.probe_quorum_recovery_if_faulty());
+                    }
+                }
+                if let Some(mut probes) = probes {
                     let mut recovered_any = false;
                     while let Some(recovered) = probes.next().await {
                         recovered_any |= recovered;
