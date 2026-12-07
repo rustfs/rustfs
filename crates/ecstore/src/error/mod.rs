@@ -295,6 +295,8 @@ pub enum StorageError {
     DecommissionCapacity(String),
     #[error("decommission_capacity_blocked: Storage reached its minimum free drive threshold.: {message}")]
     DecommissionCapacityBlocked { message: String },
+    #[error("decommission_capacity_gate_busy: target pool {target_pool_index} capacity mutation gate is busy")]
+    DecommissionCapacityGateBusy { target_pool_index: usize },
     #[error("Rebalance already running")]
     RebalanceAlreadyRunning,
     #[error("{operation}: stale pool metadata update rejected for pool {pool_index}; {reason}")]
@@ -781,6 +783,9 @@ impl Clone for StorageError {
             StorageError::DecommissionCapacityBlocked { message } => StorageError::DecommissionCapacityBlocked {
                 message: message.clone(),
             },
+            StorageError::DecommissionCapacityGateBusy { target_pool_index } => StorageError::DecommissionCapacityGateBusy {
+                target_pool_index: *target_pool_index,
+            },
             StorageError::RebalanceAlreadyRunning => StorageError::RebalanceAlreadyRunning,
             StorageError::StalePoolMetadataUpdate {
                 operation,
@@ -916,6 +921,7 @@ impl StorageError {
             StorageError::DecommissionAlreadyRunning => StorageErrorCode::DecommissionAlreadyRunning,
             StorageError::DecommissionCapacity(_) => StorageErrorCode::InvalidArgument,
             StorageError::DecommissionCapacityBlocked { .. } => StorageErrorCode::StorageFull,
+            StorageError::DecommissionCapacityGateBusy { .. } => StorageErrorCode::StorageFull,
             StorageError::RebalanceAlreadyRunning => StorageErrorCode::RebalanceAlreadyRunning,
             StorageError::StalePoolMetadataUpdate { .. } => StorageErrorCode::InvalidArgument,
             StorageError::OperationCanceled => StorageErrorCode::OperationCanceled,

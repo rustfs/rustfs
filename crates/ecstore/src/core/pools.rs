@@ -1326,7 +1326,10 @@ fn decommission_capacity_blocked_error(message: impl Display) -> Error {
 }
 
 fn is_decommission_capacity_blocked_error(err: &Error) -> bool {
-    if matches!(err, Error::DecommissionCapacityBlocked { .. }) {
+    if matches!(
+        err,
+        Error::DecommissionCapacityBlocked { .. } | Error::DecommissionCapacityGateBusy { .. }
+    ) {
         return true;
     }
     data_movement::data_movement_stage_source(err).is_some_and(is_decommission_capacity_blocked_error)
@@ -1346,6 +1349,9 @@ fn is_decommission_capacity_intent_conflict(err: &Error) -> bool {
 }
 
 pub(crate) fn decommission_capacity_target_gate_busy_index(err: &Error) -> Option<usize> {
+    if let Error::DecommissionCapacityGateBusy { target_pool_index } = err {
+        return Some(*target_pool_index);
+    }
     if let Error::DecommissionCapacityBlocked { message } = err {
         return message
             .strip_prefix(DECOMMISSION_CAPACITY_TARGET_GATE_BUSY_PREFIX)?
@@ -1361,9 +1367,7 @@ pub(crate) fn is_decommission_capacity_target_gate_busy(err: &Error) -> bool {
 }
 
 pub(crate) fn decommission_target_gate_busy_error(target_pool_index: usize) -> Error {
-    decommission_capacity_blocked_error(format!(
-        "{DECOMMISSION_CAPACITY_TARGET_GATE_BUSY_PREFIX}{target_pool_index}{DECOMMISSION_CAPACITY_TARGET_GATE_BUSY_SUFFIX}"
-    ))
+    Error::DecommissionCapacityGateBusy { target_pool_index }
 }
 
 /// The target pool of a failure that only shows the mutation's target
@@ -5961,7 +5965,7 @@ fn is_decommission_copy_cleanup_safe_error(err: &Error) -> bool {
 }
 
 fn is_decommission_target_capacity_error(err: &Error) -> bool {
-    if matches!(err, Error::DiskFull | Error::StorageFull) {
+    if matches!(err, Error::DiskFull | Error::StorageFull | Error::DecommissionCapacityGateBusy { .. }) {
         return true;
     }
 
@@ -29763,9 +29767,7 @@ mod tests {
     /// The entry context must not hide a busy target gate either.
     #[test]
     fn decommission_entry_context_keeps_a_busy_target_gate_deferred() {
-        let gate_busy = decommission_capacity_blocked_error(format!(
-            "{DECOMMISSION_CAPACITY_TARGET_GATE_BUSY_PREFIX}1{DECOMMISSION_CAPACITY_TARGET_GATE_BUSY_SUFFIX}"
-        ));
+        let gate_busy = decommission_target_gate_busy_error(1);
         let wrapped = with_decommission_entry_context("delete_marker_copy", "b", "o", gate_busy);
 
         assert_eq!(
@@ -30654,6 +30656,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn decommission_target_gate_busy_error_names_gate_contention_not_capacity() {
+        let busy = decommission_target_gate_busy_error(2);
+        let rendered = busy.to_string();
+        assert!(rendered.contains("decommission_capacity_gate_busy"), "{rendered}");
+        assert!(rendered.contains("target pool 2"), "{rendered}");
+        assert!(
+            !rendered.contains("minimum free drive threshold"),
+            "gate contention must not claim low free space: {rendered}"
+        );
+        assert_eq!(decommission_capacity_target_gate_busy_index(&busy), Some(2));
+        assert_eq!(
+            classify_decommission_capacity_failure(&busy),
+            DecommissionCapacityFailure::TargetGateBusy { target_pool_index: 2 }
+        );
+        assert!(is_decommission_capacity_blocked_error(&busy));
+    }
+
     /// A stale target selection stays the named cause whichever order the
     /// set's deferrals settle in; transient causes replace each other.
     #[test]
@@ -30849,6 +30869,9 @@ mod tests {
     fn decommission_target_capacity_error_accepts_direct_capacity_errors() {
         assert!(is_decommission_target_capacity_error(&Error::DiskFull));
         assert!(is_decommission_target_capacity_error(&Error::StorageFull));
+        // Gate contention is a target capacity failure even though its message
+        // no longer carries the low-free-space wording.
+        assert!(is_decommission_target_capacity_error(&decommission_target_gate_busy_error(2)));
     }
 
     /// The decommission loop classifies errors that came back through a
@@ -30864,6 +30887,7 @@ mod tests {
         // Capacity: the target pool filling up must still stop the loop.
         assert!(is_decommission_target_capacity_error(&wrap(Error::DiskFull)));
         assert!(is_decommission_target_capacity_error(&wrap(Error::StorageFull)));
+        assert!(is_decommission_target_capacity_error(&wrap(decommission_target_gate_busy_error(2))));
         assert!(!is_decommission_target_capacity_error(&wrap(Error::SlowDown)));
 
         let gate_busy = decommission_capacity_blocked_error(format!(
@@ -30894,16 +30918,20 @@ mod tests {
         };
         let gate_busy_message =
             format!("{DECOMMISSION_CAPACITY_TARGET_GATE_BUSY_PREFIX}7{DECOMMISSION_CAPACITY_TARGET_GATE_BUSY_SUFFIX}");
-        let wrapped = wrap(decommission_capacity_blocked_error(&gate_busy_message));
-        assert!(is_decommission_capacity_target_gate_busy(&wrapped));
-        assert_eq!(decommission_capacity_target_gate_busy_index(&wrapped), Some(7));
-        assert_eq!(
-            wrapped.to_string(),
-            format!(
-                "Io error: decommission_object: put_object_part failed for bucket-a/object-a part 1: {}",
-                decommission_capacity_blocked_error(&gate_busy_message)
-            )
-        );
+        // Both the production error and the legacy message form that older
+        // peers can still send must survive the part-stage wrapper.
+        for gate_busy in [
+            decommission_target_gate_busy_error(7),
+            decommission_capacity_blocked_error(&gate_busy_message),
+        ] {
+            let wrapped = wrap(gate_busy.clone());
+            assert!(is_decommission_capacity_target_gate_busy(&wrapped));
+            assert_eq!(decommission_capacity_target_gate_busy_index(&wrapped), Some(7));
+            assert_eq!(
+                wrapped.to_string(),
+                format!("Io error: decommission_object: put_object_part failed for bucket-a/object-a part 1: {gate_busy}")
+            );
+        }
 
         for unrelated in [
             Error::SlowDown,
