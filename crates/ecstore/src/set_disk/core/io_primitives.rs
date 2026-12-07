@@ -5678,7 +5678,7 @@ impl SetDisks {
                 // Missing task results cannot prove that a disk mutation never ran.
                 let mut dispatch_states: smallvec::SmallVec<[RenameDispatchState; MAX_ERASURE_SET_DRIVE_COUNT]> =
                     smallvec::smallvec![RenameDispatchState::MayHavePublished; disk_count];
-                let mut disk_versions = vec![None; disk_count];
+                let mut disk_versions = Vec::new();
                 let mut data_dirs = vec![None; disk_count];
                 let mut cleanup_data_dirs = Vec::new();
                 let mut old_current_sizes: smallvec::SmallVec<[Option<OldCurrentSize>; MAX_ERASURE_SET_DRIVE_COUNT]> =
@@ -5722,7 +5722,10 @@ impl SetDisks {
                                         cleanup_data_dirs.resize_with(disk_count, || None);
                                         cleanup_data_dirs[idx] = Some(cleanup_dir);
                                     }
-                                    disk_versions[idx] = res.sign;
+                                    if let Some(signature) = res.sign {
+                                        disk_versions.resize_with(disk_count, || None);
+                                        disk_versions[idx] = Some(signature);
+                                    }
                                     old_current_sizes[idx] = res.old_current_size;
                                     old_current_source_checked_count += usize::from(res.old_current_source_checked);
                                     if let Some(source) = res.old_current_source {
@@ -6273,7 +6276,7 @@ impl SetDisks {
             tokio::spawn(fanout_future)
         };
 
-        let mut disk_versions = vec![None; disk_count];
+        let mut disk_versions = Vec::new();
         let mut data_dirs = vec![None; disk_count];
         let mut cleanup_data_dirs = Vec::new();
         let mut old_current_sizes: smallvec::SmallVec<[Option<OldCurrentSize>; MAX_ERASURE_SET_DRIVE_COUNT]> =
@@ -6380,7 +6383,10 @@ impl SetDisks {
                         cleanup_data_dirs.resize_with(disk_count, || None);
                         cleanup_data_dirs[idx] = Some(cleanup_dir);
                     }
-                    disk_versions[idx] = res.sign;
+                    if let Some(signature) = res.sign {
+                        disk_versions.resize_with(disk_count, || None);
+                        disk_versions[idx] = Some(signature);
+                    }
                     old_current_sizes[idx] = res.old_current_size;
                     old_current_source_checked_count += usize::from(res.old_current_source_checked);
                     old_current_source_all_successful_checked &= res.old_current_source_checked;
@@ -17749,6 +17755,11 @@ mod tests {
 
     #[test]
     fn rename_convergence_distinguishes_empty_and_missing_signatures() {
+        assert_eq!(SetDisks::classify_rename_convergence(&[], &[None, None]), RenameConvergence::Unknown);
+        assert_eq!(
+            SetDisks::classify_rename_convergence(&[], &[Some(DiskError::DiskNotFound), None]),
+            RenameConvergence::PartialCommit
+        );
         let empty = Some(Vec::new());
         assert_eq!(
             SetDisks::classify_rename_convergence(&[None, empty.clone()], &[None, None]),
