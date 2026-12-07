@@ -266,9 +266,12 @@ pub fn fuzz_bucket_config_clear(data: &[u8]) {
     let (notification, logging) = payload.split_at(payload.len() / 2);
     let written = OffsetDateTime::UNIX_EPOCH + Duration::seconds(2);
     let cleared = written + Duration::seconds(1);
-    let mut metadata = BucketMetadata::new("config-clear-fixture");
-    metadata.created = written - Duration::seconds(1);
-    metadata.bucket_incarnation_id = uuid::Uuid::from_u128(1);
+    let bucket_name = "config-clear-fixture";
+    let created = written - Duration::seconds(1);
+    let incarnation = uuid::Uuid::from_u128(1);
+    let mut metadata = BucketMetadata::new(bucket_name);
+    metadata.created = created;
+    metadata.bucket_incarnation_id = incarnation;
     metadata
         .update_config_at(BUCKET_NOTIFICATION_CONFIG, notification.to_vec(), written)
         .unwrap();
@@ -303,9 +306,9 @@ pub fn fuzz_bucket_config_clear(data: &[u8]) {
     let mut restored = BucketMetadata::default();
     restored.decode_from(&mut bytes.as_slice()).unwrap();
 
-    assert_eq!(restored.name, metadata.name);
-    assert_eq!(restored.created, metadata.created);
-    assert_eq!(restored.bucket_incarnation_id, metadata.bucket_incarnation_id);
+    assert_eq!(restored.name, bucket_name);
+    assert_eq!(restored.created, created);
+    assert_eq!(restored.bucket_incarnation_id, incarnation);
     assert_eq!(restored.versioning_config_xml, versioning);
     assert_eq!(restored.versioning_config_updated_at, written);
     assert_eq!(restored.accelerate_config_xml, acceleration);
