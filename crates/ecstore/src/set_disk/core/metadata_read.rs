@@ -788,7 +788,8 @@ fn data_read_inline_missing_shards_are_pending(
         return false;
     }
     let distribution = &candidate.erasure.distribution;
-    let mut data_shards_seen_or_pending = vec![false; data_shards];
+    let mut data_shards_seen_or_pending: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]> =
+        smallvec::smallvec![false; data_shards];
     let mut missing_pending_data_shards = 0usize;
 
     for slot in slots {
