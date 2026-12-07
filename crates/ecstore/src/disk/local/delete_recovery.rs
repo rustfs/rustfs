@@ -2625,7 +2625,9 @@ impl LocalDisk {
             budget: Arc::new(crate::object_api::DeleteRecoveryWorkBudget::new(request.max_entries)),
             may_publish_receipt: matches!(
                 &request.action,
-                DeleteRecoveryAction::PublishCommit | DeleteRecoveryAction::AdoptCommit { .. }
+                DeleteRecoveryAction::PublishCommit
+                    | DeleteRecoveryAction::AdoptCommit { .. }
+                    | DeleteRecoveryAction::AdoptHistoricalMarker { .. }
             ),
             receipt_published: std::sync::atomic::AtomicBool::new(false),
         });
@@ -2718,6 +2720,76 @@ impl LocalDisk {
             .await?;
         if observed.fingerprint != expected_fingerprint {
             return Err(DiskError::OutdatedXLMeta);
+        }
+        if let DeleteRecoveryAction::AdoptHistoricalMarker { authority, marker } = &action {
+            if authority.volume != volume
+                || authority.object != object
+                || authority.transaction != transaction
+                || observed.state != DeleteRecoveryState::Absent
+                || !authority.matches_historical_marker_source(&observed.current_versions, marker)
+            {
+                return Err(DiskError::OutdatedXLMeta);
+            }
+            let bytes = self.read_all(volume, &format!("{object}/{STORAGE_FORMAT_FILE}")).await?;
+            if observed.current_digest != Some(digest(&bytes)) {
+                return Err(DiskError::OutdatedXLMeta);
+            }
+            let bytes = if observed.current_versions.contains(marker) {
+                bytes.to_vec()
+            } else {
+                let (request, _) = authority.historical_marker_request().ok_or(DiskError::OutdatedXLMeta)?;
+                let original = FileMeta::load(&bytes)?;
+                let mut merged = original.clone();
+                if merged.delete_version(request)?.is_some() {
+                    return Err(DiskError::OutdatedXLMeta);
+                }
+                let index = merged
+                    .versions
+                    .iter()
+                    .position(|version| version.header.version_id == marker.version_id)
+                    .ok_or(DiskError::OutdatedXLMeta)?;
+                let added = merged.versions.remove(index);
+                if index == 0 || merged != original || generation(added.into_fileinfo(volume, object, true)?)? != *marker {
+                    return Err(DiskError::OutdatedXLMeta);
+                }
+                merged.versions.insert(index, added);
+                let merged = merged.marshal_msg()?;
+                // The set already certified this exact creation. Publish the
+                // merged metadata first, so an interruption can retry from
+                // the observed marker without a receipt for an unapplied merge.
+                self.write_all_meta_with_namespace_owner(
+                    volume,
+                    &format!("{object}/{STORAGE_FORMAT_FILE}"),
+                    Bytes::copy_from_slice(&merged),
+                    true,
+                    owner.clone(),
+                )
+                .await?;
+                merged
+            };
+            let mut witness = authority.as_ref().clone();
+            let current = Some(digest(&bytes));
+            witness.original_digest = current;
+            witness.target_digest = current;
+            self.activate_delete_preparation(&witness, Some(&bytes), Some(bytes.clone()), owner.clone())
+                .await?;
+            let (_, root) = self.io_get_bucket_and_object_path(volume, object)?;
+            let receipt = CommitReceipt {
+                journal: witness,
+                finished: false,
+            };
+            write_delete_rollback_file(
+                &self.publication_root,
+                volume,
+                &root,
+                transaction,
+                DELETE_QUORUM_COMMITTED_FILE,
+                &serde_json::to_vec(&receipt)?,
+                owner.clone(),
+            )
+            .await?;
+            self.delete_recovery_barrier(volume, object, transaction, "DECISION").await?;
+            return self.delete_recovery_inspect_owned(volume, object, transaction, owner).await;
         }
         if let DeleteRecoveryAction::AdoptCommit { authority } = &action {
             if authority.protocol_version != DELETE_RECOVERY_PROTOCOL_VERSION
@@ -3370,7 +3442,9 @@ impl LocalDisk {
                     .await?;
                 }
             }
-            DeleteRecoveryAction::AdoptCommit { .. } => return Err(DiskError::MethodNotAllowed),
+            DeleteRecoveryAction::AdoptCommit { .. } | DeleteRecoveryAction::AdoptHistoricalMarker { .. } => {
+                return Err(DiskError::MethodNotAllowed);
+            }
             DeleteRecoveryAction::DiscardLegacy => return Err(DiskError::MethodNotAllowed),
         }
         self.delete_recovery_inspect_owned(volume, object, transaction, owner).await

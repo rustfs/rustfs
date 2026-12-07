@@ -4419,7 +4419,7 @@ pub mod test_support {
 
     pub async fn isolated_store_over_temp_disks_with_count(disk_count: usize) -> (Vec<tempfile::TempDir>, Arc<ECStore>) {
         assert!(
-            matches!(disk_count, 4 | 16),
+            matches!(disk_count, 4 | 6 | 16),
             "isolated store fixture requires a registered logical set geometry"
         );
         let mut dirs = Vec::with_capacity(disk_count);

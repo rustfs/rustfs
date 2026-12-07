@@ -1221,6 +1221,9 @@ mod ctx;
 mod metadata;
 mod ops;
 pub(crate) use ops::bucket::BucketInfoQuorum;
+pub use ops::delete_recovery::scoped::{
+    HistoricalMarkerHealReport, HistoricalMarkerHealRequest, HistoricalMarkerHealTransaction,
+};
 pub(crate) use ops::delete_recovery::{DeleteRecoveryContext, DeleteRecoverySummary};
 pub(crate) use ops::heal::AbsenceProofRequest;
 #[cfg(test)]
