@@ -2745,12 +2745,12 @@ impl Erasure {
             } else {
                 Some((&mut direct_read).await.0)
             };
-            let repair = Arc::new(ShardReadRepair::default());
             let mut outcome = DecodeOutcome::default();
             let selected_data;
             match initial_result {
                 Some(Ok(data)) => selected_data = Some((data, within_shard)),
                 initial_result => {
+                    let repair = Arc::new(ShardReadRepair::default());
                     // Keep a pending target alive through its real deadline.
                     // The hedge only admits competing reconstruction; it is
                     // not evidence that this healthy source is missing.
@@ -2820,6 +2820,7 @@ impl Erasure {
                             }
                         }
                     }
+                    outcome.repair = repair.snapshot();
                 }
             }
             drop(direct_read);
@@ -2827,7 +2828,6 @@ impl Erasure {
             outcome.read_dispatch_count = outcome
                 .read_dispatch_count
                 .saturating_add(direct_reader.last_read_dispatch_count());
-            outcome.repair = repair.snapshot();
             record_get_stage_duration_if_enabled(GET_OBJECT_PATH_LEGACY_DUPLEX, GET_STAGE_STRIPE_READ, stripe_read_stage_start);
             if let Some((data, start)) = selected_data {
                 let emit_stage_start = get_stage_timer_if_enabled(rustfs_io_metrics::get_stage_metrics_enabled());
@@ -3621,6 +3621,7 @@ mod tests {
         assert_eq!(output, &data[9..11]);
         assert_eq!(outcome.frame_count, 1);
         assert_eq!(outcome.read_dispatch_count, 1);
+        assert!(!outcome.repair.needed(true), "healthy reads must not report a repair");
         for (index, counter) in counters.iter().enumerate() {
             assert_eq!(
                 counter.load(Ordering::SeqCst),
