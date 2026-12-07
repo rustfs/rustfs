@@ -1,7 +1,7 @@
 # Replacement generation recovery
 
 Automatic replacement intents use schema 7 and completion proofs use schema 2.
-The external recovery status and peer RPC fields are unchanged. A persisted
+The peer replacement recovery status RPC is at protocol version 2. A persisted
 `rebuilding` phase is reported as running only while the same generation has a
 live local executor.
 
@@ -63,6 +63,22 @@ successor's task ID in `successorTaskId`; an `abandoned` generation without a
 committed transfer stays `unrecoverable`. A successor that has since been
 collected does not make its predecessor look like unfinished work, because the
 predecessor still names the generation its responsibility moved to.
+
+During a rolling upgrade, a node answers a caller below protocol version 2 with
+`unrecoverable` in place of `transferred` and without `successorTaskId`, which
+an older decoder rejects. That answer has lost the transfer, so it is marked
+`definitive: false` and the older coordinator does not certify the generation
+as unrecoverable. An upgraded coordinator cannot tell whether a version 1
+peer's `unrecoverable` record is a transferred generation, so while only such
+peers report one, the cluster status keeps the record but sets
+`definitive: false` with reason `peer_replacement_recovery_status_legacy`. A
+`transferred` record from an upgraded peer with the same task, generation, set,
+target slots and verification resolves every such copy, whatever order peers
+answer in. A real peer conflict takes precedence over the legacy reason and is
+still reported as `peer_replacement_recovery_status_conflict`; topology,
+availability and non-definitive reasons keep their earlier precedence. An older
+coordinator still classifies its own local records with its own rules, so query
+replacement status through an upgraded node until the rollout completes.
 
 Discovery blocks one generation at a time, never a whole set. A record whose
 durable copies diverge at the same revision, that cannot be loaded, that binds
