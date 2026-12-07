@@ -299,7 +299,7 @@ enum ReaderLaunchIter<'a, R> {
 
 impl<'a, R> ReaderLaunchIter<'a, R> {
     fn new(readers: &'a mut [Option<BitrotReader<R>>], read_costs: &[ShardReadCost], locality_preference_enabled: bool) -> Self {
-        if !locality_preference_enabled {
+        if !locality_preference_enabled || read_costs.is_empty() {
             return Self::Original(readers.iter_mut().enumerate());
         }
 
@@ -783,14 +783,13 @@ where
         read_timeout: Duration,
         verify_reconstruction: bool,
     ) -> Self {
-        let read_costs = vec![ShardReadCost::Unknown; readers.len()];
         Self::new_with_metrics_path_read_costs_timeout_and_reconstruction_verification(
             readers,
             e,
             offset,
             total_length,
             metrics_path,
-            read_costs,
+            Vec::new(),
             read_timeout,
             verify_reconstruction,
         )
@@ -812,7 +811,7 @@ where
         let shard_file_size = e.shard_file_size(total_length as i64) as usize;
 
         let offset = (offset / e.block_size) * shard_size;
-        read_costs.resize(readers.len(), ShardReadCost::Unknown);
+        // Slots without an explicit cost use Unknown at lookup time.
         read_costs.truncate(readers.len());
 
         // Ensure offset does not exceed shard_file_size
@@ -4198,7 +4197,8 @@ mod tests {
         let defaulted: ParallelReader<Cursor<Vec<u8>>> =
             ParallelReader::new_with_metrics_path_and_reconstruction_verification(vec![None, None, None], erasure, 0, 64, None);
 
-        assert_eq!(defaulted.read_costs, vec![ShardReadCost::Unknown; 3]);
+        assert!(defaulted.read_costs.is_empty());
+        assert_eq!(shard_read_launch_order(&defaulted.read_costs, 3, true), [0, 1, 2]);
         assert!(defaulted.verify_reconstruction);
 
         let quantized: ParallelReader<Cursor<Vec<u8>>> =
@@ -5690,6 +5690,10 @@ mod tests {
 
         assert_eq!(shard_read_launch_order(&read_costs, read_costs.len(), false), vec![0, 1, 2, 3, 4]);
         assert_eq!(shard_read_launch_order(&read_costs, read_costs.len(), true), vec![1, 3, 0, 4, 2]);
+        assert_eq!(
+            shard_read_launch_order(&[ShardReadCost::Remote, ShardReadCost::Local], 4, true),
+            [1, 0, 2, 3]
+        );
         let wide_order = shard_read_launch_order(&read_costs, INLINE_LOCALITY_READER_SLOTS + 1, true);
         let expected: Vec<_> = [1, 3, 0, 4, 2]
             .into_iter()
