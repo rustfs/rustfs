@@ -4369,7 +4369,7 @@ async fn rollback_failed_rename(
     file_infos: Vec<FileInfo>,
     errs: &[Option<DiskError>],
     dispatch_states: &[RenameDispatchState],
-    rollback_dirs: &[Option<Uuid>],
+    rollback_dirs: Vec<Option<Uuid>>,
     dst: (&str, &str),
     ownership: RenameRollbackOwnership,
 ) {
@@ -4382,7 +4382,6 @@ async fn rollback_failed_rename(
     let owned_disks = disks.to_vec();
     let owned_errs = errs.to_vec();
     let owned_dispatch_states = dispatch_states.to_vec();
-    let owned_dirs = rollback_dirs.to_vec();
     let owned_dst = (dst.0.to_string(), dst.1.to_string());
     let coordinator_failure_receipt = receipt.clone();
     // Own both undo mutations and their accounting: a cancelled requester must
@@ -4391,7 +4390,6 @@ async fn rollback_failed_rename(
         let disks = owned_disks.as_slice();
         let errs = owned_errs.as_slice();
         let dispatch_states = owned_dispatch_states.as_slice();
-        let rollback_dirs = owned_dirs.as_slice();
         let dst = (owned_dst.0.as_str(), owned_dst.1.as_str());
         let mut file_infos = file_infos;
 
@@ -4399,7 +4397,7 @@ async fn rollback_failed_rename(
         let mut outcomes = Vec::with_capacity(disks.len());
         let mut tasks = Vec::with_capacity(disks.len());
         for (disk_index, disk) in disks.iter().enumerate() {
-            let rollback_dir = rollback_dirs[disk_index];
+            let rollback_dir = rollback_dirs.get(disk_index).copied().flatten();
             let outcome = match &errs[disk_index] {
                 Some(err) => match dispatch_states[disk_index] {
                     RenameDispatchState::NotDispatched => RenameRollbackOutcome::NotAttempted(err.clone()),
@@ -5711,7 +5709,7 @@ impl SetDisks {
                 let mut dispatch_states: smallvec::SmallVec<[RenameDispatchState; MAX_ERASURE_SET_DRIVE_COUNT]> =
                     smallvec::smallvec![RenameDispatchState::MayHavePublished; disk_count];
                 let mut signatures = RenameSignatureAgreement::default();
-                let mut data_dirs = vec![None; disk_count];
+                let mut data_dirs = Vec::new();
                 let mut cleanup_data_dirs = Vec::new();
                 let mut old_current_sizes: smallvec::SmallVec<[Option<OldCurrentSize>; MAX_ERASURE_SET_DRIVE_COUNT]> =
                     smallvec::smallvec![None; disk_count];
@@ -5749,7 +5747,10 @@ impl SetDisks {
                             match outcome.completion {
                                 Ok(Ok(res)) => {
                                     dispatch_states[idx] = dispatch_state;
-                                    data_dirs[idx] = res.rollback_data_dir.or(res.old_data_dir);
+                                    if let Some(rollback_dir) = res.rollback_data_dir.or(res.old_data_dir) {
+                                        data_dirs.resize_with(disk_count, || None);
+                                        data_dirs[idx] = Some(rollback_dir);
+                                    }
                                     if let Some(cleanup_dir) = res.cleanup_data_dir {
                                         cleanup_data_dirs.resize_with(disk_count, || None);
                                         cleanup_data_dirs[idx] = Some(cleanup_dir);
@@ -5870,7 +5871,7 @@ impl SetDisks {
                         file_infos,
                         &errs,
                         &dispatch_states,
-                        &data_dirs,
+                        data_dirs,
                         (&paths.dst_bucket, &paths.dst_object),
                         RenameRollbackOwnership {
                             write_quorum,
@@ -5912,7 +5913,7 @@ impl SetDisks {
                     if errs[idx].is_some() {
                         continue;
                     }
-                    let Some(rollback_dir) = data_dirs[idx] else {
+                    let Some(rollback_dir) = data_dirs.get(idx).copied().flatten() else {
                         continue;
                     };
                     if cleanup_data_dirs.get(idx).copied().flatten() == Some(rollback_dir)
@@ -6306,7 +6307,7 @@ impl SetDisks {
         };
 
         let mut signatures = RenameSignatureAgreement::default();
-        let mut data_dirs = vec![None; disk_count];
+        let mut data_dirs = Vec::new();
         let mut cleanup_data_dirs = Vec::new();
         let mut old_current_sizes: smallvec::SmallVec<[Option<OldCurrentSize>; MAX_ERASURE_SET_DRIVE_COUNT]> =
             smallvec::smallvec![None; disk_count];
@@ -6407,7 +6408,10 @@ impl SetDisks {
                         }
                         owner.publications[idx] = publication;
                     }
-                    data_dirs[idx] = res.rollback_data_dir.or(res.old_data_dir);
+                    if let Some(rollback_dir) = res.rollback_data_dir.or(res.old_data_dir) {
+                        data_dirs.resize_with(disk_count, || None);
+                        data_dirs[idx] = Some(rollback_dir);
+                    }
                     if let Some(cleanup_dir) = res.cleanup_data_dir {
                         cleanup_data_dirs.resize_with(disk_count, || None);
                         cleanup_data_dirs[idx] = Some(cleanup_dir);
@@ -6493,7 +6497,7 @@ impl SetDisks {
                     Arc::unwrap_or_clone(file_infos),
                     &errs,
                     &dispatch_states,
-                    &data_dirs,
+                    data_dirs,
                     (dst_bucket, dst_object),
                     RenameRollbackOwnership {
                         write_quorum,
@@ -6535,7 +6539,7 @@ impl SetDisks {
             if errs[idx].is_some() {
                 continue;
             }
-            let Some(rollback_dir) = data_dirs[idx] else {
+            let Some(rollback_dir) = data_dirs.get(idx).copied().flatten() else {
                 continue;
             };
             if cleanup_data_dirs.get(idx).copied().flatten() == Some(rollback_dir) && data_dir == Some(rollback_dir) {
