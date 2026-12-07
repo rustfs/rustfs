@@ -1744,8 +1744,8 @@ impl SetDisks {
     fn latest_fileinfo_identity_groups(
         parts_metadata: &[FileInfo],
         identities: &[Option<FileInfoQuorumKey>],
-    ) -> Vec<FileInfoIdentityGroup> {
-        let mut groups: Vec<FileInfoIdentityGroup> = Vec::with_capacity(parts_metadata.len());
+    ) -> SmallVec<[FileInfoIdentityGroup; MAX_ERASURE_SET_DRIVE_COUNT]> {
+        let mut groups: SmallVec<[FileInfoIdentityGroup; MAX_ERASURE_SET_DRIVE_COUNT]> = SmallVec::new();
         for (meta, identity) in parts_metadata.iter().zip(identities.iter()) {
             let Some(key) = *identity else {
                 continue;
@@ -1812,33 +1812,47 @@ impl SetDisks {
         identities.extend(parts_metadata.iter().zip(errs.iter()).map(|(meta, err)| {
             (err.is_none() && file_info_is_valid_for_metadata(meta)).then(|| Self::file_info_quorum_key(meta))
         }));
-        let mut groups = Self::latest_fileinfo_identity_groups(parts_metadata, &identities);
-        if groups.is_empty() {
+        let groups = Self::latest_fileinfo_identity_groups(parts_metadata, &identities);
+        let (mut latest, remaining) = groups.split_first().ok_or(DiskError::ErasureReadQuorum)?;
+        let mut split_latest = false;
+        let mut older_readable: Option<&FileInfoIdentityGroup> = None;
+
+        for group in remaining {
+            match group.mod_time.cmp(&latest.mod_time) {
+                std::cmp::Ordering::Greater => {
+                    // The previous latest group is newer than every older candidate.
+                    if latest.count >= read_quorum {
+                        older_readable = Some(latest);
+                    }
+                    latest = group;
+                    split_latest = false;
+                }
+                std::cmp::Ordering::Equal => {
+                    split_latest = true;
+                    if group.count > latest.count {
+                        latest = group;
+                    }
+                }
+                std::cmp::Ordering::Less => {
+                    // A strict comparison keeps the first disk on a tie.
+                    if group.count >= read_quorum
+                        && older_readable.is_none_or(|current| (group.mod_time, group.count) > (current.mod_time, current.count))
+                    {
+                        older_readable = Some(group);
+                    }
+                }
+            }
+        }
+
+        if latest.count >= write_quorum {
+            return Self::pick_fileinfo_identity(disks, parts_metadata, &identities, latest.key, write_quorum);
+        }
+        if split_latest {
             return Err(DiskError::ErasureReadQuorum);
         }
 
-        groups.sort_by(|left, right| right.mod_time.cmp(&left.mod_time).then_with(|| right.count.cmp(&left.count)));
-        let latest_mod_time = groups[0].mod_time;
-
-        let mut older_start = 0;
-        while older_start < groups.len() && groups[older_start].mod_time == latest_mod_time {
-            if groups[older_start].count >= write_quorum {
-                return Self::pick_fileinfo_identity(disks, parts_metadata, &identities, groups[older_start].key, write_quorum);
-            }
-            older_start += 1;
-        }
-
-        if older_start > 1 {
-            return Err(DiskError::ErasureReadQuorum);
-        }
-
-        for group in groups.iter().skip(older_start) {
-            if group.count >= read_quorum {
-                return Self::pick_fileinfo_identity(disks, parts_metadata, &identities, group.key, read_quorum);
-            }
-        }
-
-        Err(DiskError::ErasureReadQuorum)
+        let readable = older_readable.ok_or(DiskError::ErasureReadQuorum)?;
+        Self::pick_fileinfo_identity(disks, parts_metadata, &identities, readable.key, read_quorum)
     }
 
     pub(super) fn find_file_info_in_quorum(
@@ -2109,8 +2123,8 @@ impl SetDisks {
         parts_metadata: &[FileInfo],
         fi: &FileInfo,
     ) -> (Vec<Option<DiskStore>>, Vec<FileInfo>) {
-        let mut shuffled_disks = vec![None; disks.len()];
-        let mut shuffled_parts_metadata = vec![FileInfo::default(); parts_metadata.len()];
+        let slots = disks.len().max(parts_metadata.len());
+        let mut sources: SmallVec<[Option<usize>; MAX_ERASURE_SET_DRIVE_COUNT]> = smallvec::smallvec![None; slots];
         let distribution = &fi.erasure.distribution;
 
         let mut inconsistent = 0;
@@ -2134,20 +2148,28 @@ impl SetDisks {
             // underflowing/indexing out of bounds (backlog#949).
             let Some(slot) = distribution[k]
                 .checked_sub(1)
-                .filter(|slot| *slot < shuffled_parts_metadata.len() && *slot < shuffled_disks.len())
+                .filter(|slot| *slot < parts_metadata.len() && *slot < disks.len())
             else {
                 inconsistent += 1;
                 continue;
             };
-            shuffled_parts_metadata[slot] = parts_metadata[k].clone();
-            shuffled_disks[slot].clone_from(&disks[k]);
+            sources[slot] = Some(k);
         }
 
-        if inconsistent < fi.erasure.parity_blocks {
-            return (shuffled_disks, shuffled_parts_metadata);
+        if inconsistent >= fi.erasure.parity_blocks {
+            return Self::shuffle_disks_and_parts_metadata(disks, parts_metadata, fi);
         }
 
-        Self::shuffle_disks_and_parts_metadata(disks, parts_metadata, fi)
+        // Decide which placement to use before cloning any per-shard metadata.
+        let shuffled_disks = sources[..disks.len()]
+            .iter()
+            .map(|source| source.and_then(|index| disks[index].clone()))
+            .collect();
+        let shuffled_parts_metadata = sources[..parts_metadata.len()]
+            .iter()
+            .map(|source| source.map(|index| parts_metadata[index].clone()).unwrap_or_default())
+            .collect();
+        (shuffled_disks, shuffled_parts_metadata)
     }
 
     pub(super) fn shuffle_disks_and_parts_metadata(
@@ -2378,6 +2400,36 @@ mod tests {
         let (_, selected) = SetDisks::pick_degraded_latest_fileinfo(&vec![None; 5], &metas, &errors, 2, 3)
             .expect("older metadata has read quorum and newer metadata lacks write quorum");
         assert_eq!(selected.mod_time, Some(older));
+    }
+
+    #[test]
+    fn degraded_metadata_quorum_preserves_disk_order_and_rejects_a_split_latest_generation() {
+        let latest = OffsetDateTime::from_unix_timestamp(1_700_000_002).expect("valid timestamp");
+        let older = latest - time::Duration::seconds(1);
+        let data_dir = Uuid::new_v4();
+        let mut metas: Vec<_> = ["latest", "first", "second", "second", "first", "offline"]
+            .into_iter()
+            .enumerate()
+            .map(|(slot, etag)| {
+                let mut meta = metadata_quorum_test_fileinfo(if slot == 0 { latest } else { older }, slot + 1);
+                meta.data_dir = Some(data_dir);
+                meta.erasure = FileInfo::new("bucket/object", 4, 2).erasure;
+                meta.erasure.index = slot + 1;
+                meta.metadata.insert("etag".to_owned(), etag.to_owned());
+                meta
+            })
+            .collect();
+        let disks = vec![None; 6];
+        let errs = [None, None, None, None, None, Some(DiskError::DiskNotFound)];
+        let (_, selected) = SetDisks::pick_degraded_latest_fileinfo(&disks, &metas, &errs, 2, 3)
+            .expect("equal older groups are ordered by first disk");
+        assert_eq!(selected.metadata.get("etag").map(String::as_str), Some("first"));
+
+        metas[5].mod_time = Some(latest);
+        assert!(matches!(
+            SetDisks::pick_degraded_latest_fileinfo(&disks, &metas, &[None, None, None, None, None, None], 2, 3),
+            Err(DiskError::ErasureReadQuorum)
+        ));
     }
 
     #[test]

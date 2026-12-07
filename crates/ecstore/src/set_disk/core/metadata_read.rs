@@ -116,6 +116,7 @@ pub(super) const ENV_RUSTFS_GET_METADATA_READ_VERSION_COALESCE_DELAY_MICROS: &st
     "RUSTFS_GET_METADATA_READ_VERSION_COALESCE_DELAY_MICROS";
 const DEFAULT_GET_METADATA_READ_VERSION_COALESCE_DELAY_MICROS: u64 = 200;
 const METRIC_GET_METADATA_READ_VERSION_COALESCER_TOTAL: &str = "rustfs_get_metadata_read_version_coalescer_total";
+const INLINE_READ_VERSION_BATCH_ITEMS: usize = 8;
 
 fn metadata_metrics_path(bucket: &str) -> &'static str {
     if crate::bucket::utils::is_meta_bucketname(bucket) {
@@ -228,7 +229,13 @@ impl ReadVersionCoalescerKey {
 
 #[derive(Default)]
 struct ReadVersionCoalescer {
-    lanes: HashMap<ReadVersionCoalescerKey, Vec<CoalescedReadVersionRequest>>,
+    lanes: HashMap<ReadVersionCoalescerKey, ReadVersionCoalescerLane>,
+}
+
+#[derive(Default)]
+struct ReadVersionCoalescerLane {
+    pending: Vec<CoalescedReadVersionRequest>,
+    delayed_flush: Option<tokio::task::AbortHandle>,
 }
 
 fn read_version_coalescer() -> &'static Mutex<ReadVersionCoalescer> {
@@ -306,19 +313,25 @@ pub(super) async fn enqueue_coalesced_read_version(
     let pending = {
         let mut coalescer = read_version_coalescer().lock().await;
         let lane = coalescer.lanes.entry(lane_key).or_default();
-        let schedule_delayed_flush = lane.is_empty();
-        lane.push(request);
-        if lane.len() >= BATCH_READ_VERSION_MAX_ITEMS {
-            coalescer.lanes.remove(&lane_key)
-        } else if schedule_delayed_flush {
-            let disk = disk.clone();
-            let task_opts = *opts;
-            tokio::spawn(async move {
-                tokio::time::sleep(read_version_coalescing_delay()).await;
-                flush_read_version_coalescer_lane(lane_key, disk, task_opts).await;
-            });
-            None
+        lane.pending.push(request);
+        if lane.pending.len() >= BATCH_READ_VERSION_MAX_ITEMS {
+            coalescer.lanes.remove(&lane_key).map(|lane| {
+                if let Some(delayed_flush) = lane.delayed_flush {
+                    delayed_flush.abort();
+                }
+                lane.pending
+            })
         } else {
+            if lane.delayed_flush.is_none() {
+                let disk = disk.clone();
+                let task_opts = *opts;
+                let delay = tokio::time::sleep(read_version_coalescing_delay());
+                let task = tokio::spawn(async move {
+                    delay.await;
+                    flush_read_version_coalescer_lane(lane_key, tokio::task::id(), disk, task_opts).await;
+                });
+                lane.delayed_flush = Some(task.abort_handle());
+            }
             None
         }
     };
@@ -335,10 +348,23 @@ pub(super) async fn enqueue_coalesced_read_version(
     response
 }
 
-async fn flush_read_version_coalescer_lane(lane_key: ReadVersionCoalescerKey, disk: DiskStore, opts: ReadOptions) {
+async fn flush_read_version_coalescer_lane(
+    lane_key: ReadVersionCoalescerKey,
+    task_id: tokio::task::Id,
+    disk: DiskStore,
+    opts: ReadOptions,
+) {
     let pending = {
         let mut coalescer = read_version_coalescer().lock().await;
-        coalescer.lanes.remove(&lane_key).unwrap_or_default()
+        // A full batch may have drained this lane and another may use its key.
+        match coalescer.lanes.entry(lane_key) {
+            std::collections::hash_map::Entry::Occupied(lane)
+                if lane.get().delayed_flush.as_ref().is_some_and(|flush| flush.id() == task_id) =>
+            {
+                lane.remove().pending
+            }
+            _ => return,
+        }
     };
     flush_read_version_coalescer_pending(lane_key, disk, opts, pending).await;
 }
@@ -347,8 +373,9 @@ async fn flush_read_version_coalescer_pending(
     lane_key: ReadVersionCoalescerKey,
     disk: DiskStore,
     opts: ReadOptions,
-    pending: Vec<CoalescedReadVersionRequest>,
+    mut pending: Vec<CoalescedReadVersionRequest>,
 ) {
+    pending.retain(|request| !request.tx.is_closed());
     if pending.is_empty() {
         return;
     }
@@ -366,7 +393,7 @@ async fn flush_read_version_coalescer_pending(
         }
     }
 
-    let mut senders = Vec::with_capacity(pending.len());
+    let mut senders: smallvec::SmallVec<[_; INLINE_READ_VERSION_BATCH_ITEMS]> = smallvec::SmallVec::with_capacity(pending.len());
     let mut items = Vec::with_capacity(pending.len());
     #[cfg(feature = "diagnostic-read-version-caller")]
     let mut contexts = Vec::with_capacity(pending.len());
@@ -377,7 +404,8 @@ async fn flush_read_version_coalescer_pending(
         contexts.push(request.context);
     }
 
-    let expected_items = items.iter().map(ExpectedBatchReadVersionItem::from).collect::<Vec<_>>();
+    let expected_items: smallvec::SmallVec<[_; INLINE_READ_VERSION_BATCH_ITEMS]> =
+        items.iter().map(ExpectedBatchReadVersionItem::from).collect();
     record_read_version_coalescer_event("attempted_batch", items.len());
     let batch = disk.batch_read_version(BatchReadVersionReq { items, opts });
     #[cfg(feature = "diagnostic-read-version-caller")]
@@ -552,6 +580,15 @@ pub(in crate::set_disk) struct MetadataFanoutDiagnostics {
     pub(in crate::set_disk) observations: Vec<MetadataFanoutObservation>,
 }
 
+pub(in crate::set_disk) struct MetadataFanoutSummary {
+    pub(in crate::set_disk) first_response_latency: Option<Duration>,
+    pub(in crate::set_disk) first_valid_response_latency: Option<Duration>,
+    pub(in crate::set_disk) slowest_response_latency: Option<Duration>,
+    pub(in crate::set_disk) valid_responses: usize,
+    pub(in crate::set_disk) ignored_responses: usize,
+    pub(in crate::set_disk) non_valid_responses: usize,
+}
+
 impl MetadataFanoutDiagnostics {
     pub(in crate::set_disk) fn new(fanout_duration: Duration, observations: Vec<MetadataFanoutObservation>) -> Self {
         Self {
@@ -568,28 +605,30 @@ impl MetadataFanoutDiagnostics {
         self.observations.iter().filter(|observation| observation.valid).count()
     }
 
-    pub(in crate::set_disk) fn ignored_responses(&self) -> usize {
-        self.observations.iter().filter(|observation| observation.ignored).count()
-    }
+    pub(in crate::set_disk) fn summary(&self) -> MetadataFanoutSummary {
+        let mut first_response = Duration::MAX;
+        let mut first_valid_response = Duration::MAX;
+        let mut slowest_response = Duration::ZERO;
+        let mut valid = 0;
+        let mut ignored = 0;
+        for observation in &self.observations {
+            first_response = first_response.min(observation.elapsed);
+            slowest_response = slowest_response.max(observation.elapsed);
+            if observation.valid {
+                first_valid_response = first_valid_response.min(observation.elapsed);
+                valid += 1;
+            }
+            ignored += usize::from(observation.ignored);
+        }
 
-    pub(in crate::set_disk) fn non_valid_responses(&self) -> usize {
-        self.total_responses().saturating_sub(self.valid_responses())
-    }
-
-    pub(in crate::set_disk) fn first_response_latency(&self) -> Option<Duration> {
-        self.observations.iter().map(|observation| observation.elapsed).min()
-    }
-
-    pub(in crate::set_disk) fn first_valid_response_latency(&self) -> Option<Duration> {
-        self.observations
-            .iter()
-            .filter(|observation| observation.valid)
-            .map(|observation| observation.elapsed)
-            .min()
-    }
-
-    pub(in crate::set_disk) fn slowest_response_latency(&self) -> Option<Duration> {
-        self.observations.iter().map(|observation| observation.elapsed).max()
+        MetadataFanoutSummary {
+            first_response_latency: (!self.observations.is_empty()).then_some(first_response),
+            first_valid_response_latency: (valid != 0).then_some(first_valid_response),
+            slowest_response_latency: (!self.observations.is_empty()).then_some(slowest_response),
+            valid_responses: valid,
+            ignored_responses: ignored,
+            non_valid_responses: self.total_responses() - valid,
+        }
     }
 
     pub(in crate::set_disk) fn quorum_candidate_latency(&self, read_quorum: usize) -> Option<Duration> {
@@ -615,21 +654,22 @@ impl MetadataFanoutDiagnostics {
             return;
         }
         rustfs_io_metrics::record_get_object_metadata_fanout_duration(path, self.fanout_duration.as_secs_f64());
-        if let Some(latency) = self.first_response_latency() {
+        let summary = self.summary();
+        if let Some(latency) = summary.first_response_latency {
             rustfs_io_metrics::record_get_object_first_metadata_response_latency(path, latency.as_secs_f64());
         }
-        if let Some(latency) = self.first_valid_response_latency() {
+        if let Some(latency) = summary.first_valid_response_latency {
             rustfs_io_metrics::record_get_object_first_valid_metadata_response_latency(path, latency.as_secs_f64());
         }
-        if let Some(latency) = self.slowest_response_latency() {
+        if let Some(latency) = summary.slowest_response_latency {
             rustfs_io_metrics::record_get_object_slowest_metadata_response_latency(path, latency.as_secs_f64());
         }
         rustfs_io_metrics::record_get_object_metadata_fanout_shape(
             path,
             self.total_responses(),
-            self.valid_responses(),
-            self.ignored_responses(),
-            self.non_valid_responses(),
+            summary.valid_responses,
+            summary.ignored_responses,
+            summary.non_valid_responses,
         );
         for observation in &self.observations {
             rustfs_io_metrics::record_get_object_metadata_response(path, observation.outcome);
@@ -774,8 +814,7 @@ fn data_read_inline_missing_shards_are_pending(
     candidate: &FileInfo,
     slots: &[MetadataDiskObservation],
     disks: &[Option<DiskStore>],
-    fanout_order: &[usize],
-    scheduled_fanout_len: usize,
+    is_scheduled: impl Fn(usize) -> bool,
 ) -> bool {
     let data_shards = candidate.erasure.data_blocks;
     if data_shards == 0
@@ -788,7 +827,8 @@ fn data_read_inline_missing_shards_are_pending(
         return false;
     }
     let distribution = &candidate.erasure.distribution;
-    let mut data_shards_seen_or_pending = vec![false; data_shards];
+    let mut data_shards_seen_or_pending: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]> =
+        smallvec::smallvec![false; data_shards];
     let mut missing_pending_data_shards = 0usize;
 
     for slot in slots {
@@ -805,11 +845,7 @@ fn data_read_inline_missing_shards_are_pending(
 
         let data_slot = block_index - 1;
         if slot.file_info().is_none_or(|metadata| metadata.name.is_empty()) {
-            let scheduled_and_not_failed = fanout_order
-                .get(..scheduled_fanout_len)
-                .is_some_and(|scheduled_disks| scheduled_disks.contains(&disk_index))
-                && slot.result.is_none();
-            if scheduled_and_not_failed {
+            if slot.result.is_none() && is_scheduled(disk_index) {
                 data_shards_seen_or_pending[data_slot] = true;
                 missing_pending_data_shards = missing_pending_data_shards.saturating_add(1);
                 continue;
@@ -1168,14 +1204,15 @@ impl SetDisks {
             let mut matching_votes = 0usize;
             let mut conflicting = false;
             let mut required_quorum: Option<usize> = None;
-            let mut grace_deadline: Option<tokio::time::Instant> = None;
+            let grace_sleep = None;
+            tokio::pin!(grace_sleep);
 
             loop {
-                let next = if let Some(deadline) = grace_deadline {
+                let next = if let Some(sleep) = grace_sleep.as_mut().as_pin_mut() {
                     tokio::select! {
                         biased;
                         item = pending.next() => item,
-                        _ = tokio::time::sleep_until(deadline) => None,
+                        _ = sleep => None,
                     }
                 } else {
                     pending.next().await
@@ -1187,7 +1224,7 @@ impl SetDisks {
                     Ok((res, elapsed)) => match res {
                         Ok(file_info) => {
                             // Votes only determine whether to arm the grace timer.
-                            let can_vote = grace_deadline.is_none() && !conflicting;
+                            let can_vote = grace_sleep.is_none() && !conflicting;
                             let valid = if let Some(observations) = &mut observations {
                                 let observation = MetadataFanoutObservation::from_file_info(&file_info, elapsed);
                                 let valid = observation.valid;
@@ -1233,12 +1270,12 @@ impl SetDisks {
                         slots[index].result = Some(Err(DiskError::Unexpected));
                     }
                 }
-                if grace_deadline.is_none()
+                if grace_sleep.is_none()
                     && !conflicting
                     && !pending.is_empty()
                     && required_quorum.is_some_and(|quorum| matching_votes >= quorum)
                 {
-                    grace_deadline = Some(tokio::time::Instant::now() + FULL_WAIT_POST_QUORUM_STRAGGLER_GRACE);
+                    grace_sleep.set(Some(tokio::time::sleep(FULL_WAIT_POST_QUORUM_STRAGGLER_GRACE)));
                 }
             }
             // Dropping remaining `AbortOnDropJoinHandle`s aborts hung tasks.
@@ -1454,6 +1491,7 @@ impl SetDisks {
             PostQuorumStragglerGrace,
         }
 
+        let mut wait_sleep = std::pin::pin!(None::<tokio::time::Sleep>);
         loop {
             let mut defer_pending_inline_data_shard = false;
             let active_timer = [
@@ -1466,10 +1504,21 @@ impl SetDisks {
             .min_by_key(|(deadline, _)| *deadline);
 
             let result = if let Some((deadline, timer_kind)) = active_timer {
+                if let Some(mut sleep) = wait_sleep.as_mut().as_pin_mut() {
+                    if sleep.deadline() != deadline {
+                        sleep.as_mut().reset(deadline);
+                    }
+                } else {
+                    wait_sleep.set(Some(tokio::time::sleep_until(deadline)));
+                }
+                let sleep = wait_sleep
+                    .as_mut()
+                    .as_pin_mut()
+                    .expect("active metadata deadline has a timer");
                 tokio::select! {
                     result = join_set.join_next_with_id() => result,
                     _ = async {
-                        tokio::time::sleep_until(deadline).await;
+                        sleep.await;
                         #[cfg(test)]
                         if matches!(
                             timer_kind,
@@ -1573,6 +1622,7 @@ impl SetDisks {
                     }
                 }
             } else {
+                wait_sleep.set(None);
                 join_set.join_next_with_id().await
             };
             let Some(result) = result else { break };
@@ -1665,13 +1715,9 @@ impl SetDisks {
                                 final_miss_reason_override = Some(reason);
                                 if bounded_fanout
                                     && reason == GET_METADATA_EARLY_STOP_REASON_DATA_READ_INLINE_MISSING_SHARD
-                                    && data_read_inline_missing_shards_are_pending(
-                                        candidate,
-                                        &slots,
-                                        disks,
-                                        &fanout_order,
-                                        next_fanout_index,
-                                    )
+                                    && data_read_inline_missing_shards_are_pending(candidate, &slots, disks, |index| {
+                                        tasks.get(index).is_some_and(Option::is_some)
+                                    })
                                 {
                                     defer_pending_inline_data_shard = true;
                                 } else {
@@ -1878,5 +1924,148 @@ impl SetDisks {
     #[inline]
     async fn read_version_fanout_barrier(object: &str, disk_index: usize) {
         rename_fanout_barrier::checkpoint(object, disk_index, rename_fanout_barrier::PHASE_READ_VERSION).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn coalescer_skips_cancelled_items_before_batch_dispatch() {
+        let directory = tempfile::tempdir().expect("create fixture disk");
+        let endpoint = disk::endpoint::Endpoint::try_from(directory.path().to_str().expect("UTF-8 fixture path"))
+            .expect("valid local endpoint");
+        let disk = disk::new_disk(
+            &endpoint,
+            &disk::DiskOption {
+                cleanup: false,
+                health_check: false,
+            },
+        )
+        .await
+        .expect("local disk opens");
+        let bucket = "coalescer-cancel-bucket";
+        disk.make_volume(bucket).await.expect("fixture bucket");
+        let opts = ReadOptions::default();
+        let lane = ReadVersionCoalescerKey::new(&disk, &opts);
+        let cancelled = "cancelled-coalescer-object";
+        let live = "live-coalescer-object";
+        let item = |object: &str| BatchReadVersionItem {
+            org_volume: bucket.to_owned(),
+            volume: bucket.to_owned(),
+            path: object.to_owned(),
+            version_id: String::new(),
+        };
+        let cancelled_calls = disk_call_counters::observe(cancelled);
+        let live_calls = disk_call_counters::observe(live);
+        let (cancelled_tx, cancelled_rx) = oneshot::channel();
+        drop(cancelled_rx);
+        let (live_tx, live_rx) = oneshot::channel();
+
+        flush_read_version_coalescer_pending(
+            lane,
+            disk.clone(),
+            opts,
+            vec![
+                CoalescedReadVersionRequest::new(item(cancelled), cancelled_tx),
+                CoalescedReadVersionRequest::new(item(live), live_tx),
+            ],
+        )
+        .await;
+
+        assert!(matches!(
+            live_rx.await.expect("active slot receives its disk error"),
+            Err(DiskError::FileNotFound)
+        ));
+        assert_eq!(live_calls.total(disk_call_counters::KIND_BATCH_READ_VERSION), 1);
+        assert_eq!(cancelled_calls.total(disk_call_counters::KIND_BATCH_READ_VERSION), 0);
+
+        let (tx, rx) = oneshot::channel();
+        drop(rx);
+        flush_read_version_coalescer_pending(lane, disk, opts, vec![CoalescedReadVersionRequest::new(item(cancelled), tx)]).await;
+        assert_eq!(cancelled_calls.total(disk_call_counters::KIND_BATCH_READ_VERSION), 0);
+    }
+    #[tokio::test]
+    async fn coalescer_deadline_starts_at_admission_and_skips_replaced_lane() {
+        let directory = tempfile::tempdir().expect("create fixture disk");
+        let endpoint = disk::endpoint::Endpoint::try_from(directory.path().to_str().expect("UTF-8 fixture path"))
+            .expect("valid local endpoint");
+        let disk = disk::new_disk(
+            &endpoint,
+            &disk::DiskOption {
+                cleanup: false,
+                health_check: false,
+            },
+        )
+        .await
+        .expect("fixture disk");
+        let opts = ReadOptions::default();
+        let key = ReadVersionCoalescerKey::new(&disk, &opts);
+        let item = || BatchReadVersionItem {
+            org_volume: "coalescer-deadline-bucket".to_owned(),
+            volume: "coalescer-deadline-bucket".to_owned(),
+            path: "coalescer-deadline-object".to_owned(),
+            version_id: String::new(),
+        };
+
+        temp_env::async_with_vars([(ENV_RUSTFS_GET_METADATA_READ_VERSION_COALESCE_DELAY_MICROS, Some("1000000"))], async {
+            tokio::time::pause();
+            let delay = Duration::from_secs(1);
+            let mut queued = Box::pin(enqueue_coalesced_read_version(disk.clone(), item(), &opts));
+            assert!(futures::poll!(queued.as_mut()).is_pending());
+            drop(queued);
+            // Advance before the spawned flusher has had a chance to poll.
+            tokio::time::advance(delay + Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
+            assert!(!read_version_coalescer().lock().await.lanes.contains_key(&key));
+
+            let mut old = Box::pin(enqueue_coalesced_read_version(disk.clone(), item(), &opts));
+            assert!(futures::poll!(old.as_mut()).is_pending());
+            drop(old);
+            read_version_coalescer()
+                .lock()
+                .await
+                .lanes
+                .remove(&key)
+                .expect("simulate the original lane draining at capacity");
+            tokio::time::advance(delay / 2).await;
+            let mut replacement = Box::pin(enqueue_coalesced_read_version(disk.clone(), item(), &opts));
+            assert!(futures::poll!(replacement.as_mut()).is_pending());
+            drop(replacement);
+            tokio::time::advance(delay / 2 + Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
+            assert!(read_version_coalescer().lock().await.lanes.contains_key(&key));
+            tokio::time::advance(delay).await;
+            tokio::task::yield_now().await;
+            assert!(!read_version_coalescer().lock().await.lanes.contains_key(&key));
+
+            let mut queued = Box::pin(enqueue_coalesced_read_version(disk.clone(), item(), &opts));
+            assert!(futures::poll!(queued.as_mut()).is_pending());
+            drop(queued);
+            let delayed_flush = {
+                let mut coalescer = read_version_coalescer().lock().await;
+                let lane = coalescer.lanes.get_mut(&key).expect("queued lane");
+                for _ in 0..BATCH_READ_VERSION_MAX_ITEMS - 2 {
+                    let (tx, rx) = oneshot::channel();
+                    drop(rx);
+                    lane.pending.push(CoalescedReadVersionRequest::new(item(), tx));
+                }
+                lane.delayed_flush.as_ref().expect("scheduled delay").clone()
+            };
+
+            let before_fill = tokio::time::Instant::now();
+            let mut last = Box::pin(enqueue_coalesced_read_version(disk, item(), &opts));
+            let _ = futures::poll!(last.as_mut());
+            for _ in 0..4 {
+                if delayed_flush.is_finished() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(delayed_flush.is_finished(), "a full batch cancels its delayed task");
+            assert!(before_fill.elapsed() < delay);
+        })
+        .await;
     }
 }

@@ -11850,23 +11850,27 @@ mod tests {
                 (ENV_RUSTFS_GET_METADATA_SLOWTAIL_FAULT_OBJECT_PREFIX, Some("objects/")),
             ],
             async {
-                let started = Instant::now();
-                let (parts_metadata, errs, _diagnostics) = tokio::time::timeout(
-                    Duration::from_millis(1200),
-                    SetDisks::read_all_fileinfo_observed(&disks, bucket, bucket, object, "", true, false, false, true, PARITY),
-                )
-                .await
-                .expect("3x4 metadata read with 4 hung drives must NOT stall for 5s")
-                .expect("metadata fanout should succeed on 8 surviving drives");
-                let elapsed = started.elapsed();
-                assert!(
-                    elapsed < Duration::from_millis(1000),
-                    "3x4 SIGSTOP metadata read must finish sub-second, took {elapsed:?}"
-                );
-                let ok_count = parts_metadata.iter().filter(|fi| fi.name == object).count();
-                assert_eq!(ok_count, 8, "all 8 surviving drives must be observed");
-                for (hung_slot, err) in errs.iter().enumerate().take(4) {
-                    assert_eq!(*err, Some(DiskError::Timeout), "hung slot {hung_slot} should be reported as Timeout");
+                for early_stop in [false, true] {
+                    let started = Instant::now();
+                    let (parts_metadata, errs, _diagnostics) = tokio::time::timeout(
+                        Duration::from_millis(1200),
+                        SetDisks::read_all_fileinfo_observed(
+                            &disks, bucket, bucket, object, "", true, false, false, early_stop, PARITY,
+                        ),
+                    )
+                    .await
+                    .expect("3x4 metadata read with 4 hung drives must NOT stall for 5s")
+                    .expect("metadata fanout should succeed on 8 surviving drives");
+                    let elapsed = started.elapsed();
+                    assert!(
+                        elapsed < Duration::from_millis(1000),
+                        "3x4 SIGSTOP metadata read must finish sub-second, took {elapsed:?}"
+                    );
+                    let ok_count = parts_metadata.iter().filter(|fi| fi.name == object).count();
+                    assert_eq!(ok_count, 8, "all 8 surviving drives must be observed");
+                    for (hung_slot, err) in errs.iter().enumerate().take(4) {
+                        assert_eq!(*err, Some(DiskError::Timeout), "hung slot {hung_slot} should be reported as Timeout");
+                    }
                 }
             },
         )
@@ -12179,17 +12183,13 @@ mod tests {
                 assert_eq!(errs, [None, Some(DiskError::DiskNotFound), None, None]);
                 assert!(files[1].name.is_empty());
                 assert!([0, 2, 3].into_iter().all(|index| files[index].name == object));
+                let summary = diagnostics.summary();
                 assert_eq!(diagnostics.total_responses(), 4);
-                assert_eq!(diagnostics.valid_responses(), 3);
-                assert_eq!(diagnostics.ignored_responses(), 1);
-                assert_eq!(diagnostics.first_response_latency(), Some(Duration::ZERO));
+                assert_eq!(summary.valid_responses, 3);
+                assert_eq!(summary.ignored_responses, 1);
+                assert_eq!(summary.first_response_latency, Some(Duration::ZERO));
                 assert_eq!(!diagnostics.fanout_duration.is_zero(), timing_enabled);
-                assert_eq!(
-                    diagnostics
-                        .slowest_response_latency()
-                        .is_some_and(|elapsed| !elapsed.is_zero()),
-                    timing_enabled
-                );
+                assert_eq!(summary.slowest_response_latency.is_some_and(|elapsed| !elapsed.is_zero()), timing_enabled);
             }
         }
         assert_eq!(reads.total(disk_call_counters::KIND_READ_VERSION), 12);
@@ -16350,13 +16350,14 @@ mod tests {
             ],
         );
 
+        let summary = diagnostics.summary();
         assert_eq!(diagnostics.total_responses(), 3);
-        assert_eq!(diagnostics.valid_responses(), 1);
-        assert_eq!(diagnostics.ignored_responses(), 1);
-        assert_eq!(diagnostics.non_valid_responses(), 2);
-        assert_eq!(diagnostics.first_response_latency(), Some(Duration::from_millis(10)));
-        assert_eq!(diagnostics.first_valid_response_latency(), Some(Duration::from_millis(30)));
-        assert_eq!(diagnostics.slowest_response_latency(), Some(Duration::from_millis(30)));
+        assert_eq!(summary.valid_responses, 1);
+        assert_eq!(summary.ignored_responses, 1);
+        assert_eq!(summary.non_valid_responses, 2);
+        assert_eq!(summary.first_response_latency, Some(Duration::from_millis(10)));
+        assert_eq!(summary.first_valid_response_latency, Some(Duration::from_millis(30)));
+        assert_eq!(summary.slowest_response_latency, Some(Duration::from_millis(30)));
         assert_eq!(diagnostics.quorum_candidate_latency(0), Some(Duration::ZERO));
         assert_eq!(diagnostics.quorum_candidate_latency(1), Some(Duration::from_millis(30)));
         assert_eq!(diagnostics.quorum_candidate_latency(2), None);
