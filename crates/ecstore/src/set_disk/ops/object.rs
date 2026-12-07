@@ -4275,7 +4275,7 @@ pub(in crate::set_disk) fn merge_replication_metadata_lww(
 ) -> bool {
     use rustfs_utils::http::headers::AMZ_OBJECT_TAGGING;
     use rustfs_utils::http::metadata_compat::{
-        SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP, SUFFIX_OBJECTLOCK_RETENTION_TIMESTAMP, SUFFIX_TAGGING_TIMESTAMP, get_str,
+        SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP, SUFFIX_OBJECTLOCK_RETENTION_TIMESTAMP, SUFFIX_TAGGING_TIMESTAMP, get_str_ref,
         remove_str,
     };
     use time::format_description::well_known::Rfc3339;
@@ -4298,8 +4298,9 @@ pub(in crate::set_disk) fn merge_replication_metadata_lww(
     for (inbound_timestamp, timestamp_suffix, value_keys) in categories {
         let Some(inbound_timestamp) = inbound_timestamp else { continue };
         let is_category_value_key = |key: &str| value_keys.iter().any(|value_key| key.eq_ignore_ascii_case(value_key));
-        let stored_timestamp = get_str(existing, timestamp_suffix).and_then(|value| OffsetDateTime::parse(&value, &Rfc3339).ok());
-        if stored_timestamp.is_some_and(|stored| stored > inbound_timestamp) {
+        if let Some(stored_value) = get_str_ref(existing, timestamp_suffix)
+            && OffsetDateTime::parse(stored_value, &Rfc3339).is_ok_and(|stored| stored > inbound_timestamp)
+        {
             inbound.retain(|key, _| !is_category_value_key(key));
             remove_str(inbound, timestamp_suffix);
             for (key, value) in existing {
@@ -4311,12 +4312,10 @@ pub(in crate::set_disk) fn merge_replication_metadata_lww(
             // copy: a MinIO-written version may carry only the
             // x-minio-internal- key, and the dual-key invariant requires every
             // write to produce both keys.
-            if let Some(stored_value) = get_str(existing, timestamp_suffix) {
-                rustfs_utils::http::insert_str(inbound, timestamp_suffix, stored_value);
-            }
+            rustfs_utils::http::insert_str(inbound, timestamp_suffix, stored_value.to_owned());
             changed = true;
         } else if let Ok(source_authored) = inbound_timestamp.format(&Rfc3339)
-            && get_str(inbound, timestamp_suffix).as_deref() != Some(source_authored.as_str())
+            && get_str_ref(inbound, timestamp_suffix) != Some(source_authored.as_str())
         {
             rustfs_utils::http::insert_str(inbound, timestamp_suffix, source_authored);
             changed = true;
@@ -4340,7 +4339,7 @@ pub(in crate::set_disk) fn apply_replication_lww_categories_to_locked_metadata(
 ) -> bool {
     use rustfs_utils::http::headers::AMZ_OBJECT_TAGGING;
     use rustfs_utils::http::metadata_compat::{
-        SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP, SUFFIX_OBJECTLOCK_RETENTION_TIMESTAMP, SUFFIX_TAGGING_TIMESTAMP, get_str,
+        SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP, SUFFIX_OBJECTLOCK_RETENTION_TIMESTAMP, SUFFIX_TAGGING_TIMESTAMP, get_str_ref,
         insert_str,
     };
     use time::format_description::well_known::Rfc3339;
@@ -4363,38 +4362,38 @@ pub(in crate::set_disk) fn apply_replication_lww_categories_to_locked_metadata(
     for (inbound_timestamp, timestamp_suffix, value_keys) in categories {
         let Some(inbound_timestamp) = inbound_timestamp else { continue };
         let is_category_value_key = |key: &str| value_keys.iter().any(|value_key| key.eq_ignore_ascii_case(value_key));
-        let stored_timestamp = get_str(target, timestamp_suffix).and_then(|value| OffsetDateTime::parse(&value, &Rfc3339).ok());
-        if stored_timestamp.is_some_and(|stored| stored > inbound_timestamp) {
-            if let Some(stored_value) = get_str(target, timestamp_suffix) {
-                let rustfs_key = format!("{}{timestamp_suffix}", rustfs_utils::http::RUSTFS_INTERNAL_PREFIX);
-                let minio_key = format!("{}{timestamp_suffix}", rustfs_utils::http::MINIO_INTERNAL_PREFIX);
-                if target.get(&rustfs_key).map(String::as_str) != Some(stored_value.as_str())
-                    || target.get(&minio_key).map(String::as_str) != Some(stored_value.as_str())
-                {
-                    insert_str(target, timestamp_suffix, stored_value);
-                    changed = true;
-                }
+        if let Some(stored_value) = get_str_ref(target, timestamp_suffix)
+            && OffsetDateTime::parse(stored_value, &Rfc3339).is_ok_and(|stored| stored > inbound_timestamp)
+        {
+            let rustfs_key = format!("{}{timestamp_suffix}", rustfs_utils::http::RUSTFS_INTERNAL_PREFIX);
+            let minio_key = format!("{}{timestamp_suffix}", rustfs_utils::http::MINIO_INTERNAL_PREFIX);
+            if target.get(&rustfs_key).map(String::as_str) != Some(stored_value)
+                || target.get(&minio_key).map(String::as_str) != Some(stored_value)
+            {
+                let stored_value = stored_value.to_owned();
+                insert_str(target, timestamp_suffix, stored_value);
+                changed = true;
             }
             continue;
         }
 
-        let mut next_values: Vec<(&str, String)> = Vec::new();
+        let mut next_values = smallvec::SmallVec::<[(&str, &str); 2]>::new();
         for &canonical_key in value_keys {
             if let Some(value) = inbound.get(canonical_key) {
                 if canonical_key == AMZ_OBJECT_TAGGING && value.is_empty() {
                     continue;
                 }
-                next_values.push((canonical_key, value.clone()));
+                next_values.push((canonical_key, value.as_str()));
             }
         }
         let existing_matches = target.iter().filter(|(key, _)| is_category_value_key(key)).count() == next_values.len()
             && next_values
                 .iter()
-                .all(|(key, value)| target.get(*key).is_some_and(|stored| stored == value));
+                .all(|(key, value)| target.get(*key).is_some_and(|stored| stored.as_str() == *value));
         if !existing_matches {
             target.retain(|key, _| !is_category_value_key(key));
             for (key, value) in next_values {
-                target.insert(key.to_string(), value);
+                target.insert(key.to_owned(), value.to_owned());
             }
             changed = true;
         }
@@ -16706,6 +16705,25 @@ mod replication_lww_tests {
     /// retention change) can only reach this site through the authorized
     /// replication write, so the commit-time WORM gate must not reject it
     /// because the destination version is currently locked.
+    #[test]
+    fn locked_replication_tagging_replay_preserves_timestamp_and_can_clear_tags() {
+        let mut target = HashMap::from([(AMZ_OBJECT_TAGGING.to_owned(), "site=local".to_owned())]);
+        insert_str(&mut target, SUFFIX_TAGGING_TIMESTAMP, T_NEW.to_owned());
+        let opts = ObjectOptions {
+            replication_request: true,
+            replication_tagging_timestamp: Some(parse_ts(T_NEW)),
+            ..Default::default()
+        };
+        let mut inbound = target.clone();
+        assert!(!apply_replication_lww_categories_to_locked_metadata(&mut target, &inbound, &opts));
+
+        inbound.insert(AMZ_OBJECT_TAGGING.to_owned(), String::new());
+        assert!(apply_replication_lww_categories_to_locked_metadata(&mut target, &inbound, &opts));
+        assert!(!target.contains_key(AMZ_OBJECT_TAGGING));
+        assert_eq!(get_str(&target, SUFFIX_TAGGING_TIMESTAMP).as_deref(), Some(T_NEW));
+        assert!(!apply_replication_lww_categories_to_locked_metadata(&mut target, &inbound, &opts));
+    }
+
     #[tokio::test]
     async fn inbound_newer_legal_hold_release_updates_locked_version() {
         let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
