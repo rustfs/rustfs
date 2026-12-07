@@ -81,7 +81,8 @@ env:
   # Package used by the nightly run (workflow_dispatch inputs are empty for
   # workflow_run events), i.e. the latest nightly deb published by nightly-gnu.yml.
   RUSTFS_NIGHTLY_PACKAGE_URL: ${{ vars.RUSTFS_NIGHTLY_PACKAGE_URL || 'https://dl.rustfs.com/artifacts/rustfs/packages/nightly/rustfs-nightly-latest.deb' }}
-  # Cross-repo token for uploading reports to rustfs/dashboard (set in repo settings)
+  # Cross-repo token for uploading reports to rustfs/performance.
+  # The token needs Contents read/write on that repository.
   PF_TESTING_GH_TOKEN: ${{ secrets.PF_TESTING_GH_TOKEN }}
 
 jobs:
@@ -209,61 +210,131 @@ jobs:
           set -euo pipefail
           read -r -a NODES <<< "${RUSTFS_NODES}"
           [ "${#NODES[@]}" -gt 0 ] || { echo "RUSTFS_NODES is empty"; exit 1; }
-          NODE="${NODES[0]}"
           SSH_USER="${RUSTFS_SSH_USER:-azureuser}"
-          {
-            echo "Node: ${NODE}"
-            echo "Command: rustfs --version"
-            echo ""
-            ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new \
-              "${SSH_USER}@${NODE}" 'rustfs --version'
-          } > "${VERSION_FILE}"
+          # The deb's service unit runs /usr/bin/rustfs server. Read that binary
+          # on every node and keep the text only when every node prints the same output.
+          version_text=""
+          for node in "${NODES[@]}"; do
+            if ! output="$(ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new \
+              "${SSH_USER}@${node}" '/usr/bin/rustfs --version')"; then
+              echo "failed to collect rustfs --version"
+              exit 1
+            fi
+            if [ -z "$(printf '%s' "${output}" | tr -d '[:space:]')" ]; then
+              echo "rustfs --version produced no output"
+              exit 1
+            fi
+            if [ -z "${version_text}" ]; then
+              version_text="${output}"
+            elif [ "${output}" != "${version_text}" ]; then
+              echo "rustfs --version differs across nodes"
+              exit 1
+            fi
+          done
+          printf '%s\n' "${version_text}" > "${VERSION_FILE}"
 
-      - name: Upload report to dashboard (reports/YYYY-MM-DD.md)
+      - name: Upload report to performance (reports/YYYY-MM-DD.md)
         id: chain_report
         if: ${{ steps.benchmark.conclusion == 'success' }}
         env:
           GH_TOKEN: ${{ env.PF_TESTING_GH_TOKEN }}
           RESULT_DIR: ${{ env.RUSTFS_RESULT_DIR }}
+          PACKAGE_LABEL: ${{ inputs.package_url || 'nightly (R2 latest)' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RUN_TRIGGER: ${{ github.event_name }}
         run: |
           set -euo pipefail
+          if [ ! -s "${VERSION_FILE}" ] || [ -z "$(tr -d '[:space:]' < "${VERSION_FILE}")" ]; then
+            echo "version info is missing or empty"
+            exit 1
+          fi
           if [ -z "${GH_TOKEN:-}" ]; then
             echo "PF_TESTING_GH_TOKEN is not configured; skipping report upload"
             exit 0
           fi
           SUMMARY="${RESULT_DIR}/summary.md"
-          [ -s "${SUMMARY}" ] || { echo "summary.md not found at ${SUMMARY}"; exit 1; }
+          [ -s "${SUMMARY}" ] || { echo "summary.md not found"; exit 1; }
           DATE="$(date -u +%Y-%m-%d)"
+          export DATE
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          patterns = [
+              re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"),
+              re.compile(r"rustfs-node", re.I),
+              re.compile(r"minioadmin", re.I),
+              re.compile(r"rustfs@", re.I),
+              re.compile(r"/root/"),
+              re.compile(r"ACCESS_KEY|SECRET_KEY|PASSWORD\s*="),
+              re.compile(r"jumpbox", re.I),
+              re.compile(r"\bvm\d{3}\b", re.I),
+              re.compile(r"PRIVATE KEY"),
+              re.compile(r"[\u3400-\u9FFF\uF900-\uFAFF\u3040-\u30FF\u3000-\u303F\uFF00-\uFFEF]"),
+          ]
+
+          def forbidden(text):
+              return any(pattern.search(text) for pattern in patterns)
+
+          version = Path(os.environ["VERSION_FILE"]).read_text(encoding="utf-8")
+          if not version.strip():
+              sys.stderr.write("version info is missing or empty\n")
+              raise SystemExit(1)
+          if forbidden(version):
+              sys.stderr.write("version info is not publishable\n")
+              raise SystemExit(1)
+          summary = Path(os.environ["RESULT_DIR"], "summary.md").read_text(encoding="utf-8")
+          # The benchmark summary records the warp target for the private artifact.
+          # Omit lines that would put lab hosts, addresses, credentials, or
+          # non-English text into the public report.
+          kept = [line for line in summary.splitlines() if not forbidden(line)]
+          body = "\n".join(kept).strip()
+          if not body:
+              sys.stderr.write("summary has no publishable content\n")
+              raise SystemExit(1)
+          package = os.environ.get("PACKAGE_LABEL", "").strip() or "nightly (R2 latest)"
+          if forbidden(package):
+              package = "provided package"
+          date = os.environ["DATE"]
+          report = "\n".join([
+              "# RustFS nightly build performance testing report",
+              "",
+              f"- **Date**: {date}",
+              f"- **Run**: {os.environ['RUN_URL']}",
+              f"- **Attempt**: {os.environ['GITHUB_RUN_ATTEMPT']}",
+              f"- **Workflow Commit**: {os.environ['GITHUB_SHA']}",
+              f"- **Trigger**: {os.environ['RUN_TRIGGER']}",
+              f"- **Package**: {package}",
+              "",
+              body,
+              "",
+              "## Version info",
+              "",
+              "```text",
+              version.rstrip("\n"),
+              "```",
+              "",
+          ])
+          if forbidden(report):
+              sys.stderr.write("report is not publishable\n")
+              raise SystemExit(1)
+          Path(os.environ["REPORT_FILE"]).write_text(report, encoding="utf-8")
+          PY
           REPORT_PATH="reports/${DATE}.md"
-          {
-            echo "# RustFS nightly build performance testing report"
-            echo ""
-            echo "- **Date**: ${DATE}"
-            echo "- **Run**: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-            echo "- **Attempt**: ${GITHUB_RUN_ATTEMPT}"
-            echo "- **Workflow Commit**: ${GITHUB_SHA}"
-            echo "- **Trigger**: ${{ github.event_name }}"
-            echo "- **Package**: ${{ inputs.package_url || 'nightly (R2 latest)' }}"
-            echo ""
-            cat "${SUMMARY}"
-            echo ""
-            echo "## RustFS version"
-            echo '```text'
-            cat "${VERSION_FILE}"
-            echo '```'
-          } > "${REPORT_FILE}"
           CONTENT="$(python3 -c 'import base64,sys; print(base64.b64encode(open(sys.argv[1],"rb").read()).decode())' "${REPORT_FILE}")"
-          SHA="$(gh api "repos/rustfs/dashboard/contents/${REPORT_PATH}" -q '.sha' 2>/dev/null || true)"
+          SHA="$(gh api "repos/rustfs/performance/contents/${REPORT_PATH}" -q '.sha' 2>/dev/null || true)"
           if [ -n "${SHA}" ]; then
             jq -n --arg msg "report: ${DATE}" --arg content "${CONTENT}" --arg sha "${SHA}" \
               '{message:$msg, content:$content, sha:$sha}' \
-              | gh api --method PUT "repos/rustfs/dashboard/contents/${REPORT_PATH}" --input - >/dev/null
-            echo "updated ${REPORT_PATH} in rustfs/dashboard"
+              | gh api --method PUT "repos/rustfs/performance/contents/${REPORT_PATH}" --input - >/dev/null
+            echo "updated ${REPORT_PATH} in rustfs/performance"
           else
             jq -n --arg msg "report: ${DATE}" --arg content "${CONTENT}" \
               '{message:$msg, content:$content}' \
-              | gh api --method PUT "repos/rustfs/dashboard/contents/${REPORT_PATH}" --input - >/dev/null
-            echo "created ${REPORT_PATH} in rustfs/dashboard"
+              | gh api --method PUT "repos/rustfs/performance/contents/${REPORT_PATH}" --input - >/dev/null
+            echo "created ${REPORT_PATH} in rustfs/performance"
           fi
 
       - name: Manage backlog issues (dedup / label / auto-close)
