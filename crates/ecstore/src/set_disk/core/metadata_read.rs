@@ -63,24 +63,46 @@ use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinSet;
 
 struct MetadataReadTarget {
-    original_bucket: Option<Box<str>>,
-    bucket: Box<str>,
-    object: Box<str>,
-    version_id: Box<str>,
+    text: String,
+    bucket_len: usize,
+    object_len: usize,
+    version_len: usize,
+    has_bucket_alias: bool,
 }
 
 impl MetadataReadTarget {
     fn new(original_bucket: &str, bucket: &str, object: &str, version_id: &str) -> Self {
+        let bucket_alias = (original_bucket != bucket).then_some(original_bucket);
+        let bucket_len = bucket.len();
+        let object_len = object.len();
+        let version_len = version_id.len();
+        let mut text = String::with_capacity(bucket_len + object_len + version_len + bucket_alias.map_or(0, str::len));
+        // The recorded lengths are byte boundaries between whole UTF-8 strings.
+        text.push_str(bucket);
+        text.push_str(object);
+        text.push_str(version_id);
+        if let Some(bucket_alias) = bucket_alias {
+            text.push_str(bucket_alias);
+        }
         Self {
-            original_bucket: (original_bucket != bucket).then(|| original_bucket.into()),
-            bucket: bucket.into(),
-            object: object.into(),
-            version_id: version_id.into(),
+            text,
+            bucket_len,
+            object_len,
+            version_len,
+            has_bucket_alias: bucket_alias.is_some(),
         }
     }
 
-    fn original_bucket(&self) -> &str {
-        self.original_bucket.as_deref().unwrap_or(&self.bucket)
+    fn parts(&self) -> (&str, &str, &str, &str) {
+        let (bucket, rest) = self.text.split_at(self.bucket_len);
+        // Latest-version reads usually have no version or bucket alias bytes.
+        if rest.len() == self.object_len {
+            let original_bucket = if self.has_bucket_alias { "" } else { bucket };
+            return (original_bucket, bucket, rest, "");
+        }
+        let (object, remainder) = rest.split_at(self.object_len);
+        let (version_id, alias) = remainder.split_at(self.version_len);
+        (if self.has_bucket_alias { alias } else { bucket }, bucket, object, version_id)
     }
 }
 
@@ -1163,7 +1185,7 @@ impl SetDisks {
             let diagnostic_context = diagnostic_context;
             let task = AbortOnDropJoinHandle(tokio::spawn(crate::cluster::rpc::with_captured_request_id(async move {
                 let read = async move {
-                    let object = target.object.as_ref();
+                    let (original_bucket, bucket, object, version_id) = target.parts();
                     let response_start = timing_enabled.then(Instant::now);
                     Self::record_read_version_call(object, disk_index);
                     #[cfg(test)]
@@ -1174,10 +1196,10 @@ impl SetDisks {
                     }
                     let result = read_version_via_coalescer(
                         disk,
-                        target.original_bucket(),
-                        &target.bucket,
+                        original_bucket,
+                        bucket,
                         object,
-                        &target.version_id,
+                        version_id,
                         &task_opts,
                         allow_coalescing,
                     )
@@ -1428,7 +1450,7 @@ impl SetDisks {
             let diagnostic_context = diagnostic_context;
             let task = join_set.spawn(crate::cluster::rpc::with_captured_request_id(async move {
                 let read = async move {
-                    let object = target.object.as_ref();
+                    let (original_bucket, bucket, object, version_id) = target.parts();
                     let response_start = stage_metrics_enabled.then(Instant::now);
                     let result = if let Some(disk) = disk {
                         #[cfg(test)]
@@ -1449,10 +1471,10 @@ impl SetDisks {
                         }
                         read_version_via_coalescer(
                             disk,
-                            target.original_bucket(),
-                            &target.bucket,
+                            original_bucket,
+                            bucket,
                             object,
-                            &target.version_id,
+                            version_id,
                             &task_opts,
                             allow_coalescing,
                         )
@@ -1942,14 +1964,16 @@ mod tests {
     #[test]
     fn metadata_read_target_preserves_bucket_alias_and_version() {
         let plain = MetadataReadTarget::new("bucket", "bucket", "object", "");
-        assert_eq!(plain.original_bucket(), "bucket");
-        assert!(plain.version_id.is_empty());
+        assert_eq!(plain.parts(), ("bucket", "bucket", "object", ""));
 
-        let mapped = MetadataReadTarget::new("original", "resolved", "prefix/object", "version");
-        assert_eq!(mapped.original_bucket(), "original");
-        assert_eq!(mapped.bucket.as_ref(), "resolved");
-        assert_eq!(mapped.object.as_ref(), "prefix/object");
-        assert_eq!(mapped.version_id.as_ref(), "version");
+        let mapped = MetadataReadTarget::new("original", "resolved", "prefix/对象", "version");
+        assert_eq!(mapped.parts(), ("original", "resolved", "prefix/对象", "version"));
+
+        let empty_original = MetadataReadTarget::new("", "bucket", "object", "");
+        assert_eq!(empty_original.parts(), ("", "bucket", "object", ""));
+
+        let aliased_latest = MetadataReadTarget::new("original", "bucket", "object", "");
+        assert_eq!(aliased_latest.parts(), ("original", "bucket", "object", ""));
     }
 
     #[tokio::test]
