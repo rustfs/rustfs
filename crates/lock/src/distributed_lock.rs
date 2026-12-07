@@ -1727,6 +1727,27 @@ impl DistributedLock {
         self.quorum == other.quorum && same_write_voters(&self.clients, &other.clients)
     }
 
+    pub(crate) fn owns_write_quorum(&self, resource: &ObjectKey, guard: &DistributedLockGuard) -> bool {
+        if guard.lock_type != LockType::Exclusive || guard.disarmed || guard.is_lock_lost() || &guard.lock_id.resource != resource
+        {
+            return false;
+        }
+
+        let votes = guard.write_votes();
+        self.clients
+            .iter()
+            .enumerate()
+            .filter(|(index, client)| {
+                !self.clients[..*index].iter().any(|previous| Arc::ptr_eq(previous, client))
+                    && votes
+                        .iter()
+                        .any(|vote| Arc::ptr_eq(&vote.client, client) && !vote.lease.is_lost())
+            })
+            .take(self.quorum)
+            .count()
+            == self.quorum
+    }
+
     /// Create new distributed lock
     pub fn new(namespace: String, clients: Vec<Arc<dyn LockClient>>, quorum: usize) -> Self {
         Self::new_shared(namespace.into(), clients.into(), quorum)
@@ -4186,15 +4207,19 @@ mod tests {
         let key = ObjectKey::new("bucket", "catalog");
         let timeout = Duration::from_secs(1);
         let owner = fixed.extend_write_lock(key.clone(), "catalog", timeout, &[]).await.unwrap();
+        assert!(fixed.owns_write_quorum(&key, &owner));
+        assert!(!target.owns_write_quorum(&key, &owner));
         let original: Vec<_> = owner.granted_lock_ids().cloned().collect();
         let fixed_guard = Arc::new(NamespaceLockGuard::Standard(owner));
         let held = [fixed_guard];
         let group = target.extend_write_lock(key.clone(), "put", timeout, &held).await.unwrap();
+        assert!(target.owns_write_quorum(&key, &group));
         assert_eq!(group.granted_lock_ids().count(), 3);
         assert_eq!(group.granted_lock_ids().filter(|id| original.contains(id)).count(), 2);
         drop(held);
         assert!(!group.is_lock_lost(), "the publication must retain its original owners");
         let different = ObjectKey::new("bucket", "another-key");
+        assert!(!target.owns_write_quorum(&different, &group));
         let group = Arc::new(NamespaceLockGuard::Standard(group));
         let independent = target
             .extend_write_lock(different.clone(), "another", timeout, std::slice::from_ref(&group))
@@ -4204,6 +4229,7 @@ mod tests {
         let NamespaceLockGuard::Standard(group) = group.as_ref() else { unreachable!() };
         group.write_votes()[0].lease.mark_lost();
         assert!(group.is_lock_lost(), "the target requires every member of its three-vote quorum");
+        assert!(!target.owns_write_quorum(&key, group));
         tokio::time::timeout(timeout, group.lock_lost.notified()).await.unwrap();
         assert!(!independent.is_lock_lost());
     }
@@ -4229,6 +4255,7 @@ mod tests {
         );
         for disarm in [false, true] {
             let mut group = target.extend_write_lock(key.clone(), "target", timeout, held).await.unwrap();
+            assert!(!duplicate.owns_write_quorum(&key, &group));
             let signal = group.lock_lost();
             let wait = signal.notified();
             tokio::pin!(wait);
@@ -4238,6 +4265,7 @@ mod tests {
             } else {
                 assert!(group.release());
             }
+            assert!(!target.owns_write_quorum(&key, &group));
             tokio::time::timeout(timeout, wait)
                 .await
                 .expect("invalidate the active waiter");

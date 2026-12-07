@@ -61,6 +61,19 @@ impl NamespaceLockWrapper {
         WriteLockBackend(self.lock.clone())
     }
 
+    /// Check whether a retained guard still covers this resource and write domain.
+    pub fn is_held_exclusively_by(&self, guard: &NamespaceLockGuard) -> bool {
+        match (&self.lock, guard) {
+            (NamespaceLock::Distributed(lock), NamespaceLockGuard::Standard(guard)) => {
+                lock.owns_write_quorum(&self.resource, guard)
+            }
+            (NamespaceLock::Local(lock), NamespaceLockGuard::Fast(guard)) => {
+                guard.key() == &self.resource && guard.mode() == crate::fast_lock::LockMode::Exclusive && lock.holds_guard(guard)
+            }
+            _ => false,
+        }
+    }
+
     /// Create a new wrapper with the lock, resource, and owner
     pub fn new(lock: NamespaceLock, resource: ObjectKey, owner: String) -> Self {
         Self { lock, resource, owner }
