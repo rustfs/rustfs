@@ -2046,6 +2046,27 @@ mod lifecycle_delete_all_plan_tests {
         );
     }
 
+    #[test]
+    fn put_layout_marker_cleanup_preserves_revision_only_during_data_movement() {
+        use crate::object_api::{ENCRYPTED_FRAME_LAYOUT_FIXED8K_SUFFIX, LOGICAL_BODY_REVISION_SUFFIX};
+        use rustfs_utils::http::metadata_compat::{MINIO_INTERNAL_PREFIX, RUSTFS_INTERNAL_PREFIX};
+
+        let layout = format!("{MINIO_INTERNAL_PREFIX}{ENCRYPTED_FRAME_LAYOUT_FIXED8K_SUFFIX}").to_ascii_uppercase();
+        let revision = format!("{RUSTFS_INTERNAL_PREFIX}{LOGICAL_BODY_REVISION_SUFFIX}");
+        let user_key = format!("x-amz-meta-{LOGICAL_BODY_REVISION_SUFFIX}");
+        for data_movement in [false, true] {
+            let mut metadata = HashMap::from([
+                (layout.clone(), "old-layout".to_owned()),
+                (revision.clone(), "old-revision".to_owned()),
+                (user_key.clone(), "user-value".to_owned()),
+            ]);
+            clear_inherited_put_layout_markers(&mut metadata, data_movement);
+            assert!(!metadata.contains_key(&layout));
+            assert_eq!(metadata.get(&revision).map(String::as_str), data_movement.then_some("old-revision"));
+            assert_eq!(metadata.get(&user_key).map(String::as_str), Some("user-value"));
+        }
+    }
+
     #[cfg(not(feature = "m-compatible"))]
     #[tokio::test]
     async fn put_object_stamps_the_v2_frame_layout_marker_only_when_enabled() {
@@ -2564,6 +2585,24 @@ mod restore_metadata_update_tests {
         replacement.remove(metadata_keys::RESTORE);
         assert!(restore_metadata_update_preserves_protected_metadata(&existing, &replacement));
     }
+}
+
+fn clear_inherited_put_layout_markers(metadata: &mut HashMap<String, String>, preserve_body_revision: bool) {
+    use rustfs_utils::http::metadata_compat::{remove_str, strip_internal_prefix_preserving_case};
+
+    if preserve_body_revision {
+        remove_str(metadata, crate::object_api::ENCRYPTED_FRAME_LAYOUT_FIXED8K_SUFFIX);
+        return;
+    }
+    if metadata.is_empty() {
+        return;
+    }
+    metadata.retain(|key, _| {
+        strip_internal_prefix_preserving_case(key).is_none_or(|suffix| {
+            !suffix.eq_ignore_ascii_case(crate::object_api::ENCRYPTED_FRAME_LAYOUT_FIXED8K_SUFFIX)
+                && !suffix.eq_ignore_ascii_case(crate::object_api::LOGICAL_BODY_REVISION_SUFFIX)
+        })
+    });
 }
 
 async fn get_object_reader_with_context(
@@ -4935,13 +4974,7 @@ impl SetDisks {
         // passthrough, data movement) describes some other object identity and
         // this write mints a fresh data_dir. Stamp only when this put actually
         // encrypts its stream locally, which is when the v2 write switch is on.
-        rustfs_utils::http::metadata_compat::remove_str(
-            &mut user_defined,
-            crate::object_api::ENCRYPTED_FRAME_LAYOUT_FIXED8K_SUFFIX,
-        );
-        if !opts.data_movement {
-            rustfs_utils::http::metadata_compat::remove_str(&mut user_defined, crate::object_api::LOGICAL_BODY_REVISION_SUFFIX);
-        }
+        clear_inherited_put_layout_markers(&mut user_defined, opts.data_movement);
         if crate::io_support::rio::encryption_frame_v2_enabled()
             && !opts.preserve_ciphertext
             && !opts.data_movement
