@@ -6896,10 +6896,9 @@ impl SetDisks {
                 {
                     put_tier_free_version_source = rename_commit
                         .old_current_source
-                        .as_ref()
                         // Restored objects can still own a remote payload.
                         .filter(|source| !source.deleted && source.transition_status == TRANSITION_COMPLETE)
-                        .map(|source| build_get_object_info(source, &commit_bucket, &commit_object, commit_versioned));
+                        .map(|source| ObjectInfo::from_owned_file_info(source, &commit_bucket, &commit_object, commit_versioned));
                 }
                 let mut fi = rename_commit.committed_file_info;
                 let lock_held_post_rename_started = rustfs_io_metrics::put_stage_timer();
