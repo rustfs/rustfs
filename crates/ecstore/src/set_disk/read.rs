@@ -424,7 +424,7 @@ fn replication_proxy_needs_definite_absence_from_a_read_quorum() {
         3
     ));
     assert!(!has_replication_proxy_absence_quorum(
-        &[missing.clone(), offline.clone(), offline.clone(), offline.clone()],
+        &[missing.clone(), offline.clone(), offline.clone(), offline],
         3
     ));
     assert!(!has_replication_proxy_absence_quorum(
