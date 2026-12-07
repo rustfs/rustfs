@@ -268,6 +268,10 @@ pub const HEAL_CONTROL_RPC_MAX_MESSAGE_SIZE: usize = heal_control::RESULT_MAX_SI
 pub const HEAL_CONTROL_PROTOCOL_VERSION: u32 = 3;
 pub const DYNAMIC_CONFIG_PROTOCOL_VERSION: u32 = 1;
 pub const BACKGROUND_HEAL_STATUS_PROTOCOL_VERSION: u32 = 2;
+// v2 lets the server answer a v1 caller in the v1 shape: `transferred` becomes
+// `unrecoverable` and `successorTaskId` is omitted, because a v1 decoder
+// rejects both.
+pub const REPLACEMENT_RECOVERY_STATUS_PROTOCOL_VERSION: u32 = 2;
 // v4 is an admission boundary, not a transport version bump. A peer that
 // cannot recognize this probe must fail the Admin Heal capability preflight;
 // accepting the older v3 probe would allow an upgraded node to silently lose
@@ -4759,6 +4763,25 @@ mod tests {
 
         let encoded = BackgroundHealStatusRequestV1 {}.encode_to_vec();
         let decoded = proto_gen::node_service::BackgroundHealStatusRequest::decode(encoded.as_slice())
+            .expect("v2 server should accept a v1 request");
+        assert_eq!(decoded.protocol_version, 0);
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct ReplacementRecoveryStatusRequestV1 {}
+
+    #[test]
+    fn replacement_recovery_status_request_remains_rolling_upgrade_compatible() {
+        let current = proto_gen::node_service::ReplacementRecoveryStatusRequest {
+            protocol_version: REPLACEMENT_RECOVERY_STATUS_PROTOCOL_VERSION,
+        };
+        let encoded = current.encode_to_vec();
+        // Field 1 as a varint carrying 2: a v1 server skips it, a v2 server reads it.
+        assert_eq!(encoded, [0x08, 0x02]);
+        ReplacementRecoveryStatusRequestV1::decode(encoded.as_slice()).expect("v1 server should ignore the version field");
+
+        let encoded = ReplacementRecoveryStatusRequestV1 {}.encode_to_vec();
+        let decoded = proto_gen::node_service::ReplacementRecoveryStatusRequest::decode(encoded.as_slice())
             .expect("v2 server should accept a v1 request");
         assert_eq!(decoded.protocol_version, 0);
     }
