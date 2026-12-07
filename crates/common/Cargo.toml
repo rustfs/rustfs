@@ -44,5 +44,8 @@ smallvec = { workspace = true }
 tracing = { workspace = true }
 thiserror.workspace = true
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
 [lib]
 doctest = false

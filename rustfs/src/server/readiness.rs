@@ -221,19 +221,20 @@ where
     }
 
     fn call(&mut self, req: HttpRequest<ReqBody>) -> Self::Future {
-        let mut inner = self.inner.clone();
+        let clone = self.inner.clone();
+        let mut inner = std::mem::replace(&mut self.inner, clone);
         let readiness = self.readiness.clone();
         Box::pin(async move {
             let path = req.uri().path();
             debug!("ReadinessGateService: Received request for path: {}", path);
             // Control services must reach the authenticated gRPC router while
             // their storage owners are still initializing.
-            let grpc_request = crate::server::hybrid::is_grpc_request(&req);
-            if !grpc_request && readiness_gate_blocks_path(path, &readiness) {
-                return Ok(service_not_ready_response(readiness.current_stage()));
-            }
-            if !grpc_request && !is_probe_path(path) && readiness.is_ready() {
-                mark_get_metadata_read_version_coalescing_service_ready();
+            if readiness_gate_blocks_path(path, &readiness) && !crate::server::hybrid::is_grpc_request(&req) {
+                readiness.wait_until_ready_or_disarmed().await;
+                let stage = readiness.current_stage();
+                if !matches!(stage, rustfs_common::SystemStage::FullReady) {
+                    return Ok(service_not_ready_response(stage));
+                }
             }
             let resp = inner.call(req).await?;
             // System is ready, forward to the actual S3/RPC handlers
@@ -252,7 +253,7 @@ pub async fn publish_ready_when_runtime_ready(
     let max_wait = startup_runtime_readiness_max_wait();
     let startup_deadline = tokio::time::Instant::now() + max_wait;
     let mut local_readiness = None;
-    wait_for_runtime_readiness_with(
+    if let Err(err) = wait_for_runtime_readiness_with(
         max_wait,
         STARTUP_RUNTIME_READINESS_POLL_INTERVAL,
         // Publish service readiness at the same per-set read and shared-lock
@@ -261,7 +262,11 @@ pub async fn publish_ready_when_runtime_ready(
         || async { collect_node_readiness_report().await.readiness },
         |dependency_readiness| local_readiness = Some(dependency_readiness),
     )
-    .await?;
+    .await
+    {
+        readiness.disarm_startup_hold();
+        return Err(err);
+    }
 
     // This node's own view is ready. Hold the startup FullReady transition until
     // the peers count this node's drives online too (rustfs#8669). The gate
@@ -270,8 +275,9 @@ pub async fn publish_ready_when_runtime_ready(
     peer_readmission::log_readmission_outcome(&readmission);
 
     let dependency_readiness = local_readiness.unwrap_or_default();
-    readiness.mark_stage(rustfs_common::SystemStage::FullReady);
+    // Publish coalescing before FullReady wakes requests that can use it.
     mark_get_metadata_read_version_coalescing_service_ready();
+    readiness.mark_stage(rustfs_common::SystemStage::FullReady);
     if let Some(state_manager) = state_manager {
         state_manager.update(ServiceState::Ready);
     }
@@ -3370,5 +3376,49 @@ mod tests {
             assert!(Arc::ptr_eq(&cached.online_hosts, &observation.online_hosts));
         })
         .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn armed_startup_hold_waits_for_full_ready_and_returns_503_on_expiry() {
+        let readiness = Arc::new(GlobalReadiness::new());
+        readiness.arm_startup_hold(Duration::from_secs(5));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = Arc::clone(&calls);
+        let inner = tower::service_fn(move |_: HttpRequest<Full<Bytes>>| {
+            observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from_static(b"ok")))) }
+        });
+        let mut service = ReadinessGateLayer::new(Arc::clone(&readiness)).layer(inner);
+        let call_fut = service.call(
+            HttpRequest::builder()
+                .method(http::Method::GET)
+                .uri("/bucket/object")
+                .body(Full::new(Bytes::new()))
+                .expect("S3 GET request"),
+        );
+        tokio::pin!(call_fut);
+        assert!(futures::poll!(call_fut.as_mut()).is_pending(), "armed gate must hold non-probe S3 GET");
+        readiness.mark_stage(rustfs_common::SystemStage::FullReady);
+        let response = call_fut.await.expect("inner service response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let expiring = Arc::new(GlobalReadiness::new());
+        expiring.arm_startup_hold(Duration::from_millis(30));
+        let expired_inner = tower::service_fn(|_: HttpRequest<Full<Bytes>>| async {
+            Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::new())))
+        });
+        let mut expiring_service = ReadinessGateLayer::new(expiring).layer(expired_inner);
+        let expired_response = expiring_service
+            .call(
+                HttpRequest::builder()
+                    .method(http::Method::GET)
+                    .uri("/bucket/object")
+                    .body(Full::new(Bytes::new()))
+                    .expect("S3 GET request"),
+            )
+            .await
+            .expect("readiness gate response");
+        assert_eq!(expired_response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

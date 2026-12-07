@@ -286,6 +286,7 @@ pub(crate) async fn run_startup_runtime_lifecycle(
             table_maintenance,
             scanner_cleanup,
             store: dynamic_store,
+            readiness,
             table_rename_recovery,
             #[cfg(feature = "internode-transport")]
             peer_control: peer_control.take(),

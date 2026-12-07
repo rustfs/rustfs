@@ -420,6 +420,21 @@ impl std::fmt::Debug for MtlsIdentityPem {
     }
 }
 
+/// Environment variable configuring the startup HTTP readiness hold budget in milliseconds.
+pub const ENV_STARTUP_READINESS_HOLD_MS: &str = "RUSTFS_STARTUP_READINESS_HOLD_MS";
+/// Default startup HTTP readiness hold window (30 seconds) so S3 clients hitting a restarting
+/// node wait for `FullReady` instead of receiving transient HTTP `503` responses.
+pub const DEFAULT_STARTUP_READINESS_HOLD_MS: u64 = 30_000;
+
+/// Resolve the startup HTTP readiness hold duration from `RUSTFS_STARTUP_READINESS_HOLD_MS`.
+pub fn default_startup_readiness_hold_duration() -> std::time::Duration {
+    let ms = std::env::var(ENV_STARTUP_READINESS_HOLD_MS)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_STARTUP_READINESS_HOLD_MS);
+    std::time::Duration::from_millis(ms)
+}
+
 #[cfg(test)]
 mod tls_snapshot_tests {
     use super::*;
