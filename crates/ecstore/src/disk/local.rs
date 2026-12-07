@@ -9311,16 +9311,23 @@ impl LocalDisk {
         expiry: Duration,
     ) -> Result<()> {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.is_empty() || name == "." || name == ".." || name == ".trash" || !entry.file_type().await?.is_dir() {
+        if name.is_empty() || name == "." || name == ".." || name == ".trash" {
             return Ok(());
         }
-        let Some(age) = entry
-            .metadata()
-            .await?
-            .modified()
-            .ok()
-            .and_then(|modified| modified.elapsed().ok())
-        else {
+        let file_type = match entry.file_type().await {
+            Ok(file_type) => file_type,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        if !file_type.is_dir() {
+            return Ok(());
+        }
+        let initial_metadata = match entry.metadata().await {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let Some(age) = initial_metadata.modified().ok().and_then(|modified| modified.elapsed().ok()) else {
             return Ok(());
         };
         if age <= expiry {
@@ -9345,15 +9352,20 @@ impl LocalDisk {
             return Ok(());
         }
         let target_path = Self::meta_path(root, RUSTFS_META_TMP_DELETED_BUCKET).join(Uuid::new_v4().to_string());
-        os::rename_all_with_owner(
+        match os::rename_all_with_owner(
             entry.path(),
             target_path,
             Self::meta_path(root, RUSTFS_META_BUCKET),
             publication_root,
             Some(owner),
         )
-        .await?;
-        Ok(())
+        .await
+        {
+            Ok(()) => Ok(()),
+            Err(DiskError::FileNotFound) => Ok(()),
+            Err(DiskError::Io(error)) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     async fn cleanup_deleted_objects(root: PathBuf, budget: &super::cleanup_runtime::GcBudget) -> Result<()> {
@@ -31283,6 +31295,54 @@ mod test {
 
         let mut entries = fs::read_dir(&trash).await.expect("operation should succeed");
         assert!(entries.next_entry().await.expect("operation should succeed").is_none());
+    }
+
+    #[tokio::test]
+    async fn cleanup_stale_tmp_entry_skips_vanished_entry_and_sweep_continues() {
+        use tempfile::tempdir;
+
+        let dir = tempdir().expect("tempdir should open");
+        let publication_root = os::PublicationRoot::new(dir.path()).expect("publication root should open");
+        let tmp = LocalDisk::meta_path(dir.path(), RUSTFS_META_TMP_BUCKET);
+        let trash = LocalDisk::meta_path(dir.path(), RUSTFS_META_TMP_DELETED_BUCKET);
+        let first = tmp.join("vanished");
+        let second = tmp.join("remaining");
+
+        fs::create_dir_all(&first).await.expect("create first dir");
+        fs::create_dir_all(&second).await.expect("create second dir");
+        fs::create_dir_all(&trash).await.expect("create trash dir");
+        fs::write(first.join("data"), b"gone").await.expect("write first data");
+        fs::write(second.join("data"), b"stale").await.expect("write second data");
+        backdate_mtime(&first, Duration::from_secs(10));
+        backdate_mtime(&second, Duration::from_secs(10));
+
+        let mut reader = fs::read_dir(&tmp).await.expect("read tmp dir");
+        let mut enumerated = Vec::new();
+        while let Some(entry) = reader.next_entry().await.expect("next tmp entry") {
+            enumerated.push(entry);
+        }
+        let non_trash: Vec<_> = enumerated
+            .iter()
+            .filter(|entry| entry.file_name() != ".trash")
+            .map(|entry| entry.path())
+            .collect();
+        assert_eq!(non_trash.len(), 2);
+
+        // Remove the first enumerated temporary directory before its initial file_type/metadata lookup.
+        let removed_path = non_trash[0].clone();
+        let kept_path = non_trash[1].clone();
+        fs::remove_dir_all(&removed_path).await.expect("remove first tmp dir");
+
+        for entry in enumerated {
+            LocalDisk::cleanup_stale_tmp_entry(entry, dir.path(), &publication_root, Duration::ZERO)
+                .await
+                .expect("vanished entry must be skipped without aborting sweep");
+        }
+
+        assert!(!removed_path.exists());
+        assert!(!kept_path.exists(), "remaining expired entry must still be moved to trash");
+        let mut trash_entries = fs::read_dir(&trash).await.expect("read trash dir");
+        assert!(trash_entries.next_entry().await.expect("read trash entry").is_some());
     }
 
     #[cfg(target_os = "linux")]
