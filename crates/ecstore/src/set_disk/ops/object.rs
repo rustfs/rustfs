@@ -5204,7 +5204,7 @@ impl SetDisks {
                 SmallWritePath::PipelineBatchedLarge => IntegrityEncodeMode::Batched,
                 SmallWritePath::Pipeline => IntegrityEncodeMode::Streaming,
             };
-            let (reader, w_size, inline_shards, integrity) = Arc::clone(&erasure)
+            let (reader, w_size, mut inline_shards, integrity) = Arc::clone(&erasure)
                 .encode_with_shard_integrity(
                     stream,
                     &mut writers,
@@ -5424,11 +5424,11 @@ impl SetDisks {
                     base_file_info.clone()
                 };
                 if is_inline_buffer {
-                    if let Some(shards) = inline_shards.as_ref() {
+                    if let Some(shards) = inline_shards.as_mut() {
                         pfi.data = Some(
                             shards
-                                .get(i)
-                                .cloned()
+                                .get_mut(i)
+                                .map(std::mem::take)
                                 .ok_or_else(|| Error::other(format!("inline encoder omitted disk shard {i}")))?,
                         );
                     } else if let Some(writer) = writers[i].take() {
