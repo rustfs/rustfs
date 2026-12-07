@@ -7166,12 +7166,12 @@ fn try_decode_inline_data_shards(
                 let end = cursor.checked_add(frame_need)?;
                 let block = raw.get(cursor..end)?;
                 let data = coding::verified_bitrot_frame(&checksum_algo, skip_verify_bitrot, block).ok()?;
-                body.extend_from_slice(data);
+                let payload = data.len().min(object_size - body.len());
+                body.extend_from_slice(&data[..payload]);
                 cursor = end;
                 remaining -= payload_len;
             }
-            if body.len() >= object_size {
-                body.truncate(object_size);
+            if body.len() == object_size {
                 return Some(Bytes::from(body));
             }
         }

@@ -7269,7 +7269,12 @@ fn inline_frame_decoder_checks_quantized_shard_length_with_a_partial_tail() {
         .expect("decode both data shards including the short final frame");
     assert_eq!(decoded.as_ref(), payload.as_slice());
 
-    let raw = files[1].data.as_ref().expect("encoded second data shard");
+    let raw = files[1].data.as_ref().expect("encoded second data shard").clone();
+    let mut corrupt_padding = raw.to_vec();
+    *corrupt_padding.last_mut().expect("trailing shard byte") ^= 1;
+    files[1].data = Some(Bytes::from(corrupt_padding));
+    assert!(try_decode_inline_data_shards("corrupt-padding", &info, &[&files[0], &files[1]], false).is_none());
+
     files[1].data = Some(raw.slice(..raw.len() - 1));
     assert!(try_decode_inline_data_shards("truncated-tail", &info, &[&files[0], &files[1]], true).is_none());
 }
