@@ -2063,9 +2063,6 @@ impl SetDisks {
         let erasure = erasure_cache.get_for_file_info(fi)?;
         let frame_size = read_frame_size_for_file_info(fi, &erasure)?;
 
-        let part_indices: Vec<usize> = (part_index..=last_part_index).collect();
-        debug!(bucket, object, ?part_indices, "Multipart part indices to stream");
-
         // Pipeline prefetch (backlog#870): while the current part decodes and
         // streams out, the next part's bitrot reader setup (file opens +
         // read-quorum wait across all disks) runs concurrently, so multipart
@@ -2109,7 +2106,7 @@ impl SetDisks {
         let mut prefetched: Option<(usize, PrefetchedReaderSetup)> = None;
 
         let mut total_read = 0;
-        for current_part in part_indices {
+        for current_part in part_index..=last_part_index {
             if total_read == length {
                 debug!(
                     bucket,
