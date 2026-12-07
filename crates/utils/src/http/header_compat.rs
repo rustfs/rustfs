@@ -100,10 +100,9 @@ pub fn is_object_encryption_marker(key: &str) -> bool {
 
 /// Reads the logical object size recorded by encryption metadata.
 pub fn get_object_encryption_original_size(metadata: &std::collections::HashMap<String, String>) -> std::io::Result<Option<i64>> {
-    let actual_size = super::get_str(metadata, super::SUFFIX_ACTUAL_SIZE);
     let size = get_case_insensitive(metadata, RUSTFS_ENCRYPTION_ORIGINAL_SIZE)
         .or_else(|| get_case_insensitive(metadata, SSEC_ORIGINAL_SIZE))
-        .or(actual_size.as_deref());
+        .or_else(|| super::get_str_ref(metadata, super::SUFFIX_ACTUAL_SIZE));
 
     let Some(size) = size.filter(|size| !size.is_empty()) else {
         return Ok(None);
@@ -225,6 +224,14 @@ mod tests {
             (RUSTFS_ENCRYPTION_ORIGINAL_SIZE.to_string(), "42".to_string()),
         ]);
         assert_eq!(get_object_encryption_original_size(&metadata).expect("valid size"), Some(42));
+    }
+
+    #[test]
+    fn object_encryption_original_size_uses_the_actual_size_alias_as_a_fallback() {
+        let mut metadata = std::collections::HashMap::from([("X-Minio-Internal-Actual-Size".to_owned(), "42".to_owned())]);
+        assert_eq!(get_object_encryption_original_size(&metadata).expect("valid alias"), Some(42));
+        metadata.insert(RUSTFS_ENCRYPTION_ORIGINAL_SIZE.to_owned(), String::new());
+        assert_eq!(get_object_encryption_original_size(&metadata).expect("empty primary"), None);
     }
 
     #[test]

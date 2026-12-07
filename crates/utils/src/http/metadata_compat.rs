@@ -412,19 +412,24 @@ pub(super) fn matches_either_internal_key_ignore_ascii_case(key: &str, suffix: &
 }
 
 pub fn get_str(map: &HashMap<String, String>, suffix: &str) -> Option<String> {
+    get_str_ref(map, suffix).map(str::to_owned)
+}
+
+/// Borrow a compatibility value, preferring the canonical RustFS key, then MinIO.
+pub fn get_str_ref<'a>(map: &'a HashMap<String, String>, suffix: &str) -> Option<&'a str> {
     if map.is_empty() {
         return None;
     }
-    if let Some(v) = with_internal_key(RUSTFS_INTERNAL_PREFIX, suffix, |k1| map.get(k1).cloned()) {
+    if let Some(v) = with_internal_key(RUSTFS_INTERNAL_PREFIX, suffix, |k1| map.get(k1).map(String::as_str)) {
         return Some(v);
     }
-    if let Some(v) = with_internal_key(MINIO_INTERNAL_PREFIX, suffix, |k2| map.get(k2).cloned()) {
+    if let Some(v) = with_internal_key(MINIO_INTERNAL_PREFIX, suffix, |k2| map.get(k2).map(String::as_str)) {
         return Some(v);
     }
     // Rare fallback: case-insensitive scan for non-canonical key casing.
     map.iter()
         .find(|(key, _)| matches_either_internal_key_ignore_ascii_case(key, suffix))
-        .map(|(_, value)| value.clone())
+        .map(|(_, value)| value.as_str())
 }
 
 /// One or more internal metadata aliases have empty or conflicting values.
