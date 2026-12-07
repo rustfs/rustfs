@@ -290,11 +290,23 @@ impl AuthzFacts {
         }
     }
 
-    /// An unauthenticated S3 request carrying a bare `Action` header is still anonymous, not STS.
+    /// An unauthenticated S3 or resource-free storage request carrying a bare `Action` header is
+    /// still anonymous, not STS.
     pub(crate) fn without_s3_header_sts(mut self) -> Self {
-        if matches!(self.action, Action::S3Action(_)) && self.auth_type == Some(AuthTypeCondition::Sts) {
+        if !matches!(self.action, Action::StsAction(_)) && self.auth_type == Some(AuthTypeCondition::Sts) {
             self.auth_type = Some(AuthTypeCondition::Anonymous);
         }
+        self
+    }
+
+    /// Pins [`AuthzFacts`] to `PostObject` form authentication (`s3:authType = "POST"`, no
+    /// header/query `s3:signatureversion`, `s3:signatureAge`, or listing query keys) regardless
+    /// of wire `Content-Type`, `Authorization`, `Action`, or URL query parameters.
+    pub(crate) fn with_post_object_authentication(mut self) -> Self {
+        self.auth_type = Some(AuthTypeCondition::Post);
+        self.signature_version = None;
+        self.presigned_signature_age_ms = None;
+        self.list_query.clear();
         self
     }
 

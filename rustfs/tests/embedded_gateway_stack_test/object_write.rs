@@ -119,8 +119,12 @@ fn parse_wire_answer(raw: Vec<u8>) -> WireAnswer {
 
 impl WireClient<'_> {
     fn signing_key(&self, day: &str) -> Vec<u8> {
+        self.signing_key_for_service(day, "s3")
+    }
+
+    fn signing_key_for_service(&self, day: &str, service: &str) -> Vec<u8> {
         let mut key = format!("AWS4{}", self.secret_key).into_bytes();
-        for value in [day, "us-east-1", "s3", "aws4_request"] {
+        for value in [day, "us-east-1", service, "aws4_request"] {
             key = mac(&key, value);
         }
         key
@@ -193,17 +197,30 @@ impl WireClient<'_> {
         extra: &[(&str, &str)],
         declared: Option<usize>,
     ) -> WireAnswer {
-        let headers = self.signed_headers(method, path, body, extra, declared);
+        self.request_service("s3", method, path, body, extra, declared).await
+    }
+
+    pub(super) async fn request_service(
+        &self,
+        service: &str,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        extra: &[(&str, &str)],
+        declared: Option<usize>,
+    ) -> WireAnswer {
+        let headers = self.signed_headers_for_service(service, method, path, body, extra, declared);
         self.exchange(method, path, headers, body, declared, true).await
     }
 
     async fn put_prefix(&self, path: &str, prefix: &[u8], extra: &[(&str, &str)], declared: usize) -> WireAnswer {
-        let headers = self.signed_headers("PUT", path, prefix, extra, Some(declared));
+        let headers = self.signed_headers_for_service("s3", "PUT", path, prefix, extra, Some(declared));
         self.exchange("PUT", path, headers, prefix, Some(declared), false).await
     }
 
-    fn signed_headers(
+    fn signed_headers_for_service(
         &self,
+        service: &str,
         method: &str,
         path: &str,
         body: &[u8],
@@ -214,7 +231,7 @@ impl WireClient<'_> {
             .expect("fixed date format");
         let stamp = time::OffsetDateTime::now_utc().format(&format).expect("request date");
         let day = &stamp[..8];
-        let scope = format!("{day}/us-east-1/s3/aws4_request");
+        let scope = format!("{day}/us-east-1/{service}/aws4_request");
         let mut headers = BTreeMap::from([
             (
                 "host".to_owned(),
@@ -263,7 +280,7 @@ impl WireClient<'_> {
             headers["x-amz-content-sha256"]
         );
         let message = format!("AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{}", hex(&Sha256::digest(canonical.as_bytes())));
-        let signature = hex(&mac(&self.signing_key(day), &message));
+        let signature = hex(&mac(&self.signing_key_for_service(day, service), &message));
         headers.insert(
             "authorization".to_owned(),
             format!(
