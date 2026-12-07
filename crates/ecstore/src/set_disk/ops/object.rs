@@ -12087,20 +12087,24 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 let acquired = self
                     .acquire_delete_transaction_locks_batch(bucket, &key_names, super::super::get_lock_acquire_timeout())
                     .await;
+                let mut failures = smallvec::SmallVec::<[(&str, Error); 1]>::new();
                 for (key, result) in keys.into_iter().zip(acquired) {
                     match result {
                         Ok(guard) => {
                             opts.add_namespace_lock_guard(&guard);
                             transaction_guards.insert(Arc::clone(key), guard);
                         }
-                        Err(error) => {
-                            transaction_summary.failed_group_count += 1;
-                            for (index, lock_name) in lock_names.iter().enumerate() {
-                                if lock_name.as_ref() == key.as_ref() {
-                                    del_errs[index] = Some(error.clone());
-                                    transaction_summary.failed_object_count += 1;
-                                }
-                            }
+                        Err(error) => failures.push((key.as_ref(), error)),
+                    }
+                }
+                if !failures.is_empty() {
+                    transaction_summary.failed_group_count = failures.len();
+                    // Failures inherit the canonical ordering of the transaction
+                    // keys. Project each error to every matching request slot.
+                    for (lock_name, result) in lock_names.iter().zip(&mut del_errs) {
+                        if let Ok(index) = failures.binary_search_by_key(&lock_name.as_ref(), |(key, _)| *key) {
+                            *result = Some(failures[index].1.clone());
+                            transaction_summary.failed_object_count += 1;
                         }
                     }
                 }
@@ -30470,6 +30474,73 @@ mod delete_objects_lock_gating_tests {
             )
             .await
             .expect("object must survive the failed batch delete");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn batch_transaction_lock_failures_reach_duplicate_slots_and_preserve_other_keys() {
+        let (_dirs, disks, set_disks) = hermetic_set_disks(4).await;
+        let bucket = "batch-transaction-lock-failures";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create bucket volume");
+        }
+        for name in ["busy-a", "busy-b", "ready"] {
+            put_plain_object(&set_disks, bucket, name).await;
+        }
+        let _busy_a = set_disks
+            .acquire_delete_transaction_lock(bucket, "busy-a")
+            .await
+            .expect("lock first key");
+        let _busy_b = set_disks
+            .acquire_delete_transaction_lock(bucket, "busy-b")
+            .await
+            .expect("lock second key");
+        let objects = ["busy-b", "ready", "busy-a", "busy-b"]
+            .into_iter()
+            .map(|object_name| ObjectToDelete {
+                object_name: object_name.to_owned(),
+                ..Default::default()
+            })
+            .collect();
+        let (_, errors) = temp_env::async_with_vars([(rustfs_config::ENV_OBJECT_LOCK_ACQUIRE_TIMEOUT, Some("1"))], async {
+            set_disks
+                .delete_objects(
+                    bucket,
+                    objects,
+                    ObjectOptions {
+                        object_lock_config_snapshot: Some(Arc::new(ObjectLockConfigSnapshot::new(
+                            ObjectLockConfigState::ConfirmedAbsent,
+                        ))),
+                        ..Default::default()
+                    },
+                )
+                .await
+        })
+        .await;
+        for index in [0, 2, 3] {
+            assert!(
+                matches!(
+                    errors[index],
+                    Some(Error::Lock(
+                        rustfs_lock::LockError::Timeout { .. } | rustfs_lock::LockError::AlreadyLocked { .. }
+                    ))
+                ),
+                "wrong error at slot {index}: {:?}",
+                errors[index]
+            );
+        }
+        assert!(errors[1].is_none(), "uncontended key failed: {:?}", errors[1]);
+        for name in ["busy-a", "busy-b"] {
+            set_disks
+                .get_object_info(bucket, name, &ObjectOptions::default())
+                .await
+                .expect("blocked object remains readable");
+        }
+        let error = set_disks
+            .get_object_info(bucket, "ready", &ObjectOptions::default())
+            .await
+            .expect_err("uncontended object was deleted");
+        assert!(is_err_object_not_found(&error));
     }
 
     #[tokio::test]
