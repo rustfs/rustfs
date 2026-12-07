@@ -73,12 +73,12 @@ pub fn reduce_errs(errors: &[Option<Error>], ignored_errs: &[Error]) -> (usize, 
             if is_ignored_err(ignored_errs, e) {
                 return acc;
             }
-            *acc.entry(e.clone()).or_insert(0) += 1;
+            *acc.entry(e).or_insert(0) += 1;
             acc
         });
 
     match err_counts.into_iter().max_by_key(|(_, count)| *count) {
-        Some((error, count)) if count > successes => (count, Some(error)),
+        Some((error, count)) if count > successes => (count, Some(error.clone())),
         _ => (successes, None),
     }
 }
