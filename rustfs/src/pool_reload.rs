@@ -1640,43 +1640,140 @@ fn check_config_file_writable_sync(path: &Path) -> bool {
     if meta.permissions().readonly() {
         return false;
     }
-    // Probe whether parent directory permits creating a temp file for atomic rename
-    // AND whether target file itself can be opened for write (catches `chattr +i`
-    // and read-only mounts without mutating content).
-    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
-        return false;
-    };
+    // Verify the target file itself can be opened for write without mutating
+    // content (catches `root:root 0644`, `chattr +i`, and read-only mounts).
+    // Parent-directory write access is NOT required: when the parent directory
+    // (e.g. `/etc/default` under `ProtectSystem=full` with single-file
+    // `ReadWritePaths=/etc/default/rustfs`) rejects temp-file creation,
+    // `atomic_write_config_file_bytes_sync` falls back to a locked, backed-up
+    // in-place rewrite of the target file.
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        if std::fs::OpenOptions::new()
+        std::fs::OpenOptions::new()
             .write(true)
             .custom_flags(libc::O_NOFOLLOW)
             .open(path)
-            .is_err()
-        {
-            return false;
-        }
-        let probe = parent.join(format!(".rustfs-writable-probe.{}.{}.tmp", std::process::id(), now_unix_ms()));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&probe)
-        {
-            Ok(_) => {
-                let _ = std::fs::remove_file(&probe);
-                true
-            }
-            Err(_) => false,
-        }
+            .is_ok()
     }
     #[cfg(not(unix))]
     {
-        let _ = parent;
         std::fs::OpenOptions::new().write(true).open(path).is_ok()
     }
+}
+
+fn create_in_place_config_backup_sync(path: &Path, original_bytes: &[u8]) -> Option<PathBuf> {
+    let digest = sha256_hex(path.to_string_lossy().as_bytes());
+    let prefix = &digest[..12.min(digest.len())];
+    let backup_name = format!(
+        "rustfs-config-backup-{prefix}.{}.{}.bak",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let candidate_dirs = [PathBuf::from("/var/lib/rustfs"), std::env::temp_dir()];
+    for dir in candidate_dirs {
+        let backup_path = dir.join(&backup_name);
+        #[cfg(unix)]
+        let open_res = {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&backup_path)
+        };
+        #[cfg(not(unix))]
+        let open_res = std::fs::OpenOptions::new().write(true).create_new(true).open(&backup_path);
+        let Ok(mut backup_file) = open_res else {
+            continue;
+        };
+        if backup_file.write_all(original_bytes).is_ok() && backup_file.sync_all().is_ok() {
+            return Some(backup_path);
+        }
+        let _ = std::fs::remove_file(&backup_path);
+    }
+    None
+}
+
+fn write_config_file_in_place_sync(path: &Path, new_bytes: &[u8]) -> Result<(), String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|err| format!("configuration file `{}` is not writable: {err}", path.display()))?
+    };
+    #[cfg(not(unix))]
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|err| format!("configuration file `{}` is not writable: {err}", path.display()))?;
+
+    #[cfg(unix)]
+    struct FlockGuard<'a>(&'a std::fs::File);
+    #[cfg(unix)]
+    impl Drop for FlockGuard<'_> {
+        fn drop(&mut self) {
+            let _ = rustix::fs::flock(self.0, rustix::fs::FlockOperation::Unlock);
+        }
+    }
+
+    #[cfg(unix)]
+    let _flock_guard = {
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
+            .map_err(|err| format!("failed to lock configuration file `{}` for in-place write: {err}", path.display()))?;
+        FlockGuard(&file)
+    };
+
+    let mut original_bytes = Vec::new();
+    file.seek(SeekFrom::Start(0))
+        .and_then(|_| file.read_to_end(&mut original_bytes))
+        .map_err(|err| format!("failed to read configuration file `{}` before in-place write: {err}", path.display()))?;
+
+    let backup_path = create_in_place_config_backup_sync(path, &original_bytes);
+
+    let write_res = (|| -> Result<(), String> {
+        file.seek(SeekFrom::Start(0))
+            .map_err(|err| format!("failed to seek configuration file `{}`: {err}", path.display()))?;
+        file.write_all(new_bytes)
+            .map_err(|err| format!("failed to write configuration file `{}` in place: {err}", path.display()))?;
+        file.set_len(new_bytes.len() as u64)
+            .map_err(|err| format!("failed to resize configuration file `{}`: {err}", path.display()))?;
+        file.sync_all()
+            .map_err(|err| format!("failed to fsync configuration file `{}`: {err}", path.display()))?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let restore_ok = file
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| file.write_all(&original_bytes))
+            .and_then(|_| file.set_len(original_bytes.len() as u64))
+            .and_then(|_| file.sync_all())
+            .is_ok();
+        if restore_ok {
+            if let Some(backup) = backup_path {
+                let _ = std::fs::remove_file(backup);
+            }
+            return Err(err);
+        }
+        if let Some(backup) = backup_path {
+            return Err(format!("{err} (in-place rollback failed; backup preserved at `{}`)", backup.display()));
+        }
+        return Err(format!("{err} (in-place rollback failed)"));
+    }
+
+    if let Some(backup) = backup_path {
+        let _ = std::fs::remove_file(backup);
+    }
+    Ok(())
 }
 
 fn atomic_write_config_file_bytes_sync(path: &Path, new_bytes: &[u8]) -> Result<(), String> {
@@ -1708,7 +1805,7 @@ fn atomic_write_config_file_bytes_sync(path: &Path, new_bytes: &[u8]) -> Result<
     let tmp_path = parent.join(tmp_name);
 
     #[cfg(unix)]
-    let mut tmp_file = {
+    let tmp_open_res = {
         use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
         let mode = meta.permissions().mode() & 0o777;
         std::fs::OpenOptions::new()
@@ -1717,14 +1814,22 @@ fn atomic_write_config_file_bytes_sync(path: &Path, new_bytes: &[u8]) -> Result<
             .mode(mode)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&tmp_path)
-            .map_err(|err| format!("failed to create staged configuration file `{}`: {err}", tmp_path.display()))?
     };
     #[cfg(not(unix))]
-    let mut tmp_file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)
-        .map_err(|err| format!("failed to create staged configuration file `{}`: {err}", tmp_path.display()))?;
+    let tmp_open_res = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp_path);
+
+    let mut tmp_file = match tmp_open_res {
+        Ok(file) => file,
+        Err(err) if matches!(err.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem) => {
+            // Parent directory is read-only (e.g. `/etc/default` under systemd
+            // `ProtectSystem=full` with single-file `ReadWritePaths=/etc/default/rustfs`).
+            // Fall back to a locked, backed-up in-place rewrite of the target file.
+            return write_config_file_in_place_sync(path, new_bytes);
+        }
+        Err(err) => {
+            return Err(format!("failed to create staged configuration file `{}`: {err}", tmp_path.display()));
+        }
+    };
 
     let write_res = (|| -> Result<(), String> {
         tmp_file
@@ -6829,6 +6934,57 @@ RUSTFS_REGION="us-west-2"
             restored, original_broken,
             "original env bytes must be restored when read-back verification fails to parse"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn single_file_writable_and_in_place_fallback_succeed_with_read_only_parent_dir() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("rustfs");
+        let initial = "# header\nRUSTFS_ADDRESS=\"0.0.0.0:9000\"\nRUSTFS_VOLUMES=\"http://n1:9000/data/d{1...4}\"\n";
+        std::fs::write(&cfg_path, initial).expect("write initial config");
+        std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o660)).expect("chmod 0660");
+
+        struct RestoreDirMode(PathBuf);
+        impl Drop for RestoreDirMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        // Lock parent directory to 0555 (simulating `/etc/default` under ProtectSystem=full
+        // with single-file ReadWritePaths=/etc/default/rustfs).
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).expect("chmod dir 0555");
+        let _restore = RestoreDirMode(dir.path().to_path_buf());
+
+        assert!(
+            check_config_file_writable_sync(&cfg_path),
+            "writable target file inside read-only parent dir must pass writability check"
+        );
+
+        let expanded = vec![
+            "http://n1:9000/data/d{1...4}".to_string(),
+            "http://n2:9000/data/d{1...4}".to_string(),
+        ];
+        let (orig_bytes, reparsed) =
+            persist_volumes_to_config_file_sync(&cfg_path, &expanded, Some(4)).expect("persist via in-place fallback");
+        assert_eq!(orig_bytes, initial.as_bytes());
+        assert_eq!(reparsed.volumes, expanded);
+        assert_eq!(reparsed.erasure_set_drive_count, Some(4));
+
+        // Direct in-place write shrinking the file back to original bytes must also truncate cleanly.
+        write_config_file_in_place_sync(&cfg_path, &orig_bytes).expect("in-place rollback to shorter original");
+        assert_eq!(std::fs::read_to_string(&cfg_path).expect("read rolled-back config"), initial);
+
+        // Read-only target file must still fail writability check.
+        std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o444)).expect("chmod 0444");
+        assert!(
+            !check_config_file_writable_sync(&cfg_path),
+            "read-only target file must fail writability check"
+        );
+        std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o660)).expect("restore 0660");
     }
 
     #[tokio::test]

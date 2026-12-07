@@ -25,8 +25,9 @@ ExecStart=/usr/bin/rustfs server
 # Reload is synchronous via Type=notify-reload + ReloadSignal=SIGHUP (RELOADING=1 / MONOTONIC_USEC / READY=1).
 TimeoutReloadSec=120s
 
-# service log configuration
+# service log and state directories
 LogsDirectory=rustfs
+StateDirectory=rustfs
 StandardOutput=journal
 StandardError=journal
 
@@ -57,7 +58,7 @@ ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
 RestrictRealtime=true
-ReadWritePaths=/data/rustfs /var/log/rustfs
+ReadWritePaths=/data/rustfs /var/log/rustfs /etc/default/rustfs
 
 [Install]
 WantedBy=multi-user.target
