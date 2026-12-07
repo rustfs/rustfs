@@ -5871,7 +5871,7 @@ impl SetDisks {
                         .collect()
                 });
 
-                let mut backup_reclaims = Vec::new();
+                let mut backup_reclaims: smallvec::SmallVec<[_; MAX_ERASURE_SET_DRIVE_COUNT]> = smallvec::SmallVec::new();
                 for (idx, disk) in coordinator_disks.iter().enumerate() {
                     if errs[idx].is_some() {
                         continue;
@@ -6490,7 +6490,7 @@ impl SetDisks {
         // `commit_rename_data_dir`, this must never negate the already-durable
         // ACK.
         let data_dir = Self::reduce_common_data_dir(&cleanup_data_dirs, write_quorum);
-        let mut backup_reclaims = Vec::new();
+        let mut backup_reclaims: smallvec::SmallVec<[_; MAX_ERASURE_SET_DRIVE_COUNT]> = smallvec::SmallVec::new();
         for (idx, disk) in disks.iter().enumerate() {
             if errs[idx].is_some() {
                 continue;
