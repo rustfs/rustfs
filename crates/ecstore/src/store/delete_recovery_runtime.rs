@@ -17,7 +17,7 @@
 //! discovery obligation. Only the canonical recovery path decides mutations.
 
 use super::ECStore;
-use crate::bucket::utils::is_meta_bucketname;
+use super::utils::is_reserved_or_invalid_bucket;
 use crate::disk::{DeleteTransactionId, Disk, DiskAPI, DiskStore, error::DiskError, local::DiscoverySession};
 use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use rand::RngExt as _;
@@ -653,7 +653,8 @@ impl RecoveryPass {
                         volumes
                             .into_iter()
                             .filter(|volume| {
-                                !is_meta_bucketname(&volume.name) && !unopened_retries.contains(volume.name.as_str())
+                                !is_reserved_or_invalid_bucket(&volume.name, false)
+                                    && !unopened_retries.contains(volume.name.as_str())
                             })
                             .map(|volume| BucketScan {
                                 bucket: volume.name,
@@ -2345,5 +2346,41 @@ mod tests {
         pass.discover(&store, &cancel).await;
         assert_eq!(pass.deferred.len(), 1, "a genuinely stalled source is deferred");
         assert!(pass.scan_generation.is_none(), "the stall cannot pin subsequent sweeps");
+    }
+
+    #[tokio::test]
+    async fn delete_recovery_discovery_skips_non_bucket_directories() {
+        let bucket = "runtime-valid-bucket";
+        let (dirs, store, disks) = fixture(bucket).await;
+        std::fs::create_dir_all(dirs[0].path().join(".rustfs").join("events")).expect("create the image's events directory");
+
+        let mut pass = RecoveryPass::default();
+        pass.scans.push_back(DiskScan {
+            source: LocalSource {
+                pool: 0,
+                set: 0,
+                disk: disks[0].clone(),
+                available: true,
+            },
+            buckets: None,
+        });
+        let cancel = CancellationToken::new();
+        pass.discover_page(&store, Instant::now() + Duration::from_secs(30), &cancel)
+            .await;
+
+        let names: Vec<&str> = pass
+            .scans
+            .front()
+            .and_then(|scan| scan.buckets.as_ref())
+            .expect("discovery lists the drive's volumes")
+            .iter()
+            .map(|scan| scan.bucket.as_str())
+            .collect();
+        assert!(names.contains(&bucket), "a real bucket must stay discoverable: {names:?}");
+        assert!(!names.contains(&".rustfs"), "the image's .rustfs directory cannot be a bucket: {names:?}");
+        assert!(
+            !names.iter().any(|name| name.starts_with(".rustfs.sys")),
+            "the metadata bucket must stay hidden: {names:?}"
+        );
     }
 }
