@@ -4544,6 +4544,114 @@ pub(crate) fn pool_meta_movement_snapshot_changed(before: &PoolMeta, after: &Poo
         })
 }
 
+#[derive(PartialEq, Eq)]
+struct DecommissionCapacityTargetRecoverySnapshot {
+    pool_index: usize,
+    layout: DecommissionErasureLayout,
+    physical_total_at_reservation: usize,
+    physical_free_at_reservation: usize,
+    reserved_physical_bytes: usize,
+}
+
+#[derive(PartialEq, Eq)]
+struct DecommissionCapacityReservationRecoverySnapshot<'a> {
+    model_version: u16,
+    operation_id: uuid::Uuid,
+    generation: u64,
+    owner_nonce: uuid::Uuid,
+    source_pool_index: usize,
+    source_layout: DecommissionErasureLayout,
+    source_physical_total_bytes: usize,
+    source_physical_bytes: usize,
+    source_data_equivalent_bytes: usize,
+    predicted_physical_bytes: usize,
+    temporary_copies: usize,
+    temporary_physical_bytes: usize,
+    peak_physical_bytes: usize,
+    targets: Vec<DecommissionCapacityTargetRecoverySnapshot>,
+    created_at: OffsetDateTime,
+    recovered_at: Option<OffsetDateTime>,
+    released_at: Option<OffsetDateTime>,
+    release_reason: Option<&'a str>,
+}
+
+fn decommission_capacity_reservation_recovery_snapshot(
+    reservation: &DecommissionCapacityReservation,
+) -> DecommissionCapacityReservationRecoverySnapshot<'_> {
+    DecommissionCapacityReservationRecoverySnapshot {
+        model_version: reservation.model_version,
+        operation_id: reservation.operation_id,
+        generation: reservation.generation,
+        owner_nonce: reservation.owner_nonce,
+        source_pool_index: reservation.source_pool_index,
+        source_layout: reservation.source_layout,
+        source_physical_total_bytes: reservation.source_physical_total_bytes,
+        source_physical_bytes: reservation.source_physical_bytes,
+        source_data_equivalent_bytes: reservation.source_data_equivalent_bytes,
+        predicted_physical_bytes: reservation.predicted_physical_bytes,
+        temporary_copies: reservation.temporary_copies,
+        temporary_physical_bytes: reservation.temporary_physical_bytes,
+        peak_physical_bytes: reservation.peak_physical_bytes,
+        targets: reservation
+            .targets
+            .iter()
+            .map(|target| DecommissionCapacityTargetRecoverySnapshot {
+                pool_index: target.pool_index,
+                layout: target.layout,
+                physical_total_at_reservation: target.physical_total_at_reservation,
+                physical_free_at_reservation: target.physical_free_at_reservation,
+                reserved_physical_bytes: target.reserved_physical_bytes,
+            })
+            .collect(),
+        created_at: reservation.created_at,
+        recovered_at: reservation.recovered_at,
+        released_at: reservation.released_at,
+        release_reason: reservation.release_reason.as_deref(),
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct PoolDecommissionRecoverySnapshot<'a> {
+    movement: (bool, bool, bool, bool, bool, Option<OffsetDateTime>),
+    start_size: usize,
+    total_size: usize,
+    queued_buckets: &'a [String],
+    decommissioned_buckets: &'a [String],
+    unresolved_entries: &'a [DecommissionUnresolvedEntry],
+    capacity_reservation: Option<DecommissionCapacityReservationRecoverySnapshot<'a>>,
+    capacity_blocked_reason: Option<&'a str>,
+}
+
+fn pool_decommission_recovery_snapshot(info: Option<&PoolDecommissionInfo>) -> Option<PoolDecommissionRecoverySnapshot<'_>> {
+    info.filter(|info| info.has_decommission_state())
+        .map(|info| PoolDecommissionRecoverySnapshot {
+            movement: pool_decommission_movement_snapshot(Some(info)),
+            start_size: info.start_size,
+            total_size: info.total_size,
+            queued_buckets: info.queued_buckets.as_slice(),
+            decommissioned_buckets: info.decommissioned_buckets.as_slice(),
+            unresolved_entries: info.unresolved_entries.as_slice(),
+            capacity_reservation: info
+                .capacity_reservation
+                .as_ref()
+                .map(decommission_capacity_reservation_recovery_snapshot),
+            capacity_blocked_reason: info.capacity_blocked_reason.as_deref(),
+        })
+}
+
+/// Returns whether `after` introduces pool metadata version, pool layout, or
+/// decommission recovery/scheduling state that has not yet been published into
+/// `before`.
+pub(crate) fn pool_meta_decommission_recovery_snapshot_changed(before: &PoolMeta, after: &PoolMeta) -> bool {
+    before.version != after.version
+        || before.pools.len() != after.pools.len()
+        || before.pools.iter().zip(after.pools.iter()).any(|(before, after)| {
+            before.id != after.id
+                || pool_decommission_recovery_snapshot(before.decommission.as_ref())
+                    != pool_decommission_recovery_snapshot(after.decommission.as_ref())
+        })
+}
+
 /// Merges a persisted pool metadata snapshot into `current` monotonically:
 /// a pool entry is replaced only when the snapshot is strictly newer and no
 /// active worker covers it, so delayed snapshots never roll back local
@@ -31232,8 +31340,9 @@ mod pools_tests {
         local_decommission_queue_prefix, mark_decommission_bucket_done, merge_decommission_durable_ilm_receipts,
         merge_pool_meta_updates_for_save, merge_pool_meta_updates_for_save_releasing, merge_pool_status_refresh,
         missing_decommission_worker_prefix, next_decommission_capacity_generation, observe_decommission_terminal_reload_result,
-        parse_decommission_durable_ilm_receipt_path, pool_meta_has_active_decommission, publish_pool_meta_updates,
-        read_pool_meta_replica, reconcile_decommission_meta_buckets, reconcile_decommission_unresolved_entries_for_completion,
+        parse_decommission_durable_ilm_receipt_path, pool_meta_decommission_recovery_snapshot_changed,
+        pool_meta_has_active_decommission, publish_pool_meta_updates, read_pool_meta_replica,
+        reconcile_decommission_meta_buckets, reconcile_decommission_unresolved_entries_for_completion,
         record_decommission_unresolved_entry, recover_decommission_capacity_reservations,
         renew_decommission_capacity_reservation, reserve_decommission_start_cancelers,
         reserve_decommission_start_target_capacity, resolve_decommission_bucket_state,
@@ -38109,6 +38218,165 @@ mod pools_tests {
         };
 
         assert!(!pool_meta_has_active_decommission(&terminal_meta));
+    }
+
+    #[test]
+    fn test_pool_meta_decommission_recovery_snapshot_changed() {
+        let base_start = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(10);
+        let base_reservation = DecommissionCapacityReservation {
+            model_version: DECOMMISSION_CAPACITY_MODEL_VERSION,
+            operation_id: uuid::Uuid::from_u128(1),
+            generation: 1,
+            owner_nonce: uuid::Uuid::from_u128(2),
+            source_pool_index: 0,
+            source_layout: DecommissionErasureLayout { data: 2, parity: 2 },
+            source_physical_total_bytes: 10_000,
+            source_physical_bytes: 2_000,
+            source_data_equivalent_bytes: 1_000,
+            predicted_physical_bytes: 2_000,
+            temporary_copies: 1,
+            temporary_physical_bytes: 512,
+            peak_physical_bytes: 2_512,
+            committed_data_bytes: 0,
+            consumed_target_physical_bytes: 0,
+            observed_target_physical_bytes: 0,
+            inflight_target_physical_bytes: 0,
+            pending_target_physical_bytes: 0,
+            prediction_error_bytes: 0,
+            targets: vec![DecommissionCapacityTarget {
+                pool_index: 1,
+                layout: DecommissionErasureLayout { data: 2, parity: 2 },
+                physical_total_at_reservation: 20_000,
+                physical_free_at_reservation: 18_000,
+                reserved_physical_bytes: 2_512,
+                ..Default::default()
+            }],
+            created_at: base_start,
+            renewed_at: base_start,
+            expires_at: base_start + time::Duration::minutes(5),
+            recovered_at: None,
+            released_at: None,
+            release_reason: None,
+        };
+        let base = PoolMeta {
+            version: POOL_META_VERSION,
+            pools: vec![
+                PoolStatus {
+                    id: 0,
+                    cmd_line: "pool-0".to_string(),
+                    last_update: base_start,
+                    decommission: Some(PoolDecommissionInfo {
+                        start_time: Some(base_start),
+                        start_size: 100,
+                        total_size: 100,
+                        current_size: 80,
+                        capacity_reservation: Some(base_reservation),
+                        ..Default::default()
+                    }),
+                },
+                PoolStatus {
+                    id: 1,
+                    cmd_line: "pool-1".to_string(),
+                    last_update: base_start,
+                    decommission: None,
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Volatile progress counter updates and reservation lease/byte-progress checkpoints
+        // must not change recovery state.
+        let mut progress_only = base.clone();
+        progress_only.pools[0].last_update += time::Duration::seconds(30);
+        let info = progress_only.pools[0].decommission.as_mut().unwrap();
+        info.current_size = 60;
+        info.items_decommissioned = 12;
+        info.bytes_done = 4096;
+        let reservation = info.capacity_reservation.as_mut().unwrap();
+        reservation.renewed_at += time::Duration::seconds(30);
+        reservation.expires_at += time::Duration::seconds(30);
+        reservation.committed_data_bytes = 1_024;
+        reservation.consumed_target_physical_bytes = 2_048;
+        reservation.observed_target_physical_bytes = 2_048;
+        reservation.inflight_target_physical_bytes = 256;
+        reservation.pending_target_physical_bytes = 128;
+        reservation.prediction_error_bytes = -64;
+        reservation.targets[0].consumed_physical_bytes = 2_048;
+        reservation.targets[0].observed_physical_bytes = 2_048;
+        reservation.targets[0].inflight_physical_bytes = 256;
+        reservation.targets[0].pending_physical_bytes = 128;
+        reservation.targets[0].pending_mutation_id = Some(uuid::Uuid::from_u128(3));
+        reservation.targets[0]
+            .temporary_mutations
+            .push(DecommissionCapacityTemporaryMutation {
+                mutation_id: uuid::Uuid::from_u128(4),
+                physical_bytes: 256,
+            });
+        assert!(!pool_meta_decommission_recovery_snapshot_changed(&base, &progress_only));
+
+        // Structural reservation changes (generation, target quota/pool, release) must be detected.
+        let mut updated_generation = base.clone();
+        updated_generation.pools[0]
+            .decommission
+            .as_mut()
+            .unwrap()
+            .capacity_reservation
+            .as_mut()
+            .unwrap()
+            .generation = 2;
+        assert!(pool_meta_decommission_recovery_snapshot_changed(&base, &updated_generation));
+
+        let mut updated_target_quota = base.clone();
+        updated_target_quota.pools[0]
+            .decommission
+            .as_mut()
+            .unwrap()
+            .capacity_reservation
+            .as_mut()
+            .unwrap()
+            .targets[0]
+            .reserved_physical_bytes += 512;
+        assert!(pool_meta_decommission_recovery_snapshot_changed(&base, &updated_target_quota));
+
+        let mut released_reservation = base.clone();
+        let released_res = released_reservation.pools[0]
+            .decommission
+            .as_mut()
+            .unwrap()
+            .capacity_reservation
+            .as_mut()
+            .unwrap();
+        released_res.released_at = Some(base_start + time::Duration::seconds(45));
+        released_res.release_reason = Some(DECOMMISSION_CAPACITY_RELEASE_CANCELED.to_string());
+        assert!(pool_meta_decommission_recovery_snapshot_changed(&base, &released_reservation));
+
+        // Switching active pool from Pool 0 to Pool 1 must be detected even though both
+        // snapshots satisfy `pool_meta_has_active_decommission`.
+        let mut switched_pool = base.clone();
+        switched_pool.pools[0].decommission = None;
+        switched_pool.pools[1].decommission = Some(PoolDecommissionInfo {
+            start_time: Some(base_start + time::Duration::seconds(20)),
+            ..Default::default()
+        });
+        assert!(pool_meta_decommission_recovery_snapshot_changed(&base, &switched_pool));
+
+        // Restarting / updating buckets / changing pause reason / upgrading version must be detected.
+        let mut updated_buckets = base.clone();
+        updated_buckets.pools[0]
+            .decommission
+            .as_mut()
+            .unwrap()
+            .decommissioned_buckets
+            .push("bucket-a".to_string());
+        assert!(pool_meta_decommission_recovery_snapshot_changed(&base, &updated_buckets));
+
+        let mut updated_pause = base.clone();
+        updated_pause.pools[0].decommission.as_mut().unwrap().capacity_blocked_reason = Some("paused".to_string());
+        assert!(pool_meta_decommission_recovery_snapshot_changed(&base, &updated_pause));
+
+        let mut updated_version = base.clone();
+        updated_version.version = POOL_META_GENERATION_VERSION;
+        assert!(pool_meta_decommission_recovery_snapshot_changed(&base, &updated_version));
     }
 
     #[test]
