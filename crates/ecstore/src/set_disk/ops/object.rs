@@ -12116,7 +12116,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         // needs below. These reads are pure quorum lookups under the locks
         // already held; sequencing one metadata fan-out per key made a
         // 1000-key batch pay a full round of drive reads at a time.
-        let mut source_reads: HashMap<usize, BatchDeletePrefetchRead> = HashMap::with_capacity(BULK_DELETE_SOURCE_READS);
+        let mut source_reads = Vec::new();
         let recovery_prefetch_allowed =
             !is_meta_bucketname(bucket) && !opts.data_movement && !opts.replication_request && opts.http_preconditions.is_none();
         let mut vers_map: HashMap<&str, FileInfoVersions> = HashMap::new();
@@ -12128,19 +12128,19 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         let mut deferred_recovery_indices = Vec::new();
 
         for (i, dobj) in objects.iter().enumerate() {
-            if i.is_multiple_of(BULK_DELETE_SOURCE_READS) {
+            let wave_offset = i % BULK_DELETE_SOURCE_READS;
+            if wave_offset == 0 {
                 source_reads.clear();
                 let recovery_work_budget = opts.delete_recovery_work_budget.as_deref();
-                let mut pending = Vec::new();
-                for (i, source) in source_inputs.iter().enumerate().skip(i).take(BULK_DELETE_SOURCE_READS) {
+                let wave_len = (source_inputs.len() - i).min(BULK_DELETE_SOURCE_READS);
+                let pending = (0..wave_len).filter_map(|offset| {
+                    let i = i + offset;
                     if del_errs[i].is_some() || prelock_clean_absent_keys.contains(lock_names[i].as_ref()) {
-                        continue;
+                        return None;
                     }
-                    let Some(source) = source else {
-                        continue;
-                    };
+                    let source = source_inputs[i].as_ref()?;
                     if !source.needs_source_read {
-                        continue;
+                        return None;
                     }
                     let guarded_prefetch =
                         current_generations.is_some_and(|generations| generations.contains_key(&objects[i].object_name));
@@ -12162,33 +12162,35 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     } else {
                         BatchDeleteRecoveryPrefetch::EmptyRecoveryOnly
                     };
-                    let object_name = objects[i].object_name.clone();
+                    let object_name = objects[i].object_name.as_str();
                     let check_opts = &source.check_opts;
                     let prefetch_null_lock_check = source.object_lock_check_required
                         && !is_meta_bucketname(bucket)
                         && check_opts.version_id.is_none()
                         && !set_disk_delete_creates_delete_marker(check_opts)
                         && !check_opts.transition.expire_restored;
-                    pending.push(async move {
+                    Some(async move {
                         let _permit = bulk_delete_io_permit(source_limit).await;
                         let read = self
                             .prefetch_batch_delete_source_read(
                                 bucket,
-                                &object_name,
+                                object_name,
                                 check_opts,
                                 recovery_prefetch,
                                 recovery_work_budget,
                                 prefetch_null_lock_check,
                             )
                             .await;
-                        (i, read)
-                    });
+                        (offset, read)
+                    })
+                });
+                let mut reads = std::pin::pin!(futures::stream::iter(pending).buffer_unordered(BULK_DELETE_SOURCE_READS));
+                while let Some((offset, read)) = reads.next().await {
+                    if source_reads.is_empty() {
+                        source_reads.resize_with(wave_len, || None);
+                    }
+                    source_reads[offset] = Some(read);
                 }
-                let reads = futures::stream::iter(pending)
-                    .buffer_unordered(BULK_DELETE_SOURCE_READS)
-                    .collect::<Vec<_>>()
-                    .await;
-                source_reads.extend(reads);
             }
             if del_errs[i].is_some() {
                 continue;
@@ -12234,7 +12236,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     prefetched_null_lock_check: None,
                 }
             } else if needs_source_read {
-                match source_reads.remove(&i) {
+                match source_reads.get_mut(wave_offset).and_then(Option::take) {
                     Some(read) => read,
                     None => {
                         let _permit = bulk_delete_io_permit(source_limit).await;
@@ -12281,7 +12283,12 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 // duplicate of the same name would still report the stale
                 // miss and skip its object-lock check — bypassing retention —
                 // so evict those entries and let the loop re-read them live.
-                source_reads.retain(|index, _| lock_names[*index] != lock_names[i]);
+                let wave_start = i - wave_offset;
+                for (name, read) in lock_names[wave_start..].iter().zip(&mut source_reads) {
+                    if *name == lock_names[i] {
+                        *read = None;
+                    }
+                }
                 let recovery = self
                     .recover_delete_key(
                         bucket,
