@@ -324,12 +324,10 @@ pub fn insert_ec_read_quantum(metadata: &mut HashMap<String, String>, quantum: u
 
 /// Consume a trusted transient marker from storage options.
 pub fn take_ec_block_size_hint(metadata: &mut std::collections::HashMap<String, String>) -> Option<usize> {
-    let value = rustfs_utils::http::metadata_compat::get_consistent_str(metadata, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX)
-        .map(ToOwned::to_owned);
+    let parsed = rustfs_utils::http::metadata_compat::get_consistent_str(metadata, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX)
+        .and_then(|value| value.parse::<usize>().ok());
     rustfs_utils::http::metadata_compat::remove_str(metadata, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX);
-    let value = value?;
-    let parsed = value.parse::<usize>().ok()?;
-    is_supported_ec_block_size(parsed).then_some(parsed)
+    parsed.filter(|&size| is_supported_ec_block_size(size))
 }
 
 #[cfg(test)]
@@ -392,6 +390,11 @@ mod tests {
             std::collections::HashMap::from([(EC_BLOCK_SIZE_HINT_INTERNAL_KEY.to_string(), "131072".to_string())]);
         assert_eq!(take_ec_block_size_hint(&mut unsupported), None);
         assert!(!unsupported.contains_key(EC_BLOCK_SIZE_HINT_INTERNAL_KEY));
+
+        let mut malformed =
+            std::collections::HashMap::from([("X-Minio-Internal-EC-Block-Size-Hint".to_owned(), "not-a-size".to_owned())]);
+        assert_eq!(take_ec_block_size_hint(&mut malformed), None);
+        assert!(malformed.is_empty());
 
         let mut conflicting = std::collections::HashMap::from([
             (EC_BLOCK_SIZE_HINT_INTERNAL_KEY.to_string(), "65536".to_string()),
