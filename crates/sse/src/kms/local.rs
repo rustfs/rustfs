@@ -41,6 +41,10 @@ use serde::{Deserialize, Serialize};
 /// RUSTFS_SSE_S3_MASTER_KEY=<base64_encoded_32_byte_key>
 /// ```
 pub struct LocalSseDekProvider {
+    // The provider is already shared for the lifetime of the configured key.
+    // aes-gcm's zeroize feature clears the expanded cipher state on drop.
+    cipher: Aes256Gcm,
+    #[cfg(feature = "m-compatible")]
     master_key: [u8; 32],
 }
 
@@ -130,10 +134,18 @@ pub(crate) fn parse_simple_sse_cmk(cmk_value: &str) -> Result<[u8; 32], SseError
 }
 
 impl LocalSseDekProvider {
+    fn from_master_key(master_key: [u8; 32]) -> Self {
+        Self {
+            cipher: Aes256Gcm::new(&Key::<Aes256Gcm>::from(master_key)),
+            #[cfg(feature = "m-compatible")]
+            master_key,
+        }
+    }
+
     /// Create a LocalSseDekProvider with a predefined key (for testing)
     #[cfg(any(test, feature = "test-util"))]
     pub fn new_with_key(master_key: [u8; 32]) -> Self {
-        Self { master_key }
+        Self::from_master_key(master_key)
     }
 
     /// Create a TestSseDekProvider from `__RUSTFS_SSE_SIMPLE_CMK` (test-only).
@@ -146,7 +158,7 @@ impl LocalSseDekProvider {
         // `__RUSTFS_SSE_SIMPLE_CMK` into a process crash-loop DoS (backlog#806).
         let master_key = parse_simple_sse_cmk(&cmk_value)?;
         tracing::info!("Successfully loaded SSE master key (32 bytes) from __RUSTFS_SSE_SIMPLE_CMK");
-        Ok(Self { master_key })
+        Ok(Self::from_master_key(master_key))
     }
 
     /// Create a local SSE DEK provider for SSE-S3.
@@ -156,6 +168,15 @@ impl LocalSseDekProvider {
     /// faults: surface them as `InvalidRequest` (HTTP 400) so a managed-SSE
     /// request against an unconfigured server does not report 500 (rustfs#4844).
     pub fn new_from_env() -> Result<Self, SseError> {
+        Self::load_master_key().map(Self::from_master_key)
+    }
+
+    /// Validate local SSE-S3 master key configuration without initializing a cipher.
+    pub fn validate_config() -> Result<(), SseError> {
+        Self::load_master_key().map(|_| ())
+    }
+
+    pub(crate) fn load_master_key() -> Result<[u8; 32], SseError> {
         fn sse_not_configured(message: impl Into<String>) -> SseError {
             SseError {
                 code: S3ErrorCode::InvalidRequest,
@@ -173,24 +194,19 @@ impl LocalSseDekProvider {
         let decoded = BASE64_STANDARD
             .decode_to_vec(raw_value.trim())
             .map_err(|err| sse_not_configured(format!("RUSTFS_SSE_S3_MASTER_KEY must be valid base64 for SSE-S3: {err}")))?;
-        let master_key: [u8; 32] = decoded
+        decoded
             .try_into()
-            .map_err(|_| sse_not_configured("RUSTFS_SSE_S3_MASTER_KEY must decode to exactly 32 bytes for SSE-S3"))?;
-
-        Ok(Self { master_key })
+            .map_err(|_| sse_not_configured("RUSTFS_SSE_S3_MASTER_KEY must decode to exactly 32 bytes for SSE-S3"))
     }
 
-    /// The master key, for the MinIO builtin-KMS formats that seal with it directly.
-    #[cfg(feature = "m-compatible")]
-    pub(crate) fn master_key(&self) -> &[u8; 32] {
-        &self.master_key
+    /// Wrap a DEK with the provided local master key.
+    pub fn encrypt_dek(dek: [u8; 32], cmk_value: [u8; 32]) -> Result<String, SseError> {
+        Self::wrap_dek(&Aes256Gcm::new(&Key::<Aes256Gcm>::from(cmk_value)), dek, &mut rand::rng())
     }
 
-    // Simple encryption of DEK
-    pub fn encrypt_dek(mut dek: [u8; 32], cmk_value: [u8; 32]) -> Result<String, SseError> {
-        let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(cmk_value));
+    fn wrap_dek(cipher: &Aes256Gcm, mut dek: [u8; DEK_LEN], rng: &mut impl Rng) -> Result<String, SseError> {
         let mut nonce_bytes = [0u8; NONCE_LEN];
-        rand::rng().fill_bytes(&mut nonce_bytes);
+        rng.fill_bytes(&mut nonce_bytes);
         let nonce = Nonce::from(nonce_bytes);
         let tag = cipher
             .encrypt_inout_detached(&nonce, b"", dek.as_mut_slice().into())
@@ -212,8 +228,12 @@ impl LocalSseDekProvider {
         .map_err(|e| SseError::internal(format!("Failed to serialize encrypted DEK: {e}")))
     }
 
-    // Simple decryption of DEK
+    /// Authenticate and unwrap a DEK with the provided local master key.
     pub fn decrypt_dek(encrypted_dek: &str, cmk_value: [u8; 32]) -> Result<[u8; 32], SseError> {
+        Self::unwrap_dek(&Aes256Gcm::new(&Key::<Aes256Gcm>::from(cmk_value)), encrypted_dek)
+    }
+
+    fn unwrap_dek(cipher: &Aes256Gcm, encrypted_dek: &str) -> Result<[u8; DEK_LEN], SseError> {
         let envelope = serde_json::from_str::<LocalSseDekEnvelope<'_>>(encrypted_dek);
         let (nonce, ciphertext) = match envelope {
             Ok(envelope) => {
@@ -247,7 +267,6 @@ impl LocalSseDekProvider {
             .try_into()
             .map_err(|_| SseError::internal("Invalid DEK authentication tag length"))?;
 
-        let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(cmk_value));
         cipher
             .decrypt_inout_detached(&nonce, b"", (&mut *dek).into(), tag)
             .map_err(|e| SseError::internal(format!("Failed to decrypt DEK: {e}")))?;
@@ -285,16 +304,13 @@ impl SseDekProvider for LocalSseDekProvider {
         _context: &ObjectEncryptionContext,
         _kms_key_id: &str,
     ) -> Result<(DataKey, Vec<u8>), SseError> {
-        // Generate a 32-byte array as data key
-        let mut dek = [0u8; 32];
-        rand::rng().fill_bytes(&mut dek);
+        let mut rng = rand::rng();
+        let mut dek = [0u8; DEK_LEN];
+        let mut nonce = [0u8; NONCE_LEN];
+        rng.fill_bytes(&mut dek);
+        rng.fill_bytes(&mut nonce);
 
-        // Generate a 12-byte array as IV
-        let mut nonce = [0u8; 12];
-        rand::rng().fill_bytes(&mut nonce);
-
-        // Encrypt data key with master key
-        let encrypted_dek = Self::encrypt_dek(dek, self.master_key)?;
+        let encrypted_dek = Self::wrap_dek(&self.cipher, dek, &mut rng)?;
 
         // Return data key and IV
         Ok((
@@ -312,11 +328,9 @@ impl SseDekProvider for LocalSseDekProvider {
         _kms_key_id: &str,
         _context: &ObjectEncryptionContext,
     ) -> Result<[u8; 32], SseError> {
-        // Decrypt data key with master key
         let encrypted_dek_str =
             std::str::from_utf8(encrypted_dek).map_err(|_| SseError::internal("Invalid UTF-8 in encrypted DEK"))?;
-        let dek = Self::decrypt_dek(encrypted_dek_str, self.master_key)?;
-        Ok(dek)
+        Self::unwrap_dek(&self.cipher, encrypted_dek_str)
     }
 
     #[cfg(feature = "m-compatible")]

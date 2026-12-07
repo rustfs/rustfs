@@ -1802,6 +1802,31 @@ fn test_encrypt_dek_writes_json_with_random_nonces() {
     );
 }
 
+#[tokio::test]
+async fn local_provider_cipher_stays_bound_to_its_master_key() {
+    let context = ObjectEncryptionContext::new("bucket".to_owned(), "object".to_owned());
+    let key_a = [0x31; 32];
+    let writer = TestSseDekProvider::new_with_key(key_a);
+    let other = TestSseDekProvider::new_with_key([0x42; 32]);
+
+    let (data_key, envelope) = writer.generate_sse_dek(&context, "default").await.expect("wrap with key A");
+    let stored_envelope = std::str::from_utf8(&envelope).expect("stored JSON envelope");
+    assert_eq!(
+        TestSseDekProvider::decrypt_dek(stored_envelope, key_a).expect("open with stateless API"),
+        data_key.plaintext_key,
+    );
+    assert!(other.decrypt_sse_dek(&envelope, "default", &context).await.is_err());
+
+    let old_envelope = TestSseDekProvider::encrypt_dek(data_key.plaintext_key, key_a).expect("wrap with stateless API");
+    assert_eq!(
+        writer
+            .decrypt_sse_dek(old_envelope.as_bytes(), "default", &context)
+            .await
+            .expect("open with cached cipher"),
+        data_key.plaintext_key,
+    );
+}
+
 #[test]
 fn test_decrypt_dek_accepts_legacy_zero_nonce_payload() {
     let dek = [0x33u8; 32];
@@ -1885,6 +1910,8 @@ async fn test_sse_encryption_fails_closed_without_local_sse_master_key() {
             ("RUSTFS_SSE_S3_MASTER_KEY", None::<&str>),
         ],
         async {
+            let config_error = TestSseDekProvider::validate_config().expect_err("missing local SSE master key");
+            assert_eq!(config_error.code, S3ErrorCode::InvalidRequest);
             let err = sse_encryption(
                 &HOST,
                 EncryptionRequest {
@@ -1925,6 +1952,8 @@ async fn test_sse_encryption_fails_closed_with_invalid_local_sse_master_key() {
             ("RUSTFS_SSE_S3_MASTER_KEY", Some("not-base64")),
         ],
         async {
+            let config_error = TestSseDekProvider::validate_config().expect_err("invalid local SSE master key");
+            assert_eq!(config_error.code, S3ErrorCode::InvalidRequest);
             let err = sse_encryption(
                 &HOST,
                 EncryptionRequest {
