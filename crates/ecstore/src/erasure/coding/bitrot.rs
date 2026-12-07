@@ -486,8 +486,6 @@ fn join_error(error: tokio::task::JoinError) -> std::io::Error {
     std::io::Error::other(error)
 }
 
-/// Verifies an owned frame (`hash || data`) on the blocking pool and returns
-/// the verification time; the caller still owns `frame` through the clone.
 /// Verifies an owned frame (`hash || data`) on the blocking pool and appends
 /// its data to `out` there, so the 4 MiB copy runs beside the hash on a
 /// blocking thread instead of serializing with the other shards of the
@@ -768,11 +766,11 @@ where
         };
         if handed_off {
             if self.chunks.len() == 1 && self.buf.is_empty() {
-                let block = &self.chunks[0];
+                let block = self.chunks.pop().expect("one complete frame is available");
                 let verify = if should_offload_verify(self.skip_verify, block.len()) {
-                    verify_and_append_off_thread(&self.hash_algo, block.clone(), hash_size, out).await?
+                    verify_and_append_off_thread(&self.hash_algo, block, hash_size, out).await?
                 } else {
-                    let verify = split_and_verify(&self.hash_algo, self.skip_verify, block)?.1;
+                    let verify = split_and_verify(&self.hash_algo, self.skip_verify, &block)?.1;
                     out.extend_from_slice(&block[hash_size..]);
                     verify
                 };
@@ -3739,6 +3737,29 @@ mod tests {
             .expect("fragmented shard must verify");
 
         assert_eq!(output, data);
+    }
+
+    #[tokio::test]
+    async fn chunked_handoff_releases_each_complete_frame_after_verification() {
+        const SHARD: usize = rustfs_config::DEFAULT_BITROT_VERIFY_OFFLOAD_MIN_BYTES;
+        let algo = HashAlgorithm::HighwayHash256S;
+        let mut encoded = Vec::new();
+        {
+            let mut writer = BitrotWriter::new(&mut encoded, SHARD, algo.clone());
+            for byte in [9u8, 17] {
+                writer.write(&vec![byte; SHARD]).await.expect("write frame");
+            }
+        }
+        let frame_size = SHARD + algo.size();
+        let mut reader = BitrotReader::new(FragmentedSource::new(encoded, &[frame_size]), SHARD, algo, false);
+        let mut output = Vec::with_capacity(SHARD);
+        for expected in [9u8, 17] {
+            assert_eq!(reader.read_appending(&mut output, SHARD).await.expect("verify frame"), SHARD);
+            assert_eq!(output.len(), SHARD);
+            assert!(output.iter().all(|byte| *byte == expected));
+            assert!(reader.chunks.is_empty(), "the completed frame should leave the handoff buffer");
+            output.clear();
+        }
     }
 
     #[tokio::test]

@@ -151,6 +151,7 @@ impl InFlightReadBudget {
 
     /// Atomically reserve every shard length in `sizes` as an all-or-nothing
     /// batch, returning one independently droppable permit per entry.
+    #[cfg(test)]
     pub(crate) fn try_reserve_batch(self: &Arc<Self>, sizes: &[usize]) -> Option<Vec<ReadMemoryPermit>> {
         let total = sizes.iter().try_fold(0usize, |acc, &size| acc.checked_add(size))?;
         let mut batch_permit = self.try_reserve(total)?;
@@ -160,6 +161,18 @@ impl InFlightReadBudget {
         }
         debug_assert_eq!(batch_permit.bytes, 0, "batch permit must be fully partitioned");
         Some(permits)
+    }
+
+    /// Reserve an equal-sized batch up front and split each permit on demand.
+    /// Dropping the iterator refunds every byte it has not handed off.
+    #[cfg(any(unix, test))]
+    pub(crate) fn try_reserve_uniform_batch(
+        self: &Arc<Self>,
+        size: usize,
+        count: usize,
+    ) -> Option<impl Iterator<Item = ReadMemoryPermit> + use<>> {
+        let mut batch = self.try_reserve(size.checked_mul(count)?)?;
+        Some(std::iter::from_fn(move || batch.split(size)).take(count))
     }
 }
 
@@ -305,6 +318,23 @@ mod tests {
         assert_eq!(budget.in_flight_bytes(), 80);
 
         drop(permits);
+        assert_eq!(budget.in_flight_bytes(), 0);
+    }
+
+    #[test]
+    fn uniform_batch_releases_unissued_and_issued_memory_separately() {
+        let budget = InFlightReadBudget::with_limit(100);
+        assert!(budget.try_reserve_uniform_batch(usize::MAX, 2).is_none());
+        assert!(budget.try_reserve_uniform_batch(30, 4).is_none());
+        assert_eq!(budget.in_flight_bytes(), 0);
+
+        let mut permits = budget.try_reserve_uniform_batch(20, 4).expect("batch fits");
+        assert_eq!(budget.in_flight_bytes(), 80);
+        let first = permits.next().expect("first permit");
+        assert_eq!(first.bytes(), 20);
+        drop(permits);
+        assert_eq!(budget.in_flight_bytes(), 20);
+        drop(first);
         assert_eq!(budget.in_flight_bytes(), 0);
     }
 

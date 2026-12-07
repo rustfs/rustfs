@@ -62,6 +62,28 @@ use std::{
 use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinSet;
 
+struct MetadataReadTarget {
+    original_bucket: Option<Box<str>>,
+    bucket: Box<str>,
+    object: Box<str>,
+    version_id: Box<str>,
+}
+
+impl MetadataReadTarget {
+    fn new(original_bucket: &str, bucket: &str, object: &str, version_id: &str) -> Self {
+        Self {
+            original_bucket: (original_bucket != bucket).then(|| original_bucket.into()),
+            bucket: bucket.into(),
+            object: object.into(),
+            version_id: version_id.into(),
+        }
+    }
+
+    fn original_bucket(&self) -> &str {
+        self.original_bucket.as_deref().unwrap_or(&self.bucket)
+    }
+}
+
 #[derive(Debug)]
 pub(in crate::set_disk) struct MetadataReadResult {
     pub(in crate::set_disk) slots: Vec<MetadataDiskObservation>,
@@ -1118,11 +1140,8 @@ impl SetDisks {
             read_data,
             healing,
         };
-        let org_bucket = (org_bucket != bucket).then(|| Arc::<str>::from(org_bucket));
-        let bucket: Arc<str> = Arc::from(bucket);
-        let object: Arc<str> = Arc::from(object);
-        let version_id = (!version_id.is_empty()).then(|| Arc::<str>::from(version_id));
-        let slowtail_fault = get_metadata_slowtail_fault_request(bucket.as_ref(), object.as_ref(), read_data);
+        let target = Arc::new(MetadataReadTarget::new(org_bucket, bucket, object, version_id));
+        let slowtail_fault = get_metadata_slowtail_fault_request(bucket, object, read_data);
         #[cfg(feature = "diagnostic-read-version-caller")]
         let diagnostic_context = crate::cluster::rpc::runtime_sources::ReadVersionDiagnosticContext::capture_entry(
             rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::MetadataRead,
@@ -1137,30 +1156,28 @@ impl SetDisks {
                 return None;
             };
             let task_opts = opts;
-            let org_bucket = org_bucket.clone();
-            let bucket = bucket.clone();
-            let object = object.clone();
-            let version_id = version_id.clone();
+            let target = Arc::clone(&target);
             let slowtail_fault = slowtail_fault.clone();
             #[cfg(feature = "diagnostic-read-version-caller")]
             #[allow(clippy::redundant_locals)]
             let diagnostic_context = diagnostic_context;
             let task = AbortOnDropJoinHandle(tokio::spawn(crate::cluster::rpc::with_captured_request_id(async move {
                 let read = async move {
+                    let object = target.object.as_ref();
                     let response_start = timing_enabled.then(Instant::now);
-                    Self::record_read_version_call(&object, disk_index);
+                    Self::record_read_version_call(object, disk_index);
                     #[cfg(test)]
-                    Self::read_version_fanout_barrier(&object, disk_index).await;
+                    Self::read_version_fanout_barrier(object, disk_index).await;
                     if let Some(delay) = slowtail_fault.as_ref().and_then(|fault| fault.delay_for_disk(disk_index)) {
-                        Self::record_metadata_slowtail_fault(&object, disk_index);
+                        Self::record_metadata_slowtail_fault(object, disk_index);
                         tokio::time::sleep(delay).await;
                     }
                     let result = read_version_via_coalescer(
                         disk,
-                        org_bucket.as_deref().unwrap_or(&bucket),
-                        &bucket,
-                        &object,
-                        version_id.as_deref().unwrap_or_default(),
+                        target.original_bucket(),
+                        &target.bucket,
+                        object,
+                        &target.version_id,
                         &task_opts,
                         allow_coalescing,
                     )
@@ -1331,7 +1348,7 @@ impl SetDisks {
         });
         if observe {
             rustfs_io_metrics::record_get_object_metadata_fanout_lifecycle(
-                metadata_metrics_path(bucket.as_ref()),
+                metadata_metrics_path(bucket),
                 scheduled_count,
                 scheduled_count,
                 0,
@@ -1372,15 +1389,12 @@ impl SetDisks {
             read_data,
             healing,
         };
-        let org_bucket = (org_bucket != bucket).then(|| Arc::<str>::from(org_bucket));
-        let bucket: Arc<str> = Arc::from(bucket);
-        let object: Arc<str> = Arc::from(object);
-        let version_id = (!version_id.is_empty()).then(|| Arc::<str>::from(version_id));
-        let metrics_path = metadata_metrics_path(bucket.as_ref());
+        let target = Arc::new(MetadataReadTarget::new(org_bucket, bucket, object, version_id));
+        let metrics_path = metadata_metrics_path(bucket);
         let mut join_set = JoinSet::new();
         let bounded_fanout = is_get_metadata_early_stop_bounded_fanout_enabled();
         let fanout_order = if bounded_fanout {
-            bounded_metadata_fanout_order(bucket.as_ref(), object.as_ref(), disks.len(), default_parity_count)
+            bounded_metadata_fanout_order(bucket, object, disks.len(), default_parity_count)
         } else {
             smallvec::SmallVec::new()
         };
@@ -1393,7 +1407,7 @@ impl SetDisks {
         let mut single_pending_hedge_deadline = None;
         let mut multi_pending_hedge_deadline: Option<tokio::time::Instant> = None;
         let mut post_quorum_straggler_deadline: Option<tokio::time::Instant> = None;
-        let slowtail_fault = get_metadata_slowtail_fault_request(bucket.as_ref(), object.as_ref(), read_data);
+        let slowtail_fault = get_metadata_slowtail_fault_request(bucket, object, read_data);
         #[cfg(feature = "diagnostic-read-version-caller")]
         let diagnostic_context = crate::cluster::rpc::runtime_sources::ReadVersionDiagnosticContext::capture_entry(
             rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::MetadataRead,
@@ -1407,28 +1421,26 @@ impl SetDisks {
                 _ => 0,
             };
             let task_opts = opts;
-            let org_bucket = org_bucket.clone();
-            let bucket = bucket.clone();
-            let object = object.clone();
-            let version_id = version_id.clone();
+            let target = Arc::clone(&target);
             let slowtail_fault = slowtail_fault.clone();
             #[cfg(feature = "diagnostic-read-version-caller")]
             #[allow(clippy::redundant_locals)]
             let diagnostic_context = diagnostic_context;
             let task = join_set.spawn(crate::cluster::rpc::with_captured_request_id(async move {
                 let read = async move {
+                    let object = target.object.as_ref();
                     let response_start = stage_metrics_enabled.then(Instant::now);
                     let result = if let Some(disk) = disk {
                         #[cfg(test)]
-                        let _fanout_task_guard = rename_fanout_barrier::task_guard(&object);
-                        Self::record_read_version_call(&object, index);
+                        let _fanout_task_guard = rename_fanout_barrier::task_guard(object);
+                        Self::record_read_version_call(object, index);
                         #[cfg(test)]
-                        Self::read_version_fanout_barrier(&object, index).await;
+                        Self::read_version_fanout_barrier(object, index).await;
                         if let Some(delay) = slowtail_fault.as_ref().and_then(|fault| fault.delay_for_disk(index)) {
-                            Self::record_metadata_slowtail_fault(&object, index);
+                            Self::record_metadata_slowtail_fault(object, index);
                             #[cfg(test)]
                             rename_fanout_barrier::checkpoint(
-                                &object,
+                                object,
                                 index,
                                 rename_fanout_barrier::PHASE_METADATA_SLOWTAIL_FAULT,
                             )
@@ -1437,10 +1449,10 @@ impl SetDisks {
                         }
                         read_version_via_coalescer(
                             disk,
-                            org_bucket.as_deref().unwrap_or(&bucket),
-                            &bucket,
-                            &object,
-                            version_id.as_deref().unwrap_or_default(),
+                            target.original_bucket(),
+                            &target.bucket,
+                            object,
+                            &target.version_id,
                             &task_opts,
                             allow_coalescing,
                         )
@@ -1525,7 +1537,7 @@ impl SetDisks {
                             MetadataWaitTimer::SinglePendingHedge | MetadataWaitTimer::MultiPendingHedge
                         ) {
                             rename_fanout_barrier::checkpoint(
-                                object.as_ref(),
+                                object,
                                 0,
                                 rename_fanout_barrier::PHASE_NON_INLINE_HEDGE_TIMER,
                             )
@@ -1684,11 +1696,7 @@ impl SetDisks {
                     && accumulator.candidate.as_ref().is_some_and(|candidate| {
                         !candidate.deleted
                             && crate::object_api::get_object_read_condition_is_terminal(
-                                crate::object_api::GetObjectReadMetadata::from_file_info(
-                                    bucket.as_ref(),
-                                    object.as_ref(),
-                                    candidate,
-                                ),
+                                crate::object_api::GetObjectReadMetadata::from_file_info(bucket, object, candidate),
                             )
                     });
                 let mut verified_inline_body = None;
@@ -1702,7 +1710,7 @@ impl SetDisks {
                             accumulator.candidate_has_read_reserve()
                         }
                         Some(candidate) => match verify_inline_body_from_observations(
-                            object.as_ref(),
+                            object,
                             candidate,
                             slots.iter().map(|slot| (slot.disk_index, slot.file_info())),
                             disks,
@@ -1930,6 +1938,19 @@ impl SetDisks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_read_target_preserves_bucket_alias_and_version() {
+        let plain = MetadataReadTarget::new("bucket", "bucket", "object", "");
+        assert_eq!(plain.original_bucket(), "bucket");
+        assert!(plain.version_id.is_empty());
+
+        let mapped = MetadataReadTarget::new("original", "resolved", "prefix/object", "version");
+        assert_eq!(mapped.original_bucket(), "original");
+        assert_eq!(mapped.bucket.as_ref(), "resolved");
+        assert_eq!(mapped.object.as_ref(), "prefix/object");
+        assert_eq!(mapped.version_id.as_ref(), "version");
+    }
 
     #[tokio::test]
     async fn coalescer_skips_cancelled_items_before_batch_dispatch() {
