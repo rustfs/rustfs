@@ -7150,7 +7150,8 @@ impl SetDisks {
 
                 let completion = repair_result.map(|()| {
                     let object_info_build_started = rustfs_io_metrics::put_stage_timer();
-                    let mut object_info = ObjectInfo::from_file_info(&fi, &commit_bucket, &commit_object, commit_is_versioned);
+                    let mut object_info =
+                        ObjectInfo::from_owned_file_info(fi, &commit_bucket, &commit_object, commit_is_versioned);
                     object_info.put_usage = put_usage;
                     rustfs_io_metrics::record_put_object_stage_duration_from(
                         rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_NAMESPACE_LOCK_HELD_OBJECT_INFO_BUILD,
@@ -15844,9 +15845,10 @@ mod replication_quota_safety_tests {
             let mut opts = ObjectOptions::default();
             opts.user_defined
                 .insert(crate::object_api::EC_BLOCK_SIZE_HINT_INTERNAL_KEY.to_string(), block_size.to_string());
+            opts.user_defined.insert("x-amz-meta-response".into(), "preserved".into());
             let payload = vec![0x61; 4096];
             let mut reader = PutObjReader::from_vec(payload.clone());
-            set_disks
+            let put_response = set_disks
                 .put_object(bucket, &object, &mut reader, &opts)
                 .await
                 .expect("object with a supported block-size marker should be written");
@@ -15856,6 +15858,21 @@ mod replication_quota_safety_tests {
                 .await
                 .expect("written object metadata should be readable");
             assert_eq!(info.effective_ec_block_size(), Some(block_size));
+            assert_eq!(put_response.effective_ec_block_size(), Some(block_size));
+            assert_eq!(put_response.etag, info.etag);
+            assert_eq!(put_response.parts.len(), 1);
+            assert_eq!(info.parts.len(), 1);
+            let put_part = &put_response.parts[0];
+            let stored_part = &info.parts[0];
+            assert_eq!(put_part.number, stored_part.number);
+            assert_eq!(put_part.size, stored_part.size);
+            assert_eq!(put_part.actual_size, stored_part.actual_size);
+            assert_eq!(put_part.etag, stored_part.etag);
+            assert!(put_part.mod_time.is_some(), "PUT returns its committed part timestamp");
+            assert_eq!(
+                put_response.user_defined.get("x-amz-meta-response").map(String::as_str),
+                Some("preserved")
+            );
             assert!(
                 !info
                     .user_defined
