@@ -2259,19 +2259,30 @@ impl SetDisks {
         if distribution.is_empty() {
             return disks;
         }
+        let scatter = |disks: &mut [Option<DiskStore>], shuffled: &mut [Option<DiskStore>]| {
+            for (index, disk) in disks.iter_mut().enumerate() {
+                let Some(slot) = distribution
+                    .get(index)
+                    .and_then(|block_index| block_index.checked_sub(1))
+                    .filter(|slot| *slot < shuffled.len())
+                else {
+                    continue;
+                };
+                shuffled[slot] = disk.take();
+            }
+        };
 
-        let mut shuffled_disks = vec![None; disks.len()];
-        for (index, disk) in disks.iter_mut().enumerate() {
-            let Some(slot) = distribution
-                .get(index)
-                .and_then(|block_index| block_index.checked_sub(1))
-                .filter(|slot| *slot < shuffled_disks.len())
-            else {
-                continue;
-            };
-            shuffled_disks[slot] = disk.take();
+        if disks.len() <= MAX_ERASURE_SET_DRIVE_COUNT {
+            let mut slots = [const { None }; MAX_ERASURE_SET_DRIVE_COUNT];
+            let shuffled = &mut slots[..disks.len()];
+            scatter(&mut disks, shuffled);
+            disks.swap_with_slice(shuffled);
+            disks
+        } else {
+            let mut shuffled = vec![None; disks.len()];
+            scatter(&mut disks, &mut shuffled);
+            shuffled
         }
-        shuffled_disks
     }
 
     pub(super) fn shuffle_check_parts(parts_errs: &[usize], distribution: &[usize]) -> Vec<usize> {
@@ -2909,18 +2920,38 @@ mod tests {
 
     #[tokio::test]
     async fn owned_disk_shuffle_matches_borrowing_variant() {
-        let tempdir = tempfile::tempdir().expect("tempdir should be created");
-        let mut disks = shuffle_test_disks(&tempdir, 4).await;
-        disks[1] = None;
-        disks[3] = None;
-        let distribution = [3, 1, 4, 2];
+        let first_dir = tempfile::tempdir().expect("first tempdir should be created");
+        let second_dir = tempfile::tempdir().expect("second tempdir should be created");
+        let first = shuffle_test_disks(&first_dir, 1).await.pop().unwrap();
+        let second = shuffle_test_disks(&second_dir, 1).await.pop().unwrap();
 
-        let expected = SetDisks::shuffle_disks(&disks, &distribution);
-        let actual = SetDisks::shuffle_disks_owned(disks, &distribution);
+        for len in [4, MAX_ERASURE_SET_DRIVE_COUNT, MAX_ERASURE_SET_DRIVE_COUNT + 1] {
+            let mut disks = vec![None; len];
+            disks[0].clone_from(&first);
+            disks[2].clone_from(&second);
+            let rotation: Vec<_> = (3..=len).chain(1..=2).collect();
+            let invalid = [3, 3, 0, len + 1];
 
-        let expected_slots = expected.iter().map(Option::is_some).collect::<Vec<_>>();
-        let actual_slots = actual.iter().map(Option::is_some).collect::<Vec<_>>();
-        assert_eq!(actual_slots, expected_slots, "owned shuffle must preserve disk placement");
+            for distribution in [&[][..], &rotation, &invalid] {
+                let expected = SetDisks::shuffle_disks(&disks, distribution);
+                let input = disks.clone();
+                let input_allocation = input.as_ptr();
+
+                let actual = SetDisks::shuffle_disks_owned(input, distribution);
+
+                assert_eq!(actual.len(), expected.len(), "the disk count must be preserved");
+                if len <= MAX_ERASURE_SET_DRIVE_COUNT {
+                    assert_eq!(actual.as_ptr(), input_allocation, "normal set widths reuse the disk vector");
+                }
+                for (actual, expected) in actual.iter().zip(&expected) {
+                    match (actual, expected) {
+                        (Some(actual), Some(expected)) => assert!(std::sync::Arc::ptr_eq(actual, expected)),
+                        (None, None) => {}
+                        _ => panic!("owned shuffle differs from the borrowed placement"),
+                    }
+                }
+            }
+        }
     }
 
     #[tokio::test]
