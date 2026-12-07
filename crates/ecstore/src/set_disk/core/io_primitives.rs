@@ -4370,7 +4370,7 @@ async fn rollback_failed_rename(
     errs: Vec<Option<DiskError>>,
     dispatch_states: smallvec::SmallVec<[RenameDispatchState; MAX_ERASURE_SET_DRIVE_COUNT]>,
     rollback_dirs: Vec<Option<Uuid>>,
-    dst: (&str, &str),
+    paths: Arc<RenameSlotPaths>,
     ownership: RenameRollbackOwnership,
 ) {
     let RenameRollbackOwnership {
@@ -4380,16 +4380,15 @@ async fn rollback_failed_rename(
     } = ownership;
     let definitively_failed = rename_provably_below_quorum(disks.len(), &errs, &dispatch_states, write_quorum);
     let rollback_disks = Arc::clone(&disks);
-    let owned_dst = (dst.0.to_string(), dst.1.to_string());
+    let rollback_paths = Arc::clone(&paths);
     let coordinator_failure_receipt = receipt.clone();
     // Own both undo mutations and their accounting: a cancelled requester must
     // not leave detached disk tasks without the recovery evidence they produce.
     let rollback = tokio::spawn(async move {
         let disks = rollback_disks.as_slice();
-        let dst = (owned_dst.0.as_str(), owned_dst.1.as_str());
+        let dst = (rollback_paths.dst_bucket.as_str(), rollback_paths.dst_object.as_str());
         let mut file_infos = file_infos;
 
-        let (bucket, object) = dst;
         let mut outcomes = Vec::with_capacity(disks.len());
         let mut tasks = Vec::with_capacity(disks.len());
         for (disk_index, disk) in disks.iter().enumerate() {
@@ -4416,18 +4415,18 @@ async fn rollback_failed_rename(
                 continue;
             };
             let fi = std::mem::take(&mut file_infos[disk_index]);
-            let bucket = bucket.to_string();
-            let object = object.to_string();
+            let paths = Arc::clone(&rollback_paths);
             let disk_namespace_commit_guard = namespace_commit_guard.clone();
             let task = tokio::spawn(async move {
                 let _namespace_commit_guard = disk_namespace_commit_guard.clone();
+                let (bucket, object) = (paths.dst_bucket.as_str(), paths.dst_object.as_str());
                 #[allow(clippy::let_unit_value)]
-                let _task_guard = SetDisks::rename_fanout_task_guard(&object);
-                SetDisks::rename_fanout_barrier(&object, disk_index, rename_fanout_barrier_phase::ROLLBACK).await;
+                let _task_guard = SetDisks::rename_fanout_task_guard(object);
+                SetDisks::rename_fanout_barrier(object, disk_index, rename_fanout_barrier_phase::ROLLBACK).await;
                 #[cfg(test)]
-                rollback_fault_injection::before_undo(&object, disk_index)?;
+                rollback_fault_injection::before_undo(object, disk_index)?;
                 let original_overwrite = (rollback_dir.is_some()
-                    && !crate::bucket::utils::is_meta_bucketname(&bucket)
+                    && !crate::bucket::utils::is_meta_bucketname(bucket)
                     && fi.version_id.is_none_or(|id| id.is_nil())
                     && !fi.deleted)
                     .then_some(if definitively_failed {
@@ -4436,8 +4435,8 @@ async fn rollback_failed_rename(
                         disk::OriginalOverwriteUndo::CheckGeneration
                     });
                 disk.undo_write_with_namespace_owner(
-                    &bucket,
-                    &object,
+                    bucket,
+                    object,
                     fi,
                     DeleteOptions {
                         undo_write: true,
@@ -4452,7 +4451,7 @@ async fn rollback_failed_rename(
             tasks.push(async move { (disk_index, task.await) });
         }
         #[cfg(test)]
-        rollback_fault_injection::after_undo_dispatch(object);
+        rollback_fault_injection::after_undo_dispatch(dst.1);
         let _namespace_commit_guard = namespace_commit_guard;
         for (disk_index, result) in join_all(tasks).await {
             outcomes[disk_index].outcome = rename_rollback_task_outcome(result);
@@ -4461,7 +4460,7 @@ async fn rollback_failed_rename(
         record_rename_rollback_outcomes(disks, outcomes, dst, receipt).await;
     });
     if rollback.await.is_err() {
-        record_indeterminate_rename(&disks, dst, coordinator_failure_receipt).await;
+        record_indeterminate_rename(&disks, (&paths.dst_bucket, &paths.dst_object), coordinator_failure_receipt).await;
     }
 }
 
@@ -5868,7 +5867,7 @@ impl SetDisks {
                         errs,
                         dispatch_states,
                         data_dirs,
-                        (&paths.dst_bucket, &paths.dst_object),
+                        paths,
                         RenameRollbackOwnership {
                             write_quorum,
                             receipt: rollback_receipt,
@@ -6494,7 +6493,7 @@ impl SetDisks {
                     errs,
                     dispatch_states,
                     data_dirs,
-                    (dst_bucket, dst_object),
+                    paths,
                     RenameRollbackOwnership {
                         write_quorum,
                         receipt: rollback_receipt,
