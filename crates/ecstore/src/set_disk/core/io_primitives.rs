@@ -4366,7 +4366,7 @@ fn rename_provably_below_quorum(
 
 async fn rollback_failed_rename(
     disks: Arc<Vec<Option<DiskStore>>>,
-    file_infos: Vec<FileInfo>,
+    file_infos: Arc<Vec<FileInfo>>,
     errs: Vec<Option<DiskError>>,
     dispatch_states: smallvec::SmallVec<[RenameDispatchState; MAX_ERASURE_SET_DRIVE_COUNT]>,
     rollback_dirs: Vec<Option<Uuid>>,
@@ -4387,7 +4387,7 @@ async fn rollback_failed_rename(
     let rollback = tokio::spawn(async move {
         let disks = rollback_disks.as_slice();
         let dst = (rollback_paths.dst_bucket.as_str(), rollback_paths.dst_object.as_str());
-        let mut file_infos = file_infos;
+        let mut file_infos = Arc::try_unwrap(file_infos);
 
         let mut outcomes = Vec::with_capacity(disks.len());
         let mut tasks = Vec::with_capacity(disks.len());
@@ -4414,7 +4414,10 @@ async fn rollback_failed_rename(
             let Some(disk) = disk.clone() else {
                 continue;
             };
-            let fi = std::mem::take(&mut file_infos[disk_index]);
+            let fi = match &mut file_infos {
+                Ok(owned) => std::mem::take(&mut owned[disk_index]),
+                Err(shared) => shared[disk_index].clone(),
+            };
             let paths = Arc::clone(&rollback_paths);
             let disk_namespace_commit_guard = namespace_commit_guard.clone();
             let task = tokio::spawn(async move {
@@ -5860,7 +5863,6 @@ impl SetDisks {
                 if !sent_commit {
                     let ret_err =
                         reduce_write_quorum_errs(&errs, OBJECT_OP_IGNORED_ERRS, write_quorum).unwrap_or(DiskError::Unexpected);
-                    let file_infos = Arc::try_unwrap(file_infos).unwrap_or_else(|file_infos| file_infos.as_ref().clone());
                     rollback_failed_rename(
                         coordinator_disks,
                         file_infos,
@@ -6489,7 +6491,7 @@ impl SetDisks {
             } else {
                 rollback_failed_rename(
                     disk_snapshot,
-                    Arc::unwrap_or_clone(file_infos),
+                    file_infos,
                     errs,
                     dispatch_states,
                     data_dirs,
