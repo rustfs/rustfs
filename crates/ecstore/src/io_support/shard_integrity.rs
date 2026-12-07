@@ -295,18 +295,23 @@ impl PreparedIntegrity {
         self.prewritten_disks = prewritten_disks;
     }
 
-    pub(crate) fn inline_bytes(&self) -> io::Result<Bytes> {
+    fn inline_index_slice(&self) -> io::Result<&[u8]> {
         match &self.index {
-            Spool::Memory(bytes) if bytes.len() <= MAX_INLINE_PROOF_BYTES => Ok(Bytes::copy_from_slice(bytes)),
+            Spool::Memory(bytes) if bytes.len() <= MAX_INLINE_PROOF_BYTES => Ok(bytes.as_slice()),
             _ => Err(corrupt()),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inline_bytes(&self) -> io::Result<Bytes> {
+        self.inline_index_slice().map(Bytes::copy_from_slice)
     }
 
     pub(crate) fn set_inline_metadata(&self, fi: &mut FileInfo) -> io::Result<()> {
         insert_str(
             &mut fi.metadata,
             SUFFIX_INLINE_INTEGRITY,
-            base64_simd::STANDARD.encode_to_string(self.inline_bytes()?),
+            base64_simd::STANDARD.encode_to_string(self.inline_index_slice()?),
         );
         Ok(())
     }
