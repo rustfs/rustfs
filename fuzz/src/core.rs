@@ -269,15 +269,10 @@ pub fn fuzz_bucket_config_clear(data: &[u8]) {
     let bucket_name = "config-clear-fixture";
     let created = written - Duration::seconds(1);
     let incarnation = uuid::Uuid::from_u128(1);
-    let mut metadata = BucketMetadata::new(bucket_name);
+    let mut metadata = BucketMetadata::default();
+    metadata.name.push_str(bucket_name);
     metadata.created = created;
     metadata.bucket_incarnation_id = incarnation;
-    metadata
-        .update_config_at(BUCKET_NOTIFICATION_CONFIG, notification.to_vec(), written)
-        .unwrap();
-    metadata
-        .update_config_at(BUCKET_LOGGING_CONFIG, logging.to_vec(), written)
-        .unwrap();
 
     let versioning = if selector & 2 == 0 {
         b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".as_slice()
@@ -287,6 +282,8 @@ pub fn fuzz_bucket_config_clear(data: &[u8]) {
     let acceleration = b"<AccelerateConfiguration><Status>Enabled</Status></AccelerateConfiguration>";
     let request_payment = b"<RequestPaymentConfiguration><Payer>Requester</Payer></RequestPaymentConfiguration>";
     for (name, xml) in [
+        (BUCKET_NOTIFICATION_CONFIG, notification),
+        (BUCKET_LOGGING_CONFIG, logging),
         (BUCKET_VERSIONING_CONFIG, versioning),
         (BUCKET_ACCELERATE_CONFIG, acceleration.as_slice()),
         (BUCKET_REQUEST_PAYMENT_CONFIG, request_payment.as_slice()),
