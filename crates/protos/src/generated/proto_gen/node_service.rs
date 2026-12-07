@@ -1864,7 +1864,10 @@ pub struct BackgroundHealStatusResponse {
 }
 #[allow(clippy::all)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct ReplacementRecoveryStatusRequest {}
+pub struct ReplacementRecoveryStatusRequest {
+    #[prost(uint32, tag = "1")]
+    pub protocol_version: u32,
+}
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ReplacementRecoveryStatusResponse {

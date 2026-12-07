@@ -3196,7 +3196,7 @@ impl Node for NodeService {
 
     async fn replacement_recovery_status(
         &self,
-        _request: Request<ReplacementRecoveryStatusRequest>,
+        request: Request<ReplacementRecoveryStatusRequest>,
     ) -> Result<Response<ReplacementRecoveryStatusResponse>, Status> {
         if self.resolve_object_store().is_none() {
             return Ok(Response::new(ReplacementRecoveryStatusResponse {
@@ -3207,7 +3207,7 @@ impl Node for NodeService {
             }));
         }
         let snapshot = heal::capture_node_replacement_recovery_status().await;
-        match heal::encode_node_replacement_recovery_status(&snapshot) {
+        match heal::encode_node_replacement_recovery_status(&snapshot, request.into_inner().protocol_version) {
             Ok(recovery_status) => Ok(Response::new(ReplacementRecoveryStatusResponse {
                 error_code: None,
                 success: true,
