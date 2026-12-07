@@ -6676,16 +6676,33 @@ impl SetDisks {
             return source_count < write_quorum;
         }
 
-        let max_source_votes = Self::max_common_old_current_source_votes(old_current_sources);
-        max_source_votes < write_quorum && max_source_votes + pending_slots >= write_quorum
-    }
+        let mut hashes = old_current_sources.iter().flatten().map(Self::file_info_quorum_hash);
+        let Some(first) = hashes.next() else {
+            return false;
+        };
+        let mut first_votes = 1;
+        let dissent = loop {
+            if first_votes >= write_quorum {
+                return false;
+            }
+            match hashes.next() {
+                Some(hash) if hash == first => first_votes += 1,
+                Some(hash) => break hash,
+                None => return first_votes + pending_slots >= write_quorum,
+            }
+        };
 
-    fn max_common_old_current_source_votes(old_current_sources: &[Option<FileInfo>]) -> usize {
-        let mut counts: HashMap<[u8; 32], usize> = HashMap::new();
-        for source in old_current_sources.iter().flatten() {
-            *counts.entry(Self::file_info_quorum_hash(source)).or_insert(0) += 1;
+        let mut counts = HashMap::from([(first, first_votes), (dissent, 1)]);
+        let mut max_votes = first_votes;
+        for hash in hashes {
+            let votes = counts.entry(hash).or_insert(0);
+            *votes += 1;
+            if *votes >= write_quorum {
+                return false;
+            }
+            max_votes = max_votes.max(*votes);
         }
-        counts.into_values().max().unwrap_or(0)
+        max_votes + pending_slots >= write_quorum
     }
 
     fn common_old_current_source_index(old_current_sources: &[Option<FileInfo>], write_quorum: usize) -> Option<usize> {
@@ -17854,6 +17871,28 @@ mod tests {
         different.transitioned_objname = "a-different-remote-object".to_owned();
 
         assert!(SetDisks::old_current_source_can_change(2, &[], 1, 3));
+        assert!(!SetDisks::old_current_source_can_change(
+            4,
+            &[
+                Some(source.clone()),
+                Some(source.clone()),
+                Some(source.clone()),
+                Some(different.clone())
+            ],
+            1,
+            3,
+        ));
+        assert!(!SetDisks::old_current_source_can_change(
+            4,
+            &[
+                Some(different.clone()),
+                Some(source.clone()),
+                Some(source.clone()),
+                Some(source.clone())
+            ],
+            1,
+            3,
+        ));
         assert!(SetDisks::old_current_source_can_change(3, &[Some(source.clone())], 2, 3));
         assert!(!SetDisks::old_current_source_can_change(
             4,
