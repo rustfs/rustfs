@@ -5371,6 +5371,7 @@ impl SetDisks {
                 }
             }
 
+            fi.metadata = user_defined;
             let part_integrity = if let Some(integrity) = integrity {
                 Some(if is_inline_buffer {
                     integrity.set_inline_metadata(&mut fi)?;
@@ -5387,23 +5388,13 @@ impl SetDisks {
             } else {
                 None
             };
-            if let Some(inline_proof) =
-                rustfs_utils::http::get_consistent_str(&fi.metadata, rustfs_filemeta::shard_integrity::SUFFIX_INLINE_INTEGRITY)
-            {
-                insert_str(
-                    &mut user_defined,
-                    rustfs_filemeta::shard_integrity::SUFFIX_INLINE_INTEGRITY,
-                    inline_proof.to_owned(),
-                );
-            }
             if opts.restore_copyback {
                 insert_str(
-                    &mut user_defined,
+                    &mut fi.metadata,
                     SUFFIX_RESTORE_COPYBACK,
                     rustfs_utils::http::metadata_compat::RESTORE_COPYBACK_PROTOCOL_V1.to_string(),
                 );
             }
-            fi.metadata = user_defined;
             let put_tier_free_version_id = if fi.version_id.is_none_or(|id| id.is_nil())
                 && !opts.data_movement
                 && expected_restore_operation_id.is_none()
@@ -18049,6 +18040,9 @@ mod inline_put_commit_path_tests {
         .await
         .expect("write protected inline object");
         let mut changed = false;
+        let suffix = rustfs_filemeta::shard_integrity::SUFFIX_INLINE_INTEGRITY;
+        let rustfs_key = rustfs_utils::http::metadata_compat::internal_key_rustfs(suffix);
+        let minio_key = format!("{}{suffix}", rustfs_utils::http::MINIO_INTERNAL_PREFIX);
         for disk in &disks {
             let mut info = disk
                 .read_version(
@@ -18064,6 +18058,9 @@ mod inline_put_commit_path_tests {
                 .await
                 .expect("read inline shard");
             assert!(info.parts[0].integrity.is_some());
+            let proof = info.metadata.get(&rustfs_key).expect("RustFS inline proof");
+            assert!(!proof.is_empty());
+            assert_eq!(info.metadata.get(&minio_key), Some(proof));
             if info.erasure.index != 1 {
                 continue;
             }
