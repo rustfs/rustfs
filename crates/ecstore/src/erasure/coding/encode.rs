@@ -21,6 +21,7 @@ use crate::erasure::coding::BitrotWriterWrapper;
 use crate::erasure::coding::Erasure;
 use crate::erasure::coding::erasure::EncodedBlock;
 use crate::io_support::shard_integrity::{IntegrityBuilder, PreparedIntegrity};
+use crate::layout::disks_layout::MAX_ERASURE_SET_DRIVE_COUNT;
 use crate::runtime::sources as runtime_sources;
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
@@ -31,7 +32,7 @@ use rustfs_config::{
 };
 use rustfs_object_data_cache::{EffectiveMemory, resolve_effective_memory};
 use rustfs_utils::{EnvParseOutcome, HashAlgorithm};
-use std::pin::Pin;
+use smallvec::SmallVec;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use std::vec;
@@ -588,23 +589,23 @@ async fn await_write_quorum<F>(
     slot_count: usize,
     post_quorum: PostQuorumPolicy,
     mut futures: FuturesUnordered<F>,
-) -> Vec<bool>
+) -> SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]>
 where
     F: std::future::Future<Output = (usize, bool)>,
 {
-    let mut saw = vec![false; slot_count];
+    let mut saw = smallvec::smallvec![false; slot_count];
     let mut successes = 0usize;
-    let mut grace: Option<Pin<Box<tokio::time::Sleep>>> = None;
+    let mut grace = std::pin::pin!(None::<tokio::time::Sleep>);
     loop {
         if futures.is_empty() {
             break;
         }
-        let completed = match grace.as_mut() {
+        let completed = match grace.as_mut().as_pin_mut() {
             Some(sleep) => {
                 tokio::select! {
                     biased;
                     item = futures.next() => item,
-                    () = sleep.as_mut() => break,
+                    () = sleep => break,
                 }
             }
             None => futures.next().await,
@@ -622,7 +623,7 @@ where
                 && grace.is_none()
                 && let Some(delay) = post_quorum_straggler_grace(stall_timeout)
             {
-                grace = Some(Box::pin(tokio::time::sleep(delay)));
+                grace.set(Some(tokio::time::sleep(delay)));
             }
         }
     }
