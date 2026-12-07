@@ -6278,7 +6278,7 @@ impl SetDisks {
             let commit_is_versioned = opts.versioned || opts.version_suspended;
             let commit_versioned = opts.versioned;
             let commit_version_suspended = opts.version_suspended;
-            let commit_version_id = opts.version_id.clone();
+            let commit_restore_version_id = expected_restore_operation_id.and_then(|_| opts.version_id.clone());
             let commit_namespace_lock_fence = opts.namespace_lock_fence.clone();
             let commit_bucket_lifecycle_lock_fence = opts.bucket_lifecycle_lock_fence.clone();
             let commit_capacity_scope_token = opts.capacity_scope_token;
@@ -6374,23 +6374,25 @@ impl SetDisks {
                         rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_PRE_RENAME_FIRST_FENCE_CHECK,
                         first_fence_check_started,
                     );
-                    let restore_opts = ObjectOptions {
-                        version_id: commit_version_id.clone(),
-                        versioned: commit_versioned,
-                        version_suspended: commit_version_suspended,
-                        no_lock: true,
-                        ..Default::default()
-                    };
                     let restore_verify_started = rustfs_io_metrics::put_stage_timer();
-                    commit_set
-                        .require_current_restore_operation_id(
-                            &commit_bucket,
-                            &commit_object,
-                            &restore_opts,
-                            expected_restore_operation_id,
-                            "put_object_quota_reservation",
-                        )
-                        .await?;
+                    if let Some(operation_id) = expected_restore_operation_id {
+                        let restore_opts = ObjectOptions {
+                            version_id: commit_restore_version_id,
+                            versioned: commit_versioned,
+                            version_suspended: commit_version_suspended,
+                            no_lock: true,
+                            ..Default::default()
+                        };
+                        commit_set
+                            .require_current_restore_operation_id(
+                                &commit_bucket,
+                                &commit_object,
+                                &restore_opts,
+                                Some(operation_id),
+                                "put_object_quota_reservation",
+                            )
+                            .await?;
+                    }
                     rustfs_io_metrics::record_put_object_stage_duration_from(
                         rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_PRE_RENAME_RESTORE_VERIFY,
                         restore_verify_started,
