@@ -4375,6 +4375,160 @@ pub(in crate::set_disk) fn apply_replication_lww_categories_to_locked_metadata(
     changed
 }
 
+/// The caller holds the exact version's object write lock.
+fn apply_replica_tag_repair(
+    fi: &mut FileInfo,
+    tags: &str,
+    opts: &ObjectOptions,
+    repair: &crate::object_api::ReplicaTagRepairCondition,
+) -> Result<bool> {
+    use rustfs_utils::http::{SUFFIX_TAGGING_TIMESTAMP, get_consistent_str};
+    use time::format_description::well_known::Rfc3339;
+
+    let stored_etag = get_raw_etag(&fi.metadata);
+    let Some(inbound_clock) = opts.replication_tagging_timestamp.filter(|clock| clock.unix_timestamp() > 0) else {
+        return Err(Error::PreconditionFailed);
+    };
+    if !opts.replication_request
+        || opts.no_lock
+        || tags.is_empty()
+        || repair.version_id.is_nil()
+        || fi.version_id != Some(repair.version_id)
+        || fi.deleted
+        || fi.mark_deleted
+        || !fi.version_purge_status().is_empty()
+        || fi.replication_status().as_str() != "REPLICA"
+        || repair.etag.trim_matches('"').is_empty()
+        || !crate::bucket::replication::replication_etags_match(Some(stored_etag.as_str()), Some(repair.etag.as_str()))
+    {
+        return Err(Error::PreconditionFailed);
+    }
+    let mut existing_tags = fi
+        .metadata
+        .iter()
+        .filter(|(key, value)| key.eq_ignore_ascii_case(AMZ_OBJECT_TAGGING) && !value.is_empty());
+    if let Some((_, existing)) = existing_tags.next() {
+        if existing.as_str() == tags && existing_tags.next().is_none() {
+            return Ok(false);
+        }
+        return Err(Error::PreconditionFailed);
+    }
+    let Some(local_clock) = get_consistent_str(&fi.metadata, SUFFIX_TAGGING_TIMESTAMP)
+        .and_then(|value| OffsetDateTime::parse(value, &Rfc3339).ok())
+        .filter(|clock| clock.unix_timestamp() > 0)
+    else {
+        return Err(Error::PreconditionFailed);
+    };
+    if local_clock > inbound_clock {
+        return Err(Error::PreconditionFailed);
+    }
+
+    let tag_update = HashMap::from([(AMZ_OBJECT_TAGGING.to_owned(), tags.to_owned())]);
+    let tag_options = ObjectOptions {
+        replication_tagging_timestamp: Some(inbound_clock),
+        ..Default::default()
+    };
+    Ok(apply_replication_lww_categories_to_locked_metadata(
+        &mut fi.metadata,
+        &tag_update,
+        &tag_options,
+    ))
+}
+
+fn apply_audited_replica_change(
+    fi: &mut FileInfo,
+    bucket: &str,
+    object: &str,
+    evidence: &crate::bucket::replication::LegacyReplicaRepairEvidence,
+    lock_state: &ObjectLockConfigState,
+) -> Result<bool> {
+    use crate::bucket::replication::replication_audit_repair::{
+        AuditedReplicaRepairKind, crc32, plaintext_single_put, replica_user_metadata, snapshot_tags_match, valid_tagging_clock,
+    };
+
+    let info = ObjectInfo::from_file_info(fi, bucket, object, true);
+    if !evidence.target.matches_identity(&info, evidence)
+        || fi.mark_deleted
+        // A beta.11 PUT could persist only the standard REPLICA marker;
+        // ObjectInfo's existing compatibility reader recognizes that shape.
+        || info.replication_status.as_str() != "REPLICA"
+        || fi.tier_free_version()
+    {
+        return Err(Error::PreconditionFailed);
+    }
+    let mut user_metadata = replica_user_metadata(&info);
+    match &evidence.repair {
+        AuditedReplicaRepairKind::Tags {
+            source_tagging_timestamp,
+            ..
+        } => {
+            let clock = valid_tagging_clock(&info).ok_or(Error::PreconditionFailed)?;
+            if user_metadata != evidence.target.user_metadata || clock.is_some_and(|clock| clock > *source_tagging_timestamp) {
+                return Err(Error::PreconditionFailed);
+            }
+            if clock == Some(*source_tagging_timestamp) && snapshot_tags_match(&evidence.source.tags, &info) {
+                return Ok(false);
+            }
+            if !snapshot_tags_match(&evidence.target.tags, &info)
+                || fi
+                    .metadata
+                    .keys()
+                    .any(|key| key.eq_ignore_ascii_case(AMZ_OBJECT_TAGGING) && key != AMZ_OBJECT_TAGGING)
+            {
+                return Err(Error::PreconditionFailed);
+            }
+            let tags = crate::bucket::tagging::encode_tags(evidence.source.tags.clone());
+            let inbound = HashMap::from([(AMZ_OBJECT_TAGGING.to_owned(), tags)]);
+            let opts = ObjectOptions {
+                replication_tagging_timestamp: Some(*source_tagging_timestamp),
+                ..Default::default()
+            };
+            let changed = apply_replication_lww_categories_to_locked_metadata(&mut fi.metadata, &inbound, &opts);
+            if changed {
+                let timestamp = source_tagging_timestamp
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .map_err(Error::other)?;
+                rustfs_utils::http::remove_str(&mut fi.metadata, rustfs_utils::http::SUFFIX_TAGGING_TIMESTAMP);
+                insert_str(&mut fi.metadata, rustfs_utils::http::SUFFIX_TAGGING_TIMESTAMP, timestamp);
+            }
+            Ok(changed)
+        }
+        AuditedReplicaRepairKind::Crc32 { value, .. } => {
+            let ambiguous_lock_metadata = fi.metadata.keys().any(|stored| {
+                [
+                    metadata_keys::OBJECT_LOCK_MODE,
+                    metadata_keys::OBJECT_LOCK_RETAIN_UNTIL_DATE,
+                    metadata_keys::OBJECT_LOCK_LEGAL_HOLD,
+                ]
+                .into_iter()
+                .any(|canonical| stored.eq_ignore_ascii_case(canonical) && stored != canonical)
+            });
+            if !plaintext_single_put(&info)
+                || !snapshot_tags_match(&evidence.target.tags, &info)
+                || ambiguous_lock_metadata
+                || check_object_lock_for_deletion_with_state(lock_state, &info, false)?.is_some()
+            {
+                return Err(Error::PreconditionFailed);
+            }
+            let checksum = crc32(value).ok_or(Error::PreconditionFailed)?.to_bytes(&[]);
+            let mut expected_after = evidence.target.user_metadata.clone();
+            expected_after.remove("crc32");
+            if fi.checksum.as_ref() == Some(&checksum) && user_metadata == expected_after {
+                return Ok(false);
+            }
+            if fi.checksum.is_some()
+                || user_metadata.remove("crc32").as_ref() != Some(value)
+                || user_metadata != expected_after
+                || fi.metadata.remove("crc32").as_ref() != Some(value)
+            {
+                return Err(Error::PreconditionFailed);
+            }
+            fi.checksum = Some(checksum);
+            Ok(true)
+        }
+    }
+}
+
 struct CommittedPutOutcome {
     // Namespace publication succeeded even if its writer must retain repair
     // responsibility. Completion errors must not select rollback cleanup.
@@ -9967,11 +10121,26 @@ impl SetDisks {
             .await?
             .into_owned();
 
-        fi.metadata.insert(AMZ_OBJECT_TAGGING.to_owned(), tags.to_owned());
-        if let Some(eval_metadata) = &opts.eval_metadata
-            && merge_evaluated_metadata(&mut fi.metadata, eval_metadata)?
-        {
-            rebuild_file_info_replication_state(&mut fi);
+        if let Some(repair) = &opts.replica_tag_repair {
+            if !apply_replica_tag_repair(&mut fi, tags, opts, repair)? {
+                return Ok(ObjectInfo::from_file_info(&fi, bucket, object, opts.versioned || opts.version_suspended));
+            }
+        } else {
+            let replica_edit = !opts.replication_request && fi.replication_status().as_str() == "REPLICA";
+            fi.metadata.insert(AMZ_OBJECT_TAGGING.to_owned(), tags.to_owned());
+            if let Some(eval_metadata) = &opts.eval_metadata
+                && merge_evaluated_metadata(&mut fi.metadata, eval_metadata)?
+            {
+                rebuild_file_info_replication_state(&mut fi);
+            }
+            if replica_edit {
+                // Local edits on a replica remain authoritative even if that
+                // bucket has no outgoing replication rule.
+                let timestamp = OffsetDateTime::now_utc()
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .map_err(Error::other)?;
+                insert_str(&mut fi.metadata, rustfs_utils::http::SUFFIX_TAGGING_TIMESTAMP, timestamp);
+            }
         }
         fi.acknowledge_data_movement();
 
@@ -9993,6 +10162,136 @@ impl SetDisks {
 
         Ok(ObjectInfo::from_file_info(&fi, bucket, object, opts.versioned || opts.version_suspended))
     }
+
+    async fn repair_audited_replica_metadata(
+        &self,
+        bucket: &str,
+        object: &str,
+        opts: &ObjectOptions,
+        evidence: &crate::bucket::replication::LegacyReplicaRepairEvidence,
+    ) -> Result<ObjectInfo> {
+        let guard = if opts.no_lock {
+            // The multi-pool capacity path holds both the fixed namespace and
+            // the destination set's lock domain before calling into this set.
+            None
+        } else {
+            Some(self.acquire_write_lock_diag("audit_replica_metadata", bucket, object).await?)
+        };
+        let snapshot = opts.object_lock_config_snapshot.as_ref().ok_or(Error::PreconditionFailed)?;
+        let expected_incarnation = evidence.target.bucket_incarnation_id;
+        let read_opts = opts.as_commit_opts();
+        let (selected, copies, disks) = self
+            .get_object_fileinfo_for_metadata_update(bucket, object, &read_opts)
+            .await?
+            .into_owned();
+        self.validate_bucket_incarnation(bucket, expected_incarnation, opts).await?;
+        let mut repaired = selected.clone();
+        let mut before =
+            apply_audited_replica_change(&mut repaired, bucket, object, evidence, snapshot.state())?.then_some(selected);
+        // Only the historical and exactly repaired copies can participate.
+        // The disk compares again under its local metadata mutation lease.
+        for (mut observed, disk) in copies.into_iter().zip(&disks) {
+            if disk.is_none() {
+                continue;
+            }
+            let unmodified = before.is_none().then(|| observed.clone());
+            if apply_audited_replica_change(&mut observed, bucket, object, evidence, snapshot.state())? && before.is_none() {
+                before = unmodified;
+            }
+            if observed.metadata != repaired.metadata || observed.checksum != repaired.checksum {
+                return Err(Error::PreconditionFailed);
+            }
+        }
+        let locks_lost = || {
+            guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
+                || opts
+                    .namespace_lock_fence
+                    .as_ref()
+                    .is_none_or(NamespaceLockFence::is_lock_lost)
+                || opts
+                    .bucket_lifecycle_lock_fence
+                    .as_ref()
+                    .is_none_or(NamespaceLockFence::is_lock_lost)
+        };
+        if locks_lost() {
+            return Err(Error::PreconditionFailed);
+        }
+        if let Some(before) = before {
+            use crate::bucket::replication::AuditedReplicaRepairKind;
+            use rustfs_filemeta::{ReplicaMetadataChange, ReplicaMetadataPatch, ReplicaMetadataPatchPhase};
+
+            let change = match &evidence.repair {
+                AuditedReplicaRepairKind::Tags {
+                    source_tagging_timestamp,
+                    ..
+                } => ReplicaMetadataChange::Tags {
+                    encoded: repaired
+                        .metadata
+                        .get(AMZ_OBJECT_TAGGING)
+                        .cloned()
+                        .ok_or(Error::PreconditionFailed)?,
+                    authored_timestamp: source_tagging_timestamp
+                        .format(&time::format_description::well_known::Rfc3339)
+                        .map_err(Error::other)?,
+                },
+                AuditedReplicaRepairKind::Crc32 { value, .. } => ReplicaMetadataChange::Crc32 {
+                    artifact: value.clone(),
+                    checksum: repaired.checksum.clone().ok_or(Error::PreconditionFailed)?,
+                },
+            };
+            let mut update = UpdateMetadataOpts {
+                audited_replica_patch: Some(Box::new(ReplicaMetadataPatch {
+                    data_dir: evidence.target.data_dir,
+                    mod_time: evidence.target.object_mtime,
+                    expected_metadata: before.metadata,
+                    expected_checksum: before.checksum,
+                    change,
+                    phase: ReplicaMetadataPatchPhase::Validate,
+                })),
+                ..Default::default()
+            };
+            // A legacy disk receiver cannot turn this envelope into a normal metadata write.
+            let command = FileInfo {
+                version_id: repaired.version_id,
+                erasure: repaired.erasure.clone(),
+                ..Default::default()
+            };
+            self.update_object_meta_with_opts(bucket, object, &command, &disks, &update)
+                .await?;
+            if locks_lost() {
+                return Err(Error::PreconditionFailed);
+            }
+            update.audited_replica_patch.as_mut().ok_or(Error::PreconditionFailed)?.phase = ReplicaMetadataPatchPhase::Apply;
+            self.update_object_meta_with_opts(bucket, object, &command, &disks, &update)
+                .await?;
+            let (_, observed, written_disks) = self
+                .get_object_fileinfo_for_metadata_update(bucket, object, &read_opts)
+                .await?
+                .into_owned();
+            let verified = observed
+                .iter()
+                .zip(written_disks.iter())
+                .filter(|(observed, disk)| {
+                    disk.is_some()
+                        && observed.version_id == repaired.version_id
+                        && observed.data_dir == repaired.data_dir
+                        && observed.mod_time == repaired.mod_time
+                        && observed.metadata == repaired.metadata
+                        && observed.checksum == repaired.checksum
+                })
+                .count();
+            if verified < repaired.write_quorum(self.default_write_quorum()) {
+                return Err(to_object_err(DiskError::ErasureWriteQuorum.into(), vec![bucket, object]));
+            }
+        } else if disks.iter().flatten().count() < repaired.write_quorum(self.default_write_quorum()) {
+            return Err(to_object_err(DiskError::ErasureWriteQuorum.into(), vec![bucket, object]));
+        }
+        if locks_lost() {
+            return Err(Error::PreconditionFailed);
+        }
+        Ok(ObjectInfo::from_owned_file_info(repaired, bucket, object, true))
+    }
+
     #[tracing::instrument(level = "trace", skip(self, delete_marker_purge, commit_context))]
     async fn delete_object_version_with_purge(
         &self,
@@ -14032,6 +14331,9 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
 
     #[tracing::instrument(level = "trace", skip(self))]
     async fn put_object_metadata(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<ObjectInfo> {
+        if let Some(evidence) = &opts.audited_replica_repair {
+            return self.repair_audited_replica_metadata(bucket, object, opts, evidence).await;
+        }
         let replication_validate_only = opts
             .replication_status_writeback
             .as_ref()
@@ -16197,6 +16499,396 @@ mod replication_lww_tests {
 
     fn parse_ts(value: &str) -> OffsetDateTime {
         OffsetDateTime::parse(value, &Rfc3339).expect("test timestamp should parse")
+    }
+
+    #[tokio::test]
+    async fn exact_replica_tag_repair_preserves_locked_version_and_local_deletion() {
+        use crate::object_api::ReplicaTagRepairCondition;
+        use sha2::{Digest, Sha256};
+
+        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
+        let bucket = "legacy-replica-tag-repair";
+        let object = "object";
+        let version = Uuid::new_v4();
+        let version_id = version.to_string();
+        make_bucket(&disk_stores, bucket).await;
+        let mut seed = inbound_tagging_opts(&version_id, "", T_LOCAL);
+        insert_str(&mut seed.user_defined, rustfs_utils::http::SUFFIX_REPLICA_STATUS, "REPLICA".to_owned());
+        seed.user_defined.extend([
+            (metadata_keys::OBJECT_LOCK_LEGAL_HOLD.to_owned(), "ON".to_owned()),
+            (metadata_keys::OBJECT_LOCK_MODE.to_owned(), "COMPLIANCE".to_owned()),
+            (metadata_keys::OBJECT_LOCK_RETAIN_UNTIL_DATE.to_owned(), "2099-01-01T00:00:00Z".to_owned()),
+            ("x-amz-meta-crc32".to_owned(), "customer-value".to_owned()),
+        ]);
+        put_version(&set_disks, bucket, object, &version_id, &seed).await;
+        let read_options = ObjectOptions {
+            version_id: Some(version_id.clone()),
+            versioned: true,
+            ..Default::default()
+        };
+        let mut before = set_disks
+            .get_object_reader(bucket, object, None, HeaderMap::new(), &read_options)
+            .await
+            .expect("read the original exact version");
+        let original_digest = Sha256::digest(before.read_all().await.expect("read all original bytes"));
+        let original = before.object_info.clone();
+        drop(before);
+        assert_eq!(original.replication_status.as_str(), "REPLICA");
+        let opts = ObjectOptions {
+            replication_request: true,
+            replication_tagging_timestamp: Some(parse_ts(T_NEW)),
+            replica_tag_repair: Some(ReplicaTagRepairCondition {
+                version_id: version,
+                etag: original.etag.clone().expect("seed ETag"),
+            }),
+            ..read_options.clone()
+        };
+        let tagged = set_disks
+            .put_object_tags(bucket, object, "owner=source", &opts)
+            .await
+            .expect("repair locked replica tags in place");
+        assert_eq!(tagged.version_id, original.version_id);
+        assert_eq!(tagged.etag, original.etag);
+        assert_eq!(tagged.mod_time, original.mod_time);
+        assert_eq!(tagged.checksum, original.checksum);
+        assert_eq!(tagged.user_tags.as_str(), "owner=source");
+        for key in [
+            metadata_keys::OBJECT_LOCK_LEGAL_HOLD,
+            metadata_keys::OBJECT_LOCK_MODE,
+            metadata_keys::OBJECT_LOCK_RETAIN_UNTIL_DATE,
+            "x-amz-meta-crc32",
+        ] {
+            assert_eq!(tagged.user_defined.get(key), original.user_defined.get(key));
+        }
+        assert_eq!(get_str(&tagged.user_defined, SUFFIX_TAGGING_TIMESTAMP).as_deref(), Some(T_NEW));
+        let mut after = set_disks
+            .get_object_reader(bucket, object, None, HeaderMap::new(), &read_options)
+            .await
+            .expect("read the repaired exact version");
+        assert_eq!(Sha256::digest(after.read_all().await.expect("read all repaired bytes")), original_digest);
+        drop(after);
+
+        set_disks
+            .delete_object_tags(bucket, object, &read_options)
+            .await
+            .expect("record a local deletion on the replica");
+        assert!(matches!(
+            set_disks.put_object_tags(bucket, object, "owner=source", &opts).await,
+            Err(Error::PreconditionFailed)
+        ));
+        assert!(
+            version_info(&set_disks, bucket, object, &version_id)
+                .await
+                .user_tags
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn replica_tag_repair_refuses_unproved_clock_and_version() {
+        use crate::object_api::ReplicaTagRepairCondition;
+
+        let version = Uuid::new_v4();
+        let mut info = FileInfo::new("replica", 2, 2);
+        info.version_id = Some(version);
+        info.metadata.insert("etag".to_owned(), "content-etag".to_owned());
+        info.replication_state_internal = Some(rustfs_filemeta::ReplicationState {
+            replica_status: rustfs_filemeta::ReplicationStatusType::Replica,
+            ..Default::default()
+        });
+        let repair = ReplicaTagRepairCondition {
+            version_id: version,
+            etag: "content-etag".to_owned(),
+        };
+        let opts = ObjectOptions {
+            replication_request: true,
+            replication_tagging_timestamp: Some(parse_ts(T_NEW)),
+            ..Default::default()
+        };
+        let original = info.metadata.clone();
+        assert!(matches!(
+            apply_replica_tag_repair(&mut info, "owner=source", &opts, &repair),
+            Err(Error::PreconditionFailed)
+        ));
+        assert_eq!(info.metadata, original);
+        insert_str(&mut info.metadata, SUFFIX_TAGGING_TIMESTAMP, T_LOCAL.to_owned());
+        let original = info.metadata.clone();
+        info.version_id = Some(Uuid::new_v4());
+        assert!(matches!(
+            apply_replica_tag_repair(&mut info, "owner=source", &opts, &repair),
+            Err(Error::PreconditionFailed)
+        ));
+        assert_eq!(info.metadata, original);
+    }
+
+    fn audited_replica_fixture(
+        fi: &FileInfo,
+        repair: crate::bucket::replication::AuditedReplicaRepairKind,
+    ) -> crate::bucket::replication::LegacyReplicaRepairEvidence {
+        use crate::bucket::replication::replication_audit_repair::replica_user_metadata;
+        use crate::bucket::replication::{LegacyReplicaRepairEvidence, LegacyReplicaVersionSnapshot};
+
+        let info = ObjectInfo::from_file_info(fi, "destination", "object", true);
+        let snapshot = |bucket: &str| LegacyReplicaVersionSnapshot {
+            bucket: bucket.to_owned(),
+            bucket_incarnation_id: Uuid::new_v4(),
+            version_id: fi.version_id.expect("fixture is versioned"),
+            data_dir: fi.data_dir.expect("fixture has a payload generation"),
+            etag: info.etag.clone().expect("fixture has an ETag"),
+            object_mtime: fi.mod_time.expect("fixture has a time"),
+            user_metadata: replica_user_metadata(&info),
+            tags: Vec::new(),
+        };
+        let mut source = snapshot("source");
+        source.data_dir = Uuid::new_v4();
+        source.user_metadata.remove("crc32");
+        LegacyReplicaRepairEvidence {
+            key: "object".to_owned(),
+            source_release: "1.0.0-beta.11".to_owned(),
+            source,
+            target: snapshot("destination"),
+            body_size: 12,
+            body_sha256: rustfs_utils::crypto::hex_sha256(b"replica body", str::to_owned),
+            source_target_receipt_id: "legacy-put-receipt".to_owned(),
+            target_receipt_id: "legacy-put-receipt".to_owned(),
+            target_last_category_write_id: "legacy-put-receipt".to_owned(),
+            repair,
+        }
+    }
+
+    fn legacy_replica_file_info() -> FileInfo {
+        let mut fi = FileInfo::new("object", 2, 2);
+        fi.version_id = Some(Uuid::new_v4());
+        fi.data_dir = Some(Uuid::new_v4());
+        fi.mod_time = Some(parse_ts(T_OLD));
+        fi.size = 12;
+        fi.metadata
+            .insert("etag".to_owned(), "d41d8cd98f00b204e9800998ecf8427e".to_owned());
+        fi.metadata.insert("owner".to_owned(), "team".to_owned());
+        fi.metadata
+            .insert(metadata_keys::REPLICATION_STATUS.to_owned(), "REPLICA".to_owned());
+        fi
+    }
+
+    #[test]
+    fn audited_replica_tags_repair_missing_legacy_clock_and_preserve_lock() {
+        use crate::bucket::replication::AuditedReplicaRepairKind;
+        use rustfs_filemeta::{ReplicaMetadataChange, ReplicaMetadataPatch, ReplicaMetadataPatchPhase};
+        use rustfs_gateway_types::cors_tagging::PersistedTag;
+
+        let mut fi = legacy_replica_file_info();
+        fi.metadata
+            .insert(metadata_keys::OBJECT_LOCK_LEGAL_HOLD.to_owned(), "ON".to_owned());
+        let mut evidence = audited_replica_fixture(
+            &fi,
+            AuditedReplicaRepairKind::Tags {
+                source_tag_request_id: "historical-tag-write".to_owned(),
+                source_tagging_timestamp: parse_ts(T_NEW),
+            },
+        );
+        evidence.source.tags.push(PersistedTag {
+            key: Some("team".to_owned()),
+            value: Some("storage".to_owned()),
+        });
+        assert!(evidence.is_usable());
+        let mut local_deletion = fi.clone();
+        insert_str(&mut local_deletion.metadata, SUFFIX_TAGGING_TIMESTAMP, "2099-01-01T00:00:00Z".to_owned());
+        let state = ObjectLockConfigState::ConfirmedAbsent;
+        assert!(matches!(
+            apply_audited_replica_change(&mut local_deletion, "destination", "object", &evidence, &state),
+            Err(Error::PreconditionFailed)
+        ));
+
+        let original = fi.clone();
+        assert!(
+            apply_audited_replica_change(&mut fi, "destination", "object", &evidence, &state)
+                .expect("audit proves missing tag set")
+        );
+        assert_eq!(fi.metadata.get(AMZ_OBJECT_TAGGING).map(String::as_str), Some("team=storage"));
+        assert_eq!(fi.metadata.get(metadata_keys::OBJECT_LOCK_LEGAL_HOLD).map(String::as_str), Some("ON"));
+        assert_eq!(fi.version_id, original.version_id);
+        assert_eq!(fi.data_dir, original.data_dir);
+        assert_eq!(fi.mod_time, original.mod_time);
+        assert_eq!(fi.checksum, original.checksum);
+        assert!(!apply_audited_replica_change(&mut fi, "destination", "object", &evidence, &state).expect("retry is idempotent"));
+
+        let mut xl_meta = rustfs_filemeta::FileMeta::new();
+        xl_meta
+            .add_version(original)
+            .expect("persist the replica without a tag clock");
+        let observed = xl_meta
+            .find_version(fi.version_id)
+            .expect("read version before repair")
+            .1
+            .into_fileinfo("destination", "object", true)
+            .expect("decode legacy recipient metadata");
+        let disk_patch = ReplicaMetadataPatch {
+            data_dir: evidence.target.data_dir,
+            mod_time: evidence.target.object_mtime,
+            expected_metadata: observed.metadata,
+            expected_checksum: observed.checksum,
+            change: ReplicaMetadataChange::Tags {
+                encoded: "team=storage".to_owned(),
+                authored_timestamp: T_NEW.to_owned(),
+            },
+            phase: ReplicaMetadataPatchPhase::Apply,
+        };
+        assert!(
+            xl_meta
+                .apply_replica_metadata_patch("destination", "object", fi.version_id, &disk_patch)
+                .expect("write only legacy tags and clock")
+        );
+        let stored = xl_meta
+            .find_version(fi.version_id)
+            .expect("find repaired version")
+            .1
+            .into_fileinfo("destination", "object", true)
+            .expect("decode repaired recipient metadata");
+        assert_eq!(stored.metadata, fi.metadata);
+        assert_eq!(stored.data_dir, fi.data_dir);
+    }
+
+    #[test]
+    fn audited_replica_crc32_restores_protocol_metadata_only_on_unlocked_exact_copy() {
+        use crate::bucket::replication::{AuditedReplicaRepairKind, LegacyChecksumReceipt};
+        use rustfs_filemeta::{ReplicaMetadataChange, ReplicaMetadataPatch, ReplicaMetadataPatchPhase};
+        use rustfs_rio::{Checksum, ChecksumType};
+
+        let mut fi = legacy_replica_file_info();
+        let checksum = Checksum::new_from_data(ChecksumType::CRC32, b"replica body").expect("CRC32 fixture");
+        fi.metadata.insert("crc32".to_owned(), checksum.encoded.clone());
+        let repair = || AuditedReplicaRepairKind::Crc32 {
+            value: checksum.encoded.clone(),
+            target_receipt: LegacyChecksumReceipt::SinglePutWithoutProtocolChecksum,
+        };
+        let evidence = audited_replica_fixture(&fi, repair());
+        assert!(evidence.is_usable());
+        let mut legitimate = audited_replica_fixture(&fi, repair());
+        legitimate
+            .source
+            .user_metadata
+            .insert("X-Amz-Meta-CRC32".to_owned(), checksum.encoded.clone());
+        assert!(!legitimate.is_usable(), "the historical sender had a legitimate same-name field");
+        legitimate.source.user_metadata.clear();
+        legitimate.target_last_category_write_id = "later-user-write".to_owned();
+        assert!(!legitimate.is_usable(), "a later same-version write invalidates the receipt");
+
+        let state = ObjectLockConfigState::ConfirmedAbsent;
+        let mut locked = fi.clone();
+        locked
+            .metadata
+            .insert(metadata_keys::OBJECT_LOCK_LEGAL_HOLD.to_owned(), "ON".to_owned());
+        let locked_evidence = audited_replica_fixture(&locked, repair());
+        let original = locked.clone();
+        assert!(matches!(
+            apply_audited_replica_change(&mut locked, "destination", "object", &locked_evidence, &state),
+            Err(Error::PreconditionFailed)
+        ));
+        assert_eq!(locked, original);
+
+        let mut xl_meta = rustfs_filemeta::FileMeta::new();
+        let exact_version = fi.version_id;
+        let payload_generation = fi.data_dir;
+        let mod_time = fi.mod_time;
+        xl_meta.add_version(fi.clone()).expect("persist the existing target version");
+        let mut other = fi.clone();
+        other.version_id = Some(Uuid::new_v4());
+        let other_version = other.version_id;
+        xl_meta.add_version(other).expect("persist adjacent version");
+        let other_before = xl_meta
+            .find_version(other_version)
+            .expect("read adjacent version")
+            .1
+            .marshal_msg()
+            .expect("encode adjacent version");
+        let before = xl_meta
+            .find_version(exact_version)
+            .expect("read original disk version")
+            .1
+            .into_fileinfo("destination", "object", true)
+            .expect("decode original disk version");
+        let mut disk_patch = ReplicaMetadataPatch {
+            data_dir: payload_generation.expect("fixture has a data directory"),
+            mod_time: mod_time.expect("fixture has a version time"),
+            expected_metadata: before.metadata.clone(),
+            expected_checksum: before.checksum.clone(),
+            change: ReplicaMetadataChange::Crc32 {
+                artifact: checksum.encoded.clone(),
+                checksum: checksum.to_bytes(&[]),
+            },
+            phase: ReplicaMetadataPatchPhase::Validate,
+        };
+        assert!(
+            !xl_meta
+                .apply_replica_metadata_patch("destination", "object", exact_version, &disk_patch)
+                .expect("preflight decodes the old version without changing it")
+        );
+        disk_patch.phase = ReplicaMetadataPatchPhase::Apply;
+
+        // Model a competing WORM write after the coordinator took its snapshot.
+        let mut concurrent_disk = xl_meta.clone();
+        let mut concurrent_change = before;
+        concurrent_change
+            .metadata
+            .insert(metadata_keys::OBJECT_LOCK_LEGAL_HOLD.to_owned(), "ON".to_owned());
+        concurrent_disk
+            .update_object_version(concurrent_change)
+            .expect("persist the concurrent hold");
+        assert!(
+            concurrent_disk
+                .apply_replica_metadata_patch("destination", "object", exact_version, &disk_patch)
+                .is_err()
+        );
+        let concurrent_stored = concurrent_disk
+            .find_version(exact_version)
+            .expect("read the held version")
+            .1
+            .into_fileinfo("destination", "object", true)
+            .expect("read persisted hold");
+        assert_eq!(
+            concurrent_stored
+                .metadata
+                .get(metadata_keys::OBJECT_LOCK_LEGAL_HOLD)
+                .map(String::as_str),
+            Some("ON")
+        );
+        assert_eq!(concurrent_stored.metadata.get("crc32"), Some(&checksum.encoded));
+        assert!(concurrent_stored.checksum.is_none());
+
+        assert!(
+            apply_audited_replica_change(&mut fi, "destination", "object", &evidence, &state)
+                .expect("audit proves CRC32 artifact")
+        );
+        assert!(!apply_audited_replica_change(&mut fi, "destination", "object", &evidence, &state).expect("retry is idempotent"));
+        assert!(
+            xl_meta
+                .apply_replica_metadata_patch("destination", "object", exact_version, &disk_patch)
+                .expect("patch exact metadata on the original version only")
+        );
+        assert!(
+            !xl_meta
+                .apply_replica_metadata_patch("destination", "object", exact_version, &disk_patch)
+                .expect("the disk patch is idempotent")
+        );
+        let stored = xl_meta
+            .find_version(exact_version)
+            .expect("find repaired version")
+            .1
+            .into_fileinfo("destination", "object", true)
+            .expect("read repaired version");
+        assert_eq!(stored.version_id, exact_version);
+        assert_eq!(stored.data_dir, payload_generation);
+        assert_eq!(stored.mod_time, mod_time);
+        assert_eq!(stored.metadata.get("owner").map(String::as_str), Some("team"));
+        assert!(!stored.metadata.contains_key("crc32"));
+        assert_eq!(stored.checksum, Some(checksum.to_bytes(&[])));
+        let other_after = xl_meta
+            .find_version(other_version)
+            .expect("find unchanged adjacent version")
+            .1
+            .marshal_msg()
+            .expect("encode adjacent version");
+        assert_eq!(other_after, other_before);
     }
 
     async fn make_bucket(disks: &[DiskStore], bucket: &str) {

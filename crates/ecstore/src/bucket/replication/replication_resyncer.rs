@@ -573,7 +573,7 @@ enum LocatedBy {
 
 /// How this source version recognises its replica on a target. `None` when
 /// the source carries nothing to compare (no ETag on a plaintext source).
-fn replica_identity(object_info: &ObjectInfo) -> Option<ReplicaIdentity<'_>> {
+pub(super) fn replica_identity(object_info: &ObjectInfo) -> Option<ReplicaIdentity<'_>> {
     let etag = object_info.etag.as_deref().filter(|etag| !etag.trim().is_empty());
     if replication_source_etag_is_comparable(&object_info.user_defined) {
         return etag.map(ReplicaIdentity::Etag);
@@ -614,7 +614,7 @@ fn located_replica_matches(identity: Option<&ReplicaIdentity<'_>>, located: &Loc
     }
 }
 
-fn head_object_not_found(err: &HeadObjectSdkError) -> bool {
+pub(super) fn head_object_not_found(err: &HeadObjectSdkError) -> bool {
     err.as_service_error().is_some_and(|se| se.is_not_found()) || has_raw_status(err, 404)
 }
 

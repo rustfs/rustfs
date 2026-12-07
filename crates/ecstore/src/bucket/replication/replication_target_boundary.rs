@@ -38,7 +38,7 @@ use time::format_description::well_known::Rfc3339;
 pub(crate) use crate::bucket::bucket_target_sys::{
     AdvancedPutOptions, EncryptedReplicaShape, HeadObjectSdkError, PutObjectOptions, PutObjectPartOptions,
     RemotePutObjectResponse, RemoveObjectOptions, ReplicaCandidates, ReplicaEvidence, ReplicaIdentity, ReplicaLocation,
-    S3ClientError, TargetClient, resolve_read_api_version_id,
+    ReplicaTagRepairError, S3ClientError, TargetClient, resolve_read_api_version_id,
 };
 #[cfg(test)]
 pub(crate) use crate::bucket::target::BucketTarget;
@@ -168,6 +168,12 @@ pub(crate) fn ssec_passthrough_evidence_present(head: &HeadObjectOutput) -> bool
 pub(crate) struct ReplicationTargetStore;
 
 impl ReplicationTargetStore {
+    pub(crate) async fn replica_metadata_client(
+        target: &crate::bucket::target::BucketTarget,
+    ) -> std::result::Result<TargetClient, BucketTargetError> {
+        BucketTargetSys::get().get_remote_target_client_internal(target).await
+    }
+
     pub(crate) async fn list_bucket_targets(bucket: &str) -> std::result::Result<BucketTargets, BucketTargetError> {
         BucketTargetSys::get().list_bucket_targets(bucket).await
     }

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(crate) mod replication_audit_repair;
 mod replication_bandwidth_boundary;
 mod replication_config_boundary;
 mod replication_config_store;
@@ -23,6 +24,7 @@ mod replication_lifecycle_bridge;
 mod replication_lock_boundary;
 mod replication_logging;
 mod replication_metadata_boundary;
+mod replication_metadata_repair;
 mod replication_migration_bridge;
 mod replication_msgp_boundary;
 mod replication_object_bridge;
@@ -44,6 +46,10 @@ pub(crate) mod replication_timing;
 mod replication_versioning_boundary;
 mod runtime_boundary;
 
+pub use replication_audit_repair::{
+    AUDITED_REPLICA_REPAIR_PATH, AuditedReplicaRepairKind, LegacyChecksumReceipt, LegacyReplicaRepairEvidence,
+    LegacyReplicaVersionSnapshot, REPLICA_REPAIR_EVIDENCE_SHA256,
+};
 pub use replication_config_boundary::{
     ObjectOpts, OperatorRuleContract, REMOTE_TARGET_CAPABILITY_CONTRACT_VERSION, REMOTE_TARGET_READ_ONLY_HISTORICAL_FIELDS,
     REMOTE_TARGET_UNSUPPORTED_FIELDS, REMOTE_TARGET_WRITABLE_FIELDS, REPLICATION_CAPABILITY_CONTRACT_VERSION,
@@ -65,6 +71,9 @@ pub(crate) use replication_filemeta_boundary::{
     replication_state_from_filemeta, replication_status_from_filemeta, version_purge_status_from_filemeta,
 };
 pub(crate) use replication_lifecycle_bridge::ReplicationLifecycleBridge;
+pub use replication_metadata_repair::{
+    REPLICA_TAG_REPAIR_PATH, ReplicaMetadataReport, ReplicaTagRepairRequest, inspect_legacy_replica_metadata,
+};
 pub(crate) use replication_migration_bridge::ReplicationMigrationBridge;
 pub use replication_object_bridge::ReplicationObjectBridge;
 pub use replication_object_config::{DeleteReplicationConfigSnapshot, ReplicationConfig};
