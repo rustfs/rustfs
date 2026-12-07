@@ -131,6 +131,7 @@ use crate::io_support::bitrot::{
 };
 #[cfg(unix)]
 use crate::io_support::bitrot::{bitrot_encoded_range_with_frame_size, object_mmap_read_max_length};
+use crate::layout::disks_layout::MAX_ERASURE_SET_DRIVE_COUNT;
 use crate::set_disk::runtime_sources;
 use crate::set_disk::shard_source::ShardReadCost;
 use crate::storage_api_contracts::object::ObjectOperations;
@@ -5671,10 +5672,12 @@ impl SetDisks {
                 let mut success_count = 0usize;
                 let mut fanout_panic = 0usize;
                 let mut results_seen = 0usize;
-                let mut seen_slots = vec![false; disk_count];
+                let mut seen_slots: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]> =
+                    smallvec::smallvec![false; disk_count];
                 let mut errs = vec![Some(DiskError::Unexpected); disk_count];
                 // Missing task results cannot prove that a disk mutation never ran.
-                let mut dispatch_states = vec![RenameDispatchState::MayHavePublished; disk_count];
+                let mut dispatch_states: smallvec::SmallVec<[RenameDispatchState; MAX_ERASURE_SET_DRIVE_COUNT]> =
+                    smallvec::smallvec![RenameDispatchState::MayHavePublished; disk_count];
                 let mut disk_versions = vec![None; disk_count];
                 let mut data_dirs = vec![None; disk_count];
                 let mut cleanup_data_dirs = vec![None; disk_count];
@@ -6324,8 +6327,9 @@ impl SetDisks {
                 namespace_commit_guard.clone(),
             )
         });
-        let mut dispatch_states = vec![RenameDispatchState::MayHavePublished; disk_count];
-        let mut seen_slots = vec![false; disk_count];
+        let mut dispatch_states: smallvec::SmallVec<[RenameDispatchState; MAX_ERASURE_SET_DRIVE_COUNT]> =
+            smallvec::smallvec![RenameDispatchState::MayHavePublished; disk_count];
+        let mut seen_slots: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]> = smallvec::smallvec![false; disk_count];
         for outcome in results {
             let idx = outcome.slot;
             if idx >= disk_count || seen_slots[idx] {
