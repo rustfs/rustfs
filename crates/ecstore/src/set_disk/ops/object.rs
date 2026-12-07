@@ -5444,8 +5444,10 @@ impl SetDisks {
                 .iter()
                 .rposition(Option::is_some)
                 .ok_or_else(|| Error::other("put_object write quorum unavailable after encode"))?;
-            // The new encoding owns the layout marker for every shard.
-            if !is_inline_buffer {
+            // Apply the encoding's marker once before cloning the metadata for each disk.
+            if is_inline_buffer {
+                fi.set_inline_data();
+            } else {
                 rustfs_utils::http::remove_str(&mut fi.metadata, rustfs_utils::http::SUFFIX_INLINE_DATA);
             }
             let mut base_file_info = fi;
@@ -5472,8 +5474,6 @@ impl SetDisks {
                     } else if let Some(writer) = writers.get_mut(i).and_then(Option::take) {
                         pfi.data = Some(writer.into_inline_data().unwrap_or_default());
                     }
-
-                    pfi.set_inline_data();
                 }
                 parts_metadatas.push(pfi);
             }
@@ -17135,6 +17135,7 @@ mod inline_put_commit_path_tests {
         for suffix in inherited_integrity_suffixes {
             insert_str(&mut user_defined, suffix, "stale proof".to_owned());
         }
+        insert_str(&mut user_defined, rustfs_utils::http::SUFFIX_INLINE_DATA, "stale marker".to_owned());
         // This test asserts the committed inline shard on every individual
         // disk. A lock-owning PUT may quorum-ack before its rename tail
         // drains, so keep the setup on the full-fanout commit path.
@@ -17163,6 +17164,13 @@ mod inline_put_commit_path_tests {
                 .await
                 .unwrap_or_else(|err| panic!("disk {disk_index} should persist inline metadata: {err}"));
             assert!(file_info.inline_data(), "disk {disk_index} should mark the shard inline");
+            for key in ["x-rustfs-internal-inline-data", "x-minio-internal-inline-data"] {
+                assert_eq!(
+                    file_info.metadata.get(key).map(String::as_str),
+                    Some("true"),
+                    "disk {disk_index} should persist the current layout in {key}",
+                );
+            }
             assert!(file_info.parts[0].integrity.is_none());
             for suffix in inherited_integrity_suffixes {
                 assert!(!contains_key_str(&file_info.metadata, suffix), "disk {disk_index} retained {suffix}");
