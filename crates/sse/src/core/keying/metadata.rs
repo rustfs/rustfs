@@ -278,9 +278,7 @@ pub(crate) fn minio_sealed_ssec_metadata(metadata: &HashMap<String, String>) -> 
 /// Recodes a stored MinIO KMS context value (base64-wrapped JSON) into the
 /// plain-JSON form RustFS stores under [`INTERNAL_ENCRYPTION_CONTEXT_HEADER`].
 ///
-/// Injected into the shared [`normalize_managed_metadata`] because the shared
-/// crate carries no JSON codec; any decode failure returns `None`, which skips
-/// the context mapping exactly like the historical inline `if let Ok` chain.
+/// The shared field lookup skips the alias when recoding fails.
 pub(crate) fn recode_minio_kms_context(value: &str) -> Option<String> {
     let decoded = BASE64_STANDARD.decode_to_vec(value).ok()?;
     let context = serde_json::from_slice::<HashMap<String, String>>(&decoded).ok()?;

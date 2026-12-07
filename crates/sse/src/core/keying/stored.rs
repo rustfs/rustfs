@@ -21,7 +21,6 @@
 use crate::core::keying::context::{build_object_encryption_context, decode_minio_kms_context};
 use crate::core::keying::direct::{read_stored_ssec_nonce, read_wrapped_data_key};
 use crate::core::keying::material::EncryptionKeyKind;
-use crate::core::keying::metadata::recode_minio_kms_context;
 #[cfg(feature = "m-compatible")]
 use crate::core::keying::object::{
     infer_minio_managed_sse_type, is_legacy_rustfs_managed_metadata, parse_minio_managed_sealed_key, read_sealed_data_key,
@@ -38,9 +37,7 @@ use crate::kms::provider::decrypt_unenveloped_sealed_dek;
 use crate::kms::provider::{SseDekProvider, bare_data_key_kms_provider, kms_sse_dek_provider_for_operation};
 use rustfs_kms::is_data_key_envelope;
 use rustfs_utils::http::headers::AMZ_ENCRYPTION_KMS;
-use rustfs_utils::http::object_encryption_keys::{
-    SSEType, contains_managed_encryption_metadata, normalize_managed_metadata, recorded_managed_kms_key_id,
-};
+use rustfs_utils::http::object_encryption_keys::{SSEType, contains_managed_encryption_metadata, recorded_managed_kms_key_id};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -204,8 +201,7 @@ async fn read_stored_data_key(host: &dyn SseHost, stored: &StoredManagedKey<'_>)
         return read_sealed_data_key(stored.metadata, sealed_key);
     }
 
-    let normalized = normalize_managed_metadata(stored.metadata, Some(recode_minio_kms_context));
-    read_wrapped_data_key(host, &normalized).await
+    read_wrapped_data_key(host, stored.metadata).await
 }
 
 /// Unwrap the stored data key with the provider its own bytes identify.

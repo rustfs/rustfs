@@ -3649,7 +3649,7 @@ fn read_response_projection_uses_shared_managed_metadata_compatibility() {
     let context_json = r#"{"tenant":"s3-select"}"#;
     let context = BASE64_STANDARD.encode_to_string(context_json);
     let key_id = "arn:aws:kms:us-east-1:123456789012:key/select";
-    let kms_metadata = HashMap::from([
+    let mut kms_metadata = HashMap::from([
         (
             rustfs_utils::http::headers::AMZ_SERVER_SIDE_ENCRYPTION.to_string(),
             rustfs_utils::http::headers::AMZ_ENCRYPTION_KMS.to_string(),
@@ -3682,6 +3682,22 @@ fn read_response_projection_uses_shared_managed_metadata_compatibility() {
             .get(crate::core::s3::headers::X_AMZ_SERVER_SIDE_ENCRYPTION_CONTEXT)
             .expect("SSE-KMS context"),
         context.as_str()
+    );
+
+    // Keep the canonical JSON bytes when there is also a malformed MinIO alias.
+    let canonical_context = r#"{ "tenant": "native" }"#;
+    kms_metadata.insert(
+        rustfs_utils::http::object_encryption_keys::INTERNAL_ENCRYPTION_CONTEXT_HEADER.to_owned(),
+        canonical_context.to_owned(),
+    );
+    kms_metadata.insert(MINIO_INTERNAL_ENCRYPTION_KMS_CONTEXT_HEADER.to_owned(), "invalid-base64!".to_owned());
+    let headers = project_sse_read_response_headers(&kms_metadata, None, None)
+        .expect("canonical context takes precedence over a malformed alias");
+    assert_eq!(
+        headers
+            .get(crate::core::s3::headers::X_AMZ_SERVER_SIDE_ENCRYPTION_CONTEXT)
+            .expect("SSE-KMS context"),
+        BASE64_STANDARD.encode_to_string(canonical_context).as_str()
     );
 
     let s3_metadata = HashMap::from([

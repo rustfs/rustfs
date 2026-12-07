@@ -30,6 +30,7 @@ use rustfs_utils::http::object_encryption_keys::{
     INTERNAL_ENCRYPTION_ALGORITHM_HEADER, INTERNAL_ENCRYPTION_CONTEXT_HEADER, INTERNAL_ENCRYPTION_IV_HEADER,
     INTERNAL_ENCRYPTION_KEY_HEADER, INTERNAL_ENCRYPTION_KEY_ID_HEADER, INTERNAL_ENCRYPTION_TAG_HEADER,
 };
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Cursor;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -885,26 +886,32 @@ impl ObjectEncryptionService {
     /// EncryptionMetadata parsed from headers
     ///
     pub fn headers_to_metadata(&self, headers: &HashMap<String, String>) -> Result<EncryptionMetadata> {
-        let sse_mode = headers
-            .get("x-amz-server-side-encryption")
-            .ok_or_else(|| KmsError::validation_error("Missing encryption algorithm header"))?
-            .clone();
+        self.parse_encryption_headers(|key| headers.get(key).map(|value| Cow::Borrowed(value.as_str())))
+    }
 
-        // Prefer the recorded cipher; fall back to the SSE mode for objects
-        // written before that header existed, where `AES256`/`aws:kms` was the
-        // only thing stored and AES-256-GCM was the only cipher in use.
-        let algorithm = match headers.get(INTERNAL_ENCRYPTION_ALGORITHM_HEADER) {
-            Some(algorithm) => algorithm.clone(),
-            None if sse_mode == "aws:kms" => EncryptionAlgorithm::Aes256.as_str().to_string(),
-            None => sse_mode.clone(),
+    /// Parse stored encryption headers from a lookup that may resolve compatible aliases.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error when required headers are absent or an encoded field is invalid.
+    pub fn parse_encryption_headers<'a>(&self, get: impl Fn(&str) -> Option<Cow<'a, str>>) -> Result<EncryptionMetadata> {
+        let sse_mode = get("x-amz-server-side-encryption")
+            .ok_or_else(|| KmsError::validation_error("Missing encryption algorithm header"))?;
+        let sse_mode = sse_mode.as_ref();
+
+        // Older objects recorded only the SSE mode and used AES-256-GCM.
+        let algorithm = match get(INTERNAL_ENCRYPTION_ALGORITHM_HEADER) {
+            Some(algorithm) => algorithm.into_owned(),
+            None if sse_mode == "aws:kms" => EncryptionAlgorithm::Aes256.as_str().to_owned(),
+            None => sse_mode.to_owned(),
         };
 
-        let key_id = if sse_mode == "AES256" && headers.contains_key("x-amz-server-side-encryption-customer-algorithm") {
-            "sse-c".to_string()
-        } else if let Some(key_id) = headers.get(INTERNAL_ENCRYPTION_KEY_ID_HEADER) {
-            key_id.clone()
-        } else if let Some(kms_key_id) = headers.get("x-amz-server-side-encryption-aws-kms-key-id") {
-            kms_key_id.clone()
+        let key_id = if sse_mode == "AES256" && get("x-amz-server-side-encryption-customer-algorithm").is_some() {
+            "sse-c".to_owned()
+        } else if let Some(key_id) =
+            get(INTERNAL_ENCRYPTION_KEY_ID_HEADER).or_else(|| get("x-amz-server-side-encryption-aws-kms-key-id"))
+        {
+            key_id.into_owned()
         } else if sse_mode == "AES256" {
             self.get_default_key_id()
                 .cloned()
@@ -913,40 +920,36 @@ impl ObjectEncryptionService {
             return Err(KmsError::validation_error("Missing key ID"));
         };
 
-        let iv = headers
-            .get(INTERNAL_ENCRYPTION_IV_HEADER)
-            .ok_or_else(|| KmsError::validation_error("Missing IV header"))?;
+        let iv = get(INTERNAL_ENCRYPTION_IV_HEADER).ok_or_else(|| KmsError::validation_error("Missing IV header"))?;
         let iv = base64_simd::STANDARD
-            .decode_to_vec(iv)
+            .decode_to_vec(iv.as_ref())
             .map_err(|e| KmsError::validation_error(format!("Invalid IV: {e}")))?;
 
-        let tag = if let Some(tag_str) = headers.get(INTERNAL_ENCRYPTION_TAG_HEADER) {
+        let tag = if let Some(tag_str) = get(INTERNAL_ENCRYPTION_TAG_HEADER) {
             Some(
                 base64_simd::STANDARD
-                    .decode_to_vec(tag_str)
+                    .decode_to_vec(tag_str.as_ref())
                     .map_err(|e| KmsError::validation_error(format!("Invalid tag: {e}")))?,
             )
         } else {
             None
         };
 
-        let encrypted_data_key = if let Some(key_str) = headers.get(INTERNAL_ENCRYPTION_KEY_HEADER) {
+        let encrypted_data_key = if let Some(key_str) = get(INTERNAL_ENCRYPTION_KEY_HEADER) {
             base64_simd::STANDARD
-                .decode_to_vec(key_str)
+                .decode_to_vec(key_str.as_ref())
                 .map_err(|e| KmsError::validation_error(format!("Invalid encrypted key: {e}")))?
         } else {
             Vec::new() // Empty for SSE-C
         };
 
-        // The stored string is the AAD verbatim. It is parsed into a map for
-        // callers that inspect the context, but the bytes are carried through
-        // untouched: re-serializing the parsed map is exactly how the original
-        // ordering — and with it the ability to open the object — was lost.
-        let (encryption_context, context_aad) = match headers.get(INTERNAL_ENCRYPTION_CONTEXT_HEADER) {
+        // Carry the stored AAD bytes verbatim. Re-serializing a map can change
+        // the order and prevent older objects from decrypting.
+        let (encryption_context, context_aad) = match get(INTERNAL_ENCRYPTION_CONTEXT_HEADER) {
             Some(context_str) => (
-                serde_json::from_str(context_str)
+                serde_json::from_str(context_str.as_ref())
                     .map_err(|e| KmsError::validation_error(format!("Invalid encryption context: {e}")))?,
-                Some(context_str.as_bytes().to_vec()),
+                Some(context_str.into_owned().into_bytes()),
             ),
             None => (HashMap::new(), None),
         };
