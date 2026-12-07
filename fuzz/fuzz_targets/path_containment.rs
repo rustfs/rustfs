@@ -91,7 +91,7 @@ fn has_dot_segments(path: &str) -> bool {
 
 #[cfg(unix)]
 fn check_mount_root_selection(data: &[u8]) {
-    use rustfs_ecstore::fuzz_exports::fuzz_configured_mount_root;
+    use path_containment_storage_api::fuzz_configured_mount_root;
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt as _;
 
