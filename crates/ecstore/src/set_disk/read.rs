@@ -584,7 +584,8 @@ impl SetDisks {
     }
 
     async fn lookup_cached_get_object_fileinfo(&self, bucket: &str, object: &str) -> MetadataCacheLookup {
-        self.lookup_cached_get_object_fileinfo_with_authority(bucket, object, None, || {})
+        let hash = self.get_object_metadata_cache_hash(bucket, object);
+        self.lookup_cached_get_object_fileinfo_with_authority(bucket, object, hash, None, || {})
             .await
     }
 
@@ -592,10 +593,11 @@ impl SetDisks {
         &self,
         bucket: &str,
         object: &str,
+        hash: u64,
         authority: Option<&MetadataCacheAuthority>,
         after_get: impl FnOnce(),
     ) -> MetadataCacheLookup {
-        let Some(generation) = self.get_object_metadata_cache_generation(bucket, object) else {
+        let Some(generation) = self.get_object_metadata_cache_generation_for_hash(hash) else {
             return MetadataCacheLookup::Miss;
         };
         let key = GetObjectMetadataCacheLookupKey::new(bucket, object, generation);
@@ -628,7 +630,8 @@ impl SetDisks {
         object: &str,
         after_get: impl FnOnce(),
     ) -> MetadataCacheLookup {
-        self.lookup_cached_get_object_fileinfo_with_authority(bucket, object, None, after_get)
+        let hash = self.get_object_metadata_cache_hash(bucket, object);
+        self.lookup_cached_get_object_fileinfo_with_authority(bucket, object, hash, None, after_get)
             .await
     }
 
@@ -1018,6 +1021,7 @@ impl SetDisks {
         let metadata_cache_lookup_start = get_stage_timer_if_enabled(stage_metrics_enabled);
         let cache_bypass_reason = self.get_object_metadata_cache_bypass_reason(bucket, opts, read_data).await;
         let use_metadata_cache = cache_bypass_reason.is_none();
+        let cache_hash = use_metadata_cache.then(|| self.get_object_metadata_cache_hash(bucket, object));
         let metadata_cache_authority = use_metadata_cache
             .then(|| MetadataCacheAuthority::from_options(opts))
             .flatten();
@@ -1027,9 +1031,11 @@ impl SetDisks {
                 GET_METADATA_CACHE_DECISION_SKIP,
                 reason,
             );
-        } else if vid.is_empty() {
+        } else if let Some(hash) = cache_hash
+            && vid.is_empty()
+        {
             match self
-                .lookup_cached_get_object_fileinfo_with_authority(bucket, object, metadata_cache_authority.as_ref(), || {})
+                .lookup_cached_get_object_fileinfo_with_authority(bucket, object, hash, metadata_cache_authority.as_ref(), || {})
                 .await
             {
                 MetadataCacheLookup::Hit(cached)
@@ -1103,9 +1109,8 @@ impl SetDisks {
             metadata_cache_lookup_start,
         );
 
-        let metadata_cache_generation = use_metadata_cache
-            .then(|| self.get_object_metadata_cache_generation(bucket, object))
-            .flatten();
+        // A concurrent invalidation may have advanced the generation during lookup.
+        let metadata_cache_generation = cache_hash.and_then(|hash| self.get_object_metadata_cache_generation_for_hash(hash));
 
         let disks = if read_data && !crate::bucket::utils::is_meta_bucketname(bucket) {
             self.get_disks_for_data_read().await
@@ -6775,11 +6780,11 @@ mod metadata_cache_tests {
 
         set.invalidate_get_object_metadata_cache("bucket", "object").await;
         let first = set
-            .get_object_metadata_cache_generation("bucket", "object")
+            .get_object_metadata_cache_generation_for_hash(initial.hash)
             .expect("first generation should be active");
         set.invalidate_get_object_metadata_cache("bucket", "object").await;
         let second = set
-            .get_object_metadata_cache_generation("bucket", "object")
+            .get_object_metadata_cache_generation_for_hash(initial.hash)
             .expect("second generation should be active");
 
         assert_eq!(first.value, initial.value + 1);
@@ -6910,8 +6915,9 @@ mod metadata_cache_tests {
             0,
         )
         .await;
+        let hash = set.get_object_metadata_cache_hash("bucket", "object");
         assert!(matches!(
-            set.lookup_cached_get_object_fileinfo_with_authority("bucket", "object", Some(&authority), || {})
+            set.lookup_cached_get_object_fileinfo_with_authority("bucket", "object", hash, Some(&authority), || {})
                 .await,
             MetadataCacheLookup::Hit(_)
         ));
@@ -6935,7 +6941,7 @@ mod metadata_cache_tests {
         second_opts.add_metadata_cache_read_guard(&second_guard);
         let second_authority = MetadataCacheAuthority::from_options(&second_opts).expect("second read authority");
         assert!(matches!(
-            set.lookup_cached_get_object_fileinfo_with_authority("bucket", "object", Some(&second_authority), || {})
+            set.lookup_cached_get_object_fileinfo_with_authority("bucket", "object", hash, Some(&second_authority), || {})
                 .await,
             MetadataCacheLookup::RejectedFenceProof
         ));

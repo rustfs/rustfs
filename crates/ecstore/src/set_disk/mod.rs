@@ -5876,8 +5876,12 @@ impl SetDisks {
         hasher.finish()
     }
 
+    #[cfg(test)]
     fn get_object_metadata_cache_generation(&self, bucket: &str, object: &str) -> Option<GetObjectMetadataCacheGeneration> {
-        let hash = self.get_object_metadata_cache_hash(bucket, object);
+        self.get_object_metadata_cache_generation_for_hash(self.get_object_metadata_cache_hash(bucket, object))
+    }
+
+    fn get_object_metadata_cache_generation_for_hash(&self, hash: u64) -> Option<GetObjectMetadataCacheGeneration> {
         let hash_bytes = hash.to_le_bytes();
         let index = usize::from(u16::from_le_bytes([hash_bytes[0], hash_bytes[1]]) % GET_OBJECT_METADATA_CACHE_FENCE_SHARDS);
         let value = self.get_object_metadata_cache_generations[index].load(Ordering::Acquire);
