@@ -6668,6 +6668,14 @@ impl SetDisks {
             return true;
         }
 
+        let source_count = old_current_sources.iter().flatten().count();
+        if source_count + pending_slots < write_quorum {
+            return false;
+        }
+        if source_count <= 1 {
+            return source_count < write_quorum;
+        }
+
         let max_source_votes = Self::max_common_old_current_source_votes(old_current_sources);
         max_source_votes < write_quorum && max_source_votes + pending_slots >= write_quorum
     }
@@ -17846,6 +17854,13 @@ mod tests {
         different.transitioned_objname = "a-different-remote-object".to_owned();
 
         assert!(SetDisks::old_current_source_can_change(2, &[], 1, 3));
+        assert!(SetDisks::old_current_source_can_change(3, &[Some(source.clone())], 2, 3));
+        assert!(!SetDisks::old_current_source_can_change(
+            4,
+            &[Some(source.clone()), None, Some(different.clone())],
+            1,
+            4,
+        ));
         assert!(SetDisks::old_current_source_can_change(
             3,
             &[Some(source.clone()), Some(source.clone()), None, None],
