@@ -7367,6 +7367,7 @@ impl SetDisks {
                     .with_ttl(rustfs_lock::fast_lock::DEFAULT_LOCK_TIMEOUT)
             })
             .collect();
+        let requests = Arc::new(requests);
 
         let write_quorum = if self.lockers.len() > 1 {
             (self.lockers.len() / 2) + 1
@@ -7390,7 +7391,7 @@ impl SetDisks {
 
         let mut pending = tokio::task::JoinSet::new();
         for (client_idx, client) in self.lockers.iter().cloned().enumerate() {
-            let requests = requests.clone();
+            let requests = Arc::clone(&requests);
             pending.spawn(async move { (client_idx, client.acquire_locks_batch(&requests).await) });
         }
 
@@ -7506,7 +7507,7 @@ impl SetDisks {
         }
 
         if !pending.is_empty() {
-            let cleanup_requests = requests.clone();
+            let cleanup_requests = Arc::clone(&requests);
             let lockers = self.lockers.clone();
             let handle = tokio::spawn(
                 async move {
