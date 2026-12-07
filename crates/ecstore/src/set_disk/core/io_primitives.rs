@@ -3237,10 +3237,42 @@ impl RenameConvergence {
     }
 }
 
+/// Successful disks can report a bounded version signature or omit it. Retain
+/// the first observation only while it can still describe every success.
+#[derive(Default)]
+enum RenameSignatureAgreement {
+    #[default]
+    Pending,
+    Uniform(Option<Vec<u8>>),
+    Divergent,
+}
+
+impl RenameSignatureAgreement {
+    fn record(&mut self, signature: Option<Vec<u8>>) {
+        match self {
+            Self::Pending => *self = Self::Uniform(signature),
+            Self::Uniform(first) if *first != signature => *self = Self::Divergent,
+            Self::Uniform(_) | Self::Divergent => {}
+        }
+    }
+
+    /// Failure or missing-slot evidence takes precedence over signature votes.
+    fn convergence(&self, errs: &[Option<DiskError>]) -> RenameConvergence {
+        if errs.iter().any(Option::is_some) {
+            return RenameConvergence::PartialCommit;
+        }
+        match self {
+            Self::Pending | Self::Uniform(None) => RenameConvergence::Unknown,
+            Self::Uniform(Some(_)) => RenameConvergence::AllSuccessIdentical,
+            Self::Divergent => RenameConvergence::SignatureDivergent,
+        }
+    }
+}
+
 struct RenameDataObservations<'a> {
     disks: &'a Arc<Vec<Option<DiskStore>>>,
     file_infos: &'a [FileInfo],
-    disk_versions: &'a [Option<Vec<u8>>],
+    signatures: &'a RenameSignatureAgreement,
     errs: &'a [Option<DiskError>],
     cleanup_data_dirs: &'a [Option<Uuid>],
     old_current_sizes: &'a [Option<OldCurrentSize>],
@@ -4985,7 +5017,7 @@ impl SetDisks {
         let RenameDataObservations {
             disks,
             file_infos,
-            disk_versions,
+            signatures,
             errs,
             cleanup_data_dirs,
             old_current_sizes,
@@ -4994,7 +5026,7 @@ impl SetDisks {
             old_current_sources,
         } = observations;
         let data_dir = Self::reduce_common_data_dir(cleanup_data_dirs, write_quorum);
-        let convergence = Self::classify_rename_convergence(disk_versions, errs);
+        let convergence = signatures.convergence(errs);
         let old_current_size = Self::reduce_common_old_current_size(old_current_sizes, write_quorum);
         let old_current_source_quorum_checked = old_current_source_checked_count >= write_quorum;
         let old_current_source = if old_current_source_quorum_checked {
@@ -5678,7 +5710,7 @@ impl SetDisks {
                 // Missing task results cannot prove that a disk mutation never ran.
                 let mut dispatch_states: smallvec::SmallVec<[RenameDispatchState; MAX_ERASURE_SET_DRIVE_COUNT]> =
                     smallvec::smallvec![RenameDispatchState::MayHavePublished; disk_count];
-                let mut disk_versions = Vec::new();
+                let mut signatures = RenameSignatureAgreement::default();
                 let mut data_dirs = vec![None; disk_count];
                 let mut cleanup_data_dirs = Vec::new();
                 let mut old_current_sizes: smallvec::SmallVec<[Option<OldCurrentSize>; MAX_ERASURE_SET_DRIVE_COUNT]> =
@@ -5722,10 +5754,7 @@ impl SetDisks {
                                         cleanup_data_dirs.resize_with(disk_count, || None);
                                         cleanup_data_dirs[idx] = Some(cleanup_dir);
                                     }
-                                    if let Some(signature) = res.sign {
-                                        disk_versions.resize_with(disk_count, || None);
-                                        disk_versions[idx] = Some(signature);
-                                    }
+                                    signatures.record(res.sign);
                                     old_current_sizes[idx] = res.old_current_size;
                                     old_current_source_checked_count += usize::from(res.old_current_source_checked);
                                     if let Some(source) = res.old_current_source {
@@ -5767,7 +5796,7 @@ impl SetDisks {
                             RenameDataObservations {
                                 disks: &coordinator_disks,
                                 file_infos: file_infos.as_slice(),
-                                disk_versions: &disk_versions,
+                                signatures: &signatures,
                                 errs: &errs,
                                 cleanup_data_dirs: &cleanup_data_dirs,
                                 old_current_sizes: &old_current_sizes,
@@ -5856,7 +5885,7 @@ impl SetDisks {
                     return None;
                 }
 
-                let final_convergence = Self::classify_rename_convergence(&disk_versions, &errs);
+                let final_convergence = signatures.convergence(&errs);
                 let final_data_dir = Self::reduce_common_data_dir(&cleanup_data_dirs, write_quorum);
                 let cleanup_was_scheduled = |index| cleanup_at_snapshot.get(index).copied().unwrap_or(false);
                 let tail_cleanup = final_data_dir.map_or_else(Vec::new, |old_data_dir| {
@@ -6276,7 +6305,7 @@ impl SetDisks {
             tokio::spawn(fanout_future)
         };
 
-        let mut disk_versions = Vec::new();
+        let mut signatures = RenameSignatureAgreement::default();
         let mut data_dirs = vec![None; disk_count];
         let mut cleanup_data_dirs = Vec::new();
         let mut old_current_sizes: smallvec::SmallVec<[Option<OldCurrentSize>; MAX_ERASURE_SET_DRIVE_COUNT]> =
@@ -6383,10 +6412,7 @@ impl SetDisks {
                         cleanup_data_dirs.resize_with(disk_count, || None);
                         cleanup_data_dirs[idx] = Some(cleanup_dir);
                     }
-                    if let Some(signature) = res.sign {
-                        disk_versions.resize_with(disk_count, || None);
-                        disk_versions[idx] = Some(signature);
-                    }
+                    signatures.record(res.sign);
                     old_current_sizes[idx] = res.old_current_size;
                     old_current_source_checked_count += usize::from(res.old_current_source_checked);
                     old_current_source_all_successful_checked &= res.old_current_source_checked;
@@ -6547,7 +6573,7 @@ impl SetDisks {
             }
         }
 
-        let convergence = Self::classify_rename_convergence(&disk_versions, &errs);
+        let convergence = signatures.convergence(&errs);
         let old_current_size = Self::reduce_common_old_current_size(&old_current_sizes, write_quorum);
         let old_current_source_quorum_checked = old_current_source_checked_count >= write_quorum;
         let old_current_source = if old_current_source_quorum_checked {
@@ -6701,44 +6727,16 @@ impl SetDisks {
         Self::reduce_write_quorum_after_dissent(first, first_count, dissent, observations, write_quorum)
     }
 
-    /// Classify a *post-quorum* `rename_data` commit into an explicit
-    /// convergence outcome (rustfs/backlog#1321). This runs only after the
-    /// write-quorum gate has already passed, so every returned variant
-    /// describes an already-durable, already-ACKable write; the decision here
-    /// is purely "do the committed replicas need heal to converge".
-    ///
-    /// The per-disk version signature (`disk_versions[i]`) is used only as
-    /// comparison material — it is deliberately NOT overloaded to also mean
-    /// "needs heal". A `Some(bytes)` signature carries the concatenated
-    /// version-id bytes of a disk that observed <=10 versions; a `None`
-    /// signature is a disk that committed but deliberately produced no
-    /// signature (>10 versions). A `None` entry for a *failed* disk never
-    /// reaches this point as a signature because failures are handled first.
+    #[cfg(test)]
     pub(in crate::set_disk) fn classify_rename_convergence(
         disk_versions: &[Option<Vec<u8>>],
         errs: &[Option<DiskError>],
     ) -> RenameConvergence {
-        // Any failed / offline disk that got past the write-quorum gate means a
-        // committed replica is missing or stale: converge it via heal,
-        // regardless of what the surviving disks' signatures say.
-        if errs.iter().any(|err| err.is_some()) {
-            return RenameConvergence::PartialCommit;
+        let mut signatures = RenameSignatureAgreement::default();
+        for signature in disk_versions {
+            signatures.record(signature.clone());
         }
-
-        let Some((first, remaining)) = disk_versions.split_first() else {
-            return RenameConvergence::Unknown;
-        };
-        // A signed replica and an unsigned replica also disagree on the
-        // version count because only short histories return a signature.
-        if remaining.iter().any(|signature| signature != first) {
-            return RenameConvergence::SignatureDivergent;
-        }
-        if first.is_some() {
-            RenameConvergence::AllSuccessIdentical
-        } else {
-            // Uniformly unsigned histories are left to the scanner backstop.
-            RenameConvergence::Unknown
-        }
+        signatures.convergence(errs)
     }
 
     /// Reclaim the old (now dereferenced) `object/<old_data_dir>` on the disks
