@@ -232,17 +232,20 @@ fn checked_calc_shard_size(block_size: usize, data_shards: usize) -> Option<usiz
 }
 
 impl ErasureInfo {
-    pub fn get_checksum_info(&self, part_number: usize) -> ChecksumInfo {
-        for sum in &self.checksums {
-            if sum.part_number == part_number {
-                return sum.clone();
-            }
-        }
+    fn checksum_for_part(&self, part_number: usize) -> Option<&ChecksumInfo> {
+        self.checksums.iter().find(|sum| sum.part_number == part_number)
+    }
 
-        ChecksumInfo {
-            algorithm: HashAlgorithm::HighwayHash256S,
-            ..Default::default()
-        }
+    pub fn get_checksum_info(&self, part_number: usize) -> ChecksumInfo {
+        self.checksum_for_part(part_number).cloned().unwrap_or_default()
+    }
+
+    /// Resolve the bitrot algorithm without cloning the stored digest.
+    #[inline]
+    pub fn get_checksum_algorithm(&self, part_number: usize) -> HashAlgorithm {
+        self.checksum_for_part(part_number)
+            .map(|sum| sum.algorithm.clone())
+            .unwrap_or_default()
     }
 
     /// Calculate the size of each shard.
@@ -1697,6 +1700,8 @@ mod tests {
         assert_eq!(ei.get_checksum_info(2).algorithm, HashAlgorithm::SHA256);
         // A part_number with no entry still falls back to the streaming default.
         assert_eq!(ei.get_checksum_info(99).algorithm, HashAlgorithm::HighwayHash256S);
+        assert_eq!(ei.get_checksum_algorithm(2), HashAlgorithm::SHA256);
+        assert_eq!(ei.get_checksum_algorithm(99), HashAlgorithm::HighwayHash256S);
     }
 
     #[test]
