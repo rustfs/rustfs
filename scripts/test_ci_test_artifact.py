@@ -166,6 +166,23 @@ class ArtifactIdentityTests(unittest.TestCase):
             with patch.dict(os.environ, {"CARGO_PROFILE_TEST_OVERFLOW_CHECKS": "true"}):
                 self.assertNotEqual(artifact.build_environment(), bound)
 
+    def test_fast_linker_rustflags_match_empty_consumer_while_other_flags_remain_bound(self):
+        with patch.dict(os.environ, {}, clear=True):
+            consumer = artifact.build_environment()
+        for fast_linker in (
+            "-C link-arg=-fuse-ld=lld -C link-arg=-Wl,--threads=2",
+            "-Clink-arg=-fuse-ld=lld -Clink-arg=-Wl,--threads=2",
+        ):
+            with self.subTest(rustflags=fast_linker), patch.dict(os.environ, {"RUSTFLAGS": fast_linker}, clear=True):
+                self.assertEqual(artifact.build_environment(), consumer)
+        for non_benign in (
+            "-C opt-level=3 -C link-arg=-fuse-ld=lld -C link-arg=-Wl,--threads=2",
+            "-C link-arg=-fuse-ld=gold",
+            "-C link-arg=-Wl,--threads=4",
+        ):
+            with self.subTest(rustflags=non_benign), patch.dict(os.environ, {"RUSTFLAGS": non_benign}, clear=True):
+                self.assertNotEqual(artifact.build_environment(), consumer)
+
     def test_native_target_and_original_target_directory_are_required(self):
         for overrides in ({"CARGO_BUILD_TARGET": "aarch64-unknown-linux-gnu"},
                           {"CARGO_TARGET_DIR": str(self.root / "different-target")}):
