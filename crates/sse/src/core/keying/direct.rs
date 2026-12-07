@@ -22,7 +22,7 @@ use crate::core::keying::{NewObjectKey, SealedEtag};
 use crate::core::keying::{StoredDataKey, StoredKeyMode};
 use crate::error::SseError;
 use crate::host::SseHost;
-use base64_simd::STANDARD as BASE64_STANDARD;
+use base64_simd::{AsOut, STANDARD as BASE64_STANDARD};
 use md5::{Digest as Md5Digest, Md5};
 #[cfg(not(feature = "m-compatible"))]
 use rand::Rng;
@@ -45,11 +45,9 @@ use std::collections::HashMap;
 /// repo convention. This covers a single PUT and a multipart session alike:
 /// CreateMultipartUpload builds the session metadata through the same call.
 pub(crate) fn record_customer_key_nonce(metadata: &mut HashMap<String, String>, base_nonce: [u8; 12]) {
-    metadata.insert(INTERNAL_ENCRYPTION_IV_HEADER.to_string(), BASE64_STANDARD.encode_to_string(base_nonce));
-    metadata.insert(
-        MINIO_INTERNAL_ENCRYPTION_IV_HEADER.to_string(),
-        BASE64_STANDARD.encode_to_string(base_nonce),
-    );
+    let encoded = BASE64_STANDARD.encode_to_string(base_nonce);
+    metadata.insert(INTERNAL_ENCRYPTION_IV_HEADER.to_owned(), encoded.clone());
+    metadata.insert(MINIO_INTERNAL_ENCRYPTION_IV_HEADER.to_owned(), encoded);
 }
 
 /// Managed SSE: record the wrapped data key, the nonce issued with it, and the cipher.
@@ -123,24 +121,25 @@ pub(crate) async fn read_wrapped_data_key(
 /// deterministic `generate_ssec_nonce(bucket, key)` value they were originally encrypted
 /// with, so previously stored objects still decrypt correctly.
 pub(crate) fn read_stored_ssec_nonce(metadata: &HashMap<String, String>, bucket: &str, key: &str) -> [u8; 12] {
-    metadata
-        .get(INTERNAL_ENCRYPTION_IV_HEADER)
-        .or_else(|| metadata.get(MINIO_INTERNAL_ENCRYPTION_IV_HEADER))
-        .and_then(|encoded| BASE64_STANDARD.decode_to_vec(encoded).ok())
-        .and_then(|bytes| <[u8; 12]>::try_from(bytes.as_slice()).ok())
-        .unwrap_or_else(|| generate_ssec_nonce(bucket, key))
+    let mut nonce = [0; 12];
+    if let Some(encoded) = managed_encryption_metadata_value(metadata, INTERNAL_ENCRYPTION_IV_HEADER).map(str::as_bytes)
+        && BASE64_STANDARD.decoded_length(encoded).ok() == Some(nonce.len())
+        && BASE64_STANDARD.decode(encoded, nonce.as_mut_slice().as_out()).is_ok()
+    {
+        return nonce;
+    }
+    generate_ssec_nonce(bucket, key)
 }
 
-/// Generate deterministic nonce for SSE-C encryption
-///
-/// The nonce is derived from the bucket and key to ensure:
-/// 1. Same object always gets the same nonce (required for SSE-C)
-/// 2. Different objects get different nonces
+/// Reproduce the base nonce for Direct SSE-C records written without an IV.
 pub(crate) fn generate_ssec_nonce(bucket: &str, key: &str) -> [u8; 12] {
-    let nonce_source = format!("{bucket}-{key}");
-    let nonce_hash: [u8; 16] = Md5::digest(nonce_source.as_bytes()).into();
-    let mut nonce = [0u8; 12];
-    nonce.copy_from_slice(&nonce_hash[..12]);
+    let mut hasher = Md5::new();
+    hasher.update(bucket.as_bytes());
+    hasher.update(b"-");
+    hasher.update(key.as_bytes());
+    let digest = hasher.finalize();
+    let mut nonce = [0; 12];
+    nonce.copy_from_slice(&digest[..12]);
     nonce
 }
 

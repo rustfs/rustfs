@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::core::keying::context::encode_minio_kms_context;
-use crate::core::keying::direct::generate_ssec_nonce;
+use crate::core::keying::direct::{generate_ssec_nonce, read_stored_ssec_nonce};
 use crate::core::keying::material::{DecryptionMaterial, EncryptionKeyKind, EncryptionMaterial};
 use crate::core::keying::metadata::{
     encryption_material_to_metadata, mark_encrypted_multipart_metadata, recode_minio_kms_context,
@@ -696,8 +696,43 @@ fn test_generate_ssec_nonce() {
     // Different inputs should produce different nonce
     assert_ne!(nonce1, nonce3);
 
-    // Nonce should be exactly 12 bytes
-    assert_eq!(nonce1.len(), 12);
+    assert_eq!(nonce1, [0xe1, 0x52, 0x9c, 0xd7, 0x3e, 0xa6, 0xa0, 0x38, 0xc2, 0x03, 0x69, 0x29]);
+}
+
+#[test]
+fn direct_ssec_nonce_keeps_stored_alias_precedence_and_legacy_fallback() {
+    use rustfs_utils::http::object_encryption_keys::MINIO_INTERNAL_ENCRYPTION_IV_HEADER;
+
+    let bucket = "legacy-bucket";
+    let key = "dir/对象-é";
+    let legacy_nonce = [0x1f, 0xdf, 0x66, 0xf3, 0x71, 0x84, 0xb3, 0xf0, 0x85, 0x1e, 0x08, 0x89];
+    let minio_nonce = [0x62; 12];
+    let rustfs_nonce = [0x24; 12];
+    let mut metadata = HashMap::from([(
+        MINIO_INTERNAL_ENCRYPTION_IV_HEADER.to_owned(),
+        BASE64_STANDARD.encode_to_string(minio_nonce),
+    )]);
+    assert_eq!(read_stored_ssec_nonce(&metadata, bucket, key), minio_nonce);
+
+    let mut written = HashMap::new();
+    crate::core::keying::direct::record_customer_key_nonce(&mut written, rustfs_nonce);
+    assert_eq!(
+        written.get(INTERNAL_ENCRYPTION_IV_HEADER),
+        written.get(MINIO_INTERNAL_ENCRYPTION_IV_HEADER)
+    );
+    assert_eq!(read_stored_ssec_nonce(&written, bucket, key), rustfs_nonce);
+
+    metadata.insert(INTERNAL_ENCRYPTION_IV_HEADER.to_owned(), BASE64_STANDARD.encode_to_string(rustfs_nonce));
+    assert_eq!(read_stored_ssec_nonce(&metadata, bucket, key), rustfs_nonce);
+
+    for encoded in [
+        String::from("not-base64"),
+        BASE64_STANDARD.encode_to_string([0; 11]),
+        BASE64_STANDARD.encode_to_string([0; 13]),
+    ] {
+        metadata.insert(INTERNAL_ENCRYPTION_IV_HEADER.to_owned(), encoded);
+        assert_eq!(read_stored_ssec_nonce(&metadata, bucket, key), legacy_nonce);
+    }
 }
 
 #[test]
