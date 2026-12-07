@@ -7403,15 +7403,15 @@ impl SetDisks {
 
             match join_result {
                 Ok((client_idx, Ok(responses))) => {
+                    let mut responses = responses.into_iter();
                     for (req_idx, request) in requests.iter().enumerate() {
-                        let response = responses.get(req_idx);
+                        let response = responses.next();
                         match resolution_by_object[req_idx] {
                             ObjectLockResolution::Pending => match response {
                                 Some(response) if response.success => {
                                     let lock_id = response
                                         .lock_info
-                                        .as_ref()
-                                        .map(|lock_info| lock_info.id.clone())
+                                        .map(|lock_info| lock_info.id)
                                         .unwrap_or_else(|| request.lock_id.clone());
                                     lock_ids_by_object[req_idx].push((client_idx, lock_id));
                                 }
@@ -7420,7 +7420,6 @@ impl SetDisks {
                                         errors_by_object[req_idx] = Some(
                                             response
                                                 .error
-                                                .clone()
                                                 .unwrap_or_else(|| "distributed lock acquisition failed".to_string()),
                                         );
                                     }
@@ -7438,8 +7437,7 @@ impl SetDisks {
                                 {
                                     let lock_id = response
                                         .lock_info
-                                        .as_ref()
-                                        .map(|lock_info| lock_info.id.clone())
+                                        .map(|lock_info| lock_info.id)
                                         .unwrap_or_else(|| request.lock_id.clone());
                                     cleanup_lock_ids_by_client[client_idx].push(lock_id);
                                 }
@@ -7516,14 +7514,11 @@ impl SetDisks {
                     while let Some(join_result) = pending.join_next().await {
                         match join_result {
                             Ok((client_idx, Ok(responses))) => {
-                                for (req_idx, request) in cleanup_requests.iter().enumerate() {
-                                    if let Some(response) = responses.get(req_idx)
-                                        && response.success
-                                    {
+                                for (request, response) in cleanup_requests.iter().zip(responses) {
+                                    if response.success {
                                         let lock_id = response
                                             .lock_info
-                                            .as_ref()
-                                            .map(|lock_info| lock_info.id.clone())
+                                            .map(|lock_info| lock_info.id)
                                             .unwrap_or_else(|| request.lock_id.clone());
                                         if let Some(client_locks) = late_lock_ids_by_client.get_mut(client_idx) {
                                             client_locks.push(lock_id);
@@ -7540,23 +7535,24 @@ impl SetDisks {
                         }
                     }
 
-                    join_all(lockers.iter().cloned().enumerate().filter_map(|(client_idx, client)| {
-                        let lock_ids = late_lock_ids_by_client.get(client_idx).cloned().unwrap_or_default();
-                        if lock_ids.is_empty() {
-                            None
-                        } else {
-                            Some(async move {
-                                if let Err(err) = client.release_locks_batch(&lock_ids).await {
-                                    warn!(
-                                        client_idx,
-                                        lock_count = lock_ids.len(),
-                                        "failed to cleanup late distributed delete locks in batch: {}",
-                                        err
-                                    );
-                                }
-                            })
-                        }
-                    }))
+                    join_all(lockers.into_iter().zip(late_lock_ids_by_client).enumerate().filter_map(
+                        |(client_idx, (client, lock_ids))| {
+                            if lock_ids.is_empty() {
+                                None
+                            } else {
+                                Some(async move {
+                                    if let Err(err) = client.release_locks_batch(&lock_ids).await {
+                                        warn!(
+                                            client_idx,
+                                            lock_count = lock_ids.len(),
+                                            "failed to cleanup late distributed delete locks in batch: {}",
+                                            err
+                                        );
+                                    }
+                                })
+                            }
+                        },
+                    ))
                     .await;
                 }
                 .instrument(tracing::Span::current()),
@@ -7602,23 +7598,24 @@ impl SetDisks {
     }
 
     async fn release_dist_delete_object_locks_batch(&self, lock_ids_by_client: Vec<Vec<rustfs_lock::LockId>>) {
-        join_all(self.lockers.iter().cloned().enumerate().filter_map(|(client_idx, client)| {
-            let lock_ids = lock_ids_by_client.get(client_idx).cloned().unwrap_or_default();
-            if lock_ids.is_empty() {
-                None
-            } else {
-                Some(async move {
-                    if let Err(err) = client.release_locks_batch(&lock_ids).await {
-                        warn!(
-                            client_idx,
-                            lock_count = lock_ids.len(),
-                            "failed to release distributed delete locks in batch: {}",
-                            err
-                        );
-                    }
-                })
-            }
-        }))
+        join_all(self.lockers.iter().cloned().zip(lock_ids_by_client).enumerate().filter_map(
+            |(client_idx, (client, lock_ids))| {
+                if lock_ids.is_empty() {
+                    None
+                } else {
+                    Some(async move {
+                        if let Err(err) = client.release_locks_batch(&lock_ids).await {
+                            warn!(
+                                client_idx,
+                                lock_count = lock_ids.len(),
+                                "failed to release distributed delete locks in batch: {}",
+                                err
+                            );
+                        }
+                    })
+                }
+            },
+        ))
         .await;
     }
 }
