@@ -5503,6 +5503,43 @@ impl ECStore {
         self.get_object_info_snapshot(bucket, object, opts, true).await
     }
 
+    /// Resolve the local version under the object read lock before forwarding
+    /// a failed read to a replication target. Retains delete markers and
+    /// versions pending replicated deletion. Only the request's version
+    /// selector and versioning state are used for this metadata lookup.
+    ///
+    /// # Errors
+    ///
+    /// Returns object/version-not-found when all relevant pools report
+    /// absence. An unavailable quorum or conflicting metadata returns a
+    /// storage error so the caller cannot mistake uncertainty for absence.
+    pub async fn get_object_info_for_replication_proxy(
+        &self,
+        bucket: &str,
+        object: &str,
+        opts: &ObjectOptions,
+    ) -> Result<ObjectInfo> {
+        check_object_args(bucket, object)?;
+        let object = encode_dir_object(object);
+        let mut opts = ObjectOptions {
+            version_id: opts.version_id.clone(),
+            versioned: opts.versioned,
+            version_suspended: opts.version_suspended,
+            suppress_read_repair: true,
+            ..Default::default()
+        };
+        let guard = self
+            .acquire_object_read_lock_if_needed("get_object_info", bucket, &object, &mut opts)
+            .await?;
+        let info = self
+            .get_latest_object_info_for_replication_proxy(bucket, &object, &opts)
+            .await;
+        if guard.as_ref().is_some_and(ObjectLockDiagGuard::is_lock_lost) {
+            return Err(StorageError::SlowDown);
+        }
+        info
+    }
+
     async fn get_object_info_snapshot(
         &self,
         bucket: &str,

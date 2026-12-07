@@ -17,6 +17,7 @@
 use super::*;
 use crate::app::RequestEnvelope;
 use crate::app::storage_api::object_usecase::access::authorize_missing_object_disclosure;
+use crate::app::storage_api::object_usecase::bucket::replication::{ProxyTargetClient, get_read_proxy_targets};
 use crate::on_demand_migration::{OdmStateError, PolicyConfig, SourceErrorPolicy, SourceHead};
 use rustfs_gateway_types::ChecksumAlgorithm;
 use rustfs_s3_client::constants::{X_AMZ_DELETE_MARKER, X_AMZ_VERSION_ID};
@@ -192,6 +193,77 @@ pub(super) fn with_delete_marker_read_headers(mut err: S3Error, info: &ObjectInf
     err
 }
 
+/// A replicated version purge is represented as deleted in the metadata
+/// projection, but the requested data version is gone, not a delete marker.
+pub(crate) fn local_replication_delete_code(info: &ObjectInfo, version_requested: bool) -> Option<S3ErrorCode> {
+    if !info.version_purge_status.is_empty() {
+        return Some(if version_requested {
+            S3ErrorCode::NoSuchVersion
+        } else {
+            S3ErrorCode::NoSuchKey
+        });
+    }
+    info.delete_marker.then_some(if version_requested {
+        S3ErrorCode::MethodNotAllowed
+    } else {
+        S3ErrorCode::NoSuchKey
+    })
+}
+
+pub(super) fn local_replication_delete_error(info: &ObjectInfo, opts: &ObjectOptions) -> Option<S3Error> {
+    let version_id = opts.version_id.as_deref();
+    let error = S3Error::with_default_message(local_replication_delete_code(info, version_id.is_some())?);
+    Some(if info.version_purge_status.is_empty() {
+        with_delete_marker_read_headers(error, info, version_id)
+    } else {
+        error
+    })
+}
+
+pub(crate) enum ReplicationProxyBlocked {
+    LocalDeletion(S3Error),
+    LocalError(S3Error),
+    ObjectAppeared,
+}
+
+impl ReplicationProxyBlocked {
+    pub(crate) fn into_error(self, original: impl FnOnce() -> S3Error) -> S3Error {
+        match self {
+            Self::LocalDeletion(error) | Self::LocalError(error) => error,
+            Self::ObjectAppeared => original(),
+        }
+    }
+
+    pub(crate) fn into_tagging_error(self, original: impl FnOnce() -> S3Error) -> S3Error {
+        match self {
+            Self::LocalDeletion(error) => S3Error::with_default_message(error.code().clone()),
+            blocked => blocked.into_error(original),
+        }
+    }
+}
+
+/// Select a remote only after confirming local absence. Version/deletion
+/// authority comes from the source store, even while target replication lags.
+pub(crate) async fn replication_proxy_targets_for_miss(
+    store: &ECStore,
+    bucket: &str,
+    key: &str,
+    opts: &ObjectOptions,
+) -> Result<Vec<Arc<ProxyTargetClient>>, ReplicationProxyBlocked> {
+    let targets = get_read_proxy_targets(bucket, key, opts).await;
+    if targets.is_empty() {
+        return Ok(targets);
+    }
+    match store.get_object_info_for_replication_proxy(bucket, key, opts).await {
+        Ok(info) => match local_replication_delete_error(&info, opts) {
+            Some(error) => Err(ReplicationProxyBlocked::LocalDeletion(error)),
+            None => Err(ReplicationProxyBlocked::ObjectAppeared),
+        },
+        Err(error) if is_err_object_not_found(&error) || is_err_version_not_found(&error) => Ok(targets),
+        Err(error) => Err(ReplicationProxyBlocked::LocalError(ApiError::from(error).into())),
+    }
+}
+
 /// Recover marker metadata only after a local read and its existing fallbacks
 /// have failed. Successful reads, unversioned misses and other error classes
 /// do not pay for another lookup. A racing PUT/purge or failed metadata lookup
@@ -214,6 +286,7 @@ pub(super) async fn enrich_delete_marker_read_error(
     metadata_opts.http_preconditions = None;
     metadata_opts.part_number = None;
     match store.get_object_info_for_delete(bucket, key, &metadata_opts).await {
+        Ok(info) if !info.version_purge_status.is_empty() => local_replication_delete_error(&info, opts).unwrap_or(err),
         Ok(info) => with_delete_marker_read_headers(err, &info, opts.version_id.as_deref()),
         Err(_) => err,
     }

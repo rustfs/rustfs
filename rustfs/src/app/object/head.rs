@@ -344,15 +344,16 @@ impl DefaultObjectUsecase {
     /// Serve a HEAD whose local lookup failed with not-found by proxying to
     /// the bucket's replication targets (MinIO `proxyHeadToRepTarget`).
     async fn proxy_head_object_to_replication_targets(
+        store: &ECStore,
         req: &RequestEnvelope,
         bucket: &str,
         key: &str,
         opts: &ObjectOptions,
         part_number: Option<i32>,
-    ) -> Option<(HeadObjectOutputFacts, Option<i32>)> {
-        let targets = get_read_proxy_targets(bucket, key, opts).await;
+    ) -> Result<Option<(HeadObjectOutputFacts, Option<i32>)>, ReplicationProxyBlocked> {
+        let targets = replication_proxy_targets_for_miss(store, bucket, key, opts).await?;
         if targets.is_empty() {
-            return None;
+            return Ok(None);
         }
         let extra_headers = Self::proxy_read_passthrough_headers(req.headers());
         let range = req
@@ -378,7 +379,7 @@ impl DefaultObjectUsecase {
                     // one failed when no target served it.
                     record_replication_proxy(bucket, "HeadObject", false).await;
                     let remote_tag_count = remote.tag_count;
-                    return Some((Self::proxy_sdk_head_output(remote), remote_tag_count));
+                    return Ok(Some((Self::proxy_sdk_head_output(remote), remote_tag_count)));
                 }
                 Err(err) if Self::proxy_sdk_error_is_not_found(&err) => {
                     debug!(bucket, key, arn = %target.arn, "read proxy: target does not have the object");
@@ -389,7 +390,7 @@ impl DefaultObjectUsecase {
             }
         }
         record_replication_proxy(bucket, "HeadObject", true).await;
-        None
+        Ok(None)
     }
 
     /// Translate a proxied SDK HEAD response into the owned output.
@@ -552,7 +553,7 @@ impl DefaultObjectUsecase {
 
         prepare_odm_read_generation(&store, &mut req, &bucket).await;
 
-        let lookup = store.get_object_info(&bucket, &key, &opts).await;
+        let lookup = store.get_object_info_for_delete(&bucket, &key, &opts).await;
         // Single classification point for the on-demand migration gate
         // (rustfs/backlog#2155): a not-found error or a latest delete marker.
         let odm_miss = odm_local_miss(lookup.as_ref());
@@ -575,8 +576,9 @@ impl DefaultObjectUsecase {
                     // Active-active replication lag window: an object missing
                     // locally may still be served by proxying the HEAD to a
                     // replication target (backlog#1675 P1-5).
-                    if req.object_tag_conditions().is_none()
-                        && let Some((output, remote_tag_count)) = Box::pin(Self::proxy_head_object_to_replication_targets(
+                    let proxy = if req.object_tag_conditions().is_none() {
+                        Box::pin(Self::proxy_head_object_to_replication_targets(
+                            &store,
                             &req,
                             &bucket,
                             &key,
@@ -584,38 +586,50 @@ impl DefaultObjectUsecase {
                             raw_part_number,
                         ))
                         .await
-                    {
-                        let mut response = read_answer(&bucket, req.method(), req.headers(), output).await;
-                        if let Some(tag_count) = remote_tag_count.and_then(|count| usize::try_from(count).ok()) {
-                            let replication_check = replication_request_authorized(&req)
-                                && get_header(req.headers(), SUFFIX_SOURCE_REPLICATION_CHECK).as_deref() == Some("true");
-                            maybe_insert_head_tag_count_header(
-                                &req,
-                                &mut response.headers,
-                                tag_count,
-                                version_id.is_some(),
-                                replication_check,
-                            )
-                            .await?;
+                    } else {
+                        Ok(None)
+                    };
+                    let marker_error = match proxy {
+                        Ok(Some((output, remote_tag_count))) => {
+                            let mut response = read_answer(&bucket, req.method(), req.headers(), output).await;
+                            if let Some(tag_count) = remote_tag_count.and_then(|count| usize::try_from(count).ok()) {
+                                let replication_check = replication_request_authorized(&req)
+                                    && get_header(req.headers(), SUFFIX_SOURCE_REPLICATION_CHECK).as_deref() == Some("true");
+                                maybe_insert_head_tag_count_header(
+                                    &req,
+                                    &mut response.headers,
+                                    tag_count,
+                                    version_id.is_some(),
+                                    replication_check,
+                                )
+                                .await?;
+                            }
+                            let result = Ok(response);
+                            complete_read(helper.version_id(version_id.unwrap_or_default()), &result);
+                            return result;
                         }
-                        let result = Ok(response);
-                        complete_read(helper.version_id(version_id.unwrap_or_default()), &result);
-                        return result;
-                    }
+                        Ok(None) => None,
+                        Err(ReplicationProxyBlocked::LocalDeletion(error)) if opts.version_id.is_none() => Some(error),
+                        Err(blocked) => {
+                            return finish_object_read_error(&mut req, helper, blocked.into_error(|| ApiError::from(err).into()))
+                                .await;
+                        }
+                    };
+                    let odm_miss = if marker_error.is_some() {
+                        Some(OdmLocalMiss::DeleteMarker)
+                    } else {
+                        odm_miss
+                    };
                     if let Some(miss) = odm_miss
                         && let Some(result) =
                             Box::pin(Self::on_demand_migration_head(&req, &store, &bucket, &key, &opts, miss)).await
                     {
                         return Self::finish_on_demand_migration_head(&mut req, &bucket, helper, result).await;
                     }
-                    let error = enrich_delete_marker_read_error(
-                        &store,
-                        &bucket,
-                        &key,
-                        &opts,
-                        S3Error::with_default_message(S3ErrorCode::NoSuchKey),
-                    )
-                    .await;
+                    let error = match marker_error {
+                        Some(error) => error,
+                        None => enrich_delete_marker_read_error(&store, &bucket, &key, &opts, ApiError::from(err).into()).await,
+                    };
                     return finish_object_read_error(&mut req, helper, error).await;
                 }
                 // Other errors, such as insufficient permissions, still return the original error
@@ -623,26 +637,13 @@ impl DefaultObjectUsecase {
                 return finish_object_read_error(&mut req, helper, error).await;
             }
         };
-        if info.delete_marker {
-            if opts.version_id.is_none() {
-                // A latest delete marker is a local miss the source may still
-                // answer when the bucket policy says so.
-                if let Some(miss) = odm_miss
-                    && let Some(result) = Box::pin(Self::on_demand_migration_head(&req, &store, &bucket, &key, &opts, miss)).await
-                {
-                    return Self::finish_on_demand_migration_head(&mut req, &bucket, helper, result).await;
-                }
-                return Err(with_delete_marker_read_headers(
-                    S3Error::with_default_message(S3ErrorCode::NoSuchKey),
-                    &info,
-                    None,
-                ));
+        if let Some(error) = local_replication_delete_error(&info, &opts) {
+            if let Some(miss) = odm_miss
+                && let Some(result) = Box::pin(Self::on_demand_migration_head(&req, &store, &bucket, &key, &opts, miss)).await
+            {
+                return Self::finish_on_demand_migration_head(&mut req, &bucket, helper, result).await;
             }
-            return Err(with_delete_marker_read_headers(
-                S3Error::with_default_message(S3ErrorCode::MethodNotAllowed),
-                &info,
-                opts.version_id.as_deref(),
-            ));
+            return finish_object_read_error(&mut req, helper, error).await;
         }
         // An authorized replication convergence check only needs etag/size/mtime
         // to compare source and replica; it holds no customer key, so the SSE-C
