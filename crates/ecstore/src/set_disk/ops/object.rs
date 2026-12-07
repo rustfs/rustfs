@@ -14075,7 +14075,18 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         // Guard lock for metadata update
         #[cfg(any(test, feature = "test-util"))]
         pause_put_object_commit(bucket, object, PutObjectCommitPause::BeforeMetadata).await;
-        let _lock_guard = if !opts.no_lock || opts.replication_status_writeback.is_some() {
+        let replication_writeback = opts.replication_status_writeback.is_some();
+        // Multi-pool admission holds the target's write guard before taking
+        // capacity. The replication worker's lease alone cannot prove that lock.
+        let borrowed_write_guard = if opts.no_lock && replication_writeback {
+            let namespace = self.new_ns_lock(bucket, object).await?;
+            opts.borrowed_write_guards(bucket, object)
+                .into_iter()
+                .find(|guard| namespace.is_held_exclusively_by(guard))
+        } else {
+            None
+        };
+        let _lock_guard = if !opts.no_lock || (replication_writeback && borrowed_write_guard.is_none()) {
             Some(self.acquire_write_lock_diag("put_object_metadata", bucket, object).await?)
         } else {
             None
@@ -14169,6 +14180,9 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 .await?;
         }
         if _lock_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
+            || borrowed_write_guard
+                .as_ref()
+                .is_some_and(|guard| guard.is_lock_lost() || guard.is_released())
             || opts
                 .namespace_lock_fence
                 .as_ref()
@@ -19467,7 +19481,7 @@ mod metadata_mutation_generation_tests {
                 &ObjectOptions {
                     namespace_lock_fence: Some(NamespaceLockFence::lost_for_test()),
                     replication_status_writeback: Some(Box::new(ReplicationStatusWritebackCondition {
-                        expected_generation: snapshot,
+                        expected_generation: snapshot.clone(),
                         mode: ReplicationStatusWritebackMode::ValidateOnly,
                     })),
                     ..Default::default()
@@ -19477,6 +19491,36 @@ mod metadata_mutation_generation_tests {
             .expect_err("validate-only must not report success after its namespace fence is lost");
         assert!(matches!(lost_fence_error, StorageError::NamespaceLockQuorumUnavailable { .. }));
         assert_eq!(invalidations.count(), 0, "a fenced validate-only path must remain side-effect free");
+
+        let namespace = set_disks
+            .new_ns_lock(bucket, object)
+            .await
+            .expect("object namespace should be available");
+        let owner = crate::object_api::write_commit_context::WriteCommitGuard::acquire(&namespace, Duration::from_secs(2))
+            .await
+            .expect("the outer operation should hold the object write lock");
+        for (mode, expected_status) in [
+            (ReplicationStatusWritebackMode::ValidateOnly, "arn:test=FAILED;"),
+            (ReplicationStatusWritebackMode::Update, "arn:test=COMPLETED;"),
+        ] {
+            let mut options = ObjectOptions {
+                eval_metadata: Some(replication_metadata(None, None, "arn:test=COMPLETED;")),
+                replication_status_writeback: Some(Box::new(ReplicationStatusWritebackCondition {
+                    expected_generation: snapshot.clone(),
+                    mode,
+                })),
+                ..Default::default()
+            };
+            options.add_write_commit_guard(&owner);
+            let result = tokio::time::timeout(Duration::from_secs(2), set_disks.put_object_metadata(bucket, object, &options))
+                .await
+                .expect("replication writeback must reuse the retained write lock")
+                .expect("the current generation should accept the requested writeback");
+            assert_eq!(result.replication_status_internal.as_deref(), Some(expected_status));
+            if mode == ReplicationStatusWritebackMode::ValidateOnly {
+                assert_eq!(invalidations.count(), 0, "reusing the lock must preserve zero-write validation");
+            }
+        }
     }
 
     #[tokio::test]
