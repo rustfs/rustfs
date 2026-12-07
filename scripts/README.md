@@ -27,6 +27,7 @@ their issue closes.
 |---|---|---|---|
 | `check_architecture_migration_rules.sh` | ci-gate | Architecture-boundary anti-regression guard | ci.yml Quick Checks; `make pre-commit` |
 | `check_body_cache_whitelist.sh` | ci-gate | Keeps the app-layer body-cache eligibility gate fail-closed | ci.yml Quick Checks |
+| `check_bucket_engine_boundaries.sh` | ci-gate | Bucket-engine contract crate boundary guard (`--self-test` for its fixtures) | ci.yml Quick Checks; `make pre-commit` |
 | `check_doc_paths.sh` | ci-gate | Fails when instruction/architecture docs reference repo paths that no longer exist | `make pre-commit` / `pre-pr` |
 | `check_kms_format_versions.py` | ci-gate | Verifies KMS/SSE/encryption format version constants and active deprecation guard tests against `docs/architecture/kms-format-version-policy.md` | `check_architecture_migration_rules.sh`; `test_check_kms_format_versions.py` (`make script-tests`) |
 | `test_check_kms_format_versions.py` | ci-gate | Contract tests (valid repo, tampered decimal/hex constants, undocumented constants, missing deprecation guards) for `check_kms_format_versions.py` | `make script-tests` |

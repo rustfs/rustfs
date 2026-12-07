@@ -153,10 +153,14 @@ impl DefaultBucketUsecase {
         }
         let bucket = input.bucket.as_str().to_owned();
         let lock_enabled = input.object_lock_enabled_for_bucket.is_some_and(|v| v);
+        // Checked before the bucket exists so an invalid engine request creates nothing.
+        let engine_binding =
+            bucket_engine::lifecycle::create_bucket_binding(EngineRegistry::global(), envelope.headers(), lock_enabled)?;
 
         let Some(store) = self.object_store() else {
             return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
         };
+        let binding_store = store.clone();
 
         // Keep the local namespace mutation and its peer hook ordered across
         // every node in this site. Otherwise a delete waiting for repair
@@ -190,6 +194,16 @@ impl DefaultBucketUsecase {
 
         match make_result {
             Ok(()) => {
+                if let Some(requested) = engine_binding
+                    && let Err(err) = bucket_engine::binding::set_binding(binding_store.clone(), &bucket, requested).await
+                {
+                    // The bucket must not outlive a failed binding as an
+                    // object-engine bucket; it is still empty here.
+                    if let Err(rollback) = binding_store.delete_bucket_with_notification(&bucket, false).await {
+                        warn!(bucket = %bucket, error = ?rollback, "failed to remove bucket after engine binding failed");
+                    }
+                    return Err(err);
+                }
                 // A peer may have cached this bucket as missing before the
                 // create. Refresh peer metadata after the namespace and
                 // metadata commit fences are released so the peer reload can
@@ -264,6 +278,8 @@ impl DefaultBucketUsecase {
         if force {
             authorize_request(&mut envelope, Action::S3Action(S3Action::ForceDeleteBucketAction)).await?;
         }
+
+        bucket_engine::lifecycle::before_delete_bucket(EngineRegistry::global(), &bucket, force).await?;
 
         // Keep the local namespace mutation and its peer hook ordered across
         // every node in this site so an older delete cannot overtake a new

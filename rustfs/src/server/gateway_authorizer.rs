@@ -32,6 +32,7 @@ use crate::runtime_sources::ServerContextSlot;
 use crate::server::gateway_handlers::{
     OperationTable,
     bucket_config_delete::{self, DeleteBucketLogging, DeleteBucketNotificationConfiguration},
+    bucket_engine::{self, BucketEngineOperation},
     metadata_listing, serves,
 };
 use crate::server::gateway_stack::{AuthorizedReadProof, EarlyAuthHandoff, OwnedKeystoneIdentity};
@@ -122,7 +123,8 @@ impl EarlyAuthorizer {
         let operation = request.operation;
         let served = serves(self.table, operation)
             || metadata_listing::NAMES.contains(&operation)
-            || bucket_config_delete::NAMES.contains(&operation);
+            || bucket_config_delete::NAMES.contains(&operation)
+            || bucket_engine::NAMES.contains(&operation);
         if let Some(decision) = decision_before_evaluation(served, operation) {
             return decision;
         }
@@ -902,7 +904,9 @@ fn authorization_row(operation: &str) -> Option<Row> {
         | dto::PutObjectLegalHold::NAME
         | dto::PutObjectRetention::NAME
         | dto::CopyObject::NAME
-        | dto::UploadPartCopy::NAME => Row::Remainder,
+        | dto::UploadPartCopy::NAME
+        // The action is the one the bound engine declares for the named operation.
+        | BucketEngineOperation::NAME => Row::Remainder,
         dto::PutObject::NAME => Row::Partial(Eval::PutObject),
         dto::DeleteObject::NAME => Row::Partial(Eval::DeleteObject),
         dto::RestoreObject::NAME => Row::Partial(Eval::RestoreObject),
@@ -1156,6 +1160,7 @@ mod tests {
             dto::PutObjectRetention::NAME,
             dto::CopyObject::NAME,
             dto::UploadPartCopy::NAME,
+            BucketEngineOperation::NAME,
             dto::PutObject::NAME,
             dto::DeleteObject::NAME,
             dto::RestoreObject::NAME,
@@ -1176,6 +1181,7 @@ mod tests {
         let mut served: Vec<&str> = rows(OPERATIONS).map(|row| row.name).collect();
         served.extend(metadata_listing::NAMES);
         served.extend(bucket_config_delete::NAMES);
+        served.extend(bucket_engine::NAMES);
         let served_set: BTreeSet<&str> = served.iter().copied().collect();
         assert_eq!(served.len(), served_set.len(), "an operation is served twice");
 

@@ -10720,6 +10720,7 @@ dependencies = [
  "rsa",
  "rust-embed",
  "rustfs-audit",
+ "rustfs-bucket-engine",
  "rustfs-common",
  "rustfs-concurrency",
  "rustfs-config",
@@ -10745,6 +10746,7 @@ dependencies = [
  "rustfs-io-metrics",
  "rustfs-keystone",
  "rustfs-kms",
+ "rustfs-kvcache",
  "rustfs-license",
  "rustfs-lock",
  "rustfs-log-analyzer",
@@ -10836,6 +10838,19 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "rustfs-bucket-engine"
+version = "1.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -11610,6 +11625,18 @@ dependencies = [
  "uuid",
  "vaultrs",
  "zeroize",
+]
+
+[[package]]
+name = "rustfs-kvcache"
+version = "1.1.0"
+dependencies = [
+ "crc-fast",
+ "libc",
+ "parking_lot 0.13.0",
+ "rustix",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
