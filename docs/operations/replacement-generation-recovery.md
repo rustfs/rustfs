@@ -148,6 +148,14 @@ capacity it preserves existing suppression windows and demotes further new
 identities, with one aggregate capacity warning per 15 minutes; those failures
 remain visible in task status and counters.
 
+## Recover selected historical delete markers
+
+Use `POST /rustfs/admin/v4/heal/delete-residue/recover` with the heal administrative permission. The JSON body identifies the exact `bucket`, `object`, `pool`, `set`, bucket `incarnation`, and one to sixteen distinct `transactionIds`. These UUIDs identify delete transactions, independently of S3 version IDs.
+
+Set `dryRun` to `true` for preflight. The response reports each selected UUID as ready, finished, or blocked with a reason. It includes a `fingerprint` only when every selected UUID has sufficient evidence. Apply the same selection with `dryRun: false` and that value in `expectedFingerprint`. Changed evidence requires a new dry run. When the historical marker approval file is configured, each selected transaction that needs a write also requires its exact incarnation and UUID entry.
+
+Recovery checks every disk and reads sibling journals to account for purge evidence. Only selected transactions can be finished. The merge preserves the current version and every other generation, and retains commit receipts until ordinary recovery can safely reclaim them. A disk or transport failure during apply can leave partial progress. Run another dry-run to check the current evidence and resume the same selection.
+
 ## Schema 5/6 maintenance migration
 
 A legacy binary does not take the new execution lock. Ordinary startup therefore
