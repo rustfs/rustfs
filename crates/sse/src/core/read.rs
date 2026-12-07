@@ -31,6 +31,7 @@ use crate::host::SseHost;
 use rustfs_policy::policy::action::KmsAction;
 use rustfs_utils::http::headers::AMZ_ENCRYPTION_AES;
 use rustfs_utils::http::object_encryption_keys::{SSEType, contains_managed_encryption_metadata, stored_managed_encryption_key};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 impl std::fmt::Debug for DecryptionRequest<'_> {
@@ -270,8 +271,7 @@ pub fn classify_unrecorded_sse_response(
     let ssekms_key_id = if matches!(stored.sse_type, SSEType::SseKms) {
         stored
             .recorded_kms_key_id
-            .clone()
-            .map(|kms_key_id| stored.response_kms_key_id(kms_key_id))
+            .map(|kms_key_id| stored.response_kms_key_id(Cow::Borrowed(kms_key_id)))
     } else {
         None
     };
@@ -334,9 +334,9 @@ pub fn stored_etag_may_be_sealed(stored_etag: &str) -> bool {
 async fn resolve_stored_managed_key<'m>(
     host: &dyn SseHost,
     metadata: &'m HashMap<String, String>,
-) -> Option<(StoredManagedKey<'m>, String)> {
+) -> Option<(StoredManagedKey<'m>, Cow<'m, str>)> {
     let stored = recognize_stored_managed_key(metadata)?;
-    let kms_key_id = resolve_stored_kms_key_id(host, stored.recorded_kms_key_id.clone()).await;
+    let kms_key_id = resolve_stored_kms_key_id(host, stored.recorded_kms_key_id).await;
     Some((stored, kms_key_id))
 }
 
@@ -434,7 +434,7 @@ async fn apply_managed_decryption_material_inner(
         // exactly why the scheme had to be inferred. MinIO synthesizes the same
         // header onto its own responses.
         server_side_encryption: managed_sse_public_header(stored.sse_type).to_string(),
-        kms_key_id: Some(kms_key_id),
+        kms_key_id: Some(kms_key_id.into_owned()),
         algorithm,
         customer_key_md5: None,
 

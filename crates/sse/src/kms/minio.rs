@@ -379,12 +379,12 @@ fn decrypt_minio_kms_config_blob(
 /// Only the builtin static-secret KMS is covered; a blob whose key a KES or
 /// other external KMS sealed stays unreadable.
 pub(crate) fn decrypt_minio_kms_config(blob: &[u8], object_path: &str) -> Option<Vec<u8>> {
-    let provider = LocalSseDekProvider::new_from_env().ok()?;
+    let master_key = LocalSseDekProvider::load_master_key().ok()?;
     [format!("{MINIO_META_BUCKET}/{object_path}"), object_path.to_owned()]
         .into_iter()
         .find_map(|bound_path| {
             let context = HashMap::from([(MINIO_META_BUCKET.to_owned(), bound_path)]);
-            decrypt_minio_kms_config_blob(blob, provider.master_key(), &context).ok()
+            decrypt_minio_kms_config_blob(blob, &master_key, &context).ok()
         })
 }
 
