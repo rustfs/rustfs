@@ -4902,7 +4902,10 @@ impl SetDisks {
         // object metadata, even when the caller supplied it through an
         // internal path.
         rustfs_utils::http::metadata_compat::remove_str(&mut user_defined, crate::object_api::EC_BLOCK_SIZE_INFO_INTERNAL_SUFFIX);
-        rustfs_filemeta::shard_integrity::clear_integrity_metadata(&mut user_defined);
+        if protect_write {
+            // Protected writes replace inherited proofs here. Legacy writes clear them in persist_shard_integrity.
+            rustfs_filemeta::shard_integrity::clear_integrity_metadata(&mut user_defined);
+        }
         if let Some(eval_metadata) = &opts.eval_metadata {
             merge_evaluated_metadata(&mut user_defined, eval_metadata)?;
         }
@@ -17069,6 +17072,15 @@ mod inline_put_commit_path_tests {
         make_bucket(&disk_stores, bucket).await;
 
         let mut reader = PutObjReader::from_vec(payload.clone());
+        let inherited_integrity_suffixes = [
+            rustfs_filemeta::shard_integrity::SUFFIX_SHARD_INTEGRITY,
+            rustfs_filemeta::shard_integrity::SUFFIX_INLINE_INTEGRITY,
+            rustfs_filemeta::shard_integrity::SUFFIX_UPLOAD_INTEGRITY,
+        ];
+        let mut user_defined = HashMap::new();
+        for suffix in inherited_integrity_suffixes {
+            insert_str(&mut user_defined, suffix, "stale proof".to_owned());
+        }
         // This test asserts the committed inline shard on every individual
         // disk. A lock-owning PUT may quorum-ack before its rename tail
         // drains, so keep the setup on the full-fanout commit path.
@@ -17079,6 +17091,8 @@ mod inline_put_commit_path_tests {
                 &mut reader,
                 &ObjectOptions {
                     no_lock: true,
+                    user_defined,
+                    shard_integrity_write_mode: Some(crate::object_api::ShardIntegrityWriteMode::Legacy),
                     ..Default::default()
                 },
             )
@@ -17095,6 +17109,10 @@ mod inline_put_commit_path_tests {
                 .await
                 .unwrap_or_else(|err| panic!("disk {disk_index} should persist inline metadata: {err}"));
             assert!(file_info.inline_data(), "disk {disk_index} should mark the shard inline");
+            assert!(file_info.parts[0].integrity.is_none());
+            for suffix in inherited_integrity_suffixes {
+                assert!(!contains_key_str(&file_info.metadata, suffix), "disk {disk_index} retained {suffix}");
+            }
             let inline_data = file_info
                 .data
                 .as_ref()
