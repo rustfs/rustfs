@@ -10982,7 +10982,6 @@ async fn seed_read_proxy_stale_version(
         .put_object()
         .bucket(source_bucket)
         .key(key)
-        .tagging("team=storage")
         .body(ByteStream::from_static(READ_PROXY_OLD_BODY.as_bytes()))
         .send()
         .await?;
@@ -11050,6 +11049,25 @@ async fn test_replication_proxy_does_not_read_or_tag_a_purged_version() -> TestR
     let (target, _source_env, source, replica) = start_read_proxy_lab(source_bucket, target_bucket, Some("Enabled")).await?;
     let purged_version = seed_read_proxy_stale_version(&target, &source, &replica, source_bucket, target_bucket, "purge").await?;
     let purged_version = purged_version.as_str();
+    // The fake target only persists tags through its tagging operation.
+    // Set a known tag on exactly the retained replica version before purging.
+    let original_tag = aws_sdk_s3::types::Tag::builder().key("team").value("storage").build()?;
+    replica
+        .put_object_tagging()
+        .bucket(target_bucket)
+        .key("purge")
+        .version_id(purged_version)
+        .tagging(aws_sdk_s3::types::Tagging::builder().tag_set(original_tag.clone()).build()?)
+        .send()
+        .await?;
+    let original_tags = replica
+        .get_object_tagging()
+        .bucket(target_bucket)
+        .key("purge")
+        .version_id(purged_version)
+        .send()
+        .await?;
+    assert_eq!(original_tags.tag_set(), &[original_tag]);
     source
         .put_object()
         .bucket(source_bucket)
@@ -11121,8 +11139,7 @@ async fn test_replication_proxy_does_not_read_or_tag_a_purged_version() -> TestR
         .version_id(purged_version)
         .send()
         .await?;
-    assert_eq!(stale_tags.tag_set().len(), 1);
-    assert_eq!(stale_tags.tag_set()[0].value(), "storage");
+    assert_eq!(stale_tags.tag_set(), original_tags.tag_set());
     for (operation, code) in [
         (
             "GET",
