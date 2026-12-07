@@ -15,6 +15,7 @@
 use super::replication_bandwidth_boundary;
 use super::replication_config_boundary::{ObjectOpts, ReplicationConfigurationExt as _, effective_role_target_arn};
 use super::replication_config_store::ReplicationConfigStore;
+use super::replication_delete_retry::{DeleteRetryFence, DeleteRetryTarget};
 use super::replication_error_boundary::{Error, Result, is_err_object_not_found, is_err_version_not_found};
 use super::replication_event_sink::{EventArgs, send_event, send_local_event};
 #[cfg(test)]
@@ -121,7 +122,7 @@ const TARGET_CLIENT_UNAVAILABLE_ERROR: &str = "replication target client is unav
 const TARGET_OFFLINE_ERROR: &str = "replication target is offline";
 use uuid::Uuid;
 
-fn replication_lock_key(object: &str, version_id: Option<Uuid>) -> String {
+pub(crate) fn replication_lock_key(object: &str, version_id: Option<Uuid>) -> String {
     match version_id.filter(|vid| !vid.is_nil()) {
         Some(vid) => format!("/[replicate]/{object}/{vid}"),
         None => format!("/[replicate]/{object}"),
@@ -2598,7 +2599,27 @@ pub(crate) async fn replicate_delete_with_outcome<S: ReplicationStorage>(
 pub(crate) async fn replicate_delete_attempt<S: ReplicationStorage>(
     dobj: &DeletedObjectReplicationInfo,
     storage: Arc<S>,
+    retry_lock: bool,
+) -> DeleteReplicationAttempt {
+    replicate_delete_attempt_inner(dobj, storage, retry_lock, None).await
+}
+
+pub(crate) async fn replicate_delete_retry_attempt<S: ReplicationStorage>(
+    dobj: &DeletedObjectReplicationInfo,
+    storage: Arc<S>,
+    fence: DeleteRetryFence,
+    serialization: &rustfs_lock::NamespaceLockGuard,
+    source: &ObjectInfo,
+    history: &[ObjectInfo],
+) -> DeleteReplicationAttempt {
+    replicate_delete_attempt_inner(dobj, storage, false, Some((fence, serialization, source, history))).await
+}
+
+async fn replicate_delete_attempt_inner<S: ReplicationStorage>(
+    dobj: &DeletedObjectReplicationInfo,
+    storage: Arc<S>,
     mut retry_lock: bool,
+    scoped: Option<(DeleteRetryFence, &rustfs_lock::NamespaceLockGuard, &ObjectInfo, &[ObjectInfo])>,
 ) -> DeleteReplicationAttempt {
     if dobj.delete_object.force_delete {
         return DeleteReplicationAttempt::from_finished(replicate_force_delete_to_targets(dobj, storage).await);
@@ -2628,14 +2649,20 @@ pub(crate) async fn replicate_delete_attempt<S: ReplicationStorage>(
         });
     };
 
-    let dsc = match parse_replicate_decision(
-        &bucket,
-        dobj.delete_object
-            .replication_state
-            .as_ref()
-            .map(|v| v.replicate_decision_str.as_str())
-            .unwrap_or_default(),
-    ) {
+    let legacy_decision = || {
+        parse_replicate_decision(
+            &bucket,
+            dobj.delete_object
+                .replication_state
+                .as_ref()
+                .map(|v| v.replicate_decision_str.as_str())
+                .unwrap_or_default(),
+        )
+    };
+    let dsc = match scoped
+        .as_ref()
+        .map_or_else(legacy_decision, |(fence, _, _, _)| Ok(fence.decision()))
+    {
         Ok(dsc) => dsc,
         Err(err) => {
             debug!(
@@ -2669,6 +2696,9 @@ pub(crate) async fn replicate_delete_attempt<S: ReplicationStorage>(
     );
     let mut lock_timeout = ReplicationLockTiming::acquire_timeout();
     let _lock_guard = loop {
+        if scoped.is_some() {
+            break None;
+        }
         if dobj.delete_object.delete_marker
             && let Some(delete_marker_version_id) = dobj.delete_object.delete_marker_version_id
         {
@@ -2740,7 +2770,7 @@ pub(crate) async fn replicate_delete_attempt<S: ReplicationStorage>(
             Err(error) => Err((error, "ns_lock_unavailable")),
         };
         match acquired {
-            Ok(guard) => break guard,
+            Ok(guard) => break Some(guard),
             Err(_) if std::mem::take(&mut retry_lock) => {
                 // Revalidate the marker before the retry. It may disappear while
                 // another operation holds the lock. Keep the second lock wait
@@ -2771,12 +2801,21 @@ pub(crate) async fn replicate_delete_attempt<S: ReplicationStorage>(
         targets: Vec::with_capacity(dsc.targets_map.len()),
     };
 
-    let purge_source = version_purge_source(&storage, &bucket, dobj, &dsc).await.map(Arc::new);
-    let configured_arns = if is_version_delete_replication(&dobj.delete_object) {
-        configured_replication_arns(&bucket).await
-    } else {
-        None
+    let (purge_source, configured_arns) = match scoped.as_ref() {
+        Some((fence, _, source, history)) => (
+            scoped_version_purge_source(dobj, source, history, &dsc),
+            is_version_delete_replication(&dobj.delete_object).then(|| fence.configured().clone()),
+        ),
+        None => (
+            version_purge_source(&storage, &bucket, dobj, &dsc).await,
+            if is_version_delete_replication(&dobj.delete_object) {
+                configured_replication_arns(&bucket).await
+            } else {
+                None
+            },
+        ),
     };
+    let purge_source = purge_source.map(Arc::new);
 
     let mut join_set = JoinSet::new();
 
@@ -2823,13 +2862,45 @@ pub(crate) async fn replicate_delete_attempt<S: ReplicationStorage>(
             continue;
         };
 
+        let authorization = if let Some((fence, serialization, _, _)) = scoped.as_ref() {
+            let Some(target) = fence.target(&tgt_entry.arn).filter(|target| target.matches(&tgt_client)) else {
+                let mut result = unavailable_delete_target_info(dobj, &tgt_entry.arn);
+                result.error = Some("target identity changed after the source delete".to_string());
+                rinfos.targets.push(result);
+                continue;
+            };
+            if fence.is_lost() || serialization.is_lock_lost() {
+                return DeleteReplicationAttempt::SourceDeferred;
+            }
+            let mut signals = fence.loss_signals();
+            signals.extend(serialization.lock_lost_signal());
+            Some((target.clone(), fence.previous_version(), signals))
+        } else {
+            None
+        };
         let dobj_clone = dobj.clone();
         let purge_source = purge_source.clone();
 
         // Spawn task in the join set
         let is_site_peer = tgt_client.is_site_replication_peer();
         join_set.spawn(async move {
-            let tgt_info = replicate_delete_to_target(&dobj_clone, tgt_client.clone(), purge_source).await;
+            let tgt_info = if let Some((target, previous_version, signals)) = authorization {
+                let mut losses = signals.into_iter()
+                    .map(|signal| async move { signal.notified().await })
+                    .collect::<futures::stream::FuturesUnordered<_>>();
+                let lock_lost = async {
+                    if losses.next().await.is_none() {
+                        std::future::pending::<()>().await;
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    _ = lock_lost => unavailable_delete_target_info(&dobj_clone, &tgt_client.arn),
+                    info = replicate_delete_to_target_inner(&dobj_clone, tgt_client.clone(), purge_source, Some((&target, previous_version))) => info,
+                }
+            } else {
+                replicate_delete_to_target(&dobj_clone, tgt_client.clone(), purge_source).await
+            };
             record_replication_scanner_work_outcome_to(
                 rustfs_scanner_metrics::metrics::global_metrics(),
                 is_site_peer,
@@ -2879,7 +2950,7 @@ pub(crate) async fn replicate_delete_attempt<S: ReplicationStorage>(
     // vanishes. A version purge is that purge already (its failures reach the
     // journal as a purge entry), so it must not spawn a second watcher that
     // journals a duplicate intent (backlog#2290).
-    let requires_delayed_purge = should_retry_delete_marker_purge(&dobj.delete_object) && !is_version_purge;
+    let requires_delayed_purge = scoped.is_none() && should_retry_delete_marker_purge(&dobj.delete_object) && !is_version_purge;
 
     let (replication_status, prev_status) = if !is_version_purge {
         (
@@ -2921,7 +2992,16 @@ pub(crate) async fn replicate_delete_attempt<S: ReplicationStorage>(
         &dobj.delete_object.replication_state.clone().unwrap_or_default(),
         delete_version_id,
     );
-    if replication_status != prev_status {
+    let source_status = if scoped.is_some() {
+        if is_version_purge {
+            ReplicationStatusType::from(drs.composite_version_purge_status())
+        } else {
+            drs.composite_replication_status()
+        }
+    } else {
+        replication_status.clone()
+    };
+    if source_status != prev_status {
         drs.replication_timestamp = Some(OffsetDateTime::now_utc());
     }
 
@@ -2943,12 +3023,22 @@ pub(crate) async fn replicate_delete_attempt<S: ReplicationStorage>(
         });
     }
 
-    let event_name = if replication_status == ReplicationStatusType::Completed {
+    let event_name = if source_status == ReplicationStatusType::Completed {
         EventName::ObjectReplicationComplete.to_string()
     } else {
         EventName::ObjectReplicationFailed.to_string()
     };
 
+    // Release the read-side object and bucket fences before local writeback.
+    // Storage takes its own write guards and revalidates the source incarnation.
+    let expected_incarnation = if let Some((fence, serialization, _, _)) = scoped {
+        if fence.is_lost() || serialization.is_lock_lost() {
+            return DeleteReplicationAttempt::SourceDeferred;
+        }
+        Some(fence.incarnation())
+    } else {
+        None
+    };
     let state_persisted = match storage
         .delete_object(
             &bucket,
@@ -2957,6 +3047,7 @@ pub(crate) async fn replicate_delete_attempt<S: ReplicationStorage>(
                 version_id: version_id.map(|v| v.to_string()),
                 mod_time: dobj.delete_object.delete_marker_mtime,
                 delete_replication: Some(drs),
+                expected_bucket_incarnation_id: expected_incarnation,
                 versioned: ReplicationVersioningStore::prefix_enabled(&bucket, &dobj.delete_object.object_name).await,
                 version_suspended: ReplicationVersioningStore::prefix_suspended(&bucket, &dobj.delete_object.object_name).await,
                 ..Default::default()
@@ -3774,17 +3865,54 @@ async fn version_purge_source<S: ReplicationStorage>(
             claimed_by_siblings.insert(target.arn.clone(), claimed);
         }
     }
-    let encrypted_shape = match replica_identity(&info) {
+    Some(version_purge_source_from_info(&info, ledger, ledger_corrupt, claimed_by_siblings))
+}
+
+fn scoped_version_purge_source(
+    delete: &DeletedObjectReplicationInfo,
+    source: &ObjectInfo,
+    history: &[ObjectInfo],
+    decision: &ReplicateDecision,
+) -> Option<VersionPurgeSource> {
+    if !is_version_delete_replication(&delete.delete_object) || source.delete_marker {
+        return None;
+    }
+    let (ledger, corrupt) = replication_target_versions(&source.user_defined);
+    let claims = decision
+        .targets_map
+        .values()
+        .filter(|target| target.replicate && !ledger.contains_key(&target.arn))
+        .map(|target| {
+            (
+                target.arn.clone(),
+                history
+                    .iter()
+                    .filter(|version| version.version_id != source.version_id)
+                    .filter_map(|version| ledger_target_version_id(&version.user_defined, &target.arn))
+                    .collect(),
+            )
+        })
+        .collect();
+    Some(version_purge_source_from_info(source, ledger, corrupt, claims))
+}
+
+fn version_purge_source_from_info(
+    info: &ObjectInfo,
+    ledger: HashMap<String, String>,
+    ledger_corrupt: bool,
+    claimed_by_siblings: HashMap<String, HashSet<String>>,
+) -> VersionPurgeSource {
+    let encrypted_shape = match replica_identity(info) {
         Some(ReplicaIdentity::Encrypted { shape, .. }) => Some(shape),
         _ => None,
     };
-    Some(VersionPurgeSource {
-        etag: info.etag,
+    VersionPurgeSource {
+        etag: info.etag.clone(),
         encrypted_shape,
         ledger,
         ledger_corrupt,
         claimed_by_siblings,
-    })
+    }
 }
 
 /// Which version a data-version purge addresses on `arn` once the source
@@ -3858,6 +3986,15 @@ async fn replicate_delete_to_target(
     tgt_client: Arc<TargetClient>,
     purge_source: Option<Arc<VersionPurgeSource>>,
 ) -> ReplicatedTargetInfo {
+    replicate_delete_to_target_inner(dobj, tgt_client, purge_source, None).await
+}
+
+async fn replicate_delete_to_target_inner(
+    dobj: &DeletedObjectReplicationInfo,
+    tgt_client: Arc<TargetClient>,
+    purge_source: Option<Arc<VersionPurgeSource>>,
+    scoped: Option<(&DeleteRetryTarget, Option<Uuid>)>,
+) -> ReplicatedTargetInfo {
     let mut rinfo = dobj
         .delete_object
         .replication_state
@@ -3909,6 +4046,53 @@ async fn replicate_delete_to_target(
         rinfo.error = Some("recorded target delete-marker version metadata is inconsistent".to_string());
         return rinfo;
     };
+
+    let allow_source_address = if let Some((target, previous_version)) = scoped {
+        let capability = tgt_client.version_identity_capability();
+        if capability.version_addressing_unreliable() {
+            false
+        } else if tgt_client.is_site_replication_peer()
+            || capability == VersionIdentityCapability::Adopts
+            || target.adopts_source_version()
+        {
+            true
+        } else if let Some(previous_version) = previous_version {
+            let previous_version = previous_version.to_string();
+            let keeps_ids = head_object_for_worker(
+                &tgt_client,
+                &tgt_client.bucket,
+                &dobj.delete_object.object_name,
+                Some(previous_version.clone()),
+            )
+            .await
+            .is_ok_and(|head| head.version_id.as_deref() == Some(previous_version.as_str()));
+            if keeps_ids {
+                tgt_client.record_version_identity_capability(VersionIdentityCapability::Adopts);
+            }
+            keeps_ids
+        } else {
+            false
+        }
+    } else {
+        true
+    };
+
+    if scoped.is_some()
+        && is_version_purge
+        && !allow_source_address
+        && purge_source
+            .as_ref()
+            .is_none_or(|source| !source.ledger.contains_key(&tgt_client.arn))
+        && !dobj
+            .delete_object
+            .replication_state
+            .as_ref()
+            .is_some_and(|state| state.target_delete_marker_version_ids.contains_key(&tgt_client.arn))
+    {
+        rinfo.version_purge_status = VersionPurgeStatusType::Failed;
+        rinfo.error = Some("target version identity could not be verified for delete replay".to_string());
+        return rinfo;
+    }
 
     // A data-version purge on a target that mints its own version ids must
     // address the id the target assigned: the source uuid answers
@@ -4002,6 +4186,11 @@ async fn replicate_delete_to_target(
             // target rejected the source id: learn it as the PUT path does.
             Err(e) if rejects_source_version_id(e.as_ref()) => {
                 tgt_client.record_version_identity_capability(VersionIdentityCapability::MintsOwn);
+                if scoped.is_some() {
+                    rinfo.replication_status = ReplicationStatusType::Failed;
+                    rinfo.error = Some("target rejected the source delete-marker version".to_string());
+                    return rinfo;
+                }
             }
             Ok(head) if head.delete_marker == Some(true) => {
                 // Some targets expose an existing marker as a successful HEAD
@@ -4049,6 +4238,14 @@ async fn replicate_delete_to_target(
                 }
             }
         }
+    }
+
+    if scoped.is_some() && !is_version_purge && (!allow_source_address || !version_addressable) {
+        // A versionless DELETE creates a second marker if the first reply
+        // was lost on a target that assigns its own versions.
+        rinfo.replication_status = ReplicationStatusType::Failed;
+        rinfo.error = Some("target marker creation cannot be retried by exact source version".to_string());
+        return rinfo;
     }
 
     let remove_options = replication_delete_remove_options(
