@@ -5711,7 +5711,7 @@ impl SetDisks {
                 let mut old_current_source_checked_count = 0usize;
                 let mut old_current_sources = Vec::new();
                 let mut capacity_scope_generation = None;
-                let mut cleanup_at_snapshot = Vec::new();
+                let mut cleanup_at_snapshot: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]> = smallvec::SmallVec::new();
 
                 let mut tail_after_quorum_started = None;
                 let mut post_quorum_tail_deadline: Option<tokio::time::Instant> = None;
