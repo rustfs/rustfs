@@ -23,6 +23,7 @@ core = [
     "dep:rustfs-notify",
     "dep:rustfs-policy",
     "dep:rustfs-rio",
+    "dep:rustfs-storage-api",
     "dep:rustfs-security-governance",
     "dep:rustfs-signer",
     "dep:rustfs-sse",
@@ -46,6 +47,7 @@ rustfs-lifecycle = { path = "../crates/lifecycle", optional = true }
 rustfs-notify = { path = "../crates/notify", optional = true }
 rustfs-policy = { path = "../crates/policy", optional = true }
 rustfs-rio = { path = "../crates/rio", optional = true }
+rustfs-storage-api = { path = "../crates/storage-api", optional = true }
 rustfs-s3select-api = { path = "../crates/s3select-api", default-features = false, optional = true }
 rustfs-s3select-query = { path = "../crates/s3select-query", default-features = false, optional = true }
 rustfs-security-governance = { path = "../crates/security-governance", optional = true }
