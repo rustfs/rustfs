@@ -4110,6 +4110,7 @@ pub(in crate::set_disk) struct RenameDataFenceOptions<'a> {
     multipart_proof_authority: Option<crate::disk::multipart_source::ProofVerificationContext>,
     multipart_commit_owner: Option<Arc<MultipartLogicalGuards>>,
     bound_dispatch_after_quorum: bool,
+    require_tail_drain: bool,
     slow_trace_id: Option<String>,
 }
 
@@ -4127,12 +4128,18 @@ impl<'a> RenameDataFenceOptions<'a> {
             multipart_proof_authority: None,
             multipart_commit_owner: None,
             bound_dispatch_after_quorum: false,
+            require_tail_drain: false,
             slow_trace_id: None,
         }
     }
 
     pub(in crate::set_disk) fn with_quorum_bounded_dispatch(mut self, enabled: bool) -> Self {
         self.bound_dispatch_after_quorum = enabled;
+        self
+    }
+
+    pub(in crate::set_disk) fn with_required_tail_drain(mut self, required: bool) -> Self {
+        self.require_tail_drain = required;
         self
     }
 
@@ -5178,6 +5185,7 @@ impl SetDisks {
             multipart_proof_authority: _,
             multipart_commit_owner: _,
             bound_dispatch_after_quorum: _,
+            require_tail_drain: _,
             slow_trace_id: _,
         } = fence_options;
         if let Some(file_info) = disks
@@ -5529,7 +5537,7 @@ impl SetDisks {
         if protected_multipart && allow_early_ack {
             return Err(DiskError::UnsupportedDisk);
         }
-        if allow_early_ack && put_rename_early_ack_enabled() {
+        if allow_early_ack && !fence_options.require_tail_drain && put_rename_early_ack_enabled() {
             return Self::rename_data_owned_early_ack_with_fence(
                 disks,
                 src_bucket,
@@ -5550,6 +5558,7 @@ impl SetDisks {
             multipart_proof_authority,
             multipart_commit_owner,
             bound_dispatch_after_quorum,
+            require_tail_drain,
             slow_trace_id,
         } = fence_options;
         if let Some(file_info) = disks
@@ -5623,6 +5632,9 @@ impl SetDisks {
             } else {
                 (None, None)
             };
+            // A full-tail caller still owns staging cleanup. Keep dispatched work
+            // joined while allowing cold peers to exhaust the separate dispatch deadline.
+            let allow_post_quorum_completion_grace = !require_tail_drain;
             let producers = RenameOutcomeProducerArgs {
                 disks: fanout_disks,
                 file_infos: fanout_file_infos.clone(),
@@ -5648,7 +5660,9 @@ impl SetDisks {
                         && successful == write_quorum
                     {
                         tx.send_replace(Some(tokio::time::Instant::now() + PUT_RENAME_POST_QUORUM_DISPATCH_GRACE));
-                        armed_deadline = Some(tokio::time::Instant::now() + PUT_RENAME_POST_QUORUM_COMPLETION_GRACE);
+                        if allow_post_quorum_completion_grace {
+                            armed_deadline = Some(tokio::time::Instant::now() + PUT_RENAME_POST_QUORUM_COMPLETION_GRACE);
+                        }
                     }
                 }
                 results.push(outcome);
@@ -13755,7 +13769,9 @@ mod tests {
                     file_infos,
                     (bucket, object),
                     false,
-                    RenameDataFenceOptions::new(3, None).with_quorum_bounded_dispatch(true),
+                    RenameDataFenceOptions::new(3, None)
+                        .with_quorum_bounded_dispatch(true)
+                        .with_required_tail_drain(true),
                 ),
             )
             .await
