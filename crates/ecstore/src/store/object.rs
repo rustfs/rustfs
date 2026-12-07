@@ -7745,6 +7745,21 @@ impl ECStore {
         object: &str,
         opts: &ObjectOptions,
     ) -> Result<ObjectInfo> {
+        if let Some(evidence) = &opts.audited_replica_repair {
+            if opts.no_lock
+                || self.ctx.lock_manager().is_disabled()
+                || !evidence.is_usable()
+                || evidence.target.bucket != bucket
+                || evidence.key != object
+                || opts.expected_bucket_incarnation_id != Some(evidence.target.bucket_incarnation_id)
+                || opts.version_id.as_deref() != Some(evidence.target.version_id.to_string().as_str())
+            {
+                return Err(Error::PreconditionFailed);
+            }
+            evidence
+                .verify_payload(self, crate::bucket::replication::replication_audit_repair::ReplicaRepairSite::Target)
+                .await?;
+        }
         let object = encode_dir_object(object);
         let mut opts = opts.clone();
         opts.metadata_chg = true;
@@ -7758,6 +7773,19 @@ impl ECStore {
             guard.attach_to_object_options(&mut opts);
             if guard.is_lock_lost() {
                 return Err(Error::other("bucket lifecycle lock was lost before the metadata update"));
+            }
+            if opts.audited_replica_repair.is_some() {
+                // Lock order: bucket lifecycle, bucket metadata, then exact object.
+                let lifecycle_fence = opts.bucket_lifecycle_lock_fence.as_ref().ok_or(Error::PreconditionFailed)?;
+                let snapshot = self
+                    .object_lock_config_snapshot_under_lifecycle_fence(bucket, lifecycle_fence)
+                    .await?;
+                if !snapshot.is_valid_for_destructive_put(self.id, bucket, current_incarnation_id) {
+                    return Err(Error::PreconditionFailed);
+                }
+                snapshot.add_lock_fences(&mut opts);
+                opts.object_lock_config_snapshot = Some(snapshot);
+                opts.suppress_read_repair = true;
             }
             Some(guard)
         };

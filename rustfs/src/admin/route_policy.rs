@@ -120,6 +120,7 @@ const LIST_BATCH_JOBS: AdminActionRef = AdminActionRef::new("ListBatchJobsAction
 const DESCRIBE_BATCH_JOB: AdminActionRef = AdminActionRef::new("DescribeBatchJobAction");
 const CANCEL_BATCH_JOB: AdminActionRef = AdminActionRef::new("CancelBatchJobAction");
 const REPLICATION_DIFF: AdminActionRef = AdminActionRef::new("ReplicationDiff");
+const REPAIR_REPLICATION_METADATA: AdminActionRef = AdminActionRef::new("RepairReplicationMetadata");
 const TOP_LOCKS: AdminActionRef = AdminActionRef::new("TopLocksAdminAction");
 const TRACE: AdminActionRef = AdminActionRef::new("TraceAdminAction");
 
@@ -1914,9 +1915,31 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         REPLICATION_DIFF,
         RouteRiskLevel::Sensitive,
     ),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v3/replication/legacy-metadata",
+        REPLICATION_DIFF,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v3/replication/legacy-metadata",
+        REPAIR_REPLICATION_METADATA,
+        RouteRiskLevel::High,
+    ),
 ];
 
 pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
+    deferred(
+        HttpMethod::Post,
+        "/rustfs/admin/v3/replication/replica-tags/{bucket}",
+        DeferredRoutePolicyReason::S3Action,
+    ),
+    deferred(
+        HttpMethod::Post,
+        "/rustfs/admin/v3/replication/replica-metadata/{bucket}",
+        DeferredRoutePolicyReason::MultipleActions,
+    ),
     deferred(
         HttpMethod::Put,
         "/rustfs/admin/v3/update-group-members",

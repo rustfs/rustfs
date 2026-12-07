@@ -1326,7 +1326,13 @@ impl DiskAPI for DstSimDisk {
             Err(e) => return Err(map_sim_err(e)),
         };
         let mut fm = Self::load_filemeta_preserving_inline(&raw)?;
-        fm.update_object_version_with_opts(fi, opts.replace_user_metadata)?;
+        if let Some(patch) = &opts.audited_replica_patch {
+            if !fm.apply_replica_metadata_patch(volume, path, fi.version_id, patch)? {
+                return Ok(());
+            }
+        } else {
+            fm.update_object_version_with_opts(fi, opts.replace_user_metadata)?;
+        }
         let encoded = Bytes::from(fm.marshal_msg()?);
         if opts.no_persistence {
             self.sim.write_file(&xl_path, encoded).await.map_err(map_sim_err)?;

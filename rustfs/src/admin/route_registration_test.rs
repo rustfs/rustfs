@@ -413,6 +413,18 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::DELETE, "/v3/remove-remote-target"),
         admin_route(Method::POST, "/v3/replication/diff"),
         admin_route(Method::GET, "/v3/replication/mrf"),
+        admin_route(Method::GET, "/v3/replication/legacy-metadata"),
+        admin_route(Method::POST, "/v3/replication/legacy-metadata"),
+        admin_route_sample(
+            Method::POST,
+            "/v3/replication/replica-tags/{bucket}",
+            "/v3/replication/replica-tags/demo-bucket",
+        ),
+        admin_route_sample(
+            Method::POST,
+            "/v3/replication/replica-metadata/{bucket}",
+            "/v3/replication/replica-metadata/demo-bucket",
+        ),
         // S3-shaped extension routes (handlers::s3_extension), keyed `?<sub-resource>/<bucket>`.
         route_sample(Method::PUT, "?replication-reset/{bucket}", "?replication-reset/demo-bucket"),
         route_sample(Method::GET, "?replication-reset-status/{bucket}", "?replication-reset-status/demo-bucket"),
@@ -1550,6 +1562,10 @@ fn test_register_routes_cover_representative_admin_paths() {
     assert_route(&router, Method::PUT, &admin_path("/v3/set-remote-target"));
     assert_route(&router, Method::POST, &admin_path("/v3/replication/diff"));
     assert_route(&router, Method::GET, &admin_path("/v3/replication/mrf"));
+    assert_route(&router, Method::GET, &admin_path("/v3/replication/legacy-metadata"));
+    assert_route(&router, Method::POST, &admin_path("/v3/replication/legacy-metadata"));
+    assert_route(&router, Method::POST, &admin_path("/v3/replication/replica-tags/destination"));
+    assert_route(&router, Method::POST, &admin_path("/v3/replication/replica-metadata/destination"));
     assert_route(&router, Method::POST, &admin_path("/v3/start-job"));
     assert_route(&router, Method::GET, &admin_path("/v3/list-jobs"));
     assert_route(&router, Method::GET, &admin_path("/v3/status-job"));
