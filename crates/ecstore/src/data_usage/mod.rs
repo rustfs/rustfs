@@ -38,6 +38,10 @@ use crate::{
     store::ECStore,
 };
 pub use local_snapshot::{LocalUsageSnapshot, read_snapshot as read_local_snapshot, snapshot_path};
+use rustfs_data_usage::legacy_usage::{
+    LEGACY_QUOTA_BOOTSTRAP_OBJECT_NAME, LegacyQuotaBootstrap, LegacyQuotaEstimate, has_canonical_usage_wire,
+    has_legacy_rc_usage_wire, is_unfenced_legacy_usage_snapshot, legacy_incomplete_usage_fence_epoch,
+};
 use rustfs_data_usage::{
     BucketTargetUsageInfo, BucketUsageInfo, CompressionTotalInfo, DATA_USAGE_OBJECT_NAME, DATA_USAGE_OBSERVED_OBJECT_NAME,
     DataUsageCache, DataUsageInfo, DiskUsageStatus, LEGACY_DATA_USAGE_OBJECT_NAME, SizeHistogram, VersionsHistogram,
@@ -211,29 +215,80 @@ static USAGE_MEMORY_GENERATION: AtomicU64 = AtomicU64::new(0);
 /// authoritative snapshot first, backfilled per bucket from the observed
 /// (nonconverged) snapshot for buckets no authoritative cycle has covered
 /// yet (issue #6852). Loads go through the TTL-bounded
-/// snapshot cache, so this lookup adds at most one backend read per
-/// [`DATA_USAGE_CACHE_TTL_SECS`] window. Returns `None` for buckets absent
-/// from every persisted snapshot — those still fail closed.
+/// snapshot cache. A recognized pre-fence estimate also needs a surviving
+/// legacy usage slot and current bucket metadata that predates the sample.
 pub async fn lookup_degraded_bucket_usage_baseline(store: Arc<ECStore>, bucket: &str) -> Option<u64> {
     let ttl = Duration::from_secs(DATA_USAGE_CACHE_TTL_SECS);
-    {
+    let cached = {
         let cache = data_usage_snapshot_cache().read().await;
-        if let Some(cached) = cache
+        cache
             .as_ref()
             .filter(|cached| tokio::time::Instant::now().duration_since(cached.loaded_at) < ttl)
-        {
-            return cached.degraded_baseline.get(bucket).copied();
+            .map(|cached| cached.degraded_bucket_usage(bucket))
+    };
+    let degraded_usage = match cached {
+        Some(usage) => usage,
+        None => {
+            // Refresh before consulting a retained baseline. Transport
+            // errors retain the last grounded sample until the next retry.
+            let _ = project_data_usage_from_backend_cached(store.clone(), |_| ()).await;
+            data_usage_snapshot_cache()
+                .read()
+                .await
+                .as_ref()
+                .and_then(|cached| cached.degraded_bucket_usage(bucket))
+        }
+    }?;
+    match degraded_usage {
+        DegradedBucketUsage::Persisted(bytes) => Some(bytes),
+        DegradedBucketUsage::Legacy { bytes, sampled_at } => {
+            if !has_legacy_usage_slot(&store).await {
+                return None;
+            }
+            let (metadata, present) =
+                crate::bucket::metadata::load_bucket_metadata_parse_with_presence(store.clone(), bucket, false)
+                    .await
+                    .ok()?;
+            let elapsed = Duration::try_from(metadata.created - time::OffsetDateTime::UNIX_EPOCH).ok()?;
+            let created = SystemTime::UNIX_EPOCH.checked_add(elapsed)?;
+            // Pre-fence snapshots contain only bucket names. A known current
+            // creation time must precede the sample; namespace deletion also
+            // removes these entries from both legacy slots before reuse.
+            if !present || metadata.name != bucket || created <= SystemTime::UNIX_EPOCH || created >= sampled_at {
+                return None;
+            }
+            let incarnation = metadata.bucket_incarnation_id;
+            if !incarnation.is_nil() && crate::bucket::retirement::is_retired(store, bucket, incarnation).await.ok()? {
+                return None;
+            }
+            Some(bytes)
         }
     }
+}
 
-    // Stale or empty cache: refresh through the TTL-bounded loader. A failed
-    // refresh carries the previous baseline forward, so quota admission keeps
-    // its last grounded values through a backend read outage.
-    let _ = project_data_usage_from_backend_cached(store, |_| ()).await;
-    let cache = data_usage_snapshot_cache().read().await;
-    cache
-        .as_ref()
-        .and_then(|cached| cached.degraded_baseline.get(bucket).copied())
+async fn has_legacy_usage_slot(store: &ECStore) -> bool {
+    // Previous v2 resets remove both legacy slots but may keep the pending
+    // rebuild UUID. Check the slots even on a cache hit. Only the frozen
+    // estimate supplies bytes, including after a legacy writer replaces a slot.
+    let opts = ObjectOptions::default();
+    for path in [
+        LEGACY_DATA_USAGE_OBJ_NAME_PATH.as_str(),
+        LEGACY_DATA_USAGE_OBJ_BACKUP_PATH.as_str(),
+    ] {
+        if store
+            .get_object_info(RUSTFS_META_BUCKET, path, &opts)
+            .await
+            .is_ok_and(|info| !info.is_dir && info.size > 0)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+enum DegradedBucketUsage {
+    Persisted(u64),
+    Legacy { bytes: u64, sampled_at: SystemTime },
 }
 
 /// Whether a cached usage snapshot can certify the current bucket's byte count.
@@ -272,6 +327,7 @@ enum SnapshotCertification {
 struct UsageSnapshot {
     info: DataUsageInfo,
     certification: SnapshotCertification,
+    legacy_quota_baseline: Option<LegacyQuotaEstimate>,
 }
 
 impl UsageSnapshot {
@@ -306,7 +362,11 @@ impl UsageSnapshot {
             }
             other => other,
         };
-        Self { info, certification }
+        Self {
+            info,
+            certification,
+            legacy_quota_baseline: None,
+        }
     }
 
     fn clone_info(&self) -> DataUsageInfo {
@@ -376,6 +436,29 @@ struct CachedDataUsageSnapshot {
 }
 
 impl CachedDataUsageSnapshot {
+    fn degraded_bucket_usage(&self, bucket: &str) -> Option<DegradedBucketUsage> {
+        self.degraded_baseline
+            .get(bucket)
+            .copied()
+            .map(DegradedBucketUsage::Persisted)
+            .or_else(|| {
+                let estimate = self
+                    .snapshot
+                    .as_ref()
+                    .filter(|_| !self.last_load_failed)?
+                    .legacy_quota_baseline
+                    .as_ref()?;
+                if estimate.sampled_at > SystemTime::now() {
+                    return None;
+                }
+                let bytes = *estimate.sizes.get(bucket)?;
+                Some(DegradedBucketUsage::Legacy {
+                    bytes,
+                    sampled_at: estimate.sampled_at,
+                })
+            })
+    }
+
     fn result<T>(&self, project: impl FnOnce(&UsageSnapshot) -> T) -> Result<T, Error> {
         self.snapshot
             .as_ref()
@@ -436,6 +519,7 @@ fn cache_data_usage_snapshot_result<T>(
             info,
             invalid_certification_claim,
             mut degraded_baseline,
+            legacy_quota_baseline,
             observed_unavailable,
         }) => {
             // A primary read can fall back to an older backup. Refresh the
@@ -457,7 +541,8 @@ fn cache_data_usage_snapshot_result<T>(
                     degraded_baseline.entry(bucket.clone()).or_insert(*size);
                 }
             }
-            let snapshot = UsageSnapshot::new(info, invalid_certification_claim);
+            let mut snapshot = UsageSnapshot::new(info, invalid_certification_claim);
+            snapshot.legacy_quota_baseline = legacy_quota_baseline;
             let projected = project(&snapshot);
             *cache = Some(CachedDataUsageSnapshot {
                 snapshot: Some(snapshot),
@@ -603,6 +688,11 @@ lazy_static::lazy_static! {
         LEGACY_DATA_USAGE_OBJECT_NAME
     );
     static ref LEGACY_DATA_USAGE_OBJ_BACKUP_PATH: String = format!("{}.bkp", LEGACY_DATA_USAGE_OBJ_NAME_PATH.as_str());
+    static ref LEGACY_QUOTA_BOOTSTRAP_PATH: String = format!("{}{}{}",
+        crate::disk::BUCKET_META_PREFIX,
+        SLASH_SEPARATOR,
+        LEGACY_QUOTA_BOOTSTRAP_OBJECT_NAME
+    );
     pub static ref DATA_COMPRESSION_TOTAL_NAME_PATH: String = format!("{}{}{}",
         crate::disk::BUCKET_META_PREFIX,
         SLASH_SEPARATOR,
@@ -1406,6 +1496,38 @@ fn reject_display_only_usage(info: &DataUsageInfo) -> Result<(), Error> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UsageSnapshotWire {
+    Standard,
+    UnfencedLegacy,
+    UnrecognizedLegacy,
+    LegacyQuotaBootstrap,
+}
+
+impl UsageSnapshotWire {
+    fn classify(data: &[u8], info: &DataUsageInfo, legacy_slot: bool) -> Self {
+        if legacy_slot {
+            if is_unfenced_legacy_usage_snapshot(data, info) {
+                return Self::UnfencedLegacy;
+            }
+            let fenced = info.scanner_epoch.is_some_and(|epoch| epoch > 0)
+                && (matches!(legacy_incomplete_usage_fence_epoch(data, info), Some(Some(_)))
+                    || (info.is_completed_usage_baseline()
+                        && (has_legacy_rc_usage_wire(data, info)
+                            || (info.scanner_cycle.is_some() && has_canonical_usage_wire(data, info)))));
+            if !fenced {
+                return Self::UnrecognizedLegacy;
+            }
+        } else if info.has_usage_bootstrap_marker_shape()
+            && !info.usage_snapshot_initial_bootstrap
+            && has_canonical_usage_wire(data, info)
+        {
+            return Self::LegacyQuotaBootstrap;
+        }
+        Self::Standard
+    }
+}
+
 /// Decide which usage snapshot to serve: a primary usage object or its
 /// `.bkp` backup. The backup future is polled only when the primary is unusable,
 /// so the healthy path performs a single read.
@@ -1419,10 +1541,14 @@ async fn resolve_loaded_snapshot_pair_with_source(
     backup: impl Future<Output = Result<Vec<u8>, Error>>,
     primary_path: &str,
     backup_path: &str,
-) -> Result<(DataUsageInfo, UsageSnapshotSource), Error> {
+) -> Result<(DataUsageInfo, UsageSnapshotSource, UsageSnapshotWire), Error> {
+    let read_legacy_slot = primary_path == LEGACY_DATA_USAGE_OBJ_NAME_PATH.as_str();
     let primary_failure = match primary {
         Ok(buf) => match parse_usage_snapshot(&buf) {
-            Ok(info) => return Ok((info, UsageSnapshotSource::Primary)),
+            Ok(info) => {
+                let wire = UsageSnapshotWire::classify(&buf, &info, read_legacy_slot);
+                return Ok((info, UsageSnapshotSource::Primary, wire));
+            }
             Err(e) => {
                 record_usage_snapshot_decode_failure("parse_primary", primary_path, &e);
                 e
@@ -1437,14 +1563,17 @@ async fn resolve_loaded_snapshot_pair_with_source(
     };
     match backup.await {
         Ok(buf) => match parse_usage_snapshot(&buf) {
-            Ok(info) => Ok((info, UsageSnapshotSource::Backup)),
+            Ok(info) => {
+                let wire = UsageSnapshotWire::classify(&buf, &info, read_legacy_slot);
+                Ok((info, UsageSnapshotSource::Backup, wire))
+            }
             Err(e) => {
                 record_usage_snapshot_decode_failure("parse_backup", backup_path, &e);
                 Err(e)
             }
         },
         Err(Error::ConfigNotFound) if primary_failure == Error::ConfigNotFound => {
-            Ok((DataUsageInfo::default(), UsageSnapshotSource::Missing))
+            Ok((DataUsageInfo::default(), UsageSnapshotSource::Missing, UsageSnapshotWire::Standard))
         }
         Err(Error::ConfigNotFound) => Err(primary_failure),
         Err(e) => {
@@ -1484,11 +1613,20 @@ async fn resolve_loaded_snapshot_with_source(
         DATA_USAGE_OBJ_BACKUP_PATH.as_str(),
     )
     .await
+    .map(|(info, source, _)| (info, source))
 }
 
 async fn load_data_usage_snapshot_from_store<S: EcstoreObjectIO>(
     store: Arc<S>,
 ) -> Result<(DataUsageInfo, UsageSnapshotSource), Error> {
+    load_data_usage_snapshot_source(store)
+        .await
+        .map(|(info, source, _)| (info, source))
+}
+
+async fn load_data_usage_snapshot_source<S: EcstoreObjectIO>(
+    store: Arc<S>,
+) -> Result<(DataUsageInfo, UsageSnapshotSource, UsageSnapshotWire), Error> {
     let primary = read_config_preserve_empty(store.clone(), &DATA_USAGE_OBJ_NAME_PATH).await;
     let authoritative = resolve_loaded_snapshot_pair_with_source(
         primary,
@@ -1519,6 +1657,7 @@ async fn load_data_usage_snapshot_from_store<S: EcstoreObjectIO>(
             UsageSnapshotSource::Backup => UsageSnapshotSource::LegacyBackup,
             source => source,
         },
+        legacy.2,
     ))
 }
 
@@ -1526,10 +1665,59 @@ async fn load_data_usage_snapshot(store: Arc<ECStore>) -> Result<(DataUsageInfo,
     load_data_usage_snapshot_from_store(store).await
 }
 
+async fn load_legacy_quota_baseline_for_bootstrap<S: EcstoreObjectIO>(
+    store: Arc<S>,
+    marker: &DataUsageInfo,
+) -> Option<LegacyQuotaEstimate> {
+    let cutoff = marker.last_update?;
+    match read_config_preserve_empty(store.clone(), DATA_USAGE_OBJ_BACKUP_PATH.as_str()).await {
+        Err(Error::ConfigNotFound) => {}
+        Ok(data) => {
+            let backup = parse_usage_snapshot(&data).ok()?;
+            if !matches!(
+                legacy_incomplete_usage_fence_epoch(&data, &backup),
+                Some(backup_epoch) if backup_epoch <= marker.scanner_epoch
+            ) {
+                // This marker has no completed baseline. A conflicting v2
+                // backup may carry a newer one, so do not fall back to beta.
+                return None;
+            }
+        }
+        Err(_) => return None,
+    }
+    if marker.usage_snapshot_rebuild_generation.is_some()
+        && let Ok(bytes) = read_config_preserve_empty(store.clone(), LEGACY_QUOTA_BOOTSTRAP_PATH.as_str()).await
+        && let Ok(archive) = serde_json::from_slice::<LegacyQuotaBootstrap>(&bytes)
+        && archive.matches_marker(marker)
+    {
+        return archive.estimate;
+    }
+
+    // An older intermediate binary could leave an unfenced marker. Its live
+    // legacy slots are usable only until a scanner claims the v2 generation.
+    if marker.scanner_epoch.is_some() {
+        return None;
+    }
+    for path in [
+        LEGACY_DATA_USAGE_OBJ_NAME_PATH.as_str(),
+        LEGACY_DATA_USAGE_OBJ_BACKUP_PATH.as_str(),
+    ] {
+        let Ok(bytes) = read_config_preserve_empty(store.clone(), path).await else { continue };
+        if let Ok(sample) = parse_usage_snapshot(&bytes)
+            && sample.last_update.is_some_and(|sampled_at| sampled_at <= cutoff)
+            && is_unfenced_legacy_usage_snapshot(&bytes, &sample)
+        {
+            return LegacyQuotaEstimate::from_validated_snapshot(&sample);
+        }
+    }
+    None
+}
+
 /// Load data usage info from backend storage
 #[instrument(skip(store))]
 pub async fn load_data_usage_from_backend(store: Arc<ECStore>) -> Result<DataUsageInfo, Error> {
-    Ok(load_data_usage_from_backend_with_baseline(store).await?.info)
+    let (info, source) = load_data_usage_snapshot(store).await?;
+    Ok(normalize_loaded_data_usage(info, source.is_authoritative()).await.0)
 }
 
 /// One refresh of the persisted usage snapshot plus the quota-admission
@@ -1539,6 +1727,7 @@ struct LoadedUsageBaseline {
     /// Certification failures detected before normalization can demote the sample.
     invalid_certification_claim: bool,
     degraded_baseline: HashMap<String, u64>,
+    legacy_quota_baseline: Option<LegacyQuotaEstimate>,
     /// True when the observed snapshot could not be read (a transport error,
     /// not absence): the cached loader then carries the previous refresh's
     /// baseline entries forward instead of shrinking quota coverage for a
@@ -1550,12 +1739,24 @@ struct LoadedUsageBaseline {
 /// per-bucket sizes so the cached loader can retain them as the degraded
 /// quota-admission baseline (issue #5716).
 async fn load_data_usage_from_backend_with_baseline(store: Arc<ECStore>) -> Result<LoadedUsageBaseline, Error> {
-    let (loaded_snapshot, source) = load_data_usage_snapshot(store.clone()).await?;
+    let (loaded_snapshot, source, wire) = load_data_usage_snapshot_source(store.clone()).await?;
+    let legacy_quota_baseline = match wire {
+        UsageSnapshotWire::UnfencedLegacy => LegacyQuotaEstimate::from_validated_snapshot(&loaded_snapshot),
+        UsageSnapshotWire::LegacyQuotaBootstrap if source == UsageSnapshotSource::Primary => {
+            load_legacy_quota_baseline_for_bootstrap(store.clone(), &loaded_snapshot).await
+        }
+        _ => None,
+    };
     // The observed-newness gate below compares against the snapshot as
     // persisted, before normalization demotes or discards anything.
     let authoritative_as_persisted = loaded_snapshot.snapshot_identity();
     let (info, mut degraded_baseline, invalid_certification_claim) =
         normalize_loaded_data_usage(loaded_snapshot, source.is_authoritative()).await;
+    if matches!(wire, UsageSnapshotWire::UnfencedLegacy | UsageSnapshotWire::UnrecognizedLegacy) {
+        // Legacy estimates retain their creation-time check even on a cache hit.
+        // Unrecognized legacy bytes do not supply a quota baseline.
+        degraded_baseline.clear();
+    }
 
     // A bucket without a converged scanner cycle behind it — a freshly joined
     // replica whose every cycle is superseded by the sustained replication
@@ -1583,6 +1784,7 @@ async fn load_data_usage_from_backend_with_baseline(store: Arc<ECStore>) -> Resu
         info,
         invalid_certification_claim,
         degraded_baseline,
+        legacy_quota_baseline,
         observed_unavailable,
     })
 }
@@ -1952,6 +2154,7 @@ async fn load_admin_data_usage_snapshot_cached(store: Arc<ECStore>) -> Result<Da
             .map(|info| LoadedUsageBaseline {
                 info,
                 degraded_baseline: HashMap::new(),
+                legacy_quota_baseline: None,
                 invalid_certification_claim: false,
                 observed_unavailable: false,
             });
@@ -2779,7 +2982,7 @@ fn unknown_bucket_reload_due(cache: &Option<CachedDataUsageSnapshot>, bucket: &s
     };
     let info = &snapshot.info;
     if info.buckets_usage.contains_key(bucket)
-        || cached.degraded_baseline.contains_key(bucket)
+        || cached.degraded_bucket_usage(bucket).is_some()
         || now.duration_since(cached.loaded_at) < refresh_age
     {
         return false;
@@ -4738,6 +4941,7 @@ mod tests {
         LoadedUsageBaseline {
             degraded_baseline: info.bucket_sizes.clone(),
             info,
+            legacy_quota_baseline: None,
             invalid_certification_claim: false,
             observed_unavailable: false,
         }
@@ -5159,6 +5363,7 @@ mod tests {
             Ok(LoadedUsageBaseline {
                 info: expected,
                 degraded_baseline: HashMap::new(),
+                legacy_quota_baseline: None,
                 invalid_certification_claim: false,
                 observed_unavailable: false,
             }),
@@ -5703,6 +5908,7 @@ mod tests {
             Ok(LoadedUsageBaseline {
                 info: data_usage_info_for_test("bucket", 1, 42, SystemTime::UNIX_EPOCH),
                 degraded_baseline: HashMap::from([("covered".to_string(), 2_u64)]),
+                legacy_quota_baseline: None,
                 invalid_certification_claim: false,
                 observed_unavailable: true,
             }),
@@ -5742,6 +5948,7 @@ mod tests {
             Ok(LoadedUsageBaseline {
                 info: data_usage_info_for_test("stale", 1, 42, SystemTime::UNIX_EPOCH),
                 degraded_baseline: HashMap::new(),
+                legacy_quota_baseline: None,
                 invalid_certification_claim: false,
                 observed_unavailable: false,
             }),

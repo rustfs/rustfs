@@ -15,7 +15,7 @@
 use super::*;
 use crate::disk::DiskAPI as _;
 use crate::object_api::{ObjectOptions, PutObjReader};
-use crate::storage_api_contracts::object::ObjectIO as _;
+use crate::storage_api_contracts::object::{ObjectIO as _, ObjectOperations as _};
 use crate::test_metrics::CapturingRecorder;
 use rustfs_data_usage::{BucketUsageInfo, DataUsageInfo};
 use std::time::SystemTime;
@@ -87,6 +87,238 @@ async fn install_reporting_snapshot(
         crate::data_usage::replace_bucket_usage_memory_from_info(&info).await;
     }
     Some((path, bytes))
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[serial]
+async fn legacy_quota_baseline_survives_pending_v2_usage_bootstrap() {
+    use crate::data_usage::{
+        invalidate_admin_data_usage_snapshot_cache, invalidate_data_usage_snapshot_cache, load_admin_usage_snapshot,
+    };
+    use crate::store::ECStore;
+    use rustfs_data_usage::legacy_usage::{LEGACY_QUOTA_BOOTSTRAP_OBJECT_NAME, LegacyQuotaBootstrap, LegacyQuotaEstimate};
+
+    async fn write_snapshot(store: Arc<ECStore>, name: &str, bytes: Vec<u8>) {
+        let path = format!("{}/{name}", crate::disk::BUCKET_META_PREFIX);
+        crate::config::com::save_config(store, &path, bytes)
+            .await
+            .expect("persist usage snapshot");
+        invalidate_data_usage_snapshot_cache().await;
+        invalidate_admin_data_usage_snapshot_cache().await;
+    }
+
+    let (_dirs, store, _) = isolated_durable_quota_store().await;
+    let bucket = format!("legacy-bootstrap-{}", Uuid::new_v4().simple());
+    let recreated = format!("legacy-recreated-{}", Uuid::new_v4().simple());
+    create_bucket_with_quota_json(&store, &bucket, legacy_quota_json(4096)).await;
+    let sampled_at = SystemTime::now();
+    // The persisted sample also has a row for a bucket whose on-disk
+    // creation time is newer than the sample. A name match is insufficient.
+    create_bucket_with_quota_json(&store, &recreated, legacy_quota_json(4096)).await;
+    let checker = QuotaChecker::new(Arc::new(RwLock::new(BucketMetadataSys::new(store.clone()))));
+    let mut legacy = DataUsageInfo {
+        last_update: Some(sampled_at),
+        buckets_count: 2,
+        ..Default::default()
+    };
+    for name in [&bucket, &recreated] {
+        legacy.buckets_usage.insert(
+            name.clone(),
+            BucketUsageInfo {
+                size: 3000,
+                objects_count: 1,
+                versions_count: 1,
+                ..Default::default()
+            },
+        );
+    }
+    legacy.calculate_totals();
+    let estimate = LegacyQuotaEstimate::from_validated_snapshot(&legacy).expect("legacy usage sample");
+    let mut serialized = serde_json::to_value(legacy).expect("encode old sample");
+    let fields = serialized.as_object_mut().expect("usage sample object");
+    fields.remove("usage_snapshot_complete");
+    fields.remove("usage_snapshot_partial");
+    let mut unknown = serialized.clone();
+    unknown["buckets_usage"][bucket.as_str()]["unknown_usage_property"] = serde_json::json!(true);
+    write_snapshot(
+        store.clone(),
+        rustfs_data_usage::LEGACY_DATA_USAGE_OBJECT_NAME,
+        serde_json::to_vec(&unknown).expect("encode unrecognized legacy usage"),
+    )
+    .await;
+    assert!(matches!(
+        checker.check_quota(&bucket, QuotaOperation::PutObject, 512).await,
+        Err(QuotaError::UsageUnavailable { .. })
+    ));
+    write_snapshot(
+        store.clone(),
+        rustfs_data_usage::LEGACY_DATA_USAGE_OBJECT_NAME,
+        serde_json::to_vec(&serialized).expect("encode beta usage"),
+    )
+    .await;
+    let legacy_backup = format!("{}.bkp", rustfs_data_usage::LEGACY_DATA_USAGE_OBJECT_NAME);
+    write_snapshot(
+        store.clone(),
+        &legacy_backup,
+        serde_json::to_vec(&serialized).expect("encode beta backup"),
+    )
+    .await;
+
+    let marker = DataUsageInfo {
+        last_update: Some(SystemTime::now()),
+        usage_snapshot_converged: Some(false),
+        usage_snapshot_bootstrap_pending: true,
+        usage_snapshot_rebuild_generation: Some(Uuid::new_v4().to_string()),
+        ..Default::default()
+    };
+    let marker_bytes = serde_json::to_vec(&marker).expect("encode the intermediate marker");
+    for label in ["legacy", "half", "mixed"] {
+        if label != "legacy" {
+            let mut published = marker_bytes.clone();
+            if label == "mixed" {
+                let archive =
+                    LegacyQuotaBootstrap::for_marker(&marker, Some(estimate.clone())).expect("bind frozen quota sample");
+                write_snapshot(
+                    store.clone(),
+                    LEGACY_QUOTA_BOOTSTRAP_OBJECT_NAME,
+                    serde_json::to_vec(&archive).expect("encode archive"),
+                )
+                .await;
+                // The previous v2 schema keeps the rebuild UUID when writing
+                // back the typed marker with a new leadership epoch.
+                let mut previous_writer: serde_json::Value = serde_json::from_slice(&marker_bytes).expect("older v2 marker wire");
+                previous_writer.as_object_mut().expect("marker fields").retain(|name, _| {
+                    matches!(
+                        name.as_str(),
+                        "total_capacity"
+                            | "total_used_capacity"
+                            | "total_free_capacity"
+                            | "last_update"
+                            | "objects_total_count"
+                            | "versions_total_count"
+                            | "delete_markers_total_count"
+                            | "objects_total_size"
+                            | "replication_info"
+                            | "buckets_count"
+                            | "buckets_usage"
+                            | "usage_snapshot_complete"
+                            | "usage_snapshot_partial"
+                            | "bucket_sizes"
+                            | "disk_usage_status"
+                            | "usage_snapshot_converged"
+                            | "usage_snapshot_bootstrap_pending"
+                            | "usage_snapshot_rebuild_generation"
+                    )
+                });
+                previous_writer["scanner_epoch"] = serde_json::json!(2);
+                published = serde_json::to_vec(&previous_writer).expect("round-trip the typed marker");
+                // A pre-v2 writer is free to replace its own usage object.
+                let mut fresh = serialized.clone();
+                fresh["last_update"] = serde_json::to_value(marker.last_update.unwrap() + std::time::Duration::from_secs(1))
+                    .expect("encode a sample newer than the bootstrap cutoff");
+                fresh["buckets_usage"][bucket.as_str()]["size"] = serde_json::json!(8192);
+                write_snapshot(
+                    store.clone(),
+                    rustfs_data_usage::LEGACY_DATA_USAGE_OBJECT_NAME,
+                    serde_json::to_vec(&fresh).expect("encode the old scanner write"),
+                )
+                .await;
+            }
+            write_snapshot(store.clone(), rustfs_data_usage::DATA_USAGE_OBJECT_NAME, published).await;
+        }
+
+        // Exercise real quota decisions on cache miss and hit.
+        let fits = checker
+            .check_quota(&bucket, QuotaOperation::PutObject, 512)
+            .await
+            .unwrap_or_else(|error| panic!("{label} sample should admit an in-limit write: {error}"));
+        assert!(fits.allowed && !fits.uses_durable_reservations);
+        assert_eq!(fits.current_usage, Some(3000));
+        let exceeds = checker
+            .check_quota(&bucket, QuotaOperation::PutObject, 2048)
+            .await
+            .expect("warm cache must retain the same degraded bytes");
+        assert!(!exceeds.allowed);
+        assert!(matches!(
+            checker.check_quota(&recreated, QuotaOperation::PutObject, 512).await,
+            Err(QuotaError::UsageUnavailable { .. })
+        ));
+
+        let stats = load_admin_usage_snapshot(store.clone(), std::slice::from_ref(&bucket))
+            .await
+            .expect("admin statistics can report pending");
+        assert_eq!(stats.unmeasured_buckets, vec![bucket.clone()]);
+        assert!(!stats.usage.usage_snapshot_complete);
+    }
+
+    // The previous explicit reset can retain the v2 marker and remove both
+    // legacy slots. Do not invalidate this process's usage cache in the test.
+    for name in [rustfs_data_usage::LEGACY_DATA_USAGE_OBJECT_NAME, legacy_backup.as_str()] {
+        let path = format!("{}/{name}", crate::disk::BUCKET_META_PREFIX);
+        store
+            .delete_object(crate::disk::RUSTFS_META_BUCKET, &path, &ObjectOptions::default())
+            .await
+            .expect("older reset removes this legacy slot");
+    }
+    assert!(matches!(
+        checker.check_quota(&bucket, QuotaOperation::PutObject, 512).await,
+        Err(QuotaError::UsageUnavailable { .. })
+    ));
+    write_snapshot(
+        store.clone(),
+        rustfs_data_usage::LEGACY_DATA_USAGE_OBJECT_NAME,
+        serde_json::to_vec(&serialized).expect("restore the source fixture for the new reset check"),
+    )
+    .await;
+
+    let reset = DataUsageInfo {
+        last_update: Some(SystemTime::now()),
+        scanner_epoch: Some(3),
+        usage_snapshot_converged: Some(false),
+        usage_snapshot_bootstrap_pending: true,
+        usage_snapshot_rebuild_generation: Some(Uuid::new_v4().to_string()),
+        ..Default::default()
+    };
+    write_snapshot(
+        store.clone(),
+        rustfs_data_usage::DATA_USAGE_OBJECT_NAME,
+        serde_json::to_vec(&reset).expect("encode explicit reset marker"),
+    )
+    .await;
+    assert!(matches!(
+        checker.check_quota(&bucket, QuotaOperation::PutObject, 512).await,
+        Err(QuotaError::UsageUnavailable { .. })
+    ));
+    let marked_upgrade = DataUsageInfo {
+        scanner_epoch: Some(4),
+        ..marker
+    };
+    write_snapshot(
+        store.clone(),
+        rustfs_data_usage::DATA_USAGE_OBJECT_NAME,
+        serde_json::to_vec(&marked_upgrade).expect("encode fenced upgrade marker"),
+    )
+    .await;
+    let conflicting_backup = DataUsageInfo {
+        last_update: Some(SystemTime::now()),
+        scanner_epoch: Some(5),
+        scanner_cycle: Some(1),
+        usage_snapshot_complete: true,
+        ..Default::default()
+    };
+    write_snapshot(
+        store.clone(),
+        &format!("{}.bkp", rustfs_data_usage::DATA_USAGE_OBJECT_NAME),
+        serde_json::to_vec(&conflicting_backup).expect("encode a newer v2 backup"),
+    )
+    .await;
+    assert!(matches!(
+        checker.check_quota(&bucket, QuotaOperation::PutObject, 512).await,
+        Err(QuotaError::UsageUnavailable { .. })
+    ));
+    stop_reporting_fixture(&store).await;
+    invalidate_data_usage_snapshot_cache().await;
+    invalidate_admin_data_usage_snapshot_cache().await;
 }
 
 #[tokio::test(flavor = "current_thread")]

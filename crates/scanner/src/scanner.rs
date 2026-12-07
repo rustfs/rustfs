@@ -1142,8 +1142,13 @@ fn prepare_cycle_for_usage_floor_bootstrap(
                 },
             )
         }
-        PersistedUsageFloorStartup::RecoveredLegacyIncompleteFence => {
-            // The legacy incomplete fence proves only its leader epoch, not
+        PersistedUsageFloorStartup::LegacyUpgradeBootstrapPending if usage_floor.leader_epoch != 0 => {
+            // A previous new leader already fenced the reset coverage.
+            (true, ScannerCycleResetPolicy::None)
+        }
+        PersistedUsageFloorStartup::LegacyUpgradeBootstrapPending
+        | PersistedUsageFloorStartup::RecoveredLegacyIncompleteFence => {
+            // The old state proves a cycle high-water mark, not
             // namespace coverage. Clear coverage while retaining the durable
             // cycle number so surviving caches cannot force a regression.
             let next = cycle_info.next;
@@ -1156,20 +1161,27 @@ fn prepare_cycle_for_usage_floor_bootstrap(
     }
 }
 
-/// Overwrite an unreadable usage floor with a bootstrap marker using the
-/// file's current revision for CAS. A successful publish leaves a
-/// `BootstrapPending` floor that the normal load path picks up on retry.
-/// Returns `Err` when the floor is not even readable (transient I/O) so the
-/// caller keeps the supervisor-retry behavior instead of rebuilding.
+/// Recover the identity-less v2 placeholder left by #8670 using a CAS write.
+/// An unreadable, unknown, or fenced snapshot can still contain a newer
+/// identity. Leave it to the appropriate recovery path.
 async fn rebuild_unreadable_usage_floor(
     storeapi: Arc<impl ScannerObjectIO + ScannerConfigObjectDelete>,
 ) -> Result<(), ScannerError> {
     let Some(expected_epoch) = scanner_publication_epoch(storeapi.clone()).await else {
         return Err(ScannerError::Other("scanner usage floor rebuild is blocked by data movement".to_string()));
     };
-    let (_data, revision) = read_config_with_revision(storeapi.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str())
+    let (data, revision) = read_config_with_revision(storeapi.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str())
         .await
         .map_err(|err| ScannerError::Other(format!("scanner usage floor revision unreadable for rebuild: {err}")))?;
+    let placeholder = DataUsageInfo::default();
+    if !data.as_deref().is_some_and(|bytes| {
+        serde_json::from_slice::<DataUsageInfo>(bytes).is_ok_and(|usage| usage == placeholder)
+            && rustfs_data_usage::legacy_usage::has_canonical_usage_wire(bytes, &placeholder)
+    }) {
+        return Err(ScannerError::Other(
+            "scanner usage floor is not the identity-less v2 placeholder".to_string(),
+        ));
+    }
     publish_scanner_usage_bootstrap_primary(
         storeapi,
         &revision,
@@ -3600,7 +3612,8 @@ where
                 return Err(err);
             }
         };
-    let mut usage_floor_result = persisted_usage_floor_for_startup(storeapi.clone(), true).await;
+    let owns_upgrade = || !ctx.is_cancelled() && !guard.is_lock_lost();
+    let mut usage_floor_result = persisted_usage_floor_for_startup_with_owner(storeapi.clone(), true, owns_upgrade).await;
     if usage_floor_result.is_err() {
         match recover_dual_corrupt_scanner_state(storeapi.clone(), &cycle_revision, || {
             !ctx.is_cancelled() && !guard.is_lock_lost()
@@ -3612,16 +3625,15 @@ where
                 leader_epoch = epoch;
                 cycle_revision = revision;
                 rebuild_from_quarantine = true;
-                usage_floor_result = persisted_usage_floor_for_startup(storeapi.clone(), true).await;
+                usage_floor_result = persisted_usage_floor_for_startup_with_owner(storeapi.clone(), true, owns_upgrade).await;
             }
             Ok(None) => {}
             Err(err) => usage_floor_result = Err(err),
         }
     }
-    // backlog#2918: after dual-corruption recovery has been attempted an
-    // unreadable floor is no longer a quota proof. Report the failure, then
-    // rebuild through a CAS overwrite before giving up. Transient I/O errors
-    // fail the rebuild and fall through to the supervisor-retry stop below.
+    // backlog#2918: the identity-less v2 placeholder can be rebuilt through
+    // CAS. Unknown state or transient I/O falls through to the supervisor's
+    // retry path, which preserves existing ownership and recovery evidence.
     if usage_floor_result.is_err() {
         let error = usage_floor_result.as_ref().unwrap_err().to_string();
         error!(
@@ -3636,7 +3648,7 @@ where
         );
         record_scanner_usage_floor_failure(error);
         if rebuild_unreadable_usage_floor(storeapi.clone()).await.is_ok() {
-            usage_floor_result = persisted_usage_floor_for_startup(storeapi.clone(), true).await;
+            usage_floor_result = persisted_usage_floor_for_startup_with_owner(storeapi.clone(), true, owns_upgrade).await;
         }
     }
     let (usage_floor, usage_floor_startup) = match usage_floor_result {
@@ -3666,6 +3678,7 @@ where
     match usage_floor_startup {
         PersistedUsageFloorStartup::Authoritative
         | PersistedUsageFloorStartup::BootstrapPending
+        | PersistedUsageFloorStartup::LegacyUpgradeBootstrapPending
         | PersistedUsageFloorStartup::RecoveredLegacyIncompleteFence => {}
         PersistedUsageFloorStartup::Missing => {
             if ctx.is_cancelled() || guard.is_lock_lost() {

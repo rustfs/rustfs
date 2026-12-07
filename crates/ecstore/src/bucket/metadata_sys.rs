@@ -2559,6 +2559,7 @@ fn is_non_authority_meta_bucket_path(path: &str) -> bool {
                         | ".usage.observed.json"
                         | ".usage.json"
                         | ".usage.json.bkp"
+                        | rustfs_data_usage::legacy_usage::LEGACY_QUOTA_BOOTSTRAP_OBJECT_NAME
                         | ".bloomcycle.bin"
                         | ".compression.json"
                         | ".background-heal.json"
@@ -8253,6 +8254,7 @@ mod tests {
             "buckets/.usage.observed.json".to_string(),
             "buckets/.usage.json".to_string(),
             "buckets/.usage.json.bkp".to_string(),
+            "buckets/.usage.legacy-quota.json".to_string(),
             "buckets/.bloomcycle.bin".to_string(),
             "buckets/.compression.json".to_string(),
             "buckets/.background-heal.json".to_string(),

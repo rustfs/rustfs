@@ -15,12 +15,18 @@
 use super::*;
 use crate::ScannerGetObjectReader;
 use crate::data_usage_define::{
-    DATA_USAGE_BLOOM_RECOVERY_PATH, DATA_USAGE_RECOVERY_PATH, usage_floor_primary_read_error_allows_backup,
+    DATA_USAGE_BLOOM_RECOVERY_PATH, DATA_USAGE_RECOVERY_PATH, LEGACY_QUOTA_BOOTSTRAP_PATH,
+    usage_floor_primary_read_error_allows_backup,
 };
 use crate::storage_api::owner::ObjectIO as _;
+use rustfs_data_usage::legacy_usage::{
+    LegacyQuotaBootstrap, LegacyQuotaEstimate, has_canonical_usage_wire, has_legacy_rc_usage_wire,
+    is_unfenced_legacy_usage_snapshot,
+};
 use rustfs_filemeta::MetaCacheEntry;
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicU64;
+use std::time::SystemTime;
 use tokio::io::AsyncReadExt as _;
 
 const SCANNER_CYCLE_RECOVERY_SCHEMA_VERSION: u16 = 1;
@@ -2567,6 +2573,7 @@ fn scanner_usage_state_reset_paths() -> Vec<String> {
         LEGACY_DATA_USAGE_OBJ_NAME_PATH.as_str().to_string(),
         format!("{}.bkp", LEGACY_DATA_USAGE_OBJ_NAME_PATH.as_str()),
         DATA_USAGE_OBSERVED_OBJ_NAME_PATH.as_str().to_string(),
+        LEGACY_QUOTA_BOOTSTRAP_PATH.as_str().to_string(),
     ]
 }
 
@@ -2708,6 +2715,7 @@ async fn delete_usage_state_reset_slot(
 pub(super) enum ScannerUsageBootstrapPublishContext {
     Initial,
     Recovery,
+    LegacyUpgrade,
     Reset,
 }
 
@@ -2727,7 +2735,7 @@ impl ScannerUsageBootstrapPublishError {
                 Self::MissingEtag => "scanner usage bootstrap returned no ETag and could not be confirmed".to_string(),
                 Self::Save(err) => format!("failed to persist scanner usage bootstrap: {err}"),
             },
-            ScannerUsageBootstrapPublishContext::Recovery => match self {
+            ScannerUsageBootstrapPublishContext::Recovery | ScannerUsageBootstrapPublishContext::LegacyUpgrade => match self {
                 Self::Encode(err) => format!("failed to encode recovered scanner usage bootstrap: {err}"),
                 Self::Reconcile(err) => format!("failed to reconcile recovered scanner usage bootstrap: {err}"),
                 Self::MissingEtag => "recovered scanner usage bootstrap returned no ETag and could not be confirmed".to_string(),
@@ -2758,18 +2766,36 @@ pub(super) async fn publish_scanner_usage_bootstrap_primary(
     context: ScannerUsageBootstrapPublishContext,
     owns_publication: impl Fn() -> bool + Sync,
 ) -> Result<(), ScannerError> {
+    let mut marker = scanner_usage_bootstrap_marker(SystemTime::now(), leader_epoch);
+    marker.usage_snapshot_initial_bootstrap = matches!(context, ScannerUsageBootstrapPublishContext::Initial);
+    marker.usage_snapshot_initial_view_version = marker.usage_snapshot_initial_bootstrap.then_some(1);
+    publish_scanner_usage_bootstrap_marker(
+        storeapi,
+        expected_revision,
+        expected_publication_epoch,
+        &marker,
+        context,
+        owns_publication,
+    )
+    .await
+}
+
+async fn publish_scanner_usage_bootstrap_marker(
+    storeapi: Arc<impl ScannerObjectIO + ScannerConfigObjectDelete>,
+    expected_revision: &DataUsageCacheRevision,
+    expected_publication_epoch: u64,
+    marker: &DataUsageInfo,
+    context: ScannerUsageBootstrapPublishContext,
+    owns_publication: impl Fn() -> bool + Sync,
+) -> Result<(), ScannerError> {
     async fn inner(
         storeapi: Arc<impl ScannerObjectIO + ScannerConfigObjectDelete>,
         expected_revision: &DataUsageCacheRevision,
         expected_publication_epoch: u64,
-        leader_epoch: Option<u64>,
-        initial_bootstrap: bool,
+        marker: &DataUsageInfo,
         owns_publication: &(impl Fn() -> bool + Sync),
     ) -> Result<(), ScannerUsageBootstrapPublishError> {
-        let mut marker = scanner_usage_bootstrap_marker(std::time::SystemTime::now(), leader_epoch);
-        marker.usage_snapshot_initial_bootstrap = initial_bootstrap;
-        marker.usage_snapshot_initial_view_version = initial_bootstrap.then_some(1);
-        let data = serde_json::to_vec(&marker).map_err(ScannerUsageBootstrapPublishError::Encode)?;
+        let data = serde_json::to_vec(marker).map_err(ScannerUsageBootstrapPublishError::Encode)?;
         let save_result = save_reset_config(
             storeapi.clone(),
             DATA_USAGE_OBJ_NAME_PATH.as_str(),
@@ -2800,16 +2826,9 @@ pub(super) async fn publish_scanner_usage_bootstrap_primary(
         })
     }
 
-    inner(
-        storeapi,
-        expected_revision,
-        expected_publication_epoch,
-        leader_epoch,
-        matches!(&context, ScannerUsageBootstrapPublishContext::Initial),
-        &owns_publication,
-    )
-    .await
-    .map_err(|err| err.into_scanner_error(context))
+    inner(storeapi, expected_revision, expected_publication_epoch, marker, &owns_publication)
+        .await
+        .map_err(|err| err.into_scanner_error(context))
 }
 
 pub(super) async fn reset_scanner_usage_state_slots_for_full_rebuild(
@@ -2907,6 +2926,16 @@ fn usage_state_reset_resume_epoch(slots: &[ScannerUsageStateResetSlot]) -> Resul
             }
             if usage.scanner_epoch.is_none() {
                 // Initial bootstrap has no reset owner yet.
+                return Ok(None);
+            }
+            if slots
+                .iter()
+                .find(|slot| slot.path == LEGACY_QUOTA_BOOTSTRAP_PATH.as_str())
+                .and_then(|slot| slot.data.as_deref())
+                .and_then(|data| serde_json::from_slice::<LegacyQuotaBootstrap>(data).ok())
+                .is_some_and(|archive| archive.matches_marker(&usage))
+            {
+                // A reset supersedes an upgrade bootstrap with a new rebuild UUID.
                 return Ok(None);
             }
             usage
@@ -3103,7 +3132,7 @@ pub(super) async fn recover_dual_corrupt_scanner_state(
                     (Ok(raw), Ok(current)) => raw == current,
                     _ => false,
                 };
-                if !current_shape && decode_legacy_usage_wire(data, &usage).is_none() {
+                if !current_shape && !has_legacy_rc_usage_wire(data, &usage) {
                     return Ok(None);
                 }
                 update_persisted_usage_floor(&mut floor, &usage, &slot.path)?;
@@ -3369,6 +3398,7 @@ pub(super) enum PersistedUsageFloorStartup {
     Authoritative,
     Missing,
     BootstrapPending,
+    LegacyUpgradeBootstrapPending,
     RecoveredLegacyIncompleteFence,
 }
 
@@ -3491,291 +3521,8 @@ pub(super) async fn complete_legacy_incomplete_usage_floor_recovery(
     Ok(())
 }
 
-struct LegacyOptional<T> {
-    present: bool,
-    value: Option<T>,
-}
-
-impl<T> Default for LegacyOptional<T> {
-    fn default() -> Self {
-        Self {
-            present: false,
-            value: None,
-        }
-    }
-}
-
-fn deserialize_legacy_optional<'de, D, T>(deserializer: D) -> Result<LegacyOptional<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Option::<T>::deserialize(deserializer).map(|value| LegacyOptional { present: true, value })
-}
-
-struct LegacyUniqueMap<V>(std::collections::HashMap<String, V>);
-
-impl<'de, V> Deserialize<'de> for LegacyUniqueMap<V>
-where
-    V: Deserialize<'de>,
-{
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct UniqueMapVisitor<V>(std::marker::PhantomData<V>);
-
-        impl<'de, V> serde::de::Visitor<'de> for UniqueMapVisitor<V>
-        where
-            V: Deserialize<'de>,
-        {
-            type Value = LegacyUniqueMap<V>;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a JSON object without duplicate keys")
-            }
-
-            fn visit_map<A>(self, mut entries: A) -> Result<Self::Value, A::Error>
-            where
-                A: serde::de::MapAccess<'de>,
-            {
-                let mut values = std::collections::HashMap::new();
-                while let Some((key, value)) = entries.next_entry::<String, V>()? {
-                    match values.entry(key) {
-                        std::collections::hash_map::Entry::Vacant(entry) => {
-                            entry.insert(value);
-                        }
-                        std::collections::hash_map::Entry::Occupied(entry) => {
-                            return Err(serde::de::Error::custom(format!("duplicate map key `{}`", entry.key())));
-                        }
-                    }
-                }
-                Ok(LegacyUniqueMap(values))
-            }
-        }
-
-        deserializer.deserialize_map(UniqueMapVisitor(std::marker::PhantomData))
-    }
-}
-
-impl<V> LegacyUniqueMap<V> {
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    fn get(&self, key: &str) -> Option<&V> {
-        self.0.get(key)
-    }
-
-    fn iter(&self) -> impl Iterator<Item = (&String, &V)> {
-        self.0.iter()
-    }
-
-    fn values(&self) -> impl Iterator<Item = &V> {
-        self.0.values()
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LegacyBucketTargetUsageWire {
-    #[serde(rename = "replication_pending_size")]
-    _replication_pending_size: serde::de::IgnoredAny,
-    #[serde(rename = "replication_failed_size")]
-    _replication_failed_size: serde::de::IgnoredAny,
-    #[serde(rename = "replicated_size")]
-    _replicated_size: serde::de::IgnoredAny,
-    #[serde(rename = "replica_size")]
-    _replica_size: serde::de::IgnoredAny,
-    #[serde(rename = "replication_pending_count")]
-    _replication_pending_count: serde::de::IgnoredAny,
-    #[serde(rename = "replication_failed_count")]
-    _replication_failed_count: serde::de::IgnoredAny,
-    #[serde(rename = "replicated_count")]
-    _replicated_count: serde::de::IgnoredAny,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LegacyBucketUsageWire {
-    size: u64,
-    #[serde(rename = "replication_pending_size_v1")]
-    _replication_pending_size_v1: serde::de::IgnoredAny,
-    #[serde(rename = "replication_failed_size_v1")]
-    _replication_failed_size_v1: serde::de::IgnoredAny,
-    #[serde(rename = "replicated_size_v1")]
-    _replicated_size_v1: serde::de::IgnoredAny,
-    #[serde(rename = "replication_pending_count_v1")]
-    _replication_pending_count_v1: serde::de::IgnoredAny,
-    #[serde(rename = "replication_failed_count_v1")]
-    _replication_failed_count_v1: serde::de::IgnoredAny,
-    objects_count: u64,
-    #[serde(rename = "object_size_histogram")]
-    _object_size_histogram: LegacyUniqueMap<u64>,
-    #[serde(rename = "object_versions_histogram")]
-    _object_versions_histogram: LegacyUniqueMap<u64>,
-    versions_count: u64,
-    delete_markers_count: u64,
-    #[serde(rename = "replica_size")]
-    _replica_size: serde::de::IgnoredAny,
-    #[serde(rename = "replica_count")]
-    _replica_count: serde::de::IgnoredAny,
-    #[serde(rename = "replication_info")]
-    _replication_info: LegacyUniqueMap<LegacyBucketTargetUsageWire>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LegacyDiskUsageStatusWire {
-    #[serde(rename = "disk_id")]
-    _disk_id: serde::de::IgnoredAny,
-    #[serde(rename = "pool_index")]
-    _pool_index: serde::de::IgnoredAny,
-    #[serde(rename = "set_index")]
-    _set_index: serde::de::IgnoredAny,
-    #[serde(rename = "disk_index")]
-    _disk_index: serde::de::IgnoredAny,
-    #[serde(rename = "last_update")]
-    _last_update: serde::de::IgnoredAny,
-    #[serde(rename = "snapshot_exists")]
-    _snapshot_exists: serde::de::IgnoredAny,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LegacyTierStatsWire {
-    #[serde(rename = "total_size")]
-    _total_size: serde::de::IgnoredAny,
-    #[serde(rename = "num_versions")]
-    _num_versions: serde::de::IgnoredAny,
-    #[serde(rename = "num_objects")]
-    _num_objects: serde::de::IgnoredAny,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LegacyAllTierStatsWire {
-    #[serde(rename = "tiers")]
-    _tiers: LegacyUniqueMap<LegacyTierStatsWire>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LegacyUsageWire {
-    #[serde(rename = "total_capacity")]
-    _total_capacity: serde::de::IgnoredAny,
-    #[serde(rename = "total_used_capacity")]
-    _total_used_capacity: serde::de::IgnoredAny,
-    #[serde(rename = "total_free_capacity")]
-    _total_free_capacity: serde::de::IgnoredAny,
-    #[serde(rename = "last_update")]
-    _last_update: serde::de::IgnoredAny,
-    #[serde(default, deserialize_with = "deserialize_legacy_optional")]
-    scanner_epoch: LegacyOptional<u64>,
-    objects_total_count: u64,
-    versions_total_count: u64,
-    delete_markers_total_count: u64,
-    objects_total_size: u64,
-    #[serde(rename = "replication_info")]
-    _replication_info: LegacyUniqueMap<LegacyBucketTargetUsageWire>,
-    #[serde(default, deserialize_with = "deserialize_legacy_optional")]
-    tier_stats: LegacyOptional<LegacyAllTierStatsWire>,
-    buckets_count: u64,
-    buckets_usage: LegacyUniqueMap<LegacyBucketUsageWire>,
-    usage_snapshot_complete: bool,
-    bucket_sizes: LegacyUniqueMap<u64>,
-    #[serde(rename = "disk_usage_status")]
-    _disk_usage_status: Vec<LegacyDiskUsageStatusWire>,
-}
-
-fn decode_legacy_usage_wire(data: &[u8], usage: &DataUsageInfo) -> Option<LegacyUsageWire> {
-    let wire = serde_json::from_slice::<LegacyUsageWire>(data).ok()?;
-    if wire.scanner_epoch.present != usage.scanner_epoch.is_some()
-        || wire.scanner_epoch.value != usage.scanner_epoch
-        || wire.tier_stats.present != usage.tier_stats.is_some()
-    {
-        return None;
-    }
-    Some(wire)
-}
-
-fn legacy_empty_usage_fence(data: &[u8], usage: &DataUsageInfo) -> Option<LegacyIncompleteUsageFence> {
-    if usage.last_update.is_none() || usage.scanner_cycle.is_some() {
-        return None;
-    }
-    if usage.scanner_epoch.is_some_and(|epoch| epoch == 0 || epoch >= u64::MAX - 1) {
-        return None;
-    }
-    let expected = DataUsageInfo {
-        last_update: usage.last_update,
-        scanner_epoch: usage.scanner_epoch,
-        ..Default::default()
-    };
-    if usage != &expected {
-        return None;
-    }
-
-    // RUSTFS_COMPAT_TODO(backlog-2102): accept only the exact empty usage fence serialized by rc.2/rc.3. Remove after those releases are no longer supported direct-upgrade sources.
-    let wire = decode_legacy_usage_wire(data, usage)?;
-    Some(LegacyIncompleteUsageFence::new(wire.scanner_epoch.value))
-}
-
 fn legacy_incomplete_usage_fence(data: &[u8], usage: &DataUsageInfo) -> Option<LegacyIncompleteUsageFence> {
-    legacy_empty_usage_fence(data, usage).or_else(|| legacy_non_empty_usage_fence(data, usage))
-}
-
-// RUSTFS_COMPAT_TODO(backlog-2122): accept rc.1-rc.3 usage floors that were fenced before a scanner cycle completed. Remove after those releases are no longer supported direct-upgrade sources.
-fn legacy_non_empty_usage_fence(data: &[u8], usage: &DataUsageInfo) -> Option<LegacyIncompleteUsageFence> {
-    if usage.last_update.is_none()
-        || usage.scanner_cycle.is_some()
-        || usage.usage_snapshot_bootstrap_pending
-        || usage.usage_snapshot_complete
-        || usage.usage_snapshot_converged.is_some()
-        || usage.usage_snapshot_authoritative_baseline.is_some()
-        || !usage.usage_snapshot_set_states.is_empty()
-        || usage.usage_snapshot_partial
-        || usage.buckets_count == 0
-        || u64::try_from(usage.buckets_usage.len()).ok() != Some(usage.buckets_count)
-    {
-        return None;
-    }
-    if usage.scanner_epoch.is_some_and(|epoch| epoch == 0 || epoch >= u64::MAX - 1) {
-        return None;
-    }
-    let wire = decode_legacy_usage_wire(data, usage)?;
-    if wire.usage_snapshot_complete
-        || wire.buckets_count == 0
-        || u64::try_from(wire.buckets_usage.len()).ok() != Some(wire.buckets_count)
-        || wire.bucket_sizes.len() != wire.buckets_usage.len()
-        || wire
-            .buckets_usage
-            .iter()
-            .any(|(bucket, bucket_usage)| wire.bucket_sizes.get(bucket) != Some(&bucket_usage.size))
-    {
-        return None;
-    }
-    let (objects, versions, delete_markers, size) = wire.buckets_usage.values().try_fold(
-        (0_u64, 0_u64, 0_u64, 0_u64),
-        |(objects, versions, delete_markers, size), bucket| {
-            Some((
-                objects.checked_add(bucket.objects_count)?,
-                versions.checked_add(bucket.versions_count)?,
-                delete_markers.checked_add(bucket.delete_markers_count)?,
-                size.checked_add(bucket.size)?,
-            ))
-        },
-    )?;
-    if (objects, versions, delete_markers, size)
-        != (
-            wire.objects_total_count,
-            wire.versions_total_count,
-            wire.delete_markers_total_count,
-            wire.objects_total_size,
-        )
-    {
-        return None;
-    }
-    Some(LegacyIncompleteUsageFence::new(wire.scanner_epoch.value))
+    rustfs_data_usage::legacy_usage::legacy_incomplete_usage_fence_epoch(data, usage).map(LegacyIncompleteUsageFence::new)
 }
 
 async fn recover_legacy_incomplete_usage_floor(
@@ -4080,9 +3827,86 @@ fn resolve_bootstrap_backup_slot(
     ))
 }
 
+async fn publish_legacy_quota_bootstrap(
+    storeapi: Arc<impl ScannerObjectIO + ScannerConfigObjectDelete>,
+    primary_revision: &DataUsageCacheRevision,
+    backup_revision: &DataUsageCacheRevision,
+    read_epoch: u64,
+    marker: &DataUsageInfo,
+    estimate: Option<LegacyQuotaEstimate>,
+    owns_upgrade: &(impl Fn() -> bool + Sync),
+) -> Result<(), ScannerError> {
+    let path = LEGACY_QUOTA_BOOTSTRAP_PATH.as_str();
+    let (previous, revision) = read_config_with_revision(storeapi.clone(), path)
+        .await
+        .map_err(|err| ScannerError::Other(format!("failed to inspect legacy quota bootstrap: {err}")))?;
+    if !previous
+        .as_deref()
+        .is_some_and(|data| matches_legacy_quota_bootstrap(data, marker))
+    {
+        let archive = LegacyQuotaBootstrap::for_marker(marker, estimate)
+            .ok_or_else(|| ScannerError::Other("legacy quota bootstrap does not match its usage marker".to_string()))?;
+        let data = serde_json::to_vec(&archive)
+            .map_err(|err| ScannerError::Other(format!("failed to encode legacy quota bootstrap: {err}")))?;
+        let save = save_reset_config(storeapi.clone(), path, data, revision.preconditions(), read_epoch, owns_upgrade).await;
+        if let Err(err) = save {
+            return Err(ScannerError::Other(format!("failed to persist legacy quota bootstrap: {err}")));
+        }
+    }
+
+    // Confirm the deferred companion before making the marker visible. The
+    // primary write still uses its original revision and publication fence.
+    let backup_path = format!("{}.bkp", DATA_USAGE_OBJ_NAME_PATH.as_str());
+    let current_backup_revision = read_config_revision(storeapi.clone(), &backup_path)
+        .await
+        .map_err(|err| ScannerError::Other(format!("failed to confirm scanner usage backup: {err}")))?;
+    if &current_backup_revision != backup_revision
+        || read_legacy_incomplete_usage_floor_recovery_marker(storeapi.clone())
+            .await?
+            .is_some()
+    {
+        return Err(ScannerError::Other(
+            "scanner usage changed while preparing legacy quota bootstrap".to_string(),
+        ));
+    }
+    let (persisted, revision) = read_config_with_revision(storeapi.clone(), path)
+        .await
+        .map_err(|err| ScannerError::Other(format!("failed to confirm legacy quota bootstrap: {err}")))?;
+    if !matches!(revision, DataUsageCacheRevision::Etag(_))
+        || !persisted
+            .as_deref()
+            .is_some_and(|data| matches_legacy_quota_bootstrap(data, marker))
+    {
+        return Err(ScannerError::Other(
+            "legacy quota bootstrap changed before usage marker publication".to_string(),
+        ));
+    }
+    publish_scanner_usage_bootstrap_marker(
+        storeapi,
+        primary_revision,
+        read_epoch,
+        marker,
+        ScannerUsageBootstrapPublishContext::LegacyUpgrade,
+        owns_upgrade,
+    )
+    .await
+}
+
+fn matches_legacy_quota_bootstrap(data: &[u8], marker: &DataUsageInfo) -> bool {
+    serde_json::from_slice::<LegacyQuotaBootstrap>(data).is_ok_and(|archive| archive.matches_marker(marker))
+}
+
 pub(super) async fn persisted_usage_floor_for_startup(
     storeapi: Arc<impl ScannerObjectIO + ScannerConfigObjectDelete>,
     allow_missing_for_bootstrap: bool,
+) -> Result<(PersistedUsageFloor, PersistedUsageFloorStartup), ScannerError> {
+    persisted_usage_floor_for_startup_with_owner(storeapi, allow_missing_for_bootstrap, || true).await
+}
+
+pub(super) async fn persisted_usage_floor_for_startup_with_owner(
+    storeapi: Arc<impl ScannerObjectIO + ScannerConfigObjectDelete>,
+    allow_missing_for_bootstrap: bool,
+    owns_upgrade: impl Fn() -> bool + Sync,
 ) -> Result<(PersistedUsageFloor, PersistedUsageFloorStartup), ScannerError> {
     let Some(read_epoch) = scanner_publication_epoch(storeapi.clone()).await else {
         return Err(ScannerError::Other("scanner usage floor read is blocked by data movement".to_string()));
@@ -4093,6 +3917,12 @@ pub(super) async fn persisted_usage_floor_for_startup(
     let mut bootstrap_pending = false;
     let mut recovered_bootstrap = false;
     let mut bootstrap_epoch = None;
+    let mut bootstrap_marker = None;
+    let mut legacy_upgrade_revision = None;
+    let mut v2_backup_revision = DataUsageCacheRevision::Missing;
+    let mut legacy_cutoff = SystemTime::now();
+    let mut legacy_estimate = None;
+    let mut found_unfenced_legacy = false;
     // A valid JSON object without a baseline identity is not a floor and must
     // never be treated as an empty one.  It can, however, be a partially
     // written v2 primary left behind during an upgrade.  Keep its epoch as a
@@ -4112,7 +3942,7 @@ pub(super) async fn persisted_usage_floor_for_startup(
             Ok((Some(data), revision)) => {
                 let usage = match decode_usage_floor_slot(&data, primary_path) {
                     Ok(usage) => Some(usage),
-                    Err(err) if bootstrap_pending && !is_v2_path => {
+                    Err(err) if bootstrap_epoch.is_some() && !is_v2_path => {
                         warn!(
                             target: "rustfs::scanner",
                             event = EVENT_SCANNER_PERSIST_STATE,
@@ -4136,6 +3966,16 @@ pub(super) async fn persisted_usage_floor_for_startup(
                         }
                         bootstrap_pending = true;
                         bootstrap_epoch = usage.scanner_epoch;
+                        if bootstrap_epoch.is_none() && !usage.usage_snapshot_initial_bootstrap {
+                            if has_canonical_usage_wire(&data, &usage) {
+                                legacy_cutoff = usage.last_update.expect("validated bootstrap has a timestamp");
+                                legacy_upgrade_revision = Some(revision);
+                            } else {
+                                return Err(ScannerError::Other(
+                                    "scanner usage bootstrap has an unrecognized unfenced shape".to_string(),
+                                ));
+                            }
+                        }
                         if let Some((marker, _)) = recovery_marker.as_ref() {
                             if usage.scanner_epoch.is_none_or(|epoch| epoch < marker.leader_epoch) {
                                 return Err(ScannerError::Other(
@@ -4145,8 +3985,17 @@ pub(super) async fn persisted_usage_floor_for_startup(
                             recovered_bootstrap = true;
                         }
                         update_persisted_usage_floor(&mut floor, &usage, primary_path)?;
+                        if !usage.usage_snapshot_initial_bootstrap {
+                            bootstrap_marker = Some(usage);
+                        }
                         None
                     } else if bootstrap_pending && !is_v2_path && usage_is_older_than_bootstrap(&usage, bootstrap_epoch) {
+                        None
+                    } else if !is_v2_path && is_unfenced_legacy_usage_snapshot(&data, &usage) {
+                        found_unfenced_legacy = true;
+                        if usage.last_update.is_some_and(|sampled_at| sampled_at <= legacy_cutoff) {
+                            legacy_estimate = LegacyQuotaEstimate::from_validated_snapshot(&usage);
+                        }
                         None
                     } else if !data_usage_info_has_persisted_baseline_identity(&usage) {
                         invalid_baseline_path.get_or_insert_with(|| primary_path.to_string());
@@ -4186,7 +4035,12 @@ pub(super) async fn persisted_usage_floor_for_startup(
                     None
                 }
             }
-            Ok((None, _)) => None,
+            Ok((None, revision)) => {
+                if is_v2_path {
+                    legacy_upgrade_revision = Some(revision);
+                }
+                None
+            }
             Err(err) if !is_v2_path && usage_floor_primary_read_error_allows_backup(&err) => {
                 primary_read_error = Some(format!("failed to read scanner usage epoch floor from {primary_path}: {err}"));
                 invalid_baseline_path.get_or_insert_with(|| primary_path.to_string());
@@ -4201,10 +4055,13 @@ pub(super) async fn persisted_usage_floor_for_startup(
         };
         let mut any_found = primary_epoch.is_some();
         match read_config_with_revision(storeapi.clone(), &backup_path).await {
-            Ok((Some(data), _)) => {
+            Ok((Some(data), revision)) => {
+                if is_v2_path {
+                    v2_backup_revision = revision;
+                }
                 let usage = match decode_usage_floor_slot(&data, &backup_path) {
                     Ok(usage) => usage,
-                    Err(err) if bootstrap_pending => {
+                    Err(err) if bootstrap_epoch.is_some() => {
                         warn!(
                             target: "rustfs::scanner",
                             event = EVENT_SCANNER_PERSIST_STATE,
@@ -4221,6 +4078,13 @@ pub(super) async fn persisted_usage_floor_for_startup(
                         return Err(err);
                     }
                 };
+                if !is_v2_path && primary_read_error.is_none() && is_unfenced_legacy_usage_snapshot(&data, &usage) {
+                    found_unfenced_legacy = true;
+                    if legacy_estimate.is_none() && usage.last_update.is_some_and(|sampled_at| sampled_at <= legacy_cutoff) {
+                        legacy_estimate = LegacyQuotaEstimate::from_validated_snapshot(&usage);
+                    }
+                    continue;
+                }
                 if bootstrap_pending {
                     match resolve_bootstrap_backup_slot(
                         BootstrapBackupSlot {
@@ -4291,6 +4155,41 @@ pub(super) async fn persisted_usage_floor_for_startup(
         }
     }
 
+    let legacy_upgrade_bootstrap = if allow_missing_for_bootstrap
+        && let Some(marker) = bootstrap_marker.as_ref()
+        && let Ok((Some(data), _)) = read_config_with_revision(storeapi.clone(), LEGACY_QUOTA_BOOTSTRAP_PATH.as_str()).await
+    {
+        matches_legacy_quota_bootstrap(&data, marker)
+    } else {
+        false
+    };
+    if !found_any
+        && allow_missing_for_bootstrap
+        && found_unfenced_legacy
+        && !legacy_upgrade_bootstrap
+        && recovery_marker.is_none()
+        && invalid_baseline_path.is_none()
+        && let Some(revision) = legacy_upgrade_revision
+    {
+        // A pre-fence sample carries no ownership or cycle proof. Leave the
+        // legacy bytes for old readers and start a fresh, fenced v2 scan.
+        let mut marker = bootstrap_marker.unwrap_or_else(|| scanner_usage_bootstrap_marker(legacy_cutoff, None));
+        if marker.usage_snapshot_rebuild_generation.is_none() {
+            marker.usage_snapshot_rebuild_generation = Some(Uuid::new_v4().to_string());
+        }
+        publish_legacy_quota_bootstrap(
+            storeapi,
+            &revision,
+            &v2_backup_revision,
+            read_epoch,
+            &marker,
+            legacy_estimate,
+            &owns_upgrade,
+        )
+        .await?;
+        clear_scanner_usage_floor_failure();
+        return Ok((floor, PersistedUsageFloorStartup::LegacyUpgradeBootstrapPending));
+    }
     if !found_any && !bootstrap_pending {
         if allow_missing_for_bootstrap
             && unrecoverable_baseline_path.is_none()
@@ -4379,7 +4278,11 @@ pub(super) async fn persisted_usage_floor_for_startup(
                 "scanner usage bootstrap conflicts with persisted usage state at {path}"
             )));
         }
-        PersistedUsageFloorStartup::BootstrapPending
+        if legacy_upgrade_bootstrap {
+            PersistedUsageFloorStartup::LegacyUpgradeBootstrapPending
+        } else {
+            PersistedUsageFloorStartup::BootstrapPending
+        }
     } else {
         PersistedUsageFloorStartup::Missing
     };

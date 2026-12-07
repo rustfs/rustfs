@@ -36,11 +36,9 @@ hotpath-cpu = ["hotpath", "hotpath/hotpath-cpu", "rustfs-filemeta/hotpath-cpu"]
 [dependencies]
 hotpath = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
 rmp-serde = { workspace = true }
 rustfs-filemeta = { workspace = true }
-
-[dev-dependencies]
-serde_json.workspace = true
 
 [lib]
 doctest = false
