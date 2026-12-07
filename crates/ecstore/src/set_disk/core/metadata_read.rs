@@ -116,6 +116,7 @@ pub(super) const ENV_RUSTFS_GET_METADATA_READ_VERSION_COALESCE_DELAY_MICROS: &st
     "RUSTFS_GET_METADATA_READ_VERSION_COALESCE_DELAY_MICROS";
 const DEFAULT_GET_METADATA_READ_VERSION_COALESCE_DELAY_MICROS: u64 = 200;
 const METRIC_GET_METADATA_READ_VERSION_COALESCER_TOTAL: &str = "rustfs_get_metadata_read_version_coalescer_total";
+const INLINE_READ_VERSION_BATCH_ITEMS: usize = 8;
 
 fn metadata_metrics_path(bucket: &str) -> &'static str {
     if crate::bucket::utils::is_meta_bucketname(bucket) {
@@ -367,7 +368,7 @@ async fn flush_read_version_coalescer_pending(
         }
     }
 
-    let mut senders = Vec::with_capacity(pending.len());
+    let mut senders: smallvec::SmallVec<[_; INLINE_READ_VERSION_BATCH_ITEMS]> = smallvec::SmallVec::with_capacity(pending.len());
     let mut items = Vec::with_capacity(pending.len());
     #[cfg(feature = "diagnostic-read-version-caller")]
     let mut contexts = Vec::with_capacity(pending.len());
@@ -378,7 +379,8 @@ async fn flush_read_version_coalescer_pending(
         contexts.push(request.context);
     }
 
-    let expected_items = items.iter().map(ExpectedBatchReadVersionItem::from).collect::<Vec<_>>();
+    let expected_items: smallvec::SmallVec<[_; INLINE_READ_VERSION_BATCH_ITEMS]> =
+        items.iter().map(ExpectedBatchReadVersionItem::from).collect();
     record_read_version_coalescer_event("attempted_batch", items.len());
     let batch = disk.batch_read_version(BatchReadVersionReq { items, opts });
     #[cfg(feature = "diagnostic-read-version-caller")]
