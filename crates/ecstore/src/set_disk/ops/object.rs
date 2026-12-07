@@ -5422,6 +5422,10 @@ impl SetDisks {
                 .iter()
                 .rposition(Option::is_some)
                 .ok_or_else(|| Error::other("put_object write quorum unavailable after encode"))?;
+            // The new encoding owns the layout marker for every shard.
+            if !is_inline_buffer {
+                rustfs_utils::http::remove_str(&mut fi.metadata, rustfs_utils::http::SUFFIX_INLINE_DATA);
+            }
             let mut base_file_info = fi;
             let mut parts_metadatas = Vec::with_capacity(shuffle_disks.len());
             for (i, disk) in shuffle_disks.iter().enumerate() {
@@ -5448,9 +5452,6 @@ impl SetDisks {
                     }
 
                     pfi.set_inline_data();
-                } else {
-                    // Layout belongs to this encoding, not to inherited source metadata.
-                    rustfs_utils::http::remove_str(&mut pfi.metadata, rustfs_utils::http::SUFFIX_INLINE_DATA);
                 }
                 parts_metadatas.push(pfi);
             }
@@ -17321,6 +17322,10 @@ mod inline_put_commit_path_tests {
                     .await
                     .expect("read persisted layout");
                 assert!(!fi.inline_data(), "external shards must not inherit the inline marker");
+                assert!(
+                    !rustfs_utils::http::contains_key_str(&fi.metadata, rustfs_utils::http::SUFFIX_INLINE_DATA),
+                    "external shards must clear every spelling of the inline marker"
+                );
                 let generation = fi.data_dir.expect("external metadata must name its data directory");
                 let dir = root.path().join(bucket).join(object).join(generation.to_string());
                 assert!(dir.join("part.1").is_file(), "current generation must retain its shard");
