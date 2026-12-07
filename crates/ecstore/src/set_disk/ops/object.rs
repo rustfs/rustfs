@@ -5041,7 +5041,6 @@ impl SetDisks {
             let (mut writers, errors) = if direct_inline_commit {
                 const INLINE_ONLINE_CHECK_POST_QUORUM_GRACE: Duration = Duration::from_millis(100);
                 let disk_count = shuffle_disks.len();
-                let mut online = vec![false; disk_count];
                 let mut errors: Vec<Option<DiskError>> = vec![Some(DiskError::Timeout); disk_count];
                 let mut pending: futures::stream::FuturesUnordered<_> = shuffle_disks
                     .iter()
@@ -5070,7 +5069,6 @@ impl SetDisks {
                     let Some((slot_idx, is_online)) = next else {
                         break;
                     };
-                    online[slot_idx] = is_online;
                     if is_online {
                         ready_count = ready_count.saturating_add(1);
                         errors[slot_idx] = None;
@@ -5082,12 +5080,13 @@ impl SetDisks {
                     }
                 }
                 drop(pending);
-                for (disk, is_online) in shuffle_disks.iter_mut().zip(online) {
-                    if !is_online {
+                for (disk, error) in shuffle_disks.iter_mut().zip(&errors) {
+                    if error.is_some() {
                         *disk = None;
                     }
                 }
-                (std::iter::repeat_with(|| None).take(disk_count).collect(), errors)
+                // The inline encoder returns encoded shards directly.
+                (Vec::new(), errors)
             } else {
                 const WRITER_SETUP_POST_QUORUM_GRACE: Duration = Duration::from_millis(150);
                 let tmp_object = tmp_object.as_str();
@@ -5448,7 +5447,7 @@ impl SetDisks {
                                 .map(std::mem::take)
                                 .ok_or_else(|| Error::other(format!("inline encoder omitted disk shard {i}")))?,
                         );
-                    } else if let Some(writer) = writers[i].take() {
+                    } else if let Some(writer) = writers.get_mut(i).and_then(Option::take) {
                         pfi.data = Some(writer.into_inline_data().unwrap_or_default());
                     }
 
