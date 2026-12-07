@@ -279,23 +279,22 @@ fn shard_read_launch_rank(cost: ShardReadCost) -> u8 {
     }
 }
 
-#[allow(dead_code, reason = "launch ordering asserted by this file's tests (backlog#1823)")]
+#[cfg(test)]
 fn shard_read_launch_order(read_costs: &[ShardReadCost], num_readers: usize, locality_preference_enabled: bool) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..num_readers).collect();
-    if locality_preference_enabled {
-        order.sort_by_key(|index| {
-            (
-                shard_read_launch_rank(read_costs.get(*index).copied().unwrap_or(ShardReadCost::Unknown)),
-                *index,
-            )
-        });
-    }
-    order
+    let mut readers: Vec<Option<BitrotReader<std::io::Cursor<Vec<u8>>>>> =
+        std::iter::repeat_with(|| None).take(num_readers).collect();
+    ReaderLaunchIter::new(&mut readers, read_costs, locality_preference_enabled)
+        .map(|(index, _)| index)
+        .collect()
 }
+
+const INLINE_LOCALITY_READER_SLOTS: usize = 8;
+type IndexedReader<'a, R> = (usize, &'a mut Option<BitrotReader<R>>);
 
 enum ReaderLaunchIter<'a, R> {
     Original(std::iter::Enumerate<std::slice::IterMut<'a, Option<BitrotReader<R>>>>),
-    Locality(std::vec::IntoIter<(usize, &'a mut Option<BitrotReader<R>>)>),
+    Locality(smallvec::IntoIter<[IndexedReader<'a, R>; INLINE_LOCALITY_READER_SLOTS]>),
+    WideLocality(std::vec::IntoIter<IndexedReader<'a, R>>),
 }
 
 impl<'a, R> ReaderLaunchIter<'a, R> {
@@ -304,13 +303,20 @@ impl<'a, R> ReaderLaunchIter<'a, R> {
             return Self::Original(readers.iter_mut().enumerate());
         }
 
-        let mut ordered_readers: Vec<_> = readers.iter_mut().enumerate().collect();
-        ordered_readers.sort_by_key(|(index, _)| {
+        let sort_key = |(index, _): &IndexedReader<'_, R>| {
             (
                 shard_read_launch_rank(read_costs.get(*index).copied().unwrap_or(ShardReadCost::Unknown)),
                 *index,
             )
-        });
+        };
+        if readers.len() > INLINE_LOCALITY_READER_SLOTS {
+            let mut ordered_readers: Vec<_> = readers.iter_mut().enumerate().collect();
+            ordered_readers.sort_by_key(sort_key);
+            return Self::WideLocality(ordered_readers.into_iter());
+        }
+
+        let mut ordered_readers: SmallVec<[_; INLINE_LOCALITY_READER_SLOTS]> = readers.iter_mut().enumerate().collect();
+        ordered_readers.sort_unstable_by_key(sort_key);
         Self::Locality(ordered_readers.into_iter())
     }
 }
@@ -322,6 +328,7 @@ impl<'a, R> Iterator for ReaderLaunchIter<'a, R> {
         match self {
             Self::Original(iter) => iter.next(),
             Self::Locality(iter) => iter.next(),
+            Self::WideLocality(iter) => iter.next(),
         }
     }
 }
@@ -5683,6 +5690,12 @@ mod tests {
 
         assert_eq!(shard_read_launch_order(&read_costs, read_costs.len(), false), vec![0, 1, 2, 3, 4]);
         assert_eq!(shard_read_launch_order(&read_costs, read_costs.len(), true), vec![1, 3, 0, 4, 2]);
+        let wide_order = shard_read_launch_order(&read_costs, INLINE_LOCALITY_READER_SLOTS + 1, true);
+        let expected: Vec<_> = [1, 3, 0, 4, 2]
+            .into_iter()
+            .chain(read_costs.len()..=INLINE_LOCALITY_READER_SLOTS)
+            .collect();
+        assert_eq!(wide_order, expected);
     }
 
     #[test]
