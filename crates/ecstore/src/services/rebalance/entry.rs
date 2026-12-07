@@ -18,12 +18,12 @@ use super::meta::{
 };
 use super::migration::{RebalanceMigrationBackend, migrate_entry_version};
 use super::worker::{
-    RebalanceEntryCleanupResult, RebalanceEntryTask, load_rebalance_bucket_configs, rebalance_max_attempts,
-    record_rebalance_error, resolve_rebalance_bucket_error, resolve_rebalance_entry_cleanup_delete_result,
-    resolve_rebalance_file_info_versions_result, resolve_rebalance_migrate_result_error, resolve_rebalance_stats_update_result,
-    resolve_rebalance_worker_result, retry_rebalance_metadata_access, run_rebalance_listing_with_retry,
-    should_cleanup_rebalance_source_entry, should_count_rebalance_version_complete, should_defer_rebalance_entry_failure,
-    should_skip_rebalance_delete_marker, wait_rebalance_entry_tasks, with_rebalance_entry_context,
+    RebalanceEntryCleanupResult, RebalanceEntryTask, rebalance_max_attempts, record_rebalance_error,
+    resolve_rebalance_bucket_error, resolve_rebalance_entry_cleanup_delete_result, resolve_rebalance_file_info_versions_result,
+    resolve_rebalance_migrate_result_error, resolve_rebalance_stats_update_result, resolve_rebalance_worker_result,
+    retry_rebalance_metadata_access, run_rebalance_listing_with_retry, should_cleanup_rebalance_source_entry,
+    should_count_rebalance_version_complete, should_defer_rebalance_entry_failure, should_skip_rebalance_delete_marker,
+    wait_rebalance_entry_tasks, with_rebalance_entry_context,
 };
 use super::{
     EVENT_REBALANCE_BUCKET, EVENT_REBALANCE_ENTRY, EVENT_REBALANCE_STATE, LOG_COMPONENT_ECSTORE, LOG_SUBSYSTEM_REBALANCE,
@@ -719,7 +719,7 @@ impl ECStore {
         );
 
         let pool = clone_arc_by_index(self.pools.as_slice(), pool_index, "invalid rebalance pool index")?;
-        let bucket_configs = Arc::new(load_rebalance_bucket_configs(self, &bucket).await?);
+        let bucket_configs = Arc::new(crate::bucket::metadata_sys::load_data_movement_bucket_configs(self, &bucket).await?);
 
         let mut jobs = Vec::new();
         let entry_error = Arc::new(tokio::sync::Mutex::new(None::<Error>));
@@ -1174,6 +1174,130 @@ mod tests {
             cached: Some(file_meta),
             reusable: false,
         }
+    }
+
+    #[test]
+    fn rebalance_moves_versioned_legacy_bucket_without_metadata_update() {
+        run_large_stack_async_test("rebalance-legacy-bucket-identity", async || {
+            use crate::bucket::metadata::{BucketMetadata, load_bucket_incarnation};
+            use crate::config::com::read_config;
+
+            const BUCKET: &str = "rebalance-legacy-versioned";
+            const KEY: &str = "history.bin";
+            const RUN: &str = "rebalance-legacy-bucket-identity";
+            let (_dirs, store, peer) = crate::services::rebalance::test_two_pool_stores_with_isolated_node_contexts(None).await;
+            for pool in &store.pools {
+                pool.make_bucket(BUCKET, &MakeBucketOptions::default())
+                    .await
+                    .expect("create physical legacy bucket");
+            }
+            let mut legacy = BucketMetadata::new(BUCKET);
+            legacy.bucket_incarnation_id = uuid::Uuid::nil();
+            legacy.versioning_config_xml =
+                b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec();
+            legacy
+                .save_with_store(store.clone())
+                .await
+                .expect("write legacy bucket configuration");
+            let metadata_path = legacy.save_file_path();
+            let old_metadata = read_config(store.clone(), &metadata_path)
+                .await
+                .expect("load the original bucket bytes");
+            assert_eq!(
+                load_bucket_incarnation(store.clone(), BUCKET).await.expect("inspect sidecar"),
+                None,
+                "the fixture must have persisted metadata without an incarnation sidecar"
+            );
+            assert!(
+                store.bucket_incarnation_id_from_disk(BUCKET).await.is_err(),
+                "the existing read-only entry must not fabricate the missing legacy identity"
+            );
+
+            let source_set = store.pools[0].get_disks_by_key(KEY);
+            let mut versions = Vec::new();
+            for body in [
+                b"version written before upgrade".repeat(128),
+                b"newer legacy version".repeat(157),
+            ] {
+                let version = Box::pin(source_set.put_object(
+                    BUCKET,
+                    KEY,
+                    &mut PutObjReader::from_vec(body.clone()),
+                    &ObjectOptions {
+                        versioned: true,
+                        ..Default::default()
+                    },
+                ))
+                .await
+                .expect("write a version to the source pool")
+                .version_id
+                .expect("version ID");
+                versions.push((version, body));
+            }
+
+            let rebalance_meta = active_rebalance_meta(RUN);
+            rebalance_meta
+                .save(Arc::clone(&store.pools[0]))
+                .await
+                .expect("persist active run");
+            *store.rebalance_meta.write().await = Some(rebalance_meta);
+            let result = Box::pin(store.rebalance_bucket(CancellationToken::new(), BUCKET.to_owned(), 0, Arc::from(RUN)))
+                .await
+                .expect("rebalance must admit the legacy bucket without a preceding config write");
+            assert_eq!(result, RebalanceBucketOutcome::Completed);
+            let moved = store.pools[1]
+                .get_disks_by_key(KEY)
+                .load_file_info_versions_exact(BUCKET, KEY)
+                .await
+                .expect("read target versions")
+                .expect("versions must be present in the new pool");
+            assert_eq!(moved.versions.len(), versions.len());
+            for (id, expected) in versions {
+                let mut reader = store.pools[1]
+                    .get_object_reader(
+                        BUCKET,
+                        KEY,
+                        None,
+                        HeaderMap::new(),
+                        &ObjectOptions {
+                            version_id: Some(id.to_string()),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("read the same version ID from the target pool");
+                let mut actual = Vec::new();
+                reader
+                    .stream
+                    .read_to_end(&mut actual)
+                    .await
+                    .expect("read the migrated version in full");
+                assert_eq!(actual, expected, "version {id} body");
+            }
+            assert!(
+                source_set
+                    .load_file_info_versions_exact(BUCKET, KEY)
+                    .await
+                    .expect("check source cleanup")
+                    .is_none()
+            );
+            assert_eq!(
+                read_config(store.clone(), &metadata_path)
+                    .await
+                    .expect("read legacy configuration again"),
+                old_metadata
+            );
+            let incarnation = store
+                .bucket_incarnation_id_from_disk(BUCKET)
+                .await
+                .expect("sidecar was published");
+            assert_eq!(
+                peer.bucket_incarnation_id_from_disk(BUCKET)
+                    .await
+                    .expect("a peer reads the same sidecar"),
+                incarnation
+            );
+        });
     }
 
     fn spawn_real_rebalance_entry(
