@@ -38,6 +38,9 @@ struct PageRequest {
     /// Whether an on-demand migration source may be merged in. ListObjects markers are plain keys
     /// and cannot carry the merged cursor, so only ListObjectsV2 merges.
     list_through: bool,
+    /// The request is ListObjects V1, whose marker may be the store's scan cursor. V2 start
+    /// positions are literal keys and keep the store's literal-key escape.
+    v1_marker: bool,
 }
 
 /// One page as the store returned it.
@@ -72,6 +75,7 @@ impl DefaultBucketUsecase {
             )?,
             fetch_owner: input.fetch_owner.unwrap_or_default(),
             list_through: true,
+            v1_marker: false,
         };
         let page = self.list_objects_page(&mut envelope, &request).await?;
         list_objects_v2_output(page.info, &request.bucket, request.params, request.fetch_owner, input.encoding_type).map(
@@ -100,6 +104,7 @@ impl DefaultBucketUsecase {
             params: parse_list_objects_v2_params(input.prefix, input.delimiter, input.max_keys, None, input.marker.clone())?,
             fetch_owner: false,
             list_through: false,
+            v1_marker: true,
         };
         let page = self.list_objects_page(&mut envelope, &request).await?;
         // A protected table listing's cursor is sealed; ListObjects exposes a key instead.
@@ -192,19 +197,34 @@ impl DefaultBucketUsecase {
                 }
             }
             (None, None) => Page {
-                info: store
-                    .list_objects_v2(
-                        bucket,
-                        &params.prefix,
-                        params.decoded_continuation_token.clone(),
-                        params.delimiter.clone(),
-                        params.max_keys,
-                        request.fetch_owner,
-                        params.start_after_for_query.clone(),
-                        incl_deleted,
-                    )
-                    .await
-                    .map_err(ApiError::from)?,
+                info: if request.v1_marker {
+                    store
+                        .clone()
+                        .inner_list_objects_v1_marker(
+                            bucket,
+                            &params.prefix,
+                            params.start_after_for_query.clone(),
+                            params.delimiter.clone(),
+                            params.max_keys,
+                            incl_deleted,
+                        )
+                        .await
+                        .map_err(ApiError::from)?
+                } else {
+                    store
+                        .list_objects_v2(
+                            bucket,
+                            &params.prefix,
+                            params.decoded_continuation_token.clone(),
+                            params.delimiter.clone(),
+                            params.max_keys,
+                            request.fetch_owner,
+                            params.start_after_for_query.clone(),
+                            incl_deleted,
+                        )
+                        .await
+                        .map_err(ApiError::from)?
+                },
                 source_left_out: false,
             },
             (state, token) => {
