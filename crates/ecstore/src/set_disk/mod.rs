@@ -7101,21 +7101,10 @@ fn try_decode_inline_data_shards(
     let checksum_algo = part_checksum_algorithm(fi, part.number);
     let hash_size = checksum_algo.size();
     let part_size = inline_erasure_shard_file_size(part.size, fi.erasure.block_size, data_shards, fi.uses_legacy_checksum);
-    let encoded_size = if frame_size == shard_size {
-        part_size
-            .div_ceil(shard_size)
-            .checked_mul(hash_size)?
-            .checked_add(part_size)?
-    } else {
-        let mut remaining = part_size;
-        let mut total = 0usize;
-        while remaining > 0 {
-            let payload = remaining.min(frame_size);
-            total = total.checked_add(hash_size)?.checked_add(payload)?;
-            remaining -= payload;
-        }
-        total
-    };
+    let encoded_size = part_size
+        .div_ceil(frame_size)
+        .checked_mul(hash_size)?
+        .checked_add(part_size)?;
     let stride = frame_size.checked_add(hash_size)?;
     // Metadata early-stop can cache this body, so require exact framing even
     // when the caller explicitly skips bitrot digest verification.

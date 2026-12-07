@@ -7226,6 +7226,55 @@ async fn inline_frame_decoder_handles_legacy_padding_hashes_and_unhashed_parts()
 }
 
 #[test]
+fn inline_frame_decoder_checks_quantized_shard_length_with_a_partial_tail() {
+    const BLOCK_SIZE: usize = 64 * 1024;
+    const DATA_SHARDS: usize = 2;
+    let erasure = coding::Erasure::try_new_with_options(DATA_SHARDS, 2, BLOCK_SIZE, false).expect("valid fixture geometry");
+    let frame_size = crate::object_api::select_ec_read_quantum(BLOCK_SIZE, DATA_SHARDS, erasure.shard_size())
+        .expect("the fixture layout uses quantized frames");
+    assert!(frame_size < erasure.shard_size());
+
+    let payload: Vec<u8> = (0..BLOCK_SIZE - 3)
+        .map(|index| u8::try_from(index % 251).expect("fixture byte"))
+        .collect();
+    let mut info = FileInfo::new("bucket/quantized-inline-tail", DATA_SHARDS, 2);
+    info.size = i64::try_from(payload.len()).expect("fixture size fits i64");
+    info.erasure.block_size = BLOCK_SIZE;
+    info.add_object_part(1, "etag".to_owned(), payload.len(), None, info.size, None, None);
+    info.erasure.checksums = vec![rustfs_filemeta::ChecksumInfo {
+        part_number: 1,
+        algorithm: HashAlgorithm::HighwayHash256S,
+        ..Default::default()
+    }];
+    crate::object_api::insert_ec_read_quantum(&mut info.metadata, frame_size);
+    let checksum = part_checksum_algorithm(&info, 1);
+    let shards = erasure.encode_data(&payload).expect("encode fixture shards");
+    let mut files: Vec<_> = shards
+        .iter()
+        .take(DATA_SHARDS)
+        .map(|shard| {
+            assert_ne!(shard.len() % frame_size, 0, "the last frame must be short");
+            let mut raw = Vec::new();
+            for frame in shard.chunks(frame_size) {
+                raw.extend_from_slice(checksum.hash_encode(frame).as_ref());
+                raw.extend_from_slice(frame);
+            }
+            let mut file = info.clone();
+            file.data = Some(Bytes::from(raw));
+            file
+        })
+        .collect();
+
+    let decoded = try_decode_inline_data_shards("quantized-tail", &info, &[&files[0], &files[1]], false)
+        .expect("decode both data shards including the short final frame");
+    assert_eq!(decoded.as_ref(), payload.as_slice());
+
+    let raw = files[1].data.as_ref().expect("encoded second data shard");
+    files[1].data = Some(raw.slice(..raw.len() - 1));
+    assert!(try_decode_inline_data_shards("truncated-tail", &info, &[&files[0], &files[1]], true).is_none());
+}
+
+#[test]
 fn inline_frame_decoder_shares_single_shard_payload_after_metadata_drop() {
     let payload = vec![0x5a; 32 * 1024];
     let mut info = FileInfo::new("bucket/single-data-shard", 1, 1);
