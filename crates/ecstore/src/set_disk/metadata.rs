@@ -1709,8 +1709,8 @@ impl SetDisks {
     fn latest_fileinfo_identity_groups(
         parts_metadata: &[FileInfo],
         identities: &[Option<FileInfoQuorumKey>],
-    ) -> Vec<FileInfoIdentityGroup> {
-        let mut groups: Vec<FileInfoIdentityGroup> = Vec::with_capacity(parts_metadata.len());
+    ) -> SmallVec<[FileInfoIdentityGroup; MAX_ERASURE_SET_DRIVE_COUNT]> {
+        let mut groups: SmallVec<[FileInfoIdentityGroup; MAX_ERASURE_SET_DRIVE_COUNT]> = SmallVec::new();
         for (meta, identity) in parts_metadata.iter().zip(identities.iter()) {
             let Some(key) = *identity else {
                 continue;
