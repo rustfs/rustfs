@@ -36,7 +36,7 @@ hotpath-cpu = ["hotpath"]
 
 [dependencies]
 arc-swap.workspace = true
-tokio = { workspace = true, features = ["fs", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["fs", "macros", "rt-multi-thread"] }
 tonic = { workspace = true, features = ["channel"] }
 uuid = { workspace = true, features = ["v4", "fast-rng", "macro-diagnostics"] }
 metrics = { workspace = true }
