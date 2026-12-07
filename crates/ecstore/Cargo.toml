@@ -135,7 +135,7 @@ slab.workspace = true
 hashbrown.workspace = true
 hotpath.workspace = true
 rustfs-filemeta.workspace = true
-rustfs-utils = { workspace = true, features = ["compress", "crypto", "egress", "hash", "http", "io", "net", "os", "path", "string"] }
+rustfs-utils = { workspace = true, features = ["compress", "crypto", "egress", "hash", "http", "io", "net", "obj", "os", "path", "string"] }
 rustfs-rio.workspace = true
 rustfs-rio-v2 = { workspace = true, optional = true }
 rustfs-dst-runtime = { workspace = true, optional = true }
