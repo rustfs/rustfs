@@ -5553,7 +5553,7 @@ impl SetDisks {
                         &self.ctx,
                         bucket,
                         source_bucket_incarnation_id,
-                        opts,
+                        opts.clone(),
                     )
                     .await?,
                 )
@@ -5596,7 +5596,7 @@ impl SetDisks {
                 // new_ns_lock(bucket, bucket) (preventing self-deadlock on key == bucket
                 // and avoiding bucket-namespace contention with concurrent writers).
                 if metadata_sys::needs_commit_metadata_snapshot(&self.ctx, bucket, opts) {
-                    let mut pre_snapshot_opts = opts.clone();
+                    let mut pre_snapshot_opts = commit_opts.into_owned();
                     if let Some(guard) = bucket_lifecycle_guard.as_ref() {
                         guard.attach_to_object_options(&mut pre_snapshot_opts);
                     }
@@ -5605,7 +5605,7 @@ impl SetDisks {
                             &self.ctx,
                             bucket,
                             source_bucket_incarnation_id,
-                            &pre_snapshot_opts,
+                            pre_snapshot_opts,
                         )
                         .await?,
                     );

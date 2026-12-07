@@ -5781,7 +5781,7 @@ impl SetDisks {
                 &self.ctx,
                 bucket,
                 opts.expected_bucket_incarnation_id,
-                opts,
+                opts.clone(),
             )
             .await?;
             &commit_snapshot_opts
