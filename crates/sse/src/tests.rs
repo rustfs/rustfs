@@ -28,7 +28,7 @@ use crate::core::s3::headers::{
     project_sse_read_response_headers, requested_sse_kms_key_id, validate_sse_headers_for_read, validate_sse_headers_for_write,
 };
 use crate::core::s3::scheme::{is_managed_sse, resolve_effective_kms_key_id, resolve_stored_kms_key_id};
-use crate::core::s3::ssec::{SsecParams, md5_base64, validate_ssec_for_read, validate_ssec_params, verify_ssec_key_match};
+use crate::core::s3::ssec::{md5_base64, validate_ssec_for_read, validate_ssec_params, verify_ssec_key_match};
 use crate::core::write::ManagedEncryptionRequest;
 use crate::core::write::{
     EncryptionRequest, PrepareEncryptionRequest, apply_managed_encryption_material, apply_managed_encryption_material_inner,
@@ -705,16 +705,10 @@ fn test_validate_ssec_params_success() {
     let key = BASE64_STANDARD.encode_to_string([42u8; 32]);
     let key_md5 = md5_base64([42u8; 32]);
 
-    let params = SsecParams {
-        algorithm: "AES256".to_string(),
-        key,
-        key_md5,
-    };
-
-    let result = validate_ssec_params(params);
+    let result = validate_ssec_params("AES256", &key, &key_md5);
     assert!(result.is_ok());
     let validated = result.unwrap();
-    assert_eq!(validated.key_bytes, [42u8; 32]);
+    assert_eq!(validated, [42u8; 32]);
 }
 
 #[test]
@@ -722,13 +716,7 @@ fn test_validate_ssec_params_wrong_algorithm() {
     let key = BASE64_STANDARD.encode_to_string([42u8; 32]);
     let key_md5 = md5_base64([42u8; 32]);
 
-    let params = SsecParams {
-        algorithm: "AES128".to_string(), // Wrong algorithm
-        key,
-        key_md5,
-    };
-
-    let result = validate_ssec_params(params);
+    let result = validate_ssec_params("AES128", &key, &key_md5);
     assert!(result.is_err());
 }
 
@@ -737,14 +725,24 @@ fn test_validate_ssec_params_wrong_key_length() {
     let key = BASE64_STANDARD.encode_to_string([42u8; 16]); // Only 16 bytes
     let key_md5 = md5_base64([42u8; 16]);
 
-    let params = SsecParams {
-        algorithm: "AES256".to_string(),
-        key,
-        key_md5,
-    };
-
-    let result = validate_ssec_params(params);
+    let result = validate_ssec_params("AES256", &key, &key_md5);
     assert!(result.is_err());
+}
+
+#[test]
+fn validate_ssec_params_distinguishes_malformed_base64_from_the_wrong_length() {
+    let key_md5 = md5_base64([0u8; 32]);
+    for key in ["?AAA", "AB==", "AA===", "AA=A"] {
+        let error = validate_ssec_params("AES256", key, &key_md5).expect_err("invalid Base64 must fail first");
+        assert_eq!(error.code, S3ErrorCode::InvalidRequest);
+        assert_eq!(error.message, "Invalid SSE-C key: not valid Base64.");
+    }
+    for key_len in [0, 31, 33, 96] {
+        let key = BASE64_STANDARD.encode_to_string(vec![0; key_len]);
+        let error = validate_ssec_params("AES256", &key, &key_md5).expect_err("valid Base64 of the wrong length");
+        assert_eq!(error.code, S3ErrorCode::InvalidRequest);
+        assert_eq!(error.message, format!("SSE-C key must be 32 bytes (256 bits), got {key_len} bytes."));
+    }
 }
 
 #[test]
@@ -752,13 +750,7 @@ fn test_validate_ssec_params_wrong_md5() {
     let key = BASE64_STANDARD.encode_to_string([42u8; 32]);
     let key_md5 = BASE64_STANDARD.encode_to_string([99u8; 16]); // Wrong MD5
 
-    let params = SsecParams {
-        algorithm: "AES256".to_string(),
-        key,
-        key_md5,
-    };
-
-    let result = validate_ssec_params(params);
+    let result = validate_ssec_params("AES256", &key, &key_md5);
     assert!(result.is_err());
 }
 
@@ -2789,24 +2781,14 @@ fn test_validate_sse_headers_for_read_rejects_sse_on_ssec_object() {
 fn test_validate_ssec_params_returns_invalid_request_on_bad_algorithm() {
     let key = BASE64_STANDARD.encode_to_string([42u8; 32]);
     let key_md5 = md5_base64([42u8; 32]);
-    let params = SsecParams {
-        algorithm: "AES128".to_string(),
-        key,
-        key_md5,
-    };
-    let err = validate_ssec_params(params).unwrap_err();
+    let err = validate_ssec_params("AES128", &key, &key_md5).unwrap_err();
     assert_eq!(err.code, S3ErrorCode::InvalidRequest);
 }
 
 #[test]
 fn test_validate_ssec_params_returns_invalid_request_on_bad_md5() {
     let key = BASE64_STANDARD.encode_to_string([42u8; 32]);
-    let params = SsecParams {
-        algorithm: "AES256".to_string(),
-        key,
-        key_md5: BASE64_STANDARD.encode_to_string([99u8; 16]),
-    };
-    let err = validate_ssec_params(params).unwrap_err();
+    let err = validate_ssec_params("AES256", &key, &BASE64_STANDARD.encode_to_string([99u8; 16])).unwrap_err();
     assert_eq!(err.code, S3ErrorCode::InvalidRequest);
 }
 

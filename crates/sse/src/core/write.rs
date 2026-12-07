@@ -26,7 +26,7 @@ use crate::core::s3::headers::reject_kms_context_location_override;
 use crate::core::s3::scheme::{
     DEFAULT_SSE_ALGORITHM, WriteScheme, WriteSchemeHeaders, is_managed_sse, managed_sse_type, resolve_write_scheme,
 };
-use crate::core::s3::ssec::{SsecParams, ssec_invalid_request, validate_ssec_params, verify_ssec_key_match};
+use crate::core::s3::ssec::{ssec_invalid_request, validate_ssec_params, verify_ssec_key_match};
 use crate::error::{SseError, kms_operation_error, sse_kms_unavailable_error};
 use crate::host::SseHost;
 use base64_simd::STANDARD as BASE64_STANDARD;
@@ -125,19 +125,15 @@ impl EncryptionRequest<'_> {
             ));
         };
 
-        let validated = validate_ssec_params(SsecParams {
-            algorithm: algorithm.to_string(),
-            key: key.to_string(),
-            key_md5: key_md5.to_string(),
-        })?;
-        if stored_algorithm.map(String::as_str) != Some(validated.algorithm.as_str()) {
+        validate_ssec_params(algorithm, key, key_md5)?;
+        if stored_algorithm.map(String::as_str) != Some(algorithm.as_str()) {
             return Err(ssec_invalid_request(
                 "The provided encryption parameters did not match the multipart upload.",
             ));
         }
         // Multipart session metadata is written by our own CreateMultipartUpload,
         // which always records the MD5 — the MinIO no-stored-MD5 shape cannot occur.
-        verify_ssec_key_match(&validated.key_md5, stored_key_md5, false)
+        verify_ssec_key_match(key_md5, stored_key_md5, false)
     }
 }
 
@@ -304,14 +300,7 @@ async fn apply_ssec_prepare_encryption_material(
     // key under it. Otherwise it is validated per part, against what the session
     // records.
     let customer_key = match sse_key {
-        Some(sse_key) if SESSION_KEY_NEEDS_CUSTOMER_KEY => Some(
-            validate_ssec_params(SsecParams {
-                algorithm: algorithm.clone(),
-                key: sse_key,
-                key_md5: sse_key_md5.clone(),
-            })?
-            .key_bytes,
-        ),
+        Some(sse_key) if SESSION_KEY_NEEDS_CUSTOMER_KEY => Some(validate_ssec_params(&algorithm, &sse_key, &sse_key_md5)?),
         _ => None,
     };
     let object_key = new_session_key_under_customer_key(customer_key, bucket, key)?;
@@ -340,25 +329,19 @@ async fn apply_ssec_encryption_material(
     sse_key_md5: String,
     content_size: i64,
 ) -> Result<EncryptionMaterial, SseError> {
-    let params = SsecParams {
-        algorithm,
-        key: sse_key,
-        key_md5: sse_key_md5,
-    };
-
-    let validated = validate_ssec_params(params)?;
-    let object_key = new_key_under_customer_key(validated.key_bytes, bucket, key)?;
+    let key_bytes = validate_ssec_params(&algorithm, &sse_key, &sse_key_md5)?;
+    let object_key = new_key_under_customer_key(key_bytes, bucket, key)?;
 
     // Build metadata
     Ok(EncryptionMaterial {
         sse_type: SSEType::SseC,
         server_side_encryption: String::from(AMZ_ENCRYPTION_AES),
         kms_key_id: None,
-        algorithm: validated.algorithm,
+        algorithm,
         key_bytes: object_key.key_bytes,
         base_nonce: object_key.base_nonce,
         encrypted_data_key: None,
-        customer_key_md5: Some(validated.key_md5),
+        customer_key_md5: Some(sse_key_md5),
         original_size: Some(content_size),
         key_kind: object_key.key_kind,
         managed_kms_context: None,
