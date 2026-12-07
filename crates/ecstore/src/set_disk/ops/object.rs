@@ -5037,18 +5037,14 @@ impl SetDisks {
                 const INLINE_ONLINE_CHECK_POST_QUORUM_GRACE: Duration = Duration::from_millis(100);
                 let disk_count = shuffle_disks.len();
                 let mut errors: Vec<Option<DiskError>> = vec![Some(DiskError::Timeout); disk_count];
-                let mut pending: futures::stream::FuturesUnordered<_> = shuffle_disks
-                    .iter()
-                    .enumerate()
-                    .map(|(slot_idx, disk_op)| async move {
-                        let is_online = if let Some(disk) = disk_op {
-                            disk.is_online().await
-                        } else {
-                            false
-                        };
-                        (slot_idx, is_online)
-                    })
-                    .collect();
+                let mut pending = futures::stream::FuturesUnordered::new();
+                for (slot_idx, disk_op) in shuffle_disks.iter().enumerate() {
+                    let Some(disk) = disk_op else {
+                        errors[slot_idx] = Some(DiskError::DiskNotFound);
+                        continue;
+                    };
+                    pending.push(async move { (slot_idx, disk.is_online().await) });
+                }
                 let mut ready_count = 0usize;
                 let grace_sleep = None;
                 tokio::pin!(grace_sleep);
@@ -5090,13 +5086,14 @@ impl SetDisks {
                 let mut writers: Vec<Option<crate::erasure::coding::BitrotWriterWrapper>> =
                     std::iter::repeat_with(|| None).take(disk_count).collect();
                 let mut errors: Vec<Option<DiskError>> = vec![Some(DiskError::Timeout); disk_count];
-                let mut pending: futures::stream::FuturesUnordered<_> = shuffle_disks
-                    .iter()
-                    .enumerate()
-                    .map(|(slot_idx, disk_op)| async move {
-                        let outcome = if let Some(disk) = disk_op
-                            && disk.is_online().await
-                        {
+                let mut pending = futures::stream::FuturesUnordered::new();
+                for (slot_idx, disk_op) in shuffle_disks.iter().enumerate() {
+                    let Some(disk) = disk_op else {
+                        errors[slot_idx] = Some(DiskError::DiskNotFound);
+                        continue;
+                    };
+                    pending.push(async move {
+                        let outcome = if disk.is_online().await {
                             match create_bitrot_writer_with_orig_volume(
                                 is_inline_buffer,
                                 Some(disk),
@@ -5127,8 +5124,8 @@ impl SetDisks {
                             (None, Some(DiskError::DiskNotFound))
                         };
                         (slot_idx, outcome)
-                    })
-                    .collect();
+                    });
+                }
                 let mut ready_count = 0usize;
                 let grace_sleep = None;
                 tokio::pin!(grace_sleep);
