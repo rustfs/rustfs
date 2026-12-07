@@ -20,6 +20,7 @@ use crate::{Error, FileInfo, Result};
 use rustfs_utils::http::{contains_key_str, get_consistent_str, insert_str, strip_internal_prefix_preserving_case};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -390,7 +391,10 @@ impl FileInfo {
     }
 
     pub fn persist_shard_integrity(&mut self) -> Result<()> {
-        let parts: Vec<_> = self.parts.iter().filter_map(|part| part.integrity.clone()).collect();
+        let parts = match self.parts.as_slice() {
+            [part] => Cow::Borrowed(part.integrity.as_slice()),
+            parts => Cow::Owned(parts.iter().filter_map(|part| part.integrity.clone()).collect()),
+        };
         if parts.is_empty() {
             clear_integrity_metadata(&mut self.metadata);
             return Ok(());
@@ -468,6 +472,9 @@ mod tests {
         let mut file = FileInfo::new("object", 12, 4);
         file.add_object_part(1, String::new(), 1024 * 1024 + 123, None, 0, None, None);
         assert!(descriptor_from_metadata(&file.metadata).expect("legacy absence").is_none());
+        insert_str(&mut file.metadata, SUFFIX_SHARD_INTEGRITY, "stale proof".to_owned());
+        file.persist_shard_integrity().expect("clear inherited proof");
+        assert!(descriptor_from_metadata(&file.metadata).expect("cleared proof").is_none());
         file.parts[0].integrity = Some(part(1));
         file.persist_shard_integrity().expect("persist");
         let mut decoded = file.clone();
