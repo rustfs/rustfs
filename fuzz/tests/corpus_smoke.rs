@@ -56,6 +56,11 @@ fn smoke_fuzz_compression_stream() {
 }
 
 #[test]
+fn smoke_fuzz_extract_quota() {
+    replay_checked_in_corpus("fuzz_extract_quota", rustfs_fuzz::fuzz_extract_quota);
+}
+
+#[test]
 fn smoke_fuzz_bucket_config_clear() {
     replay_checked_in_corpus("local_metadata", rustfs_fuzz::fuzz_bucket_config_clear);
 }
