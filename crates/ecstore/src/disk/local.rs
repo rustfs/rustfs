@@ -8909,7 +8909,7 @@ fn mount_identity_at_boundary(
     use rustix::fs::{AtFlags, Mode, OFlags, open};
 
     let pinned = pinned?;
-    if !canonical_path.starts_with(expected) || replacement_mount_identity_for_path(configured_path)? != pinned {
+    if !canonical_path.starts_with(expected) {
         return None;
     }
     // Resolve both sides of the boundary relative to one parent descriptor.
@@ -8920,7 +8920,17 @@ fn mount_identity_at_boundary(
         return None;
     }
     let boundary = replacement_mount_identity_at(&parent, Path::new(expected.file_name()?), AtFlags::SYMLINK_NOFOLLOW)?;
-    (boundary.mount_id == pinned.mount_id).then_some(pinned)
+    // The relative lookup already observes the endpoint for a direct mount.
+    // Child endpoints still need a full live identity check against the pin.
+    let live_endpoint = if configured_path == expected {
+        boundary
+    } else {
+        if boundary.mount_id != pinned.mount_id {
+            return None;
+        }
+        replacement_mount_identity_for_path(configured_path)?
+    };
+    (live_endpoint == pinned).then_some(pinned)
 }
 
 #[cfg(target_os = "linux")]
