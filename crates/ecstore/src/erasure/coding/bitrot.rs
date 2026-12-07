@@ -645,6 +645,40 @@ where
         Ok(count)
     }
 
+    /// Return one verified shard, sharing its payload when the source owns
+    /// a complete frame. Streamed and quantized input use the ordinary decoder.
+    pub(crate) async fn read_verified_shard(&mut self, want: usize) -> std::io::Result<bytes::Bytes> {
+        if self.frame_size == self.shard_size {
+            self.begin_read(want)?;
+            let hash_size = self.hash_algo.size();
+            if let Some(frame) = self.inner.try_take_block(hash_size + want) {
+                self.last_frame_count = 1;
+                let (frame, verify) = if should_offload_verify(self.skip_verify, frame.len()) {
+                    let algo = self.hash_algo.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let (_, verify) = split_and_verify(&algo, false, &frame)?;
+                        Ok::<_, std::io::Error>((frame, verify))
+                    })
+                    .await
+                    .map_err(join_error)??
+                } else {
+                    let (_, verify) = split_and_verify(&self.hash_algo, self.skip_verify, &frame)?;
+                    (frame, verify)
+                };
+                let data = frame.slice(hash_size..);
+                if let Some(integrity) = &mut self.integrity {
+                    integrity.verify(&data).await?;
+                }
+                self.last_verify_duration = verify;
+                return Ok(data);
+            }
+        }
+
+        let mut data = Vec::new();
+        self.read_appending(&mut data, want).await?;
+        Ok(bytes::Bytes::from(data))
+    }
+
     async fn read_appending_frame<B: ShardAppend>(&mut self, out: &mut B, want: usize) -> std::io::Result<usize> {
         use bytes::BufMut as _;
         use tokio::io::AsyncReadExt as _;
@@ -3158,6 +3192,28 @@ mod tests {
             assert_eq!(via_read, via_append, "{algo:?}: bytes must be identical");
             assert_eq!(via_append, data, "{algo:?}: and equal to what was written");
         }
+    }
+
+    #[tokio::test]
+    async fn verified_shard_shares_owned_payload_and_checks_its_hash() {
+        let algo = HashAlgorithm::HighwayHash256S;
+        let data = [0x57u8; 64];
+        let frame = encode_one_block(&data, data.len(), algo.clone()).await;
+        let encoded = bytes::Bytes::from(frame.clone());
+        let expected = encoded.slice(algo.size()..);
+        let mut reader = BitrotReader::new(Cursor::new(encoded), data.len(), algo.clone(), false);
+        let result = reader.read_verified_shard(data.len()).await.expect("verified owned payload");
+        assert_eq!(result.as_ref(), data);
+        assert_eq!(result.as_ptr(), expected.as_ptr(), "output reuses the frame allocation");
+
+        let mut damaged = frame;
+        damaged[algo.size()] ^= 1;
+        let mut reader = BitrotReader::new(Cursor::new(bytes::Bytes::from(damaged)), data.len(), algo, false);
+        let error = reader
+            .read_verified_shard(data.len())
+            .await
+            .expect_err("owned handoff still verifies bitrot");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     #[tokio::test]

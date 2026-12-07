@@ -176,6 +176,10 @@ NO_PROXY='*' no_proxy='*' cargo nextest run -p rustfs --lib --no-tests fail \
 
 [^latched]: Both switches are startup-latched `OnceLock` booleans in `rustfs/src/app/object/get.rs` (`ENV_RUSTFS_GET_SEEK_BUFFER_ENABLE` / `is_get_seek_buffer_enabled`, `ENV_RUSTFS_GET_OUTPUT_HANDOFF_ATTRIBUTION_ENABLE` / `is_get_output_handoff_attribution_enabled`), read once via `get_env_bool(.., false)`; changing a value requires a process restart. They exist to support A/B runs, are referenced only by the harness scripts named above, and are kept deliberately — do not remove either switch or the seek-buffer path as dead code. Leave both unset in production. The codec-streaming switches above are startup-latched as well.
 
+#### Single-drive Range GET
+
+For plain single-part objects on one local drive (EC:0), ordinary 1–4 MiB Range GETs without a specific version or part number use a single-shard range reader when the on-disk stripe is at most 1 MiB. It uses the existing shard open strategy, reads only the covering stripes, and serves slices of verified frames directly from owned buffers when available. Set `RUSTFS_GET_MID_SIZE_STREAMING_ENABLE=false` at startup to restore the legacy range reader. This switch also controls the existing bounded reader for whole objects larger than 128 KiB and up to 512 KiB.
+
 #### Runtime workers for small-object GETs
 
 RustFS sizes its default Tokio worker pool from the effective CPU count, capped at 16. On a four-node cluster with four effective CPUs per node, try `RUSTFS_RUNTIME_WORKER_THREADS=3` as a deployment override for a workload dominated by 32 KiB GETs. The [four-node worker-count experiment](https://github.com/rustfs/backlog/issues/3418#issuecomment-7439441894) used a diagnostic build at 1,500 GET/s across the cluster, balanced across all four ingress nodes, with 64 clients reading 64 fixed objects and ReadVersion coalescing disabled.

@@ -3019,6 +3019,7 @@ impl SetDisks {
             get_codec_streaming_metrics_path(),
             false,
             false,
+            None,
         )
         .await
     }
@@ -3044,7 +3045,7 @@ impl SetDisks {
         metrics_size_bucket: &'static str,
         prefer_data_blocks_first_reader_setup: bool,
     ) -> Result<GetCodecStreamingReaderBuildOutcome> {
-        Self::get_object_mid_size_reader_with_fileinfo_and_shuffled(
+        Self::get_object_bounded_reader_with_fileinfo_and_shuffled(
             bucket,
             object,
             erasure_cache,
@@ -3059,12 +3060,13 @@ impl SetDisks {
             metrics_object_class,
             metrics_size_bucket,
             prefer_data_blocks_first_reader_setup,
+            None,
         )
         .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn get_object_mid_size_reader_with_fileinfo_and_shuffled(
+    pub(super) async fn get_object_bounded_reader_with_fileinfo_and_shuffled(
         bucket: &str,
         object: &str,
         erasure_cache: Arc<ErasureCache>,
@@ -3079,6 +3081,7 @@ impl SetDisks {
         metrics_object_class: &'static str,
         metrics_size_bucket: &'static str,
         prefer_data_blocks_first_reader_setup: bool,
+        requested_window: Option<(usize, usize)>,
     ) -> Result<GetCodecStreamingReaderBuildOutcome> {
         Self::get_object_decode_reader_with_fileinfo_inner(
             bucket,
@@ -3098,6 +3101,7 @@ impl SetDisks {
             GET_OBJECT_PATH_MID_SIZE_STREAMING,
             true,
             true,
+            requested_window,
         )
         .await
     }
@@ -3121,6 +3125,7 @@ impl SetDisks {
         metrics_path: &'static str,
         allow_inplace_legacy_fallback: bool,
         single_inflight: bool,
+        requested_window: Option<(usize, usize)>,
     ) -> Result<GetCodecStreamingReaderBuildOutcome> {
         let erasure = erasure_cache.get_for_file_info(fi)?;
 
@@ -3133,8 +3138,9 @@ impl SetDisks {
                 (owned_shuffled.1.as_slice(), owned_shuffled.0.as_slice())
             };
             let part = &fi.parts[0];
-            let part_length =
+            let object_size =
                 usize::try_from(fi.size).map_err(|_| Error::other("codec streaming reader object size is invalid"))?;
+            let (part_offset, part_length) = requested_window.unwrap_or((0, object_size));
             return Self::build_codec_streaming_part_reader(
                 bucket,
                 object,
@@ -3145,9 +3151,10 @@ impl SetDisks {
                 disks_ref,
                 &erasure,
                 part.number,
-                0,
+                part_offset,
                 part_length,
                 part.size,
+                requested_window.is_some(),
                 skip_verify_bitrot,
                 suppress_read_repair,
                 metrics_object_class,
@@ -3207,6 +3214,7 @@ impl SetDisks {
             0,
             first_part.size,
             first_part.size,
+            false,
             skip_verify_bitrot,
             suppress_read_repair,
             metrics_object_class,
@@ -3265,6 +3273,7 @@ impl SetDisks {
                     0,
                     part_size,
                     part_size,
+                    false,
                     ctx.skip_verify_bitrot,
                     ctx.suppress_read_repair,
                     ctx.metrics_object_class,
@@ -3302,6 +3311,7 @@ impl SetDisks {
         part_offset: usize,
         part_length: usize,
         part_size: usize,
+        local_range: bool,
         skip_verify_bitrot: bool,
         suppress_read_repair: bool,
         metrics_object_class: &'static str,
@@ -3311,12 +3321,11 @@ impl SetDisks {
         allow_inplace_legacy_fallback: bool,
         metrics_path: &'static str,
     ) -> Result<GetCodecStreamingReaderBuildOutcome> {
-        if part_length > part_size {
-            return Err(Error::other("codec streaming reader part length exceeds part size"));
+        if part_offset > part_size || part_length > part_size - part_offset {
+            return Err(Error::other("codec streaming reader range exceeds part size"));
         }
         let frame_size = read_frame_size_for_file_info(fi, erasure)?;
         let checksum_algo = part_checksum_algorithm(fi, part_number);
-        let use_mmap_read = object_mmap_read_enabled();
         let shard_size = erasure.shard_size();
         let till_offset = erasure.shard_file_offset(part_offset, part_length, part_size);
         let read_offset = (part_offset / erasure.block_size) * shard_size;
@@ -3343,7 +3352,7 @@ impl SetDisks {
             frame_size,
             checksum_algo,
             skip_verify_bitrot,
-            use_mmap_read,
+            object_mmap_read_enabled(),
             erasure.data_shards,
             erasure.parity_shards,
             BitrotReaderSetupMode::VerifyReconstruction,
@@ -3428,6 +3437,25 @@ impl SetDisks {
             return Ok(GetCodecStreamingReaderBuildOutcome::Fallback(reason));
         }
 
+        if local_range {
+            // EC:0 has no reconstruction path. The one verified data shard
+            // supplies response chunks directly, without a decoder worker.
+            let [reader] = reader_setup.readers.as_mut_slice() else {
+                return Err(DiskError::ErasureReadQuorum.into());
+            };
+            let reader = reader.take().ok_or(DiskError::ErasureReadQuorum)?;
+            let prefix = part_offset % shard_size;
+            let aligned_offset = part_offset - prefix;
+            return Ok(GetCodecStreamingReaderBuildOutcome::Reader(single_disk_range_reader(
+                reader,
+                prefix,
+                part_size - aligned_offset,
+                part_length,
+                shard_size,
+                metrics_path,
+            )));
+        }
+
         let allow_missing = reader_setup.data_shards_attempted(erasure.data_shards);
         let repair = Arc::new(ShardReadRepair::default());
         let readers = reader_setup.readers;
@@ -3491,6 +3519,36 @@ impl SetDisks {
             )),
         })))
     }
+}
+
+fn single_disk_range_reader(
+    reader: ObjectBitrotReader,
+    prefix: usize,
+    part_remaining: usize,
+    range_remaining: usize,
+    shard_size: usize,
+    metrics_path: &'static str,
+) -> Box<dyn AsyncRead + Unpin + Send + Sync> {
+    let stream = futures::stream::try_unfold(
+        (reader, prefix, part_remaining, range_remaining),
+        move |(mut reader, prefix, part_remaining, range_remaining)| async move {
+            if range_remaining == 0 {
+                return Ok(None);
+            }
+            let shard_len = part_remaining.min(shard_size);
+            let bytes = reader.read_verified_shard(shard_len).await?;
+            let length = (shard_len - prefix).min(range_remaining);
+            Ok::<_, std::io::Error>(Some((
+                bytes.slice(prefix..prefix + length),
+                (reader, 0, part_remaining - shard_len, range_remaining - length),
+            )))
+        },
+    );
+    let reader = tokio_util::io::StreamReader::new(Box::pin(stream));
+    Box::new(coding::decode_reader::SyncErasureDecodeReader::new_with_metrics_path(
+        reader,
+        metrics_path,
+    ))
 }
 
 struct DecodeReadRepairContext {
@@ -9202,6 +9260,7 @@ mod tests {
             8,
             false,
             false,
+            false,
             "test-object-class",
             "test-size-bucket",
             false,
@@ -9225,6 +9284,7 @@ mod tests {
             0,
             8,
             8,
+            false,
             false,
             false,
             "test-object-class",
