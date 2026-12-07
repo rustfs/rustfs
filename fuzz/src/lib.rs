@@ -25,6 +25,8 @@ mod filemeta_version_history;
 mod fleet_capability_protocol;
 #[cfg(feature = "core")]
 mod lifecycle_version_selection;
+#[cfg(feature = "core")]
+mod list_objects_v1_marker;
 #[cfg(feature = "s3-select")]
 mod s3_select;
 #[cfg(feature = "core")]
@@ -45,6 +47,8 @@ pub use filemeta_version_history::fuzz_filemeta_version_history;
 pub use fleet_capability_protocol::fuzz_fleet_capability_protocol;
 #[cfg(feature = "core")]
 pub use lifecycle_version_selection::fuzz_lifecycle_version_selection;
+#[cfg(feature = "core")]
+pub use list_objects_v1_marker::fuzz_list_objects_v1_marker;
 #[cfg(feature = "s3-select")]
 pub use s3_select::{fuzz_s3_select_sql, verify_s3_select_dos_guards};
 #[cfg(feature = "core")]

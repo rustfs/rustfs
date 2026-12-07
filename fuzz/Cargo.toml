@@ -280,6 +280,14 @@ doc = false
 bench = false
 
 [[bin]]
+name = "fuzz_list_objects_v1_marker"
+path = "fuzz_targets/fuzz_list_objects_v1_marker.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "fuzz_multipart_checksum"
 path = "fuzz_targets/fuzz_multipart_checksum.rs"
 required-features = ["core"]
