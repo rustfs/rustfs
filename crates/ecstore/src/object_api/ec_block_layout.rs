@@ -297,10 +297,9 @@ pub fn persisted_ec_read_quantum(
     data_shards: usize,
     shard_size: usize,
 ) -> Result<Option<usize>, EcReadQuantumMetadataError> {
-    let present = rustfs_utils::http::metadata_compat::contains_key_str(metadata, EC_READ_QUANTUM_INFO_INTERNAL_SUFFIX);
     let Some(value) = rustfs_utils::http::metadata_compat::get_consistent_str(metadata, EC_READ_QUANTUM_INFO_INTERNAL_SUFFIX)
     else {
-        return if present {
+        return if rustfs_utils::http::metadata_compat::contains_key_str(metadata, EC_READ_QUANTUM_INFO_INTERNAL_SUFFIX) {
             Err(EcReadQuantumMetadataError::ConflictingValues)
         } else {
             Ok(None)
@@ -310,9 +309,9 @@ pub fn persisted_ec_read_quantum(
     // Accept markers written by the previous selector as well as the current
     // smaller target. Existing 64 KiB and 256 KiB objects may carry a
     // full-shard marker and must remain readable after the rollout changes.
-    let current = select_ec_read_quantum(block_size, data_shards, shard_size);
-    let legacy = select_legacy_ec_read_quantum(block_size, data_shards, shard_size);
-    if current != Some(quantum) && legacy != Some(quantum) {
+    if select_ec_read_quantum(block_size, data_shards, shard_size) != Some(quantum)
+        && select_legacy_ec_read_quantum(block_size, data_shards, shard_size) != Some(quantum)
+    {
         return Err(EcReadQuantumMetadataError::UnsupportedGeometry);
     }
     Ok(Some(quantum))
@@ -415,6 +414,13 @@ mod tests {
     #[test]
     fn persisted_read_quantum_rejects_conflicts_and_bad_geometry() {
         let mut metadata = HashMap::new();
+        assert_eq!(persisted_ec_read_quantum(&metadata, 64 * 1024, 2, 32 * 1024), Ok(None));
+        metadata.insert("X-Minio-Internal-EC-Read-Quantum".to_owned(), String::new());
+        assert_eq!(
+            persisted_ec_read_quantum(&metadata, 64 * 1024, 2, 32 * 1024),
+            Err(EcReadQuantumMetadataError::ConflictingValues)
+        );
+        metadata.clear();
         insert_ec_read_quantum(&mut metadata, 256 * 1024);
         assert_eq!(
             persisted_ec_read_quantum(&metadata, 4 * 1024 * 1024, 2, 2 * 1024 * 1024),
