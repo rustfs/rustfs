@@ -89,6 +89,7 @@ TARGET_PATH_RULES: dict[str, tuple[str, ...]] = {
         "crates/notify/**",
         "crates/rio/**",
         "crates/signer/**",
+        "crates/storage-api/**",
         "crates/utils/**",
         "rustfs/src/app/multipart_usecase/upload_part.rs",
         "rustfs/src/auth.rs",

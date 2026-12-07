@@ -120,6 +120,7 @@ jobs:
           cache-shared-key: ci-dev-ea7eec74fe14
           cache-save-if: 'true'
           install-build-packaging-tools: 'false'
+          install-fast-linker: 'true'
 
       # rustfs/backlog#1601 gate. sccache can only cache compilation units whose
       # --emit includes link, so it covers workspace rlibs and nothing else:
@@ -136,7 +137,9 @@ jobs:
       - name: Build the workspace with --timings
         if: inputs.emit_timings
         env:
-          CARGO_BUILD_JOBS: "2"
+          # lld with --threads=2 avoids the GNU ld link-storm bottleneck (#5394)
+          # while keeping peak memory bounded on 28 GB sm-standard-4 pods.
+          CARGO_BUILD_JOBS: "6"
         run: cargo build --workspace --all-targets --timings
 
       - name: Upload cargo timings report
@@ -153,10 +156,10 @@ jobs:
       - name: Build ci-dev reader selections
         if: steps.setup.outputs.cache-hit != 'true'
         env:
-          # Same limit ci.yml puts on its archive steps: three concurrent test
-          # binary links saturate the self-hosted runner's overlay I/O and can
-          # wedge Cargo (#5394).
-          CARGO_BUILD_JOBS: "2"
+          # Same limit ci.yml puts on its archive steps: lld with --threads=2
+          # avoids the GNU ld link-storm bottleneck (#5394) while keeping peak
+          # memory bounded on 28 GB sm-standard-4 pods.
+          CARGO_BUILD_JOBS: "6"
         run: |
           python3 scripts/ci_test_artifact.py cargo warm --configuration workspace
           python3 scripts/ci_test_artifact.py cargo warm --configuration e2e
@@ -220,12 +223,14 @@ jobs:
           cache-shared-key: ci-feat-proto
           cache-save-if: 'true'
           install-build-packaging-tools: 'false'
+          install-fast-linker: 'true'
 
       - name: Build ci-feat-proto superset
         if: steps.setup.outputs.cache-hit != 'true'
         env:
-          # Avoid an unbounded burst of concurrent test-binary links (#5394).
-          CARGO_BUILD_JOBS: "2"
+          # lld with --threads=2 avoids the GNU ld link-storm bottleneck (#5394)
+          # while keeping peak memory bounded on 28 GB sm-standard-4 pods.
+          CARGO_BUILD_JOBS: "6"
         run: |
           cargo build -p rustfs -p rustfs-protocols --all-targets --features swift
           cargo build -p rustfs -p rustfs-protocols --all-targets --features sftp
@@ -260,3 +265,41 @@ jobs:
       - name: Build ci-uring superset
         if: steps.setup.outputs.cache-hit != 'true'
         run: cargo build -p rustfs-ecstore --all-targets
+
+  # Reader: production-dst. Runs on ubuntu-latest to match it so rust-cache
+  # never mixes VM and ARC pod target/ artifacts, and keeps its own key so
+  # ci-dev and ci-uring stay unchanged.
+  warm-ci-dst:
+    name: Warm ci-dst
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Reclaim hosted runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust environment
+        id: setup
+        uses: ./.github/actions/setup
+        with:
+          rust-version: stable
+          cache-shared-key: ci-dst-hosted
+          cache-save-if: 'true'
+          install-build-packaging-tools: 'false'
+
+      - name: Build ci-dst test binary
+        if: steps.setup.outputs.cache-hit != 'true'
+        run: cargo test --locked --no-run -p rustfs-ecstore --features dst --test dst_production_ecstore
+
+      - name: Warm ci-dst Clippy check artifacts
+        if: steps.setup.outputs.cache-hit != 'true'
+        run: |
+          if ! cargo clippy --locked -p rustfs-ecstore --features dst --lib --test dst_production_ecstore -- -D warnings; then
+            echo "::warning::cargo clippy reports findings on this commit; check artifacts are still cached"
+          fi
