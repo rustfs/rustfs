@@ -787,6 +787,67 @@ fn encode_listing_scan_marker(
     ))
 }
 
+#[cfg(feature = "fuzzing")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FuzzParsedObjectMarker {
+    pub marker: Option<String>,
+    pub logical_marker: Option<String>,
+    pub pending_prefix: Option<String>,
+    pub scan_marker: bool,
+}
+
+#[cfg(feature = "fuzzing")]
+#[allow(clippy::too_many_arguments)]
+pub fn fuzz_encode_listing_scan_marker(
+    bucket: &str,
+    prefix: &str,
+    delimiter: &str,
+    previous_marker: Option<&str>,
+    logical_marker: Option<&str>,
+    scan_marker: bool,
+    after: &str,
+    prefixes: &[String],
+) -> Result<String> {
+    let opts = ListPathOptions {
+        bucket: bucket.to_owned(),
+        prefix: prefix.to_owned(),
+        separator: Some(delimiter.to_owned()),
+        marker: previous_marker.map(str::to_owned),
+        logical_marker: logical_marker.map(str::to_owned),
+        scan_marker,
+        ..Default::default()
+    };
+    encode_listing_scan_marker(&opts, after, &[], prefixes)
+}
+
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_parse_object_marker(
+    bucket: &str,
+    prefix: &str,
+    delimiter: Option<&str>,
+    marker: Option<&str>,
+) -> Result<FuzzParsedObjectMarker> {
+    let mut opts = ListPathOptions {
+        bucket: bucket.to_owned(),
+        prefix: prefix.to_owned(),
+        separator: delimiter.map(str::to_owned),
+        marker: marker.map(str::to_owned),
+        ..Default::default()
+    };
+    opts.parse_object_marker()?;
+    Ok(FuzzParsedObjectMarker {
+        marker: opts.marker,
+        logical_marker: opts.logical_marker,
+        pending_prefix: opts.pending_prefix,
+        scan_marker: opts.scan_marker,
+    })
+}
+
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_escape_list_marker(marker: String) -> String {
+    escape_list_marker(marker)
+}
+
 fn normalize_list_quorum(value: &str) -> &'static str {
     let value = value.trim();
     if value.eq_ignore_ascii_case("disk") {
@@ -6418,6 +6479,55 @@ mod test {
         assert_eq!(literal.marker, Some(marker));
         assert!(!literal.scan_marker);
         assert!(literal.pending_prefix.is_none());
+    }
+
+    #[test]
+    fn listing_scan_cursor_multi_page_resumption_never_nests_or_grows() {
+        let base_opts = ListPathOptions {
+            bucket: "synology".to_owned(),
+            prefix: "backup.hbk/".to_owned(),
+            separator: Some("/".to_owned()),
+            ..Default::default()
+        };
+        let mut cursor = encode_listing_scan_marker(
+            &base_opts,
+            "backup.hbk/Control/@writer/v1.0000.cinfo",
+            &[],
+            &["backup.hbk/Config/".to_owned()],
+        )
+        .expect("initial scan cursor");
+        let initial_len = cursor.len();
+        assert_eq!(cursor.matches(super::LIST_CACHE_MARKER_PREFIX).count(), 1);
+
+        for page in 1..=25 {
+            let mut resumed = ListPathOptions {
+                marker: Some(cursor.clone()),
+                ..base_opts.clone()
+            };
+            resumed.parse_object_marker().expect("resumed scan cursor must parse");
+            assert!(resumed.scan_marker);
+            assert_eq!(resumed.logical_marker.as_deref(), Some("backup.hbk/Config/"));
+            assert_eq!(resumed.pending_prefix.as_deref(), Some("backup.hbk/Control/"));
+
+            let next_after = format!("backup.hbk/Control/@writer/v1.{page:04}.cinfo");
+            assert!(
+                resumed.marker.as_deref().is_some_and(|prev| prev < next_after.as_str()),
+                "after must advance monotonically"
+            );
+            let next_cursor = encode_listing_scan_marker(&resumed, &next_after, &[], &[]).expect("next scan cursor");
+            assert_eq!(
+                next_cursor.matches(super::LIST_CACHE_MARKER_PREFIX).count(),
+                1,
+                "resumed scan cursor must never nest tags: {next_cursor}"
+            );
+            assert!(
+                next_cursor.len() <= initial_len + 8,
+                "resumed scan cursor length must remain constant: got {} vs initial {}",
+                next_cursor.len(),
+                initial_len
+            );
+            cursor = next_cursor;
+        }
     }
 
     #[tokio::test]

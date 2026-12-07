@@ -263,3 +263,16 @@ fn smoke_ephyra_range_checksum_wildcard_regressions() {
     assert!(match_as_pattern_prefix("a?*", "aXcd"));
     let _ = ChecksumType::CRC32C;
 }
+
+#[test]
+fn smoke_fuzz_list_objects_v1_marker_issue_10053() {
+    let mut corpus = synthetic_corpus(0x1005_3000_0001, 96);
+    corpus.push(b"backup.hbk/Config/[rustfs_cache:v2,scan:1,payload:eyJ2ZXJzaW9uIjoxfQ]".to_vec());
+    corpus.push(b"p/a[rustfs_cache:v2,scan:1,payload:literal][rustfs_cache:v2,return:]".to_vec());
+    corpus.push(b"p/a[rustfs_cache:v1,return:]".to_vec());
+    corpus.push(vec![0u8; 64]);
+    corpus.push(vec![0xFFu8; 64]);
+    for input in &corpus {
+        rustfs_fuzz::fuzz_list_objects_v1_marker(input);
+    }
+}
