@@ -10750,7 +10750,6 @@ dependencies = [
  "rustfs-log-analyzer",
  "rustfs-madmin",
  "rustfs-mimalloc",
- "rustfs-mimalloc-sys",
  "rustfs-nixl",
  "rustfs-notify",
  "rustfs-object-capacity",
