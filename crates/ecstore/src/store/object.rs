@@ -7267,21 +7267,17 @@ impl ECStore {
         };
 
         if !has_conditions {
-            let mut marker_rows = HashMap::new();
+            let mut unconditional_actions = HashMap::with_capacity(objects.len());
             let mut indices = Vec::with_capacity(objects.len());
             for (idx, object) in objects.iter().enumerate() {
                 if del_errs[idx].is_some() {
                     continue;
                 }
-                if can_share_result(object)
-                    && object.version_id.is_none()
-                    && opts
-                        .delete_replication_config_snapshot
-                        .as_deref()
-                        .is_some_and(|snapshot| batch_delete_creates_latest_marker(object, snapshot))
-                {
-                    // Select one destination and one durable marker for ordinary aliases.
-                    let representative = *marker_rows.entry(object.object_name.as_str()).or_insert(idx);
+                if can_share_result(object) {
+                    // Coalesce identical ordinary `(object_name, version_id)` rows so
+                    // duplicate versionless deletes share one durable marker or bounded
+                    // absence check instead of multiplying disk work across duplicates.
+                    let representative = *unconditional_actions.entry(batch_delete_action_key(object)).or_insert(idx);
                     if representative != idx {
                         representatives[idx] = representative;
                         continue;
