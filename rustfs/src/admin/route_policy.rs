@@ -417,12 +417,6 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         RouteRiskLevel::High,
     ),
     admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v4/heal/delete-residue/recover",
-        HEAL,
-        RouteRiskLevel::High,
-    ),
-    admin(
         HttpMethod::Get,
         "/rustfs/admin/v4/heal/replacement-recovery",
         HEAL,
@@ -2846,13 +2840,6 @@ mod tests {
 
     fn route_key(method: HttpMethod, path: &str) -> String {
         format!("{}|{}", method.as_str(), path)
-    }
-
-    #[test]
-    fn historical_marker_recovery_uses_heal_permission() {
-        let path = "/rustfs/admin/v4/heal/delete-residue/recover";
-        assert_action(HttpMethod::Post, path, HEAL);
-        assert_not_action(HttpMethod::Post, path, SERVER_INFO);
     }
 
     fn assert_action(method: HttpMethod, path: &str, action: AdminActionRef) {

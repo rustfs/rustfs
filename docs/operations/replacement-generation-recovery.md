@@ -150,7 +150,7 @@ remain visible in task status and counters.
 
 ## Recover selected historical delete markers
 
-Use `POST /rustfs/admin/v4/heal/delete-residue/recover` with the heal administrative permission. The JSON body identifies the exact `bucket`, `object`, `pool`, `set`, bucket `incarnation`, and one to sixteen distinct `transactionIds`. These UUIDs identify delete transactions, independently of S3 version IDs.
+Use `POST /rustfs/admin/v3/heal/{bucket}/{object}?historicalMarkerRecovery=true` with the heal administrative permission. The bucket and object in the JSON body must match the URI exactly. The JSON body identifies the exact `bucket`, `object`, `pool`, `set`, bucket `incarnation`, and one to sixteen distinct `transactionIds`. These UUIDs identify delete transactions, independently of S3 version IDs.
 
 Set `dryRun` to `true` for preflight. The response reports each selected UUID as ready, finished, or blocked with a reason. It includes a `fingerprint` only when every selected UUID has sufficient evidence. Apply the same selection with `dryRun: false` and that value in `expectedFingerprint`. Changed evidence requires a new dry run. When the historical marker approval file is configured, each selected transaction that needs a write also requires its exact incarnation and UUID entry.
 

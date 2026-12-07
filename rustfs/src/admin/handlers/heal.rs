@@ -63,7 +63,6 @@ const LEGACY_ROOT_HEAL_RESPONSE_ID: &str = ".";
 const PEER_HEAL_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 const MRF_RESPONSIBILITY_LIST_DEFAULT_LIMIT: usize = 100;
 const MRF_RESPONSIBILITY_LIST_MAX_LIMIT: usize = 256;
-const HISTORICAL_MARKER_RECOVERY_ROUTE_SUFFIX: &str = "/v4/heal/delete-residue/recover";
 pub(crate) const REPLACEMENT_RECOVERY_STATUS_ROUTE_SUFFIX: &str = "/v4/heal/replacement-recovery";
 pub(crate) const MRF_LEGACY_RESPONSIBILITIES_ROUTE_SUFFIX: &str = "/v4/heal/mrf/responsibilities";
 pub(crate) const MRF_LEGACY_RESPONSIBILITIES_ACTIONS_ROUTE_SUFFIX: &str = "/v4/heal/mrf/responsibilities/actions";
@@ -82,21 +81,27 @@ struct HealInitParams {
     since_seq: Option<u64>,
 }
 
+fn decode_heal_target(params: Params<'_, '_>) -> S3Result<(String, String)> {
+    // Decode captured URI bytes exactly once so a literal %2F does not alias a path separator.
+    let bucket = percent_decode_str(params.get("bucket").unwrap_or_default())
+        .decode_utf8()
+        .map_err(|_| ApiError::invalid_request("invalid bucket name encoding"))?
+        .into_owned();
+    let object = percent_decode_str(params.get("prefix").unwrap_or_default())
+        .decode_utf8()
+        .map_err(|_| ApiError::invalid_request("invalid object name encoding"))?
+        .into_owned();
+    validate_heal_target(&bucket, &object)?;
+    Ok((bucket, object))
+}
+
 fn extract_heal_init_params(body: &Bytes, uri: &Uri, params: Params<'_, '_>) -> S3Result<HealInitParams> {
-    // matchit captures the original URI bytes. Decode once before validation
-    // so literal %2F keys remain distinct from actual path separators.
+    let (bucket, obj_prefix) = decode_heal_target(params)?;
     let mut hip = HealInitParams {
-        bucket: percent_decode_str(params.get("bucket").unwrap_or_default())
-            .decode_utf8()
-            .map_err(|_| ApiError::invalid_request("invalid bucket name encoding"))?
-            .into_owned(),
-        obj_prefix: percent_decode_str(params.get("prefix").unwrap_or_default())
-            .decode_utf8()
-            .map_err(|_| ApiError::invalid_request("invalid object name encoding"))?
-            .into_owned(),
+        bucket,
+        obj_prefix,
         ..Default::default()
     };
-    validate_heal_target(&hip.bucket, &hip.obj_prefix)?;
 
     if let Some(query) = uri.query() {
         let mut seen = HashSet::with_capacity(3);
@@ -205,11 +210,6 @@ fn heal_control_response_id(heal_path: &str, client_token: &str) -> String {
 
 pub fn register_heal_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
     mrf_management::register(r)?;
-    r.insert(
-        Method::POST,
-        format!("{ADMIN_PREFIX}{HISTORICAL_MARKER_RECOVERY_ROUTE_SUFFIX}").as_str(),
-        AdminOperation(&HistoricalMarkerRecoveryHandler),
-    )?;
     // Some APIs are only available in EC mode
     // if is_dist_erasure().await || is_erasure().await {
     r.insert(
@@ -1516,36 +1516,57 @@ async fn validate_heal_admin_request(req: &AdminRequest) -> S3Result<()> {
     authenticate_heal_admin_request(req).await.map(|_| ())
 }
 
-struct HistoricalMarkerRecoveryHandler;
+const HISTORICAL_MARKER_RECOVERY_QUERY: &str = "historicalMarkerRecovery";
 
-#[async_trait::async_trait]
-impl Operation for HistoricalMarkerRecoveryHandler {
-    async fn call(&self, mut req: AdminRequest, _: Params<'_, '_>) -> S3Result<AdminResponse> {
-        validate_heal_admin_request(&req).await?;
-        if req.uri().query().is_some() {
-            return Err(s3_error!(InvalidArgument, "marker recovery accepts only a JSON body"));
+fn historical_marker_recovery_requested(uri: &Uri) -> S3Result<bool> {
+    let Some(query) = uri.query() else {
+        return Ok(false);
+    };
+    let mut params = url::form_urlencoded::parse(query.as_bytes());
+    let Some((key, value)) = params.next() else {
+        return Ok(false);
+    };
+    if key == HISTORICAL_MARKER_RECOVERY_QUERY {
+        if value == "true" && params.next().is_none() {
+            return Ok(true);
         }
-        let store = crate::admin::runtime_sources::object_store_from_envelope(req.envelope())
-            .ok_or_else(|| s3_error!(ServiceUnavailable, "object store is not ready"))?;
-        let body = req
-            .take_body()
-            .store_all_limited(16 * 1024)
-            .await
-            .map_err(|_| s3_error!(InvalidRequest, "marker recovery request too large or unreadable"))?;
-        let target: crate::storage::storage_api::ecstore_admin::HistoricalMarkerHealRequest =
-            serde_json::from_slice(&body).map_err(|_| s3_error!(InvalidRequest, "invalid marker recovery request"))?;
-        validate_heal_target(&target.bucket, &target.object)?;
-        if target.bucket.is_empty() || target.object.is_empty() || target.object.starts_with('/') {
-            return Err(s3_error!(InvalidArgument, "expected an exact object key"));
-        }
-        let result = store
-            .heal_historical_marker_transactions(target)
-            .await
-            .map_err(ApiError::from)?;
-        let bytes =
-            serde_json::to_vec(&result).map_err(|_| s3_error!(InternalError, "failed to encode marker recovery response"))?;
-        Ok(json_response(StatusCode::OK, bytes))
+    } else if !params.any(|(key, _)| key == HISTORICAL_MARKER_RECOVERY_QUERY) {
+        return Ok(false);
     }
+    Err(s3_error!(
+        InvalidArgument,
+        "historical marker recovery requires an exclusive true selector"
+    ))
+}
+
+fn validate_historical_marker_target(bucket: &str, object: &str, request_bucket: &str, request_object: &str) -> S3Result<()> {
+    if bucket.is_empty() || object.is_empty() || object.starts_with('/') || bucket != request_bucket || object != request_object {
+        return Err(s3_error!(
+            InvalidArgument,
+            "historical marker recovery requires the exact URI object in the body"
+        ));
+    }
+    Ok(())
+}
+
+async fn recover_historical_markers(mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+    let (bucket, object) = decode_heal_target(params)?;
+    let store = crate::admin::runtime_sources::object_store_from_envelope(req.envelope())
+        .ok_or_else(|| s3_error!(ServiceUnavailable, "object store is not ready"))?;
+    let body = req
+        .take_body()
+        .store_all_limited(16 * 1024)
+        .await
+        .map_err(|_| s3_error!(InvalidRequest, "marker recovery request too large or unreadable"))?;
+    let target: crate::storage::storage_api::ecstore_admin::HistoricalMarkerHealRequest =
+        serde_json::from_slice(&body).map_err(|_| s3_error!(InvalidRequest, "invalid marker recovery request"))?;
+    validate_historical_marker_target(&bucket, &object, &target.bucket, &target.object)?;
+    let result = store
+        .heal_historical_marker_transactions(target)
+        .await
+        .map_err(ApiError::from)?;
+    let bytes = serde_json::to_vec(&result).map_err(|_| s3_error!(InternalError, "failed to encode marker recovery response"))?;
+    Ok(json_response(StatusCode::OK, bytes))
 }
 
 pub struct HealHandler {}
@@ -1554,6 +1575,9 @@ pub struct HealHandler {}
 impl Operation for HealHandler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         validate_heal_admin_request(&req).await?;
+        if historical_marker_recovery_requested(req.uri())? {
+            return recover_historical_markers(req, params).await;
+        }
         let client_address = req.remote_addr().map(|addr| addr.to_string()).unwrap_or_default();
         let app_context = app_context_from_envelope(req.envelope());
         let mut input = req.take_body();
@@ -1922,6 +1946,25 @@ impl Operation for ReplacementRecoveryStatusHandler {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn historical_marker_recovery_is_an_explicit_exact_key_mode() {
+        use super::{historical_marker_recovery_requested, validate_historical_marker_target};
+
+        let uri = |suffix: &str| format!("/heal/bucket/key{suffix}").parse::<http::Uri>().unwrap();
+        assert!(!historical_marker_recovery_requested(&uri("")).unwrap());
+        assert!(!historical_marker_recovery_requested(&uri("?forceStart=true")).unwrap());
+        assert!(historical_marker_recovery_requested(&uri("?historicalMarkerRecovery=true")).unwrap());
+        assert!(historical_marker_recovery_requested(&uri("?historicalMarkerRecovery=false")).is_err());
+        assert!(historical_marker_recovery_requested(&uri("?historicalMarkerRecovery=true&forceStop=true")).is_err());
+        assert!(historical_marker_recovery_requested(&uri("?forceStop=true&historicalMarkerRecovery=true")).is_err());
+        assert!(
+            historical_marker_recovery_requested(&uri("?historicalMarkerRecovery=true&historicalMarkerRecovery=true")).is_err()
+        );
+        assert!(validate_historical_marker_target("bucket", "nested/key", "bucket", "nested/key").is_ok());
+        assert!(validate_historical_marker_target("bucket", "nested/key", "bucket", "nested%2Fkey").is_err());
+        assert!(validate_historical_marker_target("bucket", "", "bucket", "").is_err());
+    }
+
     use super::extract_heal_init_params;
     use super::{
         BackgroundHealCoverage, BackgroundHealCoverageReason, BackgroundHealProgress, HealInitParams, HealResp, HealRuntimeState,
