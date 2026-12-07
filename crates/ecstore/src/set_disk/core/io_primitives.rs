@@ -4390,7 +4390,7 @@ async fn rollback_failed_rename(
         let mut file_infos = Arc::try_unwrap(file_infos);
 
         let mut outcomes = Vec::with_capacity(disks.len());
-        let mut tasks = Vec::with_capacity(disks.len());
+        let mut tasks: smallvec::SmallVec<[_; MAX_ERASURE_SET_DRIVE_COUNT]> = smallvec::SmallVec::with_capacity(disks.len());
         for (disk_index, disk) in disks.iter().enumerate() {
             let rollback_dir = rollback_dirs.get(disk_index).copied().flatten();
             let outcome = match &errs[disk_index] {
