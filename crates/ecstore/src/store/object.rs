@@ -1873,6 +1873,9 @@ fn latest_object_access_delete_marker_error(
     info: &ObjectInfo,
     opts: &ObjectOptions,
 ) -> Option<Error> {
+    if let Some(error) = info.replication_purge_read_error(opts.version_id.is_some()) {
+        return Some(error);
+    }
     if !info.delete_marker {
         return None;
     }
@@ -3698,7 +3701,8 @@ impl ECStore {
             .acquire_object_read_lock_if_needed("prepare_get_object", bucket, &object, &mut opts)
             .await?;
 
-        let (metadata, pool) = if self.single_pool() {
+        let single_pool = self.single_pool();
+        let (metadata, pool) = if single_pool {
             let pool = Arc::clone(&self.pools[0]);
             let metadata = pool
                 .prepare_get_object_reader_metadata_for_range(bucket, &object, &range, &opts)
@@ -3709,9 +3713,6 @@ impl ECStore {
             // Debug builds otherwise exceed the common 2 MiB worker stack.
             Box::pin(async {
                 let (metadata, pool_idx) = self.prepare_latest_object_metadata_with_idx(bucket, &object, &opts).await?;
-                if let Some(error) = latest_object_access_delete_marker_error(bucket, &object, metadata.object_info(), &opts) {
-                    return Err(error);
-                }
                 let pool = self
                     .pools
                     .get(pool_idx)
@@ -3721,6 +3722,17 @@ impl ECStore {
             })
             .await?
         };
+        let deletion = if single_pool {
+            metadata.object_info().replication_purge_read_error(opts.version_id.is_some())
+        } else {
+            latest_object_access_delete_marker_error(bucket, &object, metadata.object_info(), &opts)
+        };
+        if let Some(error) = deletion {
+            if read_lock_guard.as_ref().is_some_and(ObjectLockDiagGuard::is_lock_lost) {
+                return Err(StorageError::SlowDown);
+            }
+            return Err(error);
+        }
 
         Ok(PreparedGetObjectReader {
             pool,
@@ -9915,6 +9927,26 @@ mod tests {
             .expect("delete marker version reads should be rejected");
 
         assert!(matches!(err, Error::MethodNotAllowed));
+    }
+
+    #[test]
+    fn latest_object_access_keeps_the_authoritative_purge_distinct_from_a_marker() {
+        let info = ObjectInfo {
+            delete_marker: true,
+            version_purge_status: VersionPurgeStatusType::Pending,
+            ..Default::default()
+        };
+        for version_id in [None, Some(Uuid::from_u128(7).to_string())] {
+            let opts = ObjectOptions {
+                version_id,
+                ..Default::default()
+            };
+            let err = latest_object_access_delete_marker_error("bucket", "object", &info, &opts)
+                .expect("a pending purge must reject the selected read");
+            assert!(
+                matches!(err, Error::ObjectVersionPurged { explicit_version } if explicit_version == opts.version_id.is_some())
+            );
+        }
     }
 
     #[test]
