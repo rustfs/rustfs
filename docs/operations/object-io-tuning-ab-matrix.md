@@ -1,7 +1,7 @@
 # Object I/O (GET/PUT) tuning A/B matrix runbook
 
 **Use this when:** you want to measure the effect of changing one `RUSTFS_*` runtime knob at a time against a fixed binary, or you need the catalog of GET/PUT tuning knobs, their defaults, and the stage metric that validates each.
-**Source of truth:** `crates/io-metrics/src/lib.rs` (stage histogram names and stage tokens); `crates/config/src/constants/object.rs` and `crates/ecstore/src/erasure/coding/encode.rs` (knob defaults); `crates/ecstore/src/set_disk/mod.rs` (codec-streaming rollout and engine defaults); `rustfs/src/app/object/get.rs` (GET experimental switches); `rustfs/src/main.rs` (Linux mimalloc purge-delay fallback).
+**Source of truth:** `crates/io-metrics/src/lib.rs` (stage histogram names and stage tokens); `crates/config/src/constants/object.rs` and `crates/ecstore/src/erasure/coding/encode.rs` (knob defaults); `crates/ecstore/src/set_disk/mod.rs` (codec-streaming rollout and engine defaults); `rustfs/src/app/object/get.rs` (GET experimental switches); `rustfs/src/main.rs` (Linux mimalloc purge-delay fallback, removed by #10124).
 
 Scope: **parameter tuning** with a fixed binary. The code-change A/B gate that compares a baseline binary against a candidate binary is [`hotpath-warp-ab-runbook.md`](hotpath-warp-ab-runbook.md); when a knob change turns out to need a code change, validate it there and come back here for the knob-level sweep.
 
@@ -178,7 +178,7 @@ NO_PROXY='*' no_proxy='*' cargo nextest run -p rustfs --lib --no-tests fail \
 
 #### Allocator purge delay for page-cached range GETs
 
-On Linux, `rustfs/src/main.rs` sets mimalloc's purge delay to `0` with `MiMalloc::option_set_default`, so free arena ranges return to the kernel immediately unless `MIMALLOC_PURGE_DELAY` overrides the fallback at startup. A workload that repeatedly serves multi-MiB range GETs from the OS page cache allocates and frees multi-MiB buffers per request; immediate purging makes the next request fault in and zero fresh pages. The single-host A/B reported on [issue #10059](https://github.com/rustfs/rustfs/issues/10059) measured this on RustFS 1.0.7, a 4-core Intel N100, Ubuntu 22.04, cgroup v2, one disk, and 100% page-cache hits.
+On Linux releases through 1.0.7, including the commits before [PR #10124](https://github.com/rustfs/rustfs/pull/10124), `rustfs/src/main.rs` sets mimalloc's purge delay to `0` with `MiMalloc::option_set_default`, so free arena ranges return to the kernel immediately unless `MIMALLOC_PURGE_DELAY` overrides the fallback at startup. PR #10124 removes that override on main and lets the bundled allocator use its native 1000 ms delay; check the running release before applying this section. A workload that repeatedly serves multi-MiB range GETs from the OS page cache allocates and frees multi-MiB buffers per request; immediate purging makes the next request fault in and zero fresh pages. The single-host A/B reported on [issue #10059](https://github.com/rustfs/rustfs/issues/10059) measured this on RustFS 1.0.7, a 4-core Intel N100, Ubuntu 22.04, cgroup v2, one disk, and 100% page-cache hits.
 
 | `MIMALLOC_PURGE_DELAY` | Minor faults per 4 MiB GET | Minor faults per range (736-GET trace) | System CPU at 0.75 CPU | Anonymous RSS |
 | --- | ---: | ---: | ---: | ---: |
@@ -190,7 +190,7 @@ The default's roughly 4,700 faults per 4 MiB GET represent about 18 MiB of zeroe
 
 `MIMALLOC_PURGE_DELAY` is read by mimalloc before startup, and the RustFS fallback does not overwrite an explicit environment value; restart the process to change it. The value is in milliseconds: `0` purges immediately, `-1` disables purging entirely and retained 96-117 MiB anonymous RSS in the reported cells, and mimalloc's own default is `1000`. The reported run could not distinguish `100` from `1000`: `10` returned memory within 20-40 s idle but was slower on the 4 MiB sweep, and neither `100` nor `1000` returned memory within a 60 s idle window. Whether the periodic `allocator_reclaim` path lowers RSS after longer idling was not measured.
 
-Set `MIMALLOC_PURGE_DELAY=100` or `1000` only when the workload matches this profile: repeated 1-4 MiB range GETs on page-cached objects, kernel CPU dominated by page faults, and 20-25 MiB of added anonymous RSS acceptable. The evidence comes from one host and one release, so mixed, write-heavy, or cold-cache workloads may show a different balance. This is an operator workaround pending a default and buffer-pool decision; the shipped Linux default remains immediate purging, and this section does not change it.
+Set `MIMALLOC_PURGE_DELAY=100` or `1000` only when the workload matches this profile and the running release still forces immediate purging: repeated 1-4 MiB range GETs on page-cached objects, kernel CPU dominated by page faults, and 20-25 MiB of added anonymous RSS acceptable. The evidence comes from one host and one release, so mixed, write-heavy, or cold-cache workloads may show a different balance. This is an operator workaround for affected releases pending a buffer-pool decision; after #10124 the main default is mimalloc's 1000 ms, and this section does not change any default.
 
 #### Runtime workers for small-object GETs
 
