@@ -1204,14 +1204,15 @@ impl SetDisks {
             let mut matching_votes = 0usize;
             let mut conflicting = false;
             let mut required_quorum: Option<usize> = None;
-            let mut grace_deadline: Option<tokio::time::Instant> = None;
+            let grace_sleep = None;
+            tokio::pin!(grace_sleep);
 
             loop {
-                let next = if let Some(deadline) = grace_deadline {
+                let next = if let Some(sleep) = grace_sleep.as_mut().as_pin_mut() {
                     tokio::select! {
                         biased;
                         item = pending.next() => item,
-                        _ = tokio::time::sleep_until(deadline) => None,
+                        _ = sleep => None,
                     }
                 } else {
                     pending.next().await
@@ -1223,7 +1224,7 @@ impl SetDisks {
                     Ok((res, elapsed)) => match res {
                         Ok(file_info) => {
                             // Votes only determine whether to arm the grace timer.
-                            let can_vote = grace_deadline.is_none() && !conflicting;
+                            let can_vote = grace_sleep.is_none() && !conflicting;
                             let valid = if let Some(observations) = &mut observations {
                                 let observation = MetadataFanoutObservation::from_file_info(&file_info, elapsed);
                                 let valid = observation.valid;
@@ -1269,12 +1270,12 @@ impl SetDisks {
                         slots[index].result = Some(Err(DiskError::Unexpected));
                     }
                 }
-                if grace_deadline.is_none()
+                if grace_sleep.is_none()
                     && !conflicting
                     && !pending.is_empty()
                     && required_quorum.is_some_and(|quorum| matching_votes >= quorum)
                 {
-                    grace_deadline = Some(tokio::time::Instant::now() + FULL_WAIT_POST_QUORUM_STRAGGLER_GRACE);
+                    grace_sleep.set(Some(tokio::time::sleep(FULL_WAIT_POST_QUORUM_STRAGGLER_GRACE)));
                 }
             }
             // Dropping remaining `AbortOnDropJoinHandle`s aborts hung tasks.

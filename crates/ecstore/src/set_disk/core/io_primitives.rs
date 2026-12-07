@@ -11850,23 +11850,27 @@ mod tests {
                 (ENV_RUSTFS_GET_METADATA_SLOWTAIL_FAULT_OBJECT_PREFIX, Some("objects/")),
             ],
             async {
-                let started = Instant::now();
-                let (parts_metadata, errs, _diagnostics) = tokio::time::timeout(
-                    Duration::from_millis(1200),
-                    SetDisks::read_all_fileinfo_observed(&disks, bucket, bucket, object, "", true, false, false, true, PARITY),
-                )
-                .await
-                .expect("3x4 metadata read with 4 hung drives must NOT stall for 5s")
-                .expect("metadata fanout should succeed on 8 surviving drives");
-                let elapsed = started.elapsed();
-                assert!(
-                    elapsed < Duration::from_millis(1000),
-                    "3x4 SIGSTOP metadata read must finish sub-second, took {elapsed:?}"
-                );
-                let ok_count = parts_metadata.iter().filter(|fi| fi.name == object).count();
-                assert_eq!(ok_count, 8, "all 8 surviving drives must be observed");
-                for (hung_slot, err) in errs.iter().enumerate().take(4) {
-                    assert_eq!(*err, Some(DiskError::Timeout), "hung slot {hung_slot} should be reported as Timeout");
+                for early_stop in [false, true] {
+                    let started = Instant::now();
+                    let (parts_metadata, errs, _diagnostics) = tokio::time::timeout(
+                        Duration::from_millis(1200),
+                        SetDisks::read_all_fileinfo_observed(
+                            &disks, bucket, bucket, object, "", true, false, false, early_stop, PARITY,
+                        ),
+                    )
+                    .await
+                    .expect("3x4 metadata read with 4 hung drives must NOT stall for 5s")
+                    .expect("metadata fanout should succeed on 8 surviving drives");
+                    let elapsed = started.elapsed();
+                    assert!(
+                        elapsed < Duration::from_millis(1000),
+                        "3x4 SIGSTOP metadata read must finish sub-second, took {elapsed:?}"
+                    );
+                    let ok_count = parts_metadata.iter().filter(|fi| fi.name == object).count();
+                    assert_eq!(ok_count, 8, "all 8 surviving drives must be observed");
+                    for (hung_slot, err) in errs.iter().enumerate().take(4) {
+                        assert_eq!(*err, Some(DiskError::Timeout), "hung slot {hung_slot} should be reported as Timeout");
+                    }
                 }
             },
         )
