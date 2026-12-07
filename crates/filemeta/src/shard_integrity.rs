@@ -17,7 +17,7 @@
 //! authority comes from the root stored in the selected object's metadata.
 
 use crate::{Error, FileInfo, Result};
-use rustfs_utils::http::{contains_key_str, get_consistent_str, insert_str, remove_str};
+use rustfs_utils::http::{contains_key_str, get_consistent_str, insert_str, strip_internal_prefix_preserving_case};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -342,9 +342,16 @@ pub fn descriptor_from_metadata(metadata: &HashMap<String, String>) -> Result<Op
 }
 
 pub fn clear_integrity_metadata(metadata: &mut HashMap<String, String>) {
-    for suffix in [SUFFIX_SHARD_INTEGRITY, SUFFIX_INLINE_INTEGRITY, SUFFIX_UPLOAD_INTEGRITY] {
-        remove_str(metadata, suffix);
+    if metadata.is_empty() {
+        return;
     }
+    metadata.retain(|key, _| {
+        strip_internal_prefix_preserving_case(key).is_none_or(|suffix| {
+            !suffix.eq_ignore_ascii_case(SUFFIX_SHARD_INTEGRITY)
+                && !suffix.eq_ignore_ascii_case(SUFFIX_INLINE_INTEGRITY)
+                && !suffix.eq_ignore_ascii_case(SUFFIX_UPLOAD_INTEGRITY)
+        })
+    });
 }
 
 impl FileInfo {
@@ -408,6 +415,23 @@ mod tests {
         part.stripes = 2;
         part.root = [7; 32];
         part
+    }
+
+    #[test]
+    fn integrity_cleanup_removes_both_compatibility_prefixes_only() {
+        let mut metadata = HashMap::from([
+            ("x-amz-meta-shard-integrity-v1".to_owned(), "user metadata".to_owned()),
+            ("x-rustfs-internal-shard-integrity-v10".to_owned(), "other revision".to_owned()),
+        ]);
+        let expected = metadata.clone();
+        for suffix in [SUFFIX_SHARD_INTEGRITY, SUFFIX_INLINE_INTEGRITY, SUFFIX_UPLOAD_INTEGRITY] {
+            metadata.insert(format!("X-RustFS-Internal-{suffix}"), "old proof".to_owned());
+            metadata.insert(format!("x-minio-internal-{}", suffix.to_ascii_uppercase()), "old proof".to_owned());
+        }
+
+        clear_integrity_metadata(&mut metadata);
+
+        assert_eq!(metadata, expected);
     }
 
     #[test]
