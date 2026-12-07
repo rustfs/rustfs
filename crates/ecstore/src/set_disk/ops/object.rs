@@ -5966,11 +5966,13 @@ impl SetDisks {
                         // overwritten by the inbound replication metadata.
                         if replication_lww_applicable(opts) {
                             let stored = stored_replication_category_metadata(existing);
-                            let mut merged = parts_metadatas[response_metadata_slot].metadata.clone();
-                            if merge_replication_metadata_lww(&mut merged, &stored, opts) {
-                                for (pfi, disk) in parts_metadatas.iter_mut().zip(shuffle_disks.iter()) {
+                            let (earlier_slots, response_and_later) = parts_metadatas.split_at_mut(response_metadata_slot);
+                            let response_metadata = &mut response_and_later[0].metadata;
+                            if merge_replication_metadata_lww(response_metadata, &stored, opts) {
+                                // The response slot is the last online disk in this layout.
+                                for (pfi, disk) in earlier_slots.iter_mut().zip(&shuffle_disks) {
                                     if disk.is_some() {
-                                        pfi.metadata = merged.clone();
+                                        pfi.metadata = response_metadata.clone();
                                     }
                                 }
                             }
@@ -16373,14 +16375,18 @@ mod replication_lww_tests {
         make_bucket(&disk_stores, bucket).await;
         seed_local_tagged_version(&set_disks, bucket, object, &version_id).await;
 
-        put_version(
-            &set_disks,
-            bucket,
-            object,
-            &version_id,
-            &inbound_tagging_opts(&version_id, "site=remote", T_OLD),
-        )
-        .await;
+        let mut incoming = inbound_tagging_opts(&version_id, "site=remote", T_OLD);
+        incoming.write_completion = crate::object_api::WriteCompletion::TailDrained;
+        put_version(&set_disks, bucket, object, &version_id, &incoming).await;
+
+        for disk in &disk_stores {
+            let stored = disk
+                .read_version("", bucket, object, &version_id, &ReadOptions::default())
+                .await
+                .expect("tail-drained PUT must commit metadata on every disk");
+            assert_eq!(stored.metadata.get(AMZ_OBJECT_TAGGING).map(String::as_str), Some("site=local"));
+            assert_eq!(get_str(&stored.metadata, SUFFIX_TAGGING_TIMESTAMP).as_deref(), Some(T_LOCAL));
+        }
 
         let info = version_info(&set_disks, bucket, object, &version_id).await;
         assert_eq!(
