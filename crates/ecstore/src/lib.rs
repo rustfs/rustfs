@@ -107,6 +107,9 @@ pub mod fuzz_exports {
     pub use crate::disk::DeleteOptions;
     pub use crate::erasure::coding::{BitrotReader, BitrotWriter, ShardChunkRead, ShardSource, bitrot_verify};
     pub use crate::set_disk::multipart_object_checksum_record;
+    pub use crate::store::list_objects::{
+        FuzzParsedObjectMarker, fuzz_encode_listing_scan_marker, fuzz_escape_list_marker, fuzz_parse_object_marker,
+    };
     pub use rustfs_gateway_core::{CodecError, DocumentReading, MetaView, OperationCodec, RequestBody, TargetKind};
     pub use rustfs_gateway_http::{Limits, WireRequest};
     pub use rustfs_gateway_types::{ErrorCode, cors_tagging, dto, persistence};

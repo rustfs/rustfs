@@ -2718,6 +2718,89 @@ fn test_validate_ssec_for_read_spoofed_md5() {
 }
 
 #[test]
+fn read_header_validation_preserves_sse_family_precedence() {
+    use rustfs_utils::http::object_encryption_keys::MINIO_INTERNAL_ENCRYPTION_SSEC_SEALED_KEY_HEADER;
+
+    const CUSTOMER: &str = "x-amz-server-side-encryption-customer-algorithm";
+    const MANAGED: &str = "x-amz-server-side-encryption";
+    const HEADER_NAMES: [&str; 6] = [
+        CUSTOMER,
+        "x-amz-server-side-encryption-customer-key",
+        "x-amz-server-side-encryption-customer-key-md5",
+        MANAGED,
+        "x-amz-server-side-encryption-aws-kms-key-id",
+        "x-amz-server-side-encryption-context",
+    ];
+    let objects = [
+        (HashMap::new(), false, false),
+        (HashMap::from([(MANAGED.to_owned(), "AES256".to_owned())]), false, true),
+        (HashMap::from([(CUSTOMER.to_owned(), "AES256".to_owned())]), true, false),
+        (
+            HashMap::from([
+                (CUSTOMER.to_owned(), "AES256".to_owned()),
+                (MANAGED.to_owned(), "AES256".to_owned()),
+            ]),
+            true,
+            true,
+        ),
+        (
+            HashMap::from([(MINIO_INTERNAL_ENCRYPTION_SSEC_SEALED_KEY_HEADER.to_owned(), "sealed".to_owned())]),
+            cfg!(feature = "m-compatible"),
+            false,
+        ),
+    ];
+
+    for (metadata, object_ssec, object_managed) in objects {
+        for mask in 0..(1 << HEADER_NAMES.len()) {
+            for unrelated in [0, 65] {
+                let mut headers = HeaderMap::new();
+                headers.insert(http::header::RANGE, http::HeaderValue::from_static("bytes=0-9"));
+                headers.insert("x-amz-server-side-encryption-future", http::HeaderValue::from_static("ignored"));
+                for index in 0..unrelated {
+                    let name: http::HeaderName = format!("x-fixture-{index}").parse().expect("valid fixture name");
+                    headers.insert(name, http::HeaderValue::from_static("ignored"));
+                }
+                for (bit, header) in HEADER_NAMES.iter().enumerate() {
+                    if mask & (1 << bit) != 0 {
+                        headers.insert(*header, http::HeaderValue::from_static("present"));
+                    }
+                }
+
+                let req_ssec = mask & 0b000111 != 0;
+                let req_managed = mask & 0b111000 != 0;
+                let expected = match (object_ssec, object_managed, req_ssec, req_managed) {
+                    (true, _, _, true) => Some((
+                        S3ErrorCode::InvalidArgument,
+                        "Server-side encryption headers cannot be used with an object encrypted using SSE-C.",
+                    )),
+                    (false, true, true, _) => Some((
+                        S3ErrorCode::InvalidArgument,
+                        "SSE-C headers cannot be used with an object encrypted using server-side managed encryption.",
+                    )),
+                    (false, false, true, _) => Some((
+                        S3ErrorCode::InvalidRequest,
+                        "The object was stored without SSE-C. The correct SSE-C parameters must not be provided.",
+                    )),
+                    (false, _, false, true) => Some((
+                        S3ErrorCode::InvalidArgument,
+                        "The object is not encrypted with server-side encryption. Do not provide server-side encryption headers.",
+                    )),
+                    _ => None,
+                };
+                let actual = validate_sse_headers_for_read(&metadata, &headers);
+                if let Some((code, message)) = expected {
+                    let error = actual.expect_err("incompatible headers must fail");
+                    assert_eq!(error.code, code, "header mask {mask:06b}");
+                    assert_eq!(error.message, message, "header mask {mask:06b}");
+                } else {
+                    actual.expect("compatible headers must pass this check");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn test_validate_sse_headers_for_read_rejects_kms_on_plain_object() {
     let mut headers = HeaderMap::new();
     headers.insert("x-amz-server-side-encryption", http::HeaderValue::from_static("aws:kms"));

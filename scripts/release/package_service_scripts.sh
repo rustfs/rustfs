@@ -10,8 +10,12 @@ set -e
 if ! getent passwd rustfs > /dev/null 2>&1; then
     useradd -r -s /bin/false -d /opt/rustfs rustfs
 fi
-mkdir -p /opt/rustfs /data/rustfs /var/log/rustfs
-chown rustfs:rustfs /opt/rustfs /data/rustfs /var/log/rustfs
+mkdir -p /opt/rustfs /data/rustfs /var/log/rustfs /var/lib/rustfs
+chown rustfs:rustfs /opt/rustfs /data/rustfs /var/log/rustfs /var/lib/rustfs
+if [ -f /etc/default/rustfs ] && [ ! -L /etc/default/rustfs ]; then
+    chown root:rustfs /etc/default/rustfs
+    chmod 660 /etc/default/rustfs
+fi
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload
     if [ "${1:-}" = configure ]; then
