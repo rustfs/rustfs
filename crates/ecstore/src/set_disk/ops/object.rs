@@ -11827,7 +11827,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             .iter()
             .map(|dobj| object_name_disk_identity(&dobj.object_name))
             .collect();
-        let mut unique_objects = HashSet::new();
+        let mut unique_objects = invalidated_names;
         let lock_bucket: Option<Arc<str>> = (!opts.no_lock).then(|| Arc::from(bucket));
         for lock_name in &lock_names {
             if unique_objects.insert(lock_name.as_ref())
@@ -11852,7 +11852,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
 
         let mut raw_lock_summary = DeleteObjectsStageSummary::new("raw_acquire", objects.len(), unique_lock_count);
         if opts.no_lock {
-            locked_objects = unique_objects.into_iter().map(Arc::from).collect();
+            locked_objects = unique_objects.drain().map(Arc::from).collect();
         } else if dist_erasure {
             (failed_map, locked_objects, dist_batch_lock_ids) = self.acquire_dist_delete_object_locks_batch(&batch).await;
         } else {
@@ -11870,6 +11870,8 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     .insert(key.object, format!("{err:?}"));
             }
         }
+        let mut invalidated_names = unique_objects;
+        invalidated_names.clear();
 
         let failed_for_bucket = failed_map.get(bucket);
         let failed_lock_count = failed_for_bucket.map_or(0, HashMap::len);
