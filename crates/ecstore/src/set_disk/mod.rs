@@ -5305,11 +5305,15 @@ impl ErasureCache {
     }
 
     fn get_for_file_info(&self, fi: &FileInfo) -> Result<Arc<coding::Erasure>> {
+        self.get_for_file_info_with_codec(fi, fi.uses_legacy_checksum)
+    }
+
+    fn get_for_file_info_with_codec(&self, fi: &FileInfo, uses_legacy: bool) -> Result<Arc<coding::Erasure>> {
         self.get_or_try_insert(ErasureCacheKey {
             data_shards: fi.erasure.data_blocks,
             parity_shards: fi.erasure.parity_blocks,
             block_size: fi.erasure.block_size,
-            uses_legacy: fi.uses_legacy_checksum,
+            uses_legacy,
         })
         .map_err(Error::from)
     }
@@ -5351,6 +5355,20 @@ mod erasure_cache_tests {
             assert!(!Arc::ptr_eq(&first, &shell));
         }
         assert_eq!(cache.entries.read().len(), 5);
+    }
+
+    #[test]
+    fn explicit_modern_codec_does_not_reuse_a_legacy_shell() {
+        let cache = ErasureCache::new();
+        let mut fi = FileInfo::new("object", 4, 2);
+        fi.uses_legacy_checksum = true;
+        let legacy = cache.get_for_file_info(&fi).expect("legacy read shell");
+        let modern = cache.get_for_file_info_with_codec(&fi, false).expect("modern write shell");
+
+        assert!(legacy.uses_legacy_codec());
+        assert!(!modern.uses_legacy_codec());
+        assert!(Arc::ptr_eq(&modern, &cache.get_for_file_info_with_codec(&fi, false).unwrap()));
+        assert_eq!(cache.entries.read().len(), 2);
     }
 
     #[test]
@@ -7063,11 +7081,11 @@ async fn build_inline_bitrot_readers_from_refs_with_frame_size(
 /// Resolve the bitrot checksum algorithm for one part, honoring the legacy
 /// HighwayHash flag.
 fn part_checksum_algorithm(fi: &FileInfo, part_number: usize) -> HashAlgorithm {
-    let checksum_info = fi.erasure.get_checksum_info(part_number);
-    if fi.uses_legacy_checksum && checksum_info.algorithm == HashAlgorithm::HighwayHash256S {
+    let algorithm = fi.erasure.get_checksum_algorithm(part_number);
+    if fi.uses_legacy_checksum && algorithm == HashAlgorithm::HighwayHash256S {
         HashAlgorithm::HighwayHash256SLegacy
     } else {
-        checksum_info.algorithm
+        algorithm
     }
 }
 
@@ -7101,21 +7119,10 @@ fn try_decode_inline_data_shards(
     let checksum_algo = part_checksum_algorithm(fi, part.number);
     let hash_size = checksum_algo.size();
     let part_size = inline_erasure_shard_file_size(part.size, fi.erasure.block_size, data_shards, fi.uses_legacy_checksum);
-    let encoded_size = if frame_size == shard_size {
-        part_size
-            .div_ceil(shard_size)
-            .checked_mul(hash_size)?
-            .checked_add(part_size)?
-    } else {
-        let mut remaining = part_size;
-        let mut total = 0usize;
-        while remaining > 0 {
-            let payload = remaining.min(frame_size);
-            total = total.checked_add(hash_size)?.checked_add(payload)?;
-            remaining -= payload;
-        }
-        total
-    };
+    let encoded_size = part_size
+        .div_ceil(frame_size)
+        .checked_mul(hash_size)?
+        .checked_add(part_size)?;
     let stride = frame_size.checked_add(hash_size)?;
     // Metadata early-stop can cache this body, so require exact framing even
     // when the caller explicitly skips bitrot digest verification.
@@ -7131,6 +7138,13 @@ fn try_decode_inline_data_shards(
         }
         disk_call_counters::record(_object, disk_call_counters::KIND_BODY_DECODE, 0);
     }
+    // A complete object in the first frame can share its verified payload.
+    if object_size <= fi.erasure.block_size && object_size <= part_size && part_size <= frame_size {
+        let raw = data_files.first()?.data.as_ref()?;
+        let verified = coding::verified_bitrot_frame(&checksum_algo, skip_verify_bitrot, raw).ok()?;
+        return Some(raw.slice_ref(verified.get(..object_size)?));
+    }
+
     let mut body = Vec::with_capacity(object_size);
     if frame_size == shard_size {
         for (frame, offset) in (0..object_size).step_by(fi.erasure.block_size).enumerate() {
@@ -7170,12 +7184,12 @@ fn try_decode_inline_data_shards(
                 let end = cursor.checked_add(frame_need)?;
                 let block = raw.get(cursor..end)?;
                 let data = coding::verified_bitrot_frame(&checksum_algo, skip_verify_bitrot, block).ok()?;
-                body.extend_from_slice(data);
+                let payload = data.len().min(object_size - body.len());
+                body.extend_from_slice(&data[..payload]);
                 cursor = end;
                 remaining -= payload_len;
             }
-            if body.len() >= object_size {
-                body.truncate(object_size);
+            if body.len() == object_size {
                 return Some(Bytes::from(body));
             }
         }

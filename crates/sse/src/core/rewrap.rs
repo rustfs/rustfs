@@ -15,7 +15,6 @@
 //! Re-wrap a stored data key onto its master key's current version.
 
 use crate::core::keying::context::{build_object_encryption_context, decode_minio_kms_context};
-use crate::core::keying::metadata::recode_minio_kms_context;
 use crate::error::SseError;
 use crate::host::SseHost;
 use crate::kms::provider::kms_sse_dek_provider;
@@ -25,7 +24,7 @@ use rustfs_utils::http::headers::AMZ_ENCRYPTION_KMS;
 use rustfs_utils::http::object_encryption_keys::{
     INTERNAL_ENCRYPTION_KEY_HEADER, MINIO_INTERNAL_ENCRYPTION_KMS_DATA_KEY_HEADER,
     MINIO_INTERNAL_ENCRYPTION_KMS_SEALED_KEY_HEADER, MINIO_INTERNAL_ENCRYPTION_S3_SEALED_KEY_HEADER, SSEType,
-    contains_managed_encryption_metadata, normalize_managed_metadata,
+    contains_managed_encryption_metadata, managed_encryption_metadata_value,
 };
 use std::collections::HashMap;
 
@@ -79,11 +78,7 @@ pub async fn rewrap_object_encryption_metadata(
         None => SSEType::SseS3,
     };
 
-    let normalized_metadata = normalize_managed_metadata(metadata, Some(recode_minio_kms_context));
-    let Some(envelope_b64) = normalized_metadata
-        .get(INTERNAL_ENCRYPTION_KEY_HEADER)
-        .or_else(|| metadata.get(MINIO_INTERNAL_ENCRYPTION_KMS_DATA_KEY_HEADER))
-    else {
+    let Some(envelope_b64) = managed_encryption_metadata_value(metadata, INTERNAL_ENCRYPTION_KEY_HEADER) else {
         return Ok(ObjectDekRewrapOutcome::NotApplicable);
     };
     let encrypted_data_key = BASE64_STANDARD
@@ -100,7 +95,7 @@ pub async fn rewrap_object_encryption_metadata(
     } else {
         None
     };
-    let object_context = build_object_encryption_context(bucket, key, kms_context.as_ref());
+    let object_context = build_object_encryption_context(bucket, key, kms_context);
 
     // The same provider selection as the managed decrypt path.
     let provider = kms_sse_dek_provider(host).await?;
@@ -122,14 +117,13 @@ pub async fn rewrap_object_encryption_metadata(
         MINIO_INTERNAL_ENCRYPTION_KMS_SEALED_KEY_HEADER,
         MINIO_INTERNAL_ENCRYPTION_S3_SEALED_KEY_HEADER,
     ];
-    let old_envelope_b64 = envelope_b64.clone();
     let new_envelope_b64 = BASE64_STANDARD.encode_to_string(&response.ciphertext);
     let mut overrides = HashMap::new();
     for (stored_name, stored_value) in metadata {
         let is_envelope_slot = REWRAP_ENVELOPE_HEADERS
             .iter()
             .any(|header| stored_name.eq_ignore_ascii_case(header));
-        if is_envelope_slot && *stored_value == old_envelope_b64 {
+        if is_envelope_slot && stored_value == envelope_b64 {
             overrides.insert(stored_name.clone(), new_envelope_b64.clone());
         }
     }

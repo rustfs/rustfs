@@ -56,6 +56,11 @@ fn smoke_fuzz_compression_stream() {
 }
 
 #[test]
+fn smoke_fuzz_extract_quota() {
+    replay_checked_in_corpus("fuzz_extract_quota", rustfs_fuzz::fuzz_extract_quota);
+}
+
+#[test]
 fn smoke_fuzz_bucket_config_clear() {
     replay_checked_in_corpus("local_metadata", rustfs_fuzz::fuzz_bucket_config_clear);
 }
@@ -68,6 +73,17 @@ fn smoke_fuzz_erasure_range_decode() {
 #[test]
 fn smoke_fuzz_filemeta_version_history() {
     replay_checked_in_corpus("fuzz_filemeta_version_history", rustfs_fuzz::fuzz_filemeta_version_history);
+}
+
+#[test]
+fn smoke_fuzz_fleet_capability_protocol() {
+    let committed = committed_corpus("fuzz_fleet_capability_protocol");
+    for (_, input) in &committed {
+        rustfs_fuzz::fuzz_fleet_capability_protocol(input);
+    }
+    for input in synthetic_corpus(0x9973_F1EE_7CA9, 64) {
+        rustfs_fuzz::fuzz_fleet_capability_protocol(&input);
+    }
 }
 
 #[test]
@@ -776,4 +792,104 @@ fn smoke_fuzz_s3_select_sql() {
     for input in &corpus {
         rustfs_fuzz::fuzz_s3_select_sql(input);
     }
+}
+
+#[test]
+fn smoke_fuzz_delete_options_and_bulk_paths() {
+    let mut corpus = synthetic_corpus(0xDE10_9A74_0007, 64);
+    corpus.push(b"{}".to_vec());
+    corpus.push(
+        serde_json::to_vec(&json!({
+            "recursive": true,
+            "immediate": false,
+            "undo_write": true,
+            "undo_delete": true,
+            "old_data_dir": "11111111-2222-3333-4444-555555555555",
+            "delete_recovery_bucket_incarnation": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "recoverable_delete": true,
+            "orphan_data_dir": false
+        }))
+        .unwrap(),
+    );
+    for path_seed in [
+        "UPPER/CASE/Key.TXT",
+        "utf8/日本語/données/émoji.bin",
+        "dir/",
+        "a/b/c/",
+        "nested/object",
+        "nested\\object",
+        "a\\\\b\\c\\",
+        "spaces in key/sub dir/",
+        "../escape/./dot//double",
+    ] {
+        corpus.push(path_seed.as_bytes().to_vec());
+    }
+    for input in &corpus {
+        rustfs_fuzz::fuzz_delete_options_and_bulk_paths(input);
+    }
+}
+
+#[test]
+fn smoke_fuzz_filemeta_version_and_null_marker() {
+    let mut corpus = synthetic_corpus(0xF11E_0000_0008, 64);
+    // All-zero and high-entropy seeds stress equal-mod_time ties and null-marker replacement.
+    corpus.push(vec![0u8; 128]);
+    corpus.push(vec![1u8; 128]);
+    corpus.push((0u8..=255u8).collect());
+    for input in &corpus {
+        rustfs_fuzz::fuzz_filemeta_version_and_null_marker(input);
+    }
+}
+
+#[test]
+fn smoke_ephyra_range_checksum_wildcard_regressions() {
+    use rustfs_rio::{ChecksumType, read_checksums, read_part_checksums, try_read_checksums, try_read_part_checksums};
+    use rustfs_storage_api::HTTPRangeSpec;
+    use rustfs_utils::string::match_as_pattern_prefix;
+
+    // BUG-1A / BUG-1B: 0-byte suffix, zero suffix, negative start, inverted range, i64::MIN overflow
+    for (is_suffix_length, start, end, res_size) in [
+        (true, -1, -1, 0),
+        (true, 35, -1, 0),
+        (true, 0, -1, 20),
+        (true, i64::MIN, -1, 20),
+        (false, i64::MIN, 158, 0),
+        (false, i64::MIN + 1, -1, 1),
+        (false, 84, 37, 85),
+        (false, 1, 0, 151),
+        (false, -183, 15, 0),
+    ] {
+        let spec = HTTPRangeSpec {
+            is_suffix_length,
+            start,
+            end,
+        };
+        assert!(spec.get_length(res_size).is_err());
+        assert!(spec.get_offset_length(res_size).is_err());
+    }
+
+    // BUG-2 / BUG-3: crafted varint parts_count must never panic or OOM
+    let mut overflow_buf = vec![];
+    // CRC32C (1) | MULTIPART (1<<16) | INCLUDES_MULTIPART (1<<18) = 0x50001 -> varint [0x81, 0x80, 0x14]
+    overflow_buf.extend_from_slice(&[0x81, 0x80, 0x14, 0x11, 0x22, 0x33, 0x44]);
+    // varint for u64::MAX (10 bytes)
+    overflow_buf.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01]);
+    assert!(read_checksums(&overflow_buf, 0).0.is_empty());
+    assert!(read_part_checksums(&overflow_buf).is_empty());
+    assert!(try_read_checksums(&overflow_buf, 1).is_err());
+    assert!(try_read_part_checksums(&overflow_buf).is_err());
+
+    // Synthetic malformed buffers into read_checksums / read_part_checksums must never panic
+    for input in synthetic_corpus(0xC4EC_5000_0007, 128) {
+        let _ = read_checksums(&input, 0);
+        let _ = read_checksums(&input, 1);
+        let _ = read_checksums(&input, i32::MIN);
+        let _ = read_part_checksums(&input);
+    }
+
+    // BUG-4: single-char '?' wildcard must not skip subsequent byte
+    assert!(!match_as_pattern_prefix("?a", "ab"));
+    assert!(!match_as_pattern_prefix("a?c", "aXd"));
+    assert!(match_as_pattern_prefix("a?*", "aXcd"));
+    let _ = ChecksumType::CRC32C;
 }

@@ -163,17 +163,17 @@ rustfs-dst-runtime = { path = "vendor/rustfs-dst-runtime", default-features = fa
 rustfs-dst-faults = { path = "vendor/rustfs-dst-faults", default-features = false }
 
 # Pin the gateway and its protocol crates to the same revision.
-rustfs-gateway-types = { git = "https://github.com/rustfs/gateway.git", rev = "ccead0d4c0d595a5ae84ac8d685f8326e8c69974", version = "0.44.0", default-features = false }
-rustfs-gateway-stream = { git = "https://github.com/rustfs/gateway.git", rev = "ccead0d4c0d595a5ae84ac8d685f8326e8c69974", version = "0.2.0", default-features = false }
+rustfs-gateway-types = { git = "https://github.com/rustfs/gateway.git", rev = "68d0671ded53d0a4039861bcf5da3cf06979ccbc", version = "0.44.0", default-features = false }
+rustfs-gateway-stream = { git = "https://github.com/rustfs/gateway.git", rev = "68d0671ded53d0a4039861bcf5da3cf06979ccbc", version = "0.2.0", default-features = false }
 # The gateway framework itself, consumed for its extension traits by the ring-2
 # adapter. `default-features = false` keeps the `server` feature, and with it the
 # server crate, out of the build.
-rustfs-gateway = { git = "https://github.com/rustfs/gateway.git", rev = "ccead0d4c0d595a5ae84ac8d685f8326e8c69974", version = "0.70.0", default-features = false }
+rustfs-gateway = { git = "https://github.com/rustfs/gateway.git", rev = "68d0671ded53d0a4039861bcf5da3cf06979ccbc", version = "0.70.0", default-features = false }
 # Test-only: builds the `EffectiveHost` a host-resolution test queries with.
-rustfs-gateway-http = { git = "https://github.com/rustfs/gateway.git", rev = "ccead0d4c0d595a5ae84ac8d685f8326e8c69974", default-features = false }
-rustfs-gateway-core = { git = "https://github.com/rustfs/gateway.git", rev = "ccead0d4c0d595a5ae84ac8d685f8326e8c69974", version = "0.67.0", default-features = false }
-rustfs-gateway-corpus-recorder = { git = "https://github.com/rustfs/gateway.git", rev = "ccead0d4c0d595a5ae84ac8d685f8326e8c69974", version = "0.1.0", default-features = false }
-rustfs-gateway-dialect-rustfs-admin = { git = "https://github.com/rustfs/gateway.git", rev = "ccead0d4c0d595a5ae84ac8d685f8326e8c69974", version = "0.15.0", default-features = false }
+rustfs-gateway-http = { git = "https://github.com/rustfs/gateway.git", rev = "68d0671ded53d0a4039861bcf5da3cf06979ccbc", default-features = false }
+rustfs-gateway-core = { git = "https://github.com/rustfs/gateway.git", rev = "68d0671ded53d0a4039861bcf5da3cf06979ccbc", version = "0.67.0", default-features = false }
+rustfs-gateway-corpus-recorder = { git = "https://github.com/rustfs/gateway.git", rev = "68d0671ded53d0a4039861bcf5da3cf06979ccbc", version = "0.1.0", default-features = false }
+rustfs-gateway-dialect-rustfs-admin = { git = "https://github.com/rustfs/gateway.git", rev = "68d0671ded53d0a4039861bcf5da3cf06979ccbc", version = "0.15.0", default-features = false }
 
 # Async Runtime and Networking
 async-channel = "2.5.0"
@@ -199,7 +199,7 @@ http-body = "1.1.0"
 http-body-util = "0.1.5"
 memchr = "2.8.3"
 minlz = "1.2.3"
-reqwest = "0.13.5"
+reqwest = { version = "0.13.5", default-features = false }
 rustfs-kafka-async = { version = "1.5.0" }
 slab = { version = "0.4.12" }
 socket2 = { version = "0.6.5" }
@@ -208,7 +208,7 @@ tokio-rustls = { default-features = false, version = "0.26.6" }
 tokio-stream = { version = "0.1.19" }
 tokio-test = "0.4.6"
 tokio-util = { version = "0.7.20" }
-tonic = { version = "0.14.9" }
+tonic = { version = "0.14.9", default-features = false }
 tonic-prost = { version = "0.14.9" }
 tonic-prost-build = { version = "0.14.9" }
 tower = { version = "0.5.3" }
@@ -237,7 +237,7 @@ serde = { version = "1.0.229" }
 serde-value = "0.7.0"
 serde_ignored = { version = "0.1" }
 serde_with = { version = "3", default-features = false, features = ["macros", "std"] }
-serde_json = { version = "1.0.154" }
+serde_json = { version = "1.0.157" }
 serde_urlencoded = "0.7.1"
 
 # Cryptography and Security
@@ -308,7 +308,7 @@ crossbeam-queue = "0.3.14"
 crossbeam-channel = "0.5.17"
 crossbeam-deque = "0.8.8"
 crossbeam-utils = "0.8.23"
-datafusion = { default-features = false, version = "56.0.0" }
+datafusion = { default-features = false, version = "=54.2.0" }
 derive_builder = "0.20.2"
 ed25519-dalek = "3.0.0"
 enumset = "1.1.15"

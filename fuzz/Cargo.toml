@@ -64,6 +64,7 @@ uuid = { version = "1.29.3", features = ["v4", "serde"] }
 [patch.crates-io]
 hyper = { path = "../vendor/hyper" }
 nkeys = { path = "../vendor/nkeys" }
+zstd = { path = "../crates/zstd-compat" }
 
 [profile.dev]
 debug = "line-tables-only"
@@ -308,6 +309,14 @@ bench = false
 [[bin]]
 name = "peer_ip_snapshot"
 path = "fuzz_targets/peer_ip_snapshot.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_extract_quota"
+path = "fuzz_targets/fuzz_extract_quota.rs"
+required-features = ["core"]
 test = false
 doc = false
 bench = false

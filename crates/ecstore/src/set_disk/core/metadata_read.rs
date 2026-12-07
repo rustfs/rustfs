@@ -116,6 +116,7 @@ pub(super) const ENV_RUSTFS_GET_METADATA_READ_VERSION_COALESCE_DELAY_MICROS: &st
     "RUSTFS_GET_METADATA_READ_VERSION_COALESCE_DELAY_MICROS";
 const DEFAULT_GET_METADATA_READ_VERSION_COALESCE_DELAY_MICROS: u64 = 200;
 const METRIC_GET_METADATA_READ_VERSION_COALESCER_TOTAL: &str = "rustfs_get_metadata_read_version_coalescer_total";
+const INLINE_READ_VERSION_BATCH_ITEMS: usize = 8;
 
 fn metadata_metrics_path(bucket: &str) -> &'static str {
     if crate::bucket::utils::is_meta_bucketname(bucket) {
@@ -228,7 +229,13 @@ impl ReadVersionCoalescerKey {
 
 #[derive(Default)]
 struct ReadVersionCoalescer {
-    lanes: HashMap<ReadVersionCoalescerKey, Vec<CoalescedReadVersionRequest>>,
+    lanes: HashMap<ReadVersionCoalescerKey, ReadVersionCoalescerLane>,
+}
+
+#[derive(Default)]
+struct ReadVersionCoalescerLane {
+    pending: Vec<CoalescedReadVersionRequest>,
+    delayed_flush: Option<tokio::task::AbortHandle>,
 }
 
 fn read_version_coalescer() -> &'static Mutex<ReadVersionCoalescer> {
@@ -306,19 +313,25 @@ pub(super) async fn enqueue_coalesced_read_version(
     let pending = {
         let mut coalescer = read_version_coalescer().lock().await;
         let lane = coalescer.lanes.entry(lane_key).or_default();
-        let schedule_delayed_flush = lane.is_empty();
-        lane.push(request);
-        if lane.len() >= BATCH_READ_VERSION_MAX_ITEMS {
-            coalescer.lanes.remove(&lane_key)
-        } else if schedule_delayed_flush {
-            let disk = disk.clone();
-            let task_opts = *opts;
-            tokio::spawn(async move {
-                tokio::time::sleep(read_version_coalescing_delay()).await;
-                flush_read_version_coalescer_lane(lane_key, disk, task_opts).await;
-            });
-            None
+        lane.pending.push(request);
+        if lane.pending.len() >= BATCH_READ_VERSION_MAX_ITEMS {
+            coalescer.lanes.remove(&lane_key).map(|lane| {
+                if let Some(delayed_flush) = lane.delayed_flush {
+                    delayed_flush.abort();
+                }
+                lane.pending
+            })
         } else {
+            if lane.delayed_flush.is_none() {
+                let disk = disk.clone();
+                let task_opts = *opts;
+                let delay = tokio::time::sleep(read_version_coalescing_delay());
+                let task = tokio::spawn(async move {
+                    delay.await;
+                    flush_read_version_coalescer_lane(lane_key, tokio::task::id(), disk, task_opts).await;
+                });
+                lane.delayed_flush = Some(task.abort_handle());
+            }
             None
         }
     };
@@ -335,10 +348,23 @@ pub(super) async fn enqueue_coalesced_read_version(
     response
 }
 
-async fn flush_read_version_coalescer_lane(lane_key: ReadVersionCoalescerKey, disk: DiskStore, opts: ReadOptions) {
+async fn flush_read_version_coalescer_lane(
+    lane_key: ReadVersionCoalescerKey,
+    task_id: tokio::task::Id,
+    disk: DiskStore,
+    opts: ReadOptions,
+) {
     let pending = {
         let mut coalescer = read_version_coalescer().lock().await;
-        coalescer.lanes.remove(&lane_key).unwrap_or_default()
+        // A full batch may have drained this lane and another may use its key.
+        match coalescer.lanes.entry(lane_key) {
+            std::collections::hash_map::Entry::Occupied(lane)
+                if lane.get().delayed_flush.as_ref().is_some_and(|flush| flush.id() == task_id) =>
+            {
+                lane.remove().pending
+            }
+            _ => return,
+        }
     };
     flush_read_version_coalescer_pending(lane_key, disk, opts, pending).await;
 }
@@ -347,8 +373,9 @@ async fn flush_read_version_coalescer_pending(
     lane_key: ReadVersionCoalescerKey,
     disk: DiskStore,
     opts: ReadOptions,
-    pending: Vec<CoalescedReadVersionRequest>,
+    mut pending: Vec<CoalescedReadVersionRequest>,
 ) {
+    pending.retain(|request| !request.tx.is_closed());
     if pending.is_empty() {
         return;
     }
@@ -366,7 +393,7 @@ async fn flush_read_version_coalescer_pending(
         }
     }
 
-    let mut senders = Vec::with_capacity(pending.len());
+    let mut senders: smallvec::SmallVec<[_; INLINE_READ_VERSION_BATCH_ITEMS]> = smallvec::SmallVec::with_capacity(pending.len());
     let mut items = Vec::with_capacity(pending.len());
     #[cfg(feature = "diagnostic-read-version-caller")]
     let mut contexts = Vec::with_capacity(pending.len());
@@ -377,7 +404,8 @@ async fn flush_read_version_coalescer_pending(
         contexts.push(request.context);
     }
 
-    let expected_items = items.iter().map(ExpectedBatchReadVersionItem::from).collect::<Vec<_>>();
+    let expected_items: smallvec::SmallVec<[_; INLINE_READ_VERSION_BATCH_ITEMS]> =
+        items.iter().map(ExpectedBatchReadVersionItem::from).collect();
     record_read_version_coalescer_event("attempted_batch", items.len());
     let batch = disk.batch_read_version(BatchReadVersionReq { items, opts });
     #[cfg(feature = "diagnostic-read-version-caller")]
@@ -407,34 +435,51 @@ async fn flush_read_version_coalescer_pending(
 pub(super) fn map_batch_read_version_responses(
     expected_items: &[ExpectedBatchReadVersionItem],
     responses: Vec<BatchReadVersionResp>,
-) -> Vec<crate::disk::error::Result<FileInfo>> {
-    let mut results = (0..expected_items.len())
-        .map(|_| Err(DiskError::other("coalesced read_version response missing")))
-        .collect::<Vec<_>>();
-    let mut seen = vec![false; expected_items.len()];
-    for response in responses {
-        let Some(expected) = expected_items.get(response.index) else {
-            continue;
-        };
-        let Some(slot) = results.get_mut(response.index) else {
-            continue;
-        };
-        if seen[response.index] {
-            *slot = Err(DiskError::other("coalesced read_version response duplicate index"));
-            continue;
-        }
-        seen[response.index] = true;
-        if response.path != expected.path || response.version_id != expected.version_id {
-            *slot = Err(DiskError::other("coalesced read_version response identity mismatch"));
-        } else {
-            *slot = if response.success {
-                Ok(response.file_info)
-            } else {
-                Err(batch_read_version_response_error(response.error_code, response.error))
+) -> impl Iterator<Item = crate::disk::error::Result<FileInfo>> {
+    let (ordered, indexed) = if responses.len() == expected_items.len()
+        && responses
+            .iter()
+            .zip(expected_items)
+            .enumerate()
+            .all(|(index, (response, expected))| {
+                response.index == index && batch_read_version_identity_matches(expected, response)
+            }) {
+        (responses, Vec::new())
+    } else {
+        let mut results = Vec::new();
+        results.resize_with(expected_items.len(), || None);
+        for response in responses {
+            let Some(expected) = expected_items.get(response.index) else {
+                continue;
             };
+            let slot = &mut results[response.index];
+            *slot = Some(if slot.is_some() {
+                Err(DiskError::other("coalesced read_version response duplicate index"))
+            } else if !batch_read_version_identity_matches(expected, &response) {
+                Err(DiskError::other("coalesced read_version response identity mismatch"))
+            } else {
+                map_batch_read_version_item(response)
+            });
         }
+        (Vec::new(), results)
+    };
+    ordered.into_iter().map(map_batch_read_version_item).chain(
+        indexed
+            .into_iter()
+            .map(|slot| slot.unwrap_or_else(|| Err(DiskError::other("coalesced read_version response missing")))),
+    )
+}
+
+fn batch_read_version_identity_matches(expected: &ExpectedBatchReadVersionItem, response: &BatchReadVersionResp) -> bool {
+    response.path == expected.path && response.version_id == expected.version_id
+}
+
+fn map_batch_read_version_item(response: BatchReadVersionResp) -> crate::disk::error::Result<FileInfo> {
+    if response.success {
+        Ok(response.file_info)
+    } else {
+        Err(batch_read_version_response_error(response.error_code, response.error))
     }
-    results
 }
 
 fn batch_read_version_response_error(error_code: u32, error: String) -> DiskError {
@@ -449,17 +494,26 @@ pub(in crate::set_disk) fn bounded_metadata_fanout_order(
     object: &str,
     total_disks: usize,
     default_parity_count: usize,
-) -> Vec<usize> {
+) -> smallvec::SmallVec<[usize; MAX_ERASURE_SET_DRIVE_COUNT]> {
+    let mut order = smallvec::SmallVec::with_capacity(total_disks);
     if default_parity_count == 0 || default_parity_count >= total_disks {
-        return (0..total_disks).collect();
+        order.extend(0..total_disks);
+        return order;
     }
 
     let data_blocks = total_disks - default_parity_count;
-    let start = FileInfo::distribution_start(bucket, object, total_disks);
-    let offset = (start + 1) % total_disks;
-    let mut order = Vec::with_capacity(total_disks);
-    order.extend((0..data_blocks).map(|i| (total_disks + i - offset) % total_disks));
-    order.extend((0..total_disks).filter(|&disk_index| (start + disk_index + 1) % total_disks >= data_blocks));
+    let offset = (FileInfo::distribution_start(bucket, object, total_disks) + 1) % total_disks;
+    let data_start = (total_disks - offset) % total_disks;
+    let data_end = data_start + data_blocks;
+    // The data slots follow logical block order across the wrap.
+    order.extend(data_start..data_end.min(total_disks));
+    order.extend(0..data_end.saturating_sub(total_disks));
+
+    // Parity slots follow physical disk order, so emit any wrapped slots first.
+    let parity_start = data_end % total_disks;
+    let parity_end = parity_start + default_parity_count;
+    order.extend(0..parity_end.saturating_sub(total_disks));
+    order.extend(parity_start..parity_end.min(total_disks));
     order
 }
 
@@ -489,7 +543,11 @@ pub(in crate::set_disk) struct MetadataFanoutObservation {
 
 impl MetadataFanoutObservation {
     pub(in crate::set_disk) fn from_file_info(file_info: &FileInfo, elapsed: Duration) -> Self {
-        if file_info_is_valid_for_metadata(file_info) {
+        Self::from_validity(file_info_is_valid_for_metadata(file_info), elapsed)
+    }
+
+    fn from_validity(valid: bool, elapsed: Duration) -> Self {
+        if valid {
             Self {
                 outcome: GET_METADATA_RESPONSE_VALID,
                 elapsed,
@@ -522,6 +580,15 @@ pub(in crate::set_disk) struct MetadataFanoutDiagnostics {
     pub(in crate::set_disk) observations: Vec<MetadataFanoutObservation>,
 }
 
+pub(in crate::set_disk) struct MetadataFanoutSummary {
+    pub(in crate::set_disk) first_response_latency: Option<Duration>,
+    pub(in crate::set_disk) first_valid_response_latency: Option<Duration>,
+    pub(in crate::set_disk) slowest_response_latency: Option<Duration>,
+    pub(in crate::set_disk) valid_responses: usize,
+    pub(in crate::set_disk) ignored_responses: usize,
+    pub(in crate::set_disk) non_valid_responses: usize,
+}
+
 impl MetadataFanoutDiagnostics {
     pub(in crate::set_disk) fn new(fanout_duration: Duration, observations: Vec<MetadataFanoutObservation>) -> Self {
         Self {
@@ -538,28 +605,30 @@ impl MetadataFanoutDiagnostics {
         self.observations.iter().filter(|observation| observation.valid).count()
     }
 
-    pub(in crate::set_disk) fn ignored_responses(&self) -> usize {
-        self.observations.iter().filter(|observation| observation.ignored).count()
-    }
+    pub(in crate::set_disk) fn summary(&self) -> MetadataFanoutSummary {
+        let mut first_response = Duration::MAX;
+        let mut first_valid_response = Duration::MAX;
+        let mut slowest_response = Duration::ZERO;
+        let mut valid = 0;
+        let mut ignored = 0;
+        for observation in &self.observations {
+            first_response = first_response.min(observation.elapsed);
+            slowest_response = slowest_response.max(observation.elapsed);
+            if observation.valid {
+                first_valid_response = first_valid_response.min(observation.elapsed);
+                valid += 1;
+            }
+            ignored += usize::from(observation.ignored);
+        }
 
-    pub(in crate::set_disk) fn non_valid_responses(&self) -> usize {
-        self.total_responses().saturating_sub(self.valid_responses())
-    }
-
-    pub(in crate::set_disk) fn first_response_latency(&self) -> Option<Duration> {
-        self.observations.iter().map(|observation| observation.elapsed).min()
-    }
-
-    pub(in crate::set_disk) fn first_valid_response_latency(&self) -> Option<Duration> {
-        self.observations
-            .iter()
-            .filter(|observation| observation.valid)
-            .map(|observation| observation.elapsed)
-            .min()
-    }
-
-    pub(in crate::set_disk) fn slowest_response_latency(&self) -> Option<Duration> {
-        self.observations.iter().map(|observation| observation.elapsed).max()
+        MetadataFanoutSummary {
+            first_response_latency: (!self.observations.is_empty()).then_some(first_response),
+            first_valid_response_latency: (valid != 0).then_some(first_valid_response),
+            slowest_response_latency: (!self.observations.is_empty()).then_some(slowest_response),
+            valid_responses: valid,
+            ignored_responses: ignored,
+            non_valid_responses: self.total_responses() - valid,
+        }
     }
 
     pub(in crate::set_disk) fn quorum_candidate_latency(&self, read_quorum: usize) -> Option<Duration> {
@@ -567,14 +636,17 @@ impl MetadataFanoutDiagnostics {
             return Some(Duration::ZERO);
         }
 
-        let mut valid_latencies = self
+        let mut valid_latencies: smallvec::SmallVec<[Duration; MAX_ERASURE_SET_DRIVE_COUNT]> = self
             .observations
             .iter()
             .filter(|observation| observation.valid)
             .map(|observation| observation.elapsed)
-            .collect::<Vec<_>>();
-        valid_latencies.sort_unstable();
-        valid_latencies.get(read_quorum.saturating_sub(1)).copied()
+            .collect();
+        if read_quorum > valid_latencies.len() {
+            return None;
+        }
+        let (_, latency, _) = valid_latencies.select_nth_unstable(read_quorum - 1);
+        Some(*latency)
     }
 
     pub(in crate::set_disk) fn record(&self, path: &'static str) {
@@ -582,21 +654,22 @@ impl MetadataFanoutDiagnostics {
             return;
         }
         rustfs_io_metrics::record_get_object_metadata_fanout_duration(path, self.fanout_duration.as_secs_f64());
-        if let Some(latency) = self.first_response_latency() {
+        let summary = self.summary();
+        if let Some(latency) = summary.first_response_latency {
             rustfs_io_metrics::record_get_object_first_metadata_response_latency(path, latency.as_secs_f64());
         }
-        if let Some(latency) = self.first_valid_response_latency() {
+        if let Some(latency) = summary.first_valid_response_latency {
             rustfs_io_metrics::record_get_object_first_valid_metadata_response_latency(path, latency.as_secs_f64());
         }
-        if let Some(latency) = self.slowest_response_latency() {
+        if let Some(latency) = summary.slowest_response_latency {
             rustfs_io_metrics::record_get_object_slowest_metadata_response_latency(path, latency.as_secs_f64());
         }
         rustfs_io_metrics::record_get_object_metadata_fanout_shape(
             path,
             self.total_responses(),
-            self.valid_responses(),
-            self.ignored_responses(),
-            self.non_valid_responses(),
+            summary.valid_responses,
+            summary.ignored_responses,
+            summary.non_valid_responses,
         );
         for observation in &self.observations {
             rustfs_io_metrics::record_get_object_metadata_response(path, observation.outcome);
@@ -741,8 +814,7 @@ fn data_read_inline_missing_shards_are_pending(
     candidate: &FileInfo,
     slots: &[MetadataDiskObservation],
     disks: &[Option<DiskStore>],
-    fanout_order: &[usize],
-    scheduled_fanout_len: usize,
+    is_scheduled: impl Fn(usize) -> bool,
 ) -> bool {
     let data_shards = candidate.erasure.data_blocks;
     if data_shards == 0
@@ -755,7 +827,8 @@ fn data_read_inline_missing_shards_are_pending(
         return false;
     }
     let distribution = &candidate.erasure.distribution;
-    let mut data_shards_seen_or_pending = vec![false; data_shards];
+    let mut data_shards_seen_or_pending: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]> =
+        smallvec::smallvec![false; data_shards];
     let mut missing_pending_data_shards = 0usize;
 
     for slot in slots {
@@ -772,11 +845,7 @@ fn data_read_inline_missing_shards_are_pending(
 
         let data_slot = block_index - 1;
         if slot.file_info().is_none_or(|metadata| metadata.name.is_empty()) {
-            let scheduled_and_not_failed = fanout_order
-                .get(..scheduled_fanout_len)
-                .is_some_and(|scheduled_disks| scheduled_disks.contains(&disk_index))
-                && slot.result.is_none();
-            if scheduled_and_not_failed {
+            if slot.result.is_none() && is_scheduled(disk_index) {
                 data_shards_seen_or_pending[data_slot] = true;
                 missing_pending_data_shards = missing_pending_data_shards.saturating_add(1);
                 continue;
@@ -1039,7 +1108,8 @@ impl SetDisks {
         allow_coalescing: bool,
         allow_straggler_cutoff: bool,
     ) -> disk::error::Result<MetadataReadResult> {
-        let fanout_start = observe.then(Instant::now);
+        let timing_enabled = observe && rustfs_io_metrics::get_stage_metrics_enabled();
+        let fanout_start = timing_enabled.then(Instant::now);
         let mut slots = MetadataReadResult::pending(disks.len());
         let mut observations = observe.then(|| Vec::with_capacity(disks.len()));
         let scheduled_count = disks.len();
@@ -1048,17 +1118,24 @@ impl SetDisks {
             read_data,
             healing,
         };
-        let org_bucket: Arc<str> = Arc::from(org_bucket);
+        let org_bucket = (org_bucket != bucket).then(|| Arc::<str>::from(org_bucket));
         let bucket: Arc<str> = Arc::from(bucket);
         let object: Arc<str> = Arc::from(object);
-        let version_id: Arc<str> = Arc::from(version_id);
+        let version_id = (!version_id.is_empty()).then(|| Arc::<str>::from(version_id));
         let slowtail_fault = get_metadata_slowtail_fault_request(bucket.as_ref(), object.as_ref(), read_data);
         #[cfg(feature = "diagnostic-read-version-caller")]
         let diagnostic_context = crate::cluster::rpc::runtime_sources::ReadVersionDiagnosticContext::capture_entry(
             rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::MetadataRead,
         );
-        let futures = disks.iter().enumerate().map(|(disk_index, disk)| {
-            let disk = disk.clone();
+        let futures = disks.iter().enumerate().filter_map(|(disk_index, disk)| {
+            let Some(disk) = disk.clone() else {
+                let error = DiskError::DiskNotFound;
+                if let Some(observations) = &mut observations {
+                    observations.push(MetadataFanoutObservation::from_error(&error, Duration::ZERO));
+                }
+                slots[disk_index].result = Some(Err(error));
+                return None;
+            };
             let task_opts = opts;
             let org_bucket = org_bucket.clone();
             let bucket = bucket.clone();
@@ -1068,23 +1145,27 @@ impl SetDisks {
             #[cfg(feature = "diagnostic-read-version-caller")]
             #[allow(clippy::redundant_locals)]
             let diagnostic_context = diagnostic_context;
-            AbortOnDropJoinHandle(tokio::spawn(crate::cluster::rpc::with_captured_request_id(async move {
+            let task = AbortOnDropJoinHandle(tokio::spawn(crate::cluster::rpc::with_captured_request_id(async move {
                 let read = async move {
-                    let response_start = observe.then(Instant::now);
-                    let result = if let Some(disk) = disk {
-                        Self::record_read_version_call(&object, disk_index);
-                        #[cfg(test)]
-                        Self::read_version_fanout_barrier(&object, disk_index).await;
-                        if let Some(delay) = slowtail_fault.as_ref().and_then(|fault| fault.delay_for_disk(disk_index)) {
-                            Self::record_metadata_slowtail_fault(&object, disk_index);
-                            tokio::time::sleep(delay).await;
-                        }
-                        read_version_via_coalescer(disk, &org_bucket, &bucket, &object, &version_id, &task_opts, allow_coalescing)
-                            .await
-                    } else {
-                        Err(DiskError::DiskNotFound)
-                    };
-                    let elapsed = response_start.map(|start| start.elapsed());
+                    let response_start = timing_enabled.then(Instant::now);
+                    Self::record_read_version_call(&object, disk_index);
+                    #[cfg(test)]
+                    Self::read_version_fanout_barrier(&object, disk_index).await;
+                    if let Some(delay) = slowtail_fault.as_ref().and_then(|fault| fault.delay_for_disk(disk_index)) {
+                        Self::record_metadata_slowtail_fault(&object, disk_index);
+                        tokio::time::sleep(delay).await;
+                    }
+                    let result = read_version_via_coalescer(
+                        disk,
+                        org_bucket.as_deref().unwrap_or(&bucket),
+                        &bucket,
+                        &object,
+                        version_id.as_deref().unwrap_or_default(),
+                        &task_opts,
+                        allow_coalescing,
+                    )
+                    .await;
+                    let elapsed = response_start.map_or(Duration::ZERO, |start| start.elapsed());
                     (result, elapsed)
                 };
                 #[cfg(feature = "diagnostic-read-version-caller")]
@@ -1096,8 +1177,10 @@ impl SetDisks {
                 .await;
                 #[cfg(not(feature = "diagnostic-read-version-caller"))]
                 read.await
-            })))
+            })));
+            Some((disk_index, task))
         });
+        let futures = futures.map(|(index, task)| async move { (index, task.await) });
 
         // Non-healing metadata reads (e.g. bucket metadata / incarnation checks
         // during PUT) should not stall for the full 5s drive timeout on a hung
@@ -1116,23 +1199,20 @@ impl SetDisks {
                 })
                 .collect();
 
-            let mut pending: FuturesUnordered<_> = futures
-                .into_iter()
-                .enumerate()
-                .map(|(index, handle)| async move { (index, handle.await) })
-                .collect();
-            let mut valid_candidate: Option<FileInfo> = None;
+            let mut pending: FuturesUnordered<_> = futures.collect();
+            let mut valid_candidate_index: Option<usize> = None;
             let mut matching_votes = 0usize;
             let mut conflicting = false;
             let mut required_quorum: Option<usize> = None;
-            let mut grace_deadline: Option<tokio::time::Instant> = None;
+            let grace_sleep = None;
+            tokio::pin!(grace_sleep);
 
             loop {
-                let next = if let Some(deadline) = grace_deadline {
+                let next = if let Some(sleep) = grace_sleep.as_mut().as_pin_mut() {
                     tokio::select! {
                         biased;
                         item = pending.next() => item,
-                        _ = tokio::time::sleep_until(deadline) => None,
+                        _ = sleep => None,
                     }
                 } else {
                     pending.next().await
@@ -1143,11 +1223,18 @@ impl SetDisks {
                 match join_result {
                     Ok((res, elapsed)) => match res {
                         Ok(file_info) => {
-                            if let (Some(observations), Some(elapsed)) = (&mut observations, elapsed) {
-                                observations.push(MetadataFanoutObservation::from_file_info(&file_info, elapsed));
-                            }
-                            if file_info_is_valid_for_metadata(&file_info) {
-                                if let Some(candidate) = valid_candidate.as_ref() {
+                            // Votes only determine whether to arm the grace timer.
+                            let can_vote = grace_sleep.is_none() && !conflicting;
+                            let valid = if let Some(observations) = &mut observations {
+                                let observation = MetadataFanoutObservation::from_file_info(&file_info, elapsed);
+                                let valid = observation.valid;
+                                observations.push(observation);
+                                valid
+                            } else {
+                                can_vote && file_info_is_valid_for_metadata(&file_info)
+                            };
+                            if can_vote && valid {
+                                if let Some(candidate) = valid_candidate_index.and_then(|slot| slots[slot].file_info()) {
                                     if metadata_early_stop_candidate_matches(candidate, &file_info) {
                                         matching_votes = matching_votes.saturating_add(1);
                                     } else {
@@ -1163,14 +1250,14 @@ impl SetDisks {
                                             data_blocks
                                         });
                                     }
-                                    valid_candidate = Some(file_info.clone());
+                                    valid_candidate_index = Some(index);
                                     matching_votes = 1;
                                 }
                             }
                             slots[index].result = Some(Ok(file_info));
                         }
                         Err(e) => {
-                            if let (Some(observations), Some(elapsed)) = (&mut observations, elapsed) {
+                            if let Some(observations) = &mut observations {
                                 observations.push(MetadataFanoutObservation::from_error(&e, elapsed));
                             }
                             slots[index].result = Some(Err(e));
@@ -1183,12 +1270,12 @@ impl SetDisks {
                         slots[index].result = Some(Err(DiskError::Unexpected));
                     }
                 }
-                if grace_deadline.is_none()
+                if grace_sleep.is_none()
                     && !conflicting
                     && !pending.is_empty()
                     && required_quorum.is_some_and(|quorum| matching_votes >= quorum)
                 {
-                    grace_deadline = Some(tokio::time::Instant::now() + FULL_WAIT_POST_QUORUM_STRAGGLER_GRACE);
+                    grace_sleep.set(Some(tokio::time::sleep(FULL_WAIT_POST_QUORUM_STRAGGLER_GRACE)));
                 }
             }
             // Dropping remaining `AbortOnDropJoinHandle`s aborts hung tasks.
@@ -1213,17 +1300,17 @@ impl SetDisks {
             // Wait for all futures to complete
             let results = join_all(futures).await;
 
-            for (index, join_result) in results.into_iter().enumerate() {
+            for (index, join_result) in results {
                 match join_result {
                     Ok((res, elapsed)) => match res {
                         Ok(file_info) => {
-                            if let (Some(observations), Some(elapsed)) = (&mut observations, elapsed) {
+                            if let Some(observations) = &mut observations {
                                 observations.push(MetadataFanoutObservation::from_file_info(&file_info, elapsed));
                             }
                             slots[index].result = Some(Ok(file_info));
                         }
                         Err(e) => {
-                            if let (Some(observations), Some(elapsed)) = (&mut observations, elapsed) {
+                            if let Some(observations) = &mut observations {
                                 observations.push(MetadataFanoutObservation::from_error(&e, elapsed));
                             }
                             slots[index].result = Some(Err(e));
@@ -1239,10 +1326,9 @@ impl SetDisks {
                 }
             }
         }
-        let diagnostics = match (fanout_start, observations) {
-            (Some(fanout_start), Some(observations)) => MetadataFanoutDiagnostics::new(fanout_start.elapsed(), observations),
-            _ => MetadataFanoutDiagnostics::default(),
-        };
+        let diagnostics = observations.map_or_else(MetadataFanoutDiagnostics::default, |observations| {
+            MetadataFanoutDiagnostics::new(fanout_start.map_or(Duration::ZERO, |start| start.elapsed()), observations)
+        });
         if observe {
             rustfs_io_metrics::record_get_object_metadata_fanout_lifecycle(
                 metadata_metrics_path(bucket.as_ref()),
@@ -1276,7 +1362,8 @@ impl SetDisks {
         let stage_metrics_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
         let fanout_start = stage_metrics_enabled.then(Instant::now);
         let mut slots = MetadataReadResult::pending(disks.len());
-        let mut tasks = vec![None; disks.len()];
+        let mut tasks = smallvec::SmallVec::<[_; MAX_ERASURE_SET_DRIVE_COUNT]>::with_capacity(disks.len());
+        tasks.resize(disks.len(), None);
         let mut observations = Vec::with_capacity(disks.len());
         let mut accumulator =
             MetadataQuorumAccumulator::new(disks.len(), default_parity_count, true).with_requested_version_id(version_id);
@@ -1285,17 +1372,17 @@ impl SetDisks {
             read_data,
             healing,
         };
-        let org_bucket: Arc<str> = Arc::from(org_bucket);
+        let org_bucket = (org_bucket != bucket).then(|| Arc::<str>::from(org_bucket));
         let bucket: Arc<str> = Arc::from(bucket);
         let object: Arc<str> = Arc::from(object);
-        let version_id: Arc<str> = Arc::from(version_id);
+        let version_id = (!version_id.is_empty()).then(|| Arc::<str>::from(version_id));
         let metrics_path = metadata_metrics_path(bucket.as_ref());
         let mut join_set = JoinSet::new();
         let bounded_fanout = is_get_metadata_early_stop_bounded_fanout_enabled();
         let fanout_order = if bounded_fanout {
             bounded_metadata_fanout_order(bucket.as_ref(), object.as_ref(), disks.len(), default_parity_count)
         } else {
-            Vec::new()
+            smallvec::SmallVec::new()
         };
         let mut next_fanout_index = 0usize;
         let mut scheduled_count = 0usize;
@@ -1348,8 +1435,16 @@ impl SetDisks {
                             .await;
                             tokio::time::sleep(delay).await;
                         }
-                        read_version_via_coalescer(disk, &org_bucket, &bucket, &object, &version_id, &task_opts, allow_coalescing)
-                            .await
+                        read_version_via_coalescer(
+                            disk,
+                            org_bucket.as_deref().unwrap_or(&bucket),
+                            &bucket,
+                            &object,
+                            version_id.as_deref().unwrap_or_default(),
+                            &task_opts,
+                            allow_coalescing,
+                        )
+                        .await
                     } else {
                         Err(DiskError::DiskNotFound)
                     };
@@ -1396,6 +1491,7 @@ impl SetDisks {
             PostQuorumStragglerGrace,
         }
 
+        let mut wait_sleep = std::pin::pin!(None::<tokio::time::Sleep>);
         loop {
             let mut defer_pending_inline_data_shard = false;
             let active_timer = [
@@ -1408,10 +1504,21 @@ impl SetDisks {
             .min_by_key(|(deadline, _)| *deadline);
 
             let result = if let Some((deadline, timer_kind)) = active_timer {
+                if let Some(mut sleep) = wait_sleep.as_mut().as_pin_mut() {
+                    if sleep.deadline() != deadline {
+                        sleep.as_mut().reset(deadline);
+                    }
+                } else {
+                    wait_sleep.set(Some(tokio::time::sleep_until(deadline)));
+                }
+                let sleep = wait_sleep
+                    .as_mut()
+                    .as_pin_mut()
+                    .expect("active metadata deadline has a timer");
                 tokio::select! {
                     result = join_set.join_next_with_id() => result,
                     _ = async {
-                        tokio::time::sleep_until(deadline).await;
+                        sleep.await;
                         #[cfg(test)]
                         if matches!(
                             timer_kind,
@@ -1515,20 +1622,21 @@ impl SetDisks {
                     }
                 }
             } else {
+                wait_sleep.set(None);
                 join_set.join_next_with_id().await
             };
             let Some(result) = result else { break };
             match result {
                 Ok((_task_id, (index, res, elapsed))) => match res {
                     Ok(file_info) => {
-                        observations.push(MetadataFanoutObservation::from_file_info(&file_info, elapsed));
+                        let valid = accumulator.observe_file_info_at(index, &file_info);
+                        observations.push(MetadataFanoutObservation::from_validity(valid, elapsed));
                         let inline_candidate_miss_reason = if bounded_fanout && read_data && !force_full_wait {
                             data_read_early_stop_inline_candidate_miss_reason(&file_info)
                         } else {
                             None
                         };
                         slots[index].result = Some(Ok(file_info));
-                        accumulator.observe(&slots[index]);
                         if allow_non_inline_data_read_early_stop && non_inline_candidate_eligible.is_none() {
                             non_inline_candidate_eligible =
                                 accumulator.candidate.as_ref().map(non_inline_data_read_candidate_is_safe);
@@ -1607,13 +1715,9 @@ impl SetDisks {
                                 final_miss_reason_override = Some(reason);
                                 if bounded_fanout
                                     && reason == GET_METADATA_EARLY_STOP_REASON_DATA_READ_INLINE_MISSING_SHARD
-                                    && data_read_inline_missing_shards_are_pending(
-                                        candidate,
-                                        &slots,
-                                        disks,
-                                        &fanout_order,
-                                        next_fanout_index,
-                                    )
+                                    && data_read_inline_missing_shards_are_pending(candidate, &slots, disks, |index| {
+                                        tasks.get(index).is_some_and(Option::is_some)
+                                    })
                                 {
                                     defer_pending_inline_data_shard = true;
                                 } else {
@@ -1820,5 +1924,148 @@ impl SetDisks {
     #[inline]
     async fn read_version_fanout_barrier(object: &str, disk_index: usize) {
         rename_fanout_barrier::checkpoint(object, disk_index, rename_fanout_barrier::PHASE_READ_VERSION).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn coalescer_skips_cancelled_items_before_batch_dispatch() {
+        let directory = tempfile::tempdir().expect("create fixture disk");
+        let endpoint = disk::endpoint::Endpoint::try_from(directory.path().to_str().expect("UTF-8 fixture path"))
+            .expect("valid local endpoint");
+        let disk = disk::new_disk(
+            &endpoint,
+            &disk::DiskOption {
+                cleanup: false,
+                health_check: false,
+            },
+        )
+        .await
+        .expect("local disk opens");
+        let bucket = "coalescer-cancel-bucket";
+        disk.make_volume(bucket).await.expect("fixture bucket");
+        let opts = ReadOptions::default();
+        let lane = ReadVersionCoalescerKey::new(&disk, &opts);
+        let cancelled = "cancelled-coalescer-object";
+        let live = "live-coalescer-object";
+        let item = |object: &str| BatchReadVersionItem {
+            org_volume: bucket.to_owned(),
+            volume: bucket.to_owned(),
+            path: object.to_owned(),
+            version_id: String::new(),
+        };
+        let cancelled_calls = disk_call_counters::observe(cancelled);
+        let live_calls = disk_call_counters::observe(live);
+        let (cancelled_tx, cancelled_rx) = oneshot::channel();
+        drop(cancelled_rx);
+        let (live_tx, live_rx) = oneshot::channel();
+
+        flush_read_version_coalescer_pending(
+            lane,
+            disk.clone(),
+            opts,
+            vec![
+                CoalescedReadVersionRequest::new(item(cancelled), cancelled_tx),
+                CoalescedReadVersionRequest::new(item(live), live_tx),
+            ],
+        )
+        .await;
+
+        assert!(matches!(
+            live_rx.await.expect("active slot receives its disk error"),
+            Err(DiskError::FileNotFound)
+        ));
+        assert_eq!(live_calls.total(disk_call_counters::KIND_BATCH_READ_VERSION), 1);
+        assert_eq!(cancelled_calls.total(disk_call_counters::KIND_BATCH_READ_VERSION), 0);
+
+        let (tx, rx) = oneshot::channel();
+        drop(rx);
+        flush_read_version_coalescer_pending(lane, disk, opts, vec![CoalescedReadVersionRequest::new(item(cancelled), tx)]).await;
+        assert_eq!(cancelled_calls.total(disk_call_counters::KIND_BATCH_READ_VERSION), 0);
+    }
+    #[tokio::test]
+    async fn coalescer_deadline_starts_at_admission_and_skips_replaced_lane() {
+        let directory = tempfile::tempdir().expect("create fixture disk");
+        let endpoint = disk::endpoint::Endpoint::try_from(directory.path().to_str().expect("UTF-8 fixture path"))
+            .expect("valid local endpoint");
+        let disk = disk::new_disk(
+            &endpoint,
+            &disk::DiskOption {
+                cleanup: false,
+                health_check: false,
+            },
+        )
+        .await
+        .expect("fixture disk");
+        let opts = ReadOptions::default();
+        let key = ReadVersionCoalescerKey::new(&disk, &opts);
+        let item = || BatchReadVersionItem {
+            org_volume: "coalescer-deadline-bucket".to_owned(),
+            volume: "coalescer-deadline-bucket".to_owned(),
+            path: "coalescer-deadline-object".to_owned(),
+            version_id: String::new(),
+        };
+
+        temp_env::async_with_vars([(ENV_RUSTFS_GET_METADATA_READ_VERSION_COALESCE_DELAY_MICROS, Some("1000000"))], async {
+            tokio::time::pause();
+            let delay = Duration::from_secs(1);
+            let mut queued = Box::pin(enqueue_coalesced_read_version(disk.clone(), item(), &opts));
+            assert!(futures::poll!(queued.as_mut()).is_pending());
+            drop(queued);
+            // Advance before the spawned flusher has had a chance to poll.
+            tokio::time::advance(delay + Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
+            assert!(!read_version_coalescer().lock().await.lanes.contains_key(&key));
+
+            let mut old = Box::pin(enqueue_coalesced_read_version(disk.clone(), item(), &opts));
+            assert!(futures::poll!(old.as_mut()).is_pending());
+            drop(old);
+            read_version_coalescer()
+                .lock()
+                .await
+                .lanes
+                .remove(&key)
+                .expect("simulate the original lane draining at capacity");
+            tokio::time::advance(delay / 2).await;
+            let mut replacement = Box::pin(enqueue_coalesced_read_version(disk.clone(), item(), &opts));
+            assert!(futures::poll!(replacement.as_mut()).is_pending());
+            drop(replacement);
+            tokio::time::advance(delay / 2 + Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
+            assert!(read_version_coalescer().lock().await.lanes.contains_key(&key));
+            tokio::time::advance(delay).await;
+            tokio::task::yield_now().await;
+            assert!(!read_version_coalescer().lock().await.lanes.contains_key(&key));
+
+            let mut queued = Box::pin(enqueue_coalesced_read_version(disk.clone(), item(), &opts));
+            assert!(futures::poll!(queued.as_mut()).is_pending());
+            drop(queued);
+            let delayed_flush = {
+                let mut coalescer = read_version_coalescer().lock().await;
+                let lane = coalescer.lanes.get_mut(&key).expect("queued lane");
+                for _ in 0..BATCH_READ_VERSION_MAX_ITEMS - 2 {
+                    let (tx, rx) = oneshot::channel();
+                    drop(rx);
+                    lane.pending.push(CoalescedReadVersionRequest::new(item(), tx));
+                }
+                lane.delayed_flush.as_ref().expect("scheduled delay").clone()
+            };
+
+            let before_fill = tokio::time::Instant::now();
+            let mut last = Box::pin(enqueue_coalesced_read_version(disk, item(), &opts));
+            let _ = futures::poll!(last.as_mut());
+            for _ in 0..4 {
+                if delayed_flush.is_finished() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(delayed_flush.is_finished(), "a full batch cancels its delayed task");
+            assert!(before_fill.elapsed() < delay);
+        })
+        .await;
     }
 }

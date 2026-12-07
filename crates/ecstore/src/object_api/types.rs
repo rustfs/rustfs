@@ -1014,6 +1014,37 @@ pub enum ShardIntegrityWriteMode {
     Protected,
 }
 
+/// Bulk-delete windows share the original per-set I/O limits. Independent
+/// erasure sets have separate disk queues and retain their own allowance.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct BulkDeleteIoBudget {
+    sets: parking_lot::Mutex<HashMap<(usize, usize), Arc<BulkDeleteSetIo>>>,
+}
+
+impl BulkDeleteIoBudget {
+    pub(crate) fn for_set(&self, pool: usize, set: usize) -> Arc<BulkDeleteSetIo> {
+        Arc::clone(self.sets.lock().entry((pool, set)).or_default())
+    }
+}
+
+pub(crate) const BULK_DELETE_SOURCE_READS: usize = 16;
+pub(crate) const BULK_DELETE_JOURNAL_PUBLICATIONS: usize = 32;
+
+pub(crate) struct BulkDeleteSetIo {
+    pub(crate) source_reads: tokio::sync::Semaphore,
+    pub(crate) journal_publications: tokio::sync::Semaphore,
+}
+
+impl Default for BulkDeleteSetIo {
+    fn default() -> Self {
+        Self {
+            source_reads: tokio::sync::Semaphore::new(BULK_DELETE_SOURCE_READS),
+            journal_publications: tokio::sync::Semaphore::new(BULK_DELETE_JOURNAL_PUBLICATIONS),
+        }
+    }
+}
+
 /// Shared foreground recovery allowance. Clones of ObjectOptions retain one request budget.
 /// Credits cover directory entries (including a minimum charge for an empty probe) and
 /// transaction inspections. Each bounded call is admitted while credits remain and is
@@ -1288,6 +1319,9 @@ pub struct ObjectOptions {
     pub multipart_copy_source_locked: bool,
     #[doc(hidden)]
     pub delete_recovery_work_budget: Option<Arc<DeleteRecoveryWorkBudget>>,
+    /// Shared only by the windows of one bulk-delete request.
+    #[doc(hidden)]
+    pub bulk_delete_io_budget: Option<Arc<BulkDeleteIoBudget>>,
     /// Caller-provided destination for a GET body: when set, the legacy
     /// duplex read pipeline writes the decoded bytes straight into this sink
     /// instead of a pipe the caller drains, and the returned reader only
@@ -2499,12 +2533,13 @@ impl ObjectInfo {
         };
 
         clean_metadata(&mut metadata);
-        // The frame quantum is a storage-layout detail. Keep it in
-        // FileInfo for the reader, but never expose the internal marker as
-        // ordinary S3 metadata.
-        rustfs_utils::http::metadata_compat::remove_str(&mut metadata, crate::object_api::EC_READ_QUANTUM_INFO_INTERNAL_SUFFIX);
-        // Earlier metadata-only writes could persist the response projection.
-        rustfs_utils::http::metadata_compat::remove_str(&mut metadata, crate::object_api::EC_BLOCK_SIZE_INFO_INTERNAL_SUFFIX);
+        // Keep persisted layout markers out of the metadata returned to callers.
+        metadata.retain(|key, _| {
+            rustfs_utils::http::metadata_compat::strip_internal_prefix_preserving_case(key).is_none_or(|suffix| {
+                !suffix.eq_ignore_ascii_case(crate::object_api::EC_READ_QUANTUM_INFO_INTERNAL_SUFFIX)
+                    && !suffix.eq_ignore_ascii_case(crate::object_api::EC_BLOCK_SIZE_INFO_INTERNAL_SUFFIX)
+            })
+        });
         let ec_block_size = (!fi.deleted && !is_remote && fi.erasure.block_size > 0).then_some(fi.erasure.block_size);
 
         let storage_class = Some(
@@ -2917,6 +2952,44 @@ mod tests {
     mod m_compatible;
     #[cfg(not(feature = "m-compatible"))]
     mod native;
+
+    #[test]
+    fn bulk_delete_windows_share_io_permits_only_for_the_same_erasure_set_and_request() {
+        let first_window = ObjectOptions {
+            bulk_delete_io_budget: Some(Arc::default()),
+            ..Default::default()
+        };
+        let second_window = first_window.clone();
+        let first_set = first_window
+            .bulk_delete_io_budget
+            .as_ref()
+            .expect("window I/O budget")
+            .for_set(0, 1);
+        let same_set = second_window
+            .bulk_delete_io_budget
+            .as_ref()
+            .expect("window I/O budget")
+            .for_set(0, 1);
+        let _reads = first_set
+            .source_reads
+            .try_acquire_many(BULK_DELETE_SOURCE_READS as u32)
+            .expect("reserve all permits for this set");
+        let _journals = first_set
+            .journal_publications
+            .try_acquire_many(BULK_DELETE_JOURNAL_PUBLICATIONS as u32)
+            .expect("reserve all permits for this set");
+        assert!(same_set.source_reads.try_acquire().is_err());
+        assert!(same_set.journal_publications.try_acquire().is_err());
+        let options = second_window.bulk_delete_io_budget.expect("second window I/O budget");
+        for independent in [
+            options.for_set(0, 2),
+            options.for_set(1, 1),
+            BulkDeleteIoBudget::default().for_set(0, 1),
+        ] {
+            assert!(independent.source_reads.try_acquire().is_ok());
+            assert!(independent.journal_publications.try_acquire().is_ok());
+        }
+    }
 
     #[test]
     fn hourly_expiry_recognizes_both_null_version_representations() {
@@ -3530,15 +3603,26 @@ mod tests {
             "1".into(),
         );
 
+        let quantum_keys = ["X-RustFS-Internal-EC-Read-Quantum", "x-minio-INTERNAL-ec-read-quantum"];
+        for key in quantum_keys {
+            fi.metadata.insert(key.to_owned(), "4096".into());
+        }
+        fi.metadata.insert("x-amz-meta-ec-read-quantum".into(), "public".into());
+
         let info = ObjectInfo::from_file_info(&fi, "bucket", "object", false);
 
         assert_eq!(info.effective_ec_block_size(), Some(64 * 1024));
-        for key in ["x-rustfs-internal-ec-block-size", "x-minio-internal-ec-block-size"] {
+        for key in ["x-rustfs-internal-ec-block-size", "x-minio-internal-ec-block-size"]
+            .into_iter()
+            .chain(quantum_keys)
+        {
             assert!(
                 !info.user_defined.contains_key(key),
                 "the projection must not enter metadata that writers persist: {key}"
             );
         }
+
+        assert_eq!(info.user_defined.get("x-amz-meta-ec-read-quantum").map(String::as_str), Some("public"));
 
         fi.erasure.block_size = 131_072;
         let info = ObjectInfo::from_file_info(&fi, "bucket", "object", false);

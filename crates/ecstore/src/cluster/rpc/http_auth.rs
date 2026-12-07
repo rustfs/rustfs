@@ -26,6 +26,7 @@
 //!
 //! Advisory: <https://github.com/rustfs/rustfs/security/advisories/GHSA-r5qv-rc46-hv8q>
 
+use crate::cluster::fleet_capabilities::{CapabilityBits, FleetCapabilityRuntime, fleet_capability_runtime};
 use crate::cluster::rpc::context_propagation::{inject_request_id_into_http_headers, inject_trace_context_into_http_headers};
 use crate::storage_api_contracts::internode::{
     NS_SCANNER_PROTOCOL_VERSION, PUT_FILE_AUTH_TRAILER_DIGEST_LEN, PUT_FILE_AUTH_TRAILER_LEN, PUT_FILE_AUTH_TRAILER_MAC_LEN,
@@ -84,6 +85,9 @@ pub(crate) const RPC_REPLAY_CACHE_CAPABILITY_PROOF_HEADER: &str = "x-rustfs-rpc-
 pub(crate) const RPC_MSGPACK_MANIFEST_CAPABILITY_REQUEST_HEADER: &str = "x-rustfs-rpc-msgpack-manifest-request";
 pub(crate) const RPC_MSGPACK_MANIFEST_CAPABILITY_HEADER: &str = "x-rustfs-rpc-msgpack-manifest-capability";
 pub(crate) const RPC_MSGPACK_MANIFEST_CAPABILITY_PROOF_HEADER: &str = "x-rustfs-rpc-msgpack-manifest-capability-proof";
+pub const RPC_CAPABILITY_BITSET_HEADER: &str = "x-rustfs-rpc-capability-bitset";
+pub const RPC_CAPABILITY_BITSET_PROOF_HEADER: &str = "x-rustfs-rpc-capability-bitset-proof";
+pub const RPC_CAPABILITY_BITSET_VERSION_V1: u32 = 1;
 const RPC_REPLAY_SCOPE_VERSION_V3: &str = "3";
 const RPC_RESPONSE_PROOF_DOMAIN: &[u8] = b"rustfs-rpc-response-proof-v1\0";
 
@@ -144,6 +148,8 @@ const RPC_REPLAY_CACHE_CAPABILITY_PROOF_DOMAIN: &[u8] = b"rustfs-rpc-replay-cach
 const RPC_REPLAY_CACHE_CAPABILITY_V1: &str = "dynamic-replay-cache-v1";
 const RPC_MSGPACK_MANIFEST_CAPABILITY_PROOF_DOMAIN: &[u8] = b"rustfs-rpc-msgpack-manifest-capability-proof-v1\0";
 pub(crate) const RPC_MSGPACK_MANIFEST_CAPABILITY_V1: &str = "msgpack-compat-manifest-v1";
+const RPC_CAPABILITY_BITSET_PROOF_DOMAIN: &[u8] = b"rustfs-rpc-capability-bitset-proof-v1\0";
+const RPC_CAPABILITY_BITSET_VERSION_V1_TAG: &str = "v1";
 const HTTP_PUT_FILE_AUTH_DOMAIN: &[u8] = b"rustfs-http-put-file-auth-v1\0";
 const HTTP_PUT_FILE_CAPABILITY_AUTH_DOMAIN: &[u8] = b"rustfs-http-put-file-capability-v1\0";
 const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";
@@ -1622,6 +1628,173 @@ fn verify_msgpack_manifest_capability_proof(
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Invalid RPC msgpack manifest capability proof"))
 }
 
+/// Versioned capability bitset payload attached to an authenticated `#3201` boot-epoch response.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CapabilityBitsetAdvertisement<'a> {
+    pub bitset_version: u32,
+    pub supported_reader_bits: CapabilityBits,
+    pub active_writer_bits: CapabilityBits,
+    pub topology_fingerprint: &'a str,
+}
+
+/// Cryptographically verified capability bitset advertised by a peer for one authenticated epoch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AuthenticatedPeerCapabilityBitset {
+    pub boot_epoch: Uuid,
+    pub bitset_version: u32,
+    pub supported_reader_bits: CapabilityBits,
+    pub active_writer_bits: CapabilityBits,
+}
+
+/// Result of observe-only peer capability bitset verification on an authenticated `#3201` response.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PeerCapabilityBitsetObservation {
+    /// Peer omitted the versioned capability bitset headers (for example a `1.0.x` peer).
+    Unsupported { boot_epoch: Uuid },
+    /// Peer proved its capability bitset for the expected audience, challenge, boot epoch,
+    /// and topology fingerprint.
+    Supported(AuthenticatedPeerCapabilityBitset),
+}
+
+fn format_capability_bitset_header(
+    bitset_version: u32,
+    supported_reader_bits: CapabilityBits,
+    active_writer_bits: CapabilityBits,
+) -> std::io::Result<String> {
+    if bitset_version != RPC_CAPABILITY_BITSET_VERSION_V1 {
+        return Err(std::io::Error::other("Unsupported RPC capability bitset version"));
+    }
+    Ok(format!(
+        "{RPC_CAPABILITY_BITSET_VERSION_V1_TAG}:{:016x}:{:016x}",
+        supported_reader_bits.bits(),
+        active_writer_bits.bits()
+    ))
+}
+
+fn parse_fixed_lower_hex_u64(raw: &str) -> std::io::Result<u64> {
+    if raw.len() != 16 || !raw.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) {
+        return Err(std::io::Error::other("Invalid RPC capability bitset value"));
+    }
+    u64::from_str_radix(raw, 16).map_err(|_| std::io::Error::other("Invalid RPC capability bitset value"))
+}
+
+fn parse_capability_bitset_header(raw: &str) -> std::io::Result<(u32, CapabilityBits, CapabilityBits)> {
+    let mut parts = raw.split(':');
+    let Some(version) = parts.next() else {
+        return Err(std::io::Error::other("Invalid RPC capability bitset value"));
+    };
+    let Some(reader_hex) = parts.next() else {
+        return Err(std::io::Error::other("Invalid RPC capability bitset value"));
+    };
+    let Some(writer_hex) = parts.next() else {
+        return Err(std::io::Error::other("Invalid RPC capability bitset value"));
+    };
+    if parts.next().is_some() {
+        return Err(std::io::Error::other("Invalid RPC capability bitset value"));
+    }
+    if version != RPC_CAPABILITY_BITSET_VERSION_V1_TAG {
+        return Err(std::io::Error::other("Unsupported RPC capability bitset version"));
+    }
+    let supported_reader_bits = CapabilityBits::from_raw(parse_fixed_lower_hex_u64(reader_hex)?);
+    let active_writer_bits = CapabilityBits::from_raw(parse_fixed_lower_hex_u64(writer_hex)?);
+    Ok((RPC_CAPABILITY_BITSET_VERSION_V1, supported_reader_bits, active_writer_bits))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_capability_bitset_proof(
+    mac: &mut HmacSha256,
+    audience: &str,
+    challenge: Uuid,
+    boot_epoch: Uuid,
+    bitset_version: u32,
+    supported_reader_bits: CapabilityBits,
+    active_writer_bits: CapabilityBits,
+    topology_fingerprint: &str,
+) -> std::io::Result<()> {
+    if audience.trim().is_empty()
+        || challenge.is_nil()
+        || boot_epoch.is_nil()
+        || bitset_version != RPC_CAPABILITY_BITSET_VERSION_V1
+        || topology_fingerprint.trim().is_empty()
+    {
+        return Err(std::io::Error::other("Invalid RPC capability bitset proof scope"));
+    }
+    let audience_len =
+        u64::try_from(audience.len()).map_err(|_| std::io::Error::other("Invalid RPC capability bitset proof scope"))?;
+    let topology_len = u64::try_from(topology_fingerprint.len())
+        .map_err(|_| std::io::Error::other("Invalid RPC capability bitset proof scope"))?;
+    mac.update(RPC_CAPABILITY_BITSET_PROOF_DOMAIN);
+    mac.update(&audience_len.to_be_bytes());
+    mac.update(audience.as_bytes());
+    mac.update(b"|");
+    mac.update(challenge.as_bytes());
+    mac.update(b"|");
+    mac.update(boot_epoch.as_bytes());
+    mac.update(b"|");
+    mac.update(&bitset_version.to_be_bytes());
+    mac.update(b"|");
+    mac.update(&supported_reader_bits.bits().to_be_bytes());
+    mac.update(b"|");
+    mac.update(&active_writer_bits.bits().to_be_bytes());
+    mac.update(b"|");
+    mac.update(&topology_len.to_be_bytes());
+    mac.update(topology_fingerprint.as_bytes());
+    Ok(())
+}
+
+fn generate_capability_bitset_proof(
+    secret: &str,
+    audience: &str,
+    challenge: Uuid,
+    boot_epoch: Uuid,
+    advertisement: CapabilityBitsetAdvertisement<'_>,
+) -> std::io::Result<String> {
+    let mut mac =
+        <HmacSha256 as KeyInit>::new_from_slice(secret.as_bytes()).map_err(|_| std::io::Error::other("Invalid RPC HMAC key"))?;
+    update_capability_bitset_proof(
+        &mut mac,
+        audience,
+        challenge,
+        boot_epoch,
+        advertisement.bitset_version,
+        advertisement.supported_reader_bits,
+        advertisement.active_writer_bits,
+        advertisement.topology_fingerprint,
+    )?;
+    Ok(base64_simd::STANDARD.encode_to_string(mac.finalize().into_bytes()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_capability_bitset_proof(
+    secret: &str,
+    audience: &str,
+    challenge: Uuid,
+    boot_epoch: Uuid,
+    bitset_version: u32,
+    supported_reader_bits: CapabilityBits,
+    active_writer_bits: CapabilityBits,
+    topology_fingerprint: &str,
+    proof: &str,
+) -> std::io::Result<()> {
+    let proof = base64_simd::STANDARD
+        .decode_to_vec(proof)
+        .map_err(|_| std::io::Error::other("Invalid RPC capability bitset proof"))?;
+    let mut mac =
+        <HmacSha256 as KeyInit>::new_from_slice(secret.as_bytes()).map_err(|_| std::io::Error::other("Invalid RPC HMAC key"))?;
+    update_capability_bitset_proof(
+        &mut mac,
+        audience,
+        challenge,
+        boot_epoch,
+        bitset_version,
+        supported_reader_bits,
+        active_writer_bits,
+        topology_fingerprint,
+    )?;
+    mac.verify_slice(&proof)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Invalid RPC capability bitset proof"))
+}
+
 fn non_nil_uuid(value: &str, name: &str) -> std::io::Result<Uuid> {
     let value = Uuid::parse_str(value).map_err(|_| std::io::Error::other(format!("Invalid {name}")))?;
     (!value.is_nil())
@@ -1739,6 +1912,22 @@ pub fn tonic_boot_epoch_response_headers_with_msgpack_capability(
     challenge: Uuid,
     include_msgpack_manifest: bool,
 ) -> std::io::Result<HeaderMap> {
+    tonic_boot_epoch_response_headers_with_capabilities(audience, challenge, include_msgpack_manifest, None)
+}
+
+/// Build authenticated boot-epoch response headers together with optional msgpack manifest and
+/// versioned fleet capability bitset proofs.
+///
+/// # Errors
+///
+/// Returns an error if the shared RPC secret is unavailable or if any capability proof input
+/// (such as an empty audience/topology fingerprint or unsupported bitset version) is invalid.
+pub fn tonic_boot_epoch_response_headers_with_capabilities(
+    audience: &str,
+    challenge: Uuid,
+    include_msgpack_manifest: bool,
+    capability_bitset: Option<CapabilityBitsetAdvertisement<'_>>,
+) -> std::io::Result<HeaderMap> {
     let boot_epoch = tonic_rpc_boot_epoch();
     let secret = get_shared_secret()?;
     let proof = generate_boot_epoch_proof(&secret, audience, challenge, boot_epoch)?;
@@ -1765,7 +1954,44 @@ pub fn tonic_boot_epoch_response_headers_with_msgpack_capability(
             header_value(&msgpack_capability_proof, RPC_MSGPACK_MANIFEST_CAPABILITY_PROOF_HEADER)?,
         );
     }
+    if let Some(advertisement) = capability_bitset {
+        let encoded_bitset = format_capability_bitset_header(
+            advertisement.bitset_version,
+            advertisement.supported_reader_bits,
+            advertisement.active_writer_bits,
+        )?;
+        let bitset_proof = generate_capability_bitset_proof(&secret, audience, challenge, boot_epoch, advertisement)?;
+        headers.insert(RPC_CAPABILITY_BITSET_HEADER, header_value(&encoded_bitset, RPC_CAPABILITY_BITSET_HEADER)?);
+        headers.insert(
+            RPC_CAPABILITY_BITSET_PROOF_HEADER,
+            header_value(&bitset_proof, RPC_CAPABILITY_BITSET_PROOF_HEADER)?,
+        );
+    }
     Ok(headers)
+}
+
+/// Build authenticated boot-epoch response headers using this node's configured fleet topology
+/// fingerprint and lock-free runtime capability snapshot.
+///
+/// When no unconflicted fleet topology fingerprint is configured, the capability bitset headers
+/// are omitted fail-closed while existing `#3201` boot-epoch, replay-cache, and msgpack headers
+/// remain unaffected.
+pub fn tonic_boot_epoch_response_headers_with_local_fleet_capabilities(
+    audience: &str,
+    challenge: Uuid,
+    include_msgpack_manifest: bool,
+) -> std::io::Result<HeaderMap> {
+    let topology_fingerprint = crate::services::notification_sys::configured_fleet_topology_fingerprint();
+    let capability_bitset = topology_fingerprint
+        .as_deref()
+        .filter(|fingerprint| !fingerprint.trim().is_empty())
+        .map(|fingerprint| CapabilityBitsetAdvertisement {
+            bitset_version: RPC_CAPABILITY_BITSET_VERSION_V1,
+            supported_reader_bits: FleetCapabilityRuntime::local_supported_reader_bits(),
+            active_writer_bits: fleet_capability_runtime().load(),
+            topology_fingerprint: fingerprint,
+        });
+    tonic_boot_epoch_response_headers_with_capabilities(audience, challenge, include_msgpack_manifest, capability_bitset)
 }
 
 /// Verify the server boot-epoch response for a challenge generated by this client.
@@ -1884,6 +2110,159 @@ fn verify_tonic_peer_msgpack_capability_for_epoch_with_secret(
         boot_epoch,
         msgpack_compat_manifest: true,
     })
+}
+
+fn single_optional_header_str<'a>(
+    headers: &'a HeaderMap,
+    name: &'static str,
+    invalid_message: &'static str,
+) -> std::io::Result<Option<&'a str>> {
+    let mut values = headers.get_all(name).iter();
+    match (values.next(), values.next()) {
+        (None, None) => Ok(None),
+        (Some(value), None) => value.to_str().map(Some).map_err(|_| std::io::Error::other(invalid_message)),
+        _ => Err(std::io::Error::other(invalid_message)),
+    }
+}
+
+/// Verify the server boot epoch and optional versioned capability bitset proof in observe-only mode.
+///
+/// Missing capability bitset headers return [`PeerCapabilityBitsetObservation::Unsupported`]
+/// without error so `1.0.x` peers remain 100% compatible. Present, partial, malformed, unknown-version,
+/// or tampered bitset headers fail closed with an error.
+///
+/// # Errors
+///
+/// Returns an error if the boot-epoch proof fails verification, the expected topology fingerprint
+/// is empty, or capability bitset headers are malformed, incomplete, unknown-version, or fail HMAC
+/// verification.
+pub fn verify_tonic_peer_capability_bitset_response(
+    audience: &str,
+    challenge: Uuid,
+    expected_topology_fingerprint: &str,
+    headers: &HeaderMap,
+) -> std::io::Result<PeerCapabilityBitsetObservation> {
+    let secret = get_shared_secret()?;
+    let boot_epoch = verify_tonic_boot_epoch_response_with_secret(&secret, audience, challenge, headers)?;
+    verify_tonic_peer_capability_bitset_for_epoch_with_secret(
+        &secret,
+        audience,
+        challenge,
+        boot_epoch,
+        expected_topology_fingerprint,
+        headers,
+    )
+}
+
+/// Verify an optional versioned capability bitset proof for an already-authenticated boot epoch.
+///
+/// # Errors
+///
+/// Returns an error if the expected scope is invalid or if the capability bitset headers are
+/// partial, duplicated, malformed, unknown-version, or fail HMAC verification.
+pub fn verify_tonic_peer_capability_bitset_for_authenticated_epoch(
+    audience: &str,
+    challenge: Uuid,
+    boot_epoch: Uuid,
+    expected_topology_fingerprint: &str,
+    headers: &HeaderMap,
+) -> std::io::Result<PeerCapabilityBitsetObservation> {
+    verify_tonic_peer_capability_bitset_for_epoch_with_secret(
+        &get_shared_secret()?,
+        audience,
+        challenge,
+        boot_epoch,
+        expected_topology_fingerprint,
+        headers,
+    )
+}
+
+fn verify_tonic_peer_capability_bitset_for_epoch_with_secret(
+    secret: &str,
+    audience: &str,
+    challenge: Uuid,
+    boot_epoch: Uuid,
+    expected_topology_fingerprint: &str,
+    headers: &HeaderMap,
+) -> std::io::Result<PeerCapabilityBitsetObservation> {
+    if audience.trim().is_empty() || challenge.is_nil() || boot_epoch.is_nil() || expected_topology_fingerprint.trim().is_empty()
+    {
+        return Err(std::io::Error::other("Invalid RPC capability bitset proof scope"));
+    }
+    let bitset = single_optional_header_str(headers, RPC_CAPABILITY_BITSET_HEADER, "Invalid RPC capability bitset value")?;
+    let proof = single_optional_header_str(headers, RPC_CAPABILITY_BITSET_PROOF_HEADER, "Invalid RPC capability bitset proof")?;
+    match (bitset, proof) {
+        (None, None) => Ok(PeerCapabilityBitsetObservation::Unsupported { boot_epoch }),
+        (Some(_), None) => Err(std::io::Error::other("Missing RPC capability bitset proof")),
+        (None, Some(_)) => Err(std::io::Error::other("Missing RPC capability bitset value")),
+        (Some(bitset), Some(proof)) => {
+            let (bitset_version, supported_reader_bits, active_writer_bits) = parse_capability_bitset_header(bitset)?;
+            verify_capability_bitset_proof(
+                secret,
+                audience,
+                challenge,
+                boot_epoch,
+                bitset_version,
+                supported_reader_bits,
+                active_writer_bits,
+                expected_topology_fingerprint,
+                proof,
+            )?;
+            Ok(PeerCapabilityBitsetObservation::Supported(AuthenticatedPeerCapabilityBitset {
+                boot_epoch,
+                bitset_version,
+                supported_reader_bits,
+                active_writer_bits,
+            }))
+        }
+    }
+}
+
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_parse_capability_bitset_header(raw: &str) -> std::io::Result<(u32, CapabilityBits, CapabilityBits)> {
+    parse_capability_bitset_header(raw)
+}
+
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_generate_capability_bitset_headers(
+    secret: &str,
+    audience: &str,
+    challenge: Uuid,
+    boot_epoch: Uuid,
+    advertisement: CapabilityBitsetAdvertisement<'_>,
+) -> std::io::Result<HeaderMap> {
+    let encoded_bitset = format_capability_bitset_header(
+        advertisement.bitset_version,
+        advertisement.supported_reader_bits,
+        advertisement.active_writer_bits,
+    )?;
+    let bitset_proof = generate_capability_bitset_proof(secret, audience, challenge, boot_epoch, advertisement)?;
+    let mut headers = HeaderMap::new();
+    headers.insert(RPC_CAPABILITY_BITSET_HEADER, header_value(&encoded_bitset, RPC_CAPABILITY_BITSET_HEADER)?);
+    headers.insert(
+        RPC_CAPABILITY_BITSET_PROOF_HEADER,
+        header_value(&bitset_proof, RPC_CAPABILITY_BITSET_PROOF_HEADER)?,
+    );
+    Ok(headers)
+}
+
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_verify_capability_bitset_headers(
+    secret: &str,
+    audience: &str,
+    challenge: Uuid,
+    boot_epoch: Uuid,
+    expected_topology_fingerprint: &str,
+    headers: &HeaderMap,
+) -> std::io::Result<PeerCapabilityBitsetObservation> {
+    verify_tonic_peer_capability_bitset_for_epoch_with_secret(
+        secret,
+        audience,
+        challenge,
+        boot_epoch,
+        expected_topology_fingerprint,
+        headers,
+    )
 }
 
 fn valid_content_sha256(value: &str) -> bool {
@@ -5419,5 +5798,186 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn capability_bitset_proof_roundtrip_and_negative_security_checks() {
+        ensure_test_rpc_secret();
+        let audience = "node-a:9000";
+        let challenge = Uuid::new_v4();
+        let topology = "topology-fingerprint-sha256-a";
+        let reader_bits = FleetCapabilityRuntime::local_supported_reader_bits();
+        let writer_bits = CapabilityBits::SHARD_INTEGRITY_WRITE_V1 | CapabilityBits::RPC_BODY_DIGEST_STRICT_V1;
+
+        // 1.0.x peer omitting capability bitset headers returns Unsupported with zero error.
+        let legacy_headers = tonic_boot_epoch_response_headers(audience, challenge).expect("legacy boot epoch headers");
+        let legacy_obs = verify_tonic_peer_capability_bitset_response(audience, challenge, topology, &legacy_headers)
+            .expect("missing bitset headers from 1.0.x peer must not fail");
+        assert_eq!(
+            legacy_obs,
+            PeerCapabilityBitsetObservation::Unsupported {
+                boot_epoch: tonic_rpc_boot_epoch(),
+            }
+        );
+
+        // 1.1.0+ peer with both msgpack capability and versioned capability bitset proof.
+        let headers = tonic_boot_epoch_response_headers_with_capabilities(
+            audience,
+            challenge,
+            true,
+            Some(CapabilityBitsetAdvertisement {
+                bitset_version: RPC_CAPABILITY_BITSET_VERSION_V1,
+                supported_reader_bits: reader_bits,
+                active_writer_bits: writer_bits,
+                topology_fingerprint: topology,
+            }),
+        )
+        .expect("capability bitset headers must build");
+
+        // msgpack-compat-manifest-v1 remains completely independent and valid.
+        let msgpack = verify_tonic_peer_msgpack_capabilities_response(audience, challenge, &headers)
+            .expect("msgpack capability proof must remain valid alongside bitset proof");
+        assert!(msgpack.msgpack_compat_manifest);
+        assert_eq!(msgpack.boot_epoch, tonic_rpc_boot_epoch());
+
+        let observed = verify_tonic_peer_capability_bitset_response(audience, challenge, topology, &headers)
+            .expect("valid capability bitset proof must verify");
+        assert_eq!(
+            observed,
+            PeerCapabilityBitsetObservation::Supported(AuthenticatedPeerCapabilityBitset {
+                boot_epoch: tonic_rpc_boot_epoch(),
+                bitset_version: RPC_CAPABILITY_BITSET_VERSION_V1,
+                supported_reader_bits: reader_bits,
+                active_writer_bits: writer_bits,
+            })
+        );
+
+        // Wrong audience rejected.
+        assert!(verify_tonic_peer_capability_bitset_response("node-b:9000", challenge, topology, &headers).is_err());
+
+        // Wrong challenge rejected.
+        assert!(verify_tonic_peer_capability_bitset_response(audience, Uuid::new_v4(), topology, &headers).is_err());
+
+        // Stale / mismatched boot epoch rejected.
+        let stale_epoch = Uuid::from_u128(tonic_rpc_boot_epoch().as_u128() ^ 1);
+        assert!(
+            verify_tonic_peer_capability_bitset_for_authenticated_epoch(audience, challenge, stale_epoch, topology, &headers)
+                .is_err()
+        );
+
+        // Wrong topology fingerprint rejected.
+        assert!(
+            verify_tonic_peer_capability_bitset_response(audience, challenge, "topology-fingerprint-sha256-b", &headers).is_err()
+        );
+
+        // Tampered bitset value rejected.
+        let mut tampered_bits = headers.clone();
+        tampered_bits.insert(
+            RPC_CAPABILITY_BITSET_HEADER,
+            HeaderValue::from_str(&format!(
+                "v1:{:016x}:{:016x}",
+                reader_bits.bits(),
+                (writer_bits | CapabilityBits::KMS_ENVELOPE_AAD_WRITE_V1).bits()
+            ))
+            .expect("header value"),
+        );
+        assert!(verify_tonic_peer_capability_bitset_response(audience, challenge, topology, &tampered_bits).is_err());
+
+        // Unknown bitset version rejected on both parse and build.
+        let mut unknown_version = headers.clone();
+        unknown_version.insert(
+            RPC_CAPABILITY_BITSET_HEADER,
+            HeaderValue::from_str(&format!("v2:{:016x}:{:016x}", reader_bits.bits(), writer_bits.bits())).expect("header value"),
+        );
+        assert!(verify_tonic_peer_capability_bitset_response(audience, challenge, topology, &unknown_version).is_err());
+        assert!(
+            tonic_boot_epoch_response_headers_with_capabilities(
+                audience,
+                challenge,
+                false,
+                Some(CapabilityBitsetAdvertisement {
+                    bitset_version: 2,
+                    supported_reader_bits: reader_bits,
+                    active_writer_bits: writer_bits,
+                    topology_fingerprint: topology,
+                }),
+            )
+            .is_err()
+        );
+
+        // Tampered proof, missing proof, missing bitset, and duplicate headers all rejected.
+        let mut forged_proof = headers.clone();
+        forged_proof.insert(RPC_CAPABILITY_BITSET_PROOF_HEADER, HeaderValue::from_static("forged"));
+        assert!(verify_tonic_peer_capability_bitset_response(audience, challenge, topology, &forged_proof).is_err());
+
+        let mut missing_proof = headers.clone();
+        missing_proof.remove(RPC_CAPABILITY_BITSET_PROOF_HEADER);
+        assert!(verify_tonic_peer_capability_bitset_response(audience, challenge, topology, &missing_proof).is_err());
+
+        let mut missing_bitset = headers.clone();
+        missing_bitset.remove(RPC_CAPABILITY_BITSET_HEADER);
+        assert!(verify_tonic_peer_capability_bitset_response(audience, challenge, topology, &missing_bitset).is_err());
+
+        let mut duplicate_bitset = headers.clone();
+        let original = headers
+            .get(RPC_CAPABILITY_BITSET_HEADER)
+            .expect("bitset header present")
+            .clone();
+        duplicate_bitset.append(RPC_CAPABILITY_BITSET_HEADER, original);
+        assert!(verify_tonic_peer_capability_bitset_response(audience, challenge, topology, &duplicate_bitset).is_err());
+
+        // Empty and whitespace-only topology fingerprints must fail closed on both generation and verification.
+        for blank_topology in ["", "   ", "\t\n"] {
+            assert!(
+                tonic_boot_epoch_response_headers_with_capabilities(
+                    audience,
+                    challenge,
+                    false,
+                    Some(CapabilityBitsetAdvertisement {
+                        bitset_version: RPC_CAPABILITY_BITSET_VERSION_V1,
+                        supported_reader_bits: reader_bits,
+                        active_writer_bits: writer_bits,
+                        topology_fingerprint: blank_topology,
+                    }),
+                )
+                .is_err(),
+                "blank topology fingerprint {blank_topology:?} must fail proof generation"
+            );
+            assert!(
+                verify_tonic_peer_capability_bitset_response(audience, challenge, blank_topology, &headers).is_err(),
+                "blank topology fingerprint {blank_topology:?} must fail proof verification"
+            );
+        }
+
+        // Malformed hex (uppercase, short width, extra segment) rejected.
+        for bad in [
+            "v1:0000000000000055:000000000000000A",
+            "v1:55:0",
+            "v1:0000000000000055:0000000000000000:extra",
+            "v1:0000000000000055:0000000000000000 ",
+            "",
+        ] {
+            assert!(parse_capability_bitset_header(bad).is_err(), "malformed header {bad:?} must fail");
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn capability_bitset_header_roundtrips_all_u64_pairs(reader_raw in proptest::prelude::any::<u64>(), writer_raw in proptest::prelude::any::<u64>()) {
+            let reader = CapabilityBits::from_raw(reader_raw);
+            let writer = CapabilityBits::from_raw(writer_raw);
+            let encoded = format_capability_bitset_header(RPC_CAPABILITY_BITSET_VERSION_V1, reader, writer)
+                .expect("v1 bitset header must encode");
+            let (version, decoded_reader, decoded_writer) =
+                parse_capability_bitset_header(&encoded).expect("encoded v1 header must decode");
+            proptest::prop_assert_eq!(version, RPC_CAPABILITY_BITSET_VERSION_V1);
+            proptest::prop_assert_eq!(decoded_reader, reader);
+            proptest::prop_assert_eq!(decoded_writer, writer);
+        }
+
+        #[test]
+        fn capability_bitset_header_parser_never_panics_on_arbitrary_input(raw in ".*") {
+            let _ = parse_capability_bitset_header(&raw);
+        }
     }
 }

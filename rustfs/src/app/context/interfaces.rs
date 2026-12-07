@@ -151,6 +151,11 @@ pub trait LockClientInterface: Send + Sync {
 /// Lock clients interface for runtime readiness integration.
 pub trait LockClientsInterface: Send + Sync {
     fn handle(&self) -> Option<HashMap<String, Arc<dyn LockClient>>>;
+
+    /// Return an immutable snapshot of the clients provided by this interface.
+    fn snapshot(&self) -> Option<Arc<HashMap<String, Arc<dyn LockClient>>>> {
+        self.handle().map(Arc::new)
+    }
 }
 
 /// Performance metrics interface for storage runtime integration.

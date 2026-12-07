@@ -12,6 +12,7 @@ collection:
 
 - [Sampled local batch CPU diagnostics](operations/local-batch-cpu-diagnostics.md) — default-off request-correlated allocation and worker wall/CPU diagnosis.
 
+- [Heal scheduler failure diagnostics](operations/heal-scheduler-diagnostics.md) — scheduler event fields, suppression rules, and key correlation with the keyed storage repair event.
 - [Retained MRF responsibilities](operations/mrf-responsibilities.md) — cluster observations, explicit disposition, integrity audit boundaries, and unreadable checkpoint recovery.
 - [Read-only BTF declaration inspection](operations/btf-prototype-inspection.md) — bounded prototypes and scalar member layouts, explicit void handling, and independent native references.
 
