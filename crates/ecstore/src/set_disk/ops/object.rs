@@ -5038,7 +5038,7 @@ impl SetDisks {
             let tmp_data_dir = tmp_object.strip_suffix(part_suffix).unwrap_or_default();
             rustfs_io_metrics::record_put_object_path(write_path.metric_label());
             let writer_setup_stage_start = collect_stage_timing.then(Instant::now);
-            let (mut writers, errors) = if direct_inline_commit {
+            let (mut writers, errors, ready_count) = if direct_inline_commit {
                 const INLINE_ONLINE_CHECK_POST_QUORUM_GRACE: Duration = Duration::from_millis(100);
                 let disk_count = shuffle_disks.len();
                 let mut errors: Vec<Option<DiskError>> = vec![Some(DiskError::Timeout); disk_count];
@@ -5055,13 +5055,14 @@ impl SetDisks {
                     })
                     .collect();
                 let mut ready_count = 0usize;
-                let mut grace_deadline: Option<tokio::time::Instant> = None;
+                let grace_sleep = None;
+                tokio::pin!(grace_sleep);
                 loop {
-                    let next = if let Some(deadline) = grace_deadline {
+                    let next = if let Some(sleep) = grace_sleep.as_mut().as_pin_mut() {
                         tokio::select! {
                             biased;
                             item = futures::StreamExt::next(&mut pending) => item,
-                            _ = tokio::time::sleep_until(deadline) => None,
+                            _ = sleep => None,
                         }
                     } else {
                         futures::StreamExt::next(&mut pending).await
@@ -5075,8 +5076,8 @@ impl SetDisks {
                     } else {
                         errors[slot_idx] = Some(DiskError::DiskNotFound);
                     }
-                    if grace_deadline.is_none() && ready_count >= write_quorum && !pending.is_empty() {
-                        grace_deadline = Some(tokio::time::Instant::now() + INLINE_ONLINE_CHECK_POST_QUORUM_GRACE);
+                    if grace_sleep.is_none() && ready_count >= write_quorum && !pending.is_empty() {
+                        grace_sleep.set(Some(tokio::time::sleep(INLINE_ONLINE_CHECK_POST_QUORUM_GRACE)));
                     }
                 }
                 drop(pending);
@@ -5086,7 +5087,7 @@ impl SetDisks {
                     }
                 }
                 // The inline encoder returns encoded shards directly.
-                (Vec::new(), errors)
+                (Vec::new(), errors, ready_count)
             } else {
                 const WRITER_SETUP_POST_QUORUM_GRACE: Duration = Duration::from_millis(150);
                 let tmp_object = tmp_object.as_str();
@@ -5134,13 +5135,14 @@ impl SetDisks {
                     })
                     .collect();
                 let mut ready_count = 0usize;
-                let mut grace_deadline: Option<tokio::time::Instant> = None;
+                let grace_sleep = None;
+                tokio::pin!(grace_sleep);
                 loop {
-                    let next = if let Some(deadline) = grace_deadline {
+                    let next = if let Some(sleep) = grace_sleep.as_mut().as_pin_mut() {
                         tokio::select! {
                             biased;
                             item = futures::StreamExt::next(&mut pending) => item,
-                            _ = tokio::time::sleep_until(deadline) => None,
+                            _ = sleep => None,
                         }
                     } else {
                         futures::StreamExt::next(&mut pending).await
@@ -5153,12 +5155,12 @@ impl SetDisks {
                     }
                     writers[slot_idx] = writer;
                     errors[slot_idx] = error;
-                    if grace_deadline.is_none() && ready_count >= write_quorum && !pending.is_empty() {
-                        grace_deadline = Some(tokio::time::Instant::now() + WRITER_SETUP_POST_QUORUM_GRACE);
+                    if grace_sleep.is_none() && ready_count >= write_quorum && !pending.is_empty() {
+                        grace_sleep.set(Some(tokio::time::sleep(WRITER_SETUP_POST_QUORUM_GRACE)));
                     }
                 }
                 drop(pending);
-                (writers, errors)
+                (writers, errors, ready_count)
             };
             let writer_setup_elapsed = writer_setup_stage_start.map(|stage_start| stage_start.elapsed());
             let writer_setup_ms = writer_setup_elapsed
@@ -5171,8 +5173,7 @@ impl SetDisks {
                 );
             }
 
-            let nil_count = errors.iter().filter(|&e| e.is_none()).count();
-            if nil_count < write_quorum {
+            if ready_count < write_quorum {
                 error!(
                     event = EVENT_SET_DISK_WRITE,
                     component = LOG_COMPONENT_ECSTORE,
@@ -5180,7 +5181,7 @@ impl SetDisks {
                     bucket,
                     object,
                     write_quorum,
-                    available_writers = nil_count,
+                    available_writers = ready_count,
                     state = "write_quorum_unavailable",
                     error = ?errors,
                     "Set disk write quorum unavailable"
