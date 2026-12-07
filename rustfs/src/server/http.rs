@@ -1664,7 +1664,8 @@ type S3Gateway = GatewayEdgeService;
 /// The S3 service mounted under the middleware: the gateway stack with its claimed-route hosts
 /// (`server/stack.rs`).
 type GatewayS3Service = S3StackService<S3Gateway, NativeConsoleEdgeService, NativeWebsiteEdgeService>;
-type S3EdgeService = TopologyCutoverWriteFenceService<super::vector::VectorDispatch<GatewayS3Service>>;
+type S3EdgeService =
+    TopologyCutoverWriteFenceService<super::s3tables::TablesDispatch<super::vector::VectorDispatch<GatewayS3Service>>>;
 
 /// The gateway stack under the middleware, answering in the middleware's body and error types.
 #[derive(Clone)]
@@ -2506,6 +2507,14 @@ async fn start_http_server_inner(
         std::num::NonZeroUsize::new(3).expect("positive Vector write attempt limit"),
     );
     let s3_service = super::vector::VectorDispatch::new(s3_service, vector_service);
+    let tables_service = super::s3tables::assemble(super::s3tables::TablesAssembly {
+        server_ctx: Arc::clone(&server_ctx),
+        root_access_key: config.access_key.clone(),
+        root_secret_key: config.secret_key.clone(),
+        region: config.region.clone(),
+        body_read_timeout: http_request_body_read_timeout,
+    });
+    let s3_service = super::s3tables::TablesDispatch::new(s3_service, tables_service);
     let s3_service = TopologyCutoverWriteFenceService::new(s3_service, Arc::clone(&server_ctx));
     #[cfg(feature = "http3")]
     let http3_server = if let Some(server_config) = http3_server_config {
@@ -4710,6 +4719,521 @@ mod tests {
                     .expect("cleanup test object");
             }
             s3.delete_bucket().bucket(&bucket).send().await.expect("cleanup test bucket");
+
+            shutdown.signal();
+            tokio::time::timeout(Duration::from_secs(5), shutdown.wait_checked())
+                .await
+                .expect("production HTTP listener shutdown deadline")
+                .expect("production HTTP listener clean join");
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn production_http_server_serves_s3tables_control_plane() {
+        crate::app::gating_test_env::run_large_stack_test("production-http-s3tables-control-plane", || async {
+            use aws_sdk_s3::error::ProvideErrorMetadata as _;
+
+            const ROOT_AK: &str = "prodhttptablesroot";
+            const ROOT_SK: &str = "prod-http-tables-root-secret";
+
+            let ambient = crate::app::gating_test_env::shared_gating_ambient().await;
+            let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+            let context = Arc::new(crate::runtime_sources::AppContext::new(Arc::clone(&store), ambient.iam(), ambient.kms()));
+            let region = context
+                .region()
+                .get()
+                .map(|r| r.to_string())
+                .unwrap_or_else(|| rustfs_config::RUSTFS_REGION.to_owned());
+            assert!(context.publish_action_credentials(rustfs_credentials::Credentials {
+                access_key: ROOT_AK.to_owned(),
+                secret_key: ROOT_SK.to_owned(),
+                status: "on".to_owned(),
+                ..Default::default()
+            }));
+            let slot = ServerContextSlot::new();
+            assert!(slot.install(Arc::clone(&context)));
+
+            let mut cfg = config::Config::new("127.0.0.1:0", Vec::new());
+            cfg.console_enable = false;
+            cfg.access_key = ROOT_AK.to_owned();
+            cfg.secret_key = ROOT_SK.to_owned();
+            cfg.region = Some(region.clone());
+
+            let readiness = Arc::new(GlobalReadiness::new());
+            readiness.mark_stage(rustfs_common::SystemStage::FullReady);
+            let (mut shutdown, address) = start_http_server(&cfg, readiness, slot)
+                .await
+                .expect("start reconciled production HTTP listener");
+            let endpoint = format!("http://{address}");
+
+            let no_proxy_client = || {
+                aws_smithy_http_client::Builder::new().build_with_connector_fn(|settings, components| {
+                    let mut builder = aws_smithy_http_client::Connector::builder()
+                        .proxy_config(aws_smithy_http_client::proxy::ProxyConfig::disabled());
+                    builder.set_connector_settings(settings.cloned());
+                    builder.set_sleep_impl(components.and_then(|runtime| runtime.sleep_impl()));
+                    builder.build_http()
+                })
+            };
+
+            let s3_cfg = aws_sdk_s3::Config::builder()
+                .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+                .region(aws_sdk_s3::config::Region::new(region.clone()))
+                .endpoint_url(&endpoint)
+                .force_path_style(true)
+                .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                    ROOT_AK,
+                    ROOT_SK,
+                    None,
+                    None,
+                    "prod-http-s3tables-s3",
+                ))
+                .http_client(no_proxy_client())
+                .retry_config(aws_smithy_types::retry::RetryConfig::disabled())
+                .build();
+            let s3 = aws_sdk_s3::Client::from_conf(s3_cfg);
+
+            let tables_cfg = aws_sdk_s3tables::Config::builder()
+                .behavior_version(aws_sdk_s3tables::config::BehaviorVersion::latest())
+                .region(aws_sdk_s3tables::config::Region::new(region.clone()))
+                .endpoint_url(&endpoint)
+                .credentials_provider(aws_sdk_s3tables::config::Credentials::new(
+                    ROOT_AK,
+                    ROOT_SK,
+                    None,
+                    None,
+                    "prod-http-s3tables",
+                ))
+                .http_client(no_proxy_client())
+                .retry_config(aws_smithy_types::retry::RetryConfig::disabled())
+                .build();
+            let tables = aws_sdk_s3tables::Client::from_conf(tables_cfg);
+
+            let name = format!("prod-http-tables-{}", uuid::Uuid::new_v4().simple());
+            let expected_arn = format!("arn:aws:s3tables:{region}:123456789012:bucket/{name}");
+            let created = tables
+                .create_table_bucket()
+                .name(&name)
+                .send()
+                .await
+                .expect("CreateTableBucket over production HTTP stack");
+            assert_eq!(created.arn(), expected_arn.as_str());
+
+            let got = tables
+                .get_table_bucket()
+                .table_bucket_arn(&expected_arn)
+                .send()
+                .await
+                .expect("GetTableBucket reads the ARN CreateTableBucket returned");
+            assert_eq!(got.arn(), expected_arn.as_str());
+            assert_eq!(got.name(), name.as_str());
+            assert!(got.created_at().secs() > 0, "GetTableBucket must report a creation time");
+
+            let listed = tables
+                .list_table_buckets()
+                .prefix(&name)
+                .send()
+                .await
+                .expect("ListTableBuckets over production HTTP stack");
+            assert_eq!(listed.table_buckets().len(), 1);
+            assert_eq!(listed.table_buckets()[0].name(), name.as_str());
+
+            // Pagination: maxBuckets returns one page plus a continuation token.
+            let second = format!("{name}-b");
+            tables
+                .create_table_bucket()
+                .name(&second)
+                .send()
+                .await
+                .expect("create the pagination table bucket");
+            let first_page = tables
+                .list_table_buckets()
+                .prefix(&name)
+                .max_buckets(1)
+                .send()
+                .await
+                .expect("first ListTableBuckets page");
+            assert_eq!(first_page.table_buckets().len(), 1);
+            let token = first_page
+                .continuation_token()
+                .expect("a truncated listing must return a continuation token")
+                .to_owned();
+            let second_page = tables
+                .list_table_buckets()
+                .prefix(&name)
+                .max_buckets(1)
+                .continuation_token(&token)
+                .send()
+                .await
+                .expect("second ListTableBuckets page");
+            assert_eq!(second_page.table_buckets().len(), 1);
+            assert_ne!(
+                first_page.table_buckets()[0].name(),
+                second_page.table_buckets()[0].name(),
+                "the continuation token must advance to the next bucket"
+            );
+            tables
+                .delete_table_bucket()
+                .table_bucket_arn(format!("arn:aws:s3tables:{region}:123456789012:bucket/{second}"))
+                .send()
+                .await
+                .expect("cleanup the pagination table bucket");
+
+            // Dispatch follows the credential scope, not the path: a plain S3 bucket named
+            // `buckets` keeps serving S3 and is never reported as a table bucket.
+            s3.create_bucket()
+                .bucket("buckets")
+                .send()
+                .await
+                .expect("CreateBucket named buckets over the S3 stack");
+            let ordinary = tables
+                .list_table_buckets()
+                .prefix("buckets")
+                .send()
+                .await
+                .expect("ListTableBuckets must not claim an ordinary S3 bucket");
+            assert!(ordinary.table_buckets().is_empty());
+            s3.delete_bucket()
+                .bucket("buckets")
+                .send()
+                .await
+                .expect("delete ordinary buckets");
+
+            // Invalid and reserved names are client errors, not internal failures.
+            for invalid in ["-leading", "trailing-", "rustfs", "rustfs-v-1", "Upper"] {
+                let error = tables
+                    .create_table_bucket()
+                    .name(invalid)
+                    .send()
+                    .await
+                    .expect_err("an invalid table bucket name must be refused");
+                assert_eq!(error.code(), Some("BadRequestException"), "{invalid}");
+            }
+            let duplicate = tables
+                .create_table_bucket()
+                .name(&name)
+                .send()
+                .await
+                .expect_err("a duplicate create must conflict");
+            assert_eq!(duplicate.code(), Some("ConflictException"));
+
+            // Foreign accounts/partitions and traversal names must not resolve to a local bucket.
+            for arn in [
+                format!("arn:aws:s3tables:{region}:999999999999:bucket/{name}"),
+                format!("arn:aws-cn:s3tables:{region}:123456789012:bucket/{name}"),
+                format!("arn:aws:s3tables:{region}:123456789012:bucket/../escape"),
+                format!("arn:aws:s3tables:{region}:123456789012:bucket/rustfs-v-1"),
+            ] {
+                let error = tables
+                    .get_table_bucket()
+                    .table_bucket_arn(&arn)
+                    .send()
+                    .await
+                    .expect_err("an invalid table bucket ARN must be refused");
+                assert_eq!(error.code(), Some("BadRequestException"), "{arn}");
+            }
+            let foreign_delete = tables
+                .delete_table_bucket()
+                .table_bucket_arn(format!("arn:aws:s3tables:{region}:999999999999:bucket/{name}"))
+                .send()
+                .await
+                .expect_err("a foreign-account delete must be refused");
+            assert_eq!(foreign_delete.code(), Some("BadRequestException"));
+
+            // A non-empty delete must conflict and leave the table bucket usable: the retired
+            // marker and catalog entry are restored after the physical delete is refused.
+            let nonempty = format!("prod-http-tables-full-{}", uuid::Uuid::new_v4().simple());
+            let nonempty_arn = format!("arn:aws:s3tables:{region}:123456789012:bucket/{nonempty}");
+            tables
+                .create_table_bucket()
+                .name(&nonempty)
+                .send()
+                .await
+                .expect("create non-empty table bucket");
+            s3.put_object()
+                .bucket(&nonempty)
+                .key("object")
+                .body(aws_sdk_s3::primitives::ByteStream::from_static(b"residue"))
+                .send()
+                .await
+                .expect("put an object into the table bucket");
+            let full = tables
+                .delete_table_bucket()
+                .table_bucket_arn(&nonempty_arn)
+                .send()
+                .await
+                .expect_err("a non-empty delete must conflict");
+            assert_eq!(full.code(), Some("ConflictException"), "{}", full.message().unwrap_or_default());
+            let restored = tables
+                .get_table_bucket()
+                .table_bucket_arn(&nonempty_arn)
+                .send()
+                .await
+                .expect("a failed delete must restore the table bucket");
+            assert_eq!(restored.name(), nonempty.as_str());
+
+            // A delete marker is invisible to the object precheck but still blocks the physical
+            // delete; the rollback must keep the table bucket usable.
+            let versioned = format!("prod-http-tables-versioned-{}", uuid::Uuid::new_v4().simple());
+            let versioned_arn = format!("arn:aws:s3tables:{region}:123456789012:bucket/{versioned}");
+            tables
+                .create_table_bucket()
+                .name(&versioned)
+                .send()
+                .await
+                .expect("create versioned table bucket");
+            s3.put_bucket_versioning()
+                .bucket(&versioned)
+                .versioning_configuration(
+                    aws_sdk_s3::types::VersioningConfiguration::builder()
+                        .status(aws_sdk_s3::types::BucketVersioningStatus::Enabled)
+                        .build(),
+                )
+                .send()
+                .await
+                .expect("enable versioning on the table bucket");
+            let put_version = s3
+                .put_object()
+                .bucket(&versioned)
+                .key("object")
+                .body(aws_sdk_s3::primitives::ByteStream::from_static(b"versioned"))
+                .send()
+                .await
+                .expect("put a versioned object")
+                .version_id()
+                .map(str::to_owned);
+            let marker_version = s3
+                .delete_object()
+                .bucket(&versioned)
+                .key("object")
+                .send()
+                .await
+                .expect("leave a delete marker")
+                .version_id()
+                .map(str::to_owned);
+            let marked = tables
+                .delete_table_bucket()
+                .table_bucket_arn(&versioned_arn)
+                .send()
+                .await
+                .expect_err("a versioned delete must conflict");
+            assert_eq!(marked.code(), Some("ConflictException"), "{}", marked.message().unwrap_or_default());
+            tables
+                .get_table_bucket()
+                .table_bucket_arn(&versioned_arn)
+                .send()
+                .await
+                .expect("a failed versioned delete must restore the table bucket");
+
+            // A principal with no policy is denied at the HTTP boundary.
+            use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+            let limited_key = format!("ptlimited-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+            let limited_secret = "prod-http-tables-limited-secret";
+            context
+                .iam()
+                .handle()
+                .create_user(
+                    &limited_key,
+                    &AddOrUpdateUserReq {
+                        secret_key: limited_secret.to_owned(),
+                        policy: None,
+                        status: AccountStatus::Enabled,
+                    },
+                )
+                .await
+                .expect("create limited IAM user");
+            let limited_cfg = aws_sdk_s3tables::Config::builder()
+                .behavior_version(aws_sdk_s3tables::config::BehaviorVersion::latest())
+                .region(aws_sdk_s3tables::config::Region::new(region.clone()))
+                .endpoint_url(&endpoint)
+                .credentials_provider(aws_sdk_s3tables::config::Credentials::new(
+                    limited_key.clone(),
+                    limited_secret,
+                    None,
+                    None,
+                    "prod-http-s3tables-limited",
+                ))
+                .http_client(no_proxy_client())
+                .retry_config(aws_smithy_types::retry::RetryConfig::disabled())
+                .build();
+            let limited_tables = aws_sdk_s3tables::Client::from_conf(limited_cfg);
+            let denied = limited_tables
+                .create_table_bucket()
+                .name("denied-table")
+                .send()
+                .await
+                .expect_err("a non-owner must be denied");
+            assert_eq!(denied.code(), Some("AccessDeniedException"));
+            let denied_get = limited_tables
+                .get_table_bucket()
+                .table_bucket_arn(&expected_arn)
+                .send()
+                .await
+                .expect_err("a non-owner GetTableBucket must be denied");
+            assert_eq!(denied_get.code(), Some("AccessDeniedException"));
+            let denied_list = limited_tables
+                .list_table_buckets()
+                .send()
+                .await
+                .expect_err("a non-owner ListTableBuckets must be denied");
+            assert_eq!(denied_list.code(), Some("AccessDeniedException"));
+            let denied_aws = limited_tables
+                .list_table_buckets()
+                .r#type(aws_sdk_s3tables::types::TableBucketType::Aws)
+                .send()
+                .await
+                .expect_err("the type=aws shortcut must still authorize");
+            assert_eq!(denied_aws.code(), Some("AccessDeniedException"));
+            let denied_delete = limited_tables
+                .delete_table_bucket()
+                .table_bucket_arn(&expected_arn)
+                .send()
+                .await
+                .expect_err("a non-owner DeleteTableBucket must be denied");
+            assert_eq!(denied_delete.code(), Some("AccessDeniedException"));
+            context
+                .iam()
+                .handle()
+                .delete_user(&limited_key, false)
+                .await
+                .expect("delete limited IAM user");
+
+            // A bucket-specific Deny removes only that bucket from ListTableBuckets.
+            use rustfs_policy::policy::Policy;
+            let denied_name = format!("prod-http-tables-denied-{}", uuid::Uuid::new_v4().simple());
+            let denied_arn = format!("arn:aws:s3tables:{region}:123456789012:bucket/{denied_name}");
+            tables
+                .create_table_bucket()
+                .name(&denied_name)
+                .send()
+                .await
+                .expect("create the denied-list table bucket");
+            let paged_key = format!("ptlist-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+            let paged_secret = "prod-http-tables-list-secret";
+            context
+                .iam()
+                .handle()
+                .create_user(
+                    &paged_key,
+                    &AddOrUpdateUserReq {
+                        secret_key: paged_secret.to_owned(),
+                        policy: None,
+                        status: AccountStatus::Enabled,
+                    },
+                )
+                .await
+                .expect("create list IAM user");
+            let policy = serde_json::json!({
+                "Version": "2012-10-17",
+                "Statement": [
+                    {"Effect": "Allow", "Action": "admin:GetTableBucket"},
+                    {"Effect": "Allow", "Action": "admin:GetTableBucket", "Resource": "arn:aws:s3:::*"},
+                    {"Effect": "Deny", "Action": "admin:GetTableBucket", "Resource": format!("arn:aws:s3:::{denied_name}")}
+                ]
+            });
+            context
+                .iam()
+                .handle()
+                .set_policy(
+                    &paged_key,
+                    Policy::parse_config(&serde_json::to_vec(&policy).expect("serialize list policy"))
+                        .expect("parse list policy"),
+                )
+                .await
+                .expect("set list policy");
+            use rustfs_iam::store::UserType;
+            context
+                .iam()
+                .handle()
+                .policy_db_set(&paged_key, UserType::Reg, false, &paged_key)
+                .await
+                .expect("attach list policy");
+            let paged_cfg = aws_sdk_s3tables::Config::builder()
+                .behavior_version(aws_sdk_s3tables::config::BehaviorVersion::latest())
+                .region(aws_sdk_s3tables::config::Region::new(region.clone()))
+                .endpoint_url(&endpoint)
+                .credentials_provider(aws_sdk_s3tables::config::Credentials::new(
+                    paged_key.clone(),
+                    paged_secret,
+                    None,
+                    None,
+                    "prod-http-s3tables-list",
+                ))
+                .http_client(no_proxy_client())
+                .retry_config(aws_smithy_types::retry::RetryConfig::disabled())
+                .build();
+            let paged_tables = aws_sdk_s3tables::Client::from_conf(paged_cfg);
+            let visible = paged_tables
+                .list_table_buckets()
+                .prefix("prod-http-tables-")
+                .send()
+                .await
+                .expect("list as a bucket-scoped user");
+            assert!(
+                visible
+                    .table_buckets()
+                    .iter()
+                    .all(|bucket| bucket.name() != denied_name.as_str()),
+                "the Deny-scoped bucket must not be listed"
+            );
+            assert!(!visible.table_buckets().is_empty(), "the allowed buckets must remain listed");
+            tables
+                .delete_table_bucket()
+                .table_bucket_arn(&denied_arn)
+                .send()
+                .await
+                .expect("cleanup the denied-list table bucket");
+            context
+                .iam()
+                .handle()
+                .delete_user(&paged_key, false)
+                .await
+                .expect("delete list IAM user");
+
+            s3.delete_object()
+                .bucket(&nonempty)
+                .key("object")
+                .send()
+                .await
+                .expect("cleanup the non-empty object");
+            tables
+                .delete_table_bucket()
+                .table_bucket_arn(&nonempty_arn)
+                .send()
+                .await
+                .expect("cleanup the non-empty table bucket");
+            for (key, version) in [("object", put_version), ("object", marker_version)] {
+                if let Some(version) = version {
+                    s3.delete_object()
+                        .bucket(&versioned)
+                        .key(key)
+                        .version_id(version)
+                        .send()
+                        .await
+                        .expect("purge a versioned object");
+                }
+            }
+            tables
+                .delete_table_bucket()
+                .table_bucket_arn(&versioned_arn)
+                .send()
+                .await
+                .expect("cleanup the versioned table bucket");
+
+            tables
+                .delete_table_bucket()
+                .table_bucket_arn(&expected_arn)
+                .send()
+                .await
+                .expect("DeleteTableBucket over production HTTP stack");
+            let missing = tables
+                .get_table_bucket()
+                .table_bucket_arn(&expected_arn)
+                .send()
+                .await
+                .expect_err("a deleted table bucket must be missing");
+            assert_eq!(missing.code(), Some("NotFoundException"));
 
             shutdown.signal();
             tokio::time::timeout(Duration::from_secs(5), shutdown.wait_checked())
