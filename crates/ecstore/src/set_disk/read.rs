@@ -3222,7 +3222,6 @@ impl SetDisks {
             }
         };
 
-        let remaining_parts: Vec<(usize, usize)> = fi.parts[1..].iter().map(|part| (part.number, part.size)).collect();
         let total_parts = fi.parts.len();
         let ctx = Arc::new(LazyCodecPartContext {
             bucket: bucket.to_owned(),
@@ -3241,8 +3240,13 @@ impl SetDisks {
         });
         let builder: LazyPartBuilder = Box::new(move |remaining_index| {
             let ctx = Arc::clone(&ctx);
-            let (part_number, part_size) = remaining_parts[remaining_index];
             tokio::task::spawn(crate::cluster::rpc::with_captured_request_id(async move {
+                let part = ctx
+                    .fi
+                    .parts
+                    .get(remaining_index + 1)
+                    .ok_or_else(|| Error::other("missing lazy multipart part"))?;
+                let (part_number, part_size) = (part.number, part.size);
                 SetDisks::build_codec_streaming_part_reader(
                     &ctx.bucket,
                     &ctx.object,
