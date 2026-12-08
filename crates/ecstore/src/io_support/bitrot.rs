@@ -991,6 +991,32 @@ pub async fn create_bitrot_writer_with_orig_volume(
     shard_size: usize,
     checksum_algo: HashAlgorithm,
 ) -> disk::error::Result<BitrotWriterWrapper> {
+    create_bitrot_writer_with_orig_volume_and_cache_reclaim(
+        is_inline_buffer,
+        disk,
+        origvolume,
+        volume,
+        path,
+        length,
+        shard_size,
+        checksum_algo,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn create_bitrot_writer_with_orig_volume_and_cache_reclaim(
+    is_inline_buffer: bool,
+    disk: Option<&DiskStore>,
+    origvolume: &str,
+    volume: &str,
+    path: &str,
+    length: i64,
+    shard_size: usize,
+    checksum_algo: HashAlgorithm,
+    reclaim_cache_on_close: bool,
+) -> disk::error::Result<BitrotWriterWrapper> {
     let framed_length = bitrot_create_file_size(length, shard_size, &checksum_algo)?;
     let writer = if is_inline_buffer {
         if framed_length < 0 {
@@ -1000,7 +1026,12 @@ pub async fn create_bitrot_writer_with_orig_volume(
             CustomWriter::new_bounded_inline_buffer(limit)
         }
     } else if let Some(disk) = disk {
-        let file = disk.create_file(origvolume, volume, path, framed_length).await?;
+        let file = if reclaim_cache_on_close {
+            disk.create_file_with_cache_reclaim(origvolume, volume, path, framed_length, true)
+                .await?
+        } else {
+            disk.create_file(origvolume, volume, path, framed_length).await?
+        };
         #[cfg(feature = "hotpath")]
         let file = instrument_raw_shard_writer(file, disk.is_local());
         CustomWriter::from_file_writer(file)

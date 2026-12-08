@@ -9,6 +9,10 @@ use crate::object_api::{
 use crate::storage_api_contracts::object::{HTTPPreconditions, ObjectIO, ObjectOperations};
 use crate::store::ECStore;
 use rustfs_rio::{Checksum, HashReader};
+use rustfs_utils::{
+    http::{is_minio_header, is_rustfs_header},
+    obj::s3_user_metadata_key,
+};
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -144,11 +148,25 @@ pub(super) async fn run(
                     .user_defined
                     .iter()
                     .filter(|(key, _)| {
-                        key.starts_with("x-amz-meta-")
-                            || matches!(key.as_str(), "cache-control" | "content-disposition" | "content-language" | "expires")
+                        s3_user_metadata_key(key).is_some_and(|client_key| {
+                            // Bare vendor fields may control storage behavior.
+                            client_key != key.as_str() || !(is_rustfs_header(key) || is_minio_header(key))
+                        })
                     })
                     .map(|(key, value)| (key.clone(), value.clone()))
                     .collect();
+                for header in ["cache-control", "content-disposition", "content-language", "expires"] {
+                    let value = info.user_defined.get(header).or_else(|| {
+                        info.user_defined
+                            .iter()
+                            .filter(|(key, _)| key.eq_ignore_ascii_case(header))
+                            .min_by_key(|(key, _)| *key)
+                            .map(|(_, value)| value)
+                    });
+                    if let Some(value) = value {
+                        metadata.insert(header.into(), value.clone());
+                    }
+                }
                 if let Some(content_type) = &info.content_type {
                     metadata.insert("content-type".into(), content_type.clone());
                 }

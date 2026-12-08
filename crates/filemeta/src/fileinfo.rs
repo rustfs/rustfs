@@ -608,6 +608,171 @@ impl Serialize for FileInfo {
     }
 }
 
+const fn build_byte_json_lut() -> ([[u8; 4]; 256], [u8; 256]) {
+    let mut table = [[0u8; 4]; 256];
+    let mut lens = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        table[i][0] = b',';
+        if i < 10 {
+            table[i][1] = b'0' + (i as u8);
+            lens[i] = 2;
+        } else if i < 100 {
+            table[i][1] = b'0' + ((i / 10) as u8);
+            table[i][2] = b'0' + ((i % 10) as u8);
+            lens[i] = 3;
+        } else {
+            table[i][1] = b'0' + ((i / 100) as u8);
+            table[i][2] = b'0' + (((i / 10) % 10) as u8);
+            table[i][3] = b'0' + ((i % 10) as u8);
+            lens[i] = 4;
+        }
+        i += 1;
+    }
+    (table, lens)
+}
+
+const BYTE_JSON_LUT: ([[u8; 4]; 256], [u8; 256]) = build_byte_json_lut();
+
+fn write_optional_bytes_json(buf: &mut Vec<u8>, bytes: Option<&Bytes>) {
+    let Some(bytes) = bytes else {
+        buf.extend_from_slice(b"null");
+        return;
+    };
+    buf.reserve(bytes.len().saturating_mul(4) + 2);
+    buf.push(b'[');
+    if let Some((&first, rest)) = bytes.split_first() {
+        let idx = usize::from(first);
+        let len = usize::from(BYTE_JSON_LUT.1[idx]);
+        buf.extend_from_slice(&BYTE_JSON_LUT.0[idx][1..len]);
+        for &b in rest {
+            let idx = usize::from(b);
+            let len = usize::from(BYTE_JSON_LUT.1[idx]);
+            buf.extend_from_slice(&BYTE_JSON_LUT.0[idx][..len]);
+        }
+    }
+    buf.push(b']');
+}
+
+impl FileInfo {
+    /// Serialize this `FileInfo` to the exact same JSON representation as `serde_json::to_string`,
+    /// pre-sizing the output buffer and using a static decimal LUT for inline `data` bytes to avoid
+    /// repeated `Vec` reallocations and per-byte `serde_json` formatting overhead.
+    pub fn to_json_string_fast(&self) -> serde_json::Result<String> {
+        let Some(data) = self.data.as_ref() else {
+            let mut buf = Vec::with_capacity(1024);
+            serde_json::to_writer(&mut buf, self)?;
+            return Ok(String::from_utf8(buf).expect("serde_json outputs valid UTF-8"));
+        };
+
+        let Self {
+            volume,
+            name,
+            version_id,
+            is_latest,
+            deleted,
+            transition_status,
+            transitioned_objname,
+            transition_tier,
+            transition_version_id,
+            transition_version,
+            transition_version_state,
+            expire_restored,
+            data_dir,
+            mod_time,
+            size,
+            mode,
+            written_by_version,
+            metadata,
+            parts,
+            erasure,
+            mark_deleted,
+            replication_state_internal,
+            data: _,
+            num_versions,
+            successor_mod_time,
+            fresh,
+            idx,
+            checksum,
+            versioned,
+            uses_legacy_checksum,
+            overwrite_tier_free_version_id,
+        } = self;
+
+        let mut buf = Vec::with_capacity(1536 + data.len().saturating_mul(4));
+        buf.push(b'{');
+
+        macro_rules! write_field {
+            ($prefix:literal, $val:expr) => {{
+                buf.extend_from_slice($prefix);
+                serde_json::to_writer(&mut buf, $val)?;
+            }};
+        }
+
+        write_field!(b"\"volume\":", volume);
+        write_field!(b",\"name\":", name);
+        write_field!(b",\"version_id\":", version_id);
+        buf.extend_from_slice(if *is_latest {
+            b",\"is_latest\":true"
+        } else {
+            b",\"is_latest\":false"
+        });
+        buf.extend_from_slice(if *deleted {
+            b",\"deleted\":true"
+        } else {
+            b",\"deleted\":false"
+        });
+        write_field!(b",\"transition_status\":", transition_status);
+        write_field!(b",\"transitioned_objname\":", transitioned_objname);
+        write_field!(b",\"transition_tier\":", transition_tier);
+        write_field!(b",\"transition_version_id\":", transition_version_id);
+        write_field!(b",\"transition_version\":", transition_version);
+        write_field!(b",\"transition_version_state\":", transition_version_state);
+        buf.extend_from_slice(if *expire_restored {
+            b",\"expire_restored\":true"
+        } else {
+            b",\"expire_restored\":false"
+        });
+        write_field!(b",\"data_dir\":", data_dir);
+        write_field!(b",\"mod_time\":", mod_time);
+        write_field!(b",\"size\":", size);
+        write_field!(b",\"mode\":", mode);
+        write_field!(b",\"written_by_version\":", written_by_version);
+        write_field!(b",\"metadata\":", metadata);
+        write_field!(b",\"parts\":", parts);
+        write_field!(b",\"erasure\":", erasure);
+        buf.extend_from_slice(if *mark_deleted {
+            b",\"mark_deleted\":true"
+        } else {
+            b",\"mark_deleted\":false"
+        });
+        write_field!(b",\"replication_state_internal\":", replication_state_internal);
+        buf.extend_from_slice(b",\"data\":");
+        write_optional_bytes_json(&mut buf, Some(data));
+        write_field!(b",\"num_versions\":", num_versions);
+        write_field!(b",\"successor_mod_time\":", successor_mod_time);
+        buf.extend_from_slice(if *fresh { b",\"fresh\":true" } else { b",\"fresh\":false" });
+        write_field!(b",\"idx\":", idx);
+        buf.extend_from_slice(b",\"checksum\":");
+        write_optional_bytes_json(&mut buf, checksum.as_ref());
+        buf.extend_from_slice(if *versioned {
+            b",\"versioned\":true"
+        } else {
+            b",\"versioned\":false"
+        });
+        buf.extend_from_slice(if *uses_legacy_checksum {
+            b",\"uses_legacy_checksum\":true"
+        } else {
+            b",\"uses_legacy_checksum\":false"
+        });
+        if let Some(id) = overwrite_tier_free_version_id {
+            write_field!(b",\"overwrite_tier_free_version_id\":", id);
+        }
+        buf.push(b'}');
+        Ok(String::from_utf8(buf).expect("FileInfo fast JSON outputs valid UTF-8"))
+    }
+}
+
 impl<'de> Deserialize<'de> for FileInfo {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
@@ -3139,6 +3304,74 @@ mod tests {
             "ongoing-request=\"false\", expires=\"2025-01-01T10:20:30Z\"",
         ] {
             assert!(parse_restore_obj_status(header).is_err(), "{header} must be rejected");
+        }
+    }
+
+    #[test]
+    fn file_info_to_json_string_fast_matches_serde_json_byte_for_byte() {
+        let mut metadata = HashMap::new();
+        metadata.insert("content-type".to_string(), "application/octet-stream".to_string());
+        metadata.insert("etag".to_string(), "0123456789abcdef".to_string());
+
+        let base = FileInfo {
+            volume: "bench-bucket".to_string(),
+            name: "dir/object\"with\\escapes".to_string(),
+            version_id: Some(Uuid::new_v4()),
+            is_latest: true,
+            deleted: false,
+            transition_status: "complete".to_string(),
+            transitioned_objname: "tier-obj".to_string(),
+            transition_tier: "COLD".to_string(),
+            transition_version_id: Some(Uuid::new_v4()),
+            transition_version: Some("v1".to_string()),
+            transition_version_state: TransitionVersionState::Exact,
+            expire_restored: true,
+            data_dir: Some(Uuid::new_v4()),
+            mod_time: Some(OffsetDateTime::UNIX_EPOCH),
+            size: 1_048_576,
+            mode: Some(0o644),
+            written_by_version: Some(42),
+            metadata,
+            parts: vec![ObjectPartInfo {
+                number: 1,
+                size: 1024,
+                actual_size: 1024,
+                etag: "abc".to_string(),
+                ..Default::default()
+            }],
+            erasure: ErasureInfo {
+                data_blocks: 12,
+                parity_blocks: 4,
+                block_size: 1_048_576,
+                index: 3,
+                distribution: (1..=16).collect(),
+                ..Default::default()
+            },
+            mark_deleted: true,
+            replication_state_internal: None,
+            data: None,
+            num_versions: 2,
+            successor_mod_time: Some(OffsetDateTime::UNIX_EPOCH),
+            fresh: true,
+            idx: 5,
+            checksum: Some(Bytes::from(vec![0u8, 1, 9, 10, 99, 100, 254, 255])),
+            versioned: true,
+            uses_legacy_checksum: false,
+            overwrite_tier_free_version_id: None,
+        };
+
+        for (data, overwrite_id) in [
+            (None, None),
+            (Some(Bytes::new()), None),
+            (Some(Bytes::from((0u8..=255).collect::<Vec<u8>>())), Some(Uuid::new_v4())),
+            (Some(Bytes::from(vec![0u8, 9, 10, 99, 100, 255, 42, 0])), None),
+        ] {
+            let mut fi = base.clone();
+            fi.data = data;
+            fi.overwrite_tier_free_version_id = overwrite_id;
+            let expected = serde_json::to_string(&fi).expect("serde_json");
+            let actual = fi.to_json_string_fast().expect("fast json");
+            assert_eq!(actual, expected, "fast FileInfo JSON must match serde_json byte-for-byte");
         }
     }
 }

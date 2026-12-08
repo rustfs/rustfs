@@ -91,6 +91,28 @@ if grep -q -- "--cfg tokio_unstable" "$rustflags_log"; then
   exit 1
 fi
 
+mkdir -p "$PROJECT_DIR/crates/build-info" "$PROJECT_DIR/crates/console-assets"
+touch -t 202001010000 \
+  "$PROJECT_DIR/rustfs/build.rs" \
+  "$PROJECT_DIR/crates/build-info/build.rs" \
+  "$PROJECT_DIR/crates/console-assets/build.rs"
+(
+  cd "$PROJECT_DIR"
+  PATH="$BIN_DIR:$PATH" CARGO_LOG="$cargo_log" ./build-rustfs.sh \
+    --dev \
+    --no-console \
+    --skip-verification \
+    --output-dir "$TMP_DIR/out-touch" >"$TMP_DIR/run-touch.log"
+)
+if [[ ! "$PROJECT_DIR/crates/build-info/build.rs" -nt "$PROJECT_DIR/rustfs/build.rs" ]]; then
+  echo "Expected build-rustfs.sh to refresh crates/build-info/build.rs without touching rustfs/build.rs" >&2
+  exit 1
+fi
+if [[ ! "$PROJECT_DIR/crates/console-assets/build.rs" -nt "$PROJECT_DIR/rustfs/build.rs" ]]; then
+  echo "Expected build-rustfs.sh to refresh crates/console-assets/build.rs without touching rustfs/build.rs" >&2
+  exit 1
+fi
+
 short_run_log="$TMP_DIR/run-short.log"
 short_cargo_log="$TMP_DIR/cargo-short.log"
 (

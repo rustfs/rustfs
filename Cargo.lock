@@ -2944,16 +2944,6 @@ dependencies = [
 
 [[package]]
 name = "darling"
-version = "0.21.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9cdf337090841a411e2a7f3deb9187445851f91b309c0c0a29e05f74a00a48c0"
-dependencies = [
- "darling_core 0.21.3",
- "darling_macro 0.21.3",
-]
-
-[[package]]
-name = "darling"
 version = "0.23.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "25ae13da2f202d56bd7f91c25fba009e7717a1e4a1cc98a76d844b65ae912e9d"
@@ -2983,19 +2973,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "strsim",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "darling_core"
-version = "0.21.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1247195ecd7e3c85f83c8d2a366e4210d588e802133e1e355180a9870b517ea4"
-dependencies = [
- "fnv",
- "ident_case",
- "proc-macro2",
- "quote",
  "syn 2.0.119",
 ]
 
@@ -3032,17 +3009,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc34b93ccb385b40dc71c6fceac4b2ad23662c7eeb248cf10d529b7e055b6ead"
 dependencies = [
  "darling_core 0.20.11",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "darling_macro"
-version = "0.21.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d38308df82d1080de0afee5d069fa14b0326a88c14f15c5ccda35b4a6c414c81"
-dependencies = [
- "darling_core 0.21.3",
  "quote",
  "syn 2.0.119",
 ]
@@ -4264,7 +4230,7 @@ dependencies = [
  "prost 0.14.6",
  "rand 0.10.4",
  "rcgen",
- "reqwest 0.13.5",
+ "reqwest",
  "rmp-serde",
  "russh",
  "russh-sftp",
@@ -4419,27 +4385,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aa18ce2bc66555b3218614519ac839ddb759a7d6720732f979ef8d13be147ecd"
 dependencies = [
  "once_cell",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "enumset"
-version = "1.1.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e6bd2d7c76d078cd7a460fa169f778c42c026fe16d90e37d7a45d37181bdce5"
-dependencies = [
- "enumset_derive",
-]
-
-[[package]]
-name = "enumset_derive"
-version = "0.15.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f60587c2044cabd91c4d4c73e3912e9f1ea7d76905f31c7eec51869305dae044"
-dependencies = [
- "darling 0.21.3",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -4995,7 +4940,7 @@ dependencies = [
  "http",
  "jiff 0.2.46",
  "jsonwebtoken 11.1.0",
- "reqwest 0.13.5",
+ "reqwest",
  "rustc_version",
  "rustls",
  "rustls-pki-types",
@@ -5054,7 +4999,7 @@ dependencies = [
  "pin-project",
  "prost 0.14.6",
  "prost-types 0.14.6",
- "reqwest 0.13.5",
+ "reqwest",
  "rustc_version",
  "serde",
  "serde_json",
@@ -5539,7 +5484,7 @@ dependencies = [
  "pin-project-lite",
  "quanta",
  "regex-lite",
- "reqwest 0.13.5",
+ "reqwest",
  "reqwest-middleware",
  "rustc-demangle",
  "serde",
@@ -6815,15 +6760,10 @@ dependencies = [
 [[package]]
 name = "lance-namespace-reqwest-client"
 version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "828f291764feda98898452bea4ce3756b73e5d5c7c67b62edda27456b7cc72c1"
 dependencies = [
- "reqwest 0.12.28",
  "serde",
  "serde_json",
- "serde_repr",
  "serde_with",
- "url",
 ]
 
 [[package]]
@@ -8404,7 +8344,7 @@ dependencies = [
  "bytes",
  "http",
  "opentelemetry",
- "reqwest 0.13.5",
+ "reqwest",
 ]
 
 [[package]]
@@ -8421,7 +8361,7 @@ dependencies = [
  "opentelemetry-proto",
  "opentelemetry_sdk",
  "prost 0.14.6",
- "reqwest 0.13.5",
+ "reqwest",
  "thiserror 2.0.21",
 ]
 
@@ -9566,7 +9506,7 @@ dependencies = [
  "object 0.40.0",
  "once_cell",
  "prost 0.14.6",
- "reqwest 0.13.5",
+ "reqwest",
  "ruzstd",
  "serde_json",
  "smallvec",
@@ -9731,7 +9671,6 @@ dependencies = [
  "encoding_rs",
  "memchr",
  "serde",
- "tokio",
 ]
 
 [[package]]
@@ -10208,51 +10147,6 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "reqwest"
-version = "0.12.28"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "encoding_rs",
- "futures-core",
- "futures-util",
- "h2",
- "http",
- "http-body",
- "http-body-util",
- "hyper",
- "hyper-rustls",
- "hyper-util",
- "js-sys",
- "log",
- "mime",
- "mime_guess",
- "percent-encoding",
- "pin-project-lite",
- "quinn",
- "rustls",
- "rustls-native-certs",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "serde_urlencoded",
- "sync_wrapper",
- "tokio",
- "tokio-rustls",
- "tokio-util",
- "tower",
- "tower-http 0.6.11",
- "tower-service",
- "url",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "wasm-streams 0.4.2",
- "web-sys",
-]
-
-[[package]]
-name = "reqwest"
 version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
@@ -10293,7 +10187,7 @@ dependencies = [
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
- "wasm-streams 0.5.0",
+ "wasm-streams",
  "web-sys",
 ]
 
@@ -10306,7 +10200,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "http",
- "reqwest 0.13.5",
+ "reqwest",
  "serde",
  "thiserror 2.0.21",
  "tower-service",
@@ -10649,7 +10543,6 @@ dependencies = [
  "chacha20poly1305",
  "chrono",
  "clap",
- "const-str",
  "datafusion",
  "ed25519-dalek",
  "faster-hex",
@@ -10704,15 +10597,16 @@ dependencies = [
  "rand 0.10.4",
  "rcgen",
  "regex",
- "reqwest 0.13.5",
+ "reqwest",
  "rmp-serde",
  "rsa",
- "rust-embed",
  "rustfs-audit",
  "rustfs-bucket-engine",
+ "rustfs-build-info",
  "rustfs-common",
  "rustfs-concurrency",
  "rustfs-config",
+ "rustfs-console-assets",
  "rustfs-credentials",
  "rustfs-crypto",
  "rustfs-cuobject",
@@ -10778,7 +10672,6 @@ dependencies = [
  "serde_urlencoded",
  "serial_test",
  "sha2 0.11.3",
- "shadow-rs",
  "snap",
  "socket2",
  "subtle",
@@ -10843,6 +10736,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustfs-build-info"
+version = "1.1.0"
+dependencies = [
+ "const-str",
+ "shadow-rs",
+]
+
+[[package]]
 name = "rustfs-checksums"
 version = "1.1.0"
 dependencies = [
@@ -10902,6 +10803,13 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "symbolic-demangle",
+]
+
+[[package]]
+name = "rustfs-console-assets"
+version = "1.1.0"
+dependencies = [
+ "rust-embed",
 ]
 
 [[package]]
@@ -11051,7 +10959,7 @@ dependencies = [
  "rcgen",
  "reed-solomon-simd",
  "regex",
- "reqwest 0.13.5",
+ "reqwest",
  "rmp",
  "rmp-serde",
  "rustfs-common",
@@ -11433,7 +11341,7 @@ dependencies = [
  "qrcode-rs",
  "rand 0.10.4",
  "rcgen",
- "reqwest 0.13.5",
+ "reqwest",
  "rustfs-config",
  "rustfs-credentials",
  "rustfs-crypto",
@@ -11551,7 +11459,7 @@ dependencies = [
  "http-body",
  "http-body-util",
  "moka",
- "reqwest 0.13.5",
+ "reqwest",
  "rustfs-credentials",
  "rustfs-policy",
  "rustfs-utils",
@@ -11593,7 +11501,7 @@ dependencies = [
  "moka",
  "rand 0.10.4",
  "rcgen",
- "reqwest 0.13.5",
+ "reqwest",
  "rustfs-s3-types",
  "rustfs-security-governance",
  "rustfs-utils",
@@ -11708,7 +11616,7 @@ dependencies = [
  "humantime",
  "hyper",
  "jiff 1.1.0",
- "reqwest 0.13.5",
+ "reqwest",
  "rmp-serde",
  "rustfs-signer",
  "serde",
@@ -11750,7 +11658,7 @@ dependencies = [
  "nixl-sys",
  "parking_lot 0.13.0",
  "quick-xml 0.42.0",
- "reqwest 0.13.5",
+ "reqwest",
  "rustix",
  "serde",
  "thiserror 2.0.21",
@@ -11855,7 +11763,7 @@ dependencies = [
  "percent-encoding",
  "pyroscope",
  "rcgen",
- "reqwest 0.13.5",
+ "reqwest",
  "rustfs-audit",
  "rustfs-common",
  "rustfs-config",
@@ -11904,7 +11812,7 @@ dependencies = [
  "pollster",
  "proptest",
  "regex",
- "reqwest 0.13.5",
+ "reqwest",
  "rustfs-config",
  "rustfs-credentials",
  "rustfs-crypto",
@@ -12063,7 +11971,7 @@ dependencies = [
  "proptest",
  "rand 0.10.4",
  "rcgen",
- "reqwest 0.13.5",
+ "reqwest",
  "rustfs-config",
  "rustfs-io-metrics",
  "rustfs-tls-runtime",
@@ -12111,7 +12019,6 @@ version = "1.1.0"
 dependencies = [
  "base64-simd",
  "bytes",
- "enumset",
  "futures",
  "futures-util",
  "hex-simd",
@@ -12226,7 +12133,6 @@ dependencies = [
  "bytes",
  "csv-core",
  "datafusion",
- "derive_builder",
  "flate2",
  "futures",
  "parking_lot 0.13.0",
@@ -12399,7 +12305,7 @@ dependencies = [
  "rcgen",
  "redis",
  "regex",
- "reqwest 0.13.5",
+ "reqwest",
  "rumqttc-next",
  "rustfs-config",
  "rustfs-extension-schema",
@@ -12493,7 +12399,7 @@ dependencies = [
  "metrics 0.25.1",
  "moka",
  "regex",
- "reqwest 0.13.5",
+ "reqwest",
  "rustfs-config",
  "rustfs-utils",
  "serde",
@@ -12544,7 +12450,7 @@ dependencies = [
  "netif",
  "proptest",
  "regex",
- "reqwest 0.13.5",
+ "reqwest",
  "rustix",
  "serde",
  "sha1 0.11.0",
@@ -12598,7 +12504,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "http",
- "reqwest 0.13.5",
+ "reqwest",
  "rustify_derive",
  "serde",
  "serde_json",
@@ -12654,7 +12560,6 @@ dependencies = [
  "aws-lc-rs",
  "log",
  "once_cell",
- "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
@@ -14569,17 +14474,12 @@ version = "0.6.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4cfcf7e2740e6fc6d4d688b4ef00650406bb94adf4731e43c096c3a19fe40840"
 dependencies = [
- "async-compression",
  "bitflags 2.13.2",
  "bytes",
- "futures-core",
  "futures-util",
  "http",
  "http-body",
- "http-body-util",
  "pin-project-lite",
- "tokio",
- "tokio-util",
  "tower",
  "tower-layer",
  "tower-service",
@@ -14987,7 +14887,7 @@ dependencies = [
  "async-trait",
  "derive_builder",
  "http",
- "reqwest 0.13.5",
+ "reqwest",
  "rustify",
  "rustify_derive",
  "serde",
@@ -15135,19 +15035,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
-]
-
-[[package]]
-name = "wasm-streams"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "15053d8d85c7eccdbefef60f06769760a563c7f0a9d6902a13d35c7800b0ad65"
-dependencies = [
- "futures-util",
- "js-sys",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
 ]
 
 [[package]]

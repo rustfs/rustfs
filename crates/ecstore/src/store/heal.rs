@@ -475,6 +475,22 @@ impl ECStore {
         .await
     }
 
+    /// Admit heal against a persisted generation, even when bucket directories
+    /// have fallen below ordinary read quorum. Initialize missing legacy
+    /// identity only through the fenced mutation admission.
+    ///
+    /// # Errors
+    /// Fails if the persisted identity is invalid, retired, or cannot be safely initialized.
+    pub async fn admit_bucket_heal(&self, bucket: &str) -> Result<uuid::Uuid> {
+        if let Some(incarnation) = metadata_sys::find_bucket_incarnation_id_in(&self.ctx, bucket).await? {
+            if self.is_bucket_incarnation_retired(bucket, incarnation).await? {
+                return Err(StorageError::BucketNotFound(bucket.to_owned()));
+            }
+            return Ok(incarnation);
+        }
+        self.admit_bucket_mutation(bucket).await
+    }
+
     /// Recover hidden delete journals through the lifecycle-owned heal boundary.
     pub async fn recover_delete_transactions(self: &Arc<Self>, bucket: &str, opts: &HealOpts) -> Result<HealResultItem> {
         Ok(self

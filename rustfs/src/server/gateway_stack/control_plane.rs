@@ -583,19 +583,25 @@ where
         }
         // `Admission` ran `S3Router::admit` on this request before its body was read.
         let body = request.into_input().into_admin_body();
-        let response = match object_lambda_target(envelope.method(), envelope.uri()) {
+        let object_lambda = object_lambda_target(envelope.method(), envelope.uri());
+        let protect_lambda = router.console_enabled() && object_lambda.is_some();
+        let response = match object_lambda {
             Some((bucket, object)) => serve_object_lambda(envelope, &bucket, &object).await,
             None => dispatch(router, envelope, body).await,
         }
         .map_err(handler_error)?;
-        respond(response)
+        respond(response, protect_lambda)
     }
 }
 
 /// The handler's answer as the gateway writes it: its status, its headers except those the
 /// gateway frames itself, and its body streamed with the length it declared.
-fn respond<O: Operation<Output = WireResponse>>(response: AdminResponse) -> HandlerResult<O> {
+fn respond<O: Operation<Output = WireResponse>>(response: AdminResponse, protect_lambda: bool) -> HandlerResult<O> {
     let (status, mut headers, body) = response.into_parts();
+    if protect_lambda {
+        // Filter the upstream headers before the gateway adds its own transport and CORS headers.
+        crate::server::console_response::protect_lambda(status, &mut headers);
+    }
     let declared = headers
         .get(http::header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())

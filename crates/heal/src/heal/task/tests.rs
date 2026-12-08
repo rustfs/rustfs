@@ -1737,6 +1737,7 @@ struct MockStorage {
     bucket_heal_calls: Mutex<Vec<String>>,
     delete_recovery_results: Mutex<HashMap<String, Result<Option<HealResultItem>>>>,
     delete_recovery_calls: Mutex<Vec<String>>,
+    delete_recovery_incarnations: Mutex<Vec<Option<Uuid>>>,
     block_heal_object: Mutex<bool>,
     resume_disk: Mutex<Option<DiskStore>>,
     replacement_resume_disk: Mutex<Option<DiskStore>>,
@@ -2837,13 +2838,17 @@ impl HealStorageAPI for MockStorage {
         &self,
         bucket: &str,
         _object: Option<&str>,
-        _expected: Option<Uuid>,
+        expected: Option<Uuid>,
         _opts: &HealOpts,
     ) -> Result<Option<HealResultItem>> {
         self.delete_recovery_calls
             .lock()
             .expect("recovery calls")
             .push(bucket.to_owned());
+        self.delete_recovery_incarnations
+            .lock()
+            .expect("recovery incarnations")
+            .push(expected);
         self.delete_recovery_results
             .lock()
             .expect("recovery results")
@@ -4625,8 +4630,51 @@ async fn test_prefix_heal_lists_and_repairs_objects_under_prefix() {
 }
 
 #[tokio::test]
+async fn admin_object_and_prefix_heal_pin_identity_before_delete_recovery() {
+    for heal_type in [
+        HealType::Object {
+            bucket: "bucket-a".to_owned(),
+            object: "object-a".to_owned(),
+            version_id: None,
+        },
+        HealType::Prefix {
+            bucket: "bucket-a".to_owned(),
+            prefix: "logs/".to_owned(),
+        },
+    ] {
+        for dry_run in [false, true] {
+            let incarnation = Uuid::from_u128(1);
+            let storage = Arc::new(MockStorage {
+                bucket_incarnation_id: Mutex::new(Some(incarnation)),
+                ..Default::default()
+            });
+            let mut request = HealRequest::new(
+                heal_type.clone(),
+                HealOptions {
+                    dry_run,
+                    ..Default::default()
+                },
+                HealPriority::Normal,
+            );
+            request.source = HealRequestSource::Admin;
+            HealTask::from_request(request, storage.clone())
+                .execute()
+                .await
+                .expect("admin heal should run delete recovery");
+            assert_eq!(
+                *storage.delete_recovery_incarnations.lock().expect("recovery incarnations"),
+                [(!dry_run).then_some(incarnation)]
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn admin_object_heal_fails_when_drive_remains_unhealthy() {
-    let storage = Arc::new(MockStorage::default());
+    let storage = Arc::new(MockStorage {
+        bucket_incarnation_id: Mutex::new(Some(Uuid::from_u128(1))),
+        ..Default::default()
+    });
     storage.heal_object_outcomes.lock().expect("outcomes").insert(
         "object-a".to_string(),
         VecDeque::from([MockHealObjectOutcome::UnavailableDrive(DriveState::Missing)]),
@@ -4817,6 +4865,7 @@ async fn test_heal_admin_missing_object_dir_does_not_canonicalize_plain_object()
     object_exists_by_name.insert("x.rnd/".to_string(), MockObjectExists::Exists(false));
     object_exists_by_name.insert("x.rnd".to_string(), MockObjectExists::Exists(true));
     let storage = Arc::new(MockStorage {
+        bucket_incarnation_id: Mutex::new(Some(Uuid::from_u128(1))),
         object_exists_by_name: Mutex::new(object_exists_by_name),
         heal_object_outcome: Mutex::new(Some(MockHealObjectOutcome::ErrOther("File not found"))),
         ..Default::default()

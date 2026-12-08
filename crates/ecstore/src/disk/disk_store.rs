@@ -3347,26 +3347,34 @@ impl LocalDiskWrapper {
 
         // Bound concurrent blocking operations per local drive so a hung XFS mount
         // cannot accumulate unbounded Tokio blocking threads under traffic.
-        let overall_deadline = (timeout_duration != Duration::ZERO).then(|| time::Instant::now() + timeout_duration);
-        let mut last_completed = completed_before;
-        let slot_permit = loop {
-            let remaining_budget = overall_deadline.map(|deadline| deadline.saturating_duration_since(time::Instant::now()));
-            if remaining_budget.is_some_and(|rem| rem.is_zero()) {
-                break None;
-            }
-            let wait = remaining_budget.map_or(LOCAL_DISK_SLOT_ACQUIRE_STALL_TIMEOUT, |rem| {
-                rem.min(LOCAL_DISK_SLOT_ACQUIRE_STALL_TIMEOUT)
-            });
-            match time::timeout(wait, self.in_flight_ops_gate.clone().acquire_owned()).await {
-                Ok(Ok(permit)) => break Some(permit),
-                Ok(Err(_)) => return Err(DiskError::FaultyDisk),
-                Err(_) => {
-                    let now_completed = self.health.completed_ops();
-                    if now_completed > last_completed && !self.health.is_faulty() {
-                        last_completed = now_completed;
-                        continue;
+        // Fast path: avoid Tokio timer-wheel registration and deadline clock reads when a slot is free.
+        let slot_permit = match self.in_flight_ops_gate.clone().try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(tokio::sync::TryAcquireError::Closed) => return Err(DiskError::FaultyDisk),
+            Err(tokio::sync::TryAcquireError::NoPermits) => {
+                let overall_deadline = (timeout_duration != Duration::ZERO).then(|| time::Instant::now() + timeout_duration);
+                let mut last_completed = completed_before;
+                loop {
+                    let remaining_budget =
+                        overall_deadline.map(|deadline| deadline.saturating_duration_since(time::Instant::now()));
+                    if remaining_budget.is_some_and(|rem| rem.is_zero()) {
+                        break None;
                     }
-                    break None;
+                    let wait = remaining_budget.map_or(LOCAL_DISK_SLOT_ACQUIRE_STALL_TIMEOUT, |rem| {
+                        rem.min(LOCAL_DISK_SLOT_ACQUIRE_STALL_TIMEOUT)
+                    });
+                    match time::timeout(wait, self.in_flight_ops_gate.clone().acquire_owned()).await {
+                        Ok(Ok(permit)) => break Some(permit),
+                        Ok(Err(_)) => return Err(DiskError::FaultyDisk),
+                        Err(_) => {
+                            let now_completed = self.health.completed_ops();
+                            if now_completed > last_completed && !self.health.is_faulty() {
+                                last_completed = now_completed;
+                                continue;
+                            }
+                            break None;
+                        }
+                    }
                 }
             }
         };
@@ -4276,6 +4284,29 @@ impl DiskAPI for LocalDiskWrapper {
                 "create_file",
                 DiskMetricMutation::Write,
                 || async { self.disk.create_file(origvolume, volume, path, file_size).await },
+                Duration::ZERO,
+            )
+            .await?;
+        Ok(Box::new(SlowDiskWriter::new(writer, self.endpoint())))
+    }
+
+    async fn create_file_with_cache_reclaim(
+        &self,
+        origvolume: &str,
+        volume: &str,
+        path: &str,
+        file_size: i64,
+        reclaim_cache_on_close: bool,
+    ) -> Result<crate::disk::FileWriter> {
+        let writer = self
+            .track_disk_health_mutation(
+                "create_file",
+                DiskMetricMutation::Write,
+                || async {
+                    self.disk
+                        .create_file_with_cache_reclaim(origvolume, volume, path, file_size, reclaim_cache_on_close)
+                        .await
+                },
                 Duration::ZERO,
             )
             .await?;

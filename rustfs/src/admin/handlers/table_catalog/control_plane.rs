@@ -219,6 +219,7 @@ pub(crate) async fn delete_table_bucket(
     let object_store = runtime_sources::object_store_from_envelope(envelope)
         .ok_or_else(|| TableBucketError::Unavailable("request object store is not initialized".to_owned()))?;
     let backend = table_catalog_backend_from_envelope(envelope).map_err(TableBucketError::from_s3)?;
+    let purge_backend = backend.clone();
     let app_context = runtime_sources::app_context_from_envelope(envelope);
     let request_context = envelope.request_context().cloned();
     let name_owned = name.to_owned();
@@ -231,6 +232,9 @@ pub(crate) async fn delete_table_bucket(
     })
     .await
     .map_err(TableBucketError::from_s3)??;
+    if let Ok(store) = table_catalog_store_from_backend(purge_backend) {
+        best_effort_purge_rest_idempotency_receipts(&store, name).await;
+    }
     Ok(())
 }
 

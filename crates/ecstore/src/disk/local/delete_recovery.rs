@@ -506,26 +506,68 @@ pub(in crate::disk) fn generation(mut canonical: FileInfo) -> Result<crate::disk
             _ => {}
         }
     }
-    struct Sha256Writer(Sha256);
-    impl std::io::Write for Sha256Writer {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.update(buf);
-            Ok(buf.len())
+    struct BufSha256Writer {
+        hasher: Sha256,
+        buf: [u8; 512],
+        len: usize,
+    }
+    impl BufSha256Writer {
+        #[inline]
+        fn new() -> Self {
+            Self {
+                hasher: Sha256::new(),
+                buf: [0u8; 512],
+                len: 0,
+            }
         }
+        #[inline]
+        fn finalize(mut self) -> [u8; 32] {
+            if self.len > 0 {
+                self.hasher.update(&self.buf[..self.len]);
+            }
+            self.hasher.finalize().into()
+        }
+    }
+    impl std::io::Write for BufSha256Writer {
+        #[inline]
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            let n = data.len();
+            if self.len + n <= self.buf.len() {
+                self.buf[self.len..self.len + n].copy_from_slice(data);
+                self.len += n;
+            } else {
+                if self.len > 0 {
+                    self.hasher.update(&self.buf[..self.len]);
+                    self.len = 0;
+                }
+                if n >= self.buf.len() {
+                    self.hasher.update(data);
+                } else {
+                    self.buf[..n].copy_from_slice(data);
+                    self.len = n;
+                }
+            }
+            Ok(n)
+        }
+        #[inline]
         fn flush(&mut self) -> std::io::Result<()> {
+            if self.len > 0 {
+                self.hasher.update(&self.buf[..self.len]);
+                self.len = 0;
+            }
             Ok(())
         }
     }
     let mut json_value = serde_json::to_value(&canonical)?;
     sort_json_in_place(&mut json_value);
-    let mut hasher = Sha256Writer(Sha256::new());
+    let mut hasher = BufSha256Writer::new();
     serde_json::to_writer(&mut hasher, &json_value)?;
     Ok(crate::disk::DeleteRecoveryVersionIdentity {
         version_id: canonical.version_id,
         mod_time: canonical.mod_time,
         data_dir: canonical.data_dir,
         deleted: canonical.deleted,
-        metadata_digest: hasher.0.finalize().into(),
+        metadata_digest: hasher.finalize(),
     })
 }
 

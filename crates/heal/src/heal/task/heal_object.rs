@@ -111,6 +111,16 @@ impl HealTask {
             pool: self.options.pool_index,
             set: self.options.set_index,
         };
+        let repair_incarnation = if self.source == HealRequestSource::Admin && !heal_opts.dry_run {
+            if let Some(incarnation) = self.single_object_incarnation.get() {
+                *incarnation
+            } else {
+                let incarnation = self.bucket_incarnation_for_repair(bucket).await?;
+                *self.single_object_incarnation.get_or_init(|| incarnation)
+            }
+        } else {
+            self.bucket_incarnation_id
+        };
         let mut recovery_handled = false;
         if matches!(self.source, HealRequestSource::Admin | HealRequestSource::Internal) {
             let recovery_opts = HealOpts {
@@ -121,7 +131,7 @@ impl HealTask {
                 .await_with_control(self.storage.recover_delete_transactions(
                     bucket,
                     Some(object),
-                    self.bucket_incarnation_id,
+                    repair_incarnation,
                     &recovery_opts,
                 ))
                 .await?
@@ -221,7 +231,7 @@ impl HealTask {
             self.outcome_identity(bucket, object, version_id, self.options.pool_index, self.options.set_index);
         expected_identity.bucket_incarnation_id = if self.options.dry_run {
             None
-        } else if let Some(expected) = self.bucket_incarnation_id {
+        } else if let Some(expected) = repair_incarnation {
             Some(expected)
         } else {
             self.outcome_bucket_incarnation_id(bucket, false).await?

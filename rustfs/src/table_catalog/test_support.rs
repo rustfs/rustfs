@@ -684,6 +684,15 @@ impl TestCatalogObjectBackend {
             .unwrap_or_default()
     }
 
+    pub(crate) async fn currently_held_locks(&self) -> Vec<(String, String)> {
+        let locks = self.locks.lock().await;
+        locks
+            .iter()
+            .filter(|(_, rwlock)| rwlock.try_write().is_err())
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
     pub(crate) async fn fail_next_read(&self, bucket: &str, object: &str) {
         let mut state = self.state.lock().await;
         let key = (bucket.to_string(), object.to_string());
@@ -1725,7 +1734,51 @@ impl TableCatalogStore for NoopTableCatalogStore {
     ) -> TableCatalogStoreResult<Option<CommitLogEntry>> {
         Ok(None)
     }
+
+    async fn acquire_rest_idempotency_lease(
+        &self,
+        table_bucket: &str,
+        principal_scope: &str,
+        idempotency_key: &str,
+        _now_unix_secs: i64,
+    ) -> TableCatalogStoreResult<RestIdempotencyLease> {
+        if table_bucket.is_empty() {
+            return Err(TableCatalogStoreError::Invalid(
+                "REST idempotency table_bucket must not be empty".to_string(),
+            ));
+        }
+        crate::table_catalog::validate_rest_idempotency_principal_scope(principal_scope)?;
+        let idempotency_key = parse_iceberg_rest_idempotency_key(idempotency_key)?;
+        Ok(RestIdempotencyLease {
+            table_bucket: table_bucket.to_string(),
+            principal_scope: principal_scope.to_string(),
+            idempotency_key,
+            existing_receipt: None,
+            write_precondition: RestIdempotencyWritePrecondition::IfAbsent,
+            lock_guard: TableCatalogLockGuard::stable(()),
+        })
+    }
+
+    async fn finalize_rest_idempotency_receipt(
+        &self,
+        lease: RestIdempotencyLease,
+        receipt: RestMutationIdempotencyReceipt,
+    ) -> TableCatalogStoreResult<()> {
+        if receipt.table_bucket != lease.table_bucket
+            || receipt.principal_scope != lease.principal_scope
+            || receipt.idempotency_key != lease.idempotency_key
+        {
+            return Err(TableCatalogStoreError::Invalid(
+                "REST idempotency receipt identity does not match acquired lease".to_string(),
+            ));
+        }
+        receipt.validate()
+    }
 }
+
+type TestRestIdempotencyKey = (String, String, String);
+type TestRestIdempotencyLockMap = BTreeMap<TestRestIdempotencyKey, Arc<tokio::sync::Mutex<()>>>;
+type TestRestIdempotencyReceiptMap = BTreeMap<TestRestIdempotencyKey, crate::table_catalog::RestMutationIdempotencyReceipt>;
 
 #[derive(Default)]
 pub(crate) struct TestTableCatalogStore {
@@ -1734,6 +1787,8 @@ pub(crate) struct TestTableCatalogStore {
     pub(crate) tables: tokio::sync::Mutex<Vec<crate::table_catalog::TableEntry>>,
     pub(crate) views: tokio::sync::Mutex<Vec<crate::table_catalog::ViewEntry>>,
     pub(crate) commits: tokio::sync::Mutex<Vec<crate::table_catalog::CommitLogEntry>>,
+    pub(crate) rest_idempotency_locks: tokio::sync::Mutex<TestRestIdempotencyLockMap>,
+    pub(crate) rest_idempotency_receipts: tokio::sync::Mutex<TestRestIdempotencyReceiptMap>,
     pub(crate) fail_put_table_bucket: tokio::sync::Mutex<bool>,
     pub(crate) register_table_pause: Option<TestCatalogPublishPause>,
     pub(crate) commit_table_pause: Option<TestCatalogPublishPause>,
@@ -2058,6 +2113,116 @@ impl crate::table_catalog::TableCatalogStore for TestTableCatalogStore {
         _idempotency_key: &str,
     ) -> crate::table_catalog::TableCatalogStoreResult<Option<crate::table_catalog::CommitLogEntry>> {
         Ok(None)
+    }
+
+    async fn acquire_rest_idempotency_lease(
+        &self,
+        table_bucket: &str,
+        principal_scope: &str,
+        idempotency_key: &str,
+        now_unix_secs: i64,
+    ) -> crate::table_catalog::TableCatalogStoreResult<crate::table_catalog::RestIdempotencyLease> {
+        if table_bucket.is_empty() {
+            return Err(crate::table_catalog::TableCatalogStoreError::Invalid(
+                "REST idempotency table_bucket must not be empty".to_string(),
+            ));
+        }
+        crate::table_catalog::validate_rest_idempotency_principal_scope(principal_scope)?;
+        let idempotency_key = crate::table_catalog::parse_iceberg_rest_idempotency_key(idempotency_key)?;
+        let slot_key = (table_bucket.to_string(), principal_scope.to_string(), idempotency_key.clone());
+        let per_key_mutex = {
+            let mut locks = self.rest_idempotency_locks.lock().await;
+            Arc::clone(
+                locks
+                    .entry(slot_key.clone())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        let key_guard = per_key_mutex.lock_owned().await;
+        let receipts = self.rest_idempotency_receipts.lock().await;
+        match receipts.get(&slot_key) {
+            None => Ok(crate::table_catalog::RestIdempotencyLease {
+                table_bucket: table_bucket.to_string(),
+                principal_scope: principal_scope.to_string(),
+                idempotency_key,
+                existing_receipt: None,
+                write_precondition: crate::table_catalog::RestIdempotencyWritePrecondition::IfAbsent,
+                lock_guard: crate::table_catalog::TableCatalogLockGuard::stable(key_guard),
+            }),
+            Some(receipt) => {
+                receipt.validate()?;
+                let existing_receipt = receipt.is_active_at(now_unix_secs).then(|| receipt.clone());
+                Ok(crate::table_catalog::RestIdempotencyLease {
+                    table_bucket: table_bucket.to_string(),
+                    principal_scope: principal_scope.to_string(),
+                    idempotency_key,
+                    existing_receipt,
+                    write_precondition: crate::table_catalog::RestIdempotencyWritePrecondition::Overwrite { etag: None },
+                    lock_guard: crate::table_catalog::TableCatalogLockGuard::stable(key_guard),
+                })
+            }
+        }
+    }
+
+    async fn finalize_rest_idempotency_receipt(
+        &self,
+        lease: crate::table_catalog::RestIdempotencyLease,
+        receipt: crate::table_catalog::RestMutationIdempotencyReceipt,
+    ) -> crate::table_catalog::TableCatalogStoreResult<()> {
+        if receipt.table_bucket != lease.table_bucket
+            || receipt.principal_scope != lease.principal_scope
+            || receipt.idempotency_key != lease.idempotency_key
+        {
+            return Err(crate::table_catalog::TableCatalogStoreError::Invalid(
+                "REST idempotency receipt identity does not match acquired lease".to_string(),
+            ));
+        }
+        receipt.validate()?;
+        self.rest_idempotency_receipts.lock().await.insert(
+            (
+                receipt.table_bucket.clone(),
+                receipt.principal_scope.clone(),
+                receipt.idempotency_key.clone(),
+            ),
+            receipt,
+        );
+        drop(lease);
+        Ok(())
+    }
+
+    async fn reap_expired_rest_idempotency_receipts(
+        &self,
+        table_bucket: &str,
+        now_unix_secs: i64,
+        max_delete: usize,
+    ) -> crate::table_catalog::TableCatalogStoreResult<usize> {
+        if max_delete == 0 {
+            return Ok(0);
+        }
+        let mut receipts = self.rest_idempotency_receipts.lock().await;
+        let expired_keys = receipts
+            .iter()
+            .filter(|((bucket, _, _), receipt)| bucket == table_bucket && !receipt.is_active_at(now_unix_secs))
+            .take(max_delete)
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        for key in &expired_keys {
+            receipts.remove(key);
+        }
+        Ok(expired_keys.len())
+    }
+
+    async fn purge_rest_idempotency_receipts(&self, table_bucket: &str) -> crate::table_catalog::TableCatalogStoreResult<usize> {
+        let mut receipts = self.rest_idempotency_receipts.lock().await;
+        let matching_keys = receipts
+            .keys()
+            .filter(|(bucket, _, _)| bucket == table_bucket)
+            .cloned()
+            .collect::<Vec<_>>();
+        for key in &matching_keys {
+            receipts.remove(key);
+        }
+        Ok(matching_keys.len())
     }
 }
 

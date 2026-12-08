@@ -17092,7 +17092,7 @@ fn should_reclaim_file_cache_after_write_respects_env_and_threshold() {
 fn should_reclaim_file_cache_after_read_respects_env_and_threshold() {
     temp_env::with_var_unset(rustfs_config::ENV_OBJECT_FILE_CACHE_RECLAIM_READ_ENABLE, || {
         temp_env::with_var_unset(rustfs_config::ENV_OBJECT_FILE_CACHE_RECLAIM_THRESHOLD, || {
-            assert!(should_reclaim_file_cache_after_read(8 * 1024 * 1024));
+            assert!(!should_reclaim_file_cache_after_read(8 * 1024 * 1024));
             assert!(!should_reclaim_file_cache_after_read(1024));
         });
     });

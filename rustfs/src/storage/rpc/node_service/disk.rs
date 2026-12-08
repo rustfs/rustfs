@@ -29,8 +29,9 @@ use crate::storage::storage_api::rpc_consumer::node_service::{
 use crate::storage::storage_api::runtime_sources_consumer::runtime_sources;
 use crate::storage::storage_api::{
     BOUNDED_DELETE_PREPARE_PROTOCOL_VERSION, DELETE_RECOVERY_PROTOCOL_VERSION, DeleteRecoveryRpcOperation,
-    DeleteRecoveryRpcReply, PartTransactionAction, RenameDataResp, SnapshotLeaseToken, verify_tonic_canonical_body_digest,
-    verify_tonic_mutation_body_digest,
+    DeleteRecoveryRpcReply, PartTransactionAction, RenameDataResp, SnapshotLeaseToken, hash_canonical_body,
+    verify_tonic_canonical_body_digest, verify_tonic_canonical_body_sha256, verify_tonic_mutation_body_digest,
+    verify_tonic_mutation_body_sha256,
 };
 use bytes::Bytes;
 use futures_util::{FutureExt as _, StreamExt as _, stream::FuturesUnordered};
@@ -359,6 +360,16 @@ fn verify_disk_mutation_digest<T>(
     let canonical_body =
         canonical_body.map_err(|_| Status::invalid_argument(format!("{op} request length cannot be represented")))?;
     verify_tonic_mutation_body_digest(request, &canonical_body)
+        .map_err(|err| Status::permission_denied(format!("{op} authentication failed: {err}")))
+}
+
+fn verify_disk_mutation_sha256<T>(
+    request: &Request<T>,
+    sha256: std::result::Result<[u8; 32], std::num::TryFromIntError>,
+    op: &'static str,
+) -> std::result::Result<(), Status> {
+    let sha256 = sha256.map_err(|_| Status::invalid_argument(format!("{op} request length cannot be represented")))?;
+    verify_tonic_mutation_body_sha256(request, sha256)
         .map_err(|err| Status::permission_denied(format!("{op} authentication failed: {err}")))
 }
 
@@ -1101,17 +1112,14 @@ impl NodeService {
         {
             return Err(Status::permission_denied("incarnation-bound delete requires a body-bound digest"));
         }
+        let delete_sha256 =
+            hash_canonical_body(|sink| rustfs_protos::write_canonical_delete_version_request_body(request.get_ref(), sink));
         if pool_meta_undo || method == DeleteVersionRpc::FailedOverwrite {
-            let body = rustfs_protos::canonical_delete_version_request_body(request.get_ref())
-                .map_err(|_| Status::invalid_argument("invalid protected undo body length"))?;
-            verify_tonic_canonical_body_digest(&request, &body)
+            let sha256 = delete_sha256.map_err(|_| Status::invalid_argument("invalid protected undo body length"))?;
+            verify_tonic_canonical_body_sha256(&request, sha256)
                 .map_err(|_| Status::permission_denied("protected undo requires body-bound v2 authentication"))?;
         } else {
-            verify_disk_mutation_digest(
-                &request,
-                rustfs_protos::canonical_delete_version_request_body(request.get_ref()),
-                "delete_version",
-            )?;
+            verify_disk_mutation_sha256(&request, delete_sha256, "delete_version")?;
         }
         if require_marker_condition
             && Uuid::from_slice(&request.get_ref().bucket_incarnation_id)
@@ -1149,9 +1157,8 @@ impl NodeService {
             return Err(Status::invalid_argument("original failed-overwrite undo requires UndoFailedOverwrite"));
         }
         if opts.expected_overwrite.is_some() {
-            let body = rustfs_protos::canonical_delete_version_request_body(request)
-                .map_err(|_| Status::invalid_argument("invalid overwrite rollback body"))?;
-            verify_tonic_canonical_body_digest(&envelope, &body)
+            let sha256 = delete_sha256.map_err(|_| Status::invalid_argument("invalid overwrite rollback body"))?;
+            verify_tonic_canonical_body_sha256(&envelope, sha256)
                 .map_err(|_| Status::permission_denied("overwrite rollback requires body-bound v2 authentication"))?;
         }
         if opts.expected_overwrite.is_some() && request.bucket_incarnation_id.is_empty() {
@@ -1954,22 +1961,26 @@ impl NodeService {
                 return Err(Status::permission_denied("scanner publication lease rename requires a body-bound digest"));
             }
         }
-        let body = rustfs_protos::canonical_rename_data_request_body(request.get_ref());
         let quota_fence =
             quota_fence || (multipart_rename && request.metadata().contains_key(rustfs_protos::QUOTA_MUTATION_TOPOLOGY_HEADER));
         let mut quota_topology = None;
-        let authenticated = if pool_meta_cas {
-            let body = body.map_err(|_| Status::invalid_argument("invalid pool metadata CAS body length"))?;
-            verify_tonic_canonical_body_digest(&request, &body)
-                .map_err(|_| Status::permission_denied("pool metadata CAS requires body-bound v2 authentication"))
-        } else if quota_fence {
+        let authenticated = if quota_fence && !pool_meta_cas {
+            let body = rustfs_protos::canonical_rename_data_request_body(request.get_ref());
             verify_quota_mutation_digest(&request, body).map(|topology| quota_topology = Some(topology))
-        } else if multipart_rename {
-            let body = body.map_err(|_| Status::invalid_argument("invalid multipart rename body length"))?;
-            verify_tonic_canonical_body_digest(&request, &body)
-                .map_err(|_| Status::permission_denied("multipart rename requires body-bound v2 authentication"))
         } else {
-            verify_disk_mutation_digest(&request, body, "rename_data")
+            let sha256 =
+                hash_canonical_body(|sink| rustfs_protos::write_canonical_rename_data_request_body(request.get_ref(), sink));
+            if pool_meta_cas {
+                let sha256 = sha256.map_err(|_| Status::invalid_argument("invalid pool metadata CAS body length"))?;
+                verify_tonic_canonical_body_sha256(&request, sha256)
+                    .map_err(|_| Status::permission_denied("pool metadata CAS requires body-bound v2 authentication"))
+            } else if multipart_rename {
+                let sha256 = sha256.map_err(|_| Status::invalid_argument("invalid multipart rename body length"))?;
+                verify_tonic_canonical_body_sha256(&request, sha256)
+                    .map_err(|_| Status::permission_denied("multipart rename requires body-bound v2 authentication"))
+            } else {
+                verify_disk_mutation_sha256(&request, sha256, "rename_data")
+            }
         };
         if let Err(err) = authenticated {
             rustfs_io_metrics::record_put_object_stage_duration_from(
