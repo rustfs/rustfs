@@ -6140,15 +6140,16 @@ impl SetDisks {
                     replication_quota_size = Some(logical_size.max(physical_size));
                     actual_size = i64::try_from(persisted_size).map_err(|_| Error::PartMissingOrCorrupt)?;
                     for metadata in &mut parts_metadatas {
+                        let Some(part) = metadata.parts.first_mut() else {
+                            continue;
+                        };
                         insert_str(&mut metadata.metadata, SUFFIX_ACTUAL_SIZE, persisted_size.to_string());
                         if should_persist_encryption_original_size(&metadata.metadata) {
                             metadata
                                 .metadata
                                 .insert("x-rustfs-encryption-original-size".to_string(), persisted_size.to_string());
                         }
-                        if let Some(part) = metadata.parts.first_mut() {
-                            part.actual_size = actual_size;
-                        }
+                        part.actual_size = actual_size;
                     }
                 }
             } else if actual_size >= 0 && !actual_size_prepopulated {
@@ -16073,6 +16074,8 @@ mod replication_quota_safety_tests {
             .expect_err("server-observed bytes must prevent a tiny replication quota claim");
         assert!(matches!(err, StorageError::QuotaExceeded { current: 0, limit: 4095 }));
 
+        // The exact-boundary write also has to admit a missing shard slot.
+        set_disks.disks.write().await[0] = None;
         let mut allowed_opts = ObjectOptions {
             replication_request: true,
             user_defined,
