@@ -363,15 +363,15 @@ impl PreparedIntegrity {
                             ok_count = ok_count.saturating_add(1);
                             continue;
                         }
-                        let Some(disk) = disk_opt.clone() else {
+                        let Some(disk) = disk_opt.as_ref() else {
                             continue;
                         };
-                        let path = path.clone();
+                        let path = &path;
                         let payload = payload.clone();
                         pending.push(async move {
                             let res = tokio::time::timeout(std::time::Duration::from_secs(60), async {
                                 let mut writer = disk
-                                    .create_file(original_volume, volume, &path, length_i64)
+                                    .create_file(original_volume, volume, path, length_i64)
                                     .await
                                     .map_err(io::Error::other)?;
                                 if let Some(local) = crate::disk::as_lazy_local_file_writer_mut(&mut *writer) {
