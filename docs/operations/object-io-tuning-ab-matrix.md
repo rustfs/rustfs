@@ -90,11 +90,11 @@ At 10% memory headroom or below, with an unavailable sample, or while the last o
 
 The `ec_encode_queue_pressure` event records pressure changes. Enable debug logging for `rustfs_ecstore::erasure::coding::encode` to see `ec_encode_queue_capacity` with the selected blocks for each new adaptive stream.
 
-#### Per-disk fsync worker concurrency experiment
+#### Per-disk fsync worker concurrency
 
-Use `RUSTFS_EXPERIMENTAL_FSYNC_WORKERS_PER_DISK` to compare a cap of `4` active workers with the default `8` on the foreground Fsync lane of each disk. An unset value or a value other than `4` or `8` selects `8`. The process reads it at first queue creation. Restart every participating server per leg with the same binary, using `8` for A1/A2 and `4` for B1/B2.
+`RUSTFS_FSYNC_WORKERS_PER_DISK` sets how many workers of each disk's foreground Fsync lane can wait in `fsync` at once (1 to 128). Unset, RustFS derives it on Linux from the block device queue of the disk: one worker per eight entries of `queue/nr_requests` (of the partition's disk for a partition), between 8 and 64. Where the device cannot be read, the default stays at 8. The process reads it when it registers each disk.
 
-Qualify the same-build A/A baseline before comparing the caps. Keep the effective bucket mode at `strict`, the offered workload and idle policy fixed, and record the start-of-round disk state. Compare throughput, PUT p99/p99.9, and the worker dispatch and execution stages. A lower cap can move time from filesystem waits into the worker queue, so use end-to-end PUT latency to evaluate it. The namespace and isolated lanes use their own worker policies.
+Every metadata barrier of PUT and DELETE runs on this lane, and the filesystem journal commits all waiting `fsync` callers together. The worker count is therefore how many barriers one journal commit can carry. With 8, sixteen concurrent deletes queued behind eight commits at a time: on a virtio disk with `nr_requests=256` (default 32), DELETE went from ~850 to ~1,150 obj/s one by one and from ~1,000 to ~1,800 obj/s in batches of 100, with the same `fsync` calls in the same order. Compare caps with the same build and the same start-of-round disk state, and look at end-to-end latency as well as throughput: a lower cap moves time from filesystem waits into the worker queue.
 
 #### Fsync worker idle policy experiment
 
