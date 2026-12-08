@@ -31,7 +31,7 @@ on:
       auto_testing_ref:
         description: "rustfs/auto-testing ref or commit SHA containing console-e2e/"
         required: false
-        default: "0c5482919345ceb6e4068b4533be5b87a3518fc4"
+        default: "1d7743ea771414f372036aeba5ebcfc2be57dc91"
       console_url:
         description: "Optional external Console URL (skips local docker-compose-simple.yml deployment when set)"
         required: false
@@ -64,7 +64,7 @@ jobs:
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
           repository: rustfs/auto-testing
-          ref: ${{ inputs.auto_testing_ref || '0c5482919345ceb6e4068b4533be5b87a3518fc4' }}
+          ref: ${{ inputs.auto_testing_ref || '1d7743ea771414f372036aeba5ebcfc2be57dc91' }}
           path: auto-testing
           persist-credentials: false
 
@@ -82,7 +82,7 @@ jobs:
           fi
           echo "COMPOSE_FILE=$compose_file" >> "$GITHUB_ENV"
           docker compose -f "$compose_file" up -d
-          for i in $(seq 1 45); do
+          for _ in $(seq 1 45); do
             if curl -fsS http://127.0.0.1:9000/health/ready >/dev/null 2>&1; then
               echo "RustFS S3 API and Console ready"
               exit 0
