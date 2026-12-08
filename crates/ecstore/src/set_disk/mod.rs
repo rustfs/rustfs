@@ -7229,6 +7229,14 @@ async fn try_read_inline_data_shards_direct(
     if shards_needed > data_shards {
         return None;
     }
+    if shards_needed == 1 {
+        let body = readers.first_mut()?.as_mut()?.read_verified_shard(read_length).await.ok()?;
+        return Some(if object_size == body.len() {
+            body
+        } else {
+            body.slice(..object_size)
+        });
+    }
     let encoded_capacity = read_length.checked_mul(shards_needed)?;
     let mut body = Vec::with_capacity(encoded_capacity);
     for reader in readers.iter_mut().take(shards_needed) {

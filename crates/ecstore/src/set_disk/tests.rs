@@ -7367,6 +7367,38 @@ fn inline_frame_decoder_shares_single_shard_payload_after_metadata_drop() {
 }
 
 #[tokio::test]
+async fn inline_data_shards_direct_read_shares_a_single_verified_frame() {
+    let payload = b"single shard direct body";
+    let checksum = HashAlgorithm::HighwayHash256S;
+    let mut encoded = checksum.hash_encode(payload).as_ref().to_vec();
+    encoded.extend_from_slice(payload);
+    let file = FileInfo {
+        data: Some(Bytes::from(encoded)),
+        ..Default::default()
+    };
+    let raw = file.data.as_ref().expect("encoded inline frame");
+    for size in [payload.len(), payload.len() - 1] {
+        let mut readers = build_inline_bitrot_readers_from_refs_with_frame_size(
+            &[&file],
+            "bucket",
+            "object",
+            payload.len(),
+            payload.len(),
+            payload.len(),
+            &checksum,
+            false,
+        )
+        .await
+        .expect("inline reader");
+        let body = try_read_inline_data_shards_direct(&mut readers, 1, payload.len(), size)
+            .await
+            .expect("verified direct body");
+        assert_eq!(body.as_ref(), &payload[..size]);
+        assert_eq!(body.as_ptr(), raw[checksum.size()..].as_ptr());
+    }
+}
+
+#[tokio::test]
 async fn inline_data_shards_direct_read_reassembles_payload() {
     let payload = b"small inline object payload that spans data shards";
     let (erasure, files, read_length, checksum_algo) = inline_bitrot_files_for_payload(payload).await;
