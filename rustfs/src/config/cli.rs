@@ -23,29 +23,15 @@
 //! - `InfoType`: Information type enum
 //! - `CommandResult`: Result of parsing command line arguments
 
-use crate::version::{self, build};
+use crate::version;
 use clap::builder::NonEmptyStringValueParser;
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use const_str::concat;
 use rustfs_config::{DEFAULT_ADDRESS, DEFAULT_CONSOLE_ADDRESS, DEFAULT_CONSOLE_ENABLE, DEFAULT_OBS_ENDPOINT, ENV_RUSTFS_VOLUMES};
 use std::path::PathBuf;
-// build module is re-exported from crate::build
 
-pub(super) const SHORT_VERSION: &str = version::DISPLAY_VERSION;
+pub(super) static SHORT_VERSION: &str = version::DISPLAY_VERSION;
 
-pub(super) const LONG_VERSION: &str = concat!(
-    concat!(SHORT_VERSION, "\n"),
-    concat!("build time   : ", build::BUILD_TIME, "\n"),
-    concat!("build profile: ", build::BUILD_RUST_CHANNEL, "\n"),
-    concat!("build os     : ", build::BUILD_OS, "\n"),
-    concat!("build target : ", build::BUILD_TARGET, "\n"),
-    concat!("rust version : ", build::RUST_VERSION, "\n"),
-    concat!("rust channel : ", build::RUST_CHANNEL, "\n"),
-    concat!("git branch   : ", build::BRANCH, "\n"),
-    concat!("git commit   : ", build::COMMIT_HASH, "\n"),
-    concat!("git tag      : ", build::TAG, "\n"),
-    concat!("git status   :\n", build::GIT_STATUS_FILE),
-);
+pub(super) static LONG_VERSION: &str = rustfs_build_info::LONG_VERSION;
 
 /// Known subcommands. When the first arg matches one of these, it is treated as a subcommand.
 pub const KNOWN_SUBCOMMANDS: &[&str] = &["server", "info", "tls", "diagnose", "inspect", "connect"];

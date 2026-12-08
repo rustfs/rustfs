@@ -393,7 +393,6 @@ sha2 = { workspace = true }
 rsa = { workspace = true, features = ["pkcs1v15"] }
 base64-simd.workspace = true
 clap = { workspace = true, features = ["derive", "env"] }
-const-str = { workspace = true, features = ["std", "proc"] }
 datafusion = { workspace = true, default-features = false, features = ["parquet", "recursive_protection", "sql"] }
 hex-simd.workspace = true
 matchit = { workspace = true }
@@ -402,8 +401,8 @@ mime_guess = { workspace = true }
 percent-encoding = { workspace = true }
 pin-project-lite.workspace = true
 parking_lot = { workspace = true }
-rust-embed = { workspace = true, features = ["interpolate-folder-path"] }
-shadow-rs = { workspace = true, default-features = false }
+rustfs-build-info.workspace = true
+rustfs-console-assets.workspace = true
 sysinfo = { workspace = true, features = ["system", "disk", "network", "multithread"] }
 thiserror = { workspace = true }
 tracing.workspace = true
@@ -469,6 +468,4 @@ zip = { workspace = true }
 # the ecstore `api::tier::test_util` facade module (rustfs/backlog#1148 ilm-6).
 rustfs-ecstore = { workspace = true, features = ["test-util"] }
 rustfs-heal = { workspace = true, features = ["test-util"] }
-
-[build-dependencies]
-shadow-rs = { workspace = true, default-features = false, features = ["build"] }
+rustfs-console-assets = { workspace = true, features = ["test-fixtures"] }

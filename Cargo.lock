@@ -10660,7 +10660,6 @@ dependencies = [
  "chacha20poly1305",
  "chrono",
  "clap",
- "const-str",
  "datafusion",
  "ed25519-dalek",
  "faster-hex",
@@ -10718,12 +10717,13 @@ dependencies = [
  "reqwest 0.13.5",
  "rmp-serde",
  "rsa",
- "rust-embed",
  "rustfs-audit",
  "rustfs-bucket-engine",
+ "rustfs-build-info",
  "rustfs-common",
  "rustfs-concurrency",
  "rustfs-config",
+ "rustfs-console-assets",
  "rustfs-credentials",
  "rustfs-crypto",
  "rustfs-cuobject",
@@ -10789,7 +10789,6 @@ dependencies = [
  "serde_urlencoded",
  "serial_test",
  "sha2 0.11.3",
- "shadow-rs",
  "snap",
  "socket2",
  "subtle",
@@ -10854,6 +10853,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustfs-build-info"
+version = "1.1.0"
+dependencies = [
+ "const-str",
+ "shadow-rs",
+]
+
+[[package]]
 name = "rustfs-checksums"
 version = "1.1.0"
 dependencies = [
@@ -10913,6 +10920,13 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "symbolic-demangle",
+]
+
+[[package]]
+name = "rustfs-console-assets"
+version = "1.1.0"
+dependencies = [
+ "rust-embed",
 ]
 
 [[package]]

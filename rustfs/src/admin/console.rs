@@ -38,7 +38,6 @@ use axum::{
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use mime_guess::from_path;
 use opentelemetry::global;
-use rust_embed::RustEmbed;
 use rustfs_iam::federation::FederatedProviderView;
 use serde::Serialize;
 use std::{
@@ -56,14 +55,9 @@ use tower_http::trace::TraceLayer;
 use tracing::{Span, debug, error, info, instrument, warn};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
-#[derive(RustEmbed)]
-#[cfg_attr(test, folder = "$CARGO_MANIFEST_DIR/tests/fixtures/native-console")]
-#[cfg_attr(not(test), folder = "$CARGO_MANIFEST_DIR/static")]
-struct StaticFiles;
-
 /// Static file handler
 ///
-/// Serves static files embedded in the binary using rust-embed.
+/// Serves static files embedded in the binary via `rustfs-console-assets`.
 /// If the requested file is not found, it serves index.html as a fallback.
 /// If index.html is also not found, it returns a 404 Not Found response.
 ///
@@ -80,12 +74,12 @@ async fn static_handler(uri: Uri) -> impl IntoResponse {
     }
 
     // Try the exact path first
-    if let Some(file) = StaticFiles::get(path) {
+    if let Some(data) = rustfs_console_assets::get(path) {
         let mime_type = from_path(path).first_or_octet_stream();
         return Response::builder()
             .status(StatusCode::OK)
             .header("Content-Type", mime_type.to_string())
-            .body(Body::from(rewrite_console_asset(path, file.data, crate::server::console_prefix())))
+            .body(Body::from(rewrite_console_asset(path, data, crate::server::console_prefix())))
             .unwrap();
     }
 
@@ -97,26 +91,22 @@ async fn static_handler(uri: Uri) -> impl IntoResponse {
     } else {
         format!("{path}/index.html")
     };
-    if let Some(file) = StaticFiles::get(&index_path) {
+    if let Some(data) = rustfs_console_assets::get(&index_path) {
         let mime_type = from_path(&index_path).first_or_octet_stream();
         return Response::builder()
             .status(StatusCode::OK)
             .header("Content-Type", mime_type.to_string())
-            .body(Body::from(rewrite_console_asset(&index_path, file.data, crate::server::console_prefix())))
+            .body(Body::from(rewrite_console_asset(&index_path, data, crate::server::console_prefix())))
             .unwrap();
     }
 
     // SPA fallback: serve root index.html for client-side routing
-    if let Some(file) = StaticFiles::get("index.html") {
+    if let Some(data) = rustfs_console_assets::get("index.html") {
         let mime_type = from_path("index.html").first_or_octet_stream();
         Response::builder()
             .status(StatusCode::OK)
             .header("Content-Type", mime_type.to_string())
-            .body(Body::from(rewrite_console_asset(
-                "index.html",
-                file.data,
-                crate::server::console_prefix(),
-            )))
+            .body(Body::from(rewrite_console_asset("index.html", data, crate::server::console_prefix())))
             .unwrap()
     } else {
         Response::builder()
