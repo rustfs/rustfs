@@ -335,7 +335,12 @@ async fn unreclaimed_partial_generation_bounds_staging_and_can_retry() {
             .save_with_revisions_for_epoch(store.clone(), NAME, &revisions, 0, CancellationToken::new())
             .await
         {
-            assert!(error.to_string().contains("reclaim"), "unexpected save failure: {error}");
+            let message = error.to_string();
+            assert!(message.contains("reclaim"), "unexpected save failure: {message}");
+            assert!(
+                message.contains("retired bundle") && message.contains("injected prefix deletion failure"),
+                "the save error must preserve the reclaim cause: {message}"
+            );
             assert_eq!(before, layout(&store).await, "a blocked retirement must not stage further objects");
             assert!(
                 cache

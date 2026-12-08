@@ -501,11 +501,13 @@ pub(super) async fn prepare<S: ScannerObjectIO + ScannerConfigObjectDelete>(
     let previous_header = previous_header(store.clone(), name, revision).await?;
     let previous = previous_header.as_ref().and_then(Header::manifest);
     let [mut retired, mut abandoned] = previous_header.as_ref().map_or([None, None], Header::retired_bundles);
-    for pending in [&mut retired, &mut abandoned] {
-        if let Some(id) = *pending
-            && reclaim(store.clone(), name, id, epoch).await.is_ok()
-        {
-            *pending = None;
+    let mut reclaim_failure = None;
+    for (role, pending) in [("retired", &mut retired), ("abandoned", &mut abandoned)] {
+        if let Some(id) = *pending {
+            match reclaim(store.clone(), name, id, epoch).await {
+                Ok(()) => *pending = None,
+                Err(error) => reclaim_failure = Some((role, id, error)),
+            }
         }
     }
 
@@ -562,8 +564,15 @@ pub(super) async fn prepare<S: ScannerObjectIO + ScannerConfigObjectDelete>(
         (head.bundle, known, total, head.bundle_commits + 1)
     } else {
         if !allow_rotation {
-            // Keep the readable generations and their cleanup obligations.
-            return Err(Error::other("cannot rotate scanner checkpoint before reclaiming its retired bundle"));
+            // Keep the readable generations and their cleanup obligations, and carry the
+            // reclaim failure into the save error so operators can distinguish an epoch
+            // change, a delete timeout, and a storage error.
+            return Err(match reclaim_failure {
+                Some((role, bundle, error)) => Error::other(format!(
+                    "cannot rotate scanner checkpoint before reclaiming its {role} bundle {bundle}: {error}"
+                )),
+                None => Error::other("cannot rotate scanner checkpoint before reclaiming its retired bundle"),
+            });
         }
         retired = previous.map(|head| head.bundle);
         (candidate, HashSet::new(), live_bytes, 1)
