@@ -1088,7 +1088,8 @@ impl SetDisks {
         dangling_read: DanglingRead,
     ) -> Result<GetObjectFileInfo> {
         let vid = opts.version_id.as_deref().unwrap_or_default();
-        let metadata_metrics_path = if crate::bucket::utils::is_meta_bucketname(bucket) {
+        let is_meta_bucket = crate::bucket::utils::is_meta_bucketname(bucket);
+        let metadata_metrics_path = if is_meta_bucket {
             GET_OBJECT_PATH_INTERNAL_META
         } else {
             GET_OBJECT_PATH_LEGACY_DUPLEX
@@ -1190,7 +1191,7 @@ impl SetDisks {
         // A concurrent invalidation may have advanced the generation during lookup.
         let metadata_cache_generation = cache_hash.and_then(|hash| self.get_object_metadata_cache_generation_for_hash(hash));
 
-        let disks = if read_data && !crate::bucket::utils::is_meta_bucketname(bucket) {
+        let disks = if read_data && !is_meta_bucket {
             self.get_disks_for_data_read().await
         } else {
             self.get_disks_internal().await
@@ -1201,7 +1202,7 @@ impl SetDisks {
         // core/metadata_read.rs); unsafe requests and callers that opt out
         // (allow_early_stop=false) fall back to full-wait.
         let allow_read_version_coalescing = purpose == MetadataReadPurpose::GetObjectReader
-            && !crate::bucket::utils::is_meta_bucketname(bucket)
+            && !is_meta_bucket
             && crate::runtime::global::get_metadata_read_version_coalescing_service_ready();
         let metadata_read = async {
             if allow_read_version_coalescing {
@@ -1242,13 +1243,13 @@ impl SetDisks {
         .await;
         #[cfg(not(feature = "diagnostic-read-version-caller"))]
         let metadata_read_result = metadata_read.await;
-        let check_absence = |error: DiskError, valid_absence: bool| {
+        let check_absence = |error: DiskError, complete_errors: Option<&[Option<DiskError>]>| {
             if dangling_read == DanglingRead::RequireAbsenceQuorum
                 && matches!(
                     error,
                     DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::VolumeNotFound
                 )
-                && !valid_absence
+                && !complete_errors.is_some_and(|errors| has_replication_proxy_absence_quorum(errors, self.default_read_quorum()))
             {
                 DiskError::ErasureReadQuorum
             } else {
@@ -1258,7 +1259,7 @@ impl SetDisks {
         let mut metadata_read = match metadata_read_result {
             Ok(metadata_read) => metadata_read,
             Err(err) => {
-                let err = StorageError::from(check_absence(err, false));
+                let err = StorageError::from(check_absence(err, None));
                 rustfs_io_metrics::record_get_object_metadata_quorum_result(metadata_metrics_path, metadata_quorum_outcome(&err));
                 return Err(err);
             }
@@ -1267,12 +1268,7 @@ impl SetDisks {
         let condition_stopped = metadata_read.condition_stopped;
         let verified_inline_body = metadata_read.verified_inline_body.take();
         let (mut parts_metadata, errs, metadata_fanout_diagnostics) = metadata_read.into_legacy();
-        let check_local_absence = |error| {
-            let valid_absence = dangling_read == DanglingRead::RequireAbsenceQuorum
-                && metadata_fanout_complete
-                && has_replication_proxy_absence_quorum(&errs, self.default_read_quorum());
-            check_absence(error, valid_absence)
-        };
+        let check_local_absence = |error| check_absence(error, metadata_fanout_complete.then_some(errs.as_slice()));
         metadata_fanout_diagnostics.record(metadata_metrics_path);
         // warn!("get_object_fileinfo parts_metadata {:?}", &parts_metadata);
         // warn!("get_object_fileinfo {}/{} errs {:?}", bucket, object, &errs);
@@ -1298,7 +1294,7 @@ impl SetDisks {
                     && vid.is_empty()
                     && dangling_read.skips_dangling_versions()
                     && metadata_fanout_complete
-                    && !crate::bucket::utils::is_meta_bucketname(bucket)
+                    && !is_meta_bucket
                     && let Some(snapshot) =
                         Box::pin(self.read_latest_past_dangling_versions(bucket, object, opts, read_data, purpose, &disks)).await
                 {
@@ -1353,7 +1349,7 @@ impl SetDisks {
                         && vid.is_empty()
                         && dangling_read.skips_dangling_versions()
                         && metadata_fanout_complete
-                        && !crate::bucket::utils::is_meta_bucketname(bucket)
+                        && !is_meta_bucket
                         && let Some(snapshot) =
                             Box::pin(self.read_latest_past_dangling_versions(bucket, object, opts, read_data, purpose, &disks))
                                 .await
@@ -1369,7 +1365,7 @@ impl SetDisks {
                     return Err(err);
                 }
             };
-        if Self::is_null_version_request(vid) && metadata_fanout_complete && !crate::bucket::utils::is_meta_bucketname(bucket) {
+        if Self::is_null_version_request(vid) && metadata_fanout_complete && !is_meta_bucket {
             match self
                 .inspect_sub_write_quorum_overwrite_evidence(&disks, bucket, object, vid, &parts_metadata, &errs, &fi)
                 .await
