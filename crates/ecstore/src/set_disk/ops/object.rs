@@ -12806,24 +12806,23 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             fi_vers.versions.retain(|fi| del_errs[fi.idx].is_none());
         }
         vers.retain(|fi_vers| !fi_vers.versions.is_empty());
-        let recovery_tickets: Vec<_> = vers
-            .iter()
-            .map(|group| {
-                (!is_meta_bucket)
-                    .then(|| {
-                        self.ctx
-                            .delete_recovery_hints()
-                            .register(crate::store::delete_recovery_runtime::DeleteRecoveryKey {
-                                pool: self.pool_index,
-                                set: self.set_index,
-                                bucket: bucket.to_owned(),
-                                object: group.name.clone(),
-                                incarnation: opts.expected_bucket_incarnation_id,
-                            })
-                    })
-                    .flatten()
-            })
-            .collect();
+        let recovery_tickets: Vec<_> = if is_meta_bucket {
+            Vec::new()
+        } else {
+            vers.iter()
+                .map(|group| {
+                    self.ctx
+                        .delete_recovery_hints()
+                        .register(crate::store::delete_recovery_runtime::DeleteRecoveryKey {
+                            pool: self.pool_index,
+                            set: self.set_index,
+                            bucket: bucket.to_owned(),
+                            object: group.name.clone(),
+                            incarnation: opts.expected_bucket_incarnation_id,
+                        })
+                })
+                .collect()
+        };
         let prepare_disks = if vers.is_empty() { &[] } else { disks.as_slice() };
         let lock_lost_during_commit = std::sync::atomic::AtomicBool::new(
             prepare_disks.is_empty()
@@ -30155,6 +30154,38 @@ mod delete_objects_lock_gating_tests {
                 .err()
                 .is_some_and(|error| is_err_object_not_found(&error))
         );
+    }
+
+    #[tokio::test]
+    async fn delete_objects_removes_system_metadata_without_recovery_tickets() {
+        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
+        let bucket = RUSTFS_META_BUCKET;
+        let object = "test-batch-delete/metadata";
+        for disk in &disk_stores {
+            match disk.make_volume(bucket).await {
+                Ok(()) | Err(DiskError::VolumeExists) => {}
+                Err(err) => panic!("system volume should be available: {err}"),
+            }
+        }
+        put_plain_object(&set_disks, bucket, object).await;
+        let (deleted, errors) = set_disks
+            .delete_objects(
+                bucket,
+                vec![ObjectToDelete {
+                    object_name: object.to_owned(),
+                    ..Default::default()
+                }],
+                ObjectOptions::default(),
+            )
+            .await;
+
+        assert_eq!(deleted[0].object_name, object);
+        assert!(errors[0].is_none(), "system metadata batch delete failed: {errors:?}");
+        let error = set_disks
+            .get_object_info(bucket, object, &ObjectOptions::default())
+            .await
+            .expect_err("the deleted metadata must no longer exist");
+        assert!(is_err_object_not_found(&error), "unexpected read error after delete: {error}");
     }
 
     #[tokio::test]
