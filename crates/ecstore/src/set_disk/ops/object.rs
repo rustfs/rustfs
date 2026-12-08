@@ -11872,7 +11872,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         let unique_lock_count = unique_objects.len();
 
         let mut failed_map = HashMap::new();
-        let mut local_batch_guards: Vec<FastLockGuard> = Vec::with_capacity(batch.requests.len());
+        let mut local_batch_guards: Vec<FastLockGuard> = Vec::new();
         let mut locked_objects = HashSet::new();
 
         // Instance-scoped, not the ambient facade (backlog#1052) — see
@@ -11881,7 +11881,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         // instance's context would let a second in-process store delete with
         // the wrong versioning semantics or skip the object-lock gate.
         let dist_erasure = self.ctx.is_dist_erasure().await;
-        let mut dist_batch_lock_ids = vec![Vec::new(); self.lockers.len()];
+        let mut dist_batch_lock_ids = Vec::new();
 
         let mut raw_lock_summary = DeleteObjectsStageSummary::new("raw_acquire", objects.len(), unique_lock_count);
         if opts.no_lock {
