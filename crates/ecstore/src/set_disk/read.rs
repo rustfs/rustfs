@@ -3450,7 +3450,7 @@ impl SetDisks {
         }
 
         let allow_missing = reader_setup.data_shards_attempted(erasure.data_shards);
-        let repair = Arc::new(ShardReadRepair::default());
+        let repair = (!suppress_read_repair).then(|| Arc::new(ShardReadRepair::default()));
         let readers = reader_setup.readers;
         let deferred_stripe_handles = reader_setup.deferred_stripe_handles;
         let deferred_reopeners = reader_setup.deferred_reopeners;
@@ -3473,8 +3473,12 @@ impl SetDisks {
             )
         }
         .with_deferred_parity_handles(deferred_stripe_handles)
-        .with_deferred_parity_reopeners(deferred_reopeners)
-        .with_repair_evidence(Arc::clone(&repair));
+        .with_deferred_parity_reopeners(deferred_reopeners);
+        let source = if let Some(repair) = &repair {
+            source.with_repair_evidence(Arc::clone(repair))
+        } else {
+            source
+        };
         #[cfg(test)]
         crate::set_disk::disk_call_counters::record(object, crate::set_disk::disk_call_counters::KIND_BODY_DECODE, 0);
         let engine = build_get_codec_streaming_decode_engine(erasure.clone())?;
@@ -3496,9 +3500,9 @@ impl SetDisks {
                 metrics_path,
             ))
         };
-        if suppress_read_repair {
+        let Some(repair) = repair else {
             return Ok(GetCodecStreamingReaderBuildOutcome::Reader(inner));
-        }
+        };
         Ok(GetCodecStreamingReaderBuildOutcome::Reader(Box::new(RepairReportingReader {
             inner,
             evidence: repair,
