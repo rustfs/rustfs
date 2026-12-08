@@ -26,6 +26,7 @@ use crate::diagnostics::get::{
 };
 use crate::disk::error::DiskError;
 use crate::disk::error_reduce::OBJECT_OP_IGNORED_ERRS;
+#[cfg(test)]
 use crate::set_disk::file_info_is_valid_for_metadata;
 use rustfs_filemeta::FileInfo;
 use uuid::Uuid;
@@ -133,7 +134,8 @@ impl MetadataQuorumAccumulator {
     }
 
     fn observe_file_info_with_index(&mut self, disk_index: Option<usize>, file_info: &FileInfo) -> bool {
-        if !file_info_is_valid_for_metadata(file_info) {
+        let delete_marker = file_info.is_canonical_delete_marker();
+        if !delete_marker && !file_info.has_valid_erasure_geometry() {
             self.hard_errors = self.hard_errors.saturating_add(1);
             return false;
         }
@@ -145,7 +147,7 @@ impl MetadataQuorumAccumulator {
             self.matching_version_votes = self.matching_version_votes.saturating_add(1);
         }
 
-        if file_info.is_canonical_delete_marker() {
+        if delete_marker {
             self.delete_marker_seen = true;
             let candidate_votes = if let Some((_, votes)) = self
                 .delete_marker_candidates
