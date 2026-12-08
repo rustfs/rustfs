@@ -18,6 +18,7 @@ mod cleanup;
 mod cleanup_metadata;
 mod commit;
 mod graph_proof;
+mod idempotency;
 mod maintenance;
 mod manifest;
 mod metadata;
@@ -25,6 +26,7 @@ mod validation;
 
 pub(crate) use commit::*;
 pub(crate) use graph_proof::*;
+pub(crate) use idempotency::*;
 pub(crate) use maintenance::*;
 pub(crate) use manifest::*;
 pub(crate) use metadata::*;

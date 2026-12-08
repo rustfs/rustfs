@@ -67,18 +67,20 @@ impl Operation for DisableTableBucketHandler {
         // with same-name bucket namespace mutations, so a delete cannot observe an
         // enabled bucket and then race this disable into an ordinary S3 bucket.
         let lock_bucket = warehouse.clone();
+        let lock_store = store.clone();
         let response = crate::site_replication::with_site_replication_bucket_mutation_lock(
             object_store.clone(),
             &warehouse,
             move || async move {
                 if cleanup {
-                    cleanup_empty_table_bucket_response(&store, &publication, object_store.as_ref(), &lock_bucket).await
+                    cleanup_empty_table_bucket_response(&lock_store, &publication, object_store.as_ref(), &lock_bucket).await
                 } else {
-                    disable_table_bucket_response(&store, &publication, object_store.as_ref(), &lock_bucket).await
+                    disable_table_bucket_response(&lock_store, &publication, object_store.as_ref(), &lock_bucket).await
                 }
             },
         )
         .await??;
+        best_effort_purge_rest_idempotency_receipts(&store, &warehouse).await;
         crate::app::bucket_usecase::notify_table_bucket_metadata_reload(warehouse.clone(), "disable table bucket", app_context)
             .await;
         build_json_response(StatusCode::OK, &response)

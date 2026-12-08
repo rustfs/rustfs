@@ -67,12 +67,7 @@ impl CatalogRetirementEvidenceReader {
             ));
         }
         Ok(Self {
-            catalog: ObjectTableCatalogStore {
-                backend,
-                paths,
-                vector_bucket: Some(handle),
-                vector_owner: Arc::new(()),
-            },
+            catalog: ObjectTableCatalogStore::for_vector_handle_unchecked(backend, paths, handle),
             bucket,
             resource,
             expected_authority,

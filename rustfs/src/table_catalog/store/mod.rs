@@ -39,6 +39,7 @@ pub(crate) use reader::CatalogObjectReader;
 #[cfg(test)]
 mod registration_cache_tests;
 pub(crate) use registration_cache::TableCatalogRegistrationCache;
+pub(in crate::table_catalog) use registration_cache::claim_bucket_reap_cooldown_slot;
 
 pub(crate) use backup_types::{TableCatalogBackupObjectPreparationReport, TableCatalogBackupReport, TableCatalogRestoreReport};
 #[cfg(test)]
@@ -180,12 +181,24 @@ pub(crate) trait TableCatalogStore: Send + Sync {
         ))
     }
 
-    /// Persists an inactive entry only when no namespace or retained resource exists.
-    /// The caller holds the bucket publication fence until its metadata marker is cleared.
-    async fn disable_empty_table_bucket(&self, _entry: TableBucketEntry) -> TableCatalogStoreResult<()> {
+    /// Persists an inactive entry only when no namespace or retained resource exists,
+    /// without acquiring any `rest-idempotency` lock while catalog or publication fences
+    /// remain held by the caller.
+    async fn retire_empty_table_bucket(&self, _entry: TableBucketEntry) -> TableCatalogStoreResult<()> {
         Err(TableCatalogStoreError::Unsupported(
             "table bucket disablement is not supported by this catalog store".to_string(),
         ))
+    }
+
+    /// Persists an inactive entry only when no namespace or retained resource exists,
+    /// and best-effort purges that warehouse's REST idempotency receipts after all
+    /// bucket/catalog disablement locks have been released.
+    #[cfg(test)]
+    async fn disable_empty_table_bucket(&self, entry: TableBucketEntry) -> TableCatalogStoreResult<()> {
+        let table_bucket = entry.table_bucket.clone();
+        self.retire_empty_table_bucket(entry).await?;
+        let _ = self.purge_rest_idempotency_receipts(&table_bucket).await;
+        Ok(())
     }
 
     async fn create_namespace(&self, entry: NamespaceEntry) -> TableCatalogStoreResult<()>;
@@ -442,6 +455,92 @@ pub(crate) trait TableCatalogStore: Send + Sync {
         table_id: &str,
         idempotency_key: &str,
     ) -> TableCatalogStoreResult<Option<CommitLogEntry>>;
+
+    async fn acquire_rest_idempotency_lease(
+        &self,
+        _table_bucket: &str,
+        _principal_scope: &str,
+        _idempotency_key: &str,
+        _now_unix_secs: i64,
+    ) -> TableCatalogStoreResult<RestIdempotencyLease> {
+        Err(TableCatalogStoreError::Unsupported(
+            "REST idempotency receipts are not supported by this catalog store".to_string(),
+        ))
+    }
+
+    async fn finalize_rest_idempotency_receipt(
+        &self,
+        _lease: RestIdempotencyLease,
+        _receipt: RestMutationIdempotencyReceipt,
+    ) -> TableCatalogStoreResult<()> {
+        Err(TableCatalogStoreError::Unsupported(
+            "REST idempotency receipts are not supported by this catalog store".to_string(),
+        ))
+    }
+
+    async fn reap_expired_rest_idempotency_receipts(
+        &self,
+        _table_bucket: &str,
+        _now_unix_secs: i64,
+        _max_delete: usize,
+    ) -> TableCatalogStoreResult<usize> {
+        Ok(0)
+    }
+
+    async fn purge_rest_idempotency_receipts(&self, _table_bucket: &str) -> TableCatalogStoreResult<usize> {
+        Ok(0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::table_catalog) enum RestIdempotencyWritePrecondition {
+    IfAbsent,
+    Overwrite { etag: Option<String> },
+}
+
+pub(crate) struct RestIdempotencyLease {
+    pub(crate) table_bucket: String,
+    pub(crate) principal_scope: String,
+    pub(crate) idempotency_key: String,
+    pub(crate) existing_receipt: Option<RestMutationIdempotencyReceipt>,
+    pub(in crate::table_catalog) write_precondition: RestIdempotencyWritePrecondition,
+    pub(in crate::table_catalog) lock_guard: TableCatalogLockGuard,
+}
+
+impl RestIdempotencyLease {
+    pub(crate) fn active_receipt(&self) -> Option<&RestMutationIdempotencyReceipt> {
+        self.existing_receipt.as_ref()
+    }
+}
+
+pub(in crate::table_catalog) fn validate_rest_idempotency_receipt_object(
+    paths: &TableCatalogObjectPaths,
+    object: &str,
+    table_bucket: &str,
+    expected_principal_scope: Option<&str>,
+    receipt: &RestMutationIdempotencyReceipt,
+) -> TableCatalogStoreResult<()> {
+    receipt.validate()?;
+    if receipt.table_bucket != table_bucket {
+        return Err(TableCatalogStoreError::Invalid(format!(
+            "REST idempotency receipt table_bucket mismatch: expected {table_bucket}, found {}",
+            receipt.table_bucket
+        )));
+    }
+    if let Some(expected_principal_scope) = expected_principal_scope
+        && receipt.principal_scope != expected_principal_scope
+    {
+        return Err(TableCatalogStoreError::Invalid(
+            "REST idempotency receipt principal_scope mismatch".to_string(),
+        ));
+    }
+    let expected = paths.rest_idempotency_entry_path(table_bucket, &receipt.principal_scope, &receipt.idempotency_key);
+    if object != expected {
+        return Err(TableCatalogStoreError::Invalid(format!(
+            "REST idempotency receipt object path mismatch: {object}"
+        )));
+    }
+    Ok(())
 }
 
 #[async_trait::async_trait]
@@ -1629,6 +1728,24 @@ impl TableCatalogObjectPaths {
         )
     }
 
+    pub fn rest_idempotency_bucket_prefix(&self, table_bucket: &str) -> String {
+        format!(
+            "{}/{}/{}/",
+            self.catalog_root(),
+            REST_IDEMPOTENCY_ROOT,
+            table_catalog_path_hash(table_bucket)
+        )
+    }
+
+    pub fn rest_idempotency_entry_path(&self, table_bucket: &str, principal_scope: &str, idempotency_key: &str) -> String {
+        let scoped_key = format!("{}:{principal_scope}{idempotency_key}", principal_scope.len());
+        format!(
+            "{}{}.json",
+            self.rest_idempotency_bucket_prefix(table_bucket),
+            table_catalog_path_hash(&scoped_key)
+        )
+    }
+
     pub fn catalog_backup_fence_lock_path(&self, table_bucket: &str) -> String {
         // Coordinate with directory activation, rollback, and writers from before the backing retirement.
         self.backing_migration_fence_lock_path(table_bucket)
@@ -1782,6 +1899,13 @@ where
         }
     }
 
+    async fn retire_empty_table_bucket(&self, entry: TableBucketEntry) -> TableCatalogStoreResult<()> {
+        match self {
+            Self::ObjectBacked(store) => store.retire_empty_table_bucket(entry).await,
+        }
+    }
+
+    #[cfg(test)]
     async fn disable_empty_table_bucket(&self, entry: TableBucketEntry) -> TableCatalogStoreResult<()> {
         match self {
             Self::ObjectBacked(store) => store.disable_empty_table_bucket(entry).await,
@@ -2048,6 +2172,53 @@ where
                     .get_commit_by_idempotency_key(table_bucket, table_id, idempotency_key)
                     .await
             }
+        }
+    }
+
+    async fn acquire_rest_idempotency_lease(
+        &self,
+        table_bucket: &str,
+        principal_scope: &str,
+        idempotency_key: &str,
+        now_unix_secs: i64,
+    ) -> TableCatalogStoreResult<RestIdempotencyLease> {
+        match self {
+            Self::ObjectBacked(store) => {
+                store
+                    .acquire_rest_idempotency_lease(table_bucket, principal_scope, idempotency_key, now_unix_secs)
+                    .await
+            }
+        }
+    }
+
+    async fn finalize_rest_idempotency_receipt(
+        &self,
+        lease: RestIdempotencyLease,
+        receipt: RestMutationIdempotencyReceipt,
+    ) -> TableCatalogStoreResult<()> {
+        match self {
+            Self::ObjectBacked(store) => store.finalize_rest_idempotency_receipt(lease, receipt).await,
+        }
+    }
+
+    async fn reap_expired_rest_idempotency_receipts(
+        &self,
+        table_bucket: &str,
+        now_unix_secs: i64,
+        max_delete: usize,
+    ) -> TableCatalogStoreResult<usize> {
+        match self {
+            Self::ObjectBacked(store) => {
+                store
+                    .reap_expired_rest_idempotency_receipts(table_bucket, now_unix_secs, max_delete)
+                    .await
+            }
+        }
+    }
+
+    async fn purge_rest_idempotency_receipts(&self, table_bucket: &str) -> TableCatalogStoreResult<usize> {
+        match self {
+            Self::ObjectBacked(store) => store.purge_rest_idempotency_receipts(table_bucket).await,
         }
     }
 }
