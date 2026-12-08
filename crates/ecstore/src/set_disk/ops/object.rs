@@ -6186,15 +6186,16 @@ impl SetDisks {
                     };
                     replication_quota_size = Some(logical_size.max(physical_size));
                     actual_size = i64::try_from(persisted_size).map_err(|_| Error::PartMissingOrCorrupt)?;
+                    let size_str = persisted_size.to_string();
                     for metadata in &mut parts_metadatas {
                         let Some(part) = metadata.parts.first_mut() else {
                             continue;
                         };
-                        insert_str(&mut metadata.metadata, SUFFIX_ACTUAL_SIZE, persisted_size.to_string());
+                        insert_str(&mut metadata.metadata, SUFFIX_ACTUAL_SIZE, size_str.clone());
                         if should_persist_encryption_original_size(&metadata.metadata) {
                             metadata
                                 .metadata
-                                .insert("x-rustfs-encryption-original-size".to_string(), persisted_size.to_string());
+                                .insert("x-rustfs-encryption-original-size".to_string(), size_str.clone());
                         }
                         part.actual_size = actual_size;
                     }
