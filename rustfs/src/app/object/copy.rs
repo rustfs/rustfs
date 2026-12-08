@@ -130,6 +130,18 @@ where
 }
 
 #[inline(never)]
+/// CopyObject copies a whole object: S3 refuses a range rather than ignore it.
+/// A part of an object is copied with UploadPartCopy.
+fn reject_copy_object_range(headers: &HeaderMap) -> S3Result<()> {
+    if headers.contains_key(http::header::RANGE) {
+        return Err(s3_error!(InvalidArgument, "RANGE is not supported in Copy!"));
+    }
+    if headers.contains_key("x-amz-copy-source-range") {
+        return Err(s3_error!(InvalidArgument, "Illegal copy header"));
+    }
+    Ok(())
+}
+
 fn apply_hoisted_copy_headers(input: &mut CopyObjectWriteInput, headers: &HeaderMap) -> S3Result<()> {
     if input.server_side_encryption.is_none() {
         input.server_side_encryption = extract_server_side_encryption_from_headers(headers)?;
@@ -343,6 +355,7 @@ impl DefaultObjectUsecase {
             envelope.verified_presigned().is_some(),
         )?;
         reject_non_wildcard_write_if_none_match(input.specific_if_none_match, envelope.headers())?;
+        reject_copy_object_range(envelope.headers())?;
         apply_hoisted_copy_headers(&mut input, envelope.headers())?;
         if let Some(context) = &self.context {
             let _ = context.object_store();
@@ -1263,6 +1276,25 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+    }
+
+    #[tokio::test]
+    async fn copy_object_refuses_a_range_before_store_lookup() {
+        for (header, message) in [
+            ("range", "RANGE is not supported in Copy!"),
+            ("x-amz-copy-source-range", "Illegal copy header"),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header, HeaderValue::from_static("bytes=0-3"));
+            let usecase = DefaultObjectUsecase::without_context();
+            let error = Box::pin(
+                usecase.execute_copy_object_owned(copy_envelope(headers), copy_input("dst-bucket", "src-key", "dst-key", None)),
+            )
+            .await
+            .expect_err("CopyObject must refuse a range");
+            assert_eq!(error.code(), &S3ErrorCode::InvalidArgument, "{header}");
+            assert_eq!(error.message(), Some(message), "{header}");
+        }
     }
 
     #[tokio::test]
