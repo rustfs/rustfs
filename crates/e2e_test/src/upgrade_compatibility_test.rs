@@ -507,16 +507,47 @@ async fn write_mixed_put_load(clients: &[Client], phase: &str) -> Result<Vec<Str
     Ok(keys)
 }
 
+async fn read_object_retrying_legacy_lock_timeout(
+    client: &Client,
+    bucket: &str,
+    key: &str,
+    timeout: Duration,
+) -> Result<(Option<ServerSideEncryption>, Vec<u8>), BoxError> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        match read_object(client, bucket, key, None).await {
+            Ok(result) => return Ok(result),
+            Err(error) if error.to_string().contains("ServiceUnavailable") && tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 async fn verify_load_bodies(clients: &[Client], phase: &str, operation: &str) -> TestResult {
+    verify_load_bodies_with_retry(clients, phase, operation, None).await
+}
+
+async fn verify_load_bodies_with_retry(
+    clients: &[Client],
+    phase: &str,
+    operation: &str,
+    legacy_retry_timeout: Option<Duration>,
+) -> TestResult {
     for worker in 0..MULTIPART_WORKERS {
         let reader = &clients[(worker + 1) % clients.len()];
         for upload in 0..MULTIPART_UPLOADS_PER_WORKER {
             let key = format!("{phase}/{operation}/{worker:02}/{upload:02}");
-            assert_eq!(
-                read_object(reader, MIXED_BUCKET, &key, None).await?.1,
-                vec![u8::try_from(worker)?; 64 * 1024],
-                "{phase}: acknowledged {key} body"
-            );
+            let body = match legacy_retry_timeout {
+                Some(timeout) => {
+                    read_object_retrying_legacy_lock_timeout(reader, MIXED_BUCKET, &key, timeout)
+                        .await?
+                        .1
+                }
+                None => read_object(reader, MIXED_BUCKET, &key, None).await?.1,
+            };
+            assert_eq!(body, vec![u8::try_from(worker)?; 64 * 1024], "{phase}: acknowledged {key} body");
         }
     }
     Ok(())
@@ -2597,8 +2628,14 @@ async fn rolling_upgrade_from_previous_release_preserves_mixed_version_contracts
     let old_clients = cluster.create_all_clients()?;
     assert_mixed_deletes_visible(&old_clients, &mixed_deleted_keys).await?;
     assert_resumed_multipart(&old_clients, &completed_pending).await?;
+    // Older previous releases (such as 1.0.0-beta.11 and 1.0.0-rc.5) may leave a
+    // 30s distributed lock lease behind when `prepare_release_baseline` restarts
+    // a node while background heal holds an object lock; retry transient 503s on
+    // rolled-back legacy readers past that lease TTL while keeping strict checks
+    // on current-build readers.
+    let legacy_rollback_read_timeout = Some(Duration::from_secs(45));
     for phase in ["homogeneous-previous", "homogeneous-current"] {
-        verify_load_bodies(&old_clients, phase, "multipart").await?;
+        verify_load_bodies_with_retry(&old_clients, phase, "multipart", legacy_rollback_read_timeout).await?;
         for client in &old_clients {
             wait_for_phase_listing(
                 client,
@@ -2610,7 +2647,7 @@ async fn rolling_upgrade_from_previous_release_preserves_mixed_version_contracts
         }
     }
     for phase in ["one-current-node", "two-current-nodes", "one-previous-node"] {
-        verify_load_bodies(&old_clients, phase, "put").await?;
+        verify_load_bodies_with_retry(&old_clients, phase, "put", legacy_rollback_read_timeout).await?;
         for client in &old_clients {
             wait_for_phase_listing(
                 client,
