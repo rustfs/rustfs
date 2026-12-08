@@ -48,9 +48,9 @@ use super::super::{
     WriteLayout, adaptive_duplex_buffer_size, build_get_object_info, build_inline_bitrot_readers_with_frame_size,
     check_object_lock_delete, check_object_lock_for_deletion_with_state, check_object_lock_retention_update,
     classify_get_codec_streaming_object_class, classify_put_write_path, classify_storage_error,
-    collect_inline_data_shard_fileinfos_by_index, contains_key_str, create_bitrot_writer_with_orig_volume, debug,
-    delete_file_info_version_id, disk, ensure_delete_commit_locks_held, error, explicit_delete_removed_marker,
-    finish_set_disk_read_lock, get_codec_streaming_reader_gate_with_plan, get_object_body_cache_hook, get_raw_etag,
+    collect_inline_data_shard_fileinfos_by_index, contains_key_str, debug, delete_file_info_version_id, disk,
+    ensure_delete_commit_locks_held, error, explicit_delete_removed_marker, finish_set_disk_read_lock,
+    get_codec_streaming_reader_gate_with_plan, get_object_body_cache_hook, get_raw_etag,
     get_small_object_direct_memory_decision_with_threshold_and_plan, get_small_object_direct_memory_threshold,
     get_stage_timer_if_enabled, get_str, get_transitioned_object_reader_with_tier_manager, insert_str,
     is_deadlock_detection_enabled, is_err_object_not_found, is_err_version_not_found, is_explicit_null_version,
@@ -5163,7 +5163,20 @@ impl SetDisks {
                 // The inline encoder returns encoded shards directly.
                 (Vec::new(), errors, ready_count)
             } else {
-                const WRITER_SETUP_POST_QUORUM_GRACE: Duration = Duration::from_millis(150);
+                const WRITER_SETUP_POST_QUORUM_GRACE: Duration = Duration::from_millis(1000);
+                // Cold secondary local parity shards (a local parity slot that already
+                // has an earlier local parity slot selected for healthy k+1 verification)
+                // are never read by healthy GETs. Reclaiming their clean pages after
+                // fdatasync keeps hot data + primary verification parity shards in Linux
+                // Page Cache (saving 25% of write cache pressure on 1x4 EC 2+2 and
+                // preventing blk-wbt throttling on memory-constrained nodes).
+                const COLD_PARITY_CACHE_RECLAIM_MIN_SHARD_BYTES: i64 = 4 * 1024 * 1024;
+                let first_local_parity_slot = (erasure.data_shards..shuffle_disks.len()).find(|&idx| {
+                    shuffle_disks
+                        .get(idx)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|disk| disk.is_local())
+                });
                 let tmp_object = tmp_object.as_str();
                 let disk_count = shuffle_disks.len();
                 let mut writers: Vec<Option<crate::erasure::coding::BitrotWriterWrapper>> =
@@ -5175,9 +5188,14 @@ impl SetDisks {
                         errors[slot_idx] = Some(DiskError::DiskNotFound);
                         continue;
                     };
+                    let reclaim_cold_parity_cache = !is_inline_buffer
+                        && shard_file_size >= COLD_PARITY_CACHE_RECLAIM_MIN_SHARD_BYTES
+                        && slot_idx >= erasure.data_shards
+                        && first_local_parity_slot.is_some_and(|first| slot_idx > first)
+                        && disk.is_local();
                     pending.push(async move {
                         let outcome = if disk.is_online().await {
-                            match create_bitrot_writer_with_orig_volume(
+                            match crate::io_support::bitrot::create_bitrot_writer_with_orig_volume_and_cache_reclaim(
                                 is_inline_buffer,
                                 Some(disk),
                                 bucket,
@@ -5186,6 +5204,7 @@ impl SetDisks {
                                 shard_file_size,
                                 frame_size,
                                 HashAlgorithm::HighwayHash256S,
+                                reclaim_cold_parity_cache,
                             )
                             .await
                             {

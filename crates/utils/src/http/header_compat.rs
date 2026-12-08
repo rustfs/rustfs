@@ -142,14 +142,30 @@ pub fn force_delete_header(headers: &HeaderMap) -> std::io::Result<Option<bool>>
     }
 }
 
+/// Look up `prefix + suffix` on a stack buffer when it fits (avoiding heap allocation on hot paths).
+#[inline]
+fn with_prefixed_key<R>(prefix: &str, suffix: &str, f: impl FnOnce(&str) -> R) -> R {
+    let total = prefix.len() + suffix.len();
+    if total <= 128 {
+        let mut buf = [0u8; 128];
+        buf[..prefix.len()].copy_from_slice(prefix.as_bytes());
+        buf[prefix.len()..total].copy_from_slice(suffix.as_bytes());
+        // Both `prefix` and `suffix` are valid UTF-8, so their concatenation is valid UTF-8.
+        let key = std::str::from_utf8(&buf[..total]).unwrap_or("");
+        f(key)
+    } else {
+        let mut s = String::with_capacity(total);
+        s.push_str(prefix);
+        s.push_str(suffix);
+        f(&s)
+    }
+}
+
 /// Get header value: tries x-rustfs-{suffix} first, then x-minio-{suffix}. Case-insensitive.
 pub fn get_header<'a>(headers: &'a HeaderMap, suffix: &str) -> Option<Cow<'a, str>> {
-    let rk = rustfs_key(suffix);
-    let mk = minio_key(suffix);
-    headers
-        .get(&rk)
-        .or_else(|| headers.get(&mk))
-        .and_then(|v| v.to_str().ok().map(Cow::Borrowed))
+    let val = with_prefixed_key(RUSTFS_PREFIX, suffix, |k| headers.get(k))
+        .or_else(|| with_prefixed_key(MINIO_PREFIX, suffix, |k| headers.get(k)));
+    val.and_then(|v| v.to_str().ok().map(Cow::Borrowed))
 }
 
 /// Insert header with both x-rustfs-{suffix} and x-minio-{suffix}.
@@ -171,9 +187,8 @@ pub fn get_header_map(map: &std::collections::HashMap<String, String>, suffix: &
 
 /// Borrow the compatibility value, preferring the RustFS spelling.
 pub fn get_header_map_ref<'a>(map: &'a std::collections::HashMap<String, String>, suffix: &str) -> Option<&'a str> {
-    map.get(&rustfs_key(suffix))
-        .or_else(|| map.get(&minio_key(suffix)))
-        .map(String::as_str)
+    with_prefixed_key(RUSTFS_PREFIX, suffix, |k| map.get(k).map(String::as_str))
+        .or_else(|| with_prefixed_key(MINIO_PREFIX, suffix, |k| map.get(k).map(String::as_str)))
 }
 
 /// Insert into HashMap with both x-rustfs-{suffix} and x-minio-{suffix}.

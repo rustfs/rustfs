@@ -2437,8 +2437,89 @@ struct NativeRootHistory {
     started: HashSet<String>,
 }
 
+#[derive(Debug, Default)]
+struct NativePublicationFastSnapshot {
+    aliases: HashSet<PathBuf>,
+    #[cfg(target_os = "linux")]
+    pinned_proc_aliases: HashMap<PathBuf, (Weak<std::fs::File>, bool, HashSet<String>)>,
+}
+
+impl NativePublicationFastSnapshot {
+    fn from_history(history: &NativePublicationHistory) -> Self {
+        let aliases: HashSet<PathBuf> = history.aliases.keys().cloned().collect();
+        #[cfg(target_os = "linux")]
+        let pinned_proc_aliases = history
+            .live_proc_roots
+            .iter()
+            .filter_map(|(alias, (live_identity, weak))| {
+                if weak.strong_count() == 0 {
+                    return None;
+                }
+                let unique = history
+                    .aliases
+                    .get(alias)
+                    .is_some_and(|ids| ids.len() == 1 && ids.contains(live_identity));
+                if !unique {
+                    return None;
+                }
+                let root = history.roots.get(live_identity)?;
+                Some((alias.clone(), (weak.clone(), root.unknown, root.started.clone())))
+            })
+            .collect();
+        Self {
+            aliases,
+            #[cfg(target_os = "linux")]
+            pinned_proc_aliases,
+        }
+    }
+
+    fn is_noop_for(&self, path: &Path) -> bool {
+        if self.aliases.is_empty() {
+            return true;
+        }
+        for alias in path.ancestors() {
+            if !self.aliases.contains(alias) {
+                continue;
+            }
+            #[cfg(target_os = "linux")]
+            if let Some((weak, unknown, started)) = self.pinned_proc_aliases.get(alias)
+                && weak.strong_count() > 0
+            {
+                if *unknown {
+                    continue;
+                }
+                let Ok(relative) = path.strip_prefix(alias) else {
+                    continue;
+                };
+                let mut components = relative.components().filter(|part| !matches!(part, Component::CurDir));
+                let Some(first) = components.next() else {
+                    continue;
+                };
+                let bucket = match first {
+                    Component::Normal(bucket) if components.all(|part| matches!(part, Component::Normal(_))) => bucket.to_str(),
+                    _ => None,
+                };
+                if let Some(bucket) = bucket
+                    && started.contains(bucket)
+                {
+                    continue;
+                }
+            }
+            return false;
+        }
+        true
+    }
+}
+
 static NATIVE_PUBLICATION_HISTORY: LazyLock<Mutex<NativePublicationHistory>> =
     LazyLock::new(|| Mutex::new(NativePublicationHistory::default()));
+
+static NATIVE_PUBLICATION_SNAPSHOT: LazyLock<arc_swap::ArcSwap<NativePublicationFastSnapshot>> =
+    LazyLock::new(|| arc_swap::ArcSwap::from_pointee(NativePublicationFastSnapshot::default()));
+
+fn refresh_native_publication_snapshot(history: &NativePublicationHistory) {
+    NATIVE_PUBLICATION_SNAPSHOT.store(Arc::new(NativePublicationFastSnapshot::from_history(history)));
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct NativePublicationRegistration {
@@ -2498,6 +2579,7 @@ pub(crate) fn register_native_publication_root(root: &Path, io_root: &Path) -> O
             }
         }
     }
+    refresh_native_publication_snapshot(&history);
     Some(NativePublicationRegistration {
         identity,
         root: root.to_path_buf(),
@@ -2507,11 +2589,16 @@ pub(crate) fn register_native_publication_root(root: &Path, io_root: &Path) -> O
 
 /// Record before queueing filesystem work. Cancellation never removes Started.
 pub(crate) fn record_native_publication(path: &Path) {
+    if NATIVE_PUBLICATION_SNAPSHOT.load().is_noop_for(path) {
+        return;
+    }
     let aliases: Vec<_> = {
         #[cfg(target_os = "linux")]
         let mut history = NATIVE_PUBLICATION_HISTORY.lock();
         #[cfg(not(target_os = "linux"))]
         let history = NATIVE_PUBLICATION_HISTORY.lock();
+        #[cfg(target_os = "linux")]
+        let mut mutated = false;
         let mut unpinned = Vec::new();
         for alias in path.ancestors() {
             if !history.aliases.contains_key(alias) {
@@ -2544,17 +2631,28 @@ pub(crate) fn record_native_publication(path: &Path) {
                             Some(bucket) => {
                                 if !root.started.contains(bucket) {
                                     root.started.insert(bucket.to_owned());
+                                    mutated = true;
                                 }
                             }
-                            None => root.unknown = true,
+                            None => {
+                                if !root.unknown {
+                                    root.unknown = true;
+                                    mutated = true;
+                                }
+                            }
                         }
                         continue;
                     }
                 } else {
                     history.live_proc_roots.remove(alias);
+                    mutated = true;
                 }
             }
             unpinned.push(alias.to_path_buf());
+        }
+        #[cfg(target_os = "linux")]
+        if mutated {
+            refresh_native_publication_snapshot(&history);
         }
         unpinned
     };
@@ -2579,33 +2677,56 @@ pub(crate) fn record_native_publication(path: &Path) {
         })
         .collect();
     let mut history = NATIVE_PUBLICATION_HISTORY.lock();
+    let mut mutated = false;
     for (alias, physical, bucket) in observations {
         // Aliases only accumulate identities. Include registration concurrent
         // with the stat, rather than using a stale captured identity list.
         let identities = history.aliases.get(&alias).cloned().unwrap_or_default();
         if physical.is_none() || identities.iter().any(|identity| Some(*identity) != physical) {
             for identity in identities {
-                history.roots.entry(identity).or_default().unknown = true;
+                let root = history.roots.entry(identity).or_default();
+                if !root.unknown {
+                    root.unknown = true;
+                    mutated = true;
+                }
             }
             if let Some(identity) = physical {
-                history.roots.entry(identity).or_default().unknown = true;
+                let root = history.roots.entry(identity).or_default();
+                if !root.unknown {
+                    root.unknown = true;
+                    mutated = true;
+                }
             }
         } else if let Some(identity) = physical {
             let root = history.roots.entry(identity).or_default();
             match bucket {
                 Some(bucket) => {
-                    root.started.insert(bucket);
+                    if root.started.insert(bucket) {
+                        mutated = true;
+                    }
                 }
-                None => root.unknown = true,
+                None => {
+                    if !root.unknown {
+                        root.unknown = true;
+                        mutated = true;
+                    }
+                }
             }
         }
+    }
+    if mutated {
+        refresh_native_publication_snapshot(&history);
     }
 }
 
 impl NativePublicationRegistration {
     pub(crate) fn invalidate(&self) {
-        if let Some(root) = NATIVE_PUBLICATION_HISTORY.lock().roots.get_mut(&self.identity) {
+        let mut history = NATIVE_PUBLICATION_HISTORY.lock();
+        if let Some(root) = history.roots.get_mut(&self.identity)
+            && !root.unknown
+        {
             root.unknown = true;
+            refresh_native_publication_snapshot(&history);
         }
     }
 
@@ -2650,6 +2771,7 @@ impl NativeBucketCreationWitness {
         for identity in [root, io_root].into_iter().flatten() {
             history.roots.entry(identity).or_default().unknown = true;
         }
+        refresh_native_publication_snapshot(&history);
         false
     }
 
@@ -2682,6 +2804,7 @@ pub(crate) fn consume_native_creation_witnesses(witnesses: &[NativeBucketCreatio
             root.started.insert(witness.bucket.clone());
         }
     }
+    refresh_native_publication_snapshot(&history);
     true
 }
 type NamespaceMutationLock = AsyncMutex<()>;
@@ -6445,10 +6568,11 @@ impl PublicationRoot {
                 && metadata.is_dir()
             {
                 let identity = (metadata.dev(), metadata.ino());
-                NATIVE_PUBLICATION_HISTORY
-                    .lock()
+                let mut history = NATIVE_PUBLICATION_HISTORY.lock();
+                history
                     .live_proc_roots
                     .insert(proc_alias.clone(), (identity, Arc::downgrade(&directory)));
+                refresh_native_publication_snapshot(&history);
             }
             Arc::new(proc_alias.join("."))
         };

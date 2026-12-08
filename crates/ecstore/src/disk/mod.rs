@@ -1505,6 +1505,27 @@ impl DiskAPI for Disk {
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
+    async fn create_file_with_cache_reclaim(
+        &self,
+        origvolume: &str,
+        volume: &str,
+        path: &str,
+        file_size: i64,
+        reclaim_cache_on_close: bool,
+    ) -> Result<FileWriter> {
+        match self {
+            Disk::Local(local_disk) => {
+                local_disk
+                    .create_file_with_cache_reclaim(origvolume, volume, path, file_size, reclaim_cache_on_close)
+                    .await
+            }
+            Disk::Remote(remote_disk) => remote_disk.create_file(origvolume, volume, path, file_size).await,
+            #[cfg(feature = "dst")]
+            Disk::Sim(sim_disk) => sim_disk.create_file(origvolume, volume, path, file_size).await,
+        }
+    }
+
+    #[tracing::instrument(level = "trace", skip_all)]
     async fn rename_file(&self, src_volume: &str, src_path: &str, dst_volume: &str, dst_path: &str) -> Result<()> {
         match self {
             Disk::Local(local_disk) => local_disk.rename_file(src_volume, src_path, dst_volume, dst_path).await,
@@ -2431,6 +2452,16 @@ pub trait DiskAPI: Debug + Send + Sync + 'static {
 
     async fn append_file(&self, volume: &str, path: &str) -> Result<FileWriter>;
     async fn create_file(&self, origvolume: &str, volume: &str, path: &str, file_size: i64) -> Result<FileWriter>;
+    async fn create_file_with_cache_reclaim(
+        &self,
+        origvolume: &str,
+        volume: &str,
+        path: &str,
+        file_size: i64,
+        _reclaim_cache_on_close: bool,
+    ) -> Result<FileWriter> {
+        self.create_file(origvolume, volume, path, file_size).await
+    }
     // ReadFileStream
     async fn rename_file(&self, src_volume: &str, src_path: &str, dst_volume: &str, dst_path: &str) -> Result<()>;
     async fn rename_file_durable(&self, _src_volume: &str, _src_path: &str, _dst_volume: &str, _dst_path: &str) -> Result<()> {

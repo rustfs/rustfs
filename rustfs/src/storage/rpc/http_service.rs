@@ -17,10 +17,10 @@ use crate::storage::request_context::spawn_traced;
 use crate::storage::storage_api::rpc_consumer::http_service::{
     BackgroundPipeWriter, BackgroundReaderStream, DEFAULT_READ_BUFFER_SIZE, DeleteOptions, DiskStore,
     NS_SCANNER_PROTOCOL_VERSION, NsScannerCapabilityResponse, PUT_FILE_AUTH_TRAILER_LEN, PUT_FILE_AUTH_V1,
-    PUT_FILE_CAPABILITY_VERSION, PutFileCapabilityResponse, RemoteBackgroundIo, STREAM_RESPONSE_AUTH_HEADER,
-    STREAM_RESPONSE_AUTH_V1, STREAM_RESPONSE_FRAME_MAX_PAYLOAD, StorageDiskRpcExt as _, StreamResponseAuthDomain,
-    WALK_DIR_STREAM_COMPLETION_V1, WalkDirOptions, background_pipe, check_and_record_signed_rpc_nonce_for_peer,
-    encode_stream_auth_data_frame, encode_stream_auth_eof_frame, find_local_disk_by_ref_for_rpc,
+    PUT_FILE_CAPABILITY_VERSION, PutFileCapabilityResponse, RemoteBackgroundIo, STREAM_RESPONSE_AUTH_ACCEPT_HEADER,
+    STREAM_RESPONSE_AUTH_HEADER, STREAM_RESPONSE_AUTH_V1, STREAM_RESPONSE_AUTH_V2, STREAM_RESPONSE_FRAME_MAX_PAYLOAD,
+    StorageDiskRpcExt as _, StreamAuthMacTemplate, StreamAuthVersion, StreamResponseAuthDomain, WALK_DIR_STREAM_COMPLETION_V1,
+    WalkDirOptions, background_pipe, check_and_record_signed_rpc_nonce_for_peer, find_local_disk_by_ref_for_rpc,
     find_local_disk_by_ref_for_scanner_rpc, rpc_background_admission, sign_ns_scanner_capability_with_usage_capabilities,
     sign_ns_scanner_tier_registry_preflight_capability, sign_ns_scanner_usage_watch_capability, sign_put_file_capability,
     verify_put_file_auth_trailer, verify_rpc_signature, with_remote_background_io, with_rpc_background_request,
@@ -87,6 +87,12 @@ const NS_SCANNER_PATH: &str = "/rustfs/rpc/ns_scanner";
 const NS_SCANNER_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(15);
 const NS_SCANNER_REQUEST_BODY_TIMEOUT: Duration = Duration::from_secs(15);
 const NS_SCANNER_STREAM_BUFFER_SIZE: usize = 64 * 1024;
+/// Target payload size per authenticated response stream frame (`<= STREAM_RESPONSE_FRAME_MAX_PAYLOAD`).
+/// Keeps multi-stripe large-object GETs pipelined (emitting the first 256 KiB frame immediately
+/// so stripe 0 can be decoded and streamed to the client on 4x4/3x2 instead of store-and-forwarding
+/// an entire 853 KiB-1 MiB shard before Byte 0) while keeping per-frame HTTP/pread overhead low.
+const STREAM_RESPONSE_AUTH_TX_CHUNK_SIZE: usize = 256 * 1024;
+const _: () = assert!(STREAM_RESPONSE_AUTH_TX_CHUNK_SIZE <= STREAM_RESPONSE_FRAME_MAX_PAYLOAD);
 static NS_SCANNER_SERVER_EPOCH: LazyLock<uuid::Uuid> = LazyLock::new(uuid::Uuid::new_v4);
 pub(super) static PUT_FILE_CAPABILITY_SERVER_EPOCH: LazyLock<uuid::Uuid> = LazyLock::new(uuid::Uuid::new_v4);
 pub(super) static PUT_FILE_AUTH_STRICT: LazyLock<bool> = LazyLock::new(|| {
@@ -365,9 +371,28 @@ struct WalkDirQuery {
 #[derive(Clone, Debug)]
 struct StreamResponseAuthContext {
     domain: StreamResponseAuthDomain,
+    version: StreamAuthVersion,
     url: String,
     method: Method,
     nonce: uuid::Uuid,
+}
+
+fn negotiate_stream_response_auth_version(headers: &HeaderMap) -> StreamAuthVersion {
+    if headers
+        .get(STREAM_RESPONSE_AUTH_ACCEPT_HEADER)
+        .is_some_and(|value| value == STREAM_RESPONSE_AUTH_V2)
+    {
+        StreamAuthVersion::V2
+    } else {
+        StreamAuthVersion::V1
+    }
+}
+
+fn stream_response_auth_header_value(version: StreamAuthVersion) -> &'static str {
+    match version {
+        StreamAuthVersion::V1 => STREAM_RESPONSE_AUTH_V1,
+        StreamAuthVersion::V2 => STREAM_RESPONSE_AUTH_V2,
+    }
 }
 
 fn parse_stream_response_auth(
@@ -398,6 +423,7 @@ fn parse_stream_response_auth(
 struct AuthenticatedResponseStream<S> {
     inner: Pin<Box<S>>,
     auth: StreamResponseAuthContext,
+    mac_template: Option<StreamAuthMacTemplate>,
     seq: u64,
     total_bytes: u64,
     hasher: Sha256,
@@ -410,12 +436,21 @@ impl<S> AuthenticatedResponseStream<S> {
         Self {
             inner: Box::pin(inner),
             auth,
+            mac_template: None,
             seq: 0,
             total_bytes: 0,
             hasher: Sha256::new(),
             pending_frames: std::collections::VecDeque::new(),
             done: false,
         }
+    }
+
+    fn mac_template(&mut self) -> io::Result<&StreamAuthMacTemplate> {
+        if self.mac_template.is_none() {
+            let template = StreamAuthMacTemplate::new(self.auth.domain, &self.auth.url, &self.auth.method, self.auth.nonce)?;
+            self.mac_template = Some(template);
+        }
+        Ok(self.mac_template.as_ref().expect("stream auth MAC template initialized"))
     }
 }
 
@@ -437,29 +472,47 @@ where
         loop {
             match this.inner.as_mut().poll_next(cx) {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(Some(Ok(bytes))) => {
+                Poll::Ready(Some(Ok(mut bytes))) => {
                     if bytes.is_empty() {
                         continue;
                     }
-                    for chunk in bytes.chunks(STREAM_RESPONSE_FRAME_MAX_PAYLOAD) {
-                        let frame = match encode_stream_auth_data_frame(
-                            this.auth.domain,
-                            &this.auth.url,
-                            &this.auth.method,
-                            this.auth.nonce,
-                            this.seq,
-                            chunk,
-                        ) {
-                            Ok(frame) => frame,
+                    if let Err(err) = this.mac_template() {
+                        this.done = true;
+                        return Poll::Ready(Some(Err(err)));
+                    }
+                    while !bytes.is_empty() {
+                        let chunk = if bytes.len() <= STREAM_RESPONSE_AUTH_TX_CHUNK_SIZE {
+                            std::mem::take(&mut bytes)
+                        } else {
+                            bytes.split_to(STREAM_RESPONSE_AUTH_TX_CHUNK_SIZE)
+                        };
+                        let header = match this
+                            .mac_template
+                            .as_ref()
+                            .expect("stream auth MAC template initialized")
+                            .encode_data_header(this.seq, &chunk)
+                        {
+                            Ok(header) => header,
                             Err(err) => {
                                 this.done = true;
                                 return Poll::Ready(Some(Err(err)));
                             }
                         };
-                        this.hasher.update(chunk);
+                        match this.auth.version {
+                            StreamAuthVersion::V1 => this.hasher.update(&chunk),
+                            StreamAuthVersion::V2 => this.hasher.update(&header[21..53]),
+                        }
                         this.total_bytes = this.total_bytes.saturating_add(chunk.len() as u64);
                         this.seq = this.seq.saturating_add(1);
-                        this.pending_frames.push_back(Bytes::from(frame));
+                        if chunk.len() <= 4096 {
+                            let mut combined = BytesMut::with_capacity(header.len() + chunk.len());
+                            combined.extend_from_slice(&header);
+                            combined.extend_from_slice(&chunk);
+                            this.pending_frames.push_back(combined.freeze());
+                        } else {
+                            this.pending_frames.push_back(Bytes::copy_from_slice(&header));
+                            this.pending_frames.push_back(chunk);
+                        }
                     }
                     if let Some(frame) = this.pending_frames.pop_front() {
                         return Poll::Ready(Some(Ok(frame)));
@@ -473,18 +526,14 @@ where
                 Poll::Ready(None) => {
                     this.done = true;
                     let digest: [u8; 32] = this.hasher.clone().finalize().into();
-                    let eof = match encode_stream_auth_eof_frame(
-                        this.auth.domain,
-                        &this.auth.url,
-                        &this.auth.method,
-                        this.auth.nonce,
-                        this.seq,
-                        this.total_bytes,
-                        &digest,
-                    ) {
-                        Ok(eof) => eof,
+                    let version = this.auth.version;
+                    let seq = this.seq;
+                    let total_bytes = this.total_bytes;
+                    let template = match this.mac_template() {
+                        Ok(template) => template,
                         Err(err) => return Poll::Ready(Some(Err(err))),
                     };
+                    let eof = template.encode_eof_frame_for_version(version, seq, total_bytes, &digest);
                     return Poll::Ready(Some(Ok(Bytes::copy_from_slice(&eof))));
                 }
             }
@@ -947,6 +996,7 @@ async fn handle_read_file(req: Request<Incoming>) -> Response<Body> {
 
     let request_url = req.uri().to_string();
     let request_method = req.method().clone();
+    let stream_auth_version = negotiate_stream_response_auth_version(req.headers());
     let request_id = req
         .headers()
         .get(rustfs_utils::http::headers::REQUEST_ID_HEADER)
@@ -1017,6 +1067,7 @@ async fn handle_read_file(req: Request<Incoming>) -> Response<Body> {
     );
     let stream_auth = stream_auth_nonce.map(|nonce| StreamResponseAuthContext {
         domain: StreamResponseAuthDomain::ReadFileStream,
+        version: stream_auth_version,
         url: request_url,
         method: request_method,
         nonce,
@@ -1036,15 +1087,18 @@ fn read_file_response_with_auth<R>(reader: R, length: usize, stream_auth: Option
 where
     R: tokio::io::AsyncRead + Unpin + Send + Sync + 'static,
 {
-    let stream = read_file_body_stream(reader, length, INTERNODE_OPERATION_READ_FILE_STREAM);
     if let Some(auth) = stream_auth {
+        let buffer_size = read_file_stream_buffer_size(length).min(STREAM_RESPONSE_AUTH_TX_CHUNK_SIZE);
+        let stream = read_file_body_stream_with_buffer_size(reader, length, INTERNODE_OPERATION_READ_FILE_STREAM, buffer_size);
+        let header_value = stream_response_auth_header_value(auth.version);
         let auth_stream = AuthenticatedResponseStream::new(stream, auth);
         let mut response = Response::new(Body::from_stream(auth_stream));
         response
             .headers_mut()
-            .insert(STREAM_RESPONSE_AUTH_HEADER, HeaderValue::from_static(STREAM_RESPONSE_AUTH_V1));
+            .insert(STREAM_RESPONSE_AUTH_HEADER, HeaderValue::from_static(header_value));
         return response;
     }
+    let stream = read_file_body_stream(reader, length, INTERNODE_OPERATION_READ_FILE_STREAM);
     let mut response = Response::new(Body::from_stream(stream));
     if length != 0 {
         // Bounded shard readers stop at the requested byte count. Exact framing
@@ -1160,8 +1214,20 @@ fn read_file_body_stream<R>(
 where
     R: tokio::io::AsyncRead + Unpin + Send + Sync + 'static,
 {
-    let metrics = runtime_sources::current_internode_metrics();
     let read_buffer_size = read_file_stream_buffer_size(length);
+    read_file_body_stream_with_buffer_size(reader, length, operation, read_buffer_size)
+}
+
+fn read_file_body_stream_with_buffer_size<R>(
+    reader: R,
+    length: usize,
+    operation: &'static str,
+    read_buffer_size: usize,
+) -> impl futures::Stream<Item = io::Result<Bytes>> + Send + Sync
+where
+    R: tokio::io::AsyncRead + Unpin + Send + Sync + 'static,
+{
+    let metrics = runtime_sources::current_internode_metrics();
     let read_limit = if length == 0 {
         u64::MAX
     } else {
@@ -1211,6 +1277,7 @@ async fn handle_walk_dir(req: Request<Incoming>) -> Response<Body> {
 
     let request_url = req.uri().to_string();
     let request_method = req.method().clone();
+    let stream_auth_version = negotiate_stream_response_auth_version(req.headers());
     let query = match parse_query::<WalkDirQuery>(&req) {
         Ok(query) => query,
         Err(response) => return *response,
@@ -1329,11 +1396,14 @@ async fn handle_walk_dir(req: Request<Incoming>) -> Response<Body> {
 
     let stream_auth = stream_auth_nonce.map(|nonce| StreamResponseAuthContext {
         domain: StreamResponseAuthDomain::WalkDir,
+        version: stream_auth_version,
         url: request_url,
         method: request_method,
         nonce,
     });
-    let has_stream_auth = stream_auth.is_some();
+    let stream_auth_header = stream_auth
+        .as_ref()
+        .map(|auth| stream_response_auth_header_value(auth.version));
     let body = walk_dir_response_body_with_auth(
         propagate_completion_errors,
         preflight_missing_path_error,
@@ -1373,8 +1443,8 @@ async fn handle_walk_dir(req: Request<Incoming>) -> Response<Body> {
     };
 
     let mut builder = Response::builder().status(StatusCode::OK);
-    if has_stream_auth {
-        builder = builder.header(STREAM_RESPONSE_AUTH_HEADER, STREAM_RESPONSE_AUTH_V1);
+    if let Some(header_value) = stream_auth_header {
+        builder = builder.header(STREAM_RESPONSE_AUTH_HEADER, header_value);
     }
     builder.body(body).expect("failed to build walk dir response")
 }
@@ -1819,8 +1889,9 @@ where
             Ok(Ok(())) => match stream_auth {
                 Some(auth) => {
                     let digest: [u8; 32] = Sha256::digest([]).into();
-                    let eof = encode_stream_auth_eof_frame(auth.domain, &auth.url, &auth.method, auth.nonce, 0, 0, &digest)
-                        .map_err(DiskError::other)?;
+                    let template =
+                        StreamAuthMacTemplate::new(auth.domain, &auth.url, &auth.method, auth.nonce).map_err(DiskError::other)?;
+                    let eof = template.encode_eof_frame_for_version(auth.version, 0, 0, &digest);
                     Ok(Body::from(Bytes::copy_from_slice(&eof)))
                 }
                 None => Ok(Body::empty()),
@@ -5107,6 +5178,7 @@ mod tests {
         );
         let read_ctx = super::StreamResponseAuthContext {
             domain: StreamResponseAuthDomain::ReadFileStream,
+            version: super::StreamAuthVersion::V1,
             url: read_url.clone(),
             method: Method::GET,
             nonce: read_nonce,
@@ -5159,6 +5231,7 @@ mod tests {
         );
         let walk_ctx = super::StreamResponseAuthContext {
             domain: StreamResponseAuthDomain::WalkDir,
+            version: super::StreamAuthVersion::V1,
             url: walk_url.clone(),
             method: Method::GET,
             nonce: walk_nonce,
@@ -5200,6 +5273,85 @@ mod tests {
         assert!(super::parse_stream_response_auth(Some(STREAM_RESPONSE_AUTH_V1), None, false).is_err());
         assert!(super::parse_stream_response_auth(Some(STREAM_RESPONSE_AUTH_V1), Some(uuid::Uuid::nil()), false).is_err());
         assert!(super::parse_stream_response_auth(Some("framed-v99"), Some(read_nonce), false).is_err());
+
+        // V2 negotiation emits framed-v2 header and hashes per-frame 32-byte MAC into EOF digest.
+        let mut accept_headers = HeaderMap::new();
+        assert_eq!(
+            super::negotiate_stream_response_auth_version(&accept_headers),
+            super::StreamAuthVersion::V1
+        );
+        accept_headers.insert(
+            super::STREAM_RESPONSE_AUTH_ACCEPT_HEADER,
+            HeaderValue::from_static(super::STREAM_RESPONSE_AUTH_V2),
+        );
+        assert_eq!(
+            super::negotiate_stream_response_auth_version(&accept_headers),
+            super::StreamAuthVersion::V2
+        );
+
+        let read_v2_ctx = super::StreamResponseAuthContext {
+            domain: StreamResponseAuthDomain::ReadFileStream,
+            version: super::StreamAuthVersion::V2,
+            url: read_url.clone(),
+            method: Method::GET,
+            nonce: read_nonce,
+        };
+        let response_v2 =
+            super::read_file_response_with_auth(std::io::Cursor::new(b"hello world".to_vec()), 11, Some(read_v2_ctx));
+        assert_eq!(
+            response_v2
+                .headers()
+                .get(STREAM_RESPONSE_AUTH_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some(super::STREAM_RESPONSE_AUTH_V2)
+        );
+        let wire_v2 = response_v2.into_body().collect().await.expect("framed v2 body").to_bytes();
+        let hdr_v2: [u8; STREAM_RESPONSE_DATA_HEADER_LEN] = wire_v2[..STREAM_RESPONSE_DATA_HEADER_LEN].try_into().unwrap();
+        let eof_v2: [u8; STREAM_RESPONSE_EOF_FRAME_LEN] = wire_v2[STREAM_RESPONSE_DATA_HEADER_LEN + 11..].try_into().unwrap();
+        let mac_digest: [u8; 32] = Sha256::digest(&hdr_v2[21..53]).into();
+        let tpl =
+            super::StreamAuthMacTemplate::new(StreamResponseAuthDomain::ReadFileStream, &read_url, &Method::GET, read_nonce)
+                .expect("v2 template");
+        tpl.verify_eof_frame_for_version(super::StreamAuthVersion::V2, 1, 11, &mac_digest, &eof_v2)
+            .expect("read_file V2 EOF frame must verify");
+        assert!(
+            tpl.verify_eof_frame_for_version(super::StreamAuthVersion::V1, 1, 11, &mac_digest, &eof_v2)
+                .is_err(),
+            "V2 EOF frame must not verify under V1 domain"
+        );
+
+        // Multi-frame pipelining: a 600 KiB payload splits into 3 authenticated frames (256 KiB, 256 KiB, 88 KiB) + EOF.
+        let large_len = 600 * 1024;
+        let large_payload = vec![0x5Au8; large_len];
+        let large_ctx = super::StreamResponseAuthContext {
+            domain: StreamResponseAuthDomain::ReadFileStream,
+            version: super::StreamAuthVersion::V2,
+            url: read_url.clone(),
+            method: Method::GET,
+            nonce: read_nonce,
+        };
+        let large_resp = super::read_file_response_with_auth(std::io::Cursor::new(large_payload), large_len, Some(large_ctx));
+        let large_wire = large_resp.into_body().collect().await.expect("pipelined v2 body").to_bytes();
+        assert_eq!(
+            large_wire.len(),
+            3 * STREAM_RESPONSE_DATA_HEADER_LEN + large_len + STREAM_RESPONSE_EOF_FRAME_LEN
+        );
+        let mut cursor = 0usize;
+        let mut chain = Sha256::new();
+        for (seq, expected_chunk_len) in [(0u64, 256 * 1024), (1, 256 * 1024), (2, 88 * 1024)] {
+            let hdr: [u8; STREAM_RESPONSE_DATA_HEADER_LEN] = large_wire[cursor..cursor + STREAM_RESPONSE_DATA_HEADER_LEN]
+                .try_into()
+                .unwrap();
+            cursor += STREAM_RESPONSE_DATA_HEADER_LEN;
+            let body = &large_wire[cursor..cursor + expected_chunk_len];
+            cursor += expected_chunk_len;
+            tpl.verify_data_frame(seq, &hdr, body).expect("pipelined frame must verify");
+            chain.update(&hdr[21..53]);
+        }
+        let eof_large: [u8; STREAM_RESPONSE_EOF_FRAME_LEN] = large_wire[cursor..].try_into().unwrap();
+        let chain_digest: [u8; 32] = chain.finalize().into();
+        tpl.verify_eof_frame_for_version(super::StreamAuthVersion::V2, 3, large_len as u64, &chain_digest, &eof_large)
+            .expect("pipelined V2 EOF must verify");
     }
 
     #[test]

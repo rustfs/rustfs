@@ -409,6 +409,15 @@ fn attach_mutation_body_digest<T>(
     crate::cluster::rpc::set_tonic_rolling_canonical_body_digest(request, &canonical_body).map_err(Error::other)
 }
 
+fn attach_mutation_body_sha256<T>(
+    request: &mut Request<T>,
+    sha256: std::result::Result<[u8; 32], std::num::TryFromIntError>,
+    err_msg: &'static str,
+) -> Result<()> {
+    let sha256 = sha256.map_err(|_| Error::other(err_msg))?;
+    crate::cluster::rpc::set_tonic_rolling_canonical_body_sha256(request, sha256).map_err(Error::other)
+}
+
 fn attach_quota_mutation_body_digest<T>(
     request: &mut Request<T>,
     canonical_body: std::result::Result<Vec<u8>, std::num::TryFromIntError>,
@@ -4038,13 +4047,60 @@ fn encode_delete_versions_request(
     })
 }
 
+trait CompatJsonEncode {
+    fn encode_compat_json(&self) -> Result<String>;
+}
+
+impl CompatJsonEncode for FileInfo {
+    fn encode_compat_json(&self) -> Result<String> {
+        Ok(self.to_json_string_fast()?)
+    }
+}
+
+impl CompatJsonEncode for &FileInfo {
+    fn encode_compat_json(&self) -> Result<String> {
+        Ok(self.to_json_string_fast()?)
+    }
+}
+
+impl CompatJsonEncode for BatchReadVersionReq {
+    fn encode_compat_json(&self) -> Result<String> {
+        Ok(serde_json::to_string(self)?)
+    }
+}
+
+impl CompatJsonEncode for UpdateMetadataOpts {
+    fn encode_compat_json(&self) -> Result<String> {
+        Ok(serde_json::to_string(self)?)
+    }
+}
+
+impl CompatJsonEncode for ReadOptions {
+    fn encode_compat_json(&self) -> Result<String> {
+        Ok(serde_json::to_string(self)?)
+    }
+}
+
+impl CompatJsonEncode for ReadMultipleReq {
+    fn encode_compat_json(&self) -> Result<String> {
+        Ok(serde_json::to_string(self)?)
+    }
+}
+
+#[cfg(test)]
+impl CompatJsonEncode for ReadMultipleResp {
+    fn encode_compat_json(&self) -> Result<String> {
+        Ok(serde_json::to_string(self)?)
+    }
+}
+
 /// JSON compatibility string for a dual-encoded request field. The captured
 /// send policy selects the encoding, and its generation guard binds dispatch.
-fn compat_json<T: Serialize>(value: &T, policy: &MsgpackSendPolicy) -> Result<String> {
+fn compat_json<T: CompatJsonEncode>(value: &T, policy: &MsgpackSendPolicy) -> Result<String> {
     if policy.omit_eligible_json() {
         return Ok(String::new());
     }
-    Ok(serde_json::to_string(value)?)
+    value.encode_compat_json()
 }
 
 fn decode_msgpack_or_json<T: DeserializeOwned>(binary: &[u8], json: &str, value_name: &'static str) -> Result<T> {
@@ -4561,7 +4617,7 @@ impl RemoteDisk {
                         prepare_started
                     };
                     let json_encode_started = collect_prepare_timing.then(Instant::now);
-                    let file_info = compat_json(fi, &policy)?;
+                    let file_info = compat_json(&fi, &policy)?;
                     rustfs_io_metrics::record_put_object_stage_duration_from(
                         rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_JSON_ENCODE,
                         json_encode_started,
@@ -4584,21 +4640,28 @@ impl RemoteDisk {
                         scanner_publication_lease_token: scanner_publication_lease.clone(),
                     });
                     let canonical_body_digest_started = collect_prepare_timing.then(Instant::now);
-                    let canonical_body = rustfs_protos::canonical_rename_data_request_body(request.get_ref());
                     policy.guard_request(&mut request);
-                    if pool_meta_cas {
-                        let body =
-                            canonical_body.map_err(|_| Error::other("pool metadata CAS body length cannot be represented"))?;
-                        crate::cluster::rpc::set_tonic_canonical_body_digest(&mut request, &body).map_err(Error::other)?;
-                    } else if quota_fenced {
+                    if quota_fenced && !pool_meta_cas {
+                        let canonical_body = rustfs_protos::canonical_rename_data_request_body(request.get_ref());
                         attach_quota_mutation_body_digest(&mut request, canonical_body)?;
-                    } else if multipart_rename || scanner_publication_lease_token.is_some() || incarnation_bound {
-                        let canonical_body =
-                            canonical_body.map_err(|_| Error::other("rename_data request length cannot be represented"))?;
-                        crate::cluster::rpc::set_tonic_canonical_body_digest(&mut request, &canonical_body)
-                            .map_err(Error::other)?;
                     } else {
-                        attach_mutation_body_digest(&mut request, canonical_body, "rename_data")?;
+                        let sha256 = crate::cluster::rpc::hash_canonical_body(|sink| {
+                            rustfs_protos::write_canonical_rename_data_request_body(request.get_ref(), sink)
+                        });
+                        if pool_meta_cas {
+                            let sha256 =
+                                sha256.map_err(|_| Error::other("pool metadata CAS body length cannot be represented"))?;
+                            crate::cluster::rpc::set_tonic_canonical_body_sha256(&mut request, sha256).map_err(Error::other)?;
+                        } else if multipart_rename || scanner_publication_lease_token.is_some() || incarnation_bound {
+                            let sha256 = sha256.map_err(|_| Error::other("rename_data request length cannot be represented"))?;
+                            crate::cluster::rpc::set_tonic_canonical_body_sha256(&mut request, sha256).map_err(Error::other)?;
+                        } else {
+                            attach_mutation_body_sha256(
+                                &mut request,
+                                sha256,
+                                "rename_data request length cannot be represented",
+                            )?;
+                        }
                     }
                     rustfs_io_metrics::record_put_object_stage_duration_from(
                         rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_CANONICAL_BODY_DIGEST,
@@ -5370,13 +5433,15 @@ impl DiskAPI for RemoteDisk {
                     file_info_bin: file_info_bin.into(),
                     opts_bin: opts_bin.into(),
                 });
-                let canonical_body = rustfs_protos::canonical_delete_version_request_body(request.get_ref());
+                let sha256 = crate::cluster::rpc::hash_canonical_body(|sink| {
+                    rustfs_protos::write_canonical_delete_version_request_body(request.get_ref(), sink)
+                });
                 let incarnation_bound = !request.get_ref().bucket_incarnation_id.is_empty();
                 if incarnation_bound || pool_meta_undo || requires_rollback_proof {
-                    let body = canonical_body.map_err(|_| Error::other("delete-version body length cannot be represented"))?;
-                    crate::cluster::rpc::set_tonic_canonical_body_digest(&mut request, &body).map_err(Error::other)?;
+                    let sha256 = sha256.map_err(|_| Error::other("delete-version body length cannot be represented"))?;
+                    crate::cluster::rpc::set_tonic_canonical_body_sha256(&mut request, sha256).map_err(Error::other)?;
                 } else {
-                    attach_mutation_body_digest(&mut request, canonical_body, "delete_version")?;
+                    attach_mutation_body_sha256(&mut request, sha256, "delete_version request length cannot be represented")?;
                 }
 
                 // The marker-specific method rejects older peers; its body digest
@@ -5650,15 +5715,16 @@ impl DiskAPI for RemoteDisk {
                         file_info,
                         file_info_bin: file_info_bin.clone(),
                     });
-                    let canonical_body = rustfs_protos::canonical_write_metadata_request_body(request.get_ref());
+                    let sha256 = crate::cluster::rpc::hash_canonical_body(|sink| {
+                        rustfs_protos::write_canonical_write_metadata_request_body(request.get_ref(), sink)
+                    });
                     policy.guard_request(&mut request);
                     let result = if request.get_ref().bucket_incarnation_id.is_empty() {
-                        attach_mutation_body_digest(&mut request, canonical_body, "write_metadata")?;
+                        attach_mutation_body_sha256(&mut request, sha256, "write_metadata request length cannot be represented")?;
                         client.write_metadata(request).await
                     } else {
-                        let body =
-                            canonical_body.map_err(|_| Error::other("write metadata request length cannot be represented"))?;
-                        crate::cluster::rpc::set_tonic_canonical_body_digest(&mut request, &body).map_err(Error::other)?;
+                        let sha256 = sha256.map_err(|_| Error::other("write metadata request length cannot be represented"))?;
+                        crate::cluster::rpc::set_tonic_canonical_body_sha256(&mut request, sha256).map_err(Error::other)?;
                         client.write_metadata_at_incarnation(request).await
                     };
                     match result {
@@ -5743,9 +5809,11 @@ impl DiskAPI for RemoteDisk {
                         file_info_bin: file_info_bin.clone(),
                         opts_bin: opts_bin.clone(),
                     });
-                    let canonical_body = rustfs_protos::canonical_update_metadata_request_body(request.get_ref());
+                    let sha256 = crate::cluster::rpc::hash_canonical_body(|sink| {
+                        rustfs_protos::write_canonical_update_metadata_request_body(request.get_ref(), sink)
+                    });
                     policy.guard_request(&mut request);
-                    attach_mutation_body_digest(&mut request, canonical_body, "update_metadata")?;
+                    attach_mutation_body_sha256(&mut request, sha256, "update_metadata request length cannot be represented")?;
                     match client.update_metadata(request).await {
                         Ok(response) => break response.into_inner(),
                         Err(_) if !retried_dual_write && policy.retry_dual_write_after_local_rejection() => {

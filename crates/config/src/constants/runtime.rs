@@ -113,7 +113,11 @@ pub const ENV_OBJECT_FILE_CACHE_RECLAIM_WRITE_ENABLE: &str = "RUSTFS_OBJECT_FILE
 pub const ENV_OBJECT_FILE_CACHE_RECLAIM_READ_ENABLE: &str = "RUSTFS_OBJECT_FILE_CACHE_RECLAIM_READ_ENABLE";
 pub const ENV_OBJECT_FILE_CACHE_RECLAIM_THRESHOLD: &str = "RUSTFS_OBJECT_FILE_CACHE_RECLAIM_THRESHOLD";
 pub const DEFAULT_OBJECT_FILE_CACHE_RECLAIM_WRITE_ENABLE: bool = false;
-pub const DEFAULT_OBJECT_FILE_CACHE_RECLAIM_READ_ENABLE: bool = true;
+// Keep read-side posix_fadvise(DONTNEED) opt-in (matching write-side reclaim):
+// evicting clean pages >= 4 MiB unconditionally bypasses Linux LRU/MGLRU and
+// causes severe disk read amplification on repeated 10 MiB+ object reads whose
+// shards cross the 4 MiB threshold (e.g. 5 MiB shards on 1x4 EC 2+2).
+pub const DEFAULT_OBJECT_FILE_CACHE_RECLAIM_READ_ENABLE: bool = false;
 
 /// Bytes of page-cache read-ahead a ranged file stream keeps queued in front
 /// of its read position (`posix_fadvise(WILLNEED)`, Linux only; `0` disables).

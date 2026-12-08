@@ -397,6 +397,19 @@ pub(in crate::set_disk) fn shard_read_costs_for_disks(disks: &[Option<DiskStore>
         .collect()
 }
 
+/// Cheap local-vs-remote classification with zero string allocations, used to
+/// select a local verification parity shard when deferred parity is enabled.
+pub(in crate::set_disk) fn shard_read_costs_for_local_parity(disks: &[Option<DiskStore>]) -> Vec<ShardReadCost> {
+    disks
+        .iter()
+        .map(|disk| match disk {
+            Some(disk) if disk.is_local() => ShardReadCost::Local,
+            Some(_) => ShardReadCost::Remote,
+            None => ShardReadCost::Unknown,
+        })
+        .collect()
+}
+
 pub(in crate::set_disk) fn shard_read_cost_for_disk(disk: Option<&DiskStore>, local_endpoint_hosts: &[String]) -> ShardReadCost {
     match disk.map(Arc::as_ref) {
         Some(Disk::Remote(remote)) => shard_read_cost_for_endpoint(false, remote.host_port_ref(), local_endpoint_hosts),
@@ -808,22 +821,48 @@ pub(in crate::set_disk) fn get_bitrot_reader_setup_strategy(
     }
 
     match mode {
-        BitrotReaderSetupMode::ReadQuorum
-            if prefer_data_blocks_first
-                || rustfs_utils::get_env_bool(
-                    ENV_RUSTFS_GET_DATA_BLOCKS_FIRST_READER_SETUP,
-                    DEFAULT_RUSTFS_GET_DATA_BLOCKS_FIRST_READER_SETUP,
-                ) =>
-        {
+        BitrotReaderSetupMode::ReadQuorum if prefer_data_blocks_first || data_blocks_first_reader_setup_enabled() => {
             BitrotReaderSetupStrategy::DataBlocksFirst
         }
         BitrotReaderSetupMode::VerifyReconstruction
-            if prefer_data_blocks_first
-                || rustfs_utils::get_env_bool(ENV_RUSTFS_GET_CODEC_STREAMING_DATA_BLOCKS_FIRST_READER_SETUP, false) =>
+            if prefer_data_blocks_first || codec_streaming_data_blocks_first_reader_setup_enabled() =>
         {
             BitrotReaderSetupStrategy::DataBlocksFirst
         }
         _ => BitrotReaderSetupStrategy::AllShards,
+    }
+}
+
+fn data_blocks_first_reader_setup_enabled() -> bool {
+    fn read() -> bool {
+        rustfs_utils::get_env_bool(
+            ENV_RUSTFS_GET_DATA_BLOCKS_FIRST_READER_SETUP,
+            DEFAULT_RUSTFS_GET_DATA_BLOCKS_FIRST_READER_SETUP,
+        )
+    }
+    #[cfg(test)]
+    {
+        read()
+    }
+    #[cfg(not(test))]
+    {
+        static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(read);
+        *ENABLED
+    }
+}
+
+fn codec_streaming_data_blocks_first_reader_setup_enabled() -> bool {
+    fn read() -> bool {
+        rustfs_utils::get_env_bool(ENV_RUSTFS_GET_CODEC_STREAMING_DATA_BLOCKS_FIRST_READER_SETUP, false)
+    }
+    #[cfg(test)]
+    {
+        read()
+    }
+    #[cfg(not(test))]
+    {
+        static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(read);
+        *ENABLED
     }
 }
 
@@ -4699,7 +4738,18 @@ type RenameDataLegacyTuple = (
 );
 
 fn put_rename_early_ack_enabled() -> bool {
-    rustfs_utils::get_env_bool(ENV_RUSTFS_PUT_RENAME_EARLY_ACK_ENABLE, true)
+    fn read() -> bool {
+        rustfs_utils::get_env_bool(ENV_RUSTFS_PUT_RENAME_EARLY_ACK_ENABLE, true)
+    }
+    #[cfg(test)]
+    {
+        read()
+    }
+    #[cfg(not(test))]
+    {
+        static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(read);
+        *ENABLED
+    }
 }
 
 impl RenameDataCommit {
