@@ -67,6 +67,16 @@ runs:
           /crates/dialect-rustfs-admin/src/native/
           /crates/dialect-rustfs-admin/src/ops/
 
+    - name: Patch and test the pinned route collector
+      shell: bash
+      env:
+        CENSUS_PATCH: ${{ github.action_path }}/gateway-admin-census-bucket-engine.patch
+      run: |
+        # Remove this compatibility patch when the Gateway Cargo pin supports bucket-engine assembly.
+        git -C target/gateway-admin-census apply --index "$CENSUS_PATCH"
+        python3 -B target/gateway-admin-census/scripts/test_metadata_listing_routes.py \
+          NativeMetadataTests.test_counted_listing_rechecks_authorization_before_metrics_and_answer
+
     - name: Compare registered admin routes with the gateway native inventory
       shell: bash
       run: python3 scripts/check_gateway_admin_census.py --gateway target/gateway-admin-census
