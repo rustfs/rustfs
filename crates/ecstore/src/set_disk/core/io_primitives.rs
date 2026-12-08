@@ -4021,19 +4021,18 @@ impl RenameOutcomeProducerArgs {
         &'a self,
         batch_slot_mask: u16,
         completion_rank: &'a Option<Arc<AtomicUsize>>,
-    ) -> impl Iterator<Item = RenameSlotContext> + 'a {
+    ) -> impl Iterator<Item = (usize, Option<RenameSlotContext>)> + 'a {
         self.disks.iter().enumerate().filter_map(move |(slot, disk)| {
             if batch_slot_mask != 0 && batch_slot_mask & (1_u16 << slot) != 0 {
                 return None;
             }
-            let dispatch_deadline = self
-                .dispatch_deadline
-                .as_ref()
-                .filter(|_| disk.as_ref().is_some_and(|disk| !disk.is_local()))
-                .cloned();
-            Some(RenameSlotContext {
+            let Some(disk) = disk.as_ref() else {
+                return Some((slot, None));
+            };
+            let dispatch_deadline = self.dispatch_deadline.as_ref().filter(|_| !disk.is_local()).cloned();
+            let context = RenameSlotContext {
                 slot,
-                disk: disk.clone(),
+                disk: Some(disk.clone()),
                 file_infos: self.file_infos.clone(),
                 scanner_token: self.fence_tokens.as_ref().and_then(|tokens| tokens[slot]),
                 namespace_owner: self.namespace_owner.clone(),
@@ -4042,7 +4041,8 @@ impl RenameOutcomeProducerArgs {
                 successful_completion_rank: completion_rank.clone(),
                 write_quorum: self.write_quorum,
                 dispatch_deadline,
-            })
+            };
+            Some((slot, Some(context)))
         })
     }
 }
@@ -5470,12 +5470,12 @@ impl SetDisks {
         let resource_unit = crate::disk::current_resource_unit();
         let mut tasks = JoinSet::new();
         let (outcome_tx, outcome_rx) = mpsc::channel(disk_count.max(1));
-        for context in args.unary_slots(fanout_plan.batch_slot_mask, &successful_completion_rank) {
-            if context.disk.is_none() {
+        for (slot, context) in args.unary_slots(fanout_plan.batch_slot_mask, &successful_completion_rank) {
+            let Some(context) = context else {
                 // The channel has room for one outcome per physical slot.
-                assert!(outcome_tx.try_send(SlotRenameOutcome::unavailable_disk(context.slot)).is_ok());
+                assert!(outcome_tx.try_send(SlotRenameOutcome::unavailable_disk(slot)).is_ok());
                 continue;
-            }
+            };
             let outcome_tx = outcome_tx.clone();
             let producer = crate::disk::with_optional_resource_unit(resource_unit.clone(), async move {
                 let outcome = Self::run_unary_rename_slot(context).await;
@@ -6267,11 +6267,11 @@ impl SetDisks {
                     rustfs_io_metrics::put_stage_metrics_enabled().then(|| Arc::new(AtomicUsize::new(0)));
                 let resource_unit = crate::disk::current_resource_unit();
                 let mut tasks = JoinSet::new();
-                for context in producers.unary_slots(0, &successful_completion_rank) {
-                    if context.disk.is_none() {
-                        accept(SlotRenameOutcome::unavailable_disk(context.slot));
+                for (slot, context) in producers.unary_slots(0, &successful_completion_rank) {
+                    let Some(context) = context else {
+                        accept(SlotRenameOutcome::unavailable_disk(slot));
                         continue;
-                    }
+                    };
                     #[cfg(test)]
                     let (paths, slot) = (context.paths.clone(), context.slot);
                     let producer = Self::run_unary_rename_slot(context);
