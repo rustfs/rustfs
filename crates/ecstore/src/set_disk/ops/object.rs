@@ -5067,15 +5067,26 @@ impl SetDisks {
                 let disk_count = shuffle_disks.len();
                 let mut errors: Vec<Option<DiskError>> = vec![Some(DiskError::Timeout); disk_count];
                 let mut pending = futures::stream::FuturesUnordered::new();
+                let mut ready_count = 0usize;
                 for (slot_idx, disk_op) in shuffle_disks.iter().enumerate() {
                     let Some(disk) = disk_op else {
                         errors[slot_idx] = Some(DiskError::DiskNotFound);
                         continue;
                     };
+                    if let disk::Disk::Remote(remote) = disk.as_ref() {
+                        // RemoteDisk::is_online only reads its cached health.
+                        if remote.is_faulty() {
+                            errors[slot_idx] = Some(DiskError::DiskNotFound);
+                        } else {
+                            ready_count = ready_count.saturating_add(1);
+                            errors[slot_idx] = None;
+                        }
+                        continue;
+                    }
                     pending.push(async move { (slot_idx, disk.is_online().await) });
                 }
-                let mut ready_count = 0usize;
-                let grace_sleep = None;
+                let grace_sleep = (ready_count >= write_quorum && !pending.is_empty())
+                    .then(|| tokio::time::sleep(INLINE_ONLINE_CHECK_POST_QUORUM_GRACE));
                 tokio::pin!(grace_sleep);
                 loop {
                     let next = if let Some(sleep) = grace_sleep.as_mut().as_pin_mut() {
