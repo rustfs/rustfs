@@ -46,6 +46,7 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 const SOURCE_BINARY_ENV: &str = "RUSTFS_UPGRADE_SOURCE_BINARY";
 const G09_EVIDENCE_DIR_ENV: &str = "RUSTFS_SCANNER_HEAL_G09_EVIDENCE_DIR";
+const BETA11_COMMIT: &str = "1c8088d0b2af0a1afc8df128014b2176037a0622";
 const RC2_COMMIT: &str = "e9f53180273b32a9c2b0aa8b5a384047bc7e875c";
 const RC5_COMMIT: &str = "40a2470feb567201165a5b809b7598bb4b1f68f5";
 const STABLE_1_0_1_COMMIT: &str = "6de965ae3c965a78ff819fbcd7acd4aa44177d92";
@@ -157,7 +158,7 @@ impl UpgradeSourceCapabilities {
         // 1.0.4 supports the delete decision protocol (#8468). Version 1.0.5 also
         // shipped native MPU publication (#8919) and strict ListParts evidence (#9037, #9149).
         match revision {
-            RC2_COMMIT | RC5_COMMIT | STABLE_1_0_1_COMMIT => Ok(Self {
+            BETA11_COMMIT | RC2_COMMIT | RC5_COMMIT | STABLE_1_0_1_COMMIT => Ok(Self {
                 supports_delete_recovery: false,
                 supports_multipart_publication: false,
                 requires_list_parts_read_quorum: false,
@@ -3594,7 +3595,17 @@ async fn rollback_to_previous_release_reads_current_bucket_metadata() -> TestRes
 
     let mut env = RustFSTestEnvironment::new().await?;
     let server_env = bucket_config_server_env();
-    env.start_rustfs_server_with_env(vec![], &server_env).await?;
+    let previous_revision = binary_source_revision(&previous_binary).await?;
+    if previous_revision == BETA11_COMMIT {
+        // 1.0.0-beta.11 predates pool.bin v3 written for fresh current deployments;
+        // initialize on beta.11 (pool.bin v2) and upgrade in place to current before
+        // exercising bucket-metadata rollback.
+        env.start_rustfs_server_from_binary(&previous_binary, vec![], &server_env)
+            .await?;
+        env.restart_server_preserving_data(vec![], &server_env).await?;
+    } else {
+        env.start_rustfs_server_with_env(vec![], &server_env).await?;
+    }
     let new_client = env.create_s3_client();
 
     env.create_test_bucket(ROLLBACK_BUCKET).await?;
@@ -3623,7 +3634,7 @@ async fn rollback_to_previous_release_reads_current_bucket_metadata() -> TestRes
     write_multipart(&new_client, ROLLBACK_BUCKET, multipart_key, &multipart_parts).await?;
 
     // This release can finish an upload staged by the current gateway.
-    let inflight = if binary_source_revision(&previous_binary).await? == STABLE_1_0_5_COMMIT {
+    let inflight = if previous_revision == STABLE_1_0_5_COMMIT {
         env.create_test_bucket(PENDING_MULTIPART_BUCKET).await?;
         let parts = [vec![1; LAYOUT_PART_SIZE], vec![2; LAYOUT_PART_SIZE], vec![3; 4096]];
         let pending = stage_multipart(&new_client, PENDING_MULTIPART_BUCKET, PENDING_MULTIPART_KEY, &parts).await?;
@@ -3886,7 +3897,10 @@ async fn layout_attributes(
 
 /// Write `case` with the source client; single PUT when `part_sizes` is empty.
 async fn layout_write(client: &Client, case: &LayoutCase) -> Result<(), BoxError> {
-    let content_type = "text/plain";
+    layout_write_with_content_type(client, case, "text/plain").await
+}
+
+async fn layout_write_with_content_type(client: &Client, case: &LayoutCase, content_type: &str) -> Result<(), BoxError> {
     if case.part_sizes.is_empty() {
         let request = client
             .put_object()
@@ -4334,7 +4348,17 @@ async fn replicate_layouts(
 async fn direct_upgrade_from_previous_release_preserves_multipart_layouts() -> TestResult {
     init_logging();
     let previous_binary = source_binary()?;
-    let server_env = layout_server_env();
+    let previous_revision = binary_source_revision(&previous_binary).await?;
+    let beta11_source = previous_revision == BETA11_COMMIT;
+    let mut server_env = layout_server_env();
+    if beta11_source {
+        // 1.0.0-beta.11 predates #8893 (signed delta varint fix in compress_index),
+        // which corrupted incompressible `.bin` payloads when disk compression
+        // matched them. Restrict compression to `.txt` so beta.11 still exercises
+        // compressed `.txt` and uncompressed `.bin` multipart layouts cleanly.
+        server_env.push(("RUSTFS_COMPRESSION_EXTENSIONS", ".txt"));
+        server_env.push(("RUSTFS_COMPRESSION_MIME_TYPES", "text/plain"));
+    }
 
     let mut env = RustFSTestEnvironment::new().await?;
     env.start_rustfs_server_from_binary(&previous_binary, vec![], &server_env)
@@ -4349,7 +4373,12 @@ async fn direct_upgrade_from_previous_release_preserves_multipart_layouts() -> T
 
     let mut cases = layout_cases();
     for case in cases.iter_mut() {
-        layout_write(&old_client, case).await?;
+        let content_type = if beta11_source && case.key.ends_with(".bin") {
+            "application/octet-stream"
+        } else {
+            "text/plain"
+        };
+        layout_write_with_content_type(&old_client, case, content_type).await?;
         let head = layout_head(&old_client, case).await?;
         case.source_etag = head
             .e_tag()
