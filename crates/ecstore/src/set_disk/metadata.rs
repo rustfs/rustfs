@@ -273,22 +273,19 @@ impl SetDisks {
     pub(super) fn reduce_common_data_dir(data_dirs: &[Option<Uuid>], write_quorum: usize) -> Option<Uuid> {
         let mut votes = data_dirs.iter().flatten().copied();
         let first = votes.next()?;
-        let mut first_count = 1;
-        let dissent = votes.find(|&vote| {
-            if vote == first {
-                first_count += 1;
-                false
-            } else {
-                true
-            }
-        });
-        let Some(dissent) = dissent else {
-            return (first_count >= write_quorum).then_some(first);
-        };
         // A strict majority of all slots cannot be tied by any remaining vote.
-        if first_count >= write_quorum && first_count > data_dirs.len() / 2 {
-            return Some(first);
-        }
+        let decisive = write_quorum.max(data_dirs.len() / 2 + 1);
+        let mut first_count = 1;
+        let dissent = loop {
+            if first_count >= decisive {
+                return Some(first);
+            }
+            match votes.next() {
+                Some(vote) if vote == first => first_count += 1,
+                Some(vote) => break vote,
+                None => return (first_count >= write_quorum).then_some(first),
+            }
+        };
         Self::reduce_write_quorum_after_dissent(first, first_count, dissent, votes, write_quorum)
     }
 
