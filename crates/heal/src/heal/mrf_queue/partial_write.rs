@@ -1342,23 +1342,22 @@ impl PartialWrites {
             let Some(key) = self.retry_order.pop_front() else {
                 break;
             };
-            self.retry_index.remove(&key);
             let Some(entry) = self.entries.get_mut(&key) else {
+                self.retry_index.remove(&key);
                 continue;
             };
-            entry.retry_queued = false;
             if entry.is_parked() {
-                // Held obligations remain in the durable responsibility map,
-                // but leave the hot retry index until a new generation arrives.
+                // Held obligations remain durable but leave the hot retry index.
+                self.retry_index.remove(&key);
+                entry.retry_queued = false;
                 continue;
             }
             let due = entry.persisted && entry.next_attempt <= now;
             entry.retry_queued = true;
-            self.retry_index.insert(key.clone());
-            self.retry_order.push_back(key.clone());
             if due {
                 // Keep journal ownership and reconcile attempts already in flight.
-                let cooled = !entry.attempt_in_flight
+                let cooled = !cooling_sets.is_empty()
+                    && !entry.attempt_in_flight
                     && entry.intent.kind == MrfKind::PartialWrite
                     && entry.intent.scope.is_some_and(|scope| {
                         usize::try_from(scope.pool_index)
@@ -1367,9 +1366,10 @@ impl PartialWrites {
                             .is_some_and(|set| cooling_sets.contains(&set))
                     });
                 if !cooled {
-                    ready.push(key);
+                    ready.push(key.clone());
                 }
             }
+            self.retry_order.push_back(key);
         }
         ready
     }

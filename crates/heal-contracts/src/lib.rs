@@ -15,3 +15,4 @@
 pub mod completion;
 pub mod heal_channel;
 pub mod outcome;
+pub mod read_quorum;

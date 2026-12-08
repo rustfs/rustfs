@@ -14,6 +14,7 @@
 use super::disposition::record_task_disposition;
 /// The heal scheduler: queue consumption loop and its skip/metric helpers.
 use super::*;
+use rustfs_heal_contracts::read_quorum::ReadQuorumWindow;
 
 #[cfg(test)]
 pub(super) struct RescanHandoffTestHook {
@@ -79,14 +80,7 @@ pub(super) fn running_mainline_pacer(
     })
 }
 
-pub(super) struct SetQuorumWindow {
-    first_key: (String, String),
-    until: tokio::time::Instant,
-    cooling: bool,
-}
-
-pub(super) type QuorumCooldowns = StdMutex<HashMap<(usize, usize), SetQuorumWindow>>;
-const READ_QUORUM_WINDOW: Duration = Duration::from_secs(2);
+pub(super) type QuorumCooldowns = StdMutex<HashMap<(usize, usize), ReadQuorumWindow>>;
 
 fn cooldown_scope(request: &HealRequest) -> Option<(usize, usize)> {
     if !matches!(request.heal_type, HealType::Object { .. }) || HealManager::request_bypasses_mainline_throttle(request) {
@@ -97,36 +91,24 @@ fn cooldown_scope(request: &HealRequest) -> Option<(usize, usize)> {
 
 fn cooling_sets(cooldowns: &QuorumCooldowns, now: tokio::time::Instant) -> HashSet<(usize, usize)> {
     let mut windows = cooldowns.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    windows.retain(|_, window| window.until > now);
+    windows.retain(|_, window| window.expires_at() > now);
     windows
         .iter()
-        .filter_map(|(&set, window)| window.cooling.then_some(set))
+        .filter_map(|(&set, window)| window.cooling_until(now).map(|_| set))
         .collect()
 }
 
 fn cooling(request: &HealRequest, sets: &HashSet<(usize, usize)>) -> bool {
-    cooldown_scope(request).is_some_and(|set| sets.contains(&set))
+    !sets.is_empty() && cooldown_scope(request).is_some_and(|set| sets.contains(&set))
 }
 
 fn record_read_quorum_failure(cooldowns: &QuorumCooldowns, set: (usize, usize), key: (&str, &str), now: tokio::time::Instant) {
     use std::collections::hash_map::Entry;
     let mut windows = cooldowns.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     match windows.entry(set) {
-        Entry::Occupied(mut entry) if entry.get().until > now => {
-            let window = entry.get_mut();
-            // Repeated failures of one object do not establish cross-object pressure.
-            // Already-started failures also cannot extend an open cooldown.
-            if !window.cooling && (window.first_key.0.as_str(), window.first_key.1.as_str()) != key {
-                window.cooling = true;
-                window.until = now + READ_QUORUM_WINDOW;
-            }
-        }
-        entry => {
-            entry.insert_entry(SetQuorumWindow {
-                first_key: (key.0.to_owned(), key.1.to_owned()),
-                until: now + READ_QUORUM_WINDOW,
-                cooling: false,
-            });
+        Entry::Occupied(mut entry) => entry.get_mut().observe_failure(key.0, key.1, now),
+        Entry::Vacant(entry) => {
+            entry.insert(ReadQuorumWindow::first_failure(key.0, key.1, now));
         }
     }
 }
@@ -163,7 +145,7 @@ fn heal_quorum_cooldown_preserves_healthy_sets_and_expires() {
     assert!(cooling(&degraded, &snapshot));
     assert!(!cooling(&request(0, 1), &snapshot));
     assert!(!cooling(&request(1, 0), &snapshot));
-    assert!(!cooling(&degraded, &cooling_sets(&windows, now + READ_QUORUM_WINDOW)));
+    assert!(!cooling(&degraded, &cooling_sets(&windows, now + Duration::from_secs(2))));
     let mut urgent = degraded;
     urgent.priority = HealPriority::Urgent;
     assert!(!cooling(&urgent, &snapshot));
@@ -206,8 +188,7 @@ impl HealManager {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .values()
-                    .filter(|window| window.cooling && window.until > now)
-                    .map(|window| window.until)
+                    .filter_map(|window| window.cooling_until(now))
                     .min();
                 tokio::select! {
                     _ = cancel_token.cancelled() => {
@@ -339,6 +320,9 @@ impl HealManager {
                 let mut metadata_payloads = queued_pool_metadata.lock();
                 let (selected_request, skipped_sets) = queue.pop_runnable_with_fairness(
                     |request| {
+                        if cooling(request, &cooldowns) {
+                            return false;
+                        }
                         // Physical metadata repair requires exclusive use of its set
                         // even when the configurable user-object bulkhead is off.
                         let is_metadata_repair = metadata_payloads.contains_key(&request.id);
@@ -347,7 +331,7 @@ impl HealManager {
                         }) && (!config.set_bulkhead_enable
                             || can_schedule_request(request, &running_per_set, config.max_concurrent_per_set));
                         let mainline_allowed = mainline_pressure.is_none() || Self::request_bypasses_mainline_throttle(request);
-                        set_allowed && mainline_allowed && !cooling(request, &cooldowns)
+                        set_allowed && mainline_allowed
                     },
                     |request| {
                         (!cooling(request, &cooldowns))
