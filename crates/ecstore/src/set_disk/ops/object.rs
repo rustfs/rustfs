@@ -12791,6 +12791,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         let mut futures = Vec::with_capacity(disks.len());
         let lock_lost_during_commit = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let requires_bounded_delete_recovery = opts.delete_recovery_work_budget.is_some();
+        let prepare_object_count = vers.iter().map(|group| group.versions.len()).sum();
 
         // let mut errors = Vec::with_capacity(disks.len());
 
@@ -12798,20 +12799,16 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             let disk_namespace_owner = namespace_owner.clone();
             let group_inputs = &vers;
             let group_generations = &group_generations;
-            let vers = vers.clone();
             let namespace_lock_fence = opts.namespace_lock_fence.clone();
             let lock_lost_during_commit = Arc::clone(&lock_lost_during_commit);
             futures.push(async move {
                 if namespace_lock_fence.as_ref().is_some_and(NamespaceLockFence::is_lock_lost) {
                     lock_lost_during_commit.store(true, std::sync::atomic::Ordering::Release);
-                    return (0..vers.len()).map(|_| Some(DiskError::DiskOngoingReq)).collect();
+                    return (0..group_inputs.len()).map(|_| Some(DiskError::DiskOngoingReq)).collect();
                 }
-                let mut prepare_summary = DeleteObjectsStageSummary::new(
-                    "prepare",
-                    group_inputs.iter().map(|group| group.versions.len()).sum(),
-                    group_inputs.len(),
-                );
+                let mut prepare_summary = DeleteObjectsStageSummary::new("prepare", prepare_object_count, group_inputs.len());
                 let errors = if let Some(disk) = disk {
+                    let vers = group_inputs.clone();
                     let options = DeleteOptions {
                         old_data_dir: Some(rollback_dir),
                         delete_recovery_bucket_incarnation: opts.expected_bucket_incarnation_id,
@@ -12885,8 +12882,8 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                         .await
                     }
                 } else {
-                    let mut errs = Vec::with_capacity(vers.len());
-                    for _ in 0..vers.len() {
+                    let mut errs = Vec::with_capacity(group_inputs.len());
+                    for _ in 0..group_inputs.len() {
                         errs.push(Some(DiskError::DiskNotFound));
                     }
                     errs
