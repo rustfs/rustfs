@@ -13135,66 +13135,57 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     commit_groups.len()
                 ]
             };
-            let fallback_groups: Vec<(usize, bool, bool)> = groups
-                .into_iter()
-                .zip(fast_states)
-                .filter_map(|(index, state)| match state {
-                    super::delete_recovery::BatchDeleteFastCommitState::Done => None,
-                    super::delete_recovery::BatchDeleteFastCommitState::Fallback {
-                        fast_receipt_quorum,
-                        tried_fast_path,
-                    } => Some((index, fast_receipt_quorum, tried_fast_path)),
-                })
-                .collect();
-            let publications = if fallback_groups.is_empty() {
-                Vec::new()
-            } else {
-                futures::stream::iter(fallback_groups.into_iter().map(
-                    |(index, fast_receipt_quorum, tried_fast_path): (usize, bool, bool)| {
-                        let group = &vers[index];
-                        let recovery_ticket = recovery_tickets[index].clone();
-                        let namespace_owner = namespace_owner.clone();
-                        let transaction_guard = transaction_guards
-                            .get(object_name_disk_identity(&group.name).as_ref())
-                            .cloned();
-                        let disks = &disks;
-                        let opts = &opts;
-                        async move {
-                            let _permit = bulk_delete_io_permit(publication_limit).await;
-                            let can_commit = || {
-                                ensure_delete_commit_locks_held(None, bucket, &group.name, opts).is_ok()
-                                    && opts
-                                        .scanner_publication_commit_scope
-                                        .as_ref()
-                                        .is_none_or(|scope| scope.can_commit())
-                            };
-                            let result = self
-                                .publish_delete_commit(
-                                    bucket,
-                                    &group.name,
-                                    rollback_dir,
-                                    disks,
-                                    write_quorum,
-                                    DeleteRecoveryContext {
-                                        work_budget: opts.delete_recovery_work_budget.clone(),
-                                        recovery_ticket,
-                                        namespace_owner,
-                                        transaction_guard,
-                                        skip_fast_path: tried_fast_path,
-                                        initial_fast_receipt_quorum: fast_receipt_quorum,
-                                        ..DeleteRecoveryContext::new(opts.expected_bucket_incarnation_id, &can_commit)
-                                    },
-                                )
-                                .await;
-                            (index, result)
-                        }
-                    },
-                ))
-                .buffer_unordered(BULK_DELETE_JOURNAL_PUBLICATIONS)
-                .collect::<Vec<_>>()
-                .await
-            };
-            for (index, result) in publications {
+            let fallback_groups = groups.into_iter().zip(fast_states).filter_map(|(index, state)| match state {
+                super::delete_recovery::BatchDeleteFastCommitState::Done => None,
+                super::delete_recovery::BatchDeleteFastCommitState::Fallback {
+                    fast_receipt_quorum,
+                    tried_fast_path,
+                } => Some((index, fast_receipt_quorum, tried_fast_path)),
+            });
+            let publications = futures::stream::iter(fallback_groups.map(
+                |(index, fast_receipt_quorum, tried_fast_path): (usize, bool, bool)| {
+                    let group = &vers[index];
+                    let recovery_ticket = recovery_tickets[index].clone();
+                    let namespace_owner = namespace_owner.clone();
+                    let transaction_guard = transaction_guards
+                        .get(object_name_disk_identity(&group.name).as_ref())
+                        .cloned();
+                    let disks = &disks;
+                    let opts = &opts;
+                    async move {
+                        let _permit = bulk_delete_io_permit(publication_limit).await;
+                        let can_commit = || {
+                            ensure_delete_commit_locks_held(None, bucket, &group.name, opts).is_ok()
+                                && opts
+                                    .scanner_publication_commit_scope
+                                    .as_ref()
+                                    .is_none_or(|scope| scope.can_commit())
+                        };
+                        let result = self
+                            .publish_delete_commit(
+                                bucket,
+                                &group.name,
+                                rollback_dir,
+                                disks,
+                                write_quorum,
+                                DeleteRecoveryContext {
+                                    work_budget: opts.delete_recovery_work_budget.clone(),
+                                    recovery_ticket,
+                                    namespace_owner,
+                                    transaction_guard,
+                                    skip_fast_path: tried_fast_path,
+                                    initial_fast_receipt_quorum: fast_receipt_quorum,
+                                    ..DeleteRecoveryContext::new(opts.expected_bucket_incarnation_id, &can_commit)
+                                },
+                            )
+                            .await;
+                        (index, result)
+                    }
+                },
+            ))
+            .buffer_unordered(BULK_DELETE_JOURNAL_PUBLICATIONS);
+            let mut publications = std::pin::pin!(publications);
+            while let Some((index, result)) = publications.next().await {
                 let group = &vers[index];
                 if let Err(error) = result {
                     receipt_summary.record_disk_failure(&error, group.versions.len());
