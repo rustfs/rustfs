@@ -4939,7 +4939,8 @@ impl SetDisks {
     ) -> Result<(Vec<Option<DiskStore>>, Vec<Option<SnapshotLeaseToken>>)> {
         const QUOTA_FENCE_POST_QUORUM_GRACE: Duration = Duration::from_millis(300);
         let fence_path = Arc::new(disk::quota_mutation_fence_path(bucket, object));
-        let mut results: Vec<Option<(DiskStore, SnapshotLeaseToken)>> = vec![None; disks.len()];
+        let mut fenced_disks = vec![None; disks.len()];
+        let mut tokens = vec![None; disks.len()];
         let mut pending: futures::stream::FuturesUnordered<_> = disks
             .iter()
             .enumerate()
@@ -4971,10 +4972,11 @@ impl SetDisks {
             let Some((idx, lease)) = next else {
                 break;
             };
-            if lease.is_some() {
+            if let Some((disk, token)) = lease {
                 acquired = acquired.saturating_add(1);
+                fenced_disks[idx] = Some(disk);
+                tokens[idx] = Some(token);
             }
-            results[idx] = lease;
             if grace_deadline.is_none() && acquired >= write_quorum && !pending.is_empty() {
                 grace_deadline = Some(tokio::time::Instant::now() + QUOTA_FENCE_POST_QUORUM_GRACE);
             }
@@ -4991,25 +4993,13 @@ impl SetDisks {
                 }
             });
         }
-        if results.iter().flatten().count() < write_quorum {
-            for (disk, token) in results.iter().flatten() {
-                let _ = disk.release_snapshot_lease(RUSTFS_META_BUCKET, &fence_path, *token).await;
+        if acquired < write_quorum {
+            for (disk, token) in fenced_disks.into_iter().zip(tokens) {
+                if let (Some(disk), Some(token)) = (disk, token) {
+                    let _ = disk.release_snapshot_lease(RUSTFS_META_BUCKET, &fence_path, token).await;
+                }
             }
             return Err(StorageError::ErasureWriteQuorum);
-        }
-        let mut fenced_disks = Vec::with_capacity(results.len());
-        let mut tokens = Vec::with_capacity(results.len());
-        for result in results {
-            match result {
-                Some((disk, token)) => {
-                    fenced_disks.push(Some(disk));
-                    tokens.push(Some(token));
-                }
-                None => {
-                    fenced_disks.push(None);
-                    tokens.push(None);
-                }
-            }
         }
         Ok((fenced_disks, tokens))
     }
