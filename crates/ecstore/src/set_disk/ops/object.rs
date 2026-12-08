@@ -11853,7 +11853,6 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         };
 
         // Acquire locks in batch mode (best effort, matching previous behavior)
-        let mut batch = rustfs_lock::BatchLockRequest::new(self.locker_owner.as_str()).with_all_or_nothing(false);
         // Keyed by the same disk identity `new_ns_lock` uses, so aliases such
         // as `a\b` and `a/b` on Windows share one lock (and one entry here).
         let lock_names: Vec<Cow<'_, str>> = objects
@@ -11861,14 +11860,21 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             .map(|dobj| object_name_disk_identity(&dobj.object_name))
             .collect();
         let mut unique_objects = invalidated_names;
-        let lock_bucket: Option<Arc<str>> = (!opts.no_lock).then(|| Arc::from(bucket));
-        for lock_name in &lock_names {
-            if unique_objects.insert(lock_name.as_ref())
-                && let Some(lock_bucket) = &lock_bucket
-            {
-                batch = batch.add_write_lock(ObjectKey::new(Arc::clone(lock_bucket), lock_name.as_ref()));
+        let batch = if opts.no_lock {
+            for lock_name in &lock_names {
+                unique_objects.insert(lock_name.as_ref());
             }
-        }
+            None
+        } else {
+            let lock_bucket: Arc<str> = Arc::from(bucket);
+            let mut batch = rustfs_lock::BatchLockRequest::new(self.locker_owner.as_str()).with_all_or_nothing(false);
+            for lock_name in &lock_names {
+                if unique_objects.insert(lock_name.as_ref()) {
+                    batch = batch.add_write_lock(ObjectKey::new(Arc::clone(&lock_bucket), lock_name.as_ref()));
+                }
+            }
+            Some(batch)
+        };
         let unique_lock_count = unique_objects.len();
 
         let mut failed_map = HashMap::new();
@@ -11884,23 +11890,25 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         let mut dist_batch_lock_ids = Vec::new();
 
         let mut raw_lock_summary = DeleteObjectsStageSummary::new("raw_acquire", objects.len(), unique_lock_count);
-        if opts.no_lock {
-            locked_objects = unique_objects.drain().map(Arc::from).collect();
-        } else if dist_erasure {
-            (failed_map, locked_objects, dist_batch_lock_ids) = self.acquire_dist_delete_object_locks_batch(&batch).await;
-        } else {
-            let batch_result = self.local_lock_manager.acquire_locks_batch(batch).await;
-            local_batch_guards = batch_result.guards;
-
-            for key in batch_result.successful_locks {
-                locked_objects.insert(key.object);
+        match batch {
+            None => locked_objects = unique_objects.drain().map(Arc::from).collect(),
+            Some(batch) if dist_erasure => {
+                (failed_map, locked_objects, dist_batch_lock_ids) = self.acquire_dist_delete_object_locks_batch(&batch).await;
             }
+            Some(batch) => {
+                let batch_result = self.local_lock_manager.acquire_locks_batch(batch).await;
+                local_batch_guards = batch_result.guards;
 
-            for (key, err) in batch_result.failed_locks {
-                failed_map
-                    .entry(key.bucket)
-                    .or_default()
-                    .insert(key.object, format!("{err:?}"));
+                for key in batch_result.successful_locks {
+                    locked_objects.insert(key.object);
+                }
+
+                for (key, err) in batch_result.failed_locks {
+                    failed_map
+                        .entry(key.bucket)
+                        .or_default()
+                        .insert(key.object, format!("{err:?}"));
+                }
             }
         }
         let mut invalidated_names = unique_objects;
