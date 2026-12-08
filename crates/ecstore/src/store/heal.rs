@@ -572,6 +572,10 @@ impl ECStore {
                 }
             },
         };
+        let scan_cancel = object.is_none().then(tokio_util::sync::CancellationToken::new);
+        // The bucket owner can outlive the waiter. Cancel discovery when the
+        // caller leaves, while letting any already-started settlement drain.
+        let _cancel_scan_on_drop = scan_cancel.clone().map(tokio_util::sync::CancellationToken::drop_guard);
         let object = object.map(encode_dir_object);
         let prefix = prefix.map(str::to_owned);
         self.run_bucket_heal_at_incarnation(bucket, expected, opts, |store, bucket, opts| async move {
@@ -587,6 +591,7 @@ impl ECStore {
             let can_commit = || scope.check().is_ok();
             let recovery_context = crate::set_disk::DeleteRecoveryContext {
                 dry_run: opts.dry_run,
+                scan_cancel: scan_cancel.as_ref(),
                 explicit_delete,
                 classify_generation_conflicts: true,
                 namespace_owner: (!opts.dry_run)

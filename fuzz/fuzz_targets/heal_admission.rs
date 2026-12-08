@@ -9,6 +9,7 @@ use std::future::{Future, poll_fn};
 use std::io::ErrorKind;
 use std::pin::pin;
 use std::task::Poll;
+use std::time::Duration;
 
 use libfuzzer_sys::fuzz_target;
 use rustfs_common::mrf_channel::{
@@ -19,7 +20,9 @@ use rustfs_heal_contracts::heal_channel::{
     BestEffortHealReceiver, HealChannelRequest, enqueue_best_effort_heal_request, init_heal_channels_with_best_effort,
     send_best_effort_heal_request,
 };
+use rustfs_heal_contracts::read_quorum::ReadQuorumWindow;
 use tokio::runtime::{Builder, Runtime};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 fn check_absence_receipts(input: &[u8]) {
@@ -94,6 +97,39 @@ fn check_absence_receipts(input: &[u8]) {
     }
 }
 
+fn check_read_quorum_window(input: &[u8]) {
+    let mut now = Instant::now();
+    let mut windows: [Option<ReadQuorumWindow>; 2] = [None, None];
+    let mut first = [None; 2];
+    let mut until = [None; 2];
+    let mut cooled = [None; 2];
+    for entry in input.chunks_exact(2).take(256) {
+        let slot = usize::from(entry[0] & 1);
+        let key = if entry[0] & 2 == 0 { "a" } else { "b" };
+        let bucket = if entry[0] & 4 == 0 { "left" } else { "right" };
+        now += Duration::from_millis(u64::from(entry[1]) * 10);
+        if entry[0] & 8 == 0 {
+            if let Some(window) = &mut windows[slot] {
+                window.observe_failure(bucket, key, now);
+            } else {
+                windows[slot] = Some(ReadQuorumWindow::first_failure(bucket, key, now));
+            }
+            if until[slot].is_none_or(|deadline| deadline <= now) {
+                first[slot] = Some((bucket, key));
+                cooled[slot] = None;
+                until[slot] = Some(now + Duration::from_secs(2));
+            } else if cooled[slot].is_none() && first[slot] != Some((bucket, key)) {
+                until[slot] = Some(now + Duration::from_secs(2));
+                cooled[slot] = until[slot];
+            }
+        }
+        for (window, expected) in windows.iter().zip(cooled) {
+            let observed = window.as_ref().and_then(|window| window.cooling_until(now));
+            assert_eq!(observed, expected.filter(|deadline| *deadline > now));
+        }
+    }
+}
+
 thread_local! {
     static HARNESS: RefCell<(Runtime, BestEffortHealReceiver)> = RefCell::new({
         let runtime = Builder::new_current_thread().enable_time().build().expect("build timer runtime");
@@ -104,6 +140,7 @@ thread_local! {
 
 fuzz_target!(|input: &[u8]| {
     check_absence_receipts(input);
+    check_read_quorum_window(input);
     HARNESS.with_borrow_mut(|(runtime, receiver)| {
         runtime.block_on(async {
             let mut pending = VecDeque::new();
