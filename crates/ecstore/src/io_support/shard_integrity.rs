@@ -559,7 +559,9 @@ impl PreparedIntegrity {
 /// A missing local index may use any authenticated replica.
 pub(crate) struct PartProofReader {
     pub(crate) part: PartIntegrity,
-    sources: Vec<(DiskStore, String)>,
+    // A replica only owns a path when its data directory differs from the first replica.
+    sources: Vec<(DiskStore, Option<String>)>,
+    shared_path: String,
     volume: String,
     inline: Option<Bytes>,
     read_end: Option<u32>,
@@ -664,19 +666,25 @@ impl PartProofReader {
         }
 
         // An authenticated inline index supplies all records for this part.
-        let (sources, volume) = if inline.is_some() || disk_sources.is_empty() {
-            (Vec::new(), String::new())
-        } else {
-            let file_name = part.file_name();
-            let sources = disk_sources
-                .into_iter()
-                .map(|(disk, directory)| (disk.clone(), format!("{object}/{directory}/{file_name}")))
-                .collect();
-            (sources, volume.to_owned())
-        };
+        let (sources, shared_path, volume) =
+            if let Some(&(_, first_directory)) = disk_sources.first().filter(|_| inline.is_none()) {
+                let file_name = part.file_name();
+                let shared_path = format!("{object}/{first_directory}/{file_name}");
+                let sources = disk_sources
+                    .into_iter()
+                    .map(|(disk, directory)| {
+                        let path = (directory != first_directory).then(|| format!("{object}/{directory}/{file_name}"));
+                        (disk.clone(), path)
+                    })
+                    .collect();
+                (sources, shared_path, volume.to_owned())
+            } else {
+                (Vec::new(), String::new(), String::new())
+            };
         Ok(Arc::new(Self {
             part,
             sources,
+            shared_path,
             volume,
             inline,
             read_end,
@@ -744,6 +752,7 @@ impl PartProofReader {
         }
         let read = |index: usize, window: Option<ProofWindow>| async move {
             let (disk, path) = &self.sources[index];
+            let path = path.as_deref().unwrap_or(&self.shared_path);
             tokio::time::timeout(std::time::Duration::from_secs(15), async {
                 let open = async |end: u32, bytes: &mut [u8]| {
                     let count = usize::try_from(end - stripe).map_err(|_| corrupt())?;
@@ -1069,7 +1078,8 @@ pub(crate) async fn restore_proof_replicas(
         }
         let proof = PartProofReader {
             part: part.clone(),
-            sources: disks.iter().flatten().map(|disk| (disk.clone(), path.clone())).collect(),
+            sources: disks.iter().flatten().map(|disk| (disk.clone(), None)).collect(),
+            shared_path: path.clone(),
             volume: volume.to_owned(),
             inline: None,
             read_end: None,
@@ -1155,6 +1165,7 @@ mod tests {
         let proof = Arc::new(PartProofReader {
             part,
             sources: vec![],
+            shared_path: String::new(),
             volume: "bucket".to_owned(),
             inline: Some(bytes),
             read_end: None,
@@ -1180,6 +1191,7 @@ mod tests {
             inline: Some(index),
             read_end: None,
             sources: Vec::new(),
+            shared_path: String::new(),
             volume: String::new(),
             cached: Mutex::new(ProofCache::default()),
         };
@@ -1265,6 +1277,7 @@ mod tests {
         let proof = Arc::new(PartProofReader {
             part: prepared.part,
             sources: Vec::new(),
+            shared_path: String::new(),
             volume: "bucket".to_owned(),
             inline: None,
             read_end: None,
@@ -1311,6 +1324,25 @@ mod tests {
             ..Default::default()
         };
         let external_file = inline_file.clone();
+        let mut divergent_file = external_file.clone();
+        let divergent_directory = uuid::Uuid::new_v4();
+        divergent_file.data_dir = Some(divergent_directory);
+        let external_proof = PartProofReader::new(
+            prepared.part.clone(),
+            &[external_file.clone(), divergent_file],
+            &disks,
+            volume,
+            "object",
+            None,
+        )
+        .expect("external proof reader");
+        let file_name = prepared.part.file_name();
+        assert_eq!(external_proof.shared_path, format!("object/{}/{file_name}", prepared.part.generation));
+        assert!(external_proof.sources[0].1.is_none());
+        assert_eq!(
+            external_proof.sources[1].1.as_deref(),
+            Some(format!("object/{divergent_directory}/{file_name}").as_str())
+        );
         prepared
             .set_inline_metadata(&mut inline_file)
             .expect("attach authenticated inline index");
@@ -1326,9 +1358,9 @@ mod tests {
         );
 
         let part = prepared.part;
-        let sources: Vec<_> = disks.into_iter().flatten().map(|disk| (disk, path.to_owned())).collect();
+        let sources: Vec<_> = disks.into_iter().flatten().map(|disk| (disk, None)).collect();
         assert_eq!(sources.len(), 2);
-        for (disk, path) in &sources {
+        for (disk, _) in &sources {
             disk.make_volume(volume).await.expect("create volume");
             disk.write_all(volume, path, bytes.clone())
                 .await
@@ -1338,6 +1370,7 @@ mod tests {
         let proof = PartProofReader {
             part: part.clone(),
             sources: vec![sources[0].clone()],
+            shared_path: path.to_owned(),
             volume: volume.to_owned(),
             inline: None,
             read_end: Some(19),
@@ -1367,6 +1400,7 @@ mod tests {
         let hedged = PartProofReader {
             part: part.clone(),
             sources: sources.clone(),
+            shared_path: path.to_owned(),
             volume: volume.to_owned(),
             inline: None,
             read_end: None,
@@ -1396,7 +1430,8 @@ mod tests {
         let missing_path = "missing-part.integrity";
         let missing = PartProofReader {
             part: part.clone(),
-            sources: vec![(sources[0].0.clone(), missing_path.to_owned())],
+            sources: vec![sources[0].clone()],
+            shared_path: missing_path.to_owned(),
             volume: volume.to_owned(),
             inline: None,
             read_end: None,
@@ -1423,6 +1458,7 @@ mod tests {
         let degraded = PartProofReader {
             part,
             sources: vec![sources[0].clone()],
+            shared_path: path.to_owned(),
             volume: volume.to_owned(),
             inline: None,
             read_end: None,
