@@ -12803,17 +12803,24 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     .flatten()
             })
             .collect();
-        let mut futures = Vec::with_capacity(disks.len());
         let lock_lost_during_commit = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let requires_bounded_delete_recovery = opts.delete_recovery_work_budget.is_some();
         let prepare_object_count = vers.iter().map(|group| group.versions.len()).sum();
+        let prepare_generations = (!group_generations.is_empty())
+            .then(|| {
+                vers.iter()
+                    .map(|group| group_generations.get(&group.name).copied())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|generations| generations.iter().any(Option::is_some));
 
+        let mut futures = Vec::with_capacity(disks.len());
         // let mut errors = Vec::with_capacity(disks.len());
 
         for (disk_index, disk) in disks.iter().enumerate() {
             let disk_namespace_owner = namespace_owner.clone();
             let group_inputs = &vers;
-            let group_generations = &group_generations;
+            let prepare_generations = prepare_generations.as_deref();
             let namespace_lock_fence = opts.namespace_lock_fence.clone();
             let lock_lost_during_commit = Arc::clone(&lock_lost_during_commit);
             futures.push(async move {
@@ -12830,14 +12837,14 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                         requires_bounded_delete_recovery,
                         ..Default::default()
                     };
-                    if !group_generations.is_empty() && vers.iter().any(|group| group_generations.contains_key(&group.name)) {
+                    if let Some(generations) = prepare_generations {
                         let mut guarded = Vec::new();
                         let mut ordinary = Vec::new();
                         let mut guarded_indices = Vec::new();
                         let mut ordinary_indices = Vec::new();
                         let count = vers.len();
-                        for (index, group) in vers.into_iter().enumerate() {
-                            if let Some(&generation) = group_generations.get(&group.name) {
+                        for (index, (group, generation)) in vers.into_iter().zip(generations.iter().copied()).enumerate() {
+                            if let Some(generation) = generation {
                                 guarded_indices.push(index);
                                 guarded.push(crate::disk::GuardedFileInfoVersions {
                                     group,
