@@ -2023,6 +2023,10 @@ fn spawn_control_channel_prewarm(addr: String) {
 }
 
 impl RemoteDisk {
+    pub(crate) fn host_port_ref(&self) -> &str {
+        &self.endpoint.url[url::Position::BeforeHost..url::Position::AfterPort]
+    }
+
     pub(crate) fn rename_stream_batch_enabled(&self) -> bool {
         self.rename_admission.is_some()
     }
@@ -15433,6 +15437,14 @@ mod tests {
             .connect_lazy();
         runtime_sources::cache_test_node_channel(base_addr.clone(), channel).await;
         Some((base_addr, accept_task))
+    }
+
+    #[tokio::test]
+    async fn borrowed_remote_host_port_matches_disk_host_name() {
+        for address in ["http://127.0.0.1:9000", "https://peer.example", "http://[2001:db8::7]:9000"] {
+            let disk = remote_disk_for_addr(address).await;
+            assert_eq!(disk.host_port_ref(), disk.host_name());
+        }
     }
 
     async fn remote_disk_for_addr(base_addr: &str) -> RemoteDisk {
