@@ -12,36 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use const_str::concat;
-use shadow_rs::shadow;
-
-shadow!(build);
-
-const BUILD_VERSION_OVERRIDE: Option<&str> = option_env!("RUSTFS_BUILD_VERSION");
-
-#[allow(clippy::const_is_empty)]
-const DEFAULT_DISPLAY_VERSION: &str = {
-    if !build::TAG.is_empty() {
-        build::TAG
-    } else if !build::SHORT_COMMIT.is_empty() {
-        concat!("@", build::SHORT_COMMIT)
-    } else {
-        build::PKG_VERSION
-    }
-};
-
-#[allow(clippy::const_is_empty)]
-pub const DISPLAY_VERSION: &str = {
-    if let Some(version) = BUILD_VERSION_OVERRIDE {
-        if !version.is_empty() {
-            version
-        } else {
-            DEFAULT_DISPLAY_VERSION
-        }
-    } else {
-        DEFAULT_DISPLAY_VERSION
-    }
-};
+pub use rustfs_build_info::{DISPLAY_VERSION, build};
 
 type VersionParseResult = Result<(u32, u32, u32, Option<String>), Box<dyn std::error::Error>>;
 
