@@ -12979,9 +12979,13 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
 
         let write_quorum = self.set_drive_count / 2 + 1;
         let missing_group_error = (disks.len() < write_quorum).then_some(DiskError::ErasureWriteQuorum);
-        let mut group_by_object = vec![None; objects.len()];
+        let mut group_by_object = if vers.is_empty() {
+            Vec::new()
+        } else {
+            vec![None; objects.len()]
+        };
         let mut group_results = Vec::with_capacity(vers.len());
-        let mut disk_errors = Vec::with_capacity(disks.len());
+        let mut disk_errors = Vec::new();
         for (group_index, group) in vers.iter().enumerate() {
             for version in &group.versions {
                 group_by_object[version.idx] = Some(group_index);
@@ -13013,7 +13017,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             if del_errs[obj_idx].is_some() || skipped_clean_missing[obj_idx] {
                 continue;
             }
-            let disk_error = match group_by_object[obj_idx] {
+            let disk_error = match group_by_object.get(obj_idx).copied().flatten() {
                 Some(group_index) => group_results[group_index].1.as_ref(),
                 None => missing_group_error.as_ref(),
             };
@@ -13403,7 +13407,11 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             .enumerate()
             .filter_map(|(index, purge)| {
                 let purge = purge?;
-                let had_disk_error = group_by_object[index].is_some_and(|group_index| group_results[group_index].0);
+                let had_disk_error = group_by_object
+                    .get(index)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|group_index| group_results[group_index].0);
                 if del_errs[index].is_some() || !had_disk_error {
                     return None;
                 }
