@@ -4660,6 +4660,117 @@ mod test {
         }
     }
 
+    #[tokio::test]
+    async fn list_object_versions_key_marker_excludes_every_version_of_the_marker_key() {
+        use crate::bucket::metadata_sys::{init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks};
+        use crate::storage_api_contracts::bucket::{BucketOperations as _, MakeBucketOptions};
+
+        let (dirs, store) = isolated_store_over_temp_disks().await;
+        let bucket = "version-key-marker-exclusive";
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("version key marker bucket should be created");
+        store
+            .update_bucket_metadata_config(
+                bucket,
+                crate::bucket::metadata::BUCKET_VERSIONING_CONFIG,
+                b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec(),
+            )
+            .await
+            .expect("bucket versioning should be enabled");
+
+        let at = |timestamp| time::OffsetDateTime::from_unix_timestamp(timestamp).expect("valid fixture timestamp");
+        let entries = [
+            test_object_meta_entry_with_erasure_versions("obj-a", &[(at(1_705_312_300), "a", 2, 2)]),
+            test_object_meta_entry_with_erasure_versions(
+                "obj-b",
+                &[(at(1_705_312_301), "b1", 2, 2), (at(1_705_312_302), "b2", 2, 2)],
+            ),
+            test_object_meta_entry_with_erasure_versions("obj-c", &[(at(1_705_312_303), "c", 2, 2)]),
+        ];
+        for entry in &entries {
+            for dir in &dirs {
+                let object_dir = dir.path().join(bucket).join(&entry.name);
+                tokio::fs::create_dir_all(&object_dir)
+                    .await
+                    .expect("version marker object directory should be created");
+                tokio::fs::write(object_dir.join(STORAGE_FORMAT_FILE), &entry.metadata)
+                    .await
+                    .expect("version marker object metadata should be written");
+            }
+        }
+
+        let all = store
+            .clone()
+            .inner_list_object_versions(bucket, "", None, None, None, 1000)
+            .await
+            .expect("full version listing should succeed");
+        // Newest version first within a key; the fixture assigns version IDs in
+        // slice order, so obj-b's newer version is `Uuid(2)`.
+        assert_eq!(
+            all.objects
+                .iter()
+                .map(|object| (object.name.as_str(), object.version_id))
+                .collect::<Vec<_>>(),
+            [
+                ("obj-a", Some(Uuid::from_u128(1))),
+                ("obj-b", Some(Uuid::from_u128(2))),
+                ("obj-b", Some(Uuid::from_u128(1))),
+                ("obj-c", Some(Uuid::from_u128(1))),
+            ]
+        );
+
+        let after_key_marker = store
+            .clone()
+            .inner_list_object_versions(bucket, "", Some("obj-b".to_owned()), None, None, 1000)
+            .await
+            .expect("listing after the key marker should succeed");
+        assert_eq!(
+            after_key_marker
+                .objects
+                .iter()
+                .map(|object| object.name.as_str())
+                .collect::<Vec<_>>(),
+            ["obj-c"],
+            "a key marker must exclude every version of the marker key"
+        );
+        assert!(!after_key_marker.is_truncated);
+        assert!(after_key_marker.next_marker.is_none());
+        assert!(after_key_marker.next_version_idmarker.is_none());
+
+        let after_newest_obj_b = store
+            .clone()
+            .inner_list_object_versions(bucket, "", Some("obj-b".to_owned()), Some(Uuid::from_u128(2).to_string()), None, 1000)
+            .await
+            .expect("listing after the newest version of the marker key should succeed");
+        assert_eq!(
+            after_newest_obj_b
+                .objects
+                .iter()
+                .map(|object| (object.name.as_str(), object.version_id))
+                .collect::<Vec<_>>(),
+            [("obj-b", Some(Uuid::from_u128(1))), ("obj-c", Some(Uuid::from_u128(1))),],
+            "a version-id-marker must resume with the marker key's older versions"
+        );
+
+        let after_oldest_obj_b = store
+            .clone()
+            .inner_list_object_versions(bucket, "", Some("obj-b".to_owned()), Some(Uuid::from_u128(1).to_string()), None, 1000)
+            .await
+            .expect("listing after the oldest version of the marker key should succeed");
+        assert_eq!(
+            after_oldest_obj_b
+                .objects
+                .iter()
+                .map(|object| object.name.as_str())
+                .collect::<Vec<_>>(),
+            ["obj-c"],
+            "no version at or before the version-id-marker may be repeated"
+        );
+    }
+
     #[test]
     fn version_marker_is_applied_only_when_key_marker_entry_is_present() {
         let version_marker = Some(VersionMarker::Null);
