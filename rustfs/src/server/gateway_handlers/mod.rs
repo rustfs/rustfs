@@ -381,6 +381,34 @@ mod tests {
         assert!(no_extra.is_empty());
     }
 
+    /// A `HeadBucket` success carries the bucket region on the wire, not only in the output
+    /// struct: SDK region redirectors read `x-amz-bucket-region` from the response.
+    #[test]
+    fn head_bucket_region_is_encoded_as_the_response_header() {
+        use rustfs_gateway::{Limits, MetaView, OperationCodec, TargetKind, WireRequest};
+
+        let request = http::Request::get("http://localhost/bucket")
+            .header(http::header::HOST, "localhost")
+            .body(bytes::Bytes::new())
+            .expect("head bucket request");
+        let wire = WireRequest::accept(request, &Limits::default()).expect("wire request");
+        let view = MetaView::of(&wire, TargetKind::Bucket).expect("bucket view");
+        let encoded = rustfs_gateway::dto::HeadBucket::encode(
+            rustfs_gateway::dto::HeadBucketOutput {
+                bucket_region: "eu-west-1".to_owned(),
+            },
+            &view,
+            200,
+        )
+        .expect("HeadBucket should encode");
+
+        assert_eq!(encoded.status, http::StatusCode::OK);
+        assert_eq!(
+            encoded.headers.get("x-amz-bucket-region").map(|value| value.as_bytes()),
+            Some(&b"eu-west-1"[..])
+        );
+    }
+
     #[derive(Clone, Copy)]
     enum ExtraCase {
         Repeated,
