@@ -23,6 +23,7 @@ use crate::admin::storage_api::ScannerDataMovementPauseStatus;
 use crate::module_switches::{ENV_SCANNER_ENABLED, scanner_enabled_from_env};
 use crate::server::ADMIN_PREFIX;
 use chrono::Utc;
+use futures::future::BoxFuture;
 use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue};
 use hyper::{Method, StatusCode};
@@ -291,19 +292,23 @@ pub fn register_scanner_route(r: &mut S3Router<AdminOperation>) -> std::io::Resu
 
 /// The pre-check keeps these endpoints' historical missing-credentials message;
 /// the shared gate reports "get cred failed".
-async fn validate_scanner_status_request(req: &AdminRequest) -> S3Result<Credentials> {
-    if req.credentials().is_none() {
-        return Err(s3_error!(InvalidRequest, "missing credentials"));
-    }
+fn validate_scanner_status_request(req: &AdminRequest) -> BoxFuture<'_, S3Result<Credentials>> {
+    Box::pin(async move {
+        if req.credentials().is_none() {
+            return Err(s3_error!(InvalidRequest, "missing credentials"));
+        }
 
-    authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::ServerInfoAdminAction)]).await
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::ServerInfoAdminAction)]).await
+    })
 }
 
-async fn validate_scanner_reset_request(req: &AdminRequest) -> S3Result<Credentials> {
-    if req.credentials().is_none() {
-        return Err(s3_error!(InvalidRequest, "missing credentials"));
-    }
-    authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::ConfigUpdateAdminAction)]).await
+fn validate_scanner_reset_request(req: &AdminRequest) -> BoxFuture<'_, S3Result<Credentials>> {
+    Box::pin(async move {
+        if req.credentials().is_none() {
+            return Err(s3_error!(InvalidRequest, "missing credentials"));
+        }
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::ConfigUpdateAdminAction)]).await
+    })
 }
 
 fn json_response(body: Vec<u8>) -> S3Result<AdminResponse> {
@@ -458,53 +463,55 @@ fn merge_durable_usage_cycle_into_metrics(metrics: &mut ScannerMetricsReport, du
     metrics.last_cycle_end_unix_secs = metrics.last_cycle_end_unix_secs.max(durable.last_update_unix_secs);
 }
 
-async fn load_cluster_durable_usage_cycle(
+fn load_cluster_durable_usage_cycle(
     store: &std::sync::Arc<crate::storage::storage_api::ECStore>,
-) -> Option<CachedDurableUsageCycle> {
-    use std::time::{Duration, Instant};
+) -> BoxFuture<'_, Option<CachedDurableUsageCycle>> {
+    Box::pin(async move {
+        use std::time::{Duration, Instant};
 
-    const FOLLOWER_STATUS_CACHE_TTL: Duration = Duration::from_millis(800);
-    static CACHE: std::sync::OnceLock<tokio::sync::Mutex<Option<(Instant, CachedDurableUsageCycle)>>> =
-        std::sync::OnceLock::new();
+        const FOLLOWER_STATUS_CACHE_TTL: Duration = Duration::from_millis(800);
+        static CACHE: std::sync::OnceLock<tokio::sync::Mutex<Option<(Instant, CachedDurableUsageCycle)>>> =
+            std::sync::OnceLock::new();
 
-    let cache = CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
-    {
-        let guard = cache.lock().await;
-        if let Some((loaded_at, summary)) = *guard
-            && loaded_at.elapsed() < FOLLOWER_STATUS_CACHE_TTL
+        let cache = CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
         {
-            return Some(summary);
+            let guard = cache.lock().await;
+            if let Some((loaded_at, summary)) = *guard
+                && loaded_at.elapsed() < FOLLOWER_STATUS_CACHE_TTL
+            {
+                return Some(summary);
+            }
         }
-    }
 
-    let timeout_window = Duration::from_secs(2);
-    let (authoritative, observed, fence) = tokio::join!(
-        tokio::time::timeout(
-            timeout_window,
-            crate::admin::storage_api::data_usage::load_data_usage_from_backend(std::sync::Arc::clone(store)),
-        ),
-        tokio::time::timeout(
-            timeout_window,
-            rustfs_scanner::scanner::read_scanner_observed_data_usage(std::sync::Arc::clone(store)),
-        ),
-        tokio::time::timeout(
-            timeout_window,
-            rustfs_scanner::scanner::read_scanner_status_fence(std::sync::Arc::clone(store)),
-        ),
-    );
+        let timeout_window = Duration::from_secs(2);
+        let (authoritative, observed, fence) = tokio::join!(
+            tokio::time::timeout(
+                timeout_window,
+                crate::admin::storage_api::data_usage::load_data_usage_from_backend(std::sync::Arc::clone(store)),
+            ),
+            tokio::time::timeout(
+                timeout_window,
+                rustfs_scanner::scanner::read_scanner_observed_data_usage(std::sync::Arc::clone(store)),
+            ),
+            tokio::time::timeout(
+                timeout_window,
+                rustfs_scanner::scanner::read_scanner_status_fence(std::sync::Arc::clone(store)),
+            ),
+        );
 
-    let authoritative = authoritative.ok().and_then(Result::ok);
-    let observed = observed.ok().and_then(Result::ok).flatten();
-    let cycle_completed_unix_secs = fence
-        .ok()
-        .and_then(Result::ok)
-        .and_then(|(_, cycle)| cycle.last_success_at())
-        .and_then(|ts| u64::try_from(ts.as_second()).ok())
-        .filter(|secs| *secs > 0);
+        let authoritative = authoritative.ok().and_then(Result::ok);
+        let observed = observed.ok().and_then(Result::ok).flatten();
+        let cycle_completed_unix_secs = fence
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|(_, cycle)| cycle.last_success_at())
+            .and_then(|ts| u64::try_from(ts.as_second()).ok())
+            .filter(|secs| *secs > 0);
 
-    let summary = summarize_durable_usage_cycle(authoritative.as_ref(), observed.as_ref(), cycle_completed_unix_secs)?;
-    *cache.lock().await = Some((Instant::now(), summary));
-    Some(summary)
+        let summary = summarize_durable_usage_cycle(authoritative.as_ref(), observed.as_ref(), cycle_completed_unix_secs)?;
+        *cache.lock().await = Some((Instant::now(), summary));
+        Some(summary)
+    })
 }
 
 pub struct ScannerStatusHandler {}

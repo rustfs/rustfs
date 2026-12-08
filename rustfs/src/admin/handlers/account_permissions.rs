@@ -34,6 +34,7 @@ use crate::storage::request_markers::{
     RequestedCopySource, RequestedObjectLegalHold, RequestedObjectLockRetainUntil, RequestedObjectLockRetention,
     RequestedObjectTags,
 };
+use futures::future::BoxFuture;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use matchit::Params;
 use rustfs_credentials::Credentials;
@@ -502,106 +503,116 @@ fn classify(result: S3Result<()>) -> Decision {
     }
 }
 
-async fn evaluate_check(
-    envelope: &RequestEnvelope,
-    cred: &Credentials,
+fn evaluate_check<'a>(
+    envelope: &'a RequestEnvelope,
+    cred: &'a Credentials,
     owner: bool,
-    check: &PermissionCheck,
+    check: &'a PermissionCheck,
     action: Action,
-) -> S3Result<PermissionResult> {
-    let bucket = if action == Action::S3Action(S3Action::ListAllMyBucketsAction) {
-        None
-    } else {
-        check.bucket.as_deref()
-    };
-    let object = canonical_object(check, action);
-    let version_id = match action {
-        Action::S3Action(action) if s3_object_target(action) => check.version_id.as_deref(),
-        _ => None,
-    };
-    let info = ReqInfo {
-        cred: Some(cred.clone()),
-        is_owner: owner,
-        bucket: bucket.map(str::to_owned),
-        object: object.map(str::to_owned),
-        version_id: version_id.map(str::to_owned),
-        suppress_denial_log: true,
-        suppress_denial_audit: true,
-        ..Default::default()
-    };
-    let mut probe = envelope.fork_for_permission_probe(probe_method(&check.action), probe_uri(check)?, info);
-    check.install_operation_facts(&mut probe)?;
-    let missing = missing_target(check, action);
-    let (decision, potential) = if matches!(action, Action::S3Action(_)) {
-        if missing {
-            (Decision::Unknown, Some(s3_action_potential(&probe, action).await.unwrap_or(false)))
-        } else if check.action == "s3:ListAllMyBuckets" {
-            (classify(query_list_buckets_permission(&probe).await), None)
+) -> BoxFuture<'a, S3Result<PermissionResult>> {
+    Box::pin(async move {
+        let bucket = if action == Action::S3Action(S3Action::ListAllMyBucketsAction) {
+            None
         } else {
-            let decision = classify(authorize_request_core(&mut probe, action, None, false).await);
-            let potential = if decision == Decision::Unknown {
-                Some(s3_action_potential(&probe, action).await.unwrap_or(false))
-            } else {
-                None
-            };
-            (decision, potential)
-        }
-    } else {
-        let iam = match envelope.server_context() {
-            Some(context) => context
-                .installed_app_context()
-                .filter(|context| context.iam().is_ready())
-                .map(|context| context.iam().handle()),
-            None => current_ready_iam_handle().ok(),
+            check.bucket.as_deref()
         };
-        let Some(iam) = iam else {
-            return Ok(PermissionResult {
-                id: check.id.clone(),
-                decision: Decision::Unknown,
-                potential: None,
-            });
+        let object = canonical_object(check, action);
+        let version_id = match action {
+            Action::S3Action(action) if s3_object_target(action) => check.version_id.as_deref(),
+            _ => None,
         };
-        let conditions = get_condition_values_with_client_info(
-            probe.headers(),
-            cred,
-            None,
-            None,
-            envelope.policy_source_addr(),
-            envelope.client_info(),
-        );
-        let bucket = bucket.unwrap_or_default();
-        let object = check.key_id.as_deref().or(object).unwrap_or_default();
-        let args = Args {
-            account: &cred.access_key,
-            groups: &cred.groups,
-            action,
-            bucket,
-            object,
-            conditions: &conditions,
+        let info = ReqInfo {
+            cred: Some(cred.clone()),
             is_owner: owner,
-            claims: cred.claims_or_empty(),
-            deny_only: false,
+            bucket: bucket.map(str::to_owned),
+            object: object.map(str::to_owned),
+            version_id: version_id.map(str::to_owned),
+            suppress_denial_log: true,
+            suppress_denial_audit: true,
+            ..Default::default()
         };
-        let prepared = iam.prepare_auth(&args).await;
-        if missing {
-            (Decision::Unknown, Some(prepared.action_potential(&args).await))
-        } else if prepared.has_unknown_probe_conditions(&args).await {
-            (Decision::Unknown, None)
+        let mut probe = envelope.fork_for_permission_probe(probe_method(&check.action), probe_uri(check)?, info);
+        check.install_operation_facts(&mut probe)?;
+        let missing = missing_target(check, action);
+        let (decision, potential) = if matches!(action, Action::S3Action(_)) {
+            if missing {
+                (Decision::Unknown, Some(s3_action_potential(&probe, action).await.unwrap_or(false)))
+            } else if check.action == "s3:ListAllMyBuckets" {
+                (classify(query_list_buckets_permission(&probe).await), None)
+            } else {
+                let decision = classify(authorize_request_core(&mut probe, action, None, false).await);
+                let potential = if decision == Decision::Unknown {
+                    Some(s3_action_potential(&probe, action).await.unwrap_or(false))
+                } else {
+                    None
+                };
+                (decision, potential)
+            }
         } else {
-            let scope = AdminResourceScope::bucket_object(bucket, object);
-            (
-                classify(
-                    validate_admin_action_with_bucket_object_for_iam(iam, probe.headers(), cred, owner, action, envelope, scope)
-                        .await,
-                ),
+            let iam = match envelope.server_context() {
+                Some(context) => context
+                    .installed_app_context()
+                    .filter(|context| context.iam().is_ready())
+                    .map(|context| context.iam().handle()),
+                None => current_ready_iam_handle().ok(),
+            };
+            let Some(iam) = iam else {
+                return Ok(PermissionResult {
+                    id: check.id.clone(),
+                    decision: Decision::Unknown,
+                    potential: None,
+                });
+            };
+            let conditions = get_condition_values_with_client_info(
+                probe.headers(),
+                cred,
                 None,
-            )
-        }
-    };
-    Ok(PermissionResult {
-        id: check.id.clone(),
-        decision,
-        potential,
+                None,
+                envelope.policy_source_addr(),
+                envelope.client_info(),
+            );
+            let bucket = bucket.unwrap_or_default();
+            let object = check.key_id.as_deref().or(object).unwrap_or_default();
+            let args = Args {
+                account: &cred.access_key,
+                groups: &cred.groups,
+                action,
+                bucket,
+                object,
+                conditions: &conditions,
+                is_owner: owner,
+                claims: cred.claims_or_empty(),
+                deny_only: false,
+            };
+            let prepared = iam.prepare_auth(&args).await;
+            if missing {
+                (Decision::Unknown, Some(prepared.action_potential(&args).await))
+            } else if prepared.has_unknown_probe_conditions(&args).await {
+                (Decision::Unknown, None)
+            } else {
+                let scope = AdminResourceScope::bucket_object(bucket, object);
+                (
+                    classify(
+                        validate_admin_action_with_bucket_object_for_iam(
+                            iam,
+                            probe.headers(),
+                            cred,
+                            owner,
+                            action,
+                            envelope,
+                            scope,
+                        )
+                        .await,
+                    ),
+                    None,
+                )
+            }
+        };
+        Ok(PermissionResult {
+            id: check.id.clone(),
+            decision,
+            potential,
+        })
     })
 }
 

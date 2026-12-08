@@ -29,6 +29,7 @@ use crate::server::{
     refresh_persisted_module_switches_from, refresh_persisted_module_switches_from_store, save_persisted_module_switches_to,
     validate_module_switch_update, with_notify_runtime_reconcile_lock,
 };
+use futures::future::BoxFuture;
 use http::header::CONTENT_TYPE;
 use http::{HeaderMap, StatusCode};
 use hyper::Method;
@@ -113,97 +114,103 @@ fn build_response<T: Serialize>(status: StatusCode, body: &T, request_id: Option
 
 /// The pre-check keeps these endpoints' historical missing-credentials message;
 /// the shared gate reports "get cred failed".
-async fn authorize_module_switch_request(req: &AdminRequest, action: AdminAction) -> S3Result<()> {
-    if req.credentials().is_none() {
-        return Err(s3_error!(InvalidRequest, "authentication required"));
-    }
-
-    authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await?;
-    Ok(())
-}
-
-async fn refresh_module_switch_snapshot() -> S3Result<ModuleSwitchSnapshot> {
-    // Re-read persisted values before every console read/write so the current
-    // node reflects the latest cluster-wide state instead of stale atomics.
-    refresh_persisted_module_switches_from_store()
-        .await
-        .map_err(|e| s3_error!(InternalError, "failed to reload persisted module switches: {}", e))?;
-    refresh_notify_module_enabled();
-    refresh_audit_module_enabled();
-    Ok(current_module_switch_snapshot())
-}
-
-async fn apply_module_switch_update(context: Arc<AppContext>, switches: PersistedModuleSwitches) -> S3Result<()> {
-    preflight_dynamic_config_reload_for_context(Some(context.as_ref()), MODULE_SWITCHES_SIGNAL_SUBSYSTEM).await?;
-    let store = context.object_store();
-    let mut failures = with_notify_runtime_reconcile_lock(async {
-        mark_event_notifier_unreconciled();
-        let notification_system = rustfs_notify::ensure_live_events();
-        if switches.notify_enabled {
-            notification_system
-                .reload_persisted_config_from_store(store.clone())
-                .await
-                .map_err(|err| {
-                    tracing::warn!(error = %err, "Failed to load notification config for module switch update");
-                    s3_error!(InternalError, "failed to load notification config")
-                })?;
+fn authorize_module_switch_request(req: &AdminRequest, action: AdminAction) -> BoxFuture<'_, S3Result<()>> {
+    Box::pin(async move {
+        if req.credentials().is_none() {
+            return Err(s3_error!(InvalidRequest, "authentication required"));
         }
 
-        let transition_system = notification_system.clone();
-        let notify_transition = save_persisted_module_switches_to(store.clone(), switches, move || {
-            let enabled = refresh_notify_module_enabled();
-            transition_system.publish_targets_enabled(enabled, None)
-        })
-        .await
-        .map_err(|err| {
-            tracing::warn!(error = %err, "Failed to save module switches");
-            s3_error!(InternalError, "failed to save module switches")
-        })?;
-
-        let mut failures = Vec::new();
-        let mut notify_converged = true;
-        if let Err(err) = notify_transition.wait().await {
-            tracing::warn!(error = %err, "Local notification runtime failed to apply module switch update");
-            notify_converged = false;
-            failures.push("local notify");
-        }
-        if !switches.notify_enabled
-            && let Err(err) = notification_system.reload_persisted_config_from_store(store).await
-        {
-            tracing::warn!(error = %err, "Local notification config cache failed to reload after module disable");
-            notify_converged = false;
-            failures.push("local notify config cache");
-        }
-        if notify_converged && notification_system.runtime_lifecycle_is_converged() {
-            mark_event_notifier_reconciled();
-        } else if notify_converged {
-            failures.push("local notify convergence");
-        }
-
-        Ok::<_, rustfs_s3_types::S3Error>(failures)
-    })
-    .await?;
-
-    if apply_audit_module_switch_for_context(Some(context.as_ref())).await.is_err() {
-        tracing::warn!(reason = "apply_failed", "Local audit runtime failed to apply module switch update");
-        failures.push("local audit");
-    }
-    if let Err(err) =
-        signal_dynamic_config_reload_checked_for_context(Some(context.as_ref()), MODULE_SWITCHES_SIGNAL_SUBSYSTEM).await
-    {
-        tracing::warn!(error = %err, "Peer nodes failed to apply module switch update");
-        failures.push("peer module switches");
-    }
-
-    if failures.is_empty() {
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(action)]).await?;
         Ok(())
-    } else {
-        Err(s3_error!(
-            InternalError,
-            "module switches persisted but runtime convergence failed: {}",
-            failures.join("; ")
-        ))
-    }
+    })
+}
+
+fn refresh_module_switch_snapshot() -> BoxFuture<'static, S3Result<ModuleSwitchSnapshot>> {
+    Box::pin(async move {
+        // Re-read persisted values before every console read/write so the current
+        // node reflects the latest cluster-wide state instead of stale atomics.
+        refresh_persisted_module_switches_from_store()
+            .await
+            .map_err(|e| s3_error!(InternalError, "failed to reload persisted module switches: {}", e))?;
+        refresh_notify_module_enabled();
+        refresh_audit_module_enabled();
+        Ok(current_module_switch_snapshot())
+    })
+}
+
+fn apply_module_switch_update(context: Arc<AppContext>, switches: PersistedModuleSwitches) -> BoxFuture<'static, S3Result<()>> {
+    Box::pin(async move {
+        preflight_dynamic_config_reload_for_context(Some(context.as_ref()), MODULE_SWITCHES_SIGNAL_SUBSYSTEM).await?;
+        let store = context.object_store();
+        let mut failures = with_notify_runtime_reconcile_lock(async {
+            mark_event_notifier_unreconciled();
+            let notification_system = rustfs_notify::ensure_live_events();
+            if switches.notify_enabled {
+                notification_system
+                    .reload_persisted_config_from_store(store.clone())
+                    .await
+                    .map_err(|err| {
+                        tracing::warn!(error = %err, "Failed to load notification config for module switch update");
+                        s3_error!(InternalError, "failed to load notification config")
+                    })?;
+            }
+
+            let transition_system = notification_system.clone();
+            let notify_transition = save_persisted_module_switches_to(store.clone(), switches, move || {
+                let enabled = refresh_notify_module_enabled();
+                transition_system.publish_targets_enabled(enabled, None)
+            })
+            .await
+            .map_err(|err| {
+                tracing::warn!(error = %err, "Failed to save module switches");
+                s3_error!(InternalError, "failed to save module switches")
+            })?;
+
+            let mut failures = Vec::new();
+            let mut notify_converged = true;
+            if let Err(err) = notify_transition.wait().await {
+                tracing::warn!(error = %err, "Local notification runtime failed to apply module switch update");
+                notify_converged = false;
+                failures.push("local notify");
+            }
+            if !switches.notify_enabled
+                && let Err(err) = notification_system.reload_persisted_config_from_store(store).await
+            {
+                tracing::warn!(error = %err, "Local notification config cache failed to reload after module disable");
+                notify_converged = false;
+                failures.push("local notify config cache");
+            }
+            if notify_converged && notification_system.runtime_lifecycle_is_converged() {
+                mark_event_notifier_reconciled();
+            } else if notify_converged {
+                failures.push("local notify convergence");
+            }
+
+            Ok::<_, rustfs_s3_types::S3Error>(failures)
+        })
+        .await?;
+
+        if apply_audit_module_switch_for_context(Some(context.as_ref())).await.is_err() {
+            tracing::warn!(reason = "apply_failed", "Local audit runtime failed to apply module switch update");
+            failures.push("local audit");
+        }
+        if let Err(err) =
+            signal_dynamic_config_reload_checked_for_context(Some(context.as_ref()), MODULE_SWITCHES_SIGNAL_SUBSYSTEM).await
+        {
+            tracing::warn!(error = %err, "Peer nodes failed to apply module switch update");
+            failures.push("peer module switches");
+        }
+
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(s3_error!(
+                InternalError,
+                "module switches persisted but runtime convergence failed: {}",
+                failures.join("; ")
+            ))
+        }
+    })
 }
 
 pub struct GetModuleSwitchesHandler {}

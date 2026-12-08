@@ -30,6 +30,7 @@ use crate::admin::storage_api::runtime::ECStore;
 use crate::admin::storage_api::s3::{S3ErrorCode, error as admin_s3_error};
 use crate::auth::{check_key_valid, get_session_token};
 use crate::server::ADMIN_PREFIX;
+use futures::future::BoxFuture;
 use hyper::{Method, StatusCode};
 use matchit::Params;
 use rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE;
@@ -42,7 +43,7 @@ use rustfs_s3_types::{Body, S3Result, s3_error};
 use sha2::{Digest, Sha256};
 use std::future::Future;
 use std::sync::Arc;
-use tracing::{error, info, instrument, warn};
+use tracing::{error, info, warn};
 
 /// Path to store KMS configuration in the cluster metadata
 const KMS_CONFIG_PATH: &str = "config/kms_config.json";
@@ -288,30 +289,31 @@ fn ensure_kms_request_persistable(request: &ConfigureKmsRequest) -> Result<(), S
 }
 
 /// Save KMS configuration to cluster storage
-#[instrument(skip(config))]
-async fn save_kms_config(config: &KmsConfig) -> Result<(), String> {
-    ensure_kms_config_persistable(config)?;
+fn save_kms_config(config: &KmsConfig) -> BoxFuture<'_, Result<(), String>> {
+    Box::pin(async move {
+        ensure_kms_config_persistable(config)?;
 
-    let context = current_app_context();
-    let Some(store) = current_object_store_handle_for_context(context.as_deref()) else {
-        return Err("Storage layer not initialized".to_string());
-    };
+        let context = current_app_context();
+        let Some(store) = current_object_store_handle_for_context(context.as_deref()) else {
+            return Err("Storage layer not initialized".to_string());
+        };
 
-    let data = seal_persisted_kms_config(config, rustfs_kms::config_secret::config_secret_from_env().as_deref())?;
+        let data = seal_persisted_kms_config(config, rustfs_kms::config_secret::config_secret_from_env().as_deref())?;
 
-    save_admin_config(store, KMS_CONFIG_PATH, data)
-        .await
-        .map_err(|e| format!("Failed to save KMS config to storage: {e}"))?;
+        save_admin_config(store, KMS_CONFIG_PATH, data)
+            .await
+            .map_err(|e| format!("Failed to save KMS config to storage: {e}"))?;
 
-    info!(
-        component = LOG_COMPONENT_ADMIN,
-        subsystem = LOG_SUBSYSTEM_KMS,
-        event = "kms_config_persisted",
-        storage_path = KMS_CONFIG_PATH,
-        state = "config_persisted",
-        "admin kms dynamic state"
-    );
-    Ok(())
+        info!(
+            component = LOG_COMPONENT_ADMIN,
+            subsystem = LOG_SUBSYSTEM_KMS,
+            event = "kms_config_persisted",
+            storage_path = KMS_CONFIG_PATH,
+            state = "config_persisted",
+            "admin kms dynamic state"
+        );
+        Ok(())
+    })
 }
 
 /// Serialize a config for persistence, sealing its secret fields when the
@@ -397,129 +399,132 @@ pub enum KmsConfigLoadError {
     Decode(#[source] serde_json::Error),
 }
 
-async fn load_kms_config_with<Read, ReadFuture>(read: Read) -> Result<Option<KmsConfig>, KmsConfigLoadError>
+fn load_kms_config_with<'a, Read, ReadFuture>(read: Read) -> BoxFuture<'a, Result<Option<KmsConfig>, KmsConfigLoadError>>
 where
     Read: FnOnce() -> ReadFuture,
-    ReadFuture: Future<Output = Result<Vec<u8>, StorageError>>,
+    ReadFuture: Future<Output = Result<Vec<u8>, StorageError>> + Send + 'a,
 {
-    match read().await {
-        Ok(data) => {
-            let (data, unseal_outcome) =
-                match open_persisted_kms_config(&data, rustfs_kms::config_secret::config_secret_from_env().as_deref()) {
-                    Ok(opened) => opened,
-                    Err(e) => {
-                        error!(
-                            event = "kms_config_unseal_failed",
+    let read_fut = read();
+    Box::pin(async move {
+        match read_fut.await {
+            Ok(data) => {
+                let (data, unseal_outcome) =
+                    match open_persisted_kms_config(&data, rustfs_kms::config_secret::config_secret_from_env().as_deref()) {
+                        Ok(opened) => opened,
+                        Err(e) => {
+                            error!(
+                                event = "kms_config_unseal_failed",
+                                component = LOG_COMPONENT_ADMIN,
+                                subsystem = LOG_SUBSYSTEM_KMS,
+                                result = "config_unseal_failed",
+                                storage_path = KMS_CONFIG_PATH,
+                                error = %e,
+                                "admin kms dynamic state"
+                            );
+                            return Err(KmsConfigLoadError::Unseal(e));
+                        }
+                    };
+                if !unseal_outcome.plaintext.is_empty() {
+                    warn!(
+                        event = "kms_config_secret_unset",
+                        component = LOG_COMPONENT_ADMIN,
+                        subsystem = LOG_SUBSYSTEM_KMS,
+                        state = "loaded_plaintext_secrets",
+                        exposed_fields = ?unseal_outcome.plaintext,
+                        "persisted KMS configuration carries cleartext secrets; set RUSTFS_KMS_CONFIG_SECRET on every node and re-save to seal them"
+                    );
+                }
+                match decode_persisted_kms_config(&data) {
+                    Ok((config, is_legacy_local)) => {
+                        if is_legacy_local {
+                            warn!(
+                                event = "kms_legacy_local_config_loaded",
+                                component = LOG_COMPONENT_ADMIN,
+                                subsystem = LOG_SUBSYSTEM_KMS,
+                                state = "legacy_config_accepted",
+                                storage_path = KMS_CONFIG_PATH,
+                                "admin kms dynamic state"
+                            );
+                        }
+                        info!(
+                            event = "kms_config_loaded",
                             component = LOG_COMPONENT_ADMIN,
                             subsystem = LOG_SUBSYSTEM_KMS,
-                            result = "config_unseal_failed",
+                            state = "config_loaded",
+                            storage_path = KMS_CONFIG_PATH,
+                            "admin kms dynamic state"
+                        );
+                        Ok(Some(config))
+                    }
+                    Err(e) => {
+                        error!(
+                            event = "kms_config_deserialize_failed",
+                            component = LOG_COMPONENT_ADMIN,
+                            subsystem = LOG_SUBSYSTEM_KMS,
+                            result = "config_deserialize_failed",
                             storage_path = KMS_CONFIG_PATH,
                             error = %e,
                             "admin kms dynamic state"
                         );
-                        return Err(KmsConfigLoadError::Unseal(e));
+                        Err(KmsConfigLoadError::Decode(e))
                     }
-                };
-            if !unseal_outcome.plaintext.is_empty() {
-                warn!(
-                    event = "kms_config_secret_unset",
-                    component = LOG_COMPONENT_ADMIN,
-                    subsystem = LOG_SUBSYSTEM_KMS,
-                    state = "loaded_plaintext_secrets",
-                    exposed_fields = ?unseal_outcome.plaintext,
-                    "persisted KMS configuration carries cleartext secrets; set RUSTFS_KMS_CONFIG_SECRET on every node and re-save to seal them"
-                );
+                }
             }
-            match decode_persisted_kms_config(&data) {
-                Ok((config, is_legacy_local)) => {
-                    if is_legacy_local {
-                        warn!(
-                            event = "kms_legacy_local_config_loaded",
-                            component = LOG_COMPONENT_ADMIN,
-                            subsystem = LOG_SUBSYSTEM_KMS,
-                            state = "legacy_config_accepted",
-                            storage_path = KMS_CONFIG_PATH,
-                            "admin kms dynamic state"
-                        );
-                    }
+            Err(e) => {
+                // Config not found is normal on first run: `read_config` maps a missing or
+                // empty config object to `ConfigNotFound`, so that variant is the only
+                // "absent" signal reaching here. Every other not-found variant (disk,
+                // volume, bucket) means degraded storage and must stay a warning.
+                if matches!(e, StorageError::ConfigNotFound) {
                     info!(
                         event = "kms_config_loaded",
                         component = LOG_COMPONENT_ADMIN,
                         subsystem = LOG_SUBSYSTEM_KMS,
-                        state = "config_loaded",
+                        state = "not_found",
                         storage_path = KMS_CONFIG_PATH,
                         "admin kms dynamic state"
                     );
-                    Ok(Some(config))
-                }
-                Err(e) => {
-                    error!(
-                        event = "kms_config_deserialize_failed",
+                    Ok(None)
+                } else {
+                    warn!(
+                        event = "kms_config_load_failed",
                         component = LOG_COMPONENT_ADMIN,
                         subsystem = LOG_SUBSYSTEM_KMS,
-                        result = "config_deserialize_failed",
+                        result = "config_load_failed",
                         storage_path = KMS_CONFIG_PATH,
                         error = %e,
                         "admin kms dynamic state"
                     );
-                    Err(KmsConfigLoadError::Decode(e))
+                    Err(KmsConfigLoadError::StorageRead(e))
                 }
             }
         }
-        Err(e) => {
-            // Config not found is normal on first run: `read_config` maps a missing or
-            // empty config object to `ConfigNotFound`, so that variant is the only
-            // "absent" signal reaching here. Every other not-found variant (disk,
-            // volume, bucket) means degraded storage and must stay a warning.
-            if matches!(e, StorageError::ConfigNotFound) {
-                info!(
-                    event = "kms_config_loaded",
-                    component = LOG_COMPONENT_ADMIN,
-                    subsystem = LOG_SUBSYSTEM_KMS,
-                    state = "not_found",
-                    storage_path = KMS_CONFIG_PATH,
-                    "admin kms dynamic state"
-                );
-                Ok(None)
-            } else {
-                warn!(
-                    event = "kms_config_load_failed",
-                    component = LOG_COMPONENT_ADMIN,
-                    subsystem = LOG_SUBSYSTEM_KMS,
-                    result = "config_load_failed",
-                    storage_path = KMS_CONFIG_PATH,
-                    error = %e,
-                    "admin kms dynamic state"
-                );
-                Err(KmsConfigLoadError::StorageRead(e))
-            }
-        }
-    }
+    })
 }
 
 /// Load KMS configuration through an explicitly initialized cluster store.
-#[instrument(skip(store))]
-pub async fn load_kms_config_from_store(store: Arc<ECStore>) -> Result<Option<KmsConfig>, KmsConfigLoadError> {
-    load_kms_config_with(|| read_admin_config(store, KMS_CONFIG_PATH)).await
+pub fn load_kms_config_from_store(store: Arc<ECStore>) -> BoxFuture<'static, Result<Option<KmsConfig>, KmsConfigLoadError>> {
+    load_kms_config_with(|| read_admin_config(store, KMS_CONFIG_PATH))
 }
 
 /// Load KMS configuration through the running server context.
-#[instrument]
-pub async fn load_kms_config() -> Option<KmsConfig> {
-    let context = current_app_context();
-    let Some(store) = current_object_store_handle_for_context(context.as_deref()) else {
-        warn!(
-            event = "kms_config_load_skipped",
-            component = LOG_COMPONENT_ADMIN,
-            subsystem = LOG_SUBSYSTEM_KMS,
-            result = "config_load_skipped",
-            reason = "storage_uninitialized",
-            "admin kms dynamic state"
-        );
-        return None;
-    };
+pub fn load_kms_config() -> BoxFuture<'static, Option<KmsConfig>> {
+    Box::pin(async move {
+        let context = current_app_context();
+        let Some(store) = current_object_store_handle_for_context(context.as_deref()) else {
+            warn!(
+                event = "kms_config_load_skipped",
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_KMS,
+                result = "config_load_skipped",
+                reason = "storage_uninitialized",
+                "admin kms dynamic state"
+            );
+            return None;
+        };
 
-    load_kms_config_from_store(store).await.ok().flatten()
+        load_kms_config_from_store(store).await.ok().flatten()
+    })
 }
 
 fn redact_config_secrets(value: &mut serde_json::Value) {
@@ -597,8 +602,8 @@ pub fn kms_config_fingerprint(config: &KmsConfig) -> Option<String> {
 ///
 /// `None` when KMS has never been configured on this node, which is itself a
 /// divergence from a cluster that has.
-pub async fn current_kms_config_fingerprint() -> Option<String> {
-    kms_config_fingerprint(&kms_service_manager_from_context().get_config().await?)
+pub fn current_kms_config_fingerprint() -> BoxFuture<'static, Option<String>> {
+    Box::pin(async move { kms_config_fingerprint(&kms_service_manager_from_context().get_config().await?) })
 }
 
 fn kms_config_is_unchanged(current: &KmsConfig, candidate: &KmsConfig) -> bool {
@@ -613,12 +618,14 @@ fn kms_config_is_unchanged(current: &KmsConfig, candidate: &KmsConfig) -> bool {
 /// Invoked on peers by the reload signal that a configure or reconfigure
 /// request broadcasts, so that a runtime change reaches every node instead of
 /// only the one that served the admin request.
-pub async fn reload_persisted_kms_config() -> Result<(), String> {
-    let context = current_app_context();
-    let Some(store) = current_object_store_handle_for_context(context.as_deref()) else {
-        return Err(KmsConfigLoadError::StorageUnavailable.to_string());
-    };
-    reload_persisted_kms_config_from_store(store, kms_service_manager_from_context(), "peer_reload").await
+pub fn reload_persisted_kms_config() -> BoxFuture<'static, Result<(), String>> {
+    Box::pin(async move {
+        let context = current_app_context();
+        let Some(store) = current_object_store_handle_for_context(context.as_deref()) else {
+            return Err(KmsConfigLoadError::StorageUnavailable.to_string());
+        };
+        reload_persisted_kms_config_from_store(store, kms_service_manager_from_context(), "peer_reload").await
+    })
 }
 
 /// Whether a reload may return early because this node is already serving
@@ -636,62 +643,64 @@ fn kms_reload_is_already_current(status: rustfs_kms::KmsServiceStatus, config_is
     matches!(status, rustfs_kms::KmsServiceStatus::Running) && config_is_unchanged
 }
 
-async fn reload_persisted_kms_config_from_store(
+fn reload_persisted_kms_config_from_store(
     store: Arc<ECStore>,
     service_manager: Arc<rustfs_kms::KmsServiceManager>,
     operation: &'static str,
-) -> Result<(), String> {
-    let config = match load_kms_config_from_store(store).await {
-        Ok(config) => config,
-        Err(err) => {
-            service_manager
-                .record_initialization_error(format!("Failed to load persisted KMS configuration: {err}"))
-                .await;
-            return Err(err.to_string());
-        }
-    };
-    let Some(config) = config else {
-        return Err("no persisted KMS configuration is available".to_string());
-    };
+) -> BoxFuture<'static, Result<(), String>> {
+    Box::pin(async move {
+        let config = match load_kms_config_from_store(store).await {
+            Ok(config) => config,
+            Err(err) => {
+                service_manager
+                    .record_initialization_error(format!("Failed to load persisted KMS configuration: {err}"))
+                    .await;
+                return Err(err.to_string());
+            }
+        };
+        let Some(config) = config else {
+            return Err("no persisted KMS configuration is available".to_string());
+        };
 
-    let config_is_unchanged = service_manager
-        .get_config()
-        .await
-        .is_some_and(|current| kms_config_is_unchanged(&current, &config));
-    if kms_reload_is_already_current(service_manager.get_status().await, config_is_unchanged) {
+        let config_is_unchanged = service_manager
+            .get_config()
+            .await
+            .is_some_and(|current| kms_config_is_unchanged(&current, &config));
+        if kms_reload_is_already_current(service_manager.get_status().await, config_is_unchanged) {
+            info!(
+                event = "kms_service_state",
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_KMS,
+                state = "already_current",
+                operation,
+                "admin kms dynamic state"
+            );
+            return Ok(());
+        }
+
+        service_manager.reconfigure(config).await.map_err(|err| {
+            error!(
+                event = "kms_service_state",
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_KMS,
+                state = "reload_failed",
+                operation,
+                error = %err,
+                "admin kms dynamic state"
+            );
+            format!("failed to apply persisted KMS configuration: {err}")
+        })?;
+
         info!(
             event = "kms_service_state",
             component = LOG_COMPONENT_ADMIN,
             subsystem = LOG_SUBSYSTEM_KMS,
-            state = "already_current",
+            state = "reconfigured",
             operation,
             "admin kms dynamic state"
         );
-        return Ok(());
-    }
-
-    service_manager.reconfigure(config).await.map_err(|err| {
-        error!(
-            event = "kms_service_state",
-            component = LOG_COMPONENT_ADMIN,
-            subsystem = LOG_SUBSYSTEM_KMS,
-            state = "reload_failed",
-            operation,
-            error = %err,
-            "admin kms dynamic state"
-        );
-        format!("failed to apply persisted KMS configuration: {err}")
-    })?;
-
-    info!(
-        event = "kms_service_state",
-        component = LOG_COMPONENT_ADMIN,
-        subsystem = LOG_SUBSYSTEM_KMS,
-        state = "reconfigured",
-        operation,
-        "admin kms dynamic state"
-    );
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Ask every peer to adopt the configuration that was just persisted.
@@ -700,38 +709,42 @@ async fn reload_persisted_kms_config_from_store(
 /// design: this node has already switched and KMS configuration has no quorum
 /// or authoritative holder to roll back to, so refusing the local change would
 /// trade a bounded divergence window for an outage.
-async fn broadcast_kms_config_reload() -> Vec<String> {
-    let context = current_app_context();
-    broadcast_kms_config_reload_for_context(context.as_deref()).await
+fn broadcast_kms_config_reload() -> BoxFuture<'static, Vec<String>> {
+    Box::pin(async move {
+        let context = current_app_context();
+        broadcast_kms_config_reload_for_context(context.as_deref()).await
+    })
 }
 
-async fn broadcast_kms_config_reload_for_context(context: Option<&AppContext>) -> Vec<String> {
-    let Some(notification_sys) = current_notification_system_for_context(context) else {
-        return Vec::new();
-    };
+fn broadcast_kms_config_reload_for_context(context: Option<&AppContext>) -> BoxFuture<'_, Vec<String>> {
+    Box::pin(async move {
+        let Some(notification_sys) = current_notification_system_for_context(context) else {
+            return Vec::new();
+        };
 
-    let mut unconverged = Vec::new();
-    for outcome in notification_sys.reload_kms_config().await {
-        let Some(err) = outcome.err else {
-            continue;
-        };
-        let host = if outcome.host.is_empty() {
-            "<unknown>".to_string()
-        } else {
-            outcome.host
-        };
-        warn!(
-            component = LOG_COMPONENT_ADMIN,
-            subsystem = LOG_SUBSYSTEM_KMS,
-            event = "kms_peer_config_reload_failed",
-            peer = %host,
-            result = "peer_reload_failed",
-            error = %err,
-            "admin kms dynamic state"
-        );
-        unconverged.push(host);
-    }
-    unconverged
+        let mut unconverged = Vec::new();
+        for outcome in notification_sys.reload_kms_config().await {
+            let Some(err) = outcome.err else {
+                continue;
+            };
+            let host = if outcome.host.is_empty() {
+                "<unknown>".to_string()
+            } else {
+                outcome.host
+            };
+            warn!(
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_KMS,
+                event = "kms_peer_config_reload_failed",
+                peer = %host,
+                result = "peer_reload_failed",
+                error = %err,
+                "admin kms dynamic state"
+            );
+            unconverged.push(host);
+        }
+        unconverged
+    })
 }
 
 /// Fold a best-effort peer reload result into the local outcome.
@@ -767,27 +780,29 @@ fn local_success_with_peer_report(message: &str, unconverged: &[String]) -> (boo
 ///
 /// Returns the sentence to append to the configure response, or `None` when the
 /// combination does not apply.
-async fn node_local_backend_warning(backend: &rustfs_kms::KmsBackend) -> Option<&'static str> {
-    if !matches!(backend, rustfs_kms::KmsBackend::Local) || !is_dist_erasure().await {
-        return None;
-    }
+fn node_local_backend_warning(backend: &rustfs_kms::KmsBackend) -> BoxFuture<'_, Option<&'static str>> {
+    Box::pin(async move {
+        if !matches!(backend, rustfs_kms::KmsBackend::Local) || !is_dist_erasure().await {
+            return None;
+        }
 
-    warn!(
-        component = LOG_COMPONENT_ADMIN,
-        subsystem = LOG_SUBSYSTEM_KMS,
-        event = "kms_node_local_backend_in_distributed_deployment",
-        backend = rustfs_kms::KmsBackend::Local.as_str(),
-        "The Local KMS backend stores key material on each node's own disk with a per-node salt, so objects \
-         encrypted on one node cannot be decrypted on another. In a distributed deployment this surfaces as \
-         intermittent 500s on reads behind a load balancer. Use Vault Transit, Vault KV2 or AWS KMS for a \
-         multi-node deployment"
-    );
+        warn!(
+            component = LOG_COMPONENT_ADMIN,
+            subsystem = LOG_SUBSYSTEM_KMS,
+            event = "kms_node_local_backend_in_distributed_deployment",
+            backend = rustfs_kms::KmsBackend::Local.as_str(),
+            "The Local KMS backend stores key material on each node's own disk with a per-node salt, so objects \
+             encrypted on one node cannot be decrypted on another. In a distributed deployment this surfaces as \
+             intermittent 500s on reads behind a load balancer. Use Vault Transit, Vault KV2 or AWS KMS for a \
+             multi-node deployment"
+        );
 
-    Some(
-        "Warning: the Local KMS backend is node-local. Key material and its salt live on each node's own disk, so \
-         objects encrypted on one node cannot be decrypted on another and reads behind a load balancer will fail \
-         intermittently. Use Vault Transit, Vault KV2 or AWS KMS for a distributed deployment",
-    )
+        Some(
+            "Warning: the Local KMS backend is node-local. Key material and its salt live on each node's own disk, so \
+             objects encrypted on one node cannot be decrypted on another and reads behind a load balancer will fail \
+             intermittently. Use Vault Transit, Vault KV2 or AWS KMS for a distributed deployment",
+        )
+    })
 }
 
 /// Append the node-local backend warning to a successful configure message.

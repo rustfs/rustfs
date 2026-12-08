@@ -30,6 +30,7 @@ use crate::admin::storage_api::bucket::metadata::BUCKET_ETAG_CONFIG;
 use crate::admin::storage_api::bucket::metadata_sys;
 use crate::auth::{check_key_valid, get_session_token};
 use crate::server::ADMIN_PREFIX;
+use futures::future::BoxFuture;
 use hyper::{Method, StatusCode};
 use matchit::Params;
 use rustfs_policy::policy::action::{Action, AdminAction};
@@ -117,25 +118,27 @@ fn notify_peers_reload(bucket: String, operation: &'static str) {
     });
 }
 
-async fn authenticate_admin(req: &AdminRequest) -> S3Result<()> {
-    let Some(cred) = req.credentials() else {
-        return Err(s3_error!(InvalidRequest, "authentication required"));
-    };
+fn authenticate_admin(req: &AdminRequest) -> BoxFuture<'_, S3Result<()>> {
+    Box::pin(async move {
+        let Some(cred) = req.credentials() else {
+            return Err(s3_error!(InvalidRequest, "authentication required"));
+        };
 
-    let (cred, owner) =
-        check_key_valid(get_session_token(req.uri(), req.headers()).unwrap_or_default(), cred.access_key()).await?;
+        let (cred, owner) =
+            check_key_valid(get_session_token(req.uri(), req.headers()).unwrap_or_default(), cred.access_key()).await?;
 
-    validate_admin_request(
-        req.headers(),
-        &cred,
-        owner,
-        false,
-        vec![Action::AdminAction(AdminAction::ConfigUpdateAdminAction)],
-        req.envelope(),
-    )
-    .await?;
+        validate_admin_request(
+            req.headers(),
+            &cred,
+            owner,
+            false,
+            vec![Action::AdminAction(AdminAction::ConfigUpdateAdminAction)],
+            req.envelope(),
+        )
+        .await?;
 
-    Ok(())
+        Ok(())
+    })
 }
 
 fn bucket_from_params(params: &Params<'_, '_>) -> S3Result<String> {
