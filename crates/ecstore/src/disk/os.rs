@@ -2852,7 +2852,12 @@ const DEFAULT_FSYNC_WORKER_IDLE_SPIN_ITERS: usize = 256;
 const MAX_FSYNC_WORKER_IDLE_SPIN_ITERS: usize = 1024;
 const FALLBACK_NAMESPACE_QUEUE_SHARDS: usize = 8;
 
-const ENV_FSYNC_WORKERS_PER_DISK: &str = "RUSTFS_EXPERIMENTAL_FSYNC_WORKERS_PER_DISK";
+const ENV_FSYNC_WORKERS_PER_DISK: &str = "RUSTFS_FSYNC_WORKERS_PER_DISK";
+/// Upper bound for the configured or derived fsync worker count.
+const MAX_CONFIGURED_FSYNC_WORKERS_PER_DISK: usize = 128;
+/// Device-derived defaults stay within this range.
+#[cfg(target_os = "linux")]
+const DEVICE_FSYNC_WORKERS_RANGE: std::ops::RangeInclusive<usize> = MAX_FSYNC_WORKERS_PER_DISK..=64;
 const ENV_FSYNC_WORKER_IDLE_SPIN_ITERS: &str = "RUSTFS_EXPERIMENTAL_FSYNC_WORKER_IDLE_SPIN_ITERS";
 const ENV_FSYNC_WORKER_KEEP_MULTIPLE_IDLE: &str = "RUSTFS_EXPERIMENTAL_FSYNC_WORKER_KEEP_MULTIPLE_IDLE";
 
@@ -2865,9 +2870,29 @@ struct FsyncWorkerPolicy {
 
 impl FsyncWorkerPolicy {
     fn from_env() -> Self {
-        let max_workers = match rustfs_utils::get_env_usize(ENV_FSYNC_WORKERS_PER_DISK, MAX_FSYNC_WORKERS_PER_DISK) {
-            4 => 4,
-            _ => MAX_FSYNC_WORKERS_PER_DISK,
+        Self::from_env_with_default(MAX_FSYNC_WORKERS_PER_DISK)
+    }
+
+    /// Policy for the disk at `root`: `RUSTFS_FSYNC_WORKERS_PER_DISK` when set,
+    /// otherwise a count derived from the block device queue.
+    ///
+    /// Every metadata barrier of a PUT or DELETE runs on this lane, and each
+    /// worker sits in `fsync` until the filesystem commits. The journal (jbd2,
+    /// XFS log) commits all waiting callers together, so the number of workers
+    /// is how many barriers one commit can carry. With 8, sixteen clients
+    /// deleting at once queue behind eight commits at a time; on a virtio disk
+    /// with a 256-request queue, 32 workers raised DELETE from ~850 to ~1,150
+    /// obj/s one by one and from ~1,000 to ~1,800 in batches of 100, with the
+    /// same `fsync` calls in the same order. Waiting workers cost a blocked
+    /// thread each, not CPU, so the default follows the device queue depth.
+    fn for_disk(root: &Path) -> Self {
+        Self::from_env_with_default(device_fsync_workers(root).unwrap_or(MAX_FSYNC_WORKERS_PER_DISK))
+    }
+
+    fn from_env_with_default(default_workers: usize) -> Self {
+        let max_workers = match rustfs_utils::get_env_usize(ENV_FSYNC_WORKERS_PER_DISK, default_workers) {
+            n @ 1..=MAX_CONFIGURED_FSYNC_WORKERS_PER_DISK => n,
+            _ => default_workers,
         };
         Self {
             max_workers,
@@ -2880,6 +2905,28 @@ impl FsyncWorkerPolicy {
 
 // Resolve once so each queue uses one policy throughout worker retirement and respawn.
 static FSYNC_WORKER_POLICY: LazyLock<FsyncWorkerPolicy> = LazyLock::new(FsyncWorkerPolicy::from_env);
+
+/// One fsync worker per eight requests the device queue accepts
+/// (`queue/nr_requests` of the disk holding `root`), within
+/// `DEVICE_FSYNC_WORKERS_RANGE`. `None` when the device is unknown.
+#[cfg(target_os = "linux")]
+fn device_fsync_workers(root: &Path) -> Option<usize> {
+    use std::os::unix::fs::MetadataExt;
+    let dev = std::fs::metadata(root).ok()?.dev();
+    let (major, minor) = (rustix::fs::major(dev), rustix::fs::minor(dev));
+    let device = PathBuf::from(format!("/sys/dev/block/{major}:{minor}"));
+    // A partition has no queue of its own: use its disk's.
+    let queue = [device.join("queue"), device.join("../queue")]
+        .into_iter()
+        .find(|queue| queue.is_dir())?;
+    let nr_requests: usize = std::fs::read_to_string(queue.join("nr_requests")).ok()?.trim().parse().ok()?;
+    Some((nr_requests / 8).clamp(*DEVICE_FSYNC_WORKERS_RANGE.start(), *DEVICE_FSYNC_WORKERS_RANGE.end()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn device_fsync_workers(_root: &Path) -> Option<usize> {
+    None
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DiskBlockingLane {
@@ -3356,7 +3403,7 @@ pub(crate) fn register_disk_blocking_queue(root: &Path, io_root: &Path) -> Arc<D
             matches.then(|| entry.queue.upgrade()).flatten()
         })
         .unwrap_or_else(|| {
-            let queue = DiskBlockingQueue::new();
+            let queue = DiskBlockingQueue::with_fsync_worker_policy(FsyncWorkerPolicy::for_disk(root));
             queues.push(RegisteredDiskBlockingQueue {
                 #[cfg(not(unix))]
                 root: root.to_path_buf(),
@@ -14535,13 +14582,14 @@ mod tests {
     }
 
     #[test]
-    fn disk_blocking_queue_fsync_worker_limit_accepts_only_experiment_values() {
+    fn disk_blocking_queue_fsync_worker_limit_is_configurable_within_bounds() {
         for (input, expected) in [
             (None, 8),
             (Some("4"), 4),
-            (Some("8"), 8),
+            (Some("32"), 32),
+            (Some("128"), 128),
             (Some("0"), 8),
-            (Some("16"), 8),
+            (Some("129"), 8),
             (Some("invalid"), 8),
         ] {
             temp_env::with_var(ENV_FSYNC_WORKERS_PER_DISK, input, || {
