@@ -12511,13 +12511,6 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 ..Default::default()
             };
 
-            let tier_free_version_id = Uuid::new_v4();
-            vr.set_tier_free_version_id(&tier_free_version_id.to_string());
-
-            // Delete
-            // del_objects[i].object_name.clone_from(&vr.name);
-            // del_objects[i].version_id = vr.version_id.map(|v| v.to_string());
-
             if dobj.version_id.is_none() && (version_suspended || versioned) {
                 vr.mod_time = Some(OffsetDateTime::now_utc());
                 vr.deleted = true;
@@ -12591,19 +12584,6 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 });
             }
 
-            if opts.tier_free_version_receipt_sink.is_some()
-                && !dobj.synthetic_version_id
-                && transitioned_delete_publishes_free_version(&goi, &vr, opts.skip_free_version)
-            {
-                tier_free_version_receipt_candidates.insert(
-                    i,
-                    TierFreeVersionReceiptCandidate {
-                        source: goi,
-                        free_version_id: tier_free_version_id,
-                    },
-                );
-            }
-
             let skip_vers_map_clean_miss = should_skip_clean_missing_vers_map(&BatchDeleteCleanMissEligibility {
                 source_missing,
                 confirmed_no_recovery,
@@ -12626,6 +12606,21 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 if skip_vers_map_clean_miss {
                     skipped_clean_missing[i] = true;
                 } else {
+                    let tier_free_version_id = Uuid::new_v4();
+                    let mut uuid_buffer = Uuid::encode_buffer();
+                    vr.set_tier_free_version_id(tier_free_version_id.as_hyphenated().encode_lower(&mut uuid_buffer));
+                    if opts.tier_free_version_receipt_sink.is_some()
+                        && !dobj.synthetic_version_id
+                        && transitioned_delete_publishes_free_version(&goi, &vr, opts.skip_free_version)
+                    {
+                        tier_free_version_receipt_candidates.insert(
+                            i,
+                            TierFreeVersionReceiptCandidate {
+                                source: goi,
+                                free_version_id: tier_free_version_id,
+                            },
+                        );
+                    }
                     let replace_older_null_marker = should_replace_older_null_delete_marker(
                         older_null_delete_marker,
                         version_suspended,
