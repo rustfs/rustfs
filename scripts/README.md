@@ -131,6 +131,8 @@ their issue closes.
 
 | Entry | Status | Purpose | Wiring / docs |
 |---|---|---|---|
+| `performance_vmss.py` | ci-gate | Scales the performance VMSS up for one benchmark and back to zero, and rejects stale or duplicate jumpbox SSH, hosts, and ansible inventory entries | `.github/workflows/rustfs-performance-test.yml`; `make script-tests` |
+| `test_performance_vmss.py` | ci-gate | Inventory idempotence, scale retry, and workflow-order tests for `performance_vmss.py` | `make script-tests` |
 | `run_hotpath_warp_ab.sh` | dev-tool | Linux warp A/B rig for the hotpath series (quick local A/B) | `docs/operations/hotpath-warp-ab-runbook.md` |
 | `run_hotpath_warp_abba.sh` | dev-tool | Formal ABBA warp runner (baseline/candidate interleaved, `--rounds >= 3`) | `docs/operations/hotpath-warp-ab-runbook.md` |
 | `hotpath_warp_ab_gate.sh` | dev-tool | Relative-budget gate evaluated over the warp A/B results | used by `run_hotpath_warp_ab.sh`; hotpath runbook |
