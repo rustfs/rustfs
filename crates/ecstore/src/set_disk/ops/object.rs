@@ -19615,6 +19615,7 @@ mod metadata_mutation_generation_tests {
     async fn replication_proxy_requires_real_absence_on_a_degraded_set() {
         let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
         let bucket = "replication-proxy-absence";
+        let object = "absent";
         for disk in &disk_stores {
             disk.make_volume(bucket).await.expect("bucket exists on every drive");
         }
@@ -19625,17 +19626,21 @@ mod metadata_mutation_generation_tests {
             ..Default::default()
         };
         let healthy = set_disks
-            .get_object_info_for_replication_proxy(bucket, "absent", &opts)
+            .get_object_info_for_replication_proxy(bucket, object, &opts)
             .await
             .expect_err("the selected version was never written");
         assert!(crate::error::is_err_object_not_found(&healthy) || crate::error::is_err_version_not_found(&healthy));
 
         set_disks.disks.write().await[1..].fill(None);
         let degraded = set_disks
-            .get_object_info_for_replication_proxy(bucket, "absent", &opts)
+            .get_object_info_for_replication_proxy(bucket, object, &opts)
             .await
             .expect_err("one definite absence cannot authorize a proxy");
-        assert!(crate::error::is_err_read_quorum(&degraded), "unexpected degraded read error: {degraded}");
+        assert!(
+            matches!(&degraded, Error::InsufficientReadQuorum(error_bucket, error_object)
+                if error_bucket == bucket && error_object == object),
+            "unexpected degraded read error: {degraded:?}"
+        );
     }
 
     #[tokio::test]

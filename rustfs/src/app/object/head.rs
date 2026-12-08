@@ -1604,7 +1604,7 @@ mod tests {
         assert!(response.headers.get(ON_DEMAND_MIGRATION_HEADER).is_none());
         assert_no_head_traffic(&state);
 
-        // HEAD ?versionId on a missing object never consults the runtime.
+        // An explicit version miss keeps its version error and bypasses migration.
         let err = Box::pin(head_object_gateway(
             &usecase,
             head_envelope(HeaderMap::new(), http::Extensions::new()),
@@ -1612,7 +1612,7 @@ mod tests {
         ))
         .await
         .expect_err("missing version");
-        assert_eq!(err.code().as_str(), "NoSuchKey");
+        assert_eq!(err.code(), &S3ErrorCode::NoSuchVersion);
         assert_no_head_traffic(&state);
 
         // The anti-loop marker (any value) keeps the answer local.
