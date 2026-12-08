@@ -2527,13 +2527,7 @@ impl ObjectInfo {
             .map(|v| v.replicate_decision_str.clone())
             .unwrap_or_default();
 
-        let mut replication_status = replication_status_from_filemeta(fi.replication_status());
-        if replication_status.is_empty()
-            && let Some(status) = metadata.get(metadata_keys::REPLICATION_STATUS)
-            && status == ReplicationStatusType::Replica.as_str()
-        {
-            replication_status = ReplicationStatusType::Replica;
-        }
+        let replication_status = object_replication_status(fi, &metadata);
 
         let version_purge_status = version_purge_status_from_filemeta(fi.version_purge_status());
 

@@ -67,7 +67,8 @@ pub use replication_filemeta_boundary::{
 };
 pub(crate) use replication_filemeta_boundary::{ReplicationGenerationSnapshot, version_purge_statuses_map};
 pub(crate) use replication_filemeta_boundary::{
-    replication_state_from_filemeta, replication_status_from_filemeta, version_purge_status_from_filemeta,
+    object_replication_status, replication_state_from_filemeta, replication_status_from_filemeta,
+    version_purge_status_from_filemeta,
 };
 pub(crate) use replication_lifecycle_bridge::ReplicationLifecycleBridge;
 pub use replication_metadata_repair::{

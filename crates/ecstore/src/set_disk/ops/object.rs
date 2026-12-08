@@ -829,8 +829,8 @@ use crate::bucket::lifecycle::{
 use crate::bucket::quota::reservation;
 use crate::bucket::replication::{
     DeleteReplicationConfigSnapshot, ReplicationLifecycleBridge, ReplicationStatusType, VersionPurgeStatusType,
-    replication_state_to_filemeta, replication_status_from_filemeta, version_purge_status_from_filemeta,
-    version_purge_status_to_filemeta,
+    object_replication_status, replication_state_to_filemeta, replication_status_from_filemeta,
+    version_purge_status_from_filemeta, version_purge_status_to_filemeta,
 };
 use crate::data_usage::quota_object_size;
 use crate::diagnostics::get::GetObjectFailureReason;
@@ -4431,6 +4431,14 @@ pub(in crate::set_disk) fn apply_replication_lww_categories_to_locked_metadata(
     changed
 }
 
+fn replica_metadata_write_context(opts: &ObjectOptions, bucket: &str, object: &str) -> Result<WriteCommitContext> {
+    let context = WriteCommitContext::from_options(opts, bucket, object, false).map_err(|_| Error::PreconditionFailed)?;
+    if !context.acquires_namespace() && !context.has_borrowed_owner() {
+        return Err(Error::PreconditionFailed);
+    }
+    Ok(context)
+}
+
 /// The caller holds the exact version's object write lock.
 fn apply_replica_tag_repair(
     fi: &mut FileInfo,
@@ -4446,14 +4454,13 @@ fn apply_replica_tag_repair(
         return Err(Error::PreconditionFailed);
     };
     if !opts.replication_request
-        || opts.no_lock
         || tags.is_empty()
         || repair.version_id.is_nil()
         || fi.version_id != Some(repair.version_id)
         || fi.deleted
         || fi.mark_deleted
         || !fi.version_purge_status().is_empty()
-        || fi.replication_status().as_str() != "REPLICA"
+        || object_replication_status(fi, &fi.metadata) != ReplicationStatusType::Replica
         || repair.etag.trim_matches('"').is_empty()
         || !crate::bucket::replication::replication_etags_match(Some(stored_etag.as_str()), Some(repair.etag.as_str()))
     {
@@ -4506,8 +4513,6 @@ fn apply_audited_replica_change(
     let info = ObjectInfo::from_file_info(fi, bucket, object, true);
     if !evidence.target.matches_identity(&info, evidence)
         || fi.mark_deleted
-        // A beta.11 PUT could persist only the standard REPLICA marker;
-        // ObjectInfo's existing compatibility reader recognizes that shape.
         || info.replication_status.as_str() != "REPLICA"
         || fi.tier_free_version()
     {
@@ -10167,11 +10172,35 @@ impl SetDisks {
         tags: &str,
         opts: &ObjectOptions,
     ) -> Result<ObjectInfo> {
+        let repair_write_context = opts
+            .replica_tag_repair
+            .as_ref()
+            .map(|_| replica_metadata_write_context(opts, bucket, object))
+            .transpose()?;
         let object_lock_guard = if opts.no_lock {
             None
         } else {
             Some(self.acquire_write_lock_diag(operation, bucket, object).await?)
         };
+        let ensure_lock_held = || {
+            if object_lock_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
+                || repair_write_context.as_ref().is_some_and(WriteCommitContext::is_lock_lost)
+                || opts
+                    .namespace_lock_fence
+                    .as_ref()
+                    .is_some_and(NamespaceLockFence::is_lock_lost)
+            {
+                return Err(StorageError::NamespaceLockQuorumUnavailable {
+                    mode: operation,
+                    bucket: bucket.to_string(),
+                    object: object.to_string(),
+                    required: 1,
+                    achieved: 0,
+                });
+            }
+            Ok(())
+        };
+        ensure_lock_held()?;
         // Force the full quorum fanout (allow_early_stop=false): `disks` is the
         // write target below, and an early-stop subset would only carry read
         // quorum, failing write quorum on update_object_meta (backlog#872).
@@ -10183,10 +10212,12 @@ impl SetDisks {
 
         if let Some(repair) = &opts.replica_tag_repair {
             if !apply_replica_tag_repair(&mut fi, tags, opts, repair)? {
+                ensure_lock_held()?;
                 return Ok(ObjectInfo::from_file_info(&fi, bucket, object, opts.versioned || opts.version_suspended));
             }
         } else {
-            let replica_edit = !opts.replication_request && fi.replication_status().as_str() == "REPLICA";
+            let replica_edit =
+                !opts.replication_request && object_replication_status(&fi, &fi.metadata) == ReplicationStatusType::Replica;
             fi.metadata.insert(AMZ_OBJECT_TAGGING.to_owned(), tags.to_owned());
             if let Some(eval_metadata) = &opts.eval_metadata
                 && merge_evaluated_metadata(&mut fi.metadata, eval_metadata)?
@@ -10208,15 +10239,7 @@ impl SetDisks {
         pause_object_tagging_commit(bucket, object).await;
         // Fence the read-modify-write before any disk can merge metadata derived
         // from this read after another writer has reacquired the same key.
-        if object_lock_guard.as_ref().is_some_and(|guard| guard.is_lock_lost()) {
-            return Err(StorageError::NamespaceLockQuorumUnavailable {
-                mode: operation,
-                bucket: bucket.to_string(),
-                object: object.to_string(),
-                required: 1,
-                achieved: 0,
-            });
-        }
+        ensure_lock_held()?;
 
         self.update_object_meta(bucket, object, &fi, &disks).await?;
 
@@ -10230,12 +10253,12 @@ impl SetDisks {
         opts: &ObjectOptions,
         evidence: &crate::bucket::replication::LegacyReplicaRepairEvidence,
     ) -> Result<ObjectInfo> {
-        let guard = if opts.no_lock {
-            // The multi-pool capacity path holds both the fixed namespace and
-            // the destination set's lock domain before calling into this set.
-            None
-        } else {
+        // Multi-pool admission retains the fixed and destination namespace owners.
+        let write_context = replica_metadata_write_context(opts, bucket, object)?;
+        let guard = if write_context.acquires_namespace() {
             Some(self.acquire_write_lock_diag("audit_replica_metadata", bucket, object).await?)
+        } else {
+            None
         };
         let snapshot = opts.object_lock_config_snapshot.as_ref().ok_or(Error::PreconditionFailed)?;
         let expected_incarnation = evidence.target.bucket_incarnation_id;
@@ -10263,13 +10286,12 @@ impl SetDisks {
             }
         }
         let locks_lost = || {
-            // A set-held local lock has no distributed loss signal. A caller
-            // that inherited the object lock must still supply its fence.
             guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
+                || write_context.is_lock_lost()
                 || opts
                     .namespace_lock_fence
                     .as_ref()
-                    .map_or(guard.is_none(), NamespaceLockFence::is_lock_lost)
+                    .is_some_and(NamespaceLockFence::is_lock_lost)
                 || opts
                     .bucket_lifecycle_lock_fence
                     .as_ref()
@@ -16637,8 +16659,9 @@ mod replication_lww_tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn exact_replica_tag_repair_preserves_locked_version_and_local_deletion() {
-        use crate::object_api::ReplicaTagRepairCondition;
+        use crate::object_api::{ReplicaTagRepairCondition, WriteCommitGuard};
         use sha2::{Digest, Sha256};
 
         let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
@@ -16678,6 +16701,45 @@ mod replication_lww_tests {
             }),
             ..read_options.clone()
         };
+        let fence_only = ObjectOptions {
+            no_lock: true,
+            namespace_lock_fence: Some(NamespaceLockFence::new()),
+            ..opts.clone()
+        };
+        assert!(matches!(
+            set_disks.put_object_tags(bucket, object, "owner=source", &fence_only).await,
+            Err(Error::PreconditionFailed)
+        ));
+
+        let outer = WriteCommitGuard::acquire(
+            &set_disks.new_ns_lock(bucket, object).await.expect("replica object lock"),
+            get_lock_acquire_timeout(),
+        )
+        .await
+        .expect("hold the replica write namespace");
+        let (fence, lost) = NamespaceLockFence::loss_handle_for_test();
+        let mut borrowed = opts.clone();
+        borrowed.add_write_commit_guard(&outer);
+        borrowed.add_namespace_lock_fence(&fence);
+        let barrier = ObjectTaggingCommitBarrier::install(bucket, object);
+        let tagging_set = Arc::clone(&set_disks);
+        let writer = tokio::spawn(async move { tagging_set.put_object_tags(bucket, object, "owner=source", &borrowed).await });
+        barrier.wait_until_paused().await;
+        lost.store(true, Ordering::Release);
+        barrier.release();
+        assert!(matches!(
+            writer.await.expect("tag repair task"),
+            Err(Error::NamespaceLockQuorumUnavailable { .. })
+        ));
+        drop(barrier);
+        drop(outer);
+        assert!(
+            version_info(&set_disks, bucket, object, &version_id)
+                .await
+                .user_tags
+                .is_empty()
+        );
+
         let tagged = set_disks
             .put_object_tags(bucket, object, "owner=source", &opts)
             .await
