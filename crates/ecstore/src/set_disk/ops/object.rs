@@ -6209,7 +6209,7 @@ impl SetDisks {
                 rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_READY_QUOTA_RESERVE,
                 quota_reserve_started,
             );
-            let (commit_disks, quota_fence_tokens) = if quota_mutation_fence {
+            let (mut commit_disks, mut quota_fence_tokens) = if quota_mutation_fence {
                 let quota_mutation_fence_prepare_started = rustfs_io_metrics::put_stage_timer();
                 let prepared = match Self::prepare_quota_mutation_fences(&shuffle_disks, bucket, object, write_quorum).await {
                     Ok((disks, tokens)) => {
@@ -6693,8 +6693,8 @@ impl SetDisks {
                         let cleanup_set = commit_set.clone();
                         let tail_quota_fences = quota_mutation_fence.then(|| {
                             (
-                                commit_disks.clone(),
-                                quota_fence_tokens.clone(),
+                                std::mem::take(&mut commit_disks),
+                                std::mem::take(&mut quota_fence_tokens),
                                 commit_bucket.clone(),
                                 commit_object.clone(),
                             )
