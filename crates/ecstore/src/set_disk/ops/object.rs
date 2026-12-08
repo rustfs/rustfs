@@ -2331,9 +2331,15 @@ pub(in crate::set_disk::ops) fn assign_object_transaction_epoch(
     parts_metadatas: &mut [FileInfo],
 ) -> Uuid {
     let epoch = Uuid::new_v4();
+    let mut epoch_buffer = Uuid::encode_buffer();
+    let epoch_text = epoch.as_hyphenated().encode_lower(&mut epoch_buffer);
     for (disk, file_info) in shuffle_disks.iter().zip(parts_metadatas.iter_mut()) {
         if disk.is_some() {
-            file_info.set_object_transaction_epoch(epoch);
+            insert_str(
+                &mut file_info.metadata,
+                rustfs_utils::http::metadata_compat::SUFFIX_OBJECT_TRANSACTION_EPOCH,
+                epoch_text.to_owned(),
+            );
         }
     }
     epoch
