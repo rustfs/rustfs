@@ -366,3 +366,74 @@ async fn unreclaimed_partial_generation_bounds_staging_and_can_retry() {
     }
     panic!("persistent retirement failure allowed unbounded staging");
 }
+
+#[tokio::test]
+async fn blocked_rotation_reports_why_reclaim_failed() {
+    let store = Arc::new(MemoryConfigStore::default());
+    let mut cache = seeded();
+    cache.info.snapshot_complete = true;
+    let empty = DataUsageCache::read_revisions(store.clone(), NAME)
+        .await
+        .expect("empty store");
+    cache
+        .save_with_revisions_for_epoch(store.clone(), NAME, &empty, 0, CancellationToken::new())
+        .await
+        .expect("committed predecessor");
+    store.fail_prefix_deletes.store(true, Ordering::Relaxed);
+    cache.info.snapshot_complete = false;
+    cache.info.next_cycle += 1;
+    for _ in 0..8 {
+        for (name, entry) in &mut cache.cache {
+            if name != "bucket" {
+                entry.size += 17;
+            }
+        }
+        let revisions = DataUsageCache::read_revisions(store.clone(), NAME)
+            .await
+            .expect("current heads");
+        let Err(error) = cache
+            .save_with_revisions_for_epoch(store.clone(), NAME, &revisions, 0, CancellationToken::new())
+            .await
+        else {
+            continue;
+        };
+        let message = error.to_string();
+        assert!(message.contains("cannot rotate scanner checkpoint"), "unexpected save failure: {message}");
+        assert!(
+            message.contains("injected prefix deletion failure"),
+            "the storage error from reclaim was dropped: {message}"
+        );
+        assert!(
+            std::error::Error::source(&error)
+                .and_then(std::error::Error::source)
+                .is_some_and(|source| source.to_string().contains("injected prefix deletion failure")),
+            "the reclaim error is not kept as the source: {error:?}"
+        );
+
+        // A lost publication epoch blocks the same rotation for a different reason.
+        store.fail_prefix_deletes.store(false, Ordering::Relaxed);
+        store.publication_admission_blocked.store(true, Ordering::Release);
+        let error = cache
+            .save_with_revisions_for_epoch(store.clone(), NAME, &revisions, 0, CancellationToken::new())
+            .await
+            .expect_err("rotation stays blocked without publication admission");
+        let message = error.to_string();
+        assert!(message.contains("cannot rotate scanner checkpoint"), "unexpected save failure: {message}");
+        assert!(
+            message.contains(crate::SCANNER_PUBLICATION_EPOCH_CHANGED),
+            "the epoch failure from reclaim was dropped: {message}"
+        );
+        assert!(
+            !crate::scanner_publication_epoch_changed(&error),
+            "a blocked rotation must keep its retry classification"
+        );
+
+        store.publication_admission_blocked.store(false, Ordering::Release);
+        cache
+            .save_with_revisions_for_epoch(store.clone(), NAME, &revisions, 0, CancellationToken::new())
+            .await
+            .expect("save after the retired bundle is reclaimed");
+        return;
+    }
+    panic!("persistent retirement failure never blocked rotation");
+}
