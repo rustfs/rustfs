@@ -3265,6 +3265,7 @@ impl SetDisks {
                 files_ref,
                 disks_ref,
                 &erasure,
+                None,
                 part,
                 part_offset,
                 part_length,
@@ -3312,6 +3313,7 @@ impl SetDisks {
             }
         };
         let (files, disks) = layout.as_slices();
+        let frame_size = read_frame_size_for_file_info(fi, &erasure)?;
 
         // Lazy multipart construction (backlog#871): only the first part's
         // shard readers are opened before streaming starts, so TTFB no longer
@@ -3330,6 +3332,7 @@ impl SetDisks {
             files,
             disks,
             &erasure,
+            Some(frame_size),
             first_part,
             0,
             first_part.size,
@@ -3363,6 +3366,7 @@ impl SetDisks {
             set_index,
             layout,
             erasure,
+            frame_size,
             skip_verify_bitrot,
             suppress_read_repair,
             metrics_object_class,
@@ -3387,6 +3391,7 @@ impl SetDisks {
                     files,
                     disks,
                     &ctx.erasure,
+                    Some(ctx.frame_size),
                     part,
                     0,
                     part.size,
@@ -3424,6 +3429,7 @@ impl SetDisks {
         files: &[FileInfo],
         disks: &[Option<DiskStore>],
         erasure: &coding::Erasure,
+        known_frame_size: Option<usize>,
         part: &ObjectPartInfo,
         part_offset: usize,
         part_length: usize,
@@ -3451,7 +3457,10 @@ impl SetDisks {
                 return Ok(GetCodecStreamingReaderBuildOutcome::Fallback(GetCodecStreamingFallbackReason::Range));
             }
         }
-        let frame_size = read_frame_size_for_file_info(fi, erasure)?;
+        let frame_size = match known_frame_size {
+            Some(frame_size) => frame_size,
+            None => read_frame_size_for_file_info(fi, erasure)?,
+        };
         let checksum_algo = part_checksum_algorithm(fi, part_number);
         // Bound local ranges by authenticated frames while preserving the
         // logical shard geometry used by admission and integrity verification.
@@ -4059,6 +4068,7 @@ struct LazyCodecPartContext {
     set_index: usize,
     layout: LazyCodecPartLayout,
     erasure: Arc<coding::Erasure>,
+    frame_size: usize,
     skip_verify_bitrot: bool,
     suppress_read_repair: bool,
     metrics_object_class: &'static str,
@@ -9494,6 +9504,7 @@ mod tests {
             &[],
             &[],
             &erasure,
+            None,
             &fi.parts[0],
             0,
             9,
@@ -9519,6 +9530,7 @@ mod tests {
             &[],
             &[],
             &erasure,
+            None,
             &fi.parts[0],
             0,
             8,
