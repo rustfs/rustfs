@@ -2417,9 +2417,14 @@ impl SetDisks {
                 reader_setup_elapsed.as_secs_f64(),
             );
             let setup_available_readers = reader_setup.available_shards();
-            let request_id = crate::cluster::rpc::context_propagation::propagated_request_id();
-            let version_id = fi.version_id.map(|v| v.to_string()).unwrap_or_default();
+            let read_log_ids = || {
+                (
+                    crate::cluster::rpc::context_propagation::propagated_request_id(),
+                    fi.version_id.map(|version| version.to_string()).unwrap_or_default(),
+                )
+            };
             if reader_setup_elapsed >= SLOW_OBJECT_READ_LOG_THRESHOLD {
+                let (request_id, version_id) = read_log_ids();
                 warn!(
                     event = EVENT_SET_DISK_READ,
                     component = LOG_COMPONENT_ECSTORE,
@@ -2443,11 +2448,12 @@ impl SetDisks {
                 );
             }
 
-            let nil_count = reader_setup.available_shards();
+            let nil_count = setup_available_readers;
             if require_reconstruction_surplus && nil_count <= erasure.data_shards {
                 return Err(Error::other("insufficient reconstruction surplus for two-phase read"));
             }
             if nil_count < erasure.data_shards {
+                let (request_id, version_id) = read_log_ids();
                 if let Some(read_err) = reduce_read_quorum_errs(&reader_setup.errors, OBJECT_OP_IGNORED_ERRS, erasure.data_shards)
                 {
                     let reason = classify_disk_error(&read_err);
