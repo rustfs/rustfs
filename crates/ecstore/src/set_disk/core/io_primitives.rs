@@ -398,7 +398,8 @@ pub(in crate::set_disk) fn shard_read_costs_for_disks(disks: &[Option<DiskStore>
 }
 
 pub(in crate::set_disk) fn shard_read_cost_for_disk(disk: Option<&DiskStore>, local_endpoint_hosts: &[String]) -> ShardReadCost {
-    match disk {
+    match disk.map(Arc::as_ref) {
+        Some(Disk::Remote(remote)) => shard_read_cost_for_endpoint(false, remote.host_port_ref(), local_endpoint_hosts),
         Some(disk) if disk.is_local() => ShardReadCost::Local,
         Some(disk) => shard_read_cost_for_endpoint(false, &disk.host_name(), local_endpoint_hosts),
         None => ShardReadCost::Unknown,

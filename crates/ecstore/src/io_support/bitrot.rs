@@ -453,8 +453,8 @@ async fn open_disk_reader(
     };
 
     if use_mmap_copy {
-        let start = stage_metrics_enabled.then(Instant::now);
-        let zero_copy_start = Instant::now();
+        let zero_copy_metrics_enabled = rustfs_io_metrics::metrics_enabled();
+        let started = (stage_metrics_enabled || zero_copy_metrics_enabled).then(Instant::now);
         let mmap_metrics = metrics_path.map(|metrics_path| MmapCopyStageMetrics {
             path: metrics_path,
             access_check_stage: GET_STAGE_READER_MMAP_ACCESS_CHECK,
@@ -490,11 +490,18 @@ async fn open_disk_reader(
         };
         match mmap_result {
             Ok(bytes) => {
-                let duration_ms = zero_copy_start.elapsed().as_secs_f64() * 1000.0;
-
-                rustfs_io_metrics::record_zero_copy_read(bytes.len(), duration_ms);
-                if let Some(metrics_path) = metrics_path {
-                    record_get_stage_duration_if_enabled(metrics_path, GET_STAGE_READER_OPEN_MMAP_COPY_SUCCESS, start);
+                if let Some(started) = started {
+                    let elapsed_secs = started.elapsed().as_secs_f64();
+                    if zero_copy_metrics_enabled {
+                        rustfs_io_metrics::record_zero_copy_read(bytes.len(), elapsed_secs * 1000.0);
+                    }
+                    if let Some(metrics_path) = metrics_path {
+                        rustfs_io_metrics::record_get_object_stage_duration(
+                            metrics_path,
+                            GET_STAGE_READER_OPEN_MMAP_COPY_SUCCESS,
+                            elapsed_secs,
+                        );
+                    }
                 }
                 debug!(
                     size = bytes.len(),
@@ -506,7 +513,7 @@ async fn open_disk_reader(
             }
             Err(err) => {
                 if let Some(metrics_path) = metrics_path {
-                    record_get_stage_duration_if_enabled(metrics_path, GET_STAGE_READER_OPEN_MMAP_COPY_FALLBACK, start);
+                    record_get_stage_duration_if_enabled(metrics_path, GET_STAGE_READER_OPEN_MMAP_COPY_FALLBACK, started);
                 }
                 let reason = format!("{err:?}");
                 rustfs_io_metrics::record_zero_copy_fallback(&reason);
@@ -1784,6 +1791,48 @@ mod tests {
         temp_env::with_var(ENV_OBJECT_MMAP_READ_MAX_LENGTH, Some("0"), || {
             assert_eq!(object_mmap_read_max_length(), 0);
         });
+    }
+
+    #[test]
+    fn open_disk_reader_mmap_copy_records_only_enabled_metrics() {
+        use crate::test_metrics::CapturingRecorder;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("mmap-copy metrics runtime");
+        let (disk, _dir) = runtime.block_on(local_test_disk());
+        runtime.block_on(async {
+            disk.make_volume("test-bucket").await.expect("create test volume");
+            disk.write_all("test-bucket", "obj/part.1", Bytes::from_static(b"payload"))
+                .await
+                .expect("write test shard");
+        });
+
+        let previous_metrics = rustfs_io_metrics::metrics_enabled();
+        let previous_stage = rustfs_io_metrics::get_stage_metrics_enabled();
+        let previous_summary = rustfs_io_metrics::get_stage_local_summary_enabled();
+        for (metrics, stage) in [(false, false), (false, true), (true, false), (true, true)] {
+            let recorder = CapturingRecorder::default();
+            rustfs_io_metrics::set_metrics_enabled(metrics);
+            rustfs_io_metrics::set_get_stage_metrics_enabled(stage);
+            rustfs_io_metrics::set_get_stage_local_summary_enabled(false);
+            let reader = metrics::with_local_recorder(&recorder, || {
+                runtime.block_on(open_disk_reader(&disk, "test-bucket", "obj/part.1", 0, 7, true, Some("test_mmap")))
+            });
+            rustfs_io_metrics::set_get_stage_local_summary_enabled(previous_summary);
+            rustfs_io_metrics::set_get_stage_metrics_enabled(previous_stage);
+            rustfs_io_metrics::set_metrics_enabled(previous_metrics);
+
+            assert!(matches!(reader.expect("open test shard"), ShardReader::InMemory(_)));
+            let general = recorder.histogram_values("rustfs_zero_copy_read_duration_ms", &[]);
+            assert_eq!(general.len(), usize::from(metrics) * if cfg!(unix) { 2 } else { 1 });
+            let stages = recorder.histogram_values(
+                "rustfs_io_get_object_stage_duration_seconds",
+                &[("path", "test_mmap"), ("stage", GET_STAGE_READER_OPEN_MMAP_COPY_SUCCESS)],
+            );
+            assert_eq!(stages.len(), usize::from(stage));
+        }
     }
 
     // rustfs#5123: whole-part shard reads of large single-part objects must not

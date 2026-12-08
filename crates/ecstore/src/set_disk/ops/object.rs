@@ -3166,7 +3166,7 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
         // All remaining local fast paths share this immutable, fail-closed
         // metadata decision. Build it once after empty/remote exits so those
         // requests do not pay for part and transform scans they cannot use.
-        let read_path_plan = ReadPathPlan::new(&object_info, fi);
+        let read_path_plan = ReadPathPlan::from_classification(&object_info, fi, object_class);
 
         // A verified snapshot and a full metadata fanout share one bounded
         // systematic decoder. Recovery keeps the normal erasure reader.
@@ -3303,9 +3303,9 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
             record_get_codec_streaming_gate_decision(object_class, decision, size_bucket);
             rustfs_io_metrics::record_get_object_codec_streaming_fallback(GetCodecStreamingFallbackReason::Remote.as_str());
             record_get_object_reader_path_observation(GET_OBJECT_PATH_REMOTE_TRANSITION, object_class, size_bucket);
-            let mut opts = opts.clone();
-            if object_info.parts.len() == 1 {
-                opts.part_number = Some(1);
+            let mut opts = Cow::Borrowed(opts);
+            if object_info.parts.len() == 1 && opts.part_number != Some(1) {
+                opts.to_mut().part_number = Some(1);
             }
             let gr = get_transitioned_object_reader_with_tier_manager(
                 bucket,
@@ -3484,7 +3484,9 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
                 fi,
                 files,
                 disks,
-                snapshot.shuffled_non_inline(),
+                snapshot
+                    .shuffled_non_inline()
+                    .map(|(files, disks)| (files.as_slice(), disks.as_slice())),
                 opts.skip_verify_bitrot,
                 object_class.as_str(),
                 size_bucket,
@@ -17649,29 +17651,37 @@ mod inline_put_commit_path_tests {
                     .await
                     .expect("mid-size wiring fixture should commit");
 
-                crate::set_disk::reset_test_get_object_reader_path();
-                let single_inflight_before = crate::set_disk::coding::decode_reader::test_single_inflight_construction_count();
-                let mut reader = set_disks
-                    .get_object_reader(bucket, object, None, HeaderMap::new(), &ObjectOptions::default())
-                    .await
-                    .expect("mid-size wiring GET should succeed");
-                let mut restored = Vec::new();
-                reader
-                    .stream
-                    .read_to_end(&mut restored)
-                    .await
-                    .expect("mid-size wiring reader should stream");
+                for suppress_read_repair in [false, true] {
+                    crate::set_disk::reset_test_get_object_reader_path();
+                    let single_inflight_before =
+                        crate::set_disk::coding::decode_reader::test_single_inflight_construction_count();
+                    let opts = ObjectOptions {
+                        suppress_read_repair,
+                        ..Default::default()
+                    };
+                    let mut reader = set_disks
+                        .get_object_reader(bucket, object, None, HeaderMap::new(), &opts)
+                        .await
+                        .expect("mid-size wiring GET should succeed");
+                    let mut restored = Vec::new();
+                    reader
+                        .stream
+                        .read_to_end(&mut restored)
+                        .await
+                        .expect("mid-size wiring reader should stream");
 
-                assert_eq!(restored, payload);
-                assert!(
-                    crate::set_disk::test_get_object_reader_selected_mid_size(),
-                    "full get_object_reader path must select mid-size streaming (path id {})",
-                    crate::set_disk::test_get_object_reader_path_id()
-                );
-                assert!(
-                    crate::set_disk::coding::decode_reader::test_single_inflight_construction_count() > single_inflight_before,
-                    "mid-size get_object_reader wiring must construct SingleInFlight"
-                );
+                    assert_eq!(restored, payload);
+                    assert!(
+                        crate::set_disk::test_get_object_reader_selected_mid_size(),
+                        "full get_object_reader path must select mid-size streaming (path id {})",
+                        crate::set_disk::test_get_object_reader_path_id()
+                    );
+                    assert!(
+                        crate::set_disk::coding::decode_reader::test_single_inflight_construction_count()
+                            > single_inflight_before,
+                        "mid-size get_object_reader wiring must construct SingleInFlight"
+                    );
+                }
             },
         )
         .await;
@@ -23893,6 +23903,14 @@ mod transition_upload_integrity_tests {
         let (ranged_body, ranged_size) = read_transitioned(&set_disks, bucket, object, Some(range), &opts).await;
         assert_eq!(ranged_body, &payload[100..=611]);
         assert_eq!(ranged_size, payload.len() as i64, "a plain ranged read keeps publishing the object size");
+
+        let explicit_part = ObjectOptions {
+            part_number: Some(1),
+            ..opts
+        };
+        let (part_body, part_size) = read_transitioned(&set_disks, bucket, object, None, &explicit_part).await;
+        assert_eq!(part_body, payload);
+        assert_eq!(part_size, payload.len() as i64);
     }
 
     async fn corrupt_beyond_read_quorum(

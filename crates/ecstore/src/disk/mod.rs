@@ -2632,9 +2632,9 @@ where
     Ok(responses)
 }
 
-fn restore_batch_read_version_order(responses: &mut [BatchReadVersionResp]) {
-    // Indices come from enumerating requests locally, and every request
-    // produces one response. Each swap places a response at its final index.
+pub(crate) fn restore_batch_read_version_order(responses: &mut [BatchReadVersionResp]) {
+    // Callers supply a permutation of the request indices. Each swap places
+    // a response at its final index.
     for index in 0..responses.len() {
         while responses[index].index != index {
             let destination = responses[index].index;

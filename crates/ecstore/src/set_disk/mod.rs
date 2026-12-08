@@ -1412,7 +1412,7 @@ impl GetObjectFileInfo {
         self.as_parts().2
     }
 
-    fn shuffled_non_inline(&self) -> Option<(&[FileInfo], &[Option<DiskStore>])> {
+    fn shuffled_non_inline(&self) -> Option<&ShuffledNonInlineMetadata> {
         let entry = match (&self.owned, &self.shared) {
             (
                 Some(OwnedGetObjectFileInfo {
@@ -1424,10 +1424,7 @@ impl GetObjectFileInfo {
             (None, Some(entry)) => Some(entry),
             _ => None,
         }?;
-        entry
-            .shuffled_non_inline
-            .as_ref()
-            .map(|(files, disks)| (files.as_slice(), disks.as_slice()))
+        entry.shuffled_non_inline.as_ref()
     }
 
     fn has_late_metadata_fanout(&self) -> bool {
@@ -5876,8 +5873,12 @@ impl SetDisks {
         hasher.finish()
     }
 
+    #[cfg(test)]
     fn get_object_metadata_cache_generation(&self, bucket: &str, object: &str) -> Option<GetObjectMetadataCacheGeneration> {
-        let hash = self.get_object_metadata_cache_hash(bucket, object);
+        self.get_object_metadata_cache_generation_for_hash(self.get_object_metadata_cache_hash(bucket, object))
+    }
+
+    fn get_object_metadata_cache_generation_for_hash(&self, hash: u64) -> Option<GetObjectMetadataCacheGeneration> {
         let hash_bytes = hash.to_le_bytes();
         let index = usize::from(u16::from_le_bytes([hash_bytes[0], hash_bytes[1]]) % GET_OBJECT_METADATA_CACHE_FENCE_SHARDS);
         let value = self.get_object_metadata_cache_generations[index].load(Ordering::Acquire);
@@ -6755,6 +6756,20 @@ impl ReadPathPlan {
         Self { shape, plain }
     }
 
+    fn from_classification(object_info: &ObjectInfo, fi: &FileInfo, class: GetCodecStreamingObjectClass) -> Self {
+        if class == GetCodecStreamingObjectClass::Range {
+            return Self::new(object_info, fi);
+        }
+        let shape = read_path_shape(object_info, fi);
+        // The plain class covers ObjectInfo and the FileInfo compression marker.
+        // FileInfo encryption and transition state still require their own checks.
+        let plain = shape.is_some()
+            && class == GetCodecStreamingObjectClass::PlainSinglePart
+            && !fi.metadata.keys().any(|key| is_object_encryption_marker(key))
+            && !fi.is_remote();
+        Self { shape, plain }
+    }
+
     const fn shape(self) -> Option<ReadPathShape> {
         self.shape
     }
@@ -7120,7 +7135,9 @@ fn try_decode_inline_data_shards(
     }
     let checksum_algo = part_checksum_algorithm(fi, part.number);
     let hash_size = checksum_algo.size();
-    let part_size = inline_erasure_shard_file_size(part.size, fi.erasure.block_size, data_shards, fi.uses_legacy_checksum);
+    let block_size = fi.erasure.block_size;
+    let tail_shard_size = inline_erasure_shard_size(object_size % block_size, data_shards, fi.uses_legacy_checksum);
+    let part_size = object_size / block_size * shard_size + tail_shard_size;
     let encoded_size = part_size
         .div_ceil(frame_size)
         .checked_mul(hash_size)?
@@ -7141,7 +7158,7 @@ fn try_decode_inline_data_shards(
         disk_call_counters::record(_object, disk_call_counters::KIND_BODY_DECODE, 0);
     }
     // A complete object in the first frame can share its verified payload.
-    if object_size <= fi.erasure.block_size && object_size <= part_size && part_size <= frame_size {
+    if object_size <= block_size && object_size <= part_size && part_size <= frame_size {
         let raw = data_files.first()?.data.as_ref()?;
         let verified = coding::verified_bitrot_frame(&checksum_algo, skip_verify_bitrot, raw).ok()?;
         return Some(raw.slice_ref(verified.get(..object_size)?));
@@ -7149,10 +7166,13 @@ fn try_decode_inline_data_shards(
 
     let mut body = Vec::with_capacity(object_size);
     if frame_size == shard_size {
-        for (frame, offset) in (0..object_size).step_by(fi.erasure.block_size).enumerate() {
-            let block_length = fi.erasure.block_size.min(object_size - offset);
-            let read_length =
-                inline_erasure_shard_file_size(block_length, fi.erasure.block_size, data_shards, fi.uses_legacy_checksum);
+        for (frame, offset) in (0..object_size).step_by(block_size).enumerate() {
+            let block_length = block_size.min(object_size - offset);
+            let read_length = if block_length == block_size {
+                shard_size
+            } else {
+                tail_shard_size
+            };
             if read_length == 0 || read_length > shard_size {
                 return None;
             }
@@ -7213,6 +7233,14 @@ async fn try_read_inline_data_shards_direct(
     let shards_needed = object_size.div_ceil(read_length);
     if shards_needed > data_shards {
         return None;
+    }
+    if shards_needed == 1 {
+        let body = readers.first_mut()?.as_mut()?.read_verified_shard(read_length).await.ok()?;
+        return Some(if object_size == body.len() {
+            body
+        } else {
+            body.slice(..object_size)
+        });
     }
     let encoded_capacity = read_length.checked_mul(shards_needed)?;
     let mut body = Vec::with_capacity(encoded_capacity);

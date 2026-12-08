@@ -55,16 +55,20 @@ impl str::FromStr for CompressionAlgorithm {
     type Err = io::Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
-            "gzip" => Ok(CompressionAlgorithm::Gzip),
-            "deflate" => Ok(CompressionAlgorithm::Deflate),
-            "zstd" => Ok(CompressionAlgorithm::Zstd),
-            "lz4" => Ok(CompressionAlgorithm::Lz4),
-            "brotli" => Ok(CompressionAlgorithm::Brotli),
-            "snappy" => Ok(CompressionAlgorithm::Snappy),
-            "none" => Ok(CompressionAlgorithm::None),
-            _ => Err(std::io::Error::other(format!("Unsupported compression algorithm: {s}"))),
-        }
+        let lowercase = (!s.is_ascii()).then(|| s.to_lowercase());
+        let scheme = lowercase.as_deref().unwrap_or(s);
+        [
+            Self::Lz4,
+            Self::Zstd,
+            Self::Gzip,
+            Self::Deflate,
+            Self::Brotli,
+            Self::Snappy,
+            Self::None,
+        ]
+        .into_iter()
+        .find(|algorithm| scheme.eq_ignore_ascii_case(algorithm.as_str()))
+        .ok_or_else(|| io::Error::other(format!("Unsupported compression algorithm: {s}")))
     }
 }
 
@@ -370,7 +374,17 @@ mod tests {
             CompressionAlgorithm::from_str("snappy").expect("operation should succeed"),
             CompressionAlgorithm::Snappy
         );
+        assert_eq!(
+            CompressionAlgorithm::from_str("ZsTd").expect("mixed-case legacy scheme should parse"),
+            CompressionAlgorithm::Zstd
+        );
+        assert_eq!(
+            CompressionAlgorithm::from_str("NONE").expect("explicit none scheme should parse"),
+            CompressionAlgorithm::None
+        );
         assert!(CompressionAlgorithm::from_str("unknown").is_err());
+        let non_ascii = CompressionAlgorithm::from_str("zſtd").expect_err("unsupported name should remain invalid");
+        assert_eq!(non_ascii.to_string(), "Unsupported compression algorithm: zſtd");
     }
 
     #[test]

@@ -21,6 +21,7 @@
 //! orphans the previous adapter's cache). This type holds that logic once so
 //! the two callers cannot drift apart.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 /// A global slot holding at most one `Arc<T>` hook.
@@ -29,6 +30,9 @@ use std::sync::{Arc, RwLock};
 /// place: a panicked writer cannot leave an `Option<Arc<_>>` in an unsound
 /// state, so there is nothing to salvage.
 pub(crate) struct HookSlot<T: ?Sized> {
+    // Writers update this while holding the write guard. Readers can skip the
+    // lock on an empty slot, while a present hook is always read under the lock.
+    has_hook: AtomicBool,
     inner: RwLock<Option<Arc<T>>>,
 }
 
@@ -36,6 +40,7 @@ impl<T: ?Sized> HookSlot<T> {
     /// Creates an empty slot. `const` so it can initialize a `static`.
     pub(crate) const fn new() -> Self {
         Self {
+            has_hook: AtomicBool::new(false),
             inner: RwLock::new(None),
         }
     }
@@ -53,17 +58,25 @@ impl<T: ?Sized> HookSlot<T> {
         {
             tracing::warn!("{warn_on_replace}");
         }
-        *slot = Some(hook);
+        let previous = slot.replace(hook);
+        self.has_hook.store(true, Ordering::Release);
+        drop(previous);
     }
 
     /// Returns the registered hook, if any.
     pub(crate) fn get(&self) -> Option<Arc<T>> {
+        if !self.has_hook.load(Ordering::Acquire) {
+            return None;
+        }
         self.inner.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
     }
 
     /// Clears the slot during feature disable or test cleanup.
     pub(crate) fn clear(&self) {
-        *self.inner.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        let mut slot = self.inner.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = slot.take();
+        self.has_hook.store(false, Ordering::Release);
+        drop(previous);
     }
 }
 
@@ -119,7 +132,11 @@ mod tests {
     fn clear_empties_the_slot() {
         let slot: HookSlot<dyn Marker> = HookSlot::new();
         slot.register(Arc::new(Impl(3)), "unused");
+        let in_flight = slot.get().expect("registered hook");
         slot.clear();
         assert!(slot.get().is_none());
+        slot.register(Arc::new(Impl(4)), "unused");
+        assert_eq!(slot.get().map(|hook| hook.id()), Some(4));
+        assert_eq!(in_flight.id(), 3);
     }
 }
