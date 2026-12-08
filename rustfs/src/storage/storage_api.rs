@@ -326,6 +326,8 @@ pub(crate) mod rpc_consumer {
     pub(crate) use super::super::rpc::external_transport::{
         ExternalControlService, InstalledControlService, InternodeDataTransport, PeerControlClient,
     };
+    #[cfg(all(feature = "nixl", target_os = "linux"))]
+    pub(crate) use super::super::rpc::nixl_read::nixl_server;
 
     pub(crate) mod http_service {
         #[cfg(test)]

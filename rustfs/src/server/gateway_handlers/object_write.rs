@@ -14,11 +14,12 @@
 
 //! PutObject gateway registration and native request/response projection.
 
-use super::{OpRow, Served, preserve_opaque_header, row};
+use super::{OpRow, Served, bucket_engine, preserve_opaque_header, row};
 use crate::app::RequestEnvelope;
 use crate::app::multipart_usecase::{DefaultMultipartUsecase, UploadPartTarget, UploadPartWriteInput, UploadPartWriteOutput};
 use crate::app::object::FrameTrailers;
 use crate::app::object_usecase::{DefaultObjectUsecase, PutObjectWriteInput, PutObjectWriteOutput};
+use crate::bucket_engine::dispatch::bound_bucket;
 use crate::runtime_sources::AppContext;
 use crate::storage_api::server::http::access::access_owned::object_write::{
     PutObjectAuthorization, authorize_put_object, authorize_upload_part,
@@ -63,6 +64,9 @@ impl Served for dto::PutObject {
     }
 
     async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
+        if let Some(bound) = bound_bucket(request.input().bucket.as_str())? {
+            return bucket_engine::put_object(&bound, &envelope, request.into_input()).await;
+        }
         let retain_until = put_object_retain_until(&request)?;
         let mut input = native_input(request.into_input(), retain_until);
         input.version_id = request_version_id(&envelope);

@@ -14,6 +14,7 @@
 
 //! Gateway registrations for object copy and multipart completion.
 
+use super::bucket_engine::refuse_engine_copy_source;
 use super::object_write::{request_version_id, retain_until_with_offset};
 use super::{OpRow, Served, row};
 use crate::app::multipart_usecase::{UploadPartCopyWriteInput, UploadPartTarget};
@@ -97,6 +98,7 @@ impl Served for dto::CopyObject {
 
     async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
         let source = copy_source(&request)?;
+        refuse_engine_copy_source(source.as_ref(), Self::NAME)?;
         let retain_until_offset = request.context().object_lock_retain_until_offset_seconds();
         let input = copy_input(request.into_input(), source, request_version_id(&envelope), retain_until_offset)?;
         let output = DefaultObjectUsecase::with_context(context)
@@ -130,6 +132,7 @@ impl Served for dto::UploadPartCopy {
 
     async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
         let source = copy_source(&request)?.ok_or_else(|| s3_error!(NotImplemented))?;
+        refuse_engine_copy_source(Some(&source), Self::NAME)?;
         let input = request.into_input();
         let input = UploadPartCopyWriteInput {
             target: UploadPartTarget::Gateway {

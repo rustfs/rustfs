@@ -528,6 +528,8 @@ pub(crate) mod startup {
             INLINE_BLOCK_ENV, OPTIMIZE_ENV, RRS_ENV, STANDARD_ENV,
         };
         pub(crate) use crate::storage::storage_api::ecstore_storage::DynamicECStoreHandle;
+        #[cfg(all(feature = "nixl", target_os = "linux"))]
+        pub(crate) use crate::storage::storage_api::rpc_consumer::nixl_server;
         #[cfg(feature = "internode-transport")]
         pub(crate) use crate::storage::storage_api::rpc_consumer::{
             ExternalControlService, InstalledControlService, InternodeDataTransport, PeerControlClient,
@@ -636,6 +638,18 @@ pub(crate) mod pool_reload {
     pub(crate) use crate::storage::storage_api::{StorageError, get_global_notification_sys};
 }
 
+pub(crate) mod bucket_engine {
+    pub(crate) use crate::storage::storage_api::ECStore;
+    pub(crate) use crate::storage::storage_api::contract::list::ListOperations;
+    pub(crate) use crate::storage::storage_api::ecstore_bucket::metadata::{BUCKET_ENGINE_CONFIG, BucketMetadata};
+    pub(crate) use crate::storage::storage_api::ecstore_bucket::metadata_sys::{
+        capture_bucket_metadata_incarnation, get as get_bucket_metadata, register_bucket_config_subscriber, update_if_incarnation,
+    };
+    pub(crate) use crate::storage::storage_api::{
+        StorageError, get_bucket_sse_config, get_global_endpoints_opt, get_global_notification_sys,
+    };
+}
+
 pub(crate) mod on_demand_migration {
     pub(crate) use crate::storage::storage_api::ECStore;
     pub(crate) use crate::storage::storage_api::StorageObjectOptions as ObjectOptions;
@@ -644,7 +658,7 @@ pub(crate) mod on_demand_migration {
     };
     pub(crate) use crate::storage::storage_api::ecstore_bucket::metadata::BUCKET_ON_DEMAND_MIGRATION_CONFIG;
     pub(crate) use crate::storage::storage_api::ecstore_bucket::metadata_sys::{
-        BUCKET_CONFIG_PUBLISH_HOOK, get_on_demand_migration_config, get_on_demand_migration_config_in,
+        get_on_demand_migration_config, get_on_demand_migration_config_in, register_bucket_config_subscriber,
     };
     pub(crate) use crate::storage::storage_api::ecstore_bucket::remote_s3_client;
     pub(crate) use crate::storage::storage_api::ecstore_config::com::{read_config_with_metadata, save_config_with_opts};

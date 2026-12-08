@@ -21,6 +21,7 @@ use crate::storage_api_contracts::{
     },
 };
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use tokio::sync::{Mutex, Notify, OwnedRwLockReadGuard};
@@ -1842,24 +1843,28 @@ impl ObjectOptions {
     }
 
     pub fn put_replication_state(&self) -> ReplicationState {
-        if self
+        self.put_replication_state_ref().into_owned()
+    }
+
+    pub(crate) fn put_replication_state_ref(&self) -> Cow<'_, ReplicationState> {
+        if let Some(state) = self
             .delete_replication
             .as_ref()
-            .is_some_and(|state| !state.replica_status.is_empty())
+            .filter(|state| !state.replica_status.is_empty())
         {
-            return self.delete_replication.clone().unwrap_or_default();
+            return Cow::Borrowed(state);
         }
 
         let rs = match rustfs_utils::http::get_str(&self.user_defined, rustfs_utils::http::SUFFIX_REPLICATION_STATUS) {
             Some(v) => v,
-            None => return ReplicationState::default(),
+            None => return Cow::Owned(ReplicationState::default()),
         };
 
-        ReplicationState {
+        Cow::Owned(ReplicationState {
             replication_status_internal: Some(rs.to_string()),
             targets: replication_statuses_map(rs.as_str()),
             ..Default::default()
-        }
+        })
     }
 
     pub fn precondition_check(&self, obj_info: &ObjectInfo) -> Result<()> {
@@ -2261,10 +2266,10 @@ impl ObjectInfo {
     }
 
     pub fn compression_read_plan(&self) -> Result<(CompressionAlgorithm, crate::io_support::rio::ReadCompressionBackend, bool)> {
-        let scheme = rustfs_utils::http::get_str(&self.user_defined, rustfs_utils::http::SUFFIX_COMPRESSION);
+        let scheme = rustfs_utils::http::get_str_ref(&self.user_defined, rustfs_utils::http::SUFFIX_COMPRESSION);
 
         if let Some(scheme) = scheme {
-            let (algorithm, backend) = crate::io_support::rio::compression_scheme_to_read_plan(&scheme)?;
+            let (algorithm, backend) = crate::io_support::rio::compression_scheme_to_read_plan(scheme)?;
             Ok((algorithm, backend, true))
         } else {
             Ok((CompressionAlgorithm::None, crate::io_support::rio::ReadCompressionBackend::Legacy, false))
@@ -2344,14 +2349,23 @@ impl ObjectInfo {
     }
 
     pub fn get_actual_size(&self) -> std::io::Result<i64> {
-        if self.actual_size < -1 || (self.actual_size == -1 && !self.is_compressed()) {
-            return Err(std::io::Error::other("invalid negative actual size"));
-        }
+        self.resolve_actual_size(false)
+    }
+
+    /// Resolve the plaintext size once the read plan has validated compression.
+    pub(super) fn compressed_actual_size(&self) -> std::io::Result<i64> {
+        self.resolve_actual_size(true)
+    }
+
+    fn resolve_actual_size(&self, known_compressed: bool) -> std::io::Result<i64> {
         if self.actual_size > 0 {
             return Ok(self.actual_size);
         }
+        if self.actual_size < -1 {
+            return Err(std::io::Error::other("invalid negative actual size"));
+        }
 
-        if self.is_compressed() {
+        if known_compressed || self.is_compressed() {
             if let Some(size_str) = rustfs_utils::http::get_str_ref(&self.user_defined, rustfs_utils::http::SUFFIX_ACTUAL_SIZE)
                 && !size_str.is_empty()
             {
@@ -2384,6 +2398,9 @@ impl ObjectInfo {
             return Ok(actual_size);
         }
 
+        if self.actual_size == -1 {
+            return Err(std::io::Error::other("invalid negative actual size"));
+        }
         if let Some(size) = self.encryption_original_size()? {
             return Ok(size);
         }
@@ -2537,13 +2554,14 @@ impl ObjectInfo {
             tier: fi.transition_tier.clone(),
         };
 
-        clean_metadata(&mut metadata);
-        // Keep persisted layout markers out of the metadata returned to callers.
-        metadata.retain(|key, _| {
-            rustfs_utils::http::metadata_compat::strip_internal_prefix_preserving_case(key).is_none_or(|suffix| {
+        // ETag, expiration, and tags have already been taken from the map.
+        metadata.retain(|key, value| match key.as_str() {
+            "md5Sum" | "last-modified" => false,
+            metadata_keys::STORAGE_CLASS => value != storageclass::STANDARD,
+            _ => rustfs_utils::http::metadata_compat::strip_internal_prefix_preserving_case(key).is_none_or(|suffix| {
                 !suffix.eq_ignore_ascii_case(crate::object_api::EC_READ_QUANTUM_INFO_INTERNAL_SUFFIX)
                     && !suffix.eq_ignore_ascii_case(crate::object_api::EC_BLOCK_SIZE_INFO_INTERNAL_SUFFIX)
-            })
+            }),
         });
         let ec_block_size = (!fi.deleted && !is_remote && fi.erasure.block_size > 0).then_some(fi.erasure.block_size);
 
@@ -3225,6 +3243,10 @@ mod tests {
         let state = opts.put_replication_state();
 
         assert_eq!(state.composite_replication_status(), ReplicationStatusType::Replica);
+        let borrowed = opts.put_replication_state_ref();
+        assert!(matches!(&borrowed, Cow::Borrowed(value) if std::ptr::eq(*value, opts.delete_replication.as_ref().unwrap())));
+        let filemeta = crate::bucket::replication::replication_state_to_filemeta(&borrowed);
+        assert_eq!(filemeta.replica_status.as_str(), ReplicationStatusType::Replica.as_str());
     }
 
     #[test]
@@ -3713,6 +3735,10 @@ mod tests {
                 Some(storageclass::STANDARD),
                 "{legacy_label} was only a label and must report the effective STANDARD layout"
             );
+            assert_eq!(
+                info.user_defined.get(metadata_keys::STORAGE_CLASS).map(String::as_str),
+                Some(legacy_label)
+            );
         }
     }
 
@@ -3753,7 +3779,7 @@ mod tests {
             map
         };
 
-        let info = ObjectInfo {
+        let mut info = ObjectInfo {
             size: 12,
             actual_size: 0,
             user_defined: Arc::new(user_defined),
@@ -3771,6 +3797,17 @@ mod tests {
         };
 
         assert_eq!(info.get_actual_size().unwrap(), 9);
+        assert_eq!(info.compressed_actual_size().unwrap(), 9);
+
+        info.actual_size = -1;
+        assert_eq!(info.get_actual_size().unwrap(), 9);
+        assert_eq!(info.compressed_actual_size().unwrap(), 9);
+
+        info.user_defined = Arc::default();
+        assert!(info.get_actual_size().is_err());
+
+        info.actual_size = -2;
+        assert!(info.compressed_actual_size().is_err());
     }
 
     #[test]
@@ -4557,6 +4594,9 @@ mod tests {
             .expect("decode fileinfo");
         fi.metadata.insert("etag".to_string(), "etag-123".to_string());
         fi.metadata.insert("md5Sum".to_string(), "md5-123".to_string());
+        fi.metadata.insert("last-modified".to_string(), "ignored".to_string());
+        fi.metadata
+            .insert("x-amz-meta-last-modified".to_string(), "retained".to_string());
         fi.metadata.insert("expires".to_string(), "2024-01-16T10:30:00Z".to_string());
         fi.metadata
             .insert(AMZ_OBJECT_TAGGING.to_string(), "env=prod&team=storage".to_string());
@@ -4568,6 +4608,20 @@ mod tests {
         let owned = ObjectInfo::from_owned_file_info(fi, "bucket", "photos/a.jpg", true);
         assert!(owned.inlined);
         assert!(owned.transitioned_object.free_version);
+        assert_eq!(owned.etag.as_deref(), Some("etag-123"));
+        assert_eq!(owned.expires, Some(time::macros::datetime!(2024-01-16 10:30 UTC)));
+        assert_eq!(owned.user_tags.as_str(), "env=prod&team=storage");
+        for key in [
+            "etag",
+            "expires",
+            AMZ_OBJECT_TAGGING,
+            "md5Sum",
+            "last-modified",
+            metadata_keys::STORAGE_CLASS,
+        ] {
+            assert!(!owned.user_defined.contains_key(key), "projected metadata must omit {key}");
+        }
+        assert_eq!(owned.user_defined.get("x-amz-meta-last-modified").map(String::as_str), Some("retained"));
         assert_eq!(
             (
                 &owned.bucket,

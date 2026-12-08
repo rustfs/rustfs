@@ -26,6 +26,7 @@ use crate::diagnostics::get::{
 };
 use crate::disk::error::DiskError;
 use crate::disk::error_reduce::OBJECT_OP_IGNORED_ERRS;
+#[cfg(test)]
 use crate::set_disk::file_info_is_valid_for_metadata;
 use rustfs_filemeta::FileInfo;
 use uuid::Uuid;
@@ -133,7 +134,8 @@ impl MetadataQuorumAccumulator {
     }
 
     fn observe_file_info_with_index(&mut self, disk_index: Option<usize>, file_info: &FileInfo) -> bool {
-        if !file_info_is_valid_for_metadata(file_info) {
+        let delete_marker = file_info.is_canonical_delete_marker();
+        if !delete_marker && !file_info.has_valid_erasure_geometry() {
             self.hard_errors = self.hard_errors.saturating_add(1);
             return false;
         }
@@ -145,23 +147,20 @@ impl MetadataQuorumAccumulator {
             self.matching_version_votes = self.matching_version_votes.saturating_add(1);
         }
 
-        if file_info.is_canonical_delete_marker() {
+        if delete_marker {
             self.delete_marker_seen = true;
-            if let Some((_, votes)) = self
+            let candidate_votes = if let Some((_, votes)) = self
                 .delete_marker_candidates
                 .iter_mut()
                 .find(|(candidate, _)| metadata_early_stop_candidate_matches(candidate, file_info))
             {
                 *votes = votes.saturating_add(1);
+                *votes
             } else {
                 self.delete_marker_candidates.push((file_info.clone(), 1));
-            }
-            self.delete_marker_votes = self
-                .delete_marker_candidates
-                .iter()
-                .map(|(_, votes)| *votes)
-                .max()
-                .unwrap_or_default();
+                1
+            };
+            self.delete_marker_votes = self.delete_marker_votes.max(candidate_votes);
             self.conflicting_metadata |= self.delete_marker_candidates.len() > 1;
             return true;
         }
@@ -686,6 +685,27 @@ mod tests {
         metadata.version_id = Some(nil);
         accumulator.observe_file_info_at(1, &metadata);
         assert_eq!(accumulator.matching_version_votes, 1);
+    }
+
+    #[test]
+    fn metadata_observation_tracks_maximum_marker_votes_when_the_leader_changes() {
+        let mut accumulator = MetadataQuorumAccumulator::new(8, 4, true);
+        let first = FileInfo {
+            volume: "bucket".to_owned(),
+            name: "object".to_owned(),
+            deleted: true,
+            mod_time: Some(OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1)),
+            ..Default::default()
+        };
+        let second = FileInfo {
+            mod_time: Some(OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(2)),
+            ..first.clone()
+        };
+        for (marker, expected) in [(&first, 1), (&first, 2), (&second, 2), (&second, 2), (&second, 3)] {
+            accumulator.observe_file_info(marker);
+            assert_eq!(accumulator.delete_marker_votes, expected);
+        }
+        assert!(accumulator.conflicting_metadata);
     }
 
     #[test]

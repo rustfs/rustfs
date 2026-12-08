@@ -177,6 +177,16 @@ const METRIC_DECOMMISSION_OBJECT_ATTEMPTS_TOTAL: &str = "rustfs_decommission_obj
 /// Highest per-entry attempt count, including its deferred replay. A new
 /// listing after a durable pause starts a new observation.
 const METRIC_DECOMMISSION_OBJECT_ATTEMPTS_MAX: &str = "rustfs_decommission_object_attempts_max";
+/// Terminal entry-attempt failures that resolve to a deferred round replay,
+/// by bounded cause. A replay that defers again is another entry attempt and
+/// increments again.
+const METRIC_DECOMMISSION_ENTRY_DEFERRALS_TOTAL: &str = "rustfs_decommission_entry_deferrals_total";
+/// Settled decommission item outcomes, incremented one-for-one with the
+/// persisted pool progress counters.
+const METRIC_DECOMMISSION_OBJECTS_DECOMMISSIONED_TOTAL: &str = "rustfs_decommission_objects_decommissioned_total";
+const METRIC_DECOMMISSION_BYTES_DECOMMISSIONED_TOTAL: &str = "rustfs_decommission_bytes_decommissioned_total";
+const METRIC_DECOMMISSION_OBJECTS_FAILED_TOTAL: &str = "rustfs_decommission_objects_failed_total";
+const METRIC_DECOMMISSION_BYTES_FAILED_TOTAL: &str = "rustfs_decommission_bytes_failed_total";
 /// Wait time spent inside a single target capacity gate retry.
 const METRIC_DECOMMISSION_CAPACITY_GATE_WAIT_SECONDS: &str = "rustfs_decommission_capacity_gate_wait_seconds";
 const METRIC_DECOMMISSION_CAPACITY_PREDICTED_BYTES: &str = "rustfs_decommission_capacity_predicted_physical_bytes";
@@ -3573,9 +3583,29 @@ fn count_decommission_item(meta: &mut PoolMeta, idx: usize, size: usize, failed:
     if failed {
         info.items_decommission_failed += 1;
         info.bytes_failed += size;
+        metrics::counter!(
+            METRIC_DECOMMISSION_OBJECTS_FAILED_TOTAL,
+            "pool_index" => idx.to_string()
+        )
+        .increment(1);
+        metrics::counter!(
+            METRIC_DECOMMISSION_BYTES_FAILED_TOTAL,
+            "pool_index" => idx.to_string()
+        )
+        .increment(u64::try_from(size).unwrap_or(u64::MAX));
     } else {
         info.items_decommissioned += 1;
         info.bytes_done += size;
+        metrics::counter!(
+            METRIC_DECOMMISSION_OBJECTS_DECOMMISSIONED_TOTAL,
+            "pool_index" => idx.to_string()
+        )
+        .increment(1);
+        metrics::counter!(
+            METRIC_DECOMMISSION_BYTES_DECOMMISSIONED_TOTAL,
+            "pool_index" => idx.to_string()
+        )
+        .increment(u64::try_from(size).unwrap_or(u64::MAX));
     }
 
     Ok(())
@@ -6195,6 +6225,40 @@ enum DecommissionEntryOutcome {
     Deferred(Error),
 }
 
+/// Bounded metric cause of an entry failure that is deferred to the round's
+/// replay. The labels are a closed set so contention cannot grow metric
+/// cardinality.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecommissionEntryDeferralCause {
+    GateBusy,
+    IntentConflict,
+    StaleTarget,
+    SourceCleanup,
+    CopyQuorum,
+    CopyLockUnavailable,
+}
+
+impl DecommissionEntryDeferralCause {
+    fn label(self) -> &'static str {
+        match self {
+            Self::GateBusy => "gate_busy",
+            Self::IntentConflict => "intent_conflict",
+            Self::StaleTarget => "stale_target",
+            Self::SourceCleanup => "source_cleanup",
+            Self::CopyQuorum => "copy_quorum",
+            Self::CopyLockUnavailable => "copy_lock_unavailable",
+        }
+    }
+}
+
+/// How a terminal entry-attempt failure resolves for the current round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecommissionEntryFailure {
+    Deferred(DecommissionEntryDeferralCause),
+    Complete,
+    Fatal,
+}
+
 /// Decide what a terminal entry-attempt failure means for the current round.
 ///
 /// Target-gate and capacity-intent contention is a property of the target pool,
@@ -6207,19 +6271,43 @@ enum DecommissionEntryOutcome {
 /// lost drive quorum or could not acquire an object namespace lock through its in-place
 /// retries: the source still holds the version and the next attempt copies it
 /// again. Every other failure stays terminal.
-fn resolve_decommission_entry_failure(err: Error) -> Result<DecommissionEntryOutcome> {
-    if is_decommission_source_cleanup_retryable_error(&err)
-        || is_decommission_copy_quorum_deferral(&err)
-        || is_decommission_copy_lock_unavailable_deferral(&err)
-    {
-        return Ok(DecommissionEntryOutcome::Deferred(err));
+fn classify_decommission_entry_failure(err: &Error) -> DecommissionEntryFailure {
+    if is_decommission_source_cleanup_retryable_error(err) {
+        return DecommissionEntryFailure::Deferred(DecommissionEntryDeferralCause::SourceCleanup);
     }
-    match classify_decommission_capacity_failure(&err) {
-        DecommissionCapacityFailure::TargetGateBusy { .. }
-        | DecommissionCapacityFailure::IntentConflict
-        | DecommissionCapacityFailure::StaleTargetSelection { .. } => Ok(DecommissionEntryOutcome::Deferred(err)),
-        DecommissionCapacityFailure::BenignContention => Ok(DecommissionEntryOutcome::Complete),
-        DecommissionCapacityFailure::Fatal => Err(err),
+    if is_decommission_copy_quorum_deferral(err) {
+        return DecommissionEntryFailure::Deferred(DecommissionEntryDeferralCause::CopyQuorum);
+    }
+    if is_decommission_copy_lock_unavailable_deferral(err) {
+        return DecommissionEntryFailure::Deferred(DecommissionEntryDeferralCause::CopyLockUnavailable);
+    }
+    match classify_decommission_capacity_failure(err) {
+        DecommissionCapacityFailure::TargetGateBusy { .. } => {
+            DecommissionEntryFailure::Deferred(DecommissionEntryDeferralCause::GateBusy)
+        }
+        DecommissionCapacityFailure::IntentConflict => {
+            DecommissionEntryFailure::Deferred(DecommissionEntryDeferralCause::IntentConflict)
+        }
+        DecommissionCapacityFailure::StaleTargetSelection { .. } => {
+            DecommissionEntryFailure::Deferred(DecommissionEntryDeferralCause::StaleTarget)
+        }
+        DecommissionCapacityFailure::BenignContention => DecommissionEntryFailure::Complete,
+        DecommissionCapacityFailure::Fatal => DecommissionEntryFailure::Fatal,
+    }
+}
+
+/// Resolve a terminal entry-attempt failure and count a deferral with its
+/// bounded cause. The counter and the returned outcome share one
+/// classification, so a deferral cannot be counted without being deferred or
+/// deferred without being counted.
+fn resolve_decommission_entry_failure(err: Error) -> Result<DecommissionEntryOutcome> {
+    match classify_decommission_entry_failure(&err) {
+        DecommissionEntryFailure::Deferred(cause) => {
+            metrics::counter!(METRIC_DECOMMISSION_ENTRY_DEFERRALS_TOTAL, "cause" => cause.label()).increment(1);
+            Ok(DecommissionEntryOutcome::Deferred(err))
+        }
+        DecommissionEntryFailure::Complete => Ok(DecommissionEntryOutcome::Complete),
+        DecommissionEntryFailure::Fatal => Err(err),
     }
 }
 
@@ -30805,6 +30893,109 @@ mod tests {
         assert!(resolve_decommission_entry_failure(Error::OperationCanceled).is_err());
     }
 
+    /// One deferral error per cause, in the order the entry resolver checks
+    /// them.
+    fn decommission_entry_deferral_test_errors() -> [(Error, DecommissionEntryDeferralCause); 6] {
+        let source_cleanup =
+            resolve_decommission_entry_cleanup_delete_result::<()>(Err(Error::ErasureWriteQuorum), "bucket-a", "obj.txt")
+                .expect_err("cleanup quorum failure should surface");
+        let copy_quorum = decommission_copy_quorum_deferral("put_object", "bucket-a", "object-a", Error::ErasureWriteQuorum);
+        let copy_lock_unavailable = decommission_copy_lock_unavailable_deferral(
+            "migrate_object",
+            "bucket-a",
+            "object-a",
+            Error::Lock(rustfs_lock::LockError::timeout(
+                "bucket-a/object-a@latest",
+                std::time::Duration::from_secs(5),
+            )),
+        );
+        let gate_busy = decommission_target_gate_busy_error(2);
+        let intent_conflict =
+            decommission_capacity_blocked_error("decommission target mutation has an unresolved target capacity intent");
+        let [stale_target, _] = stale_target_selection_test_errors();
+        [
+            (source_cleanup, DecommissionEntryDeferralCause::SourceCleanup),
+            (copy_quorum, DecommissionEntryDeferralCause::CopyQuorum),
+            (copy_lock_unavailable, DecommissionEntryDeferralCause::CopyLockUnavailable),
+            (gate_busy, DecommissionEntryDeferralCause::GateBusy),
+            (intent_conflict, DecommissionEntryDeferralCause::IntentConflict),
+            (stale_target, DecommissionEntryDeferralCause::StaleTarget),
+        ]
+    }
+
+    /// Every deferral path maps to its own bounded cause. Benign and fatal
+    /// failures map to no cause, so they cannot produce a deferral label.
+    #[test]
+    fn decommission_entry_failure_maps_each_deferral_cause() {
+        for (err, expected) in decommission_entry_deferral_test_errors() {
+            assert_eq!(
+                classify_decommission_entry_failure(&err),
+                DecommissionEntryFailure::Deferred(expected),
+                "unexpected cause for {err}"
+            );
+        }
+        assert_eq!(
+            classify_decommission_entry_failure(&Error::ObjectNotFound("bucket".to_string(), "object".to_string())),
+            DecommissionEntryFailure::Complete
+        );
+        assert_eq!(classify_decommission_entry_failure(&Error::SlowDown), DecommissionEntryFailure::Fatal);
+    }
+
+    /// Only resolutions that actually defer increment the deferral counter,
+    /// and each contributes exactly one sample under its cause. Benign and
+    /// fatal resolutions must leave the counter untouched.
+    #[test]
+    fn decommission_entry_deferral_counter_counts_each_cause_once() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let errors = decommission_entry_deferral_test_errors();
+        // Derive the labels before resolving by value: cloning a
+        // StorageError::Io rebuilds it from its rendered message and drops the
+        // typed source chain the deferral classification relies on.
+        let expected = errors
+            .iter()
+            .map(|(_, cause)| (cause.label().to_string(), 1_u64))
+            .collect::<HashMap<_, _>>();
+        metrics::with_local_recorder(&recorder, || {
+            for (err, _) in errors {
+                let rendered = err.to_string();
+                assert!(
+                    matches!(resolve_decommission_entry_failure(err), Ok(DecommissionEntryOutcome::Deferred(_))),
+                    "the classified deferral must defer: {rendered}"
+                );
+            }
+            assert!(matches!(
+                resolve_decommission_entry_failure(Error::ObjectNotFound("bucket".to_string(), "object".to_string())),
+                Ok(DecommissionEntryOutcome::Complete)
+            ));
+            assert!(resolve_decommission_entry_failure(Error::SlowDown).is_err());
+        });
+
+        let counts = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(composite, _, _, _)| composite.key().name() == METRIC_DECOMMISSION_ENTRY_DEFERRALS_TOTAL)
+            .map(|(composite, _, _, value)| {
+                let cause = composite
+                    .key()
+                    .labels()
+                    .find(|label| label.key() == "cause")
+                    .expect("the deferral counter must carry a cause label")
+                    .value()
+                    .to_string();
+                let DebugValue::Counter(value) = value else {
+                    panic!("the deferral counter must be a counter");
+                };
+                (cause, value)
+            })
+            .collect::<HashMap<_, _>>();
+
+        assert_eq!(counts, expected);
+    }
+
     #[test]
     fn decommission_copy_cleanup_safe_error_accepts_missing_source_errors() {
         assert!(is_decommission_copy_cleanup_safe_error(&Error::ObjectNotFound(
@@ -37619,6 +37810,70 @@ mod pools_tests {
         assert_eq!(info.bytes_done, 32);
         assert_eq!(info.items_decommission_failed, 1);
         assert_eq!(info.bytes_failed, 16);
+    }
+
+    /// The streamed progress counters mirror the persisted item counters
+    /// one-for-one under the source pool label, and a rejected count writes
+    /// neither.
+    #[test]
+    fn test_count_decommission_item_emits_progress_counters() {
+        use super::{
+            METRIC_DECOMMISSION_BYTES_DECOMMISSIONED_TOTAL, METRIC_DECOMMISSION_BYTES_FAILED_TOTAL,
+            METRIC_DECOMMISSION_OBJECTS_DECOMMISSIONED_TOTAL, METRIC_DECOMMISSION_OBJECTS_FAILED_TOTAL,
+        };
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let mut meta = PoolMeta {
+            pools: vec![PoolStatus {
+                id: 0,
+                cmd_line: "pool-0".to_string(),
+                last_update: OffsetDateTime::UNIX_EPOCH,
+                decommission: Some(PoolDecommissionInfo::default()),
+            }],
+            ..Default::default()
+        };
+
+        metrics::with_local_recorder(&recorder, || {
+            count_decommission_item(&mut meta, 0, 32, false).expect("success counter should be updated");
+            count_decommission_item(&mut meta, 0, 16, true).expect("failed counter should be updated");
+            count_decommission_item(&mut meta, 9, 8, false).expect_err("an invalid pool index must not count");
+        });
+
+        let counters = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(composite, _, _, _)| {
+                [
+                    METRIC_DECOMMISSION_OBJECTS_DECOMMISSIONED_TOTAL,
+                    METRIC_DECOMMISSION_BYTES_DECOMMISSIONED_TOTAL,
+                    METRIC_DECOMMISSION_OBJECTS_FAILED_TOTAL,
+                    METRIC_DECOMMISSION_BYTES_FAILED_TOTAL,
+                ]
+                .contains(&composite.key().name())
+            })
+            .map(|(composite, _, _, value)| {
+                assert_eq!(
+                    composite
+                        .key()
+                        .labels()
+                        .map(|label| (label.key().to_string(), label.value().to_string()))
+                        .collect::<Vec<_>>(),
+                    vec![("pool_index".to_string(), "0".to_string())]
+                );
+                let DebugValue::Counter(value) = value else {
+                    panic!("the progress counter must be a counter");
+                };
+                (composite.key().name().to_string(), value)
+            })
+            .collect::<HashMap<_, _>>();
+
+        assert_eq!(counters.get(METRIC_DECOMMISSION_OBJECTS_DECOMMISSIONED_TOTAL), Some(&1), "{counters:?}");
+        assert_eq!(counters.get(METRIC_DECOMMISSION_BYTES_DECOMMISSIONED_TOTAL), Some(&32), "{counters:?}");
+        assert_eq!(counters.get(METRIC_DECOMMISSION_OBJECTS_FAILED_TOTAL), Some(&1), "{counters:?}");
+        assert_eq!(counters.get(METRIC_DECOMMISSION_BYTES_FAILED_TOTAL), Some(&16), "{counters:?}");
     }
 
     #[test]

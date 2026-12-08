@@ -1412,7 +1412,7 @@ impl GetObjectFileInfo {
         self.as_parts().2
     }
 
-    fn shuffled_non_inline(&self) -> Option<(&[FileInfo], &[Option<DiskStore>])> {
+    fn shuffled_non_inline(&self) -> Option<&ShuffledNonInlineMetadata> {
         let entry = match (&self.owned, &self.shared) {
             (
                 Some(OwnedGetObjectFileInfo {
@@ -1424,10 +1424,7 @@ impl GetObjectFileInfo {
             (None, Some(entry)) => Some(entry),
             _ => None,
         }?;
-        entry
-            .shuffled_non_inline
-            .as_ref()
-            .map(|(files, disks)| (files.as_slice(), disks.as_slice()))
+        entry.shuffled_non_inline.as_ref()
     }
 
     fn has_late_metadata_fanout(&self) -> bool {
@@ -5876,8 +5873,12 @@ impl SetDisks {
         hasher.finish()
     }
 
+    #[cfg(test)]
     fn get_object_metadata_cache_generation(&self, bucket: &str, object: &str) -> Option<GetObjectMetadataCacheGeneration> {
-        let hash = self.get_object_metadata_cache_hash(bucket, object);
+        self.get_object_metadata_cache_generation_for_hash(self.get_object_metadata_cache_hash(bucket, object))
+    }
+
+    fn get_object_metadata_cache_generation_for_hash(&self, hash: u64) -> Option<GetObjectMetadataCacheGeneration> {
         let hash_bytes = hash.to_le_bytes();
         let index = usize::from(u16::from_le_bytes([hash_bytes[0], hash_bytes[1]]) % GET_OBJECT_METADATA_CACHE_FENCE_SHARDS);
         let value = self.get_object_metadata_cache_generations[index].load(Ordering::Acquire);
@@ -5902,7 +5903,7 @@ impl SetDisks {
             hash,
         };
         self.get_object_metadata_cache
-            .invalidate(&GetObjectMetadataCacheKey::new(bucket, object, previous))
+            .invalidate(&GetObjectMetadataCacheLookupKey::new(bucket, object, previous))
             .await;
         #[cfg(test)]
         record_metadata_cache_invalidation(bucket, object);
@@ -6755,6 +6756,20 @@ impl ReadPathPlan {
         Self { shape, plain }
     }
 
+    fn from_classification(object_info: &ObjectInfo, fi: &FileInfo, class: GetCodecStreamingObjectClass) -> Self {
+        if class == GetCodecStreamingObjectClass::Range {
+            return Self::new(object_info, fi);
+        }
+        let shape = read_path_shape(object_info, fi);
+        // The plain class covers ObjectInfo and the FileInfo compression marker.
+        // FileInfo encryption and transition state still require their own checks.
+        let plain = shape.is_some()
+            && class == GetCodecStreamingObjectClass::PlainSinglePart
+            && !fi.metadata.keys().any(|key| is_object_encryption_marker(key))
+            && !fi.is_remote();
+        Self { shape, plain }
+    }
+
     const fn shape(self) -> Option<ReadPathShape> {
         self.shape
     }
@@ -7120,7 +7135,9 @@ fn try_decode_inline_data_shards(
     }
     let checksum_algo = part_checksum_algorithm(fi, part.number);
     let hash_size = checksum_algo.size();
-    let part_size = inline_erasure_shard_file_size(part.size, fi.erasure.block_size, data_shards, fi.uses_legacy_checksum);
+    let block_size = fi.erasure.block_size;
+    let tail_shard_size = inline_erasure_shard_size(object_size % block_size, data_shards, fi.uses_legacy_checksum);
+    let part_size = object_size / block_size * shard_size + tail_shard_size;
     let encoded_size = part_size
         .div_ceil(frame_size)
         .checked_mul(hash_size)?
@@ -7141,7 +7158,7 @@ fn try_decode_inline_data_shards(
         disk_call_counters::record(_object, disk_call_counters::KIND_BODY_DECODE, 0);
     }
     // A complete object in the first frame can share its verified payload.
-    if object_size <= fi.erasure.block_size && object_size <= part_size && part_size <= frame_size {
+    if object_size <= block_size && object_size <= part_size && part_size <= frame_size {
         let raw = data_files.first()?.data.as_ref()?;
         let verified = coding::verified_bitrot_frame(&checksum_algo, skip_verify_bitrot, raw).ok()?;
         return Some(raw.slice_ref(verified.get(..object_size)?));
@@ -7149,10 +7166,13 @@ fn try_decode_inline_data_shards(
 
     let mut body = Vec::with_capacity(object_size);
     if frame_size == shard_size {
-        for (frame, offset) in (0..object_size).step_by(fi.erasure.block_size).enumerate() {
-            let block_length = fi.erasure.block_size.min(object_size - offset);
-            let read_length =
-                inline_erasure_shard_file_size(block_length, fi.erasure.block_size, data_shards, fi.uses_legacy_checksum);
+        for (frame, offset) in (0..object_size).step_by(block_size).enumerate() {
+            let block_length = block_size.min(object_size - offset);
+            let read_length = if block_length == block_size {
+                shard_size
+            } else {
+                tail_shard_size
+            };
             if read_length == 0 || read_length > shard_size {
                 return None;
             }
@@ -7213,6 +7233,14 @@ async fn try_read_inline_data_shards_direct(
     let shards_needed = object_size.div_ceil(read_length);
     if shards_needed > data_shards {
         return None;
+    }
+    if shards_needed == 1 {
+        let body = readers.first_mut()?.as_mut()?.read_verified_shard(read_length).await.ok()?;
+        return Some(if object_size == body.len() {
+            body
+        } else {
+            body.slice(..object_size)
+        });
     }
     let encoded_capacity = read_length.checked_mul(shards_needed)?;
     let mut body = Vec::with_capacity(encoded_capacity);
@@ -7351,11 +7379,13 @@ fn collect_inline_data_shard_fileinfos_from_observations<'a>(
         .ok_or(GET_METADATA_EARLY_STOP_REASON_DATA_READ_INLINE_MISSING_SHARD)
 }
 
+type DeleteLockFailures = HashMap<Arc<str>, HashMap<Arc<str>, String>>;
+
 impl SetDisks {
     async fn acquire_dist_delete_object_locks_batch(
         &self,
         batch: &rustfs_lock::BatchLockRequest,
-    ) -> (HashMap<(String, String), String>, HashSet<String>, Vec<Vec<rustfs_lock::LockId>>) {
+    ) -> (DeleteLockFailures, HashSet<Arc<str>>, Vec<Vec<rustfs_lock::LockId>>) {
         let requests: Vec<rustfs_lock::LockRequest> = batch
             .requests
             .iter()
@@ -7365,6 +7395,7 @@ impl SetDisks {
                     .with_ttl(rustfs_lock::fast_lock::DEFAULT_LOCK_TIMEOUT)
             })
             .collect();
+        let requests = Arc::new(requests);
 
         let write_quorum = if self.lockers.len() > 1 {
             (self.lockers.len() / 2) + 1
@@ -7388,7 +7419,7 @@ impl SetDisks {
 
         let mut pending = tokio::task::JoinSet::new();
         for (client_idx, client) in self.lockers.iter().cloned().enumerate() {
-            let requests = requests.clone();
+            let requests = Arc::clone(&requests);
             pending.spawn(async move { (client_idx, client.acquire_locks_batch(&requests).await) });
         }
 
@@ -7400,15 +7431,15 @@ impl SetDisks {
 
             match join_result {
                 Ok((client_idx, Ok(responses))) => {
+                    let mut responses = responses.into_iter();
                     for (req_idx, request) in requests.iter().enumerate() {
-                        let response = responses.get(req_idx);
+                        let response = responses.next();
                         match resolution_by_object[req_idx] {
                             ObjectLockResolution::Pending => match response {
                                 Some(response) if response.success => {
                                     let lock_id = response
                                         .lock_info
-                                        .as_ref()
-                                        .map(|lock_info| lock_info.id.clone())
+                                        .map(|lock_info| lock_info.id)
                                         .unwrap_or_else(|| request.lock_id.clone());
                                     lock_ids_by_object[req_idx].push((client_idx, lock_id));
                                 }
@@ -7417,7 +7448,6 @@ impl SetDisks {
                                         errors_by_object[req_idx] = Some(
                                             response
                                                 .error
-                                                .clone()
                                                 .unwrap_or_else(|| "distributed lock acquisition failed".to_string()),
                                         );
                                     }
@@ -7435,8 +7465,7 @@ impl SetDisks {
                                 {
                                     let lock_id = response
                                         .lock_info
-                                        .as_ref()
-                                        .map(|lock_info| lock_info.id.clone())
+                                        .map(|lock_info| lock_info.id)
                                         .unwrap_or_else(|| request.lock_id.clone());
                                     cleanup_lock_ids_by_client[client_idx].push(lock_id);
                                 }
@@ -7504,7 +7533,7 @@ impl SetDisks {
         }
 
         if !pending.is_empty() {
-            let cleanup_requests = requests.clone();
+            let cleanup_requests = Arc::clone(&requests);
             let lockers = self.lockers.clone();
             let handle = tokio::spawn(
                 async move {
@@ -7513,14 +7542,11 @@ impl SetDisks {
                     while let Some(join_result) = pending.join_next().await {
                         match join_result {
                             Ok((client_idx, Ok(responses))) => {
-                                for (req_idx, request) in cleanup_requests.iter().enumerate() {
-                                    if let Some(response) = responses.get(req_idx)
-                                        && response.success
-                                    {
+                                for (request, response) in cleanup_requests.iter().zip(responses) {
+                                    if response.success {
                                         let lock_id = response
                                             .lock_info
-                                            .as_ref()
-                                            .map(|lock_info| lock_info.id.clone())
+                                            .map(|lock_info| lock_info.id)
                                             .unwrap_or_else(|| request.lock_id.clone());
                                         if let Some(client_locks) = late_lock_ids_by_client.get_mut(client_idx) {
                                             client_locks.push(lock_id);
@@ -7537,23 +7563,24 @@ impl SetDisks {
                         }
                     }
 
-                    join_all(lockers.iter().cloned().enumerate().filter_map(|(client_idx, client)| {
-                        let lock_ids = late_lock_ids_by_client.get(client_idx).cloned().unwrap_or_default();
-                        if lock_ids.is_empty() {
-                            None
-                        } else {
-                            Some(async move {
-                                if let Err(err) = client.release_locks_batch(&lock_ids).await {
-                                    warn!(
-                                        client_idx,
-                                        lock_count = lock_ids.len(),
-                                        "failed to cleanup late distributed delete locks in batch: {}",
-                                        err
-                                    );
-                                }
-                            })
-                        }
-                    }))
+                    join_all(lockers.into_iter().zip(late_lock_ids_by_client).enumerate().filter_map(
+                        |(client_idx, (client, lock_ids))| {
+                            if lock_ids.is_empty() {
+                                None
+                            } else {
+                                Some(async move {
+                                    if let Err(err) = client.release_locks_batch(&lock_ids).await {
+                                        warn!(
+                                            client_idx,
+                                            lock_count = lock_ids.len(),
+                                            "failed to cleanup late distributed delete locks in batch: {}",
+                                            err
+                                        );
+                                    }
+                                })
+                            }
+                        },
+                    ))
                     .await;
                 }
                 .instrument(tracing::Span::current()),
@@ -7561,7 +7588,7 @@ impl SetDisks {
             drop(handle);
         }
 
-        let mut failed_map = HashMap::new();
+        let mut failed_map = DeleteLockFailures::new();
         let mut locked_objects = HashSet::new();
         let mut held_lock_ids_by_client = vec![Vec::new(); self.lockers.len()];
         let mut rollback_lock_ids_by_client = vec![Vec::new(); self.lockers.len()];
@@ -7573,15 +7600,15 @@ impl SetDisks {
                     for (client_idx, lock_id) in lock_ids_by_object[req_idx].drain(..) {
                         held_lock_ids_by_client[client_idx].push(lock_id);
                     }
-                    locked_objects.insert(req.key.object.as_ref().to_string());
+                    locked_objects.insert(Arc::clone(&req.key.object));
                 }
                 ObjectLockResolution::Pending | ObjectLockResolution::Failed => {
                     for (client_idx, lock_id) in lock_ids_by_object[req_idx].drain(..) {
                         rollback_lock_ids_by_client[client_idx].push(lock_id);
                     }
-                    failed_map.insert(
-                        (req.key.bucket.as_ref().to_string(), req.key.object.as_ref().to_string()),
-                        errors_by_object[req_idx].clone().unwrap_or_else(|| {
+                    failed_map.entry(Arc::clone(&req.key.bucket)).or_default().insert(
+                        Arc::clone(&req.key.object),
+                        errors_by_object[req_idx].take().unwrap_or_else(|| {
                             format!("failed to acquire distributed delete lock quorum: {success_count}/{write_quorum}")
                         }),
                     );
@@ -7599,23 +7626,24 @@ impl SetDisks {
     }
 
     async fn release_dist_delete_object_locks_batch(&self, lock_ids_by_client: Vec<Vec<rustfs_lock::LockId>>) {
-        join_all(self.lockers.iter().cloned().enumerate().filter_map(|(client_idx, client)| {
-            let lock_ids = lock_ids_by_client.get(client_idx).cloned().unwrap_or_default();
-            if lock_ids.is_empty() {
-                None
-            } else {
-                Some(async move {
-                    if let Err(err) = client.release_locks_batch(&lock_ids).await {
-                        warn!(
-                            client_idx,
-                            lock_count = lock_ids.len(),
-                            "failed to release distributed delete locks in batch: {}",
-                            err
-                        );
-                    }
-                })
-            }
-        }))
+        join_all(self.lockers.iter().cloned().zip(lock_ids_by_client).enumerate().filter_map(
+            |(client_idx, (client, lock_ids))| {
+                if lock_ids.is_empty() {
+                    None
+                } else {
+                    Some(async move {
+                        if let Err(err) = client.release_locks_batch(&lock_ids).await {
+                            warn!(
+                                client_idx,
+                                lock_count = lock_ids.len(),
+                                "failed to release distributed delete locks in batch: {}",
+                                err
+                            );
+                        }
+                    })
+                }
+            },
+        ))
         .await;
     }
 }

@@ -331,7 +331,10 @@ impl ProtocolStorageClient {
             crate::auth::check_key_valid_with_context("", session.access_key(), Some(context.as_ref())).await?;
         let mut envelope =
             self.protocol_authorization_envelope(session, action, bucket, object, listing, (credentials, is_owner))?;
-        authorize_request(&mut envelope, protocol_policy_action(action)).await
+        authorize_request(&mut envelope, protocol_policy_action(action)).await?;
+        // The protocol gateways call the object use cases directly, and the object layer holds
+        // none of an engine-bound bucket's data.
+        crate::bucket_engine::dispatch::refuse_unrouted(bucket, "protocol gateway access")
     }
 
     /// The request the policy engine judges for one protocol operation: the session's peer,
@@ -2339,10 +2342,10 @@ mod bucket_tests {
                 .await
                 .is_ok();
             let expected: serde_json::Value = serde_json::from_str(r#"[
-["head","protocol-bucket-full",{"output":"Output { bucket_region: \"\" }"},1],
+["head","protocol-bucket-full",{"output":"Output { bucket_region: \"us-east-1\" }"},1],
 ["head","protocol-bucket-missing",{"code":"NoSuchBucket","headers":"None","message":"The specified bucket does not exist","status":404},1],
 ["head","xn--reserved",{"code":"NoSuchBucket","headers":"None","message":"The specified bucket does not exist","status":404},1],
-["head","",{"output":"Output { bucket_region: \"\" }"},1],
+["head","",{"output":"Output { bucket_region: \"us-east-1\" }"},1],
 ["head","bad\u0000bucket",{"code":"InternalError","headers":"None","message":"failed to convert through the gateway compatibility seam: bucket: not a bucket name the gateway can write","status":500},1],
 ["delete","protocol-bucket-full",{"code":"BucketNotEmpty","headers":"None","message":"The bucket you tried to delete is not empty","status":409},1],
 ["delete","protocol-bucket-missing",{"code":"NoSuchBucket","headers":"None","message":"The specified bucket does not exist","status":404},1],
@@ -2427,7 +2430,7 @@ mod bucket_tests {
                 .await
                 .is_ok();
             let actual = serde_json::json!({"heads":heads,"delete":deleted,"present":present});
-            let expected: serde_json::Value = serde_json::from_str(r#"{"heads":[["protocol-bucket-bound",{"output":"Output { bucket_region: \"\" }"}],["",{"output":"Output { bucket_region: \"\" }"}]],"delete":{"output":"Output"},"present":false}"#).expect("measured compatibility context answers");
+            let expected: serde_json::Value = serde_json::from_str(r#"{"heads":[["protocol-bucket-bound",{"output":"Output { bucket_region: \"us-east-1\" }"}],["",{"output":"Output { bucket_region: \"us-east-1\" }"}]],"delete":{"output":"Output"},"present":false}"#).expect("measured compatibility context answers");
             assert_eq!(
                 actual, expected,
                 "uninstalled context preserves measured compatibility answers and store state"

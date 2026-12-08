@@ -61,9 +61,9 @@ pub(crate) mod public_api {
     pub use super::{SwiftGetObjectReader, SwiftObjectInfo, SwiftObjectOptions, SwiftPutObjReader};
     pub(crate) use super::{
         SwiftWriteCommitGuard, SwiftWriteCompletion, SwiftWritePlan, acquire_swift_self_copy_lock, get_swift_bucket_metadata,
-        get_swift_bucket_sse_config, get_swift_bucket_usage, prepare_swift_get_object_reader,
-        record_swift_bucket_object_delete_memory, record_swift_bucket_object_write_memory, resolve_swift_object_store_handle,
-        update_swift_bucket_tagging,
+        get_swift_bucket_sse_config, get_swift_bucket_usage, has_unreadable_swift_bucket_tagging,
+        prepare_swift_get_object_reader, record_swift_bucket_object_delete_memory, record_swift_bucket_object_write_memory,
+        resolve_swift_object_store_handle, update_swift_bucket_tagging,
     };
 }
 
@@ -88,6 +88,10 @@ pub type SwiftPutObjReader = <SwiftStore as storage_contracts::ObjectIO>::PutObj
 
 pub(crate) async fn get_swift_bucket_metadata(bucket: &str) -> SwiftStorageResult<Arc<SwiftBucketMetadata>> {
     get_swift_bucket_metadata_from_backend(bucket).await
+}
+
+pub(crate) fn has_unreadable_swift_bucket_tagging(metadata: &SwiftBucketMetadata) -> bool {
+    metadata.xml_config_unreadable_len(BUCKET_TAGGING_CONFIG).is_some()
 }
 
 /// Rewrite the bucket's tagging config through the persisting

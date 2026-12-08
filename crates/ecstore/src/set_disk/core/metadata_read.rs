@@ -63,24 +63,46 @@ use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinSet;
 
 struct MetadataReadTarget {
-    original_bucket: Option<Box<str>>,
-    bucket: Box<str>,
-    object: Box<str>,
-    version_id: Box<str>,
+    text: String,
+    bucket_len: usize,
+    object_len: usize,
+    version_len: usize,
+    has_bucket_alias: bool,
 }
 
 impl MetadataReadTarget {
     fn new(original_bucket: &str, bucket: &str, object: &str, version_id: &str) -> Self {
+        let bucket_alias = (original_bucket != bucket).then_some(original_bucket);
+        let bucket_len = bucket.len();
+        let object_len = object.len();
+        let version_len = version_id.len();
+        let mut text = String::with_capacity(bucket_len + object_len + version_len + bucket_alias.map_or(0, str::len));
+        // The recorded lengths are byte boundaries between whole UTF-8 strings.
+        text.push_str(bucket);
+        text.push_str(object);
+        text.push_str(version_id);
+        if let Some(bucket_alias) = bucket_alias {
+            text.push_str(bucket_alias);
+        }
         Self {
-            original_bucket: (original_bucket != bucket).then(|| original_bucket.into()),
-            bucket: bucket.into(),
-            object: object.into(),
-            version_id: version_id.into(),
+            text,
+            bucket_len,
+            object_len,
+            version_len,
+            has_bucket_alias: bucket_alias.is_some(),
         }
     }
 
-    fn original_bucket(&self) -> &str {
-        self.original_bucket.as_deref().unwrap_or(&self.bucket)
+    fn parts(&self) -> (&str, &str, &str, &str) {
+        let (bucket, rest) = self.text.split_at(self.bucket_len);
+        // Latest-version reads usually have no version or bucket alias bytes.
+        if rest.len() == self.object_len {
+            let original_bucket = if self.has_bucket_alias { "" } else { bucket };
+            return (original_bucket, bucket, rest, "");
+        }
+        let (object, remainder) = rest.split_at(self.object_len);
+        let (version_id, alias) = remainder.split_at(self.version_len);
+        (if self.has_bucket_alias { alias } else { bucket }, bucket, object, version_id)
     }
 }
 
@@ -456,16 +478,21 @@ async fn flush_read_version_coalescer_pending(
 
 pub(super) fn map_batch_read_version_responses(
     expected_items: &[ExpectedBatchReadVersionItem],
-    responses: Vec<BatchReadVersionResp>,
+    mut responses: Vec<BatchReadVersionResp>,
 ) -> impl Iterator<Item = crate::disk::error::Result<FileInfo>> {
-    let (ordered, indexed) = if responses.len() == expected_items.len()
-        && responses
+    let complete = responses.len() == expected_items.len() && {
+        let verified_prefix = responses
             .iter()
             .zip(expected_items)
             .enumerate()
-            .all(|(index, (response, expected))| {
-                response.index == index && batch_read_version_identity_matches(expected, response)
-            }) {
+            .take_while(|(index, (response, expected))| {
+                response.index == *index && batch_read_version_identity_matches(expected, response)
+            })
+            .count();
+        verified_prefix == responses.len()
+            || try_restore_complete_batch_read_version_order(expected_items, &mut responses, verified_prefix)
+    };
+    let (ordered, indexed) = if complete {
         (responses, Vec::new())
     } else {
         let mut results = Vec::new();
@@ -490,6 +517,30 @@ pub(super) fn map_batch_read_version_responses(
             .into_iter()
             .map(|slot| slot.unwrap_or_else(|| Err(DiskError::other("coalesced read_version response missing")))),
     )
+}
+
+fn try_restore_complete_batch_read_version_order(
+    expected_items: &[ExpectedBatchReadVersionItem],
+    responses: &mut [BatchReadVersionResp],
+    verified_prefix: usize,
+) -> bool {
+    if responses.len() != expected_items.len() || responses.len() > u128::BITS as usize {
+        return false;
+    }
+    // These responses already matched both their position and identity.
+    let mut seen = (1_u128 << verified_prefix) - 1;
+    for response in &responses[verified_prefix..] {
+        let Some(expected) = expected_items.get(response.index) else {
+            return false;
+        };
+        let bit = 1_u128 << response.index;
+        if (seen & bit) != 0 || !batch_read_version_identity_matches(expected, response) {
+            return false;
+        }
+        seen |= bit;
+    }
+    disk::restore_batch_read_version_order(responses);
+    true
 }
 
 fn batch_read_version_identity_matches(expected: &ExpectedBatchReadVersionItem, response: &BatchReadVersionResp) -> bool {
@@ -1163,7 +1214,7 @@ impl SetDisks {
             let diagnostic_context = diagnostic_context;
             let task = AbortOnDropJoinHandle(tokio::spawn(crate::cluster::rpc::with_captured_request_id(async move {
                 let read = async move {
-                    let object = target.object.as_ref();
+                    let (original_bucket, bucket, object, version_id) = target.parts();
                     let response_start = timing_enabled.then(Instant::now);
                     Self::record_read_version_call(object, disk_index);
                     #[cfg(test)]
@@ -1174,10 +1225,10 @@ impl SetDisks {
                     }
                     let result = read_version_via_coalescer(
                         disk,
-                        target.original_bucket(),
-                        &target.bucket,
+                        original_bucket,
+                        bucket,
                         object,
-                        &target.version_id,
+                        version_id,
                         &task_opts,
                         allow_coalescing,
                     )
@@ -1428,7 +1479,7 @@ impl SetDisks {
             let diagnostic_context = diagnostic_context;
             let task = join_set.spawn(crate::cluster::rpc::with_captured_request_id(async move {
                 let read = async move {
-                    let object = target.object.as_ref();
+                    let (original_bucket, bucket, object, version_id) = target.parts();
                     let response_start = stage_metrics_enabled.then(Instant::now);
                     let result = if let Some(disk) = disk {
                         #[cfg(test)]
@@ -1449,10 +1500,10 @@ impl SetDisks {
                         }
                         read_version_via_coalescer(
                             disk,
-                            target.original_bucket(),
-                            &target.bucket,
+                            original_bucket,
+                            bucket,
                             object,
-                            &target.version_id,
+                            version_id,
                             &task_opts,
                             allow_coalescing,
                         )
@@ -1940,16 +1991,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn complete_batch_read_version_responses_reorder_in_place_only_after_validation() {
+        let expected = ["a", "b", "c"].map(|name| ExpectedBatchReadVersionItem {
+            path: name.to_owned(),
+            version_id: "version".to_owned(),
+        });
+        let response = |index: usize| BatchReadVersionResp {
+            index,
+            path: expected[index].path.clone(),
+            version_id: expected[index].version_id.clone(),
+            ..Default::default()
+        };
+        let mut shuffled = [response(0), response(2), response(1)];
+        assert!(try_restore_complete_batch_read_version_order(&expected, &mut shuffled, 1));
+        assert_eq!(shuffled.map(|response| response.index), [0, 1, 2]);
+
+        let mut duplicate = [response(0), response(0), response(2)];
+        assert!(!try_restore_complete_batch_read_version_order(&expected, &mut duplicate, 1));
+        let mut wrong_version = [response(0), response(2), response(1)];
+        wrong_version[1].version_id.clear();
+        assert!(!try_restore_complete_batch_read_version_order(&expected, &mut wrong_version, 1));
+        assert_eq!(wrong_version.map(|response| response.index), [0, 2, 1]);
+    }
+
+    #[test]
     fn metadata_read_target_preserves_bucket_alias_and_version() {
         let plain = MetadataReadTarget::new("bucket", "bucket", "object", "");
-        assert_eq!(plain.original_bucket(), "bucket");
-        assert!(plain.version_id.is_empty());
+        assert_eq!(plain.parts(), ("bucket", "bucket", "object", ""));
 
-        let mapped = MetadataReadTarget::new("original", "resolved", "prefix/object", "version");
-        assert_eq!(mapped.original_bucket(), "original");
-        assert_eq!(mapped.bucket.as_ref(), "resolved");
-        assert_eq!(mapped.object.as_ref(), "prefix/object");
-        assert_eq!(mapped.version_id.as_ref(), "version");
+        let mapped = MetadataReadTarget::new("original", "resolved", "prefix/对象", "version");
+        assert_eq!(mapped.parts(), ("original", "resolved", "prefix/对象", "version"));
+
+        let empty_original = MetadataReadTarget::new("", "bucket", "object", "");
+        assert_eq!(empty_original.parts(), ("", "bucket", "object", ""));
+
+        let aliased_latest = MetadataReadTarget::new("original", "bucket", "object", "");
+        assert_eq!(aliased_latest.parts(), ("original", "bucket", "object", ""));
     }
 
     #[tokio::test]

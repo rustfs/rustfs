@@ -66,8 +66,54 @@ pub use hourly_lifecycle::{
 
 /// Opaque bucket configuration notifications for application-owned services.
 /// `None` withdraws a configuration; consumers validate nonempty bytes.
-pub type BucketConfigPublishHook = Box<dyn Fn(&str, &str, Option<(&[u8], OffsetDateTime, Uuid)>) + Send + Sync>;
-pub static BUCKET_CONFIG_PUBLISH_HOOK: std::sync::OnceLock<BucketConfigPublishHook> = std::sync::OnceLock::new();
+pub type BucketConfigPublishHook = Box<BucketConfigHookFn>;
+
+/// Callback signature shared by every bucket config subscriber: bucket, config
+/// entry name, and the stored bytes with their timestamp and bucket incarnation.
+pub type BucketConfigHookFn = dyn Fn(&str, &str, Option<(&[u8], OffsetDateTime, Uuid)>) + Send + Sync;
+
+struct BucketConfigSubscriber {
+    name: &'static str,
+    config_file: &'static str,
+    hook: Arc<BucketConfigHookFn>,
+}
+
+/// Application-owned services that observe bucket configuration entries.
+static BUCKET_CONFIG_SUBSCRIBERS: std::sync::RwLock<Vec<BucketConfigSubscriber>> = std::sync::RwLock::new(Vec::new());
+
+/// Subscribes `hook` to the application-owned bucket configuration entry
+/// `config_file`. The hook runs on every path that installs bucket metadata
+/// into the cache (set, initial load, peer reload, refresh loop, lazy load) and
+/// with `None` when the entry or the bucket leaves the cache. Returns `false`
+/// when a subscriber with the same `name` is already registered.
+pub fn register_bucket_config_subscriber(name: &'static str, config_file: &'static str, hook: BucketConfigPublishHook) -> bool {
+    let mut subscribers = BUCKET_CONFIG_SUBSCRIBERS
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if subscribers.iter().any(|subscriber| subscriber.name == name) {
+        return false;
+    }
+    subscribers.push(BucketConfigSubscriber {
+        name,
+        config_file,
+        hook: Arc::from(hook),
+    });
+    true
+}
+
+fn publish_bucket_config(bucket: &str, config_file: &str, stored: Option<(&[u8], OffsetDateTime, Uuid)>) {
+    // Hooks run outside the lock so a subscriber cannot block registration or other publishers.
+    let hooks: Vec<_> = BUCKET_CONFIG_SUBSCRIBERS
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|subscriber| subscriber.config_file == config_file)
+        .map(|subscriber| Arc::clone(&subscriber.hook))
+        .collect();
+    for hook in hooks {
+        hook(bucket, config_file, stored);
+    }
+}
 
 const BUCKET_METADATA_REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const LOG_COMPONENT_ECSTORE: &str = "ecstore";
@@ -515,21 +561,25 @@ fn clear_bucket_overrides(bucket: &str) {
 }
 
 /// Publish application-owned bytes on every cache install path.
-fn sync_on_demand_migration(bucket: &str, bm: &BucketMetadata) {
-    if let Some(hook) = BUCKET_CONFIG_PUBLISH_HOOK.get() {
-        hook(
-            bucket,
-            super::metadata::BUCKET_ON_DEMAND_MIGRATION_CONFIG,
-            bm.on_demand_migration_config()
-                .map(|(bytes, stamp)| (bytes, stamp, bm.bucket_incarnation_id)),
-        );
-    }
+fn sync_application_configs(bucket: &str, bm: &BucketMetadata) {
+    publish_bucket_config(
+        bucket,
+        super::metadata::BUCKET_ON_DEMAND_MIGRATION_CONFIG,
+        bm.on_demand_migration_config()
+            .map(|(bytes, stamp)| (bytes, stamp, bm.bucket_incarnation_id)),
+    );
+    publish_bucket_config(
+        bucket,
+        super::metadata::BUCKET_ENGINE_CONFIG,
+        bm.engine_config()
+            .map(|(bytes, stamp)| (bytes, stamp, bm.bucket_incarnation_id)),
+    );
 }
 
-fn clear_on_demand_migration(bucket: &str) {
-    if let Some(hook) = BUCKET_CONFIG_PUBLISH_HOOK.get() {
-        hook(bucket, super::metadata::BUCKET_ON_DEMAND_MIGRATION_CONFIG, None);
-    }
+/// Withdraw every application-owned configuration when the bucket leaves the cache.
+fn clear_application_configs(bucket: &str) {
+    publish_bucket_config(bucket, super::metadata::BUCKET_ON_DEMAND_MIGRATION_CONFIG, None);
+    publish_bucket_config(bucket, super::metadata::BUCKET_ENGINE_CONFIG, None);
 }
 
 pub async fn get(bucket: &str) -> Result<Arc<BucketMetadata>> {
@@ -2318,7 +2368,7 @@ pub(crate) async fn capture_object_lock_config_snapshot_under_lifecycle_fence_in
     ))
 }
 
-/// Clone `opts` and attach a commit-time metadata snapshot captured strictly
+/// Attach a commit-time metadata snapshot captured strictly
 /// before acquiring the object namespace write lock. Reuses an already-held
 /// bucket lifecycle fence when present, otherwise acquires both lifecycle and
 /// metadata-transaction read locks without touching `new_ns_lock(bucket, bucket)`.
@@ -2326,9 +2376,8 @@ pub(crate) async fn capture_commit_metadata_snapshot_for_options_in(
     ctx: &crate::runtime::instance::InstanceContext,
     bucket: &str,
     expected_incarnation_id: Option<Uuid>,
-    opts: &ObjectOptions,
+    mut commit_opts: ObjectOptions,
 ) -> Result<ObjectOptions> {
-    let mut commit_opts = opts.clone();
     let store = object_store_in(ctx).await?;
     let snapshot = if let Some(lifecycle_fence) = commit_opts.bucket_lifecycle_lock_fence.as_ref() {
         capture_object_lock_config_snapshot_under_lifecycle_fence_in(ctx, bucket, lifecycle_fence).await?
@@ -3026,7 +3075,7 @@ impl BucketMetadataSys {
                 if removed {
                     BucketTargetSys::get().delete(bucket).await;
                     clear_bucket_overrides(bucket);
-                    clear_on_demand_migration(bucket);
+                    clear_application_configs(bucket);
                 }
             }
             return Ok(());
@@ -3064,7 +3113,7 @@ impl BucketMetadataSys {
                 self.missing_buckets.invalidate(bucket).await;
                 sync_bucket_target_sys(bucket, &bm).await;
                 sync_bucket_overrides(bucket, &bm);
-                sync_on_demand_migration(bucket, &bm);
+                sync_application_configs(bucket, &bm);
             }
             MetadataLoadMode::Initial => {
                 let _publish_guard = self
@@ -3112,7 +3161,7 @@ impl BucketMetadataSys {
             if removed {
                 BucketTargetSys::get().delete(bucket).await;
                 clear_bucket_overrides(bucket);
-                clear_on_demand_migration(bucket);
+                clear_application_configs(bucket);
             }
             return Ok(true);
         }
@@ -3135,7 +3184,7 @@ impl BucketMetadataSys {
         self.missing_buckets.invalidate(bucket).await;
         sync_bucket_target_sys(bucket, &metadata).await;
         sync_bucket_overrides(bucket, &metadata);
-        sync_on_demand_migration(bucket, &metadata);
+        sync_application_configs(bucket, &metadata);
         Ok(true)
     }
 
@@ -3169,7 +3218,7 @@ impl BucketMetadataSys {
             self.missing_buckets.invalidate(&bucket).await;
             sync_bucket_target_sys(&bucket, &bm).await;
             sync_bucket_overrides(&bucket, &bm);
-            sync_on_demand_migration(&bucket, &bm);
+            sync_application_configs(&bucket, &bm);
         }
     }
 
@@ -3193,7 +3242,7 @@ impl BucketMetadataSys {
         if removed {
             BucketTargetSys::get().delete(bucket).await;
             clear_bucket_overrides(bucket);
-            clear_on_demand_migration(bucket);
+            clear_application_configs(bucket);
         }
         removed || removed_fabricated
     }
@@ -3552,7 +3601,7 @@ impl BucketMetadataSys {
                 self.missing_buckets.invalidate(bucket).await;
                 sync_bucket_target_sys(bucket, &bm).await;
                 sync_bucket_overrides(bucket, &bm);
-                sync_on_demand_migration(bucket, &bm);
+                sync_application_configs(bucket, &bm);
                 return Ok((bm, true));
             } else {
                 let exists = self
@@ -4228,7 +4277,7 @@ impl BucketMetadataSys {
         self.missing_buckets.invalidate(bucket).await;
         sync_bucket_target_sys(bucket, &metadata).await;
         sync_bucket_overrides(bucket, &metadata);
-        sync_on_demand_migration(bucket, &metadata);
+        sync_application_configs(bucket, &metadata);
         Ok(BucketMetadataAuthority::Authoritative(metadata))
     }
 
@@ -8103,15 +8152,73 @@ mod tests {
     static ODM_HOOK_CALLS: std::sync::Mutex<Vec<RecordedOdmHookCall>> = std::sync::Mutex::new(Vec::new());
 
     fn install_recording_odm_hook() {
-        BUCKET_CONFIG_PUBLISH_HOOK.get_or_init(|| {
+        // Registered once per process; later calls are refused by name and keep the first hook.
+        let _ = register_bucket_config_subscriber(
+            "test-odm-recorder",
+            super::super::metadata::BUCKET_ON_DEMAND_MIGRATION_CONFIG,
             Box::new(|bucket, config_file, config| {
                 assert_eq!(config_file, super::super::metadata::BUCKET_ON_DEMAND_MIGRATION_CONFIG);
                 ODM_HOOK_CALLS.lock().unwrap().push((
                     bucket.to_string(),
                     config.map(|(bytes, stamp, incarnation)| (bytes.to_vec(), stamp, incarnation)),
                 ));
+            }),
+        );
+    }
+
+    #[test]
+    fn bucket_config_subscribers_receive_only_their_entry_and_names_are_unique() {
+        type Seen = std::sync::Arc<std::sync::Mutex<Vec<(String, Option<Vec<u8>>)>>>;
+        fn recorder(seen: &Seen) -> BucketConfigPublishHook {
+            let seen = std::sync::Arc::clone(seen);
+            Box::new(move |bucket, _file, stored| {
+                seen.lock()
+                    .expect("recorder lock")
+                    .push((bucket.to_string(), stored.map(|(bytes, _, _)| bytes.to_vec())));
             })
-        });
+        }
+        let (first, second, other) = (Seen::default(), Seen::default(), Seen::default());
+        assert!(register_bucket_config_subscriber(
+            "test-subscriber-first",
+            "test-entry-a.json",
+            recorder(&first)
+        ));
+        assert!(register_bucket_config_subscriber(
+            "test-subscriber-second",
+            "test-entry-a.json",
+            recorder(&second)
+        ));
+        assert!(register_bucket_config_subscriber(
+            "test-subscriber-other",
+            "test-entry-b.json",
+            recorder(&other)
+        ));
+        assert!(
+            !register_bucket_config_subscriber("test-subscriber-first", "test-entry-b.json", recorder(&other)),
+            "a second subscriber with the same name must be refused"
+        );
+
+        publish_bucket_config(
+            "subscriber-bucket",
+            "test-entry-a.json",
+            Some((b"cfg", OffsetDateTime::UNIX_EPOCH, Uuid::nil())),
+        );
+        publish_bucket_config("subscriber-bucket", "test-entry-a.json", None);
+
+        let expected = vec![
+            ("subscriber-bucket".to_string(), Some(b"cfg".to_vec())),
+            ("subscriber-bucket".to_string(), None),
+        ];
+        assert_eq!(
+            *first.lock().expect("recorder lock"),
+            expected,
+            "every subscriber of the entry is notified"
+        );
+        assert_eq!(*second.lock().expect("recorder lock"), expected);
+        assert!(
+            other.lock().expect("recorder lock").is_empty(),
+            "subscribers of other entries are not notified"
+        );
     }
 
     fn odm_hook_calls(bucket: &str) -> Vec<RecordedOdmConfig> {

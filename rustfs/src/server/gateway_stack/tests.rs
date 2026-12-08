@@ -201,6 +201,7 @@ fn the_assembled_stack_registers_exactly_the_table() {
     let table = rows(OPERATIONS).map(|row| row.name);
     let expected = table
         .chain(bucket_config_delete::NAMES)
+        .chain(bucket_engine::NAMES)
         .chain(metadata_listing::NAMES)
         .collect();
     assert_eq!(registered, expected);
