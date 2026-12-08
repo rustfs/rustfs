@@ -4994,11 +4994,7 @@ impl SetDisks {
             });
         }
         if acquired < write_quorum {
-            for (disk, token) in fenced_disks.into_iter().zip(tokens) {
-                if let (Some(disk), Some(token)) = (disk, token) {
-                    let _ = disk.release_snapshot_lease(RUSTFS_META_BUCKET, &fence_path, token).await;
-                }
-            }
+            Self::release_quota_mutation_fences_at_path(&fenced_disks, &tokens, &fence_path).await;
             return Err(StorageError::ErasureWriteQuorum);
         }
         Ok((fenced_disks, tokens))
@@ -5012,17 +5008,24 @@ impl SetDisks {
         write_quorum: usize,
     ) -> Result<()> {
         let fence_path = disk::quota_mutation_fence_path(bucket, object);
-        let results = join_all(disks.iter().zip(tokens).filter_map(|(disk, token)| {
-            let disk = disk.as_ref()?;
-            let token = (*token)?;
-            let fence_path = fence_path.as_str();
-            Some(async move { disk.release_snapshot_lease(RUSTFS_META_BUCKET, fence_path, token).await })
-        }))
-        .await;
-        if results.iter().filter(|result| result.is_ok()).count() < write_quorum {
+        if Self::release_quota_mutation_fences_at_path(disks, tokens, &fence_path).await < write_quorum {
             return Err(StorageError::ErasureWriteQuorum);
         }
         Ok(())
+    }
+
+    async fn release_quota_mutation_fences_at_path(
+        disks: &[Option<DiskStore>],
+        tokens: &[Option<SnapshotLeaseToken>],
+        fence_path: &str,
+    ) -> usize {
+        let results = join_all(disks.iter().zip(tokens).filter_map(|(disk, token)| {
+            let disk = disk.as_ref()?;
+            let token = (*token)?;
+            Some(async move { disk.release_snapshot_lease(RUSTFS_META_BUCKET, fence_path, token).await })
+        }))
+        .await;
+        results.into_iter().filter(|result| result.is_ok()).count()
     }
 
     pub(in crate::set_disk) fn assign_rename_data_indexes(file_infos: &mut [FileInfo]) {
