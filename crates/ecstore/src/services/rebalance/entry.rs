@@ -1179,40 +1179,23 @@ mod tests {
     #[test]
     fn rebalance_moves_versioned_legacy_bucket_without_metadata_update() {
         run_large_stack_async_test("rebalance-legacy-bucket-identity", async || {
-            use crate::bucket::metadata::{BucketMetadata, load_bucket_incarnation};
-            use crate::config::com::read_config;
+            use crate::bucket::metadata::{BUCKET_INCARNATION_FILE, BucketMetadata, load_bucket_incarnation};
+            use crate::config::com::{delete_config, read_config};
+            use crate::disk::BUCKET_META_PREFIX;
 
             const BUCKET: &str = "rebalance-legacy-versioned";
             const KEY: &str = "history.bin";
             const RUN: &str = "rebalance-legacy-bucket-identity";
             let (_dirs, store, peer) = crate::services::rebalance::test_two_pool_stores_with_isolated_node_contexts(None).await;
-            for pool in &store.pools {
-                pool.make_bucket(BUCKET, &MakeBucketOptions::default())
-                    .await
-                    .expect("create physical legacy bucket");
-            }
-            let mut legacy = BucketMetadata::new(BUCKET);
-            legacy.bucket_incarnation_id = uuid::Uuid::nil();
-            legacy.versioning_config_xml =
-                b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec();
-            legacy
-                .save_with_store(store.clone())
-                .await
-                .expect("write legacy bucket configuration");
-            let metadata_path = legacy.save_file_path();
-            let old_metadata = read_config(store.clone(), &metadata_path)
-                .await
-                .expect("load the original bucket bytes");
-            assert_eq!(
-                load_bucket_incarnation(store.clone(), BUCKET).await.expect("inspect sidecar"),
-                None,
-                "the fixture must have persisted metadata without an incarnation sidecar"
-            );
-            assert!(
-                store.bucket_incarnation_id_from_disk(BUCKET).await.is_err(),
-                "the existing read-only entry must not fabricate the missing legacy identity"
-            );
-
+            Box::pin(store.make_bucket(
+                BUCKET,
+                &MakeBucketOptions {
+                    versioning_enabled: true,
+                    ..Default::default()
+                },
+            ))
+            .await
+            .expect("create a versioned bucket for the current fixture writer");
             let source_set = store.pools[0].get_disks_by_key(KEY);
             let mut versions = Vec::new();
             for body in [
@@ -1234,6 +1217,33 @@ mod tests {
                 .expect("version ID");
                 versions.push((version, body));
             }
+
+            // The current writer requires an incarnation. Model the old disk
+            // state only after it has written the original object versions.
+            let mut legacy = BucketMetadata::new(BUCKET);
+            legacy.bucket_incarnation_id = uuid::Uuid::nil();
+            legacy.versioning_config_xml =
+                b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec();
+            legacy
+                .save_with_store(store.clone())
+                .await
+                .expect("write legacy bucket configuration");
+            delete_config(store.clone(), &format!("{BUCKET_META_PREFIX}/{BUCKET}/{BUCKET_INCARNATION_FILE}"))
+                .await
+                .expect("remove the incarnation sidecar from the legacy fixture");
+            let metadata_path = legacy.save_file_path();
+            let old_metadata = read_config(store.clone(), &metadata_path)
+                .await
+                .expect("load the original bucket bytes");
+            assert_eq!(
+                load_bucket_incarnation(store.clone(), BUCKET).await.expect("inspect sidecar"),
+                None,
+                "the fixture must have persisted metadata without an incarnation sidecar"
+            );
+            assert!(
+                store.bucket_incarnation_id_from_disk(BUCKET).await.is_err(),
+                "the existing read-only entry must not fabricate the missing legacy identity"
+            );
 
             let rebalance_meta = active_rebalance_meta(RUN);
             rebalance_meta

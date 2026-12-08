@@ -1377,7 +1377,7 @@ impl HealStorageAPI for ECStoreHealStorage {
 
     async fn admit_bucket_heal(&self, bucket: &str, initialize_legacy_identity: bool) -> Result<Uuid> {
         if initialize_legacy_identity {
-            admitted_bucket_incarnation(bucket, self.live_ecstore().admit_bucket_mutation(bucket).await)
+            admitted_bucket_incarnation(bucket, self.live_ecstore().admit_bucket_heal(bucket).await)
         } else {
             self.admit_bucket_incarnation(bucket).await
         }

@@ -76,7 +76,8 @@ async fn audit_migration_and_ack_recovery_preserve_source_and_reject_conflicts()
                             ("x-amz-meta-internal-unrelated".into(), "legacy-control-field".into()),
                             ("x-rustfs-legacy-unrelated".into(), "vendor-control-field".into()),
                             ("cache-control".into(), "max-age=300".into()),
-                            ("content-disposition".into(), "attachment; filename=sample.bin".into()),
+                            ("Content-Disposition".into(), "attachment; filename=sample.bin".into()),
+                            ("Content-Language".into(), "en-US".into()),
                             ("expires".into(), "2030-01-01T00:00:00Z".into()),
                             (rustfs_utils::http::headers::AMZ_OBJECT_TAGGING.into(), "kind=archive".into()),
                         ]
@@ -126,10 +127,13 @@ async fn audit_migration_and_ack_recovery_preserve_source_and_reject_conflicts()
                 reader.object_info.user_defined.get("cache-control"),
                 source.user_defined.get("cache-control")
             );
-            assert_eq!(
-                reader.object_info.user_defined.get("content-disposition"),
-                source.user_defined.get("content-disposition")
-            );
+            for (stored, response, value) in [
+                ("Content-Disposition", "content-disposition", "attachment; filename=sample.bin"),
+                ("Content-Language", "content-language", "en-US"),
+            ] {
+                assert_eq!(source.user_defined.get(stored).map(String::as_str), Some(value));
+                assert_eq!(reader.object_info.user_defined.get(response).map(String::as_str), Some(value));
+            }
             for (key, expected) in [
                 ("fixture", "legacy-native"),
                 ("x-amz-meta-content-type", "explicit-user-field"),
