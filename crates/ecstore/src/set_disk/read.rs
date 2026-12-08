@@ -3673,10 +3673,12 @@ fn single_disk_range_reader(
             let frame_len = part_remaining.min(frame_size);
             let bytes = reader.read_verified_shard(frame_len).await?;
             let length = (frame_len - prefix).min(range_remaining);
-            Ok::<_, std::io::Error>(Some((
-                bytes.slice(prefix..prefix + length),
-                (reader, 0, part_remaining - frame_len, range_remaining - length),
-            )))
+            let chunk = if prefix == 0 && length == bytes.len() {
+                bytes
+            } else {
+                bytes.slice(prefix..prefix + length)
+            };
+            Ok::<_, std::io::Error>(Some((chunk, (reader, 0, part_remaining - frame_len, range_remaining - length))))
         },
     );
     let reader = tokio_util::io::StreamReader::new(Box::pin(stream));
