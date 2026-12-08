@@ -45,6 +45,7 @@ use crate::server::{
     ADMIN_PREFIX, is_audit_module_enabled, is_notify_module_enabled, refresh_audit_module_enabled, refresh_notify_module_enabled,
     refresh_persisted_module_switches_from_store,
 };
+use futures::{FutureExt as _, future::BoxFuture};
 use hyper::{Method, StatusCode, Uri};
 use matchit::Params;
 use rustfs_config::audit::AUDIT_ROUTE_PREFIX;
@@ -172,46 +173,49 @@ fn restore_redacted_secret_values(
 
 /// Restore only credentials whose destination and trust configuration remain unchanged, then run
 /// the target's real validator. This gate precedes validators that authenticate to remote servers.
-async fn validate_instance_update(
-    resolved: &ResolvedPluginInstanceTarget,
-    requested: &mut [KeyValue],
-    stored: Option<&KVS>,
-    effective: Option<&KVS>,
-) -> S3Result<KVS> {
-    let spec = &resolved.target_spec;
-    let preserves_secrets =
-        spec.secret_fields
-            .iter()
-            .any(|&key| match requested.iter().find(|kv| kv.key.eq_ignore_ascii_case(key)) {
-                Some(kv) => kv.value == REDACTED_SECRET_VALUE,
-                None => effective.is_some_and(|config| config.lookup(key).is_some_and(|value| !value.is_empty())),
-            });
-    restore_redacted_secret_values(requested, spec.secret_fields, stored)?;
-    let context = resolved.context;
-    let candidate = if let Some(effective) = effective {
-        effective_validation_fields(context, spec.subsystem, effective, requested)?
-    } else {
-        let allowed = allowed_target_keys(context.specs, spec.subsystem);
-        collect_validated_key_values(
-            requested.iter().map(|kv| (kv.key.as_str(), kv.value.as_str())),
-            &allowed,
-            spec.subsystem,
-            "plugin instance",
-        )?
-    };
-    if preserves_secrets {
-        let bindings = rustfs_targets::manifest::builtin_target_manifest(spec.service).credential_binding_fields();
-        if bindings.iter().any(|key| {
-            let old = stored.and_then(|config| config.lookup(key)).unwrap_or_default();
-            candidate.get(*key).map(String::as_str).unwrap_or_default() != old
-        }) {
-            return Err(S3Error::with_message(
-                S3ErrorCode::InvalidArgument,
-                "changing a target destination or TLS trust configuration requires explicit credentials",
-            ));
+fn validate_instance_update<'a>(
+    resolved: &'a ResolvedPluginInstanceTarget,
+    requested: &'a mut [KeyValue],
+    stored: Option<&'a KVS>,
+    effective: Option<&'a KVS>,
+) -> BoxFuture<'a, S3Result<KVS>> {
+    async move {
+        let spec = &resolved.target_spec;
+        let preserves_secrets =
+            spec.secret_fields
+                .iter()
+                .any(|&key| match requested.iter().find(|kv| kv.key.eq_ignore_ascii_case(key)) {
+                    Some(kv) => kv.value == REDACTED_SECRET_VALUE,
+                    None => effective.is_some_and(|config| config.lookup(key).is_some_and(|value| !value.is_empty())),
+                });
+        restore_redacted_secret_values(requested, spec.secret_fields, stored)?;
+        let context = resolved.context;
+        let candidate = if let Some(effective) = effective {
+            effective_validation_fields(context, spec.subsystem, effective, requested)?
+        } else {
+            let allowed = allowed_target_keys(context.specs, spec.subsystem);
+            collect_validated_key_values(
+                requested.iter().map(|kv| (kv.key.as_str(), kv.value.as_str())),
+                &allowed,
+                spec.subsystem,
+                "plugin instance",
+            )?
+        };
+        if preserves_secrets {
+            let bindings = rustfs_targets::manifest::builtin_target_manifest(spec.service).credential_binding_fields();
+            if bindings.iter().any(|key| {
+                let old = stored.and_then(|config| config.lookup(key)).unwrap_or_default();
+                candidate.get(*key).map(String::as_str).unwrap_or_default() != old
+            }) {
+                return Err(S3Error::with_message(
+                    S3ErrorCode::InvalidArgument,
+                    "changing a target destination or TLS trust configuration requires explicit credentials",
+                ));
+            }
         }
+        build_validated_target_kvs(spec, candidate, context.default_queue_dir).await
     }
-    build_validated_target_kvs(spec, candidate, context.default_queue_dir).await
+    .boxed()
 }
 
 /// Case-insensitive lookup of an instance's persisted config section.
@@ -628,24 +632,30 @@ fn plugin_instance_matches_query(instance: &PluginInstanceEntry, query: &str) ->
 
 /// The pre-check keeps this endpoint's historical missing-credentials message;
 /// the shared gate reports "get cred failed".
-async fn authorize_plugin_instance_request(req: &AdminRequest) -> S3Result<()> {
-    if req.credentials().is_none() {
-        return Err(s3_error!(InvalidRequest, "authentication required"));
-    }
+fn authorize_plugin_instance_request<'a>(req: &'a AdminRequest) -> BoxFuture<'a, S3Result<()>> {
+    async move {
+        if req.credentials().is_none() {
+            return Err(s3_error!(InvalidRequest, "authentication required"));
+        }
 
-    authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::GetBucketTargetAction)]).await?;
-    Ok(())
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::GetBucketTargetAction)]).await?;
+        Ok(())
+    }
+    .boxed()
 }
 
 /// The pre-check keeps this endpoint's historical missing-credentials message;
 /// the shared gate reports "get cred failed".
-async fn authorize_plugin_instance_write_request(req: &AdminRequest) -> S3Result<()> {
-    if req.credentials().is_none() {
-        return Err(s3_error!(InvalidRequest, "authentication required"));
-    }
+fn authorize_plugin_instance_write_request<'a>(req: &'a AdminRequest) -> BoxFuture<'a, S3Result<()>> {
+    async move {
+        if req.credentials().is_none() {
+            return Err(s3_error!(InvalidRequest, "authentication required"));
+        }
 
-    authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::SetBucketTargetAction)]).await?;
-    Ok(())
+        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::SetBucketTargetAction)]).await?;
+        Ok(())
+    }
+    .boxed()
 }
 
 fn plugin_instance_mutation_block_reason(
@@ -661,15 +671,18 @@ fn plugin_instance_mutation_block_reason(
 /// Reloads persisted module switches from the config store. Call once per
 /// admin request before evaluating [`module_disabled_block_reason`] so that
 /// list/detail paths do not hit the store once per domain or per instance.
-async fn refresh_persisted_module_switches() -> S3Result<()> {
-    if let Err(err) = refresh_persisted_module_switches_from_store().await {
-        warn!(
-            error = %err,
-            "failed to reload persisted module switches before checking plugin instance operation gating"
-        );
-        return Err(s3::error(S3ErrorCode::InternalError, "failed to refresh target module state"));
+fn refresh_persisted_module_switches() -> BoxFuture<'static, S3Result<()>> {
+    async move {
+        if let Err(err) = refresh_persisted_module_switches_from_store().await {
+            warn!(
+                error = %err,
+                "failed to reload persisted module switches before checking plugin instance operation gating"
+            );
+            return Err(s3::error(S3ErrorCode::InternalError, "failed to refresh target module state"));
+        }
+        Ok(())
     }
-    Ok(())
+    .boxed()
 }
 
 fn module_disabled_block_reason(domain: PluginContractDomain, action: &str) -> Option<String> {
@@ -685,25 +698,37 @@ fn module_disabled_block_reason(domain: PluginContractDomain, action: &str) -> O
     }
 }
 
-async fn plugin_instance_operation_block_reason(context: PluginInstanceDomainContext, action: &str) -> S3Result<Option<String>> {
-    refresh_persisted_module_switches().await?;
-    Ok(module_disabled_block_reason(context.domain, action))
-}
-
-async fn plugin_instance_runtime_statuses(
+fn plugin_instance_operation_block_reason<'a>(
     context: PluginInstanceDomainContext,
-) -> HashMap<(String, String), RuntimeHealthStatus> {
-    match context.domain {
-        PluginContractDomain::Notify => collect_notification_runtime_statuses().await,
-        PluginContractDomain::Audit => collect_audit_runtime_statuses().await,
+    action: &'a str,
+) -> BoxFuture<'a, S3Result<Option<String>>> {
+    async move {
+        refresh_persisted_module_switches().await?;
+        Ok(module_disabled_block_reason(context.domain, action))
     }
+    .boxed()
 }
 
-async fn plugin_instance_mutation_config_snapshot(context: PluginInstanceDomainContext) -> S3Result<Config> {
-    match context.domain {
-        PluginContractDomain::Notify => load_notification_mutation_snapshot().await.map(|(_, config)| config),
-        PluginContractDomain::Audit => load_server_config_from_store().await,
+fn plugin_instance_runtime_statuses(
+    context: PluginInstanceDomainContext,
+) -> BoxFuture<'static, HashMap<(String, String), RuntimeHealthStatus>> {
+    async move {
+        match context.domain {
+            PluginContractDomain::Notify => collect_notification_runtime_statuses().await,
+            PluginContractDomain::Audit => collect_audit_runtime_statuses().await,
+        }
     }
+    .boxed()
+}
+
+fn plugin_instance_mutation_config_snapshot(context: PluginInstanceDomainContext) -> BoxFuture<'static, S3Result<Config>> {
+    async move {
+        match context.domain {
+            PluginContractDomain::Notify => load_notification_mutation_snapshot().await.map(|(_, config)| config),
+            PluginContractDomain::Audit => load_server_config_from_store().await,
+        }
+    }
+    .boxed()
 }
 
 fn collect_domain_instances(
@@ -719,28 +744,34 @@ fn collect_domain_instances(
     Ok(entries)
 }
 
-pub(super) async fn collect_all_instances() -> S3Result<Vec<PluginInstanceEntry>> {
-    refresh_persisted_module_switches().await?;
-    let notify_context = plugin_instance_domain_context(PluginContractDomain::Notify);
-    let audit_context = plugin_instance_domain_context(PluginContractDomain::Audit);
-    let (config, (notify_statuses, audit_statuses)) = load_target_read_snapshot(async {
-        tokio::join!(
-            plugin_instance_runtime_statuses(notify_context),
-            plugin_instance_runtime_statuses(audit_context)
-        )
-    })
-    .await?;
-    let mut notify_instances = collect_domain_instances(notify_context, &config, notify_statuses)?;
-    let audit_instances = collect_domain_instances(audit_context, &config, audit_statuses)?;
-    notify_instances.extend(audit_instances);
-    notify_instances.sort_by(|a, b| a.service.cmp(&b.service).then_with(|| a.account_id.cmp(&b.account_id)));
-    Ok(notify_instances)
+pub(super) fn collect_all_instances() -> BoxFuture<'static, S3Result<Vec<PluginInstanceEntry>>> {
+    async move {
+        refresh_persisted_module_switches().await?;
+        let notify_context = plugin_instance_domain_context(PluginContractDomain::Notify);
+        let audit_context = plugin_instance_domain_context(PluginContractDomain::Audit);
+        let (config, (notify_statuses, audit_statuses)) = load_target_read_snapshot(async {
+            tokio::join!(
+                plugin_instance_runtime_statuses(notify_context),
+                plugin_instance_runtime_statuses(audit_context)
+            )
+        })
+        .await?;
+        let mut notify_instances = collect_domain_instances(notify_context, &config, notify_statuses)?;
+        let audit_instances = collect_domain_instances(audit_context, &config, audit_statuses)?;
+        notify_instances.extend(audit_instances);
+        notify_instances.sort_by(|a, b| a.service.cmp(&b.service).then_with(|| a.account_id.cmp(&b.account_id)));
+        Ok(notify_instances)
+    }
+    .boxed()
 }
 
-async fn find_plugin_instance(instance_id: &str) -> S3Result<Option<TargetInstanceReadModel>> {
-    let context = plugin_instance_domain_context(parse_plugin_instance_id(instance_id)?.1);
-    let (config, runtime_statuses) = load_target_read_snapshot(plugin_instance_runtime_statuses(context)).await?;
-    find_target_instance(context.specs, context.route_prefix, &config, runtime_statuses, instance_id)
+fn find_plugin_instance<'a>(instance_id: &'a str) -> BoxFuture<'a, S3Result<Option<TargetInstanceReadModel>>> {
+    async move {
+        let context = plugin_instance_domain_context(parse_plugin_instance_id(instance_id)?.1);
+        let (config, runtime_statuses) = load_target_read_snapshot(plugin_instance_runtime_statuses(context)).await?;
+        find_target_instance(context.specs, context.route_prefix, &config, runtime_statuses, instance_id)
+    }
+    .boxed()
 }
 
 fn effective_validation_fields(
@@ -843,33 +874,39 @@ fn validate_expected_config(
     Ok(instance)
 }
 
-async fn set_plugin_instance_config(
+fn set_plugin_instance_config<'a>(
     context: PluginInstanceDomainContext,
-    resolved: &ResolvedPluginInstanceTarget,
+    resolved: &'a ResolvedPluginInstanceTarget,
     kvs: KVS,
-) -> S3Result<()> {
-    match context.domain {
-        PluginContractDomain::Notify => {
-            set_notification_target_config(resolved.target_spec.subsystem, &resolved.target_name, kvs).await
-        }
-        PluginContractDomain::Audit => {
-            set_audit_target_config(audit_target_specs(), resolved.target_spec.subsystem, &resolved.target_name, kvs).await
+) -> BoxFuture<'a, S3Result<()>> {
+    async move {
+        match context.domain {
+            PluginContractDomain::Notify => {
+                set_notification_target_config(resolved.target_spec.subsystem, &resolved.target_name, kvs).await
+            }
+            PluginContractDomain::Audit => {
+                set_audit_target_config(audit_target_specs(), resolved.target_spec.subsystem, &resolved.target_name, kvs).await
+            }
         }
     }
+    .boxed()
 }
 
-async fn remove_plugin_instance_config(
+fn remove_plugin_instance_config<'a>(
     context: PluginInstanceDomainContext,
-    resolved: &ResolvedPluginInstanceTarget,
-) -> S3Result<()> {
-    match context.domain {
-        PluginContractDomain::Notify => {
-            remove_notification_target_config(resolved.target_spec.subsystem, &resolved.target_name).await
-        }
-        PluginContractDomain::Audit => {
-            remove_audit_target_config(audit_target_specs(), resolved.target_spec.subsystem, &resolved.target_name).await
+    resolved: &'a ResolvedPluginInstanceTarget,
+) -> BoxFuture<'a, S3Result<()>> {
+    async move {
+        match context.domain {
+            PluginContractDomain::Notify => {
+                remove_notification_target_config(resolved.target_spec.subsystem, &resolved.target_name).await
+            }
+            PluginContractDomain::Audit => {
+                remove_audit_target_config(audit_target_specs(), resolved.target_spec.subsystem, &resolved.target_name).await
+            }
         }
     }
+    .boxed()
 }
 
 pub struct ListPluginInstancesHandler {}
@@ -1197,8 +1234,8 @@ mod tests {
 
         let read_auth_block = extract_block_between_markers(
             src,
-            "async fn authorize_plugin_instance_request",
-            "async fn authorize_plugin_instance_write_request",
+            "fn authorize_plugin_instance_request",
+            "fn authorize_plugin_instance_write_request",
         );
         assert!(
             read_auth_block.contains("AdminAction::GetBucketTargetAction"),

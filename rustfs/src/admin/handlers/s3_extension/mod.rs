@@ -41,6 +41,7 @@ use crate::admin::storage_api::contract::bucket::{BucketOperations, BucketOption
 use crate::admin::utils::query_value_exact;
 use crate::error::ApiError;
 use crate::license::license_check;
+use futures::future::BoxFuture;
 use http::{Method, Uri};
 use listen::ListenNotification;
 use replication::{REPLICATION_EXTENSIONS, ReplicationExtRoute};
@@ -100,45 +101,49 @@ pub(crate) fn register_s3_extension_routes(r: &mut S3Router<AdminOperation>) -> 
 /// Admits a caller whose signature the edge already verified: resolves its
 /// identity, records the request info the policy decision reads, checks the
 /// license, then authorizes `action` on `bucket`.
-async fn authorize(req: &mut AdminRequest, bucket: Option<&str>, action: Action) -> S3Result<()> {
-    let Some(credentials) = req.credentials() else {
-        return Err(S3Error::with_message(S3ErrorCode::AccessDenied, "Signature is required"));
-    };
-    let (cred, is_owner) = authenticate_envelope_credentials_with_context(credentials, req.envelope()).await?;
-    req.install_req_info(ReqInfo {
-        cred: Some(cred),
-        is_owner,
-        bucket: bucket.map(str::to_owned),
-        region: current_region(),
-        ..Default::default()
-    });
-    license_check().map_err(|er| match er.kind() {
-        std::io::ErrorKind::PermissionDenied => S3Error::with_message(S3ErrorCode::AccessDenied, format!("{er}")),
-        _ => {
-            error!(
-                event = EVENT_ADMIN_ROUTER_STATE,
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_S3_EXTENSION,
-                result = "license_check_failed",
-                error = %er,
-                "admin router state"
-            );
-            S3Error::with_message(S3ErrorCode::InternalError, "License validation failed")
-        }
-    })?;
-    authorize_owned_request(req.envelope_mut(), action, None).await
+fn authorize<'a>(req: &'a mut AdminRequest, bucket: Option<&'a str>, action: Action) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let Some(credentials) = req.credentials() else {
+            return Err(S3Error::with_message(S3ErrorCode::AccessDenied, "Signature is required"));
+        };
+        let (cred, is_owner) = authenticate_envelope_credentials_with_context(credentials, req.envelope()).await?;
+        req.install_req_info(ReqInfo {
+            cred: Some(cred),
+            is_owner,
+            bucket: bucket.map(str::to_owned),
+            region: current_region(),
+            ..Default::default()
+        });
+        license_check().map_err(|er| match er.kind() {
+            std::io::ErrorKind::PermissionDenied => S3Error::with_message(S3ErrorCode::AccessDenied, format!("{er}")),
+            _ => {
+                error!(
+                    event = EVENT_ADMIN_ROUTER_STATE,
+                    component = LOG_COMPONENT_ADMIN,
+                    subsystem = LOG_SUBSYSTEM_S3_EXTENSION,
+                    result = "license_check_failed",
+                    error = %er,
+                    "admin router state"
+                );
+                S3Error::with_message(S3ErrorCode::InternalError, "License validation failed")
+            }
+        })?;
+        authorize_owned_request(req.envelope_mut(), action, None).await
+    })
 }
 
 /// Refuses a request on a bucket that does not exist, with the error the store reports.
-async fn ensure_bucket_exists(bucket: &str) -> S3Result<()> {
-    let Some(store) = current_object_store_handle() else {
-        return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init"));
-    };
-    store
-        .get_bucket_info(bucket, &BucketOptions::default())
-        .await
-        .map_err(ApiError::from)?;
-    Ok(())
+fn ensure_bucket_exists(bucket: &str) -> BoxFuture<'_, S3Result<()>> {
+    Box::pin(async move {
+        let Some(store) = current_object_store_handle() else {
+            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init"));
+        };
+        store
+            .get_bucket_info(bucket, &BucketOptions::default())
+            .await
+            .map_err(ApiError::from)?;
+        Ok(())
+    })
 }
 
 #[cfg(test)]

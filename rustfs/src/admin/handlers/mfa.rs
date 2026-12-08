@@ -53,6 +53,7 @@ use crate::admin::storage_api::s3::{self, S3Error, S3ErrorCode, S3Result};
 use crate::admin::utils::read_compatible_admin_body;
 use crate::app::RequestEnvelope;
 use crate::auth::constant_time_eq;
+use futures::future::BoxFuture;
 use http::StatusCode;
 use hyper::Method;
 use matchit::Params;
@@ -150,25 +151,27 @@ fn store_from_req(req: &AdminRequest) -> S3Result<Arc<ECStore>> {
 
 /// Resolve the caller and confirm this credential kind may manage a second
 /// factor for its identity.
-async fn resolve_self_service_caller(req: &AdminRequest) -> S3Result<CallerIdentity> {
-    let caller = CallerIdentity::resolve_envelope_with_context(req.envelope()).await?;
-    // The MFA capability, not the password one: a root identity may enroll a
-    // second factor even though its secret key is fixed for the life of the
-    // process.
-    caller.ensure_mfa_management_allowed()?;
-    SelfServiceMutation::Mfa
-        .check(req, &caller.credentials, caller.is_owner)
-        .await?;
-    if caller.identity_type == rustfs_madmin::account::IdentityType::Sts
-        && caller.credentials_source == rustfs_madmin::account::CredentialsSource::Iam
-    {
-        let context = crate::admin::runtime_sources::app_context_from_envelope(req.envelope())
-            .filter(|ctx| ctx.iam().is_ready())
-            .ok_or_else(|| s3::error(S3ErrorCode::ServiceUnavailable, "iam unavailable"))?;
-        let parent = context.iam().handle().get_user(&caller.access_key).await;
-        caller.ensure_active_mfa_parent(parent.as_ref().map(|u| &u.credentials))?;
-    }
-    Ok(caller)
+fn resolve_self_service_caller(req: &AdminRequest) -> BoxFuture<'_, S3Result<CallerIdentity>> {
+    Box::pin(async move {
+        let caller = CallerIdentity::resolve_envelope_with_context(req.envelope()).await?;
+        // The MFA capability, not the password one: a root identity may enroll a
+        // second factor even though its secret key is fixed for the life of the
+        // process.
+        caller.ensure_mfa_management_allowed()?;
+        SelfServiceMutation::Mfa
+            .check(req, &caller.credentials, caller.is_owner)
+            .await?;
+        if caller.identity_type == rustfs_madmin::account::IdentityType::Sts
+            && caller.credentials_source == rustfs_madmin::account::CredentialsSource::Iam
+        {
+            let context = crate::admin::runtime_sources::app_context_from_envelope(req.envelope())
+                .filter(|ctx| ctx.iam().is_ready())
+                .ok_or_else(|| s3::error(S3ErrorCode::ServiceUnavailable, "iam unavailable"))?;
+            let parent = context.iam().handle().get_user(&caller.access_key).await;
+            caller.ensure_active_mfa_parent(parent.as_ref().map(|u| &u.credentials))?;
+        }
+        Ok(caller)
+    })
 }
 
 /// Step-up: confirm the caller knows the identity's long-term secret key.
@@ -176,49 +179,51 @@ async fn resolve_self_service_caller(req: &AdminRequest) -> S3Result<CallerIdent
 /// The console signs with a short-lived STS session, so a signature alone does
 /// not prove it. Shared by every operation that removes or replaces an active
 /// second factor.
-async fn ensure_current_secret_key(
-    envelope: &RequestEnvelope,
-    caller: &CallerIdentity,
-    audit: &AccountAuditContext,
+fn ensure_current_secret_key<'a>(
+    envelope: &'a RequestEnvelope,
+    caller: &'a CallerIdentity,
+    audit: &'a AccountAuditContext,
     operation: AccountAuditOperation,
-    current_secret_key: &str,
-) -> S3Result<()> {
-    let stored_secret = if caller.credentials_source == rustfs_madmin::account::CredentialsSource::Env {
-        crate::admin::runtime_sources::app_context_from_envelope(envelope)
-            .and_then(|ctx| ctx.action_credentials().get())
-            .filter(|root| constant_time_eq(&root.access_key, &caller.access_key))
-            .map(|root| root.secret_key)
-    } else {
-        None
-    };
-    let stored_secret = match stored_secret {
-        Some(secret) => secret,
-        None => {
-            let iam_store = crate::admin::runtime_sources::app_context_from_envelope(envelope)
-                .filter(|ctx| ctx.iam().is_ready())
-                .map(|ctx| ctx.iam().handle())
-                .ok_or_else(|| s3::error(S3ErrorCode::InternalError, "iam is not initialized"))?;
-            let Some(stored) = iam_store.get_user(&caller.access_key).await else {
-                return Err(s3::error(S3ErrorCode::InvalidRequest, "the calling identity no longer exists"));
-            };
-            stored.credentials.secret_key
-        }
-    };
+    current_secret_key: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let stored_secret = if caller.credentials_source == rustfs_madmin::account::CredentialsSource::Env {
+            crate::admin::runtime_sources::app_context_from_envelope(envelope)
+                .and_then(|ctx| ctx.action_credentials().get())
+                .filter(|root| constant_time_eq(&root.access_key, &caller.access_key))
+                .map(|root| root.secret_key)
+        } else {
+            None
+        };
+        let stored_secret = match stored_secret {
+            Some(secret) => secret,
+            None => {
+                let iam_store = crate::admin::runtime_sources::app_context_from_envelope(envelope)
+                    .filter(|ctx| ctx.iam().is_ready())
+                    .map(|ctx| ctx.iam().handle())
+                    .ok_or_else(|| s3::error(S3ErrorCode::InternalError, "iam is not initialized"))?;
+                let Some(stored) = iam_store.get_user(&caller.access_key).await else {
+                    return Err(s3::error(S3ErrorCode::InvalidRequest, "the calling identity no longer exists"));
+                };
+                stored.credentials.secret_key
+            }
+        };
 
-    if !constant_time_eq(current_secret_key, &stored_secret) {
-        emit_audit(
-            audit,
-            AccountAuditRecord::failure(
-                operation,
-                &caller.access_key,
-                caller.identity_type,
-                AccountAuditFailure::InvalidCurrentSecret,
-            )
-            .with_session_access_key(caller.session_access_key.as_deref()),
-        );
-        return Err(s3::error(S3ErrorCode::AccessDenied, "the current secret key is incorrect"));
-    }
-    Ok(())
+        if !constant_time_eq(current_secret_key, &stored_secret) {
+            emit_audit(
+                audit,
+                AccountAuditRecord::failure(
+                    operation,
+                    &caller.access_key,
+                    caller.identity_type,
+                    AccountAuditFailure::InvalidCurrentSecret,
+                )
+                .with_session_access_key(caller.session_access_key.as_deref()),
+            );
+            return Err(s3::error(S3ErrorCode::AccessDenied, "the current secret key is incorrect"));
+        }
+        Ok(())
+    })
 }
 
 /// `GET /rustfs/admin/v3/account/mfa`
@@ -661,68 +666,75 @@ impl Operation for UserMfaResetHandler {
 ///
 /// Lives here so the STS handler does not have to know the MFA service, the
 /// audit vocabulary, or how a challenge is validated.
-pub(crate) async fn verify_for_session(
+pub(crate) fn verify_for_session<'a>(
     store: Arc<ECStore>,
-    audit: &AccountAuditContext,
-    access_key: &str,
+    audit: &'a AccountAuditContext,
+    access_key: &'a str,
     identity_type: rustfs_madmin::account::IdentityType,
-    challenge: Option<&str>,
-    code: &str,
-) -> S3Result<MfaVerification> {
-    let now = OffsetDateTime::now_utc();
+    challenge: Option<&'a str>,
+    code: &'a str,
+) -> BoxFuture<'a, S3Result<MfaVerification>> {
+    Box::pin(async move {
+        let now = OffsetDateTime::now_utc();
 
-    // The challenge is validated first: it is cheap, and a stale one should not
-    // consume an attempt against the rate limiter.
-    if let Some(challenge) = challenge.filter(|value| !value.is_empty()) {
-        let Some(signing_key) = current_token_signing_key() else {
-            return Err(s3::error(S3ErrorCode::InternalError, "the session signing key is not initialized"));
-        };
-        if let Err(err) = mfa_service::validate_challenge(challenge, access_key, now, signing_key.as_bytes()) {
-            emit_audit(
-                audit,
-                AccountAuditRecord::failure(
-                    AccountAuditOperation::MfaVerify,
-                    access_key,
-                    identity_type,
-                    AccountAuditFailure::ChallengeInvalid,
-                ),
-            );
-            return Err(map_service_error(err));
-        }
-    }
-
-    match mfa_service::verify(store, access_key, code, now).await {
-        Ok(verification) => {
-            let method = match verification {
-                MfaVerification::Totp => MfaMethod::Totp,
-                MfaVerification::RecoveryCode { .. } => MfaMethod::RecoveryCode,
+        // The challenge is validated first: it is cheap, and a stale one should not
+        // consume an attempt against the rate limiter.
+        if let Some(challenge) = challenge.filter(|value| !value.is_empty()) {
+            let Some(signing_key) = current_token_signing_key() else {
+                return Err(s3::error(S3ErrorCode::InternalError, "the session signing key is not initialized"));
             };
-            let mut record =
-                AccountAuditRecord::success(AccountAuditOperation::MfaVerify, access_key, identity_type).with_mfa_method(method);
-            if let MfaVerification::RecoveryCode { remaining } = verification {
-                record = record.with_recovery_codes_remaining(remaining);
-                warn!(
-                    component = LOG_COMPONENT_ADMIN,
-                    subsystem = LOG_SUBSYSTEM_MFA,
-                    event = EVENT_ADMIN_MFA_STATE,
-                    action = "verify",
-                    access_key = %MaskedAccessKey(access_key),
-                    recovery_codes_remaining = remaining,
-                    result = "recovery_code_used",
-                    "admin mfa state"
+            if let Err(err) = mfa_service::validate_challenge(challenge, access_key, now, signing_key.as_bytes()) {
+                emit_audit(
+                    audit,
+                    AccountAuditRecord::failure(
+                        AccountAuditOperation::MfaVerify,
+                        access_key,
+                        identity_type,
+                        AccountAuditFailure::ChallengeInvalid,
+                    ),
                 );
+                return Err(map_service_error(err));
             }
-            emit_audit(audit, record);
-            Ok(verification)
         }
-        Err(err) => {
-            emit_audit(
-                audit,
-                AccountAuditRecord::failure(AccountAuditOperation::MfaVerify, access_key, identity_type, audit_failure_for(&err)),
-            );
-            Err(map_service_error(err))
+
+        match mfa_service::verify(store, access_key, code, now).await {
+            Ok(verification) => {
+                let method = match verification {
+                    MfaVerification::Totp => MfaMethod::Totp,
+                    MfaVerification::RecoveryCode { .. } => MfaMethod::RecoveryCode,
+                };
+                let mut record = AccountAuditRecord::success(AccountAuditOperation::MfaVerify, access_key, identity_type)
+                    .with_mfa_method(method);
+                if let MfaVerification::RecoveryCode { remaining } = verification {
+                    record = record.with_recovery_codes_remaining(remaining);
+                    warn!(
+                        component = LOG_COMPONENT_ADMIN,
+                        subsystem = LOG_SUBSYSTEM_MFA,
+                        event = EVENT_ADMIN_MFA_STATE,
+                        action = "verify",
+                        access_key = %MaskedAccessKey(access_key),
+                        recovery_codes_remaining = remaining,
+                        result = "recovery_code_used",
+                        "admin mfa state"
+                    );
+                }
+                emit_audit(audit, record);
+                Ok(verification)
+            }
+            Err(err) => {
+                emit_audit(
+                    audit,
+                    AccountAuditRecord::failure(
+                        AccountAuditOperation::MfaVerify,
+                        access_key,
+                        identity_type,
+                        audit_failure_for(&err),
+                    ),
+                );
+                Err(map_service_error(err))
+            }
         }
-    }
+    })
 }
 
 fn empty_ok() -> AdminResponse {

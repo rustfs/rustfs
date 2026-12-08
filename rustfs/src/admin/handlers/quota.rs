@@ -33,6 +33,7 @@ use crate::admin::storage_api::error::StorageError;
 use crate::auth::{check_key_valid, get_session_token};
 use crate::error::ApiError;
 use crate::server::ADMIN_PREFIX;
+use futures::future::BoxFuture;
 use hyper::{Method, StatusCode};
 use matchit::Params;
 use rustfs_madmin::{SITE_REPL_API_VERSION, SRBucketMeta};
@@ -50,56 +51,60 @@ const LOG_COMPONENT_ADMIN: &str = "admin";
 const LOG_SUBSYSTEM_QUOTA: &str = "quota";
 const EVENT_ADMIN_QUOTA_STATE: &str = "admin_quota_state";
 
-async fn notify_quota_metadata_reload(
+fn notify_quota_metadata_reload(
     context: Option<Arc<AppContext>>,
     bucket: String,
     action: &'static str,
-) -> QuotaMetadataReloadReport {
-    let Some(notification_sys) = current_notification_system_for_context(context.as_deref()) else {
-        return unavailable_quota_metadata_reload(&bucket, action, "notification_system_missing");
-    };
-    let reload_bucket = bucket.clone();
-    run_quota_metadata_reload(bucket, action, async move {
-        notification_sys.load_bucket_metadata_report(&reload_bucket).await
+) -> BoxFuture<'static, QuotaMetadataReloadReport> {
+    Box::pin(async move {
+        let Some(notification_sys) = current_notification_system_for_context(context.as_deref()) else {
+            return unavailable_quota_metadata_reload(&bucket, action, "notification_system_missing");
+        };
+        let reload_bucket = bucket.clone();
+        run_quota_metadata_reload(bucket, action, async move {
+            notification_sys.load_bucket_metadata_report(&reload_bucket).await
+        })
+        .await
     })
-    .await
 }
 
-async fn run_quota_metadata_reload(
+fn run_quota_metadata_reload(
     bucket: String,
     action: &'static str,
     reload: impl Future<Output = Result<Vec<NotificationPeerErr>, StorageError>> + Send + 'static,
-) -> QuotaMetadataReloadReport {
-    // The metadata transaction has committed and released its locks. Await
-    // healthy peers, but keep the reload running if the request is cancelled.
-    // Keep failure logging inside the owned task for cancelled requests too.
-    let task_bucket = bucket.clone();
-    match tokio::spawn(async move {
-        let peers = match reload.await {
-            Ok(peers) => peers,
-            Err(_) => return unavailable_quota_metadata_reload(&task_bucket, action, "report_unavailable"),
-        };
-        let report = QuotaMetadataReloadReport::from_peer_results(peers);
-        if let Some(peers) = report.unconfirmed_peers.as_ref().filter(|peers| !peers.is_empty()) {
-            warn!(
-                event = EVENT_ADMIN_QUOTA_STATE,
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_QUOTA,
-                state = "peer_metadata_reload_failed",
-                action,
-                bucket = %task_bucket,
-                unconfirmed_peer_count = peers.len(),
-                unconfirmed_peers = ?peers,
-                "admin quota state"
-            );
+) -> BoxFuture<'static, QuotaMetadataReloadReport> {
+    Box::pin(async move {
+        // The metadata transaction has committed and released its locks. Await
+        // healthy peers, but keep the reload running if the request is cancelled.
+        // Keep failure logging inside the owned task for cancelled requests too.
+        let task_bucket = bucket.clone();
+        match tokio::spawn(async move {
+            let peers = match reload.await {
+                Ok(peers) => peers,
+                Err(_) => return unavailable_quota_metadata_reload(&task_bucket, action, "report_unavailable"),
+            };
+            let report = QuotaMetadataReloadReport::from_peer_results(peers);
+            if let Some(peers) = report.unconfirmed_peers.as_ref().filter(|peers| !peers.is_empty()) {
+                warn!(
+                    event = EVENT_ADMIN_QUOTA_STATE,
+                    component = LOG_COMPONENT_ADMIN,
+                    subsystem = LOG_SUBSYSTEM_QUOTA,
+                    state = "peer_metadata_reload_failed",
+                    action,
+                    bucket = %task_bucket,
+                    unconfirmed_peer_count = peers.len(),
+                    unconfirmed_peers = ?peers,
+                    "admin quota state"
+                );
+            }
+            report
+        })
+        .await
+        {
+            Ok(report) => report,
+            Err(_) => unavailable_quota_metadata_reload(&bucket, action, "task_failed"),
         }
-        report
     })
-    .await
-    {
-        Ok(report) => report,
-        Err(_) => unavailable_quota_metadata_reload(&bucket, action, "task_failed"),
-    }
 }
 
 fn unavailable_quota_metadata_reload(bucket: &str, action: &'static str, reason: &'static str) -> QuotaMetadataReloadReport {
@@ -423,15 +428,17 @@ fn bucket_metadata_from_context() -> Option<Arc<RwLock<BucketMetadataSys>>> {
     current_bucket_metadata_handle()
 }
 
-async fn current_usage_from_context(bucket: &str) -> Option<u64> {
-    let store = current_object_store_handle()?;
+fn current_usage_from_context(bucket: &str) -> BoxFuture<'_, Option<u64>> {
+    Box::pin(async move {
+        let store = current_object_store_handle()?;
 
-    crate::admin::storage_api::data_usage::load_data_usage_from_backend(store)
-        .await
-        .ok()?
-        .buckets_usage
-        .get(bucket)
-        .map(|bucket_usage| bucket_usage.size)
+        crate::admin::storage_api::data_usage::load_data_usage_from_backend(store)
+            .await
+            .ok()?
+            .buckets_usage
+            .get(bucket)
+            .map(|bucket_usage| bucket_usage.size)
+    })
 }
 
 pub fn register_quota_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {

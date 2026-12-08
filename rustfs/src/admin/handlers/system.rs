@@ -43,6 +43,7 @@ use crate::admin::utils::is_compat_admin_request;
 use crate::runtime_capabilities::{EndpointTopologySnapshotProvider, RustFsObservabilitySnapshotProvider};
 use crate::server::ADMIN_PREFIX;
 use crate::workload_admission::workload_admission_registry_snapshot;
+use futures::future::BoxFuture;
 use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue};
 use hyper::{Method, StatusCode};
@@ -1054,44 +1055,46 @@ impl StorageClassCapabilities {
 
 pub struct RuntimeCapabilitiesHandler {}
 
-pub(crate) async fn build_runtime_capabilities_response()
--> Result<RuntimeCapabilitiesResponse, crate::admin::storage_api::cluster::CapabilitySnapshotError> {
-    let usecase = default_admin_usecase();
-    let observability_provider = RustFsObservabilitySnapshotProvider;
-    let observability = observability_provider.observability_snapshot().await?;
-    let workload_admission = workload_admission_registry_snapshot();
-    let cluster_snapshot_discovery = cluster_snapshot::build_cluster_snapshot_discovery_response().await;
-    let local_drive_count = crate::storage::all_local_disk().await.len();
+pub(crate) fn build_runtime_capabilities_response()
+-> BoxFuture<'static, Result<RuntimeCapabilitiesResponse, crate::admin::storage_api::cluster::CapabilitySnapshotError>> {
+    Box::pin(async move {
+        let usecase = default_admin_usecase();
+        let observability_provider = RustFsObservabilitySnapshotProvider;
+        let observability = observability_provider.observability_snapshot().await?;
+        let workload_admission = workload_admission_registry_snapshot();
+        let cluster_snapshot_discovery = cluster_snapshot::build_cluster_snapshot_discovery_response().await;
+        let local_drive_count = crate::storage::all_local_disk().await.len();
 
-    let (topology, topology_status) = if let Some(endpoint_pools) = current_endpoints_handle() {
-        let topology_provider = EndpointTopologySnapshotProvider::new(endpoint_pools);
-        let topology = topology_provider.topology_snapshot().await?;
-        (Some(topology), CapabilityStatus::supported())
-    } else {
-        (None, CapabilityStatus::unknown().with_reason(TOPOLOGY_SNAPSHOT_NOT_AVAILABLE))
-    };
-    let summary = build_runtime_capabilities_summary(
-        &observability,
-        topology.as_ref(),
-        &topology_status,
-        cluster_snapshot_discovery.summary.as_ref(),
-    );
+        let (topology, topology_status) = if let Some(endpoint_pools) = current_endpoints_handle() {
+            let topology_provider = EndpointTopologySnapshotProvider::new(endpoint_pools);
+            let topology = topology_provider.topology_snapshot().await?;
+            (Some(topology), CapabilityStatus::supported())
+        } else {
+            (None, CapabilityStatus::unknown().with_reason(TOPOLOGY_SNAPSHOT_NOT_AVAILABLE))
+        };
+        let summary = build_runtime_capabilities_summary(
+            &observability,
+            topology.as_ref(),
+            &topology_status,
+            cluster_snapshot_discovery.summary.as_ref(),
+        );
 
-    Ok(RuntimeCapabilitiesResponse {
-        summary,
-        advertised: advertised_admin_capabilities(),
-        replication: ReplicationCapabilities::current(),
-        manual_transition_jobs: ManualTransitionJobCapabilities::current(),
-        diagnostic_probes: DiagnosticProbeCapabilities::current(),
-        inspect_archive: super::inspect_archive::InspectArchiveCapability::current(local_drive_count),
-        storage_classes: StorageClassCapabilities::current(),
-        site_replication_repair: SiteReplicationRepairCapabilities::current(),
-        cluster_snapshot_path: usecase.cluster_snapshot_route().to_string(),
-        cluster_snapshot_summary: cluster_snapshot_discovery.summary,
-        observability,
-        workload_admission,
-        topology,
-        topology_status,
+        Ok(RuntimeCapabilitiesResponse {
+            summary,
+            advertised: advertised_admin_capabilities(),
+            replication: ReplicationCapabilities::current(),
+            manual_transition_jobs: ManualTransitionJobCapabilities::current(),
+            diagnostic_probes: DiagnosticProbeCapabilities::current(),
+            inspect_archive: super::inspect_archive::InspectArchiveCapability::current(local_drive_count),
+            storage_classes: StorageClassCapabilities::current(),
+            site_replication_repair: SiteReplicationRepairCapabilities::current(),
+            cluster_snapshot_path: usecase.cluster_snapshot_route().to_string(),
+            cluster_snapshot_summary: cluster_snapshot_discovery.summary,
+            observability,
+            workload_admission,
+            topology,
+            topology_status,
+        })
     })
 }
 

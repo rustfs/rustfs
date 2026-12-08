@@ -33,6 +33,7 @@ use crate::storage::rpc::node_service::mrf::MrfLegacyResponsibilityAction;
 use crate::storage::rpc::node_service::mrf::{MrfLegacyResponsibilityActionRequest, validate_mrf_legacy_responsibility_action};
 mod mrf_management;
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use futures_util::future::join_all;
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use http::{HeaderMap, HeaderValue, Uri};
@@ -593,106 +594,112 @@ fn merge_peer_heal_statuses(
     Ok(status)
 }
 
-async fn query_peer_heal_status<E>(
-    host: &str,
-    request: impl std::future::Future<Output = Result<Option<Vec<u8>>, E>>,
+fn query_peer_heal_status<'a, E>(
+    host: &'a str,
+    request: impl std::future::Future<Output = Result<Option<Vec<u8>>, E>> + Send + 'a,
     request_timeout: Duration,
-) -> Result<Option<NodeHealStatusSnapshot>, String>
+) -> BoxFuture<'a, Result<Option<NodeHealStatusSnapshot>, String>>
 where
-    E: std::fmt::Display,
+    E: std::fmt::Display + 'a,
 {
-    match timeout(request_timeout, request).await {
-        Ok(Ok(Some(status))) => decode_node_heal_status(&status)
-            .map(Some)
-            .map_err(|err| format!("peer {host}: {err}")),
-        Ok(Ok(None)) => Ok(None),
-        Ok(Err(err)) => Err(format!("peer {host}: {err}")),
-        Err(_) => Err(format!("peer {host}: heal status timed out")),
-    }
+    Box::pin(async move {
+        match timeout(request_timeout, request).await {
+            Ok(Ok(Some(status))) => decode_node_heal_status(&status)
+                .map(Some)
+                .map_err(|err| format!("peer {host}: {err}")),
+            Ok(Ok(None)) => Ok(None),
+            Ok(Err(err)) => Err(format!("peer {host}: {err}")),
+            Err(_) => Err(format!("peer {host}: heal status timed out")),
+        }
+    })
 }
 
-async fn read_cluster_heal_status(
+fn read_cluster_heal_status<'a>(
     local_info: BackgroundHealInfo,
-    notification_system: Option<&crate::admin::storage_api::runtime_sources::NotificationSys>,
+    notification_system: Option<&'a crate::admin::storage_api::runtime_sources::NotificationSys>,
     expected_nodes: usize,
-) -> S3Result<ClusterHealStatusSnapshot> {
-    let snapshots = vec![capture_node_heal_status(local_info).await];
-    if expected_nodes == 1 {
-        return Ok(aggregate_cluster_heal_status(snapshots));
-    }
-    let Some(notification_system) = notification_system else {
-        return merge_peer_heal_statuses(
-            snapshots,
-            Vec::new(),
-            expected_nodes,
-            Some(BackgroundHealCoverageReason::NotificationSystemUnavailable),
-        );
-    };
-    // An incomplete peer topology (a down member's client slot, a rolling
-    // upgrade) previously failed the whole endpoint here, before any peer was
-    // queried. Proceed instead: the per-peer query below reports unavailable
-    // slots as errors, and merge_peer_heal_statuses folds them into an
-    // explicit partial answer (issue #5850).
-    let topology_complete = peer_topology_complete(
-        expected_nodes,
-        notification_system.peer_clients.len(),
-        notification_system
-            .peer_clients
-            .iter()
-            .filter(|client| client.is_none())
-            .count(),
-        notification_system.all_peer_clients.len(),
-        notification_system
-            .all_peer_clients
-            .iter()
-            .filter(|client| client.is_some())
-            .count(),
-    );
-    if !topology_complete {
-        warn!(
-            event = EVENT_ADMIN_REQUEST_FAILED,
-            component = LOG_COMPONENT_ADMIN_API,
-            subsystem = LOG_SUBSYSTEM_HEAL_ADMIN,
-            operation = "background_heal_status",
-            result = "degraded",
-            reason = "peer_topology_incomplete",
-            "cluster heal status will be partial"
-        );
-    }
-
-    let peer_statuses = join_all(notification_system.peer_clients.iter().map(|client| async move {
-        let Some(client) = client else {
-            return Err("configured peer is unavailable".to_string());
+) -> BoxFuture<'a, S3Result<ClusterHealStatusSnapshot>> {
+    Box::pin(async move {
+        let snapshots = vec![capture_node_heal_status(local_info).await];
+        if expected_nodes == 1 {
+            return Ok(aggregate_cluster_heal_status(snapshots));
+        }
+        let Some(notification_system) = notification_system else {
+            return merge_peer_heal_statuses(
+                snapshots,
+                Vec::new(),
+                expected_nodes,
+                Some(BackgroundHealCoverageReason::NotificationSystemUnavailable),
+            );
         };
-        let host = client.host.to_string();
-        query_peer_heal_status(&host, client.background_heal_status(), PEER_HEAL_STATUS_TIMEOUT).await
-    }))
-    .await;
+        // An incomplete peer topology (a down member's client slot, a rolling
+        // upgrade) previously failed the whole endpoint here, before any peer was
+        // queried. Proceed instead: the per-peer query below reports unavailable
+        // slots as errors, and merge_peer_heal_statuses folds them into an
+        // explicit partial answer (issue #5850).
+        let topology_complete = peer_topology_complete(
+            expected_nodes,
+            notification_system.peer_clients.len(),
+            notification_system
+                .peer_clients
+                .iter()
+                .filter(|client| client.is_none())
+                .count(),
+            notification_system.all_peer_clients.len(),
+            notification_system
+                .all_peer_clients
+                .iter()
+                .filter(|client| client.is_some())
+                .count(),
+        );
+        if !topology_complete {
+            warn!(
+                event = EVENT_ADMIN_REQUEST_FAILED,
+                component = LOG_COMPONENT_ADMIN_API,
+                subsystem = LOG_SUBSYSTEM_HEAL_ADMIN,
+                operation = "background_heal_status",
+                result = "degraded",
+                reason = "peer_topology_incomplete",
+                "cluster heal status will be partial"
+            );
+        }
 
-    merge_peer_heal_statuses(
-        snapshots,
-        peer_statuses,
-        expected_nodes,
-        (!topology_complete).then_some(BackgroundHealCoverageReason::PeerTopologyIncomplete),
-    )
+        let peer_statuses = join_all(notification_system.peer_clients.iter().map(|client| async move {
+            let Some(client) = client else {
+                return Err("configured peer is unavailable".to_string());
+            };
+            let host = client.host.to_string();
+            query_peer_heal_status(&host, client.background_heal_status(), PEER_HEAL_STATUS_TIMEOUT).await
+        }))
+        .await;
+
+        merge_peer_heal_statuses(
+            snapshots,
+            peer_statuses,
+            expected_nodes,
+            (!topology_complete).then_some(BackgroundHealCoverageReason::PeerTopologyIncomplete),
+        )
+    })
 }
 
-async fn query_peer_replacement_recovery_status<E>(
-    host: &str,
-    request: impl std::future::Future<Output = Result<Option<Vec<u8>>, E>>,
+fn query_peer_replacement_recovery_status<'a, E>(
+    host: &'a str,
+    request: impl std::future::Future<Output = Result<Option<Vec<u8>>, E>> + Send + 'a,
     request_timeout: Duration,
-) -> Result<Option<NodeReplacementRecoveryStatusSnapshot>, String>
+) -> BoxFuture<'a, Result<Option<NodeReplacementRecoveryStatusSnapshot>, String>>
 where
-    E: std::fmt::Display,
+    E: std::fmt::Display + 'a,
 {
-    match timeout(request_timeout, request).await {
-        Ok(Ok(Some(status))) => decode_node_replacement_recovery_status(&status)
-            .map(Some)
-            .map_err(|err| format!("peer {host}: {err}")),
-        Ok(Ok(None)) => Ok(None),
-        Ok(Err(err)) => Err(format!("peer {host}: {err}")),
-        Err(_) => Err(format!("peer {host}: replacement recovery status timed out")),
-    }
+    Box::pin(async move {
+        match timeout(request_timeout, request).await {
+            Ok(Ok(Some(status))) => decode_node_replacement_recovery_status(&status)
+                .map(Some)
+                .map_err(|err| format!("peer {host}: {err}")),
+            Ok(Ok(None)) => Ok(None),
+            Ok(Err(err)) => Err(format!("peer {host}: {err}")),
+            Err(_) => Err(format!("peer {host}: replacement recovery status timed out")),
+        }
+    })
 }
 
 /// A peer on protocol version 1 may predate `Transferred` and report a retired
@@ -884,68 +891,70 @@ fn aggregate_replacement_recovery_cluster_status(
     }
 }
 
-async fn read_cluster_replacement_recovery_status(
+fn read_cluster_replacement_recovery_status<'a>(
     local: rustfs_heal::ReplacementRecoverySnapshot,
-    notification_system: Option<&crate::admin::storage_api::runtime_sources::NotificationSys>,
+    notification_system: Option<&'a crate::admin::storage_api::runtime_sources::NotificationSys>,
     expected_nodes: usize,
-) -> S3Result<ReplacementRecoveryClusterStatus> {
-    if expected_nodes == 1 {
-        return Ok(aggregate_replacement_recovery_cluster_status(
-            vec![local],
-            Vec::new(),
-            expected_nodes,
-            true,
-        ));
-    }
-    let Some(notification_system) = notification_system else {
-        return Ok(ReplacementRecoveryClusterStatus {
-            definitive: false,
-            reason: Some("notification_system_unavailable".to_string()),
-            records: local.records,
-        });
-    };
-    let topology_complete = peer_topology_complete(
-        expected_nodes,
-        notification_system.peer_clients.len(),
-        notification_system
-            .peer_clients
-            .iter()
-            .filter(|client| client.is_none())
-            .count(),
-        notification_system.all_peer_clients.len(),
-        notification_system
-            .all_peer_clients
-            .iter()
-            .filter(|client| client.is_some())
-            .count(),
-    );
-    if !topology_complete {
-        warn!(
-            event = EVENT_ADMIN_REQUEST_FAILED,
-            component = LOG_COMPONENT_ADMIN_API,
-            subsystem = LOG_SUBSYSTEM_HEAL_ADMIN,
-            operation = "replacement_recovery_status",
-            result = "degraded",
-            reason = "peer_topology_incomplete",
-            "cluster replacement recovery status will be partial"
-        );
-    }
-
-    let peer_statuses = join_all(notification_system.peer_clients.iter().map(|client| async move {
-        let Some(client) = client else {
-            return Err("configured peer is unavailable".to_string());
+) -> BoxFuture<'a, S3Result<ReplacementRecoveryClusterStatus>> {
+    Box::pin(async move {
+        if expected_nodes == 1 {
+            return Ok(aggregate_replacement_recovery_cluster_status(
+                vec![local],
+                Vec::new(),
+                expected_nodes,
+                true,
+            ));
+        }
+        let Some(notification_system) = notification_system else {
+            return Ok(ReplacementRecoveryClusterStatus {
+                definitive: false,
+                reason: Some("notification_system_unavailable".to_string()),
+                records: local.records,
+            });
         };
-        let host = client.host.to_string();
-        query_peer_replacement_recovery_status(&host, client.replacement_recovery_status(), PEER_HEAL_STATUS_TIMEOUT).await
-    }))
-    .await;
+        let topology_complete = peer_topology_complete(
+            expected_nodes,
+            notification_system.peer_clients.len(),
+            notification_system
+                .peer_clients
+                .iter()
+                .filter(|client| client.is_none())
+                .count(),
+            notification_system.all_peer_clients.len(),
+            notification_system
+                .all_peer_clients
+                .iter()
+                .filter(|client| client.is_some())
+                .count(),
+        );
+        if !topology_complete {
+            warn!(
+                event = EVENT_ADMIN_REQUEST_FAILED,
+                component = LOG_COMPONENT_ADMIN_API,
+                subsystem = LOG_SUBSYSTEM_HEAL_ADMIN,
+                operation = "replacement_recovery_status",
+                result = "degraded",
+                reason = "peer_topology_incomplete",
+                "cluster replacement recovery status will be partial"
+            );
+        }
 
-    Ok(aggregate_replacement_recovery_cluster_status(
-        vec![local],
-        peer_statuses,
-        expected_nodes,
-        topology_complete,
-    ))
+        let peer_statuses = join_all(notification_system.peer_clients.iter().map(|client| async move {
+            let Some(client) = client else {
+                return Err("configured peer is unavailable".to_string());
+            };
+            let host = client.host.to_string();
+            query_peer_replacement_recovery_status(&host, client.replacement_recovery_status(), PEER_HEAL_STATUS_TIMEOUT).await
+        }))
+        .await;
+
+        Ok(aggregate_replacement_recovery_cluster_status(
+            vec![local],
+            peer_statuses,
+            expected_nodes,
+            topology_complete,
+        ))
+    })
 }
 
 fn cluster_heal_control_unavailable(reason: &str) -> rustfs_s3_types::S3Error {
@@ -1008,196 +1017,209 @@ fn new_heal_control_metadata(route: &PreparedHealControlRoute) -> S3Result<rustf
     ))
 }
 
-async fn require_cluster_heal_control_capability(
-    context: &crate::admin::runtime_sources::AppContext,
-    route: &PreparedHealControlRoute,
-) -> S3Result<()> {
-    if route.remote_grid_hosts.is_empty() {
-        return Ok(());
-    }
-    let notification_system = context
-        .notification_system()
-        .handle()
-        .ok_or_else(|| cluster_heal_control_unavailable("notification_system_unavailable"))?;
-    let clients = route
-        .remote_grid_hosts
-        .iter()
-        .map(|grid_host| {
-            notification_system
-                .peer_client_for_grid_host(grid_host)
-                .ok_or_else(|| cluster_heal_control_unavailable("peer_capability_client_unavailable"))
-        })
-        .collect::<S3Result<Vec<_>>>()?;
-    let results = join_all(clients.into_iter().map(|client| {
-        let fingerprint = route.fingerprint.clone();
-        async move { client.probe_heal_control(fingerprint).await }
-    }))
-    .await;
-    if let Some(err) = results.into_iter().find_map(Result::err) {
-        warn!(
-            event = EVENT_ADMIN_REQUEST_FAILED,
-            component = LOG_COMPONENT_ADMIN_API,
-            subsystem = LOG_SUBSYSTEM_HEAL_ADMIN,
-            operation = "heal_control",
-            result = "failed",
-            reason = "cluster_capability_unavailable",
-            error = %err,
-            "cluster heal coordination failed"
-        );
-        return Err(cluster_heal_control_unavailable("cluster_capability_unavailable"));
-    }
-    Ok(())
-}
-
-async fn route_cluster_heal_control(
-    context: &crate::admin::runtime_sources::AppContext,
-    route: &PreparedHealControlRoute,
-    envelope: rustfs_protos::heal_control::Envelope,
-    request_id: &str,
-    coordinator_capability_verified: bool,
-) -> S3Result<rustfs_protos::heal_control::Outcome> {
-    let response = if route.coordinator.is_local {
-        crate::storage::rpc::node_service::execute_heal_control_envelope(envelope, route.coordinator_epoch, &route.endpoints)
-            .await
-            .map_err(|err| {
-                if err.code() == tonic::Code::InvalidArgument {
-                    return admin_error(S3ErrorCode::InvalidArgument, err.message().to_owned());
-                }
-                warn!(
-                    event = EVENT_ADMIN_REQUEST_FAILED,
-                    component = LOG_COMPONENT_ADMIN_API,
-                    subsystem = LOG_SUBSYSTEM_HEAL_ADMIN,
-                    operation = "heal_control",
-                    result = "failed",
-                    reason = "local_coordinator_failed",
-                    error = %err,
-                    "cluster heal coordination failed"
-                );
-                cluster_heal_control_unavailable("local_coordinator_failed")
-            })?
-    } else {
+fn require_cluster_heal_control_capability<'a>(
+    context: &'a crate::admin::runtime_sources::AppContext,
+    route: &'a PreparedHealControlRoute,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        if route.remote_grid_hosts.is_empty() {
+            return Ok(());
+        }
         let notification_system = context
             .notification_system()
             .handle()
             .ok_or_else(|| cluster_heal_control_unavailable("notification_system_unavailable"))?;
-        let client = notification_system
-            .peer_client_for_grid_host(&route.coordinator.grid_host)
-            .ok_or_else(|| cluster_heal_control_unavailable("coordinator_client_unavailable"))?;
-        if !coordinator_capability_verified {
-            client.probe_heal_control(route.fingerprint.clone()).await.map_err(|err| {
-                warn!(
-                    event = EVENT_ADMIN_REQUEST_FAILED,
-                    component = LOG_COMPONENT_ADMIN_API,
-                    subsystem = LOG_SUBSYSTEM_HEAL_ADMIN,
-                    operation = "heal_control",
-                    result = "failed",
-                    reason = "coordinator_capability_unavailable",
-                    error = %err,
-                    "cluster heal coordination failed"
-                );
-                cluster_heal_control_unavailable("coordinator_capability_unavailable")
-            })?;
-        }
-        let command = rustfs_protos::heal_control::encode_envelope(&envelope)
-            .map_err(|err| s3_error!(InternalError, "encode heal control request failed: {err}"))?;
-        client
-            .heal_control(rustfs_protos::HEAL_CONTROL_PROTOCOL_VERSION, route.fingerprint.clone(), command)
-            .await
-            .map_err(|err| {
-                if let StorageError::InvalidArgument(_, _, message) = &err {
-                    return admin_error(S3ErrorCode::InvalidArgument, message.clone());
-                }
-                warn!(
-                    event = EVENT_ADMIN_REQUEST_FAILED,
-                    component = LOG_COMPONENT_ADMIN_API,
-                    subsystem = LOG_SUBSYSTEM_HEAL_ADMIN,
-                    operation = "heal_control",
-                    result = "failed",
-                    reason = "coordinator_request_failed",
-                    error = %err,
-                    "cluster heal coordination failed"
-                );
-                cluster_heal_control_unavailable("coordinator_request_failed")
-            })?
-    };
-    rustfs_protos::heal_control::decode_result(&response)
-        .and_then(|result| result.into_outcome(request_id, route.coordinator_epoch))
-        .map_err(|err| {
+        let clients = route
+            .remote_grid_hosts
+            .iter()
+            .map(|grid_host| {
+                notification_system
+                    .peer_client_for_grid_host(grid_host)
+                    .ok_or_else(|| cluster_heal_control_unavailable("peer_capability_client_unavailable"))
+            })
+            .collect::<S3Result<Vec<_>>>()?;
+        let results = join_all(clients.into_iter().map(|client| {
+            let fingerprint = route.fingerprint.clone();
+            async move { client.probe_heal_control(fingerprint).await }
+        }))
+        .await;
+        if let Some(err) = results.into_iter().find_map(Result::err) {
             warn!(
                 event = EVENT_ADMIN_REQUEST_FAILED,
                 component = LOG_COMPONENT_ADMIN_API,
                 subsystem = LOG_SUBSYSTEM_HEAL_ADMIN,
                 operation = "heal_control",
                 result = "failed",
-                reason = "coordinator_response_invalid",
+                reason = "cluster_capability_unavailable",
                 error = %err,
                 "cluster heal coordination failed"
             );
-            cluster_heal_control_unavailable("coordinator_response_invalid")
-        })
+            return Err(cluster_heal_control_unavailable("cluster_capability_unavailable"));
+        }
+        Ok(())
+    })
 }
 
-async fn query_heal_status_on_owner<L, C, CF>(
+fn route_cluster_heal_control<'a>(
+    context: &'a crate::admin::runtime_sources::AppContext,
+    route: &'a PreparedHealControlRoute,
+    envelope: rustfs_protos::heal_control::Envelope,
+    request_id: &'a str,
+    coordinator_capability_verified: bool,
+) -> BoxFuture<'a, S3Result<rustfs_protos::heal_control::Outcome>> {
+    Box::pin(async move {
+        let response = if route.coordinator.is_local {
+            crate::storage::rpc::node_service::execute_heal_control_envelope(envelope, route.coordinator_epoch, &route.endpoints)
+                .await
+                .map_err(|err| {
+                    if err.code() == tonic::Code::InvalidArgument {
+                        return admin_error(S3ErrorCode::InvalidArgument, err.message().to_owned());
+                    }
+                    warn!(
+                        event = EVENT_ADMIN_REQUEST_FAILED,
+                        component = LOG_COMPONENT_ADMIN_API,
+                        subsystem = LOG_SUBSYSTEM_HEAL_ADMIN,
+                        operation = "heal_control",
+                        result = "failed",
+                        reason = "local_coordinator_failed",
+                        error = %err,
+                        "cluster heal coordination failed"
+                    );
+                    cluster_heal_control_unavailable("local_coordinator_failed")
+                })?
+        } else {
+            let notification_system = context
+                .notification_system()
+                .handle()
+                .ok_or_else(|| cluster_heal_control_unavailable("notification_system_unavailable"))?;
+            let client = notification_system
+                .peer_client_for_grid_host(&route.coordinator.grid_host)
+                .ok_or_else(|| cluster_heal_control_unavailable("coordinator_client_unavailable"))?;
+            if !coordinator_capability_verified {
+                client.probe_heal_control(route.fingerprint.clone()).await.map_err(|err| {
+                    warn!(
+                        event = EVENT_ADMIN_REQUEST_FAILED,
+                        component = LOG_COMPONENT_ADMIN_API,
+                        subsystem = LOG_SUBSYSTEM_HEAL_ADMIN,
+                        operation = "heal_control",
+                        result = "failed",
+                        reason = "coordinator_capability_unavailable",
+                        error = %err,
+                        "cluster heal coordination failed"
+                    );
+                    cluster_heal_control_unavailable("coordinator_capability_unavailable")
+                })?;
+            }
+            let command = rustfs_protos::heal_control::encode_envelope(&envelope)
+                .map_err(|err| s3_error!(InternalError, "encode heal control request failed: {err}"))?;
+            client
+                .heal_control(rustfs_protos::HEAL_CONTROL_PROTOCOL_VERSION, route.fingerprint.clone(), command)
+                .await
+                .map_err(|err| {
+                    if let StorageError::InvalidArgument(_, _, message) = &err {
+                        return admin_error(S3ErrorCode::InvalidArgument, message.clone());
+                    }
+                    warn!(
+                        event = EVENT_ADMIN_REQUEST_FAILED,
+                        component = LOG_COMPONENT_ADMIN_API,
+                        subsystem = LOG_SUBSYSTEM_HEAL_ADMIN,
+                        operation = "heal_control",
+                        result = "failed",
+                        reason = "coordinator_request_failed",
+                        error = %err,
+                        "cluster heal coordination failed"
+                    );
+                    cluster_heal_control_unavailable("coordinator_request_failed")
+                })?
+        };
+        rustfs_protos::heal_control::decode_result(&response)
+            .and_then(|result| result.into_outcome(request_id, route.coordinator_epoch))
+            .map_err(|err| {
+                warn!(
+                    event = EVENT_ADMIN_REQUEST_FAILED,
+                    component = LOG_COMPONENT_ADMIN_API,
+                    subsystem = LOG_SUBSYSTEM_HEAL_ADMIN,
+                    operation = "heal_control",
+                    result = "failed",
+                    reason = "coordinator_response_invalid",
+                    error = %err,
+                    "cluster heal coordination failed"
+                );
+                cluster_heal_control_unavailable("coordinator_response_invalid")
+            })
+    })
+}
+
+fn query_heal_status_on_owner<'a, L, C, CF>(
     local: L,
     coordinator: C,
-) -> S3Result<rustfs_heal_contracts::heal_channel::HealChannelResponse>
+) -> BoxFuture<'a, S3Result<rustfs_heal_contracts::heal_channel::HealChannelResponse>>
 where
-    L: Future<Output = S3Result<Option<rustfs_heal_contracts::heal_channel::HealChannelResponse>>>,
-    C: FnOnce() -> CF,
-    CF: Future<Output = S3Result<rustfs_heal_contracts::heal_channel::HealChannelResponse>>,
+    L: Future<Output = S3Result<Option<rustfs_heal_contracts::heal_channel::HealChannelResponse>>> + Send + 'a,
+    C: FnOnce() -> CF + Send + 'a,
+    CF: Future<Output = S3Result<rustfs_heal_contracts::heal_channel::HealChannelResponse>> + Send + 'a,
 {
-    match local.await? {
-        Some(response) => Ok(response),
-        None => coordinator().await,
-    }
+    Box::pin(async move {
+        match local.await? {
+            Some(response) => Ok(response),
+            None => coordinator().await,
+        }
+    })
 }
 
-async fn execute_after_heal_start_preflight<P, PF, E, EF, T>(
+fn execute_after_heal_start_preflight<'a, P, PF, E, EF, T>(
     endpoints: &EndpointServerPools,
     options: &HealOpts,
     probe: P,
     execute: E,
-) -> S3Result<T>
+) -> BoxFuture<'a, S3Result<T>>
 where
-    P: FnOnce() -> PF,
-    PF: Future<Output = S3Result<()>>,
-    E: FnOnce() -> EF,
-    EF: Future<Output = S3Result<T>>,
+    P: FnOnce() -> PF + Send + 'a,
+    PF: Future<Output = S3Result<()>> + Send + 'a,
+    E: FnOnce() -> EF + Send + 'a,
+    EF: Future<Output = S3Result<T>> + Send + 'a,
+    T: Send + 'a,
 {
-    validate_heal_start_options(options)?;
-    validate_heal_selector(endpoints, options.pool, options.set)
-        .map_err(|err| admin_error(S3ErrorCode::InvalidArgument, err.to_string()))?;
-    probe().await?;
-    execute().await
+    let validation = validate_heal_start_options(options).and_then(|()| {
+        validate_heal_selector(endpoints, options.pool, options.set)
+            .map_err(|err| admin_error(S3ErrorCode::InvalidArgument, err.to_string()))
+    });
+    Box::pin(async move {
+        validation?;
+        probe().await?;
+        execute().await
+    })
 }
 
-async fn submit_cluster_heal_start(
+fn submit_cluster_heal_start(
     context: Arc<crate::admin::runtime_sources::AppContext>,
     hip: &HealInitParams,
-) -> S3Result<HealAdmissionReceipt> {
-    let route = prepare_heal_control_route(&context)?;
-    let result = execute_after_heal_start_preflight(
-        &route.endpoints,
-        &hip.hs,
-        || require_cluster_heal_control_capability(&context, &route),
-        || async {
-            let heal_request = build_heal_channel_request(hip);
-            let request_id = heal_request.id.clone();
-            let envelope = rustfs_protos::heal_control::Envelope::start(heal_request, new_heal_control_metadata(&route)?)
-                .map_err(|err| s3_error!(InternalError, "encode heal control request failed: {err}"))?;
-            route_cluster_heal_control(&context, &route, envelope, &request_id, true).await
-        },
-    )
-    .await?;
-    match result {
-        rustfs_protos::heal_control::Outcome::Start { task_id, admission } => Ok(HealAdmissionReceipt {
-            result: admission.into_heal_admission_result(),
-            task_id,
-        }),
-        rustfs_protos::heal_control::Outcome::Channel { .. } => {
-            Err(s3_error!(InternalError, "coordinator returned an unexpected heal result"))
+) -> BoxFuture<'_, S3Result<HealAdmissionReceipt>> {
+    Box::pin(async move {
+        let route = prepare_heal_control_route(&context)?;
+        let result = execute_after_heal_start_preflight(
+            &route.endpoints,
+            &hip.hs,
+            || require_cluster_heal_control_capability(&context, &route),
+            || async {
+                let heal_request = build_heal_channel_request(hip);
+                let request_id = heal_request.id.clone();
+                let envelope = rustfs_protos::heal_control::Envelope::start(heal_request, new_heal_control_metadata(&route)?)
+                    .map_err(|err| s3_error!(InternalError, "encode heal control request failed: {err}"))?;
+                route_cluster_heal_control(&context, &route, envelope, &request_id, true).await
+            },
+        )
+        .await?;
+        match result {
+            rustfs_protos::heal_control::Outcome::Start { task_id, admission } => Ok(HealAdmissionReceipt {
+                result: admission.into_heal_admission_result(),
+                task_id,
+            }),
+            rustfs_protos::heal_control::Outcome::Channel { .. } => {
+                Err(s3_error!(InternalError, "coordinator returned an unexpected heal result"))
+            }
         }
-    }
+    })
 }
 
 fn reject_heal_admission(result: rustfs_heal_contracts::heal_channel::HealAdmissionResult) -> rustfs_s3_types::S3Error {
@@ -1230,26 +1252,28 @@ fn reject_heal_admission(result: rustfs_heal_contracts::heal_channel::HealAdmiss
     }
 }
 
-async fn submit_cluster_heal_channel_command(
+fn submit_cluster_heal_channel_command<'a>(
     context: Arc<crate::admin::runtime_sources::AppContext>,
     route: PreparedHealControlRoute,
     envelope: rustfs_protos::heal_control::Envelope,
-    request_id: &str,
+    request_id: &'a str,
     response_id: String,
-) -> S3Result<rustfs_heal_contracts::heal_channel::HealChannelResponse> {
-    match route_cluster_heal_control(&context, &route, envelope, request_id, false).await? {
-        rustfs_protos::heal_control::Outcome::Channel { success, data, error } => {
-            Ok(rustfs_heal_contracts::heal_channel::HealChannelResponse {
-                request_id: response_id,
-                success,
-                data,
-                error,
-            })
+) -> BoxFuture<'a, S3Result<rustfs_heal_contracts::heal_channel::HealChannelResponse>> {
+    Box::pin(async move {
+        match route_cluster_heal_control(&context, &route, envelope, request_id, false).await? {
+            rustfs_protos::heal_control::Outcome::Channel { success, data, error } => {
+                Ok(rustfs_heal_contracts::heal_channel::HealChannelResponse {
+                    request_id: response_id,
+                    success,
+                    data,
+                    error,
+                })
+            }
+            rustfs_protos::heal_control::Outcome::Start { .. } => {
+                Err(s3_error!(InternalError, "coordinator returned an unexpected heal result"))
+            }
         }
-        rustfs_protos::heal_control::Outcome::Start { .. } => {
-            Err(s3_error!(InternalError, "coordinator returned an unexpected heal result"))
-        }
-    }
+    })
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -1557,27 +1581,29 @@ fn encode_replacement_recovery_status(response: &ReplacementRecoveryStatusRespon
     })
 }
 
-async fn authenticate_heal_admin_request(req: &AdminRequest) -> S3Result<String> {
-    let Some(input_cred) = req.credentials() else {
-        return Err(s3_error!(InvalidRequest, "authentication required"));
-    };
+fn authenticate_heal_admin_request(req: &AdminRequest) -> BoxFuture<'_, S3Result<String>> {
+    Box::pin(async move {
+        let Some(input_cred) = req.credentials() else {
+            return Err(s3_error!(InvalidRequest, "authentication required"));
+        };
 
-    let (cred, owner) = authenticate_envelope_credentials_with_context(input_cred, req.envelope()).await?;
+        let (cred, owner) = authenticate_envelope_credentials_with_context(input_cred, req.envelope()).await?;
 
-    validate_admin_request(
-        req.headers(),
-        &cred,
-        owner,
-        false,
-        vec![Action::AdminAction(AdminAction::HealAdminAction)],
-        AdminRequestOrigin::with_server_context(req.envelope()),
-    )
-    .await?;
-    Ok(cred.access_key)
+        validate_admin_request(
+            req.headers(),
+            &cred,
+            owner,
+            false,
+            vec![Action::AdminAction(AdminAction::HealAdminAction)],
+            AdminRequestOrigin::with_server_context(req.envelope()),
+        )
+        .await?;
+        Ok(cred.access_key)
+    })
 }
 
-async fn validate_heal_admin_request(req: &AdminRequest) -> S3Result<()> {
-    authenticate_heal_admin_request(req).await.map(|_| ())
+fn validate_heal_admin_request(req: &AdminRequest) -> BoxFuture<'_, S3Result<()>> {
+    Box::pin(async move { authenticate_heal_admin_request(req).await.map(|_| ()) })
 }
 
 const HISTORICAL_MARKER_RECOVERY_QUERY: &str = "historicalMarkerRecovery";

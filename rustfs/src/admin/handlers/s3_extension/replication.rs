@@ -44,6 +44,7 @@ use crate::admin::utils::{owned_json_response, query_value_exact};
 use crate::error::ApiError;
 use crate::storage::storage_api::lock_bucket_targets_metadata;
 use check::run_replication_check;
+use futures::future::BoxFuture;
 use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use matchit::Params;
@@ -250,29 +251,34 @@ struct ReplicationResetStatusTarget {
     error: Option<String>,
 }
 
-async fn ensure_replication_config_exists(bucket: &str) -> S3Result<()> {
-    match metadata_sys::get_replication_config(bucket).await {
-        Ok(_) => Ok(()),
-        Err(StorageError::ConfigNotFound) => Err(S3Error::new(S3ErrorCode::ReplicationConfigurationNotFoundError)),
-        Err(err) => Err(ApiError::from(err).into()),
-    }
+fn ensure_replication_config_exists(bucket: &str) -> BoxFuture<'_, S3Result<()>> {
+    Box::pin(async move {
+        match metadata_sys::get_replication_config(bucket).await {
+            Ok(_) => Ok(()),
+            Err(StorageError::ConfigNotFound) => Err(S3Error::new(S3ErrorCode::ReplicationConfigurationNotFoundError)),
+            Err(err) => Err(ApiError::from(err).into()),
+        }
+    })
 }
 
-async fn build_replication_metrics_response(
+fn build_replication_metrics_response(
     bucket: &str,
     route: ReplicationExtRoute,
     context: Option<Arc<AppContext>>,
-) -> S3Result<AdminResponse> {
-    let bucket_stats = cluster_replication_stats(bucket, context).await;
-    let bucket_stats = apply_replication_metrics_bandwidth_report(bucket_stats, collect_replication_metrics_bandwidth(bucket));
-    let bucket_stats = apply_replication_metrics_runtime_fields(bucket_stats, route, replication_metrics_uptime_seconds());
+) -> BoxFuture<'_, S3Result<AdminResponse>> {
+    Box::pin(async move {
+        let bucket_stats = cluster_replication_stats(bucket, context).await;
+        let bucket_stats =
+            apply_replication_metrics_bandwidth_report(bucket_stats, collect_replication_metrics_bandwidth(bucket));
+        let bucket_stats = apply_replication_metrics_runtime_fields(bucket_stats, route, replication_metrics_uptime_seconds());
 
-    let node_name = crate::runtime_sources::current_local_node_name().await.unwrap_or_default();
-    let body = serialize_replication_metrics_body(&bucket_stats, route, &node_name)?;
+        let node_name = crate::runtime_sources::current_local_node_name().await.unwrap_or_default();
+        let body = serialize_replication_metrics_body(&bucket_stats, route, &node_name)?;
 
-    let mut headers = HeaderMap::new();
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(body), headers))
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(body), headers))
+    })
 }
 
 fn replication_metrics_uptime_seconds() -> i64 {
@@ -518,57 +524,64 @@ fn build_replication_reset_status_response(
     )
 }
 
-async fn start_replication_resync(bucket: &str, reset: &ReplicationResetStartRequest) -> S3Result<ReplicationResetTarget> {
-    let Some(pool) = current_replication_pool_handle() else {
-        return Err(S3Error::with_message(S3ErrorCode::InternalError, "replication pool is not initialized"));
-    };
+fn start_replication_resync<'a>(
+    bucket: &'a str,
+    reset: &'a ReplicationResetStartRequest,
+) -> BoxFuture<'a, S3Result<ReplicationResetTarget>> {
+    Box::pin(async move {
+        let Some(pool) = current_replication_pool_handle() else {
+            return Err(S3Error::with_message(S3ErrorCode::InternalError, "replication pool is not initialized"));
+        };
 
-    let _targets_guard = lock_bucket_targets_metadata(bucket).await;
-    let transaction_guard = metadata_sys::acquire_bucket_metadata_transaction_lock(bucket)
+        let _targets_guard = lock_bucket_targets_metadata(bucket).await;
+        let transaction_guard = metadata_sys::acquire_bucket_metadata_transaction_lock(bucket)
+            .await
+            .map_err(ApiError::from)?;
+        let (config, _) = metadata_sys::get_replication_config(bucket).await.map_err(ApiError::from)?;
+        let resolved_arn = resolve_replication_reset_target_arn(&config, &reset.arn)?;
+        let targets = metadata_sys::list_bucket_targets_from_disk(bucket)
+            .await
+            .map_err(ApiError::from)?;
+        let opts = replication::resync_opts(bucket, resolved_arn.clone(), &reset.reset_id, reset.reset_before);
+        let admission_pool = pool.clone();
+        let activation_pool = pool.clone();
+        let committed_targets = replication::commit_resync_target(
+            targets,
+            opts,
+            move |opts| async move { admission_pool.admit_bucket_resync(opts).await },
+            move |encoded| async move {
+                metadata_sys::update_bucket_targets_under_transaction_lock(&transaction_guard, bucket, encoded)
+                    .await
+                    .map(|_| ())
+                    .map_err(|_| {
+                        StorageError::other(
+                            "replication resync was accepted but target metadata commit failed; retry the same reset ID to reconcile",
+                        )
+                    })
+            },
+            move |opts, recovering| async move { activation_pool.activate_bucket_resync(opts, recovering).await },
+        )
         .await
-        .map_err(ApiError::from)?;
-    let (config, _) = metadata_sys::get_replication_config(bucket).await.map_err(ApiError::from)?;
-    let resolved_arn = resolve_replication_reset_target_arn(&config, &reset.arn)?;
-    let targets = metadata_sys::list_bucket_targets_from_disk(bucket)
-        .await
-        .map_err(ApiError::from)?;
-    let opts = replication::resync_opts(bucket, resolved_arn.clone(), &reset.reset_id, reset.reset_before);
-    let admission_pool = pool.clone();
-    let activation_pool = pool.clone();
-    let committed_targets = replication::commit_resync_target(
-        targets,
-        opts,
-        move |opts| async move { admission_pool.admit_bucket_resync(opts).await },
-        move |encoded| async move {
-            metadata_sys::update_bucket_targets_under_transaction_lock(&transaction_guard, bucket, encoded)
-                .await
-                .map(|_| ())
-                .map_err(|_| {
-                    StorageError::other(
-                        "replication resync was accepted but target metadata commit failed; retry the same reset ID to reconcile",
-                    )
-                })
-        },
-        move |opts, recovering| async move { activation_pool.activate_bucket_resync(opts, recovering).await },
-    )
-    .await
-    .map_err(map_replication_resync_start_error)?;
-    BucketTargetSys::get()
-        .update_all_targets(bucket, Some(&committed_targets))
-        .await;
+        .map_err(map_replication_resync_start_error)?;
+        BucketTargetSys::get()
+            .update_all_targets(bucket, Some(&committed_targets))
+            .await;
 
-    Ok(ReplicationResetTarget {
-        arn: resolved_arn,
-        reset_id: reset.reset_id.clone(),
+        Ok(ReplicationResetTarget {
+            arn: resolved_arn,
+            reset_id: reset.reset_id.clone(),
+        })
     })
 }
 
-async fn load_replication_resync_status(bucket: &str) -> S3Result<BucketReplicationResyncStatus> {
-    let Some(pool) = current_replication_pool_handle() else {
-        return Err(S3Error::with_message(S3ErrorCode::InternalError, "replication pool is not initialized"));
-    };
+fn load_replication_resync_status(bucket: &str) -> BoxFuture<'_, S3Result<BucketReplicationResyncStatus>> {
+    Box::pin(async move {
+        let Some(pool) = current_replication_pool_handle() else {
+            return Err(S3Error::with_message(S3ErrorCode::InternalError, "replication pool is not initialized"));
+        };
 
-    pool.get_bucket_resync_status(bucket)
-        .await
-        .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("{e}")))
+        pool.get_bucket_resync_status(bucket)
+            .await
+            .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("{e}")))
+    })
 }

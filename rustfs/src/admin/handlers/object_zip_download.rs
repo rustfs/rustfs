@@ -32,6 +32,7 @@ use aes_gcm::{
     aead::{Aead, KeyInit},
 };
 use async_zip::{Compression, ZipEntryBuilder, base::write::ZipFileWriter};
+use futures::future::BoxFuture;
 use futures_lite::io::AsyncWriteExt;
 use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -674,32 +675,34 @@ fn build_download_url(id: &str, token: &str) -> String {
     format!("{ADMIN_PREFIX}{ADMIN_OBJECT_ZIP_DOWNLOADS_PATH}/{id}.zip?token={token}")
 }
 
-async fn authenticate_object_zip_download_request(req: &mut AdminRequest) -> S3Result<()> {
-    let Some(input_cred) = req.credentials() else {
-        return Err(s3_error!(InvalidRequest, "authentication required"));
-    };
+fn authenticate_object_zip_download_request(req: &mut AdminRequest) -> BoxFuture<'_, S3Result<()>> {
+    Box::pin(async move {
+        let Some(input_cred) = req.credentials() else {
+            return Err(s3_error!(InvalidRequest, "authentication required"));
+        };
 
-    let (cred, owner) =
-        check_key_valid(get_session_token(req.uri(), req.headers()).unwrap_or_default(), input_cred.access_key()).await?;
+        let (cred, owner) =
+            check_key_valid(get_session_token(req.uri(), req.headers()).unwrap_or_default(), input_cred.access_key()).await?;
 
-    let request_context = req.request_context().cloned();
-    req.install_req_info(ReqInfo {
-        cred: Some(cred),
-        is_owner: owner,
-        region: current_region(),
-        request_context,
-        ..Default::default()
-    });
+        let request_context = req.request_context().cloned();
+        req.install_req_info(ReqInfo {
+            cred: Some(cred),
+            is_owner: owner,
+            region: current_region(),
+            request_context,
+            ..Default::default()
+        });
 
-    license_check().map_err(|er| match er.kind() {
-        std::io::ErrorKind::PermissionDenied => s3_error!(AccessDenied, "{er}"),
-        _ => {
-            tracing::error!("license check failed due to unexpected error: {er}");
-            s3_error!(InternalError, "License validation failed")
-        }
-    })?;
+        license_check().map_err(|er| match er.kind() {
+            std::io::ErrorKind::PermissionDenied => s3_error!(AccessDenied, "{er}"),
+            _ => {
+                tracing::error!("license check failed due to unexpected error: {er}");
+                s3_error!(InternalError, "License validation failed")
+            }
+        })?;
 
-    Ok(())
+        Ok(())
+    })
 }
 
 fn authenticated_zip_download_principal(req: &AdminRequest) -> S3Result<String> {
@@ -728,61 +731,74 @@ fn authenticated_zip_download_auth_context(req: &AdminRequest) -> ObjectZipDownl
     }
 }
 
-async fn authorize_object_zip_download_scope(req: &mut AdminRequest, request: &CreateObjectZipDownloadRequest) -> S3Result<()> {
-    for prefix in listing_prefixes(request) {
-        authorize_object_zip_download_list_prefix(req, &request.bucket, prefix).await?;
-    }
+fn authorize_object_zip_download_scope<'a>(
+    req: &'a mut AdminRequest,
+    request: &'a CreateObjectZipDownloadRequest,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        for prefix in listing_prefixes(request) {
+            authorize_object_zip_download_list_prefix(req, &request.bucket, prefix).await?;
+        }
 
-    for object in &request.objects {
-        authorize_object_zip_download_s3_action(req, &request.bucket, Some(object), S3Action::GetObjectAction).await?;
-    }
+        for object in &request.objects {
+            authorize_object_zip_download_s3_action(req, &request.bucket, Some(object), S3Action::GetObjectAction).await?;
+        }
 
-    Ok(())
+        Ok(())
+    })
 }
 
-async fn authorize_object_zip_download_list_prefix(req: &mut AdminRequest, bucket: &str, prefix: &str) -> S3Result<()> {
-    let original_uri = req.uri().clone();
-    *req.envelope_mut().uri_mut() = uri_with_prefix_query(&original_uri, prefix)?;
-    let result = authorize_object_zip_download_s3_action(req, bucket, None, S3Action::ListBucketAction).await;
-    *req.envelope_mut().uri_mut() = original_uri;
-    result
+fn authorize_object_zip_download_list_prefix<'a>(
+    req: &'a mut AdminRequest,
+    bucket: &'a str,
+    prefix: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let original_uri = req.uri().clone();
+        *req.envelope_mut().uri_mut() = uri_with_prefix_query(&original_uri, prefix)?;
+        let result = authorize_object_zip_download_s3_action(req, bucket, None, S3Action::ListBucketAction).await;
+        *req.envelope_mut().uri_mut() = original_uri;
+        result
+    })
 }
 
-async fn authorize_object_zip_download_s3_action(
-    req: &mut AdminRequest,
-    bucket: &str,
-    object: Option<&str>,
+fn authorize_object_zip_download_s3_action<'a>(
+    req: &'a mut AdminRequest,
+    bucket: &'a str,
+    object: Option<&'a str>,
     action: S3Action,
-) -> S3Result<()> {
-    if let Some(req_info) = req.req_info_mut() {
-        req_info.bucket = Some(bucket.to_string());
-        req_info.object = object.map(str::to_string);
-        req_info.version_id = None;
-    }
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        if let Some(req_info) = req.req_info_mut() {
+            req_info.bucket = Some(bucket.to_string());
+            req_info.object = object.map(str::to_string);
+            req_info.version_id = None;
+        }
 
-    let mut extensions = http::Extensions::new();
-    extensions.insert(req.remote_addr().map(RemoteAddr));
-    if let Some(client_info) = req.client_info() {
-        extensions.insert(client_info.clone());
-    }
-    if let Some(server_context) = req.envelope().server_context() {
-        extensions.insert(server_context.clone());
-    }
-    if let Some(req_info) = req.req_info() {
-        extensions.insert(req_info.clone());
-    }
-    let mut authorization = RequestEnvelope::from_parts(
-        RequestHead {
-            method: req.method().clone(),
-            uri: req.uri().clone(),
-            headers: req.headers().clone(),
-            credentials: None,
-            region: None,
-            service: None,
-        },
-        extensions,
-    );
-    authorize_owned_request(&mut authorization, Action::S3Action(action), None).await
+        let mut extensions = http::Extensions::new();
+        extensions.insert(req.remote_addr().map(RemoteAddr));
+        if let Some(client_info) = req.client_info() {
+            extensions.insert(client_info.clone());
+        }
+        if let Some(server_context) = req.envelope().server_context() {
+            extensions.insert(server_context.clone());
+        }
+        if let Some(req_info) = req.req_info() {
+            extensions.insert(req_info.clone());
+        }
+        let mut authorization = RequestEnvelope::from_parts(
+            RequestHead {
+                method: req.method().clone(),
+                uri: req.uri().clone(),
+                headers: req.headers().clone(),
+                credentials: None,
+                region: None,
+                service: None,
+            },
+            extensions,
+        );
+        authorize_owned_request(&mut authorization, Action::S3Action(action), None).await
+    })
 }
 
 /// Builds the owned authorization request used when a download token is redeemed.
@@ -962,55 +978,64 @@ fn validate_zip_entry_name(entry_name: &str) -> S3Result<()> {
     Ok(())
 }
 
-async fn preflight_zip_items(
-    request: &CreateObjectZipDownloadRequest,
-    read_principal: &SseKmsPrincipal,
-    items: &[ZipDownloadItem],
-) -> S3Result<()> {
-    let store = current_object_store_handle().ok_or_else(|| s3_error!(InternalError, "object store not initialized"))?;
-    let mut total_bytes: u64 = 0;
-    for item in items {
-        let info = store
-            .get_object_info(&request.bucket, &item.key, &ObjectOptions::default())
-            .await
-            .map_err(storage_error_to_s3)?;
-        // `s3:GetObject` on the item does not cover `kms:Decrypt` on its SSE-KMS
-        // key. Enforce the key policy here before building any archive so a
-        // denied key returns AccessDenied like GetObject.
-        authorize_sse_kms_object_read(Some(read_principal), &info.user_defined).await?;
-        total_bytes = total_bytes.saturating_add(u64::try_from(info.size).unwrap_or(0));
-        if total_bytes > OBJECT_ZIP_DOWNLOAD_MAX_ARCHIVE_BYTES {
-            return Err(s3_error!(
-                InvalidRequest,
-                "ZIP download exceeds the maximum archive size of {} bytes",
-                OBJECT_ZIP_DOWNLOAD_MAX_ARCHIVE_BYTES
-            ));
+fn preflight_zip_items<'a>(
+    request: &'a CreateObjectZipDownloadRequest,
+    read_principal: &'a SseKmsPrincipal,
+    items: &'a [ZipDownloadItem],
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let store = current_object_store_handle().ok_or_else(|| s3_error!(InternalError, "object store not initialized"))?;
+        let mut total_bytes: u64 = 0;
+        for item in items {
+            let info = store
+                .get_object_info(&request.bucket, &item.key, &ObjectOptions::default())
+                .await
+                .map_err(storage_error_to_s3)?;
+            // `s3:GetObject` on the item does not cover `kms:Decrypt` on its SSE-KMS
+            // key. Enforce the key policy here before building any archive so a
+            // denied key returns AccessDenied like GetObject.
+            authorize_sse_kms_object_read(Some(read_principal), &info.user_defined).await?;
+            total_bytes = total_bytes.saturating_add(u64::try_from(info.size).unwrap_or(0));
+            if total_bytes > OBJECT_ZIP_DOWNLOAD_MAX_ARCHIVE_BYTES {
+                return Err(s3_error!(
+                    InvalidRequest,
+                    "ZIP download exceeds the maximum archive size of {} bytes",
+                    OBJECT_ZIP_DOWNLOAD_MAX_ARCHIVE_BYTES
+                ));
+            }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn storage_error_to_s3(err: crate::admin::storage_api::error::Error) -> rustfs_s3_types::S3Error {
     ApiError::from(err).into()
 }
 
-async fn validate_zip_download_request(record: &ObjectZipDownloadToken) -> S3Result<()> {
-    check_valid_bucket_name_strict(&record.request.bucket)
-        .map_err(|_| s3_error!(InvalidBucketName, "The specified bucket is not valid."))?;
-    let store = current_object_store_handle().ok_or_else(|| s3_error!(InternalError, "object store not initialized"))?;
-    store
-        .get_bucket_info(&record.request.bucket, &BucketOptions::default())
-        .await
-        .map_err(storage_error_to_s3)?;
+fn validate_zip_download_request(record: &ObjectZipDownloadToken) -> BoxFuture<'_, S3Result<()>> {
+    Box::pin(async move {
+        check_valid_bucket_name_strict(&record.request.bucket)
+            .map_err(|_| s3_error!(InvalidBucketName, "The specified bucket is not valid."))?;
+        let store = current_object_store_handle().ok_or_else(|| s3_error!(InternalError, "object store not initialized"))?;
+        store
+            .get_bucket_info(&record.request.bucket, &BucketOptions::default())
+            .await
+            .map_err(storage_error_to_s3)?;
 
-    validate_zip_download_items(record, &collect_explicit_zip_items(&record.request)?).await?;
-    Ok(())
+        validate_zip_download_items(record, &collect_explicit_zip_items(&record.request)?).await?;
+        Ok(())
+    })
 }
 
-async fn validate_zip_download_items(record: &ObjectZipDownloadToken, items: &[ZipDownloadItem]) -> S3Result<()> {
-    authorize_zip_items_for_download(record, items).await?;
-    let read_principal = zip_download_sse_kms_principal(record)?;
-    preflight_zip_items(&record.request, &read_principal, items).await
+fn validate_zip_download_items<'a>(
+    record: &'a ObjectZipDownloadToken,
+    items: &'a [ZipDownloadItem],
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        authorize_zip_items_for_download(record, items).await?;
+        let read_principal = zip_download_sse_kms_principal(record)?;
+        preflight_zip_items(&record.request, &read_principal, items).await
+    })
 }
 
 fn listing_prefixes(request: &CreateObjectZipDownloadRequest) -> Vec<&str> {
@@ -1051,12 +1076,17 @@ fn zip_download_sse_kms_principal(record: &ObjectZipDownloadToken) -> S3Result<S
     SseKmsPrincipal::from_request(&req).ok_or_else(|| s3_error!(AccessDenied, "authentication required"))
 }
 
-async fn authorize_zip_items_for_download(record: &ObjectZipDownloadToken, items: &[ZipDownloadItem]) -> S3Result<()> {
-    for item in items {
-        let mut req = zip_download_authorization_request(record, Some(&item.key))?;
-        authorize_owned_request(&mut req, Action::S3Action(S3Action::GetObjectAction), None).await?;
-    }
-    Ok(())
+fn authorize_zip_items_for_download<'a>(
+    record: &'a ObjectZipDownloadToken,
+    items: &'a [ZipDownloadItem],
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        for item in items {
+            let mut req = zip_download_authorization_request(record, Some(&item.key))?;
+            authorize_owned_request(&mut req, Action::S3Action(S3Action::GetObjectAction), None).await?;
+        }
+        Ok(())
+    })
 }
 
 fn collect_explicit_zip_items(request: &CreateObjectZipDownloadRequest) -> S3Result<Vec<ZipDownloadItem>> {
@@ -1136,157 +1166,166 @@ impl From<ApiError> for ZipArchiveError {
     }
 }
 
-async fn prepare_zip_download_archive(record: &ObjectZipDownloadToken) -> S3Result<PreparedZipArchive> {
-    validate_zip_download_request(record).await?;
-    let permit = acquire_object_zip_download_permit(&record.principal)?;
+fn prepare_zip_download_archive(record: &ObjectZipDownloadToken) -> BoxFuture<'_, S3Result<PreparedZipArchive>> {
+    Box::pin(async move {
+        validate_zip_download_request(record).await?;
+        let permit = acquire_object_zip_download_permit(&record.principal)?;
 
-    let temp_file = tempfile::tempfile().map_err(|err| s3_error!(InternalError, "failed to create ZIP temp file: {}", err))?;
-    let std_file = temp_file;
-    let mut file = File::from_std(std_file);
+        let temp_file =
+            tempfile::tempfile().map_err(|err| s3_error!(InternalError, "failed to create ZIP temp file: {}", err))?;
+        let std_file = temp_file;
+        let mut file = File::from_std(std_file);
 
-    let mut writer = BoundedZipWriter::new(&mut file, OBJECT_ZIP_DOWNLOAD_MAX_ARCHIVE_BYTES);
-    generate_zip_archive(record, &mut writer).await.map_err(|err| {
-        if writer.exceeded() {
-            s3_error!(
-                InvalidRequest,
-                "ZIP download exceeds the maximum archive size of {} bytes",
-                OBJECT_ZIP_DOWNLOAD_MAX_ARCHIVE_BYTES
-            )
-        } else {
-            match err {
-                ZipArchiveError::S3(s3_err) => s3_err,
-                ZipArchiveError::Io(io_err) => s3_error!(InternalError, "failed to prepare ZIP download: {}", io_err),
-            }
-        }
-    })?;
-    file.seek(std::io::SeekFrom::Start(0))
-        .await
-        .map_err(|err| s3_error!(InternalError, "failed to rewind ZIP temp file: {}", err))?;
-
-    Ok(PreparedZipArchive { file, _permit: permit })
-}
-
-async fn generate_zip_archive<W>(record: &ObjectZipDownloadToken, writer: W) -> Result<(), ZipArchiveError>
-where
-    W: AsyncWrite + Unpin,
-{
-    let mut zip = ZipFileWriter::with_tokio(writer).force_zip64();
-    let store = current_object_store_handle().ok_or_else(|| io::Error::other("object store not initialized"))?;
-    let read_principal = zip_download_sse_kms_principal(record)?;
-
-    let explicit_items = collect_explicit_zip_items(&record.request)?;
-    let explicit_keys = explicit_zip_item_keys(&explicit_items);
-    write_zip_items(&mut zip, &record.request.bucket, &read_principal, &explicit_items).await?;
-
-    for prefix in normalized_listing_prefixes(&record.request) {
-        let mut continuation_token = None;
-        loop {
-            let listed = store
-                .clone()
-                .list_objects_v2(
-                    &record.request.bucket,
-                    prefix.as_str(),
-                    continuation_token.clone(),
-                    None,
-                    ZIP_LIST_MAX_KEYS,
-                    false,
-                    None,
-                    false,
+        let mut writer = BoundedZipWriter::new(&mut file, OBJECT_ZIP_DOWNLOAD_MAX_ARCHIVE_BYTES);
+        generate_zip_archive(record, &mut writer).await.map_err(|err| {
+            if writer.exceeded() {
+                s3_error!(
+                    InvalidRequest,
+                    "ZIP download exceeds the maximum archive size of {} bytes",
+                    OBJECT_ZIP_DOWNLOAD_MAX_ARCHIVE_BYTES
                 )
-                .await
-                .map_err(|err| io::Error::other(format!("failed to list prefix `{prefix}` for ZIP stream: {err}")))?;
-
-            let mut page_items = Vec::new();
-            for object in listed.objects {
-                if object.name == prefix && object.size == 0 {
-                    continue;
+            } else {
+                match err {
+                    ZipArchiveError::S3(s3_err) => s3_err,
+                    ZipArchiveError::Io(io_err) => s3_error!(InternalError, "failed to prepare ZIP download: {}", io_err),
                 }
-                if explicit_keys.contains(&object.name) {
-                    continue;
-                }
-                page_items.push(ZipDownloadItem {
-                    entry_name: zip_entry_name(record.request.prefix.as_deref(), &object.name)?,
-                    key: object.name,
-                });
             }
-            validate_zip_download_items(record, &page_items).await?;
-            write_zip_items(&mut zip, &record.request.bucket, &read_principal, &page_items).await?;
-
-            if !listed.is_truncated {
-                break;
-            }
-            continuation_token = listed.next_continuation_token;
-            if continuation_token.is_none() {
-                break;
-            }
-        }
-    }
-
-    zip.close()
-        .await
-        .map(|_| ())
-        .map_err(|err| ZipArchiveError::Io(io::Error::other(format!("failed to finish ZIP archive: {err}"))))
-}
-
-async fn write_zip_items<W>(
-    zip: &mut async_zip::tokio::write::ZipFileWriter<W>,
-    bucket: &str,
-    read_principal: &SseKmsPrincipal,
-    items: &[ZipDownloadItem],
-) -> Result<(), ZipArchiveError>
-where
-    W: tokio::io::AsyncWrite + Unpin,
-{
-    for item in items {
-        write_zip_item(zip, bucket, read_principal, item)
+        })?;
+        file.seek(std::io::SeekFrom::Start(0))
             .await
-            .map_err(|err| match err {
-                ZipArchiveError::S3(s3_err) => ZipArchiveError::S3(s3_err),
-                ZipArchiveError::Io(io_err) => ZipArchiveError::Io(io::Error::other(format!(
-                    "failed to write bucket `{}` object `{}` into ZIP entry `{}`: {}",
-                    bucket, item.key, item.entry_name, io_err
-                ))),
-            })?;
-    }
-    Ok(())
+            .map_err(|err| s3_error!(InternalError, "failed to rewind ZIP temp file: {}", err))?;
+
+        Ok(PreparedZipArchive { file, _permit: permit })
+    })
 }
 
-async fn write_zip_item<W>(
-    zip: &mut async_zip::tokio::write::ZipFileWriter<W>,
-    bucket: &str,
-    read_principal: &SseKmsPrincipal,
-    item: &ZipDownloadItem,
-) -> Result<(), ZipArchiveError>
+fn generate_zip_archive<'a, W>(record: &'a ObjectZipDownloadToken, writer: W) -> BoxFuture<'a, Result<(), ZipArchiveError>>
 where
-    W: tokio::io::AsyncWrite + Unpin,
+    W: AsyncWrite + Unpin + Send + 'a,
 {
-    let store = current_object_store_handle().ok_or_else(|| io::Error::other("object store not initialized"))?;
-    let mut reader = store
-        .get_object_reader(bucket, &item.key, None, HeaderMap::new(), &ObjectOptions::default())
-        .await
-        .map_err(|err| io::Error::other(format!("failed to open object reader: {err}")))?;
-    // The object layer resolves SSE-KMS read material without a request identity.
-    // Re-authorize against the object version actually opened before any bytes
-    // are copied into the archive, defending against concurrent replacement.
-    authorize_sse_kms_object_read(Some(read_principal), &reader.object_info.user_defined).await?;
-    let entry = ZipEntryBuilder::new(item.entry_name.clone().into(), Compression::Stored);
-    let mut entry_writer = zip
-        .write_entry_stream(entry)
-        .await
-        .map_err(|err| io::Error::other(format!("failed to start ZIP entry: {err}")))?;
+    Box::pin(async move {
+        let mut zip = ZipFileWriter::with_tokio(writer).force_zip64();
+        let store = current_object_store_handle().ok_or_else(|| io::Error::other("object store not initialized"))?;
+        let read_principal = zip_download_sse_kms_principal(record)?;
 
-    let mut buffer = vec![0_u8; ZIP_OBJECT_BUFFER_SIZE];
-    loop {
-        let read = reader.read(&mut buffer).await?;
-        if read == 0 {
-            break;
+        let explicit_items = collect_explicit_zip_items(&record.request)?;
+        let explicit_keys = explicit_zip_item_keys(&explicit_items);
+        write_zip_items(&mut zip, &record.request.bucket, &read_principal, &explicit_items).await?;
+
+        for prefix in normalized_listing_prefixes(&record.request) {
+            let mut continuation_token = None;
+            loop {
+                let listed = store
+                    .clone()
+                    .list_objects_v2(
+                        &record.request.bucket,
+                        prefix.as_str(),
+                        continuation_token.clone(),
+                        None,
+                        ZIP_LIST_MAX_KEYS,
+                        false,
+                        None,
+                        false,
+                    )
+                    .await
+                    .map_err(|err| io::Error::other(format!("failed to list prefix `{prefix}` for ZIP stream: {err}")))?;
+
+                let mut page_items = Vec::new();
+                for object in listed.objects {
+                    if object.name == prefix && object.size == 0 {
+                        continue;
+                    }
+                    if explicit_keys.contains(&object.name) {
+                        continue;
+                    }
+                    page_items.push(ZipDownloadItem {
+                        entry_name: zip_entry_name(record.request.prefix.as_deref(), &object.name)?,
+                        key: object.name,
+                    });
+                }
+                validate_zip_download_items(record, &page_items).await?;
+                write_zip_items(&mut zip, &record.request.bucket, &read_principal, &page_items).await?;
+
+                if !listed.is_truncated {
+                    break;
+                }
+                continuation_token = listed.next_continuation_token;
+                if continuation_token.is_none() {
+                    break;
+                }
+            }
         }
-        entry_writer.write_all(&buffer[..read]).await?;
-    }
-    entry_writer
-        .close()
-        .await
-        .map_err(|err| ZipArchiveError::Io(io::Error::other(format!("failed to close ZIP entry: {err}"))))
+
+        zip.close()
+            .await
+            .map(|_| ())
+            .map_err(|err| ZipArchiveError::Io(io::Error::other(format!("failed to finish ZIP archive: {err}"))))
+    })
+}
+
+fn write_zip_items<'a, W>(
+    zip: &'a mut async_zip::tokio::write::ZipFileWriter<W>,
+    bucket: &'a str,
+    read_principal: &'a SseKmsPrincipal,
+    items: &'a [ZipDownloadItem],
+) -> BoxFuture<'a, Result<(), ZipArchiveError>>
+where
+    W: tokio::io::AsyncWrite + Unpin + Send,
+{
+    Box::pin(async move {
+        for item in items {
+            write_zip_item(zip, bucket, read_principal, item)
+                .await
+                .map_err(|err| match err {
+                    ZipArchiveError::S3(s3_err) => ZipArchiveError::S3(s3_err),
+                    ZipArchiveError::Io(io_err) => ZipArchiveError::Io(io::Error::other(format!(
+                        "failed to write bucket `{}` object `{}` into ZIP entry `{}`: {}",
+                        bucket, item.key, item.entry_name, io_err
+                    ))),
+                })?;
+        }
+        Ok(())
+    })
+}
+
+fn write_zip_item<'a, W>(
+    zip: &'a mut async_zip::tokio::write::ZipFileWriter<W>,
+    bucket: &'a str,
+    read_principal: &'a SseKmsPrincipal,
+    item: &'a ZipDownloadItem,
+) -> BoxFuture<'a, Result<(), ZipArchiveError>>
+where
+    W: tokio::io::AsyncWrite + Unpin + Send,
+{
+    Box::pin(async move {
+        let store = current_object_store_handle().ok_or_else(|| io::Error::other("object store not initialized"))?;
+        let mut reader = store
+            .get_object_reader(bucket, &item.key, None, HeaderMap::new(), &ObjectOptions::default())
+            .await
+            .map_err(|err| io::Error::other(format!("failed to open object reader: {err}")))?;
+        // The object layer resolves SSE-KMS read material without a request identity.
+        // Re-authorize against the object version actually opened before any bytes
+        // are copied into the archive, defending against concurrent replacement.
+        authorize_sse_kms_object_read(Some(read_principal), &reader.object_info.user_defined).await?;
+        let entry = ZipEntryBuilder::new(item.entry_name.clone().into(), Compression::Stored);
+        let mut entry_writer = zip
+            .write_entry_stream(entry)
+            .await
+            .map_err(|err| io::Error::other(format!("failed to start ZIP entry: {err}")))?;
+
+        let mut buffer = vec![0_u8; ZIP_OBJECT_BUFFER_SIZE];
+        loop {
+            let read = reader.read(&mut buffer).await?;
+            if read == 0 {
+                break;
+            }
+            entry_writer.write_all(&buffer[..read]).await?;
+        }
+        entry_writer
+            .close()
+            .await
+            .map_err(|err| ZipArchiveError::Io(io::Error::other(format!("failed to close ZIP entry: {err}"))))
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1955,9 +1994,9 @@ mod tests {
     #[test]
     fn zip_download_preflight_preserves_storage_error_semantics() {
         let src = include_str!("object_zip_download.rs");
-        let preflight_block = extract_block_between_markers(src, "async fn preflight_zip_items", "fn storage_error_to_s3");
+        let preflight_block = extract_block_between_markers(src, "fn preflight_zip_items", "fn storage_error_to_s3");
         let validation_block =
-            extract_block_between_markers(src, "async fn validate_zip_download_request", "async fn validate_zip_download_items");
+            extract_block_between_markers(src, "fn validate_zip_download_request", "fn validate_zip_download_items");
 
         assert!(
             preflight_block.contains(".map_err(storage_error_to_s3)?;"),
@@ -2000,8 +2039,8 @@ mod tests {
     #[test]
     fn zip_download_authorizes_sse_kms_key_for_every_object_read() {
         let src = include_str!("object_zip_download.rs");
-        let preflight_block = extract_block_between_markers(src, "async fn preflight_zip_items", "fn storage_error_to_s3");
-        let write_block = extract_block_between_markers(src, "async fn write_zip_item<W>", "struct ZipDownloadItem");
+        let preflight_block = extract_block_between_markers(src, "fn preflight_zip_items", "fn storage_error_to_s3");
+        let write_block = extract_block_between_markers(src, "fn write_zip_item<'a, W>", "struct ZipDownloadItem");
 
         assert!(
             preflight_block.contains("authorize_sse_kms_object_read(Some(read_principal), &info.user_defined).await?;"),
@@ -2145,8 +2184,7 @@ mod tests {
     #[test]
     fn download_handler_bounds_staging_concurrency_size_and_idle_lifetime() {
         let src = include_str!("object_zip_download.rs");
-        let prepare_block =
-            extract_block_between_markers(src, "async fn prepare_zip_download_archive", "async fn generate_zip_archive");
+        let prepare_block = extract_block_between_markers(src, "fn prepare_zip_download_archive", "fn generate_zip_archive");
         let stream_block = extract_block_between_markers(
             src,
             "fn build_zip_stream_body(prepared: PreparedZipArchive) -> Body",
@@ -2310,8 +2348,8 @@ mod tests {
         let src = include_str!("object_zip_download.rs");
         let scope_block = extract_block_between_markers(
             src,
-            "async fn authorize_object_zip_download_scope",
-            "async fn authorize_object_zip_download_s3_action",
+            "fn authorize_object_zip_download_scope",
+            "fn authorize_object_zip_download_s3_action",
         );
 
         assert!(

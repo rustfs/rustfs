@@ -14,6 +14,7 @@
 
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::object_store_from_envelope;
+use futures::{FutureExt as _, future::BoxFuture};
 use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use matchit::Params;
@@ -1184,41 +1185,51 @@ fn map_pool_reload_error(
     }
 }
 
-async fn parse_optional_json_body<T>(req: &mut AdminRequest, operation: &str) -> S3Result<T>
-where
-    T: serde::de::DeserializeOwned + Default,
-{
-    let body = req
-        .take_body()
-        .store_all_limited(rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE)
-        .await
-        .map_err(|err| S3Error::with_message(S3ErrorCode::InvalidRequest, format!("Failed to {operation}: {err}")))?;
-    if body.is_empty() {
-        return Ok(T::default());
+fn read_pool_json_body<'a>(req: &'a mut AdminRequest, operation: &'a str) -> BoxFuture<'a, S3Result<Vec<u8>>> {
+    async move {
+        let body = req
+            .take_body()
+            .store_all_limited(rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE)
+            .await
+            .map_err(|err| S3Error::with_message(S3ErrorCode::InvalidRequest, format!("Failed to {operation}: {err}")))?;
+        Ok(body.to_vec())
     }
-    serde_json::from_slice(&body).map_err(|err| {
-        S3Error::with_message(S3ErrorCode::InvalidArgument, format!("Failed to {operation}: invalid JSON body: {err}"))
-    })
+    .boxed()
 }
 
-async fn parse_required_json_body<T>(req: &mut AdminRequest, operation: &str) -> S3Result<T>
+fn parse_optional_json_body<'a, T>(req: &'a mut AdminRequest, operation: &'a str) -> BoxFuture<'a, S3Result<T>>
 where
-    T: serde::de::DeserializeOwned,
+    T: serde::de::DeserializeOwned + Default + Send + 'static,
 {
-    let body = req
-        .take_body()
-        .store_all_limited(rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE)
-        .await
-        .map_err(|err| S3Error::with_message(S3ErrorCode::InvalidRequest, format!("Failed to {operation}: {err}")))?;
-    if body.is_empty() {
-        return Err(S3Error::with_message(
-            S3ErrorCode::InvalidArgument,
-            format!("Failed to {operation}: request body is required"),
-        ));
+    async move {
+        let body = read_pool_json_body(req, operation).await?;
+        if body.is_empty() {
+            return Ok(T::default());
+        }
+        serde_json::from_slice(&body).map_err(|err| {
+            S3Error::with_message(S3ErrorCode::InvalidArgument, format!("Failed to {operation}: invalid JSON body: {err}"))
+        })
     }
-    serde_json::from_slice(&body).map_err(|err| {
-        S3Error::with_message(S3ErrorCode::InvalidArgument, format!("Failed to {operation}: invalid JSON body: {err}"))
-    })
+    .boxed()
+}
+
+fn parse_required_json_body<'a, T>(req: &'a mut AdminRequest, operation: &'a str) -> BoxFuture<'a, S3Result<T>>
+where
+    T: serde::de::DeserializeOwned + Send + 'static,
+{
+    async move {
+        let body = read_pool_json_body(req, operation).await?;
+        if body.is_empty() {
+            return Err(S3Error::with_message(
+                S3ErrorCode::InvalidArgument,
+                format!("Failed to {operation}: request body is required"),
+            ));
+        }
+        serde_json::from_slice(&body).map_err(|err| {
+            S3Error::with_message(S3ErrorCode::InvalidArgument, format!("Failed to {operation}: invalid JSON body: {err}"))
+        })
+    }
+    .boxed()
 }
 
 fn pool_reload_json_response<T: serde::Serialize>(payload: &T, event: &'static str, operation: &str) -> S3Result<AdminResponse> {

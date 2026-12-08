@@ -29,6 +29,7 @@ use crate::admin::storage_api::data_usage::{
 use crate::admin::storage_api::metadata_sys;
 use crate::auth::get_condition_values_with_client_info;
 use crate::server::ADMIN_PREFIX;
+use futures::future::BoxFuture;
 use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue};
 use hyper::{Method, StatusCode};
@@ -155,25 +156,31 @@ fn replication_config_enabled(config: &PersistedReplicationConfiguration) -> boo
         .any(|rule| rule.status.as_str() == Status::ENABLED.as_str())
 }
 
-async fn bucket_locking_enabled(bucket: &str) -> bool {
-    metadata_sys::get_object_lock_config(bucket)
-        .await
-        .ok()
-        .is_some_and(|(config, _)| object_lock_config_enabled(&config))
+fn bucket_locking_enabled(bucket: &str) -> BoxFuture<'_, bool> {
+    Box::pin(async move {
+        metadata_sys::get_object_lock_config(bucket)
+            .await
+            .ok()
+            .is_some_and(|(config, _)| object_lock_config_enabled(&config))
+    })
 }
 
-async fn bucket_replication_enabled(bucket: &str) -> bool {
-    metadata_sys::get_replication_config(bucket)
-        .await
-        .ok()
-        .is_some_and(|(config, _)| replication_config_enabled(&config))
+fn bucket_replication_enabled(bucket: &str) -> BoxFuture<'_, bool> {
+    Box::pin(async move {
+        metadata_sys::get_replication_config(bucket)
+            .await
+            .ok()
+            .is_some_and(|(config, _)| replication_config_enabled(&config))
+    })
 }
 
-async fn bucket_quota_limit(bucket: &str) -> Option<u64> {
-    metadata_sys::get_quota_config(bucket)
-        .await
-        .ok()
-        .and_then(|(config, _)| config.get_quota_limit())
+fn bucket_quota_limit(bucket: &str) -> BoxFuture<'_, Option<u64>> {
+    Box::pin(async move {
+        metadata_sys::get_quota_config(bucket)
+            .await
+            .ok()
+            .and_then(|(config, _)| config.get_quota_limit())
+    })
 }
 
 #[async_trait::async_trait]
