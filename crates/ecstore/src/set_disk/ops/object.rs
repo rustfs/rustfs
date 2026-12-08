@@ -13318,7 +13318,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             let objects_ref = &objects;
             let opts_ref = &opts;
             let transaction_guards_ref = &transaction_guards;
-            let reclaim_results = futures::stream::iter(reclaim_groups.into_values().map(|indices: Vec<usize>| {
+            let reclaims = futures::stream::iter(reclaim_groups.into_values().map(|indices: Vec<usize>| {
                 let first_index = indices[0];
                 let object = &objects_ref[first_index].object_name;
                 let transaction_guard = transaction_guards_ref.get(lock_names_ref[first_index].as_ref());
@@ -13335,10 +13335,9 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     (indices, result)
                 }
             }))
-            .buffer_unordered(DELETE_MISSING_RESIDUE_RECLAIM_CONCURRENCY)
-            .collect::<Vec<_>>()
-            .await;
-            for (indices, result) in reclaim_results {
+            .buffer_unordered(DELETE_MISSING_RESIDUE_RECLAIM_CONCURRENCY);
+            let mut reclaims = std::pin::pin!(reclaims);
+            while let Some((indices, result)) = reclaims.next().await {
                 if let Err(err) = result {
                     for index in indices {
                         del_errs[index] = Some(err.clone());
