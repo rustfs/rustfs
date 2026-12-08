@@ -84,11 +84,7 @@ struct Config {
 
 static CONFIG: LazyLock<Config> = LazyLock::new(|| Config {
     enabled: rustfs_utils::get_env_bool(ENV_LIST_DIR_CACHE_ENABLE, true),
-    min_entries: if cfg!(test) {
-        1
-    } else {
-        rustfs_utils::get_env_usize(ENV_LIST_DIR_CACHE_MIN_ENTRIES, DEFAULT_MIN_ENTRIES).max(1)
-    },
+    min_entries: rustfs_utils::get_env_usize(ENV_LIST_DIR_CACHE_MIN_ENTRIES, DEFAULT_MIN_ENTRIES).max(1),
     max_bytes: rustfs_utils::get_env_usize(ENV_LIST_DIR_CACHE_MAX_BYTES, DEFAULT_MAX_BYTES),
     ttl: Duration::from_secs(rustfs_utils::get_env_u64(ENV_LIST_DIR_CACHE_TTL_SECS, DEFAULT_TTL_SECS)),
 });
@@ -299,6 +295,10 @@ impl DirStamp {
     #[cfg(unix)]
     pub(crate) fn of(path: &Path) -> std::io::Result<Self> {
         use std::os::unix::fs::MetadataExt;
+        #[cfg(test)]
+        if let Some(stamp) = frozen_stamp(path) {
+            return Ok(stamp);
+        }
         let meta = std::fs::symlink_metadata(path)?;
         Ok(Self {
             dev: meta.dev(),
@@ -334,6 +334,49 @@ impl DirStamp {
         };
         let newest = Duration::new(secs, u32::try_from(newest.1).unwrap_or(0).min(999_999_999));
         newest < deadline
+    }
+}
+
+/// Frozen stamps of directories, by disk root identity and relative path.
+#[cfg(test)]
+static FROZEN_STAMPS: Mutex<Vec<(u32, Vec<u8>, DirStamp)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn frozen_stamp(path: &Path) -> Option<DirStamp> {
+    let (root, relative) = split_root(path)?;
+    FROZEN_STAMPS
+        .lock()
+        .iter()
+        .find(|(frozen_root, frozen, _)| *frozen_root == root && *frozen == relative)
+        .map(|(_, _, stamp)| *stamp)
+}
+
+/// Until dropped, the stamp of one directory stays what it was when frozen,
+/// back-dated an hour: the directory looks quiet, and no change to it shows
+/// in its stamp, as after a wall-clock step back. Only the RustFS generation
+/// can then invalidate its listing.
+#[cfg(test)]
+pub(crate) struct FrozenStamp {
+    root: u32,
+    relative: Vec<u8>,
+}
+
+#[cfg(test)]
+pub(crate) fn freeze_stamp(dir: &Path) -> FrozenStamp {
+    let (root, relative) = split_root(dir).expect("frozen directory below a registered disk root");
+    let mut stamp = DirStamp::of(dir).expect("stamp of the frozen directory");
+    stamp.mtime = (stamp.mtime.0 - 3600, stamp.mtime.1);
+    stamp.ctime = stamp.mtime;
+    FROZEN_STAMPS.lock().push((root, relative.clone(), stamp));
+    FrozenStamp { root, relative }
+}
+
+#[cfg(test)]
+impl Drop for FrozenStamp {
+    fn drop(&mut self) {
+        FROZEN_STAMPS
+            .lock()
+            .retain(|(root, relative, _)| *root != self.root || *relative != self.relative);
     }
 }
 

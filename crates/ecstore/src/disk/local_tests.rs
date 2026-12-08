@@ -14095,7 +14095,8 @@ async fn scan_dir_cached_listing_pages_like_a_fresh_read() {
         put_raw_object(&bucket_dir, name);
         expected.push(name.to_string());
     }
-    for i in 0..100 {
+    // Above RUSTFS_LIST_DIR_CACHE_MIN_ENTRIES (1024), which tests also use.
+    for i in 0..1100 {
         let name = format!("obj-{i:05}");
         put_raw_object(&bucket_dir, &name);
         expected.push(name);
@@ -14123,8 +14124,10 @@ async fn scan_dir_cached_listing_pages_like_a_fresh_read() {
         assert_eq!(paged, expected, "paging with limit {limit} from the cached listing");
     }
     // The sorted listing must emit exactly the stream of a fresh directory read,
-    // for markers on, between and around every key, at any limit.
-    let mut markers: Vec<String> = expected.clone();
+    // for markers on, between and around keys, at any limit: every special
+    // name, a sample of the bulk, and the keys around the first chunk edge.
+    let mut markers: Vec<String> = expected.iter().filter(|name| !name.starts_with("obj-")).cloned().collect();
+    markers.extend(expected.iter().filter(|name| name.starts_with("obj-")).step_by(37).cloned());
     markers.extend(
         [
             "",
@@ -14137,6 +14140,10 @@ async fn scan_dir_cached_listing_pages_like_a_fresh_read() {
             "s0/",
             "t/u",
             "obj-00050x",
+            "obj-01019",
+            "obj-01020",
+            "obj-01021",
+            "obj-01022",
             "zzz",
         ]
         .map(String::from),
@@ -14157,7 +14164,7 @@ async fn scan_dir_cached_listing_sees_put_and_delete_between_pages() {
     let dir = tempfile::tempdir().expect("tempdir");
     let bucket = "cached-mutations";
     let bucket_dir = dir.path().join(bucket);
-    for i in 0..200 {
+    for i in 0..1100 {
         put_raw_object(&bucket_dir, &format!("k-{i:04}"));
     }
     let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
@@ -14175,17 +14182,6 @@ async fn scan_dir_cached_listing_sees_put_and_delete_between_pages() {
     // The limit counts the marker itself, as in the uncached walk.
     let second = scan_cached_page(&disk, bucket, Some("k-0009"), 5).await;
     assert_eq!(second, ["k-0010", "k-0010a", "k-0011", "k-0013"], "PUT and DELETE before the page");
-
-    // A RustFS mutation that leaves the stamp untouched still invalidates.
-    settle_directory().await;
-    let _ = scan_cached_page(&disk, bucket, Some("k-0013"), 4).await;
-    assert!(dir_listing_cache::is_cached(&listing_dir));
-    // Leases name paths below the registered disk root, as here.
-    drop(dir_listing_cache::DirMutationTicket::begin([listing_dir.join("k-0100").as_path()]));
-    assert!(
-        !dir_listing_cache::is_cached(&listing_dir),
-        "a RustFS namespace mutation must invalidate the listing even with an unchanged stamp"
-    );
 }
 
 #[tokio::test]
@@ -14195,7 +14191,7 @@ async fn scan_dir_lists_an_object_created_in_the_same_tick_as_the_read() {
     let bucket_dir = dir.path().join(bucket);
     let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
     let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
-    for i in 0..100 {
+    for i in 0..1100 {
         put_raw_object(&bucket_dir, &format!("r-{i:04}"));
     }
     let listing_dir = disk.get_bucket_path_for_io(bucket).expect("bucket path");
@@ -14208,7 +14204,7 @@ async fn scan_dir_lists_an_object_created_in_the_same_tick_as_the_read() {
             !dir_listing_cache::is_cached(&listing_dir),
             "a directory read inside the racy window must not be cached"
         );
-        let name = format!("r-{:04}", 100 + round);
+        let name = format!("r-{:04}", 1100 + round);
         put_raw_object(&bucket_dir, &name);
         let after = scan_cached_page(&disk, bucket, None, 0).await;
         assert_eq!(after.len(), before.len() + 1);
@@ -14233,7 +14229,7 @@ async fn scan_dir_cached_listing_is_consistent_with_concurrent_puts_and_deletes(
     let bucket_dir = dir.path().join(bucket);
     let history: Arc<Mutex<HashMap<String, History>>> = Arc::default();
     let seeded = Instant::now();
-    for i in 0..300 {
+    for i in 0..1100 {
         let name = format!("c-{:05}", i * 10);
         put_raw_object(&bucket_dir, &name);
         history.lock().unwrap().insert(
@@ -14246,7 +14242,8 @@ async fn scan_dir_cached_listing_is_consistent_with_concurrent_puts_and_deletes(
     }
     let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
     let disk = Arc::new(LocalDisk::new(&endpoint, false).await.expect("disk"));
-    let ticket_dir = disk.get_bucket_path_for_io(bucket).expect("bucket path");
+    ensure_test_volume(&disk, RUSTFS_META_TMP_BUCKET).await;
+    let staging_dir = dir.path().join(RUSTFS_META_TMP_BUCKET);
     settle_directory().await;
 
     // The writer and the lister take turns through the page counter, so every
@@ -14262,46 +14259,55 @@ async fn scan_dir_cached_listing_is_consistent_with_concurrent_puts_and_deletes(
         let history = history.clone();
         let writer_done = writer_done.clone();
         let bucket_dir = bucket_dir.clone();
-        let ticket_dir = ticket_dir.clone();
+        let disk = disk.clone();
         let mut pages_rx = pages_rx.clone();
         tokio::spawn(async move {
             let mut n = 0u32;
             for burst in 0..BURSTS {
                 for _ in 0..6 {
                     n += 1;
-                    let with_ticket = n.is_multiple_of(2);
+                    // Half of the mutations go through the RustFS API, half
+                    // are made by an external writer that only the kernel
+                    // stamp can reveal.
+                    let through_rustfs = n.is_multiple_of(2);
                     if n.is_multiple_of(3) {
-                        let victim = format!("c-{:05}", (n * 37 % 300) * 10);
+                        let victim = format!("c-{:05}", (n * 37 % 1100) * 10);
                         let previous = history.lock().unwrap().get(&victim).cloned().unwrap_or_default();
                         if previous.created.is_none() || previous.delete_started.is_some() {
                             continue;
                         }
                         history.lock().unwrap().get_mut(&victim).unwrap().delete_started = Some(Instant::now());
-                        let path = bucket_dir.join(&victim);
-                        let ticket_path = ticket_dir.join(&victim);
-                        tokio::task::spawn_blocking(move || {
-                            let _ticket =
-                                with_ticket.then(|| dir_listing_cache::DirMutationTicket::begin([ticket_path.as_path()]));
-                            std::fs::remove_dir_all(&path).expect("delete");
-                        })
-                        .await
-                        .expect("join");
+                        if through_rustfs {
+                            let opts = DeleteOptions {
+                                recursive: true,
+                                ..Default::default()
+                            };
+                            disk.delete(bucket, &victim, opts).await.expect("delete");
+                        } else {
+                            let path = bucket_dir.join(&victim);
+                            tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&path).expect("delete"))
+                                .await
+                                .expect("join");
+                        }
                         history.lock().unwrap().get_mut(&victim).unwrap().deleted = Some(Instant::now());
                     } else {
                         let name = format!("c-{:05}", (n * 53 % 3000) | 1);
                         if history.lock().unwrap().contains_key(&name) {
                             continue;
                         }
-                        let dir = bucket_dir.clone();
-                        let ticket_path = ticket_dir.join(&name);
-                        let key = name.clone();
-                        tokio::task::spawn_blocking(move || {
-                            let _ticket =
-                                with_ticket.then(|| dir_listing_cache::DirMutationTicket::begin([ticket_path.as_path()]));
-                            put_raw_object(&dir, &key);
-                        })
-                        .await
-                        .expect("join");
+                        if through_rustfs {
+                            let stage = format!("stage-{n}");
+                            put_raw_object(&staging_dir, &stage);
+                            disk.rename_file(RUSTFS_META_TMP_BUCKET, &format!("{stage}/"), bucket, &format!("{name}/"))
+                                .await
+                                .expect("publish");
+                        } else {
+                            let dir = bucket_dir.clone();
+                            let key = name.clone();
+                            tokio::task::spawn_blocking(move || put_raw_object(&dir, &key))
+                                .await
+                                .expect("join");
+                        }
                         history.lock().unwrap().insert(
                             name,
                             History {
@@ -14385,6 +14391,253 @@ async fn scan_dir_cached_listing_is_consistent_with_concurrent_puts_and_deletes(
     assert!(
         dir_listing_cache::STATS.hits.load(std::sync::atomic::Ordering::Relaxed) > hits_before,
         "pages after the quiet gaps must be served from a sorted listing"
+    );
+}
+
+/// Keys of the large buckets below: above the production
+/// RUSTFS_LIST_DIR_CACHE_MIN_ENTRIES (1024), and enough for two refills of
+/// CACHED_TAIL_CHUNK (1024).
+const FROZEN_KEYS: usize = 2500;
+const FROZEN_BUCKET: &str = "frozen";
+
+fn frozen_key(i: usize) -> String {
+    format!("k-{i:05}")
+}
+
+/// A bucket of raw objects on a fresh disk whose directory stamp is frozen:
+/// it looks quiet, so a read installs its listing without waiting out the
+/// racy margin, and no change shows in it, as after a wall-clock step back.
+/// Only the RustFS generation can then invalidate the listing.
+struct FrozenBucket {
+    disk: LocalDisk,
+    listing_dir: PathBuf,
+    live: std::collections::BTreeSet<String>,
+    _frozen: dir_listing_cache::FrozenStamp,
+    dir: tempfile::TempDir,
+}
+
+async fn frozen_bucket(keys: usize) -> FrozenBucket {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bucket_dir = dir.path().join(FROZEN_BUCKET);
+    let live: std::collections::BTreeSet<String> = (0..keys).map(frozen_key).collect();
+    for key in &live {
+        put_raw_object(&bucket_dir, key);
+    }
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    ensure_test_volume(&disk, RUSTFS_META_TMP_BUCKET).await;
+    let listing_dir = disk.get_bucket_path_for_io(FROZEN_BUCKET).expect("bucket path");
+    let frozen = dir_listing_cache::freeze_stamp(&listing_dir);
+    FrozenBucket {
+        disk,
+        listing_dir,
+        live,
+        _frozen: frozen,
+        dir,
+    }
+}
+
+impl FrozenBucket {
+    /// Lists the first page until the listing is installed. Generation slots
+    /// are shared by hash, so a concurrent test can briefly hold this one.
+    async fn install(&self) {
+        for _ in 0..100 {
+            let page = scan_cached_page(&self.disk, FROZEN_BUCKET, None, 1000).await;
+            assert_eq!(page.first(), self.live.first(), "first page");
+            if dir_listing_cache::is_cached(&self.listing_dir) {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("a quiet bucket of {} entries must be cached", self.live.len());
+    }
+
+    /// After `route` changed `key`, the next page lists exactly the live keys
+    /// after the previous one: read fresh, then from the reinstalled listing.
+    /// A route whose mutation left the listing valid, although the stamp did
+    /// not change, is added to `stale`.
+    async fn check_next_page(&self, route: &str, key: &str, stale: &mut Vec<String>) {
+        if dir_listing_cache::is_cached(&self.listing_dir) {
+            stale.push(route.to_string());
+        }
+        let marker = self.live.range(..key.to_string()).next_back().cloned();
+        let expected: Vec<String> = self
+            .live
+            .iter()
+            .filter(|live| marker.as_ref().is_none_or(|marker| *live > marker))
+            .cloned()
+            .collect();
+        let fresh = scan_cached_page(&self.disk, FROZEN_BUCKET, marker.as_deref(), 0).await;
+        assert_eq!(fresh, expected, "{route}: fresh page after {marker:?}");
+        self.install().await;
+        let cached = scan_cached_page(&self.disk, FROZEN_BUCKET, marker.as_deref(), 0).await;
+        assert_eq!(cached, expected, "{route}: cached page after {marker:?}");
+    }
+
+    /// Commits `object` through LocalDisk::rename_data, as a PUT does.
+    async fn commit_object(&self, object: &str) {
+        let data_dir = Uuid::new_v4();
+        let tmp_object = format!("tmp-{object}");
+        let tmp_data_dir = self
+            .dir
+            .path()
+            .join(RUSTFS_META_TMP_BUCKET)
+            .join(&tmp_object)
+            .join(data_dir.to_string());
+        std::fs::create_dir_all(&tmp_data_dir).expect("tmp data dir");
+        std::fs::write(tmp_data_dir.join("part.1"), b"data").expect("tmp data");
+        let fi = test_file_info(object, Uuid::new_v4(), Some(data_dir), None);
+        self.disk
+            .rename_data(RUSTFS_META_TMP_BUCKET, &tmp_object, fi, FROZEN_BUCKET, object)
+            .await
+            .expect("rename_data");
+    }
+}
+
+#[tokio::test]
+async fn scan_dir_cached_listing_follows_every_namespace_mutation_route() {
+    let mut bucket = frozen_bucket(FROZEN_KEYS).await;
+    let other = "frozen-other";
+    ensure_test_volume(&bucket.disk, other).await;
+    let mut stale = Vec::new();
+
+    bucket.install().await;
+    let opts = DeleteOptions {
+        recursive: true,
+        ..Default::default()
+    };
+    bucket.disk.delete(FROZEN_BUCKET, "k-00100", opts).await.expect("delete");
+    bucket.live.remove("k-00100");
+    bucket.check_next_page("delete", "k-00100", &mut stale).await;
+
+    bucket.install().await;
+    bucket
+        .disk
+        .delete_paths(FROZEN_BUCKET, &["k-00200".to_string()])
+        .await
+        .expect("delete_paths");
+    bucket.live.remove("k-00200");
+    bucket.check_next_page("delete_paths", "k-00200", &mut stale).await;
+
+    // Out of the bucket only the source directory changes here.
+    bucket.install().await;
+    bucket
+        .disk
+        .rename_file(FROZEN_BUCKET, "k-00300/", other, "moved/")
+        .await
+        .expect("rename_file out");
+    bucket.live.remove("k-00300");
+    bucket.check_next_page("rename_file source", "k-00300", &mut stale).await;
+
+    bucket.install().await;
+    bucket
+        .disk
+        .rename_file(other, "moved/", FROZEN_BUCKET, "k-00300a/")
+        .await
+        .expect("rename_file in");
+    bucket.live.insert("k-00300a".to_string());
+    bucket
+        .check_next_page("rename_file destination", "k-00300a", &mut stale)
+        .await;
+
+    bucket.install().await;
+    bucket.commit_object("k-00400a").await;
+    bucket.live.insert("k-00400a".to_string());
+    bucket.check_next_page("rename_data", "k-00400a", &mut stale).await;
+
+    // The trash move itself, with and without a namespace owner, as a plain
+    // rename and as a recursive one.
+    for (i, (recursive, with_owner)) in [(false, false), (false, true), (true, false), (true, true)]
+        .into_iter()
+        .enumerate()
+    {
+        let key = frozen_key(500 + i * 100);
+        bucket.install().await;
+        let path = bucket.disk.io_get_object_path(FROZEN_BUCKET, &key).expect("object path");
+        let owner = with_owner.then(|| Arc::new(()) as Arc<dyn Send + Sync>);
+        bucket
+            .disk
+            .move_to_trash_with_namespace_owner(&path, recursive, false, owner)
+            .await
+            .expect("move_to_trash");
+        bucket.live.remove(&key);
+        let route = format!("move_to_trash recursive={recursive} owner={with_owner}");
+        bucket.check_next_page(&route, &key, &mut stale).await;
+    }
+
+    // Out of space for the trash rename: the object is removed in place.
+    let key = frozen_key(1000);
+    bucket.install().await;
+    let (_, probe) = if cfg!(target_os = "linux") {
+        bucket
+            .disk
+            .io_get_bucket_and_object_open_path(RUSTFS_META_TMP_DELETED_BUCKET, "probe")
+    } else {
+        bucket
+            .disk
+            .io_get_bucket_and_object_path(RUSTFS_META_TMP_DELETED_BUCKET, "probe")
+    }
+    .expect("trash path");
+    let fault = os::multipart_source_syscall_failures::fail_once_below(
+        os::multipart_source_syscall_failures::Stage::Rename,
+        probe.parent().expect("trash directory"),
+        io::ErrorKind::StorageFull,
+    );
+    let path = bucket.disk.io_get_object_path(FROZEN_BUCKET, &key).expect("object path");
+    bucket.disk.move_to_trash(&path, true, false).await.expect("in-place removal");
+    assert!(fault.was_triggered(), "the trash rename must fail with ENOSPC");
+    assert!(!bucket.dir.path().join(FROZEN_BUCKET).join(&key).exists(), "removed in place");
+    bucket.live.remove(&key);
+    bucket
+        .check_next_page("move_to_trash DiskFull fallback", &key, &mut stale)
+        .await;
+    assert!(
+        stale.is_empty(),
+        "mutations that left the bucket listing valid with an unchanged stamp: {stale:?}"
+    );
+}
+
+#[tokio::test]
+async fn scan_dir_cached_listing_at_production_thresholds_and_tail_chunks() {
+    // One entry short of RUSTFS_LIST_DIR_CACHE_MIN_ENTRIES: always read fresh.
+    let mut small = frozen_bucket(1023).await;
+    assert_eq!(scan_cached_page(&small.disk, FROZEN_BUCKET, None, 0).await.len(), 1023);
+    assert!(
+        !dir_listing_cache::is_cached(&small.listing_dir),
+        "a directory below the minimum must not be cached"
+    );
+    put_raw_object(&small.dir.path().join(FROZEN_BUCKET), &frozen_key(1023));
+    small.live.insert(frozen_key(1023));
+    small.install().await;
+
+    // 2,500 names: a full listing refills CACHED_TAIL_CHUNK twice, and pages
+    // and limits cross its edges from every marker.
+    let big = frozen_bucket(FROZEN_KEYS).await;
+    big.install().await;
+    let keys: Vec<String> = big.live.iter().cloned().collect();
+    let hits_before = dir_listing_cache::STATS.hits.load(std::sync::atomic::Ordering::Relaxed);
+    let mut markers: Vec<Option<String>> = vec![None, Some("k-01023x".to_string())];
+    markers.extend([0, 1022, 1023, 1024, 1025, 2047, 2048, 2049, 2498, 2499].map(|i| Some(keys[i].clone())));
+    for marker in &markers {
+        for limit in [0, 1, 1025, 2049] {
+            let cached = scan_cached_stream(&big.disk, FROZEN_BUCKET, marker.as_deref(), limit).await;
+            let fresh = dir_listing_cache::bypassed(scan_cached_stream(&big.disk, FROZEN_BUCKET, marker.as_deref(), limit)).await;
+            assert_eq!(cached, fresh, "marker {marker:?} limit {limit}");
+        }
+    }
+    let mut paged = Vec::new();
+    let mut marker: Option<String> = None;
+    loop {
+        let page = scan_cached_page(&big.disk, FROZEN_BUCKET, marker.as_deref(), 1000).await;
+        let Some(last) = page.last().cloned() else { break };
+        paged.extend(page);
+        marker = Some(last);
+    }
+    assert_eq!(paged, keys, "paging 1,000 keys at a time from the cached listing");
+    // The counter is process-wide, so concurrent tests can only add to it.
+    assert!(
+        dir_listing_cache::STATS.hits.load(std::sync::atomic::Ordering::Relaxed) > hits_before,
+        "the pages must be served from the sorted listing"
     );
 }
 

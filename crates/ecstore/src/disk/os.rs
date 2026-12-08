@@ -5100,9 +5100,13 @@ pub(crate) mod multipart_source_syscall_failures {
         triggered: std::sync::atomic::AtomicUsize,
     }
     static FAILURES: LazyLock<Mutex<HashMap<Key, Arc<Failure>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    /// Faults for any direct child of a directory, for destinations with
+    /// unpredictable names such as trash entries.
+    static FAILURES_BELOW: LazyLock<Mutex<HashMap<Key, Arc<Failure>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
     pub(crate) struct FailureGuard {
         key: Key,
         failure: Arc<Failure>,
+        below: bool,
     }
     impl FailureGuard {
         pub(crate) fn was_triggered(&self) -> bool {
@@ -5111,7 +5115,7 @@ pub(crate) mod multipart_source_syscall_failures {
     }
     impl Drop for FailureGuard {
         fn drop(&mut self) {
-            let mut failures = FAILURES.lock();
+            let mut failures = if self.below { FAILURES_BELOW.lock() } else { FAILURES.lock() };
             if failures
                 .get(&self.key)
                 .is_some_and(|current| Arc::ptr_eq(current, &self.failure))
@@ -5124,19 +5128,37 @@ pub(crate) mod multipart_source_syscall_failures {
         fail_once_with_error(stage, path, io::Error::new(kind, "injected native physical syscall failure"))
     }
     pub(crate) fn fail_once_with_error(stage: Stage, path: &Path, error: io::Error) -> FailureGuard {
+        arm(&FAILURES, stage, path, error, false)
+    }
+    /// Fails the first `stage` on any direct child of `dir`.
+    pub(crate) fn fail_once_below(stage: Stage, dir: &Path, kind: io::ErrorKind) -> FailureGuard {
+        let error = io::Error::new(kind, "injected native physical syscall failure");
+        arm(&FAILURES_BELOW, stage, dir, error, true)
+    }
+    fn arm(
+        failures: &Mutex<HashMap<Key, Arc<Failure>>>,
+        stage: Stage,
+        path: &Path,
+        error: io::Error,
+        below: bool,
+    ) -> FailureGuard {
         let key = (stage, path.to_path_buf());
         let failure = Arc::new(Failure {
             error: Mutex::new(Some(error)),
             triggered: std::sync::atomic::AtomicUsize::new(0),
         });
         assert!(
-            FAILURES.lock().insert(key.clone(), failure.clone()).is_none(),
+            failures.lock().insert(key.clone(), failure.clone()).is_none(),
             "physical fault already armed"
         );
-        FailureGuard { key, failure }
+        FailureGuard { key, failure, below }
     }
     pub(crate) fn check(stage: Stage, path: &Path) -> io::Result<()> {
-        if let Some(failure) = FAILURES.lock().remove(&(stage, path.to_path_buf())) {
+        let failure = FAILURES.lock().remove(&(stage, path.to_path_buf())).or_else(|| {
+            let parent = path.parent()?;
+            FAILURES_BELOW.lock().remove(&(stage, parent.to_path_buf()))
+        });
+        if let Some(failure) = failure {
             failure.triggered.fetch_add(1, std::sync::atomic::Ordering::Release);
             return Err(failure.error.lock().take().expect("one-shot physical fault owns its error"));
         }
