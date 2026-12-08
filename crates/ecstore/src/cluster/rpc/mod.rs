@@ -37,8 +37,8 @@ pub use context_propagation::{current_propagated_request_id, in_propagated_reque
 // Re-exported through `api::rpc`; not every item is consumed inside this crate.
 #[allow(unused_imports)]
 pub use http_auth::{
-    RPC_BACKGROUND_ADMISSION_HEADER, RpcReplayCacheAdmissionError, StreamResponseAuthDomain, TONIC_RPC_PREFIX,
-    build_auth_headers, build_put_file_auth_trailer, check_and_record_signed_rpc_nonce,
+    RPC_BACKGROUND_ADMISSION_HEADER, RpcReplayCacheAdmissionError, StreamResponseAuthDomain, StreamResponseAuthState,
+    TONIC_RPC_PREFIX, build_auth_headers, build_put_file_auth_trailer, check_and_record_signed_rpc_nonce,
     check_and_record_signed_rpc_nonce_for_peer, encode_stream_auth_data_frame, encode_stream_auth_eof_frame,
     gen_signature_headers, gen_tonic_replay_scope_headers, gen_tonic_signature_headers, normalize_tonic_rpc_audience,
     rpc_auth_is_resource_exhausted, rpc_background_admission, set_tonic_canonical_body_digest, set_tonic_mutation_body_digest,

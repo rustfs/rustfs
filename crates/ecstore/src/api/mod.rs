@@ -721,7 +721,7 @@ pub mod rpc {
         PeerDriveAdmissionView, PeerRestClient, PeerS3Client, RpcReplayCacheAdmissionError, S3PeerSys,
         SERVICE_SIGNAL_REFRESH_CONFIG, SERVICE_SIGNAL_RELOAD_DYNAMIC, ScannerBucketListing, ScannerDirtyUsageAcknowledgement,
         ScannerPeerActivity, ScannerPeerDirtyUsageBucket, ScannerPeerDirtyUsageSnapshot, ScannerPublicationLease,
-        ScannerScopedDirtyUsageAckEntry, StreamResponseAuthDomain, TONIC_RPC_PREFIX, TonicInterceptor,
+        ScannerScopedDirtyUsageAckEntry, StreamResponseAuthDomain, StreamResponseAuthState, TONIC_RPC_PREFIX, TonicInterceptor,
         build_put_file_auth_trailer, check_and_record_signed_rpc_nonce, check_and_record_signed_rpc_nonce_for_peer,
         decode_heal_bucket_rpc_options, encode_heal_bucket_rpc_options, encode_stream_auth_data_frame,
         encode_stream_auth_eof_frame, gen_signature_headers, gen_tonic_replay_scope_headers, gen_tonic_signature_headers,

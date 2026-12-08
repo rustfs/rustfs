@@ -336,7 +336,7 @@ pub(crate) mod rpc_consumer {
         pub(crate) use rustfs_ecstore::api::disk::{BackgroundPipeWriter, BackgroundReaderStream, background_pipe};
         pub(crate) use rustfs_ecstore::api::rpc::with_rpc_background_request;
         pub(crate) const DEFAULT_READ_BUFFER_SIZE: usize = super::super::DEFAULT_READ_BUFFER_SIZE;
-        pub(crate) use super::super::ecstore_rpc::StreamResponseAuthDomain;
+        pub(crate) use super::super::ecstore_rpc::{StreamResponseAuthDomain, StreamResponseAuthState};
         #[cfg(test)]
         pub(crate) use super::super::ecstore_rpc::{verify_stream_auth_data_frame, verify_stream_auth_eof_frame};
         #[cfg(test)]
@@ -358,11 +358,10 @@ pub(crate) mod rpc_consumer {
         };
         pub(crate) use super::super::{
             DeleteOptions, DiskStore, RemoteBackgroundIo, StorageDiskRpcExt, WalkDirOptions,
-            check_and_record_signed_rpc_nonce_for_peer, encode_stream_auth_data_frame, encode_stream_auth_eof_frame,
-            find_local_disk_by_ref_for_rpc, find_local_disk_by_ref_for_scanner_rpc, rpc_background_admission,
-            sign_ns_scanner_capability_with_usage_capabilities, sign_ns_scanner_tier_registry_preflight_capability,
-            sign_ns_scanner_usage_watch_capability, sign_put_file_capability, verify_put_file_auth_trailer, verify_rpc_signature,
-            with_remote_background_io,
+            check_and_record_signed_rpc_nonce_for_peer, encode_stream_auth_eof_frame, find_local_disk_by_ref_for_rpc,
+            find_local_disk_by_ref_for_scanner_rpc, rpc_background_admission, sign_ns_scanner_capability_with_usage_capabilities,
+            sign_ns_scanner_tier_registry_preflight_capability, sign_ns_scanner_usage_watch_capability, sign_put_file_capability,
+            verify_put_file_auth_trailer, verify_rpc_signature, with_remote_background_io,
         };
     }
 
@@ -725,8 +724,8 @@ pub(crate) mod ecstore_rpc {
         KMS_SIGNAL_SUBSYSTEM, LocalPeerS3Client, MAX_NETWORK_PROBE_BYTES, MAX_NETWORK_PROBE_DURATION, NetworkPeerProbeClient,
         NetworkPeerProbeError, PEER_REST_POOL_RELOAD_OP, PEER_REST_POOL_RELOAD_PAYLOAD, PEER_RESTDRY_RUN, PEER_RESTSIGNAL,
         PEER_RESTSUB_SYS, POOL_RELOAD_SIGNAL_SUBSYSTEM, PeerDriveAdmissionView, PeerRestClient, PeerS3Client,
-        SERVICE_SIGNAL_REFRESH_CONFIG, SERVICE_SIGNAL_RELOAD_DYNAMIC, StreamResponseAuthDomain, TONIC_RPC_PREFIX,
-        check_and_record_signed_rpc_nonce_for_peer, decode_heal_bucket_rpc_options, encode_stream_auth_data_frame,
+        SERVICE_SIGNAL_REFRESH_CONFIG, SERVICE_SIGNAL_RELOAD_DYNAMIC, StreamResponseAuthDomain, StreamResponseAuthState,
+        TONIC_RPC_PREFIX, check_and_record_signed_rpc_nonce_for_peer, decode_heal_bucket_rpc_options,
         encode_stream_auth_eof_frame, normalize_tonic_rpc_audience, rpc_auth_is_resource_exhausted, rpc_background_admission,
         sign_ns_scanner_capability_with_usage_capabilities, sign_ns_scanner_tier_registry_preflight_capability,
         sign_ns_scanner_usage_watch_capability, sign_put_file_capability, sign_tonic_rpc_response_proof,
@@ -2621,17 +2620,6 @@ pub(crate) fn check_and_record_signed_rpc_nonce_for_peer(
     peer: Option<std::net::IpAddr>,
 ) -> std::io::Result<()> {
     ecstore_rpc::check_and_record_signed_rpc_nonce_for_peer(headers, nonce, rpc_path, operation, backend, peer)
-}
-
-pub(crate) fn encode_stream_auth_data_frame(
-    domain: ecstore_rpc::StreamResponseAuthDomain,
-    url: &str,
-    method: &http::Method,
-    nonce: uuid::Uuid,
-    seq: u64,
-    payload: &[u8],
-) -> std::io::Result<Vec<u8>> {
-    ecstore_rpc::encode_stream_auth_data_frame(domain, url, method, nonce, seq, payload)
 }
 
 pub(crate) fn encode_stream_auth_eof_frame(

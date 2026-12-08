@@ -19,8 +19,8 @@ use crate::storage::storage_api::rpc_consumer::http_service::{
     NS_SCANNER_PROTOCOL_VERSION, NsScannerCapabilityResponse, PUT_FILE_AUTH_TRAILER_LEN, PUT_FILE_AUTH_V1,
     PUT_FILE_CAPABILITY_VERSION, PutFileCapabilityResponse, RemoteBackgroundIo, STREAM_RESPONSE_AUTH_HEADER,
     STREAM_RESPONSE_AUTH_V1, STREAM_RESPONSE_FRAME_MAX_PAYLOAD, StorageDiskRpcExt as _, StreamResponseAuthDomain,
-    WALK_DIR_STREAM_COMPLETION_V1, WalkDirOptions, background_pipe, check_and_record_signed_rpc_nonce_for_peer,
-    encode_stream_auth_data_frame, encode_stream_auth_eof_frame, find_local_disk_by_ref_for_rpc,
+    StreamResponseAuthState, WALK_DIR_STREAM_COMPLETION_V1, WalkDirOptions, background_pipe,
+    check_and_record_signed_rpc_nonce_for_peer, encode_stream_auth_eof_frame, find_local_disk_by_ref_for_rpc,
     find_local_disk_by_ref_for_scanner_rpc, rpc_background_admission, sign_ns_scanner_capability_with_usage_capabilities,
     sign_ns_scanner_tier_registry_preflight_capability, sign_ns_scanner_usage_watch_capability, sign_put_file_capability,
     verify_put_file_auth_trailer, verify_rpc_signature, with_remote_background_io, with_rpc_background_request,
@@ -48,9 +48,9 @@ use rustfs_io_metrics::internode_metrics::{
     INTERNODE_OPERATION_READ_FILE_STREAM, INTERNODE_OPERATION_WALK_DIR, INTERNODE_TRANSPORT_BACKEND_TCP_HTTP,
 };
 use rustfs_s3_types::Body;
+use rustfs_utils::crypto::Sha256Hasher;
 use serde::de::DeserializeOwned;
 use serde_urlencoded::from_bytes;
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -397,10 +397,11 @@ fn parse_stream_response_auth(
 
 struct AuthenticatedResponseStream<S> {
     inner: Pin<Box<S>>,
-    auth: StreamResponseAuthContext,
+    auth_ctx: StreamResponseAuthContext,
+    auth_state: Option<StreamResponseAuthState>,
     seq: u64,
     total_bytes: u64,
-    hasher: Sha256,
+    hasher: Sha256Hasher,
     pending_frames: std::collections::VecDeque<Bytes>,
     done: bool,
 }
@@ -409,13 +410,29 @@ impl<S> AuthenticatedResponseStream<S> {
     fn new(inner: S, auth: StreamResponseAuthContext) -> Self {
         Self {
             inner: Box::pin(inner),
-            auth,
+            auth_ctx: auth,
+            auth_state: None,
             seq: 0,
             total_bytes: 0,
-            hasher: Sha256::new(),
+            hasher: Sha256Hasher::new(),
             pending_frames: std::collections::VecDeque::new(),
             done: false,
         }
+    }
+
+    fn ensure_auth_state(&mut self) -> io::Result<&StreamResponseAuthState> {
+        if self.auth_state.is_none() {
+            let state = StreamResponseAuthState::new(
+                self.auth_ctx.domain,
+                &self.auth_ctx.url,
+                &self.auth_ctx.method,
+                self.auth_ctx.nonce,
+            )?;
+            self.auth_state = Some(state);
+        }
+        self.auth_state
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing stream response auth state"))
     }
 }
 
@@ -441,25 +458,27 @@ where
                     if bytes.is_empty() {
                         continue;
                     }
-                    for chunk in bytes.chunks(STREAM_RESPONSE_FRAME_MAX_PAYLOAD) {
-                        let frame = match encode_stream_auth_data_frame(
-                            this.auth.domain,
-                            &this.auth.url,
-                            &this.auth.method,
-                            this.auth.nonce,
-                            this.seq,
-                            chunk,
-                        ) {
-                            Ok(frame) => frame,
+                    let mut offset = 0usize;
+                    while offset < bytes.len() {
+                        let end = (offset + STREAM_RESPONSE_FRAME_MAX_PAYLOAD).min(bytes.len());
+                        let payload = bytes.slice(offset..end);
+                        let seq = this.seq;
+                        let header = match this
+                            .ensure_auth_state()
+                            .and_then(|auth| auth.encode_data_header(seq, &payload))
+                        {
+                            Ok(header) => header,
                             Err(err) => {
                                 this.done = true;
                                 return Poll::Ready(Some(Err(err)));
                             }
                         };
-                        this.hasher.update(chunk);
-                        this.total_bytes = this.total_bytes.saturating_add(chunk.len() as u64);
+                        this.hasher.update(&payload);
+                        this.total_bytes = this.total_bytes.saturating_add(payload.len() as u64);
                         this.seq = this.seq.saturating_add(1);
-                        this.pending_frames.push_back(Bytes::from(frame));
+                        this.pending_frames.push_back(Bytes::copy_from_slice(&header));
+                        this.pending_frames.push_back(payload);
+                        offset = end;
                     }
                     if let Some(frame) = this.pending_frames.pop_front() {
                         return Poll::Ready(Some(Ok(frame)));
@@ -472,16 +491,13 @@ where
                 }
                 Poll::Ready(None) => {
                     this.done = true;
-                    let digest: [u8; 32] = this.hasher.clone().finalize().into();
-                    let eof = match encode_stream_auth_eof_frame(
-                        this.auth.domain,
-                        &this.auth.url,
-                        &this.auth.method,
-                        this.auth.nonce,
-                        this.seq,
-                        this.total_bytes,
-                        &digest,
-                    ) {
+                    let digest = this.hasher.finalize_cloned();
+                    let seq = this.seq;
+                    let total_bytes = this.total_bytes;
+                    let eof = match this
+                        .ensure_auth_state()
+                        .map(|auth| auth.encode_eof_frame(seq, total_bytes, &digest))
+                    {
                         Ok(eof) => eof,
                         Err(err) => return Poll::Ready(Some(Err(err))),
                     };
@@ -523,7 +539,7 @@ fn verify_ns_scanner_body_digest(query: &NsScannerQuery, body: &[u8]) -> bool {
     let Some(expected) = query.ns_scanner_body_sha256.as_deref() else {
         return false;
     };
-    let actual = hex_simd::encode_to_string(Sha256::digest(body), hex_simd::AsciiCase::Lower);
+    let actual = hex_simd::encode_to_string(Sha256Hasher::digest(body), hex_simd::AsciiCase::Lower);
     expected == actual
 }
 
@@ -539,7 +555,7 @@ fn verify_walk_dir_body_digest(query: &WalkDirQuery, body: &[u8]) -> bool {
     let Some(expected) = query.walk_dir_body_sha256.as_deref() else {
         return false;
     };
-    let actual = hex_simd::encode_to_string(Sha256::digest(body), hex_simd::AsciiCase::Lower);
+    let actual = hex_simd::encode_to_string(Sha256Hasher::digest(body), hex_simd::AsciiCase::Lower);
     expected == actual
 }
 
@@ -1836,7 +1852,7 @@ where
         None => match completion_rx.await {
             Ok(Ok(())) => match stream_auth {
                 Some(auth) => {
-                    let digest: [u8; 32] = Sha256::digest([]).into();
+                    let digest = Sha256Hasher::digest(&[]);
                     let eof = encode_stream_auth_eof_frame(auth.domain, &auth.url, &auth.method, auth.nonce, 0, 0, &digest)
                         .map_err(DiskError::other)?;
                     Ok(Body::from(Bytes::copy_from_slice(&eof)))
@@ -2331,7 +2347,7 @@ where
     let mut remaining = expected_size;
     let mut copied = 0_u64;
     let mut trailer = Vec::with_capacity(PUT_FILE_AUTH_TRAILER_LEN);
-    let mut hasher = Sha256::new();
+    let mut hasher = Sha256Hasher::new();
 
     while let Some(bytes) = body.try_next().await.map_err(put_file_body_receive_error)? {
         if let Some(remaining) = remaining.as_mut() {

@@ -14,11 +14,11 @@
 
 use crate::cluster::rpc::client::{peer_authenticated_boot_epoch_for_addr, probe_authenticated_peer_boot_epoch_for_addr};
 use crate::cluster::rpc::{
-    StreamResponseAuthDomain, build_auth_headers, build_put_file_auth_trailer, context_propagation::propagated_request_id,
-    normalize_tonic_rpc_audience, verify_ns_scanner_capability_with_checkpoint_coverage,
-    verify_ns_scanner_capability_with_durable_progress, verify_ns_scanner_capability_with_tier_registry_generation,
-    verify_ns_scanner_capability_with_usage_capabilities, verify_put_file_capability, verify_stream_auth_data_frame,
-    verify_stream_auth_eof_frame,
+    StreamResponseAuthDomain, StreamResponseAuthState, build_auth_headers, build_put_file_auth_trailer,
+    context_propagation::propagated_request_id, normalize_tonic_rpc_audience,
+    verify_ns_scanner_capability_with_checkpoint_coverage, verify_ns_scanner_capability_with_durable_progress,
+    verify_ns_scanner_capability_with_tier_registry_generation, verify_ns_scanner_capability_with_usage_capabilities,
+    verify_put_file_capability,
 };
 use crate::disk::error::{Error, Result};
 use crate::disk::{FileReader, FileWriter};
@@ -36,7 +36,7 @@ use crate::storage_api_contracts::internode::{
     WALK_DIR_STREAM_COMPLETION_QUERY, WALK_DIR_STREAM_COMPLETION_V1,
 };
 use async_trait::async_trait;
-use bytes::Bytes;
+use bytes::{Buf, Bytes, BytesMut};
 use http::{HeaderMap, HeaderValue, Method, header::CONTENT_TYPE};
 use rustfs_config::{
     DEFAULT_INTERNODE_DATA_TRANSPORT, DEFAULT_INTERNODE_RPC_STREAM_AUTH_STRICT, ENV_INTERNODE_RPC_STREAM_AUTH_STRICT,
@@ -46,6 +46,8 @@ use rustfs_config::{
 use rustfs_rio::{
     ChunkReader, ChunkReaderBox, HttpChunkReader, HttpReader, HttpWriter, HttpWriterMemoryReservation, HttpWriterMemoryReserver,
 };
+use rustfs_utils::crypto::Sha256Hasher;
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::future::Future;
@@ -56,6 +58,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::sync::OnceCell;
+use tokio_util::io::poll_read_buf;
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -351,6 +354,14 @@ async fn should_authenticate_response_stream_async(endpoint: &str, response_head
     }
 }
 
+const STREAM_AUTH_READ_RESERVE_MIN: usize = 64 * 1024;
+const STREAM_AUTH_READ_RESERVE_MAX: usize = STREAM_RESPONSE_DATA_HEADER_LEN + STREAM_RESPONSE_FRAME_MAX_PAYLOAD;
+
+enum StreamFrameDecode {
+    Decoded,
+    NeedMore(usize),
+}
+
 struct AuthenticatedStreamReader<R> {
     inner: R,
     endpoint: String,
@@ -359,11 +370,11 @@ struct AuthenticatedStreamReader<R> {
     url: String,
     method: Method,
     nonce: Uuid,
+    auth_state: Option<StreamResponseAuthState>,
     seq: u64,
     total_bytes: u64,
-    hasher: Sha256,
-    raw_buf: Vec<u8>,
-    raw_pos: usize,
+    hasher: Sha256Hasher,
+    raw_buf: BytesMut,
     decoded: Bytes,
     eof_verified: bool,
     failed: Option<String>,
@@ -379,11 +390,11 @@ impl<R> AuthenticatedStreamReader<R> {
             url,
             method,
             nonce,
+            auth_state: None,
             seq: 0,
             total_bytes: 0,
-            hasher: Sha256::new(),
-            raw_buf: Vec::new(),
-            raw_pos: 0,
+            hasher: Sha256Hasher::new(),
+            raw_buf: BytesMut::new(),
             decoded: Bytes::new(),
             eof_verified: false,
             failed: None,
@@ -397,14 +408,12 @@ impl<R> AuthenticatedStreamReader<R> {
         }
     }
 
-    fn compact_raw_buf(&mut self) {
-        if self.raw_pos == self.raw_buf.len() {
-            self.raw_buf.clear();
-            self.raw_pos = 0;
-        } else if self.raw_pos >= 64 * 1024 {
-            self.raw_buf.drain(..self.raw_pos);
-            self.raw_pos = 0;
+    fn ensure_auth_state(&mut self) -> io::Result<()> {
+        if self.auth_state.is_none() {
+            let state = StreamResponseAuthState::new(self.domain, &self.url, &self.method, self.nonce)?;
+            self.auth_state = Some(state);
         }
+        Ok(())
     }
 
     fn record_failure(&mut self, err: io::Error) -> io::Error {
@@ -412,8 +421,8 @@ impl<R> AuthenticatedStreamReader<R> {
         err
     }
 
-    fn try_decode_buffered_frame(&mut self) -> io::Result<bool> {
-        let avail = &self.raw_buf[self.raw_pos..];
+    fn try_decode_buffered_frame(&mut self) -> io::Result<StreamFrameDecode> {
+        let avail = &self.raw_buf[..];
         if avail.len() >= 8 && &avail[..8] != STREAM_RESPONSE_FRAME_MAGIC {
             return Err(self.record_failure(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -421,12 +430,12 @@ impl<R> AuthenticatedStreamReader<R> {
             )));
         }
         if avail.len() < 9 {
-            return Ok(false);
+            return Ok(StreamFrameDecode::NeedMore(STREAM_RESPONSE_DATA_HEADER_LEN - avail.len()));
         }
         match avail[8] {
             STREAM_RESPONSE_FRAME_KIND_DATA => {
                 if avail.len() < STREAM_RESPONSE_DATA_HEADER_LEN {
-                    return Ok(false);
+                    return Ok(StreamFrameDecode::NeedMore(STREAM_RESPONSE_DATA_HEADER_LEN - avail.len()));
                 }
                 let declared_len = u32::from_be_bytes(
                     avail[17..21]
@@ -441,58 +450,60 @@ impl<R> AuthenticatedStreamReader<R> {
                 }
                 let frame_len = STREAM_RESPONSE_DATA_HEADER_LEN + declared_len;
                 if avail.len() < frame_len {
-                    return Ok(false);
+                    return Ok(StreamFrameDecode::NeedMore(frame_len - avail.len()));
                 }
                 let header: [u8; STREAM_RESPONSE_DATA_HEADER_LEN] = avail[..STREAM_RESPONSE_DATA_HEADER_LEN]
                     .try_into()
                     .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid stream header"))?;
-                let payload = &avail[STREAM_RESPONSE_DATA_HEADER_LEN..frame_len];
-                if let Err(err) =
-                    verify_stream_auth_data_frame(self.domain, &self.url, &self.method, self.nonce, self.seq, &header, payload)
-                {
+                if let Err(err) = self.ensure_auth_state() {
                     return Err(self.record_failure(err));
                 }
-                self.hasher.update(payload);
-                self.total_bytes = self.total_bytes.saturating_add(payload.len() as u64);
+                let verify_result = {
+                    let payload = &self.raw_buf[STREAM_RESPONSE_DATA_HEADER_LEN..frame_len];
+                    match self.auth_state.as_ref() {
+                        Some(auth) => auth.verify_data_frame(self.seq, &header, payload),
+                        None => Err(io::Error::other("missing stream response auth state")),
+                    }
+                };
+                if let Err(err) = verify_result {
+                    return Err(self.record_failure(err));
+                }
+                self.hasher.update(&self.raw_buf[STREAM_RESPONSE_DATA_HEADER_LEN..frame_len]);
+                self.total_bytes = self.total_bytes.saturating_add(declared_len as u64);
                 self.seq = self.seq.saturating_add(1);
-                self.decoded = Bytes::copy_from_slice(payload);
-                self.raw_pos += frame_len;
-                self.compact_raw_buf();
+                self.raw_buf.advance(STREAM_RESPONSE_DATA_HEADER_LEN);
+                self.decoded = self.raw_buf.split_to(declared_len).freeze();
                 self.note_authenticated_peer();
-                Ok(true)
+                Ok(StreamFrameDecode::Decoded)
             }
             STREAM_RESPONSE_FRAME_KIND_EOF => {
                 if avail.len() < STREAM_RESPONSE_EOF_FRAME_LEN {
-                    return Ok(false);
+                    return Ok(StreamFrameDecode::NeedMore(STREAM_RESPONSE_EOF_FRAME_LEN - avail.len()));
                 }
                 let frame: [u8; STREAM_RESPONSE_EOF_FRAME_LEN] = avail[..STREAM_RESPONSE_EOF_FRAME_LEN]
                     .try_into()
                     .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid stream EOF frame"))?;
-                let digest: [u8; 32] = self.hasher.clone().finalize().into();
-                if let Err(err) = verify_stream_auth_eof_frame(
-                    self.domain,
-                    &self.url,
-                    &self.method,
-                    self.nonce,
-                    self.seq,
-                    self.total_bytes,
-                    &digest,
-                    &frame,
-                ) {
+                if let Err(err) = self.ensure_auth_state() {
+                    return Err(self.record_failure(err));
+                }
+                let digest = self.hasher.finalize_cloned();
+                let verify_result = match self.auth_state.as_ref() {
+                    Some(auth) => auth.verify_eof_frame(self.seq, self.total_bytes, &digest, &frame),
+                    None => Err(io::Error::other("missing stream response auth state")),
+                };
+                if let Err(err) = verify_result {
                     return Err(self.record_failure(err));
                 }
                 self.note_authenticated_peer();
-                self.raw_pos += STREAM_RESPONSE_EOF_FRAME_LEN;
-                if self.raw_pos < self.raw_buf.len() {
+                self.raw_buf.advance(STREAM_RESPONSE_EOF_FRAME_LEN);
+                if !self.raw_buf.is_empty() {
                     return Err(self.record_failure(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "unexpected trailing bytes after authenticated internode stream EOF",
                     )));
                 }
-                self.raw_buf.clear();
-                self.raw_pos = 0;
                 self.eof_verified = true;
-                Ok(true)
+                Ok(StreamFrameDecode::Decoded)
             }
             _ => Err(self.record_failure(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -512,32 +523,38 @@ impl<R> AuthenticatedStreamReader<R> {
             if let Some(msg) = &self.failed {
                 return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, msg.clone())));
             }
-            if !self.eof_verified && self.try_decode_buffered_frame()? {
-                continue;
+            let needed = if self.eof_verified {
+                64
+            } else {
+                match self.try_decode_buffered_frame()? {
+                    StreamFrameDecode::Decoded => continue,
+                    StreamFrameDecode::NeedMore(needed) => {
+                        needed.clamp(STREAM_AUTH_READ_RESERVE_MIN, STREAM_AUTH_READ_RESERVE_MAX)
+                    }
+                }
+            };
+            if self.raw_buf.capacity() - self.raw_buf.len() < needed {
+                self.raw_buf.reserve(needed);
             }
-            let mut scratch = [0u8; 8192];
-            let mut read_buf = ReadBuf::new(&mut scratch);
-            match Pin::new(&mut self.inner).poll_read(cx, &mut read_buf) {
+            match poll_read_buf(Pin::new(&mut self.inner), cx, &mut self.raw_buf) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(err)) => return Poll::Ready(Err(self.record_failure(err))),
-                Poll::Ready(Ok(())) => {
-                    let n = read_buf.filled().len();
-                    if n == 0 {
-                        if self.eof_verified {
-                            return Poll::Ready(Ok(false));
-                        }
-                        return Poll::Ready(Err(self.record_failure(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "truncated authenticated internode stream before EOF frame",
-                        ))));
+                Poll::Ready(Ok(0)) => {
+                    if self.eof_verified {
+                        return Poll::Ready(Ok(false));
                     }
+                    return Poll::Ready(Err(self.record_failure(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated authenticated internode stream before EOF frame",
+                    ))));
+                }
+                Poll::Ready(Ok(_)) => {
                     if self.eof_verified {
                         return Poll::Ready(Err(self.record_failure(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "unexpected trailing bytes after authenticated internode stream EOF",
                         ))));
                     }
-                    self.raw_buf.extend_from_slice(read_buf.filled());
                 }
             }
         }
@@ -1440,7 +1457,7 @@ pub(super) struct PutFileAuthWriter<W> {
     endpoint: String,
     server_epoch: Uuid,
     server_epoch_rejected: bool,
-    hasher: Sha256,
+    hasher: Sha256Hasher,
     trailer: Option<Vec<u8>>,
     trailer_offset: usize,
 }
@@ -1454,7 +1471,7 @@ impl<W> PutFileAuthWriter<W> {
             endpoint,
             server_epoch,
             server_epoch_rejected: false,
-            hasher: Sha256::new(),
+            hasher: Sha256Hasher::new(),
             trailer: None,
             trailer_offset: 0,
         }
@@ -1464,7 +1481,7 @@ impl<W> PutFileAuthWriter<W> {
         if self.trailer.is_some() {
             return Ok(());
         }
-        let digest = hex_simd::encode_to_string(self.hasher.clone().finalize(), hex_simd::AsciiCase::Lower);
+        let digest = hex_simd::encode_to_string(self.hasher.finalize_cloned(), hex_simd::AsciiCase::Lower);
         self.trailer = Some(build_put_file_auth_trailer(&self.url, &Method::PUT, self.nonce, &digest)?);
         Ok(())
     }
@@ -1566,7 +1583,7 @@ where
 }
 
 fn build_authenticated_walk_dir_url(request: &WalkDirStreamRequest, auth_nonce: Uuid) -> String {
-    let body_sha256 = hex_simd::encode_to_string(Sha256::digest(&request.body), hex_simd::AsciiCase::Lower);
+    let body_sha256 = hex_simd::encode_to_string(Sha256Hasher::digest(&request.body), hex_simd::AsciiCase::Lower);
     format!(
         "{}{}?disk={}&{}={}&{}={}&{}={}&{}={}",
         request.endpoint,
@@ -1601,7 +1618,7 @@ fn ns_scanner_capability_legacy_proof_is_valid(challenge: Uuid, response: &NsSca
 }
 
 fn build_ns_scanner_url(request: &NsScannerStreamRequest) -> String {
-    let body_sha256 = hex_simd::encode_to_string(Sha256::digest(&request.body), hex_simd::AsciiCase::Lower);
+    let body_sha256 = hex_simd::encode_to_string(Sha256Hasher::digest(&request.body), hex_simd::AsciiCase::Lower);
     format!(
         "{}{}?disk={}&{}={}&{}={}&{}={}&{}={}&{}={}&{}={}&{}={}",
         request.endpoint,
