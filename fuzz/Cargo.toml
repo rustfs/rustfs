@@ -260,6 +260,14 @@ doc = false
 bench = false
 
 [[bin]]
+name = "fuzz_delete_legacy_ambiguous"
+path = "fuzz_targets/fuzz_delete_legacy_ambiguous.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "fuzz_erasure_range_decode"
 path = "fuzz_targets/fuzz_erasure_range_decode.rs"
 required-features = ["core"]

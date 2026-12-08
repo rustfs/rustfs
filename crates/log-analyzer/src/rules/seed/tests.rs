@@ -73,7 +73,7 @@ fn msg(message: &'static str) -> Sample {
 #[test]
 fn seed_rule_set_is_valid_and_complete() {
     let set = seed_rule_set();
-    assert_eq!(set.rules().len(), 71);
+    assert_eq!(set.rules().len(), 72);
     // Every message-matching rule carries at least one anchor for the CI
     // guard; the only anchor-less rules are the two structural matchers
     // (panic kind, scanner target+level).
@@ -206,6 +206,20 @@ fn every_rule_has_a_positive_sample() {
                     ("bucket", "photos"),
                     ("object", "a.bin"),
                     ("transaction", "t-1"),
+                ],
+                ..Default::default()
+            },
+        ),
+        (
+            "heal-delete-legacy-ambiguous",
+            Sample {
+                message: "Delete recovery found an ambiguous legacy residue; operator inspection is required",
+                fields: &[
+                    ("event", "heal_scheduler_state"),
+                    ("state", "blocked_delete_legacy_ambiguous"),
+                    ("bucket", "photos"),
+                    ("object", "b.bin"),
+                    ("version_id", "None"),
                 ],
                 ..Default::default()
             },
@@ -386,6 +400,20 @@ fn heal_scheduler_states_match_their_failure_rules() {
                 ..Default::default()
             },
             "heal-delete-generation-conflict",
+        ),
+        (
+            Sample {
+                message: "Delete recovery found an ambiguous legacy residue; operator inspection is required",
+                fields: &[
+                    ("event", "heal_scheduler_state"),
+                    ("state", "blocked_delete_legacy_ambiguous"),
+                    ("bucket", "b"),
+                    ("object", "o"),
+                    ("version_id", "None"),
+                ],
+                ..Default::default()
+            },
+            "heal-delete-legacy-ambiguous",
         ),
         (
             Sample {

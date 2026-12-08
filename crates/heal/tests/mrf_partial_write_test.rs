@@ -529,6 +529,352 @@ async fn committed_delete_generation_conflict_parks_partial_write_until_recheck(
 }
 
 #[test]
+fn issue_9669_finished_delete_and_separate_legacy_backup_parks_mrf_and_emits_keyed_storage_event() {
+    const STACK_SIZE: usize = 8 * 1024 * 1024;
+    std::thread::Builder::new()
+        .name("issue-9669-repro".to_owned())
+        .stack_size(STACK_SIZE)
+        .spawn(|| {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(STACK_SIZE)
+                .enable_all()
+                .build()
+                .expect("issue 9669 test runtime should build");
+            runtime.block_on(issue_9669_finished_delete_and_separate_legacy_backup_inner());
+        })
+        .expect("issue 9669 test thread should spawn")
+        .join()
+        .expect("issue 9669 test thread should finish");
+}
+
+async fn issue_9669_finished_delete_and_separate_legacy_backup_inner() {
+    use rustfs_common::mrf_channel::{MrfScope, persist_partial_write_intent_with_incarnation};
+    use rustfs_heal::heal::storage::HealStorageAPI;
+    use rustfs_heal_contracts::heal_channel::HealOpts;
+    use storage_api::integration::{DeleteOptions, DeleteRecoveryAction, DeleteRecoveryState, lookup_config_for_pools};
+    use tracing::instrument::WithSubscriber;
+
+    #[derive(Clone, Default)]
+    struct TargetErrorCapture(Arc<std::sync::Mutex<Vec<(tracing::Level, String)>>>);
+
+    impl TargetErrorCapture {
+        fn count(&self, level: tracing::Level, target: &str) -> usize {
+            self.0
+                .lock()
+                .expect("capture")
+                .iter()
+                .filter(|(lvl, tgt)| *lvl == level && tgt == target)
+                .count()
+        }
+    }
+
+    impl tracing::Subscriber for TargetErrorCapture {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            self.0
+                .lock()
+                .expect("capture")
+                .push((*event.metadata().level(), event.metadata().target().to_owned()));
+        }
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    let bucket = "ambiguous-residue-9669";
+    let object = "slice";
+    temp_env::async_with_vars(
+        [
+            ("RUSTFS_STORAGE_CLASS_STANDARD", Some("EC:4")),
+            ("RUSTFS_PUT_RENAME_EARLY_ACK_ENABLE", Some("false")),
+        ],
+        Box::pin(async {
+            let root = tempfile::tempdir().expect("fixture root");
+            let stop = tokio_util::sync::CancellationToken::new();
+            stop.cancel(); // Test owns recovery of the seeded receipts.
+            let env = TestECStoreEnv::builder()
+                .disk_count(12)
+                .base_dir(root.path())
+                .shutdown_token(stop)
+                .build()
+                .await;
+            env.ecstore.set_storage_class(
+                lookup_config_for_pools(&Default::default(), &[12]).expect("EC:4 storage class for 12-drive set"),
+            );
+            env.make_bucket(bucket, false).await;
+
+            // Put generation A (older), then wait >1s and put generation B (strictly newer)
+            // so Transaction B's standalone xl.meta.bkp is genuinely ambiguous / conflicting_history
+            // and MUST NOT be auto-discarded as superseded by Transaction A.
+            put(&env, bucket, object, &vec![1u8; 4096], false).await;
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            put(&env, bucket, "newer-backup-source", &vec![2u8; 4096], false).await;
+            let newer_meta_bytes = std::fs::read(env.disk_paths[0].join(bucket).join("newer-backup-source").join("xl.meta"))
+                .expect("newer xl.meta bytes");
+
+            let set = env.ecstore.pools[0].get_disks(0);
+            let disks = set
+                .disks
+                .read()
+                .await
+                .iter()
+                .map(|d| d.clone().expect("online disk"))
+                .collect::<Vec<_>>();
+            let incarnation = set.bucket_incarnation_id_from_disk(bucket).await.expect("bucket incarnation");
+
+            // Transaction A: finished delete (delete-prepared + delete-quorum-committed + delete-commit-finished) on 12/12 drives.
+            let tx_a = uuid::Uuid::new_v4();
+            for disk in &disks {
+                disk.delete_version_recoverable(
+                    bucket,
+                    object,
+                    rustfs_filemeta::FileInfo {
+                        name: object.to_owned(),
+                        ..Default::default()
+                    },
+                    false,
+                    DeleteOptions {
+                        old_data_dir: Some(tx_a),
+                        delete_recovery_bucket_incarnation: Some(incarnation),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("prepare tx_a delete");
+            }
+            for disk in &disks {
+                let prepared = disk
+                    .inspect_delete_transaction(bucket, object, tx_a)
+                    .await
+                    .expect("prepared tx_a");
+                let committed = disk
+                    .settle_delete_transaction(bucket, object, tx_a, prepared.fingerprint, DeleteRecoveryAction::PublishCommit)
+                    .await
+                    .expect("publish tx_a commit");
+                assert_eq!(committed.state, DeleteRecoveryState::QuorumCommitted);
+                let finished = disk
+                    .settle_delete_transaction(bucket, object, tx_a, committed.fingerprint, DeleteRecoveryAction::FinishCommit)
+                    .await
+                    .expect("finish tx_a commit");
+                assert_eq!(finished.state, DeleteRecoveryState::CommitFinished);
+            }
+
+            // Transaction B: legacy_ambiguous (standalone xl.meta.bkp, no journal) on 1/12 drive; absent on 11/12.
+            let tx_b = uuid::Uuid::new_v4();
+            let tx_b_dir = env.disk_paths[0].join(bucket).join(object).join(tx_b.to_string());
+            std::fs::create_dir_all(&tx_b_dir).expect("create tx_b dir on disk 0");
+            let tx_b_backup = tx_b_dir.join("xl.meta.bkp");
+            std::fs::write(&tx_b_backup, &newer_meta_bytes).expect("write ambiguous tx_b xl.meta.bkp");
+
+            // Confirm exact #9669 on-disk state: 0/12 xl.meta, 12/12 CommitFinished tx_a, 1/12 LegacyAmbiguous tx_b.
+            for (idx, disk) in disks.iter().enumerate() {
+                let st_a = disk
+                    .inspect_delete_transaction(bucket, object, tx_a)
+                    .await
+                    .expect("inspect tx_a");
+                assert_eq!(st_a.state, DeleteRecoveryState::CommitFinished, "disk {idx} tx_a");
+                assert!(st_a.current_digest.is_none(), "disk {idx} must have no live xl.meta");
+                let st_b = disk
+                    .inspect_delete_transaction(bucket, object, tx_b)
+                    .await
+                    .expect("inspect tx_b");
+                if idx == 0 {
+                    assert_eq!(st_b.state, DeleteRecoveryState::LegacyAmbiguous, "disk 0 tx_b");
+                    assert!(st_b.journal.is_none(), "disk 0 tx_b has no journal");
+                } else {
+                    assert_eq!(st_b.state, DeleteRecoveryState::Absent, "disk {idx} tx_b");
+                }
+            }
+            let head_err = env
+                .ecstore
+                .get_object_info(bucket, object, &ObjectOptions::default())
+                .await
+                .expect_err("S3 HEAD/get_object_info must return not found (404)");
+            assert!(
+                matches!(head_err, EcstoreStorageError::ObjectNotFound(_, _)),
+                "expected ObjectNotFound, got {head_err:?}"
+            );
+
+            // Probe 1: exact-key recover_delete_transactions_at_incarnation must surface DeleteRecoveryLegacyAmbiguous (not SlowDown).
+            let exact_err = env
+                .ecstore
+                .recover_delete_transactions_at_incarnation(
+                    bucket,
+                    Some(object),
+                    Some(incarnation),
+                    &HealOpts {
+                        pool: Some(0),
+                        set: Some(0),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect_err("exact-key delete recovery must report ambiguous legacy residue");
+            eprintln!("[REPRO #9669 Probe 1] recover_delete_transactions_at_incarnation => {exact_err:?}");
+
+            // Probe 2: incarnation-fenced storage heal must emit keyed heal_storage_repair_op ERROR on first failure
+            // and suppress repeated identical failures within the suppression window.
+            let capture = TargetErrorCapture::default();
+            let storage = ECStoreHealStorage::new(env.ecstore.clone());
+            let storage_opts = HealOpts {
+                pool: Some(0),
+                set: Some(0),
+                ..Default::default()
+            };
+            for _ in 0..2 {
+                let storage_outcome = storage
+                    .heal_mrf_object_at_incarnation(bucket, object, None, incarnation, &storage_opts)
+                    .with_subscriber(capture.clone())
+                    .await;
+                let storage_err = match storage_outcome {
+                    Err(err) => err,
+                    Ok(res) => res
+                        .error
+                        .expect("MRF storage heal must report DeleteRecoveryLegacyAmbiguous in outer or inner error"),
+                };
+                assert!(
+                    matches!(
+                        storage_err,
+                        rustfs_heal::Error::Storage(EcstoreStorageError::DeleteRecoveryLegacyAmbiguous)
+                    ),
+                    "expected DeleteRecoveryLegacyAmbiguous, got {storage_err:?}"
+                );
+            }
+            let storage_error_logs = capture.count(tracing::Level::ERROR, "rustfs::heal::storage");
+            eprintln!("[REPRO #9669 Probe 2] heal_mrf_object_at_incarnation => storage_error_logs={storage_error_logs}");
+
+            // Also verify ordinary incarnation-fenced heal_object_at_incarnation emits a keyed storage ERROR
+            // for an unscoped request (distinct scope key from pool=0,set=0) and suppresses repeats.
+            let ordinary_capture = TargetErrorCapture::default();
+            for _ in 0..2 {
+                let ordinary_outcome = storage
+                    .heal_object_at_incarnation(bucket, object, None, incarnation, &HealOpts::default())
+                    .with_subscriber(ordinary_capture.clone())
+                    .await;
+                let ordinary_err = match ordinary_outcome {
+                    Err(err) => err,
+                    Ok(res) => res
+                        .error
+                        .expect("incarnation object heal must report DeleteRecoveryLegacyAmbiguous"),
+                };
+                assert!(matches!(
+                    ordinary_err,
+                    rustfs_heal::Error::Storage(EcstoreStorageError::DeleteRecoveryLegacyAmbiguous)
+                ));
+            }
+            assert_eq!(
+                ordinary_capture.count(tracing::Level::ERROR, "rustfs::heal::storage"),
+                1,
+                "heal_object_at_incarnation must emit 1 keyed heal_storage_repair_op ERROR and suppress repeats"
+            );
+
+            // Probe 3: durable MRF partial-write responsibility must be parked (not loop forever with climbing failed_tasks)
+            // and exposed via list_legacy_responsibilities while preserving tx_b/xl.meta.bkp and tx_a receipts.
+            let manager = manager(&env);
+            mrf_queue::spawn_mrf_consumer(manager.clone());
+            persist_partial_write_intent_with_incarnation(
+                bucket,
+                object,
+                None,
+                MrfScope {
+                    pool_index: 0,
+                    set_index: 0,
+                },
+                Some(incarnation),
+            )
+            .await
+            .expect("persist durable partial-write intent");
+            manager.start().await.expect("start heal manager");
+
+            assert!(
+                wait_until(|| async {
+                    mrf_queue::list_legacy_responsibilities(None, 32).await.is_ok_and(|page| {
+                        page.responsibilities.iter().any(|row| {
+                            row.bucket == bucket && row.object == object && row.status == "blocked_delete_legacy_ambiguous"
+                        })
+                    })
+                })
+                .await,
+                "Probe 3 failed: ambiguous-residue MRF responsibility must be parked as blocked_delete_legacy_ambiguous"
+            );
+            // Cover two MRF admission backoff periods (12s) to prove no repeated re-admission occurs while parked.
+            let retry_window = tokio::time::Instant::now() + Duration::from_secs(12);
+            while tokio::time::Instant::now() < retry_window {
+                let snapshot = manager.operations_snapshot().await;
+                assert_eq!(snapshot.queue_length, 0, "parked ambiguous residue must not refill queue");
+                assert_eq!(snapshot.active_tasks, 0, "parked ambiguous residue must not stay active");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let stats = manager.get_statistics().await;
+            let listed = mrf_queue::list_legacy_responsibilities(None, 32)
+                .await
+                .expect("list responsibilities");
+            let matching: Vec<_> = listed
+                .responsibilities
+                .iter()
+                .filter(|row| row.bucket == bucket && row.object == object)
+                .collect();
+            eprintln!(
+                "[REPRO #9669 Probe 3] failed_tasks={}, matching_listed={:?}",
+                stats.failed_tasks, matching
+            );
+
+            // Backup & receipts MUST always be preserved!
+            assert_eq!(std::fs::read(&tx_b_backup).expect("ambiguous backup must be preserved"), newer_meta_bytes);
+            for disk in &disks {
+                assert_eq!(
+                    disk.inspect_delete_transaction(bucket, object, tx_a)
+                        .await
+                        .expect("tx_a preserved")
+                        .state,
+                    DeleteRecoveryState::CommitFinished
+                );
+            }
+
+            // Expected post-fix invariants (these will FAIL on unmodified main to prove reproduction!):
+            assert!(
+                matches!(exact_err, EcstoreStorageError::DeleteRecoveryLegacyAmbiguous),
+                "Probe 1 failed: expected DeleteRecoveryLegacyAmbiguous, got {exact_err:?}"
+            );
+            assert_eq!(
+                storage_error_logs, 1,
+                "Probe 2 failed: heal_mrf_object_at_incarnation must emit 1 keyed heal_storage_repair_op ERROR"
+            );
+            assert_eq!(
+                matching.len(),
+                1,
+                "Probe 3 failed: blocked ambiguous-residue MRF responsibility must be parked and listed (failed_tasks={})",
+                stats.failed_tasks
+            );
+            assert_eq!(matching[0].status, "blocked_delete_legacy_ambiguous");
+            assert_eq!(
+                stats.failed_tasks, 1,
+                "Probe 3 failed: parked MRF responsibility must not re-admit repeated failing tasks"
+            );
+
+            // After operator resolves the ambiguous backup, recheck lets recovery converge cleanly!
+            std::fs::remove_dir_all(&tx_b_dir).expect("simulate operator resolving ambiguous backup");
+            mrf_queue::recheck_legacy_responsibility(matching[0].responsibility_id, incarnation)
+                .await
+                .expect("operator recheck");
+            assert!(
+                wait_until(|| async { !snapshot_contains(object).await }).await,
+                "resolved residue must allow MRF responsibility to settle and clear"
+            );
+            manager.stop().await.expect("stop manager");
+        }),
+    )
+    .await;
+}
+
+#[test]
 fn committed_delete_adopts_strictly_older_superseded_null_generation_after_partition() {
     // Setup and recovery across nine drives exercise deep futures on the test thread and workers.
     const STACK_SIZE: usize = 8 * 1024 * 1024;

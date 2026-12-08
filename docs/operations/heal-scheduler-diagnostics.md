@@ -25,6 +25,7 @@ Every dispatched heal task emits `event=heal_scheduler_state` on target `rustfs:
 | `task_retrying` | `warn` for aggregate kinds, `debug` for per-key kinds | The task will be retried. Per-key retries stay at `debug` so a large MRF or read-repair loop cannot amplify into per-object `warn` lines. |
 | `task_failed` | `error` unless suppressed | The final failure. Suppressed to `debug` when the error is a `slow_down` from the scanner source, or when the legacy delete-recovery ambiguity gate has already logged this key within its 15-minute window. |
 | `blocked_delete_generation_conflict` | `error` | A committed delete conflicts with the live object generation; it carries `bucket`, `object` and `transaction` instead of `heal_type`/`set`. |
+| `blocked_delete_legacy_ambiguous` | `error` unless suppressed | Delete recovery found ambiguous legacy residue requiring operator inspection; carries `task_id`, `heal_type`, `set`, `bucket`, `object`, `version_id` and `error`, and is suppressed to `debug` when the legacy delete-recovery ambiguity gate has already logged the key within its 15-minute window (such as from `heal_storage_repair_op`). Durable MRF partial-write responsibilities park in `blocked_delete_legacy_ambiguous` and stop re-dispatching until operator `recheck` or restart. |
 | `verification_unavailable` | `warn` | The attempt finished without independent verification; the task is not treated as repaired. |
 
 A `task_failed` line being absent is **not** proof that the task succeeded: it may have been suppressed, or the task may still be retrying.
@@ -32,7 +33,7 @@ A `task_failed` line being absent is **not** proof that the task succeeded: it m
 ## Correlating a scheduler failure to a key
 
 1. Take `bucket`, `object` and `version_id` from the `task_failed` (or `task_retrying`) line, and note the task's `heal_type`.
-2. Search the same time window for `event=heal_storage_repair_op` on target `rustfs::heal::storage` with `result=failed` and the same `bucket`/`object`/`version_id`. That event is emitted per object attempt, including the started and successful attempts, so a key that fails and then succeeds shows both.
+2. Search the same time window for `event=heal_storage_repair_op` on target `rustfs::heal::storage` with `result=failed` and the same `bucket`/`object`/`version_id`. That event is emitted across ordinary, incarnation-fenced, replacement, and MRF object repair paths, including inner `DeleteRecoveryLegacyAmbiguous` verdicts.
 3. If the scheduler line is absent because the failure was suppressed, the keyed storage event or the task status endpoint is the remaining evidence. Do not infer success from the missing scheduler line.
 4. For an aggregate task (`cluster`, `erasure_set`), the scheduler line has no key; use the task's status and the per-disk/object events to locate the failure.
 

@@ -133,7 +133,7 @@ pub(super) fn now_ms() -> u64 {
 }
 
 pub(super) fn publish_summary(runtime: &MrfRuntime, counts: &super::partial_write::PartialWriteLifecycleSummary) {
-    let held_count = counts.held_count + counts.blocked_delete_generation_count;
+    let held_count = counts.held_count + counts.blocked_delete_generation_count + counts.blocked_delete_legacy_ambiguous_count;
     let unverified = held_count
         + counts.legacy_generation_unknown_count
         + counts.bucket_incarnation_changed_count
