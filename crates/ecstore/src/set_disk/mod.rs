@@ -7135,7 +7135,9 @@ fn try_decode_inline_data_shards(
     }
     let checksum_algo = part_checksum_algorithm(fi, part.number);
     let hash_size = checksum_algo.size();
-    let part_size = inline_erasure_shard_file_size(part.size, fi.erasure.block_size, data_shards, fi.uses_legacy_checksum);
+    let block_size = fi.erasure.block_size;
+    let tail_shard_size = inline_erasure_shard_size(object_size % block_size, data_shards, fi.uses_legacy_checksum);
+    let part_size = object_size / block_size * shard_size + tail_shard_size;
     let encoded_size = part_size
         .div_ceil(frame_size)
         .checked_mul(hash_size)?
@@ -7156,7 +7158,7 @@ fn try_decode_inline_data_shards(
         disk_call_counters::record(_object, disk_call_counters::KIND_BODY_DECODE, 0);
     }
     // A complete object in the first frame can share its verified payload.
-    if object_size <= fi.erasure.block_size && object_size <= part_size && part_size <= frame_size {
+    if object_size <= block_size && object_size <= part_size && part_size <= frame_size {
         let raw = data_files.first()?.data.as_ref()?;
         let verified = coding::verified_bitrot_frame(&checksum_algo, skip_verify_bitrot, raw).ok()?;
         return Some(raw.slice_ref(verified.get(..object_size)?));
@@ -7164,10 +7166,13 @@ fn try_decode_inline_data_shards(
 
     let mut body = Vec::with_capacity(object_size);
     if frame_size == shard_size {
-        for (frame, offset) in (0..object_size).step_by(fi.erasure.block_size).enumerate() {
-            let block_length = fi.erasure.block_size.min(object_size - offset);
-            let read_length =
-                inline_erasure_shard_file_size(block_length, fi.erasure.block_size, data_shards, fi.uses_legacy_checksum);
+        for (frame, offset) in (0..object_size).step_by(block_size).enumerate() {
+            let block_length = block_size.min(object_size - offset);
+            let read_length = if block_length == block_size {
+                shard_size
+            } else {
+                tail_shard_size
+            };
             if read_length == 0 || read_length > shard_size {
                 return None;
             }
