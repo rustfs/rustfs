@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::replication_audit_repair::{AuditedReplicaRepairKind, LegacyReplicaRepairEvidence, ReplicaRepairSite};
+use super::replication_audit_repair::{AuditedReplicaRepairKind, LegacyReplicaRepairEvidence, ReplicaRepairSite, tag_wire};
 use super::replication_config_boundary::{ObjectOpts, ReplicationConfigurationExt as _};
 use super::replication_error_boundary::{Error, Result};
 use super::replication_filemeta_boundary::{ReplicationStatusType, ReplicationType};
@@ -41,6 +41,7 @@ pub struct ReplicaTagRepairRequest {
     pub etag: String,
     #[serde(with = "time::serde::rfc3339")]
     pub tagging_timestamp: OffsetDateTime,
+    #[serde(with = "tag_wire")]
     pub tags: Vec<PersistedTag>,
 }
 
