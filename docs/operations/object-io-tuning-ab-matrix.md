@@ -194,7 +194,7 @@ Set `MIMALLOC_PURGE_DELAY=100` or `1000` only when the workload matches this pro
 
 #### Single-drive Range GET
 
-For plain single-part objects on one local drive (EC:0), ordinary 1–4 MiB Range GETs without a specific version or part number use a single-shard range reader when the on-disk stripe is at most 1 MiB. It uses the existing shard open strategy, reads only the covering stripes, and serves slices of verified frames directly from owned buffers when available. Set `RUSTFS_GET_MID_SIZE_STREAMING_ENABLE=false` at startup to restore the legacy range reader. This switch also controls the existing bounded reader for whole objects larger than 128 KiB and up to 512 KiB.
+For plain single-part objects on one local drive (EC:0), ordinary 1–4 MiB Range GETs without a specific version or part number use a single-shard range reader when the on-disk stripe is at most 1 MiB and the shard has no legacy padding. It uses the existing shard open strategy and reads only the covering authenticated frames from the persisted layout. When an object uses smaller read-quantum frames, range edges are aligned to those frames. Verified slices can then be served directly from owned buffers. Set `RUSTFS_GET_MID_SIZE_STREAMING_ENABLE=false` at startup to restore the legacy range reader. This switch also controls the existing bounded reader for whole objects larger than 128 KiB and up to 512 KiB.
 
 #### Runtime workers for small-object GETs
 

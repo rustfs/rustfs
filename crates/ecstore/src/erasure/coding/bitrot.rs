@@ -645,10 +645,10 @@ where
         Ok(count)
     }
 
-    /// Return one verified shard, sharing its payload when the source owns
-    /// a complete frame. Streamed and quantized input use the ordinary decoder.
+    /// Return verified shard data, sharing its payload when it is one owned
+    /// frame. Streaming sources and multi-frame reads use the ordinary decoder.
     pub(crate) async fn read_verified_shard(&mut self, want: usize) -> std::io::Result<bytes::Bytes> {
-        if self.frame_size == self.shard_size {
+        if want <= self.frame_size {
             self.begin_read(want)?;
             let hash_size = self.hash_algo.size();
             if let Some(frame) = self.inner.try_take_block(hash_size + want) {
@@ -3199,12 +3199,14 @@ mod tests {
         let algo = HashAlgorithm::HighwayHash256S;
         let data = [0x57u8; 64];
         let frame = encode_one_block(&data, data.len(), algo.clone()).await;
-        let encoded = bytes::Bytes::from(frame.clone());
-        let expected = encoded.slice(algo.size()..);
-        let mut reader = BitrotReader::new(Cursor::new(encoded), data.len(), algo.clone(), false);
-        let result = reader.read_verified_shard(data.len()).await.expect("verified owned payload");
-        assert_eq!(result.as_ref(), data);
-        assert_eq!(result.as_ptr(), expected.as_ptr(), "output reuses the frame allocation");
+        for shard_size in [data.len(), 2 * data.len()] {
+            let encoded = bytes::Bytes::from(frame.clone());
+            let expected = encoded.slice(algo.size()..);
+            let mut reader = BitrotReader::new_with_frame_size(Cursor::new(encoded), shard_size, data.len(), algo.clone(), false);
+            let result = reader.read_verified_shard(data.len()).await.expect("verified owned payload");
+            assert_eq!(result.as_ref(), data);
+            assert_eq!(result.as_ptr(), expected.as_ptr(), "output reuses the frame allocation");
+        }
 
         let mut damaged = frame;
         damaged[algo.size()] ^= 1;

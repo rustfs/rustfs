@@ -3410,11 +3410,30 @@ impl SetDisks {
         if part_offset > part_size || part_length > part_size - part_offset {
             return Err(Error::other("codec streaming reader range exceeds part size"));
         }
+        let shard_size = erasure.shard_size();
+        if local_range {
+            let size = i64::try_from(part_size).map_err(|_| Error::other("codec streaming reader part size overflows"))?;
+            // A padded legacy shard has different stored and object offsets.
+            // Check both full stripes and the final, possibly odd, partial stripe.
+            if shard_size != erasure.block_size || erasure.shard_file_size(size) != size {
+                return Ok(GetCodecStreamingReaderBuildOutcome::Fallback(GetCodecStreamingFallbackReason::Range));
+            }
+        }
         let frame_size = read_frame_size_for_file_info(fi, erasure)?;
         let checksum_algo = part_checksum_algorithm(fi, part_number);
-        let shard_size = erasure.shard_size();
-        let till_offset = erasure.shard_file_offset(part_offset, part_length, part_size);
-        let read_offset = (part_offset / erasure.block_size) * shard_size;
+        // Bound local ranges by authenticated frames while preserving the
+        // logical shard geometry used by admission and integrity verification.
+        let (read_offset, till_offset) = if local_range {
+            let end = part_offset + part_length;
+            let start = part_offset / frame_size * frame_size;
+            let end = end.div_ceil(frame_size).saturating_mul(frame_size).min(part_size);
+            (start, end)
+        } else {
+            (
+                (part_offset / erasure.block_size) * shard_size,
+                erasure.shard_file_offset(part_offset, part_length, part_size),
+            )
+        };
         let read_length = till_offset.saturating_sub(read_offset);
 
         let stage_metrics_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
@@ -3530,14 +3549,12 @@ impl SetDisks {
                 return Err(DiskError::ErasureReadQuorum.into());
             };
             let reader = reader.take().ok_or(DiskError::ErasureReadQuorum)?;
-            let prefix = part_offset % shard_size;
-            let aligned_offset = part_offset - prefix;
             return Ok(GetCodecStreamingReaderBuildOutcome::Reader(single_disk_range_reader(
                 reader,
-                prefix,
-                part_size - aligned_offset,
+                part_offset - read_offset,
+                part_size - read_offset,
                 part_length,
-                shard_size,
+                frame_size,
                 metrics_path,
             )));
         }
@@ -3612,7 +3629,7 @@ fn single_disk_range_reader(
     prefix: usize,
     part_remaining: usize,
     range_remaining: usize,
-    shard_size: usize,
+    frame_size: usize,
     metrics_path: &'static str,
 ) -> Box<dyn AsyncRead + Unpin + Send + Sync> {
     let stream = futures::stream::try_unfold(
@@ -3621,12 +3638,12 @@ fn single_disk_range_reader(
             if range_remaining == 0 {
                 return Ok(None);
             }
-            let shard_len = part_remaining.min(shard_size);
-            let bytes = reader.read_verified_shard(shard_len).await?;
-            let length = (shard_len - prefix).min(range_remaining);
+            let frame_len = part_remaining.min(frame_size);
+            let bytes = reader.read_verified_shard(frame_len).await?;
+            let length = (frame_len - prefix).min(range_remaining);
             Ok::<_, std::io::Error>(Some((
                 bytes.slice(prefix..prefix + length),
-                (reader, 0, part_remaining - shard_len, range_remaining - length),
+                (reader, 0, part_remaining - frame_len, range_remaining - length),
             )))
         },
     );
@@ -9324,6 +9341,45 @@ mod tests {
         .expect("missing data shard should be reconstructed from parity");
 
         assert_eq!(output, part_data);
+    }
+
+    #[tokio::test]
+    async fn bounded_range_reader_falls_back_before_opening_padded_legacy_shards() {
+        for (block_size, part_size) in [(17, 68), (16, 65)] {
+            let mut fi = codec_streaming_test_fileinfo(part_size, 1);
+            fi.erasure.data_blocks = 1;
+            fi.erasure.parity_blocks = 0;
+            fi.erasure.block_size = block_size;
+            fi.uses_legacy_checksum = true;
+            let files = [fi.clone()];
+            let disks = [None];
+            let result = SetDisks::get_object_bounded_reader_with_fileinfo_and_shuffled(
+                CODEC_STREAMING_TEST_BUCKET,
+                CODEC_STREAMING_TEST_OBJECT,
+                Arc::new(ErasureCache::new()),
+                &fi,
+                &files,
+                &disks,
+                Some((&files, &disks)),
+                0,
+                0,
+                false,
+                false,
+                "range",
+                "small",
+                false,
+                Some((1, usize::try_from(part_size - 1).expect("fixture range length"))),
+            )
+            .await
+            .expect("padded legacy ranges must fall back before shard setup");
+            assert!(
+                matches!(
+                    result,
+                    GetCodecStreamingReaderBuildOutcome::Fallback(GetCodecStreamingFallbackReason::Range)
+                ),
+                "legacy block {block_size} and size {part_size} must use the compatible range reader"
+            );
+        }
     }
 
     #[tokio::test]

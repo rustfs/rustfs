@@ -17573,7 +17573,7 @@ mod inline_put_commit_path_tests {
         let (roots, disks, set_disks) = crate::set_disk::hermetic_set_disks_isolated(1).await;
         let bucket = "local-range-reader";
         let object = "object.bin";
-        let payload: Vec<u8> = (0..6 * MIB).map(|index| (index % 251) as u8).collect();
+        let payload: Vec<u8> = (0..6 * MIB + 17).map(|index| (index % 251) as u8).collect();
         make_bucket(&disks, bucket).await;
         let length = i64::try_from(payload.len()).expect("fixture length");
         let closed_start = i64::try_from(MIB + 7).expect("fixture range start");
@@ -17596,32 +17596,37 @@ mod inline_put_commit_path_tests {
                     .put_object(bucket, object, &mut writer, &opts)
                     .await
                     .expect("write EC:0 fixture");
-                for (range, expected) in [
-                    (
-                        HTTPRangeSpec {
-                            start: closed_start,
-                            end: closed_end,
-                            is_suffix_length: false,
-                        },
-                        MIB + 7..3 * MIB + 9,
-                    ),
-                    (
-                        HTTPRangeSpec {
-                            start: -suffix,
-                            end: -1,
-                            is_suffix_length: true,
-                        },
-                        payload.len() - (2 * MIB + 7)..payload.len(),
-                    ),
-                ] {
-                    crate::set_disk::reset_test_get_object_reader_path();
-                    let mut reader = set_disks
-                        .get_object_reader(bucket, object, Some(range), HeaderMap::new(), &opts)
-                        .await
-                        .expect("bounded range GET");
-                    assert!(crate::set_disk::test_get_object_reader_selected_mid_size(), "expected bounded decoder");
-                    assert_eq!(reader.object_info.size, length);
-                    assert_eq!(reader.read_all().await.expect("verified range"), payload[expected]);
+                for mmap in ["true", "false"] {
+                    temp_env::async_with_vars([("RUSTFS_OBJECT_MMAP_READ_ENABLE", Some(mmap))], async {
+                        for (range, expected) in [
+                            (
+                                HTTPRangeSpec {
+                                    start: closed_start,
+                                    end: closed_end,
+                                    is_suffix_length: false,
+                                },
+                                MIB + 7..3 * MIB + 9,
+                            ),
+                            (
+                                HTTPRangeSpec {
+                                    start: -suffix,
+                                    end: -1,
+                                    is_suffix_length: true,
+                                },
+                                payload.len() - (2 * MIB + 7)..payload.len(),
+                            ),
+                        ] {
+                            crate::set_disk::reset_test_get_object_reader_path();
+                            let mut reader = set_disks
+                                .get_object_reader(bucket, object, Some(range), HeaderMap::new(), &opts)
+                                .await
+                                .expect("bounded range GET");
+                            assert!(crate::set_disk::test_get_object_reader_selected_mid_size(), "expected bounded decoder");
+                            assert_eq!(reader.object_info.size, length);
+                            assert_eq!(reader.read_all().await.expect("verified range"), payload[expected]);
+                        }
+                    })
+                    .await;
                 }
 
                 let fi = disks[0]
@@ -17662,6 +17667,143 @@ mod inline_put_commit_path_tests {
                 let mut body = Vec::new();
                 assert!(reader.stream.read_to_end(&mut body).await.is_err());
                 assert_eq!(body, payload[7..block_size], "only the verified prefix may be returned");
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn single_disk_quantized_range_only_verifies_covering_frames() {
+        use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+
+        const MIB: usize = 1024 * 1024;
+        const BLOCK: usize = 256 * 1024;
+        const FRAME: usize = 128 * 1024;
+        let (roots, disks, set_disks) = crate::set_disk::hermetic_set_disks_isolated(1).await;
+        let bucket = "local-quantized-range";
+        let object = "object.bin";
+        let payload: Vec<u8> = (0..3 * MIB + 17).map(|index| (index % 251) as u8).collect();
+        make_bucket(&disks, bucket).await;
+        let mut put_opts = ObjectOptions::default();
+        put_opts
+            .user_defined
+            .insert(crate::object_api::EC_BLOCK_SIZE_HINT_INTERNAL_KEY.to_owned(), BLOCK.to_string());
+
+        temp_env::async_with_vars(
+            [
+                (rustfs_config::ENV_EC_READ_QUANTUM_ENABLE, Some("true")),
+                (rustfs_config::ENV_EC_READ_QUANTUM_FLEET_CONFIRMED, Some("true")),
+                (rustfs_config::ENV_SHARD_INTEGRITY_WRITE, Some("false")),
+                (ENV_RUSTFS_GET_MID_SIZE_STREAMING_ENABLE, Some("true")),
+                (crate::set_disk::ENV_RUSTFS_GET_CODEC_STREAMING_ENABLE, Some("true")),
+                (crate::set_disk::ENV_RUSTFS_GET_CODEC_STREAMING_BODY_COMPAT_CONFIRMED, Some("true")),
+                (crate::set_disk::ENV_RUSTFS_GET_CODEC_STREAMING_HEADER_COMPAT_CONFIRMED, Some("true")),
+                (rustfs_config::ENV_OBJECT_LOCK_OPTIMIZATION_ENABLE, Some("true")),
+            ],
+            async {
+                set_disks
+                    .put_object(bucket, object, &mut PutObjReader::from_vec(payload.clone()), &put_opts)
+                    .await
+                    .expect("write quantized EC:0 fixture");
+                let fi = disks[0]
+                    .read_version("", bucket, object, "", &ReadOptions::default())
+                    .await
+                    .expect("read persisted layout");
+                assert_eq!(fi.erasure.block_size, BLOCK);
+                assert_eq!(
+                    crate::object_api::persisted_ec_read_quantum(&fi.metadata, BLOCK, 1, BLOCK).expect("fixture frame geometry"),
+                    Some(FRAME),
+                );
+
+                // Damage the first frame of the second stripe. The next frame
+                // of that same stripe is the first one covered by this range.
+                let hash_size = rustfs_utils::HashAlgorithm::HighwayHash256S.size();
+                let damaged_at = (BLOCK / FRAME) * (FRAME + hash_size) + hash_size;
+                let generation = fi.data_dir.expect("non-inline shard");
+                let path = roots[0]
+                    .path()
+                    .join(bucket)
+                    .join(object)
+                    .join(generation.to_string())
+                    .join("part.1");
+                let mut part = tokio::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(path)
+                    .await
+                    .expect("open fixture");
+                let offset = std::io::SeekFrom::Start(u64::try_from(damaged_at).expect("fixture offset"));
+                part.seek(offset).await.expect("seek to corrupt frame");
+                let old = part.read_u8().await.expect("read payload byte");
+                part.seek(offset).await.expect("rewind");
+                part.write_u8(old ^ 1).await.expect("damage frame");
+                part.flush().await.expect("make corruption visible");
+                drop(part);
+
+                let range_start = BLOCK + FRAME + 7;
+                let range_end = range_start + MIB + 19;
+                let suffix_length = MIB + 49;
+                for (range, expected) in [
+                    (
+                        HTTPRangeSpec {
+                            start: i64::try_from(range_start).expect("range start"),
+                            end: i64::try_from(range_end - 1).expect("range end"),
+                            is_suffix_length: false,
+                        },
+                        range_start..range_end,
+                    ),
+                    (
+                        HTTPRangeSpec {
+                            start: -i64::try_from(suffix_length).expect("suffix length"),
+                            end: -1,
+                            is_suffix_length: true,
+                        },
+                        payload.len() - suffix_length..payload.len(),
+                    ),
+                ] {
+                    crate::set_disk::reset_test_get_object_reader_path();
+                    let mut reader = set_disks
+                        .get_object_reader(bucket, object, Some(range), HeaderMap::new(), &ObjectOptions::default())
+                        .await
+                        .expect("open bounded frame range");
+                    assert!(crate::set_disk::test_get_object_reader_selected_mid_size());
+                    assert_eq!(reader.read_all().await.expect("verified frame range"), payload[expected]);
+                }
+
+                let memory = crate::disk::BackgroundMemoryBudget::new();
+                memory.set_sampled_limit(0, std::time::Duration::from_secs(30));
+                let (resources, _gates) = crate::disk::test_resource_units(1);
+                crate::disk::with_optional_resource_unit(Some(resources.with_memory_budget(memory.clone())), async {
+                    let range = HTTPRangeSpec {
+                        start: i64::try_from(range_start).expect("scoped range start"),
+                        end: i64::try_from(range_end - 1).expect("scoped range end"),
+                        is_suffix_length: false,
+                    };
+                    let result = match set_disks
+                        .get_object_reader(bucket, object, Some(range), HeaderMap::new(), &ObjectOptions::default())
+                        .await
+                    {
+                        Ok(mut reader) => reader.read_all().await,
+                        Err(error) => Err(error),
+                    };
+                    assert!(result.is_err(), "frame-addressed reads must obey a closed resource budget");
+                })
+                .await;
+                assert_eq!(memory.snapshot().used, 0);
+
+                let range = HTTPRangeSpec {
+                    start: i64::try_from(BLOCK + 7).expect("damaged range start"),
+                    end: i64::try_from(range_end - 1).expect("range end"),
+                    is_suffix_length: false,
+                };
+                let mut reader = set_disks
+                    .get_object_reader(bucket, object, Some(range), HeaderMap::new(), &ObjectOptions::default())
+                    .await
+                    .expect("open damaged shard without reading the response");
+                let mut body = Vec::new();
+                assert!(reader.stream.read_to_end(&mut body).await.is_err());
+                assert!(body.is_empty(), "corrupt first frame must never reach the reader");
             },
         )
         .await;
