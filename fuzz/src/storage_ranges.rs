@@ -246,9 +246,9 @@ pub fn fuzz_erasure_range_decode(data: &[u8]) {
 
         let next_stripe = offset / block_size + 1;
         let next_stripe_offset = next_stripe * block_size;
-        if parity_shards > 0 && next_stripe_offset < offset + length {
-            // All parity shards are unavailable. All data is readable in the
-            // first stripe, then one authenticated frame fails in the second.
+        if next_stripe_offset < offset + length {
+            // The first stripe is readable, but no parity can replace a
+            // corrupt data frame in the second stripe, including on EC:0.
             let parity_mask = ((1u16 << parity_shards) - 1) << data_shards;
             let changed_slot = usize::from(wanted_missing) % data_shards;
             let mut damaged = shards.clone();
