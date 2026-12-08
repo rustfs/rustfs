@@ -4070,7 +4070,7 @@ impl BucketMetadataSys {
         if let Some(incarnation) = incarnation
             && super::retirement::is_retired(store.clone(), bucket, incarnation).await?
         {
-            return Err(Error::other(format!("bucket incarnation is retired: {bucket}")));
+            return Err(Error::BucketNotFound(bucket.to_owned()));
         }
 
         let snapshot = if metadata.bucket_incarnation_sidecar && !metadata.needs_bucket_creation_commit() {
@@ -5549,9 +5549,9 @@ mod tests {
         let err = load_data_movement_bucket_configs(&store, retired_bucket)
             .await
             .expect_err("an existing sidecar cannot revive a retired identity");
-        assert!(err.to_string().contains("incarnation is retired"));
+        assert!(matches!(err, Error::BucketNotFound(ref bucket) if bucket == retired_bucket));
         assert!(
-            store.admit_bucket_mutation(retired_bucket).await.is_err(),
+            matches!(store.admit_bucket_mutation(retired_bucket).await, Err(Error::BucketNotFound(ref bucket)) if bucket == retired_bucket),
             "a repair or Integrity migration cannot revive a retired identity"
         );
         assert_eq!(
