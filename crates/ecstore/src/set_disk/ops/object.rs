@@ -12813,6 +12813,9 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     .collect::<Vec<_>>()
             })
             .filter(|generations| generations.iter().any(Option::is_some));
+        let all_groups_guarded = prepare_generations
+            .as_ref()
+            .is_some_and(|generations| generations.iter().all(Option::is_some));
 
         let mut futures = Vec::with_capacity(disks.len());
         // let mut errors = Vec::with_capacity(disks.len());
@@ -12846,7 +12849,9 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                         let count = vers.len();
                         for (index, (group, generation)) in vers.into_iter().zip(generations.iter().copied()).enumerate() {
                             if let Some(generation) = generation {
-                                guarded_indices.push(index);
+                                if !all_groups_guarded {
+                                    guarded_indices.push(index);
+                                }
                                 guarded.push(crate::disk::GuardedFileInfoVersions {
                                     group,
                                     expected_current: generation.clone(),
@@ -12856,8 +12861,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                                 ordinary.push(group);
                             }
                         }
-                        let mut results = vec![None; count];
-                        let guarded_results = dispatch_delete_versions_guarded_recoverable_chunked(
+                        let mut guarded_results = dispatch_delete_versions_guarded_recoverable_chunked(
                             disk,
                             bucket,
                             guarded,
@@ -12867,29 +12871,35 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                             lock_lost_during_commit,
                         )
                         .await;
-                        for (index, error) in guarded_indices.into_iter().zip(guarded_results) {
-                            results[index] = error;
-                        }
-                        if !ordinary.is_empty() {
-                            let errors = if is_meta_bucketname(bucket) {
-                                disk.delete_versions(bucket, ordinary, options).await
-                            } else {
-                                dispatch_delete_versions_recoverable_chunked(
-                                    disk,
-                                    bucket,
-                                    ordinary,
-                                    options,
-                                    disk_namespace_owner,
-                                    namespace_lock_fence,
-                                    lock_lost_during_commit,
-                                )
-                                .await
-                            };
-                            for (index, error) in ordinary_indices.into_iter().zip(errors) {
+                        if all_groups_guarded {
+                            guarded_results.resize_with(count, || None);
+                            guarded_results
+                        } else {
+                            let mut results = vec![None; count];
+                            for (index, error) in guarded_indices.into_iter().zip(guarded_results) {
                                 results[index] = error;
                             }
+                            if !ordinary.is_empty() {
+                                let errors = if is_meta_bucketname(bucket) {
+                                    disk.delete_versions(bucket, ordinary, options).await
+                                } else {
+                                    dispatch_delete_versions_recoverable_chunked(
+                                        disk,
+                                        bucket,
+                                        ordinary,
+                                        options,
+                                        disk_namespace_owner,
+                                        namespace_lock_fence,
+                                        lock_lost_during_commit,
+                                    )
+                                    .await
+                                };
+                                for (index, error) in ordinary_indices.into_iter().zip(errors) {
+                                    results[index] = error;
+                                }
+                            }
+                            results
                         }
-                        results
                     } else if is_meta_bucketname(bucket) {
                         disk.delete_versions(bucket, vers, options).await
                     } else {
