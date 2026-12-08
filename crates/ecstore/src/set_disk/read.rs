@@ -3472,7 +3472,8 @@ impl SetDisks {
             bitrot_reader_init_stage: GET_STAGE_READER_TASK_BITROT_READER_INIT,
         });
         let reader_setup_stage_start = get_stage_timer_if_enabled(stage_metrics_enabled);
-        let read_costs = coding::decode::should_collect_shard_read_costs().then(|| shard_read_costs_for_disks(disks));
+        let collect_read_costs = coding::decode::should_collect_shard_read_costs();
+        let read_costs = || collect_read_costs.then(|| shard_read_costs_for_disks(disks));
         let mut reader_setup = create_bitrot_readers_until_quorum_with_preference_and_frame_size(
             files,
             disks,
@@ -3544,7 +3545,7 @@ impl SetDisks {
                     reader_setup.readers,
                     reader_setup.deferred_stripe_handles,
                     reader_setup.deferred_reopeners,
-                    read_costs,
+                    read_costs(),
                     part_offset,
                     part_length,
                     part_size,
@@ -3588,7 +3589,7 @@ impl SetDisks {
         let readers = reader_setup.readers;
         let deferred_stripe_handles = reader_setup.deferred_stripe_handles;
         let deferred_reopeners = reader_setup.deferred_reopeners;
-        let source = if let Some(read_costs) = read_costs {
+        let source = if let Some(read_costs) = read_costs() {
             coding::decode::ParallelReader::new_with_metrics_path_read_costs_and_reconstruction_verification(
                 readers,
                 erasure.clone(),
