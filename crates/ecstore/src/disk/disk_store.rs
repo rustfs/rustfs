@@ -303,6 +303,22 @@ enum TimeoutHealthAction {
     IgnoreFailure,
 }
 
+#[derive(Clone, Copy)]
+enum DiskOperationTimeout {
+    PerStage(Duration),
+    Deadline(time::Instant),
+}
+
+impl DiskOperationTimeout {
+    fn deadline(self) -> Option<time::Instant> {
+        match self {
+            Self::PerStage(duration) if duration.is_zero() => None,
+            Self::PerStage(duration) => time::Instant::now().checked_add(duration),
+            Self::Deadline(deadline) => Some(deadline),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DiskMetricMutation {
     None,
@@ -2357,10 +2373,9 @@ impl LocalDiskWrapper {
                 lease = self.disk.lock_delete_discovery_bucket(volume) => lease,
             }
         };
-        let (lease, remaining_timeout) = if effective_timeout.is_zero() {
-            (lease_fut.await?, Duration::ZERO)
-        } else {
-            let lease = match tokio::time::timeout(effective_timeout, lease_fut).await {
+        let deadline = DiskOperationTimeout::PerStage(effective_timeout).deadline();
+        let lease = if let Some(deadline) = deadline {
+            match time::timeout_at(deadline, lease_fut).await {
                 Ok(Ok(lease)) => lease,
                 Ok(Err(err)) => return Err(err),
                 Err(_) => {
@@ -2376,18 +2391,17 @@ impl LocalDiskWrapper {
                     .increment(1);
                     return Err(DiskError::Timeout);
                 }
-            };
-            let remaining = effective_timeout
-                .saturating_sub(started.elapsed())
-                .max(Duration::from_nanos(1));
-            (lease, remaining)
+            }
+        } else {
+            lease_fut.await?
         };
 
         let disk = Arc::clone(&self.disk);
         let volume = volume.to_owned();
+        let timeout = deadline.map_or(DiskOperationTimeout::PerStage(Duration::ZERO), DiskOperationTimeout::Deadline);
         let page = super::with_background_disk_io(
             cancel.clone(),
-            self.track_disk_health_with_op_timeout_action_and_mutation_with_io_permit(
+            self.with_native_resources(self.track_admitted_disk_operation(
                 "discover_delete_transactions",
                 |permit| async move {
                     super::io_admission::spawn_blocking_with_disk_io_permit(permit, move || {
@@ -2397,12 +2411,12 @@ impl LocalDiskWrapper {
                     .await
                     .map_err(DiskError::other)?
                 },
-                remaining_timeout,
+                timeout,
                 TimeoutHealthAction::IgnoreFailure,
                 DiskMetricMutation::None,
-            ),
+            )),
         )
-        .await?;
+        .await??;
         page.finish()
     }
 
@@ -3380,7 +3394,7 @@ impl LocalDiskWrapper {
         self.with_native_resources(self.track_admitted_disk_operation(
             op,
             operation,
-            timeout_duration,
+            DiskOperationTimeout::PerStage(timeout_duration),
             timeout_health_action,
             mutation,
         ))
@@ -3391,7 +3405,7 @@ impl LocalDiskWrapper {
         &self,
         op: &'static str,
         operation: F,
-        timeout_duration: Duration,
+        timeout: DiskOperationTimeout,
         timeout_health_action: TimeoutHealthAction,
         mutation: DiskMetricMutation,
     ) -> Result<T>
@@ -3418,14 +3432,20 @@ impl LocalDiskWrapper {
         let started = Instant::now();
 
         #[cfg(test)]
-        let timeout_duration = if timeout_duration == Duration::ZERO {
-            Duration::ZERO
+        let timeout = if let DiskOperationTimeout::PerStage(duration) = timeout {
+            if duration.is_zero() {
+                timeout
+            } else {
+                DiskOperationTimeout::PerStage(
+                    self.metrics
+                        .operation_timeout_override
+                        .lock()
+                        .expect("test timeout lock")
+                        .map_or(duration, |injected| duration.min(injected)),
+                )
+            }
         } else {
-            self.metrics
-                .operation_timeout_override
-                .lock()
-                .expect("test timeout lock")
-                .map_or(timeout_duration, |injected| timeout_duration.min(injected))
+            timeout
         };
 
         // Bound concurrent blocking operations per local drive so a hung XFS mount
@@ -3435,7 +3455,7 @@ impl LocalDiskWrapper {
             Ok(permit) => Some(permit),
             Err(tokio::sync::TryAcquireError::Closed) => return Err(DiskError::FaultyDisk),
             Err(tokio::sync::TryAcquireError::NoPermits) => {
-                let overall_deadline = (timeout_duration != Duration::ZERO).then(|| time::Instant::now() + timeout_duration);
+                let overall_deadline = timeout.deadline();
                 let mut last_completed = completed_before;
                 loop {
                     let remaining_budget =
@@ -3519,27 +3539,17 @@ impl LocalDiskWrapper {
             operation.await
         };
 
-        if timeout_duration == Duration::ZERO {
-            let result = run_operation.await;
-            slot_guard.completed = true;
-            self.metrics.record_operation_latency(op, started.elapsed());
-            self.record_result_error_metrics(&result);
-            if result.is_ok() {
-                super::remote_io_admission::record_progress();
-                self.health.record_operation_success(&self.endpoint(), "operation_success");
-                self.metrics.record_mutation_success(mutation);
-            } else if let Err(ref err) = result
-                && is_drive_domain_error_progress(err)
-            {
-                self.health.record_domain_progress();
-            }
-            return result;
-        }
-        // Execute the stale check, admission, and operation with timeout
-        let result = tokio::time::timeout(timeout_duration, run_operation).await;
+        // Raw discovery carries its original deadline through both admission
+        // stages. Other operations retain their existing per-stage budgets.
+        let result = match timeout {
+            DiskOperationTimeout::PerStage(duration) if duration.is_zero() => Some(run_operation.await),
+            DiskOperationTimeout::PerStage(duration) => time::timeout(duration, run_operation).await.ok(),
+            DiskOperationTimeout::Deadline(deadline) if deadline <= time::Instant::now() => None,
+            DiskOperationTimeout::Deadline(deadline) => time::timeout_at(deadline, run_operation).await.ok(),
+        };
 
         match result {
-            Ok(operation_result) => {
+            Some(operation_result) => {
                 slot_guard.completed = true;
                 self.metrics.record_operation_latency(op, started.elapsed());
                 self.record_result_error_metrics(&operation_result);
@@ -3555,7 +3565,7 @@ impl LocalDiskWrapper {
                 }
                 operation_result
             }
-            Err(_) => {
+            None => {
                 self.metrics.record_operation_latency(op, started.elapsed());
                 self.metrics.record_timeout_error();
                 // Timeout occurred; mark disk as potentially faulty only if no sibling I/O
@@ -3580,7 +3590,10 @@ impl LocalDiskWrapper {
                     subsystem = LOG_SUBSYSTEM_DISK,
                     endpoint = %self.endpoint(),
                     op,
-                    timeout_ms = timeout_duration.as_millis(),
+                    timeout_ms = match timeout {
+                        DiskOperationTimeout::PerStage(duration) => duration.as_millis(),
+                        DiskOperationTimeout::Deadline(_) => started.elapsed().as_millis(),
+                    },
                     reason = "operation_timeout",
                     "Disk operation timed out"
                 );
@@ -5045,6 +5058,45 @@ mod tests {
             next_cursor = page.next;
         }
         assert_eq!(seen.len(), 2, "all transactions discovered across preserved cursor");
+    }
+
+    #[tokio::test]
+    async fn raw_delete_recovery_deadline_includes_waiting_for_drive_slot() {
+        let root = tempfile::tempdir().expect("disk root");
+        let endpoint = Endpoint::try_from(root.path().to_str().expect("UTF-8 path")).expect("endpoint");
+        let disk = Arc::new(LocalDisk::new(&endpoint, false).await.expect("local disk"));
+        let wrapper = LocalDiskWrapper::new(disk, false);
+        wrapper.make_volume("bucket").await.expect("create bucket");
+
+        let disk_slots = wrapper
+            .in_flight_ops_gate
+            .clone()
+            .acquire_many_owned(u32::try_from(LOCAL_DISK_MAX_IN_FLIGHT_OPS).expect("drive slot count"))
+            .await
+            .expect("hold every drive operation slot");
+        let background = crate::disk::with_background_disk_io(CancellationToken::new(), wrapper.acquire_disk_io_permit())
+            .await
+            .expect("hold background admission");
+        assert!(background.is_some());
+        let budget = Duration::from_millis(500);
+        let _override = wrapper.override_operation_timeout_for_test(budget);
+
+        tokio::time::pause();
+        let start = time::Instant::now();
+        let discover = wrapper.discover_delete_transactions("bucket", None, None, 1);
+        tokio::pin!(discover);
+        assert!(futures::poll!(&mut discover).is_pending(), "discovery is waiting for a drive slot");
+        time::advance(Duration::from_millis(300)).await;
+        drop(disk_slots);
+        assert!(futures::poll!(&mut discover).is_pending(), "the background permit is still held");
+        assert!(matches!(discover.await, Err(DiskError::Timeout)));
+        assert!(
+            (budget..budget + Duration::from_millis(20)).contains(&start.elapsed()),
+            "waiting for a drive slot must spend the same deadline: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(wrapper.metrics_snapshot().total_errors_timeout, 1);
+        assert!(!wrapper.is_faulty(), "a raw discovery admission timeout does not mark the drive faulty");
     }
 
     #[tokio::test]
