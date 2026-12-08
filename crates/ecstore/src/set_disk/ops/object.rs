@@ -3102,6 +3102,12 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
             );
         }
 
+        if let Some(error) = object_info.replication_purge_read_error(opts.version_id.is_some()) {
+            if read_lock_guard.as_ref().is_some_and(|guard| guard.is_lock_lost()) {
+                return Err(StorageError::SlowDown);
+            }
+            return Err(error);
+        }
         if object_info.delete_marker {
             if opts.version_id.is_none() {
                 return Err(to_object_err(Error::FileNotFound, vec![bucket, object]));
@@ -19461,6 +19467,33 @@ mod metadata_mutation_generation_tests {
             .await
             .expect("the canonicalized generic metadata generation should accept terminal CAS");
         assert_eq!(failed.replication_status_internal.as_deref(), Some("arn:test=FAILED;"));
+    }
+
+    #[tokio::test]
+    async fn replication_proxy_requires_real_absence_on_a_degraded_set() {
+        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
+        let bucket = "replication-proxy-absence";
+        for disk in &disk_stores {
+            disk.make_volume(bucket).await.expect("bucket exists on every drive");
+        }
+        let opts = ObjectOptions {
+            version_id: Some(Uuid::from_u128(1).to_string()),
+            versioned: true,
+            suppress_read_repair: true,
+            ..Default::default()
+        };
+        let healthy = set_disks
+            .get_object_info_for_replication_proxy(bucket, "absent", &opts)
+            .await
+            .expect_err("the selected version was never written");
+        assert!(crate::error::is_err_object_not_found(&healthy) || crate::error::is_err_version_not_found(&healthy));
+
+        set_disks.disks.write().await[1..].fill(None);
+        let degraded = set_disks
+            .get_object_info_for_replication_proxy(bucket, "absent", &opts)
+            .await
+            .expect_err("one definite absence cannot authorize a proxy");
+        assert!(crate::error::is_err_read_quorum(&degraded), "unexpected degraded read error: {degraded}");
     }
 
     #[tokio::test]

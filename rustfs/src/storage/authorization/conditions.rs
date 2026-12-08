@@ -757,7 +757,7 @@ mod signature_age_post_tests {
                 .header("x-amz-server-side-encryption-customer-key", "forged-customer-key")
                 .header("x-amz-copy-source-server-side-encryption-customer-key", "forged-source-key");
             for ct in content_types {
-                builder = builder.header("content-type", *ct);
+                builder = builder.header("content-type", ct);
             }
             let mut post = builder.build();
             post.install_post_object_marker();
