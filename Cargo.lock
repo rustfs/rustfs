@@ -11403,6 +11403,7 @@ dependencies = [
  "metrics 0.25.1",
  "metrics-util 0.21.0",
  "num_cpus",
+ "pin-project-lite",
  "rustfs-s3-ops",
  "sysinfo",
  "thiserror 2.0.21",

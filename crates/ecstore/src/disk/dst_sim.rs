@@ -35,7 +35,6 @@ use std::sync::{
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
-use futures::FutureExt as _;
 use rustfs_dst_faults::crash::{CrashPoint, CrashRegistry};
 use rustfs_dst_runtime::{
     disk::{CrashSemantics, DiskError as SimErr, DiskFaultConfig, DiskIo, SimDiskIo},
@@ -759,11 +758,7 @@ impl DstSimDisk {
             }
 
             if opts.recursive {
-                if self
-                    .scan_walk_recursive(bucket, &child_rel, opts, out, objs_returned)
-                    .boxed()
-                    .await?
-                {
+                if Box::pin(self.scan_walk_recursive(bucket, &child_rel, opts, out, objs_returned)).await? {
                     return Ok(true);
                 }
             } else {
