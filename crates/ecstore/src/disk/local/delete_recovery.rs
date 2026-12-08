@@ -2153,10 +2153,13 @@ impl LocalDisk {
         let (transactions, next, _) = session
             .advance_bounded(limit, DISCOVERY_STEP_ENTRIES, &should_stop)
             .map_err(to_file_error)?;
+        if retired.is_cancelled() {
+            return Err(DiskError::DiskNotFound);
+        }
         Ok((transactions, next))
     }
 
-    fn delete_discovery_path(&self, volume: &str, object: Option<&str>) -> Result<PathBuf> {
+    pub(in crate::disk) fn delete_discovery_path(&self, volume: &str, object: Option<&str>) -> Result<PathBuf> {
         if !safe_path(volume, false) || volume.contains('/') || object.is_some_and(|object| !safe_path(object, false)) {
             return Err(DiskError::InvalidPath);
         }
@@ -2295,7 +2298,7 @@ impl LocalDisk {
         limit: u32,
     ) -> Result<DeleteRecoveryPage> {
         let path = self.delete_discovery_path(volume, object)?;
-        let (token, session) = Self::take_delete_discovery_cursor(volume, object, cursor, limit)?;
+        let (token, session) = self.take_delete_discovery_cursor(volume, object, cursor, limit)?;
         let session = match session {
             Some(session) => session,
             None => self.new_delete_discovery_session(volume, object, &path)?,
@@ -2304,7 +2307,36 @@ impl LocalDisk {
         Self::finish_delete_discovery_page(token, transactions, session)
     }
 
+    pub(in crate::disk) fn peek_delete_discovery_cursor(
+        &self,
+        volume: &str,
+        object: Option<&str>,
+        cursor: Option<&DeleteRecoveryCursor>,
+        limit: u32,
+    ) -> Result<()> {
+        if !(1..=256).contains(&limit) {
+            return Err(DiskError::InvalidPath);
+        }
+        let _ = self.delete_discovery_path(volume, object)?;
+        let Some(cursor) = cursor else {
+            return Ok(());
+        };
+        let mut sessions = DISCOVERY_SESSIONS.lock();
+        let Some(session) = sessions.get(&cursor.token) else {
+            return Err(DiskError::FileNotFound);
+        };
+        if session.touched.elapsed() > Duration::from_secs(300) {
+            sessions.remove(&cursor.token);
+            return Err(DiskError::InvalidPath);
+        }
+        if session.volume != volume || session.object.as_deref() != object {
+            return Err(DiskError::InvalidPath);
+        }
+        self.validate_delete_discovery_owner(session)
+    }
+
     pub(in crate::disk) fn take_delete_discovery_cursor(
+        &self,
         volume: &str,
         object: Option<&str>,
         cursor: Option<DeleteRecoveryCursor>,
@@ -2316,14 +2348,19 @@ impl LocalDisk {
         let Some(cursor) = cursor else {
             return Ok((Uuid::new_v4(), None));
         };
-        let session = DISCOVERY_SESSIONS
-            .lock()
-            .remove(&cursor.token)
-            .ok_or(DiskError::FileNotFound)?;
-        if session.volume != volume || session.object.as_deref() != object || session.touched.elapsed() > Duration::from_secs(300)
-        {
+        let mut sessions = DISCOVERY_SESSIONS.lock();
+        let Some(existing) = sessions.get(&cursor.token) else {
+            return Err(DiskError::FileNotFound);
+        };
+        if existing.touched.elapsed() > Duration::from_secs(300) {
+            sessions.remove(&cursor.token);
             return Err(DiskError::InvalidPath);
         }
+        if existing.volume != volume || existing.object.as_deref() != object {
+            return Err(DiskError::InvalidPath);
+        }
+        self.validate_delete_discovery_owner(existing)?;
+        let session = sessions.remove(&cursor.token).ok_or(DiskError::FileNotFound)?;
         Ok((cursor.token, Some(session)))
     }
 

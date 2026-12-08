@@ -2323,6 +2323,99 @@ impl LocalDiskWrapper {
         .await
     }
 
+    async fn discover_raw_delete_transactions_page(
+        &self,
+        volume: &str,
+        cursor: Option<super::DeleteRecoveryCursor>,
+        limit: u32,
+    ) -> Result<super::DeleteRecoveryPage> {
+        self.disk.peek_delete_discovery_cursor(volume, None, cursor.as_ref(), limit)?;
+        self.check_scanner_handle()?;
+        let cancel = current_disk_io_context().map_or_else(CancellationToken::new, |context| context.cancellation.child_token());
+        let _cancel_on_drop = cancel.clone().drop_guard();
+        let retired = self.retirement_token();
+        let timeout = get_max_timeout_duration();
+        #[cfg(test)]
+        let effective_timeout = if timeout.is_zero() {
+            Duration::ZERO
+        } else {
+            self.metrics
+                .operation_timeout_override
+                .lock()
+                .expect("test timeout lock")
+                .map_or(timeout, |injected| timeout.min(injected))
+        };
+        #[cfg(not(test))]
+        let effective_timeout = timeout;
+
+        // A queued bucket lease must not occupy the only background disk slot.
+        let started = Instant::now();
+        let lease_fut = async {
+            tokio::select! {
+                biased;
+                _ = retired.cancelled() => Err(DiskError::DiskNotFound),
+                _ = cancel.cancelled() => Err(DiskError::Timeout),
+                lease = self.disk.lock_delete_discovery_bucket(volume) => lease,
+            }
+        };
+        let (lease, remaining_timeout) = if effective_timeout.is_zero() {
+            (lease_fut.await?, Duration::ZERO)
+        } else {
+            let lease = match tokio::time::timeout(effective_timeout, lease_fut).await {
+                Ok(Ok(lease)) => lease,
+                Ok(Err(err)) => return Err(err),
+                Err(_) => {
+                    self.metrics.record_operation_call("discover_delete_transactions");
+                    self.metrics
+                        .record_operation_latency("discover_delete_transactions", started.elapsed());
+                    self.metrics.record_timeout_error();
+                    counter!(
+                        "rustfs_drive_op_timeout_total",
+                        "endpoint" => self.endpoint().to_string(),
+                        "op" => "discover_delete_transactions".to_string()
+                    )
+                    .increment(1);
+                    return Err(DiskError::Timeout);
+                }
+            };
+            let remaining = effective_timeout
+                .saturating_sub(started.elapsed())
+                .max(Duration::from_nanos(1));
+            (lease, remaining)
+        };
+
+        let disk = Arc::clone(&self.disk);
+        let volume = volume.to_owned();
+        let (token, transactions, session) = super::with_background_disk_io(
+            cancel.clone(),
+            self.track_disk_health_with_op_timeout_action_and_mutation_with_io_permit(
+                "discover_delete_transactions",
+                |permit| async move {
+                    super::io_admission::spawn_blocking_with_disk_io_permit(permit, move || {
+                        let _lease = lease;
+                        if retired.is_cancelled() {
+                            return Err(DiskError::DiskNotFound);
+                        }
+                        if cancel.is_cancelled() {
+                            return Err(DiskError::Timeout);
+                        }
+                        let (token, session) = disk.take_delete_discovery_cursor(&volume, None, cursor, limit)?;
+                        let (transactions, next) =
+                            disk.advance_background_delete_discovery(&volume, session, limit, &cancel, &retired)?;
+                        Ok((token, transactions, next))
+                    })
+                    .await
+                    .map_err(DiskError::other)?
+                },
+                remaining_timeout,
+                TimeoutHealthAction::IgnoreFailure,
+                DiskMetricMutation::None,
+            ),
+        )
+        .await?;
+        LocalDisk::finish_delete_discovery_page(token, transactions, session)
+    }
+
     pub fn get_object_path_if_local(&self, volume: &str, path: &str) -> crate::disk::error::Result<std::path::PathBuf> {
         self.disk.get_object_path(volume, path)
     }
@@ -3638,19 +3731,7 @@ impl DiskAPI for LocalDiskWrapper {
         limit: u32,
     ) -> Result<crate::disk::DeleteRecoveryPage> {
         if object.is_none() {
-            let (token, session) = LocalDisk::take_delete_discovery_cursor(volume, None, cursor, limit)?;
-            let cancel = CancellationToken::new();
-            let _cancel_on_drop = cancel.clone().drop_guard();
-            let advance = self.advance_background_delete_discovery(volume.to_owned(), session, limit, cancel);
-            let timeout = get_max_timeout_duration();
-            let (transactions, session) = if timeout.is_zero() {
-                advance.await?
-            } else {
-                tokio::time::timeout(timeout, advance)
-                    .await
-                    .map_err(|_| DiskError::Timeout)??
-            };
-            return LocalDisk::finish_delete_discovery_page(token, transactions, session);
+            return self.discover_raw_delete_transactions_page(volume, cursor, limit).await;
         }
         self.track_disk_health_with_op(
             "discover_delete_transactions",
@@ -4907,22 +4988,67 @@ mod tests {
         let disk = Arc::new(LocalDisk::new(&endpoint, false).await.expect("local disk"));
         let wrapper = LocalDiskWrapper::new(disk, false);
         wrapper.make_volume("bucket").await.expect("create bucket");
+        for object in ["key-a", "key-b"] {
+            let tx_dir = root.path().join("bucket").join(object).join(Uuid::new_v4().to_string());
+            tokio::fs::create_dir_all(&tx_dir).await.expect("create hidden tx dir");
+            tokio::fs::write(tx_dir.join(crate::disk::STORAGE_FORMAT_FILE_BACKUP), b"legacy backup")
+                .await
+                .expect("write hidden backup");
+        }
+        let first_page = wrapper
+            .discover_delete_transactions("bucket", None, None, 1)
+            .await
+            .expect("first page succeeds");
+        assert_eq!(first_page.transactions.len(), 1);
+        let cursor = first_page.next.expect("continuation cursor");
+
         let held = crate::disk::with_background_disk_io(CancellationToken::new(), wrapper.acquire_disk_io_permit())
             .await
             .expect("acquire existing background slot");
         assert!(held.is_some());
         assert!(
-            tokio::time::timeout(Duration::from_millis(100), wrapper.discover_delete_transactions("bucket", None, None, 1),)
-                .await
-                .is_err(),
-            "a raw page waits for background admission"
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                wrapper.discover_delete_transactions("bucket", None, Some(cursor.clone()), 1),
+            )
+            .await
+            .is_err(),
+            "a raw page waits for background admission without consuming its cursor"
         );
+        {
+            let _short_timeout = wrapper.override_operation_timeout_for_test(Duration::from_millis(40));
+            let err = wrapper
+                .discover_delete_transactions("bucket", None, Some(cursor.clone()), 1)
+                .await
+                .expect_err("background admission stall honors disk operation timeout");
+            assert!(matches!(err, DiskError::Timeout));
+            assert_eq!(wrapper.metrics_snapshot().total_errors_timeout, 1);
+            assert!(!wrapper.is_faulty(), "background admission timeout must not mark disk faulty");
+        }
+        let parent_cancel = CancellationToken::new();
+        parent_cancel.cancel();
+        let cancelled = crate::disk::with_background_disk_io(
+            parent_cancel,
+            wrapper.discover_delete_transactions("bucket", None, Some(cursor.clone()), 1),
+        )
+        .await;
+        assert!(cancelled.is_err(), "parent disk I/O context cancellation propagates");
         drop(held);
-        let page = tokio::time::timeout(Duration::from_secs(2), wrapper.discover_delete_transactions("bucket", None, None, 1))
+
+        let mut seen: std::collections::BTreeSet<_> = first_page.transactions.into_iter().map(|tx| tx.object).collect();
+        let mut next_cursor = Some(cursor);
+        while let Some(active_cursor) = next_cursor {
+            let page = tokio::time::timeout(
+                Duration::from_secs(2),
+                wrapper.discover_delete_transactions("bucket", None, Some(active_cursor), 1),
+            )
             .await
             .expect("raw page resumes")
-            .expect("empty bucket discovery");
-        assert!(page.transactions.is_empty() && page.next.is_none());
+            .expect("cursor survives stalled admission");
+            seen.extend(page.transactions.into_iter().map(|tx| tx.object));
+            next_cursor = page.next;
+        }
+        assert_eq!(seen.len(), 2, "all transactions discovered across preserved cursor");
     }
 
     #[tokio::test]
