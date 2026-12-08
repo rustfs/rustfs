@@ -12062,18 +12062,16 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                         }
                     }
                 }
-                let probe_targets: Vec<_> = candidates
-                    .into_iter()
-                    .filter_map(|(lock_name, target)| {
-                        target.map(|(object_name, incl_free, repeated)| (lock_name, object_name, incl_free, repeated))
-                    })
-                    .collect();
-                if !probe_targets.is_empty() {
-                    let recovery_work_budget = opts.delete_recovery_work_budget.as_deref();
-                    let outer_fence_ref = outer_namespace_lock_fence.as_ref();
-                    let probes = futures::stream::iter((0..probe_targets.len()).map(|index| {
-                        let (lock_name, object_name, incl_free_versions, repeated_in_batch) = probe_targets[index];
-                        async move {
+                let recovery_work_budget = opts.delete_recovery_work_budget.as_deref();
+                let outer_fence_ref = outer_namespace_lock_fence.as_ref();
+                let mut candidates = candidates.into_iter();
+                let probes = futures::stream::iter(std::iter::from_fn(move || {
+                    loop {
+                        let (lock_name, target) = candidates.next()?;
+                        let Some((object_name, incl_free_versions, repeated_in_batch)) = target else {
+                            continue;
+                        };
+                        return Some(async move {
                             let _permit = bulk_delete_io_permit(source_limit).await;
                             let clean_absent = self
                                 .probe_batch_delete_prelock_clean_absence(
@@ -12086,15 +12084,15 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                                 )
                                 .await;
                             (lock_name, clean_absent)
-                        }
-                    }))
-                    .buffer_unordered(BULK_DELETE_SOURCE_READS);
-                    let mut probes = std::pin::pin!(probes);
-                    while let Some((lock_name, clean_absent)) = probes.next().await {
-                        if clean_absent {
-                            locked_objects.remove(lock_name);
-                            prelock_clean_absent_keys.insert(lock_name);
-                        }
+                        });
+                    }
+                }))
+                .buffer_unordered(BULK_DELETE_SOURCE_READS);
+                let mut probes = std::pin::pin!(probes);
+                while let Some((lock_name, clean_absent)) = probes.next().await {
+                    if clean_absent {
+                        locked_objects.remove(lock_name);
+                        prelock_clean_absent_keys.insert(lock_name);
                     }
                 }
             }
