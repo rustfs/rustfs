@@ -118,6 +118,59 @@ impl Sha256Hasher {
     }
 }
 
+/// Hardware-accelerated, FIPS-approved AES-256-GMAC sealer backed by `aws-lc-rs`.
+///
+/// Uses TLS 1.3 AES-256-GCM record sealing with empty plaintext and caller payload as AAD,
+/// enforcing strictly increasing 64-bit sequence numbers in the trailing 8 bytes of the nonce.
+pub struct Aes256GmacSealer(aws_lc_rs::aead::TlsRecordSealingKey);
+
+impl Aes256GmacSealer {
+    pub fn new(key: &[u8; 32]) -> Result<Self, &'static str> {
+        let sealing_key =
+            aws_lc_rs::aead::TlsRecordSealingKey::new(&aws_lc_rs::aead::AES_256_GCM, aws_lc_rs::aead::TlsProtocolId::TLS13, key)
+                .map_err(|_| "failed to initialize AES-256-GMAC sealing key")?;
+        Ok(Self(sealing_key))
+    }
+
+    pub fn tag(&mut self, nonce: [u8; 12], aad: &[u8]) -> Result<[u8; 16], &'static str> {
+        let tag = self
+            .0
+            .seal_in_place_separate_tag(
+                aws_lc_rs::aead::Nonce::assume_unique_for_key(nonce),
+                aws_lc_rs::aead::Aad::from(aad),
+                &mut [],
+            )
+            .map_err(|_| "failed to compute AES-256-GMAC tag")?;
+        let mut bytes = [0u8; 16];
+        bytes.copy_from_slice(tag.as_ref());
+        Ok(bytes)
+    }
+}
+
+/// Hardware-accelerated, FIPS-approved AES-256-GMAC verifier backed by `aws-lc-rs`.
+pub struct Aes256GmacOpener(aws_lc_rs::aead::TlsRecordOpeningKey);
+
+impl Aes256GmacOpener {
+    pub fn new(key: &[u8; 32]) -> Result<Self, &'static str> {
+        let opening_key =
+            aws_lc_rs::aead::TlsRecordOpeningKey::new(&aws_lc_rs::aead::AES_256_GCM, aws_lc_rs::aead::TlsProtocolId::TLS13, key)
+                .map_err(|_| "failed to initialize AES-256-GMAC opening key")?;
+        Ok(Self(opening_key))
+    }
+
+    pub fn verify(&self, nonce: [u8; 12], aad: &[u8], tag: &[u8; 16]) -> Result<(), &'static str> {
+        let mut tag_buf = *tag;
+        self.0
+            .open_in_place(
+                aws_lc_rs::aead::Nonce::assume_unique_for_key(nonce),
+                aws_lc_rs::aead::Aad::from(aad),
+                &mut tag_buf,
+            )
+            .map(|_| ())
+            .map_err(|_| "invalid AES-256-GMAC tag")
+    }
+}
+
 /// Base64 URL safe encoding without padding
 /// `base64_encode_url_safe_no_pad(input)`
 ///
@@ -298,4 +351,22 @@ fn test_hmac_sha256_rfc4231() {
     hasher.update(b"There");
     assert_eq!(hasher.finalize_cloned(), Sha256Hasher::digest(data));
     assert_eq!(hasher.finalize(), Sha256Hasher::digest(data));
+
+    let gmac_key = [0x42_u8; 32];
+    let mut sealer = Aes256GmacSealer::new(&gmac_key).expect("gmac sealer init");
+    let opener = Aes256GmacOpener::new(&gmac_key).expect("gmac opener init");
+    for seq in 0_u64..4 {
+        let mut nonce = [0u8; 12];
+        nonce[3] = 1;
+        nonce[4..12].copy_from_slice(&seq.to_be_bytes());
+        let payload = format!("frame-payload-{seq}");
+        let tag = sealer.tag(nonce, payload.as_bytes()).expect("gmac tag");
+        opener.verify(nonce, payload.as_bytes(), &tag).expect("valid gmac tag");
+        let mut tampered = payload.into_bytes();
+        tampered[0] ^= 0x01;
+        assert!(opener.verify(nonce, &tampered, &tag).is_err());
+        let mut bad_nonce = nonce;
+        bad_nonce[11] ^= 0x01;
+        assert!(opener.verify(bad_nonce, b"frame-payload", &tag).is_err());
+    }
 }

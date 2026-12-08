@@ -18,9 +18,9 @@ use crate::storage::storage_api::rpc_consumer::http_service::{
     BackgroundPipeWriter, BackgroundReaderStream, DEFAULT_READ_BUFFER_SIZE, DeleteOptions, DiskStore,
     NS_SCANNER_PROTOCOL_VERSION, NsScannerCapabilityResponse, PUT_FILE_AUTH_TRAILER_LEN, PUT_FILE_AUTH_V1,
     PUT_FILE_CAPABILITY_VERSION, PutFileCapabilityResponse, RemoteBackgroundIo, STREAM_RESPONSE_AUTH_HEADER,
-    STREAM_RESPONSE_AUTH_V1, STREAM_RESPONSE_FRAME_MAX_PAYLOAD, StorageDiskRpcExt as _, StreamResponseAuthDomain,
-    StreamResponseAuthState, WALK_DIR_STREAM_COMPLETION_V1, WalkDirOptions, background_pipe,
-    check_and_record_signed_rpc_nonce_for_peer, encode_stream_auth_eof_frame, find_local_disk_by_ref_for_rpc,
+    STREAM_RESPONSE_AUTH_V1, STREAM_RESPONSE_AUTH_V2, STREAM_RESPONSE_FRAME_MAX_PAYLOAD, StorageDiskRpcExt as _,
+    StreamResponseAuthDomain, StreamResponseAuthSealer, StreamResponseAuthVersion, WALK_DIR_STREAM_COMPLETION_V1, WalkDirOptions,
+    background_pipe, check_and_record_signed_rpc_nonce_for_peer, find_local_disk_by_ref_for_rpc,
     find_local_disk_by_ref_for_scanner_rpc, rpc_background_admission, sign_ns_scanner_capability_with_usage_capabilities,
     sign_ns_scanner_tier_registry_preflight_capability, sign_ns_scanner_usage_watch_capability, sign_put_file_capability,
     verify_put_file_auth_trailer, verify_rpc_signature, with_remote_background_io, with_rpc_background_request,
@@ -31,7 +31,8 @@ use crate::storage::storage_api::rpc_consumer::http_service::{
     NS_SCANNER_REQUEST_ID_QUERY, NS_SCANNER_SERVER_EPOCH_QUERY, NS_SCANNER_SESSION_ID_QUERY, NS_SCANNER_SESSION_SEQUENCE_QUERY,
     NS_SCANNER_TIER_REGISTRY_GENERATION_QUERY, PUT_FILE_CAPABILITY_CHALLENGE_QUERY, PUT_FILE_CAPABILITY_QUERY,
     STREAM_RESPONSE_AUTH_NONCE_QUERY, STREAM_RESPONSE_AUTH_QUERY, STREAM_RESPONSE_DATA_HEADER_LEN, STREAM_RESPONSE_EOF_FRAME_LEN,
-    WALK_DIR_BODY_SHA256_QUERY, verify_stream_auth_data_frame, verify_stream_auth_eof_frame,
+    STREAM_RESPONSE_V2_DATA_HEADER_LEN, STREAM_RESPONSE_V2_EOF_FRAME_LEN, StreamResponseAuthVerifier, WALK_DIR_BODY_SHA256_QUERY,
+    verify_stream_auth_data_frame, verify_stream_auth_eof_frame,
 };
 use crate::storage::storage_api::runtime_sources_consumer::runtime_sources;
 use crate::storage::storage_api::tonic_rpc_auth_failure_reason;
@@ -364,6 +365,7 @@ struct WalkDirQuery {
 
 #[derive(Clone, Debug)]
 struct StreamResponseAuthContext {
+    version: StreamResponseAuthVersion,
     domain: StreamResponseAuthDomain,
     url: String,
     method: Method,
@@ -374,7 +376,7 @@ fn parse_stream_response_auth(
     stream_auth: Option<&str>,
     stream_auth_nonce: Option<uuid::Uuid>,
     strict: bool,
-) -> io::Result<Option<uuid::Uuid>> {
+) -> io::Result<Option<(StreamResponseAuthVersion, uuid::Uuid)>> {
     match stream_auth {
         None => {
             if stream_auth_nonce.is_some() {
@@ -389,7 +391,13 @@ fn parse_stream_response_auth(
             let nonce = stream_auth_nonce
                 .filter(|nonce| !nonce.is_nil())
                 .ok_or_else(|| io::Error::other("Invalid stream response auth nonce"))?;
-            Ok(Some(nonce))
+            Ok(Some((StreamResponseAuthVersion::V1, nonce)))
+        }
+        Some(STREAM_RESPONSE_AUTH_V2) => {
+            let nonce = stream_auth_nonce
+                .filter(|nonce| !nonce.is_nil())
+                .ok_or_else(|| io::Error::other("Invalid stream response auth nonce"))?;
+            Ok(Some((StreamResponseAuthVersion::V2, nonce)))
         }
         Some(_) => Err(io::Error::other("Unsupported stream response auth version")),
     }
@@ -398,10 +406,9 @@ fn parse_stream_response_auth(
 struct AuthenticatedResponseStream<S> {
     inner: Pin<Box<S>>,
     auth_ctx: StreamResponseAuthContext,
-    auth_state: Option<StreamResponseAuthState>,
+    sealer: Option<StreamResponseAuthSealer>,
     seq: u64,
     total_bytes: u64,
-    hasher: Sha256Hasher,
     pending_frames: std::collections::VecDeque<Bytes>,
     done: bool,
 }
@@ -411,28 +418,28 @@ impl<S> AuthenticatedResponseStream<S> {
         Self {
             inner: Box::pin(inner),
             auth_ctx: auth,
-            auth_state: None,
+            sealer: None,
             seq: 0,
             total_bytes: 0,
-            hasher: Sha256Hasher::new(),
             pending_frames: std::collections::VecDeque::new(),
             done: false,
         }
     }
 
-    fn ensure_auth_state(&mut self) -> io::Result<&StreamResponseAuthState> {
-        if self.auth_state.is_none() {
-            let state = StreamResponseAuthState::new(
+    fn ensure_sealer(&mut self) -> io::Result<&mut StreamResponseAuthSealer> {
+        if self.sealer.is_none() {
+            let sealer = StreamResponseAuthSealer::new(
+                self.auth_ctx.version,
                 self.auth_ctx.domain,
                 &self.auth_ctx.url,
                 &self.auth_ctx.method,
                 self.auth_ctx.nonce,
             )?;
-            self.auth_state = Some(state);
+            self.sealer = Some(sealer);
         }
-        self.auth_state
-            .as_ref()
-            .ok_or_else(|| io::Error::other("missing stream response auth state"))
+        self.sealer
+            .as_mut()
+            .ok_or_else(|| io::Error::other("missing stream response auth sealer"))
     }
 }
 
@@ -463,20 +470,19 @@ where
                         let end = (offset + STREAM_RESPONSE_FRAME_MAX_PAYLOAD).min(bytes.len());
                         let payload = bytes.slice(offset..end);
                         let seq = this.seq;
-                        let header = match this
-                            .ensure_auth_state()
-                            .and_then(|auth| auth.encode_data_header(seq, &payload))
+                        let (header, header_len) = match this
+                            .ensure_sealer()
+                            .and_then(|sealer| sealer.encode_data_header(seq, &payload))
                         {
-                            Ok(header) => header,
+                            Ok(encoded) => encoded,
                             Err(err) => {
                                 this.done = true;
                                 return Poll::Ready(Some(Err(err)));
                             }
                         };
-                        this.hasher.update(&payload);
                         this.total_bytes = this.total_bytes.saturating_add(payload.len() as u64);
                         this.seq = this.seq.saturating_add(1);
-                        this.pending_frames.push_back(Bytes::copy_from_slice(&header));
+                        this.pending_frames.push_back(Bytes::copy_from_slice(&header[..header_len]));
                         this.pending_frames.push_back(payload);
                         offset = end;
                     }
@@ -491,12 +497,11 @@ where
                 }
                 Poll::Ready(None) => {
                     this.done = true;
-                    let digest = this.hasher.finalize_cloned();
                     let seq = this.seq;
                     let total_bytes = this.total_bytes;
                     let eof = match this
-                        .ensure_auth_state()
-                        .map(|auth| auth.encode_eof_frame(seq, total_bytes, &digest))
+                        .ensure_sealer()
+                        .and_then(|sealer| sealer.encode_eof_frame(seq, total_bytes))
                     {
                         Ok(eof) => eof,
                         Err(err) => return Poll::Ready(Some(Err(err))),
@@ -1049,7 +1054,8 @@ async fn handle_read_file(req: Request<Incoming>) -> Response<Body> {
         INTERNODE_OPERATION_READ_FILE_STREAM,
         INTERNODE_TRANSPORT_BACKEND_TCP_HTTP,
     );
-    let stream_auth = stream_auth_nonce.map(|nonce| StreamResponseAuthContext {
+    let stream_auth = stream_auth_nonce.map(|(version, nonce)| StreamResponseAuthContext {
+        version,
         domain: StreamResponseAuthDomain::ReadFileStream,
         url: request_url,
         method: request_method,
@@ -1072,11 +1078,12 @@ where
 {
     let stream = read_file_body_stream(reader, length, INTERNODE_OPERATION_READ_FILE_STREAM);
     if let Some(auth) = stream_auth {
+        let header_value = auth.version.header_value();
         let auth_stream = AuthenticatedResponseStream::new(stream, auth);
         let mut response = Response::new(Body::from_stream(auth_stream));
         response
             .headers_mut()
-            .insert(STREAM_RESPONSE_AUTH_HEADER, HeaderValue::from_static(STREAM_RESPONSE_AUTH_V1));
+            .insert(STREAM_RESPONSE_AUTH_HEADER, HeaderValue::from_static(header_value));
         return response;
     }
     let mut response = Response::new(Body::from_stream(stream));
@@ -1361,13 +1368,14 @@ async fn handle_walk_dir(req: Request<Incoming>) -> Response<Body> {
     runtime_sources::current_internode_metrics()
         .record_incoming_request_for_operation_and_backend(INTERNODE_OPERATION_WALK_DIR, INTERNODE_TRANSPORT_BACKEND_TCP_HTTP);
 
-    let stream_auth = stream_auth_nonce.map(|nonce| StreamResponseAuthContext {
+    let stream_auth = stream_auth_nonce.map(|(version, nonce)| StreamResponseAuthContext {
+        version,
         domain: StreamResponseAuthDomain::WalkDir,
         url: request_url,
         method: request_method,
         nonce,
     });
-    let has_stream_auth = stream_auth.is_some();
+    let stream_auth_header = stream_auth.as_ref().map(|auth| auth.version.header_value());
     let body = walk_dir_response_body_with_auth(
         propagate_completion_errors,
         preflight_missing_path_error,
@@ -1407,8 +1415,8 @@ async fn handle_walk_dir(req: Request<Incoming>) -> Response<Body> {
     };
 
     let mut builder = Response::builder().status(StatusCode::OK);
-    if has_stream_auth {
-        builder = builder.header(STREAM_RESPONSE_AUTH_HEADER, STREAM_RESPONSE_AUTH_V1);
+    if let Some(header_value) = stream_auth_header {
+        builder = builder.header(STREAM_RESPONSE_AUTH_HEADER, header_value);
     }
     builder.body(body).expect("failed to build walk dir response")
 }
@@ -1852,9 +1860,9 @@ where
         None => match completion_rx.await {
             Ok(Ok(())) => match stream_auth {
                 Some(auth) => {
-                    let digest = Sha256Hasher::digest(&[]);
-                    let eof = encode_stream_auth_eof_frame(auth.domain, &auth.url, &auth.method, auth.nonce, 0, 0, &digest)
+                    let sealer = StreamResponseAuthSealer::new(auth.version, auth.domain, &auth.url, &auth.method, auth.nonce)
                         .map_err(DiskError::other)?;
+                    let eof = sealer.encode_eof_frame(0, 0).map_err(DiskError::other)?;
                     Ok(Body::from(Bytes::copy_from_slice(&eof)))
                 }
                 None => Ok(Body::empty()),
@@ -2603,16 +2611,17 @@ mod tests {
         NS_SCANNER_SESSION_SEQUENCE_QUERY, NS_SCANNER_TIER_REGISTRY_GENERATION_QUERY, NsScannerCapabilityResponse,
         NsScannerQuery, PUT_FILE_AUTH_STREAM_PATH, PUT_FILE_CAPABILITY_PATH, PUT_FILE_STREAM_PATH, PutFileQuery,
         READ_FILE_STREAM_PATH, STREAM_RESPONSE_AUTH_HEADER, STREAM_RESPONSE_AUTH_NONCE_QUERY, STREAM_RESPONSE_AUTH_QUERY,
-        STREAM_RESPONSE_AUTH_V1, STREAM_RESPONSE_DATA_HEADER_LEN, STREAM_RESPONSE_EOF_FRAME_LEN, StreamResponseAuthDomain,
-        WALK_DIR_BODY_SHA256_QUERY, WALK_DIR_PATH, WalkDirQuery, append_walk_dir_completion, internode_http_operation,
-        internode_rpc_subsystem, is_internode_rpc_path, legacy_meta_bucket_alias, ns_scanner_response_body,
-        ns_scanner_server_epoch_matches, put_body_size_mismatch, put_file_auth_nonce, put_file_capability_response,
-        put_file_server_epoch_accepted, put_file_server_epoch_matches, put_file_stage_error_message, put_file_target_lock,
-        read_file_body_stream, read_file_response, read_file_stream_buffer_size, remote_scanner_claim_rejection,
-        response_with_disk_error, supports_walk_dir_stream_completion, validate_walk_dir_completion_request,
-        verify_internode_rpc_signature, verify_ns_scanner_body_digest, verify_stream_auth_data_frame,
-        verify_stream_auth_eof_frame, verify_walk_dir_body_digest, walk_dir_response_body, write_authenticated_put_file,
-        write_body_chunks_to_writer, write_put_file_body_chunks_to_writer,
+        STREAM_RESPONSE_AUTH_V1, STREAM_RESPONSE_AUTH_V2, STREAM_RESPONSE_DATA_HEADER_LEN, STREAM_RESPONSE_EOF_FRAME_LEN,
+        STREAM_RESPONSE_V2_DATA_HEADER_LEN, STREAM_RESPONSE_V2_EOF_FRAME_LEN, StreamResponseAuthDomain,
+        StreamResponseAuthVerifier, StreamResponseAuthVersion, WALK_DIR_BODY_SHA256_QUERY, WALK_DIR_PATH, WalkDirQuery,
+        append_walk_dir_completion, internode_http_operation, internode_rpc_subsystem, is_internode_rpc_path,
+        legacy_meta_bucket_alias, ns_scanner_response_body, ns_scanner_server_epoch_matches, put_body_size_mismatch,
+        put_file_auth_nonce, put_file_capability_response, put_file_server_epoch_accepted, put_file_server_epoch_matches,
+        put_file_stage_error_message, put_file_target_lock, read_file_body_stream, read_file_response,
+        read_file_stream_buffer_size, remote_scanner_claim_rejection, response_with_disk_error,
+        supports_walk_dir_stream_completion, validate_walk_dir_completion_request, verify_internode_rpc_signature,
+        verify_ns_scanner_body_digest, verify_stream_auth_data_frame, verify_stream_auth_eof_frame, verify_walk_dir_body_digest,
+        walk_dir_response_body, write_authenticated_put_file, write_body_chunks_to_writer, write_put_file_body_chunks_to_writer,
     };
     use crate::storage::storage_api::ecstore_rpc::{build_put_file_auth_trailer, gen_signature_headers};
     use crate::storage::storage_api::rpc_consumer::http_service::{DiskAPI as _, DiskOption, DiskStore, Endpoint, new_disk};
@@ -4945,6 +4954,7 @@ mod tests {
             "/rustfs/rpc/read_file_stream?disk=d1&volume=b&path=p&offset=0&length=11&{STREAM_RESPONSE_AUTH_QUERY}={STREAM_RESPONSE_AUTH_V1}&{STREAM_RESPONSE_AUTH_NONCE_QUERY}={read_nonce}"
         );
         let read_ctx = super::StreamResponseAuthContext {
+            version: StreamResponseAuthVersion::V1,
             domain: StreamResponseAuthDomain::ReadFileStream,
             url: read_url.clone(),
             method: Method::GET,
@@ -4997,6 +5007,7 @@ mod tests {
             "/rustfs/rpc/walk_dir?disk=d1&{STREAM_RESPONSE_AUTH_QUERY}={STREAM_RESPONSE_AUTH_V1}&{STREAM_RESPONSE_AUTH_NONCE_QUERY}={walk_nonce}"
         );
         let walk_ctx = super::StreamResponseAuthContext {
+            version: StreamResponseAuthVersion::V1,
             domain: StreamResponseAuthDomain::WalkDir,
             url: walk_url.clone(),
             method: Method::GET,
@@ -5038,6 +5049,48 @@ mod tests {
         assert!(super::parse_stream_response_auth(None, None, true).is_err());
         assert!(super::parse_stream_response_auth(Some(STREAM_RESPONSE_AUTH_V1), None, false).is_err());
         assert!(super::parse_stream_response_auth(Some(STREAM_RESPONSE_AUTH_V1), Some(uuid::Uuid::nil()), false).is_err());
+        assert_eq!(
+            super::parse_stream_response_auth(Some(STREAM_RESPONSE_AUTH_V2), Some(read_nonce), false).unwrap(),
+            Some((StreamResponseAuthVersion::V2, read_nonce))
+        );
         assert!(super::parse_stream_response_auth(Some("framed-v99"), Some(read_nonce), false).is_err());
+
+        // V2 AES-256-GMAC framed stream round-trip verification.
+        let v2_nonce = uuid::Uuid::new_v4();
+        let v2_url = format!(
+            "/rustfs/rpc/read_file_stream?disk=d1&volume=b&path=p&offset=0&length=11&{STREAM_RESPONSE_AUTH_QUERY}={STREAM_RESPONSE_AUTH_V2}&{STREAM_RESPONSE_AUTH_NONCE_QUERY}={v2_nonce}"
+        );
+        let v2_ctx = super::StreamResponseAuthContext {
+            version: StreamResponseAuthVersion::V2,
+            domain: StreamResponseAuthDomain::ReadFileStream,
+            url: v2_url.clone(),
+            method: Method::GET,
+            nonce: v2_nonce,
+        };
+        let v2_response = super::read_file_response_with_auth(std::io::Cursor::new(b"hello world".to_vec()), 11, Some(v2_ctx));
+        assert_eq!(
+            v2_response
+                .headers()
+                .get(STREAM_RESPONSE_AUTH_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some(STREAM_RESPONSE_AUTH_V2)
+        );
+        let v2_wire = v2_response.into_body().collect().await.expect("v2 framed body").to_bytes();
+        assert_eq!(v2_wire.len(), STREAM_RESPONSE_V2_DATA_HEADER_LEN + 11 + STREAM_RESPONSE_V2_EOF_FRAME_LEN);
+        let mut verifier = StreamResponseAuthVerifier::new(
+            StreamResponseAuthVersion::V2,
+            StreamResponseAuthDomain::ReadFileStream,
+            &v2_url,
+            &Method::GET,
+            v2_nonce,
+        )
+        .expect("v2 verifier");
+        let v2_header = &v2_wire[..STREAM_RESPONSE_V2_DATA_HEADER_LEN];
+        let v2_payload = &v2_wire[STREAM_RESPONSE_V2_DATA_HEADER_LEN..STREAM_RESPONSE_V2_DATA_HEADER_LEN + 11];
+        assert_eq!(v2_payload, b"hello world");
+        verifier.verify_data_frame(0, v2_header, v2_payload).expect("v2 data ok");
+        let v2_eof: [u8; STREAM_RESPONSE_V2_EOF_FRAME_LEN] =
+            v2_wire[STREAM_RESPONSE_V2_DATA_HEADER_LEN + 11..].try_into().unwrap();
+        verifier.verify_eof_frame(1, 11, &v2_eof).expect("v2 eof ok");
     }
 }
