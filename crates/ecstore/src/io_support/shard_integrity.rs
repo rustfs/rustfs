@@ -339,7 +339,7 @@ impl PreparedIntegrity {
         const INTEGRITY_POST_QUORUM_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
         let length = self.part.index_size().map_err(|_| corrupt())?;
         let length_i64 = i64::try_from(length).map_err(|_| corrupt())?;
-        let path = format!("{directory}/{}", self.part.file_name());
+        let sidecar_path = || format!("{directory}/{}", self.part.file_name());
         let mut file = match self.index {
             Spool::Memory(bytes) => {
                 if disks
@@ -349,6 +349,7 @@ impl PreparedIntegrity {
                 {
                     return Ok(self.part);
                 }
+                let path = sidecar_path();
                 let payload = Bytes::from(bytes);
                 let prewritten_disks = &self.prewritten_disks;
                 if let Some(quorum) = post_quorum_quorum {
@@ -367,7 +368,7 @@ impl PreparedIntegrity {
                             continue;
                         };
                         let path = &path;
-                        let payload = payload.clone();
+                        let payload = &payload;
                         pending.push(async move {
                             let res = tokio::time::timeout(std::time::Duration::from_secs(60), async {
                                 let mut writer = disk
@@ -375,9 +376,9 @@ impl PreparedIntegrity {
                                     .await
                                     .map_err(io::Error::other)?;
                                 if let Some(local) = crate::disk::as_lazy_local_file_writer_mut(&mut *writer) {
-                                    local.write_all_bytes(payload).await?;
+                                    local.write_all_bytes(payload.clone()).await?;
                                 } else {
-                                    writer.write_all(&payload).await?;
+                                    writer.write_all(payload).await?;
                                 }
                                 writer.shutdown().await
                             })
@@ -418,7 +419,7 @@ impl PreparedIntegrity {
                 }
                 futures::future::join_all(disks.iter_mut().enumerate().map(|(idx, disk_opt)| {
                     let path = &path;
-                    let payload = payload.clone();
+                    let payload = &payload;
                     let already_written = prewritten_disks.get(idx).copied().unwrap_or(false);
                     async move {
                         if already_written {
@@ -433,9 +434,9 @@ impl PreparedIntegrity {
                                 .await
                                 .map_err(io::Error::other)?;
                             if let Some(local) = crate::disk::as_lazy_local_file_writer_mut(&mut *writer) {
-                                local.write_all_bytes(payload).await?;
+                                local.write_all_bytes(payload.clone()).await?;
                             } else {
-                                writer.write_all(&payload).await?;
+                                writer.write_all(payload).await?;
                             }
                             writer.shutdown().await
                         })
@@ -450,6 +451,7 @@ impl PreparedIntegrity {
             }
             Spool::File(file) => file,
         };
+        let path = sidecar_path();
         let mut writers = if let Some(quorum) = post_quorum_quorum {
             use futures::stream::{FuturesUnordered, StreamExt};
 
