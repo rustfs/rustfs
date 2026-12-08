@@ -84,6 +84,10 @@ jobs:
       fail-fast: false
       matrix:
         source:
+          - version: 1.0.0-beta.11
+            asset: rustfs-linux-x86_64-gnu-v1.0.0-beta.11.zip
+            sha256: ae77d173c520d523b7fd48fea93e8f8c4ad0c496b16cb47f14660677621424d5
+            revision: 1c8088d0b2af0a1afc8df128014b2176037a0622
           - version: 1.0.0-rc.5
             asset: rustfs-linux-x86_64-gnu-v1.0.0-rc.5.zip
             sha256: 3ee8df71e8edcfada533be452c4135868f697bc515460ae97b027313eade7a3d
@@ -164,6 +168,7 @@ jobs:
             multipart-layout-baseline:previous_release_baseline_replicates_multipart_layouts
           )
           case "$UPGRADE_SOURCE_VERSION" in
+            1.0.0-beta.11) ;;
             1.0.0-rc.5)
               cases+=(odm-config-rollback:rc5_rollback_requires_restoring_odm_configuration)
               cases+=(checkpoint-upgrade:rc5_checkpoint_upgrade_rewinds_signed_progress_without_losing_objects) ;;
