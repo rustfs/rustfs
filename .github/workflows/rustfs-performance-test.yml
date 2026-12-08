@@ -54,16 +54,32 @@ on:
         description: 'Reset the nodes after the test (DESTROYS test data/config)'
         type: boolean
         default: true
+      vmss_resource_group:
+        description: 'Azure resource group of the performance VMSS'
+        required: false
+        default: 'RUSTFS-PF-RG'
+        type: string
+      vmss_name:
+        description: 'Azure VMSS name'
+        required: false
+        default: 'RustFS-PF'
+        type: string
+      vmss_capacity:
+        description: 'Instance count while the benchmark runs. The topology is fixed at 4.'
+        required: false
+        default: '4'
+        type: string
 
 permissions:
   contents: read
 
-# Workflow-level so the lock is held through cleanup as well.
+# Workflow-level so the lock is held through VMSS teardown as well.
 concurrency:
   # Own group: the performance suite runs on the pf-testing fleet - a fully
   # separate environment from the smoke-testing fleet the functional suites
   # use. No shared node, no shared runner: it must never queue behind them
-  # (or block them).
+  # (or block them). cancel-in-progress stays false so a new run cannot scale
+  # the VMSS up while this run is still scaling it down.
   group: rustfs-performance-suite
   cancel-in-progress: false
 
@@ -84,6 +100,13 @@ env:
   # Cross-repo token for uploading reports to rustfs/performance.
   # The token needs Contents read/write on that repository.
   PF_TESTING_GH_TOKEN: ${{ secrets.PF_TESTING_GH_TOKEN }}
+  # Azure VMSS RustFS-PF. Names match the jumpbox ip_list.sh (the resource
+  # group comparison is case-insensitive). Capacity stays 4 because the
+  # benchmark topology is vm000–vm003 and rustfs-node1..4.
+  PERF_VMSS_RESOURCE_GROUP: ${{ inputs.vmss_resource_group || vars.PERF_VMSS_RESOURCE_GROUP || 'RUSTFS-PF-RG' }}
+  PERF_VMSS_NAME: ${{ inputs.vmss_name || vars.PERF_VMSS_NAME || 'RustFS-PF' }}
+  PERF_VMSS_CAPACITY: ${{ inputs.vmss_capacity || vars.PERF_VMSS_CAPACITY || '4' }}
+  PERF_IAC_DIR: ${{ vars.PERF_IAC_DIR || '/data/rustfs/rustfs-iac' }}
 
 jobs:
   runner-check:
@@ -95,12 +118,15 @@ jobs:
         with:
           persist-credentials: false
       - name: Check performance runner before entering its queue
+        # The label is the jumpbox, which stays up while the VMSS is scaled to 0.
+        # Cluster SSH is checked only after scale-up, on that jumpbox.
         env:
           GH_TOKEN: ${{ secrets.PF_TESTING_GH_TOKEN }}
         run: python3 scripts/check_functional_runners.py pf-testing
 
   performance-test:
     needs: runner-check
+    # Hardware: the jumpbox labelled pf-testing holds the Azure login, SSH key, and lab inventory.
     runs-on: pf-testing
     timeout-minutes: 900
     env:
@@ -114,6 +140,7 @@ jobs:
     if: ${{ inputs.chain_manifest != '' || github.event_name == 'workflow_dispatch' }}
     steps:
       - name: Checkout chain tooling
+        id: checkout_tooling
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
           persist-credentials: false
@@ -149,6 +176,16 @@ jobs:
           token: ${{ secrets.PF_TESTING_GH_TOKEN }}
           path: auto-testing
           persist-credentials: false
+
+      # The VMSS is at 0 between runs, so admission and reset cannot SSH yet.
+      # This step creates the instances, waits until cloud-init has finished,
+      # refreshes vm000–vm003 / rustfs-node1..4 from ip_list.sh, and formats
+      # the blank disks. ip_list.sh deletes rustfs-node lines and rewrites
+      # /etc/ansible/hosts; the helper rejects duplicates before ansible runs.
+      - name: Scale performance VMSS up and prepare disks
+        id: cluster
+        timeout-minutes: 45
+        run: python3 scripts/performance_vmss.py up
 
       - name: Show environment
         run: |
@@ -447,6 +484,17 @@ jobs:
           path: ${{ runner.temp }}/chain-performance-${{ github.run_id }}-${{ github.run_attempt }}/performance.json
           if-no-files-found: error
 
+      # Release has already finished its SSH. A 900-minute job timeout does
+      # not run this step; performance-cluster-teardown scales to 0 in that
+      # case. continue-on-error keeps a transient az failure from hiding the
+      # benchmark verdict — the teardown job is what fails the workflow if
+      # the instances are still present.
+      - name: Scale performance VMSS to zero
+        if: ${{ always() && steps.checkout_tooling.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 25
+        run: python3 scripts/performance_vmss.py down
+
       - name: Enforce suite and report result
         if: ${{ always() }}
         env:
@@ -456,3 +504,20 @@ jobs:
           test "$SUITE_OUTCOME" = success
           test "$REPORT_OUTCOME" = success
           python3 scripts/functional_chain_evidence.py verify-report --suite performance --report "${RUSTFS_RESULT_DIR}/summary.tsv"
+
+  performance-cluster-teardown:
+    needs: performance-test
+    if: ${{ always() && needs.performance-test.result != 'skipped' }}
+    # Hardware: only this jumpbox has the Azure login that can scale RustFS-PF.
+    # A separate job still runs when the test job times out or is cancelled.
+    # Workflow concurrency keeps the next run queued until capacity is 0.
+    runs-on: pf-testing
+    timeout-minutes: 30
+    steps:
+      - name: Checkout teardown tooling
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+
+      - name: Scale performance VMSS to zero
+        run: python3 scripts/performance_vmss.py down
