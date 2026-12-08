@@ -10626,6 +10626,21 @@ fn null_delete_marker_removal_request(
 /// count and total version-mutation caps (`<= 1000`) without ever splitting a
 /// single key's atomic group across calls.
 fn chunk_delete_version_groups<T>(groups: Vec<T>, mutation_count: impl Fn(&T) -> usize) -> Vec<Vec<T>> {
+    if groups.is_empty() {
+        return Vec::new();
+    }
+    if groups.len() <= MAX_DELETE_VERSIONS_BATCH_ITEMS
+        && groups
+            .iter()
+            .try_fold(0_usize, |total, group| {
+                let count = total.saturating_add(mutation_count(group));
+                (count <= MAX_DELETE_VERSIONS_BATCH_ITEMS).then_some(count)
+            })
+            .is_some()
+    {
+        return vec![groups];
+    }
+
     let mut chunks = Vec::new();
     let mut current = Vec::new();
     let mut current_mutations = 0usize;
@@ -34044,9 +34059,11 @@ mod degraded_missing_delete_tests {
 
         // 1,000 single-mutation groups stay in one batch.
         let plain: Vec<_> = (0..1000).map(|i| make_group(i, 1)).collect();
+        let original_buffer = plain.as_ptr();
         let plain_chunks = chunk_delete_version_groups(plain, |g| g.versions.len());
         assert_eq!(plain_chunks.len(), 1);
         assert_eq!(plain_chunks[0].len(), 1000);
+        assert_eq!(plain_chunks[0].as_ptr(), original_buffer);
 
         // 1,000 keys where every key carries [remove_null, insert_null_marker] (2,000 mutations)
         // must split into 2 valid guarded payloads of <= 1,000 mutations each.
