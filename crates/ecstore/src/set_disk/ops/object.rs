@@ -13030,7 +13030,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 groups.iter().map(|index| vers[*index].versions.len()).sum(),
                 groups.len(),
             );
-            published_groups.extend(groups.iter().map(|index| vers[*index].name.clone()));
+            published_groups.extend(groups.iter().map(|index| vers[*index].name.as_str()));
             // Journal publish batches Stage 2 + Stage 3 per drive across the window
             // (carrying the shared recovery work budget), falling back per key only
             // for incomplete or non-sole groups.
@@ -13158,11 +13158,14 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         let committed_receipt_indices =
             committed_tier_free_version_receipt_indices(&vers, &del_errs, &tier_free_version_receipt_candidates);
         for (group_index, fi_vers) in vers.iter().enumerate() {
-            if published_groups.contains(&fi_vers.name) {
+            let object = fi_vers.name.as_str();
+            if published_groups.contains(object) {
                 continue;
             }
             // delete_versions commits one xl.meta per object group, so rollback must use the same boundary.
             let should_rollback = fi_vers.versions.iter().any(|fi| del_errs[fi.idx].is_some());
+            let transaction_guard = transaction_guards.get(object_name_disk_identity(object).as_ref());
+            let namespace_owner = &namespace_owner;
             for (disk_idx, disk) in disks.iter().enumerate() {
                 // backlog#1158: on rollback, include every online disk so a disk that
                 // staged + applied the delete and then errored is still restored (the
@@ -13176,28 +13179,22 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     continue;
                 };
 
-                let disk = disk.clone();
-                let bucket = bucket.to_string();
-                let object = fi_vers.name.clone();
-                let versions = fi_vers.clone();
-                let disk_namespace_owner = namespace_owner.clone();
-                let transaction_guard = transaction_guards.get(object_name_disk_identity(&object).as_ref()).cloned();
                 rollback_futures.push(async move {
-                    if transaction_guard.as_ref().is_some_and(|guard| guard.is_lock_lost()) {
+                    if transaction_guard.is_some_and(|guard| guard.is_lock_lost()) {
                         return;
                     }
                     if should_rollback {
                         let errs = disk
                             .delete_versions_with_namespace_owner(
-                                &bucket,
-                                vec![versions],
+                                bucket,
+                                vec![fi_vers.clone()],
                                 DeleteOptions {
                                     undo_write: true,
                                     undo_delete: true,
                                     old_data_dir: Some(rollback_dir),
                                     ..Default::default()
                                 },
-                                disk_namespace_owner,
+                                namespace_owner.clone(),
                             )
                             .await;
                         if let Some(err) = errs.into_iter().flatten().next() {
@@ -13213,7 +13210,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                         let rollback_path = format!("{object}/{rollback_dir}");
                         if let Err(err) = disk
                             .delete(
-                                &bucket,
+                                bucket,
                                 &rollback_path,
                                 DeleteOptions {
                                     recursive: true,
