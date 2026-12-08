@@ -630,7 +630,8 @@ pub fn register_replication_route(r: &mut S3Router<AdminOperation>) -> std::io::
         AdminOperation(&ReplicationMrfHandler {}),
     )?;
 
-    metadata_repair::register_routes(r)
+    metadata_repair::register_routes(r)?;
+    Ok(())
 }
 
 async fn validate_replication_admin_request(req: &AdminRequest, action: AdminAction) -> S3Result<Credentials> {

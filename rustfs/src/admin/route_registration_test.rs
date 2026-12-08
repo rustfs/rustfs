@@ -15,6 +15,7 @@
 use crate::admin::{
     handlers::health,
     router::{AdminOperation, S3Router},
+    storage_api::replication::{AUDITED_REPLICA_REPAIR_PATH, REPLICA_TAG_REPAIR_PATH},
 };
 use crate::server::{
     ADMIN_PREFIX, HEALTH_PREFIX, HEALTH_READY_PATH, MINIO_ADMIN_PREFIX, PROFILE_CPU_PATH, PROFILE_MEMORY_PATH,
@@ -1564,8 +1565,8 @@ fn test_register_routes_cover_representative_admin_paths() {
     assert_route(&router, Method::GET, &admin_path("/v3/replication/mrf"));
     assert_route(&router, Method::GET, &admin_path("/v3/replication/legacy-metadata"));
     assert_route(&router, Method::POST, &admin_path("/v3/replication/legacy-metadata"));
-    assert_route(&router, Method::POST, &admin_path("/v3/replication/replica-tags/destination"));
-    assert_route(&router, Method::POST, &admin_path("/v3/replication/replica-metadata/destination"));
+    assert_route(&router, Method::POST, &format!("{REPLICA_TAG_REPAIR_PATH}/destination"));
+    assert_route(&router, Method::POST, &format!("{AUDITED_REPLICA_REPAIR_PATH}/destination"));
     assert_route(&router, Method::POST, &admin_path("/v3/start-job"));
     assert_route(&router, Method::GET, &admin_path("/v3/list-jobs"));
     assert_route(&router, Method::GET, &admin_path("/v3/status-job"));

@@ -20,8 +20,8 @@ use crate::admin::router::{AdminOperation, S3Router};
 use crate::admin::runtime_sources::{current_region, object_store_from_envelope};
 use crate::admin::storage_api::access::ReqInfo;
 use crate::admin::storage_api::replication::{
-    AUDITED_REPLICA_REPAIR_PATH, AuditedReplicaRepairKind, LegacyReplicaRepairEvidence, REPLICA_REPAIR_EVIDENCE_SHA256,
-    REPLICA_TAG_REPAIR_PATH, ReplicaTagRepairRequest, inspect_legacy_replica_metadata,
+    AuditedReplicaRepairKind, LegacyReplicaRepairEvidence, REPLICA_REPAIR_EVIDENCE_SHA256, ReplicaTagRepairRequest,
+    inspect_legacy_replica_metadata,
 };
 use crate::admin::utils::{owned_json_response, query_value_exact};
 use crate::app::object::shared::{reject_veeam_sosapi_mutation, validate_table_catalog_object_mutation};
@@ -41,18 +41,19 @@ use std::sync::Arc;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+const LEGACY_REPLICA_METADATA_PATH: &str = "/rustfs/admin/v3/replication/legacy-metadata";
+
 pub(super) fn register_routes(router: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    let inspect = "/rustfs/admin/v3/replication/legacy-metadata";
-    router.insert(Method::GET, inspect, AdminOperation(&LegacyReplicaMetadata))?;
-    router.insert(Method::POST, inspect, AdminOperation(&LegacyReplicaMetadata))?;
+    router.insert(Method::GET, LEGACY_REPLICA_METADATA_PATH, AdminOperation(&PreviewLegacyReplicaMetadata))?;
+    router.insert(Method::POST, LEGACY_REPLICA_METADATA_PATH, AdminOperation(&RepairLegacyReplicaMetadata))?;
     router.insert(
         Method::POST,
-        &format!("{REPLICA_TAG_REPAIR_PATH}/{{bucket}}"),
+        "/rustfs/admin/v3/replication/replica-tags/{bucket}",
         AdminOperation(&ApplyReplicaTags),
     )?;
     router.insert(
         Method::POST,
-        &format!("{AUDITED_REPLICA_REPAIR_PATH}/{{bucket}}"),
+        "/rustfs/admin/v3/replication/replica-metadata/{bucket}",
         AdminOperation(&ApplyAuditedReplicaMetadata),
     )
 }
@@ -63,11 +64,15 @@ fn required_query(uri: &Uri, name: &str) -> S3Result<String> {
         .ok_or_else(|| s3_error!(InvalidRequest, "{name} is required"))
 }
 
-struct LegacyReplicaMetadata;
+struct LegacyReplicaQuery {
+    bucket: String,
+    key: String,
+    arn: String,
+    version: Uuid,
+}
 
-#[async_trait::async_trait]
-impl Operation for LegacyReplicaMetadata {
-    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+impl LegacyReplicaQuery {
+    async fn authorize(req: &AdminRequest, action: AdminAction) -> S3Result<Self> {
         let bucket = required_query(req.uri(), "bucket")?;
         let key = required_query(req.uri(), "key")?;
         let arn = required_query(req.uri(), "arn")?;
@@ -75,12 +80,6 @@ impl Operation for LegacyReplicaMetadata {
             .ok()
             .filter(|version| !version.is_nil())
             .ok_or_else(|| s3_error!(InvalidRequest, "a non-null versionId is required"))?;
-        let apply = req.method() == Method::POST;
-        let action = if apply {
-            AdminAction::RepairReplicationMetadata
-        } else {
-            AdminAction::ReplicationDiff
-        };
         authorize_admin_envelope_with_context_and_scope(
             req.envelope(),
             vec![Action::AdminAction(action)],
@@ -88,30 +87,61 @@ impl Operation for LegacyReplicaMetadata {
         )
         .await?;
         crate::storage::storage_api::access_consumer::check_object_args(&bucket, &key).map_err(ApiError::from)?;
-        let evidence = if apply {
-            let body = read_repair_body(&mut req).await?;
-            if body.is_empty() {
-                None
-            } else {
-                check_signed_evidence(req.headers(), &body)?;
-                let evidence = decode_repair_evidence(&body)?;
-                if evidence.key != key || evidence.source.bucket != bucket || evidence.source.version_id != version {
-                    return Err(s3_error!(
-                        PreconditionFailed,
-                        "replica evidence does not match the requested source version"
-                    ));
-                }
-                Some(evidence)
-            }
-        } else {
-            None
-        };
+        Ok(Self {
+            bucket,
+            key,
+            arn,
+            version,
+        })
+    }
+
+    async fn respond(
+        &self,
+        req: &AdminRequest,
+        apply: bool,
+        evidence: Option<&LegacyReplicaRepairEvidence>,
+    ) -> S3Result<AdminResponse> {
         let store = object_store_from_envelope(req.envelope())
             .ok_or_else(|| s3_error!(ServiceUnavailable, "object store is unavailable"))?;
-        let report = inspect_legacy_replica_metadata(store, &bucket, &key, version, &arn, apply, evidence.as_ref())
+        let report = inspect_legacy_replica_metadata(store, &self.bucket, &self.key, self.version, &self.arn, apply, evidence)
             .await
             .map_err(ApiError::from)?;
         owned_json_response(StatusCode::OK, &report)
+    }
+}
+
+struct PreviewLegacyReplicaMetadata;
+
+#[async_trait::async_trait]
+impl Operation for PreviewLegacyReplicaMetadata {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let query = LegacyReplicaQuery::authorize(&req, AdminAction::ReplicationDiff).await?;
+        query.respond(&req, false, None).await
+    }
+}
+
+struct RepairLegacyReplicaMetadata;
+
+#[async_trait::async_trait]
+impl Operation for RepairLegacyReplicaMetadata {
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let query = LegacyReplicaQuery::authorize(&req, AdminAction::RepairReplicationMetadata).await?;
+        let body = read_repair_body(&mut req).await?;
+        let evidence = if body.is_empty() {
+            None
+        } else {
+            check_signed_evidence(req.headers(), &body)?;
+            let evidence = decode_repair_evidence(&body)?;
+            if evidence.key != query.key || evidence.source.bucket != query.bucket || evidence.source.version_id != query.version
+            {
+                return Err(s3_error!(
+                    PreconditionFailed,
+                    "replica evidence does not match the requested source version"
+                ));
+            }
+            Some(evidence)
+        };
+        query.respond(&req, true, evidence.as_ref()).await
     }
 }
 
