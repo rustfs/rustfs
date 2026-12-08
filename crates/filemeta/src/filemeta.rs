@@ -188,6 +188,13 @@ pub enum ReplicaMetadataChange {
     Crc32 { artifact: String, checksum: Bytes },
 }
 
+/// Mirror the string metadata entries a live object's FileInfo exposes after
+/// persisting a newly restored checksum in the two binary metadata aliases.
+pub fn project_replica_checksum_metadata(metadata: &mut HashMap<String, String>, checksum: &[u8]) {
+    let value = std::str::from_utf8(checksum).unwrap_or_default().to_owned();
+    rustfs_utils::http::insert_str(metadata, SUFFIX_CRC, value);
+}
+
 // type ScanHeaderVersionFn = Box<dyn Fn(usize, &[u8], &[u8]) -> Result<()>>;
 
 /// Order two shallow versions newest-first, deriving a total order from the
@@ -448,6 +455,9 @@ impl FileMeta {
                     || repaired_metadata.remove("crc32").as_ref() != Some(artifact)
                 {
                     return Err(Error::FileVersionNotFound);
+                }
+                if repaired_checksum.is_none() {
+                    project_replica_checksum_metadata(&mut repaired_metadata, checksum);
                 }
                 repaired_checksum = Some(checksum.clone());
             }

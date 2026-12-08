@@ -4590,7 +4590,9 @@ fn apply_audited_replica_change(
                 return Err(Error::PreconditionFailed);
             }
             if fi.checksum.is_none() {
-                fi.checksum = Some(checksum.to_bytes(&[]));
+                let checksum = checksum.to_bytes(&[]);
+                rustfs_filemeta::project_replica_checksum_metadata(&mut fi.metadata, &checksum);
+                fi.checksum = Some(checksum);
             }
             Ok(true)
         }
@@ -17014,6 +17016,7 @@ mod replication_lww_tests {
         assert_eq!(stored.mod_time, mod_time);
         assert_eq!(stored.metadata.get("owner").map(String::as_str), Some("team"));
         assert!(!stored.metadata.contains_key("crc32"));
+        assert_eq!(stored.metadata, fi.metadata);
         assert_eq!(stored.checksum, Some(checksum.to_bytes(&[])));
         let other_after = xl_meta
             .find_version(other_version)
@@ -17074,6 +17077,7 @@ mod replication_lww_tests {
         let expected = before
             .into_fileinfo("destination", "object", true)
             .expect("decode original version");
+        fi = expected.clone();
         let patch = ReplicaMetadataPatch {
             data_dir: expected.data_dir.expect("fixture has a data directory"),
             mod_time: expected.mod_time.expect("fixture has a version time"),
