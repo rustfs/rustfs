@@ -41,7 +41,7 @@ The memory sampler also exports `rustfs_runtime_worker_threads`. With `RUSTFLAGS
 
 ### Linux transparent huge pages
 
-Linux RustFS binaries disable transparent huge pages for mimalloc by default. This reduces resident memory when reclaimable allocations occupy only part of a huge page. Check `THP_enabled` in `/proc/<pid>/status` and `AnonHugePages` in `/proc/<pid>/smaps_rollup` to verify the running process. Both values should be zero with the default. The Linux binary also defaults to immediately purging free arena ranges. Set `MIMALLOC_PURGE_DELAY` before startup to override the delay in milliseconds.
+Linux RustFS binaries disable transparent huge pages for mimalloc by default. This reduces resident memory when reclaimable allocations occupy only part of a huge page. Check `THP_enabled` in `/proc/<pid>/status` and `AnonHugePages` in `/proc/<pid>/smaps_rollup` to verify the running process. Both values should be zero with the default. Mimalloc uses its default free-arena purge delay; set `MIMALLOC_PURGE_DELAY` before startup to override the delay in milliseconds (for example, `0` for immediate purging under tight memory limits).
 
 ### Idle reclaim
 

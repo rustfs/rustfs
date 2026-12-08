@@ -18,7 +18,7 @@ use crate::disk::error::DiskError;
 use crate::disk::error::Result;
 use crate::disk::error_conv::to_file_error;
 use futures::TryStreamExt;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use rustfs_utils::path::SLASH_SEPARATOR;
 use slab::Slab;
 use std::{
@@ -2723,6 +2723,11 @@ pub(crate) const MAX_FSYNC_WORKERS_PER_DISK: usize = 8;
 pub(crate) const MAX_METADATA_READ_WORKERS_PER_DISK: usize = 8;
 // Return busy workers to the shared pool so other disks can acquire a slot.
 const MAX_BLOCKING_JOBS_PER_WORKER: usize = 64;
+const MAX_METADATA_READ_JOBS_PER_WORKER: usize = 512;
+#[cfg(not(test))]
+const METADATA_READ_IDLE_WAIT: Duration = Duration::from_millis(2);
+#[cfg(test)]
+const METADATA_READ_IDLE_WAIT: Duration = Duration::from_micros(200);
 const WORKER_IDLE_SPIN_ITERS: usize = 256;
 const FSYNC_IDLE_YIELD_ITERS: usize = 2;
 const DEFAULT_FSYNC_WORKER_IDLE_SPIN_ITERS: usize = 256;
@@ -2785,6 +2790,7 @@ struct DiskBlockingQueueState {
     submitted_jobs: usize,
     active_workers: usize,
     idle_workers: usize,
+    waiting_workers: usize,
     #[cfg(any(test, feature = "test-util"))]
     paused_workers: usize,
 }
@@ -2792,6 +2798,7 @@ struct DiskBlockingQueueState {
 #[derive(Default)]
 struct DiskBlockingQueueLane {
     state: Mutex<DiskBlockingQueueState>,
+    notify: Condvar,
     // Advisory only: jobs and worker retirement are always checked under state.
     ready: std::sync::atomic::AtomicBool,
 }
@@ -2907,7 +2914,7 @@ impl DiskBlockingQueue {
     }
 
     fn enqueue_on_lane(self: &Arc<Self>, lane: DiskBlockingLane, job: Box<dyn FnOnce() + Send>) {
-        let should_spawn = {
+        let (should_spawn, should_notify) = {
             let mut state = self.lane(lane).state.lock();
             state.jobs.push_back(job);
             #[cfg(all(test, unix))]
@@ -2915,14 +2922,20 @@ impl DiskBlockingQueue {
                 state.submitted_jobs += 1;
             }
             self.lane(lane).ready.store(true, std::sync::atomic::Ordering::Relaxed);
-            if state.jobs.len() > state.idle_workers && state.active_workers < self.effective_max_workers(lane, &state) {
-                state.active_workers += 1;
-                state.idle_workers += 1;
-                true
-            } else {
-                false
-            }
+            let should_notify = state.waiting_workers > 0;
+            let should_spawn =
+                if state.jobs.len() > state.idle_workers && state.active_workers < self.effective_max_workers(lane, &state) {
+                    state.active_workers += 1;
+                    state.idle_workers += 1;
+                    true
+                } else {
+                    false
+                };
+            (should_spawn, should_notify)
         };
+        if should_notify {
+            self.lane(lane).notify.notify_one();
+        }
         if should_spawn {
             Self::spawn_worker(Arc::clone(self), lane);
         }
@@ -2982,7 +2995,11 @@ impl DiskBlockingQueue {
             CURRENT_DISK_BLOCKING_QUEUE.with(|slot| {
                 *slot.borrow_mut() = Some((Arc::clone(&queue), lane));
             });
-            let mut remaining_jobs = MAX_BLOCKING_JOBS_PER_WORKER;
+            let mut remaining_jobs = if lane == DiskBlockingLane::MetadataRead {
+                MAX_METADATA_READ_JOBS_PER_WORKER
+            } else {
+                MAX_BLOCKING_JOBS_PER_WORKER
+            };
             let mut idle_polled = false;
             let mut counted_idle = true;
             loop {
@@ -2993,13 +3010,38 @@ impl DiskBlockingQueue {
                         counted_idle = false;
                     }
                     guard.state = DiskBlockingWorkerState::Running;
-                    if state.active_workers > queue.effective_max_workers(lane, &state) || (idle_polled && state.jobs.is_empty())
+                    if state.active_workers > queue.effective_max_workers(lane, &state)
+                        || (lane != DiskBlockingLane::MetadataRead && idle_polled && state.jobs.is_empty())
                     {
                         state.active_workers = state.active_workers.saturating_sub(1);
                         guard.state = DiskBlockingWorkerState::Retired;
                         return;
                     }
-                    let job = state.jobs.pop_front();
+                    let mut job = state.jobs.pop_front();
+                    if job.is_none() && lane == DiskBlockingLane::MetadataRead && (idle_polled || state.idle_workers > 0) {
+                        let deadline = Instant::now() + METADATA_READ_IDLE_WAIT;
+                        loop {
+                            state.idle_workers += 1;
+                            state.waiting_workers += 1;
+                            let wait_result = queue.lane(lane).notify.wait_until(&mut state, deadline);
+                            state.waiting_workers = state.waiting_workers.saturating_sub(1);
+                            state.idle_workers = state.idle_workers.saturating_sub(1);
+                            if state.active_workers > queue.effective_max_workers(lane, &state) {
+                                state.active_workers = state.active_workers.saturating_sub(1);
+                                guard.state = DiskBlockingWorkerState::Retired;
+                                return;
+                            }
+                            if let Some(next_job) = state.jobs.pop_front() {
+                                job = Some(next_job);
+                                break;
+                            }
+                            if wait_result.timed_out() {
+                                state.active_workers = state.active_workers.saturating_sub(1);
+                                guard.state = DiskBlockingWorkerState::Retired;
+                                return;
+                            }
+                        }
+                    }
                     queue
                         .lane(lane)
                         .ready

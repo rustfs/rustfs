@@ -14,11 +14,11 @@
 
 use crate::cluster::rpc::client::{peer_authenticated_boot_epoch_for_addr, probe_authenticated_peer_boot_epoch_for_addr};
 use crate::cluster::rpc::{
-    StreamResponseAuthDomain, build_auth_headers, build_put_file_auth_trailer, context_propagation::propagated_request_id,
-    normalize_tonic_rpc_audience, verify_ns_scanner_capability_with_checkpoint_coverage,
-    verify_ns_scanner_capability_with_durable_progress, verify_ns_scanner_capability_with_tier_registry_generation,
-    verify_ns_scanner_capability_with_usage_capabilities, verify_put_file_capability, verify_stream_auth_data_frame,
-    verify_stream_auth_eof_frame,
+    StreamResponseAuthDomain, StreamResponseAuthVerifier, StreamResponseAuthVersion, build_auth_headers,
+    build_put_file_auth_trailer, context_propagation::propagated_request_id, normalize_tonic_rpc_audience,
+    verify_ns_scanner_capability_with_checkpoint_coverage, verify_ns_scanner_capability_with_durable_progress,
+    verify_ns_scanner_capability_with_tier_registry_generation, verify_ns_scanner_capability_with_usage_capabilities,
+    verify_put_file_capability,
 };
 use crate::disk::error::{Error, Result};
 use crate::disk::{FileReader, FileWriter};
@@ -31,12 +31,12 @@ use crate::storage_api_contracts::internode::{
     PUT_FILE_AUTH_QUERY, PUT_FILE_AUTH_V1, PUT_FILE_CAPABILITY_CHALLENGE_QUERY, PUT_FILE_CAPABILITY_QUERY,
     PUT_FILE_CAPABILITY_VERSION, PUT_FILE_NONCE_QUERY, PUT_FILE_SERVER_EPOCH_QUERY, PutFileCapabilityResponse,
     STREAM_RESPONSE_AUTH_HEADER, STREAM_RESPONSE_AUTH_NONCE_QUERY, STREAM_RESPONSE_AUTH_QUERY, STREAM_RESPONSE_AUTH_V1,
-    STREAM_RESPONSE_DATA_HEADER_LEN, STREAM_RESPONSE_EOF_FRAME_LEN, STREAM_RESPONSE_FRAME_KIND_DATA,
-    STREAM_RESPONSE_FRAME_KIND_EOF, STREAM_RESPONSE_FRAME_MAGIC, STREAM_RESPONSE_FRAME_MAX_PAYLOAD, WALK_DIR_BODY_SHA256_QUERY,
+    STREAM_RESPONSE_AUTH_V2, STREAM_RESPONSE_DATA_HEADER_LEN, STREAM_RESPONSE_EOF_FRAME_LEN, STREAM_RESPONSE_FRAME_KIND_DATA,
+    STREAM_RESPONSE_FRAME_KIND_EOF, STREAM_RESPONSE_FRAME_MAX_PAYLOAD, WALK_DIR_BODY_SHA256_QUERY,
     WALK_DIR_STREAM_COMPLETION_QUERY, WALK_DIR_STREAM_COMPLETION_V1,
 };
 use async_trait::async_trait;
-use bytes::Bytes;
+use bytes::{Buf, Bytes, BytesMut};
 use http::{HeaderMap, HeaderValue, Method, header::CONTENT_TYPE};
 use rustfs_config::{
     DEFAULT_INTERNODE_DATA_TRANSPORT, DEFAULT_INTERNODE_RPC_STREAM_AUTH_STRICT, ENV_INTERNODE_RPC_STREAM_AUTH_STRICT,
@@ -46,6 +46,8 @@ use rustfs_config::{
 use rustfs_rio::{
     ChunkReader, ChunkReaderBox, HttpChunkReader, HttpReader, HttpWriter, HttpWriterMemoryReservation, HttpWriterMemoryReserver,
 };
+use rustfs_utils::crypto::Sha256Hasher;
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::future::Future;
@@ -56,6 +58,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::sync::OnceCell;
+use tokio_util::io::poll_read_buf;
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -292,10 +295,15 @@ fn try_unpin_if_boot_epoch_advanced(endpoint: &str, key: &str, pinned_epoch: Uui
     false
 }
 
-fn should_authenticate_response_stream(endpoint: &str, response_headers: &HeaderMap, strict: bool) -> Result<bool> {
+fn should_authenticate_response_stream(
+    endpoint: &str,
+    response_headers: &HeaderMap,
+    strict: bool,
+) -> Result<Option<StreamResponseAuthVersion>> {
     let mut values = response_headers.get_all(STREAM_RESPONSE_AUTH_HEADER).iter();
     match (values.next(), values.next()) {
-        (Some(value), None) if value == STREAM_RESPONSE_AUTH_V1 => Ok(true),
+        (Some(value), None) if value == STREAM_RESPONSE_AUTH_V2 => Ok(Some(StreamResponseAuthVersion::V2)),
+        (Some(value), None) if value == STREAM_RESPONSE_AUTH_V1 => Ok(Some(StreamResponseAuthVersion::V1)),
         (Some(_), _) => Err(Error::other("unsupported or duplicate internode stream response auth header")),
         (None, _) => {
             let key = normalize_stream_auth_endpoint(endpoint);
@@ -308,16 +316,20 @@ fn should_authenticate_response_stream(endpoint: &str, response_headers: &Header
                     && let Some(live_epoch) = peer_authenticated_boot_epoch_for_addr(endpoint)
                     && try_unpin_if_boot_epoch_advanced(endpoint, &key, pinned_epoch, live_epoch)
                 {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 return Err(Error::other("internode stream response auth missing or downgraded"));
             }
-            Ok(false)
+            Ok(None)
         }
     }
 }
 
-async fn should_authenticate_response_stream_async(endpoint: &str, response_headers: &HeaderMap, strict: bool) -> Result<bool> {
+async fn should_authenticate_response_stream_async(
+    endpoint: &str,
+    response_headers: &HeaderMap,
+    strict: bool,
+) -> Result<Option<StreamResponseAuthVersion>> {
     match should_authenticate_response_stream(endpoint, response_headers, strict) {
         Ok(auth) => Ok(auth),
         Err(err) => {
@@ -330,11 +342,11 @@ async fn should_authenticate_response_stream_async(endpoint: &str, response_head
                     if let Some(live_epoch) = live_epoch
                         && try_unpin_if_boot_epoch_advanced(endpoint, &key, pinned_epoch, live_epoch)
                     {
-                        return Ok(false);
+                        return Ok(None);
                     }
                     // Also handle the case where the probe's ReplayScopeChannel hook already unpinned the entry.
                     if !STREAM_AUTH_PINNED_ENDPOINTS.read().contains_key(&key) {
-                        return Ok(false);
+                        return Ok(None);
                     }
                     warn!(
                         event = "internode_stream_auth_downgrade_rejected",
@@ -351,39 +363,55 @@ async fn should_authenticate_response_stream_async(endpoint: &str, response_head
     }
 }
 
+const STREAM_AUTH_READ_RESERVE_MIN: usize = 64 * 1024;
+const STREAM_AUTH_READ_RESERVE_MAX: usize = STREAM_RESPONSE_DATA_HEADER_LEN + STREAM_RESPONSE_FRAME_MAX_PAYLOAD;
+
+enum StreamFrameDecode {
+    Decoded,
+    NeedMore(usize),
+}
+
 struct AuthenticatedStreamReader<R> {
     inner: R,
     endpoint: String,
     pinned: bool,
+    version: StreamResponseAuthVersion,
     domain: StreamResponseAuthDomain,
     url: String,
     method: Method,
     nonce: Uuid,
+    verifier: Option<StreamResponseAuthVerifier>,
     seq: u64,
     total_bytes: u64,
-    hasher: Sha256,
-    raw_buf: Vec<u8>,
-    raw_pos: usize,
+    raw_buf: BytesMut,
     decoded: Bytes,
     eof_verified: bool,
     failed: Option<String>,
 }
 
 impl<R> AuthenticatedStreamReader<R> {
-    fn new(inner: R, endpoint: String, domain: StreamResponseAuthDomain, url: String, method: Method, nonce: Uuid) -> Self {
+    fn new(
+        inner: R,
+        endpoint: String,
+        version: StreamResponseAuthVersion,
+        domain: StreamResponseAuthDomain,
+        url: String,
+        method: Method,
+        nonce: Uuid,
+    ) -> Self {
         Self {
             inner,
             endpoint,
             pinned: false,
+            version,
             domain,
             url,
             method,
             nonce,
+            verifier: None,
             seq: 0,
             total_bytes: 0,
-            hasher: Sha256::new(),
-            raw_buf: Vec::new(),
-            raw_pos: 0,
+            raw_buf: BytesMut::new(),
             decoded: Bytes::new(),
             eof_verified: false,
             failed: None,
@@ -397,14 +425,12 @@ impl<R> AuthenticatedStreamReader<R> {
         }
     }
 
-    fn compact_raw_buf(&mut self) {
-        if self.raw_pos == self.raw_buf.len() {
-            self.raw_buf.clear();
-            self.raw_pos = 0;
-        } else if self.raw_pos >= 64 * 1024 {
-            self.raw_buf.drain(..self.raw_pos);
-            self.raw_pos = 0;
+    fn ensure_verifier(&mut self) -> io::Result<()> {
+        if self.verifier.is_none() {
+            let verifier = StreamResponseAuthVerifier::new(self.version, self.domain, &self.url, &self.method, self.nonce)?;
+            self.verifier = Some(verifier);
         }
+        Ok(())
     }
 
     fn record_failure(&mut self, err: io::Error) -> io::Error {
@@ -412,21 +438,24 @@ impl<R> AuthenticatedStreamReader<R> {
         err
     }
 
-    fn try_decode_buffered_frame(&mut self) -> io::Result<bool> {
-        let avail = &self.raw_buf[self.raw_pos..];
-        if avail.len() >= 8 && &avail[..8] != STREAM_RESPONSE_FRAME_MAGIC {
+    fn try_decode_buffered_frame(&mut self) -> io::Result<StreamFrameDecode> {
+        let data_header_len = self.version.data_header_len();
+        let eof_frame_len = self.version.eof_frame_len();
+        let expected_magic = self.version.magic();
+        let avail = &self.raw_buf[..];
+        if avail.len() >= 8 && &avail[..8] != expected_magic {
             return Err(self.record_failure(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid authenticated internode stream frame magic",
             )));
         }
         if avail.len() < 9 {
-            return Ok(false);
+            return Ok(StreamFrameDecode::NeedMore(data_header_len - avail.len()));
         }
         match avail[8] {
             STREAM_RESPONSE_FRAME_KIND_DATA => {
-                if avail.len() < STREAM_RESPONSE_DATA_HEADER_LEN {
-                    return Ok(false);
+                if avail.len() < data_header_len {
+                    return Ok(StreamFrameDecode::NeedMore(data_header_len - avail.len()));
                 }
                 let declared_len = u32::from_be_bytes(
                     avail[17..21]
@@ -439,60 +468,58 @@ impl<R> AuthenticatedStreamReader<R> {
                         "authenticated internode stream frame payload size is out of bounds",
                     )));
                 }
-                let frame_len = STREAM_RESPONSE_DATA_HEADER_LEN + declared_len;
+                let frame_len = data_header_len + declared_len;
                 if avail.len() < frame_len {
-                    return Ok(false);
+                    return Ok(StreamFrameDecode::NeedMore(frame_len - avail.len()));
                 }
-                let header: [u8; STREAM_RESPONSE_DATA_HEADER_LEN] = avail[..STREAM_RESPONSE_DATA_HEADER_LEN]
-                    .try_into()
-                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid stream header"))?;
-                let payload = &avail[STREAM_RESPONSE_DATA_HEADER_LEN..frame_len];
-                if let Err(err) =
-                    verify_stream_auth_data_frame(self.domain, &self.url, &self.method, self.nonce, self.seq, &header, payload)
-                {
+                if let Err(err) = self.ensure_verifier() {
                     return Err(self.record_failure(err));
                 }
-                self.hasher.update(payload);
-                self.total_bytes = self.total_bytes.saturating_add(payload.len() as u64);
+                let verify_result = {
+                    let header = &self.raw_buf[..data_header_len];
+                    let payload = &self.raw_buf[data_header_len..frame_len];
+                    match self.verifier.as_mut() {
+                        Some(verifier) => verifier.verify_data_frame(self.seq, header, payload),
+                        None => Err(io::Error::other("missing stream response auth verifier")),
+                    }
+                };
+                if let Err(err) = verify_result {
+                    return Err(self.record_failure(err));
+                }
+                self.total_bytes = self.total_bytes.saturating_add(declared_len as u64);
                 self.seq = self.seq.saturating_add(1);
-                self.decoded = Bytes::copy_from_slice(payload);
-                self.raw_pos += frame_len;
-                self.compact_raw_buf();
+                self.raw_buf.advance(data_header_len);
+                self.decoded = self.raw_buf.split_to(declared_len).freeze();
                 self.note_authenticated_peer();
-                Ok(true)
+                Ok(StreamFrameDecode::Decoded)
             }
             STREAM_RESPONSE_FRAME_KIND_EOF => {
-                if avail.len() < STREAM_RESPONSE_EOF_FRAME_LEN {
-                    return Ok(false);
+                if avail.len() < eof_frame_len {
+                    return Ok(StreamFrameDecode::NeedMore(eof_frame_len - avail.len()));
                 }
-                let frame: [u8; STREAM_RESPONSE_EOF_FRAME_LEN] = avail[..STREAM_RESPONSE_EOF_FRAME_LEN]
+                let frame: [u8; STREAM_RESPONSE_EOF_FRAME_LEN] = avail[..eof_frame_len]
                     .try_into()
                     .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid stream EOF frame"))?;
-                let digest: [u8; 32] = self.hasher.clone().finalize().into();
-                if let Err(err) = verify_stream_auth_eof_frame(
-                    self.domain,
-                    &self.url,
-                    &self.method,
-                    self.nonce,
-                    self.seq,
-                    self.total_bytes,
-                    &digest,
-                    &frame,
-                ) {
+                if let Err(err) = self.ensure_verifier() {
+                    return Err(self.record_failure(err));
+                }
+                let verify_result = match self.verifier.as_ref() {
+                    Some(verifier) => verifier.verify_eof_frame(self.seq, self.total_bytes, &frame),
+                    None => Err(io::Error::other("missing stream response auth verifier")),
+                };
+                if let Err(err) = verify_result {
                     return Err(self.record_failure(err));
                 }
                 self.note_authenticated_peer();
-                self.raw_pos += STREAM_RESPONSE_EOF_FRAME_LEN;
-                if self.raw_pos < self.raw_buf.len() {
+                self.raw_buf.advance(eof_frame_len);
+                if !self.raw_buf.is_empty() {
                     return Err(self.record_failure(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "unexpected trailing bytes after authenticated internode stream EOF",
                     )));
                 }
-                self.raw_buf.clear();
-                self.raw_pos = 0;
                 self.eof_verified = true;
-                Ok(true)
+                Ok(StreamFrameDecode::Decoded)
             }
             _ => Err(self.record_failure(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -512,32 +539,38 @@ impl<R> AuthenticatedStreamReader<R> {
             if let Some(msg) = &self.failed {
                 return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, msg.clone())));
             }
-            if !self.eof_verified && self.try_decode_buffered_frame()? {
-                continue;
+            let needed = if self.eof_verified {
+                64
+            } else {
+                match self.try_decode_buffered_frame()? {
+                    StreamFrameDecode::Decoded => continue,
+                    StreamFrameDecode::NeedMore(needed) => {
+                        needed.clamp(STREAM_AUTH_READ_RESERVE_MIN, STREAM_AUTH_READ_RESERVE_MAX)
+                    }
+                }
+            };
+            if self.raw_buf.capacity() - self.raw_buf.len() < needed {
+                self.raw_buf.reserve(needed);
             }
-            let mut scratch = [0u8; 8192];
-            let mut read_buf = ReadBuf::new(&mut scratch);
-            match Pin::new(&mut self.inner).poll_read(cx, &mut read_buf) {
+            match poll_read_buf(Pin::new(&mut self.inner), cx, &mut self.raw_buf) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(err)) => return Poll::Ready(Err(self.record_failure(err))),
-                Poll::Ready(Ok(())) => {
-                    let n = read_buf.filled().len();
-                    if n == 0 {
-                        if self.eof_verified {
-                            return Poll::Ready(Ok(false));
-                        }
-                        return Poll::Ready(Err(self.record_failure(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "truncated authenticated internode stream before EOF frame",
-                        ))));
+                Poll::Ready(Ok(0)) => {
+                    if self.eof_verified {
+                        return Poll::Ready(Ok(false));
                     }
+                    return Poll::Ready(Err(self.record_failure(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated authenticated internode stream before EOF frame",
+                    ))));
+                }
+                Poll::Ready(Ok(_)) => {
                     if self.eof_verified {
                         return Poll::Ready(Err(self.record_failure(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "unexpected trailing bytes after authenticated internode stream EOF",
                         ))));
                     }
-                    self.raw_buf.extend_from_slice(read_buf.filled());
                 }
             }
         }
@@ -802,12 +835,14 @@ impl InternodeDataTransport for TcpHttpInternodeDataTransport {
         let mut headers = json_headers();
         build_auth_headers(&url, &Method::GET, &mut headers)?;
         let reader = HttpReader::new_with_stall_timeout(url.clone(), Method::GET, headers, None, request.stall_timeout).await?;
-        if should_authenticate_response_stream_async(&request.endpoint, reader.response_headers(), *STREAM_RESPONSE_AUTH_STRICT)
-            .await?
+        if let Some(version) =
+            should_authenticate_response_stream_async(&request.endpoint, reader.response_headers(), *STREAM_RESPONSE_AUTH_STRICT)
+                .await?
         {
             Ok(Box::new(AuthenticatedStreamReader::new(
                 reader,
                 request.endpoint,
+                version,
                 StreamResponseAuthDomain::ReadFileStream,
                 url,
                 Method::GET,
@@ -826,12 +861,14 @@ impl InternodeDataTransport for TcpHttpInternodeDataTransport {
         let reader =
             HttpReader::new_fresh_connection_with_stall_timeout(url.clone(), Method::GET, headers, None, request.stall_timeout)
                 .await?;
-        if should_authenticate_response_stream_async(&request.endpoint, reader.response_headers(), *STREAM_RESPONSE_AUTH_STRICT)
-            .await?
+        if let Some(version) =
+            should_authenticate_response_stream_async(&request.endpoint, reader.response_headers(), *STREAM_RESPONSE_AUTH_STRICT)
+                .await?
         {
             Ok(Box::new(AuthenticatedStreamReader::new(
                 reader,
                 request.endpoint,
+                version,
                 StreamResponseAuthDomain::ReadFileStream,
                 url,
                 Method::GET,
@@ -849,12 +886,14 @@ impl InternodeDataTransport for TcpHttpInternodeDataTransport {
         build_auth_headers(&url, &Method::GET, &mut headers)?;
         let reader =
             HttpChunkReader::new_with_stall_timeout(url.clone(), Method::GET, headers, None, request.stall_timeout).await?;
-        if should_authenticate_response_stream_async(&request.endpoint, reader.response_headers(), *STREAM_RESPONSE_AUTH_STRICT)
-            .await?
+        if let Some(version) =
+            should_authenticate_response_stream_async(&request.endpoint, reader.response_headers(), *STREAM_RESPONSE_AUTH_STRICT)
+                .await?
         {
             Ok(Some(Box::new(AuthenticatedStreamReader::new(
                 reader,
                 request.endpoint,
+                version,
                 StreamResponseAuthDomain::ReadFileStream,
                 url,
                 Method::GET,
@@ -878,12 +917,14 @@ impl InternodeDataTransport for TcpHttpInternodeDataTransport {
             request.stall_timeout,
         )
         .await?;
-        if should_authenticate_response_stream_async(&request.endpoint, reader.response_headers(), *STREAM_RESPONSE_AUTH_STRICT)
-            .await?
+        if let Some(version) =
+            should_authenticate_response_stream_async(&request.endpoint, reader.response_headers(), *STREAM_RESPONSE_AUTH_STRICT)
+                .await?
         {
             Ok(Some(Box::new(AuthenticatedStreamReader::new(
                 reader,
                 request.endpoint,
+                version,
                 StreamResponseAuthDomain::ReadFileStream,
                 url,
                 Method::GET,
@@ -920,12 +961,14 @@ impl InternodeDataTransport for TcpHttpInternodeDataTransport {
         let reader =
             HttpReader::new_with_stall_timeout(url.clone(), Method::GET, headers, Some(request.body), request.stall_timeout)
                 .await?;
-        if should_authenticate_response_stream_async(&request.endpoint, reader.response_headers(), *STREAM_RESPONSE_AUTH_STRICT)
-            .await?
+        if let Some(version) =
+            should_authenticate_response_stream_async(&request.endpoint, reader.response_headers(), *STREAM_RESPONSE_AUTH_STRICT)
+                .await?
         {
             Ok(Box::new(AuthenticatedStreamReader::new(
                 reader,
                 request.endpoint,
+                version,
                 StreamResponseAuthDomain::WalkDir,
                 url,
                 Method::GET,
@@ -1390,7 +1433,7 @@ fn build_authenticated_read_file_stream_url(request: &ReadStreamRequest, auth_no
         "{}&{}={}&{}={}",
         build_read_file_stream_url(request),
         STREAM_RESPONSE_AUTH_QUERY,
-        STREAM_RESPONSE_AUTH_V1,
+        STREAM_RESPONSE_AUTH_V2,
         STREAM_RESPONSE_AUTH_NONCE_QUERY,
         auth_nonce
     )
@@ -1440,7 +1483,7 @@ pub(super) struct PutFileAuthWriter<W> {
     endpoint: String,
     server_epoch: Uuid,
     server_epoch_rejected: bool,
-    hasher: Sha256,
+    hasher: Sha256Hasher,
     trailer: Option<Vec<u8>>,
     trailer_offset: usize,
 }
@@ -1454,7 +1497,7 @@ impl<W> PutFileAuthWriter<W> {
             endpoint,
             server_epoch,
             server_epoch_rejected: false,
-            hasher: Sha256::new(),
+            hasher: Sha256Hasher::new(),
             trailer: None,
             trailer_offset: 0,
         }
@@ -1464,7 +1507,7 @@ impl<W> PutFileAuthWriter<W> {
         if self.trailer.is_some() {
             return Ok(());
         }
-        let digest = hex_simd::encode_to_string(self.hasher.clone().finalize(), hex_simd::AsciiCase::Lower);
+        let digest = hex_simd::encode_to_string(self.hasher.finalize_cloned(), hex_simd::AsciiCase::Lower);
         self.trailer = Some(build_put_file_auth_trailer(&self.url, &Method::PUT, self.nonce, &digest)?);
         Ok(())
     }
@@ -1566,7 +1609,7 @@ where
 }
 
 fn build_authenticated_walk_dir_url(request: &WalkDirStreamRequest, auth_nonce: Uuid) -> String {
-    let body_sha256 = hex_simd::encode_to_string(Sha256::digest(&request.body), hex_simd::AsciiCase::Lower);
+    let body_sha256 = hex_simd::encode_to_string(Sha256Hasher::digest(&request.body), hex_simd::AsciiCase::Lower);
     format!(
         "{}{}?disk={}&{}={}&{}={}&{}={}&{}={}",
         request.endpoint,
@@ -1577,7 +1620,7 @@ fn build_authenticated_walk_dir_url(request: &WalkDirStreamRequest, auth_nonce: 
         WALK_DIR_BODY_SHA256_QUERY,
         body_sha256,
         STREAM_RESPONSE_AUTH_QUERY,
-        STREAM_RESPONSE_AUTH_V1,
+        STREAM_RESPONSE_AUTH_V2,
         STREAM_RESPONSE_AUTH_NONCE_QUERY,
         auth_nonce
     )
@@ -1601,7 +1644,7 @@ fn ns_scanner_capability_legacy_proof_is_valid(challenge: Uuid, response: &NsSca
 }
 
 fn build_ns_scanner_url(request: &NsScannerStreamRequest) -> String {
-    let body_sha256 = hex_simd::encode_to_string(Sha256::digest(&request.body), hex_simd::AsciiCase::Lower);
+    let body_sha256 = hex_simd::encode_to_string(Sha256Hasher::digest(&request.body), hex_simd::AsciiCase::Lower);
     format!(
         "{}{}?disk={}&{}={}&{}={}&{}={}&{}={}&{}={}&{}={}&{}={}",
         request.endpoint,
@@ -3499,6 +3542,7 @@ mod tests {
         let mut reader = AuthenticatedStreamReader::new(
             Cursor::new(wire.clone()),
             test_endpoint.clone(),
+            StreamResponseAuthVersion::V1,
             StreamResponseAuthDomain::ReadFileStream,
             url.clone(),
             Method::GET,
@@ -3512,6 +3556,7 @@ mod tests {
         let mut chunk_reader = AuthenticatedStreamReader::new(
             Cursor::new(wire.clone()),
             test_endpoint.clone(),
+            StreamResponseAuthVersion::V1,
             StreamResponseAuthDomain::ReadFileStream,
             url.clone(),
             Method::GET,
@@ -3532,6 +3577,7 @@ mod tests {
         let mut bad_reader = AuthenticatedStreamReader::new(
             Cursor::new(tampered),
             test_endpoint.clone(),
+            StreamResponseAuthVersion::V1,
             StreamResponseAuthDomain::ReadFileStream,
             url.clone(),
             Method::GET,
@@ -3550,6 +3596,7 @@ mod tests {
         let mut trunc_reader = AuthenticatedStreamReader::new(
             Cursor::new(truncated),
             test_endpoint.clone(),
+            StreamResponseAuthVersion::V1,
             StreamResponseAuthDomain::ReadFileStream,
             url.clone(),
             Method::GET,
@@ -3568,6 +3615,7 @@ mod tests {
         let mut trail_reader = AuthenticatedStreamReader::new(
             Cursor::new(trailing),
             test_endpoint.clone(),
+            StreamResponseAuthVersion::V1,
             StreamResponseAuthDomain::ReadFileStream,
             url.clone(),
             Method::GET,
@@ -3579,6 +3627,56 @@ mod tests {
             .await
             .expect_err("trailing bytes after EOF frame must fail closed");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // 6. V2 AES-256-GMAC multi-frame stream round-trip + tamper check.
+        let v2_nonce = Uuid::new_v4();
+        let v2_url = format!(
+            "http://127.0.0.1:9000/rustfs/rpc/read_file_stream?disk=d1&stream_auth=framed-v2&stream_auth_nonce={v2_nonce}"
+        );
+        let mut v2_sealer = crate::cluster::rpc::StreamResponseAuthSealer::new(
+            StreamResponseAuthVersion::V2,
+            StreamResponseAuthDomain::ReadFileStream,
+            &v2_url,
+            &Method::GET,
+            v2_nonce,
+        )
+        .expect("v2 sealer");
+        let (v2_h0, v2_l0) = v2_sealer.encode_data_header(0, part1).expect("v2 h0");
+        let (v2_h1, v2_l1) = v2_sealer.encode_data_header(1, part2).expect("v2 h1");
+        let v2_eof = v2_sealer.encode_eof_frame(2, combined.len() as u64).expect("v2 eof");
+        let mut v2_wire = Vec::new();
+        v2_wire.extend_from_slice(&v2_h0[..v2_l0]);
+        v2_wire.extend_from_slice(part1);
+        v2_wire.extend_from_slice(&v2_h1[..v2_l1]);
+        v2_wire.extend_from_slice(part2);
+        v2_wire.extend_from_slice(&v2_eof);
+
+        let mut v2_reader = AuthenticatedStreamReader::new(
+            Cursor::new(v2_wire.clone()),
+            test_endpoint.clone(),
+            StreamResponseAuthVersion::V2,
+            StreamResponseAuthDomain::ReadFileStream,
+            v2_url.clone(),
+            Method::GET,
+            v2_nonce,
+        );
+        let mut v2_out = Vec::new();
+        v2_reader.read_to_end(&mut v2_out).await.expect("valid v2 stream should read");
+        assert_eq!(v2_out, combined);
+
+        let mut v2_tampered = v2_wire;
+        v2_tampered[v2_l0] ^= 0xff;
+        let mut v2_bad = AuthenticatedStreamReader::new(
+            Cursor::new(v2_tampered),
+            test_endpoint.clone(),
+            StreamResponseAuthVersion::V2,
+            StreamResponseAuthDomain::ReadFileStream,
+            v2_url,
+            Method::GET,
+            v2_nonce,
+        );
+        let err = v2_bad.read_to_end(&mut Vec::new()).await.expect_err("tampered v2 must fail");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         STREAM_AUTH_PINNED_ENDPOINTS
             .write()
             .remove(&normalize_stream_auth_endpoint(&test_endpoint));
@@ -3695,8 +3793,9 @@ mod tests {
         let endpoint = format!("http://pin-stream-test-{}.invalid:9000", Uuid::new_v4());
         let empty = HeaderMap::new();
         assert!(
-            !should_authenticate_response_stream(&endpoint, &empty, false)
+            should_authenticate_response_stream(&endpoint, &empty, false)
                 .expect("unpinned legacy peer allowed when strict is off")
+                .is_none()
         );
         assert!(
             should_authenticate_response_stream(&endpoint, &empty, true).is_err(),
@@ -3707,10 +3806,20 @@ mod tests {
         // (prevents an unauthenticated on-path attacker from DoS-pinning a legacy peer).
         let mut valid_headers = HeaderMap::new();
         valid_headers.insert(STREAM_RESPONSE_AUTH_HEADER, HeaderValue::from_static(STREAM_RESPONSE_AUTH_V1));
-        assert!(should_authenticate_response_stream(&endpoint, &valid_headers, false).expect("valid header should enable auth"));
+        assert_eq!(
+            should_authenticate_response_stream(&endpoint, &valid_headers, false).expect("valid v1 header should enable auth"),
+            Some(StreamResponseAuthVersion::V1)
+        );
+        let mut v2_headers = HeaderMap::new();
+        v2_headers.insert(STREAM_RESPONSE_AUTH_HEADER, HeaderValue::from_static(STREAM_RESPONSE_AUTH_V2));
+        assert_eq!(
+            should_authenticate_response_stream(&endpoint, &v2_headers, false).expect("valid v2 header should enable auth"),
+            Some(StreamResponseAuthVersion::V2)
+        );
         assert!(
-            !should_authenticate_response_stream(&endpoint, &empty, false)
+            should_authenticate_response_stream(&endpoint, &empty, false)
                 .expect("header without verified MAC must not pin legacy peer")
+                .is_none()
         );
 
         // Duplicate or unknown header values fail closed.
@@ -3731,6 +3840,7 @@ mod tests {
         let mut reader = AuthenticatedStreamReader::new(
             Cursor::new(eof.to_vec()),
             endpoint.clone(),
+            StreamResponseAuthVersion::V1,
             StreamResponseAuthDomain::WalkDir,
             url,
             Method::GET,
@@ -3783,6 +3893,7 @@ mod tests {
         let mut reader = AuthenticatedStreamReader::new(
             Cursor::new(eof.to_vec()),
             endpoint.clone(),
+            StreamResponseAuthVersion::V1,
             StreamResponseAuthDomain::ReadFileStream,
             url,
             Method::GET,
@@ -3803,8 +3914,9 @@ mod tests {
         );
         // Non-strict mode allows unframed legacy stream once peer proves a new authenticated boot_epoch.
         assert!(
-            !should_authenticate_response_stream(&endpoint, &empty, false)
+            should_authenticate_response_stream(&endpoint, &empty, false)
                 .expect("authenticated peer restart should unpin stream auth in non-strict mode")
+                .is_none()
         );
 
         let _ = clear_peer_replay_state_for_addr(&endpoint);
