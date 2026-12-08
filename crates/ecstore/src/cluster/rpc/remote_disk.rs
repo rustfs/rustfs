@@ -4210,9 +4210,12 @@ fn decode_batch_read_version_response_items(
             );
         }
 
+        // The binary payload is authoritative. Release any compatibility copy
+        // before allocating decoded metadata for the batch.
+        drop(response.batch_read_version_resps);
         let mut batch_read_version_resps = Vec::with_capacity(response.batch_read_version_resps_bin.len());
-        for (index, buf) in response.batch_read_version_resps_bin.iter().enumerate() {
-            let resp = decode_msgpack_or_json::<BatchReadVersionResp>(buf, "", "BatchReadVersionResp").map_err(|err| {
+        for (index, buf) in response.batch_read_version_resps_bin.into_iter().enumerate() {
+            let resp = decode_msgpack_or_json::<BatchReadVersionResp>(&buf, "", "BatchReadVersionResp").map_err(|err| {
                 Error::other(format!("decode BatchReadVersionResp msgpack item {index} from {endpoint} failed: {err}"))
             })?;
             if resp.success {
@@ -4228,8 +4231,8 @@ fn decode_batch_read_version_response_items(
         crate::cluster::rpc::runtime_sources::record_response_json_fallback("BatchReadVersionResp");
     }
     let mut batch_read_version_resps = Vec::with_capacity(response.batch_read_version_resps.len());
-    for (index, json_str) in response.batch_read_version_resps.iter().enumerate() {
-        let resp = serde_json::from_str::<BatchReadVersionResp>(json_str).map_err(|err| {
+    for (index, json_str) in response.batch_read_version_resps.into_iter().enumerate() {
+        let resp = serde_json::from_str::<BatchReadVersionResp>(&json_str).map_err(|err| {
             crate::cluster::rpc::runtime_sources::record_response_json_decode_error("BatchReadVersionResp");
             Error::other(format!("decode BatchReadVersionResp json item {index} from {endpoint} failed: {err}"))
         })?;
