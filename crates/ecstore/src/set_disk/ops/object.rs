@@ -4983,7 +4983,23 @@ impl SetDisks {
             );
         }
 
-        let mut shuffle_disks = Self::shuffle_disks_owned(disks, &fi.erasure.distribution);
+        // FileInfo::new_for_object generated this cyclic distribution locally.
+        let distribution = &fi.erasure.distribution;
+        let mut shuffle_disks = disks;
+        if distribution.len() == shuffle_disks.len()
+            && let Some(offset) = distribution.first().and_then(|index| index.checked_sub(1))
+            && offset < shuffle_disks.len()
+        {
+            debug_assert!(
+                distribution
+                    .iter()
+                    .copied()
+                    .eq((offset + 1..=shuffle_disks.len()).chain(1..=offset))
+            );
+            shuffle_disks.rotate_right(offset);
+        } else {
+            shuffle_disks = Self::shuffle_disks_owned(shuffle_disks, distribution);
+        }
 
         let tmp_id = Uuid::new_v4();
         let mut tmp_dir_buffer = Uuid::encode_buffer();
