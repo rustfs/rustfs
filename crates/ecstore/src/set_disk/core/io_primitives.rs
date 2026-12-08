@@ -7817,7 +7817,7 @@ impl SetDisks {
         disks: &[Option<DiskStore>],
         opts: &UpdateMetadataOpts,
     ) -> disk::error::Result<()> {
-        if fi.metadata.is_empty() && !opts.replace_user_metadata {
+        if fi.metadata.is_empty() && !opts.replace_user_metadata && opts.audited_replica_patch.is_none() {
             return Ok(());
         }
 

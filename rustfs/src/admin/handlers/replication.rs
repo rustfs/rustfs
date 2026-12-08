@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod metadata_repair;
+
 use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope, authorize_admin_envelope_with_scope};
 use crate::admin::handlers::site_replication::site_replication_peer_deployment_id_for_endpoint;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
@@ -628,6 +630,7 @@ pub fn register_replication_route(r: &mut S3Router<AdminOperation>) -> std::io::
         AdminOperation(&ReplicationMrfHandler {}),
     )?;
 
+    metadata_repair::register_routes(r)?;
     Ok(())
 }
 

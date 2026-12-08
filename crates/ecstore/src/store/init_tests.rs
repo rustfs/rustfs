@@ -6236,6 +6236,160 @@ async fn tag_updates_skip_active_rebalance_source_pool() {
 
 #[tokio::test]
 #[serial_test::serial(storage_class_env)]
+async fn audited_replica_multi_pool_repairs_preserve_exact_version() {
+    use crate::bucket::replication::replication_audit_repair::replica_user_metadata;
+    use crate::bucket::replication::{
+        AuditedReplicaRepairKind, LegacyChecksumReceipt, LegacyReplicaRepairEvidence, LegacyReplicaVersionSnapshot,
+    };
+    use crate::disk::{DiskAPI as _, ReadOptions};
+    use crate::object_api::ReplicaTagRepairCondition;
+    use rustfs_filemeta::metadata_keys::REPLICATION_STATUS;
+    use rustfs_rio::{Checksum, ChecksumType};
+    use rustfs_utils::crypto::hex_sha256;
+    use rustfs_utils::http::{SUFFIX_TAGGING_TIMESTAMP, get_consistent_str, insert_str};
+    use time::format_description::well_known::Rfc3339;
+
+    let temp = tempfile::tempdir().expect("create isolated replica repair store");
+    let (_ctx, store, shutdown) =
+        without_storage_class_env(build_isolated_test_store(temp.path(), "replica-repair", &[4, 4])).await;
+    let _shutdown = shutdown.drop_guard();
+    crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+    let bucket = format!("legacy-replica-repair-{}", Uuid::new_v4());
+    let object = "legacy.bin";
+    store
+        .make_bucket(&bucket, &MakeBucketOptions::default())
+        .await
+        .expect("create bucket");
+
+    let payload = b"legacy replica payload".repeat(4096);
+    let digest = hex_sha256(&payload, str::to_owned);
+    let checksum = Checksum::new_from_data(ChecksumType::CRC32, &payload).expect("CRC32 of original bytes");
+    let mut seed = ObjectOptions {
+        versioned: true,
+        user_defined: HashMap::from([
+            (REPLICATION_STATUS.to_owned(), "REPLICA".to_owned()),
+            ("crc32".to_owned(), checksum.encoded.clone()),
+            ("x-amz-meta-owner".to_owned(), "team".to_owned()),
+        ]),
+        ..Default::default()
+    };
+    insert_str(&mut seed.user_defined, SUFFIX_TAGGING_TIMESTAMP, "2024-01-01T00:00:00Z".to_owned());
+    let target_pool = &store.pools[1];
+    let seeded = target_pool
+        .put_object(&bucket, object, &mut PutObjReader::from_vec(payload), &seed)
+        .await
+        .expect("write legacy replica on the destination pool");
+    let version = seeded.version_id.expect("versioned PUT returns its version");
+    let set = target_pool.get_disks_by_key(object);
+    assert!(store.pools[0].disk_set[0].shares_namespace_lock_domain(&set).await);
+    let disk = set.disks.read().await[0].clone().expect("local fixture disk");
+    let raw = disk
+        .read_version("", &bucket, object, &version.to_string(), &ReadOptions::default())
+        .await
+        .expect("read legacy disk version");
+    assert_eq!(raw.metadata.get(REPLICATION_STATUS).map(String::as_str), Some("REPLICA"));
+    assert!(raw.replication_status().is_empty(), "fixture has only the legacy replica marker");
+    assert!(raw.checksum.is_none());
+    mark_test_pool_decommissioning(&store, 0).await;
+
+    let read = ObjectOptions {
+        version_id: Some(version.to_string()),
+        versioned: true,
+        suppress_read_repair: true,
+        ..Default::default()
+    };
+    let read_exact = || async {
+        let mut reader = store
+            .get_object_reader(&bucket, object, None, HeaderMap::new(), &read)
+            .await
+            .expect("read exact object version");
+        let body = reader.read_all().await.expect("read the full object");
+        assert_eq!(hex_sha256(&body, str::to_owned), digest);
+        assert_eq!(reader.object_info.version_id, Some(version));
+        assert_eq!(reader.object_info.data_dir, seeded.data_dir);
+        assert_eq!(reader.object_info.mod_time, seeded.mod_time);
+        assert_eq!(reader.object_info.etag, seeded.etag);
+        reader.object_info
+    };
+
+    let before = read_exact().await;
+    let incoming_clock = OffsetDateTime::parse("2024-02-01T00:00:00Z", &Rfc3339).expect("historical tag time");
+    let tag_repair = ObjectOptions {
+        replication_request: true,
+        replication_tagging_timestamp: Some(incoming_clock),
+        replica_tag_repair: Some(ReplicaTagRepairCondition {
+            version_id: version,
+            etag: before.etag.clone().expect("legacy ETag"),
+        }),
+        ..read.clone()
+    };
+    store
+        .put_object_tags(&bucket, object, "owner=source", &tag_repair)
+        .await
+        .expect("use the held multi-pool write lock");
+    let tagged = read_exact().await;
+    assert_eq!(tagged.user_tags.as_str(), "owner=source");
+
+    let snapshot = |bucket, bucket_incarnation_id, data_dir| LegacyReplicaVersionSnapshot {
+        bucket,
+        bucket_incarnation_id,
+        version_id: version,
+        data_dir,
+        etag: before.etag.clone().expect("legacy ETag"),
+        object_mtime: before.mod_time.expect("legacy modification time"),
+        user_metadata: replica_user_metadata(&tagged),
+        tags: crate::bucket::tagging::decode_tags(&tagged.user_tags),
+    };
+    let incarnation = store.bucket_incarnation_id(&bucket).await.expect("read bucket incarnation");
+    let mut source = snapshot("legacy-source".to_owned(), Uuid::new_v4(), Uuid::new_v4());
+    source.user_metadata.remove("crc32");
+    let checksum_repair = ObjectOptions {
+        expected_bucket_incarnation_id: Some(incarnation),
+        audited_replica_repair: Some(Arc::new(LegacyReplicaRepairEvidence {
+            key: object.to_owned(),
+            source_release: "1.0.0-beta.11".to_owned(),
+            source,
+            target: snapshot(bucket.clone(), incarnation, before.data_dir.expect("legacy data directory")),
+            body_size: before.size,
+            body_sha256: digest.clone(),
+            source_target_receipt_id: "historical-put".to_owned(),
+            target_receipt_id: "historical-put".to_owned(),
+            target_last_category_write_id: "historical-put".to_owned(),
+            repair: AuditedReplicaRepairKind::Crc32 {
+                value: checksum.encoded.clone(),
+                target_receipt: LegacyChecksumReceipt::SinglePutWithoutProtocolChecksum,
+            },
+        })),
+        ..read.clone()
+    };
+    for _ in 0..2 {
+        store
+            .put_object_metadata(&bucket, object, &checksum_repair)
+            .await
+            .expect("apply or replay the exact disk patch");
+        let repaired = read_exact().await;
+        assert_eq!(repaired.checksum, Some(checksum.to_bytes(&[])));
+        assert!(!repaired.user_defined.contains_key("crc32"));
+        assert_eq!(repaired.user_defined.get("x-amz-meta-owner"), before.user_defined.get("x-amz-meta-owner"));
+        assert_eq!(repaired.user_tags.as_str(), "owner=source");
+    }
+
+    store
+        .delete_object_tags(&bucket, object, &read)
+        .await
+        .expect("record a local deletion on the legacy replica");
+    let deleted = read_exact().await;
+    let clock = get_consistent_str(&deleted.user_defined, SUFFIX_TAGGING_TIMESTAMP).expect("both aliases store the local clock");
+    assert!(OffsetDateTime::parse(clock, &Rfc3339).expect("local tag time") > incoming_clock);
+    assert!(matches!(
+        store.put_object_tags(&bucket, object, "owner=source", &tag_repair).await,
+        Err(Error::PreconditionFailed)
+    ));
+    assert!(read_exact().await.user_tags.is_empty());
+}
+
+#[tokio::test]
+#[serial_test::serial(storage_class_env)]
 async fn multipart_listing_skips_active_rebalance_source_pool() {
     let temp_dir = tempfile::tempdir().expect("create multipart writer-fencing store dir");
     let (_ctx, store, shutdown) =

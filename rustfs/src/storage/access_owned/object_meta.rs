@@ -112,6 +112,44 @@ pub(crate) async fn authorize_put_object_tagging<R: AuthorizationRequest + ?Size
     .await
 }
 
+pub(crate) async fn authorize_replica_tag_repair<R: AuthorizationRequest + ?Sized>(
+    req: &mut R,
+    server: &ServerContextSlot,
+    bucket: &str,
+    key: &str,
+    version_id: &str,
+    tags: RequestedObjectTags,
+) -> S3Result<()> {
+    req.install_requested_object_tags(tags);
+    authorize_metadata_mutation(
+        req,
+        server,
+        bucket,
+        key,
+        Some(version_id),
+        Action::S3Action(S3Action::ReplicateTagsAction),
+    )
+    .await
+}
+
+pub(crate) async fn authorize_replica_checksum_repair<R: AuthorizationRequest + ?Sized>(
+    req: &mut R,
+    server: &ServerContextSlot,
+    bucket: &str,
+    key: &str,
+    version_id: &str,
+) -> S3Result<()> {
+    authorize_metadata_mutation(
+        req,
+        server,
+        bucket,
+        key,
+        Some(version_id),
+        Action::S3Action(S3Action::ReplicateObjectAction),
+    )
+    .await
+}
+
 /// Authorize the hold from the decoded XML for the exact version the request names.
 pub(crate) async fn authorize_put_object_legal_hold<R: AuthorizationRequest + ?Sized>(
     req: &mut R,

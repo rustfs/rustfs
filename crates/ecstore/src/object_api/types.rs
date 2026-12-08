@@ -1310,6 +1310,13 @@ impl std::fmt::Debug for GetObjectSink {
     }
 }
 
+/// In-process identity check for a tagged replica version. Never persisted or sent over RPC.
+#[derive(Clone)]
+pub struct ReplicaTagRepairCondition {
+    pub version_id: Uuid,
+    pub etag: String,
+}
+
 #[derive(Default, Clone)]
 pub struct ObjectOptions {
     /// Exclusive per-operation read resolver. Never persisted or sent over RPC.
@@ -1486,6 +1493,11 @@ pub struct ObjectOptions {
     /// request; None when the source never modified the category. Only the
     /// replication-authorized options builders may set these.
     pub replication_tagging_timestamp: Option<OffsetDateTime>,
+    /// Restricts the metadata-only repair operation to a confirmed replica.
+    /// Must come from the authorized replica tag repair handler.
+    pub replica_tag_repair: Option<ReplicaTagRepairCondition>,
+    /// In-process only. A matching target payload and bucket incarnation are required before mutation.
+    pub audited_replica_repair: Option<Arc<crate::bucket::replication::LegacyReplicaRepairEvidence>>,
     pub replication_retention_timestamp: Option<OffsetDateTime>,
     pub replication_legalhold_timestamp: Option<OffsetDateTime>,
     /// Authorized SSE-C replication passthrough: the body is already
@@ -2543,13 +2555,7 @@ impl ObjectInfo {
             .map(|v| v.replicate_decision_str.clone())
             .unwrap_or_default();
 
-        let mut replication_status = replication_status_from_filemeta(fi.replication_status());
-        if replication_status.is_empty()
-            && let Some(status) = metadata.get(metadata_keys::REPLICATION_STATUS)
-            && status == ReplicationStatusType::Replica.as_str()
-        {
-            replication_status = ReplicationStatusType::Replica;
-        }
+        let replication_status = object_replication_status(fi, &metadata);
 
         let version_purge_status = version_purge_status_from_filemeta(fi.version_purge_status());
 
