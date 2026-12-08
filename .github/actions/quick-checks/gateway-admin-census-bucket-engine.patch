@@ -1,0 +1,129 @@
+diff --git a/scripts/rustfs_listing_handler.py b/scripts/rustfs_listing_handler.py
+index 7949f332..52d09e31 100644
+--- a/scripts/rustfs_listing_handler.py
++++ b/scripts/rustfs_listing_handler.py
+@@ -5,7 +5,7 @@
+ HELPERS = "rustfs/src/server/gateway_handlers/mod.rs"
+
+
+-def verify(host, read, function, one, shapes, fail):
++def verify(host, read, function, one, shapes, fail, *, with_bucket_engine):
+     """Return whether the installed handler checks deferred SSE refusals and counts the operation."""
+     call = one(
+         r"impl<O: Listing> Handler<O> for Listings\s*\{\s*async fn call\([^{}]+\{\s*"
+@@ -16,8 +16,12 @@ def verify(host, read, function, one, shapes, fail):
+     bucket = r"let bucket = request \.context\(\) \.bucket\(\) \.ok_or_else\(\|\| "
+     missing = r's3_error!\(InternalError, "[^"]*"\)'
+     owned = r"\? \.as_str\(\) \.to_owned\(\); "
+-    answer = (r"let body = metadata_listing::answer\(&envelope, O::LISTING, bucket\)\.await\?; "
+-              r'Ok\(Resp::new\(AdminResponse::bytes\("application/xml", body\)\)\)')
++    engine_admission = r"refuse_unrouted\(&bucket, O::NAME\)\?; " if with_bucket_engine else ""
++    answer = (
++        engine_admission
++        + r"let body = metadata_listing::answer\(&envelope, O::LISTING, bucket\)\.await\?; "
++        r'Ok\(Resp::new\(AdminResponse::bytes\("application/xml", body\)\)\)'
++    )
+     if call["legacy"]:
+         shapes(admit + r"\.await\?; " + bucket + missing + r"\)" + owned
+                + r"metadata_listing::authorize\(&mut envelope, O::LISTING, &bucket\)\.await\?; " + answer,
+diff --git a/scripts/rustfs_metadata_listing_routes.py b/scripts/rustfs_metadata_listing_routes.py
+index 650096c7..1b2c7903 100644
+--- a/scripts/rustfs_metadata_listing_routes.py
++++ b/scripts/rustfs_metadata_listing_routes.py
+@@ -993,23 +993,34 @@ def native_tables(root, repository, actions, strip, close, split, fail, admin_ac
+         if stack_declares_lambda_fallback
+         else r"Ok\(Self \{ service, keystone_auth: assembly\.keystone_auth, control_plane: false, \}\)"
+     )
+-    config_delete_dialect, config_delete_install = "", ""
+-    s3_registration = r"let builder = metadata_listing::register\(register\(OPERATIONS, builder, &backend\), &assembly.server_ctx\); "
++    dialect_bindings, installed_dialects, extra_handlers = "", "", ""
+     if "bucket_config_delete::" in assembly:
+-        config_delete_dialect = (
++        dialect_bindings += (
+             r"let config_deletes = bucket_config_delete::dialect\(\)"
+             r"\.map_err\(GatewayAssemblyError::BucketConfigurationDeleteDialect\)\?; "
+         )
+-        config_delete_install = r" ?\.dialect\(&config_deletes\)"
++        installed_dialects += r" ?\.dialect\(&config_deletes\)"
++        extra_handlers += r"let builder = bucket_config_delete::register\(builder, &backend\); "
++    with_bucket_engine = "bucket_engine::" in assembly
++    if with_bucket_engine:
++        dialect_bindings += (
++            r"let engine_operations = bucket_engine::dialect\(\)"
++            r"\.map_err\(GatewayAssemblyError::BucketEngineOperationDialect\)\?; "
++        )
++        installed_dialects += r" ?\.dialect\(&engine_operations\)"
++        extra_handlers += r"let builder = bucket_engine::register\(builder, &assembly\.server_ctx\); "
++    if extra_handlers:
+         s3_registration = (
+             r"let builder = register\(OPERATIONS, builder, &backend\); "
+-            r"let builder = bucket_config_delete::register\(builder, &backend\); "
+-            r"let builder = metadata_listing::register\(builder, &assembly.server_ctx\); "
++            + extra_handlers
++            + r"let builder = metadata_listing::register\(builder, &assembly.server_ctx\); "
+         )
++    else:
++        s3_registration = r"let builder = metadata_listing::register\(register\(OPERATIONS, builder, &backend\), &assembly.server_ctx\); "
+     shapes(r"let listings = metadata_listing::dialect\(\)\.map_err\(GatewayAssemblyError::MetadataListingDialect\)\?; "
+-           + config_delete_dialect
++           + dialect_bindings
+            + r"let builder = Self::configured_builder\(&assembly, iam, root, authorizer, std::convert::identity\)\? "
+-           r"\.answer_nul_torrent_keys_as_missing\(\) \.dialect\(&listings\)" + config_delete_install + r"; "
++           r"\.answer_nul_torrent_keys_as_missing\(\) \.dialect\(&listings\)" + installed_dialects + r"; "
+            r"let backend = Arc::new\(GatewayBackend::new\(Arc::clone\(&assembly.server_ctx\)\)\); "
+            + s3_registration
+            + r"let service = builder.build\(\).map_err\(GatewayAssemblyError::Service\)\?; "
+@@ -1068,7 +1079,7 @@ def native_tables(root, repository, actions, strip, close, split, fail, admin_ac
+     shapes(r"let listings = Arc::new\(Listings \{ server_ctx: Arc::clone\(server_ctx\), \}\); builder "
+            + rf"\.register::<{kinds[0]}, _>\(Arc::clone\(&listings\)\) \.register::<{kinds[1]}, _>\(listings\)",
+            function(host, "register"), "registered listing handlers")
+-    counted = listing_handler.verify(host, read, function, one, shapes, fail)
++    counted = listing_handler.verify(host, read, function, one, shapes, fail, with_bucket_engine=with_bucket_engine)
+     app = read(NATIVE_ACCESS)
+     shapes(r"authorize_bucket_listing\(req, bucket, listing.action\(\)\).await", function(app, "authorize"), "listing access")
+     arms = re.fullmatch(r"match self \{ (.*?) \}", function(app, "action"))
+diff --git a/scripts/test_metadata_listing_routes.py b/scripts/test_metadata_listing_routes.py
+index c0834c61..cc56e220 100644
+--- a/scripts/test_metadata_listing_routes.py
++++ b/scripts/test_metadata_listing_routes.py
+@@ -1040,6 +1040,40 @@ class NativeMetadataTests(unittest.TestCase):
+                 with self.assertRaises(inventory.InventoryError):
+                     self._run_extension_inventory({**files, path: files[path].replace(before, after)})
+
++        # The bucket-engine dialect and handler must both be installed, and listings must
++        # refuse an engine bucket after authorization and before reading the object layer.
++        stack = metadata.NATIVE_STACK
++        listing = metadata.NATIVE_HANDLER
++        engine_dialect = (
++            "let engine_operations = bucket_engine::dialect()"
++            ".map_err(GatewayAssemblyError::BucketEngineOperationDialect)?;"
++        )
++        engine_install = ".dialect(&engine_operations)"
++        engine_register = "let builder = bucket_engine::register(builder, &assembly.server_ctx);"
++        engine_guard = "refuse_unrouted(&bucket, O::NAME)?;"
++        files[stack] = (files[stack]
++            .replace("let builder = Self::configured_builder", engine_dialect + " let builder = Self::configured_builder")
++            .replace(".dialect(&listings);", ".dialect(&listings) " + engine_install + ";")
++            .replace(
++                "let builder = metadata_listing::register(register(OPERATIONS, builder, &backend), &assembly.server_ctx);",
++                "let builder = register(OPERATIONS, builder, &backend); " + engine_register
++                + " let builder = metadata_listing::register(builder, &assembly.server_ctx);",
++            )
++        )
++        files[listing] = files[listing].replace(
++            "let body = metadata_listing::answer", engine_guard + " let body = metadata_listing::answer",
++        )
++        self.assertEqual(self._run_extension_inventory(files)[0], inventory_rows)
++        for path, missing, error in (
++            (stack, engine_dialect, "unsupported S3 service assembly"),
++            (stack, engine_install, "unsupported S3 service assembly"),
++            (stack, engine_register, "unsupported S3 service assembly"),
++            (listing, engine_guard, "unsupported counted listing authorization order"),
++        ):
++            with self.subTest(missing=missing):
++                with self.assertRaisesRegex(inventory.InventoryError, error):
++                    self._run_extension_inventory({**files, path: files[path].replace(missing, "")})
++
+     def test_pre_native_routes_host_shape_still_passes(self):
+         repo = Path(__file__).resolve().parents[1]
+         pin = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()

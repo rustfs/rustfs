@@ -231,12 +231,12 @@ jobs:
           SWEEP_ROOT: ${{ runner.temp }}/validation-sweep
         run: |
           set -uo pipefail
-          mkdir -p "${SWEEP_ROOT}/results"
+          mkdir -p "${SWEEP_ROOT:?}/results"
           : > "${SWEEP_ROOT}/results.txt"
           while read -r CASE_ID; do
             [ -n "${CASE_ID}" ] || continue
             echo "::group::case ${CASE_ID}"
-            rm -rf "${SWEEP_ROOT}/run"
+            rm -rf "${SWEEP_ROOT:?}/run"
             if ./auto-testing/scripts/run_validation_case.sh \
                  "${CASE_ID}" "${SWEEP_ROOT}/candidate.json" \
                  "${AUTO_TESTING_SHA}" "${SWEEP_ROOT}/run" \
