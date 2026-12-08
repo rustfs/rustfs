@@ -192,6 +192,10 @@ The default's roughly 4,700 faults per 4 MiB GET represent about 18 MiB of zeroe
 
 Set `MIMALLOC_PURGE_DELAY=100` or `1000` only when the workload matches this profile and the running release still forces immediate purging: repeated 1-4 MiB range GETs on page-cached objects, kernel CPU dominated by page faults, and 20-25 MiB of added anonymous RSS acceptable. The evidence comes from one host and one release, so mixed, write-heavy, or cold-cache workloads may show a different balance. This is an operator workaround for affected releases pending a buffer-pool decision; after #10124 the main default is mimalloc's 1000 ms, and this section does not change any default.
 
+#### Single-drive Range GET
+
+For plain single-part objects on one local drive (EC:0), ordinary 1–4 MiB Range GETs without a specific version or part number use a single-shard range reader when the on-disk stripe is at most 1 MiB and the shard has no legacy padding. It uses the existing shard open strategy and reads only the covering authenticated frames from the persisted layout. When an object uses smaller read-quantum frames, range edges are aligned to those frames. Verified slices can then be served directly from owned buffers. Set `RUSTFS_GET_MID_SIZE_STREAMING_ENABLE=false` at startup to restore the legacy range reader. This switch also controls the existing bounded reader for whole objects larger than 128 KiB and up to 512 KiB.
+
 #### Runtime workers for small-object GETs
 
 RustFS sizes its default Tokio worker pool from the effective CPU count, capped at 16. On a four-node cluster with four effective CPUs per node, try `RUSTFS_RUNTIME_WORKER_THREADS=3` as a deployment override for a workload dominated by 32 KiB GETs. The [four-node worker-count experiment](https://github.com/rustfs/backlog/issues/3418#issuecomment-7439441894) used a diagnostic build at 1,500 GET/s across the cluster, balanced across all four ingress nodes, with 64 clients reading 64 fixed objects and ReadVersion coalescing disabled.
