@@ -43,7 +43,7 @@ use rustfs_s3_types::{Body, S3Result, s3_error};
 use sha2::{Digest, Sha256};
 use std::future::Future;
 use std::sync::Arc;
-use tracing::{error, info, warn};
+use tracing::{Instrument, error, info, warn};
 
 /// Path to store KMS configuration in the cluster metadata
 const KMS_CONFIG_PATH: &str = "config/kms_config.json";
@@ -290,30 +290,33 @@ fn ensure_kms_request_persistable(request: &ConfigureKmsRequest) -> Result<(), S
 
 /// Save KMS configuration to cluster storage
 fn save_kms_config(config: &KmsConfig) -> BoxFuture<'_, Result<(), String>> {
-    Box::pin(async move {
-        ensure_kms_config_persistable(config)?;
+    Box::pin(
+        async move {
+            ensure_kms_config_persistable(config)?;
 
-        let context = current_app_context();
-        let Some(store) = current_object_store_handle_for_context(context.as_deref()) else {
-            return Err("Storage layer not initialized".to_string());
-        };
+            let context = current_app_context();
+            let Some(store) = current_object_store_handle_for_context(context.as_deref()) else {
+                return Err("Storage layer not initialized".to_string());
+            };
 
-        let data = seal_persisted_kms_config(config, rustfs_kms::config_secret::config_secret_from_env().as_deref())?;
+            let data = seal_persisted_kms_config(config, rustfs_kms::config_secret::config_secret_from_env().as_deref())?;
 
-        save_admin_config(store, KMS_CONFIG_PATH, data)
-            .await
-            .map_err(|e| format!("Failed to save KMS config to storage: {e}"))?;
+            save_admin_config(store, KMS_CONFIG_PATH, data)
+                .await
+                .map_err(|e| format!("Failed to save KMS config to storage: {e}"))?;
 
-        info!(
-            component = LOG_COMPONENT_ADMIN,
-            subsystem = LOG_SUBSYSTEM_KMS,
-            event = "kms_config_persisted",
-            storage_path = KMS_CONFIG_PATH,
-            state = "config_persisted",
-            "admin kms dynamic state"
-        );
-        Ok(())
-    })
+            info!(
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_KMS,
+                event = "kms_config_persisted",
+                storage_path = KMS_CONFIG_PATH,
+                state = "config_persisted",
+                "admin kms dynamic state"
+            );
+            Ok(())
+        }
+        .instrument(tracing::info_span!("save_kms_config")),
+    )
 }
 
 /// Serialize a config for persistence, sealing its secret fields when the
@@ -504,27 +507,33 @@ where
 
 /// Load KMS configuration through an explicitly initialized cluster store.
 pub fn load_kms_config_from_store(store: Arc<ECStore>) -> BoxFuture<'static, Result<Option<KmsConfig>, KmsConfigLoadError>> {
-    load_kms_config_with(|| read_admin_config(store, KMS_CONFIG_PATH))
+    Box::pin(
+        load_kms_config_with(|| read_admin_config(store, KMS_CONFIG_PATH))
+            .instrument(tracing::info_span!("load_kms_config_from_store")),
+    )
 }
 
 /// Load KMS configuration through the running server context.
 pub fn load_kms_config() -> BoxFuture<'static, Option<KmsConfig>> {
-    Box::pin(async move {
-        let context = current_app_context();
-        let Some(store) = current_object_store_handle_for_context(context.as_deref()) else {
-            warn!(
-                event = "kms_config_load_skipped",
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_KMS,
-                result = "config_load_skipped",
-                reason = "storage_uninitialized",
-                "admin kms dynamic state"
-            );
-            return None;
-        };
+    Box::pin(
+        async move {
+            let context = current_app_context();
+            let Some(store) = current_object_store_handle_for_context(context.as_deref()) else {
+                warn!(
+                    event = "kms_config_load_skipped",
+                    component = LOG_COMPONENT_ADMIN,
+                    subsystem = LOG_SUBSYSTEM_KMS,
+                    result = "config_load_skipped",
+                    reason = "storage_uninitialized",
+                    "admin kms dynamic state"
+                );
+                return None;
+            };
 
-        load_kms_config_from_store(store).await.ok().flatten()
-    })
+            load_kms_config_from_store(store).await.ok().flatten()
+        }
+        .instrument(tracing::info_span!("load_kms_config")),
+    )
 }
 
 fn redact_config_secrets(value: &mut serde_json::Value) {
