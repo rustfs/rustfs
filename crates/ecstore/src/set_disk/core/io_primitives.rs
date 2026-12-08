@@ -5361,11 +5361,19 @@ impl SetDisks {
         dst_bucket: &str,
         dst_object: &str,
     ) -> RenameFanoutPlan {
-        let batch_enabled = disks
+        let remote_slots = disks
             .iter()
-            .flatten()
-            .any(|disk| matches!(disk.as_ref(), Disk::Remote(remote) if remote.rename_stream_batch_enabled()));
-        if !batch_enabled {
+            .zip(file_infos)
+            .enumerate()
+            .filter_map(|(slot, (disk, file_info))| {
+                let disk = disk.as_ref()?;
+                match disk.as_ref() {
+                    Disk::Remote(remote) if remote.rename_stream_batch_enabled() => Some((slot, disk, remote, file_info)),
+                    _ => None,
+                }
+            });
+        let mut remote_slots = remote_slots.peekable();
+        if remote_slots.peek().is_none() {
             return RenameFanoutPlan::default();
         }
         let multipart = src_bucket == crate::disk::RUSTFS_META_MULTIPART_BUCKET;
@@ -5376,17 +5384,9 @@ impl SetDisks {
             slots: smallvec::SmallVec<[usize; 4]>,
         }
         let mut candidates = smallvec::SmallVec::<[BatchCandidate<'_>; MAX_ERASURE_SET_DRIVE_COUNT]>::new();
-        for (slot, (disk, file_info)) in disks.iter().zip(file_infos.iter()).enumerate() {
-            let Some(disk) = disk.as_ref() else {
-                continue;
-            };
-            let Disk::Remote(remote) = disk.as_ref() else {
-                continue;
-            };
+        for (slot, disk, remote, file_info) in remote_slots {
             let scanner_lease = scanner_publication_lease_tokens.and_then(|tokens| tokens[slot]);
-            if !remote.rename_stream_batch_enabled()
-                || !Self::ordinary_rename_batch_eligible(file_info, scanner_lease, multipart, incarnation_bound)
-            {
+            if !Self::ordinary_rename_batch_eligible(file_info, scanner_lease, multipart, incarnation_bound) {
                 continue;
             }
             if let Some(candidate) = candidates.iter_mut().find(|candidate| candidate.addr == remote.addr) {
