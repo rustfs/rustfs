@@ -98,6 +98,8 @@ pub(crate) struct GatewayAssembly {
     pub(crate) region: Option<String>,
     /// The virtual-hosted-style base domains of the S3 listener, as the legacy stack reads them.
     pub(crate) server_domains: Vec<String>,
+    /// Whether this listener shares its origin with the browser Console.
+    pub(crate) console_origin: bool,
     /// `RUSTFS_HTTP_REQUEST_BODY_READ_TIMEOUT`: the longest silence between two body reads. Zero
     /// disables the bound, as it does on the legacy stack.
     pub(crate) body_read_timeout: Duration,
@@ -262,6 +264,11 @@ impl GatewayStack {
             .dialect(&listings)
             .dialect(&config_deletes)
             .dialect(&engine_operations);
+        let builder = if assembly.console_origin {
+            builder.stage_filter(rustfs_gateway::response_filter(super::console_response::filter_s3))
+        } else {
+            builder
+        };
         let backend = Arc::new(GatewayBackend::new(Arc::clone(&assembly.server_ctx)));
         let builder = register(OPERATIONS, builder, &backend);
         let builder = bucket_config_delete::register(builder, &backend);
@@ -564,6 +571,7 @@ impl TestGateway {
             root_secret_key: Self::SECRET_KEY.to_owned(),
             region: None,
             server_domains: Vec::new(),
+            console_origin: false,
             body_read_timeout: Duration::from_secs(300),
             keystone_auth: None,
         })

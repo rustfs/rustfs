@@ -14,6 +14,7 @@
 
 pub(crate) mod audit;
 mod compress;
+mod console_response;
 pub mod cors;
 mod event;
 mod gateway_authorizer;
