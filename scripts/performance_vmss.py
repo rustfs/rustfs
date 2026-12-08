@@ -73,6 +73,7 @@ RETRYABLE_MARKERS = (
     "too many requests",
     "internalservererror",
     "another operation",
+    "anotheroperationinprogress",
     "conflict",
     "(429)",
     "in progress",
@@ -82,6 +83,10 @@ RETRYABLE_MARKERS = (
 
 class LabInventoryError(Exception):
     """The scale set or the jumpbox inventory cannot be used for this run."""
+
+
+class RetryableAzureError(Exception):
+    """Transient Azure response. Callers that have a deadline keep trying."""
 
 
 @dataclass
@@ -154,7 +159,10 @@ class Config:
     nodes: tuple[str, ...]
     ssh_user: str
     paths: Paths
-    scale_attempts: int = 3
+    # How long to keep retrying Conflict / AnotherOperationInProgress / 429.
+    # A fixed attempt count finishes in about half a minute, which is shorter
+    # than an in-flight scale that teardown has to wait out.
+    scale_retry_timeout: int = 600
     scale_timeout: int = 300
     provision_timeout: int = 600
     ssh_timeout: int = 600
@@ -224,8 +232,9 @@ def config_from_environ() -> Config:
 def validate_target(config: Config) -> None:
     if not NAME_RE.fullmatch(config.resource_group) or not NAME_RE.fullmatch(config.vmss_name):
         raise LabInventoryError("VMSS resource group or name contains unsupported characters")
-    if config.scale_attempts < 1 or min(
-        config.scale_timeout, config.provision_timeout, config.ssh_timeout, config.teardown_timeout,
+    if min(
+        config.scale_retry_timeout, config.scale_timeout, config.provision_timeout,
+        config.ssh_timeout, config.teardown_timeout,
     ) < 1:
         raise LabInventoryError("VMSS wait settings must be positive")
 
@@ -415,7 +424,12 @@ def require_login(ctx: Context) -> None:
 
 
 def drain(ctx: Context) -> None:
-    if sku_capacity(ctx) == 0 and instance_count(ctx) == 0:
+    try:
+        already_empty = sku_capacity(ctx) == 0 and instance_count(ctx) == 0
+    except RetryableAzureError as exc:
+        log(f"transient Azure error while reading VMSS state: {exc}")
+        already_empty = False
+    if already_empty:
         log(f"{ctx.config.vmss_name} capacity is already 0")
         return
     log(f"scaling {ctx.config.vmss_name} to 0")
@@ -427,8 +441,10 @@ def drain(ctx: Context) -> None:
 
 
 def scale_to(ctx: Context, capacity: int) -> None:
-    last: CommandFailed | None = None
-    for attempt in range(1, ctx.config.scale_attempts + 1):
+    deadline = ctx.clock.monotonic() + ctx.config.scale_retry_timeout
+    attempt = 0
+    while True:
+        attempt += 1
         try:
             ctx.runner.run(
                 ["az", "vmss", "scale", "--resource-group", ctx.config.resource_group,
@@ -438,8 +454,16 @@ def scale_to(ctx: Context, capacity: int) -> None:
             log(f"scale request for capacity {capacity} completed")
             return
         except CommandFailed as exc:
-            last = exc
             kind = classify_az_failure(exc)
+            if kind == "retryable" and ctx.clock.monotonic() < deadline:
+                log(f"scale to {capacity} was not accepted ({exc}); retrying")
+                ctx.clock.sleep(min(60, 10 * attempt))
+                continue
+            if kind == "retryable":
+                raise LabInventoryError(
+                    f"timed out retrying scale of {ctx.config.vmss_name} to {capacity} "
+                    f"after {attempt} attempts: {exc}"
+                ) from exc
             if kind == "auth":
                 raise LabInventoryError(f"{exc}. {AUTH_HINT}") from exc
             if kind == "quota":
@@ -447,13 +471,9 @@ def scale_to(ctx: Context, capacity: int) -> None:
                     f"{exc}. Azure refused capacity for VMSS {ctx.config.vmss_name}. "
                     "Quota and regional SKU limits are not retried."
                 ) from exc
-            if kind != "retryable" or attempt == ctx.config.scale_attempts:
-                raise LabInventoryError(
-                    f"failed to scale {ctx.config.vmss_name} to {capacity} after {attempt} attempt(s): {exc}"
-                ) from exc
-            log(f"scale to {capacity} was not accepted ({exc}); retrying")
-            ctx.clock.sleep(min(60, 10 * attempt))
-    raise LabInventoryError(f"failed to scale {ctx.config.vmss_name}: {last}")
+            raise LabInventoryError(
+                f"failed to scale {ctx.config.vmss_name} to {capacity} after {attempt} attempt(s): {exc}"
+            ) from exc
 
 
 def wait_for_instances(ctx: Context) -> None:
@@ -560,25 +580,36 @@ def read_addresses(ctx: Context) -> list[str] | None:
 
 
 def az_read(ctx: Context, args: list[str]) -> CommandResult:
-    command = ["az", *args]
+    """Run one Azure read. Every failure is classified, including a later retry.
+
+    Transient errors propagate as ``RetryableAzureError`` so ``wait_until`` can
+    spend its whole deadline on them. A second 429 or an auth failure on the
+    next poll is not left as a raw command error.
+    """
     try:
-        return ctx.runner.run(command, timeout=120)
+        return ctx.runner.run(["az", *args], timeout=120)
     except CommandFailed as exc:
-        if classify_az_failure(exc) != "retryable":
-            if classify_az_failure(exc) == "auth":
-                raise LabInventoryError(f"{exc}. {AUTH_HINT}") from exc
-            raise
-        ctx.clock.sleep(ctx.config.poll_seconds)
-        return ctx.runner.run(command, timeout=120)
+        kind = classify_az_failure(exc)
+        if kind == "auth":
+            raise LabInventoryError(f"{exc}. {AUTH_HINT}") from exc
+        if kind == "retryable":
+            raise RetryableAzureError(str(exc)) from exc
+        raise LabInventoryError(f"{exc}") from exc
 
 
 def wait_until(ctx: Context, timeout: int, description: str, poll) -> None:
     deadline = ctx.clock.monotonic() + timeout
+    last_transient = ""
     while True:
-        if poll():
-            return
+        try:
+            if poll():
+                return
+        except RetryableAzureError as exc:
+            last_transient = str(exc)
+            log(f"transient Azure error while waiting for {description}: {exc}")
         if ctx.clock.monotonic() >= deadline:
-            raise LabInventoryError(f"timed out waiting for {description}")
+            detail = f": {last_transient}" if last_transient else ""
+            raise LabInventoryError(f"timed out waiting for {description}{detail}")
         ctx.clock.sleep(ctx.config.poll_seconds)
 
 

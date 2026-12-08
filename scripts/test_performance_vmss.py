@@ -55,6 +55,9 @@ class Fleet:
         self.boot_failures = 1
         self.boot_attempts: dict[str, int] = {}
         self.scale_errors: list[str] = []
+        self.scale_error_forever = ""
+        self.read_errors_after_scale: list[str] = []
+        self.accept_read_errors = False
         self.account_error = ""
         self.addresses = list(IPS)
         self.append_hosts = False
@@ -69,11 +72,16 @@ class Fleet:
                 return vmss.CommandResult(1, "", self.account_error)
             return vmss.CommandResult(0, "lab-subscription\n", "")
         if args[:3] == ["az", "vmss", "scale"]:
+            if self.scale_error_forever:
+                return vmss.CommandResult(2, "", self.scale_error_forever)
             if self.scale_errors:
                 return vmss.CommandResult(2, "", self.scale_errors.pop(0))
             self.capacity = int(args[args.index("--new-capacity") + 1])
             self.lists_since_scale = 0
+            self.accept_read_errors = self.capacity == 0
             return vmss.CommandResult(0, "", "")
+        if self.accept_read_errors and self.read_errors_after_scale and args[:2] == ["az", "vmss"]:
+            return vmss.CommandResult(1, "", self.read_errors_after_scale.pop(0))
         if args[:3] == ["az", "vmss", "show"]:
             return vmss.CommandResult(0, f"{self.capacity}\n", "")
         if args[:3] == ["az", "vmss", "list-instances"]:
@@ -183,7 +191,7 @@ def make_config(root: Path, **overrides) -> vmss.Config:
         nodes=vmss.TOPOLOGY,
         ssh_user="azureuser",
         paths=paths,
-        scale_attempts=3,
+        scale_retry_timeout=600,
         scale_timeout=30,
         provision_timeout=30,
         ssh_timeout=30,
@@ -398,6 +406,48 @@ class LifecycleTests(unittest.TestCase):
             scales = [args for args in commands(fleet) if args[:3] == ["az", "vmss", "scale"]]
             self.assertEqual(scales[0][scales[0].index("--new-capacity") + 1], "0")
             self.assertEqual(fleet.capacity, 0)
+
+    def test_transient_reads_do_not_abort_teardown(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config, fleet, runner, clock = self.prepare(Path(directory))
+            fleet.capacity = 2
+            fleet.read_errors_after_scale = [
+                "ERROR: (429) Too Many Requests",
+                "ERROR: (429) Too Many Requests",
+            ]
+            vmss.bring_down(config, runner, clock)
+            self.assertEqual(fleet.capacity, 0)
+            self.assertEqual(fleet.read_errors_after_scale, [])
+
+    def test_auth_error_during_teardown_poll_names_the_login(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config, fleet, runner, clock = self.prepare(Path(directory))
+            fleet.capacity = 2
+            fleet.read_errors_after_scale = [
+                "ERROR: (429) Too Many Requests",
+                "ERROR: Please run 'az login' to setup account.",
+            ]
+            with self.assertRaisesRegex(vmss.LabInventoryError, "managed identity or service principal"):
+                vmss.bring_down(config, runner, clock)
+
+    def test_in_progress_scale_is_retried_past_a_short_attempt_cap(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config, fleet, runner, clock = self.prepare(Path(directory))
+            fleet.capacity = 2
+            fleet.scale_errors = ["ERROR: Conflict: AnotherOperationInProgress, being deleted"] * 5
+            vmss.bring_down(config, runner, clock)
+            scales = [args for args in commands(fleet) if args[:3] == ["az", "vmss", "scale"]]
+            self.assertEqual(len(scales), 6)
+            self.assertEqual(fleet.capacity, 0)
+            fleet.capacity = 2
+            fleet.calls.clear()
+            fleet.scale_error_forever = "ERROR: Conflict: AnotherOperationInProgress"
+            short = vmss.Config(**{**config.__dict__, "scale_retry_timeout": 45})
+            with self.assertRaisesRegex(vmss.LabInventoryError, "timed out retrying scale"):
+                vmss.bring_down(short, FakeRunner(fleet), clock)
+            self.assertGreater(
+                sum(args[:3] == ["az", "vmss", "scale"] for args in commands(fleet)), 3,
+            )
 
     def test_topology_and_missing_key_fail_before_azure(self):
         with tempfile.TemporaryDirectory() as directory:
