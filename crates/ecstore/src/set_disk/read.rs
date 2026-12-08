@@ -2841,6 +2841,8 @@ impl SetDisks {
             let part_size = fi.parts[current_part].size;
             let part_remaining = quantized_part_remaining(part_size, part_offset)?;
             let part_length = part_remaining.min(length - total_read);
+            let checksum_algo = part_checksum_algorithm(fi, part_number);
+            let verified_window = !skip_verify_bitrot && !require_reconstruction_surplus && checksum_algo.size() > 0;
             let mut segment_offset = part_offset;
             let mut segment_remaining = part_length;
 
@@ -2919,7 +2921,7 @@ impl SetDisks {
                     read_offset,
                     read_length: read_shard_size,
                     frame_size,
-                    checksum_algo: part_checksum_algorithm(fi, part_number),
+                    checksum_algo: checksum_algo.clone(),
                 };
                 let (reader_setup, reader_setup_elapsed) = setup_multipart_part_readers(
                     files,
@@ -3001,9 +3003,7 @@ impl SetDisks {
                         read_costs,
                         deferred_stripe_handles,
                         deferred_reopeners,
-                        !skip_verify_bitrot
-                            && !require_reconstruction_surplus
-                            && part_checksum_algorithm(fi, part_number).size() > 0,
+                        verified_window,
                     )
                     .await;
                 rustfs_io_metrics::record_get_object_quantized_range_frames(
