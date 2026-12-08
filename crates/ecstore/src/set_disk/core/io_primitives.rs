@@ -3290,7 +3290,7 @@ struct RenameDataObservations<'a> {
     old_current_sizes: &'a [Option<OldCurrentSize>],
     old_current_source_checked_count: usize,
     old_current_source_all_successful_checked: bool,
-    old_current_sources: &'a [Option<FileInfo>],
+    old_current_sources: &'a mut [Option<FileInfo>],
 }
 
 pub(in crate::set_disk) struct RenameDataCommit {
@@ -5058,7 +5058,7 @@ impl SetDisks {
         let old_current_source_quorum_checked = old_current_source_checked_count >= write_quorum;
         let old_current_source = if old_current_source_quorum_checked {
             Self::common_old_current_source_index(old_current_sources, write_quorum)
-                .and_then(|slot| old_current_sources[slot].clone())
+                .and_then(|slot| old_current_sources[slot].take())
         } else {
             None
         };
@@ -5800,7 +5800,7 @@ impl SetDisks {
                                     signatures.record(res.sign);
                                     old_current_sizes[idx] = res.old_current_size;
                                     old_current_source_checked_count += usize::from(res.old_current_source_checked);
-                                    if let Some(source) = res.old_current_source {
+                                    if !sent_commit && let Some(source) = res.old_current_source {
                                         old_current_sources.resize_with(disk_count, || None);
                                         old_current_sources[idx] = Some(source);
                                     }
@@ -5845,7 +5845,7 @@ impl SetDisks {
                                 old_current_sizes: &old_current_sizes,
                                 old_current_source_checked_count,
                                 old_current_source_all_successful_checked: old_current_source_checked_count == success_count,
-                                old_current_sources: &old_current_sources,
+                                old_current_sources: &mut old_current_sources,
                             },
                             write_quorum,
                         );
@@ -5858,6 +5858,7 @@ impl SetDisks {
                             rename_fanout_barrier::wait_for_armed_rename_before_early_ack(&paths.dst_object).await;
                             let _ = commit_tx.send(snapshot_commit);
                         }
+                        old_current_sources.clear();
                         sent_commit = true;
                         tail_after_quorum_started = rustfs_io_metrics::put_stage_timer();
                         if results_seen < disk_count {
