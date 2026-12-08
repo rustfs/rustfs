@@ -3638,12 +3638,22 @@ async fn test_acquire_dist_delete_object_locks_batch_rolls_back_when_quorum_not_
 
     let batch = rustfs_lock::BatchLockRequest::new(set_disks.locker_owner.as_str())
         .with_all_or_nothing(false)
-        .add_write_lock(ObjectKey::new("bucket", "object-a"));
+        .add_write_lock(ObjectKey::new("bucket", "object-a"))
+        .add_write_lock(ObjectKey::new("other-bucket", "object-a"));
 
     let (failed_map, locked_objects, held_lock_ids_by_client) = set_disks.acquire_dist_delete_object_locks_batch(&batch).await;
 
     assert!(locked_objects.is_empty());
-    assert!(failed_map.contains_key(&("bucket".to_string(), "object-a".to_string())));
+    assert!(
+        failed_map
+            .get("bucket")
+            .is_some_and(|failures| failures.contains_key("object-a"))
+    );
+    assert!(
+        failed_map
+            .get("other-bucket")
+            .is_some_and(|failures| failures.contains_key("object-a"))
+    );
     assert_eq!(held_lock_ids_by_client.iter().map(Vec::len).sum::<usize>(), 0);
 
     let local_lock = NamespaceLock::with_local_manager("node-1".to_string(), manager);
@@ -3740,8 +3750,16 @@ async fn test_acquire_dist_delete_object_locks_batch_fails_early_and_cleans_up_l
         "batch distributed delete locks should fail as soon as quorum becomes impossible"
     );
     assert!(locked_objects.is_empty());
-    assert!(failed_map.contains_key(&("bucket".to_string(), "object-a".to_string())));
-    assert!(failed_map.contains_key(&("bucket".to_string(), "object-b".to_string())));
+    assert!(
+        failed_map
+            .get("bucket")
+            .is_some_and(|failures| failures.contains_key("object-a"))
+    );
+    assert!(
+        failed_map
+            .get("bucket")
+            .is_some_and(|failures| failures.contains_key("object-b"))
+    );
     assert_eq!(held_lock_ids_by_client.iter().map(Vec::len).sum::<usize>(), 0);
 
     tokio::time::sleep(Duration::from_millis(350)).await;
@@ -6647,6 +6665,44 @@ fn read_path_shape_rejects_mismatched_metadata_copies_and_transforms() {
 }
 
 #[test]
+fn read_path_plan_from_classification_preserves_independent_metadata_checks() {
+    let (object_info, fi, _) = direct_memory_test_metadata(1024);
+    let check = |object_info: &ObjectInfo, fi: &FileInfo, class| {
+        let range = (class == GetCodecStreamingObjectClass::Range).then_some(HTTPRangeSpec {
+            start: 0,
+            end: 10,
+            is_suffix_length: false,
+        });
+        assert_eq!(classify_get_codec_streaming_object_class(&range, object_info, fi), class);
+        assert_eq!(
+            ReadPathPlan::from_classification(object_info, fi, class),
+            ReadPathPlan::new(object_info, fi),
+        );
+    };
+
+    check(&object_info, &fi, GetCodecStreamingObjectClass::PlainSinglePart);
+    check(&object_info, &fi, GetCodecStreamingObjectClass::Range);
+    let mut compressed = fi.clone();
+    compressed
+        .metadata
+        .insert("X-Minio-Internal-Compression".to_owned(), "zstd".to_owned());
+    check(&object_info, &compressed, GetCodecStreamingObjectClass::Compressed);
+    let mut encrypted = fi.clone();
+    encrypted
+        .metadata
+        .insert("X-Amz-Server-Side-Encryption".to_owned(), "AES256".to_owned());
+    check(&object_info, &encrypted, GetCodecStreamingObjectClass::PlainSinglePart);
+    check(&object_info, &encrypted, GetCodecStreamingObjectClass::Range);
+    let mut transitional = fi.clone();
+    transitional.transition_status = TRANSITION_COMPLETE.to_owned();
+    assert!(transitional.is_remote());
+    check(&object_info, &transitional, GetCodecStreamingObjectClass::PlainSinglePart);
+    let mut bad_geometry = fi;
+    bad_geometry.parts[0].size += 1;
+    check(&object_info, &bad_geometry, GetCodecStreamingObjectClass::PlainSinglePart);
+}
+
+#[test]
 fn inline_fast_path_rejects_part_number_requests() {
     let (mut object_info, mut fi, opts) = direct_memory_test_metadata(1024);
     object_info.inlined = true;
@@ -7325,6 +7381,38 @@ fn inline_frame_decoder_shares_single_shard_payload_after_metadata_drop() {
         assert_eq!(body.as_ptr(), raw[checksum.size()..].as_ptr());
         drop(file);
         assert_eq!(body.as_ref(), payload.as_slice());
+    }
+}
+
+#[tokio::test]
+async fn inline_data_shards_direct_read_shares_a_single_verified_frame() {
+    let payload = b"single shard direct body";
+    let checksum = HashAlgorithm::HighwayHash256S;
+    let mut encoded = checksum.hash_encode(payload).as_ref().to_vec();
+    encoded.extend_from_slice(payload);
+    let file = FileInfo {
+        data: Some(Bytes::from(encoded)),
+        ..Default::default()
+    };
+    let raw = file.data.as_ref().expect("encoded inline frame");
+    for size in [payload.len(), payload.len() - 1] {
+        let mut readers = build_inline_bitrot_readers_from_refs_with_frame_size(
+            &[&file],
+            "bucket",
+            "object",
+            payload.len(),
+            payload.len(),
+            payload.len(),
+            &checksum,
+            false,
+        )
+        .await
+        .expect("inline reader");
+        let body = try_read_inline_data_shards_direct(&mut readers, 1, payload.len(), size)
+            .await
+            .expect("verified direct body");
+        assert_eq!(body.as_ref(), &payload[..size]);
+        assert_eq!(body.as_ptr(), raw[checksum.size()..].as_ptr());
     }
 }
 

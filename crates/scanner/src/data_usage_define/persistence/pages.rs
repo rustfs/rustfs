@@ -501,13 +501,16 @@ pub(super) async fn prepare<S: ScannerObjectIO + ScannerConfigObjectDelete>(
     let previous_header = previous_header(store.clone(), name, revision).await?;
     let previous = previous_header.as_ref().and_then(Header::manifest);
     let [mut retired, mut abandoned] = previous_header.as_ref().map_or([None, None], Header::retired_bundles);
-    for pending in [&mut retired, &mut abandoned] {
-        if let Some(id) = *pending
-            && reclaim(store.clone(), name, id, epoch).await.is_ok()
-        {
-            *pending = None;
+    let mut reclaim_errors = [None, None];
+    for (pending, reclaim_error) in [&mut retired, &mut abandoned].into_iter().zip(&mut reclaim_errors) {
+        if let Some(id) = *pending {
+            match reclaim(store.clone(), name, id, epoch).await {
+                Ok(()) => *pending = None,
+                Err(error) => *reclaim_error = Some(error),
+            }
         }
     }
+    let [retired_error, abandoned_error] = reclaim_errors;
 
     // A marker lives beside a new bundle's pages and commits before any of
     // them. We can rediscover that bundle even if the writer never committed
@@ -530,8 +533,9 @@ pub(super) async fn prepare<S: ScannerObjectIO + ScannerConfigObjectDelete>(
     };
     if (inline.is_some() || reuse.is_some()) && has_marker && previous.is_none_or(|head| head.bundle != candidate) {
         if abandoned.is_some_and(|pending| pending != candidate) {
-            return Err(Error::other(
+            return Err(reclaim_blocked(
                 "cannot abandon scanner checkpoint before reclaiming its previous staging bundle",
+                abandoned_error,
             ));
         }
         abandoned = Some(candidate);
@@ -563,7 +567,10 @@ pub(super) async fn prepare<S: ScannerObjectIO + ScannerConfigObjectDelete>(
     } else {
         if !allow_rotation {
             // Keep the readable generations and their cleanup obligations.
-            return Err(Error::other("cannot rotate scanner checkpoint before reclaiming its retired bundle"));
+            return Err(reclaim_blocked(
+                "cannot rotate scanner checkpoint before reclaiming its retired bundle",
+                retired_error.or(abandoned_error),
+            ));
         }
         retired = previous.map(|head| head.bundle);
         (candidate, HashSet::new(), live_bytes, 1)
@@ -665,6 +672,23 @@ pub(super) async fn reclaim_retired<S: ScannerObjectIO + ScannerConfigObjectDele
         for bundle in bundles.into_iter().flatten() {
             let _ = reclaim(store.clone(), name, bundle, epoch).await;
         }
+    }
+}
+
+/// A save blocked by an unreclaimed bundle reports why the reclaim failed, so the
+/// persist-state event tells a storage error, a timeout and an epoch change apart.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}: {source}")]
+struct ReclaimBlocked {
+    message: &'static str,
+    #[source]
+    source: Error,
+}
+
+fn reclaim_blocked(message: &'static str, source: Option<Error>) -> Error {
+    match source {
+        Some(source) => Error::other(ReclaimBlocked { message, source }),
+        None => Error::other(message),
     }
 }
 

@@ -273,22 +273,19 @@ impl SetDisks {
     pub(super) fn reduce_common_data_dir(data_dirs: &[Option<Uuid>], write_quorum: usize) -> Option<Uuid> {
         let mut votes = data_dirs.iter().flatten().copied();
         let first = votes.next()?;
-        let mut first_count = 1;
-        let dissent = votes.find(|&vote| {
-            if vote == first {
-                first_count += 1;
-                false
-            } else {
-                true
-            }
-        });
-        let Some(dissent) = dissent else {
-            return (first_count >= write_quorum).then_some(first);
-        };
         // A strict majority of all slots cannot be tied by any remaining vote.
-        if first_count >= write_quorum && first_count > data_dirs.len() / 2 {
-            return Some(first);
-        }
+        let decisive = write_quorum.max(data_dirs.len() / 2 + 1);
+        let mut first_count = 1;
+        let dissent = loop {
+            if first_count >= decisive {
+                return Some(first);
+            }
+            match votes.next() {
+                Some(vote) if vote == first => first_count += 1,
+                Some(vote) => break vote,
+                None => return (first_count >= write_quorum).then_some(first),
+            }
+        };
         Self::reduce_write_quorum_after_dissent(first, first_count, dissent, votes, write_quorum)
     }
 
@@ -916,7 +913,7 @@ impl SetDisks {
         read_quorum: usize,
     ) -> disk::error::Result<(Vec<Option<DiskStore>>, FileInfo)> {
         let (online_disks, mod_time, etag) = Self::list_online_disks(disks, parts_metadata, errs, read_quorum);
-        let (fi, copies) = Self::find_file_info_in_quorum_counted(parts_metadata, &mod_time, etag, read_quorum)?;
+        let (fi, copies) = Self::find_file_info_in_quorum_with_copy_bound(parts_metadata, &mod_time, etag, read_quorum)?;
         if !fi.deleted && !fi.is_remote() && fi.size > 0 && copies < fi.erasure.data_blocks {
             // The shortcut counts byte-identical copies only. Check whether
             // the content identity has enough copies to decode.
@@ -1861,18 +1858,18 @@ impl SetDisks {
         etag: Option<&str>,
         quorum: usize,
     ) -> disk::error::Result<FileInfo> {
-        Self::find_file_info_in_quorum_counted(metas, mod_time, etag, quorum).map(|(fi, _)| fi)
+        Self::find_file_info_in_quorum_with_copy_bound(metas, mod_time, etag, quorum).map(|(fi, _)| fi)
     }
 
-    /// `find_file_info_in_quorum`, also returning how many copies carry the
-    /// selected content identity.
+    /// `find_file_info_in_quorum`, also returning a lower bound on copies
+    /// carrying the selected content identity.
     ///
     /// Two identities can share the top count only in a data = parity set
     /// split exactly in half at one modification time, such as a metadata
     /// update that failed after reaching half the drives. The identity held
     /// by the lowest-index disk wins, so every read and heal picks the same
     /// side and a retried metadata write can repair the split.
-    fn find_file_info_in_quorum_counted(
+    fn find_file_info_in_quorum_with_copy_bound(
         metas: &[FileInfo],
         mod_time: &Option<OffsetDateTime>,
         etag: Option<&str>,
@@ -1892,9 +1889,15 @@ impl SetDisks {
             .iter()
             .filter(|meta| file_info_is_valid_for_metadata(meta) && matches_time_or_etag(meta));
         if let Some(first) = candidates.next() {
+            // A majority of all slots cannot be overtaken. Count through the
+            // decode floor as well so the caller can skip recounting this identity.
+            let enough = quorum.max(first.erasure.data_blocks).max(metas.len() / 2 + 1);
             let mut total_valid = 1usize;
             let mut same_count = 1usize;
-            for meta in candidates {
+            while same_count < enough {
+                let Some(meta) = candidates.next() else {
+                    break;
+                };
                 total_valid += 1;
                 if super::core::metadata_quorum::metadata_early_stop_candidate_matches(first, meta) {
                     same_count += 1;
@@ -2361,10 +2364,29 @@ mod tests {
         let mut stale = good.clone();
         stale.mod_time = Some(time - time::Duration::seconds(1));
         let metas = [FileInfo::default(), stale, good.clone(), good.clone()];
-        let (winner, count) = SetDisks::find_file_info_in_quorum_counted(&metas, &Some(time), None, 2)
+        let (winner, count) = SetDisks::find_file_info_in_quorum_with_copy_bound(&metas, &Some(time), None, 2)
             .expect("only the matching copies should vote");
         assert_eq!(winner.mod_time, good.mod_time);
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn metadata_quorum_stops_after_proving_majority_and_decode_floor() {
+        let time = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("valid timestamp");
+        let mut first = metadata_quorum_test_fileinfo(time, 1);
+        first.erasure = FileInfo::new("bucket/object", 5, 1).erasure;
+        let metas: Vec<_> = (1..=6)
+            .map(|index| {
+                let mut meta = first.clone();
+                meta.erasure.index = index;
+                meta
+            })
+            .collect();
+
+        let (selected, copies) = SetDisks::find_file_info_in_quorum_with_copy_bound(&metas, &Some(time), None, 3)
+            .expect("matching metadata should reach quorum");
+        assert_eq!(selected.erasure.index, 1);
+        assert_eq!(copies, 5, "count through the decode floor, then skip the remaining comparison");
     }
 
     #[test]
@@ -2480,7 +2502,7 @@ mod tests {
         other.num_versions = first.num_versions + 1;
         other.successor_mod_time = Some(time + time::Duration::seconds(1));
 
-        let (selected, votes) = SetDisks::find_file_info_in_quorum_counted(
+        let (selected, votes) = SetDisks::find_file_info_in_quorum_with_copy_bound(
             &[first.clone(), other.clone(), other, first.clone()],
             &Some(time),
             None,

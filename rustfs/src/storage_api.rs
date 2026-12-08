@@ -528,6 +528,8 @@ pub(crate) mod startup {
             INLINE_BLOCK_ENV, OPTIMIZE_ENV, RRS_ENV, STANDARD_ENV,
         };
         pub(crate) use crate::storage::storage_api::ecstore_storage::DynamicECStoreHandle;
+        #[cfg(all(feature = "nixl", target_os = "linux"))]
+        pub(crate) use crate::storage::storage_api::rpc_consumer::nixl_server;
         #[cfg(feature = "internode-transport")]
         pub(crate) use crate::storage::storage_api::rpc_consumer::{
             ExternalControlService, InstalledControlService, InternodeDataTransport, PeerControlClient,

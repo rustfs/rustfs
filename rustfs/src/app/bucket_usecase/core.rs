@@ -25,6 +25,14 @@ fn location_constraint_is_served(location: &str, server_region: &str, additional
     location == server_region || additional_regions.iter().any(|region| region.as_str() == location)
 }
 
+/// The region `HeadBucket` reports for a stored bucket.
+///
+/// AWS returns the region name in `x-amz-bucket-region` even for the default
+/// region; `GetBucketLocation` is the operation that omits `us-east-1`.
+fn head_bucket_region(region: Option<Region>) -> String {
+    region.map_or_else(|| RUSTFS_REGION.to_string(), |region| region.to_string())
+}
+
 /// Answer a `CreateBucket` for a bucket that already exists.
 ///
 /// A deployment owns one bucket namespace, so every requester that passed
@@ -359,7 +367,9 @@ impl DefaultBucketUsecase {
             .await
             .map_err(ApiError::from)?;
 
-        Ok(gateway_dto::HeadBucketOutput::default())
+        Ok(gateway_dto::HeadBucketOutput {
+            bucket_region: head_bucket_region(self.global_region()),
+        })
     }
 
     /// Answers the region `input.bucket` is in, for either edge: none for the default region,
@@ -446,6 +456,13 @@ mod tests {
             }
             None => owned_envelope(Method::PUT),
         }
+    }
+
+    #[test]
+    fn head_bucket_region_reports_the_default_and_configured_region() {
+        assert_eq!(head_bucket_region(None), RUSTFS_REGION);
+        let region = Region::new("eu-west-1").expect("valid region");
+        assert_eq!(head_bucket_region(Some(region)), "eu-west-1");
     }
 
     #[test]

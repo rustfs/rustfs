@@ -96,8 +96,10 @@ impl SetDisks {
         bucket: &str,
         object: &str,
     ) -> Result<Arc<rustfs_lock::NamespaceLockGuard>> {
+        let resource =
+            ObjectKey::with_version(bucket, object_name_disk_identity(object).as_ref(), self.delete_transaction_version());
         let guard = self
-            .namespace_lock_for_key(self.delete_transaction_resource(bucket, object))
+            .namespace_lock_for_key(resource)
             .await
             .get_write_lock(super::super::get_lock_acquire_timeout())
             .await
@@ -107,12 +109,8 @@ impl SetDisks {
         Ok(Arc::new(guard))
     }
 
-    fn delete_transaction_resource(&self, bucket: &str, object: &str) -> ObjectKey {
-        ObjectKey::with_version(
-            bucket,
-            object_name_disk_identity(object).as_ref(),
-            format!("rustfs:delete-transaction:{}:{}", self.pool_index, self.set_index),
-        )
+    fn delete_transaction_version(&self) -> Arc<str> {
+        Arc::from(format!("rustfs:delete-transaction:{}:{}", self.pool_index, self.set_index))
     }
 
     /// Batched write-lock acquisition for the whole key set of one bulk
@@ -154,10 +152,14 @@ impl SetDisks {
         objects: &[&str],
         timeout: std::time::Duration,
     ) -> Vec<Result<rustfs_lock::NamespaceLockGuard>> {
+        if objects.is_empty() {
+            return Vec::new();
+        }
+        let bucket_key: Arc<str> = Arc::from(bucket);
         let resources: Vec<ObjectKey> = objects
             .iter()
             .map(|object| ObjectKey {
-                bucket: Arc::from(bucket),
+                bucket: Arc::clone(&bucket_key),
                 object: Arc::from(object_name_disk_identity(object).as_ref()),
                 version: None,
             })
@@ -173,9 +175,16 @@ impl SetDisks {
         objects: &[&str],
         timeout: std::time::Duration,
     ) -> Vec<Result<Arc<rustfs_lock::NamespaceLockGuard>>> {
+        if objects.is_empty() {
+            return Vec::new();
+        }
+        let bucket_key: Arc<str> = Arc::from(bucket);
+        let version = self.delete_transaction_version();
         let resources: Vec<ObjectKey> = objects
             .iter()
-            .map(|object| self.delete_transaction_resource(bucket, object))
+            .map(|object| {
+                ObjectKey::with_version(Arc::clone(&bucket_key), object_name_disk_identity(object).as_ref(), Arc::clone(&version))
+            })
             .collect();
         let mut guards = Vec::with_capacity(resources.len());
         for (object, result) in objects.iter().zip(

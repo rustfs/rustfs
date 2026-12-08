@@ -2315,7 +2315,7 @@ pub(crate) async fn capture_object_lock_config_snapshot_under_lifecycle_fence_in
     ))
 }
 
-/// Clone `opts` and attach a commit-time metadata snapshot captured strictly
+/// Attach a commit-time metadata snapshot captured strictly
 /// before acquiring the object namespace write lock. Reuses an already-held
 /// bucket lifecycle fence when present, otherwise acquires both lifecycle and
 /// metadata-transaction read locks without touching `new_ns_lock(bucket, bucket)`.
@@ -2323,9 +2323,8 @@ pub(crate) async fn capture_commit_metadata_snapshot_for_options_in(
     ctx: &crate::runtime::instance::InstanceContext,
     bucket: &str,
     expected_incarnation_id: Option<Uuid>,
-    opts: &ObjectOptions,
+    mut commit_opts: ObjectOptions,
 ) -> Result<ObjectOptions> {
-    let mut commit_opts = opts.clone();
     let store = object_store_in(ctx).await?;
     let snapshot = if let Some(lifecycle_fence) = commit_opts.bucket_lifecycle_lock_fence.as_ref() {
         capture_object_lock_config_snapshot_under_lifecycle_fence_in(ctx, bucket, lifecycle_fence).await?

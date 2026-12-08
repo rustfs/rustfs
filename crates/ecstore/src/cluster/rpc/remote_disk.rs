@@ -86,13 +86,14 @@ use rustfs_protos::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
+    borrow::Cow,
     collections::HashMap,
     future::Future,
     io::Cursor,
     path::PathBuf,
     pin::Pin,
     sync::{
-        Arc, Mutex as StdMutex, Weak,
+        Arc, Mutex as StdMutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     task::{Context, Poll},
@@ -2022,6 +2023,10 @@ fn spawn_control_channel_prewarm(addr: String) {
 }
 
 impl RemoteDisk {
+    pub(crate) fn host_port_ref(&self) -> &str {
+        &self.endpoint.url[url::Position::BeforeHost..url::Position::AfterPort]
+    }
+
     pub(crate) fn rename_stream_batch_enabled(&self) -> bool {
         self.rename_admission.is_some()
     }
@@ -3925,9 +3930,14 @@ impl RemoteDisk {
     }
 
     async fn disk_ref(&self) -> String {
-        (*self.id.lock().await)
-            .map(|id| id.to_string())
-            .unwrap_or_else(|| self.endpoint.to_string())
+        self.disk_ref_with_buffer(&mut Uuid::encode_buffer()).await.into_owned()
+    }
+
+    async fn disk_ref_with_buffer<'a>(&self, uuid_buffer: &'a mut [u8]) -> Cow<'a, str> {
+        match *self.id.lock().await {
+            Some(id) => Cow::Borrowed(id.as_hyphenated().encode_lower(uuid_buffer)),
+            None => Cow::Owned(self.endpoint.to_string()),
+        }
     }
 }
 
@@ -3944,6 +3954,31 @@ fn encode_msgpack_with_capacity<T: Serialize>(value: &T, capacity: usize) -> Res
 
 fn encode_msgpack<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     encode_msgpack_with_capacity(value, MSGPACK_ENCODE_CAPACITY_HINT)
+}
+
+struct ReadVersionOptionEncoding {
+    msgpack: Bytes,
+    json: String,
+}
+
+fn encode_read_version_options(opts: &ReadOptions) -> Result<&'static ReadVersionOptionEncoding> {
+    // Keep the serde encodings for each combination of the three wire booleans.
+    let ReadOptions {
+        incl_free_versions,
+        read_data,
+        healing,
+    } = *opts;
+    let index = usize::from(incl_free_versions) | (usize::from(read_data) << 1) | (usize::from(healing) << 2);
+    static ENCODINGS: [OnceLock<Result<ReadVersionOptionEncoding>>; 8] = [const { OnceLock::new() }; 8];
+    ENCODINGS[index]
+        .get_or_init(|| {
+            Ok(ReadVersionOptionEncoding {
+                msgpack: Bytes::from(encode_msgpack(opts)?),
+                json: serde_json::to_string(opts)?,
+            })
+        })
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 // Optional fields are omitted by serde; named maps keep rollback flags and
@@ -4179,9 +4214,12 @@ fn decode_batch_read_version_response_items(
             );
         }
 
+        // The binary payload is authoritative. Release any compatibility copy
+        // before allocating decoded metadata for the batch.
+        drop(response.batch_read_version_resps);
         let mut batch_read_version_resps = Vec::with_capacity(response.batch_read_version_resps_bin.len());
-        for (index, buf) in response.batch_read_version_resps_bin.iter().enumerate() {
-            let resp = decode_msgpack_or_json::<BatchReadVersionResp>(buf, "", "BatchReadVersionResp").map_err(|err| {
+        for (index, buf) in response.batch_read_version_resps_bin.into_iter().enumerate() {
+            let resp = decode_msgpack_or_json::<BatchReadVersionResp>(&buf, "", "BatchReadVersionResp").map_err(|err| {
                 Error::other(format!("decode BatchReadVersionResp msgpack item {index} from {endpoint} failed: {err}"))
             })?;
             if resp.success {
@@ -4197,8 +4235,8 @@ fn decode_batch_read_version_response_items(
         crate::cluster::rpc::runtime_sources::record_response_json_fallback("BatchReadVersionResp");
     }
     let mut batch_read_version_resps = Vec::with_capacity(response.batch_read_version_resps.len());
-    for (index, json_str) in response.batch_read_version_resps.iter().enumerate() {
-        let resp = serde_json::from_str::<BatchReadVersionResp>(json_str).map_err(|err| {
+    for (index, json_str) in response.batch_read_version_resps.into_iter().enumerate() {
+        let resp = serde_json::from_str::<BatchReadVersionResp>(&json_str).map_err(|err| {
             crate::cluster::rpc::runtime_sources::record_response_json_decode_error("BatchReadVersionResp");
             Error::other(format!("decode BatchReadVersionResp json item {index} from {endpoint} failed: {err}"))
         })?;
@@ -4776,7 +4814,8 @@ impl RemoteDisk {
             self.execute_with_timeout_for_op(
                 "batch_read_version",
                 || async {
-                    let disk = self.disk_ref().await;
+                    let mut uuid_buffer = Uuid::encode_buffer();
+                    let disk = self.disk_ref_with_buffer(&mut uuid_buffer).await;
                     let disk_len = disk.len();
                     let (mut client, mut policy) = self.get_bulk_client_with_msgpack_policy().await?;
                     let mut retried_dual_write = false;
@@ -4786,7 +4825,7 @@ impl RemoteDisk {
                             batch_read_version_request_payload_len(&req, &batch_read_version_req, &batch_read_version_req_bin)
                         });
                         let mut request = Request::new(BatchReadVersionRequest {
-                            disk: disk.clone(),
+                            disk: disk.as_ref().to_owned(),
                             batch_read_version_req,
                             batch_read_version_req_bin: batch_read_version_req_bin.clone(),
                         });
@@ -5750,7 +5789,7 @@ impl DiskAPI for RemoteDisk {
         );
         let read_version_attribution_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
         let encode_started = read_version_stage_timer(read_version_attribution_enabled);
-        let opts_bin = Bytes::from(encode_msgpack(opts)?);
+        let encoding = encode_read_version_options(opts)?;
         record_read_version_stage(INTERNODE_STAGE_READ_VERSION_REQUEST_ENCODE, encode_started);
 
         // Idempotent version read: eligible for the bounded transient-network retry so a single
@@ -5760,26 +5799,31 @@ impl DiskAPI for RemoteDisk {
         self.execute_read_with_retry(
             "read_version",
             || async {
-                let disk = self.disk_ref().await;
+                let mut uuid_buffer = Uuid::encode_buffer();
+                let disk = self.disk_ref_with_buffer(&mut uuid_buffer).await;
                 let (mut client, mut policy) = self.get_client_with_msgpack_policy().await?;
                 let mut retried_dual_write = false;
                 let response = loop {
-                    let opts_str = compat_json(opts, &policy)?;
+                    let opts_str = if policy.omit_eligible_json() {
+                        String::new()
+                    } else {
+                        encoding.json.clone()
+                    };
                     let request_payload_bytes = read_version_attribution_enabled.then(|| {
                         disk.len()
                             .saturating_add(volume.len())
                             .saturating_add(path.len())
                             .saturating_add(version_id.len())
                             .saturating_add(opts_str.len())
-                            .saturating_add(opts_bin.len())
+                            .saturating_add(encoding.msgpack.len())
                     });
                     let mut request = Request::new(ReadVersionRequest {
-                        disk: disk.clone(),
+                        disk: disk.as_ref().to_owned(),
                         volume: volume.to_string(),
                         path: path.to_string(),
                         version_id: version_id.to_string(),
                         opts: opts_str,
-                        opts_bin: opts_bin.clone(),
+                        opts_bin: encoding.msgpack.clone(),
                     });
                     policy.guard_request(&mut request);
                     crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_version_request(opts);
@@ -9765,6 +9809,24 @@ mod tests {
     }
 
     #[test]
+    fn read_version_encodings_match_serde_for_every_option_combination() {
+        for index in 0..8 {
+            let options = ReadOptions {
+                incl_free_versions: index & 1 != 0,
+                read_data: index & 2 != 0,
+                healing: index & 4 != 0,
+            };
+            let encoded = encode_read_version_options(&options).expect("encode ReadVersion options");
+            let expected_msgpack = encode_msgpack(&options).expect("encode uncached MessagePack options");
+            let expected_json = serde_json::to_string(&options).expect("encode uncached JSON options");
+            assert_eq!(&encoded.msgpack[..], expected_msgpack);
+            assert_eq!(encoded.json, expected_json);
+            let repeated = encode_read_version_options(&options).expect("reuse ReadVersion encoding");
+            assert!(std::ptr::eq(encoded, repeated));
+        }
+    }
+
+    #[test]
     fn compat_json_dual_writes_by_default() {
         with_internode_msgpack_env(
             [
@@ -13376,6 +13438,9 @@ mod tests {
             .await
             .expect("operation should succeed");
 
+        let mut uuid_buffer = Uuid::encode_buffer();
+        let disk = remote_disk.disk_ref_with_buffer(&mut uuid_buffer).await;
+        assert!(matches!(disk, Cow::Borrowed(value) if value == disk_id.to_string()));
         assert_eq!(remote_disk.disk_ref().await, disk_id.to_string());
     }
 
@@ -15372,6 +15437,14 @@ mod tests {
             .connect_lazy();
         runtime_sources::cache_test_node_channel(base_addr.clone(), channel).await;
         Some((base_addr, accept_task))
+    }
+
+    #[tokio::test]
+    async fn borrowed_remote_host_port_matches_disk_host_name() {
+        for address in ["http://127.0.0.1:9000", "https://peer.example", "http://[2001:db8::7]:9000"] {
+            let disk = remote_disk_for_addr(address).await;
+            assert_eq!(disk.host_port_ref(), disk.host_name());
+        }
     }
 
     async fn remote_disk_for_addr(base_addr: &str) -> RemoteDisk {
