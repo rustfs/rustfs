@@ -1,0 +1,601 @@
+// Copyright 2024 RustFS Team
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Sorted in-memory listings of large object-namespace directories.
+//!
+//! Every ListObjectsV2 page resumes inside the same directory, and without a
+//! cache each page re-reads and re-sorts the whole directory before it skips to
+//! the marker. This module keeps the sorted names of large directories so later
+//! pages binary-search to the marker instead. Only names are cached: object
+//! metadata is still read from disk for every listed entry, so a deleted object
+//! can never be served from here.
+//!
+//! A cached listing is served only while BOTH of these hold:
+//!
+//! 1. **Kernel stamp.** `stat` of the directory returns exactly the device,
+//!    inode, mtime and ctime recorded at install time. Every entry creation,
+//!    removal or rename in a directory updates its mtime/ctime, whoever does
+//!    it (another RustFS path, a recovery task or an external process). A
+//!    listing is installed only if the directory was already quiet for a
+//!    "racy" margin before the read started (the git index rule), so a
+//!    change made in the same timestamp tick as the snapshot cannot hide
+//!    behind an equal stamp.
+//! 2. **RustFS generation.** Namespace mutations made through
+//!    [`DirMutationTicket`] (taken by every namespace mutation lease, which
+//!    covers object commit, delete and delete-recovery publication) bump a
+//!    generation for the touched path and all its ancestors below the disk
+//!    root, before and after the mutation, and keep an in-flight count while
+//!    it runs. A listing is installed only if no ticket started or was in
+//!    flight while the directory was read, and served only while the
+//!    generation is unchanged and nothing is in flight. This also covers a
+//!    wall-clock step backwards that could reproduce an identical stamp.
+//!
+//! Entries also expire after a TTL and the cache is bounded in bytes.
+
+use parking_lot::{Mutex, RwLock};
+use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant, SystemTime};
+
+pub(crate) const ENV_LIST_DIR_CACHE_ENABLE: &str = "RUSTFS_LIST_DIR_CACHE_ENABLE";
+pub(crate) const ENV_LIST_DIR_CACHE_MIN_ENTRIES: &str = "RUSTFS_LIST_DIR_CACHE_MIN_ENTRIES";
+pub(crate) const ENV_LIST_DIR_CACHE_MAX_BYTES: &str = "RUSTFS_LIST_DIR_CACHE_MAX_BYTES";
+pub(crate) const ENV_LIST_DIR_CACHE_TTL_SECS: &str = "RUSTFS_LIST_DIR_CACHE_TTL_SECS";
+
+const DEFAULT_MIN_ENTRIES: usize = 1024;
+const DEFAULT_MAX_BYTES: usize = 128 << 20;
+const DEFAULT_TTL_SECS: u64 = 30;
+
+/// Quiet period required before a read when the filesystem stores sub-second
+/// timestamps. Kernel timestamps come from the coarse clock, which lags the
+/// wall clock by at most one scheduler tick (10 ms at HZ=100).
+const RACY_MARGIN_FINE: Duration = Duration::from_millis(100);
+/// Quiet period when both timestamps have zero nanoseconds, which is what
+/// filesystems with one- or two-second granularity report.
+const RACY_MARGIN_COARSE: Duration = Duration::from_secs(3);
+
+const GENERATION_SLOTS: usize = 1 << 16;
+
+struct Config {
+    enabled: bool,
+    min_entries: usize,
+    max_bytes: usize,
+    ttl: Duration,
+}
+
+static CONFIG: LazyLock<Config> = LazyLock::new(|| Config {
+    enabled: rustfs_utils::get_env_bool(ENV_LIST_DIR_CACHE_ENABLE, true),
+    min_entries: if cfg!(test) {
+        1
+    } else {
+        rustfs_utils::get_env_usize(ENV_LIST_DIR_CACHE_MIN_ENTRIES, DEFAULT_MIN_ENTRIES).max(1)
+    },
+    max_bytes: rustfs_utils::get_env_usize(ENV_LIST_DIR_CACHE_MAX_BYTES, DEFAULT_MAX_BYTES),
+    ttl: Duration::from_secs(rustfs_utils::get_env_u64(ENV_LIST_DIR_CACHE_TTL_SECS, DEFAULT_TTL_SECS)),
+});
+
+fn config() -> &'static Config {
+    &CONFIG
+}
+
+pub(crate) fn enabled() -> bool {
+    #[cfg(test)]
+    if BYPASS.with(std::cell::Cell::get) {
+        return false;
+    }
+    config().enabled
+}
+
+#[cfg(test)]
+thread_local! {
+    static BYPASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with sorted listings disabled on this thread, to compare against.
+#[cfg(test)]
+pub(crate) async fn bypassed<T>(f: impl std::future::Future<Output = T>) -> T {
+    BYPASS.with(|bypass| bypass.set(true));
+    let out = f.await;
+    BYPASS.with(|bypass| bypass.set(false));
+    out
+}
+
+/// Smallest directory, in raw entries, worth a sorted listing.
+pub(crate) fn min_entries() -> usize {
+    config().min_entries
+}
+
+// ---------------------------------------------------------------------------
+// Generations
+// ---------------------------------------------------------------------------
+
+struct Slot {
+    generation: AtomicU64,
+    in_flight: AtomicU64,
+}
+
+static SLOTS: LazyLock<Box<[Slot]>> = LazyLock::new(|| {
+    (0..GENERATION_SLOTS)
+        .map(|_| Slot {
+            generation: AtomicU64::new(0),
+            in_flight: AtomicU64::new(0),
+        })
+        .collect()
+});
+
+static HASHER: LazyLock<std::collections::hash_map::RandomState> = LazyLock::new(Default::default);
+
+/// Disk roots, in both configured and I/O form (on Linux the I/O root is
+/// `/proc/self/fd/<n>/.`), so a path names the same slot whichever form a
+/// caller used. Only paths below a registered root get generations.
+static ROOTS: RwLock<Vec<(Vec<u8>, u32)>> = RwLock::new(Vec::new());
+
+fn normalized(path: &Path) -> Vec<u8> {
+    let mut out = Vec::with_capacity(path.as_os_str().len());
+    for component in path.components() {
+        match component {
+            Component::RootDir => out.push(b'/'),
+            Component::CurDir | Component::Prefix(_) => {}
+            Component::ParentDir => push_component(&mut out, b".."),
+            Component::Normal(part) => push_component(&mut out, part.as_encoded_bytes()),
+        }
+    }
+    out
+}
+
+fn push_component(out: &mut Vec<u8>, part: &[u8]) {
+    if !out.is_empty() && out.last() != Some(&b'/') {
+        out.push(b'/');
+    }
+    out.extend_from_slice(part);
+}
+
+/// Registers every form of one disk root under a shared identity.
+pub(crate) fn register_disk_root(forms: &[&Path]) {
+    let keys: Vec<Vec<u8>> = forms.iter().map(|path| normalized(path)).collect();
+    let mut roots = ROOTS.write();
+    let id = keys
+        .iter()
+        .find_map(|key| roots.iter().find(|(root, _)| root == key).map(|(_, id)| *id))
+        .unwrap_or(roots.len() as u32);
+    for key in keys {
+        if !roots.iter().any(|(root, _)| *root == key) {
+            roots.push((key, id));
+        }
+    }
+    // Longest root first, so nested roots resolve to the innermost disk.
+    roots.sort_by_key(|(root, _)| std::cmp::Reverse(root.len()));
+}
+
+/// Root identity and the root-relative remainder of `path`.
+fn split_root(path: &Path) -> Option<(u32, Vec<u8>)> {
+    let key = normalized(path);
+    let roots = ROOTS.read();
+    roots.iter().find_map(|(root, id)| {
+        let rest = key.strip_prefix(root.as_slice())?;
+        match rest {
+            [] => Some((*id, Vec::new())),
+            [b'/', rest @ ..] => Some((*id, rest.to_vec())),
+            _ if root.ends_with(b"/") => Some((*id, rest.to_vec())),
+            _ => None,
+        }
+    })
+}
+
+fn slot_index(root: u32, relative: &[u8]) -> usize {
+    let mut hasher = HASHER.build_hasher();
+    hasher.write_u32(root);
+    hasher.write(relative);
+    (hasher.finish() as usize) % GENERATION_SLOTS
+}
+
+/// Slots of `path` and every ancestor up to and including its disk root.
+fn ancestor_slots(path: &Path, out: &mut Vec<usize>) {
+    let Some((root, relative)) = split_root(path) else {
+        return;
+    };
+    out.push(slot_index(root, &[]));
+    for (i, byte) in relative.iter().enumerate() {
+        if *byte == b'/' {
+            out.push(slot_index(root, &relative[..i]));
+        }
+    }
+    if !relative.is_empty() {
+        out.push(slot_index(root, &relative));
+    }
+}
+
+/// Generation slot of one directory, if it lies below a registered disk root.
+pub(crate) fn directory_slot(path: &Path) -> Option<usize> {
+    split_root(path).map(|(root, relative)| slot_index(root, &relative))
+}
+
+/// Current `(generation, in_flight)` of a directory slot.
+pub(crate) fn observe(slot: usize) -> (u64, u64) {
+    let slot = &SLOTS[slot];
+    // Read in the opposite order of `begin`, which increments in_flight first:
+    // a mutation that has begun either shows in the generation or is in flight.
+    let generation = slot.generation.load(Ordering::SeqCst);
+    let in_flight = slot.in_flight.load(Ordering::SeqCst);
+    (generation, in_flight)
+}
+
+/// Marks a namespace mutation of some paths, from creation until drop. Hold
+/// it for as long as the mutating system calls can still run, including after
+/// the async caller is cancelled.
+pub(crate) struct DirMutationTicket {
+    slots: Vec<usize>,
+}
+
+impl DirMutationTicket {
+    pub(crate) fn begin<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Self {
+        let mut slots = Vec::new();
+        for path in paths {
+            ancestor_slots(path, &mut slots);
+        }
+        slots.sort_unstable();
+        slots.dedup();
+        for &slot in &slots {
+            let slot = &SLOTS[slot];
+            slot.in_flight.fetch_add(1, Ordering::SeqCst);
+            slot.generation.fetch_add(1, Ordering::SeqCst);
+        }
+        Self { slots }
+    }
+}
+
+impl Drop for DirMutationTicket {
+    fn drop(&mut self) {
+        for &slot in &self.slots {
+            let slot = &SLOTS[slot];
+            slot.generation.fetch_add(1, Ordering::SeqCst);
+            slot.in_flight.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Kernel stamp
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DirStamp {
+    dev: u64,
+    ino: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+impl DirStamp {
+    #[cfg(unix)]
+    pub(crate) fn of(path: &Path) -> std::io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path)?;
+        Ok(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            mtime: (meta.mtime(), meta.mtime_nsec()),
+            ctime: (meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn of(_path: &Path) -> std::io::Result<Self> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "directory stamps need unix metadata",
+        ))
+    }
+
+    /// Whether the directory had been unchanged for the racy margin when a
+    /// read that started at `read_started` began.
+    pub(crate) fn quiet_before(&self, read_started: SystemTime) -> bool {
+        let coarse = self.mtime.1 == 0 && self.ctime.1 == 0;
+        let margin = if coarse { RACY_MARGIN_COARSE } else { RACY_MARGIN_FINE };
+        let Ok(since_epoch) = read_started.duration_since(SystemTime::UNIX_EPOCH) else {
+            return false;
+        };
+        let Some(deadline) = since_epoch.checked_sub(margin) else {
+            return false;
+        };
+        let newest = self.mtime.max(self.ctime);
+        let Ok(secs) = u64::try_from(newest.0) else {
+            // Pre-epoch timestamps are always older than the deadline.
+            return true;
+        };
+        let newest = Duration::new(secs, u32::try_from(newest.1).unwrap_or(0).min(999_999_999));
+        newest < deadline
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Listings
+// ---------------------------------------------------------------------------
+
+/// Names of the subdirectories of one directory, slash stripped, in byte order.
+pub(crate) struct DirListing {
+    keys: Box<[Box<str>]>,
+    stamp: Option<DirStamp>,
+    generation: u64,
+    installed: Instant,
+    bytes: usize,
+    last_used: AtomicU64,
+}
+
+impl DirListing {
+    /// Builds a listing from raw directory entries, as read by the walker
+    /// (directories carry a trailing slash). Returns `None` unless every entry
+    /// is a plain subdirectory: object metadata files and directory markers
+    /// keep the general path.
+    pub(crate) fn from_raw_entries(entries: &[String], dir_suffix: &str, meta_file: &str) -> Option<Self> {
+        let mut keys = Vec::with_capacity(entries.len());
+        let mut bytes = std::mem::size_of::<Self>();
+        for entry in entries {
+            if entry.ends_with(meta_file) {
+                return None;
+            }
+            let Some(name) = entry.strip_suffix('/') else {
+                // Other plain files never produce listing entries.
+                continue;
+            };
+            if entry.ends_with(dir_suffix) || name.is_empty() || name.contains('/') {
+                return None;
+            }
+            bytes += std::mem::size_of::<Box<str>>() + name.len();
+            keys.push(Box::<str>::from(name));
+        }
+        keys.sort_unstable();
+        Some(Self {
+            keys: keys.into_boxed_slice(),
+            stamp: None,
+            generation: 0,
+            installed: Instant::now(),
+            bytes,
+            last_used: AtomicU64::new(0),
+        })
+    }
+
+    pub(crate) fn keys(&self) -> &[Box<str>] {
+        &self.keys
+    }
+
+    pub(crate) fn lower_bound(&self, key: &str) -> usize {
+        self.keys.partition_point(|candidate| &**candidate < key)
+    }
+
+    pub(crate) fn contains(&self, key: &str) -> bool {
+        self.keys.binary_search_by(|candidate| (**candidate).cmp(key)).is_ok()
+    }
+}
+
+#[derive(Default)]
+struct CacheState {
+    entries: HashMap<PathBuf, Arc<DirListing>>,
+    bytes: usize,
+    clock: u64,
+}
+
+static CACHE: LazyLock<Mutex<CacheState>> = LazyLock::new(Default::default);
+
+/// Outcome counters, for tests and diagnostics.
+#[derive(Default)]
+pub(crate) struct Stats {
+    pub hits: AtomicU64,
+    pub misses: AtomicU64,
+    pub installs: AtomicU64,
+    pub rejected: AtomicU64,
+}
+
+pub(crate) static STATS: LazyLock<Stats> = LazyLock::new(Default::default);
+
+/// A cached listing still bound to its generation, before its stamp is checked.
+pub(crate) struct Candidate {
+    listing: Arc<DirListing>,
+    slot: usize,
+}
+
+impl Candidate {
+    /// Accepts the listing if `current` matches and the generation is still
+    /// the installed one with nothing in flight.
+    pub(crate) fn validate(self, current: &DirStamp) -> Option<Arc<DirListing>> {
+        let (generation, in_flight) = observe(self.slot);
+        if self.listing.stamp.as_ref() != Some(current) || generation != self.listing.generation || in_flight != 0 {
+            return None;
+        }
+        STATS.hits.fetch_add(1, Ordering::Relaxed);
+        Some(self.listing)
+    }
+}
+
+/// Cached listing of `dir` whose generation still matches; the caller must
+/// then confirm the kernel stamp with [`Candidate::validate`].
+pub(crate) fn lookup(dir: &Path, slot: usize) -> Option<Candidate> {
+    let mut cache = CACHE.lock();
+    let listing = cache.entries.get(dir)?.clone();
+    let (generation, in_flight) = observe(slot);
+    if generation != listing.generation || in_flight != 0 || listing.installed.elapsed() >= config().ttl {
+        if let Some(removed) = cache.entries.remove(dir) {
+            cache.bytes -= removed.bytes;
+        }
+        return None;
+    }
+    cache.clock += 1;
+    listing.last_used.store(cache.clock, Ordering::Relaxed);
+    Some(Candidate { listing, slot })
+}
+
+/// Generation snapshot taken before a directory read.
+#[derive(Clone, Copy)]
+pub(crate) struct ReadTicket {
+    slot: usize,
+    generation: u64,
+    clean: bool,
+    started: SystemTime,
+}
+
+impl ReadTicket {
+    pub(crate) fn start(slot: usize) -> Self {
+        let (generation, in_flight) = observe(slot);
+        Self {
+            slot,
+            generation,
+            clean: in_flight == 0,
+            started: SystemTime::now(),
+        }
+    }
+}
+
+/// Installs `listing` read under `ticket` if no RustFS mutation touched the
+/// directory meanwhile and its kernel stamp shows it was quiet before the
+/// read. Returns the listing for use by the current request either way.
+pub(crate) fn install(dir: &Path, ticket: ReadTicket, stamp: DirStamp, mut listing: DirListing) -> Arc<DirListing> {
+    let (generation, in_flight) = observe(ticket.slot);
+    let accept = ticket.clean && in_flight == 0 && generation == ticket.generation && stamp.quiet_before(ticket.started);
+    listing.stamp = Some(stamp);
+    listing.generation = ticket.generation;
+    let listing = Arc::new(listing);
+    let max_bytes = config().max_bytes;
+    if !accept || listing.bytes > max_bytes {
+        STATS.rejected.fetch_add(1, Ordering::Relaxed);
+        return listing;
+    }
+    let mut cache = CACHE.lock();
+    cache.clock += 1;
+    listing.last_used.store(cache.clock, Ordering::Relaxed);
+    if let Some(previous) = cache.entries.insert(dir.to_path_buf(), Arc::clone(&listing)) {
+        cache.bytes -= previous.bytes;
+    }
+    cache.bytes += listing.bytes;
+    while cache.bytes > max_bytes {
+        let Some(victim) = cache
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used.load(Ordering::Relaxed))
+            .map(|(path, _)| path.clone())
+        else {
+            break;
+        };
+        if let Some(removed) = cache.entries.remove(&victim) {
+            cache.bytes -= removed.bytes;
+        }
+    }
+    STATS.installs.fetch_add(1, Ordering::Relaxed);
+    listing
+}
+
+/// Whether `dir` currently has a listing that would pass its generation check.
+#[cfg(test)]
+pub(crate) fn is_cached(dir: &Path) -> bool {
+    directory_slot(dir).is_some_and(|slot| lookup(dir, slot).is_some())
+}
+
+pub(crate) fn record_miss() {
+    STATS.misses.fetch_add(1, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn listing(names: &[&str]) -> DirListing {
+        let raw: Vec<String> = names.iter().map(|name| format!("{name}/")).collect();
+        DirListing::from_raw_entries(&raw, "__XLDIR__/", "xl.meta").expect("plain directories")
+    }
+
+    #[test]
+    fn listing_sorts_by_name_without_the_slash() {
+        // Raw order puts "a-b/" before "a/" ('-' < '/'); names sort "a" first.
+        let listing = listing(&["a-b", "a", "b"]);
+        let keys: Vec<&str> = listing.keys().iter().map(|key| &**key).collect();
+        assert_eq!(keys, ["a", "a-b", "b"]);
+    }
+
+    #[test]
+    fn listing_refuses_object_files_and_directory_markers() {
+        let raw = vec!["a/".to_string(), "xl.meta".to_string()];
+        assert!(DirListing::from_raw_entries(&raw, "__XLDIR__/", "xl.meta").is_none());
+        let raw = vec!["a/".to_string(), "m__XLDIR__/".to_string()];
+        assert!(DirListing::from_raw_entries(&raw, "__XLDIR__/", "xl.meta").is_none());
+        let raw = vec!["a/".to_string(), "notes.txt".to_string()];
+        assert_eq!(DirListing::from_raw_entries(&raw, "__XLDIR__/", "xl.meta").map(|l| l.keys.len()), Some(1));
+    }
+
+    #[test]
+    fn ticket_bumps_ancestors_below_the_root_only() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let io_form = root.path().join(".");
+        register_disk_root(&[root.path(), &io_form]);
+        let bucket = root.path().join("bucket");
+        let object = bucket.join("photos/2026/a.jpg");
+        let sibling = bucket.join("videos");
+        let slots = [
+            directory_slot(root.path()).expect("root"),
+            directory_slot(&bucket).expect("bucket"),
+            directory_slot(&bucket.join("photos")).expect("photos"),
+            directory_slot(&object).expect("object"),
+            directory_slot(&sibling).expect("sibling"),
+        ];
+        let before: Vec<_> = slots.iter().map(|slot| observe(*slot)).collect();
+        let ticket = DirMutationTicket::begin([object.as_path()]);
+        for (i, slot) in slots[..4].iter().enumerate() {
+            let (generation, in_flight) = observe(*slot);
+            assert!(generation > before[i].0, "ancestor {i} must change generation");
+            assert!(in_flight >= 1, "ancestor {i} must be in flight");
+        }
+        drop(ticket);
+        // The I/O form of the same path names the same slot.
+        assert_eq!(directory_slot(&io_form.join("bucket")), Some(slots[1]));
+        // A sibling outside the mutated chain is untouched (unless its hash collides).
+        if !slots[..4].contains(&slots[4]) {
+            assert_eq!(observe(slots[4]), before[4]);
+        }
+    }
+
+    #[test]
+    fn install_rejects_mutation_during_read_and_recent_stamps() {
+        let root = tempfile::tempdir().expect("tempdir");
+        register_disk_root(&[root.path()]);
+        let dir = root.path().join("bucket");
+        std::fs::create_dir(&dir).expect("mkdir");
+        let slot = directory_slot(&dir).expect("slot");
+
+        // Changed in the racy window: must not install.
+        let stamp = DirStamp::of(&dir).expect("stamp");
+        let ticket = ReadTicket::start(slot);
+        install(&dir, ticket, stamp, listing(&["a"]));
+        assert!(
+            lookup(&dir, slot).is_none(),
+            "a directory changed just before the read must not be cached"
+        );
+
+        std::thread::sleep(RACY_MARGIN_FINE + Duration::from_millis(50));
+        // A RustFS mutation that begins while the directory is read.
+        let ticket = ReadTicket::start(slot);
+        let mutation = DirMutationTicket::begin([dir.join("b").as_path()]);
+        install(&dir, ticket, DirStamp::of(&dir).expect("stamp"), listing(&["a"]));
+        drop(mutation);
+        assert!(lookup(&dir, slot).is_none(), "a read concurrent with a mutation must not be cached");
+
+        // Quiet directory, no mutation: installs, and a later mutation invalidates it.
+        let ticket = ReadTicket::start(slot);
+        install(&dir, ticket, DirStamp::of(&dir).expect("stamp"), listing(&["a"]));
+        let candidate = lookup(&dir, slot).expect("installed");
+        assert!(candidate.validate(&DirStamp::of(&dir).expect("stamp")).is_some());
+        drop(DirMutationTicket::begin([dir.join("c").as_path()]));
+        assert!(lookup(&dir, slot).is_none(), "a finished mutation must invalidate the listing");
+    }
+}

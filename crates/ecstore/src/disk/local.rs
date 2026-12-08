@@ -51,6 +51,7 @@ mod uring_result_budget;
 pub use replacement_lease::ReplacementExecutionLease;
 pub(crate) use replacement_lease::is_blank_target as is_blank_replacement_target;
 
+use super::dir_listing_cache;
 use crate::crash_inject::{self, CrashPoint};
 use crate::data_usage::local_snapshot::ensure_data_usage_layout;
 use crate::diagnostics::get::{
@@ -4471,6 +4472,132 @@ async fn read_dir_entries_with_walk_stall(path: &Path, count: i32, stall: Option
     }
 
     Ok(names)
+}
+
+/// Kernel stamp of a directory, read off the async workers.
+async fn directory_stamp(path: &Path) -> Result<dir_listing_cache::DirStamp> {
+    let path = path.to_path_buf();
+    let io_permit = acquire_context_disk_io_permit().await.map_err(DiskError::Io)?;
+    spawn_blocking_with_disk_io_permit(io_permit, move || dir_listing_cache::DirStamp::of(&path).map_err(to_file_error))
+        .await
+        .map_err(DiskError::from)?
+        .map_err(DiskError::from)
+}
+
+/// Sorted entries left in a cached directory listing for one scan frame.
+///
+/// Applies exactly the filters the uncached path applies to the raw entries
+/// (`name/` for a subdirectory `name`): multipart data dirs to skip, the
+/// filter prefix and the forward marker, then the forward remainder. Only the
+/// entries the frame consumes are materialized, `CACHED_TAIL_CHUNK` at a time.
+struct CachedDirTail {
+    listing: Arc<dir_listing_cache::DirListing>,
+    /// Keys below `forward` that still pass it: proper prefixes of the marker.
+    head: Vec<usize>,
+    head_pos: usize,
+    next: usize,
+    prefix: String,
+    /// Every key that can match `prefix` starts with this.
+    prefix_base: String,
+    forward: Option<String>,
+    forward_rest: Option<String>,
+    skip: Option<HashSet<String>>,
+}
+
+const CACHED_TAIL_CHUNK: usize = 1024;
+
+impl CachedDirTail {
+    fn new(
+        listing: Arc<dir_listing_cache::DirListing>,
+        prefix: &str,
+        forward: Option<&str>,
+        forward_rest: Option<&str>,
+        skip: Option<HashSet<String>>,
+    ) -> Self {
+        let prefix_base = prefix.split(SLASH_SEPARATOR).next().unwrap_or_default().to_owned();
+        let mut head = Vec::new();
+        let mut start = listing.lower_bound(&prefix_base);
+        if let Some(forward) = forward {
+            for (end, _) in forward.char_indices().skip(1) {
+                let candidate = &forward[..end];
+                if listing.contains(candidate) {
+                    head.push(listing.lower_bound(candidate));
+                }
+            }
+            start = start.max(listing.lower_bound(forward));
+        }
+        Self {
+            listing,
+            head,
+            head_pos: 0,
+            next: start,
+            prefix: prefix.to_owned(),
+            prefix_base,
+            forward: forward.map(str::to_owned),
+            forward_rest: forward_rest.map(str::to_owned),
+            skip,
+        }
+    }
+
+    /// Replaces `out` with the next accepted entries. False once exhausted.
+    fn fill(&mut self, out: &mut Vec<String>) -> bool {
+        out.clear();
+        let keys = self.listing.keys();
+        while out.len() < CACHED_TAIL_CHUNK {
+            let idx = if let Some(&idx) = self.head.get(self.head_pos) {
+                self.head_pos += 1;
+                idx
+            } else if let Some(key) = keys.get(self.next) {
+                if !key.starts_with(self.prefix_base.as_str()) {
+                    self.next = keys.len();
+                    break;
+                }
+                self.next += 1;
+                self.next - 1
+            } else {
+                break;
+            };
+            let key = &*keys[idx];
+            if self.accepts(key) {
+                out.push(key.to_owned());
+            }
+        }
+        !out.is_empty()
+    }
+
+    fn accepts(&self, key: &str) -> bool {
+        if self.skip.as_ref().is_some_and(|skip| skip.contains(key)) {
+            return false;
+        }
+        if !self.prefix.is_empty() && !slashed_starts_with(key, &self.prefix) {
+            return false;
+        }
+        if let Some(forward) = &self.forward
+            && slashed_cmp(key, forward).is_lt()
+        {
+            return false;
+        }
+        if let Some(rest) = &self.forward_rest {
+            let rest_extends_key =
+                rest.len() > key.len() && rest.as_bytes()[key.len()] == b'/' && rest.as_bytes()[..key.len()] == *key.as_bytes();
+            return !slashed_cmp(key, rest).is_lt() || rest_extends_key;
+        }
+        true
+    }
+}
+
+/// Compares `{key}/` with `other` without building it.
+fn slashed_cmp(key: &str, other: &str) -> std::cmp::Ordering {
+    key.bytes().chain(std::iter::once(b'/')).cmp(other.bytes())
+}
+
+/// Whether `{key}/` starts with `prefix`.
+fn slashed_starts_with(key: &str, prefix: &str) -> bool {
+    match prefix.len().cmp(&(key.len() + 1)) {
+        std::cmp::Ordering::Greater => false,
+        std::cmp::Ordering::Equal => prefix.ends_with('/') && prefix.as_bytes()[..key.len()] == *key.as_bytes(),
+        std::cmp::Ordering::Less => key.as_bytes().starts_with(prefix.as_bytes()),
+    }
 }
 
 #[cfg(test)]
@@ -9400,6 +9527,7 @@ impl LocalDisk {
         // TODO(backlog): populate DiskInfo in constructor
         let multipart_index = multipart_index::IndexOwner::acquire(&publication_root, &root, &io_root)?;
         let blocking_queue = multipart_index.attach_blocking_queue(&root, &io_root);
+        super::dir_listing_cache::register_disk_root(&[root.as_path(), io_root.as_path()]);
         let mut disk = Self {
             delete_reserve,
             multipart_index,
@@ -13767,6 +13895,7 @@ impl LocalDisk {
             remaining_hidden: usize,
             prefetched_batch: Option<ListingMetadataBatch>,
             adaptive_batch_cap: usize,
+            cached_tail: Option<CachedDirTail>,
         }
 
         // Explicit directory markers and real directories can resolve to the same logical path.
@@ -13833,9 +13962,32 @@ impl LocalDisk {
                 // operation. Object listing keeps using per-entry stall deadlines through
                 // `read_dir_entries_with_walk_stall` so wide prefixes can still be handled
                 // as a single logical read in API semantics.
-                let read_dir_started = rustfs_io_metrics::get_stage_metrics_enabled().then(std::time::Instant::now);
                 let dir_path_abs = self.io_get_object_path(&opts.bucket, current.trim_start_matches(SLASH_SEPARATOR))?;
-                let read_dir_result = if let Some(leaf) = opts.identifier_tree_leaf.as_deref() {
+                // Large plain directories are served from a sorted listing, shared
+                // with later pages while the directory stays unchanged.
+                let listing_slot = if opts.identifier_tree_leaf.is_none() && dir_listing_cache::enabled() {
+                    dir_listing_cache::directory_slot(&dir_path_abs)
+                } else {
+                    None
+                };
+                let mut listing = None;
+                if let Some(slot) = listing_slot
+                    && let Some(candidate) = dir_listing_cache::lookup(&dir_path_abs, slot)
+                    && let Ok(stamp) = with_walk_stall_timeout(stall, directory_stamp(&dir_path_abs)).await
+                {
+                    listing = candidate.validate(&stamp);
+                }
+                if listing_slot.is_some() && listing.is_none() {
+                    dir_listing_cache::record_miss();
+                }
+                let read_ticket = listing_slot
+                    .filter(|_| listing.is_none())
+                    .map(dir_listing_cache::ReadTicket::start);
+                let read_dir_started =
+                    (listing.is_none() && rustfs_io_metrics::get_stage_metrics_enabled()).then(std::time::Instant::now);
+                let read_dir_result = if listing.is_some() {
+                    Ok(Vec::new())
+                } else if let Some(leaf) = opts.identifier_tree_leaf.as_deref() {
                     read_identifier_tree_entries(&dir_path_abs, leaf, stall).await
                 } else {
                     read_dir_entries_with_walk_stall(&dir_path_abs, -1, stall).await
@@ -13893,6 +14045,33 @@ impl LocalDisk {
                     }
                 };
 
+                if let Some(ticket) = read_ticket
+                    && entries.len() >= dir_listing_cache::min_entries()
+                    && let Some(fresh) = dir_listing_cache::DirListing::from_raw_entries(
+                        &entries,
+                        GLOBAL_DIR_SUFFIX_WITH_SLASH,
+                        STORAGE_FORMAT_FILE,
+                    )
+                {
+                    listing = Some(match with_walk_stall_timeout(stall, directory_stamp(&dir_path_abs)).await {
+                        Ok(stamp) => dir_listing_cache::install(&dir_path_abs, ticket, stamp, fresh),
+                        Err(_) => Arc::new(fresh),
+                    });
+                }
+                let mut cached_tail = listing.map(|listing| {
+                    CachedDirTail::new(
+                        listing,
+                        prefix,
+                        forward,
+                        forward_rest,
+                        multipart_dir_to_skip.clone().filter(|_| skip_current_dir_object),
+                    )
+                });
+                if let Some(tail) = cached_tail.as_mut() {
+                    // The tail yields filtered, sorted directory names.
+                    tail.fill(&mut entries);
+                }
+
                 if entries.is_empty() {
                     continue 'walk;
                 }
@@ -13904,7 +14083,8 @@ impl LocalDisk {
                 let mut dir_objes = HashSet::new();
 
                 // First-level filtering
-                for item in entries.iter_mut() {
+                let first_level: &mut [String] = if cached_tail.is_some() { &mut [] } else { &mut entries };
+                for item in first_level.iter_mut() {
                     // check limit
                     if opts.limit > 0 && *objs_returned >= opts.limit {
                         return Ok(true);
@@ -13984,14 +14164,18 @@ impl LocalDisk {
                     }
                 }
 
-                entries.retain(|entry| !entry.is_empty());
-                entries.sort_unstable();
+                if cached_tail.is_none() {
+                    entries.retain(|entry| !entry.is_empty());
+                    entries.sort_unstable();
+                }
 
                 // Every entry left here is a directory. Compare it as the key prefix it
                 // stands for, slash included: "s-x" sorts after "s" as a name, but all
                 // of "s-x/..." sorts before "s/..." ('-' < '/'), so a scan resuming
                 // inside "s/" has to leave "s-x" out even though it comes later.
-                if let Some(forward) = forward_rest {
+                if let Some(forward) = forward_rest
+                    && cached_tail.is_none()
+                {
                     entries.retain(|entry| {
                         let key = if entry.ends_with(SLASH_SEPARATOR) {
                             std::borrow::Cow::Borrowed(entry.as_str())
@@ -14011,6 +14195,7 @@ impl LocalDisk {
                     remaining_hidden: opts.hidden_entry_budget,
                     prefetched_batch: None,
                     adaptive_batch_cap: WALK_DIR_BATCH_SIZE,
+                    cached_tail,
                 }
             } else if let Some(parent) = ancestors.pop() {
                 parent
@@ -14028,7 +14213,15 @@ impl LocalDisk {
                     remaining_hidden,
                     prefetched_batch,
                     adaptive_batch_cap,
+                    cached_tail,
                 } = &mut frame;
+
+                if *entry_idx >= entries.len()
+                    && let Some(tail) = cached_tail.as_mut()
+                    && tail.fill(entries)
+                {
+                    *entry_idx = 0;
+                }
 
                 let entry = entries.get(*entry_idx);
                 let name = entry.map(|entry| path_join_buf(&[current.as_str(), entry.as_str()]));

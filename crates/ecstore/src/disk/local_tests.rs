@@ -14034,6 +14034,360 @@ async fn test_scan_dir_marker_with_children_emits_sorted_stream() {
     );
 }
 
+async fn scan_cached_stream(disk: &LocalDisk, bucket: &str, forward_to: Option<&str>, limit: i32) -> Vec<(String, bool)> {
+    use rustfs_filemeta::MetacacheReader;
+    let (reader, mut writer) = tokio::io::duplex(1 << 20);
+    let mut out = MetacacheWriter::new(&mut writer);
+    let opts = WalkDirOptions {
+        bucket: bucket.to_string(),
+        base_dir: "".to_string(),
+        recursive: true,
+        forward_to: forward_to.map(str::to_string),
+        limit,
+        ..Default::default()
+    };
+    let mut objs_returned = 0;
+    disk.scan_dir("".to_string(), "".to_string(), &opts, &mut out, &mut objs_returned, false, None)
+        .await
+        .expect("scan");
+    out.close().await.expect("close");
+    drop(out);
+    drop(writer);
+    MetacacheReader::new(reader)
+        .read_all()
+        .await
+        .expect("read")
+        .into_iter()
+        .map(|entry| (entry.name, !entry.metadata.is_empty()))
+        .collect()
+}
+
+/// One ListObjectsV2 page as the S3 layer sees it: objects after the marker.
+async fn scan_cached_page(disk: &LocalDisk, bucket: &str, forward_to: Option<&str>, limit: i32) -> Vec<String> {
+    scan_cached_stream(disk, bucket, forward_to, limit)
+        .await
+        .into_iter()
+        .filter(|(name, is_object)| *is_object && forward_to.is_none_or(|marker| name.as_str() > marker))
+        .map(|(name, _)| name)
+        .collect()
+}
+
+fn put_raw_object(bucket_dir: &std::path::Path, name: &str) {
+    let object_dir = bucket_dir.join(name);
+    std::fs::create_dir_all(&object_dir).expect("object dir");
+    std::fs::write(object_dir.join(STORAGE_FORMAT_FILE), b"meta").expect("object metadata");
+}
+
+/// Waits out the racy window so the next read of a quiet directory installs.
+async fn settle_directory() {
+    tokio::time::sleep(Duration::from_millis(250)).await;
+}
+
+#[tokio::test]
+async fn scan_dir_cached_listing_pages_like_a_fresh_read() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bucket = "cached-pages";
+    let bucket_dir = dir.path().join(bucket);
+    let mut expected = Vec::new();
+    // Names around '/' and '-' that order differently as raw entries ("s-x/" < "s/")
+    // and as keys ("s" < "s-x"), plus nested children of a plain object.
+    for name in ["s", "s-x", "s.y", "s0", "s/child", "s/child-2", "t", "t/u/v", "a-b", "a"] {
+        put_raw_object(&bucket_dir, name);
+        expected.push(name.to_string());
+    }
+    for i in 0..100 {
+        let name = format!("obj-{i:05}");
+        put_raw_object(&bucket_dir, &name);
+        expected.push(name);
+    }
+    expected.sort();
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    let listing_dir = disk.get_bucket_path_for_io(bucket).expect("bucket path");
+    settle_directory().await;
+
+    assert_eq!(scan_cached_page(&disk, bucket, None, 0).await, expected, "full scan");
+    assert!(
+        dir_listing_cache::is_cached(&listing_dir),
+        "a quiet large directory must be cached after one read"
+    );
+    for limit in [2, 3, 7, 64] {
+        let mut paged = Vec::new();
+        let mut marker: Option<String> = None;
+        loop {
+            let page = scan_cached_page(&disk, bucket, marker.as_deref(), limit).await;
+            let Some(last) = page.last().cloned() else { break };
+            paged.extend(page);
+            marker = Some(last);
+        }
+        assert_eq!(paged, expected, "paging with limit {limit} from the cached listing");
+    }
+    // The sorted listing must emit exactly the stream of a fresh directory read,
+    // for markers on, between and around every key, at any limit.
+    let mut markers: Vec<String> = expected.clone();
+    markers.extend(
+        [
+            "",
+            "a-",
+            "a.",
+            "s-",
+            "s/",
+            "s/child-1",
+            "s/d",
+            "s0/",
+            "t/u",
+            "obj-00050x",
+            "zzz",
+        ]
+        .map(String::from),
+    );
+    for marker in &markers {
+        for limit in [0, 1, 2, 5] {
+            let forward = (!marker.is_empty()).then_some(marker.as_str());
+            let cached = scan_cached_stream(&disk, bucket, forward, limit).await;
+            let fresh = dir_listing_cache::bypassed(scan_cached_stream(&disk, bucket, forward, limit)).await;
+            assert_eq!(cached, fresh, "marker {marker:?} limit {limit}");
+        }
+    }
+    assert!(dir_listing_cache::is_cached(&listing_dir), "reads must not evict a valid listing");
+}
+
+#[tokio::test]
+async fn scan_dir_cached_listing_sees_put_and_delete_between_pages() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bucket = "cached-mutations";
+    let bucket_dir = dir.path().join(bucket);
+    for i in 0..200 {
+        put_raw_object(&bucket_dir, &format!("k-{i:04}"));
+    }
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    let listing_dir = disk.get_bucket_path_for_io(bucket).expect("bucket path");
+    settle_directory().await;
+
+    let first = scan_cached_page(&disk, bucket, None, 10).await;
+    assert_eq!(first.last().map(String::as_str), Some("k-0009"));
+    assert!(dir_listing_cache::is_cached(&listing_dir));
+
+    // An external writer (no RustFS ticket): only the kernel stamp can tell.
+    put_raw_object(&bucket_dir, "k-0010a");
+    std::fs::remove_dir_all(bucket_dir.join("k-0012")).expect("delete");
+    // The limit counts the marker itself, as in the uncached walk.
+    let second = scan_cached_page(&disk, bucket, Some("k-0009"), 5).await;
+    assert_eq!(second, ["k-0010", "k-0010a", "k-0011", "k-0013"], "PUT and DELETE before the page");
+
+    // A RustFS mutation that leaves the stamp untouched still invalidates.
+    settle_directory().await;
+    let _ = scan_cached_page(&disk, bucket, Some("k-0013"), 4).await;
+    assert!(dir_listing_cache::is_cached(&listing_dir));
+    // Leases name paths below the registered disk root, as here.
+    drop(dir_listing_cache::DirMutationTicket::begin([listing_dir.join("k-0100").as_path()]));
+    assert!(
+        !dir_listing_cache::is_cached(&listing_dir),
+        "a RustFS namespace mutation must invalidate the listing even with an unchanged stamp"
+    );
+}
+
+#[tokio::test]
+async fn scan_dir_lists_an_object_created_in_the_same_tick_as_the_read() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bucket = "cached-racy";
+    let bucket_dir = dir.path().join(bucket);
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    for i in 0..100 {
+        put_raw_object(&bucket_dir, &format!("r-{i:04}"));
+    }
+    let listing_dir = disk.get_bucket_path_for_io(bucket).expect("bucket path");
+
+    // The directory changed just now: the read lands in the racy window, so a
+    // later change in the same timestamp tick could leave the stamp identical.
+    for round in 0..20 {
+        let before = scan_cached_page(&disk, bucket, None, 0).await;
+        assert!(
+            !dir_listing_cache::is_cached(&listing_dir),
+            "a directory read inside the racy window must not be cached"
+        );
+        let name = format!("r-{:04}", 100 + round);
+        put_raw_object(&bucket_dir, &name);
+        let after = scan_cached_page(&disk, bucket, None, 0).await;
+        assert_eq!(after.len(), before.len() + 1);
+        assert!(after.contains(&name), "{name} was created before the list started");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scan_dir_cached_listing_is_consistent_with_concurrent_puts_and_deletes() {
+    use std::collections::HashMap;
+    use std::time::Instant;
+
+    #[derive(Default, Clone)]
+    struct History {
+        created: Option<Instant>,
+        delete_started: Option<Instant>,
+        deleted: Option<Instant>,
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bucket = "cached-concurrent";
+    let bucket_dir = dir.path().join(bucket);
+    let history: Arc<Mutex<HashMap<String, History>>> = Arc::default();
+    let seeded = Instant::now();
+    for i in 0..300 {
+        let name = format!("c-{:05}", i * 10);
+        put_raw_object(&bucket_dir, &name);
+        history.lock().unwrap().insert(
+            name,
+            History {
+                created: Some(seeded),
+                ..Default::default()
+            },
+        );
+    }
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
+    let disk = Arc::new(LocalDisk::new(&endpoint, false).await.expect("disk"));
+    let ticket_dir = disk.get_bucket_path_for_io(bucket).expect("bucket path");
+    settle_directory().await;
+
+    // The writer and the lister take turns through the page counter, so every
+    // burst of mutations interleaves with listing pages however loaded the host
+    // is. Every other burst is followed by a quiet gap longer than the racy
+    // margin and then by three more pages: the second of them starts on a quiet
+    // directory and installs its listing, and the third is served from it.
+    const BURSTS: u32 = 24;
+    let (pages_tx, pages_rx) = tokio::sync::watch::channel(0usize);
+    let writer_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hits_before = dir_listing_cache::STATS.hits.load(std::sync::atomic::Ordering::Relaxed);
+    let writer = {
+        let history = history.clone();
+        let writer_done = writer_done.clone();
+        let bucket_dir = bucket_dir.clone();
+        let ticket_dir = ticket_dir.clone();
+        let mut pages_rx = pages_rx.clone();
+        tokio::spawn(async move {
+            let mut n = 0u32;
+            for burst in 0..BURSTS {
+                for _ in 0..6 {
+                    n += 1;
+                    let with_ticket = n.is_multiple_of(2);
+                    if n.is_multiple_of(3) {
+                        let victim = format!("c-{:05}", (n * 37 % 300) * 10);
+                        let previous = history.lock().unwrap().get(&victim).cloned().unwrap_or_default();
+                        if previous.created.is_none() || previous.delete_started.is_some() {
+                            continue;
+                        }
+                        history.lock().unwrap().get_mut(&victim).unwrap().delete_started = Some(Instant::now());
+                        let path = bucket_dir.join(&victim);
+                        let ticket_path = ticket_dir.join(&victim);
+                        tokio::task::spawn_blocking(move || {
+                            let _ticket =
+                                with_ticket.then(|| dir_listing_cache::DirMutationTicket::begin([ticket_path.as_path()]));
+                            std::fs::remove_dir_all(&path).expect("delete");
+                        })
+                        .await
+                        .expect("join");
+                        history.lock().unwrap().get_mut(&victim).unwrap().deleted = Some(Instant::now());
+                    } else {
+                        let name = format!("c-{:05}", (n * 53 % 3000) | 1);
+                        if history.lock().unwrap().contains_key(&name) {
+                            continue;
+                        }
+                        let dir = bucket_dir.clone();
+                        let ticket_path = ticket_dir.join(&name);
+                        let key = name.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let _ticket =
+                                with_ticket.then(|| dir_listing_cache::DirMutationTicket::begin([ticket_path.as_path()]));
+                            put_raw_object(&dir, &key);
+                        })
+                        .await
+                        .expect("join");
+                        history.lock().unwrap().insert(
+                            name,
+                            History {
+                                created: Some(Instant::now()),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+                let quiet = burst.is_multiple_of(2);
+                if quiet {
+                    settle_directory().await;
+                }
+                let target = *pages_rx.borrow_and_update() + if quiet { 3 } else { 1 };
+                pages_rx.wait_for(|pages| *pages >= target).await.expect("lister alive");
+            }
+            writer_done.store(true, std::sync::atomic::Ordering::SeqCst);
+        })
+    };
+
+    let mut pages = 0usize;
+    let mut final_round = false;
+    loop {
+        // Once the writer has finished, one more complete listing runs on the
+        // final namespace.
+        final_round = final_round || writer_done.load(std::sync::atomic::Ordering::SeqCst);
+        let mut listed_all = Vec::new();
+        let mut marker: Option<String> = None;
+        loop {
+            let started = Instant::now();
+            let page = scan_cached_page(&disk, bucket, marker.as_deref(), 25).await;
+            let ended = Instant::now();
+            pages += 1;
+            pages_tx.send_replace(pages);
+            let snapshot = history.lock().unwrap().clone();
+            // A non-empty page covers the keys up to its last one. The page
+            // count alone cannot tell the last page: the limit also counts the
+            // marker and entries caught between mkdir and the metadata write, so
+            // listing continues until a page comes back empty, which covers
+            // every key after the marker.
+            let upper = page.last().cloned();
+            for (key, entry) in &snapshot {
+                let in_range = marker.as_ref().is_none_or(|m| key > m) && upper.as_ref().is_none_or(|u| key <= u);
+                if !in_range {
+                    continue;
+                }
+                let listed = page.contains(key);
+                if entry.created.is_some_and(|t| t < started) && entry.delete_started.is_none_or(|t| t > ended) {
+                    assert!(listed, "{key} was committed before the page after {marker:?} started and is missing");
+                }
+                if entry.deleted.is_some_and(|t| t < started) {
+                    assert!(!listed, "{key} was deleted before the page after {marker:?} started and is listed");
+                }
+            }
+            let mut sorted = page.clone();
+            sorted.sort();
+            assert_eq!(page, sorted, "pages stay in lexicographic order");
+            match upper {
+                Some(last) => {
+                    listed_all.extend(page);
+                    marker = Some(last);
+                }
+                None => break,
+            }
+        }
+        if final_round {
+            writer.await.expect("writer");
+            let mut expected: Vec<String> = history
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, entry)| entry.created.is_some() && entry.deleted.is_none())
+                .map(|(key, _)| key.clone())
+                .collect();
+            expected.sort();
+            assert_eq!(listed_all, expected, "a listing after the last mutation returns exactly the live keys");
+            break;
+        }
+    }
+    // The counter is process-wide, so concurrent tests can only add to it.
+    assert!(
+        dir_listing_cache::STATS.hits.load(std::sync::atomic::Ordering::Relaxed) > hits_before,
+        "pages after the quiet gaps must be served from a sorted listing"
+    );
+}
+
 #[tokio::test]
 async fn test_scan_dir_forward_to_repeated_prefix_component() {
     use rustfs_filemeta::MetacacheReader;

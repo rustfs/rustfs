@@ -3513,7 +3513,7 @@ impl MetadataMutationLockHandle {
 
 /// Distinct handle for the per-path namespace mutation lock domain.
 #[derive(Clone)]
-pub(in crate::disk) struct NamespaceMutationLockHandle(Arc<NamespaceMutationLock>);
+pub(in crate::disk) struct NamespaceMutationLockHandle(Arc<NamespaceMutationLock>, PathBuf);
 
 #[cfg(all(test, unix))]
 impl NamespaceMutationLockHandle {
@@ -3527,7 +3527,7 @@ pub(crate) fn lookup_metadata_mutation_lock(object: &Path) -> MetadataMutationLo
 }
 
 pub(in crate::disk) fn lookup_namespace_mutation_lock(path: &Path) -> NamespaceMutationLockHandle {
-    NamespaceMutationLockHandle(disk_namespace_mutation_lock(path))
+    NamespaceMutationLockHandle(disk_namespace_mutation_lock(path), path.to_path_buf())
 }
 
 /// Serializes the complete xl.meta read/modify/commit transaction. This domain
@@ -3559,6 +3559,9 @@ pub(crate) async fn acquire_metadata_mutation_lease_with_lock(
 /// Keeps a namespace transaction serialized even when its async waiter is
 /// cancelled while a blocking filesystem call is still running.
 pub(crate) struct NamespaceMutationLease {
+    // Marks the leased paths as changing for directory listings until the
+    // lease, and with it the last blocking call that holds it, is gone.
+    _dir_ticket: super::dir_listing_cache::DirMutationTicket,
     _namespace_guard: OwnedMutexGuard<()>,
     _staging_guard: Option<OwnedMutexGuard<()>>,
     _volume_guard: Option<OwnedRwLockReadGuard<()>>,
@@ -3605,8 +3608,10 @@ pub(in crate::disk) async fn acquire_namespace_mutation_lease_with_lock_and_queu
     blocking_queue: Arc<DiskBlockingQueue>,
     namespace_owner: Option<Arc<dyn Send + Sync>>,
 ) -> Arc<NamespaceMutationLease> {
+    let namespace_guard = lock.0.clone().lock_owned().await;
     Arc::new(NamespaceMutationLease {
-        _namespace_guard: lock.0.clone().lock_owned().await,
+        _dir_ticket: super::dir_listing_cache::DirMutationTicket::begin([lock.1.as_path()]),
+        _namespace_guard: namespace_guard,
         _staging_guard: None,
         _volume_guard: None,
         external_guard: Mutex::new(None),
@@ -3677,6 +3682,9 @@ pub(crate) async fn acquire_rename_data_mutation_lease_with_owner(
     let volume_guard = disk_volume_mutation_lock(root, volume).read_owned().await;
     let blocking_queue = disk_blocking_queue_for_root(root);
     Arc::new(NamespaceMutationLease {
+        _dir_ticket: super::dir_listing_cache::DirMutationTicket::begin(
+            std::iter::once(destination_object).chain(staging_prefix),
+        ),
         _namespace_guard: namespace_guard,
         _staging_guard: staging_guard,
         _volume_guard: Some(volume_guard),

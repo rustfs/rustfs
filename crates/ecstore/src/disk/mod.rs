@@ -15,6 +15,7 @@
 // #730: disk abstractions still carry staged health and direct-I/O migration paths.
 
 pub(crate) mod cleanup_runtime;
+pub(crate) mod dir_listing_cache;
 pub mod disk_store;
 #[cfg(feature = "dst")]
 pub mod dst_sim;
