@@ -19,6 +19,7 @@ from test_security_workflow import named_steps, shell_body
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_CASES = {
+    "1.0.0-beta.11": (),
     "1.0.0-rc.5": ("rc5_rollback_requires_restoring_odm_configuration",
                    "rc5_checkpoint_upgrade_rewinds_signed_progress_without_losing_objects"),
     "1.0.1": ("stable_upgrade_deletes_foreign_reservations_without_losing_live_objects",),
