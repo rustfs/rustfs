@@ -619,7 +619,14 @@ impl SetDisks {
             self.get_object_metadata_cache.invalidate(&key).await;
             return MetadataCacheLookup::RejectedFenceProof;
         }
-        if entry.online_disks.iter().filter(|disk| disk.is_some()).count() >= entry.read_quorum {
+        if entry
+            .online_disks
+            .iter()
+            .filter(|disk| disk.is_some())
+            .take(entry.read_quorum)
+            .count()
+            == entry.read_quorum
+        {
             MetadataCacheLookup::Hit(entry)
         } else {
             MetadataCacheLookup::RejectedInsufficientQuorum
