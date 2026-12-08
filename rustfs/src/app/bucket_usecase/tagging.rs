@@ -25,28 +25,35 @@ impl DefaultBucketUsecase {
         envelope: RequestEnvelope,
         bucket: &str,
     ) -> rustfs_s3_types::S3Result<()> {
-        RequestEnvelope::audit_only_operation(envelope, S3Operation::DeleteBucketTagging, StatusCode::OK, |envelope| async move {
-            let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
-            let request_context = envelope.request_context().cloned();
+        async move {
+            RequestEnvelope::audit_only_operation(envelope, S3Operation::DeleteBucketTagging, StatusCode::OK, |envelope| {
+                async move {
+                    let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
+                    let request_context = envelope.request_context().cloned();
 
-            metadata_sys::update_s3_tagging_config(bucket, None, expected_incarnation_id)
-                .await
-                .map_err(ApiError::from)?;
+                    metadata_sys::update_s3_tagging_config(bucket, None, expected_incarnation_id)
+                        .await
+                        .map_err(ApiError::from)?;
 
-            notify_bucket_metadata_reload(bucket.to_owned(), "delete bucket tagging", request_context, false).await;
+                    notify_bucket_metadata_reload(bucket.to_owned(), "delete bucket tagging", request_context, false).await;
 
-            let item = sr_bucket_meta_item(bucket.to_owned(), "tags");
-            if let Err(err) = site_replication_bucket_meta_hook(item).await {
-                warn!(bucket = %bucket, error = ?err, "site replication bucket tagging delete hook failed");
-            }
+                    let item = sr_bucket_meta_item(bucket.to_owned(), "tags");
+                    if let Err(err) = site_replication_bucket_meta_hook(item).await {
+                        warn!(bucket = %bucket, error = ?err, "site replication bucket tagging delete hook failed");
+                    }
 
-            rustfs_scanner::record_dirty_usage_bucket_from_producer(
-                bucket,
-                rustfs_scanner::SegmentInvalidationProducerIdentity::BucketMetadata,
-            );
+                    rustfs_scanner::record_dirty_usage_bucket_from_producer(
+                        bucket,
+                        rustfs_scanner::SegmentInvalidationProducerIdentity::BucketMetadata,
+                    );
 
-            Ok(())
-        })
+                    Ok(())
+                }
+                .boxed()
+            })
+            .await
+        }
+        .boxed()
         .await
     }
 
@@ -56,36 +63,44 @@ impl DefaultBucketUsecase {
     ///
     /// Returns `InternalError` if the store is uninitialized, `NoSuchTagSet`
     /// if the configuration is absent, or the storage error from either lookup.
-    #[instrument(level = "debug", skip(self, bucket))]
-    pub async fn execute_get_bucket_tagging(&self, bucket: &str) -> rustfs_s3_types::S3Result<PersistedTagging> {
-        let Some(store) = self.object_store() else {
-            return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
-        };
+    pub fn execute_get_bucket_tagging<'a>(
+        &'a self,
+        bucket: &'a str,
+    ) -> BoxFuture<'a, rustfs_s3_types::S3Result<PersistedTagging>> {
+        tracing::Instrument::instrument(
+            async move {
+                let Some(store) = self.object_store() else {
+                    return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
+                };
 
-        store
-            .get_bucket_info(bucket, &BucketOptions::default())
-            .await
-            .map_err(ApiError::from)?;
+                store
+                    .get_bucket_info(bucket, &BucketOptions::default())
+                    .await
+                    .map_err(ApiError::from)?;
 
-        let tagging = match metadata_sys::get_tagging_config(bucket).await {
-            Ok((tags, _)) => tags,
-            Err(err) => {
-                if err == StorageError::ConfigNotFound {
-                    return Err(rustfs_s3_types::s3_error!(NoSuchTagSet, "The TagSet does not exist"));
-                }
-                warn!(
-                    component = LOG_COMPONENT_APP,
-                    subsystem = LOG_SUBSYSTEM_BUCKET,
-                    event = "bucket_tagging_config_load_failed",
-                    bucket = %bucket,
-                    error = ?err,
-                    "Failed to load bucket tagging configuration"
-                );
-                return Err(ApiError::from(err).into());
-            }
-        };
+                let tagging = match metadata_sys::get_tagging_config(bucket).await {
+                    Ok((tags, _)) => tags,
+                    Err(err) => {
+                        if err == StorageError::ConfigNotFound {
+                            return Err(rustfs_s3_types::s3_error!(NoSuchTagSet, "The TagSet does not exist"));
+                        }
+                        warn!(
+                            component = LOG_COMPONENT_APP,
+                            subsystem = LOG_SUBSYSTEM_BUCKET,
+                            event = "bucket_tagging_config_load_failed",
+                            bucket = %bucket,
+                            error = ?err,
+                            "Failed to load bucket tagging configuration"
+                        );
+                        return Err(ApiError::from(err).into());
+                    }
+                };
 
-        Ok(tagging)
+                Ok(tagging)
+            },
+            tracing::debug_span!("execute_get_bucket_tagging"),
+        )
+        .boxed()
     }
 
     #[instrument(level = "debug", skip(self, envelope, tagging))]
@@ -95,42 +110,50 @@ impl DefaultBucketUsecase {
         bucket: &str,
         tagging: PersistedTagging,
     ) -> rustfs_s3_types::S3Result<()> {
-        RequestEnvelope::audit_only_operation(envelope, S3Operation::PutBucketTagging, StatusCode::OK, |envelope| async move {
-            let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
-            let request_context = envelope.request_context().cloned();
+        async move {
+            RequestEnvelope::audit_only_operation(envelope, S3Operation::PutBucketTagging, StatusCode::OK, |envelope| {
+                async move {
+                    let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
+                    let request_context = envelope.request_context().cloned();
 
-            if tagging.tag_set.len() > MAX_BUCKET_TAGS {
-                return Err(s3_error!(InvalidTag, "Cannot have more than 50 tags per bucket"));
-            }
-            validate_tag_set_entries(&tagging.tag_set).map_err(|err| s3_error!(InvalidTag, "{err}"))?;
+                    if tagging.tag_set.len() > MAX_BUCKET_TAGS {
+                        return Err(s3_error!(InvalidTag, "Cannot have more than 50 tags per bucket"));
+                    }
+                    validate_tag_set_entries(&tagging.tag_set).map_err(|err| s3_error!(InvalidTag, "{err}"))?;
 
-            let Some(store) = self.object_store() else {
-                return Err(s3_error!(InternalError, "Not init"));
-            };
+                    let Some(store) = self.object_store() else {
+                        return Err(s3_error!(InternalError, "Not init"));
+                    };
 
-            store
-                .get_bucket_info(bucket, &BucketOptions::default())
-                .await
-                .map_err(ApiError::from)?;
+                    store
+                        .get_bucket_info(bucket, &BucketOptions::default())
+                        .await
+                        .map_err(ApiError::from)?;
 
-            metadata_sys::update_s3_tagging_config(bucket, Some(tagging.clone()), expected_incarnation_id)
-                .await
-                .map_err(ApiError::from)?;
+                    metadata_sys::update_s3_tagging_config(bucket, Some(tagging.clone()), expected_incarnation_id)
+                        .await
+                        .map_err(ApiError::from)?;
 
-            notify_bucket_metadata_reload(bucket.to_owned(), "put bucket tagging", request_context, false).await;
+                    notify_bucket_metadata_reload(bucket.to_owned(), "put bucket tagging", request_context, false).await;
 
-            let mut item = sr_bucket_meta_item(bucket.to_owned(), "tags");
-            item.tags = Some(serialize_config(&tagging).and_then(|bytes| String::from_utf8(bytes).map_err(to_internal_error))?);
-            if let Err(err) = site_replication_bucket_meta_hook(item).await {
-                warn!(bucket = %bucket, error = ?err, "site replication bucket tagging hook failed");
-            }
+                    let mut item = sr_bucket_meta_item(bucket.to_owned(), "tags");
+                    item.tags =
+                        Some(serialize_config(&tagging).and_then(|bytes| String::from_utf8(bytes).map_err(to_internal_error))?);
+                    if let Err(err) = site_replication_bucket_meta_hook(item).await {
+                        warn!(bucket = %bucket, error = ?err, "site replication bucket tagging hook failed");
+                    }
 
-            rustfs_scanner::record_dirty_usage_bucket_from_producer(
-                bucket,
-                rustfs_scanner::SegmentInvalidationProducerIdentity::BucketMetadata,
-            );
-            Ok(())
-        })
+                    rustfs_scanner::record_dirty_usage_bucket_from_producer(
+                        bucket,
+                        rustfs_scanner::SegmentInvalidationProducerIdentity::BucketMetadata,
+                    );
+                    Ok(())
+                }
+                .boxed()
+            })
+            .await
+        }
+        .boxed()
         .await
     }
 }

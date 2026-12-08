@@ -36,6 +36,7 @@ use crate::storage::authorization_actions::delete_object_authorize_action;
 use crate::storage::denial_audit::DenialAuditor;
 use crate::storage::options::destination_version_id;
 use crate::storage::storage_api::runtime_sources_consumer::ServerContextSlot;
+use futures::future::BoxFuture;
 use rustfs_policy::policy::action::{Action, S3Action};
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 use rustfs_utils::http::{AMZ_BUCKET_REPLICATION_STATUS, force_delete_header};
@@ -50,41 +51,65 @@ pub(crate) fn authorize_delete_objects<R: AuthorizationRequest + ?Sized>(req: &m
 }
 
 /// Both RestoreObject edges retain the bucket generation read before policy evaluation.
-pub(crate) async fn authorize_restore_object<R: AuthorizationRequest + ?Sized>(
-    server_ctx: &ServerContextSlot,
-    req: &mut R,
-    bucket: &str,
-    key: &str,
-    version_id: Option<&str>,
-) -> S3Result<()> {
-    let bucket_generation = load_bucket_generation(server_ctx, req, bucket).await;
-    #[cfg(test)]
-    wait_for_object_generation_test_hook(bucket).await;
-    let req_info = req_info_mut(req)?;
-    req_info.bucket = Some(bucket.to_owned());
-    req_info.object = Some(key.to_owned());
-    req_info.version_id = version_id.map(str::to_owned);
+pub(crate) fn authorize_restore_object<'a, R: AuthorizationRequest + ?Sized>(
+    server_ctx: &'a ServerContextSlot,
+    req: &'a mut R,
+    bucket: &'a str,
+    key: &'a str,
+    version_id: Option<&'a str>,
+) -> BoxFuture<'a, S3Result<()>> {
+    authorize_restore_object_erased(server_ctx, req.as_dyn_mut(), bucket, key, version_id)
+}
 
-    authorize_request(req, Action::S3Action(S3Action::RestoreObjectAction)).await?;
-    req.install_bucket_generation(bucket_generation?);
-    Ok(())
+fn authorize_restore_object_erased<'a>(
+    server_ctx: &'a ServerContextSlot,
+    req: &'a mut dyn AuthorizationRequest,
+    bucket: &'a str,
+    key: &'a str,
+    version_id: Option<&'a str>,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let bucket_generation = load_bucket_generation(server_ctx, req, bucket).await;
+        #[cfg(test)]
+        wait_for_object_generation_test_hook(bucket).await;
+        let req_info = req_info_mut(req)?;
+        req_info.bucket = Some(bucket.to_owned());
+        req_info.object = Some(key.to_owned());
+        req_info.version_id = version_id.map(str::to_owned);
+
+        authorize_request(req, Action::S3Action(S3Action::RestoreObjectAction)).await?;
+        req.install_bucket_generation(bucket_generation?);
+        Ok(())
+    })
 }
 
 /// DeleteObject's authorization on either edge: the bucket generation is loaded before the
 /// decision, and the guard it becomes is installed for the use case after an allow.
-pub(crate) async fn authorize_delete_object<R: AuthorizationRequest + ?Sized>(
-    server_ctx: &ServerContextSlot,
-    req: &mut R,
-    bucket: &str,
-    key: &str,
-    version_id: Option<&str>,
-) -> S3Result<()> {
-    let bucket_generation = load_bucket_generation(server_ctx, req, bucket).await;
-    #[cfg(test)]
-    wait_for_object_generation_test_hook(bucket).await;
-    let guard = decide_delete_object(req, bucket, key, version_id, bucket_generation).await?;
-    req.install_pending_delete_bucket_generation(guard);
-    Ok(())
+pub(crate) fn authorize_delete_object<'a, R: AuthorizationRequest + ?Sized>(
+    server_ctx: &'a ServerContextSlot,
+    req: &'a mut R,
+    bucket: &'a str,
+    key: &'a str,
+    version_id: Option<&'a str>,
+) -> BoxFuture<'a, S3Result<()>> {
+    authorize_delete_object_erased(server_ctx, req.as_dyn_mut(), bucket, key, version_id)
+}
+
+fn authorize_delete_object_erased<'a>(
+    server_ctx: &'a ServerContextSlot,
+    req: &'a mut dyn AuthorizationRequest,
+    bucket: &'a str,
+    key: &'a str,
+    version_id: Option<&'a str>,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let bucket_generation = load_bucket_generation(server_ctx, req, bucket).await;
+        #[cfg(test)]
+        wait_for_object_generation_test_hook(bucket).await;
+        let guard = decide_delete_object_erased(req, bucket, key, version_id, bucket_generation).await?;
+        req.install_pending_delete_bucket_generation(guard);
+        Ok(())
+    })
 }
 
 /// DeleteObject's decision, in the legacy order: `NoSuchBucket` before policy, then
@@ -92,77 +117,99 @@ pub(crate) async fn authorize_delete_object<R: AuthorizationRequest + ?Sized>(
 /// source-version header), `ForceDeleteObject` for a force delete, the authenticated-caller rule
 /// for a recursive force delete, and `BypassGovernanceRetention` when the header asks for it.
 /// Returns the guard `bucket_generation` becomes.
-pub(crate) async fn decide_delete_object<R: AuthorizationRequest + ?Sized>(
-    req: &mut R,
-    bucket: &str,
-    key: &str,
-    version_id: Option<&str>,
+pub(crate) fn decide_delete_object<'a, R: AuthorizationRequest + ?Sized>(
+    req: &'a mut R,
+    bucket: &'a str,
+    key: &'a str,
+    version_id: Option<&'a str>,
     bucket_generation: S3Result<BucketGenerationGuard>,
-) -> S3Result<PendingDeleteBucketGenerationGuard> {
-    if let Err(err) = &bucket_generation
-        && err.code() == &S3ErrorCode::NoSuchBucket
-    {
-        return Err(S3Error::with_message(
-            S3ErrorCode::NoSuchBucket,
-            err.message().unwrap_or("The specified bucket does not exist").to_string(),
-        ));
-    }
+) -> BoxFuture<'a, S3Result<PendingDeleteBucketGenerationGuard>> {
+    decide_delete_object_erased(req.as_dyn_mut(), bucket, key, version_id, bucket_generation)
+}
 
-    let replica_request = req
-        .headers()
-        .get(AMZ_BUCKET_REPLICATION_STATUS)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value == ReplicationStatusType::Replica.as_str());
-    // Storage reads the source-version header only for a replica request, so any other request is
-    // authorized for the version its query names.
-    let version_id = if replica_request {
-        destination_version_id(version_id, req.headers())
-    } else {
-        version_id.map(str::to_owned)
-    };
-    let req_info = req.req_info_mut().ok_or_else(missing_req_info_error)?;
-    req_info.bucket = Some(bucket.to_owned());
-    req_info.object = Some(key.to_owned());
-    req_info.version_id = version_id;
-    let authenticated = req_info.is_owner || req_info.cred.is_some();
-    let action = delete_object_authorize_action(req_info.version_id.as_deref());
+fn decide_delete_object_erased<'a>(
+    req: &'a mut dyn AuthorizationRequest,
+    bucket: &'a str,
+    key: &'a str,
+    version_id: Option<&'a str>,
+    bucket_generation: S3Result<BucketGenerationGuard>,
+) -> BoxFuture<'a, S3Result<PendingDeleteBucketGenerationGuard>> {
+    Box::pin(async move {
+        if let Err(err) = &bucket_generation
+            && err.code() == &S3ErrorCode::NoSuchBucket
+        {
+            return Err(S3Error::with_message(
+                S3ErrorCode::NoSuchBucket,
+                err.message().unwrap_or("The specified bucket does not exist").to_string(),
+            ));
+        }
 
-    authorize_request(req, action).await?;
+        let replica_request = req
+            .headers()
+            .get(AMZ_BUCKET_REPLICATION_STATUS)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value == ReplicationStatusType::Replica.as_str());
+        // Storage reads the source-version header only for a replica request, so any other request is
+        // authorized for the version its query names.
+        let version_id = if replica_request {
+            destination_version_id(version_id, req.headers())
+        } else {
+            version_id.map(str::to_owned)
+        };
+        let req_info = req.req_info_mut().ok_or_else(missing_req_info_error)?;
+        req_info.bucket = Some(bucket.to_owned());
+        req_info.object = Some(key.to_owned());
+        req_info.version_id = version_id;
+        let authenticated = req_info.is_owner || req_info.cred.is_some();
+        let action = delete_object_authorize_action(req_info.version_id.as_deref());
 
-    let force_delete = match force_delete_header(req.headers()) {
-        Ok(value) => value.unwrap_or(false),
-        Err(_) => return Err(invalid_force_delete_header()),
-    };
-    // The REPLICA header is caller-supplied, so it does not skip this check; `s3:*` does not
-    // grant `s3:ForceDeleteObject`.
-    if force_delete {
-        authorize_request(req, Action::S3Action(S3Action::ForceDeleteObjectAction)).await?;
-    }
-    if !recursive_force_delete_has_authenticated_caller(req.headers(), authenticated, replica_request) {
-        audit_request_denial(
-            req,
-            DenialAuditor::global(),
-            "recursive_force_delete_requires_authenticated_caller",
-            Action::S3Action(S3Action::ForceDeleteObjectAction),
-        );
-        return Err(s3_error!(AccessDenied, "Recursive force-delete requires an authenticated caller"));
-    }
+        authorize_request(req, action).await?;
 
-    if has_bypass_governance_header(req.headers()) {
-        authorize_request(req, Action::S3Action(S3Action::BypassGovernanceRetentionAction)).await?;
-    }
+        let force_delete = match force_delete_header(req.headers()) {
+            Ok(value) => value.unwrap_or(false),
+            Err(_) => return Err(invalid_force_delete_header()),
+        };
+        // The REPLICA header is caller-supplied, so it does not skip this check; `s3:*` does not
+        // grant `s3:ForceDeleteObject`.
+        if force_delete {
+            authorize_request(req, Action::S3Action(S3Action::ForceDeleteObjectAction)).await?;
+        }
+        if !recursive_force_delete_has_authenticated_caller(req.headers(), authenticated, replica_request) {
+            audit_request_denial(
+                req,
+                DenialAuditor::global(),
+                "recursive_force_delete_requires_authenticated_caller",
+                Action::S3Action(S3Action::ForceDeleteObjectAction),
+            );
+            return Err(s3_error!(AccessDenied, "Recursive force-delete requires an authenticated caller"));
+        }
 
-    Ok(PendingDeleteBucketGenerationGuard::from_result(bucket_generation))
+        if has_bypass_governance_header(req.headers()) {
+            authorize_request(req, Action::S3Action(S3Action::BypassGovernanceRetentionAction)).await?;
+        }
+
+        Ok(PendingDeleteBucketGenerationGuard::from_result(bucket_generation))
+    })
 }
 
 /// Select reads the current object and needs the same GetObject permission on either edge.
-pub(crate) async fn authorize_select_object_content<R: AuthorizationRequest + ?Sized>(
-    req: &mut R,
-    bucket: &str,
-    key: &str,
-) -> S3Result<()> {
-    let req_info = req_info_mut(req)?;
-    req_info.bucket = Some(bucket.to_owned());
-    req_info.object = Some(key.to_owned());
-    authorize_request(req, Action::S3Action(S3Action::GetObjectAction)).await
+pub(crate) fn authorize_select_object_content<'a, R: AuthorizationRequest + ?Sized>(
+    req: &'a mut R,
+    bucket: &'a str,
+    key: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
+    authorize_select_object_content_erased(req.as_dyn_mut(), bucket, key)
+}
+
+fn authorize_select_object_content_erased<'a>(
+    req: &'a mut dyn AuthorizationRequest,
+    bucket: &'a str,
+    key: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let req_info = req_info_mut(req)?;
+        req_info.bucket = Some(bucket.to_owned());
+        req_info.object = Some(key.to_owned());
+        authorize_request(req, Action::S3Action(S3Action::GetObjectAction)).await
+    })
 }

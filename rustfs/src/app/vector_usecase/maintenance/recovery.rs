@@ -8,6 +8,9 @@ use crate::table_catalog::*;
 use crate::vector::lance::{
     ManifestPrepareRequest, VectorIndexManifestSpec, decode_initialization_payload, plan_initial_manifest,
 };
+use futures::future::BoxFuture;
+
+type RecoveryAdapterTuple = (Arc<Catalog>, LanceManifestAdapter<super::super::Backend>, ManagedObjectAccess);
 
 struct RecoveryDataset<'a> {
     definition: &'a VectorIndexDefinitionV1,
@@ -16,124 +19,81 @@ struct RecoveryDataset<'a> {
 }
 
 impl MaintenanceExecutor {
-    pub(super) async fn execute_create_recovery(
+    pub(super) fn execute_create_recovery(
         &self,
         catalog: Arc<Catalog>,
         work: VectorMaintenanceWork,
         control: VectorMaintenanceControl,
-    ) -> Result<VectorMaintenanceExecutionOutcome, VectorMaintenanceExecutionError> {
-        let dispatch = checked_dispatch(&work, &control, VectorMaintenanceKind::CreateRecovery)?;
-        self.source
-            .authorize_actions_with_guard(&catalog, &dispatch, &[S3VectorsAction::CreateIndexAction])
-            .await?;
-        let (reservation, operation) = catalog.resume_vector_index_creation_with_dispatch(&dispatch).await?;
-        let operation = Arc::new(operation);
-        if reservation.resource_identity() != work.lease().resource() {
-            return Err(TableCatalogStoreError::Conflict("creation recovery reservation changed resource".into()).into());
-        }
-        if reservation.published_entry().is_none() {
-            control.check_admission()?;
-            let index = decode_initialization_payload(
-                reservation.initialization_payload(),
-                &reservation.definition().effective_encryption,
-            )
-            .map_err(maintenance_execution_error)?;
-            let plan = plan_initial_manifest(reservation.resource_identity(), &index, reservation.create_id())
-                .await
-                .map_err(maintenance_execution_error)?;
-            let _plan_reservation = control.reserve_memory(plan.bytes.len() as u64)?;
-            plan.verify_reserved_reference(reservation.planned_manifest())
-                .map_err(maintenance_execution_error)?;
-            let (catalog, adapter, access) = self
-                .recovery_adapter(
-                    catalog.clone(),
-                    operation.clone(),
-                    &work,
-                    control.clone(),
-                    RecoveryDataset {
-                        definition: reservation.definition(),
-                        index: index.clone(),
-                        allow_create: true,
-                    },
-                )
-                .await?;
-            let prepared = adapter
-                .prepare_initial_manifest(
-                    &access,
-                    ManifestPrepareRequest {
-                        parts: CatalogCommitParts {
-                            resource_identity: reservation.resource_identity().clone(),
-                            namespace: reservation.namespace().clone(),
-                            name: reservation.name().clone(),
-                            expected_head: reservation.expected_head().clone(),
-                            commit_id: reservation.create_id().clone(),
-                            operation: "vector-create".into(),
-                            idempotency_key: None,
-                            writer: None,
-                        },
-                        index,
-                    },
-                    &plan,
-                    reservation.planned_manifest(),
-                )
-                .await
-                .map_err(maintenance_execution_error)?;
-            control.check_admission()?;
-            dispatch.check_held()?;
+    ) -> BoxFuture<'_, Result<VectorMaintenanceExecutionOutcome, VectorMaintenanceExecutionError>> {
+        async move {
+            let dispatch = checked_dispatch(&work, &control, VectorMaintenanceKind::CreateRecovery)?;
             self.source
                 .authorize_actions_with_guard(&catalog, &dispatch, &[S3VectorsAction::CreateIndexAction])
                 .await?;
-            catalog
-                .publish_vector_index_initial_head(&operation, &reservation, prepared)
-                .await?;
-        }
-        control.check_admission()?;
-        let output = catalog.copy_vector_maintenance_completed_source_with_guard(&dispatch).await?;
-        Ok(VectorMaintenanceExecutionOutcome::Completed {
-            result: Box::new(VectorMaintenanceResultV1::try_for_work(
-                &work,
-                VectorMaintenanceResultEffect::Recovered,
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                vec![(&output).into()],
-                None,
-            )?),
-        })
-    }
-
-    pub(super) async fn execute_commit_recovery(
-        &self,
-        catalog: Arc<Catalog>,
-        work: VectorMaintenanceWork,
-        control: VectorMaintenanceControl,
-    ) -> Result<VectorMaintenanceExecutionOutcome, VectorMaintenanceExecutionError> {
-        let dispatch = checked_dispatch(&work, &control, VectorMaintenanceKind::CommitRecovery)?;
-        self.source
-            .authorize_actions_with_guard(
-                &catalog,
-                &dispatch,
-                &[S3VectorsAction::GetVectorsAction, S3VectorsAction::PutVectorsAction],
-            )
-            .await?;
-        let source = work
-            .snapshot()
-            .job()
-            .input()
-            .source()
-            .as_ref()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("commit recovery source is absent".into()))?;
-        if *source.kind() == VectorMaintenanceSourceKind::CommitLog {
-            return self.execute_catalog_commit_recovery(catalog, work, control).await;
-        }
-        if *source.kind() != VectorMaintenanceSourceKind::MaintenanceJob {
-            return Err(TableCatalogStoreError::Invalid("unsupported commit recovery source".into()).into());
-        }
-        if let Some(output) = catalog
-            .read_vector_maintenance_completed_original_with_guard(&dispatch)
-            .await?
-        {
-            return Ok(VectorMaintenanceExecutionOutcome::Completed {
+            let (reservation, operation) = catalog.resume_vector_index_creation_with_dispatch(&dispatch).await?;
+            let operation = Arc::new(operation);
+            if reservation.resource_identity() != work.lease().resource() {
+                return Err(TableCatalogStoreError::Conflict("creation recovery reservation changed resource".into()).into());
+            }
+            if reservation.published_entry().is_none() {
+                control.check_admission()?;
+                let index = decode_initialization_payload(
+                    reservation.initialization_payload(),
+                    &reservation.definition().effective_encryption,
+                )
+                .map_err(maintenance_execution_error)?;
+                let plan = plan_initial_manifest(reservation.resource_identity(), &index, reservation.create_id())
+                    .await
+                    .map_err(maintenance_execution_error)?;
+                let _plan_reservation = control.reserve_memory(plan.bytes.len() as u64)?;
+                plan.verify_reserved_reference(reservation.planned_manifest())
+                    .map_err(maintenance_execution_error)?;
+                let (catalog, adapter, access) = self
+                    .recovery_adapter(
+                        catalog.clone(),
+                        operation.clone(),
+                        &work,
+                        control.clone(),
+                        RecoveryDataset {
+                            definition: reservation.definition(),
+                            index: index.clone(),
+                            allow_create: true,
+                        },
+                    )
+                    .await?;
+                let prepared = adapter
+                    .prepare_initial_manifest(
+                        &access,
+                        ManifestPrepareRequest {
+                            parts: CatalogCommitParts {
+                                resource_identity: reservation.resource_identity().clone(),
+                                namespace: reservation.namespace().clone(),
+                                name: reservation.name().clone(),
+                                expected_head: reservation.expected_head().clone(),
+                                commit_id: reservation.create_id().clone(),
+                                operation: "vector-create".into(),
+                                idempotency_key: None,
+                                writer: None,
+                            },
+                            index,
+                        },
+                        &plan,
+                        reservation.planned_manifest(),
+                    )
+                    .await
+                    .map_err(maintenance_execution_error)?;
+                control.check_admission()?;
+                dispatch.check_held()?;
+                self.source
+                    .authorize_actions_with_guard(&catalog, &dispatch, &[S3VectorsAction::CreateIndexAction])
+                    .await?;
+                catalog
+                    .publish_vector_index_initial_head(&operation, &reservation, prepared)
+                    .await?;
+            }
+            control.check_admission()?;
+            let output = catalog.copy_vector_maintenance_completed_source_with_guard(&dispatch).await?;
+            Ok(VectorMaintenanceExecutionOutcome::Completed {
                 result: Box::new(VectorMaintenanceResultV1::try_for_work(
                     &work,
                     VectorMaintenanceResultEffect::Recovered,
@@ -143,288 +103,342 @@ impl MaintenanceExecutor {
                     vec![(&output).into()],
                     None,
                 )?),
-            });
+            })
         }
-        let original_reference = CatalogMetadataRef::try_from(source.reference())?;
-        let (original, _) = catalog.read_vector_maintenance_original_job_with_guard(&dispatch).await?;
-        let resource = original.job().resource().identity()?;
-        let namespace = Namespace::parse(original.job().resource().namespace()).map_err(maintenance_execution_error)?;
-        let name = CatalogName::parse(original.job().resource().name()).map_err(maintenance_execution_error)?;
-        let bucket = resource
-            .vector_bucket()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("recovery requires a Vector bucket".into()))?;
-        let operation = Arc::new(
-            catalog
-                .begin_vector_operation_with_lifecycle(bucket, &namespace, &name, dispatch.lifecycle_owner())
-                .await?,
-        );
-        if operation.resource_identity() != &resource {
-            return Err(TableCatalogStoreError::Conflict("recovery resource lifetime changed".into()).into());
-        }
-        let entry = catalog.read_vector_entry_with_guard(&operation).await?;
-        let index =
-            LanceManifestAdapter::<super::super::Backend>::index_from_catalog(&entry).map_err(maintenance_execution_error)?;
-        let (catalog, adapter, _) = self
-            .recovery_adapter(
-                catalog,
-                operation.clone(),
-                &work,
-                control.clone(),
-                RecoveryDataset {
-                    definition: entry.definition(),
-                    index,
-                    allow_create: false,
-                },
-            )
-            .await?;
-        let names: &[&str] = match original.job().kind() {
-            VectorMaintenanceKind::AnnBuild => &["ann-build"],
-            VectorMaintenanceKind::Compaction => &["reserve-fragments", "rewrite"],
-            _ => return Err(TableCatalogStoreError::Invalid("recovery source is not an engine task".into()).into()),
-        };
-        let mut expected = original
-            .job()
-            .input()
-            .base_head()
-            .clone()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("original engine task has no base".into()))?;
-        let mut stages = Vec::with_capacity(names.len());
-        for stage in names {
-            control.check_admission()?;
-            let Some((log, reference)) = catalog
-                .read_vector_maintenance_stage_commit(&dispatch, &original, stage)
-                .await?
-            else {
-                return Ok(unknown_recovery());
-            };
-            // Catalog must prove publication from the complete head history, including response loss.
-            if log.status == CommitLogStatus::Failed {
-                return Ok(unknown_recovery());
-            }
-            let request = adapter
-                .maintenance_stage_request(
-                    &original,
-                    stage,
-                    CatalogHead::from_maintenance_snapshot(original.job().resource(), &expected)?.expected_head(),
-                )
-                .map_err(maintenance_execution_error)?;
-            let Some(prepared) = adapter
-                .prepare_existing_maintenance_candidate(request)
-                .await
-                .map_err(maintenance_execution_error)?
-            else {
-                return Err(TableCatalogStoreError::Conflict("published stage candidate is absent".into()).into());
-            };
-            let candidate = prepared.candidate_metadata().clone();
-            let next = VectorMaintenanceHeadV1::from_stage_commit(&expected, &log)?;
-            if CatalogMetadataRef::try_from(&next.binding().metadata)? != candidate
-                || CatalogFormatDescriptor::try_from(&next.binding().descriptor)? != *prepared.format_descriptor()
-            {
-                return Err(TableCatalogStoreError::Conflict("published stage candidate differs from its log".into()).into());
-            }
-            let copied = catalog
-                .copy_vector_maintenance_source_with_guard(&dispatch, &reference)
-                .await?;
-            stages.push(VectorMaintenanceStageResultV1::try_new(
-                (*stage).into(),
-                prepared.commit_id().clone(),
-                Some(expected),
-                Some((&candidate).into()),
-                VectorMaintenanceStageOutcome::Committed,
-                Some((&copied).into()),
-            )?);
-            expected = next;
-        }
-        let recovery =
-            PreparedVectorMaintenanceRecovery::try_from_published_stages(original_reference, work.lease().clone(), stages)?;
-        control.check_admission()?;
-        self.source
-            .authorize_actions_with_guard(&catalog, &dispatch, &[S3VectorsAction::PutVectorsAction])
-            .await?;
-        let recovered = catalog
-            .recover_vector_maintenance_job_with_operation_guard(&dispatch, &operation, &original, recovery)
-            .await?;
-        let result = recovered
-            .job()
-            .result_ref()
-            .as_ref()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("published recovery has no original result".into()))?
-            .clone();
-        Ok(VectorMaintenanceExecutionOutcome::Completed {
-            result: Box::new(VectorMaintenanceResultV1::try_for_work(
-                &work,
-                VectorMaintenanceResultEffect::Recovered,
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                vec![result],
-                None,
-            )?),
-        })
+        .boxed()
     }
 
-    async fn execute_catalog_commit_recovery(
+    pub(super) fn execute_commit_recovery(
         &self,
         catalog: Arc<Catalog>,
         work: VectorMaintenanceWork,
         control: VectorMaintenanceControl,
-    ) -> Result<VectorMaintenanceExecutionOutcome, VectorMaintenanceExecutionError> {
-        let dispatch = checked_dispatch(&work, &control, VectorMaintenanceKind::CommitRecovery)?;
-        let job = work.snapshot().job();
-        let resource = job.resource().identity()?;
-        let namespace = Namespace::parse(job.resource().namespace()).map_err(maintenance_execution_error)?;
-        let name = CatalogName::parse(job.resource().name()).map_err(maintenance_execution_error)?;
-        let bucket = resource
-            .vector_bucket()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("recovery requires a Vector bucket".into()))?;
-        let operation = Arc::new(
-            catalog
-                .begin_vector_operation_with_lifecycle(bucket, &namespace, &name, dispatch.lifecycle_owner())
-                .await?,
-        );
-        if operation.resource_identity() != &resource {
-            return Err(TableCatalogStoreError::Conflict("commit recovery resource lifetime changed".into()).into());
+    ) -> BoxFuture<'_, Result<VectorMaintenanceExecutionOutcome, VectorMaintenanceExecutionError>> {
+        async move {
+            let dispatch = checked_dispatch(&work, &control, VectorMaintenanceKind::CommitRecovery)?;
+            self.source
+                .authorize_actions_with_guard(
+                    &catalog,
+                    &dispatch,
+                    &[S3VectorsAction::GetVectorsAction, S3VectorsAction::PutVectorsAction],
+                )
+                .await?;
+            let source = work
+                .snapshot()
+                .job()
+                .input()
+                .source()
+                .as_ref()
+                .ok_or_else(|| TableCatalogStoreError::Invalid("commit recovery source is absent".into()))?;
+            if *source.kind() == VectorMaintenanceSourceKind::CommitLog {
+                return self.execute_catalog_commit_recovery(catalog, work, control).await;
+            }
+            if *source.kind() != VectorMaintenanceSourceKind::MaintenanceJob {
+                return Err(TableCatalogStoreError::Invalid("unsupported commit recovery source".into()).into());
+            }
+            if let Some(output) = catalog
+                .read_vector_maintenance_completed_original_with_guard(&dispatch)
+                .await?
+            {
+                return Ok(VectorMaintenanceExecutionOutcome::Completed {
+                    result: Box::new(VectorMaintenanceResultV1::try_for_work(
+                        &work,
+                        VectorMaintenanceResultEffect::Recovered,
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        vec![(&output).into()],
+                        None,
+                    )?),
+                });
+            }
+            let original_reference = CatalogMetadataRef::try_from(source.reference())?;
+            let (original, _) = catalog.read_vector_maintenance_original_job_with_guard(&dispatch).await?;
+            let resource = original.job().resource().identity()?;
+            let namespace = Namespace::parse(original.job().resource().namespace()).map_err(maintenance_execution_error)?;
+            let name = CatalogName::parse(original.job().resource().name()).map_err(maintenance_execution_error)?;
+            let bucket = resource
+                .vector_bucket()
+                .ok_or_else(|| TableCatalogStoreError::Invalid("recovery requires a Vector bucket".into()))?;
+            let operation = Arc::new(
+                catalog
+                    .begin_vector_operation_with_lifecycle(bucket, &namespace, &name, dispatch.lifecycle_owner())
+                    .await?,
+            );
+            if operation.resource_identity() != &resource {
+                return Err(TableCatalogStoreError::Conflict("recovery resource lifetime changed".into()).into());
+            }
+            let entry = catalog.read_vector_entry_with_guard(&operation).await?;
+            let index =
+                LanceManifestAdapter::<super::super::Backend>::index_from_catalog(&entry).map_err(maintenance_execution_error)?;
+            let (catalog, adapter, _) = self
+                .recovery_adapter(
+                    catalog,
+                    operation.clone(),
+                    &work,
+                    control.clone(),
+                    RecoveryDataset {
+                        definition: entry.definition(),
+                        index,
+                        allow_create: false,
+                    },
+                )
+                .await?;
+            let names: &[&str] = match original.job().kind() {
+                VectorMaintenanceKind::AnnBuild => &["ann-build"],
+                VectorMaintenanceKind::Compaction => &["reserve-fragments", "rewrite"],
+                _ => return Err(TableCatalogStoreError::Invalid("recovery source is not an engine task".into()).into()),
+            };
+            let mut expected = original
+                .job()
+                .input()
+                .base_head()
+                .clone()
+                .ok_or_else(|| TableCatalogStoreError::Invalid("original engine task has no base".into()))?;
+            let mut stages = Vec::with_capacity(names.len());
+            for stage in names {
+                control.check_admission()?;
+                let Some((log, reference)) = catalog
+                    .read_vector_maintenance_stage_commit(&dispatch, &original, stage)
+                    .await?
+                else {
+                    return Ok(unknown_recovery());
+                };
+                // Catalog must prove publication from the complete head history, including response loss.
+                if log.status == CommitLogStatus::Failed {
+                    return Ok(unknown_recovery());
+                }
+                let request = adapter
+                    .maintenance_stage_request(
+                        &original,
+                        stage,
+                        CatalogHead::from_maintenance_snapshot(original.job().resource(), &expected)?.expected_head(),
+                    )
+                    .map_err(maintenance_execution_error)?;
+                let Some(prepared) = adapter
+                    .prepare_existing_maintenance_candidate(request)
+                    .await
+                    .map_err(maintenance_execution_error)?
+                else {
+                    return Err(TableCatalogStoreError::Conflict("published stage candidate is absent".into()).into());
+                };
+                let candidate = prepared.candidate_metadata().clone();
+                let next = VectorMaintenanceHeadV1::from_stage_commit(&expected, &log)?;
+                if CatalogMetadataRef::try_from(&next.binding().metadata)? != candidate
+                    || CatalogFormatDescriptor::try_from(&next.binding().descriptor)? != *prepared.format_descriptor()
+                {
+                    return Err(TableCatalogStoreError::Conflict("published stage candidate differs from its log".into()).into());
+                }
+                let copied = catalog
+                    .copy_vector_maintenance_source_with_guard(&dispatch, &reference)
+                    .await?;
+                stages.push(VectorMaintenanceStageResultV1::try_new(
+                    (*stage).into(),
+                    prepared.commit_id().clone(),
+                    Some(expected),
+                    Some((&candidate).into()),
+                    VectorMaintenanceStageOutcome::Committed,
+                    Some((&copied).into()),
+                )?);
+                expected = next;
+            }
+            let recovery =
+                PreparedVectorMaintenanceRecovery::try_from_published_stages(original_reference, work.lease().clone(), stages)?;
+            control.check_admission()?;
+            self.source
+                .authorize_actions_with_guard(&catalog, &dispatch, &[S3VectorsAction::PutVectorsAction])
+                .await?;
+            let recovered = catalog
+                .recover_vector_maintenance_job_with_operation_guard(&dispatch, &operation, &original, recovery)
+                .await?;
+            let result = recovered
+                .job()
+                .result_ref()
+                .as_ref()
+                .ok_or_else(|| TableCatalogStoreError::Invalid("published recovery has no original result".into()))?
+                .clone();
+            Ok(VectorMaintenanceExecutionOutcome::Completed {
+                result: Box::new(VectorMaintenanceResultV1::try_for_work(
+                    &work,
+                    VectorMaintenanceResultEffect::Recovered,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    vec![result],
+                    None,
+                )?),
+            })
         }
-        let (log, parts) = catalog
-            .read_vector_maintenance_commit_source_with_operation_guard(&dispatch, &operation)
-            .await?;
-        if log.status == CommitLogStatus::Failed {
-            return Ok(unknown_recovery());
-        }
-        let binding = log
-            .vector_commit_binding
-            .as_ref()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("commit recovery binding is absent".into()))?;
-        let reference = CatalogMetadataRef::try_from(&binding.candidate_metadata)?;
-        let descriptor = CatalogFormatDescriptor::try_from(&binding.descriptor)?;
-        let entry = catalog.read_vector_entry_with_guard(&operation).await?;
-        let index =
-            LanceManifestAdapter::<super::super::Backend>::index_from_catalog(&entry).map_err(maintenance_execution_error)?;
-        let (catalog, adapter, _) = self
-            .recovery_adapter(
-                catalog,
-                operation.clone(),
-                &work,
-                control.clone(),
-                RecoveryDataset {
-                    definition: entry.definition(),
-                    index: index.clone(),
-                    allow_create: false,
-                },
-            )
-            .await?;
-        let prepared = adapter
-            .prepare_exact_catalog_candidate(ManifestPrepareRequest { parts, index }, &reference, &descriptor)
-            .await
-            .map_err(maintenance_execution_error)?;
-        control.check_admission()?;
-        self.source
-            .authorize_actions_with_guard(&catalog, &dispatch, &[S3VectorsAction::PutVectorsAction])
-            .await?;
-        let Some(completed) = catalog
-            .finalize_vector_maintenance_commit_with_operation_guard(&dispatch, &operation, prepared)
-            .await?
-        else {
-            return Ok(unknown_recovery());
-        };
-        Ok(VectorMaintenanceExecutionOutcome::Completed {
-            result: Box::new(VectorMaintenanceResultV1::try_for_work(
-                &work,
-                VectorMaintenanceResultEffect::Recovered,
-                Vec::new(),
-                vec![(&completed).into()],
-                Vec::new(),
-                Vec::new(),
-                None,
-            )?),
-        })
+        .boxed()
     }
 
-    async fn recovery_adapter(
+    fn execute_catalog_commit_recovery(
         &self,
         catalog: Arc<Catalog>,
-        operation: Arc<VectorCatalogOperationGuard>,
-        work: &VectorMaintenanceWork,
+        work: VectorMaintenanceWork,
         control: VectorMaintenanceControl,
-        dataset: RecoveryDataset<'_>,
-    ) -> Result<(Arc<Catalog>, LanceManifestAdapter<super::super::Backend>, ManagedObjectAccess), VectorMaintenanceExecutionError>
-    {
-        control.check_admission()?;
-        let RecoveryDataset {
-            definition,
-            index,
-            allow_create,
-        } = dataset;
-        let dispatch = Arc::new(control.dispatch_guard()?.clone());
-        let resource = operation.resource_identity();
-        let bucket = resource
-            .vector_bucket()
-            .ok_or_else(|| TableCatalogStoreError::Invalid("recovery requires a Vector bucket".into()))?;
-        let reader = Arc::new(super::super::dataset::CandidateReader::with_maintenance_control(control.clone()));
-        let catalog = Arc::new(catalog.with_vector_managed_candidate_reader(reader.clone())?);
-        let authorizer = Arc::new(MaintenanceObjectAuthorizer::new(
-            self.app.clone(),
-            catalog.clone(),
-            dispatch,
-            self.identity.clone(),
-        ));
-        let job = work.snapshot().job();
-        let audit = ManagedMaintenanceAuditContext::new(
-            self.identity.clone(),
-            *job.job_id(),
-            u32::from(*job.attempt()),
-            work.lease().worker_id().into(),
-            work.lease().worker_boot_id(),
-            job.initiator_ref().clone(),
-        );
-        let mut operations = std::collections::BTreeSet::from([
-            ManagedObjectOperation::Get,
-            ManagedObjectOperation::Head,
-            ManagedObjectOperation::Range,
-        ]);
-        if allow_create {
-            operations.insert(ManagedObjectOperation::CreateOnly);
+    ) -> BoxFuture<'_, Result<VectorMaintenanceExecutionOutcome, VectorMaintenanceExecutionError>> {
+        async move {
+            let dispatch = checked_dispatch(&work, &control, VectorMaintenanceKind::CommitRecovery)?;
+            let job = work.snapshot().job();
+            let resource = job.resource().identity()?;
+            let namespace = Namespace::parse(job.resource().namespace()).map_err(maintenance_execution_error)?;
+            let name = CatalogName::parse(job.resource().name()).map_err(maintenance_execution_error)?;
+            let bucket = resource
+                .vector_bucket()
+                .ok_or_else(|| TableCatalogStoreError::Invalid("recovery requires a Vector bucket".into()))?;
+            let operation = Arc::new(
+                catalog
+                    .begin_vector_operation_with_lifecycle(bucket, &namespace, &name, dispatch.lifecycle_owner())
+                    .await?,
+            );
+            if operation.resource_identity() != &resource {
+                return Err(TableCatalogStoreError::Conflict("commit recovery resource lifetime changed".into()).into());
+            }
+            let (log, parts) = catalog
+                .read_vector_maintenance_commit_source_with_operation_guard(&dispatch, &operation)
+                .await?;
+            if log.status == CommitLogStatus::Failed {
+                return Ok(unknown_recovery());
+            }
+            let binding = log
+                .vector_commit_binding
+                .as_ref()
+                .ok_or_else(|| TableCatalogStoreError::Invalid("commit recovery binding is absent".into()))?;
+            let reference = CatalogMetadataRef::try_from(&binding.candidate_metadata)?;
+            let descriptor = CatalogFormatDescriptor::try_from(&binding.descriptor)?;
+            let entry = catalog.read_vector_entry_with_guard(&operation).await?;
+            let index =
+                LanceManifestAdapter::<super::super::Backend>::index_from_catalog(&entry).map_err(maintenance_execution_error)?;
+            let (catalog, adapter, _) = self
+                .recovery_adapter(
+                    catalog,
+                    operation.clone(),
+                    &work,
+                    control.clone(),
+                    RecoveryDataset {
+                        definition: entry.definition(),
+                        index: index.clone(),
+                        allow_create: false,
+                    },
+                )
+                .await?;
+            let prepared = adapter
+                .prepare_exact_catalog_candidate(ManifestPrepareRequest { parts, index }, &reference, &descriptor)
+                .await
+                .map_err(maintenance_execution_error)?;
+            control.check_admission()?;
+            self.source
+                .authorize_actions_with_guard(&catalog, &dispatch, &[S3VectorsAction::PutVectorsAction])
+                .await?;
+            let Some(completed) = catalog
+                .finalize_vector_maintenance_commit_with_operation_guard(&dispatch, &operation, prepared)
+                .await?
+            else {
+                return Ok(unknown_recovery());
+            };
+            Ok(VectorMaintenanceExecutionOutcome::Completed {
+                result: Box::new(VectorMaintenanceResultV1::try_for_work(
+                    &work,
+                    VectorMaintenanceResultEffect::Recovered,
+                    Vec::new(),
+                    vec![(&completed).into()],
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )?),
+            })
         }
-        let access = ManagedObjectAccess::try_from_parts(
-            bucket.clone(),
-            resource.table_id().clone(),
-            resource.dataset_prefix(),
-            operations,
-        )
-        .map_err(maintenance_execution_error)?;
-        let context = ManagedObjectContext::from_maintenance(
-            access.clone(),
-            managed_encryption(&definition.effective_encryption),
-            Arc::new(ManagedMaintenanceContext::new(audit, authorizer)),
-        )
-        .map_err(maintenance_execution_error)?;
-        let objects = super::super::managed_objects::maintenance_managed_lance_objects(
-            self.app.clone(),
-            context,
-            operation.clone(),
-            self.limits,
-        )
-        .map_err(maintenance_execution_error)?;
-        reader.bind(&objects);
-        let name = operation.name().clone();
-        let adapter = LanceManifestAdapter::new_guarded(
-            LanceOperationContext {
-                catalog: catalog.clone(),
-                objects,
-                access: access.clone(),
-                guard: operation,
-                definition: definition.clone(),
-            },
-            name,
-            index,
-            self.limits,
-        )
-        .map_err(maintenance_execution_error)?
-        .with_numeric_proof_cache(self.app.vector_numeric_proof_cache())
-        .map_err(maintenance_execution_error)?
-        .with_maintenance_control(control)
-        .map_err(maintenance_execution_error)?;
-        Ok((catalog, adapter, access))
+        .boxed()
+    }
+
+    fn recovery_adapter<'a>(
+        &'a self,
+        catalog: Arc<Catalog>,
+        operation: Arc<VectorCatalogOperationGuard>,
+        work: &'a VectorMaintenanceWork,
+        control: VectorMaintenanceControl,
+        dataset: RecoveryDataset<'a>,
+    ) -> BoxFuture<'a, Result<RecoveryAdapterTuple, VectorMaintenanceExecutionError>> {
+        async move {
+            control.check_admission()?;
+            let RecoveryDataset {
+                definition,
+                index,
+                allow_create,
+            } = dataset;
+            let dispatch = Arc::new(control.dispatch_guard()?.clone());
+            let resource = operation.resource_identity();
+            let bucket = resource
+                .vector_bucket()
+                .ok_or_else(|| TableCatalogStoreError::Invalid("recovery requires a Vector bucket".into()))?;
+            let reader = Arc::new(super::super::dataset::CandidateReader::with_maintenance_control(control.clone()));
+            let catalog = Arc::new(catalog.with_vector_managed_candidate_reader(reader.clone())?);
+            let authorizer = Arc::new(MaintenanceObjectAuthorizer::new(
+                self.app.clone(),
+                catalog.clone(),
+                dispatch,
+                self.identity.clone(),
+            ));
+            let job = work.snapshot().job();
+            let audit = ManagedMaintenanceAuditContext::new(
+                self.identity.clone(),
+                *job.job_id(),
+                u32::from(*job.attempt()),
+                work.lease().worker_id().into(),
+                work.lease().worker_boot_id(),
+                job.initiator_ref().clone(),
+            );
+            let mut operations = std::collections::BTreeSet::from([
+                ManagedObjectOperation::Get,
+                ManagedObjectOperation::Head,
+                ManagedObjectOperation::Range,
+            ]);
+            if allow_create {
+                operations.insert(ManagedObjectOperation::CreateOnly);
+            }
+            let access = ManagedObjectAccess::try_from_parts(
+                bucket.clone(),
+                resource.table_id().clone(),
+                resource.dataset_prefix(),
+                operations,
+            )
+            .map_err(maintenance_execution_error)?;
+            let context = ManagedObjectContext::from_maintenance(
+                access.clone(),
+                managed_encryption(&definition.effective_encryption),
+                Arc::new(ManagedMaintenanceContext::new(audit, authorizer)),
+            )
+            .map_err(maintenance_execution_error)?;
+            let objects = super::super::managed_objects::maintenance_managed_lance_objects(
+                self.app.clone(),
+                context,
+                operation.clone(),
+                self.limits,
+            )
+            .map_err(maintenance_execution_error)?;
+            reader.bind(&objects);
+            let name = operation.name().clone();
+            let adapter = LanceManifestAdapter::new_guarded(
+                LanceOperationContext {
+                    catalog: catalog.clone(),
+                    objects,
+                    access: access.clone(),
+                    guard: operation,
+                    definition: definition.clone(),
+                },
+                name,
+                index,
+                self.limits,
+            )
+            .map_err(maintenance_execution_error)?
+            .with_numeric_proof_cache(self.app.vector_numeric_proof_cache())
+            .map_err(maintenance_execution_error)?
+            .with_maintenance_control(control)
+            .map_err(maintenance_execution_error)?;
+            Ok((catalog, adapter, access))
+        }
+        .boxed()
     }
 }
 

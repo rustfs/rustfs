@@ -16,6 +16,7 @@
 //! No environment variable means no filesystem access. This module is absent
 //! from production builds; it never fabricates an RPC or storage error.
 
+use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -164,19 +165,23 @@ pub(super) fn request_id<T>(request: &tonic::Request<T>) -> Option<String> {
         .map(str::to_owned)
 }
 
-async fn write_observation(path: &Path, value: &serde_json::Value) -> std::io::Result<()> {
-    let body = serde_json::to_vec(value)?;
-    let temporary = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
-    tokio::fs::write(&temporary, body).await?;
-    tokio::fs::rename(temporary, path).await
+fn write_observation<'a>(path: &'a Path, value: &'a serde_json::Value) -> BoxFuture<'a, std::io::Result<()>> {
+    Box::pin(async move {
+        let body = serde_json::to_vec(value)?;
+        let temporary = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+        tokio::fs::write(&temporary, body).await?;
+        tokio::fs::rename(temporary, path).await
+    })
 }
 
-async fn hook_error(directory: &Path, reason: &'static str) {
-    let _ = write_observation(
-        &directory.join(format!("hook_error.{}.json", Uuid::new_v4())),
-        &serde_json::json!({ "reason": reason, "pid": std::process::id() }),
-    )
-    .await;
+fn hook_error<'a>(directory: &'a Path, reason: &'static str) -> BoxFuture<'a, ()> {
+    Box::pin(async move {
+        let _ = write_observation(
+            &directory.join(format!("hook_error.{}.json", Uuid::new_v4())),
+            &serde_json::json!({ "reason": reason, "pid": std::process::id() }),
+        )
+        .await;
+    })
 }
 
 struct ExitObservation {
@@ -186,27 +191,31 @@ struct ExitObservation {
 }
 
 impl ExitObservation {
-    async fn finish(self, state: &'static str) {
-        self.finish_with(state, |path, value| async move { write_observation(&path, &value).await })
-            .await;
+    fn finish(self, state: &'static str) -> BoxFuture<'static, ()> {
+        Box::pin(async move {
+            self.finish_with(state, |path, value| async move { write_observation(&path, &value).await })
+                .await;
+        })
     }
 
-    async fn finish_with<F, W>(mut self, state: &'static str, write: F)
+    fn finish_with<'a, F, W>(mut self, state: &'static str, write: F) -> BoxFuture<'a, ()>
     where
-        F: FnOnce(PathBuf, serde_json::Value) -> W,
-        W: std::future::Future<Output = std::io::Result<()>>,
+        F: FnOnce(PathBuf, serde_json::Value) -> W + Send + 'a,
+        W: std::future::Future<Output = std::io::Result<()>> + Send + 'a,
     {
-        let Some(path) = self.path.clone() else { return };
-        self.value["state"] = serde_json::json!(state);
-        self.value["elapsed_ms"] = serde_json::json!(self.started.elapsed().as_millis());
-        // Keep the locator armed throughout the write. Cancellation at either
-        // filesystem await must still let Drop publish its observation.
-        if write(path.clone(), self.value.clone()).await.is_err()
-            && let Some(directory) = path.parent()
-        {
-            hook_error(directory, "exited_write").await;
-        }
-        self.path = None;
+        Box::pin(async move {
+            let Some(path) = self.path.clone() else { return };
+            self.value["state"] = serde_json::json!(state);
+            self.value["elapsed_ms"] = serde_json::json!(self.started.elapsed().as_millis());
+            // Keep the locator armed throughout the write. Cancellation at either
+            // filesystem await must still let Drop publish its observation.
+            if write(path.clone(), self.value.clone()).await.is_err()
+                && let Some(directory) = path.parent()
+            {
+                hook_error(directory, "exited_write").await;
+            }
+            self.path = None;
+        })
     }
 }
 
@@ -229,92 +238,107 @@ impl Drop for ExitObservation {
     }
 }
 
-async fn wait(method: Method, resources: &[(&str, &str)], request_id: Option<&str>, owners: &[(&str, String)]) {
-    let Some(directory) = std::env::var_os(DIRECTORY_ENV).map(PathBuf::from) else { return };
-    if !directory.is_absolute() {
-        return;
-    }
-    let mut file = match tokio::fs::File::open(directory.join("arm.json")).await {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return,
-        Err(_) => return hook_error(&directory, "arm_open").await,
-    };
-    let mut bytes = Vec::new();
-    if (&mut file).take(MAX_ARM_BYTES + 1).read_to_end(&mut bytes).await.is_err() {
-        return hook_error(&directory, "arm_read").await;
-    }
-    let arm = match serde_json::from_slice::<Arm>(&bytes) {
-        Ok(arm) if bytes.len() <= usize::try_from(MAX_ARM_BYTES).unwrap_or(0) && arm.validate() => arm,
-        _ => return hook_error(&directory, "invalid_arm").await,
-    };
-    // A batch is never split or reordered. Delaying only some members would
-    // change its semantics and delay unrelated requests.
-    if resources.is_empty() || !resources.iter().all(|(volume, path)| arm.matches(method, volume, path)) {
-        return;
-    }
-    let event = Uuid::new_v4();
-    let started = Instant::now();
-    let value = serde_json::json!({
-        "nonce": arm.nonce, "event": event, "method": method,
-        "pid": std::process::id(), "resources": resources,
-        "request_id": request_id, "owners": owners,
-    });
-    if write_observation(&directory.join(format!("reached.{}.{event}.json", arm.nonce)), &value)
-        .await
-        .is_err()
-    {
-        return hook_error(&directory, "reached_write").await;
-    }
-    let observation = ExitObservation {
-        path: Some(directory.join(format!("exited.{}.{event}.json", arm.nonce))),
-        value,
-        started,
-    };
-    match arm.delay {
-        Delay::Delay { milliseconds } => {
-            tokio::time::sleep(Duration::from_millis(milliseconds)).await;
-            observation.finish("delay_elapsed").await;
+fn wait<'a>(
+    method: Method,
+    resources: &'a [(&'a str, &'a str)],
+    request_id: Option<&'a str>,
+    owners: &'a [(&'a str, String)],
+) -> BoxFuture<'a, ()> {
+    Box::pin(async move {
+        let Some(directory) = std::env::var_os(DIRECTORY_ENV).map(PathBuf::from) else { return };
+        if !directory.is_absolute() {
+            return;
         }
-        Delay::Hold {} => {
-            let release = directory.join(format!("release.{}", arm.nonce));
-            let deadline = started + HOLD_LIMIT;
-            loop {
-                match tokio::fs::metadata(&release).await {
-                    Ok(_) => return observation.finish("released").await,
-                    Err(error) if error.kind() == ErrorKind::NotFound => {}
-                    Err(_) => {
-                        hook_error(&directory, "release_read").await;
-                        return observation.finish("release_error").await;
+        let mut file = match tokio::fs::File::open(directory.join("arm.json")).await {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return,
+            Err(_) => return hook_error(&directory, "arm_open").await,
+        };
+        let mut bytes = Vec::new();
+        if (&mut file).take(MAX_ARM_BYTES + 1).read_to_end(&mut bytes).await.is_err() {
+            return hook_error(&directory, "arm_read").await;
+        }
+        let arm = match serde_json::from_slice::<Arm>(&bytes) {
+            Ok(arm) if bytes.len() <= usize::try_from(MAX_ARM_BYTES).unwrap_or(0) && arm.validate() => arm,
+            _ => return hook_error(&directory, "invalid_arm").await,
+        };
+        // A batch is never split or reordered. Delaying only some members would
+        // change its semantics and delay unrelated requests.
+        if resources.is_empty() || !resources.iter().all(|(volume, path)| arm.matches(method, volume, path)) {
+            return;
+        }
+        let event = Uuid::new_v4();
+        let started = Instant::now();
+        let value = serde_json::json!({
+            "nonce": arm.nonce, "event": event, "method": method,
+            "pid": std::process::id(), "resources": resources,
+            "request_id": request_id, "owners": owners,
+        });
+        if write_observation(&directory.join(format!("reached.{}.{event}.json", arm.nonce)), &value)
+            .await
+            .is_err()
+        {
+            return hook_error(&directory, "reached_write").await;
+        }
+        let observation = ExitObservation {
+            path: Some(directory.join(format!("exited.{}.{event}.json", arm.nonce))),
+            value,
+            started,
+        };
+        match arm.delay {
+            Delay::Delay { milliseconds } => {
+                tokio::time::sleep(Duration::from_millis(milliseconds)).await;
+                observation.finish("delay_elapsed").await;
+            }
+            Delay::Hold {} => {
+                let release = directory.join(format!("release.{}", arm.nonce));
+                let deadline = started + HOLD_LIMIT;
+                loop {
+                    match tokio::fs::metadata(&release).await {
+                        Ok(_) => return observation.finish("released").await,
+                        Err(error) if error.kind() == ErrorKind::NotFound => {}
+                        Err(_) => {
+                            hook_error(&directory, "release_read").await;
+                            return observation.finish("release_error").await;
+                        }
                     }
+                    if Instant::now() >= deadline {
+                        hook_error(&directory, "hold_timeout").await;
+                        return observation.finish("hold_timeout").await;
+                    }
+                    tokio::time::sleep(POLL).await;
                 }
-                if Instant::now() >= deadline {
-                    hook_error(&directory, "hold_timeout").await;
-                    return observation.finish("hold_timeout").await;
-                }
-                tokio::time::sleep(POLL).await;
             }
         }
-    }
+    })
 }
 
-pub(super) async fn disk(method: Method, volume: &str, path: &str, request_id: Option<&str>) {
-    wait(method, &[(volume, path)], request_id, &[]).await;
+pub(super) fn disk<'a>(method: Method, volume: &'a str, path: &'a str, request_id: Option<&'a str>) -> BoxFuture<'a, ()> {
+    Box::pin(async move {
+        wait(method, &[(volume, path)], request_id, &[]).await;
+    })
 }
 
-pub(super) async fn locks(method: Method, requests: &[rustfs_lock::LockRequest], request_id: Option<&str>) {
-    // Keep the no-env path free of allocations as well as filesystem I/O.
-    if std::env::var_os(DIRECTORY_ENV).is_none() {
-        return;
-    }
-    let resources: Vec<_> = requests
-        .iter()
-        .map(|request| (request.resource.bucket.as_ref(), request.resource.object.as_ref()))
-        .collect();
-    let owners: Vec<_> = requests
-        .iter()
-        .map(|request| (request.owner.as_str(), request.lock_id.to_string()))
-        .collect();
-    wait(method, &resources, request_id, &owners).await;
+pub(super) fn locks<'a>(
+    method: Method,
+    requests: &'a [rustfs_lock::LockRequest],
+    request_id: Option<&'a str>,
+) -> BoxFuture<'a, ()> {
+    Box::pin(async move {
+        // Keep the no-env path free of allocations as well as filesystem I/O.
+        if std::env::var_os(DIRECTORY_ENV).is_none() {
+            return;
+        }
+        let resources: Vec<_> = requests
+            .iter()
+            .map(|request| (request.resource.bucket.as_ref(), request.resource.object.as_ref()))
+            .collect();
+        let owners: Vec<_> = requests
+            .iter()
+            .map(|request| (request.owner.as_str(), request.lock_id.to_string()))
+            .collect();
+        wait(method, &resources, request_id, &owners).await;
+    })
 }
 
 #[cfg(test)]

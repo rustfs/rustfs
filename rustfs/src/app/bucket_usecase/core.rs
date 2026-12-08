@@ -63,15 +63,18 @@ pub(crate) fn requested_location_constraint(input: &gateway_dto::CreateBucketInp
 
 impl DefaultBucketUsecase {
     /// Checks that the bucket exists before reading or writing a stored configuration.
-    pub(super) async fn ensure_config_bucket(&self, bucket: &str) -> rustfs_s3_types::S3Result<()> {
-        let Some(store) = self.object_store() else {
-            return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
-        };
-        store
-            .get_bucket_info(bucket, &BucketOptions::default())
-            .await
-            .map_err(ApiError::from)?;
-        Ok(())
+    pub(super) fn ensure_config_bucket<'a>(&'a self, bucket: &'a str) -> BoxFuture<'a, rustfs_s3_types::S3Result<()>> {
+        async move {
+            let Some(store) = self.object_store() else {
+                return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
+            };
+            store
+                .get_bucket_info(bucket, &BucketOptions::default())
+                .await
+                .map_err(ApiError::from)?;
+            Ok(())
+        }
+        .boxed()
     }
 
     fn create_bucket_exists_result(&self) -> rustfs_s3_types::S3Result<gateway_dto::CreateBucketOutput> {
@@ -101,51 +104,56 @@ impl DefaultBucketUsecase {
         envelope: RequestEnvelope,
         input: gateway_dto::CreateBucketInput,
     ) -> rustfs_s3_types::S3Result<gateway_dto::CreateBucketOutput> {
-        rustfs_io_metrics::s3_http_metrics::observe_s3_http_operation(S3Operation::CreateBucket);
-        if input
-            .bucket
-            .as_str()
-            .starts_with(crate::app::storage_api::managed::BUCKET_VECTOR_STORAGE_PREFIX)
-        {
-            return Err(rustfs_s3_types::s3_error!(
-                InvalidBucketName,
-                "bucket name is reserved for managed storage"
-            ));
-        }
-        if let Some(location) = requested_location_constraint(&input) {
-            let location = if location == "EU" { "eu-west-1" } else { location };
-            let region = self.global_region();
-            if !location_constraint_is_served(
-                location,
-                region.as_ref().map_or(RUSTFS_REGION, Region::as_str),
-                &self.additional_regions(),
-            ) {
+        async move {
+            rustfs_io_metrics::s3_http_metrics::observe_s3_http_operation(S3Operation::CreateBucket);
+            if input
+                .bucket
+                .as_str()
+                .starts_with(crate::app::storage_api::managed::BUCKET_VECTOR_STORAGE_PREFIX)
+            {
                 return Err(rustfs_s3_types::s3_error!(
-                    InvalidLocationConstraint,
-                    "The specified location constraint does not match this server's region."
+                    InvalidBucketName,
+                    "bucket name is reserved for managed storage"
                 ));
             }
-        }
+            if let Some(location) = requested_location_constraint(&input) {
+                let location = if location == "EU" { "eu-west-1" } else { location };
+                let region = self.global_region();
+                if !location_constraint_is_served(
+                    location,
+                    region.as_ref().map_or(RUSTFS_REGION, Region::as_str),
+                    &self.additional_regions(),
+                ) {
+                    return Err(rustfs_s3_types::s3_error!(
+                        InvalidLocationConstraint,
+                        "The specified location constraint does not match this server's region."
+                    ));
+                }
+            }
 
-        // An existing bucket needs no mutation. Answer before the mutation queue and the
-        // bucket's exclusive locks, which wait for every in-flight object write.
-        if envelope.req_info().is_some()
-            && let Some(store) = self.object_store()
-            && store
-                .get_bucket_info(input.bucket.as_str(), &BucketOptions::default())
-                .await
-                .is_ok()
-        {
-            let helper = OperationHelper::from_view(&envelope.audit_view(), EventName::BucketCreated, S3Operation::CreateBucket);
-            let result = self.create_bucket_exists_result();
-            let _ = helper.complete_owned(&result, StatusCode::OK, &http::HeaderMap::new());
-            return result;
+            // An existing bucket needs no mutation. Answer before the mutation queue and the
+            // bucket's exclusive locks, which wait for every in-flight object write.
+            if envelope.req_info().is_some()
+                && let Some(store) = self.object_store()
+                && store
+                    .get_bucket_info(input.bucket.as_str(), &BucketOptions::default())
+                    .await
+                    .is_ok()
+            {
+                let helper =
+                    OperationHelper::from_view(&envelope.audit_view(), EventName::BucketCreated, S3Operation::CreateBucket);
+                let result = self.create_bucket_exists_result();
+                let _ = helper.complete_owned(&result, StatusCode::OK, &http::HeaderMap::new());
+                return result;
+            }
+            let usecase = self.clone();
+            await_bucket_usecase_on_fresh_task("bucket creation", move |mutation_permit| async move {
+                Ok(usecase.execute_create_bucket_inner(envelope, input, mutation_permit).await)
+            })
+            .await?
         }
-        let usecase = self.clone();
-        await_bucket_usecase_on_fresh_task("bucket creation", move |mutation_permit| async move {
-            Ok(usecase.execute_create_bucket_inner(envelope, input, mutation_permit).await)
-        })
-        .await?
+        .boxed()
+        .await
     }
 
     async fn execute_create_bucket_inner(
@@ -154,94 +162,98 @@ impl DefaultBucketUsecase {
         input: gateway_dto::CreateBucketInput,
         mutation_permit: OwnedSemaphorePermit,
     ) -> rustfs_s3_types::S3Result<gateway_dto::CreateBucketOutput> {
-        let helper = OperationHelper::from_view(&envelope.audit_view(), EventName::BucketCreated, S3Operation::CreateBucket);
-        let request_context = envelope.request_context().cloned();
-        if envelope.req_info().is_none() {
-            return Err(rustfs_s3_types::s3_error!(InternalError, "Missing request info"));
-        }
-        let bucket = input.bucket.as_str().to_owned();
-        let lock_enabled = input.object_lock_enabled_for_bucket.is_some_and(|v| v);
-        // Checked before the bucket exists so an invalid engine request creates nothing.
-        let engine_binding =
-            bucket_engine::lifecycle::create_bucket_binding(EngineRegistry::global(), envelope.headers(), lock_enabled)?;
-
-        let Some(store) = self.object_store() else {
-            return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
-        };
-        let binding_store = store.clone();
-
-        // Keep the local namespace mutation and its peer hook ordered across
-        // every node in this site. Otherwise a delete waiting for repair
-        // coordination can arrive after this create on remote sites.
-        let operation_bucket = bucket.clone();
-        let operation_store = store.clone();
-        let make_result = with_site_replication_bucket_mutation_lock(store, &bucket, move || async move {
-            let make_result = operation_store
-                .make_bucket(
-                    &operation_bucket,
-                    &MakeBucketOptions {
-                        force_create: false,
-                        lock_enabled,
-                        ..Default::default()
-                    },
-                )
-                .await;
-            if make_result.is_ok()
-                && let Err(err) = site_replication_make_bucket_hook(&operation_bucket, lock_enabled).await
-            {
-                warn!(bucket = %operation_bucket, error = ?err, "site replication make bucket hook failed");
+        async move {
+            let helper = OperationHelper::from_view(&envelope.audit_view(), EventName::BucketCreated, S3Operation::CreateBucket);
+            let request_context = envelope.request_context().cloned();
+            if envelope.req_info().is_none() {
+                return Err(rustfs_s3_types::s3_error!(InternalError, "Missing request info"));
             }
-            make_result
-        })
-        .await?;
+            let bucket = input.bucket.as_str().to_owned();
+            let lock_enabled = input.object_lock_enabled_for_bucket.is_some_and(|v| v);
+            // Checked before the bucket exists so an invalid engine request creates nothing.
+            let engine_binding =
+                bucket_engine::lifecycle::create_bucket_binding(EngineRegistry::global(), envelope.headers(), lock_enabled)?;
 
-        // The storage/site mutation and its lock fences have finished. Keep
-        // the operation's in-flight slot while peers reload, without holding
-        // an execution slot needed by other creates and deletes.
-        drop(mutation_permit);
+            let Some(store) = self.object_store() else {
+                return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
+            };
+            let binding_store = store.clone();
 
-        match make_result {
-            Ok(()) => {
-                if let Some(requested) = engine_binding
-                    && let Err(err) = bucket_engine::binding::set_binding(binding_store.clone(), &bucket, requested).await
+            // Keep the local namespace mutation and its peer hook ordered across
+            // every node in this site. Otherwise a delete waiting for repair
+            // coordination can arrive after this create on remote sites.
+            let operation_bucket = bucket.clone();
+            let operation_store = store.clone();
+            let make_result = with_site_replication_bucket_mutation_lock(store, &bucket, move || async move {
+                let make_result = operation_store
+                    .make_bucket(
+                        &operation_bucket,
+                        &MakeBucketOptions {
+                            force_create: false,
+                            lock_enabled,
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                if make_result.is_ok()
+                    && let Err(err) = site_replication_make_bucket_hook(&operation_bucket, lock_enabled).await
                 {
-                    // The bucket must not outlive a failed binding as an
-                    // object-engine bucket; it is still empty here.
-                    if let Err(rollback) = binding_store.delete_bucket_with_notification(&bucket, false).await {
-                        warn!(bucket = %bucket, error = ?rollback, "failed to remove bucket after engine binding failed");
-                    }
-                    return Err(err);
+                    warn!(bucket = %operation_bucket, error = ?err, "site replication make bucket hook failed");
                 }
-                // A peer may have cached this bucket as missing before the
-                // create. Refresh peer metadata after the namespace and
-                // metadata commit fences are released so the peer reload can
-                // acquire its bucket namespace read lock without an ABBA
-                // interleaving with creation.
-                notify_bucket_metadata_reload_with_context(
-                    bucket.clone(),
-                    "create bucket",
-                    request_context,
-                    false,
-                    self.context.clone(),
-                )
-                .await;
-            }
-            Err(StorageError::BucketExists(_)) => {
-                let result = self.create_bucket_exists_result();
-                let _ = helper.complete_owned(&result, StatusCode::OK, &http::HeaderMap::new());
-                return result;
-            }
-            Err(e) => return Err(ApiError::from(e).into()),
-        }
+                make_result
+            })
+            .await?;
 
-        counter!("rustfs_create_bucket_total").increment(1);
-        let result = Ok(gateway_dto::CreateBucketOutput::default());
-        let _ = helper.complete_owned(&result, StatusCode::OK, &http::HeaderMap::new());
-        rustfs_scanner::record_dirty_usage_bucket_from_producer(
-            &bucket,
-            rustfs_scanner::SegmentInvalidationProducerIdentity::BucketMetadata,
-        );
-        result
+            // The storage/site mutation and its lock fences have finished. Keep
+            // the operation's in-flight slot while peers reload, without holding
+            // an execution slot needed by other creates and deletes.
+            drop(mutation_permit);
+
+            match make_result {
+                Ok(()) => {
+                    if let Some(requested) = engine_binding
+                        && let Err(err) = bucket_engine::binding::set_binding(binding_store.clone(), &bucket, requested).await
+                    {
+                        // The bucket must not outlive a failed binding as an
+                        // object-engine bucket; it is still empty here.
+                        if let Err(rollback) = binding_store.delete_bucket_with_notification(&bucket, false).await {
+                            warn!(bucket = %bucket, error = ?rollback, "failed to remove bucket after engine binding failed");
+                        }
+                        return Err(err);
+                    }
+                    // A peer may have cached this bucket as missing before the
+                    // create. Refresh peer metadata after the namespace and
+                    // metadata commit fences are released so the peer reload can
+                    // acquire its bucket namespace read lock without an ABBA
+                    // interleaving with creation.
+                    notify_bucket_metadata_reload_with_context(
+                        bucket.clone(),
+                        "create bucket",
+                        request_context,
+                        false,
+                        self.context.clone(),
+                    )
+                    .await;
+                }
+                Err(StorageError::BucketExists(_)) => {
+                    let result = self.create_bucket_exists_result();
+                    let _ = helper.complete_owned(&result, StatusCode::OK, &http::HeaderMap::new());
+                    return result;
+                }
+                Err(e) => return Err(ApiError::from(e).into()),
+            }
+
+            counter!("rustfs_create_bucket_total").increment(1);
+            let result = Ok(gateway_dto::CreateBucketOutput::default());
+            let _ = helper.complete_owned(&result, StatusCode::OK, &http::HeaderMap::new());
+            rustfs_scanner::record_dirty_usage_bucket_from_producer(
+                &bucket,
+                rustfs_scanner::SegmentInvalidationProducerIdentity::BucketMetadata,
+            );
+            result
+        }
+        .boxed()
+        .await
     }
 
     /// Deletes `input.bucket`, for either edge, on a fresh admitted task. The access phase has
@@ -260,13 +272,17 @@ impl DefaultBucketUsecase {
         envelope: RequestEnvelope,
         input: gateway_dto::DeleteBucketInput,
     ) -> rustfs_s3_types::S3Result<gateway_dto::DeleteBucketOutput> {
-        rustfs_io_metrics::s3_http_metrics::observe_s3_http_operation(S3Operation::DeleteBucket);
-        let usecase = self.clone();
-        await_bucket_usecase_on_fresh_task("bucket deletion", move |mutation_permit| async move {
-            let _mutation_permit = mutation_permit;
-            Ok(usecase.execute_delete_bucket_inner(envelope, input).await)
-        })
-        .await?
+        async move {
+            rustfs_io_metrics::s3_http_metrics::observe_s3_http_operation(S3Operation::DeleteBucket);
+            let usecase = self.clone();
+            await_bucket_usecase_on_fresh_task("bucket deletion", move |mutation_permit| async move {
+                let _mutation_permit = mutation_permit;
+                Ok(usecase.execute_delete_bucket_inner(envelope, input).await)
+            })
+            .await?
+        }
+        .boxed()
+        .await
     }
 
     async fn execute_delete_bucket_inner(
@@ -274,77 +290,81 @@ impl DefaultBucketUsecase {
         mut envelope: RequestEnvelope,
         input: gateway_dto::DeleteBucketInput,
     ) -> rustfs_s3_types::S3Result<gateway_dto::DeleteBucketOutput> {
-        let helper = OperationHelper::from_view(&envelope.audit_view(), EventName::BucketRemoved, S3Operation::DeleteBucket);
-        let bucket = input.bucket.as_str().to_owned();
+        async move {
+            let helper = OperationHelper::from_view(&envelope.audit_view(), EventName::BucketRemoved, S3Operation::DeleteBucket);
+            let bucket = input.bucket.as_str().to_owned();
 
-        let Some(store) = self.object_store() else {
-            return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
-        };
+            let Some(store) = self.object_store() else {
+                return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
+            };
 
-        let force = requested_bucket_force_delete(envelope.headers())?.unwrap_or(false);
+            let force = requested_bucket_force_delete(envelope.headers())?.unwrap_or(false);
 
-        if force {
-            authorize_request(&mut envelope, Action::S3Action(S3Action::ForceDeleteBucketAction)).await?;
-        }
-
-        bucket_engine::lifecycle::before_delete_bucket(EngineRegistry::global(), &bucket, force).await?;
-
-        // Keep the local namespace mutation and its peer hook ordered across
-        // every node in this site so an older delete cannot overtake a new
-        // same-name make while it waits for repair coordination.
-        let operation_bucket = bucket.clone();
-        let operation_store = store.clone();
-        let removed_targets = with_site_replication_bucket_mutation_lock(store, &bucket, move || async move {
-            let intent = prepare_site_replication_delete_bucket(&operation_bucket, force).await?;
-            let delete_result = operation_store
-                .delete_bucket_with_notification(&operation_bucket, force)
-                .await;
-            match delete_result {
-                Ok(notification) => {
-                    if let Some(intent) = intent
-                        && let Err(err) = commit_site_replication_delete_bucket(&intent).await
-                    {
-                        warn!(bucket = %operation_bucket, error = ?err, "site replication delete bucket hook failed");
-                    }
-                    Ok::<_, S3Error>(notification)
-                }
-                Err(err) => {
-                    if let Some(intent) = intent {
-                        cancel_site_replication_delete_bucket(intent).await;
-                    }
-                    Err(S3Error::from(ApiError::from(err)))
-                }
+            if force {
+                authorize_request(&mut envelope, Action::S3Action(S3Action::ForceDeleteBucketAction)).await?;
             }
-        })
-        .await??;
 
-        // Drop every cached object body for the now-deleted bucket so dead
-        // bytes do not sit resident until TTL. Covers both the normal and the
-        // force-delete path, which share this single delete_bucket call
-        // (ODC-28, backlog#1133).
-        let cache_adapter = current_object_data_cache_for_context(self.context.as_deref());
-        let _ = invalidate_object_data_cache_bucket_after_delete(&cache_adapter, &bucket).await;
+            bucket_engine::lifecycle::before_delete_bucket(EngineRegistry::global(), &bucket, force).await?;
 
-        // Re-evaluate lifecycle and replication after bucket removal.
-        rustfs_scanner::record_scanner_maintenance_change(&bucket);
-
-        // Notify peers to drop their cached metadata for the now-deleted bucket.
-        notify_bucket_metadata_delete(bucket, envelope.request_context().cloned());
-
-        let (incarnation, targets) = removed_targets
-            .map(|metadata| {
-                (
-                    Some(metadata.bucket_incarnation_id),
-                    rustfs_notify::bucket_removed_targets_from_metadata(&metadata),
-                )
+            // Keep the local namespace mutation and its peer hook ordered across
+            // every node in this site so an older delete cannot overtake a new
+            // same-name make while it waits for repair coordination.
+            let operation_bucket = bucket.clone();
+            let operation_store = store.clone();
+            let removed_targets = with_site_replication_bucket_mutation_lock(store, &bucket, move || async move {
+                let intent = prepare_site_replication_delete_bucket(&operation_bucket, force).await?;
+                let delete_result = operation_store
+                    .delete_bucket_with_notification(&operation_bucket, force)
+                    .await;
+                match delete_result {
+                    Ok(notification) => {
+                        if let Some(intent) = intent
+                            && let Err(err) = commit_site_replication_delete_bucket(&intent).await
+                        {
+                            warn!(bucket = %operation_bucket, error = ?err, "site replication delete bucket hook failed");
+                        }
+                        Ok::<_, S3Error>(notification)
+                    }
+                    Err(err) => {
+                        if let Some(intent) = intent {
+                            cancel_site_replication_delete_bucket(intent).await;
+                        }
+                        Err(S3Error::from(ApiError::from(err)))
+                    }
+                }
             })
-            .unwrap_or_default();
-        let helper = helper
-            .with_bucket_incarnation_id(incarnation)
-            .with_bucket_removed_targets(targets);
-        let result = Ok(gateway_dto::DeleteBucketOutput::default());
-        let _ = helper.complete_owned(&result, StatusCode::OK, &http::HeaderMap::new());
-        result
+            .await??;
+
+            // Drop every cached object body for the now-deleted bucket so dead
+            // bytes do not sit resident until TTL. Covers both the normal and the
+            // force-delete path, which share this single delete_bucket call
+            // (ODC-28, backlog#1133).
+            let cache_adapter = current_object_data_cache_for_context(self.context.as_deref());
+            let _ = invalidate_object_data_cache_bucket_after_delete(&cache_adapter, &bucket).await;
+
+            // Re-evaluate lifecycle and replication after bucket removal.
+            rustfs_scanner::record_scanner_maintenance_change(&bucket);
+
+            // Notify peers to drop their cached metadata for the now-deleted bucket.
+            notify_bucket_metadata_delete(bucket, envelope.request_context().cloned());
+
+            let (incarnation, targets) = removed_targets
+                .map(|metadata| {
+                    (
+                        Some(metadata.bucket_incarnation_id),
+                        rustfs_notify::bucket_removed_targets_from_metadata(&metadata),
+                    )
+                })
+                .unwrap_or_default();
+            let helper = helper
+                .with_bucket_incarnation_id(incarnation)
+                .with_bucket_removed_targets(targets);
+            let result = Ok(gateway_dto::DeleteBucketOutput::default());
+            let _ = helper.complete_owned(&result, StatusCode::OK, &http::HeaderMap::new());
+            result
+        }
+        .boxed()
+        .await
     }
 
     /// Answers whether `input.bucket` exists, for either edge. The access phase has authorized it.
@@ -353,23 +373,28 @@ impl DefaultBucketUsecase {
     ///
     /// `InternalError` when the store is not initialized; otherwise the storage error of the
     /// lookup, `NoSuchBucket` among them.
-    #[instrument(level = "debug", skip(self, input))]
-    pub async fn execute_head_bucket(
-        &self,
+    pub fn execute_head_bucket<'a>(
+        &'a self,
         input: gateway_dto::HeadBucketInput,
-    ) -> rustfs_s3_types::S3Result<gateway_dto::HeadBucketOutput> {
-        let Some(store) = self.object_store() else {
-            return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
-        };
+    ) -> BoxFuture<'a, rustfs_s3_types::S3Result<gateway_dto::HeadBucketOutput>> {
+        tracing::Instrument::instrument(
+            async move {
+                let Some(store) = self.object_store() else {
+                    return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
+                };
 
-        store
-            .get_bucket_info(input.bucket.as_str(), &BucketOptions::default())
-            .await
-            .map_err(ApiError::from)?;
+                store
+                    .get_bucket_info(input.bucket.as_str(), &BucketOptions::default())
+                    .await
+                    .map_err(ApiError::from)?;
 
-        Ok(gateway_dto::HeadBucketOutput {
-            bucket_region: head_bucket_region(self.global_region()),
-        })
+                Ok(gateway_dto::HeadBucketOutput {
+                    bucket_region: head_bucket_region(self.global_region()),
+                })
+            },
+            tracing::debug_span!("execute_head_bucket"),
+        )
+        .boxed()
     }
 
     /// Answers the region `input.bucket` is in, for either edge: none for the default region,
@@ -379,25 +404,30 @@ impl DefaultBucketUsecase {
     ///
     /// `InternalError` when the store is not initialized; otherwise the storage error of the
     /// lookup, `NoSuchBucket` among them.
-    #[instrument(level = "debug", skip(self, input))]
-    pub async fn execute_get_bucket_location(
-        &self,
+    pub fn execute_get_bucket_location<'a>(
+        &'a self,
         input: gateway_dto::GetBucketLocationInput,
-    ) -> rustfs_s3_types::S3Result<gateway_dto::GetBucketLocationOutput> {
-        let Some(store) = self.object_store() else {
-            return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
-        };
+    ) -> BoxFuture<'a, rustfs_s3_types::S3Result<gateway_dto::GetBucketLocationOutput>> {
+        tracing::Instrument::instrument(
+            async move {
+                let Some(store) = self.object_store() else {
+                    return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
+                };
 
-        store
-            .get_bucket_info(input.bucket.as_str(), &BucketOptions::default())
-            .await
-            .map_err(ApiError::from)?;
+                store
+                    .get_bucket_info(input.bucket.as_str(), &BucketOptions::default())
+                    .await
+                    .map_err(ApiError::from)?;
 
-        let location_constraint = self
-            .global_region()
-            .filter(|region| region.as_str() != RUSTFS_REGION)
-            .map(|region| gateway_dto::LocationConstraint::custom(region.to_string()));
-        Ok(gateway_dto::GetBucketLocationOutput { location_constraint })
+                let location_constraint = self
+                    .global_region()
+                    .filter(|region| region.as_str() != RUSTFS_REGION)
+                    .map(|region| gateway_dto::LocationConstraint::custom(region.to_string()));
+                Ok(gateway_dto::GetBucketLocationOutput { location_constraint })
+            },
+            tracing::debug_span!("execute_get_bucket_location"),
+        )
+        .boxed()
     }
 }
 

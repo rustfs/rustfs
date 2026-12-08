@@ -26,6 +26,7 @@ use crate::storage_api::server::http::access::access_owned::object_meta::{
     authorize_put_object_tagging,
 };
 use crate::storage_api::server::http::access::authorize_object_request;
+use futures::future::BoxFuture;
 use rustfs_gateway::{Req, Resp, dto};
 use rustfs_gateway_types::{BucketName, ObjectKey};
 use rustfs_policy::policy::action::{Action, S3Action};
@@ -48,212 +49,283 @@ pub(super) const ROWS: &[OpRow] = &[
 
 /// What the legacy hooks of the ACL, legal-hold and retention reads make: the decoded object, its
 /// named version, and one action with no version swap.
-async fn authorize_object(
-    envelope: &mut RequestEnvelope,
-    (bucket, key, version_id): (&BucketName, &ObjectKey, Option<&str>),
+fn authorize_object<'a>(
+    envelope: &'a mut RequestEnvelope,
+    (bucket, key, version_id): (&'a BucketName, &'a ObjectKey, Option<&'a str>),
     action: S3Action,
-) -> S3Result<()> {
-    authorize_object_request(envelope, bucket.as_str(), key.as_str(), version_id, Action::S3Action(action)).await
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        authorize_object_request(envelope, bucket.as_str(), key.as_str(), version_id, Action::S3Action(action)).await
+    })
 }
 
 impl Served for dto::GetObjectTorrent {
     const METRIC: S3Operation = S3Operation::GetObjectTorrent;
 
     /// Every caller receives the same `NoSuchKey` answer.
-    async fn authorize(_envelope: &mut RequestEnvelope, _request: &Req<Self>) -> S3Result<()> {
-        Ok(())
+    fn authorize<'a>(_envelope: &'a mut RequestEnvelope, _request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async { Ok(()) })
     }
 
-    async fn execute(_context: Option<Arc<AppContext>>, _envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
-        execute_get_object_torrent(request.into_input()).map(Resp::new)
+    fn execute(
+        _context: Option<Arc<AppContext>>,
+        _envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move { execute_get_object_torrent(request.into_input()).map(Resp::new) })
     }
 }
 
 impl Served for dto::GetObjectAcl {
     const METRIC: S3Operation = S3Operation::GetObjectAcl;
 
-    async fn authorize(envelope: &mut RequestEnvelope, request: &Req<Self>) -> S3Result<()> {
-        let input = request.input();
-        let object = (&input.bucket, &input.key, input.version_id.as_deref());
-        authorize_object(envelope, object, S3Action::GetObjectAclAction).await
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move {
+            let input = request.input();
+            let object = (&input.bucket, &input.key, input.version_id.as_deref());
+            authorize_object(envelope, object, S3Action::GetObjectAclAction).await
+        })
     }
 
-    async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
-        let usecase = ObjectMetaUsecase::with_context(context);
-        usecase
-            .execute_get_object_acl(envelope, request.into_input())
-            .await
-            .map(Resp::new)
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            let usecase = ObjectMetaUsecase::with_context(context);
+            usecase
+                .execute_get_object_acl(envelope, request.into_input())
+                .await
+                .map(Resp::new)
+        })
     }
 }
 
 impl Served for dto::PutObjectAcl {
     const METRIC: S3Operation = S3Operation::PutObjectAcl;
 
-    async fn authorize(envelope: &mut RequestEnvelope, request: &Req<Self>) -> S3Result<()> {
-        let input = request.input();
-        let server = envelope
-            .server_context()
-            .cloned()
-            .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "server context is not initialized"))?;
-        authorize_put_object_acl(envelope, &server, input.bucket.as_str(), input.key.as_str(), input.version_id.as_deref()).await
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move {
+            let input = request.input();
+            let server = envelope
+                .server_context()
+                .cloned()
+                .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "server context is not initialized"))?;
+            authorize_put_object_acl(envelope, &server, input.bucket.as_str(), input.key.as_str(), input.version_id.as_deref())
+                .await
+        })
     }
 
-    async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
-        let usecase = ObjectMetaUsecase::with_context(context);
-        usecase
-            .execute_put_object_acl(envelope, request.into_input())
-            .await
-            .map(Resp::new)
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            let usecase = ObjectMetaUsecase::with_context(context);
+            usecase
+                .execute_put_object_acl(envelope, request.into_input())
+                .await
+                .map(Resp::new)
+        })
     }
 }
 
 impl Served for dto::GetObjectLegalHold {
     const METRIC: S3Operation = S3Operation::GetObjectLegalHold;
 
-    async fn authorize(envelope: &mut RequestEnvelope, request: &Req<Self>) -> S3Result<()> {
-        let input = request.input();
-        let object = (&input.bucket, &input.key, input.version_id.as_deref());
-        authorize_object(envelope, object, S3Action::GetObjectLegalHoldAction).await
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move {
+            let input = request.input();
+            let object = (&input.bucket, &input.key, input.version_id.as_deref());
+            authorize_object(envelope, object, S3Action::GetObjectLegalHoldAction).await
+        })
     }
 
-    async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
-        let usecase = ObjectMetaUsecase::with_context(context);
-        usecase
-            .execute_get_object_legal_hold(envelope, request.into_input())
-            .await
-            .map(Resp::new)
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            let usecase = ObjectMetaUsecase::with_context(context);
+            usecase
+                .execute_get_object_legal_hold(envelope, request.into_input())
+                .await
+                .map(Resp::new)
+        })
     }
 }
 
 impl Served for dto::GetObjectRetention {
     const METRIC: S3Operation = S3Operation::GetObjectRetention;
 
-    async fn authorize(envelope: &mut RequestEnvelope, request: &Req<Self>) -> S3Result<()> {
-        let input = request.input();
-        let object = (&input.bucket, &input.key, input.version_id.as_deref());
-        authorize_object(envelope, object, S3Action::GetObjectRetentionAction).await
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move {
+            let input = request.input();
+            let object = (&input.bucket, &input.key, input.version_id.as_deref());
+            authorize_object(envelope, object, S3Action::GetObjectRetentionAction).await
+        })
     }
 
-    async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
-        let usecase = ObjectMetaUsecase::with_context(context);
-        usecase
-            .execute_get_object_retention(envelope, request.into_input())
-            .await
-            .map(Resp::new)
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            let usecase = ObjectMetaUsecase::with_context(context);
+            usecase
+                .execute_get_object_retention(envelope, request.into_input())
+                .await
+                .map(Resp::new)
+        })
     }
 }
 
 impl Served for dto::GetObjectTagging {
     const METRIC: S3Operation = S3Operation::GetObjectTagging;
 
-    async fn authorize(envelope: &mut RequestEnvelope, request: &Req<Self>) -> S3Result<()> {
-        let input = request.input();
-        let (bucket, key, version_id) = (input.bucket.as_str(), input.key.as_str(), input.version_id.as_deref());
-        authorize_object_tagging_request(envelope, bucket, key, version_id, S3Action::GetObjectTaggingAction).await
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move {
+            let input = request.input();
+            let (bucket, key, version_id) = (input.bucket.as_str(), input.key.as_str(), input.version_id.as_deref());
+            authorize_object_tagging_request(envelope, bucket, key, version_id, S3Action::GetObjectTaggingAction).await
+        })
     }
 
-    async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
-        let usecase = ObjectMetaUsecase::with_context(context);
-        usecase
-            .execute_get_object_tagging(envelope, request.into_input())
-            .await
-            .map(Resp::new)
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            let usecase = ObjectMetaUsecase::with_context(context);
+            usecase
+                .execute_get_object_tagging(envelope, request.into_input())
+                .await
+                .map(Resp::new)
+        })
     }
 }
 
 impl Served for dto::DeleteObjectTagging {
     const METRIC: S3Operation = S3Operation::DeleteObjectTagging;
 
-    async fn authorize(envelope: &mut RequestEnvelope, request: &Req<Self>) -> S3Result<()> {
-        let input = request.input();
-        let (bucket, key, version_id) = (input.bucket.as_str(), input.key.as_str(), input.version_id.as_deref());
-        let server = envelope
-            .server_context()
-            .cloned()
-            .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "server context is not initialized"))?;
-        authorize_delete_object_tagging(envelope, &server, bucket, key, version_id).await
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move {
+            let input = request.input();
+            let (bucket, key, version_id) = (input.bucket.as_str(), input.key.as_str(), input.version_id.as_deref());
+            let server = envelope
+                .server_context()
+                .cloned()
+                .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "server context is not initialized"))?;
+            authorize_delete_object_tagging(envelope, &server, bucket, key, version_id).await
+        })
     }
 
-    async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
-        let usecase = ObjectMetaUsecase::with_context(context);
-        usecase
-            .execute_delete_object_tagging(envelope, request.into_input())
-            .await
-            .map(Resp::new)
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            let usecase = ObjectMetaUsecase::with_context(context);
+            usecase
+                .execute_delete_object_tagging(envelope, request.into_input())
+                .await
+                .map(Resp::new)
+        })
     }
 }
 
 impl Served for dto::PutObjectTagging {
     const METRIC: S3Operation = S3Operation::PutObjectTagging;
 
-    async fn authorize(envelope: &mut RequestEnvelope, request: &Req<Self>) -> S3Result<()> {
-        let input = request.input();
-        let tags = RequestedObjectTags(
-            input
-                .tagging
-                .tag_set
-                .iter()
-                .filter_map(|tag| Some((tag.key.clone()?, tag.value.clone()?)))
-                .collect(),
-        );
-        let server = envelope
-            .server_context()
-            .cloned()
-            .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "server context is not initialized"))?;
-        authorize_put_object_tagging(
-            envelope,
-            &server,
-            input.bucket.as_str(),
-            input.key.as_str(),
-            input.version_id.as_deref(),
-            tags,
-        )
-        .await
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move {
+            let input = request.input();
+            let tags = RequestedObjectTags(
+                input
+                    .tagging
+                    .tag_set
+                    .iter()
+                    .filter_map(|tag| Some((tag.key.clone()?, tag.value.clone()?)))
+                    .collect(),
+            );
+            let server = envelope
+                .server_context()
+                .cloned()
+                .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "server context is not initialized"))?;
+            authorize_put_object_tagging(
+                envelope,
+                &server,
+                input.bucket.as_str(),
+                input.key.as_str(),
+                input.version_id.as_deref(),
+                tags,
+            )
+            .await
+        })
     }
 
-    async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
-        let usecase = ObjectMetaUsecase::with_context(context);
-        usecase
-            .execute_put_object_tagging(envelope, request.into_input())
-            .await
-            .map(Resp::new)
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            let usecase = ObjectMetaUsecase::with_context(context);
+            usecase
+                .execute_put_object_tagging(envelope, request.into_input())
+                .await
+                .map(Resp::new)
+        })
     }
 }
 
 impl Served for dto::PutObjectLegalHold {
     const METRIC: S3Operation = S3Operation::PutObjectLegalHold;
 
-    async fn authorize(envelope: &mut RequestEnvelope, request: &Req<Self>) -> S3Result<()> {
-        let input = request.input();
-        let server = envelope
-            .server_context()
-            .cloned()
-            .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "server context is not initialized"))?;
-        let legal_hold = RequestedObjectLegalHold(input.legal_hold.status.as_ref().map(|status| status.as_str().to_owned()));
-        authorize_put_object_legal_hold(
-            envelope,
-            &server,
-            input.bucket.as_str(),
-            input.key.as_str(),
-            input.version_id.as_deref(),
-            legal_hold,
-        )
-        .await
-    }
-
-    async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
-        let input = request.into_input();
-        ObjectMetaUsecase::with_context(context)
-            .put_object_legal_hold_fields(
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move {
+            let input = request.input();
+            let server = envelope
+                .server_context()
+                .cloned()
+                .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "server context is not initialized"))?;
+            let legal_hold = RequestedObjectLegalHold(input.legal_hold.status.as_ref().map(|status| status.as_str().to_owned()));
+            authorize_put_object_legal_hold(
                 envelope,
+                &server,
                 input.bucket.as_str(),
                 input.key.as_str(),
-                input.version_id,
-                Some(RequestedObjectLegalHold(input.legal_hold.status.map(|status| status.as_str().to_owned()))),
+                input.version_id.as_deref(),
+                legal_hold,
             )
             .await
-            .map(Resp::new)
+        })
+    }
+
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            let input = request.into_input();
+            ObjectMetaUsecase::with_context(context)
+                .put_object_legal_hold_fields(
+                    envelope,
+                    input.bucket.as_str(),
+                    input.key.as_str(),
+                    input.version_id,
+                    Some(RequestedObjectLegalHold(input.legal_hold.status.map(|status| status.as_str().to_owned()))),
+                )
+                .await
+                .map(Resp::new)
+        })
     }
 }
 
@@ -271,29 +343,43 @@ fn retention_fields(request: &Req<dto::PutObjectRetention>) -> S3Result<Requeste
 impl Served for dto::PutObjectRetention {
     const METRIC: S3Operation = S3Operation::PutObjectRetention;
 
-    async fn authorize(envelope: &mut RequestEnvelope, request: &Req<Self>) -> S3Result<()> {
-        let input = request.input();
-        let server = envelope
-            .server_context()
-            .cloned()
-            .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "server context is not initialized"))?;
-        authorize_put_object_retention(
-            envelope,
-            &server,
-            input.bucket.as_str(),
-            input.key.as_str(),
-            input.version_id.as_deref(),
-            retention_fields(request)?,
-        )
-        .await
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move {
+            let input = request.input();
+            let server = envelope
+                .server_context()
+                .cloned()
+                .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "server context is not initialized"))?;
+            authorize_put_object_retention(
+                envelope,
+                &server,
+                input.bucket.as_str(),
+                input.key.as_str(),
+                input.version_id.as_deref(),
+                retention_fields(request)?,
+            )
+            .await
+        })
     }
 
-    async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
-        let retention = retention_fields(&request)?;
-        let input = request.into_input();
-        ObjectMetaUsecase::with_context(context)
-            .put_object_retention_fields(envelope, input.bucket.as_str(), input.key.as_str(), input.version_id, Some(retention))
-            .await
-            .map(Resp::new)
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            let retention = retention_fields(&request)?;
+            let input = request.into_input();
+            ObjectMetaUsecase::with_context(context)
+                .put_object_retention_fields(
+                    envelope,
+                    input.bucket.as_str(),
+                    input.key.as_str(),
+                    input.version_id,
+                    Some(retention),
+                )
+                .await
+                .map(Resp::new)
+        })
     }
 }

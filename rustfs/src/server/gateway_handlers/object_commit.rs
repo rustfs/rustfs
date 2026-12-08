@@ -27,6 +27,7 @@ use crate::storage_api::server::http::access::access_owned::object_commit::{
     CopyObjectAuthorization, CopySourceObject, authorize_complete_multipart_upload, authorize_copy_object,
     authorize_upload_part_copy, check_copy_source_owner,
 };
+use futures::future::BoxFuture;
 use rustfs_gateway::{CopySourceForm, Req, Resp, dto};
 use rustfs_gateway_types::CopySourceValue;
 use rustfs_s3_ops::S3Operation;
@@ -42,147 +43,174 @@ pub(super) const ROWS: &[OpRow] = &[
 impl Served for dto::CompleteMultipartUpload {
     const METRIC: S3Operation = S3Operation::CompleteMultipartUpload;
 
-    async fn authorize(envelope: &mut RequestEnvelope, request: &Req<Self>) -> S3Result<()> {
-        let server = envelope
-            .server_context()
-            .cloned()
-            .ok_or_else(|| s3_error!(InternalError, "server context is not initialized"))?;
-        let input = request.input();
-        let specific_etag = input.if_match.as_deref().is_some_and(|value| value.trim() != "*");
-        authorize_complete_multipart_upload(envelope, &server, input.bucket.as_str(), input.key.as_str(), specific_etag).await
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move {
+            let server = envelope
+                .server_context()
+                .cloned()
+                .ok_or_else(|| s3_error!(InternalError, "server context is not initialized"))?;
+            let input = request.input();
+            let specific_etag = input.if_match.as_deref().is_some_and(|value| value.trim() != "*");
+            authorize_complete_multipart_upload(envelope, &server, input.bucket.as_str(), input.key.as_str(), specific_etag).await
+        })
     }
 
-    async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
-        let output = DefaultMultipartUsecase::with_context(context)
-            .execute_complete_multipart_upload(envelope, request.into_input())
-            .await?;
-        Ok(Resp::new(output))
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            let output = DefaultMultipartUsecase::with_context(context)
+                .execute_complete_multipart_upload(envelope, request.into_input())
+                .await?;
+            Ok(Resp::new(output))
+        })
     }
 }
 
 impl Served for dto::CopyObject {
     const METRIC: S3Operation = S3Operation::CopyObject;
 
-    async fn authorize(envelope: &mut RequestEnvelope, request: &Req<Self>) -> S3Result<()> {
-        let server = envelope
-            .server_context()
-            .cloned()
-            .ok_or_else(|| s3_error!(InternalError, "server context is not initialized"))?;
-        let input = request.input();
-        let source = copy_source(request)?;
-        let source = match &source {
-            Some(CopySourceValue::Bucket { bucket, key, version_id }) => Some(CopySourceObject {
-                bucket,
-                key,
-                version_id: version_id.as_deref(),
-            }),
-            _ => None,
-        };
-        let version_id = request_version_id(envelope);
-        let facts = CopyObjectAuthorization {
-            bucket: input.bucket.as_str(),
-            key: input.key.as_str(),
-            source,
-            query_version: version_id.as_deref(),
-            tagging: input.tagging.as_deref(),
-            tagging_directive: input.tagging_directive.as_ref().map(|value| value.as_str()),
-            retain_until: retain_until_with_offset(
-                input.object_lock_retain_until_date.as_ref(),
-                request.context().object_lock_retain_until_offset_seconds(),
-            )?,
-            legal_hold: input.object_lock_legal_hold_status.is_some(),
-            retention: input.object_lock_mode.is_some() || input.object_lock_retain_until_date.is_some(),
-        };
-        authorize_copy_object(envelope, &server, facts).await
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move {
+            let server = envelope
+                .server_context()
+                .cloned()
+                .ok_or_else(|| s3_error!(InternalError, "server context is not initialized"))?;
+            let input = request.input();
+            let source = copy_source(request)?;
+            let source = match &source {
+                Some(CopySourceValue::Bucket { bucket, key, version_id }) => Some(CopySourceObject {
+                    bucket,
+                    key,
+                    version_id: version_id.as_deref(),
+                }),
+                _ => None,
+            };
+            let version_id = request_version_id(envelope);
+            let facts = CopyObjectAuthorization {
+                bucket: input.bucket.as_str(),
+                key: input.key.as_str(),
+                source,
+                query_version: version_id.as_deref(),
+                tagging: input.tagging.as_deref(),
+                tagging_directive: input.tagging_directive.as_ref().map(|value| value.as_str()),
+                retain_until: retain_until_with_offset(
+                    input.object_lock_retain_until_date.as_ref(),
+                    request.context().object_lock_retain_until_offset_seconds(),
+                )?,
+                legal_hold: input.object_lock_legal_hold_status.is_some(),
+                retention: input.object_lock_mode.is_some() || input.object_lock_retain_until_date.is_some(),
+            };
+            authorize_copy_object(envelope, &server, facts).await
+        })
     }
 
-    async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
-        let source = copy_source(&request)?;
-        refuse_engine_copy_source(source.as_ref(), Self::NAME)?;
-        let retain_until_offset = request.context().object_lock_retain_until_offset_seconds();
-        let input = copy_input(request.into_input(), source, request_version_id(&envelope), retain_until_offset)?;
-        let output = DefaultObjectUsecase::with_context(context)
-            .execute_copy_object_owned(envelope, input)
-            .await?;
-        Ok(Resp::new(copy_output(output)))
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            let source = copy_source(&request)?;
+            refuse_engine_copy_source(source.as_ref(), Self::NAME)?;
+            let retain_until_offset = request.context().object_lock_retain_until_offset_seconds();
+            let input = copy_input(request.into_input(), source, request_version_id(&envelope), retain_until_offset)?;
+            let output = DefaultObjectUsecase::with_context(context)
+                .execute_copy_object_owned(envelope, input)
+                .await?;
+            Ok(Resp::new(copy_output(output)))
+        })
     }
 }
 
 impl Served for dto::UploadPartCopy {
     const METRIC: S3Operation = S3Operation::UploadPartCopy;
 
-    async fn authorize(envelope: &mut RequestEnvelope, request: &Req<Self>) -> S3Result<()> {
-        let server = envelope
-            .server_context()
-            .cloned()
-            .ok_or_else(|| s3_error!(InternalError, "server context is not initialized"))?;
-        let source = copy_source(request)?;
-        let source = match &source {
-            Some(CopySourceValue::Bucket { bucket, key, version_id }) => Some(CopySourceObject {
-                bucket,
-                key,
-                version_id: version_id.as_deref(),
-            }),
-            _ => None,
-        };
-        let input = request.input();
-        authorize_upload_part_copy(envelope, &server, input.bucket.as_str(), input.key.as_str(), source).await?;
-        check_copy_source_owner(envelope.headers())
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move {
+            let server = envelope
+                .server_context()
+                .cloned()
+                .ok_or_else(|| s3_error!(InternalError, "server context is not initialized"))?;
+            let source = copy_source(request)?;
+            let source = match &source {
+                Some(CopySourceValue::Bucket { bucket, key, version_id }) => Some(CopySourceObject {
+                    bucket,
+                    key,
+                    version_id: version_id.as_deref(),
+                }),
+                _ => None,
+            };
+            let input = request.input();
+            authorize_upload_part_copy(envelope, &server, input.bucket.as_str(), input.key.as_str(), source).await?;
+            check_copy_source_owner(envelope.headers())
+        })
     }
 
-    async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
-        let source = copy_source(&request)?.ok_or_else(|| s3_error!(NotImplemented))?;
-        refuse_engine_copy_source(Some(&source), Self::NAME)?;
-        let input = request.into_input();
-        let input = UploadPartCopyWriteInput {
-            target: UploadPartTarget::Gateway {
-                bucket: input.bucket,
-                key: input.key,
-                upload_id: input.upload_id,
-            },
-            part_number: input.part_number,
-            copy_source: source,
-            copy_source_range: input.copy_source_range,
-            copy_source_if_match: input
-                .copy_source_if_match
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            let source = copy_source(&request)?.ok_or_else(|| s3_error!(NotImplemented))?;
+            refuse_engine_copy_source(Some(&source), Self::NAME)?;
+            let input = request.into_input();
+            let input = UploadPartCopyWriteInput {
+                target: UploadPartTarget::Gateway {
+                    bucket: input.bucket,
+                    key: input.key,
+                    upload_id: input.upload_id,
+                },
+                part_number: input.part_number,
+                copy_source: source,
+                copy_source_range: input.copy_source_range,
+                copy_source_if_match: input
+                    .copy_source_if_match
+                    .as_deref()
+                    .map(CopySourceCondition::parse)
+                    .transpose()?,
+                copy_source_if_none_match: input
+                    .copy_source_if_none_match
+                    .as_deref()
+                    .map(CopySourceCondition::parse)
+                    .transpose()?,
+                copy_source_dates: CopySourceDates::new(
+                    input.copy_source_if_modified_since,
+                    input.copy_source_if_unmodified_since,
+                ),
+                sse_customer_algorithm: input.sse_customer_algorithm,
+                sse_customer_key: input.sse_customer_key.map(|key| key.expose_secret().to_owned()),
+                sse_customer_key_md5: input.sse_customer_key_md5,
+                copy_source_sse_customer_algorithm: input.copy_source_sse_customer_algorithm,
+                copy_source_sse_customer_key: input.copy_source_sse_customer_key.map(|key| key.expose_secret().to_owned()),
+                copy_source_sse_customer_key_md5: input.copy_source_sse_customer_key_md5,
+            };
+            let output = DefaultMultipartUsecase::with_context(context)
+                .execute_upload_part_copy_with_audit(envelope, input)
+                .await?;
+            let tag = output
+                .e_tag
                 .as_deref()
-                .map(CopySourceCondition::parse)
-                .transpose()?,
-            copy_source_if_none_match: input
-                .copy_source_if_none_match
-                .as_deref()
-                .map(CopySourceCondition::parse)
-                .transpose()?,
-            copy_source_dates: CopySourceDates::new(input.copy_source_if_modified_since, input.copy_source_if_unmodified_since),
-            sse_customer_algorithm: input.sse_customer_algorithm,
-            sse_customer_key: input.sse_customer_key.map(|key| key.expose_secret().to_owned()),
-            sse_customer_key_md5: input.sse_customer_key_md5,
-            copy_source_sse_customer_algorithm: input.copy_source_sse_customer_algorithm,
-            copy_source_sse_customer_key: input.copy_source_sse_customer_key.map(|key| key.expose_secret().to_owned()),
-            copy_source_sse_customer_key_md5: input.copy_source_sse_customer_key_md5,
-        };
-        let output = DefaultMultipartUsecase::with_context(context)
-            .execute_upload_part_copy_with_audit(envelope, input)
-            .await?;
-        let tag = output
-            .e_tag
-            .as_deref()
-            .ok_or_else(|| s3_error!(InternalError, "copy part result is missing its ETag"))?;
-        Ok(Resp::new(dto::UploadPartCopyOutput {
-            e_tag: dto_values::stored_etag(tag),
-            last_modified: output.last_modified.map(dto_values::timestamp),
-            copy_source_version_id: output.copy_source_version_id,
-            server_side_encryption: output.server_side_encryption.map(dto::ServerSideEncryption::custom),
-            ssekms_key_id: output.ssekms_key_id,
-            sse_customer_algorithm: output.sse_customer_algorithm,
-            sse_customer_key_md5: output.sse_customer_key_md5,
-            checksum_crc32: output.checksum_crc32,
-            checksum_crc32c: output.checksum_crc32c,
-            checksum_sha1: output.checksum_sha1,
-            checksum_sha256: output.checksum_sha256,
-            checksum_crc64nvme: output.checksum_crc64nvme,
-            ..Default::default()
-        }))
+                .ok_or_else(|| s3_error!(InternalError, "copy part result is missing its ETag"))?;
+            Ok(Resp::new(dto::UploadPartCopyOutput {
+                e_tag: dto_values::stored_etag(tag),
+                last_modified: output.last_modified.map(dto_values::timestamp),
+                copy_source_version_id: output.copy_source_version_id,
+                server_side_encryption: output.server_side_encryption.map(dto::ServerSideEncryption::custom),
+                ssekms_key_id: output.ssekms_key_id,
+                sse_customer_algorithm: output.sse_customer_algorithm,
+                sse_customer_key_md5: output.sse_customer_key_md5,
+                checksum_crc32: output.checksum_crc32,
+                checksum_crc32c: output.checksum_crc32c,
+                checksum_sha1: output.checksum_sha1,
+                checksum_sha256: output.checksum_sha256,
+                checksum_crc64nvme: output.checksum_crc64nvme,
+                ..Default::default()
+            }))
+        })
     }
 }
 

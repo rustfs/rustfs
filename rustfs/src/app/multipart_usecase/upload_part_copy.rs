@@ -20,6 +20,7 @@ use crate::app::{
     RequestEnvelope,
     object_usecase::{CopySourceCondition, CopySourceDates},
 };
+use futures::FutureExt as _;
 use rustfs_gateway_types::CopySourceValue;
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 
@@ -137,145 +138,156 @@ fn reject_copy_admission(reason: ForegroundWriteRejectionReason) -> S3Error {
 impl DefaultMultipartUsecase {
     /// Copies plaintext into an existing upload without changing its recorded owner.
     /// Records the gateway audit. The protocol client records its own projected response.
-    pub(crate) async fn execute_upload_part_copy_with_audit(
-        &self,
+    pub(crate) fn execute_upload_part_copy_with_audit<'a>(
+        &'a self,
         envelope: RequestEnvelope,
         input: UploadPartCopyWriteInput,
-    ) -> S3Result<UploadPartCopyWriteOutput> {
-        RequestEnvelope::audit_only_operation(envelope, S3Operation::UploadPartCopy, http::StatusCode::OK, |envelope| {
-            Box::pin(self.execute_upload_part_copy_owned(envelope, input))
+    ) -> futures::future::BoxFuture<'a, S3Result<UploadPartCopyWriteOutput>> {
+        RequestEnvelope::audit_only_operation(envelope, S3Operation::UploadPartCopy, http::StatusCode::OK, move |envelope| {
+            self.execute_upload_part_copy_owned(envelope, input)
         })
-        .await
+        .boxed()
     }
 
-    #[instrument(level = "debug", skip(self, envelope, input))]
-    #[hotpath::measure(impl_type = "MultipartUsecase")]
-    pub(crate) async fn execute_upload_part_copy_owned(
-        &self,
+    pub(crate) fn execute_upload_part_copy_owned<'a>(
+        &'a self,
         envelope: RequestEnvelope,
         input: UploadPartCopyWriteInput,
-    ) -> S3Result<UploadPartCopyWriteOutput> {
-        self.upload_part_copy_body_boxed(envelope, input).await
+    ) -> futures::future::BoxFuture<'a, S3Result<UploadPartCopyWriteOutput>> {
+        #[hotpath::measure(impl_type = "MultipartUsecase")]
+        async fn execute_upload_part_copy_owned(
+            usecase: &DefaultMultipartUsecase,
+            envelope: RequestEnvelope,
+            input: UploadPartCopyWriteInput,
+        ) -> S3Result<UploadPartCopyWriteOutput> {
+            usecase.execute_upload_part_copy_body(envelope, input).await
+        }
+
+        tracing::Instrument::instrument(
+            async move { execute_upload_part_copy_owned(self, envelope, input).await },
+            tracing::debug_span!("execute_upload_part_copy_owned"),
+        )
+        .boxed()
     }
 
     // Construct the storage future outside the instrumented poll frame. The
     // bucket fence can open an object reader on the same worker stack.
     #[inline(never)]
-    fn upload_part_copy_body_boxed(
+    fn execute_upload_part_copy_body(
         &self,
         envelope: RequestEnvelope,
         input: UploadPartCopyWriteInput,
-    ) -> impl std::future::Future<Output = S3Result<UploadPartCopyWriteOutput>> + Send + '_ {
-        Box::pin(self.execute_upload_part_copy_body(envelope, input))
-    }
+    ) -> futures::future::BoxFuture<'_, S3Result<UploadPartCopyWriteOutput>> {
+        async move {
+            reject_presigned_multipart_max_total_object_size_for_other_operation(
+                envelope.headers(),
+                envelope.uri().query(),
+                envelope.verified_sigv4().is_some(),
+            )?;
+            reject_presigned_put_max_content_length_for_other_operation(
+                envelope.headers(),
+                envelope.uri().query(),
+                envelope.verified_presigned().is_some(),
+            )?;
+            let copy_principal = SseKmsPrincipal::from_request(&envelope);
+            let source_bucket = match &input.copy_source {
+                CopySourceValue::AccessPoint { .. } => return Err(s3_error!(NotImplemented)),
+                CopySourceValue::Outpost { .. } => return Err(s3_error!(NotImplemented)),
+                CopySourceValue::Bucket { bucket, .. } => bucket.as_str(),
+            };
+            let mut source_generation_opts = ObjectOptions::default();
+            apply_copy_source_bucket_generation_guard(&envelope, source_bucket, &mut source_generation_opts)?;
+            let expected_source_incarnation_id = source_generation_opts.expected_bucket_incarnation_id;
+            let (bucket, key) = input.target.resource();
+            let (bucket, key) = (bucket.to_owned(), key.to_owned());
+            let mut destination_generation_opts = ObjectOptions::default();
+            apply_bucket_generation_guard(&envelope, &bucket, &mut destination_generation_opts)?;
+            let expected_destination_incarnation_id = destination_generation_opts.expected_bucket_incarnation_id;
+            let UploadPartCopyWriteInput {
+                target,
+                copy_source,
+                copy_source_range,
+                part_number,
+                copy_source_if_match,
+                copy_source_if_none_match,
+                mut copy_source_dates,
+                sse_customer_algorithm,
+                sse_customer_key,
+                sse_customer_key_md5,
+                copy_source_sse_customer_algorithm,
+                copy_source_sse_customer_key,
+                copy_source_sse_customer_key_md5,
+                ..
+            } = input;
 
-    async fn execute_upload_part_copy_body(
-        &self,
-        envelope: RequestEnvelope,
-        input: UploadPartCopyWriteInput,
-    ) -> S3Result<UploadPartCopyWriteOutput> {
-        reject_presigned_multipart_max_total_object_size_for_other_operation(
-            envelope.headers(),
-            envelope.uri().query(),
-            envelope.verified_sigv4().is_some(),
-        )?;
-        reject_presigned_put_max_content_length_for_other_operation(
-            envelope.headers(),
-            envelope.uri().query(),
-            envelope.verified_presigned().is_some(),
-        )?;
-        let copy_principal = SseKmsPrincipal::from_request(&envelope);
-        let source_bucket = match &input.copy_source {
-            CopySourceValue::AccessPoint { .. } => return Err(s3_error!(NotImplemented)),
-            CopySourceValue::Outpost { .. } => return Err(s3_error!(NotImplemented)),
-            CopySourceValue::Bucket { bucket, .. } => bucket.as_str(),
-        };
-        let mut source_generation_opts = ObjectOptions::default();
-        apply_copy_source_bucket_generation_guard(&envelope, source_bucket, &mut source_generation_opts)?;
-        let expected_source_incarnation_id = source_generation_opts.expected_bucket_incarnation_id;
-        let (bucket, key) = input.target.resource();
-        let (bucket, key) = (bucket.to_owned(), key.to_owned());
-        let mut destination_generation_opts = ObjectOptions::default();
-        apply_bucket_generation_guard(&envelope, &bucket, &mut destination_generation_opts)?;
-        let expected_destination_incarnation_id = destination_generation_opts.expected_bucket_incarnation_id;
-        let UploadPartCopyWriteInput {
-            target,
-            copy_source,
-            copy_source_range,
-            part_number,
-            copy_source_if_match,
-            copy_source_if_none_match,
-            mut copy_source_dates,
-            sse_customer_algorithm,
-            sse_customer_key,
-            sse_customer_key_md5,
-            copy_source_sse_customer_algorithm,
-            copy_source_sse_customer_key,
-            copy_source_sse_customer_key_md5,
-            ..
-        } = input;
+            reject_veeam_sosapi_mutation(|| self.object_store(), &bucket, &key).await?;
+            let (src_bucket, src_key, raw_src_version_id) = match copy_source {
+                CopySourceValue::AccessPoint { .. } => return Err(s3_error!(NotImplemented)),
+                CopySourceValue::Outpost { .. } => return Err(s3_error!(NotImplemented)),
+                CopySourceValue::Bucket {
+                    bucket: src_bucket,
+                    key: src_key,
+                    version_id,
+                } => (src_bucket, src_key, version_id),
+            };
+            let src_version_id = normalize_copy_source_version_id(raw_src_version_id.as_deref())?;
+            validate_upload_part_copy_source_key(&src_key)?;
 
-        reject_veeam_sosapi_mutation(|| self.object_store(), &bucket, &key).await?;
-        let (src_bucket, src_key, raw_src_version_id) = match copy_source {
-            CopySourceValue::AccessPoint { .. } => return Err(s3_error!(NotImplemented)),
-            CopySourceValue::Outpost { .. } => return Err(s3_error!(NotImplemented)),
-            CopySourceValue::Bucket {
-                bucket: src_bucket,
-                key: src_key,
-                version_id,
-            } => (src_bucket, src_key, version_id),
-        };
-        let src_version_id = normalize_copy_source_version_id(raw_src_version_id.as_deref())?;
-        validate_upload_part_copy_source_key(&src_key)?;
+            let headers = envelope.headers();
+            let copy_source_if_match =
+                CopySourceCondition::with_header(copy_source_if_match, headers, "x-amz-copy-source-if-match")?;
+            let copy_source_if_none_match =
+                CopySourceCondition::with_header(copy_source_if_none_match, headers, "x-amz-copy-source-if-none-match")?;
+            copy_source_dates.merge_headers(headers)?;
+            let copy_source_range = match copy_source_range {
+                Some(range) => Some(range),
+                None => crate::app::object::shared::optional_header_string(headers, "x-amz-copy-source-range")?,
+            };
+            let rs = copy_source_range.as_deref().map(parse_copy_source_range).transpose()?;
 
-        let headers = envelope.headers();
-        let copy_source_if_match = CopySourceCondition::with_header(copy_source_if_match, headers, "x-amz-copy-source-if-match")?;
-        let copy_source_if_none_match =
-            CopySourceCondition::with_header(copy_source_if_none_match, headers, "x-amz-copy-source-if-none-match")?;
-        copy_source_dates.merge_headers(headers)?;
-        let copy_source_range = match copy_source_range {
-            Some(range) => Some(range),
-            None => crate::app::object::shared::optional_header_string(headers, "x-amz-copy-source-range")?,
-        };
-        let rs = copy_source_range.as_deref().map(parse_copy_source_range).transpose()?;
+            let part_id = parse_upload_part_number(part_number)?;
 
-        let part_id = parse_upload_part_number(part_number)?;
+            validate_table_catalog_object_mutation(&bucket, &key).await?;
 
-        validate_table_catalog_object_mutation(&bucket, &key).await?;
+            let Some(store) = self.object_store() else {
+                return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
+            };
 
-        let Some(store) = self.object_store() else {
-            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
-        };
+            // Reserve a bounded Copy permit budget *before* acquiring bucket lifecycle fences
+            // or source namespace read locks so transient write-pool bursts wait cleanly in the
+            // bounded queue without inflating lock hold times or deadlocking source writers.
+            let declared_range_len = bounded_copy_range_length(rs.as_ref());
+            let copy_admission_wait_started = rustfs_io_metrics::put_stage_timer();
+            let prelock_copy_admission = self
+                .concurrency_manager()
+                .admit_multipart_part_copy_prelock(declared_range_len)
+                .await
+                .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "foreground write admission closed"))?;
+            rustfs_io_metrics::record_put_object_stage_duration_from(
+                "multipart_copy_admission_wait",
+                copy_admission_wait_started,
+            );
+            if let CopyPrelockAdmission::RejectedPrelock(reason) = prelock_copy_admission {
+                return Err(reject_copy_admission(reason));
+            }
 
-        // Reserve a bounded Copy permit budget *before* acquiring bucket lifecycle fences
-        // or source namespace read locks so transient write-pool bursts wait cleanly in the
-        // bounded queue without inflating lock hold times or deadlocking source writers.
-        let declared_range_len = bounded_copy_range_length(rs.as_ref());
-        let copy_admission_wait_started = rustfs_io_metrics::put_stage_timer();
-        let prelock_copy_admission = self
-            .concurrency_manager()
-            .admit_multipart_part_copy_prelock(declared_range_len)
-            .await
-            .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "foreground write admission closed"))?;
-        rustfs_io_metrics::record_put_object_stage_duration_from("multipart_copy_admission_wait", copy_admission_wait_started);
-        if let CopyPrelockAdmission::RejectedPrelock(reason) = prelock_copy_admission {
-            return Err(reject_copy_admission(reason));
-        }
-
-        let prepare_locked_copy = || async {
-            let (
-                source_bucket_lifecycle_guard,
-                current_source_incarnation_id,
-                destination_bucket_lifecycle_guard_storage,
-                current_destination_incarnation_id,
-            ) = Box::pin(store.acquire_copy_bucket_incarnation_fences(
-                &src_bucket,
-                expected_source_incarnation_id,
-                &bucket,
-                expected_destination_incarnation_id,
-            ))
-            .await
-            .map_err(ApiError::from)?;
+            let prepare_locked_copy = || {
+                async {
+                let (
+                    source_bucket_lifecycle_guard,
+                    current_source_incarnation_id,
+                    destination_bucket_lifecycle_guard_storage,
+                    current_destination_incarnation_id,
+                ) = store
+                    .acquire_copy_bucket_incarnation_fences(
+                        &src_bucket,
+                        expected_source_incarnation_id,
+                        &bucket,
+                        expected_destination_incarnation_id,
+                    )
+                    .boxed()
+                    .await
+                    .map_err(ApiError::from)?;
             let destination_bucket_lifecycle_guard = destination_bucket_lifecycle_guard_storage
                 .as_ref()
                 .unwrap_or(&source_bucket_lifecycle_guard);
@@ -371,7 +383,9 @@ impl DefaultMultipartUsecase {
                 .into());
             }
 
-            let prepared_source = Box::pin(store.prepare_get_object_reader(&src_bucket, &src_key, rs.clone(), h, &get_opts))
+            let prepared_source = store
+                .prepare_get_object_reader(&src_bucket, &src_key, rs.clone(), h, &get_opts)
+                .boxed()
                 .await
                 .map_err(map_get_object_reader_error)?;
 
@@ -444,235 +458,248 @@ impl DefaultMultipartUsecase {
                 length,
                 admission_length,
             ))
-        };
+            }
+            .boxed()
+            };
 
-        let start_copy_stage =
-            || rustfs_io_metrics::record_foreground_write_admitted(rustfs_io_metrics::ForegroundWriteOp::UploadPartCopy);
-        let copy_stage_guard = matches!(
-            prelock_copy_admission,
-            CopyPrelockAdmission::Admitted { .. } | CopyPrelockAdmission::Disabled
-        )
-        .then(start_copy_stage);
-        let prepared = async {
-            let mut locked = Box::pin(prepare_locked_copy()).await?;
-            let copy_admission = match self
-                .concurrency_manager()
-                .reconcile_multipart_part_copy_in_lock(prelock_copy_admission, locked.8)
-            {
-                CopyInLockReconcile::Disabled => None,
-                CopyInLockReconcile::Admitted(permit) => {
-                    counter!("rustfs.upload_part_copy.foreground_admission.total", "result" => "admitted").increment(1);
-                    Some(permit)
+            let start_copy_stage =
+                || rustfs_io_metrics::record_foreground_write_admitted(rustfs_io_metrics::ForegroundWriteOp::UploadPartCopy);
+            let copy_stage_guard = matches!(
+                prelock_copy_admission,
+                CopyPrelockAdmission::Admitted { .. } | CopyPrelockAdmission::Disabled
+            )
+            .then(start_copy_stage);
+            let prepared = async {
+                let mut locked = prepare_locked_copy().await?;
+                let copy_admission = match self
+                    .concurrency_manager()
+                    .reconcile_multipart_part_copy_in_lock(prelock_copy_admission, locked.8)
+                {
+                    CopyInLockReconcile::Disabled => None,
+                    CopyInLockReconcile::Admitted(permit) => {
+                        counter!("rustfs.upload_part_copy.foreground_admission.total", "result" => "admitted").increment(1);
+                        Some(permit)
+                    }
+                    CopyInLockReconcile::Rejected(reason) => {
+                        return Err(reject_copy_admission(reason));
+                    }
+                    CopyInLockReconcile::UpgradePreLock { remaining_wait } => {
+                        let required_length = locked.8;
+                        // Release source namespace and bucket lifecycle locks before waiting for full permit weight.
+                        drop(locked);
+                        let upgraded = self
+                            .concurrency_manager()
+                            .admit_multipart_part_copy_with_wait(required_length, remaining_wait)
+                            .await
+                            .map_err(|_| {
+                                S3Error::with_message(S3ErrorCode::InternalError, "foreground write admission closed")
+                            })?;
+                        let upgraded_permit = match upgraded {
+                            ForegroundWriteAdmission::Disabled => None,
+                            ForegroundWriteAdmission::Admitted(permit) => Some(permit),
+                            ForegroundWriteAdmission::Rejected(reason) => {
+                                return Err(reject_copy_admission(reason));
+                            }
+                        };
+                        // Re-acquire locks in canonical order and re-verify source version, range, and conditions.
+                        locked = prepare_locked_copy().await?;
+                        match upgraded_permit {
+                            Some(permit) => match self.concurrency_manager().finalize_upgraded_multipart_part_copy_in_lock(
+                                permit,
+                                required_length,
+                                locked.8,
+                            ) {
+                                Ok(Some(final_permit)) => {
+                                    counter!("rustfs.upload_part_copy.foreground_admission.total", "result" => "admitted")
+                                        .increment(1);
+                                    Some(final_permit)
+                                }
+                                Ok(None) => None,
+                                Err(reason) => return Err(reject_copy_admission(reason)),
+                            },
+                            None => None,
+                        }
+                    }
+                };
+                Ok((locked, copy_admission))
+            }
+            .await;
+            let (locked, _copy_admission) = match prepared {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    if let Some(guard) = copy_stage_guard {
+                        guard.fail(crate::error::classify_post_admission_write_failure(&error));
+                    }
+                    return Err(error);
                 }
-                CopyInLockReconcile::Rejected(reason) => {
-                    return Err(reject_copy_admission(reason));
-                }
-                CopyInLockReconcile::UpgradePreLock { remaining_wait } => {
-                    let required_length = locked.8;
-                    // Release source namespace and bucket lifecycle locks before waiting for full permit weight.
-                    drop(locked);
-                    let upgraded = self
-                        .concurrency_manager()
-                        .admit_multipart_part_copy_with_wait(required_length, remaining_wait)
-                        .await
-                        .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "foreground write admission closed"))?;
-                    let upgraded_permit = match upgraded {
-                        ForegroundWriteAdmission::Disabled => None,
-                        ForegroundWriteAdmission::Admitted(permit) => Some(permit),
-                        ForegroundWriteAdmission::Rejected(reason) => {
-                            return Err(reject_copy_admission(reason));
+            };
+
+            let (
+                _source_bucket_lifecycle_guard,
+                _destination_bucket_lifecycle_guard_storage,
+                mut dst_opts,
+                upload_id,
+                mp_info,
+                prepared_source,
+                resolved_src_version_id,
+                length,
+                _admission_length,
+            ) = locked;
+
+            let copy_stage_guard = copy_stage_guard.unwrap_or_else(start_copy_stage);
+            let actual_size = length;
+            let post_admission_result: S3Result<UploadPartCopyWriteOutput> = async {
+                let (src_reader, _source_cancellation) =
+                    crate::app::object::open_prepared_copy_reader(move || prepared_source.into_reader_for_copy()).await?;
+                let src_stream = src_reader.stream;
+
+                let is_disk_compressed =
+                    rustfs_utils::http::contains_key_str(&mp_info.user_defined, rustfs_utils::http::SUFFIX_COMPRESSION);
+
+                let mut write_plan = WritePlan::new();
+                let mut reader = if is_disk_compressed {
+                    let algorithm = CompressionAlgorithm::default();
+                    let hrd =
+                        HashReader::from_stream(src_stream, length, actual_size, None, None, false).map_err(ApiError::from)?;
+                    write_plan = write_plan.with_compression(algorithm);
+                    hrd
+                } else {
+                    HashReader::from_stream(src_stream, length, actual_size, None, None, false).map_err(ApiError::from)?
+                };
+
+                let server_side_encryption = mp_info.user_defined.get("x-amz-server-side-encryption").cloned();
+                let has_ssec = mp_info
+                    .user_defined
+                    .contains_key("x-amz-server-side-encryption-customer-algorithm");
+                let ssekms_key_id = match server_side_encryption.as_ref() {
+                    Some(sse) if sse.as_str() == rustfs_utils::http::headers::AMZ_ENCRYPTION_KMS => mp_info
+                        .user_defined
+                        .get("x-amz-server-side-encryption-aws-kms-key-id")
+                        .map(|s| s.to_string()),
+                    _ => None,
+                };
+                let (requested_sse, requested_kms_key_id) = if has_ssec {
+                    let ssec_material = sse_decryption(DecryptionRequest {
+                        bucket: &bucket,
+                        key: &key,
+                        metadata: &mp_info.user_defined,
+                        sse_customer_key: sse_customer_key.as_ref(),
+                        sse_customer_key_md5: sse_customer_key_md5.as_ref(),
+                        principal: None,
+                    })
+                    .boxed()
+                    .await?
+                    .ok_or_else(|| ApiError::from(StorageError::other("Missing SSE-C session material")))?;
+                    let ssec_write = match ssec_material.key_kind {
+                        EncryptionKeyKind::Object => {
+                            WriteEncryption::multipart_object_key(ssec_material.key_bytes, part_id as u32)
+                        }
+                        EncryptionKeyKind::Direct => {
+                            WriteEncryption::multipart(ssec_material.key_bytes, ssec_material.base_nonce, part_id)
                         }
                     };
-                    // Re-acquire locks in canonical order and re-verify source version, range, and conditions.
-                    locked = Box::pin(prepare_locked_copy()).await?;
-                    match upgraded_permit {
-                        Some(permit) => match self.concurrency_manager().finalize_upgraded_multipart_part_copy_in_lock(
-                            permit,
-                            required_length,
-                            locked.8,
-                        ) {
-                            Ok(Some(final_permit)) => {
-                                counter!("rustfs.upload_part_copy.foreground_admission.total", "result" => "admitted")
-                                    .increment(1);
-                                Some(final_permit)
-                            }
-                            Ok(None) => None,
-                            Err(reason) => return Err(reject_copy_admission(reason)),
-                        },
-                        None => None,
-                    }
-                }
-            };
-            Ok((locked, copy_admission))
-        }
-        .await;
-        let (locked, _copy_admission) = match prepared {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                if let Some(guard) = copy_stage_guard {
-                    guard.fail(crate::error::classify_post_admission_write_failure(&error));
-                }
-                return Err(error);
-            }
-        };
-
-        let (
-            _source_bucket_lifecycle_guard,
-            _destination_bucket_lifecycle_guard_storage,
-            mut dst_opts,
-            upload_id,
-            mp_info,
-            prepared_source,
-            resolved_src_version_id,
-            length,
-            _admission_length,
-        ) = locked;
-
-        let copy_stage_guard = copy_stage_guard.unwrap_or_else(start_copy_stage);
-        let actual_size = length;
-        let post_admission_result: S3Result<UploadPartCopyWriteOutput> = async {
-            let (src_reader, _source_cancellation) =
-                crate::app::object::open_prepared_copy_reader(move || prepared_source.into_reader_for_copy()).await?;
-            let src_stream = src_reader.stream;
-
-            let is_disk_compressed =
-                rustfs_utils::http::contains_key_str(&mp_info.user_defined, rustfs_utils::http::SUFFIX_COMPRESSION);
-
-            let mut write_plan = WritePlan::new();
-            let mut reader = if is_disk_compressed {
-                let algorithm = CompressionAlgorithm::default();
-                let hrd = HashReader::from_stream(src_stream, length, actual_size, None, None, false).map_err(ApiError::from)?;
-                write_plan = write_plan.with_compression(algorithm);
-                hrd
-            } else {
-                HashReader::from_stream(src_stream, length, actual_size, None, None, false).map_err(ApiError::from)?
-            };
-
-            let server_side_encryption = mp_info.user_defined.get("x-amz-server-side-encryption").cloned();
-            let has_ssec = mp_info
-                .user_defined
-                .contains_key("x-amz-server-side-encryption-customer-algorithm");
-            let ssekms_key_id = match server_side_encryption.as_ref() {
-                Some(sse) if sse.as_str() == rustfs_utils::http::headers::AMZ_ENCRYPTION_KMS => mp_info
-                    .user_defined
-                    .get("x-amz-server-side-encryption-aws-kms-key-id")
-                    .map(|s| s.to_string()),
-                _ => None,
-            };
-            let (requested_sse, requested_kms_key_id) = if has_ssec {
-                let ssec_material = Box::pin(sse_decryption(DecryptionRequest {
-                    bucket: &bucket,
-                    key: &key,
-                    metadata: &mp_info.user_defined,
-                    sse_customer_key: sse_customer_key.as_ref(),
-                    sse_customer_key_md5: sse_customer_key_md5.as_ref(),
-                    principal: None,
-                }))
-                .await?
-                .ok_or_else(|| ApiError::from(StorageError::other("Missing SSE-C session material")))?;
-                let ssec_write = match ssec_material.key_kind {
-                    EncryptionKeyKind::Object => WriteEncryption::multipart_object_key(ssec_material.key_bytes, part_id as u32),
-                    EncryptionKeyKind::Direct => {
-                        WriteEncryption::multipart(ssec_material.key_bytes, ssec_material.base_nonce, part_id)
-                    }
-                };
-                write_plan = write_plan.with_encryption(ssec_write);
-                // An SSE-C part answers with its customer-key headers only.
-                (None, None)
-            } else if let Some(server_side_encryption) = server_side_encryption {
-                // Reuse the destination envelope after authorizing this caller against
-                // its pinned key above. The source read is separately authorized.
-                let managed_material = Box::pin(sse_decryption(DecryptionRequest {
-                    bucket: &bucket,
-                    key: &key,
-                    metadata: &mp_info.user_defined,
-                    sse_customer_key: None,
-                    sse_customer_key_md5: None,
-                    principal: None,
-                }))
-                .await?
-                .ok_or_else(|| ApiError::from(StorageError::other("Missing managed SSE session material")))?;
-                let managed_write = match managed_material.key_kind {
-                    EncryptionKeyKind::Object => {
-                        WriteEncryption::multipart_object_key(managed_material.key_bytes, part_id as u32)
-                    }
-                    EncryptionKeyKind::Direct => {
-                        WriteEncryption::multipart(managed_material.key_bytes, managed_material.base_nonce, part_id)
-                    }
-                };
-                write_plan = write_plan.with_encryption(managed_write.for_sse_type(managed_material.sse_type));
-                (Some(server_side_encryption), ssekms_key_id)
-            } else {
-                (None, None)
-            };
-
-            reader = write_plan.apply(reader, actual_size).map_err(ApiError::from)?;
-
-            if let Some(checksum_algorithm) = mp_info
-                .user_defined
-                .get(rustfs_rio::RUSTFS_MULTIPART_CHECKSUM)
-                .filter(|checksum_algorithm| !checksum_algorithm.is_empty())
-            {
-                let checksum_type = rustfs_rio::ChecksumType::from_string_with_obj_type(
-                    checksum_algorithm,
-                    mp_info
-                        .user_defined
-                        .get(rustfs_rio::RUSTFS_MULTIPART_CHECKSUM_TYPE)
-                        .map(String::as_str)
-                        .unwrap_or_default(),
-                );
-                if !checksum_type.is_set() {
-                    return Err(ApiError::from(StorageError::other(format!(
-                        "Invalid multipart checksum type: {checksum_algorithm}"
-                    )))
-                    .into());
-                }
-                reader.add_calculated_checksum(checksum_type).map_err(ApiError::from)?;
-            }
-
-            let mut reader = PutObjReader::new(reader);
-
-            dst_opts.user_defined = mp_info.user_defined;
-
-            let part_info = Box::pin(store.put_object_part(&bucket, &key, &upload_id, part_id, &mut reader, &dst_opts))
-                .await
-                .map_err(ApiError::from)?;
-
-            let mut copy_checksums = reader.as_hash_reader().content_crc();
-            let mut take_checksum = |algorithm_name: &str| {
-                if copy_checksums.is_empty() {
-                    None
+                    write_plan = write_plan.with_encryption(ssec_write);
+                    // An SSE-C part answers with its customer-key headers only.
+                    (None, None)
+                } else if let Some(server_side_encryption) = server_side_encryption {
+                    // Reuse the destination envelope after authorizing this caller against
+                    // its pinned key above. The source read is separately authorized.
+                    let managed_material = sse_decryption(DecryptionRequest {
+                        bucket: &bucket,
+                        key: &key,
+                        metadata: &mp_info.user_defined,
+                        sse_customer_key: None,
+                        sse_customer_key_md5: None,
+                        principal: None,
+                    })
+                    .boxed()
+                    .await?
+                    .ok_or_else(|| ApiError::from(StorageError::other("Missing managed SSE session material")))?;
+                    let managed_write = match managed_material.key_kind {
+                        EncryptionKeyKind::Object => {
+                            WriteEncryption::multipart_object_key(managed_material.key_bytes, part_id as u32)
+                        }
+                        EncryptionKeyKind::Direct => {
+                            WriteEncryption::multipart(managed_material.key_bytes, managed_material.base_nonce, part_id)
+                        }
+                    };
+                    write_plan = write_plan.with_encryption(managed_write.for_sse_type(managed_material.sse_type));
+                    (Some(server_side_encryption), ssekms_key_id)
                 } else {
-                    copy_checksums.remove(algorithm_name)
-                }
-            };
+                    (None, None)
+                };
 
-            Ok(UploadPartCopyWriteOutput {
-                e_tag: part_info.etag,
-                last_modified: part_info.last_mod,
-                copy_source_version_id: resolved_src_version_id,
-                server_side_encryption: requested_sse,
-                ssekms_key_id: requested_kms_key_id,
-                sse_customer_algorithm,
-                sse_customer_key_md5,
-                checksum_crc32: take_checksum("CRC32"),
-                checksum_crc32c: take_checksum("CRC32C"),
-                checksum_sha1: take_checksum("SHA1"),
-                checksum_sha256: take_checksum("SHA256"),
-                checksum_crc64nvme: take_checksum("CRC64NVME"),
-            })
-        }
-        .await;
-        match post_admission_result {
-            Ok(output) => {
-                copy_stage_guard.complete_ok(u64::try_from(actual_size.max(0)).unwrap_or(0));
-                Ok(output)
+                reader = write_plan.apply(reader, actual_size).map_err(ApiError::from)?;
+
+                if let Some(checksum_algorithm) = mp_info
+                    .user_defined
+                    .get(rustfs_rio::RUSTFS_MULTIPART_CHECKSUM)
+                    .filter(|checksum_algorithm| !checksum_algorithm.is_empty())
+                {
+                    let checksum_type = rustfs_rio::ChecksumType::from_string_with_obj_type(
+                        checksum_algorithm,
+                        mp_info
+                            .user_defined
+                            .get(rustfs_rio::RUSTFS_MULTIPART_CHECKSUM_TYPE)
+                            .map(String::as_str)
+                            .unwrap_or_default(),
+                    );
+                    if !checksum_type.is_set() {
+                        return Err(ApiError::from(StorageError::other(format!(
+                            "Invalid multipart checksum type: {checksum_algorithm}"
+                        )))
+                        .into());
+                    }
+                    reader.add_calculated_checksum(checksum_type).map_err(ApiError::from)?;
+                }
+
+                let mut reader = PutObjReader::new(reader);
+
+                dst_opts.user_defined = mp_info.user_defined;
+
+                let part_info = store
+                    .put_object_part(&bucket, &key, &upload_id, part_id, &mut reader, &dst_opts)
+                    .boxed()
+                    .await
+                    .map_err(ApiError::from)?;
+
+                let mut copy_checksums = reader.as_hash_reader().content_crc();
+                let mut take_checksum = |algorithm_name: &str| {
+                    if copy_checksums.is_empty() {
+                        None
+                    } else {
+                        copy_checksums.remove(algorithm_name)
+                    }
+                };
+
+                Ok(UploadPartCopyWriteOutput {
+                    e_tag: part_info.etag,
+                    last_modified: part_info.last_mod,
+                    copy_source_version_id: resolved_src_version_id,
+                    server_side_encryption: requested_sse,
+                    ssekms_key_id: requested_kms_key_id,
+                    sse_customer_algorithm,
+                    sse_customer_key_md5,
+                    checksum_crc32: take_checksum("CRC32"),
+                    checksum_crc32c: take_checksum("CRC32C"),
+                    checksum_sha1: take_checksum("SHA1"),
+                    checksum_sha256: take_checksum("SHA256"),
+                    checksum_crc64nvme: take_checksum("CRC64NVME"),
+                })
             }
-            Err(err) => {
-                copy_stage_guard.fail(crate::error::classify_post_admission_write_failure(&err));
-                Err(err)
+            .await;
+            match post_admission_result {
+                Ok(output) => {
+                    copy_stage_guard.complete_ok(u64::try_from(actual_size.max(0)).unwrap_or(0));
+                    Ok(output)
+                }
+                Err(err) => {
+                    copy_stage_guard.fail(crate::error::classify_post_admission_write_failure(&err));
+                    Err(err)
+                }
             }
         }
+        .boxed()
     }
 }
 

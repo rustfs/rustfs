@@ -27,6 +27,7 @@ use crate::storage_api::server::readiness::{
 use crate::storage_api::server::readiness::{Endpoints, PoolEndpoints};
 use crate::storage_api::startup::shutdown::mark_get_metadata_read_version_coalescing_service_ready;
 use bytes::Bytes;
+use futures::{FutureExt, future::BoxFuture};
 use http::HeaderValue;
 use http::{Request as HttpRequest, Response, StatusCode};
 use http_body::Body;
@@ -256,141 +257,153 @@ where
     }
 }
 
-pub async fn publish_ready_when_runtime_ready(
-    readiness: &GlobalReadiness,
-    state_manager: Option<&ServiceStateManager>,
-) -> Result<(), std::io::Error> {
-    let max_wait = startup_runtime_readiness_max_wait();
-    publish_ready_when_runtime_ready_with(
-        readiness,
-        state_manager,
-        max_wait,
-        STARTUP_RUNTIME_READINESS_POLL_INTERVAL,
-        // Publish service readiness at the same per-set read and shared-lock
-        // boundary reported by the node probe. Mutation paths independently
-        // require write quorum and a writable pool-metadata state.
-        || async { collect_node_readiness_report().await.readiness },
-        |startup_deadline| async move {
-            // This node's own view is ready. Hold the startup FullReady transition until
-            // the peers count this node's drives online too (rustfs#8669). The gate
-            // shares the startup budget and always ends in publication.
-            let readmission = peer_readmission::wait_for_startup_peer_readmission(startup_deadline).await;
-            peer_readmission::log_readmission_outcome(&readmission);
-        },
-        warm_cross_pool_fence_fleet_proof,
-    )
-    .await
+pub fn publish_ready_when_runtime_ready<'a>(
+    readiness: &'a GlobalReadiness,
+    state_manager: Option<&'a ServiceStateManager>,
+) -> BoxFuture<'a, Result<(), std::io::Error>> {
+    async move {
+        let max_wait = startup_runtime_readiness_max_wait();
+        publish_ready_when_runtime_ready_with(
+            readiness,
+            state_manager,
+            max_wait,
+            STARTUP_RUNTIME_READINESS_POLL_INTERVAL,
+            // Publish service readiness at the same per-set read and shared-lock
+            // boundary reported by the node probe. Mutation paths independently
+            // require write quorum and a writable pool-metadata state.
+            || async { collect_node_readiness_report().await.readiness },
+            |startup_deadline| async move {
+                // This node's own view is ready. Hold the startup FullReady transition until
+                // the peers count this node's drives online too (rustfs#8669). The gate
+                // shares the startup budget and always ends in publication.
+                let readmission = peer_readmission::wait_for_startup_peer_readmission(startup_deadline).await;
+                peer_readmission::log_readmission_outcome(&readmission);
+            },
+            warm_cross_pool_fence_fleet_proof,
+        )
+        .await
+    }
+    .boxed()
 }
 
-async fn publish_ready_when_runtime_ready_with<F, Fut, PeerFn, PeerFut, WarmFn, WarmFut>(
-    readiness: &GlobalReadiness,
-    state_manager: Option<&ServiceStateManager>,
+fn publish_ready_when_runtime_ready_with<'a, F, Fut, PeerFn, PeerFut, WarmFn, WarmFut>(
+    readiness: &'a GlobalReadiness,
+    state_manager: Option<&'a ServiceStateManager>,
     max_wait: Duration,
     poll_interval: Duration,
     load_readiness: F,
     wait_peer_readmission: PeerFn,
     warm_fleet_proof: WarmFn,
-) -> Result<(), std::io::Error>
+) -> BoxFuture<'a, Result<(), std::io::Error>>
 where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = DependencyReadiness>,
-    PeerFn: FnOnce(tokio::time::Instant) -> PeerFut,
-    PeerFut: Future<Output = ()>,
-    WarmFn: FnOnce(tokio::time::Instant) -> WarmFut,
-    WarmFut: Future<Output = bool>,
+    F: FnMut() -> Fut + Send + 'a,
+    Fut: Future<Output = DependencyReadiness> + Send + 'a,
+    PeerFn: FnOnce(tokio::time::Instant) -> PeerFut + Send + 'a,
+    PeerFut: Future<Output = ()> + Send + 'a,
+    WarmFn: FnOnce(tokio::time::Instant) -> WarmFut + Send + 'a,
+    WarmFut: Future<Output = bool> + Send + 'a,
 {
-    let startup_deadline = tokio::time::Instant::now() + max_wait;
-    let mut local_readiness = None;
-    if let Err(err) = wait_for_runtime_readiness_with(max_wait, poll_interval, load_readiness, |dependency_readiness| {
-        local_readiness = Some(dependency_readiness);
-    })
-    .await
-    {
-        readiness.disarm_startup_hold();
-        return Err(err);
-    }
+    async move {
+        let startup_deadline = tokio::time::Instant::now() + max_wait;
+        let mut local_readiness = None;
+        if let Err(err) = wait_for_runtime_readiness_with(max_wait, poll_interval, load_readiness, |dependency_readiness| {
+            local_readiness = Some(dependency_readiness);
+        })
+        .await
+        {
+            readiness.disarm_startup_hold();
+            return Err(err);
+        }
 
-    wait_peer_readmission(startup_deadline).await;
-    let cross_pool_fence_fleet_proof_warmed = warm_fleet_proof(startup_deadline).await;
+        wait_peer_readmission(startup_deadline).await;
+        let cross_pool_fence_fleet_proof_warmed = warm_fleet_proof(startup_deadline).await;
 
-    let dependency_readiness = local_readiness.unwrap_or_default();
-    // Publish coalescing before FullReady wakes requests that can use it.
-    mark_get_metadata_read_version_coalescing_service_ready();
-    readiness.mark_stage(rustfs_common::SystemStage::FullReady);
-    if let Some(state_manager) = state_manager {
-        state_manager.update(ServiceState::Ready);
-    }
-    info!(
-        target: "rustfs::server::readiness",
-        storage_ready = dependency_readiness.storage_ready,
-        iam_ready = dependency_readiness.iam_ready,
-        lock_quorum_ready = dependency_readiness.lock_quorum_ready,
-        peer_health_ready = dependency_readiness.peer_health_ready,
-        cross_pool_fence_fleet_proof_warmed,
-        "Runtime node readiness reached; publishing ready state"
-    );
-    Ok(())
-}
-
-async fn warm_cross_pool_fence_fleet_proof(startup_deadline: tokio::time::Instant) -> bool {
-    let warmed = warm_cross_pool_fence_fleet_proof_with(
-        startup_deadline,
-        STARTUP_CROSS_POOL_FENCE_PROOF_WARMUP_MAX_WAIT,
-        STARTUP_CROSS_POOL_FENCE_PROOF_WARMUP_POLL_INTERVAL,
-        || acquire_cross_pool_fence_fleet_proof().is_some(),
-        trigger_fleet_capability_probe_refresh,
-        || async { acquire_or_probe_cross_pool_fence_fleet_proof().await.is_some() },
-    )
-    .await;
-    if !warmed {
-        debug!(
-            event = EVENT_STARTUP_RUNTIME_READINESS,
-            component = LOG_COMPONENT_SERVER,
-            subsystem = LOG_SUBSYSTEM_READINESS,
-            state = "cross_pool_fence_fleet_proof_warmup_skipped_fail_open",
-            "Cross-pool fence fleet capability proof was not confirmed within startup warm-up budget; publishing ready state"
+        let dependency_readiness = local_readiness.unwrap_or_default();
+        // Publish coalescing before FullReady wakes requests that can use it.
+        mark_get_metadata_read_version_coalescing_service_ready();
+        readiness.mark_stage(rustfs_common::SystemStage::FullReady);
+        if let Some(state_manager) = state_manager {
+            state_manager.update(ServiceState::Ready);
+        }
+        info!(
+            target: "rustfs::server::readiness",
+            storage_ready = dependency_readiness.storage_ready,
+            iam_ready = dependency_readiness.iam_ready,
+            lock_quorum_ready = dependency_readiness.lock_quorum_ready,
+            peer_health_ready = dependency_readiness.peer_health_ready,
+            cross_pool_fence_fleet_proof_warmed,
+            "Runtime node readiness reached; publishing ready state"
         );
+        Ok(())
     }
-    warmed
+    .boxed()
 }
 
-async fn warm_cross_pool_fence_fleet_proof_with<CheckFn, WakeFn, ProbeFn, ProbeFut>(
+fn warm_cross_pool_fence_fleet_proof(startup_deadline: tokio::time::Instant) -> BoxFuture<'static, bool> {
+    async move {
+        let warmed = warm_cross_pool_fence_fleet_proof_with(
+            startup_deadline,
+            STARTUP_CROSS_POOL_FENCE_PROOF_WARMUP_MAX_WAIT,
+            STARTUP_CROSS_POOL_FENCE_PROOF_WARMUP_POLL_INTERVAL,
+            || acquire_cross_pool_fence_fleet_proof().is_some(),
+            trigger_fleet_capability_probe_refresh,
+            || async { acquire_or_probe_cross_pool_fence_fleet_proof().await.is_some() },
+        )
+        .await;
+        if !warmed {
+            debug!(
+                event = EVENT_STARTUP_RUNTIME_READINESS,
+                component = LOG_COMPONENT_SERVER,
+                subsystem = LOG_SUBSYSTEM_READINESS,
+                state = "cross_pool_fence_fleet_proof_warmup_skipped_fail_open",
+                "Cross-pool fence fleet capability proof was not confirmed within startup warm-up budget; publishing ready state"
+            );
+        }
+        warmed
+    }
+    .boxed()
+}
+
+fn warm_cross_pool_fence_fleet_proof_with<'a, CheckFn, WakeFn, ProbeFn, ProbeFut>(
     startup_deadline: tokio::time::Instant,
     max_wait: Duration,
     poll_interval: Duration,
     mut has_proof: CheckFn,
     mut wake_probe: WakeFn,
     mut probe_proof: ProbeFn,
-) -> bool
+) -> BoxFuture<'a, bool>
 where
-    CheckFn: FnMut() -> bool,
-    WakeFn: FnMut(),
-    ProbeFn: FnMut() -> ProbeFut,
-    ProbeFut: Future<Output = bool>,
+    CheckFn: FnMut() -> bool + Send + 'a,
+    WakeFn: FnMut() + Send + 'a,
+    ProbeFn: FnMut() -> ProbeFut + Send + 'a,
+    ProbeFut: Future<Output = bool> + Send + 'a,
 {
-    if has_proof() {
-        return true;
-    }
-    let now = tokio::time::Instant::now();
-    let wait_budget = startup_deadline.saturating_duration_since(now).min(max_wait);
-    if wait_budget.is_zero() {
-        return false;
-    }
-    wake_probe();
-    let warmup_deadline = now + wait_budget;
-    tokio::time::timeout_at(warmup_deadline, async {
-        loop {
-            if has_proof() || probe_proof().await {
-                return true;
-            }
-            if tokio::time::Instant::now() >= warmup_deadline {
-                return false;
-            }
-            tokio::time::sleep(poll_interval).await;
+    async move {
+        if has_proof() {
+            return true;
         }
-    })
-    .await
-    .unwrap_or(false)
+        let now = tokio::time::Instant::now();
+        let wait_budget = startup_deadline.saturating_duration_since(now).min(max_wait);
+        if wait_budget.is_zero() {
+            return false;
+        }
+        wake_probe();
+        let warmup_deadline = now + wait_budget;
+        tokio::time::timeout_at(warmup_deadline, async {
+            loop {
+                if has_proof() || probe_proof().await {
+                    return true;
+                }
+                if tokio::time::Instant::now() >= warmup_deadline {
+                    return false;
+                }
+                tokio::time::sleep(poll_interval).await;
+            }
+        })
+        .await
+        .unwrap_or(false)
+    }
+    .boxed()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -533,19 +546,22 @@ async fn reset_cluster_health_report_caches() {
     *cluster_read_health_report_cache().lock().await = None;
 }
 
-async fn load_cached_storage_readiness() -> Option<StorageWriteReadinessStatus> {
-    let ttl = health_readiness_cache_ttl();
-    if ttl.is_zero() {
-        return None;
-    }
+fn load_cached_storage_readiness() -> BoxFuture<'static, Option<StorageWriteReadinessStatus>> {
+    async move {
+        let ttl = health_readiness_cache_ttl();
+        if ttl.is_zero() {
+            return None;
+        }
 
-    let cache = storage_readiness_cache().lock().await;
-    let entry = cache.as_ref()?;
-    if entry.captured_at.elapsed() <= ttl {
-        return Some(entry.status);
-    }
+        let cache = storage_readiness_cache().lock().await;
+        let entry = cache.as_ref()?;
+        if entry.captured_at.elapsed() <= ttl {
+            return Some(entry.status);
+        }
 
-    None
+        None
+    }
+    .boxed()
 }
 
 fn cluster_health_report_is_fresh(entry: &ClusterHealthReportCacheEntry) -> bool {
@@ -571,48 +587,63 @@ fn publish_cluster_health_report(cache: &mut Option<ClusterHealthReportCacheEntr
     });
 }
 
-async fn update_cluster_health_report_cache(kind: ClusterHealthProbeKind, report: DependencyReadinessReport) {
-    let mut cache = cluster_health_report_cache(kind).lock().await;
-    publish_cluster_health_report(&mut cache, report);
+fn update_cluster_health_report_cache(kind: ClusterHealthProbeKind, report: DependencyReadinessReport) -> BoxFuture<'static, ()> {
+    async move {
+        let mut cache = cluster_health_report_cache(kind).lock().await;
+        publish_cluster_health_report(&mut cache, report);
+    }
+    .boxed()
 }
 
-async fn update_storage_readiness_cache(status: StorageWriteReadinessStatus) {
-    if health_readiness_cache_ttl().is_zero() {
-        return;
-    }
+fn update_storage_readiness_cache(status: StorageWriteReadinessStatus) -> BoxFuture<'static, ()> {
+    async move {
+        if health_readiness_cache_ttl().is_zero() {
+            return;
+        }
 
-    let mut cache = storage_readiness_cache().lock().await;
-    *cache = Some(StorageReadinessCacheEntry {
-        captured_at: Instant::now(),
-        status,
-    });
+        let mut cache = storage_readiness_cache().lock().await;
+        *cache = Some(StorageReadinessCacheEntry {
+            captured_at: Instant::now(),
+            status,
+        });
+    }
+    .boxed()
 }
 
-async fn load_cached_lock_quorum_status<T>(read: impl FnOnce(&LockQuorumObservation) -> T) -> Option<T> {
-    let ttl = health_readiness_cache_ttl();
-    if ttl.is_zero() {
-        return None;
-    }
+fn load_cached_lock_quorum_status<'a, T>(read: impl FnOnce(&LockQuorumObservation) -> T + Send + 'a) -> BoxFuture<'a, Option<T>>
+where
+    T: Send + 'a,
+{
+    async move {
+        let ttl = health_readiness_cache_ttl();
+        if ttl.is_zero() {
+            return None;
+        }
 
-    let cache = lock_quorum_status_cache().lock().await;
-    let entry = cache.as_ref()?;
-    if entry.captured_at.elapsed() <= ttl {
-        return Some(read(&entry.observation));
-    }
+        let cache = lock_quorum_status_cache().lock().await;
+        let entry = cache.as_ref()?;
+        if entry.captured_at.elapsed() <= ttl {
+            return Some(read(&entry.observation));
+        }
 
-    None
+        None
+    }
+    .boxed()
 }
 
-async fn update_lock_quorum_status_cache(observation: LockQuorumObservation) {
-    if health_readiness_cache_ttl().is_zero() {
-        return;
-    }
+fn update_lock_quorum_status_cache(observation: LockQuorumObservation) -> BoxFuture<'static, ()> {
+    async move {
+        if health_readiness_cache_ttl().is_zero() {
+            return;
+        }
 
-    let mut cache = lock_quorum_status_cache().lock().await;
-    *cache = Some(LockQuorumCacheEntry {
-        captured_at: Instant::now(),
-        observation,
-    });
+        let mut cache = lock_quorum_status_cache().lock().await;
+        *cache = Some(LockQuorumCacheEntry {
+            captured_at: Instant::now(),
+            observation,
+        });
+    }
+    .boxed()
 }
 
 fn disk_is_online_for_readiness(disk: &Disk) -> bool {
@@ -908,131 +939,140 @@ fn apply_node_service_readiness(
     (readiness, storage, details)
 }
 
-pub async fn collect_dependency_readiness_report() -> DependencyReadinessReport {
-    let iam_ready_raw = runtime_sources::current_iam_ready();
-    let storage = if let Some(cached) = load_cached_storage_readiness().await {
-        cached
-    } else {
-        let computed = collect_storage_write_readiness_uncached().await;
-        update_storage_readiness_cache(computed).await;
-        computed
-    };
-    let lock_quorum_status = collect_lock_quorum_status().await;
+pub fn collect_dependency_readiness_report() -> BoxFuture<'static, DependencyReadinessReport> {
+    async move {
+        let iam_ready_raw = runtime_sources::current_iam_ready();
+        let storage = if let Some(cached) = load_cached_storage_readiness().await {
+            cached
+        } else {
+            let computed = collect_storage_write_readiness_uncached().await;
+            update_storage_readiness_cache(computed).await;
+            computed
+        };
+        let lock_quorum_status = collect_lock_quorum_status().await;
 
-    let readiness = DependencyReadiness {
-        storage_ready: storage.ready,
-        iam_ready: iam_ready_raw,
-        lock_quorum_ready: lock_quorum_status.ready,
-        peer_health_ready: collect_peer_health_readiness(),
-    };
-    let report = dependency_readiness_report_from_write_status(readiness, storage);
-    record_readiness_report(&report);
-    report
+        let readiness = DependencyReadiness {
+            storage_ready: storage.ready,
+            iam_ready: iam_ready_raw,
+            lock_quorum_ready: lock_quorum_status.ready,
+            peer_health_ready: collect_peer_health_readiness(),
+        };
+        let report = dependency_readiness_report_from_write_status(readiness, storage);
+        record_readiness_report(&report);
+        report
+    }
+    .boxed()
 }
 
-pub async fn collect_cluster_write_health_report() -> DependencyReadinessReport {
+pub fn collect_cluster_write_health_report() -> BoxFuture<'static, DependencyReadinessReport> {
     collect_cluster_health_report_with(ClusterHealthProbeKind::Write, || {
         cluster_health::collect_cluster_probe_report(ClusterHealthProbeKind::Write)
     })
-    .await
 }
 
-pub async fn collect_cluster_read_health_report() -> DependencyReadinessReport {
+pub fn collect_cluster_read_health_report() -> BoxFuture<'static, DependencyReadinessReport> {
     collect_cluster_health_report_with(ClusterHealthProbeKind::Read, || {
         cluster_health::collect_cluster_probe_report(ClusterHealthProbeKind::Read)
     })
-    .await
 }
 
-pub async fn collect_node_readiness_report() -> DependencyReadinessReport {
-    let lock_observation = collect_lock_quorum_observation(Clone::clone).await;
-    let mut storage = StorageWriteReadinessStatus::default();
-    let mut details = StorageReadinessDetails::default();
-    let mut storage_check_timed_out = false;
-    if let Some(store) = runtime_sources::current_object_store_handle() {
-        let pool_metadata_status = store.pool_meta_write_status().await;
-        storage = pool_metadata_write_readiness(pool_metadata_status);
-        match node_storage_snapshot(store.as_ref(), &lock_observation.online_hosts).await {
-            Ok((info, unavailable_drives, missing_drives)) => {
-                details.unavailable_drives = unavailable_drives;
-                details.missing_drives = missing_drives;
-                let quorums = storage_quorums_from_runtime_state(&info);
-                details.read_quorum_ready = quorums.read_ready;
-                details.write_quorum_ready = quorums.write_ready;
+pub fn collect_node_readiness_report() -> BoxFuture<'static, DependencyReadinessReport> {
+    async move {
+        let lock_observation = collect_lock_quorum_observation(Clone::clone).await;
+        let mut storage = StorageWriteReadinessStatus::default();
+        let mut details = StorageReadinessDetails::default();
+        let mut storage_check_timed_out = false;
+        if let Some(store) = runtime_sources::current_object_store_handle() {
+            let pool_metadata_status = store.pool_meta_write_status().await;
+            storage = pool_metadata_write_readiness(pool_metadata_status);
+            match node_storage_snapshot(store.as_ref(), &lock_observation.online_hosts).await {
+                Ok((info, unavailable_drives, missing_drives)) => {
+                    details.unavailable_drives = unavailable_drives;
+                    details.missing_drives = missing_drives;
+                    let quorums = storage_quorums_from_runtime_state(&info);
+                    details.read_quorum_ready = quorums.read_ready;
+                    details.write_quorum_ready = quorums.write_ready;
+                }
+                Err(StorageError::Timeout) => storage_check_timed_out = true,
+                Err(_) => {}
             }
-            Err(StorageError::Timeout) => storage_check_timed_out = true,
-            Err(_) => {}
         }
-    }
-    // The HTTP layer still returns 503 until startup publishes `FullReady`.
-    let (readiness, storage, details) = apply_node_service_readiness(
-        storage,
-        details,
-        lock_observation.status.read_ready,
-        runtime_sources::current_iam_ready(),
-        collect_peer_health_readiness(),
-    );
-    let mut report = dependency_readiness_report_from_write_status(readiness, storage);
-    report.storage_details = Some(details);
-    if storage_check_timed_out {
+        // The HTTP layer still returns 503 until startup publishes `FullReady`.
+        let (readiness, storage, details) = apply_node_service_readiness(
+            storage,
+            details,
+            lock_observation.status.read_ready,
+            runtime_sources::current_iam_ready(),
+            collect_peer_health_readiness(),
+        );
+        let mut report = dependency_readiness_report_from_write_status(readiness, storage);
+        report.storage_details = Some(details);
+        if storage_check_timed_out {
+            report
+                .degraded_reasons
+                .push(ReadinessDegradedReason::StorageReadinessCheckTimeout);
+        }
+        record_readiness_report(&report);
         report
-            .degraded_reasons
-            .push(ReadinessDegradedReason::StorageReadinessCheckTimeout);
     }
-    record_readiness_report(&report);
-    report
+    .boxed()
 }
 
-async fn node_storage_snapshot<S>(
-    store: &S,
-    online_hosts: &HashSet<String>,
-) -> Result<(StorageInfo, Vec<UnavailableReadinessDrive>, Vec<MissingReadinessDrive>), StorageError>
-where
-    S: StorageAdminApi<BackendInfo = BackendInfo, Disk = DiskStore, Error = StorageError>,
-{
-    tokio::time::timeout(NODE_STORAGE_READINESS_TIMEOUT, async {
-        let mut info = StorageInfo {
-            backend: store.backend_info().await,
-            ..Default::default()
-        };
-        let mut unavailable_drives = Vec::new();
-        let mut missing_drives = Vec::new();
-        if configured_readiness_topology(&info).is_none() {
-            return Ok((info, unavailable_drives, missing_drives));
-        }
+type NodeStorageSnapshot = (StorageInfo, Vec<UnavailableReadinessDrive>, Vec<MissingReadinessDrive>);
 
-        // Inventory and runtime health are local snapshots. Reuse the lock probe's
-        // peer reachability so an idle remote disk cannot outlive its failed host.
-        // Do not perform disk-info RPCs or filesystem probes in node readiness.
-        for (pool_idx, &set_count) in info.backend.total_sets.iter().enumerate() {
-            for set_idx in 0..set_count {
-                let inventory = store.disk_set_inventory(DiskSetSelector::new(pool_idx, set_idx)).await?;
-                for disk_idx in 0..info.backend.drives_per_set[pool_idx] {
-                    if inventory.get(disk_idx).is_none_or(Option::is_none) {
-                        missing_drives.push(MissingReadinessDrive {
-                            pool_index: pool_idx,
-                            set_index: set_idx,
-                            disk_index: disk_idx,
-                        });
+fn node_storage_snapshot<'a, S>(
+    store: &'a S,
+    online_hosts: &'a HashSet<String>,
+) -> BoxFuture<'a, Result<NodeStorageSnapshot, StorageError>>
+where
+    S: StorageAdminApi<BackendInfo = BackendInfo, Disk = DiskStore, Error = StorageError> + Sync + 'a,
+{
+    async move {
+        tokio::time::timeout(NODE_STORAGE_READINESS_TIMEOUT, async {
+            let mut info = StorageInfo {
+                backend: store.backend_info().await,
+                ..Default::default()
+            };
+            let mut unavailable_drives = Vec::new();
+            let mut missing_drives = Vec::new();
+            if configured_readiness_topology(&info).is_none() {
+                return Ok((info, unavailable_drives, missing_drives));
+            }
+
+            // Inventory and runtime health are local snapshots. Reuse the lock probe's
+            // peer reachability so an idle remote disk cannot outlive its failed host.
+            // Do not perform disk-info RPCs or filesystem probes in node readiness.
+            for (pool_idx, &set_count) in info.backend.total_sets.iter().enumerate() {
+                for set_idx in 0..set_count {
+                    let inventory = store.disk_set_inventory(DiskSetSelector::new(pool_idx, set_idx)).await?;
+                    for disk_idx in 0..info.backend.drives_per_set[pool_idx] {
+                        if inventory.get(disk_idx).is_none_or(Option::is_none) {
+                            missing_drives.push(MissingReadinessDrive {
+                                pool_index: pool_idx,
+                                set_index: set_idx,
+                                disk_index: disk_idx,
+                            });
+                        }
                     }
-                }
-                // Missing-slot diagnostics do not normalize the inventory:
-                // preserve every Some entry, including duplicates and extras,
-                // for the existing quorum validation and unavailable reasons.
-                for disk in inventory.into_iter().flatten() {
-                    let (snapshot, unavailable) =
-                        node_disk_snapshot(disk_endpoint_snapshot(&disk), disk.runtime_state().as_str(), online_hosts);
-                    if let Some(unavailable) = unavailable {
-                        unavailable_drives.push(unavailable);
+                    // Missing-slot diagnostics do not normalize the inventory:
+                    // preserve every Some entry, including duplicates and extras,
+                    // for the existing quorum validation and unavailable reasons.
+                    for disk in inventory.into_iter().flatten() {
+                        let (snapshot, unavailable) =
+                            node_disk_snapshot(disk_endpoint_snapshot(&disk), disk.runtime_state().as_str(), online_hosts);
+                        if let Some(unavailable) = unavailable {
+                            unavailable_drives.push(unavailable);
+                        }
+                        info.disks.push(snapshot);
                     }
-                    info.disks.push(snapshot);
                 }
             }
-        }
-        Ok((info, unavailable_drives, missing_drives))
-    })
-    .await
-    .map_err(|_| StorageError::Timeout)?
+            Ok((info, unavailable_drives, missing_drives))
+        })
+        .await
+        .map_err(|_| StorageError::Timeout)?
+    }
+    .boxed()
 }
 
 fn node_disk_snapshot(
@@ -1064,82 +1104,86 @@ fn node_disk_snapshot(
     (disk, unavailable)
 }
 
-async fn collect_cluster_health_report_with<LoadFn, Fut>(
+fn collect_cluster_health_report_with<'a, LoadFn, Fut>(
     kind: ClusterHealthProbeKind,
     mut load_report: LoadFn,
-) -> DependencyReadinessReport
+) -> BoxFuture<'a, DependencyReadinessReport>
 where
-    LoadFn: FnMut() -> Fut,
-    Fut: Future<Output = DependencyReadinessReport>,
+    LoadFn: FnMut() -> Fut + Send + 'a,
+    Fut: Future<Output = DependencyReadinessReport> + Send + 'a,
 {
-    let started_at = tokio::time::Instant::now();
-    let deadline = started_at + health_cluster_timeout();
-    let mut collection_started = None;
-    // Retain flight ownership through timeout publication so an expired leader
-    // cannot overwrite the next collector's newer cache entry.
-    let mut singleflight = None;
-    let outcome = tokio::time::timeout_at(deadline, async {
-        let previous_generation = {
-            let cache = cluster_health_report_cache(kind).lock().await;
-            if let Some(entry) = cache.as_ref()
-                && cluster_health_report_is_fresh(entry)
-            {
-                return (entry.report.clone(), false);
-            }
-            cache.as_ref().map(|entry| entry.generation)
-        };
+    async move {
+        let started_at = tokio::time::Instant::now();
+        let deadline = started_at + health_cluster_timeout();
+        let mut collection_started = None;
+        // Retain flight ownership through timeout publication so an expired leader
+        // cannot overwrite the next collector's newer cache entry.
+        let mut singleflight = None;
+        let outcome = tokio::time::timeout_at(deadline, async {
+            let previous_generation = {
+                let cache = cluster_health_report_cache(kind).lock().await;
+                if let Some(entry) = cache.as_ref()
+                    && cluster_health_report_is_fresh(entry)
+                {
+                    return (entry.report.clone(), false);
+                }
+                cache.as_ref().map(|entry| entry.generation)
+            };
 
-        // Completed-cache reuse and sharing an overlapping flight are separate:
-        // TTL=0 still joins a round that finished while this caller was waiting.
-        singleflight = Some(cluster_health_singleflight(kind).lock().await);
-        {
-            let cache = cluster_health_report_cache(kind).lock().await;
-            if let Some(entry) = cache.as_ref()
-                && (Some(entry.generation) != previous_generation || cluster_health_report_is_fresh(entry))
+            // Completed-cache reuse and sharing an overlapping flight are separate:
+            // TTL=0 still joins a round that finished while this caller was waiting.
+            singleflight = Some(cluster_health_singleflight(kind).lock().await);
             {
-                return (entry.report.clone(), false);
+                let cache = cluster_health_report_cache(kind).lock().await;
+                if let Some(entry) = cache.as_ref()
+                    && (Some(entry.generation) != previous_generation || cluster_health_report_is_fresh(entry))
+                {
+                    return (entry.report.clone(), false);
+                }
             }
-        }
 
-        if tokio::time::Instant::now() >= deadline {
-            return (cluster_health_timeout_report(), true);
-        }
-        collection_started = Some(tokio::time::Instant::now());
-        let report = load_report().await;
-        update_cluster_health_report_cache(kind, report.clone()).await;
-        (report, true)
-    })
-    .await;
-
-    let (report, record_observation) = match outcome {
-        Ok(result) => result,
-        Err(_) => {
-            let report = cluster_health_timeout_report();
-            // A waiting caller must not overwrite a leader's healthy result.
-            // Publishing a failed collection is best-effort after its deadline.
-            if collection_started.is_some()
-                && singleflight.is_some()
-                && let Ok(mut cache) = cluster_health_report_cache(kind).try_lock()
-            {
-                publish_cluster_health_report(&mut cache, report.clone());
+            if tokio::time::Instant::now() >= deadline {
+                return (cluster_health_timeout_report(), true);
             }
+            collection_started = Some(tokio::time::Instant::now());
+            let report = load_report().await;
+            update_cluster_health_report_cache(kind, report.clone()).await;
             (report, true)
+        })
+        .await;
+
+        let (report, record_observation) = match outcome {
+            Ok(result) => result,
+            Err(_) => {
+                let report = cluster_health_timeout_report();
+                // A waiting caller must not overwrite a leader's healthy result.
+                // Publishing a failed collection is best-effort after its deadline.
+                if collection_started.is_some()
+                    && singleflight.is_some()
+                    && let Ok(mut cache) = cluster_health_report_cache(kind).try_lock()
+                {
+                    publish_cluster_health_report(&mut cache, report.clone());
+                }
+                (report, true)
+            }
+        };
+        if record_observation {
+            record_readiness_report(&report);
         }
-    };
-    if record_observation {
-        record_readiness_report(&report);
+        let probe = match kind {
+            ClusterHealthProbeKind::Write => "write",
+            ClusterHealthProbeKind::Read => "read",
+        };
+        let wait_duration = collection_started.unwrap_or_else(tokio::time::Instant::now) - started_at;
+        histogram!(METRIC_CLUSTER_HEALTH_DURATION_SECONDS, "probe" => probe, "phase" => "wait")
+            .record(wait_duration.as_secs_f64());
+        if let Some(collection_started) = collection_started {
+            histogram!(METRIC_CLUSTER_HEALTH_DURATION_SECONDS, "probe" => probe, "phase" => "collect")
+                .record(collection_started.elapsed().as_secs_f64());
+        }
+        report
     }
-    let probe = match kind {
-        ClusterHealthProbeKind::Write => "write",
-        ClusterHealthProbeKind::Read => "read",
-    };
-    let wait_duration = collection_started.unwrap_or_else(tokio::time::Instant::now) - started_at;
-    histogram!(METRIC_CLUSTER_HEALTH_DURATION_SECONDS, "probe" => probe, "phase" => "wait").record(wait_duration.as_secs_f64());
-    if let Some(collection_started) = collection_started {
-        histogram!(METRIC_CLUSTER_HEALTH_DURATION_SECONDS, "probe" => probe, "phase" => "collect")
-            .record(collection_started.elapsed().as_secs_f64());
-    }
-    report
+    .boxed()
 }
 
 fn cluster_health_timeout_report() -> DependencyReadinessReport {
@@ -1155,65 +1199,80 @@ fn cluster_health_timeout_report() -> DependencyReadinessReport {
     }
 }
 
-pub(crate) async fn snapshot_dependency_readiness_report() -> DependencyReadinessReport {
-    let storage = collect_storage_write_readiness_uncached().await;
-    let readiness = DependencyReadiness {
-        storage_ready: storage.ready,
-        iam_ready: runtime_sources::current_iam_ready(),
-        lock_quorum_ready: collect_lock_quorum_status_uncached().await.ready,
-        peer_health_ready: collect_peer_health_readiness(),
-    };
+pub(crate) fn snapshot_dependency_readiness_report() -> BoxFuture<'static, DependencyReadinessReport> {
+    async move {
+        let storage = collect_storage_write_readiness_uncached().await;
+        let readiness = DependencyReadiness {
+            storage_ready: storage.ready,
+            iam_ready: runtime_sources::current_iam_ready(),
+            lock_quorum_ready: collect_lock_quorum_status_uncached().await.ready,
+            peer_health_ready: collect_peer_health_readiness(),
+        };
 
-    dependency_readiness_report_from_write_status(readiness, storage)
+        dependency_readiness_report_from_write_status(readiness, storage)
+    }
+    .boxed()
 }
 
-async fn collect_lock_quorum_status() -> LockQuorumStatus {
-    collect_lock_quorum_observation(|observation| observation.status).await
+fn collect_lock_quorum_status() -> BoxFuture<'static, LockQuorumStatus> {
+    collect_lock_quorum_observation(|observation| observation.status)
 }
 
-async fn collect_lock_quorum_observation<T>(read: impl Fn(&LockQuorumObservation) -> T) -> T {
-    if let Some(cached) = load_cached_lock_quorum_status(&read).await {
-        cached
-    } else {
-        let computed = collect_lock_quorum_observation_uncached().await;
-        let result = read(&computed);
-        update_lock_quorum_status_cache(computed).await;
-        result
-    }
-}
-
-async fn lock_host_is_online_for_readmission(host: &str) -> bool {
-    if load_cached_lock_quorum_status(|cached| cached.online_hosts.contains(host)).await == Some(true) {
-        return true;
-    }
-    if !is_dist_erasure().await {
-        return false;
-    }
-    // A returning host can recover before the cached negative result expires.
-    // A single host observation cannot refresh the aggregate quorum snapshot.
-    let Some(clients) = runtime_sources::current_lock_clients_snapshot() else {
-        return false;
-    };
-    match clients.get(host) {
-        Some(client) => client.is_online().await,
-        None => false,
-    }
-}
-
-async fn collect_storage_write_readiness_uncached() -> StorageWriteReadinessStatus {
-    if let Some(store) = runtime_sources::current_object_store_handle() {
-        let metadata = pool_metadata_write_readiness(store.pool_meta_write_status().await);
-        if !metadata.ready {
-            return metadata;
+fn collect_lock_quorum_observation<'a, T>(read: impl Fn(&LockQuorumObservation) -> T + Send + Sync + 'a) -> BoxFuture<'a, T>
+where
+    T: Send + 'a,
+{
+    async move {
+        if let Some(cached) = load_cached_lock_quorum_status(&read).await {
+            cached
+        } else {
+            let computed = collect_lock_quorum_observation_uncached().await;
+            let result = read(&computed);
+            update_lock_quorum_status_cache(computed).await;
+            result
         }
-        let storage_info = StorageAdminApi::storage_info(store.as_ref()).await;
-        StorageWriteReadinessStatus {
-            ready: storage_quorums_from_runtime_state(&storage_info).write_ready,
-            pool_metadata_reason: None,
-        }
-    } else {
-        StorageWriteReadinessStatus::default()
     }
+    .boxed()
+}
+
+fn lock_host_is_online_for_readmission<'a>(host: &'a str) -> BoxFuture<'a, bool> {
+    async move {
+        if load_cached_lock_quorum_status(|cached| cached.online_hosts.contains(host)).await == Some(true) {
+            return true;
+        }
+        if !is_dist_erasure().await {
+            return false;
+        }
+        // A returning host can recover before the cached negative result expires.
+        // A single host observation cannot refresh the aggregate quorum snapshot.
+        let Some(clients) = runtime_sources::current_lock_clients_snapshot() else {
+            return false;
+        };
+        match clients.get(host) {
+            Some(client) => client.is_online().await,
+            None => false,
+        }
+    }
+    .boxed()
+}
+
+fn collect_storage_write_readiness_uncached() -> BoxFuture<'static, StorageWriteReadinessStatus> {
+    async move {
+        if let Some(store) = runtime_sources::current_object_store_handle() {
+            let metadata = pool_metadata_write_readiness(store.pool_meta_write_status().await);
+            if !metadata.ready {
+                return metadata;
+            }
+            let storage_info = StorageAdminApi::storage_info(store.as_ref()).await;
+            StorageWriteReadinessStatus {
+                ready: storage_quorums_from_runtime_state(&storage_info).write_ready,
+                pool_metadata_reason: None,
+            }
+        } else {
+            StorageWriteReadinessStatus::default()
+        }
+    }
+    .boxed()
 }
 
 fn set_lock_quorum_status(online_hosts: &HashSet<String>, set_endpoints: &[Endpoint]) -> LockQuorumStatus {
@@ -1289,47 +1348,52 @@ fn aggregate_lock_quorum_status(pool_endpoints: &EndpointServerPools, online_hos
     }
 }
 
-async fn collect_lock_quorum_status_uncached() -> LockQuorumStatus {
-    collect_lock_quorum_observation_uncached().await.status
+fn collect_lock_quorum_status_uncached() -> BoxFuture<'static, LockQuorumStatus> {
+    collect_lock_quorum_observation_uncached()
+        .map(|observation| observation.status)
+        .boxed()
 }
 
-async fn collect_lock_quorum_observation_uncached() -> LockQuorumObservation {
-    if !is_dist_erasure().await {
-        return LockQuorumObservation {
-            status: LockQuorumStatus {
-                ready: true,
-                read_ready: true,
-                connected_clients: 1,
-                total_clients: 1,
-                required_quorum: 1,
-                required_read_quorum: 1,
-            },
-            online_hosts: Arc::default(),
+fn collect_lock_quorum_observation_uncached() -> BoxFuture<'static, LockQuorumObservation> {
+    async move {
+        if !is_dist_erasure().await {
+            return LockQuorumObservation {
+                status: LockQuorumStatus {
+                    ready: true,
+                    read_ready: true,
+                    connected_clients: 1,
+                    total_clients: 1,
+                    required_quorum: 1,
+                    required_read_quorum: 1,
+                },
+                online_hosts: Arc::default(),
+            };
+        }
+
+        let Some(pool_endpoints) = runtime_sources::current_endpoints_handle() else {
+            return LockQuorumObservation::default();
         };
+        let Some(lock_clients) = runtime_sources::current_lock_clients_snapshot() else {
+            return LockQuorumObservation::default();
+        };
+
+        let online_hosts = futures::future::join_all(
+            lock_clients
+                .iter()
+                .map(|(host, client)| async move { (host.as_str(), client.is_online().await) }),
+        )
+        .await
+        .into_iter()
+        .filter(|(_, online)| *online)
+        .map(|(host, _)| host.to_owned())
+        .collect::<HashSet<_>>();
+
+        LockQuorumObservation {
+            status: aggregate_lock_quorum_status(&pool_endpoints, &online_hosts),
+            online_hosts: Arc::new(online_hosts),
+        }
     }
-
-    let Some(pool_endpoints) = runtime_sources::current_endpoints_handle() else {
-        return LockQuorumObservation::default();
-    };
-    let Some(lock_clients) = runtime_sources::current_lock_clients_snapshot() else {
-        return LockQuorumObservation::default();
-    };
-
-    let online_hosts = futures::future::join_all(
-        lock_clients
-            .iter()
-            .map(|(host, client)| async move { (host.as_str(), client.is_online().await) }),
-    )
-    .await
-    .into_iter()
-    .filter(|(_, online)| *online)
-    .map(|(host, _)| host.to_owned())
-    .collect::<HashSet<_>>();
-
-    LockQuorumObservation {
-        status: aggregate_lock_quorum_status(&pool_endpoints, &online_hosts),
-        online_hosts: Arc::new(online_hosts),
-    }
+    .boxed()
 }
 
 /// Wait for local runtime dependencies without exceeding the observation budget.
@@ -1341,73 +1405,76 @@ async fn collect_lock_quorum_observation_uncached() -> LockQuorumObservation {
 /// # Errors
 /// Returns an error on expiry, retaining the last completed observation when
 /// available. The readiness callback is never invoked after a timeout.
-pub async fn wait_for_runtime_readiness_with<F, Fut, ReadyFn>(
+pub fn wait_for_runtime_readiness_with<'a, F, Fut, ReadyFn>(
     max_wait: Duration,
     poll_interval: Duration,
     mut load_readiness: F,
     mut on_ready: ReadyFn,
-) -> Result<(), std::io::Error>
+) -> BoxFuture<'a, Result<(), std::io::Error>>
 where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = DependencyReadiness>,
-    ReadyFn: FnMut(DependencyReadiness),
+    F: FnMut() -> Fut + Send + 'a,
+    Fut: Future<Output = DependencyReadiness> + Send + 'a,
+    ReadyFn: FnMut(DependencyReadiness) + Send + 'a,
 {
-    let startup_deadline = tokio::time::Instant::now() + max_wait;
-    let mut last_readiness = None;
-    let result = tokio::time::timeout_at(startup_deadline, async {
-        loop {
-            // Tokio timeouts poll the observation first. Keep the initial
-            // zero-budget observation, but start no later one at expiry.
-            if last_readiness.is_some() && tokio::time::Instant::now() >= startup_deadline {
-                return None;
+    async move {
+        let startup_deadline = tokio::time::Instant::now() + max_wait;
+        let mut last_readiness = None;
+        let result = tokio::time::timeout_at(startup_deadline, async {
+            loop {
+                // Tokio timeouts poll the observation first. Keep the initial
+                // zero-budget observation, but start no later one at expiry.
+                if last_readiness.is_some() && tokio::time::Instant::now() >= startup_deadline {
+                    return None;
+                }
+                let readiness = load_readiness().await;
+                last_readiness = Some(readiness);
+                if readiness.storage_ready
+                    && readiness.iam_ready
+                    && readiness.lock_quorum_ready
+                    && readiness.peer_health_ready
+                    && (max_wait.is_zero() || tokio::time::Instant::now() < startup_deadline)
+                {
+                    return Some(readiness);
+                }
+                if tokio::time::Instant::now() >= startup_deadline {
+                    return None;
+                }
+                info!(
+                    event = EVENT_STARTUP_RUNTIME_READINESS,
+                    component = LOG_COMPONENT_SERVER,
+                    subsystem = LOG_SUBSYSTEM_READINESS,
+                    state = "waiting",
+                    storage_ready = readiness.storage_ready,
+                    iam_ready = readiness.iam_ready,
+                    lock_quorum_ready = readiness.lock_quorum_ready,
+                    peer_health_ready = readiness.peer_health_ready,
+                    "Runtime node readiness has not been reached yet; delaying ready state publication"
+                );
+                tokio::time::sleep(poll_interval).await;
             }
-            let readiness = load_readiness().await;
-            last_readiness = Some(readiness);
-            if readiness.storage_ready
-                && readiness.iam_ready
-                && readiness.lock_quorum_ready
-                && readiness.peer_health_ready
-                && (max_wait.is_zero() || tokio::time::Instant::now() < startup_deadline)
-            {
-                return Some(readiness);
+        })
+        .await;
+        match result {
+            Ok(Some(readiness)) => {
+                on_ready(readiness);
+                Ok(())
             }
-            if tokio::time::Instant::now() >= startup_deadline {
-                return None;
+            Ok(None) | Err(_) => {
+                let detail = match last_readiness {
+                    Some(readiness) => format!(
+                        "storage_ready={}, iam_ready={}, lock_quorum_ready={}, peer_health_ready={}",
+                        readiness.storage_ready, readiness.iam_ready, readiness.lock_quorum_ready, readiness.peer_health_ready
+                    ),
+                    None => "no readiness observation completed".to_string(),
+                };
+                Err(std::io::Error::other(format!(
+                    "startup readiness timed out after {}s: {detail}",
+                    max_wait.as_secs()
+                )))
             }
-            info!(
-                event = EVENT_STARTUP_RUNTIME_READINESS,
-                component = LOG_COMPONENT_SERVER,
-                subsystem = LOG_SUBSYSTEM_READINESS,
-                state = "waiting",
-                storage_ready = readiness.storage_ready,
-                iam_ready = readiness.iam_ready,
-                lock_quorum_ready = readiness.lock_quorum_ready,
-                peer_health_ready = readiness.peer_health_ready,
-                "Runtime node readiness has not been reached yet; delaying ready state publication"
-            );
-            tokio::time::sleep(poll_interval).await;
-        }
-    })
-    .await;
-    match result {
-        Ok(Some(readiness)) => {
-            on_ready(readiness);
-            Ok(())
-        }
-        Ok(None) | Err(_) => {
-            let detail = match last_readiness {
-                Some(readiness) => format!(
-                    "storage_ready={}, iam_ready={}, lock_quorum_ready={}, peer_health_ready={}",
-                    readiness.storage_ready, readiness.iam_ready, readiness.lock_quorum_ready, readiness.peer_health_ready
-                ),
-                None => "no readiness observation completed".to_string(),
-            };
-            Err(std::io::Error::other(format!(
-                "startup readiness timed out after {}s: {detail}",
-                max_wait.as_secs()
-            )))
         }
     }
+    .boxed()
 }
 
 #[cfg(test)]

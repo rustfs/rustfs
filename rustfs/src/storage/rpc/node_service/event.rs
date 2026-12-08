@@ -14,50 +14,53 @@
 
 use super::NodeService;
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use rustfs_notify::notification_system;
 use rustfs_protos::proto_gen::node_service::*;
 use tonic::{Request, Response, Status};
 
 impl NodeService {
-    pub(super) async fn handle_get_live_events(
-        &self,
+    pub(super) fn handle_get_live_events<'a>(
+        &'a self,
         request: Request<GetLiveEventsRequest>,
-    ) -> Result<Response<GetLiveEventsResponse>, Status> {
-        let request = request.into_inner();
-        let limit = usize::try_from(request.limit).unwrap_or(0).clamp(1, 256);
+    ) -> BoxFuture<'a, Result<Response<GetLiveEventsResponse>, Status>> {
+        Box::pin(async move {
+            let request = request.into_inner();
+            let limit = usize::try_from(request.limit).unwrap_or(0).clamp(1, 256);
 
-        let Some(system) = notification_system() else {
-            return Ok(Response::new(GetLiveEventsResponse {
-                success: true,
-                events: Bytes::new(),
-                next_sequence: request.after_sequence,
-                truncated: false,
-                error_info: None,
-            }));
-        };
-
-        let batch = system.recent_live_events_since(request.after_sequence, limit).await;
-        let events = batch.events.into_iter().map(|event| (*event).clone()).collect::<Vec<_>>();
-
-        let payload = match serde_json::to_vec(&events) {
-            Ok(payload) => payload,
-            Err(err) => {
+            let Some(system) = notification_system() else {
                 return Ok(Response::new(GetLiveEventsResponse {
-                    success: false,
+                    success: true,
                     events: Bytes::new(),
                     next_sequence: request.after_sequence,
                     truncated: false,
-                    error_info: Some(format!("failed to serialize live events: {err}")),
+                    error_info: None,
                 }));
-            }
-        };
+            };
 
-        Ok(Response::new(GetLiveEventsResponse {
-            success: true,
-            events: payload.into(),
-            next_sequence: batch.next_sequence,
-            truncated: batch.truncated,
-            error_info: None,
-        }))
+            let batch = system.recent_live_events_since(request.after_sequence, limit).await;
+            let events = batch.events.into_iter().map(|event| (*event).clone()).collect::<Vec<_>>();
+
+            let payload = match serde_json::to_vec(&events) {
+                Ok(payload) => payload,
+                Err(err) => {
+                    return Ok(Response::new(GetLiveEventsResponse {
+                        success: false,
+                        events: Bytes::new(),
+                        next_sequence: request.after_sequence,
+                        truncated: false,
+                        error_info: Some(format!("failed to serialize live events: {err}")),
+                    }));
+                }
+            };
+
+            Ok(Response::new(GetLiveEventsResponse {
+                success: true,
+                events: payload.into(),
+                next_sequence: batch.next_sequence,
+                truncated: batch.truncated,
+                error_info: None,
+            }))
+        })
     }
 }

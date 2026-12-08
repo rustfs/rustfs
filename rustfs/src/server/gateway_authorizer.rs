@@ -810,6 +810,9 @@ impl AuthorizationRequest for RouteRequest<'_> {
     fn audit_denial(&self, auditor: &DenialAuditor, action: &Action, reason: &'static str) {
         AuthorizationRequest::audit_denial(self.inner, auditor, action, reason);
     }
+    fn as_dyn_mut(&mut self) -> &mut dyn AuthorizationRequest {
+        self
+    }
 }
 
 /// How much of the legacy hook this gate runs.

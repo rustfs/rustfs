@@ -19,6 +19,7 @@ use crate::{
     storage_api::server::http::ServerContextSlot,
     storage_api::startup::runtime_sources::InstanceContext,
 };
+use futures::FutureExt as _;
 use rustfs_common::GlobalReadiness;
 use rustfs_utils::net::parse_and_resolve_address;
 use std::{
@@ -263,13 +264,17 @@ pub(crate) async fn start_embedded_http_server(
     readiness: Arc<GlobalReadiness>,
     server_ctx: Arc<ServerContextSlot>,
 ) -> Result<EmbeddedHttpServer> {
-    let s3_config = s3_http_server_config(config);
-    let (shutdown_handle, bound_addr) = start_http_server(&s3_config, readiness, server_ctx).await?;
+    async move {
+        let s3_config = s3_http_server_config(config);
+        let (shutdown_handle, bound_addr) = start_http_server(&s3_config, readiness, server_ctx).await?;
 
-    Ok(EmbeddedHttpServer {
-        shutdown_handle,
-        bound_addr,
-    })
+        Ok(EmbeddedHttpServer {
+            shutdown_handle,
+            bound_addr,
+        })
+    }
+    .boxed()
+    .await
 }
 
 pub(crate) async fn init_startup_http_servers(
@@ -277,42 +282,46 @@ pub(crate) async fn init_startup_http_servers(
     readiness: Arc<GlobalReadiness>,
     server_ctx: Arc<ServerContextSlot>,
 ) -> Result<StartupHttpServers> {
-    let state_manager = Arc::new(ServiceStateManager::new());
-    state_manager.update(ServiceState::Starting);
-    readiness.arm_startup_hold(rustfs_common::default_startup_readiness_hold_duration());
+    async move {
+        let state_manager = Arc::new(ServiceStateManager::new());
+        state_manager.update(ServiceState::Starting);
+        readiness.arm_startup_hold(rustfs_common::default_startup_readiness_hold_duration());
 
-    let s3_config = s3_http_server_config(config);
-    let (s3_shutdown_tx, _) = match start_http_server(&s3_config, readiness.clone(), server_ctx.clone()).await {
-        Ok(started) => started,
-        Err(err) => {
-            readiness.disarm_startup_hold();
-            return Err(err);
-        }
-    };
-
-    let console_shutdown_tx = match console_http_server_config(config) {
-        // The console shares the S3 server's context slot: it is the same
-        // logical server on a second listener.
-        Some(console_config) => match start_http_server(&console_config, readiness.clone(), server_ctx).await {
-            Ok((handle, _)) => Some(handle),
+        let s3_config = s3_http_server_config(config);
+        let (s3_shutdown_tx, _) = match start_http_server(&s3_config, readiness.clone(), server_ctx.clone()).await {
+            Ok(started) => started,
             Err(err) => {
                 readiness.disarm_startup_hold();
                 return Err(err);
             }
-        },
-        None => None,
-    };
+        };
 
-    if let Err(err) = init_cuobject_servers().await {
-        readiness.disarm_startup_hold();
-        return Err(err);
+        let console_shutdown_tx = match console_http_server_config(config) {
+            // The console shares the S3 server's context slot: it is the same
+            // logical server on a second listener.
+            Some(console_config) => match start_http_server(&console_config, readiness.clone(), server_ctx).await {
+                Ok((handle, _)) => Some(handle),
+                Err(err) => {
+                    readiness.disarm_startup_hold();
+                    return Err(err);
+                }
+            },
+            None => None,
+        };
+
+        if let Err(err) = init_cuobject_servers().await {
+            readiness.disarm_startup_hold();
+            return Err(err);
+        }
+
+        Ok(StartupHttpServers {
+            state_manager,
+            s3_shutdown_tx: Some(s3_shutdown_tx),
+            console_shutdown_tx,
+        })
     }
-
-    Ok(StartupHttpServers {
-        state_manager,
-        s3_shutdown_tx: Some(s3_shutdown_tx),
-        console_shutdown_tx,
-    })
+    .boxed()
+    .await
 }
 
 fn log_sanitized_server_config(config: &Config) {

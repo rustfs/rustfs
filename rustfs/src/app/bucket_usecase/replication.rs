@@ -58,24 +58,30 @@ fn validate_replication_config_capabilities(config: &PersistedReplicationConfigu
     Ok(())
 }
 
-async fn validate_bucket_replication_update(bucket: &str, config: &PersistedReplicationConfiguration) -> S3Result<()> {
-    if !BucketVersioningSys::enabled(bucket).await {
-        return Err(s3_error!(
-            InvalidRequest,
-            "bucket versioning must be enabled before replication can be configured"
-        ));
+fn validate_bucket_replication_update<'a>(
+    bucket: &'a str,
+    config: &'a PersistedReplicationConfiguration,
+) -> BoxFuture<'a, S3Result<()>> {
+    async move {
+        if !BucketVersioningSys::enabled(bucket).await {
+            return Err(s3_error!(
+                InvalidRequest,
+                "bucket versioning must be enabled before replication can be configured"
+            ));
+        }
+
+        let targets = metadata_sys::get_bucket_targets_config(bucket)
+            .await
+            .map_err(|err| match err {
+                StorageError::ConfigNotFound => {
+                    S3Error::with_message(S3ErrorCode::InvalidRequest, "replication target configuration not found".to_string())
+                }
+                other => ApiError::from(other).into(),
+            })?;
+
+        validate_replication_config_targets(&targets, config)
     }
-
-    let targets = metadata_sys::get_bucket_targets_config(bucket)
-        .await
-        .map_err(|err| match err {
-            StorageError::ConfigNotFound => {
-                S3Error::with_message(S3ErrorCode::InvalidRequest, "replication target configuration not found".to_string())
-            }
-            other => ApiError::from(other).into(),
-        })?;
-
-    validate_replication_config_targets(&targets, config)
+    .boxed()
 }
 
 /// Defense in depth for site-replication-managed buckets (issue #1948): an S3
@@ -124,26 +130,29 @@ fn split_replication_config_for_user_delete(
     (remaining, removable_arns)
 }
 
-async fn replication_targets_without_arns(
-    bucket: &str,
-    target_arns: &HashSet<String>,
-) -> S3Result<Option<(BucketTargets, usize)>> {
-    if target_arns.is_empty() {
-        return Ok(None);
+fn replication_targets_without_arns<'a>(
+    bucket: &'a str,
+    target_arns: &'a HashSet<String>,
+) -> BoxFuture<'a, S3Result<Option<(BucketTargets, usize)>>> {
+    async move {
+        if target_arns.is_empty() {
+            return Ok(None);
+        }
+
+        let mut targets = match metadata_sys::get_bucket_targets_config(bucket).await {
+            Ok(targets) => targets,
+            Err(StorageError::ConfigNotFound) => return Ok(None),
+            Err(err) => return Err(ApiError::from(err).into()),
+        };
+
+        let removed = remove_replication_targets_from_config_targets(&mut targets, target_arns);
+        if removed == 0 {
+            return Ok(None);
+        }
+
+        Ok(Some((targets, removed)))
     }
-
-    let mut targets = match metadata_sys::get_bucket_targets_config(bucket).await {
-        Ok(targets) => targets,
-        Err(StorageError::ConfigNotFound) => return Ok(None),
-        Err(err) => return Err(ApiError::from(err).into()),
-    };
-
-    let removed = remove_replication_targets_from_config_targets(&mut targets, target_arns);
-    if removed == 0 {
-        return Ok(None);
-    }
-
-    Ok(Some((targets, removed)))
+    .boxed()
 }
 
 fn remove_replication_targets_from_config_targets(targets: &mut BucketTargets, target_arns: &HashSet<String>) -> usize {
@@ -159,60 +168,66 @@ fn remove_replication_targets_from_config_targets(targets: &mut BucketTargets, t
     original_len - targets.targets.len()
 }
 
-async fn write_replication_targets_after_config_delete(
-    bucket: &str,
-    targets: &BucketTargets,
+fn write_replication_targets_after_config_delete<'a>(
+    bucket: &'a str,
+    targets: &'a BucketTargets,
     removed: usize,
     expected_incarnation_id: Option<uuid::Uuid>,
-) -> S3Result<()> {
-    #[cfg(test)]
-    if let Some(fail) = tests::TARGET_CLEANUP_FAILURE
-        .try_with(std::cell::RefCell::take)
-        .ok()
-        .flatten()
-    {
-        fail.await?;
+) -> BoxFuture<'a, S3Result<()>> {
+    async move {
+        #[cfg(test)]
+        if let Some(fail) = tests::TARGET_CLEANUP_FAILURE
+            .try_with(std::cell::RefCell::take)
+            .ok()
+            .flatten()
+        {
+            fail.await?;
+        }
+
+        let json_targets = serde_json::to_vec(&targets).map_err(to_internal_error)?;
+        update_bucket_config_for_incarnation(bucket, BUCKET_TARGETS_FILE, json_targets, expected_incarnation_id)
+            .await
+            .map_err(ApiError::from)?;
+        info!(bucket = %bucket, removed, "removed replication remote targets referenced by deleted bucket replication config");
+
+        Ok(())
     }
-
-    let json_targets = serde_json::to_vec(&targets).map_err(to_internal_error)?;
-    update_bucket_config_for_incarnation(bucket, BUCKET_TARGETS_FILE, json_targets, expected_incarnation_id)
-        .await
-        .map_err(ApiError::from)?;
-    info!(bucket = %bucket, removed, "removed replication remote targets referenced by deleted bucket replication config");
-
-    Ok(())
+    .boxed()
 }
 
-async fn restore_replication_config_after_target_cleanup_failure(
-    bucket: &str,
-    config: &PersistedReplicationConfiguration,
+fn restore_replication_config_after_target_cleanup_failure<'a>(
+    bucket: &'a str,
+    config: &'a PersistedReplicationConfiguration,
     cleanup_err: S3Error,
     expected_incarnation_id: Option<uuid::Uuid>,
-) -> S3Error {
-    match serialize(config) {
-        Ok(data) => {
-            if let Err(restore_err) =
-                update_bucket_config_for_incarnation(bucket, BUCKET_REPLICATION_CONFIG, data, expected_incarnation_id).await
-            {
+) -> BoxFuture<'a, S3Error> {
+    async move {
+        match serialize(config) {
+            Ok(data) => {
+                if let Err(restore_err) =
+                    update_bucket_config_for_incarnation(bucket, BUCKET_REPLICATION_CONFIG, data, expected_incarnation_id).await
+                {
+                    error!(
+                        bucket = %bucket,
+                        error = ?restore_err,
+                        cleanup_error = ?cleanup_err,
+                        "failed to restore bucket replication config after target cleanup failure"
+                    );
+                }
+            }
+            Err(restore_err) => {
                 error!(
                     bucket = %bucket,
                     error = ?restore_err,
                     cleanup_error = ?cleanup_err,
-                    "failed to restore bucket replication config after target cleanup failure"
+                    "failed to serialize bucket replication config for restore after target cleanup failure"
                 );
             }
         }
-        Err(restore_err) => {
-            error!(
-                bucket = %bucket,
-                error = ?restore_err,
-                cleanup_error = ?cleanup_err,
-                "failed to serialize bucket replication config for restore after target cleanup failure"
-            );
-        }
-    }
 
-    cleanup_err
+        cleanup_err
+    }
+    .boxed()
 }
 
 impl DefaultBucketUsecase {
@@ -227,19 +242,21 @@ impl DefaultBucketUsecase {
         prepare: impl Future<Output = S3Result<(HashSet<String>, OperatorRuleContract)>> + Send,
     ) -> S3Result<()> {
         // Preserve the success status recorded by the legacy audit for an empty response.
-        RequestEnvelope::audit_only_operation(
-            envelope,
-            S3Operation::DeleteBucketReplication,
-            StatusCode::OK,
-            |envelope| async move {
-                let _admission = match self.object_store() {
-                    Some(store) => Some(crate::site_replication::acquire_site_removal_read_admission(store).await?),
-                    None => None,
-                };
-                let (site_peers, contract) = prepare.await?;
-                self.delete_bucket_replication(envelope, bucket, site_peers, contract).await
-            },
-        )
+        async move {
+            RequestEnvelope::audit_only_operation(envelope, S3Operation::DeleteBucketReplication, StatusCode::OK, |envelope| {
+                async move {
+                    let _admission = match self.object_store() {
+                        Some(store) => Some(crate::site_replication::acquire_site_removal_read_admission(store).await?),
+                        None => None,
+                    };
+                    let (site_peers, contract) = prepare.await?;
+                    self.delete_bucket_replication(envelope, bucket, site_peers, contract).await
+                }
+                .boxed()
+            })
+            .await
+        }
+        .boxed()
         .await
     }
 
@@ -250,73 +267,77 @@ impl DefaultBucketUsecase {
         site_peers: HashSet<String>,
         contract: OperatorRuleContract,
     ) -> S3Result<()> {
-        let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
-        let request_context = envelope.request_context().cloned();
+        async move {
+            let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
+            let request_context = envelope.request_context().cloned();
 
-        let Some(store) = self.object_store() else {
-            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init"));
-        };
+            let Some(store) = self.object_store() else {
+                return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init"));
+            };
 
-        store
-            .get_bucket_info(bucket, &BucketOptions::default())
-            .await
-            .map_err(ApiError::from)?;
-        let targets_guard = lock_bucket_targets_metadata(bucket).await;
-        let replication_config = match metadata_sys::get_replication_config(bucket).await {
-            Ok((config, _)) => Some(config),
-            Err(StorageError::ConfigNotFound) => None,
-            Err(err) => return Err(ApiError::from(err).into()),
-        };
-        let (remaining_config, updated_targets) = if let Some(config) = replication_config.as_ref() {
-            let (remaining, removable_arns) = split_replication_config_for_user_delete(config.clone(), &site_peers, contract);
-            let targets = replication_targets_without_arns(bucket, &removable_arns).await?;
-            (remaining, targets)
-        } else {
-            (None, None)
-        };
+            store
+                .get_bucket_info(bucket, &BucketOptions::default())
+                .await
+                .map_err(ApiError::from)?;
+            let targets_guard = lock_bucket_targets_metadata(bucket).await;
+            let replication_config = match metadata_sys::get_replication_config(bucket).await {
+                Ok((config, _)) => Some(config),
+                Err(StorageError::ConfigNotFound) => None,
+                Err(err) => return Err(ApiError::from(err).into()),
+            };
+            let (remaining_config, updated_targets) = if let Some(config) = replication_config.as_ref() {
+                let (remaining, removable_arns) = split_replication_config_for_user_delete(config.clone(), &site_peers, contract);
+                let targets = replication_targets_without_arns(bucket, &removable_arns).await?;
+                (remaining, targets)
+            } else {
+                (None, None)
+            };
 
-        match remaining_config {
-            // Site-replication rules and the targets backing them survive the
-            // S3 delete (issue #1948); only the operator-authored rules go.
-            Some(remaining) => {
-                let data = serialize_config(&remaining)?;
-                update_bucket_config_for_incarnation(bucket, BUCKET_REPLICATION_CONFIG, data, expected_incarnation_id)
-                    .await
-                    .map_err(ApiError::from)?;
+            match remaining_config {
+                // Site-replication rules and the targets backing them survive the
+                // S3 delete (issue #1948); only the operator-authored rules go.
+                Some(remaining) => {
+                    let data = serialize_config(&remaining)?;
+                    update_bucket_config_for_incarnation(bucket, BUCKET_REPLICATION_CONFIG, data, expected_incarnation_id)
+                        .await
+                        .map_err(ApiError::from)?;
+                }
+                None => {
+                    delete_bucket_config_for_incarnation(bucket, BUCKET_REPLICATION_CONFIG, expected_incarnation_id)
+                        .await
+                        .map_err(ApiError::from)?;
+                }
             }
-            None => {
-                delete_bucket_config_for_incarnation(bucket, BUCKET_REPLICATION_CONFIG, expected_incarnation_id)
-                    .await
-                    .map_err(ApiError::from)?;
+            if let Some((targets, removed)) = updated_targets
+                && let Err(err) =
+                    write_replication_targets_after_config_delete(bucket, &targets, removed, expected_incarnation_id).await
+            {
+                if let Some(config) = replication_config.as_ref() {
+                    return Err(restore_replication_config_after_target_cleanup_failure(
+                        bucket,
+                        config,
+                        err,
+                        expected_incarnation_id,
+                    )
+                    .await);
+                }
+                return Err(err);
             }
-        }
-        if let Some((targets, removed)) = updated_targets
-            && let Err(err) =
-                write_replication_targets_after_config_delete(bucket, &targets, removed, expected_incarnation_id).await
-        {
-            if let Some(config) = replication_config.as_ref() {
-                return Err(restore_replication_config_after_target_cleanup_failure(
-                    bucket,
-                    config,
-                    err,
-                    expected_incarnation_id,
-                )
-                .await);
+            drop(targets_guard);
+
+            notify_bucket_metadata_reload(bucket.to_owned(), "delete bucket replication", request_context, true).await;
+
+            let item = sr_bucket_meta_item(bucket.to_owned(), "replication-config");
+            if let Err(err) = site_replication_bucket_meta_hook(item).await {
+                warn!(bucket = %bucket, error = ?err, "site replication bucket replication-config delete hook failed");
             }
-            return Err(err);
+
+            info!(bucket = %bucket, "deleted bucket replication config");
+
+            Ok(())
         }
-        drop(targets_guard);
-
-        notify_bucket_metadata_reload(bucket.to_owned(), "delete bucket replication", request_context, true).await;
-
-        let item = sr_bucket_meta_item(bucket.to_owned(), "replication-config");
-        if let Err(err) = site_replication_bucket_meta_hook(item).await {
-            warn!(bucket = %bucket, error = ?err, "site replication bucket replication-config delete hook failed");
-        }
-
-        info!(bucket = %bucket, "deleted bucket replication config");
-
-        Ok(())
+        .boxed()
+        .await
     }
 
     /// The stored replication configuration as the gateway's answer holds it.
@@ -326,41 +347,44 @@ impl DefaultBucketUsecase {
     /// `InternalError` when the store is not initialized or the stored document cannot be
     /// represented; the lookup's storage error, `NoSuchBucket` among them;
     /// `ReplicationConfigurationNotFoundError` when none is stored.
-    pub async fn execute_get_bucket_replication(
-        &self,
+    pub fn execute_get_bucket_replication<'a>(
+        &'a self,
         input: gateway_dto::GetBucketReplicationInput,
-    ) -> rustfs_s3_types::S3Result<gateway_dto::GetBucketReplicationOutput> {
-        let bucket = input.bucket.as_str();
-        let Some(store) = self.object_store() else {
-            return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
-        };
+    ) -> BoxFuture<'a, rustfs_s3_types::S3Result<gateway_dto::GetBucketReplicationOutput>> {
+        async move {
+            let bucket = input.bucket.as_str();
+            let Some(store) = self.object_store() else {
+                return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
+            };
 
-        store
-            .get_bucket_info(bucket, &BucketOptions::default())
-            .await
-            .map_err(ApiError::from)?;
+            store
+                .get_bucket_info(bucket, &BucketOptions::default())
+                .await
+                .map_err(ApiError::from)?;
 
-        let replication_configuration = match metadata_sys::get_replication_config(bucket).await {
-            Ok((cfg, _created)) => cfg,
-            Err(StorageError::ConfigNotFound) => {
-                return Err(rustfs_s3_types::s3_error!(ReplicationConfigurationNotFoundError, "replication not found"));
-            }
-            Err(err) => {
-                warn!(
-                    component = LOG_COMPONENT_APP,
-                    subsystem = LOG_SUBSYSTEM_BUCKET,
-                    event = "bucket_replication_config_load_failed",
-                    bucket = %bucket,
-                    error = ?err,
-                    "Failed to load bucket replication configuration"
-                );
-                return Err(ApiError::from(err).into());
-            }
-        };
+            let replication_configuration = match metadata_sys::get_replication_config(bucket).await {
+                Ok((cfg, _created)) => cfg,
+                Err(StorageError::ConfigNotFound) => {
+                    return Err(rustfs_s3_types::s3_error!(ReplicationConfigurationNotFoundError, "replication not found"));
+                }
+                Err(err) => {
+                    warn!(
+                        component = LOG_COMPONENT_APP,
+                        subsystem = LOG_SUBSYSTEM_BUCKET,
+                        event = "bucket_replication_config_load_failed",
+                        bucket = %bucket,
+                        error = ?err,
+                        "Failed to load bucket replication configuration"
+                    );
+                    return Err(ApiError::from(err).into());
+                }
+            };
 
-        Ok(gateway_dto::GetBucketReplicationOutput {
-            replication_configuration: Some(dto_values::stored_config(&replication_configuration, parse_replication_dto)?),
-        })
+            Ok(gateway_dto::GetBucketReplicationOutput {
+                replication_configuration: Some(dto_values::stored_config(&replication_configuration, parse_replication_dto)?),
+            })
+        }
+        .boxed()
     }
 
     /// Replaces operator rules after the interface resolves the peer contract.
@@ -370,20 +394,22 @@ impl DefaultBucketUsecase {
         bucket: &str,
         prepare: impl Future<Output = S3Result<(PersistedReplicationConfiguration, HashSet<String>, OperatorRuleContract)>> + Send,
     ) -> S3Result<()> {
-        RequestEnvelope::audit_only_operation(
-            envelope,
-            S3Operation::PutBucketReplication,
-            StatusCode::OK,
-            |envelope| async move {
-                let _admission = match self.object_store() {
-                    Some(store) => Some(crate::site_replication::acquire_site_removal_read_admission(store).await?),
-                    None => None,
-                };
-                let (replication_configuration, site_peers, contract) = prepare.await?;
-                self.put_bucket_replication(envelope, bucket, replication_configuration, site_peers, contract)
-                    .await
-            },
-        )
+        async move {
+            RequestEnvelope::audit_only_operation(envelope, S3Operation::PutBucketReplication, StatusCode::OK, |envelope| {
+                async move {
+                    let _admission = match self.object_store() {
+                        Some(store) => Some(crate::site_replication::acquire_site_removal_read_admission(store).await?),
+                        None => None,
+                    };
+                    let (replication_configuration, site_peers, contract) = prepare.await?;
+                    self.put_bucket_replication(envelope, bucket, replication_configuration, site_peers, contract)
+                        .await
+                }
+                .boxed()
+            })
+            .await
+        }
+        .boxed()
         .await
     }
 
@@ -395,47 +421,52 @@ impl DefaultBucketUsecase {
         site_peers: HashSet<String>,
         contract: OperatorRuleContract,
     ) -> S3Result<()> {
-        let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
-        let request_context = envelope.request_context().cloned();
-        info!(bucket = %bucket, "updating bucket replication config");
+        async move {
+            let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
+            let request_context = envelope.request_context().cloned();
+            info!(bucket = %bucket, "updating bucket replication config");
 
-        validate_replication_config_capabilities(&replication_configuration)?;
+            validate_replication_config_capabilities(&replication_configuration)?;
 
-        let Some(store) = self.object_store() else {
-            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init"));
-        };
+            let Some(store) = self.object_store() else {
+                return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init"));
+            };
 
-        store
-            .get_bucket_info(bucket, &BucketOptions::default())
-            .await
-            .map_err(ApiError::from)?;
+            store
+                .get_bucket_info(bucket, &BucketOptions::default())
+                .await
+                .map_err(ApiError::from)?;
 
-        let targets_guard = lock_bucket_targets_metadata(bucket).await;
-        validate_bucket_replication_update(bucket, &replication_configuration).await?;
-        let existing_config = match metadata_sys::get_replication_config(bucket).await {
-            Ok((config, _)) => Some(config),
-            Err(StorageError::ConfigNotFound) => None,
-            Err(err) => return Err(ApiError::from(err).into()),
-        };
-        let replication_configuration =
-            merge_user_replication_config_update(replication_configuration, existing_config, &site_peers, contract);
-        let data = serialize_config(&replication_configuration)?;
-        update_bucket_config_for_incarnation(bucket, BUCKET_REPLICATION_CONFIG, data, expected_incarnation_id)
-            .await
-            .map_err(ApiError::from)?;
-        drop(targets_guard);
+            let targets_guard = lock_bucket_targets_metadata(bucket).await;
+            validate_bucket_replication_update(bucket, &replication_configuration).await?;
+            let existing_config = match metadata_sys::get_replication_config(bucket).await {
+                Ok((config, _)) => Some(config),
+                Err(StorageError::ConfigNotFound) => None,
+                Err(err) => return Err(ApiError::from(err).into()),
+            };
+            let replication_configuration =
+                merge_user_replication_config_update(replication_configuration, existing_config, &site_peers, contract);
+            let data = serialize_config(&replication_configuration)?;
+            update_bucket_config_for_incarnation(bucket, BUCKET_REPLICATION_CONFIG, data, expected_incarnation_id)
+                .await
+                .map_err(ApiError::from)?;
+            drop(targets_guard);
 
-        notify_bucket_metadata_reload(bucket.to_owned(), "put bucket replication", request_context, true).await;
+            notify_bucket_metadata_reload(bucket.to_owned(), "put bucket replication", request_context, true).await;
 
-        let mut item = sr_bucket_meta_item(bucket.to_owned(), "replication-config");
-        item.replication_config = Some(
-            serialize_config(&replication_configuration).and_then(|bytes| String::from_utf8(bytes).map_err(to_internal_error))?,
-        );
-        if let Err(err) = site_replication_bucket_meta_hook(item).await {
-            warn!(bucket = %bucket, error = ?err, "site replication bucket replication-config hook failed");
+            let mut item = sr_bucket_meta_item(bucket.to_owned(), "replication-config");
+            item.replication_config = Some(
+                serialize_config(&replication_configuration)
+                    .and_then(|bytes| String::from_utf8(bytes).map_err(to_internal_error))?,
+            );
+            if let Err(err) = site_replication_bucket_meta_hook(item).await {
+                warn!(bucket = %bucket, error = ?err, "site replication bucket replication-config hook failed");
+            }
+
+            Ok(())
         }
-
-        Ok(())
+        .boxed()
+        .await
     }
 }
 

@@ -21,6 +21,7 @@ use crate::app::storage_api::multipart_usecase::contract::multipart::ListMultipa
 pub(crate) use crate::app::storage_api::multipart_usecase::contract::multipart::ListPartsInfo;
 use crate::app::storage_api::multipart_usecase::contract::multipart::ListPartsOwner;
 use crate::app::storage_api::multipart_usecase::storage_class::effective_class;
+use futures::{FutureExt as _, future::BoxFuture};
 use rustfs_gateway_types::dto as gateway_dto;
 use rustfs_gateway_types::{BucketName, ObjectKey, RecordedUpload, UploadIdClaim, resolve_upload_async};
 use rustfs_s3_types::S3Result;
@@ -66,23 +67,26 @@ impl RecordedUpload for RecordedListParts {
     }
 }
 
-async fn resolve_list_parts<'a, F>(
+fn resolve_list_parts<'a, F>(
     upload_id: &'a UploadIdClaim,
-    bucket: &BucketName,
-    key: &ObjectKey,
-    lookup: impl FnOnce(&'a str) -> F,
-) -> S3Result<ListPartsInfo>
+    bucket: &'a BucketName,
+    key: &'a ObjectKey,
+    lookup: impl FnOnce(&'a str) -> F + Send + 'a,
+) -> BoxFuture<'a, S3Result<ListPartsInfo>>
 where
-    F: Future<Output = Result<ListPartsInfo, StorageError>>,
+    F: Future<Output = Result<ListPartsInfo, StorageError>> + Send + 'a,
 {
-    let (_, record) = resolve_upload_async(upload_id, bucket, key, |id| async move {
-        let mut page = lookup(id).await?;
-        Ok::<_, StorageError>(page.recorded_owner.take().map(|owner| RecordedListParts { owner, page }))
-    })
-    .await
-    .map_err(multipart_upload_api_error)?
-    .map_err(|refusal| S3Error::with_message(S3ErrorCode::NoSuchUpload, refusal.reason()))?;
-    Ok(record.page)
+    async move {
+        let (_, record) = resolve_upload_async(upload_id, bucket, key, |id| async move {
+            let mut page = lookup(id).await?;
+            Ok::<_, StorageError>(page.recorded_owner.take().map(|owner| RecordedListParts { owner, page }))
+        })
+        .await
+        .map_err(multipart_upload_api_error)?
+        .map_err(|refusal| S3Error::with_message(S3ErrorCode::NoSuchUpload, refusal.reason()))?;
+        Ok(record.page)
+    }
+    .boxed()
 }
 
 impl DefaultMultipartUsecase {
@@ -94,127 +98,137 @@ impl DefaultMultipartUsecase {
     /// key marker outside the prefix or a page size outside `1..=1000`; `InternalError` when the
     /// bucket generation captured at authorization does not match or the store is not
     /// initialized; otherwise the store's error.
-    pub async fn execute_list_multipart_uploads(
-        &self,
+    pub fn execute_list_multipart_uploads<'a>(
+        &'a self,
         envelope: RequestEnvelope,
         input: gateway_dto::ListMultipartUploadsInput,
-    ) -> rustfs_s3_types::S3Result<gateway_dto::ListMultipartUploadsOutput> {
-        reject_presigned_multipart_max_total_object_size_for_other_operation(
-            envelope.headers(),
-            envelope.uri().query(),
-            envelope.verified_sigv4().is_some(),
-        )?;
-        reject_presigned_put_max_content_length_for_other_operation(
-            envelope.headers(),
-            envelope.uri().query(),
-            envelope.verified_presigned().is_some(),
-        )?;
-        let bucket = input.bucket.as_str();
-        let mut opts = ObjectOptions::default();
-        apply_bucket_generation_guard(&envelope, bucket, &mut opts)?;
-        let ListMultipartUploadsParams {
-            prefix,
-            key_marker,
-            max_uploads,
-        } = parse_list_multipart_uploads_params(input.prefix, input.key_marker, input.max_uploads)?;
-        let Some(store) = self.object_store() else {
-            return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
-        };
+    ) -> BoxFuture<'a, rustfs_s3_types::S3Result<gateway_dto::ListMultipartUploadsOutput>> {
+        async move {
+            reject_presigned_multipart_max_total_object_size_for_other_operation(
+                envelope.headers(),
+                envelope.uri().query(),
+                envelope.verified_sigv4().is_some(),
+            )?;
+            reject_presigned_put_max_content_length_for_other_operation(
+                envelope.headers(),
+                envelope.uri().query(),
+                envelope.verified_presigned().is_some(),
+            )?;
+            let bucket = input.bucket.as_str();
+            let mut opts = ObjectOptions::default();
+            apply_bucket_generation_guard(&envelope, bucket, &mut opts)?;
+            let ListMultipartUploadsParams {
+                prefix,
+                key_marker,
+                max_uploads,
+            } = parse_list_multipart_uploads_params(input.prefix, input.key_marker, input.max_uploads)?;
+            let Some(store) = self.object_store() else {
+                return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
+            };
 
-        // `apply_bucket_generation_guard` tolerates a missing guard (only the access phase
-        // installs one), so resolve the current generation rather than failing the request.
-        // Listing is filtered by this value, so a stale one simply hides foreign-incarnation
-        // uploads, as intended.
-        let expected_incarnation_id = match opts.expected_bucket_incarnation_id {
-            Some(incarnation_id) => incarnation_id,
-            None => store.bucket_incarnation_id_from_disk(bucket).await.map_err(ApiError::from)?,
-        };
+            // `apply_bucket_generation_guard` tolerates a missing guard (only the access phase
+            // installs one), so resolve the current generation rather than failing the request.
+            // Listing is filtered by this value, so a stale one simply hides foreign-incarnation
+            // uploads, as intended.
+            let expected_incarnation_id = match opts.expected_bucket_incarnation_id {
+                Some(incarnation_id) => incarnation_id,
+                None => store.bucket_incarnation_id_from_disk(bucket).await.map_err(ApiError::from)?,
+            };
 
-        let result = match envelope.table_list_access() {
-            Some(access) => {
-                table_list_isolation::list_multipart_uploads(
-                    store.clone(),
-                    access,
-                    table_list_isolation::ListMultipartUploadsRequest {
+            let result = match envelope.table_list_access() {
+                Some(access) => {
+                    table_list_isolation::list_multipart_uploads(
+                        store.clone(),
+                        access,
+                        table_list_isolation::ListMultipartUploadsRequest {
+                            bucket,
+                            prefix: &prefix,
+                            key_marker: key_marker.as_deref(),
+                            upload_id_marker: input.upload_id_marker.as_deref(),
+                            delimiter: input.delimiter.as_deref(),
+                            max_uploads,
+                            expected_incarnation_id,
+                        },
+                    )
+                    .await?
+                }
+                None => store
+                    .list_multipart_uploads_for_bucket_incarnation(
                         bucket,
-                        prefix: &prefix,
-                        key_marker: key_marker.as_deref(),
-                        upload_id_marker: input.upload_id_marker.as_deref(),
-                        delimiter: input.delimiter.as_deref(),
+                        &prefix,
+                        key_marker,
+                        input.upload_id_marker,
+                        input.delimiter,
                         max_uploads,
                         expected_incarnation_id,
-                    },
-                )
-                .await?
-            }
-            None => store
-                .list_multipart_uploads_for_bucket_incarnation(
-                    bucket,
-                    &prefix,
-                    key_marker,
-                    input.upload_id_marker,
-                    input.delimiter,
-                    max_uploads,
-                    expected_incarnation_id,
-                )
-                .await
-                .map_err(ApiError::from)?,
-        };
+                    )
+                    .await
+                    .map_err(ApiError::from)?,
+            };
 
-        list_multipart_uploads_output(bucket, prefix, result, input.encoding_type)
+            list_multipart_uploads_output(bucket, prefix, result, input.encoding_type)
+        }
+        .boxed()
     }
 
-    pub(crate) async fn execute_list_parts(&self, envelope: RequestEnvelope, fields: ListPartsFields) -> S3Result<ListPartsInfo> {
-        reject_presigned_multipart_max_total_object_size_for_other_operation(
-            envelope.headers(),
-            envelope.uri().query(),
-            envelope.verified_sigv4().is_some(),
-        )?;
-        reject_presigned_put_max_content_length_for_other_operation(
-            envelope.headers(),
-            envelope.uri().query(),
-            envelope.verified_presigned().is_some(),
-        )?;
-        let (bucket, key) = fields.target.resource();
-        let mut opts = ObjectOptions::default();
-        apply_bucket_generation_guard(&envelope, bucket, &mut opts)?;
-        reject_veeam_sosapi_mutation(|| self.object_store(), bucket, key).await?;
+    pub(crate) fn execute_list_parts<'a>(
+        &'a self,
+        envelope: RequestEnvelope,
+        fields: ListPartsFields,
+    ) -> BoxFuture<'a, S3Result<ListPartsInfo>> {
+        async move {
+            reject_presigned_multipart_max_total_object_size_for_other_operation(
+                envelope.headers(),
+                envelope.uri().query(),
+                envelope.verified_sigv4().is_some(),
+            )?;
+            reject_presigned_put_max_content_length_for_other_operation(
+                envelope.headers(),
+                envelope.uri().query(),
+                envelope.verified_presigned().is_some(),
+            )?;
+            let (bucket, key) = fields.target.resource();
+            let mut opts = ObjectOptions::default();
+            apply_bucket_generation_guard(&envelope, bucket, &mut opts)?;
+            reject_veeam_sosapi_mutation(|| self.object_store(), bucket, key).await?;
 
-        let marker = fields
-            .part_number_marker
-            .as_deref()
-            .map(|marker| {
-                marker
-                    .parse::<i32>()
-                    .map_err(|_| rustfs_s3_types::s3_error!(InvalidArgument, "invalid query: part-number-marker: {marker}"))
-            })
-            .transpose()?;
-        let params = parse_list_parts_params(marker, fields.max_parts)?;
-
-        let Some(store) = self.object_store() else {
-            return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
-        };
-
-        match &fields.target {
-            ListPartsTarget::Legacy { upload_id, .. } => store
-                .list_object_parts(bucket, key, upload_id, params.part_number_marker, params.max_parts, &opts)
-                .await
-                .map_err(multipart_upload_api_error),
-            ListPartsTarget::Gateway {
-                bucket: bucket_name,
-                key: object_key,
-                upload_id,
-            } => {
-                let store = &store;
-                let opts = &opts;
-                resolve_list_parts(upload_id, bucket_name, object_key, |id| async move {
-                    store
-                        .list_object_parts(bucket, key, id, params.part_number_marker, params.max_parts, opts)
-                        .await
+            let marker = fields
+                .part_number_marker
+                .as_deref()
+                .map(|marker| {
+                    marker
+                        .parse::<i32>()
+                        .map_err(|_| rustfs_s3_types::s3_error!(InvalidArgument, "invalid query: part-number-marker: {marker}"))
                 })
-                .await
+                .transpose()?;
+            let params = parse_list_parts_params(marker, fields.max_parts)?;
+
+            let Some(store) = self.object_store() else {
+                return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
+            };
+
+            match &fields.target {
+                ListPartsTarget::Legacy { upload_id, .. } => store
+                    .list_object_parts(bucket, key, upload_id, params.part_number_marker, params.max_parts, &opts)
+                    .await
+                    .map_err(multipart_upload_api_error),
+                ListPartsTarget::Gateway {
+                    bucket: bucket_name,
+                    key: object_key,
+                    upload_id,
+                } => {
+                    let store = &store;
+                    let opts = &opts;
+                    resolve_list_parts(upload_id, bucket_name, object_key, |id| async move {
+                        store
+                            .list_object_parts(bucket, key, id, params.part_number_marker, params.max_parts, opts)
+                            .await
+                    })
+                    .await
+                }
             }
         }
+        .boxed()
     }
 }
 

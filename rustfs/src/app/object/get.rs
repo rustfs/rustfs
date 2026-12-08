@@ -29,6 +29,7 @@ use crate::app::storage_api::object_usecase::object_cache::{
     with_get_object_read_condition,
 };
 use crate::on_demand_migration::WriteBackBody;
+use futures::future::BoxFuture;
 
 struct ConditionalRead {
     bucket: String,
@@ -1390,14 +1391,17 @@ fn cold_fill_producer_deadline(timeout_config: &GetObjectTimeoutPolicy, response
     }
 }
 
-async fn lookup_cold_fill_second_chance(
-    adapter: &ObjectDataCacheAdapter,
-    plan: &rustfs_object_data_cache::ObjectDataCacheGetPlan,
-) -> Option<Bytes> {
-    match adapter.peek_body_untracked(plan).await {
-        rustfs_object_data_cache::ObjectDataCacheLookup::Hit(body) => Some(body),
-        _ => None,
+fn lookup_cold_fill_second_chance<'a>(
+    adapter: &'a ObjectDataCacheAdapter,
+    plan: &'a rustfs_object_data_cache::ObjectDataCacheGetPlan,
+) -> BoxFuture<'a, Option<Bytes>> {
+    async move {
+        match adapter.peek_body_untracked(plan).await {
+            rustfs_object_data_cache::ObjectDataCacheLookup::Hit(body) => Some(body),
+            _ => None,
+        }
     }
+    .boxed()
 }
 
 fn retain_cold_fill_producer_for_matching_plan(
@@ -1413,23 +1417,26 @@ fn retain_cold_fill_producer_for_matching_plan(
     }
 }
 
-async fn authorize_cold_fill_producer_or_bypass(
+fn authorize_cold_fill_producer_or_bypass<'a>(
     producer: ColdFillProducer,
-    principal: Option<&SseKmsPrincipal>,
-    metadata: &HashMap<String, String>,
-) -> Option<ColdFillProducer> {
-    if authorize_sse_kms_object_read(principal, metadata).await.is_ok() {
-        Some(producer)
-    } else {
-        // Bypass the shared cold-fill session rather than relinquishing or
-        // finishing with a shared error: relinquishing would promote a follower
-        // while keeping the denied producer waiting for the follower's plaintext,
-        // and publishing a shared error would wrongly deny an authorized
-        // follower. Bypass forces every participant onto its own independent
-        // pre-unwrap authorization path.
-        producer.bypass();
-        None
+    principal: Option<&'a SseKmsPrincipal>,
+    metadata: &'a HashMap<String, String>,
+) -> BoxFuture<'a, Option<ColdFillProducer>> {
+    async move {
+        if authorize_sse_kms_object_read(principal, metadata).await.is_ok() {
+            Some(producer)
+        } else {
+            // Bypass the shared cold-fill session rather than relinquishing or
+            // finishing with a shared error: relinquishing would promote a follower
+            // while keeping the denied producer waiting for the follower's plaintext,
+            // and publishing a shared error would wrongly deny an authorized
+            // follower. Bypass forces every participant onto its own independent
+            // pre-unwrap authorization path.
+            producer.bypass();
+            None
+        }
     }
+    .boxed()
 }
 
 impl<R> futures::Stream for GetObjectReaderStream<R>
@@ -2195,28 +2202,53 @@ impl GetObjectResumeContext {
         })
     }
 
-    async fn reopen(&self, emitted: usize) -> Result<DynReader, GetObjectResumeFailure> {
-        #[cfg(test)]
-        GET_OBJECT_RESUME_ATTEMPTS_FOR_TEST.fetch_add(1, Ordering::Relaxed);
+    fn reopen(&self, emitted: usize) -> BoxFuture<'_, Result<DynReader, GetObjectResumeFailure>> {
+        async move {
+            #[cfg(test)]
+            GET_OBJECT_RESUME_ATTEMPTS_FOR_TEST.fetch_add(1, Ordering::Relaxed);
 
-        // A resumed read must hold disk-read admission just like the initial
-        // read; otherwise recovery reads bypass the concurrency caps exactly
-        // while rebalance is stressing the pool.
-        let disk_permit = DefaultObjectUsecase::admit_get_object_disk_read(get_concurrency_manager(), &self.bucket, &self.key)
-            .await
-            .map_err(|err| {
-                if err.code() == &S3ErrorCode::SlowDown {
+            // A resumed read must hold disk-read admission just like the initial
+            // read; otherwise recovery reads bypass the concurrency caps exactly
+            // while rebalance is stressing the pool.
+            let disk_permit =
+                DefaultObjectUsecase::admit_get_object_disk_read(get_concurrency_manager(), &self.bucket, &self.key)
+                    .await
+                    .map_err(|err| {
+                        if err.code() == &S3ErrorCode::SlowDown {
+                            GetObjectResumeFailure::Retryable
+                        } else {
+                            GetObjectResumeFailure::Fatal
+                        }
+                    })?;
+            let range = Self::resume_range(self.range_start, self.range_end, emitted);
+            let prepared = self
+                .store
+                .prepare_get_object_reader(&self.bucket, &self.key, range, self.ssec_headers.clone(), &self.opts)
+                .await
+                .map_err(|err| {
+                    debug!(
+                        bucket = %self.bucket,
+                        object = %self.key,
+                        error = %err,
+                        "GetObject mid-stream resume reopen failed"
+                    );
                     GetObjectResumeFailure::Retryable
-                } else {
-                    GetObjectResumeFailure::Fatal
-                }
-            })?;
-        let range = Self::resume_range(self.range_start, self.range_end, emitted);
-        let prepared = self
-            .store
-            .prepare_get_object_reader(&self.bucket, &self.key, range, self.ssec_headers.clone(), &self.opts)
-            .await
-            .map_err(|err| {
+                })?;
+            if !self.identity.matches_metadata(prepared.object_info()) {
+                warn!(
+                    bucket = %self.bucket,
+                    object = %self.key,
+                    "GetObject mid-stream resume resolved a different object version; refusing to splice content"
+                );
+                return Err(GetObjectResumeFailure::Fatal);
+            }
+            if authorize_sse_kms_object_read(self.principal.as_ref(), &prepared.object_info().user_defined)
+                .await
+                .is_err()
+            {
+                return Err(GetObjectResumeFailure::Fatal);
+            }
+            let reader = prepared.into_reader().await.map_err(|err| {
                 debug!(
                     bucket = %self.bucket,
                     object = %self.key,
@@ -2225,42 +2257,21 @@ impl GetObjectResumeContext {
                 );
                 GetObjectResumeFailure::Retryable
             })?;
-        if !self.identity.matches_metadata(prepared.object_info()) {
-            warn!(
-                bucket = %self.bucket,
-                object = %self.key,
-                "GetObject mid-stream resume resolved a different object version; refusing to splice content"
-            );
-            return Err(GetObjectResumeFailure::Fatal);
+            if !self.identity.matches(&reader.object_info, emitted) {
+                warn!(
+                    bucket = %self.bucket,
+                    object = %self.key,
+                    "GetObject mid-stream resume resolved a different object version; refusing to splice content"
+                );
+                return Err(GetObjectResumeFailure::Fatal);
+            }
+            let stream = wrap_reader(reader.stream);
+            Ok(match disk_permit {
+                Some(disk_permit) => wrap_reader(DiskReadPermitReader::new(stream, disk_permit)),
+                None => stream,
+            })
         }
-        if authorize_sse_kms_object_read(self.principal.as_ref(), &prepared.object_info().user_defined)
-            .await
-            .is_err()
-        {
-            return Err(GetObjectResumeFailure::Fatal);
-        }
-        let reader = prepared.into_reader().await.map_err(|err| {
-            debug!(
-                bucket = %self.bucket,
-                object = %self.key,
-                error = %err,
-                "GetObject mid-stream resume reopen failed"
-            );
-            GetObjectResumeFailure::Retryable
-        })?;
-        if !self.identity.matches(&reader.object_info, emitted) {
-            warn!(
-                bucket = %self.bucket,
-                object = %self.key,
-                "GetObject mid-stream resume resolved a different object version; refusing to splice content"
-            );
-            return Err(GetObjectResumeFailure::Fatal);
-        }
-        let stream = wrap_reader(reader.stream);
-        Ok(match disk_permit {
-            Some(disk_permit) => wrap_reader(DiskReadPermitReader::new(stream, disk_permit)),
-            None => stream,
-        })
+        .boxed()
     }
 }
 
@@ -2439,93 +2450,97 @@ pub(super) struct ManagedReadInput<'a> {
 impl DefaultObjectUsecase {
     /// Bounded managed reads use local storage, the ordinary read admission, and SSE checks.
     /// There is no missing-object fallback to an external source.
-    pub(super) async fn managed_read_bytes_core(
-        &self,
-        input: ManagedReadInput<'_>,
-    ) -> Result<(ObjectInfo, Bytes), super::managed::ManagedObjectError> {
-        use super::managed::ManagedObjectError;
-        use tokio::io::AsyncReadExt as _;
-        let ManagedReadInput {
-            context,
-            key,
-            opts,
-            range,
-            expected,
-            max_bytes,
-            principal,
-            request_id,
-        } = input;
-        let bucket = context.access.bucket().storage_bucket_id().as_str();
-        let mut opts = opts.clone();
-        if principal.is_managed_maintenance() {
-            opts.read_encryption_resolver = Some(crate::app::storage_api::object_usecase::sse::managed_read_encryption_resolver(
-                bucket.to_owned(),
-                key.to_owned(),
-                principal.clone(),
-            ));
-        }
-        let bootstrap = self.init_get_object_bootstrap(bucket, key, request_id)?;
-        let manager = get_concurrency_manager();
-        let _admission = Self::acquire_get_object_io_planning(
-            manager,
-            Some(GetObjectRequestTimeout {
-                wrapper: &bootstrap.wrapper,
-                policy: &bootstrap.timeout_config,
-            }),
-            bucket,
-            key,
-        )
-        .await?;
-        let store = self
-            .object_store()
-            .ok_or_else(|| ApiError::invalid_request("object store is not initialized"))?;
-        let read = async {
-            let reader = store
-                .get_object_reader(bucket, key, range.clone(), HeaderMap::new(), &opts)
-                .await
-                .map_err(ApiError::from)?;
-            let revision = expected
-                .logical_body_revision()
-                .ok_or(ManagedObjectError::MissingBodyRevision)?;
-            context
-                .validate_object(&reader.object_info, key, Some(revision), principal)
-                .await?;
-            let full_size = reader.object_info.get_actual_size().map_err(ApiError::from)?;
-            let selected_size = match range.as_ref() {
-                Some(range) => range.get_offset_length(full_size).map_err(ApiError::from)?.1,
-                None => full_size,
-            };
-            let selected_size = usize::try_from(selected_size).map_err(|_| ManagedObjectError::SizeLimitExceeded)?;
-            if selected_size > max_bytes {
-                return Err(ManagedObjectError::SizeLimitExceeded);
+    pub(super) fn managed_read_bytes_core<'a>(
+        &'a self,
+        input: ManagedReadInput<'a>,
+    ) -> BoxFuture<'a, Result<(ObjectInfo, Bytes), super::managed::ManagedObjectError>> {
+        async move {
+            use super::managed::ManagedObjectError;
+            use tokio::io::AsyncReadExt as _;
+            let ManagedReadInput {
+                context,
+                key,
+                opts,
+                range,
+                expected,
+                max_bytes,
+                principal,
+                request_id,
+            } = input;
+            let bucket = context.access.bucket().storage_bucket_id().as_str();
+            let mut opts = opts.clone();
+            if principal.is_managed_maintenance() {
+                opts.read_encryption_resolver =
+                    Some(crate::app::storage_api::object_usecase::sse::managed_read_encryption_resolver(
+                        bucket.to_owned(),
+                        key.to_owned(),
+                        principal.clone(),
+                    ));
             }
-            let bytes = if let Some(bytes) = reader.buffered_body {
-                bytes
-            } else {
-                let limit = u64::try_from(selected_size)
-                    .map_err(|_| ManagedObjectError::SizeLimitExceeded)?
-                    .checked_add(1)
-                    .ok_or(ManagedObjectError::SizeLimitExceeded)?;
-                let mut bytes = Vec::with_capacity(selected_size);
-                let mut stream = reader.stream.take(limit);
-                tokio::time::timeout(get_object_disk_read_timeout(), stream.read_to_end(&mut bytes))
+            let bootstrap = self.init_get_object_bootstrap(bucket, key, request_id)?;
+            let manager = get_concurrency_manager();
+            let _admission = Self::acquire_get_object_io_planning(
+                manager,
+                Some(GetObjectRequestTimeout {
+                    wrapper: &bootstrap.wrapper,
+                    policy: &bootstrap.timeout_config,
+                }),
+                bucket,
+                key,
+            )
+            .await?;
+            let store = self
+                .object_store()
+                .ok_or_else(|| ApiError::invalid_request("object store is not initialized"))?;
+            let read = async {
+                let reader = store
+                    .get_object_reader(bucket, key, range.clone(), HeaderMap::new(), &opts)
                     .await
-                    .map_err(|_| ApiError::from(io::Error::new(io::ErrorKind::TimedOut, "managed object read timed out")))?
                     .map_err(ApiError::from)?;
-                Bytes::from(bytes)
+                let revision = expected
+                    .logical_body_revision()
+                    .ok_or(ManagedObjectError::MissingBodyRevision)?;
+                context
+                    .validate_object(&reader.object_info, key, Some(revision), principal)
+                    .await?;
+                let full_size = reader.object_info.get_actual_size().map_err(ApiError::from)?;
+                let selected_size = match range.as_ref() {
+                    Some(range) => range.get_offset_length(full_size).map_err(ApiError::from)?.1,
+                    None => full_size,
+                };
+                let selected_size = usize::try_from(selected_size).map_err(|_| ManagedObjectError::SizeLimitExceeded)?;
+                if selected_size > max_bytes {
+                    return Err(ManagedObjectError::SizeLimitExceeded);
+                }
+                let bytes = if let Some(bytes) = reader.buffered_body {
+                    bytes
+                } else {
+                    let limit = u64::try_from(selected_size)
+                        .map_err(|_| ManagedObjectError::SizeLimitExceeded)?
+                        .checked_add(1)
+                        .ok_or(ManagedObjectError::SizeLimitExceeded)?;
+                    let mut bytes = Vec::with_capacity(selected_size);
+                    let mut stream = reader.stream.take(limit);
+                    tokio::time::timeout(get_object_disk_read_timeout(), stream.read_to_end(&mut bytes))
+                        .await
+                        .map_err(|_| ApiError::from(io::Error::new(io::ErrorKind::TimedOut, "managed object read timed out")))?
+                        .map_err(ApiError::from)?;
+                    Bytes::from(bytes)
+                };
+                if bytes.len() != selected_size {
+                    return Err(ApiError::from(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "managed object length differs from metadata",
+                    ))
+                    .into());
+                }
+                Ok((reader.object_info, bytes))
             };
-            if bytes.len() != selected_size {
-                return Err(ApiError::from(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "managed object length differs from metadata",
-                ))
-                .into());
-            }
-            Ok((reader.object_info, bytes))
-        };
-        tokio::time::timeout(bootstrap.timeout_config.get_object_timeout, read)
-            .await
-            .map_err(|_| ApiError::from(io::Error::new(io::ErrorKind::TimedOut, "managed object read budget expired")))?
+            tokio::time::timeout(bootstrap.timeout_config.get_object_timeout, read)
+                .await
+                .map_err(|_| ApiError::from(io::Error::new(io::ErrorKind::TimedOut, "managed object read budget expired")))?
+        }
+        .boxed()
     }
 
     fn with_get_object_conditions<F: std::future::Future>(
@@ -2924,16 +2939,19 @@ impl DefaultObjectUsecase {
         Ok(disk_permit.map(GetObjectDiskPermit::new))
     }
 
-    async fn acquire_cold_fill_io_planning(
+    fn acquire_cold_fill_io_planning<'a>(
         manager: &'static ConcurrencyManager,
-        bucket: &str,
-        key: &str,
-    ) -> Result<GetObjectIoPlanning, ColdFillError> {
-        match Self::acquire_get_object_io_planning(manager, None, bucket, key).await {
-            Ok(io) => Ok(io),
-            Err(err) if err.code() == &S3ErrorCode::SlowDown => Err(ColdFillError::Storage(StorageError::SlowDown)),
-            Err(_) => Err(ColdFillError::DiskAdmissionClosed),
+        bucket: &'a str,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<GetObjectIoPlanning, ColdFillError>> {
+        async move {
+            match Self::acquire_get_object_io_planning(manager, None, bucket, key).await {
+                Ok(io) => Ok(io),
+                Err(err) if err.code() == &S3ErrorCode::SlowDown => Err(ColdFillError::Storage(StorageError::SlowDown)),
+                Err(_) => Err(ColdFillError::DiskAdmissionClosed),
+            }
         }
+        .boxed()
     }
 
     fn get_object_io_planning_without_disk(manager: &ConcurrencyManager) -> GetObjectIoPlanning {
@@ -4634,55 +4652,58 @@ impl DefaultObjectUsecase {
     /// bucket's replication targets (MinIO `proxyGetToReplicationTarget`,
     /// backlog#1675 P1-5). Returns None when no target can serve the object;
     /// the caller then returns the original local error.
-    async fn proxy_get_object_to_replication_targets(
-        store: &ECStore,
-        envelope: &RequestEnvelope,
-        input: &GetObjectFields,
-        bucket: &str,
-        key: &str,
-        opts: &ObjectOptions,
-    ) -> Result<Option<GetObjectOutputFacts>, ReplicationProxyBlocked> {
-        let targets = replication_proxy_targets_for_miss(store, bucket, key, opts).await?;
-        if targets.is_empty() {
-            return Ok(None);
-        }
-        let extra_headers = Self::proxy_read_passthrough_headers(envelope.headers());
-        let range = envelope
-            .headers()
-            .get(http::header::RANGE)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        let part_number = input.part_number;
+    fn proxy_get_object_to_replication_targets<'a>(
+        store: &'a ECStore,
+        envelope: &'a RequestEnvelope,
+        input: &'a GetObjectFields,
+        bucket: &'a str,
+        key: &'a str,
+        opts: &'a ObjectOptions,
+    ) -> BoxFuture<'a, Result<Option<GetObjectOutputFacts>, ReplicationProxyBlocked>> {
+        async move {
+            let targets = replication_proxy_targets_for_miss(store, bucket, key, opts).await?;
+            if targets.is_empty() {
+                return Ok(None);
+            }
+            let extra_headers = Self::proxy_read_passthrough_headers(envelope.headers());
+            let range = envelope
+                .headers()
+                .get(http::header::RANGE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let part_number = input.part_number;
 
-        for target in targets {
-            match target
-                .get_object(
-                    &target.bucket,
-                    key,
-                    opts.version_id.clone(),
-                    range.clone(),
-                    part_number,
-                    extra_headers.clone(),
-                )
-                .await
-            {
-                Ok(remote) => {
-                    // MinIO-aligned accounting: one total per proxy attempt
-                    // (targets were available), one failed when no target
-                    // served it — never per target.
-                    record_replication_proxy(bucket, "GetObject", false).await;
-                    return Ok(Some(Self::proxy_sdk_get_output(remote)));
-                }
-                Err(err) if Self::proxy_sdk_error_is_not_found(&err) => {
-                    debug!(bucket, key, arn = %target.arn, "read proxy: target does not have the object");
-                }
-                Err(err) => {
-                    warn!(bucket, key, arn = %target.arn, error = %err, "read proxy: GET against replication target failed");
+            for target in targets {
+                match target
+                    .get_object(
+                        &target.bucket,
+                        key,
+                        opts.version_id.clone(),
+                        range.clone(),
+                        part_number,
+                        extra_headers.clone(),
+                    )
+                    .await
+                {
+                    Ok(remote) => {
+                        // MinIO-aligned accounting: one total per proxy attempt
+                        // (targets were available), one failed when no target
+                        // served it — never per target.
+                        record_replication_proxy(bucket, "GetObject", false).await;
+                        return Ok(Some(Self::proxy_sdk_get_output(remote)));
+                    }
+                    Err(err) if Self::proxy_sdk_error_is_not_found(&err) => {
+                        debug!(bucket, key, arn = %target.arn, "read proxy: target does not have the object");
+                    }
+                    Err(err) => {
+                        warn!(bucket, key, arn = %target.arn, error = %err, "read proxy: GET against replication target failed");
+                    }
                 }
             }
+            record_replication_proxy(bucket, "GetObject", true).await;
+            Ok(None)
         }
-        record_replication_proxy(bucket, "GetObject", true).await;
-        Ok(None)
+        .boxed()
     }
 
     /// Translate a proxied SDK GET response into native output facts, forwarding
@@ -4742,74 +4763,77 @@ impl DefaultObjectUsecase {
     /// missed. `None` means the runtime does not intervene and the caller
     /// keeps its original 404.
     #[allow(clippy::too_many_arguments)]
-    async fn on_demand_migration_get(
-        &self,
-        envelope: &RequestEnvelope,
-        store: &Arc<ECStore>,
-        bucket: &str,
-        key: &str,
-        range: Option<&HTTPRangeSpec>,
-        opts: &ObjectOptions,
+    fn on_demand_migration_get<'a>(
+        &'a self,
+        envelope: &'a RequestEnvelope,
+        store: &'a Arc<ECStore>,
+        bucket: &'a str,
+        key: &'a str,
+        range: Option<&'a HTTPRangeSpec>,
+        opts: &'a ObjectOptions,
         part_number: Option<usize>,
         known_local_deletion: bool,
-    ) -> Option<OdmGetOutcome> {
-        if !odm_get_may_consult_source(opts, part_number) {
-            return None;
-        }
-        let sys = OnDemandMigrationSys::get();
-        if !sys.is_module_enabled() {
-            return None;
-        }
-        let state = sys.state(bucket).filter(|state| state.matches_prefix(key))?;
-        let policy = &state.config().policy;
-        if policy.respect_local_delete_marker && known_local_deletion {
-            return None;
-        }
-        if policy.respect_local_delete_marker && (opts.versioned || opts.version_suspended) {
-            // The failed read may have discarded marker metadata.
-            let lookup = store
-                .get_object_info_for_delete(bucket, key, &internal_object_info_lookup_opts(opts.clone()))
-                .await;
-            match odm_local_miss(lookup.as_ref()) {
-                Some(miss) if odm_policy_admits_miss(policy, miss) => {}
-                Some(_) => return None,
-                // The object appeared meanwhile, or the lookup failed for a
-                // reason the source cannot answer: the local read decides.
-                None => return Some(OdmGetOutcome::RetryLocal),
+    ) -> BoxFuture<'a, Option<OdmGetOutcome>> {
+        async move {
+            if !odm_get_may_consult_source(opts, part_number) {
+                return None;
             }
-        }
-        let expected_incarnation = match odm_read_generation(envelope, bucket) {
-            Ok(Some(incarnation)) => incarnation,
-            Ok(None) => return None,
-            Err(err) => return Some(OdmGetOutcome::Respond(Err(err))),
-        };
-        match store.bucket_incarnation_id(bucket).await {
-            Ok(current) if current == expected_incarnation => {}
-            Ok(_) => return None,
-            Err(err) => return Some(OdmGetOutcome::Respond(Err(ApiError::from(err).into()))),
-        }
-        if !sys.is_module_enabled() {
-            return None;
-        }
-        let lookup = state.filter_incarnation(expected_incarnation)?.resolve_key(key)?;
-        let (state, client) = match odm_get_verdict(lookup) {
-            OdmGetVerdict::Fail(err) => return Some(OdmGetOutcome::Respond(Err(err))),
-            OdmGetVerdict::Consult { state, client } => (state, client),
-        };
-        let request_context = envelope.request_context().cloned();
-        let reply = odm_get_from_source(&state, client.as_ref(), envelope.headers(), key, range, request_context).await;
-        Some(match reply {
-            OdmGetReply::Served { output, backfill } => {
-                if let Some(reason) = backfill {
-                    // Queue outcomes are the queue's own accounting
-                    // (`queue_full`); the response does not depend on them.
-                    let _ = state.enqueue_pull(key, reason);
+            let sys = OnDemandMigrationSys::get();
+            if !sys.is_module_enabled() {
+                return None;
+            }
+            let state = sys.state(bucket).filter(|state| state.matches_prefix(key))?;
+            let policy = &state.config().policy;
+            if policy.respect_local_delete_marker && known_local_deletion {
+                return None;
+            }
+            if policy.respect_local_delete_marker && (opts.versioned || opts.version_suspended) {
+                // The failed read may have discarded marker metadata.
+                let lookup = store
+                    .get_object_info_for_delete(bucket, key, &internal_object_info_lookup_opts(opts.clone()))
+                    .await;
+                match odm_local_miss(lookup.as_ref()) {
+                    Some(miss) if odm_policy_admits_miss(policy, miss) => {}
+                    Some(_) => return None,
+                    // The object appeared meanwhile, or the lookup failed for a
+                    // reason the source cannot answer: the local read decides.
+                    None => return Some(OdmGetOutcome::RetryLocal),
                 }
-                OdmGetOutcome::Respond(Ok(output))
             }
-            OdmGetReply::Error(err) => OdmGetOutcome::Respond(Err(err)),
-            OdmGetReply::RetryLocal => OdmGetOutcome::RetryLocal,
-        })
+            let expected_incarnation = match odm_read_generation(envelope, bucket) {
+                Ok(Some(incarnation)) => incarnation,
+                Ok(None) => return None,
+                Err(err) => return Some(OdmGetOutcome::Respond(Err(err))),
+            };
+            match store.bucket_incarnation_id(bucket).await {
+                Ok(current) if current == expected_incarnation => {}
+                Ok(_) => return None,
+                Err(err) => return Some(OdmGetOutcome::Respond(Err(ApiError::from(err).into()))),
+            }
+            if !sys.is_module_enabled() {
+                return None;
+            }
+            let lookup = state.filter_incarnation(expected_incarnation)?.resolve_key(key)?;
+            let (state, client) = match odm_get_verdict(lookup) {
+                OdmGetVerdict::Fail(err) => return Some(OdmGetOutcome::Respond(Err(err))),
+                OdmGetVerdict::Consult { state, client } => (state, client),
+            };
+            let request_context = envelope.request_context().cloned();
+            let reply = odm_get_from_source(&state, client.as_ref(), envelope.headers(), key, range, request_context).await;
+            Some(match reply {
+                OdmGetReply::Served { output, backfill } => {
+                    if let Some(reason) = backfill {
+                        // Queue outcomes are the queue's own accounting
+                        // (`queue_full`); the response does not depend on them.
+                        let _ = state.enqueue_pull(key, reason);
+                    }
+                    OdmGetOutcome::Respond(Ok(output))
+                }
+                OdmGetReply::Error(err) => OdmGetOutcome::Respond(Err(err)),
+                OdmGetReply::RetryLocal => OdmGetOutcome::RetryLocal,
+            })
+        }
+        .boxed()
     }
 
     pub(crate) async fn execute_gateway_get_object(
@@ -4828,7 +4852,7 @@ impl DefaultObjectUsecase {
         envelope: RequestEnvelope,
         input: GetObjectFields,
     ) -> S3Result<Answered<GetObjectOutputFacts>> {
-        (Box::pin(self.execute_get_object_inner(envelope, input)) as futures::future::BoxFuture<'_, _>).await
+        self.execute_get_object_inner(envelope, input).boxed().await
     }
 
     fn complete_get_object_error<T>(helper: OperationHelper, err: S3Error) -> S3Result<Answered<T>> {
@@ -4837,38 +4861,41 @@ impl DefaultObjectUsecase {
         result
     }
 
-    async fn serve_veeam_sosapi_get(
-        &self,
-        envelope: &RequestEnvelope,
-        input: &GetObjectFields,
-        store: &Arc<ECStore>,
+    fn serve_veeam_sosapi_get<'a>(
+        &'a self,
+        envelope: &'a RequestEnvelope,
+        input: &'a GetObjectFields,
+        store: &'a Arc<ECStore>,
         kind: veeam_sosapi::SosapiKind,
         part_number: Option<usize>,
-        range: Option<&HTTPRangeSpec>,
-    ) -> S3Result<Answered<GetObjectOutputFacts>> {
-        let representation =
-            veeam_sosapi::read_representation(store, &input.bucket, kind, envelope.headers(), part_number, range).await?;
-        let content_type = veeam_sosapi::CONTENT_TYPE
-            .parse::<mime_guess::Mime>()
-            .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "invalid SOSAPI content type"))?;
-        let ranged = representation.content_range.is_some();
-        let output = GetObjectOutputFacts {
-            body: Some(GetObjectBody::Bytes(representation.body)),
-            etag: Some(ResponseEtag::from_stored(&representation.etag_hex)),
-            dto: gateway_dto::GetObjectOutput {
-                content_length: Some(representation.content_length),
-                content_type: Some(content_type.to_string()),
-                content_range: representation.content_range,
-                last_modified: Some(timestamp(representation.last_modified)),
-                accept_ranges: Some(ACCEPT_RANGES_BYTES.to_string()),
-                ..Default::default()
-            },
-        };
-        let mut response = read_answer(&input.bucket, envelope.method(), envelope.headers(), output).await;
-        if ranged {
-            response.status = Some(StatusCode::PARTIAL_CONTENT);
+        range: Option<&'a HTTPRangeSpec>,
+    ) -> BoxFuture<'a, S3Result<Answered<GetObjectOutputFacts>>> {
+        async move {
+            let representation =
+                veeam_sosapi::read_representation(store, &input.bucket, kind, envelope.headers(), part_number, range).await?;
+            let content_type = veeam_sosapi::CONTENT_TYPE
+                .parse::<mime_guess::Mime>()
+                .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "invalid SOSAPI content type"))?;
+            let ranged = representation.content_range.is_some();
+            let output = GetObjectOutputFacts {
+                body: Some(GetObjectBody::Bytes(representation.body)),
+                etag: Some(ResponseEtag::from_stored(&representation.etag_hex)),
+                dto: gateway_dto::GetObjectOutput {
+                    content_length: Some(representation.content_length),
+                    content_type: Some(content_type.to_string()),
+                    content_range: representation.content_range,
+                    last_modified: Some(timestamp(representation.last_modified)),
+                    accept_ranges: Some(ACCEPT_RANGES_BYTES.to_string()),
+                    ..Default::default()
+                },
+            };
+            let mut response = read_answer(&input.bucket, envelope.method(), envelope.headers(), output).await;
+            if ranged {
+                response.status = Some(StatusCode::PARTIAL_CONTENT);
+            }
+            Ok(response)
         }
-        Ok(response)
+        .boxed()
     }
 
     async fn execute_get_object_inner(

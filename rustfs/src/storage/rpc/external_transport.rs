@@ -13,6 +13,7 @@ use crate::storage::storage_api::{InstanceContext, RemoteBackgroundIo, with_remo
 use crate::storage::storage_api::{check_and_record_signed_rpc_nonce, ecstore_internode};
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use http::{Request, StatusCode};
 use http_body_util::{BodyExt, Limited};
 use serde::Deserialize;
@@ -52,42 +53,52 @@ impl AuthenticatedStreams {
         Ok(self.key)
     }
 
-    async fn run<T, Fut>(&self, operation: impl FnOnce(Arc<InstanceContext>) -> Fut) -> Result<T, TransportError>
+    fn run<'a, T, Fut>(
+        &'a self,
+        operation: impl FnOnce(Arc<InstanceContext>) -> Fut + Send + 'a,
+    ) -> BoxFuture<'a, Result<T, TransportError>>
     where
-        Fut: std::future::Future<Output = Result<T, TransportError>>,
+        T: Send + 'a,
+        Fut: std::future::Future<Output = Result<T, TransportError>> + Send + 'a,
     {
-        // One control describes one local operation. Its worker inherits the receiver's admission.
-        let storage = self
-            .operation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-            .ok_or_else(|| TransportError::Io(io::Error::new(io::ErrorKind::InvalidInput, "control already used")))?;
-        with_remote_background_io(storage.background, async {
-            let result = operation(storage.instance).await;
-            if result.is_err() {
-                RemoteBackgroundIo::discard_current_progress();
-            }
-            result
+        Box::pin(async move {
+            // One control describes one local operation. Its worker inherits the receiver's admission.
+            let storage = self
+                .operation
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .ok_or_else(|| TransportError::Io(io::Error::new(io::ErrorKind::InvalidInput, "control already used")))?;
+            with_remote_background_io(storage.background, async {
+                let result = operation(storage.instance).await;
+                if result.is_err() {
+                    RemoteBackgroundIo::discard_current_progress();
+                }
+                result
+            })
+            .await
         })
-        .await
     }
 
     /// Opens a local reader with the authenticated disk scope and metadata compatibility rules.
-    pub async fn read(&self, request: ReadStreamRequest) -> Result<FileReader, TransportError> {
-        self.run(|instance| async move { super::http_service::read_external_stream(&instance, request).await })
-            .await
+    pub fn read<'a>(&'a self, request: ReadStreamRequest) -> BoxFuture<'a, Result<FileReader, TransportError>> {
+        Box::pin(async move {
+            self.run(|instance| async move { super::http_service::read_external_stream(&instance, request).await })
+                .await
+        })
     }
 
     /// Publishes owned chunks after the provider reports verified EOF. Cancellation,
     /// transport failure or an unverified end must surface as an I/O error.
-    pub async fn write_chunks(
-        &self,
+    pub fn write_chunks<'a>(
+        &'a self,
         request: WriteStreamRequest,
         reader: rustfs_rio::ChunkReaderBox,
-    ) -> Result<u64, TransportError> {
-        self.run(|instance| async move { super::http_service::write_external_chunks(&instance, request, reader).await })
-            .await
+    ) -> BoxFuture<'a, Result<u64, TransportError>> {
+        Box::pin(async move {
+            self.run(|instance| async move { super::http_service::write_external_chunks(&instance, request, reader).await })
+                .await
+        })
     }
 }
 
@@ -130,11 +141,13 @@ impl InstalledControlService {
         })
     }
 
-    pub(crate) async fn shutdown(&self, deadline: Instant) -> io::Result<()> {
-        self.admission.close();
-        tokio::time::timeout_at(deadline.into(), self.service.shutdown(deadline))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "peer transport shutdown exceeded its deadline"))?
+    pub(crate) fn shutdown<'a>(&'a self, deadline: Instant) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(async move {
+            self.admission.close();
+            tokio::time::timeout_at(deadline.into(), self.service.shutdown(deadline))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "peer transport shutdown exceeded its deadline"))?
+        })
     }
 }
 
@@ -154,21 +167,28 @@ impl PeerControlClient {
 
     /// Sends one signed control using the existing pooled node HTTP client, TLS,
     /// proxy configuration and error classification. This function performs no replay.
-    pub async fn open_control(&self, endpoint: &str, body: Bytes, deadline: Instant) -> io::Result<FileReader> {
-        if body.len() > MAX_CONTROL_BYTES {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "internode control exceeds limit"));
-        }
-        let (url, headers) = self.0.sign_control(endpoint, &Sha256::digest(&body).into())?;
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "internode operation deadline elapsed"))?;
-        let reader = tokio::time::timeout_at(
-            deadline.into(),
-            rustfs_rio::HttpReader::post_without_redirects(url, headers, body.to_vec(), remaining),
-        )
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "internode control deadline elapsed"))??;
-        Ok(Box::new(reader))
+    pub fn open_control<'a>(
+        &'a self,
+        endpoint: &'a str,
+        body: Bytes,
+        deadline: Instant,
+    ) -> BoxFuture<'a, io::Result<FileReader>> {
+        Box::pin(async move {
+            if body.len() > MAX_CONTROL_BYTES {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "internode control exceeds limit"));
+            }
+            let (url, headers) = self.0.sign_control(endpoint, &Sha256::digest(&body).into())?;
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "internode operation deadline elapsed"))?;
+            let reader = tokio::time::timeout_at(
+                deadline.into(),
+                rustfs_rio::HttpReader::post_without_redirects(url, headers, body.to_vec(), remaining),
+            )
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "internode control deadline elapsed"))??;
+            Ok(Box::new(reader))
+        })
     }
 }
 
@@ -179,67 +199,73 @@ struct ControlQuery {
     request_nonce: uuid::Uuid,
 }
 
-pub(super) async fn handle<B>(installed: &InstalledControlService, request: Request<B>) -> Result<FileReader, ControlRejection>
+pub(super) fn handle<'a, B>(
+    installed: &'a InstalledControlService,
+    request: Request<B>,
+) -> BoxFuture<'a, Result<FileReader, ControlRejection>>
 where
     B: http_body::Body + Send + 'static,
+    B::Data: Send,
     B::Error: std::error::Error + Send + Sync + 'static,
 {
-    let query = match request
-        .uri()
-        .query()
-        .and_then(|query| serde_urlencoded::from_str::<ControlQuery>(query).ok())
-    {
-        Some(query)
-            if !query.request_nonce.is_nil()
-                && query.body_sha256.len() == 64
-                && query
-                    .body_sha256
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) =>
+    Box::pin(async move {
+        let query = match request
+            .uri()
+            .query()
+            .and_then(|query| serde_urlencoded::from_str::<ControlQuery>(query).ok())
         {
-            query
+            Some(query)
+                if !query.request_nonce.is_nil()
+                    && query.body_sha256.len() == 64
+                    && query
+                        .body_sha256
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) =>
+            {
+                query
+            }
+            _ => return Err(response(StatusCode::BAD_REQUEST, "invalid internode control scope")),
+        };
+        let admission = match Arc::clone(&installed.admission).try_acquire_owned() {
+            Ok(permit) => Arc::new(permit),
+            Err(_) => return Err(response(StatusCode::TOO_MANY_REQUESTS, "internode control capacity exhausted")),
+        };
+        let (parts, body) = request.into_parts();
+        let body = match tokio::time::timeout(Duration::from_secs(15), Limited::new(body, MAX_CONTROL_BYTES).collect()).await {
+            Ok(Ok(body)) => body.to_bytes(),
+            Ok(Err(_)) => return Err(response(StatusCode::PAYLOAD_TOO_LARGE, "invalid internode control body")),
+            Err(_) => return Err(response(StatusCode::REQUEST_TIMEOUT, "internode control body deadline elapsed")),
+        };
+        let request_digest: [u8; 32] = Sha256::digest(&body).into();
+        if query.body_sha256 != hex_simd::encode_to_string(request_digest, hex_simd::AsciiCase::Lower) {
+            return Err(response(StatusCode::FORBIDDEN, "invalid internode control digest"));
         }
-        _ => return Err(response(StatusCode::BAD_REQUEST, "invalid internode control scope")),
-    };
-    let admission = match Arc::clone(&installed.admission).try_acquire_owned() {
-        Ok(permit) => Arc::new(permit),
-        Err(_) => return Err(response(StatusCode::TOO_MANY_REQUESTS, "internode control capacity exhausted")),
-    };
-    let (parts, body) = request.into_parts();
-    let body = match tokio::time::timeout(Duration::from_secs(15), Limited::new(body, MAX_CONTROL_BYTES).collect()).await {
-        Ok(Ok(body)) => body.to_bytes(),
-        Ok(Err(_)) => return Err(response(StatusCode::PAYLOAD_TOO_LARGE, "invalid internode control body")),
-        Err(_) => return Err(response(StatusCode::REQUEST_TIMEOUT, "internode control body deadline elapsed")),
-    };
-    let request_digest: [u8; 32] = Sha256::digest(&body).into();
-    if query.body_sha256 != hex_simd::encode_to_string(request_digest, hex_simd::AsciiCase::Lower) {
-        return Err(response(StatusCode::FORBIDDEN, "invalid internode control digest"));
-    }
-    if let Err(error) =
-        check_and_record_signed_rpc_nonce(&parts.headers, query.request_nonce, CONTROL_PATH, "external_stream", "external")
-    {
-        if crate::storage::storage_api::rpc_auth_is_resource_exhausted(&error) {
-            return Err(response(StatusCode::SERVICE_UNAVAILABLE, "internode replay admission deferred"));
+        if let Err(error) =
+            check_and_record_signed_rpc_nonce(&parts.headers, query.request_nonce, CONTROL_PATH, "external_stream", "external")
+        {
+            if crate::storage::storage_api::rpc_auth_is_resource_exhausted(&error) {
+                return Err(response(StatusCode::SERVICE_UNAVAILABLE, "internode replay admission deferred"));
+            }
+            return Err(response(StatusCode::FORBIDDEN, "invalid internode control nonce"));
         }
-        return Err(response(StatusCode::FORBIDDEN, "invalid internode control nonce"));
-    }
-    let key = installed
-        .auth
-        .transfer_key(&request_digest)
-        .map_err(|_| response(StatusCode::SERVICE_UNAVAILABLE, "internode control key unavailable"))?;
-    let storage = AuthenticatedStreams {
-        request_digest,
-        key,
-        operation: Mutex::new(Some(StorageOperation {
-            instance: Arc::clone(&installed.instance),
-            background: RemoteBackgroundIo::take_current(),
-        })),
-    };
-    installed
-        .service
-        .open(body, storage, admission)
-        .await
-        .map_err(|_| response(StatusCode::SERVICE_UNAVAILABLE, "internode stream provider refused control"))
+        let key = installed
+            .auth
+            .transfer_key(&request_digest)
+            .map_err(|_| response(StatusCode::SERVICE_UNAVAILABLE, "internode control key unavailable"))?;
+        let storage = AuthenticatedStreams {
+            request_digest,
+            key,
+            operation: Mutex::new(Some(StorageOperation {
+                instance: Arc::clone(&installed.instance),
+                background: RemoteBackgroundIo::take_current(),
+            })),
+        };
+        installed
+            .service
+            .open(body, storage, admission)
+            .await
+            .map_err(|_| response(StatusCode::SERVICE_UNAVAILABLE, "internode stream provider refused control"))
+    })
 }
 
 #[derive(Debug)]

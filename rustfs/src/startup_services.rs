@@ -34,6 +34,7 @@ use crate::{
     startup_observability::init_observability_runtime,
     startup_optional_runtime_sidecars::{OptionalRuntimeServices, init_optional_runtime_services},
 };
+use futures::FutureExt as _;
 use rustfs_common::GlobalReadiness;
 use std::{collections::BTreeSet, io::Result, sync::Arc};
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
@@ -72,18 +73,26 @@ pub(crate) async fn init_embedded_startup_runtime_services(
     readiness: Arc<GlobalReadiness>,
     server_ctx: Arc<ServerContextSlot>,
 ) -> Result<EmbeddedStartupServiceRuntime> {
-    init_embedded_optional_service_runtime(config, store.clone()).await;
-    let buckets = init_embedded_bucket_metadata_runtime(store.clone(), &ctx).await?;
-    let iam_bootstrap = init_embedded_iam_runtime(store, ctx.clone(), readiness, server_ctx.clone())
-        .await
-        .map_err(|err| std::io::Error::other(format!("IAM bootstrap setup: {err}")))?;
-    init_embedded_notification_runtime(endpoint_pools, buckets).await;
+    async move {
+        init_embedded_optional_service_runtime(config, store.clone()).await;
+        let buckets = init_embedded_bucket_metadata_runtime(store.clone(), &ctx).await?;
+        let iam_bootstrap = init_embedded_iam_runtime(store, ctx.clone(), readiness, server_ctx.clone())
+            .await
+            .map_err(|err| std::io::Error::other(format!("IAM bootstrap setup: {err}")))?;
+        init_embedded_notification_runtime(endpoint_pools, buckets).await;
 
-    Ok(EmbeddedStartupServiceRuntime {
-        vector_maintenance: crate::app::vector_usecase::maintenance::spawn(server_ctx.clone(), background_node_admission(), &ctx),
-        iam_bootstrap,
-        table_rename_recovery: crate::table_catalog::spawn_table_rename_recovery(server_ctx, &ctx),
-    })
+        Ok(EmbeddedStartupServiceRuntime {
+            vector_maintenance: crate::app::vector_usecase::maintenance::spawn(
+                server_ctx.clone(),
+                background_node_admission(),
+                &ctx,
+            ),
+            iam_bootstrap,
+            table_rename_recovery: crate::table_catalog::spawn_table_rename_recovery(server_ctx, &ctx),
+        })
+    }
+    .boxed()
+    .await
 }
 
 pub(crate) async fn init_startup_runtime_services(
@@ -95,60 +104,68 @@ pub(crate) async fn init_startup_runtime_services(
     state_manager: Arc<ServiceStateManager>,
     server_ctx: Arc<ServerContextSlot>,
 ) -> Result<StartupServiceRuntime> {
-    let maintenance_config = crate::table_catalog::PeriodicMaintenanceConfig::from_env().map_err(std::io::Error::other)?;
-    init_kms_system(config, store.clone()).await?;
+    async move {
+        let maintenance_config = crate::table_catalog::PeriodicMaintenanceConfig::from_env().map_err(std::io::Error::other)?;
+        init_kms_system(config, store.clone()).await?;
 
-    let optional_runtimes = init_optional_runtime_services(server_ctx.clone()).await?;
-    let heartbeat_config = HeartbeatConfig::from_env().map_err(std::io::Error::other)?;
-    let local_trace_capture = heartbeat_config
-        .as_ref()
-        .and_then(HeartbeatConfig::state_root)
-        .map(|state_root| spawn_local_trace_capture_runtime(state_root, &ctx))
-        .transpose()
-        .map_err(std::io::Error::other)?;
-    let heartbeat_nodes = heartbeat_config.as_ref().map(|_| endpoint_pools.get_nodes().len());
-    let inventory_drives = heartbeat_config
-        .as_ref()
-        .map(|_| endpoint_pools.as_ref().iter().map(|pool| pool.endpoints.as_ref().len()).sum());
+        let optional_runtimes = init_optional_runtime_services(server_ctx.clone()).await?;
+        let heartbeat_config = HeartbeatConfig::from_env().map_err(std::io::Error::other)?;
+        let local_trace_capture = heartbeat_config
+            .as_ref()
+            .and_then(HeartbeatConfig::state_root)
+            .map(|state_root| spawn_local_trace_capture_runtime(state_root, &ctx))
+            .transpose()
+            .map_err(std::io::Error::other)?;
+        let heartbeat_nodes = heartbeat_config.as_ref().map(|_| endpoint_pools.get_nodes().len());
+        let inventory_drives = heartbeat_config
+            .as_ref()
+            .map(|_| endpoint_pools.as_ref().iter().map(|pool| pool.endpoints.as_ref().len()).sum());
 
-    init_buffer_profile_system(config);
-    init_deadlock_detector_runtime();
+        init_buffer_profile_system(config);
+        init_deadlock_detector_runtime();
 
-    let buckets = init_bucket_metadata_runtime(store.clone(), ctx.clone()).await?;
-    let iam_bootstrap = init_iam_runtime(store.clone(), ctx.clone(), readiness, state_manager, server_ctx.clone()).await?;
+        let buckets = init_bucket_metadata_runtime(store.clone(), ctx.clone()).await?;
+        let iam_bootstrap = init_iam_runtime(store.clone(), ctx.clone(), readiness, state_manager, server_ctx.clone()).await?;
 
-    // Audit initialization requires the AppContext (server config + object store)
-    // which is published by ensure_startup_after_iam inside init_iam_runtime.
-    // When IAM bootstrap is deferred, init_iam_runtime runs init_audit_runtime
-    // once in the recovery task after AppContext is installed and before FullReady.
-    init_audit_runtime_for_iam_bootstrap(iam_bootstrap).await;
-    // Unconditional: deferred IAM recovers in the background and has no callback into this
-    // scheduler, so gating on the inline disposition would leave a recovered node with
-    // self-pointing replication rules until the next restart. The task waits for IAM and
-    // bucket metadata itself, and its first pass runs off this path.
-    spawn_site_replication_reconcile_task(ctx.clone());
-    let oidc_recovery = init_auth_integrations(ctx.child_token()).await?;
-    init_notification_runtime(endpoint_pools, buckets).await?;
-    let enable_scanner = init_background_service_runtime(store.clone()).await?;
-    init_observability_runtime(store.clone(), ctx.clone()).await;
-    let heartbeat = start_heartbeat_runtime(heartbeat_config.clone(), heartbeat_nodes, store.clone(), &ctx)?;
-    let inventory = start_inventory_runtime(heartbeat_config, heartbeat_nodes, inventory_drives, store, &ctx)?;
+        // Audit initialization requires the AppContext (server config + object store)
+        // which is published by ensure_startup_after_iam inside init_iam_runtime.
+        // When IAM bootstrap is deferred, init_iam_runtime runs init_audit_runtime
+        // once in the recovery task after AppContext is installed and before FullReady.
+        init_audit_runtime_for_iam_bootstrap(iam_bootstrap).await;
+        // Unconditional: deferred IAM recovers in the background and has no callback into this
+        // scheduler, so gating on the inline disposition would leave a recovered node with
+        // self-pointing replication rules until the next restart. The task waits for IAM and
+        // bucket metadata itself, and its first pass runs off this path.
+        spawn_site_replication_reconcile_task(ctx.clone());
+        let oidc_recovery = init_auth_integrations(ctx.child_token()).await?;
+        init_notification_runtime(endpoint_pools, buckets).await?;
+        let enable_scanner = init_background_service_runtime(store.clone()).await?;
+        init_observability_runtime(store.clone(), ctx.clone()).await;
+        let heartbeat = start_heartbeat_runtime(heartbeat_config.clone(), heartbeat_nodes, store.clone(), &ctx)?;
+        let inventory = start_inventory_runtime(heartbeat_config, heartbeat_nodes, inventory_drives, store, &ctx)?;
 
-    let table_maintenance = maintenance_config
-        .map(|config| crate::table_catalog::PeriodicMaintenanceRuntime::spawn(config, server_ctx.clone(), &ctx));
+        let table_maintenance = maintenance_config
+            .map(|config| crate::table_catalog::PeriodicMaintenanceRuntime::spawn(config, server_ctx.clone(), &ctx));
 
-    Ok(StartupServiceRuntime {
-        vector_maintenance: crate::app::vector_usecase::maintenance::spawn(server_ctx.clone(), background_node_admission(), &ctx),
-        table_maintenance,
-        table_rename_recovery: Some(crate::table_catalog::spawn_table_rename_recovery(server_ctx, &ctx)),
-        oidc_recovery,
-        optional_runtimes,
-        heartbeat,
-        inventory,
-        local_trace_capture,
-        iam_bootstrap,
-        enable_scanner,
-    })
+        Ok(StartupServiceRuntime {
+            vector_maintenance: crate::app::vector_usecase::maintenance::spawn(
+                server_ctx.clone(),
+                background_node_admission(),
+                &ctx,
+            ),
+            table_maintenance,
+            table_rename_recovery: Some(crate::table_catalog::spawn_table_rename_recovery(server_ctx, &ctx)),
+            oidc_recovery,
+            optional_runtimes,
+            heartbeat,
+            inventory,
+            local_trace_capture,
+            iam_bootstrap,
+            enable_scanner,
+        })
+    }
+    .boxed()
+    .await
 }
 
 async fn init_audit_runtime_for_iam_bootstrap(disposition: IamBootstrapDisposition) {
