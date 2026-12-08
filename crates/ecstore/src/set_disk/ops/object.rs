@@ -864,7 +864,6 @@ use crate::services::tier::tier::{TierConfigMgr, TierDestinationId, TierOperatio
 use crate::set_disk::core::io_primitives::{
     RenameRollbackReceipt, RenameTailCleanup, finish_rename_tail_heal, rename_foreground_active_count,
 };
-#[cfg(test)]
 use crate::storage_api_contracts::namespace::NamespaceLocking;
 #[cfg(test)]
 use crate::storage_api_contracts::object::HTTPPreconditions;
