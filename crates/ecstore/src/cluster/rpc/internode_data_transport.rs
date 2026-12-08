@@ -3273,7 +3273,7 @@ mod tests {
                 "http://node1:9000/rustfs/rpc/walk_dir?disk=http%3A%2F%2Fnode1%3A9000%2Fdata%2Frustfs0",
                 "&walk_dir_stream_completion=error-v1",
                 "&walk_dir_body_sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-                "&stream_auth=framed-v1",
+                "&stream_auth=framed-v2",
                 "&stream_auth_nonce=22222222-3333-4444-8555-666666666666"
             )
         );

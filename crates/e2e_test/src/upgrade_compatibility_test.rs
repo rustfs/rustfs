@@ -1836,6 +1836,22 @@ async fn assert_scanner_handoff_prepares_legacy_rollback(previous_binary: &Path)
     const HANDOFF: &str = "RUSTFS_SCANNER_READ_ONLY_HANDOFF";
     let mut env = RustFSTestEnvironment::new().await?;
     let marker = Path::new(&env.temp_dir).join(".rustfs.sys/unclean-shutdown");
+    if binary_source_revision(previous_binary).await? == BETA11_COMMIT {
+        // 1.0.0-beta.11 predates pool.bin v3 written for fresh current deployments;
+        // initialize on beta.11 (pool.bin v2) before exercising current handoff + rollback.
+        env.start_rustfs_server_from_binary_without_cleanup(
+            previous_binary,
+            vec![],
+            &[
+                ("RUSTFS_SCANNER_ENABLED", "false"),
+                ("RUSTFS_HEAL_ENABLED", "false"),
+                ("RUSTFS_HEAL_AUTO_HEAL_ENABLE", "false"),
+                ("RUSTFS_HEAL_MRF_ENABLE", "false"),
+            ],
+        )
+        .await?;
+        stop_scanner_handoff_server(&mut env).await?;
+    }
     env.start_rustfs_server_without_cleanup_with_env(&[(HANDOFF, "true")]).await?;
     stop_scanner_handoff_server(&mut env).await?;
     let previous = scanner_handoff_identity(&env)?;
@@ -3897,10 +3913,7 @@ async fn layout_attributes(
 
 /// Write `case` with the source client; single PUT when `part_sizes` is empty.
 async fn layout_write(client: &Client, case: &LayoutCase) -> Result<(), BoxError> {
-    layout_write_with_content_type(client, case, "text/plain").await
-}
-
-async fn layout_write_with_content_type(client: &Client, case: &LayoutCase, content_type: &str) -> Result<(), BoxError> {
+    let content_type = "text/plain";
     if case.part_sizes.is_empty() {
         let request = client
             .put_object()
@@ -4350,15 +4363,16 @@ async fn direct_upgrade_from_previous_release_preserves_multipart_layouts() -> T
     let previous_binary = source_binary()?;
     let previous_revision = binary_source_revision(&previous_binary).await?;
     let beta11_source = previous_revision == BETA11_COMMIT;
-    let mut server_env = layout_server_env();
-    if beta11_source {
-        // 1.0.0-beta.11 predates #8893 (signed delta varint fix in compress_index),
-        // which corrupted incompressible `.bin` payloads when disk compression
-        // matched them. Restrict compression to `.txt` so beta.11 still exercises
-        // compressed `.txt` and uncompressed `.bin` multipart layouts cleanly.
-        server_env.push(("RUSTFS_COMPRESSION_EXTENSIONS", ".txt"));
-        server_env.push(("RUSTFS_COMPRESSION_MIME_TYPES", "text/plain"));
-    }
+    let server_env = if beta11_source {
+        // 1.0.0-beta.11 predates the LZ4 framing/compress_index fixes (#8893):
+        // beta.11 itself fails to read back compressed objects it writes with
+        // `LZ4 error: ERROR_frameType_unknown`. Exercise all 11 single,
+        // multipart, SSE-C, and SSE-S3 upgrade and replication layouts without
+        // disk compression for beta.11.
+        bucket_config_server_env()
+    } else {
+        layout_server_env()
+    };
 
     let mut env = RustFSTestEnvironment::new().await?;
     env.start_rustfs_server_from_binary(&previous_binary, vec![], &server_env)
@@ -4373,12 +4387,7 @@ async fn direct_upgrade_from_previous_release_preserves_multipart_layouts() -> T
 
     let mut cases = layout_cases();
     for case in cases.iter_mut() {
-        let content_type = if beta11_source && case.key.ends_with(".bin") {
-            "application/octet-stream"
-        } else {
-            "text/plain"
-        };
-        layout_write_with_content_type(&old_client, case, content_type).await?;
+        layout_write(&old_client, case).await?;
         let head = layout_head(&old_client, case).await?;
         case.source_etag = head
             .e_tag()
