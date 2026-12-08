@@ -306,6 +306,7 @@ pub(crate) mod server {
         }
 
         pub(crate) use crate::storage::storage_api::ecstore_disk::DiskStore;
+        pub(crate) use crate::storage::storage_api::ecstore_rpc::PeerDriveAdmissionView;
         pub(crate) use crate::storage::storage_api::{
             Endpoint, EndpointServerPools, PeerRestClient, get_global_notification_sys, is_dist_erasure,
         };

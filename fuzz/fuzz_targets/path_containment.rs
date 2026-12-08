@@ -89,7 +89,43 @@ fn has_dot_segments(path: &str) -> bool {
     })
 }
 
+#[cfg(unix)]
+fn check_mount_root_selection(data: &[u8]) {
+    use path_containment_storage_api::fuzz_configured_mount_root;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let mut fields = data.splitn(3, |byte| *byte == b'\n');
+    let configured = Path::new(OsStr::from_bytes(fields.next().unwrap_or_default()));
+    let canonical = Path::new(OsStr::from_bytes(fields.next().unwrap_or_default()));
+    let roots = OsStr::from_bytes(fields.next().unwrap_or_default());
+    let selected = fuzz_configured_mount_root(configured, canonical, roots);
+
+    // Walk both ancestor chains from deepest to shallowest. Preserve the
+    // last configured root if both chains match at the same depth.
+    let roots: Vec<_> = std::env::split_paths(roots).collect();
+    let max_depth = configured.components().count().max(canonical.components().count());
+    for depth in (1..=max_depth).rev() {
+        let matches_at_depth = |path: &Path, root: &Path| {
+            path.ancestors()
+                .any(|ancestor| ancestor == root && ancestor.components().count() == depth)
+        };
+        if let Some(expected) = roots
+            .iter()
+            .rev()
+            .find(|root| root.is_absolute() && (matches_at_depth(configured, root) || matches_at_depth(canonical, root)))
+        {
+            assert_eq!(selected.as_ref(), Some(expected));
+            return;
+        }
+    }
+    assert!(selected.is_none());
+}
+
 fuzz_target!(|data: &[u8]| {
+    #[cfg(unix)]
+    check_mount_root_selection(&data[..data.len().min(512)]);
+
     let (bucket, base_object, extra, flags) = parse_case(data);
     let object = materialize_object(base_object, &extra, &flags);
 

@@ -40,11 +40,11 @@ use super::{
 use crate::storage_api::error::StorageError;
 use crate::storage_api::server::readiness::contract::admin::{DiskSetSelector, StorageAdminApi};
 use crate::storage_api::server::readiness::{
-    DiskStore, EndpointServerPools, PeerRestClient, disk_endpoint_snapshot, get_global_notification_sys, is_dist_erasure,
+    DiskStore, Endpoint, EndpointServerPools, PeerDriveAdmissionView, PeerRestClient, disk_endpoint_snapshot,
+    get_global_notification_sys, is_dist_erasure,
 };
 use futures::{Stream, StreamExt, stream::FuturesUnordered};
-use rustfs_madmin::BackendInfo;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::time::Duration;
 use tracing::{debug, info, warn};
@@ -110,68 +110,84 @@ impl fmt::Display for PeerDriveAdmissionError {
 /// Reuses the node readiness inputs (cached lock-client reachability and the
 /// in-memory drive health tracker); no disk-info RPC or filesystem probe runs.
 pub(crate) async fn observe_peer_drive_admission(host: &str) -> Result<Vec<PeerDriveObservation>, PeerDriveAdmissionError> {
-    let (Some(store), Some(endpoint_pools)) = (
-        runtime_sources::current_object_store_handle(),
-        runtime_sources::current_endpoints_handle(),
-    ) else {
+    let Some(store) = runtime_sources::current_object_store_handle() else {
         return Err(PeerDriveAdmissionError::NotInitialized);
     };
-    if !is_remote_topology_host(&endpoint_pools, host) {
-        return Err(PeerDriveAdmissionError::UnknownHost);
-    }
+    // Select sets from the same store generation whose drive inventory we read.
+    let endpoints = store.pools.iter().flat_map(|pool| pool.endpoints.endpoints.as_ref().iter());
+    let sets = remote_host_sets(endpoints, host)?;
     let host_online = lock_host_is_online_for_readmission(host).await;
-    host_drive_observations(store.as_ref(), host, host_online)
+    host_drive_observations(store.as_ref(), &sets, host, host_online)
         .await
         .map_err(PeerDriveAdmissionError::Storage)
 }
 
-fn is_remote_topology_host(endpoint_pools: &EndpointServerPools, host: &str) -> bool {
-    !host.is_empty()
-        && endpoint_pools
-            .as_ref()
-            .iter()
-            .flat_map(|pool| pool.endpoints.as_ref().iter())
-            .any(|endpoint| !endpoint.is_local && endpoint.host_port() == host)
+fn remote_host_sets<'a>(
+    endpoints: impl IntoIterator<Item = &'a Endpoint>,
+    host: &str,
+) -> Result<BTreeSet<(usize, usize)>, PeerDriveAdmissionError> {
+    if host.is_empty() {
+        return Err(PeerDriveAdmissionError::UnknownHost);
+    }
+    let host_without_port = host.rsplit_once(':').map(|(name, _)| name);
+    let mut sets = BTreeSet::new();
+    for endpoint in endpoints {
+        let Some(host_name) = endpoint.url.host_str() else {
+            continue;
+        };
+        // Default-port identities omit the port, including for bracketed IPv6.
+        if endpoint.is_local || (host_name != host && Some(host_name) != host_without_port) || endpoint.host_port() != host {
+            continue;
+        }
+        let (Ok(pool_idx), Ok(set_idx)) = (usize::try_from(endpoint.pool_idx), usize::try_from(endpoint.set_idx)) else {
+            return Err(PeerDriveAdmissionError::Storage(StorageError::other(
+                "remote drive has invalid pool or set indices",
+            )));
+        };
+        sets.insert((pool_idx, set_idx));
+    }
+    if sets.is_empty() {
+        return Err(PeerDriveAdmissionError::UnknownHost);
+    }
+    Ok(sets)
 }
 
 pub(super) async fn host_drive_observations<S>(
     store: &S,
+    sets: &BTreeSet<(usize, usize)>,
     host: &str,
     host_online: bool,
 ) -> Result<Vec<PeerDriveObservation>, StorageError>
 where
-    S: StorageAdminApi<BackendInfo = BackendInfo, Disk = DiskStore, Error = StorageError>,
+    S: StorageAdminApi<Disk = DiskStore, Error = StorageError>,
 {
     tokio::time::timeout(NODE_STORAGE_READINESS_TIMEOUT, async {
-        let backend = store.backend_info().await;
         let mut drives = Vec::new();
-        for (pool_idx, &set_count) in backend.total_sets.iter().enumerate() {
-            for set_idx in 0..set_count {
-                for disk in store
-                    .disk_set_inventory(DiskSetSelector::new(pool_idx, set_idx))
-                    .await?
-                    .into_iter()
-                    .flatten()
-                {
-                    let endpoint = disk_endpoint_snapshot(&disk);
-                    if endpoint.is_local || endpoint.host_port() != host {
-                        continue;
-                    }
-                    let (pool_index, set_index, disk_index) = (endpoint.pool_idx, endpoint.set_idx, endpoint.disk_idx);
-                    let runtime_state = disk.runtime_state();
-                    let online = host_online && runtime_state.is_strictly_online();
-                    if !online {
-                        disk.request_recovery_probe();
-                    }
-                    drives.push(PeerDriveObservation {
-                        pool_index,
-                        set_index,
-                        disk_index,
-                        online,
-                        host_online,
-                        runtime_state: runtime_state.as_str().to_string(),
-                    });
+        for &(pool_idx, set_idx) in sets {
+            for disk in store
+                .disk_set_inventory(DiskSetSelector::new(pool_idx, set_idx))
+                .await?
+                .into_iter()
+                .flatten()
+            {
+                let endpoint = disk_endpoint_snapshot(&disk);
+                if endpoint.is_local || endpoint.host_port() != host {
+                    continue;
                 }
+                let (pool_index, set_index, disk_index) = (endpoint.pool_idx, endpoint.set_idx, endpoint.disk_idx);
+                let runtime_state = disk.runtime_state();
+                let online = host_online && runtime_state.is_strictly_online();
+                if !online {
+                    disk.request_recovery_probe();
+                }
+                drives.push(PeerDriveObservation {
+                    pool_index,
+                    set_index,
+                    disk_index,
+                    online,
+                    host_online,
+                    runtime_state: runtime_state.as_str().to_string(),
+                });
             }
         }
         Ok(drives)
@@ -249,18 +265,10 @@ pub(super) fn readmission_plan(endpoint_pools: &EndpointServerPools) -> Result<R
     Ok(ReadmissionPlan { local_host, sets })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct PeerDriveView {
-    pub(super) pool_index: i32,
-    pub(super) set_index: i32,
-    pub(super) disk_index: i32,
-    pub(super) online: bool,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum PeerProbe {
     /// The peer answered with its view of this node's drives.
-    Answered(Vec<PeerDriveView>),
+    Answered(Vec<PeerDriveAdmissionView>),
     /// The peer predates the RPC and will never answer.
     Unsupported,
     /// The RPC failed or timed out; the peer may answer later.
@@ -366,13 +374,24 @@ struct ReadmissionRound<'a> {
     plan: &'a ReadmissionPlan,
     memberships: HashMap<&'a str, Vec<(usize, PeerVote)>>,
     sets: Vec<SetVotes>,
+    local_slot_indices: HashMap<(i32, i32, i32), usize>,
+    local_slot_offsets: Vec<usize>,
+    online_slots: Vec<bool>,
     progress: ReadmissionProgress,
 }
 
 impl<'a> ReadmissionRound<'a> {
     fn new(plan: &'a ReadmissionPlan) -> Self {
         let mut memberships: HashMap<&str, Vec<(usize, PeerVote)>> = HashMap::new();
+        let mut local_slot_indices = HashMap::new();
+        let mut local_slot_offsets = Vec::with_capacity(plan.sets.len() + 1);
+        let mut slot_count = 0;
         for (index, set) in plan.sets.iter().enumerate() {
+            local_slot_offsets.push(slot_count);
+            for &disk_index in &set.local_disks {
+                local_slot_indices.insert((set.pool_index, set.set_index, disk_index), slot_count);
+                slot_count += 1;
+            }
             for host in &set.peers {
                 memberships
                     .entry(host.as_str())
@@ -380,10 +399,14 @@ impl<'a> ReadmissionRound<'a> {
                     .push((index, PeerVote::Unreachable));
             }
         }
+        local_slot_offsets.push(slot_count);
         Self {
             plan,
             memberships,
             sets: vec![SetVotes::default(); plan.sets.len()],
+            local_slot_indices,
+            local_slot_offsets,
+            online_slots: vec![false; slot_count],
             progress: ReadmissionProgress::unobserved(plan.sets.len()),
         }
     }
@@ -398,35 +421,38 @@ impl<'a> ReadmissionRound<'a> {
         self.progress = ReadmissionProgress::unobserved(self.plan.sets.len());
     }
 
-    fn update_peer(&mut self, host: &str, mut classify: impl FnMut(&ReadmissionSet) -> PeerVote) {
+    fn update_peer(&mut self, host: &str, mut classify: impl FnMut(&[bool]) -> PeerVote) {
         let Some(edges) = self.memberships.get_mut(host) else { return };
         for (index, vote) in edges {
             // Indices and previous votes come only from the configured plan.
             let set = &self.plan.sets[*index];
             let counts = &mut self.sets[*index];
             let before = counts.state(set);
-            let next = classify(set);
+            let slots = self.local_slot_offsets[*index]..self.local_slot_offsets[*index + 1];
+            let next = classify(&self.online_slots[slots]);
             counts.replace(*vote, next);
             *vote = next;
             self.progress.replace(before, counts.state(set));
         }
     }
 
-    fn observe_drives(&mut self, host: &str, drives: impl IntoIterator<Item = PeerDriveView>) {
+    fn observe_drives(&mut self, host: &str, drives: impl IntoIterator<Item = PeerDriveAdmissionView>) {
         if !self.memberships.contains_key(host) {
             return;
         }
-        let online = drives
-            .into_iter()
-            .filter(|drive| drive.online)
-            .map(|drive| (drive.pool_index, drive.set_index, drive.disk_index))
-            .collect::<HashSet<_>>();
-        self.update_peer(host, |set| {
-            if set
-                .local_disks
-                .iter()
-                .all(|disk| online.contains(&(set.pool_index, set.set_index, *disk)))
+        // Scratch space belongs to one reply and is bounded by the local plan.
+        self.online_slots.fill(false);
+        for drive in drives {
+            if drive.online
+                && let Some(&index) = self
+                    .local_slot_indices
+                    .get(&(drive.pool_index, drive.set_index, drive.disk_index))
             {
+                self.online_slots[index] = true;
+            }
+        }
+        self.update_peer(host, |slots| {
+            if slots.iter().all(|online| *online) {
                 PeerVote::Admitted
             } else {
                 PeerVote::Waiting
@@ -479,7 +505,7 @@ pub(super) enum ReadmissionOutcome {
 /// grace while polling RPCs and sleeping. Pending read-only RPCs are cancelled
 /// once all sets have quorum, an unsupported fleet cannot supply it, or a bound
 /// expires. Votes are never carried between rounds.
-pub(super) async fn wait_for_peer_readmission_with<P, S>(
+pub(super) async fn wait_for_peer_readmission_with<P, S, H>(
     plan: &ReadmissionPlan,
     deadline: tokio::time::Instant,
     poll_interval: Duration,
@@ -488,7 +514,8 @@ pub(super) async fn wait_for_peer_readmission_with<P, S>(
 ) -> ReadmissionOutcome
 where
     P: FnMut() -> S,
-    S: Stream<Item = (String, PeerProbe)>,
+    S: Stream<Item = (H, PeerProbe)>,
+    H: AsRef<str>,
 {
     let started = tokio::time::Instant::now();
     let mut unreachable_since: Option<tokio::time::Instant> = None;
@@ -525,7 +552,7 @@ where
                 next = round.next() => next,
             };
             let complete = if let Some((host, reply)) = next {
-                votes.observe(&host, reply);
+                votes.observe(host.as_ref(), reply);
                 false
             } else {
                 true
@@ -583,25 +610,16 @@ where
 }
 
 fn probe_peers<'a>(
-    clients: &'a [(String, PeerRestClient)],
+    clients: &'a [&'a PeerRestClient],
     local_host: &'a str,
     timeout: Duration,
-) -> impl Stream<Item = (String, PeerProbe)> + 'a {
+) -> impl Stream<Item = (&'a str, PeerProbe)> + 'a {
     clients
         .iter()
-        .map(|(host, client)| async move {
+        .map(|client| async move {
+            let host = client.topology_member();
             let probe = match tokio::time::timeout(timeout, client.peer_drive_admission(local_host)).await {
-                Ok(Ok(Some(drives))) => PeerProbe::Answered(
-                    drives
-                        .into_iter()
-                        .map(|drive| PeerDriveView {
-                            pool_index: drive.pool_index,
-                            set_index: drive.set_index,
-                            disk_index: drive.disk_index,
-                            online: drive.online,
-                        })
-                        .collect(),
-                ),
+                Ok(Ok(Some(drives))) => PeerProbe::Answered(drives),
                 Ok(Ok(None)) => PeerProbe::Unsupported,
                 Ok(Err(err)) => {
                     debug!(
@@ -617,7 +635,7 @@ fn probe_peers<'a>(
                 }
                 Err(_) => PeerProbe::Unreachable,
             };
-            (host.clone(), probe)
+            (host, probe)
         })
         .collect::<FuturesUnordered<_>>()
 }
@@ -647,7 +665,6 @@ pub(super) async fn wait_for_startup_peer_readmission(deadline: tokio::time::Ins
         .iter()
         .flatten()
         .filter(|client| peers.contains(client.topology_member()))
-        .map(|client| (client.topology_member().to_string(), client.clone()))
         .collect::<Vec<_>>();
     let timeout = health_cluster_timeout();
     let local_host = plan.local_host.as_str();
@@ -708,7 +725,7 @@ pub(super) fn log_readmission_outcome(outcome: &ReadmissionOutcome) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage_api::server::readiness::{Endpoint, Endpoints, PoolEndpoints};
+    use crate::storage_api::server::readiness::{Endpoints, PoolEndpoints};
     use std::future::Future;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -756,7 +773,7 @@ mod tests {
     }
 
     fn answered(online: bool) -> PeerProbe {
-        PeerProbe::Answered(vec![PeerDriveView {
+        PeerProbe::Answered(vec![PeerDriveAdmissionView {
             pool_index: 0,
             set_index: 0,
             disk_index: 2,
@@ -1132,7 +1149,7 @@ mod tests {
         ))
         .expect("two shared sets");
         let second_set = || {
-            PeerProbe::Answered(vec![PeerDriveView {
+            PeerProbe::Answered(vec![PeerDriveAdmissionView {
                 pool_index: 0,
                 set_index: 1,
                 disk_index: 1,
@@ -1143,13 +1160,13 @@ mod tests {
         // never let their replies supply votes for set 1.
         let first_set_with_extra_views = || {
             PeerProbe::Answered(vec![
-                PeerDriveView {
+                PeerDriveAdmissionView {
                     pool_index: 0,
                     set_index: 0,
                     disk_index: 2,
                     online: true,
                 },
-                PeerDriveView {
+                PeerDriveAdmissionView {
                     pool_index: 0,
                     set_index: 1,
                     disk_index: 1,
@@ -1372,7 +1389,7 @@ mod tests {
         second.pool_index = 1;
         plan.sets.push(second);
         let mut round = ReadmissionRound::new(&plan);
-        let drive = |pool_index, disk_index, online| PeerDriveView {
+        let drive = |pool_index, disk_index, online| PeerDriveAdmissionView {
             pool_index,
             set_index: 0,
             disk_index,
@@ -1424,6 +1441,17 @@ mod tests {
                 ..Default::default()
             }
         );
+
+        round.observe_drives("node-0:9000", [drive(0, 2, true), drive(9, 3, true)]);
+        assert_eq!(
+            round.progress,
+            ReadmissionProgress {
+                total_sets: 2,
+                waiting_sets: 2,
+                ..Default::default()
+            },
+            "a new reply cannot reuse online slots from the previous reply"
+        );
     }
 
     #[test]
@@ -1444,7 +1472,7 @@ mod tests {
         for peer in 1..16 {
             let drives = (0..64).map(|set_index| {
                 visited.set(visited.get() + 1);
-                PeerDriveView {
+                PeerDriveAdmissionView {
                     pool_index: 0,
                     set_index,
                     disk_index: 0,
@@ -1545,19 +1573,52 @@ mod tests {
     }
 
     #[test]
-    fn peer_side_rejects_hosts_outside_its_remote_topology() {
+    fn peer_side_preserves_the_existing_host_and_port_spelling() {
+        let mut drive = endpoint("node-1", false, 0, 0);
+        drive.url = url::Url::parse("https://[2001:db8::1]:443/data").expect("valid IPv6 endpoint");
+        let host = drive.host_port();
+        assert_eq!(host, "[2001:db8::1]");
+        assert_eq!(remote_host_sets([&drive], &host).expect("known host"), BTreeSet::from([(0, 0)]));
+        assert!(matches!(
+            remote_host_sets([&drive], "[2001:db8::1]:443"),
+            Err(PeerDriveAdmissionError::UnknownHost)
+        ));
+        drive.url = url::Url::parse("https://node-1/data").expect("valid default-port endpoint");
+        assert_eq!(
+            remote_host_sets([&drive], "node-1").expect("known host without port"),
+            BTreeSet::from([(0, 0)])
+        );
+    }
+
+    #[test]
+    fn peer_side_selects_distinct_sets_for_the_remote_host() {
+        let mut other_pool = endpoint("node-2", false, 0, 0);
+        other_pool.pool_idx = 1;
         let topology = pools(
-            1,
-            3,
+            2,
+            4,
             vec![
                 endpoint("node-0", true, 0, 0),
                 endpoint("node-1", false, 0, 1),
                 endpoint("node-2", false, 0, 2),
+                endpoint("node-2", false, 0, 3),
+                endpoint("node-1", false, 1, 0),
             ],
         );
-        assert!(is_remote_topology_host(&topology, "node-2:9000"));
-        assert!(!is_remote_topology_host(&topology, "node-0:9000"), "a node does not answer for itself");
-        assert!(!is_remote_topology_host(&topology, "node-9:9000"));
-        assert!(!is_remote_topology_host(&topology, ""));
+        let second = pools(1, 1, vec![other_pool]);
+        let all = || {
+            topology
+                .as_ref()
+                .iter()
+                .chain(second.as_ref())
+                .flat_map(|pool| pool.endpoints.as_ref().iter())
+        };
+        assert_eq!(
+            remote_host_sets(all(), "node-2:9000").expect("known remote host"),
+            BTreeSet::from([(0, 0), (1, 0)])
+        );
+        for host in ["node-0:9000", "node-9:9000", ""] {
+            assert!(matches!(remote_host_sets(all(), host), Err(PeerDriveAdmissionError::UnknownHost)));
+        }
     }
 }
