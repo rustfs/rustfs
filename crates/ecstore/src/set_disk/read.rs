@@ -1436,7 +1436,7 @@ impl SetDisks {
         purpose: MetadataReadPurpose,
         disks: &[Option<DiskStore>],
     ) -> Option<GetObjectFileInfo> {
-        let disk_object = rustfs_utils::path::encode_dir_object(object);
+        let disk_object = rustfs_utils::path::encode_dir_object_ref(object);
         let (raw, errs) = Self::read_all_raw_file_info(disks, bucket, &disk_object, false).await;
         if errs
             .iter()
@@ -1473,8 +1473,16 @@ impl SetDisks {
         // Use the stored header for equal-time ordering: re-encoding a selected
         // FileInfo can change legacy signatures or omit part-checksum metadata.
         let selected_header = |snapshot: &GetObjectFileInfo| {
-            let mut selected = snapshot.fi().clone();
-            selected.data = None;
+            let selected = snapshot.fi();
+            let without_data;
+            let selected = if selected.data.is_some() {
+                let mut metadata = selected.clone();
+                metadata.data = None;
+                without_data = metadata;
+                &without_data
+            } else {
+                selected
+            };
             let selected_version = selected.version_id.unwrap_or_else(uuid::Uuid::nil);
             let mut version_buffer = uuid::Uuid::encode_buffer();
             let version_id = selected_version.as_hyphenated().encode_lower(&mut version_buffer);
@@ -1509,7 +1517,7 @@ impl SetDisks {
                 original.is_latest = selected.is_latest;
                 original.successor_mod_time = selected.successor_mod_time;
                 original.num_versions = selected.num_versions;
-                (original == selected).then_some(version.header.clone())
+                (&original == selected).then_some(version.header.clone())
             })
         };
 
