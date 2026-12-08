@@ -1240,14 +1240,14 @@ def check_ilm_build_budget(root: Path) -> list[str]:
         producer_steps = jobs.get("workspace-lint-and-build", {}).get("steps", [])
         setups = [item for item in producer_steps if item.get("uses") == "./.github/actions/setup"]
         if len(setups) != 1 or str(setups[0].get("with", {}).get("install-fast-linker", "")).lower() != "true":
-            return ["workspace archive must enable install-fast-linker for the six-worker Cargo build budget"]
+            return ["workspace archive must enable install-fast-linker for the workspace archive build"]
         builds = [item for item in producer_steps if "ci_test_artifact.py build --configuration workspace" in item.get("run", "")]
         if len(builds) != 1:
             return ["ILM integration requires one workspace archive producer"]
         budget = builds[0].get("env", {}).get("CARGO_BUILD_JOBS", "")
         # Execution reuses this archive and does not invoke Cargo builds.
-        if str(budget) != "6":
-            return ["workspace archive must use the measured six-worker Cargo build budget"]
+        if str(budget) != "2":
+            return ["workspace archive must use the measured two-worker Cargo build budget"]
     except (OSError, KeyError, TypeError, ValueError) as error:
         return [f"invalid ILM workflow contract: {error}"]
     return []
@@ -6214,12 +6214,12 @@ class SelfTests(unittest.TestCase):
             workflow.write_text(valid)
             self.assertEqual(check_ilm_build_budget(root), [])
             for old, new in (
-                ('CARGO_BUILD_JOBS: "6"', 'CARGO_BUILD_JOBS: "2"'),
-                ('CARGO_BUILD_JOBS: "6"', 'CARGO_BUILD_JOBS: "8"'),
+                ('CARGO_BUILD_JOBS: "2"', 'CARGO_BUILD_JOBS: "3"'),
+                ('CARGO_BUILD_JOBS: "2"', 'CARGO_BUILD_JOBS: "6"'),
                 (
-                    'CARGO_BUILD_JOBS: "6"',
+                    'CARGO_BUILD_JOBS: "2"',
                     "CARGO_BUILD_JOBS: ${{ (github.event_name == 'push' "
-                    "|| github.event_name == 'workflow_dispatch') && '8' || '6' }}",
+                    "|| github.event_name == 'workflow_dispatch') && '6' || '2' }}",
                 ),
                 ("install-fast-linker: 'true'", "install-fast-linker: 'false'"),
                 ("outputs.mode == 'full'", "outputs.mode == 'docs'"),
@@ -6239,7 +6239,7 @@ class SelfTests(unittest.TestCase):
                 workflow.write_text(valid.replace(old, new))
                 self.assertTrue(check_ilm_build_budget(root), (old, new))
             # Formatting and the consumer job ID are not execution contracts.
-            workflow.write_text(valid.replace('CARGO_BUILD_JOBS: "6"', 'CARGO_BUILD_JOBS: 6'))
+            workflow.write_text(valid.replace('CARGO_BUILD_JOBS: "2"', 'CARGO_BUILD_JOBS: 2'))
             self.assertEqual(check_ilm_build_budget(root), [])
             workflow.write_text(valid.replace("  workspace-tests:", "  renamed-workspace-tests:"))
             self.assertEqual(check_ilm_build_budget(root), [])
