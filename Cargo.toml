@@ -354,7 +354,7 @@ moka = { version = "0.12.16" }
 netif = "0.1.6"
 num_cpus = { version = "1.17.0" }
 nvml-wrapper = "0.13.0"
-object = { version = "=0.41.0", default-features = false }
+object = { version = "=0.41.1", default-features = false }
 object_store_lance = { package = "object_store", version = "=0.14.2", default-features = false }
 parking_lot = "0.13.0"
 same-file = "1.0.6"
@@ -404,7 +404,7 @@ urlencoding = "2.1.3"
 uuid = { version = "1.29.3" }
 vaultrs = { version = "0.8.0" }
 tar = "0.4.46"
-walkdir = "2.5.1"
+walkdir = "3.0.0"
 winapi-util = "0.1.11"
 windows = { version = "0.101.0" }
 windows-sys = "0.101.0"
@@ -426,11 +426,10 @@ opentelemetry-stdout = { version = "0.33.2" }
 pyroscope = { version = "2.1.5" }
 
 # FTP and SFTP
-libunftp = { version = "0.25.1", default-features = false }
+libunftp = { version = "0.26.0", default-features = false }
 unftp-core = "0.1.1"
 suppaftp = { version = "13.1.0" }
-# Connect and OIDC fixtures require the P-256 default used by this release.
-rcgen = { version = "=0.14.10", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
+rcgen = { version = "=0.14.12", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
 russh = { version = "0.66.1" }
 russh-sftp = "4.0.0"
 
@@ -440,7 +439,7 @@ dav-server = { version = "0.12.0", default-features = false }
 # Performance Analysis and Memory Profiling
 rustfs-mimalloc = { version = "0.8.0" }
 # Hotpath 0.33 infers type-qualified names for methods without explicit labels or impl_type.
-hotpath = { version = "=0.33.1", default-features = false }
+hotpath = { version = "=0.33.3", default-features = false }
 # Snapshot testing for output format regression detection
 insta = { version = "1.49" }
 

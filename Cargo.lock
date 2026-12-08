@@ -73,7 +73,6 @@ checksum = "df3ca8d1551af9c10613a1d38022524dc2ea76206f87b36e9d273bbe8e3e8d05"
 dependencies = [
  "cfg-if",
  "const-random",
- "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -340,7 +339,7 @@ dependencies = [
  "cap-std",
  "thiserror 2.0.21",
  "tokio",
- "walkdir",
+ "walkdir 2.5.1",
  "windows-sys 0.60.2",
 ]
 
@@ -1656,7 +1655,7 @@ dependencies = [
  "cexpr",
  "clang-sys",
  "log",
- "prettyplease 0.2.37",
+ "prettyplease 0.3.0",
  "proc-macro2",
  "quote",
  "regex",
@@ -2677,7 +2676,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tinytemplate",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -4307,7 +4306,7 @@ dependencies = [
  "url",
  "urlencoding",
  "uuid",
- "walkdir",
+ "walkdir 3.0.0",
  "zip",
  "zstd 0.14.5",
 ]
@@ -5517,9 +5516,9 @@ dependencies = [
 
 [[package]]
 name = "hotpath"
-version = "0.33.1"
+version = "0.33.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e68c67280a589200540a7da751fc2dff99501655ff59623c0fba299a68abcd8b"
+checksum = "d5652e0290d1c98497b65ca4205d2b8ae06868145ee46e27359f5ace137a00bc"
 dependencies = [
  "arc-swap",
  "async-channel",
@@ -5552,15 +5551,15 @@ dependencies = [
 
 [[package]]
 name = "hotpath-drain"
-version = "0.33.1"
+version = "0.33.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a3cbd090836fa4f0e43e75ae635237cfec58f6f1f2f6de14c2683a8f6e36de4e"
+checksum = "f94b164a67a6a2d28b03cb6c7d738f4bdb870987c27313aa3e48294b19f9db1c"
 
 [[package]]
 name = "hotpath-macros"
-version = "0.33.1"
+version = "0.33.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b4db3c637c6c3cf7120ab641f12f83aa19dfa015679ac1b29e16b15684c7a3e3"
+checksum = "fee0be156154847eeb16120b5e7ec0018203cff36253ff6593de649a9cef4d5f"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -6192,7 +6191,7 @@ dependencies = [
  "log",
  "simd_cesu8",
  "thiserror 2.0.21",
- "walkdir",
+ "walkdir 2.5.1",
  "windows-link 0.2.1",
 ]
 
@@ -7086,9 +7085,9 @@ dependencies = [
 
 [[package]]
 name = "libunftp"
-version = "0.25.1"
+version = "0.26.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10f316e1fae9d332237166aee2201a3f311259a41859053c7c77a14c492e6eae"
+checksum = "fd74051668f9f5506179e1058bac3aeee65a12d408373d8898f522c8c7fdf352"
 dependencies = [
  "async-trait",
  "bitflags 2.13.2",
@@ -7099,8 +7098,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.4",
  "lazy_static",
- "moka",
- "nix 0.31.4",
+ "nix 0.32.0",
  "rustls",
  "rustls-webpki",
  "slog",
@@ -8238,9 +8236,9 @@ dependencies = [
 
 [[package]]
 name = "object"
-version = "0.41.0"
+version = "0.41.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11dbdb66876026054e4ffc8d757d862bdf5df5aebd5c0b95a41f17832a94f7d2"
+checksum = "61d294bc254b94d6535104c15fed6c315463ff2fd097f2c8ee4786c70431001b"
 dependencies = [
  "crc32fast",
  "hashbrown 0.17.2",
@@ -8269,7 +8267,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
- "walkdir",
+ "walkdir 2.5.1",
  "wasm-bindgen-futures",
  "web-time",
 ]
@@ -8296,7 +8294,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
- "walkdir",
+ "walkdir 2.5.1",
  "wasm-bindgen-futures",
  "web-time",
  "windows-sys 0.61.2",
@@ -10046,9 +10044,9 @@ dependencies = [
 
 [[package]]
 name = "rcgen"
-version = "0.14.10"
+version = "0.14.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8774e05a7d0de114588e6a28fe7e71694b82614ed569d86d8b389dfbc98b8ad8"
+checksum = "583c44c2a24fa99b42f798a62fb22a13ec819d1d381d58a424453ebfda8e724e"
 dependencies = [
  "aws-lc-rs",
  "pem 4.0.0",
@@ -10577,7 +10575,7 @@ checksum = "e98f580cf7a2863aeb6827800283f52cbe6fb3f3bb7c1843783f903c16dcb8ad"
 dependencies = [
  "rust-embed-impl",
  "rust-embed-utils",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -10592,7 +10590,7 @@ dependencies = [
  "rust-embed-utils",
  "shellexpand",
  "syn 2.0.119",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -10602,7 +10600,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "915e33dccbe7deb2b8a342dc4c517503fe85e0230ddbae40a4fb0220493dad9b"
 dependencies = [
  "sha2 0.11.3",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -10689,7 +10687,7 @@ dependencies = [
  "metrics-util 0.21.0",
  "mime_guess",
  "moka",
- "object 0.41.0",
+ "object 0.41.1",
  "object_store 0.14.2",
  "opentelemetry",
  "opentelemetry-proto",
@@ -10899,7 +10897,7 @@ name = "rustfs-connect-symbol-catalog"
 version = "1.1.0"
 dependencies = [
  "hex-simd",
- "object 0.41.0",
+ "object 0.41.1",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -11403,7 +11401,7 @@ dependencies = [
  "tonic",
  "tracing",
  "uuid",
- "walkdir",
+ "walkdir 3.0.0",
 ]
 
 [[package]]
@@ -11697,7 +11695,7 @@ dependencies = [
  "tar",
  "tempfile",
  "thiserror 2.0.21",
- "walkdir",
+ "walkdir 3.0.0",
  "zip",
  "zstd 0.14.5",
 ]
@@ -11811,7 +11809,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
- "walkdir",
+ "walkdir 3.0.0",
 ]
 
 [[package]]
@@ -12104,7 +12102,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "tokio",
- "walkdir",
+ "walkdir 3.0.0",
 ]
 
 [[package]]
@@ -14067,7 +14065,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -14788,7 +14786,7 @@ version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 dependencies = [
- "rand 0.9.5",
+ "rand 0.10.4",
 ]
 
 [[package]]
@@ -15028,6 +15026,18 @@ checksum = "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403"
 dependencies = [
  "same-file",
  "winapi-util",
+]
+
+[[package]]
+name = "walkdir"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05d7cdb816457d06cd03c1acc71e66b07779ebd36f79365ba39d11f67e2f4886"
+dependencies = [
+ "cc",
+ "libc",
+ "same-file",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
