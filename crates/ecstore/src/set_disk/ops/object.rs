@@ -5503,6 +5503,9 @@ impl SetDisks {
                 } else {
                     base_file_info.clone()
                 };
+                // The disks are already in shard order. Rename can borrow
+                // this metadata directly when its shard index is assigned.
+                pfi.erasure.index = i + 1;
                 if is_inline_buffer {
                     if let Some(shards) = inline_shards.as_mut() {
                         pfi.data = Some(
@@ -17272,6 +17275,7 @@ mod inline_put_commit_path_tests {
                 .read_version("", bucket, object, "", &read_data)
                 .await
                 .unwrap_or_else(|err| panic!("disk {disk_index} should persist inline metadata: {err}"));
+            assert_eq!(file_info.erasure.index, file_info.erasure.distribution[disk_index]);
             assert!(file_info.inline_data(), "disk {disk_index} should mark the shard inline");
             for key in ["x-rustfs-internal-inline-data", "x-minio-internal-inline-data"] {
                 assert_eq!(
@@ -25229,6 +25233,7 @@ mod heterogeneous_pool_put_tests {
                     let stored = disk.read_version("", bucket, object, "", &ReadOptions::default()).await;
                     if index < first_missing {
                         let fi = stored.expect("participating drive should persist object metadata");
+                        assert_eq!(fi.erasure.index, fi.erasure.distribution[index], "{object}, slot {index}");
                         assert_eq!(
                             (fi.erasure.data_blocks, fi.erasure.parity_blocks),
                             (data, parity),
