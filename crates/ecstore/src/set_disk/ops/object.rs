@@ -2396,7 +2396,9 @@ impl OldDataCleanupReceipt {
 }
 
 pub(in crate::set_disk::ops) fn old_data_cleanup_receipt_path(object: &str, old_data_dir: Uuid) -> String {
-    path_join_buf(&[object, &old_data_dir.to_string(), OLD_DATA_CLEANUP_RECEIPT_FILE])
+    let mut uuid_buffer = Uuid::encode_buffer();
+    let old_data_dir = old_data_dir.as_hyphenated().encode_lower(&mut uuid_buffer);
+    path_join_buf(&[object, old_data_dir, OLD_DATA_CLEANUP_RECEIPT_FILE])
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
