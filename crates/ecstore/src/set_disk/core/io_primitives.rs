@@ -3836,6 +3836,16 @@ struct SlotRenameOutcome {
     completion: std::thread::Result<disk::error::Result<disk::RenameDataResp>>,
 }
 
+impl SlotRenameOutcome {
+    fn unavailable_disk(slot: usize) -> Self {
+        Self {
+            slot,
+            dispatch_state: RenameDispatchState::NotDispatched,
+            completion: Ok(Err(DiskError::DiskNotFound)),
+        }
+    }
+}
+
 #[derive(Default)]
 struct RenameFanoutPlan {
     batch_slot_mask: u16,
@@ -5461,6 +5471,11 @@ impl SetDisks {
         let mut tasks = JoinSet::new();
         let (outcome_tx, outcome_rx) = mpsc::channel(disk_count.max(1));
         for context in args.unary_slots(fanout_plan.batch_slot_mask, &successful_completion_rank) {
+            if context.disk.is_none() {
+                // The channel has room for one outcome per physical slot.
+                assert!(outcome_tx.try_send(SlotRenameOutcome::unavailable_disk(context.slot)).is_ok());
+                continue;
+            }
             let outcome_tx = outcome_tx.clone();
             let producer = crate::disk::with_optional_resource_unit(resource_unit.clone(), async move {
                 let outcome = Self::run_unary_rename_slot(context).await;
@@ -6251,11 +6266,7 @@ impl SetDisks {
                 let mut tasks = JoinSet::new();
                 for context in producers.unary_slots(0, &successful_completion_rank) {
                     if context.disk.is_none() {
-                        accept(SlotRenameOutcome {
-                            slot: context.slot,
-                            dispatch_state: RenameDispatchState::NotDispatched,
-                            completion: Ok(Err(DiskError::DiskNotFound)),
-                        });
+                        accept(SlotRenameOutcome::unavailable_disk(context.slot));
                         continue;
                     }
                     #[cfg(test)]
@@ -9670,6 +9681,31 @@ mod tests {
         assert!(online[1].is_none() && online[2].is_none());
         assert!(Arc::ptr_eq(shared[2].as_ref().expect("shared snapshot is intact"), &disk));
         assert!(SetDisks::reuse_completed_rename_disks(Arc::new(vec![Some(disk)]), &errs).is_empty());
+    }
+
+    #[tokio::test]
+    async fn rename_fanout_reports_absent_slots_without_spawning_tasks() {
+        let args = RenameOutcomeProducerArgs {
+            disks: Arc::new(vec![None; 4]),
+            file_infos: Arc::new(Vec::new()),
+            fence_tokens: None,
+            paths: Arc::new(RenameSlotPaths::new("src-bucket", "src", "dst-bucket", "dst")),
+            namespace_owner: None,
+            publication_scope: None,
+            write_quorum: 3,
+            allow_batch: true,
+            dispatch_deadline: None,
+        };
+        let RenameOutcomeProducers { mut outcomes, tasks } =
+            SetDisks::spawn_rename_outcome_producers(args, RenameFanoutPlan::default());
+        assert!(tasks.is_empty());
+        for slot in 0..4 {
+            let outcome = outcomes.recv().await.expect("one outcome per slot");
+            assert_eq!(outcome.slot, slot);
+            assert!(matches!(outcome.dispatch_state, RenameDispatchState::NotDispatched));
+            assert!(matches!(outcome.completion, Ok(Err(DiskError::DiskNotFound))));
+        }
+        assert!(outcomes.recv().await.is_none());
     }
 
     #[tokio::test]
