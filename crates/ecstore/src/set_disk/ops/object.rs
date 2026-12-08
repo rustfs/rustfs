@@ -13091,20 +13091,20 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             // for incomplete or non-sole groups.
             let publication_limit = set_io.as_ref().map(|io| &io.journal_publications);
             let write_quorum = self.set_drive_count / 2 + 1;
-            let commit_groups: Vec<_> = groups
-                .iter()
-                .map(|&index| {
-                    let group = &vers[index];
-                    super::delete_recovery::BatchDeleteCommitGroup {
-                        object: group.name.clone(),
-                        recovery_ticket: recovery_tickets[index].clone(),
-                        transaction_guard: transaction_guards
-                            .get(object_name_disk_identity(&group.name).as_ref())
-                            .cloned(),
-                    }
-                })
-                .collect();
-            let fast_states = if commit_groups.len() >= 2 {
+            let fast_states = if groups.len() >= 2 {
+                let commit_groups: Vec<_> = groups
+                    .iter()
+                    .map(|&index| {
+                        let group = &vers[index];
+                        super::delete_recovery::BatchDeleteCommitGroup {
+                            object: group.name.clone(),
+                            recovery_ticket: recovery_tickets[index].clone(),
+                            transaction_guard: transaction_guards
+                                .get(object_name_disk_identity(&group.name).as_ref())
+                                .cloned(),
+                        }
+                    })
+                    .collect();
                 // Cap permits at BULK_DELETE_JOURNAL_PUBLICATIONS / 4 (= 8) so up to 4
                 // concurrent bulk-delete windows never deadlock on the shared semaphore.
                 let batch_permits = u32::try_from(commit_groups.len().min((BULK_DELETE_JOURNAL_PUBLICATIONS / 4).max(1)))
@@ -13136,7 +13136,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                         fast_receipt_quorum: false,
                         tried_fast_path: false,
                     };
-                    commit_groups.len()
+                    groups.len()
                 ]
             };
             let fallback_groups = groups.into_iter().zip(fast_states).filter_map(|(index, state)| match state {
