@@ -921,6 +921,10 @@ fn public_encryption(encryption: &VectorEffectiveEncryptionV1) -> Option<dto::En
 }
 
 #[cfg(test)]
+#[path = "service/lance_service_tests.rs"]
+mod lance_service_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

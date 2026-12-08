@@ -256,13 +256,6 @@ hotpath-cpu = [
 workspace = true
 
 [dependencies]
-lance = { workspace = true }
-lance-core = { workspace = true }
-lance-file = { workspace = true }
-lance-index = { workspace = true }
-lance-io = { workspace = true }
-lance-table = { workspace = true }
-object_store_lance = { workspace = true }
 hotpath.workspace = true
 # RustFS Internal Crates
 rustfs-heal = { workspace = true }
@@ -315,6 +308,7 @@ rustfs-table-catalog = { workspace = true }
 rustfs-tls-runtime = { workspace = true }
 rustfs-trusted-proxies = { workspace = true }
 rustfs-utils = { workspace = true, features = ["compress", "crypto", "egress", "hash", "http", "io", "net", "obj", "os", "path", "string"] }
+rustfs-vector-lance = { workspace = true }
 rustfs-zip = { workspace = true }
 rustfs-io-core = { workspace = true }
 rustfs-io-metrics = { workspace = true }
@@ -473,4 +467,5 @@ zip = { workspace = true }
 # the ecstore `api::tier::test_util` facade module (rustfs/backlog#1148 ilm-6).
 rustfs-ecstore = { workspace = true, features = ["test-util"] }
 rustfs-heal = { workspace = true, features = ["test-util"] }
+rustfs-vector-lance = { workspace = true, features = ["test-support"] }
 rustfs-console-assets = { workspace = true, features = ["test-fixtures"] }

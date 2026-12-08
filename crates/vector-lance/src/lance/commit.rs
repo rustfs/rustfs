@@ -33,7 +33,7 @@ use lance::{
 };
 use lance_core::cache::{CacheBackend, QuickCacheBackend, QuickCacheShardPolicy};
 use lance_io::object_store::{ObjectStore, ObjectStoreRegistry};
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use lance_table::io::commit::write_manifest_file_to_path;
 use lance_table::{
     format::{IndexMetadata, Manifest, Transaction},
@@ -50,7 +50,7 @@ use crate::table_catalog::{
     VectorCatalogOperationGuard, VectorIndexDefinitionV1,
 };
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use super::manifest::{empty_manifest, manifest_metadata};
 use super::{
     LanceManifestError, ManagedManifestObjects, ManifestIoLimits, VectorIndexManifestSpec,
@@ -61,19 +61,19 @@ use super::{
     spill::EncryptedSpillStore,
 };
 
-pub(crate) struct ManifestPrepareRequest {
+pub struct ManifestPrepareRequest {
     pub parts: CatalogCommitParts,
     pub index: VectorIndexManifestSpec,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct CommittedManifestInfo {
+pub struct CommittedManifestInfo {
     pub reference: CatalogMetadataRef,
     pub manifest_version: u64,
     pub index: VectorIndexManifestSpec,
 }
 
-pub(crate) struct LanceManifestAdapter<B: TableCatalogObjectBackend> {
+pub struct LanceManifestAdapter<B: TableCatalogObjectBackend> {
     inner: Arc<AdapterState<B>>,
 }
 
@@ -97,7 +97,7 @@ struct AdapterState<B: TableCatalogObjectBackend> {
 
 /// Application-owned admission for each maintenance Catalog publication.
 #[async_trait]
-pub(crate) trait MaintenancePublicationAuthorizer: Send + Sync {
+pub trait MaintenancePublicationAuthorizer: Send + Sync {
     /// Recheck the bound resource and current write authority while retaining the original owners.
     async fn authorize(
         &self,
@@ -106,7 +106,7 @@ pub(crate) trait MaintenancePublicationAuthorizer: Send + Sync {
     ) -> Result<(), LanceManifestError>;
 }
 
-pub(crate) struct LanceOperationContext<B: TableCatalogObjectBackend> {
+pub struct LanceOperationContext<B: TableCatalogObjectBackend> {
     pub catalog: Arc<ObjectTableCatalogStore<B>>,
     pub objects: Arc<dyn ManagedManifestObjects>,
     pub access: ManagedObjectAccess,
@@ -222,7 +222,7 @@ impl ValidatedSnapshotCache {
 }
 
 #[derive(Default)]
-pub(crate) struct LanceNumericProofCache {
+pub struct LanceNumericProofCache {
     entries: Mutex<VecDeque<([u8; 32], Option<usize>)>>,
     base_index_proofs: Mutex<VecDeque<([u8; 32], usize)>>,
     snapshot_owner: OnceLock<uuid::Uuid>,
@@ -346,13 +346,13 @@ impl LanceNumericProofCache {
         .with_spill_store(self.spill_store())
     }
 
-    #[cfg(test)]
-    pub(crate) fn has_initialized_session_caches(&self) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn has_initialized_session_caches(&self) -> bool {
         self.session_caches.get().is_some()
     }
 
-    #[cfg(test)]
-    pub(crate) async fn session_cache_entry_counts(&self) -> (usize, usize) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn session_cache_entry_counts(&self) -> (usize, usize) {
         let Some((index_cache, metadata_cache)) = self.session_caches.get() else {
             return (0, 0);
         };
@@ -371,7 +371,7 @@ impl LanceNumericProofCache {
 }
 
 impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
-    pub(crate) fn with_maintenance_control(
+    pub fn with_maintenance_control(
         self,
         control: crate::table_catalog::VectorMaintenanceControl,
     ) -> Result<Self, LanceManifestError> {
@@ -379,7 +379,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
         Ok(self)
     }
 
-    pub(crate) fn with_maintenance_publication_authorizer(
+    pub fn with_maintenance_publication_authorizer(
         mut self,
         authorizer: Arc<dyn MaintenancePublicationAuthorizer>,
     ) -> Result<Self, LanceManifestError> {
@@ -395,7 +395,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
         Ok(self)
     }
 
-    pub(crate) fn with_numeric_proof_cache(mut self, cache: Arc<LanceNumericProofCache>) -> Result<Self, LanceManifestError> {
+    pub fn with_numeric_proof_cache(mut self, cache: Arc<LanceNumericProofCache>) -> Result<Self, LanceManifestError> {
         let inner = Arc::get_mut(&mut self.inner).ok_or(LanceManifestError::ResourceMismatch {
             reason: "numeric cache must be bound before sharing the adapter",
         })?;
@@ -404,7 +404,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
         Ok(self)
     }
 
-    pub(crate) fn new_guarded(
+    pub fn new_guarded(
         context: LanceOperationContext<B>,
         name: CatalogName,
         index: VectorIndexManifestSpec,
@@ -438,8 +438,8 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
         Ok(adapter)
     }
 
-    #[cfg(test)]
-    pub(crate) fn new(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new(
         catalog: Arc<ObjectTableCatalogStore<B>>,
         objects: Arc<dyn ManagedManifestObjects>,
         access: ManagedObjectAccess,
@@ -505,13 +505,13 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
         )
     }
 
-    pub(crate) fn index_from_catalog(
+    pub fn index_from_catalog(
         entry: &crate::table_catalog::VectorCatalogEntry,
     ) -> Result<VectorIndexManifestSpec, LanceManifestError> {
         LanceManifestDescriptorV1::index_from_catalog(entry.head(), entry.definition())
     }
 
-    pub(crate) fn prepare_initial_manifest<'a>(
+    pub fn prepare_initial_manifest<'a>(
         &'a self,
         access: &'a ManagedObjectAccess,
         request: ManifestPrepareRequest,
@@ -570,8 +570,8 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) async fn prepare_empty_index(
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn prepare_empty_index(
         &self,
         access: &ManagedObjectAccess,
         request: ManifestPrepareRequest,
@@ -589,8 +589,8 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
             .await
     }
 
-    #[cfg(test)]
-    pub(crate) async fn commit_empty_index(
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn commit_empty_index(
         &self,
         access: &ManagedObjectAccess,
         request: ManifestPrepareRequest,
@@ -627,8 +627,8 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
         .await
     }
 
-    #[cfg(test)]
-    pub(crate) async fn load_current(
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn load_current(
         &self,
         access: &ManagedObjectAccess,
         resource: &CatalogResourceIdentity,
@@ -640,8 +640,8 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
             .await
     }
 
-    #[cfg(test)]
-    pub(crate) async fn load_committed_version(
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn load_committed_version(
         &self,
         access: &ManagedObjectAccess,
         resource: &CatalogResourceIdentity,
@@ -741,7 +741,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     async fn load_selected(
         &self,
         reference: &CatalogMetadataRef,
@@ -751,7 +751,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
         Ok(self.open_selected(reference, descriptor, version, None).await?.info)
     }
 
-    pub(crate) fn open_catalog_entry<'a>(
+    pub fn open_catalog_entry<'a>(
         &'a self,
         access: &'a ManagedObjectAccess,
         entry: &'a crate::table_catalog::VectorCatalogEntry,
@@ -770,8 +770,8 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
         .boxed()
     }
 
-    #[cfg(test)]
-    pub(crate) async fn open_current(
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn open_current(
         &self,
         access: &ManagedObjectAccess,
         resource: &CatalogResourceIdentity,
@@ -783,7 +783,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
             .await
     }
 
-    pub(crate) fn open_committed_version<'a>(
+    pub fn open_committed_version<'a>(
         &'a self,
         access: &'a ManagedObjectAccess,
         resource: &'a CatalogResourceIdentity,
@@ -844,7 +844,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
         })
     }
 
-    pub(crate) fn put_vectors<'a>(
+    pub fn put_vectors<'a>(
         &'a self,
         access: &'a ManagedObjectAccess,
         request: ManifestPrepareRequest,
@@ -854,11 +854,11 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
             self.inner.check_access(access)?;
             let batch = dataset::record_batch(records, &self.inner.index)?;
             let snapshot = self.write_base(access, &request).await?;
-            #[cfg(test)]
-            if let Some(probe) = crate::vector::fault_test::hit(
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(probe) = crate::fault_test::hit(
                 self.inner.objects.fault_instance_id(),
                 &self.inner.resource,
-                crate::vector::fault_test::FaultPoint::PutBaseOpened,
+                crate::fault_test::FaultPoint::PutBaseOpened,
             ) {
                 let keys = records.iter().map(|record| record.key.clone()).collect::<Vec<_>>();
                 let present = match snapshot
@@ -877,10 +877,8 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                         return Err(error);
                     }
                 };
-                let mut observation = crate::vector::fault_test::FaultObservation::new(
-                    &request.parts.expected_head,
-                    snapshot.info.manifest_version,
-                );
+                let mut observation =
+                    crate::fault_test::FaultObservation::new(&request.parts.expected_head, snapshot.info.manifest_version);
                 observation.selected_keys = keys;
                 observation.present_keys = present.into_iter().map(|row| row.key).collect();
                 probe.pause(observation).await;
@@ -896,7 +894,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
         })
     }
 
-    pub(crate) fn delete_vectors<'a>(
+    pub fn delete_vectors<'a>(
         &'a self,
         access: &'a ManagedObjectAccess,
         request: ManifestPrepareRequest,
@@ -913,38 +911,34 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
         .boxed()
     }
 
-    #[cfg(test)]
-    pub(crate) async fn pause_query_snapshot(
-        &self,
-        snapshot: &DatasetSnapshot<B>,
-        head: &crate::table_catalog::CatalogExpectedHead,
-    ) {
-        if let Some(probe) = crate::vector::fault_test::hit(
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn pause_query_snapshot(&self, snapshot: &DatasetSnapshot<B>, head: &crate::table_catalog::CatalogExpectedHead) {
+        if let Some(probe) = crate::fault_test::hit(
             self.inner.objects.fault_instance_id(),
             &self.inner.resource,
-            crate::vector::fault_test::FaultPoint::QuerySnapshotOpened,
+            crate::fault_test::FaultPoint::QuerySnapshotOpened,
         ) {
-            let observation = crate::vector::fault_test::FaultObservation::new(head, snapshot.info.manifest_version);
+            let observation = crate::fault_test::FaultObservation::new(head, snapshot.info.manifest_version);
             probe.pause(observation).await;
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn maintenance_fault_context(
         &self,
         request: &ManifestPrepareRequest,
         manifest_version: u64,
         job: &crate::table_catalog::VectorMaintenanceJobV1,
         stage: &'static str,
-    ) -> crate::vector::fault_test::FaultContext {
-        let mut observation = crate::vector::fault_test::FaultObservation::new(&request.parts.expected_head, manifest_version);
-        observation.maintenance = Some(crate::vector::fault_test::MaintenanceObservation {
+    ) -> crate::fault_test::FaultContext {
+        let mut observation = crate::fault_test::FaultObservation::new(&request.parts.expected_head, manifest_version);
+        observation.maintenance = Some(crate::fault_test::MaintenanceObservation {
             job_id: *job.job_id(),
             attempt: *job.attempt(),
             stage,
             stage_commit_id: request.parts.commit_id.as_str().to_owned(),
         });
-        crate::vector::fault_test::FaultContext {
+        crate::fault_test::FaultContext {
             instance_id: self.inner.objects.fault_instance_id(),
             resource: self.inner.resource.clone(),
             observation,
@@ -1037,7 +1031,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
             rewrite_id,
             expected_fragments,
             control,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             after_reserve: OnceLock::new(),
         })
     }
@@ -1057,7 +1051,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
     }
 }
 
-pub(crate) struct DatasetSnapshot<B: TableCatalogObjectBackend> {
+pub struct DatasetSnapshot<B: TableCatalogObjectBackend> {
     pub(super) dataset: Arc<Dataset>,
     owner: Arc<AdapterState<B>>,
     info: CommittedManifestInfo,
@@ -1068,11 +1062,11 @@ pub(crate) struct DatasetSnapshot<B: TableCatalogObjectBackend> {
 type LanceBatchStream = BoxStream<'static, Result<Vec<ProjectedVector>, DatasetError>>;
 
 impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
-    pub(crate) fn info(&self) -> &CommittedManifestInfo {
+    pub fn info(&self) -> &CommittedManifestInfo {
         &self.info
     }
 
-    pub(crate) fn get<'a>(
+    pub fn get<'a>(
         &'a self,
         keys: &'a [String],
         projection: VectorProjection,
@@ -1084,7 +1078,7 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
         .boxed()
     }
 
-    pub(crate) fn list_stream<'a>(
+    pub fn list_stream<'a>(
         &'a self,
         offset: u64,
         stride: NonZeroU8,
@@ -1103,8 +1097,8 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) async fn list_batch(
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn list_batch(
         &self,
         offset: u64,
         max_rows: std::num::NonZeroUsize,
@@ -1114,11 +1108,11 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
         dataset::list_batch(&self.dataset, offset, max_rows, projection).await
     }
 
-    pub(crate) fn query_matches<'a>(
+    pub fn query_matches<'a>(
         &'a self,
         query: &'a [f32],
         top_k: std::num::NonZeroUsize,
-        filter: Option<crate::vector::filter::ValidatedFilter>,
+        filter: Option<crate::filter::ValidatedFilter>,
     ) -> BoxFuture<'a, Result<Vec<super::dataset::QueryMatch>, DatasetError>> {
         async move {
             self.owner.check_guard()?;
@@ -1329,7 +1323,7 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
         })
     }
 
-    pub(crate) fn take_rows<'a>(
+    pub fn take_rows<'a>(
         &'a self,
         row_ids: &'a [u64],
         projection: VectorProjection,
@@ -1348,11 +1342,11 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
         if let Some(guard) = &self.guard {
             return guard.check_held().map_err(Into::into);
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             Ok(())
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         {
             Err(LanceManifestError::ResourceMismatch {
                 reason: "Dataset operation has no Catalog guard",
@@ -2144,14 +2138,14 @@ impl<B: TableCatalogObjectBackend> CatalogCommitHandler<B> {
                     .map_err(to_commit_error)?;
                 self.adapter.check_guard().map_err(to_commit_error)?;
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             if self.adapter.guard.is_some()
                 && !self.adapter.objects.has_maintenance_control()
                 && matches!(prepared.operation(), "put-vectors" | "delete-vectors")
-                && let Some(probe) = crate::vector::fault_test::hit(
+                && let Some(probe) = crate::fault_test::hit(
                     self.adapter.objects.fault_instance_id(),
                     &self.adapter.resource,
-                    crate::vector::fault_test::FaultPoint::SdkCandidatePrepared,
+                    crate::fault_test::FaultPoint::SdkCandidatePrepared,
                 )
             {
                 let adapter = LanceManifestAdapter {
@@ -2510,7 +2504,7 @@ pub(super) fn to_commit_error(error: LanceManifestError) -> CommitError {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn from_commit_error(error: CommitError) -> LanceManifestError {
     match error {
         CommitError::CommitConflict => LanceManifestError::ExpectedHeadConflict,
@@ -2524,7 +2518,7 @@ pub(super) struct CompactionCommitHandler<B: TableCatalogObjectBackend> {
     rewrite_id: crate::table_catalog::CatalogCommitId,
     expected_fragments: u32,
     control: crate::table_catalog::VectorMaintenanceControl,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     after_reserve: OnceLock<Arc<CompactionStagePause>>,
 }
 
@@ -2534,16 +2528,16 @@ impl<B: TableCatalogObjectBackend> fmt::Debug for CompactionCommitHandler<B> {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Default)]
 pub(super) struct CompactionStagePause {
     pub(super) entered: tokio::sync::Notify,
     pub(super) release: tokio::sync::Notify,
-    fault_context: OnceLock<crate::vector::fault_test::FaultContext>,
+    fault_context: OnceLock<crate::fault_test::FaultContext>,
 }
 
 impl<B: TableCatalogObjectBackend> CompactionCommitHandler<B> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn pause_after_reserve(&self) -> Arc<CompactionStagePause> {
         self.after_reserve
             .get_or_init(|| Arc::new(CompactionStagePause::default()))
@@ -2702,14 +2696,14 @@ impl<B: TableCatalogObjectBackend> CommitHandler for CompactionCommitHandler<B> 
                 CommitError::OtherError(lance_core::Error::prerequisite_failed("reservation stage already completed"))
             })?;
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if reserve && let Some(pause) = self.after_reserve.get() {
             pause.entered.notify_one();
             if let Some(context) = pause.fault_context.get() {
-                if let Some(probe) = crate::vector::fault_test::hit(
+                if let Some(probe) = crate::fault_test::hit(
                     context.instance_id,
                     &context.resource,
-                    crate::vector::fault_test::FaultPoint::CompactionReserved,
+                    crate::fault_test::FaultPoint::CompactionReserved,
                 ) {
                     match (self.reserve.published_head.get(), self.reserve.published_record.get()) {
                         (Some(head), Some(record)) => {
@@ -3002,7 +2996,7 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
 }
 
 impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
-    pub(crate) fn execute_maintenance<'a>(
+    pub fn execute_maintenance<'a>(
         &'a self,
         work: crate::table_catalog::VectorMaintenanceWork,
         control: crate::table_catalog::VectorMaintenanceControl,
@@ -3082,13 +3076,13 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                 .map_err(maintenance_execution_error)?;
             let outcome = match job.kind() {
                 VectorMaintenanceKind::AnnBuild => {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-support"))]
                     let fault_context =
                         self.maintenance_fault_context(&request, snapshot.info.manifest_version, job, "ann-build");
                     let handler = Arc::new(self.handler(Some(request)));
                     let operation = dataset::build_ann(snapshot.dataset.clone(), &self.inner.index, handler.clone(), &control);
-                    #[cfg(test)]
-                    let operation = crate::vector::fault_test::with_ann_context(fault_context, operation);
+                    #[cfg(any(test, feature = "test-support"))]
+                    let operation = crate::fault_test::with_ann_context(fault_context, operation);
                     match operation.await {
                         Ok(None) => {
                             return self
@@ -3127,7 +3121,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                                 reason: "compaction fragment reservation overflowed",
                             })
                         })?;
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-support"))]
                     let fault_context = {
                         let mut context =
                             self.maintenance_fault_context(&request, snapshot.info.manifest_version, job, "reserve-fragments");
@@ -3143,7 +3137,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                         expected_fragments,
                         control.clone(),
                     );
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-support"))]
                     handler.pause_after_reserve().fault_context.get_or_init(|| fault_context);
                     let mut dataset = self
                         .open_for_compaction(snapshot.info.manifest_version, handler.clone())
@@ -3283,13 +3277,13 @@ fn maintenance_execution_error(error: impl Into<DatasetError>) -> crate::table_c
 enum ReferenceClosure {
     Committed,
     Candidate,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     SdkFaultReceipt,
 }
 
 impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
     /// Parse every retained committed snapshot and the exact selected root before producing GC evidence.
-    pub(crate) fn collect_references<'a>(
+    pub fn collect_references<'a>(
         &'a self,
         reference: &'a CatalogMetadataRef,
         descriptor: &'a CatalogFormatDescriptor,
@@ -3331,7 +3325,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
     }
 
     /// Include the exact candidate and its native original-base dependencies for unresolved GC evidence.
-    pub(crate) fn collect_candidate_references<'a>(
+    pub fn collect_candidate_references<'a>(
         &'a self,
         reference: &'a CatalogMetadataRef,
         descriptor: &'a CatalogFormatDescriptor,
@@ -3413,7 +3407,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
                 }
                 let references = stream::iter(unhashed)
                     .map(|file| async move {
-                        #[cfg(test)]
+                        #[cfg(any(test, feature = "test-support"))]
                         if purpose == ReferenceClosure::SdkFaultReceipt {
                             return self.inner.objects.sdk_receipt_data_reference(&file.key).await;
                         }
@@ -3444,7 +3438,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
     }
 
     /// Validate an exact Catalog log candidate, including mutations that preserve the Dataset head.
-    pub(crate) fn prepare_exact_catalog_candidate<'a>(
+    pub fn prepare_exact_catalog_candidate<'a>(
         &'a self,
         request: ManifestPrepareRequest,
         reference: &'a CatalogMetadataRef,
@@ -3526,7 +3520,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
     }
 
     /// Reconstruct preparation from immutable candidate bytes; never rerun native work during recovery.
-    pub(crate) fn prepare_existing_maintenance_candidate<'a>(
+    pub fn prepare_existing_maintenance_candidate<'a>(
         &'a self,
         request: ManifestPrepareRequest,
     ) -> BoxFuture<'a, Result<Option<PreparedCatalogCommit>, LanceManifestError>> {
@@ -3694,7 +3688,7 @@ pub(super) fn plan_bounded_compaction_task(
 }
 
 impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
-    pub(crate) fn maintenance_stage_request(
+    pub fn maintenance_stage_request(
         &self,
         original: &crate::table_catalog::VectorMaintenanceJobSnapshot,
         stage: &str,
@@ -3728,7 +3722,7 @@ impl<B: TableCatalogObjectBackend> LanceManifestAdapter<B> {
         })
     }
 
-    pub(crate) fn maintenance_stage_candidate_key(
+    pub fn maintenance_stage_candidate_key(
         &self,
         request: &ManifestPrepareRequest,
     ) -> Result<CatalogObjectKey, LanceManifestError> {

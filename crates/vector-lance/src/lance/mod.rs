@@ -22,17 +22,17 @@ mod object_store;
 mod schema;
 mod spill;
 
-#[cfg(test)]
-pub(crate) use commit::CommittedManifestInfo;
-pub(crate) use commit::{
+#[cfg(any(test, feature = "test-support"))]
+pub use commit::CommittedManifestInfo;
+pub use commit::{
     DatasetSnapshot, LanceManifestAdapter, LanceNumericProofCache, LanceOperationContext, MaintenancePublicationAuthorizer,
     ManifestPrepareRequest,
 };
-pub(crate) use dataset::{DatasetError, ProjectedVector, QueryMatch, VectorProjection, VectorRecord, validate_record_keys};
-pub(crate) use initial::{decode_initialization_payload, encode_initialization_payload, plan_initial_manifest};
-#[cfg(test)]
-pub(crate) use schema::VectorDistanceMetric;
-pub(crate) use schema::VectorIndexManifestSpec;
+pub use dataset::{DatasetError, ProjectedVector, QueryMatch, VectorProjection, VectorRecord, validate_record_keys};
+pub use initial::{decode_initialization_payload, encode_initialization_payload, plan_initial_manifest};
+#[cfg(any(test, feature = "test-support"))]
+pub use schema::VectorDistanceMetric;
+pub use schema::VectorIndexManifestSpec;
 
 use std::{
     num::{NonZeroU64, NonZeroUsize},
@@ -47,14 +47,14 @@ use uuid::Uuid;
 use crate::table_catalog::{CatalogObjectKey, TableCatalogObject, TableCatalogObjectMetadata};
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct ManifestIoLimits {
+pub struct ManifestIoLimits {
     pub max_manifest_bytes: NonZeroU64,
     pub max_concurrent_reads: NonZeroUsize,
 }
 
 #[async_trait::async_trait]
-pub(crate) trait ManagedManifestObjects: Send + Sync {
-    #[cfg(test)]
+pub trait ManagedManifestObjects: Send + Sync {
+    #[cfg(any(test, feature = "test-support"))]
     fn fault_instance_id(&self) -> Option<Uuid> {
         None
     }
@@ -94,7 +94,7 @@ pub(crate) trait ManagedManifestObjects: Send + Sync {
 /// returns the actual committed identity, and successful completion is retryable.
 /// Abort only removes this upload's staging data and preserves a completed object.
 #[async_trait::async_trait]
-pub(crate) trait ManagedDatasetMultipart: Send + Sync {
+pub trait ManagedDatasetMultipart: Send + Sync {
     async fn put_part(&self, part_number: u16, content: Vec<Bytes>, size: u64) -> Result<(), LanceManifestError>;
     async fn complete(&self, expected_parts: u16) -> Result<TableCatalogObjectMetadata, LanceManifestError>;
     async fn abort(&self) -> Result<(), LanceManifestError>;
@@ -106,7 +106,7 @@ mod golden_corpus_tests;
 mod tests;
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum LanceManifestError {
+pub enum LanceManifestError {
     #[error("corrupt Lance manifest: {reason}")]
     CorruptManifest { reason: &'static str },
     #[error("unsupported Lance format: {reason}")]

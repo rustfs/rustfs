@@ -561,7 +561,7 @@ pub(crate) mod vector {
         AccountNamespaceId, BucketIncarnation, BucketPublicName, StorageBucketId,
     };
     pub(crate) use crate::storage::storage_api::managed::{
-        BucketHandle, BucketIdentityError, BucketKind, ManagedObjectAccess, ManagedObjectOperation, ManagedTableId,
+        BucketHandle, BucketKind, ManagedObjectAccess, ManagedObjectOperation, ManagedTableId,
     };
 }
 

@@ -84,7 +84,7 @@ impl ManagedObjectStore {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn fault_instance_id(&self) -> Option<uuid::Uuid> {
         self.objects.fault_instance_id()
     }
@@ -1233,7 +1233,7 @@ impl ManagedObjectStore {
     }
 
     /// The SDK fault receipt records the digest of the uploaded bytes before publication.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) async fn sdk_receipt_data_reference(
         &self,
         key: &CatalogObjectKey,

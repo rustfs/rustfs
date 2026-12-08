@@ -18,17 +18,17 @@ use serde_json::{Map, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum VectorDistanceMetric {
+pub enum VectorDistanceMetric {
     Cosine,
     Euclidean,
 }
 
-pub(crate) const MAX_TOTAL_METADATA_BYTES: usize = 102_400;
-pub(crate) const MAX_FILTERABLE_METADATA_BYTES: usize = 40_960;
-pub(crate) const MAX_FILTERABLE_STRING_BYTES: usize = 2_048;
+pub const MAX_TOTAL_METADATA_BYTES: usize = 102_400;
+pub const MAX_FILTERABLE_METADATA_BYTES: usize = 40_960;
+pub const MAX_FILTERABLE_STRING_BYTES: usize = 2_048;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
-pub(crate) enum VectorInputError {
+pub enum VectorInputError {
     #[error("vector dimension {dimension} exceeds 4096")]
     InvalidDimension { dimension: u32 },
     #[error("vector dimension must be {expected}, found {actual}")]
@@ -57,7 +57,7 @@ pub(crate) enum VectorInputError {
     DuplicateNonFilterableKey,
 }
 
-pub(crate) fn validate_vector(data: &[f32], dimension: NonZeroU32, metric: VectorDistanceMetric) -> Result<(), VectorInputError> {
+pub fn validate_vector(data: &[f32], dimension: NonZeroU32, metric: VectorDistanceMetric) -> Result<(), VectorInputError> {
     if dimension.get() > 4096 {
         return Err(VectorInputError::InvalidDimension {
             dimension: dimension.get(),
@@ -82,7 +82,7 @@ pub(crate) fn validate_vector(data: &[f32], dimension: NonZeroU32, metric: Vecto
 }
 
 #[cfg(test)]
-pub(crate) fn validate_metadata_key_count(metadata: &Map<String, Value>) -> Result<(), VectorInputError> {
+pub fn validate_metadata_key_count(metadata: &Map<String, Value>) -> Result<(), VectorInputError> {
     if metadata.len() > 50 {
         return Err(VectorInputError::TooManyMetadataKeys { count: metadata.len() });
     }
@@ -106,7 +106,7 @@ fn validate_filterable_scalar(key: &str, value: &Value) -> Result<(), VectorInpu
     }
 }
 
-pub(crate) fn validate_metadata_entries(
+pub fn validate_metadata_entries(
     metadata: &Map<String, Value>,
     non_filterable_keys: &BTreeSet<String>,
 ) -> Result<(), VectorInputError> {
@@ -132,7 +132,7 @@ pub(crate) fn validate_metadata_entries(
     Ok(())
 }
 
-pub(crate) fn validate_non_filterable_keys(keys: &[String]) -> Result<BTreeSet<String>, VectorInputError> {
+pub fn validate_non_filterable_keys(keys: &[String]) -> Result<BTreeSet<String>, VectorInputError> {
     if !(1..=10).contains(&keys.len()) {
         return Err(VectorInputError::InvalidNonFilterableKeyCount);
     }

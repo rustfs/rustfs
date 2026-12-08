@@ -36,7 +36,7 @@ use lance_file::version::LanceFileVersion;
 use lance_table::io::commit::CommitHandler;
 use serde_json::{Map, Value};
 
-use crate::vector::{
+use crate::{
     filter::ValidatedFilter,
     model::{
         MAX_FILTERABLE_METADATA_BYTES, MAX_TOTAL_METADATA_BYTES, VectorDistanceMetric, VectorInputError,
@@ -56,21 +56,21 @@ const KEY_BTREE_MIN_ROWS: u64 = 10_000;
 const IVF_SQ_MIN_ROWS: u64 = 25_000;
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct VectorRecord {
+pub struct VectorRecord {
     pub key: String,
     pub data: Vec<f32>,
     pub metadata: Option<Map<String, Value>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ProjectedVector {
+pub struct ProjectedVector {
     pub key: String,
     pub data: Option<Vec<f32>>,
     pub metadata: Option<Map<String, Value>>,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct VectorProjection {
+pub struct VectorProjection {
     pub data: bool,
     pub metadata: bool,
 }
@@ -90,7 +90,7 @@ impl VectorProjection {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct QueryMatch {
+pub struct QueryMatch {
     pub key: String,
     pub row_id: u64,
     pub distance_f64: f64,
@@ -123,7 +123,7 @@ impl PartialEq for RankedQueryMatch {
 impl Eq for RankedQueryMatch {}
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum DatasetError {
+pub enum DatasetError {
     #[error("vector input is invalid")]
     InvalidVector(#[from] VectorInputError),
     #[error("Lance Dataset operation failed")]
@@ -147,7 +147,7 @@ pub(crate) enum DatasetError {
 }
 
 impl DatasetError {
-    pub(crate) fn is_definite_conflict(&self) -> bool {
+    pub fn is_definite_conflict(&self) -> bool {
         matches!(
             self,
             Self::Manifest(LanceManifestError::ExpectedHeadConflict) | Self::Engine(lance_core::Error::CommitConflict { .. })
@@ -155,7 +155,7 @@ impl DatasetError {
     }
 }
 
-pub(crate) fn validate_record_keys(records: &[VectorRecord]) -> Result<(), DatasetError> {
+pub fn validate_record_keys(records: &[VectorRecord]) -> Result<(), DatasetError> {
     let mut keys = BTreeSet::new();
     for (position, record) in records.iter().enumerate() {
         if !keys.insert(record.key.as_str()) {
@@ -383,7 +383,7 @@ pub(super) fn list_stream<'a>(
     })
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(super) async fn list_batch(
     dataset: &Dataset,
     offset: u64,
@@ -835,8 +835,8 @@ pub(super) fn build_ann<'a>(
         }
         let mut new_indices = Vec::with_capacity(2);
         if build_vectors {
-            #[cfg(test)]
-            crate::vector::fault_test::ann_input_opened(
+            #[cfg(any(test, feature = "test-support"))]
+            crate::fault_test::ann_input_opened(
                 dataset
                     .get_fragments()
                     .iter()

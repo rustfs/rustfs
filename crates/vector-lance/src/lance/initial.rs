@@ -16,12 +16,12 @@ use super::{
     manifest::{empty_manifest, encode_manifest, manifest_metadata},
 };
 
-pub(crate) struct InitialManifestPlan {
+pub struct InitialManifestPlan {
     pub bytes: Bytes,
     pub reference: CatalogMetadataRef,
 }
 
-pub(crate) fn plan_initial_manifest<'a>(
+pub fn plan_initial_manifest<'a>(
     resource: &'a CatalogResourceIdentity,
     index: &'a VectorIndexManifestSpec,
     create_id: &'a CatalogCommitId,
@@ -52,7 +52,7 @@ pub(crate) fn plan_initial_manifest<'a>(
 }
 
 impl InitialManifestPlan {
-    pub(crate) fn verify_reserved_reference(&self, reserved: &CatalogMetadataRef) -> Result<(), LanceManifestError> {
+    pub fn verify_reserved_reference(&self, reserved: &CatalogMetadataRef) -> Result<(), LanceManifestError> {
         if reserved != &self.reference
             || self.reference.body_revision().is_some()
             || self.reference.etag().is_some()
@@ -72,15 +72,15 @@ struct InitializationPayloadV1 {
     encoding_version: u16,
     data_type: String,
     dimension: u32,
-    distance_metric: crate::vector::model::VectorDistanceMetric,
+    distance_metric: crate::model::VectorDistanceMetric,
     non_filterable_metadata_keys: Vec<String>,
 }
 
-pub(crate) fn encode_initialization_payload(index: &VectorIndexManifestSpec) -> Result<Vec<u8>, LanceManifestError> {
+pub fn encode_initialization_payload(index: &VectorIndexManifestSpec) -> Result<Vec<u8>, LanceManifestError> {
     index.validate()?;
     let keys = index.non_filterable_metadata_keys.iter().cloned().collect::<Vec<_>>();
     if !keys.is_empty() {
-        crate::vector::model::validate_non_filterable_keys(&keys).map_err(|source| LanceManifestError::Storage {
+        crate::model::validate_non_filterable_keys(&keys).map_err(|source| LanceManifestError::Storage {
             operation: "validate initial non-filterable keys",
             source: Box::new(source),
         })?;
@@ -94,7 +94,7 @@ pub(crate) fn encode_initialization_payload(index: &VectorIndexManifestSpec) -> 
     })?)
 }
 
-pub(crate) fn decode_initialization_payload(
+pub fn decode_initialization_payload(
     bytes: &[u8],
     encryption: &crate::table_catalog::VectorEffectiveEncryptionV1,
 ) -> Result<VectorIndexManifestSpec, LanceManifestError> {
@@ -110,7 +110,7 @@ pub(crate) fn decode_initialization_payload(
     let non_filterable_metadata_keys = if payload.non_filterable_metadata_keys.is_empty() {
         std::collections::BTreeSet::new()
     } else {
-        crate::vector::model::validate_non_filterable_keys(&payload.non_filterable_metadata_keys).map_err(|source| {
+        crate::model::validate_non_filterable_keys(&payload.non_filterable_metadata_keys).map_err(|source| {
             LanceManifestError::Storage {
                 operation: "validate initial non-filterable keys",
                 source: Box::new(source),

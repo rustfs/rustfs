@@ -19,7 +19,7 @@ use lance_core::datatypes::Schema;
 
 use super::LanceManifestError;
 
-pub(crate) use crate::vector::model::VectorDistanceMetric;
+pub use crate::model::VectorDistanceMetric;
 
 pub(super) const KEY_COLUMN: &str = "key";
 pub(super) const VECTOR_COLUMN: &str = "vector";
@@ -27,7 +27,7 @@ pub(super) const FILTER_METADATA_COLUMN: &str = "filter_metadata";
 pub(super) const PAYLOAD_METADATA_COLUMN: &str = "payload_metadata";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct VectorIndexManifestSpec {
+pub struct VectorIndexManifestSpec {
     pub schema_version: u16,
     pub dimension: NonZeroU32,
     pub distance_metric: VectorDistanceMetric,

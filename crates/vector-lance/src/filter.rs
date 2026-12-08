@@ -19,7 +19,7 @@ use serde_json::{Map, Value};
 const MAX_FILTER_CONSTRAINTS: usize = 100;
 
 #[derive(Debug, Clone)]
-pub(crate) struct ValidatedFilter {
+pub struct ValidatedFilter {
     instructions: Vec<Instruction>,
 }
 
@@ -45,7 +45,7 @@ enum Condition {
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
-pub(crate) enum FilterError {
+pub enum FilterError {
     #[error("filter must be a non-empty JSON object")]
     InvalidFilter,
     #[error("unsupported filter operator: {0}")]
@@ -66,7 +66,7 @@ enum ParseTask<'a> {
 }
 
 impl ValidatedFilter {
-    pub(crate) fn parse(value: &Value, non_filterable: &BTreeSet<String>) -> Result<Self, FilterError> {
+    pub fn parse(value: &Value, non_filterable: &BTreeSet<String>) -> Result<Self, FilterError> {
         let mut tasks = vec![ParseTask::Filter(value)];
         let mut instructions = Vec::new();
         let mut constraints = 0_usize;
@@ -135,7 +135,7 @@ impl ValidatedFilter {
         Ok(Self { instructions })
     }
 
-    pub(crate) fn matches(&self, metadata: &Map<String, Value>) -> bool {
+    pub fn matches(&self, metadata: &Map<String, Value>) -> bool {
         let mut values = [false; MAX_FILTER_CONSTRAINTS];
         let mut used = 0_usize;
         for instruction in &self.instructions {

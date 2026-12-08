@@ -25,7 +25,7 @@ use lance::deps::{
 };
 use serde_json::{Map, Value};
 
-use crate::vector::filter::ValidatedFilter;
+use crate::filter::ValidatedFilter;
 
 use super::schema::FILTER_METADATA_COLUMN;
 

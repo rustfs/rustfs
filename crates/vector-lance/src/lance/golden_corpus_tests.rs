@@ -48,6 +48,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::{
+    filter::ValidatedFilter,
     storage_api::vector::{
         AccountNamespaceId, BucketHandle, BucketIncarnation, BucketKind, BucketPublicName, ManagedObjectAccess,
         ManagedObjectOperation, ManagedTableId, StorageBucketId,
@@ -60,7 +61,6 @@ use crate::{
         VectorHeadBindingV1, VectorIndexDefinitionV1, VectorMaintenanceBudgets, VectorMaintenanceControl,
         VectorMaintenanceRuntimeConfig, test_support::TestCatalogObjectBackend,
     },
-    vector::filter::ValidatedFilter,
 };
 
 use super::{
@@ -1109,46 +1109,70 @@ const S3_VECTORS_MAX_WRITER_FLAGS_14_COMPAT: u64 =
     lance_table::feature_flags::FLAG_DELETION_FILES | lance_table::feature_flags::FLAG_DISABLE_TRANSACTION_FILE;
 
 impl GoldenCorpusFixture {
-    /// Rewrites the persisted Catalog `TableEntry` JSON object in raw storage so its
-    /// `VectorHeadBindingV1` carries a `CatalogFormatDescriptor` authored with `library_version`
-    /// (e.g. `"14.0.2"`), simulating an index created and mutated by a pre-upgrade `14.0.2` node.
+    /// Rewrites persisted Catalog JSON records (`TableEntry`, `CommitLogEntry`, idempotency,
+    /// and create-intent records) in raw storage so every `CatalogFormatDescriptorRecordV1`
+    /// (`payload_base64`) carries `library_version` (e.g. `"14.0.2"`), simulating an index
+    /// created and mutated end-to-end by a pre-upgrade `14.0.2` node while preserving
+    /// full Catalog commit-history ancestry invariants.
     async fn rewrite_persisted_head_library_version(&self, library_version: &str) {
-        let namespace = Namespace::parse("indexes").expect("valid namespace");
-        let name = CatalogName::parse(GOLDEN_INDEX_NAME).expect("valid index name");
-        let head = self
-            .store
-            .read_catalog_head(self.access.bucket(), &namespace, &name)
-            .await
-            .expect("read current catalog head");
-        let current_desc = head.format_descriptor();
-        let mut payload: Value = serde_json::from_slice(current_desc.payload()).expect("decode current descriptor payload");
-        payload["library_version"] = json!(library_version);
-        let legacy_desc = CatalogFormatDescriptor::try_new(
-            current_desc.encoding_version(),
-            CatalogFormat::Lance,
-            current_desc.format_version(),
-            current_desc.metadata().clone(),
-            serde_json::to_vec(&payload).expect("encode legacy descriptor payload"),
-        )
-        .expect("construct legacy CatalogFormatDescriptor");
-        let legacy_binding =
-            VectorHeadBindingV1::try_new(&self.resource, current_desc.metadata(), &legacy_desc).expect("legacy head binding");
+        fn rewrite_descriptor_payloads(value: &mut Value, library_version: &str) -> usize {
+            match value {
+                Value::Object(map) => {
+                    let mut count = 0usize;
+                    if map.contains_key("payload_base64")
+                        && let Ok(record) = serde_json::from_value::<crate::table_catalog::CatalogFormatDescriptorRecordV1>(
+                            Value::Object(map.clone()),
+                        )
+                        && let Ok(desc) = CatalogFormatDescriptor::try_from(&record)
+                        && let Ok(mut payload) = serde_json::from_slice::<Value>(desc.payload())
+                        && payload.get("library_version").is_some()
+                    {
+                        payload["library_version"] = json!(library_version);
+                        let legacy = CatalogFormatDescriptor::try_new(
+                            desc.encoding_version(),
+                            desc.format(),
+                            desc.format_version(),
+                            desc.metadata().clone(),
+                            serde_json::to_vec(&payload).expect("encode legacy descriptor payload"),
+                        )
+                        .expect("construct legacy CatalogFormatDescriptor");
+                        if let Value::Object(rewritten_map) =
+                            serde_json::to_value(crate::table_catalog::CatalogFormatDescriptorRecordV1::from(&legacy))
+                                .expect("serialize legacy CatalogFormatDescriptorRecordV1")
+                        {
+                            *map = rewritten_map;
+                            count += 1;
+                        }
+                    }
+                    for child in map.values_mut() {
+                        count += rewrite_descriptor_payloads(child, library_version);
+                    }
+                    count
+                }
+                Value::Array(items) => items
+                    .iter_mut()
+                    .map(|item| rewrite_descriptor_payloads(item, library_version))
+                    .sum(),
+                _ => 0,
+            }
+        }
 
-        let mut rewritten_entries = 0usize;
+        let mut rewritten_objects = 0usize;
+        let mut rewritten_descriptors = 0usize;
         let mut guard = self.backend.state.lock().await;
         for object in guard.objects.values_mut() {
-            if let Ok(mut entry) = serde_json::from_slice::<TableEntry>(&object.data)
-                && entry.table == GOLDEN_INDEX_NAME
-                && entry.vector_head_binding.is_some()
-            {
-                entry.vector_head_binding = Some(legacy_binding.clone());
-                object.data = serde_json::to_vec(&entry).expect("serialize rewritten TableEntry");
-                rewritten_entries += 1;
+            if let Ok(mut record) = serde_json::from_slice::<Value>(&object.data) {
+                let count = rewrite_descriptor_payloads(&mut record, library_version);
+                if count > 0 {
+                    object.data = serde_json::to_vec(&record).expect("serialize rewritten Catalog JSON record");
+                    rewritten_objects += 1;
+                    rewritten_descriptors += count;
+                }
             }
         }
         assert!(
-            rewritten_entries >= 1,
-            "expected at least one persisted TableEntry object for {GOLDEN_INDEX_NAME}"
+            rewritten_objects >= 3 && rewritten_descriptors >= 4,
+            "expected TableEntry + CommitLogEntry descriptor payloads for {GOLDEN_INDEX_NAME}, got objects={rewritten_objects}, descriptors={rewritten_descriptors}"
         );
     }
 }
@@ -1380,9 +1404,6 @@ async fn golden_corpus_bidirectional_14_0_2_and_15_0_0_rolling_upgrade_and_rollb
         let mut forged = base_manifest.clone();
         let next_ver = forged.version + 1;
         forged.version = next_ver;
-        let mut frags = (*forged.fragments).clone();
-        frags[0].deletion_file = Some(bad_deletion);
-        forged.fragments = Arc::new(frags);
         let tx = lance_table::format::Transaction::from(pb::Transaction {
             read_version: next_ver - 1,
             uuid: Uuid::from_u128(0x601d_5999).to_string(),
@@ -1393,19 +1414,29 @@ async fn golden_corpus_bidirectional_14_0_2_and_15_0_0_rolling_upgrade_and_rollb
             })),
             ..Default::default()
         });
-        let forged_bytes = encode_manifest(&mut forged, None, Some(tx), write_manifest_file_to_path)
+        // Encode valid v+1 manifest framing first, then inject the forged `pb::DeletionFile`
+        // directly into `pb::Manifest` without setting `15.0.0` feature flags so `read_bound`
+        // reaches fragment/deletion protobuf validation directly.
+        let clean_bytes = encode_manifest(&mut forged, None, Some(tx), write_manifest_file_to_path)
             .await
-            .expect("encode forged manifest");
-        // Confirm protobuf indeed carries inline or path deletion metadata.
+            .expect("encode clean manifest template");
         let footer_offset = usize::try_from(i64::from_le_bytes(
-            forged_bytes[forged_bytes.len() - 16..forged_bytes.len() - 8]
-                .try_into()
-                .unwrap(),
+            clean_bytes[clean_bytes.len() - 16..clean_bytes.len() - 8].try_into().unwrap(),
         ))
         .unwrap();
-        let raw_pb = pb::Manifest::decode(&forged_bytes[footer_offset + 4..forged_bytes.len() - 16]).unwrap();
+        let mut raw_pb = pb::Manifest::decode(&clean_bytes[footer_offset + 4..clean_bytes.len() - 16]).unwrap();
+        raw_pb.fragments[0].deletion_file = Some((&bad_deletion).into());
         let raw_del = raw_pb.fragments[0].deletion_file.as_ref().unwrap();
         assert!(raw_del.inline.is_some() || raw_del.path.is_some());
+
+        let pb_bytes = raw_pb.encode_to_vec();
+        let mut framed = Vec::with_capacity(footer_offset + 4 + pb_bytes.len() + 16);
+        framed.extend_from_slice(&clean_bytes[..footer_offset]);
+        framed.extend_from_slice(&u32::try_from(pb_bytes.len()).unwrap().to_le_bytes());
+        framed.extend_from_slice(&pb_bytes);
+        framed.extend_from_slice(&i64::try_from(footer_offset).unwrap().to_le_bytes());
+        framed.extend_from_slice(&clean_bytes[clean_bytes.len() - 8..]);
+        let forged_bytes = Bytes::from(framed);
 
         let forged_key = CatalogObjectKey::try_new(format!(
             "{}_versions/{}/{next_ver}.manifest",

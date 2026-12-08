@@ -1,0 +1,70 @@
+# Copyright 2026 RustFS Team
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+[package]
+name = "rustfs-vector-lance"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+homepage.workspace = true
+description = "Lance S3 Vectors storage engine and shared vector engine contracts for RustFS."
+
+[lib]
+doctest = false
+
+[features]
+default = []
+test-support = ["dep:rustfs-gateway"]
+
+[dependencies]
+aes-gcm = { workspace = true, features = ["rand_core", "zeroize"] }
+async-trait = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true }
+futures = { workspace = true }
+hex-simd = { workspace = true }
+lance = { workspace = true }
+lance-core = { workspace = true }
+lance-file = { workspace = true }
+lance-index = { workspace = true }
+lance-io = { workspace = true }
+lance-table = { workspace = true }
+object_store_lance = { workspace = true }
+parking_lot = { workspace = true }
+prost = { workspace = true }
+rand = { workspace = true }
+rustfs-gateway = { workspace = true, optional = true }
+rustfs-storage-api = { workspace = true }
+rustfs-table-catalog = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "rt", "sync", "time"] }
+url = { workspace = true }
+uuid = { workspace = true, features = ["v4", "fast-rng"] }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+rustfs-gateway = { workspace = true }
+rustfs-table-catalog = { workspace = true, features = ["test-support"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt-multi-thread", "sync", "test-util", "time"] }
+tokio-util = { workspace = true }
+
+[lints]
+workspace = true

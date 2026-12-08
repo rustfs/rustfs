@@ -31,7 +31,7 @@ const MAX_SDK_ACCOUNT_BYTES: usize = 256;
 const MAX_ERROR_SOURCE_DEPTH: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum FaultPoint {
+pub enum FaultPoint {
     PutBaseOpened,
     AnnInputOpened,
     CompactionReserved,
@@ -41,7 +41,7 @@ pub(crate) enum FaultPoint {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum FaultError {
+pub enum FaultError {
     #[error("fault selector requires a nonnil instance and a Vector resource")]
     InvalidIdentity,
     #[error("fault timeout must be positive and at most 300 seconds")]
@@ -56,7 +56,7 @@ pub(crate) enum FaultError {
     Catalog(#[from] TableCatalogStoreError),
 }
 
-pub(crate) struct FaultSelector {
+pub struct FaultSelector {
     instance_id: Uuid,
     resource: CatalogResourceIdentity,
     point: FaultPoint,
@@ -64,14 +64,14 @@ pub(crate) struct FaultSelector {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct FaultResource {
+pub struct FaultResource {
     pub bucket: VectorBucketBindingV1,
     pub table_id: String,
     pub format: &'static str,
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct ExpectedHeadObservation {
+pub struct ExpectedHeadObservation {
     pub version_token: String,
     pub generation: u64,
     pub metadata: Option<CatalogMetadataRefRecordV1>,
@@ -90,7 +90,7 @@ impl From<&CatalogExpectedHead> for ExpectedHeadObservation {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct MaintenanceObservation {
+pub struct MaintenanceObservation {
     pub job_id: Uuid,
     pub attempt: u16,
     pub stage: &'static str,
@@ -98,7 +98,7 @@ pub(crate) struct MaintenanceObservation {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct SdkCandidateObservation {
+pub struct SdkCandidateObservation {
     pub observation_token: Uuid,
     pub commit_id: String,
     pub request_digest_sha256: String,
@@ -110,7 +110,7 @@ pub(crate) struct SdkCandidateObservation {
 }
 
 /// Borrowed facts from the actual admitted App request, before protocol error conversion.
-pub(crate) struct SdkRequestFailureContext<'a> {
+pub struct SdkRequestFailureContext<'a> {
     pub instance_id: Option<Uuid>,
     pub resource: Option<&'a CatalogResourceIdentity>,
     pub request_id: Uuid,
@@ -119,12 +119,12 @@ pub(crate) struct SdkRequestFailureContext<'a> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub(crate) enum SdkRequestFailureSource {
+pub enum SdkRequestFailureSource {
     InjectedBeforeCatalog,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct SdkRequestFailureObservation {
+pub struct SdkRequestFailureObservation {
     pub observation_token: Uuid,
     pub request_id: Uuid,
     pub http_request_id: String,
@@ -135,7 +135,7 @@ pub(crate) struct SdkRequestFailureObservation {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub(crate) enum SdkRequestCorrelationFailure {
+pub enum SdkRequestCorrelationFailure {
     InvalidInstance,
     MissingResource,
     IdentityMismatch,
@@ -151,7 +151,7 @@ pub(crate) enum SdkRequestCorrelationFailure {
 
 /// Only a handle that observed an actual injected call can issue this read-only receipt.
 #[derive(Debug, Clone)]
-pub(crate) struct SdkCandidateReceipt {
+pub struct SdkCandidateReceipt {
     instance_id: Uuid,
     resource: CatalogResourceIdentity,
     expected_head: ExpectedHeadObservation,
@@ -160,29 +160,29 @@ pub(crate) struct SdkCandidateReceipt {
 }
 
 impl SdkCandidateReceipt {
-    pub(crate) fn instance_id(&self) -> Uuid {
+    pub fn instance_id(&self) -> Uuid {
         self.instance_id
     }
 
-    pub(crate) fn resource(&self) -> &CatalogResourceIdentity {
+    pub fn resource(&self) -> &CatalogResourceIdentity {
         &self.resource
     }
 
-    pub(crate) fn observation(&self) -> &SdkCandidateObservation {
+    pub fn observation(&self) -> &SdkCandidateObservation {
         &self.observation
     }
 
-    pub(crate) fn expected_head(&self) -> &ExpectedHeadObservation {
+    pub fn expected_head(&self) -> &ExpectedHeadObservation {
         &self.expected_head
     }
 
-    pub(crate) fn manifest_version(&self) -> u64 {
+    pub fn manifest_version(&self) -> u64 {
         self.manifest_version
     }
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct FaultObservation {
+pub struct FaultObservation {
     pub expected_head: ExpectedHeadObservation,
     pub manifest_version: u64,
     pub selected_keys: Vec<String>,
@@ -197,7 +197,7 @@ pub(crate) struct FaultObservation {
 }
 
 impl FaultObservation {
-    pub(crate) fn new(head: &CatalogExpectedHead, manifest_version: u64) -> Self {
+    pub fn new(head: &CatalogExpectedHead, manifest_version: u64) -> Self {
         Self {
             expected_head: head.into(),
             manifest_version,
@@ -226,7 +226,7 @@ impl FaultObservation {
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
-pub(crate) enum FaultEventKind {
+pub enum FaultEventKind {
     Hit,
     Arrived,
     ReleaseRequested,
@@ -241,14 +241,14 @@ pub(crate) enum FaultEventKind {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct FaultEvent {
+pub struct FaultEvent {
     pub sequence: usize,
     pub elapsed_ms: u64,
     pub kind: FaultEventKind,
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct FaultSnapshot {
+pub struct FaultSnapshot {
     pub instance_id: Uuid,
     pub resource: FaultResource,
     pub point: FaultPoint,
@@ -421,7 +421,7 @@ fn associate_sdk_request(
 
 /// Associate only an original typed injected error; leave the original request result untouched.
 /// Failure is retained by the existing gate and never returned as a replacement HTTP result.
-pub(crate) fn observe_sdk_request_failure(context: SdkRequestFailureContext<'_>, error: &(dyn std::error::Error + 'static)) {
+pub fn observe_sdk_request_failure(context: SdkRequestFailureContext<'_>, error: &(dyn std::error::Error + 'static)) {
     let token = match sdk_source_token(error) {
         Ok(None) => return,
         result => result,
@@ -468,7 +468,7 @@ pub(crate) fn observe_sdk_request_failure(context: SdkRequestFailureContext<'_>,
 ///
 /// # Errors
 /// Rejects invalid identities, excessive deadlines, full registries and duplicate selectors.
-pub(crate) fn arm(
+pub fn arm(
     instance_id: Uuid,
     resource: CatalogResourceIdentity,
     point: FaultPoint,
@@ -531,13 +531,13 @@ pub(crate) fn arm(
     Ok(FaultHandle { gate })
 }
 
-pub(crate) struct FaultHandle {
+pub struct FaultHandle {
     gate: Arc<Gate>,
 }
 
 impl FaultHandle {
     /// Resolve an opaque token issued by this actual fault, without accepting caller-supplied references.
-    pub(crate) fn observed_sdk_candidate(&self, observation_token: Uuid) -> Result<SdkCandidateReceipt, FaultError> {
+    pub fn observed_sdk_candidate(&self, observation_token: Uuid) -> Result<SdkCandidateReceipt, FaultError> {
         let state = self.gate.state.lock();
         let observation = state.observation.as_ref().ok_or(FaultError::InvalidIdentity)?;
         let candidate = observation
@@ -561,13 +561,13 @@ impl FaultHandle {
         })
     }
 
-    pub(crate) fn snapshot(&self) -> FaultSnapshot {
+    pub fn snapshot(&self) -> FaultSnapshot {
         let mut state = self.gate.state.lock();
         self.gate.expire(&mut state);
         state.clone()
     }
 
-    pub(crate) fn release(&self) -> FaultSnapshot {
+    pub fn release(&self) -> FaultSnapshot {
         let mut state = self.gate.state.lock();
         self.gate.expire(&mut state);
         if !state.released {
@@ -589,12 +589,12 @@ impl Drop for FaultHandle {
 }
 
 /// A selected real call owns this value; cancellation drops it in that same future.
-pub(crate) struct FaultProbe {
+pub struct FaultProbe {
     gate: Arc<Gate>,
     completed: bool,
 }
 
-pub(crate) fn hit(instance_id: Option<Uuid>, resource: &CatalogResourceIdentity, point: FaultPoint) -> Option<FaultProbe> {
+pub fn hit(instance_id: Option<Uuid>, resource: &CatalogResourceIdentity, point: FaultPoint) -> Option<FaultProbe> {
     let instance_id = instance_id.filter(|id| !id.is_nil())?;
     let gates = registry().lock();
     for gate in gates.iter().filter_map(Weak::upgrade) {
@@ -619,7 +619,7 @@ pub(crate) fn hit(instance_id: Option<Uuid>, resource: &CatalogResourceIdentity,
 
 impl FaultProbe {
     /// Called only by the original SDK adapter after Managed upload and full reference verification.
-    pub(in crate::vector) fn fail_sdk_candidate(
+    pub(crate) fn fail_sdk_candidate(
         mut self,
         prepared: &PreparedCatalogCommit,
         manifest_version: u64,
@@ -672,7 +672,7 @@ impl FaultProbe {
         Err(FaultError::InjectedBeforeCatalog { observation_token })
     }
 
-    pub(crate) fn observation_failed(mut self) {
+    pub fn observation_failed(mut self) {
         let mut state = self.gate.state.lock();
         state.observation_failed = true;
         self.gate.event(&mut state, FaultEventKind::ObservationFailed);
@@ -681,7 +681,7 @@ impl FaultProbe {
     }
 
     /// Retain the caller's actual owners while waiting; never replace its result or cancellation path.
-    pub(crate) async fn pause(mut self, observation: FaultObservation) {
+    pub async fn pause(mut self, observation: FaultObservation) {
         {
             let mut state = self.gate.state.lock();
             if !observation.within_bounds() {
@@ -728,7 +728,7 @@ impl Drop for FaultProbe {
 }
 
 #[derive(Clone)]
-pub(crate) struct FaultContext {
+pub struct FaultContext {
     pub instance_id: Option<Uuid>,
     pub resource: CatalogResourceIdentity,
     pub observation: FaultObservation,
@@ -738,11 +738,11 @@ tokio::task_local! {
     static ANN_CONTEXT: FaultContext;
 }
 
-pub(crate) async fn with_ann_context<T>(context: FaultContext, future: impl Future<Output = T>) -> T {
+pub async fn with_ann_context<T>(context: FaultContext, future: impl Future<Output = T>) -> T {
     ANN_CONTEXT.scope(context, future).await
 }
 
-pub(crate) async fn ann_input_opened(fragment_ids: Vec<u64>, eligible_rows: u64) {
+pub async fn ann_input_opened(fragment_ids: Vec<u64>, eligible_rows: u64) {
     let Ok(context) = ANN_CONTEXT.try_with(Clone::clone) else {
         return;
     };

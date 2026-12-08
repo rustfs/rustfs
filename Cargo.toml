@@ -74,6 +74,7 @@ members = [
     "crates/trusted-proxies", # Trusted proxies management
     "crates/tls-runtime", # Project-wide TLS runtime foundation
     "crates/utils", # Utility functions and helpers
+    "crates/vector-lance", # Lance S3 Vectors storage engine
     "crates/io-metrics", # I/O metrics collection for performance analysis
     "crates/io-core", # Buffered Bytes, mmap-then-copy, and aligned pread I/O helpers
     "crates/zip", # ZIP file handling and compression
@@ -169,6 +170,7 @@ rustfs-targets = { path = "crates/targets", version = "1.1.0" }
 rustfs-test-utils = { path = "crates/test-utils", version = "1.1.0" }
 rustfs-tls-runtime = { path = "crates/tls-runtime", version = "1.1.0" }
 rustfs-utils = { path = "crates/utils", version = "1.1.0" }
+rustfs-vector-lance = { path = "crates/vector-lance", version = "1.1.0" }
 rustfs-zip = { path = "./crates/zip", version = "1.1.0" }
 rustfs-dst-runtime = { path = "vendor/rustfs-dst-runtime", default-features = false }
 rustfs-dst-faults = { path = "vendor/rustfs-dst-faults", default-features = false }
