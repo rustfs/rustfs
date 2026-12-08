@@ -415,8 +415,52 @@ impl DiscoverySession {
     }
 }
 
-static DISCOVERY_SESSIONS: std::sync::LazyLock<ParkingLotMutex<HashMap<Uuid, Option<DiscoverySession>>>> =
-    std::sync::LazyLock::new(|| ParkingLotMutex::new(HashMap::new()));
+const DISCOVERY_SESSION_TTL: Duration = Duration::from_secs(300);
+const MAX_DISCOVERY_SESSIONS: usize = 128;
+
+#[derive(Default)]
+struct DiscoverySessions {
+    slots: HashMap<Uuid, Option<DiscoverySession>>,
+    // A removed or renewed session can leave an earlier deadline here. It
+    // cannot hide a parked session that expires before this deadline.
+    next_expiry: Option<Instant>,
+}
+
+impl DiscoverySessions {
+    fn park(&mut self, token: Uuid, session: DiscoverySession) -> Option<DiscoverySession> {
+        let expires = session.touched + DISCOVERY_SESSION_TTL;
+        self.next_expiry = Some(self.next_expiry.map_or(expires, |previous| previous.min(expires)));
+        self.slots.insert(token, Some(session)).flatten()
+    }
+
+    fn reap_expired(&mut self, now: Instant) -> Vec<DiscoverySession> {
+        if self.next_expiry.is_none_or(|expires| now <= expires) {
+            return Vec::new();
+        }
+
+        let mut next_expiry: Option<Instant> = None;
+        let expired = self
+            .slots
+            .extract_if(|_, slot| {
+                let Some(session) = slot.as_ref() else {
+                    return false;
+                };
+                let expires = session.touched + DISCOVERY_SESSION_TTL;
+                if now > expires {
+                    return true;
+                }
+                next_expiry = Some(next_expiry.map_or(expires, |previous| previous.min(expires)));
+                false
+            })
+            .filter_map(|(_, session)| session)
+            .collect();
+        self.next_expiry = next_expiry;
+        expired
+    }
+}
+
+static DISCOVERY_SESSIONS: std::sync::LazyLock<ParkingLotMutex<DiscoverySessions>> =
+    std::sync::LazyLock::new(|| ParkingLotMutex::new(DiscoverySessions::default()));
 
 // A continued scan reserves its cursor slot until the caller takes the page.
 // If the waiter times out, its next call can replay the undelivered evidence.
@@ -445,7 +489,6 @@ impl Drop for PublicDeleteDiscoveryPage {
         if !self.resumed {
             return;
         }
-        let mut sessions = DISCOVERY_SESSIONS.lock();
         if let Some(mut session) = self.session.take() {
             if let Some((mut transactions, mut complete)) = self.page.take() {
                 if let Some((remainder, remainder_complete)) = session.unread_page.take() {
@@ -455,9 +498,11 @@ impl Drop for PublicDeleteDiscoveryPage {
                 session.unread_page = Some((transactions, complete));
                 session.touched = Instant::now();
             }
-            sessions.insert(self.token, Some(session));
+            let displaced = DISCOVERY_SESSIONS.lock().park(self.token, session);
+            drop(displaced);
         } else {
-            sessions.remove(&self.token);
+            let removed = DISCOVERY_SESSIONS.lock().slots.remove(&self.token);
+            drop(removed);
         }
     }
 }
@@ -2349,6 +2394,12 @@ impl LocalDisk {
         if session.disk_root != self.io_root() {
             return Err(DiskError::InvalidPath);
         }
+        #[cfg(target_os = "linux")]
+        if session.mount_identity.is_some() && session.mount_identity == self.mount_lease_identity {
+            // These identities belong to pinned directory descriptors, so a
+            // replacement of the configured path cannot change either identity.
+            return Ok(());
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -2384,6 +2435,7 @@ impl LocalDisk {
     pub(crate) fn public_delete_discovery_sessions_for_test(&self) -> usize {
         DISCOVERY_SESSIONS
             .lock()
+            .slots
             .values()
             .flatten()
             .filter(|session| session.disk_root == self.io_root())
@@ -2457,12 +2509,12 @@ impl LocalDisk {
             return Ok((Uuid::new_v4(), None));
         };
         let mut sessions = DISCOVERY_SESSIONS.lock();
-        let slot = sessions.get_mut(&cursor.token).ok_or(DiskError::FileNotFound)?;
+        let slot = sessions.slots.get_mut(&cursor.token).ok_or(DiskError::FileNotFound)?;
         let session = slot.as_ref().ok_or(DiskError::DiskOngoingReq)?;
         if session.disk_root != self.io_root()
             || session.volume != volume
             || session.object.as_deref() != object
-            || session.touched.elapsed() > Duration::from_secs(300)
+            || session.touched.elapsed() > DISCOVERY_SESSION_TTL
         {
             return Err(DiskError::InvalidPath);
         }
@@ -2474,7 +2526,7 @@ impl LocalDisk {
         }
         let session = slot.take().ok_or(DiskError::FileNotFound)?;
         if !reserve {
-            sessions.remove(&cursor.token);
+            sessions.slots.remove(&cursor.token);
         }
         Ok((cursor.token, Some(session)))
     }
@@ -2485,17 +2537,23 @@ impl LocalDisk {
         session: Option<DiscoverySession>,
     ) -> Result<DeleteRecoveryPage> {
         let next = if let Some(mut session) = session {
-            session.touched = Instant::now();
-            let mut sessions = DISCOVERY_SESSIONS.lock();
-            sessions.retain(|_, session| {
-                session
-                    .as_ref()
-                    .is_none_or(|session| session.touched.elapsed() <= Duration::from_secs(300))
-            });
-            if sessions.len() >= 128 && !sessions.contains_key(&token) {
-                return Err(DiskError::Io(std::io::Error::from(ErrorKind::WouldBlock)));
-            }
-            sessions.insert(token, Some(session));
+            let now = Instant::now();
+            session.touched = now;
+            // Expired sessions can own directory descriptors. Keep their
+            // destruction outside the shared cursor lock.
+            let (retired, stored) = {
+                let mut sessions = DISCOVERY_SESSIONS.lock();
+                let mut retired = sessions.reap_expired(now);
+                let stored = if sessions.slots.len() >= MAX_DISCOVERY_SESSIONS && !sessions.slots.contains_key(&token) {
+                    Err(DiskError::Io(std::io::Error::from(ErrorKind::WouldBlock)))
+                } else {
+                    retired.extend(sessions.park(token, session));
+                    Ok(())
+                };
+                (retired, stored)
+            };
+            drop(retired);
+            stored?;
             Some(DeleteRecoveryCursor { token })
         } else {
             None
@@ -9059,6 +9117,7 @@ mod tests {
         assert!(
             DISCOVERY_SESSIONS
                 .lock()
+                .slots
                 .values()
                 .flatten()
                 .all(|session| session.disk_root != disk.io_root())
@@ -9076,6 +9135,7 @@ mod tests {
         assert!(
             DISCOVERY_SESSIONS
                 .lock()
+                .slots
                 .values()
                 .flatten()
                 .all(|session| session.disk_root != disk.io_root())
@@ -9103,6 +9163,7 @@ mod tests {
         assert!(
             DISCOVERY_SESSIONS
                 .lock()
+                .slots
                 .values()
                 .flatten()
                 .all(|session| session.disk_root != disk.io_root()),
@@ -9166,6 +9227,7 @@ mod tests {
         assert!(
             DISCOVERY_SESSIONS
                 .lock()
+                .slots
                 .values()
                 .flatten()
                 .all(|session| session.disk_root != disk.io_root()),
@@ -9188,6 +9250,7 @@ mod tests {
         assert!(
             DISCOVERY_SESSIONS
                 .lock()
+                .slots
                 .values()
                 .flatten()
                 .all(|session| session.disk_root != disk.io_root()),
@@ -9202,6 +9265,7 @@ mod tests {
         assert!(
             DISCOVERY_SESSIONS
                 .lock()
+                .slots
                 .values()
                 .flatten()
                 .all(|session| session.disk_root != disk.io_root())
@@ -9250,6 +9314,48 @@ mod tests {
                 "a cursor cannot cross object scopes"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn raw_delete_discovery_cursor_reaps_only_due_parked_sessions() {
+        let (_root, disk, _, _) = fixture().await;
+        let path = disk.delete_discovery_path("recovery", None).expect("raw discovery path");
+        let now = Instant::now();
+        let old = Uuid::new_v4();
+        let new = Uuid::new_v4();
+        let in_flight = Uuid::new_v4();
+        let mut older = disk
+            .new_delete_discovery_session("recovery", None, &path)
+            .expect("first session");
+        older.touched = now;
+        let mut newer = disk
+            .new_delete_discovery_session("recovery", None, &path)
+            .expect("second session");
+        newer.touched = now + Duration::from_secs(10);
+
+        let mut registry = DiscoverySessions::default();
+        registry.slots.insert(in_flight, None);
+        assert!(registry.park(old, older).is_none());
+        assert!(registry.park(new, newer).is_none());
+        assert!(registry.reap_expired(now + DISCOVERY_SESSION_TTL).is_empty());
+        assert_eq!(
+            registry
+                .reap_expired(now + DISCOVERY_SESSION_TTL + Duration::from_secs(1))
+                .len(),
+            1
+        );
+        assert!(!registry.slots.contains_key(&old));
+        assert!(registry.slots.get(&new).is_some_and(Option::is_some));
+        assert!(registry.slots.get(&in_flight).is_some_and(Option::is_none));
+        assert_eq!(registry.next_expiry, Some(now + DISCOVERY_SESSION_TTL + Duration::from_secs(10)));
+        assert_eq!(
+            registry
+                .reap_expired(now + DISCOVERY_SESSION_TTL + Duration::from_secs(11))
+                .len(),
+            1
+        );
+        assert_eq!(registry.slots.len(), 1);
+        assert!(registry.next_expiry.is_none());
     }
 
     #[tokio::test]
