@@ -1567,41 +1567,39 @@ impl SetDisks {
                 ..Default::default()
             });
         }
-        // Bound concurrent raw walks, including the ones executed by remote disks.
-        let pages = futures::stream::iter(
-            disks
-                .into_iter()
-                .flatten()
-                .map(|disk| async move { discover(&disk, bucket, None).await }),
-        )
-        .buffer_unordered(4)
-        .collect::<Vec<_>>();
-        let pages = match context.scan_cancel {
-            Some(cancel) => tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err(DiskError::DiskOngoingReq),
-                pages = pages => pages,
-            },
-            None => pages.await,
-        };
-        let mut keys = BTreeSet::new();
-        let mut summary = DeleteRecoverySummary::default();
-        for page in pages {
-            match page {
-                Ok(ids) => {
-                    keys.extend(
+        let discover_keys = async {
+            // Keep only active disk walks and the unique keys already found.
+            let mut results = futures::stream::iter(
+                disks
+                    .into_iter()
+                    .flatten()
+                    .map(|disk| async move { discover(&disk, bucket, None).await }),
+            )
+            .buffer_unordered(4);
+            let mut keys = BTreeSet::new();
+            let mut summary = DeleteRecoverySummary::default();
+            while let Some(result) = results.next().await {
+                match result {
+                    Ok(ids) => keys.extend(
                         ids.into_iter()
                             .map(|id| id.object)
                             .filter(|object| object.starts_with(prefix)),
-                    );
+                    ),
+                    Err(error) if unavailable(&error) => summary.pending += 1,
+                    Err(DiskError::FileCorrupt) => summary.failed += 1,
+                    Err(error) => return Err(error),
                 }
-                Err(error) if unavailable(&error) => {
-                    summary.pending += 1;
-                }
-                Err(DiskError::FileCorrupt) => summary.failed += 1,
-                Err(error) => return Err(error),
             }
-        }
+            Ok((keys, summary))
+        };
+        let (keys, mut summary) = match context.scan_cancel {
+            Some(cancel) => tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(DiskError::DiskOngoingReq),
+                result = discover_keys => result?,
+            },
+            None => discover_keys.await?,
+        };
         // Every key requires complete participation. Avoid taking each key's
         // lock and repeating discovery while this sweep already lacks a peer.
         if summary.pending > 0 {
