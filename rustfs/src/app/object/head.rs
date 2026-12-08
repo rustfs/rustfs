@@ -1612,7 +1612,7 @@ mod tests {
         ))
         .await
         .expect_err("missing version");
-        assert_eq!(err.code().as_str(), "NoSuchKey");
+        assert_eq!(err.code().as_str(), "NoSuchVersion");
         assert_no_head_traffic(&state);
 
         // The anti-loop marker (any value) keeps the answer local.

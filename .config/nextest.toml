@@ -230,7 +230,13 @@ setup = 'ecstore-large-stack'
 # These heal fixtures compose deep real-store recovery futures that can
 # overflow the default Linux test-thread stack.
 [[profile.default.scripts]]
-filter = 'package(rustfs-heal) & (test(=replacement_pool_metadata_follows_real_two_set_placement) | (binary(heal_integration_test) & test(=bucket_removal_recovers_delete_proofs_before_removing_empty_volumes)))'
+filter = """
+(package(rustfs) & test(=storage::rpc::node_service::tests::read_repair_consumes_overwrite_rollback_over_loopback_rpc))
+| (package(rustfs-heal) & (
+    test(=replacement_pool_metadata_follows_real_two_set_placement)
+    | (binary(heal_integration_test) & test(=bucket_removal_recovers_delete_proofs_before_removing_empty_volumes))
+))
+"""
 setup = 'ecstore-large-stack'
 
 # These real-disk scanner fixtures assert quiet-workload publication and
@@ -639,7 +645,13 @@ setup = 'ecstore-large-stack'
 # These heal fixtures compose deep real-store recovery futures that can
 # overflow the default Linux test-thread stack.
 [[profile.ci.scripts]]
-filter = 'package(rustfs-heal) & (test(=replacement_pool_metadata_follows_real_two_set_placement) | (binary(heal_integration_test) & test(=bucket_removal_recovers_delete_proofs_before_removing_empty_volumes)))'
+filter = """
+(package(rustfs) & test(=storage::rpc::node_service::tests::read_repair_consumes_overwrite_rollback_over_loopback_rpc))
+| (package(rustfs-heal) & (
+    test(=replacement_pool_metadata_follows_real_two_set_placement)
+    | (binary(heal_integration_test) & test(=bucket_removal_recovers_delete_proofs_before_removing_empty_volumes))
+))
+"""
 setup = 'ecstore-large-stack'
 
 # These real-disk scanner fixtures assert quiet-workload publication and
