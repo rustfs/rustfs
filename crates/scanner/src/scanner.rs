@@ -1104,6 +1104,32 @@ fn prepare_cycle_for_usage_floor_bootstrap(
     }
 }
 
+fn prepare_cycle_for_usage_floor_startup(
+    cycle_info: &mut CurrentCycle,
+    leader_epoch: u64,
+    usage_floor: PersistedUsageFloor,
+    startup: PersistedUsageFloorStartup,
+    rebuilt_unreadable_usage_floor: bool,
+) -> (bool, ScannerCycleResetPolicy) {
+    let (allow_bootstrap_pending, mut reset_policy) = prepare_cycle_for_usage_floor_bootstrap(cycle_info, usage_floor, startup);
+    // Reset stale cycle coverage both on the iteration that rebuilt the floor
+    // and on any subsequent retry while `cycle.bin` still lags behind the
+    // rebuilt bootstrap marker epoch (`leader_epoch < usage_floor.leader_epoch`).
+    // Once `claim_scanner_leadership` persists `cycle.bin`, its epoch exceeds
+    // `usage_floor.leader_epoch`, so later restarts keep partial-cycle progress.
+    if matches!(startup, PersistedUsageFloorStartup::BootstrapPending)
+        && (rebuilt_unreadable_usage_floor || leader_epoch < usage_floor.leader_epoch)
+    {
+        let next = cycle_info.next;
+        *cycle_info = CurrentCycle {
+            next,
+            ..Default::default()
+        };
+        reset_policy = ScannerCycleResetPolicy::ResetCoveragePreservingNext;
+    }
+    (allow_bootstrap_pending, reset_policy)
+}
+
 /// Overwrite an unreadable or legacy identity-less usage floor with a fenced
 /// bootstrap marker using CAS and remove stale companion slots. A successful
 /// publish leaves a `BootstrapPending` floor that the normal load path picks
@@ -3576,16 +3602,13 @@ where
             return Ok(finish_scanner_leader_iteration(false, "usage_floor_load_failed", error).await);
         }
     };
-    let (allow_usage_floor_bootstrap_pending, mut usage_floor_cycle_reset_policy) =
-        prepare_cycle_for_usage_floor_bootstrap(&mut cycle_info, usage_floor, usage_floor_startup);
-    if rebuilt_unreadable_usage_floor && matches!(usage_floor_startup, PersistedUsageFloorStartup::BootstrapPending) {
-        let next = cycle_info.next;
-        cycle_info = CurrentCycle {
-            next,
-            ..Default::default()
-        };
-        usage_floor_cycle_reset_policy = ScannerCycleResetPolicy::ResetCoveragePreservingNext;
-    }
+    let (allow_usage_floor_bootstrap_pending, usage_floor_cycle_reset_policy) = prepare_cycle_for_usage_floor_startup(
+        &mut cycle_info,
+        leader_epoch,
+        usage_floor,
+        usage_floor_startup,
+        rebuilt_unreadable_usage_floor,
+    );
     let mut usage_bootstrap_rebuild = ScannerUsageBootstrapRebuild::from_startup(usage_floor_startup);
     apply_persisted_usage_floor(&mut cycle_info, &mut leader_epoch, usage_floor);
     match usage_floor_startup {

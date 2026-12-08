@@ -507,6 +507,15 @@ async fn write_mixed_put_load(clients: &[Client], phase: &str) -> Result<Vec<Str
     Ok(keys)
 }
 
+fn is_service_unavailable_error(error: &BoxError) -> bool {
+    error
+        .downcast_ref::<aws_sdk_s3::error::SdkError<aws_sdk_s3::operation::get_object::GetObjectError>>()
+        .is_some_and(|sdk_err| {
+            sdk_err.as_service_error().and_then(ProvideErrorMetadata::code) == Some("ServiceUnavailable")
+                || sdk_err.raw_response().map(|response| response.status().as_u16()) == Some(503)
+        })
+}
+
 async fn read_object_retrying_legacy_lock_timeout(
     client: &Client,
     bucket: &str,
@@ -517,10 +526,28 @@ async fn read_object_retrying_legacy_lock_timeout(
     loop {
         match read_object(client, bucket, key, None).await {
             Ok(result) => return Ok(result),
-            Err(error) if error.to_string().contains("ServiceUnavailable") && tokio::time::Instant::now() < deadline => {
+            Err(error) if is_service_unavailable_error(&error) && tokio::time::Instant::now() < deadline => {
+                tracing::debug!(
+                    target: "e2e_test::upgrade_compatibility_test",
+                    bucket,
+                    key,
+                    error = %error,
+                    "retrying transient 503 ServiceUnavailable read on legacy reader"
+                );
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                if is_service_unavailable_error(&error) {
+                    tracing::warn!(
+                        target: "e2e_test::upgrade_compatibility_test",
+                        bucket,
+                        key,
+                        error = %error,
+                        "legacy 503 ServiceUnavailable read retry budget exhausted"
+                    );
+                }
+                return Err(error);
+            }
         }
     }
 }
@@ -2632,8 +2659,10 @@ async fn rolling_upgrade_from_previous_release_preserves_mixed_version_contracts
     // 30s distributed lock lease behind when `prepare_release_baseline` restarts
     // a node while background heal holds an object lock; retry transient 503s on
     // rolled-back legacy readers past that lease TTL while keeping strict checks
-    // on current-build readers.
-    let legacy_rollback_read_timeout = Some(Duration::from_secs(45));
+    // on current-build and newer-release readers.
+    let previous_revision = binary_source_revision(&previous_binary).await?;
+    let legacy_rollback_read_timeout =
+        matches!(previous_revision.as_str(), BETA11_COMMIT | RC5_COMMIT).then_some(Duration::from_secs(45));
     for phase in ["homogeneous-previous", "homogeneous-current"] {
         verify_load_bodies_with_retry(&old_clients, phase, "multipart", legacy_rollback_read_timeout).await?;
         for client in &old_clients {
@@ -4617,4 +4646,100 @@ async fn existing_object_replication_drives_each_layout_once() -> TestResult {
     }
     assert!(duplicates.is_empty(), "each existing object must be driven exactly once: {duplicates:?}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aws_sdk_s3::config::http::HttpResponse;
+    use aws_sdk_s3::config::{Credentials, Region, RequestChecksumCalculation};
+    use aws_sdk_s3::error::SdkError;
+    use aws_sdk_s3::operation::get_object::GetObjectError;
+    use aws_smithy_http_client::test_util::{ReplayEvent, StaticReplayClient};
+    use aws_smithy_types::body::SdkBody;
+    use aws_smithy_types::error::ErrorMetadata;
+
+    fn mock_http_response(status: StatusCode) -> HttpResponse {
+        HttpResponse::try_from(
+            http::Response::builder()
+                .status(status)
+                .body(SdkBody::empty())
+                .expect("valid mock response"),
+        )
+        .expect("valid smithy response")
+    }
+
+    #[test]
+    fn is_service_unavailable_error_matches_sdk_service_code_and_503_status() {
+        let code_only: BoxError = Box::new(SdkError::service_error(
+            GetObjectError::generic(ErrorMetadata::builder().code("ServiceUnavailable").build()),
+            mock_http_response(StatusCode::OK),
+        ));
+        assert!(!code_only.to_string().contains("ServiceUnavailable"));
+        assert!(is_service_unavailable_error(&code_only));
+
+        let status_503: BoxError = Box::new(SdkError::service_error(
+            GetObjectError::generic(ErrorMetadata::builder().code("SlowDownRead").build()),
+            mock_http_response(StatusCode::SERVICE_UNAVAILABLE),
+        ));
+        assert!(is_service_unavailable_error(&status_503));
+
+        let not_found: BoxError = Box::new(SdkError::service_error(
+            GetObjectError::generic(ErrorMetadata::builder().code("NoSuchKey").build()),
+            mock_http_response(StatusCode::NOT_FOUND),
+        ));
+        assert!(!is_service_unavailable_error(&not_found));
+
+        let plain_error: BoxError = Box::new(std::io::Error::other("ServiceUnavailable"));
+        assert!(!is_service_unavailable_error(&plain_error));
+    }
+
+    #[tokio::test]
+    async fn read_object_retrying_legacy_lock_timeout_retries_503_until_success() -> TestResult {
+        let bucket = "retry-bucket";
+        let key = "retry-key";
+        let endpoint = "http://legacy-lock-retry.example.invalid";
+        let transport = StaticReplayClient::new(vec![
+            ReplayEvent::new(
+                http::Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("{endpoint}/{bucket}/{key}?x-id=GetObject"))
+                    .body(SdkBody::empty())
+                    .unwrap(),
+                http::Response::builder()
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .header("content-type", "application/xml")
+                    .body(SdkBody::from("<Error><Code>ServiceUnavailable</Code></Error>"))
+                    .unwrap(),
+            ),
+            ReplayEvent::new(
+                http::Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("{endpoint}/{bucket}/{key}?x-id=GetObject"))
+                    .body(SdkBody::empty())
+                    .unwrap(),
+                http::Response::builder()
+                    .status(StatusCode::OK)
+                    .body(SdkBody::from("recovered-body"))
+                    .unwrap(),
+            ),
+        ]);
+        let client = Client::from_conf(
+            aws_sdk_s3::Config::builder()
+                .behavior_version_latest()
+                .credentials_provider(Credentials::new(FAKE_ACCESS_KEY, FAKE_SECRET_KEY, None, None, "retry-test"))
+                .region(Region::new("us-east-1"))
+                .endpoint_url(endpoint)
+                .force_path_style(true)
+                .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled())
+                .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
+                .http_client(transport.clone())
+                .build(),
+        );
+
+        let (_sse, body) = read_object_retrying_legacy_lock_timeout(&client, bucket, key, Duration::from_secs(5)).await?;
+        assert_eq!(body, b"recovered-body");
+        transport.assert_requests_match(&[]);
+        Ok(())
+    }
 }
