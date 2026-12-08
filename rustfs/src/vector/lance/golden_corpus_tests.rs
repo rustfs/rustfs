@@ -1095,3 +1095,344 @@ async fn golden_corpus_persisted_byte_snapshot_lifecycle_roundtrip_across_fresh_
     assert_eq!(cold_snap.dataset.get_fragments().len(), 1);
     verify_snapshot(cold_snap).await;
 }
+
+/// Exact feature-flag bitmask understood by a Lance `14.0.2` release build
+/// (`lance_table::feature_flags::supported_flags_when(false, false)` in `14.0.2`):
+/// `FLAG_UNKNOWN` was `1 << 18`, with unstable/reserved bits `{6, 9, 12, 13, 16, 17}` masked out.
+const LANCE_14_0_2_RELEASE_SUPPORTED_FLAGS: u64 =
+    ((1u64 << 18) - 1) & !((1u64 << 6) | (1u64 << 9) | (1u64 << 12) | (1u64 << 13) | (1u64 << 16) | (1u64 << 17));
+
+/// Strict S3 Vectors manifest feature-flag envelope `{0, 1, 32}`:
+/// `FLAG_DELETION_FILES` (`1 << 0`) and `FLAG_DISABLE_TRANSACTION_FILE` (`1 << 5`).
+const S3_VECTORS_MAX_READER_FLAGS_14_COMPAT: u64 = lance_table::feature_flags::FLAG_DELETION_FILES;
+const S3_VECTORS_MAX_WRITER_FLAGS_14_COMPAT: u64 =
+    lance_table::feature_flags::FLAG_DELETION_FILES | lance_table::feature_flags::FLAG_DISABLE_TRANSACTION_FILE;
+
+impl GoldenCorpusFixture {
+    /// Rewrites the persisted Catalog `TableEntry` JSON object in raw storage so its
+    /// `VectorHeadBindingV1` carries a `CatalogFormatDescriptor` authored with `library_version`
+    /// (e.g. `"14.0.2"`), simulating an index created and mutated by a pre-upgrade `14.0.2` node.
+    async fn rewrite_persisted_head_library_version(&self, library_version: &str) {
+        let namespace = Namespace::parse("indexes").expect("valid namespace");
+        let name = CatalogName::parse(GOLDEN_INDEX_NAME).expect("valid index name");
+        let head = self
+            .store
+            .read_catalog_head(self.access.bucket(), &namespace, &name)
+            .await
+            .expect("read current catalog head");
+        let current_desc = head.format_descriptor();
+        let mut payload: Value = serde_json::from_slice(current_desc.payload()).expect("decode current descriptor payload");
+        payload["library_version"] = json!(library_version);
+        let legacy_desc = CatalogFormatDescriptor::try_new(
+            current_desc.encoding_version(),
+            CatalogFormat::Lance,
+            current_desc.format_version(),
+            current_desc.metadata().clone(),
+            serde_json::to_vec(&payload).expect("encode legacy descriptor payload"),
+        )
+        .expect("construct legacy CatalogFormatDescriptor");
+        let legacy_binding =
+            VectorHeadBindingV1::try_new(&self.resource, current_desc.metadata(), &legacy_desc).expect("legacy head binding");
+
+        let mut rewritten_entries = 0usize;
+        let mut guard = self.backend.state.lock().await;
+        for object in guard.objects.values_mut() {
+            if let Ok(mut entry) = serde_json::from_slice::<TableEntry>(&object.data)
+                && entry.table == GOLDEN_INDEX_NAME
+                && entry.vector_head_binding.is_some()
+            {
+                entry.vector_head_binding = Some(legacy_binding.clone());
+                object.data = serde_json::to_vec(&entry).expect("serialize rewritten TableEntry");
+                rewritten_entries += 1;
+            }
+        }
+        assert!(
+            rewritten_entries >= 1,
+            "expected at least one persisted TableEntry object for {GOLDEN_INDEX_NAME}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn golden_corpus_bidirectional_14_0_2_and_15_0_0_rolling_upgrade_and_rollback_contract() {
+    use lance_table::{
+        feature_flags::{FLAG_DELETION_FILE_PATHS, FLAG_INLINE_DELETIONS, FLAG_ROW_ADDR_INDICES},
+        format::{DeletionFile, DeletionFileType, pb},
+        io::deletion::deletion_file_path,
+    };
+    use prost::Message;
+
+    let fixture = GoldenCorpusFixture::new().await;
+    let bucket_id = fixture.access.bucket().storage_bucket_id().as_str().to_string();
+    let namespace = Namespace::parse("indexes").expect("valid namespace");
+    let name = CatalogName::parse(GOLDEN_INDEX_NAME).expect("valid index name");
+    let non_filterable_keys: BTreeSet<String> = fixture.index.non_filterable_metadata_keys.iter().cloned().collect();
+
+    // 1. Verify fresh 15.0.0 descriptors emit `library_version == "15.0.0"`.
+    let initial_head = fixture
+        .store
+        .read_catalog_head(fixture.access.bucket(), &namespace, &name)
+        .await
+        .expect("read initial head");
+    let initial_desc_json: Value = serde_json::from_slice(initial_head.format_descriptor().payload()).unwrap();
+    assert_eq!(initial_desc_json["library_version"], json!("15.0.0"));
+
+    // 2. Author multi-fragment state + external deletion vector, then stamp persisted Catalog head
+    //    as `library_version = "14.0.2"` to simulate a pre-upgrade `14.0.2`-authored dataset.
+    fixture
+        .adapter
+        .put_vectors(
+            &fixture.access,
+            fixture.prepare_request(0x601d_5001, "put").await,
+            &[
+                record(
+                    "v14-keep",
+                    [1.0, 0.0, 0.0, 0.0],
+                    Some(json!({"tier": "gold", "raw_chunk": "authored-by-14.0.2"})),
+                ),
+                record("v14-upsert", [0.0, 1.0, 0.0, 0.0], Some(json!({"tier": "silver"}))),
+                record("v14-delete", [0.0, 0.0, 1.0, 0.0], Some(json!({"tier": "bronze"}))),
+            ],
+        )
+        .await
+        .expect("put initial v14 vectors");
+    fixture
+        .adapter
+        .delete_vectors(
+            &fixture.access,
+            fixture.prepare_request(0x601d_5002, "delete").await,
+            &["v14-delete".to_string()],
+        )
+        .await
+        .expect("delete v14-delete");
+    fixture.rewrite_persisted_head_library_version("14.0.2").await;
+
+    // 3. Cold reopen under 15.0.0 from raw persisted bytes and verify read, query, upsert, delete, and compaction!
+    let upgraded = fixture.cold_reopen_from_persisted_bytes().await;
+    let reopened_head = upgraded
+        .store
+        .read_catalog_head(upgraded.access.bucket(), &namespace, &name)
+        .await
+        .expect("read 14.0.2 head under 15.0.0");
+    let reopened_desc_json: Value = serde_json::from_slice(reopened_head.format_descriptor().payload()).unwrap();
+    assert_eq!(reopened_desc_json["library_version"], json!("14.0.2"));
+
+    let snap_v14 = upgraded
+        .adapter
+        .open_current(&upgraded.access, &upgraded.resource)
+        .await
+        .expect("15.0.0 must open 14.0.2-authored snapshot cleanly");
+    let filter = ValidatedFilter::parse(&json!({"tier": {"$eq": "gold"}}), &non_filterable_keys).unwrap();
+    let pre_matches = snap_v14
+        .query_matches(&[1.0, 0.0, 0.0, 0.0], NonZeroUsize::new(5).unwrap(), Some(filter))
+        .await
+        .expect("query 14.0.2-authored dataset under 15.0.0");
+    assert_eq!(pre_matches.len(), 1);
+    assert_eq!(pre_matches[0].key, "v14-keep");
+
+    // Upsert + insert + delete + two-stage compaction under 15.0.0 on top of the 14.0.2-authored head.
+    upgraded
+        .adapter
+        .put_vectors(
+            &upgraded.access,
+            upgraded.prepare_request(0x601d_5003, "put").await,
+            &[
+                record(
+                    "v14-upsert",
+                    [0.6, 0.8, 0.0, 0.0],
+                    Some(json!({"tier": "platinum", "raw_chunk": "upserted-by-15.0.0"})),
+                ),
+                record("v15-new", [0.0, 0.0, 0.0, 1.0], Some(json!({"tier": "gold"}))),
+                record("v15-ephemeral", [0.5, 0.5, 0.5, 0.5], None),
+            ],
+        )
+        .await
+        .expect("upsert under 15.0.0");
+    upgraded
+        .adapter
+        .delete_vectors(
+            &upgraded.access,
+            upgraded.prepare_request(0x601d_5004, "delete").await,
+            &["v15-ephemeral".to_string()],
+        )
+        .await
+        .expect("delete under 15.0.0");
+    upgraded.compact_current(0x601d_5005, 0x601d_5006).await;
+
+    // 4. Rolling-rollback proof: every manifest & descriptor emitted by 15.0.0 remains 100% readable/writable by 14.0.2!
+    let post_head = upgraded
+        .store
+        .read_catalog_head(upgraded.access.bucket(), &namespace, &name)
+        .await
+        .expect("read post-compaction head");
+    let post_desc_json: Value = serde_json::from_slice(post_head.format_descriptor().payload()).unwrap();
+    assert_eq!(post_desc_json["library_version"], json!("15.0.0"));
+    assert_eq!(post_desc_json["data_storage_format"], json!("lance"));
+    assert_eq!(post_desc_json["data_storage_version"], json!("2.2"));
+
+    let (manifest_keys, all_keys): (Vec<String>, BTreeSet<String>) = {
+        let guard = upgraded.backend.state.lock().await;
+        let all: BTreeSet<String> = guard
+            .objects
+            .keys()
+            .filter_map(|(b, key)| (b == &bucket_id).then_some(key.clone()))
+            .collect();
+        let manifests = all.iter().filter(|k| k.ends_with(".manifest")).cloned().collect();
+        (manifests, all)
+    };
+    assert!(manifest_keys.len() >= 7, "expected all lifecycle manifests, got {}", manifest_keys.len());
+
+    let dataset_base = Path::from(upgraded.resource.dataset_prefix().trim_end_matches('/'));
+    for key in &manifest_keys {
+        let manifest = decode_persisted_manifest(&upgraded.backend, &bucket_id, key).await;
+        assert_eq!(manifest.data_storage_format.version, ConcreteFileVersion::V2_2, "{key}");
+        assert!(!manifest.uses_stable_row_ids(), "{key} must have enable_stable_row_ids == false");
+        assert_eq!(
+            manifest.reader_feature_flags & !S3_VECTORS_MAX_READER_FLAGS_14_COMPAT,
+            0,
+            "manifest {key} emitted reader_feature_flags={:#x} outside {{0, 1}}",
+            manifest.reader_feature_flags
+        );
+        assert_eq!(
+            manifest.writer_feature_flags & !S3_VECTORS_MAX_WRITER_FLAGS_14_COMPAT,
+            0,
+            "manifest {key} emitted writer_feature_flags={:#x} outside {{0, 1, 32}}",
+            manifest.writer_feature_flags
+        );
+        assert_eq!(manifest.reader_feature_flags & !LANCE_14_0_2_RELEASE_SUPPORTED_FLAGS, 0);
+        assert_eq!(manifest.writer_feature_flags & !LANCE_14_0_2_RELEASE_SUPPORTED_FLAGS, 0);
+        assert_eq!(
+            (manifest.reader_feature_flags | manifest.writer_feature_flags)
+                & (FLAG_ROW_ADDR_INDICES | FLAG_INLINE_DELETIONS | FLAG_DELETION_FILE_PATHS),
+            0,
+            "manifest {key} leaked 15.0.0-only feature bits that would break 14.0.2 rollback"
+        );
+        for fragment in manifest.fragments.iter() {
+            if let Some(deletion) = &fragment.deletion_file {
+                assert!(!deletion.is_inline(), "writer default inline_max_bytes=0 must stay external");
+                assert!(deletion.path.is_none(), "deletion file must use standard derived _deletions/ path");
+                let expected_del_key = deletion_file_path(&dataset_base, fragment.id, deletion).to_string();
+                assert!(
+                    all_keys.contains(&expected_del_key),
+                    "external deletion object {expected_del_key} must exist in bucket for OrphanGc closure"
+                );
+            }
+        }
+    }
+
+    // Verify final post-compaction records after simulating a rollback to a 14.0.2 reader (which ignores library_version="15.0.0").
+    let final_snap = upgraded
+        .adapter
+        .open_current(&upgraded.access, &upgraded.resource)
+        .await
+        .expect("open final compacted snapshot");
+    let got = final_snap
+        .get(
+            &[
+                "v14-keep".to_string(),
+                "v14-upsert".to_string(),
+                "v14-delete".to_string(),
+                "v15-new".to_string(),
+                "v15-ephemeral".to_string(),
+            ],
+            VectorProjection {
+                data: true,
+                metadata: true,
+            },
+        )
+        .await
+        .expect("get final records");
+    let final_keys: BTreeSet<String> = got.iter().map(|r| r.key.clone()).collect();
+    assert_eq!(
+        final_keys,
+        ["v14-keep", "v14-upsert", "v15-new"]
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    );
+
+    // 5. Fail-closed inline deletion & custom deletion path rejection:
+    //    An inline deletion bitmap or explicit `DeletionFile.path` must be rejected by `ValidatedLanceManifest::read_bound`
+    //    so `deletion_file_path` can never inject a synthetic nonexistent `_deletions/...` key into `OrphanGc`.
+    let base_manifest = final_snap.dataset.manifest().clone();
+    assert!(!base_manifest.fragments.is_empty());
+
+    for bad_deletion in [
+        DeletionFile {
+            read_version: base_manifest.version - 1,
+            id: 42,
+            file_type: DeletionFileType::Bitmap,
+            num_deleted_rows: Some(1),
+            base_id: None,
+            path: None,
+            inline: Some(Bytes::from_static(&[0x3a, 0x30, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00])),
+        },
+        DeletionFile {
+            read_version: base_manifest.version - 1,
+            id: 43,
+            file_type: DeletionFileType::Bitmap,
+            num_deleted_rows: Some(1),
+            base_id: None,
+            path: Some("_deletions/ab/custom.bin".to_string()),
+            inline: None,
+        },
+    ] {
+        let mut forged = base_manifest.clone();
+        let next_ver = forged.version + 1;
+        forged.version = next_ver;
+        let mut frags = (*forged.fragments).clone();
+        frags[0].deletion_file = Some(bad_deletion);
+        forged.fragments = Arc::new(frags);
+        let tx = lance_table::format::Transaction::from(pb::Transaction {
+            read_version: next_ver - 1,
+            uuid: Uuid::from_u128(0x601d_5999).to_string(),
+            operation: Some(pb::transaction::Operation::Delete(pb::transaction::Delete {
+                updated_fragments: vec![(&forged.fragments[0]).into()],
+                deleted_fragment_ids: vec![],
+                predicate: "key = 'v14-keep'".into(),
+            })),
+            ..Default::default()
+        });
+        let forged_bytes = encode_manifest(&mut forged, None, Some(tx), write_manifest_file_to_path)
+            .await
+            .expect("encode forged manifest");
+        // Confirm protobuf indeed carries inline or path deletion metadata.
+        let footer_offset = usize::try_from(i64::from_le_bytes(
+            forged_bytes[forged_bytes.len() - 16..forged_bytes.len() - 8]
+                .try_into()
+                .unwrap(),
+        ))
+        .unwrap();
+        let raw_pb = pb::Manifest::decode(&forged_bytes[footer_offset + 4..forged_bytes.len() - 16]).unwrap();
+        let raw_del = raw_pb.fragments[0].deletion_file.as_ref().unwrap();
+        assert!(raw_del.inline.is_some() || raw_del.path.is_some());
+
+        let forged_key = CatalogObjectKey::try_new(format!(
+            "{}_versions/{}/{next_ver}.manifest",
+            upgraded.resource.dataset_prefix(),
+            Uuid::from_u128(0x601d_5998)
+        ))
+        .unwrap();
+        let forged_obj = TableCatalogObject {
+            data: forged_bytes.to_vec(),
+            body_revision: Some(Uuid::from_u128(0x601d_5997)),
+            etag: Some("\"forged-del\"".into()),
+            mod_time: None,
+        };
+        let forged_ref = CatalogMetadataRef::from_read(forged_key, &forged_obj).unwrap();
+        let err = ValidatedLanceManifest::read_bound(
+            forged_bytes,
+            &forged_ref,
+            &upgraded.resource,
+            &upgraded.index,
+            next_ver,
+            golden_io_limits().max_manifest_bytes.get(),
+        )
+        .await
+        .expect_err("inline or custom-path deletion file must be rejected fail-closed");
+        assert!(
+            matches!(err, LanceManifestError::UnsupportedFormat { .. }),
+            "expected UnsupportedFormat for inline/custom-path deletion, got {err:?}"
+        );
+    }
+}

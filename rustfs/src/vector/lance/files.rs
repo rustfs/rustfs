@@ -54,14 +54,17 @@ pub(super) fn validate_fragment_protobuf(fragments: &[pb::DataFragment]) -> Resu
                 reason: "Vector fragments require ordinary rows without overlays",
             });
         }
-        if fragment
-            .deletion_file
-            .as_ref()
-            .is_some_and(|deletion| deletion.num_deleted_rows > fragment.physical_rows)
-        {
-            return Err(LanceManifestError::CorruptManifest {
-                reason: "deleted row count exceeds physical rows",
-            });
+        if let Some(deletion) = &fragment.deletion_file {
+            if deletion.num_deleted_rows > fragment.physical_rows {
+                return Err(LanceManifestError::CorruptManifest {
+                    reason: "deleted row count exceeds physical rows",
+                });
+            }
+            if deletion.inline.is_some() || deletion.path.is_some() {
+                return Err(LanceManifestError::UnsupportedFormat {
+                    reason: "Vector fragments require external standard-path deletion files",
+                });
+            }
         }
     }
     Ok(())
@@ -130,6 +133,11 @@ pub(super) fn manifest_objects(
             });
         }
         if let Some(deletion) = &fragment.deletion_file {
+            if deletion.is_inline() || deletion.path.is_some() {
+                return Err(LanceManifestError::UnsupportedFormat {
+                    reason: "Vector fragments require external standard-path deletion files",
+                });
+            }
             if deletion.base_id.is_some() || deletion.read_version == 0 || deletion.read_version >= manifest.version {
                 return Err(LanceManifestError::ReferenceMismatch {
                     reason: "deletion file identifies an invalid read version or external base",

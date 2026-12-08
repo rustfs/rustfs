@@ -395,7 +395,7 @@ impl ValidatedLanceManifest {
         validate_manifest_path(resource, reference, self.manifest.version, None)?;
         let payload = LanceManifestDescriptorV1 {
             descriptor_version: self.format_version,
-            library_version: "14.0.2".into(),
+            library_version: "15.0.0".into(),
             manifest_version: self.manifest.version,
             footer_major: 0,
             footer_minor: 2,

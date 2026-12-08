@@ -1736,6 +1736,7 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
                     naming_scheme: ManifestNamingScheme::V1,
                     e_tag: reference.etag().map(str::to_string),
                     identity: None,
+                    last_modified: None,
                 },
             };
             // This private reader validates one exact candidate before Catalog publication.
@@ -2005,6 +2006,7 @@ impl<B: TableCatalogObjectBackend> AdapterState<B> {
             naming_scheme: ManifestNamingScheme::V1,
             e_tag: reference.etag().map(str::to_string),
             identity: Some(self.identity(reference, version)?),
+            last_modified: None,
         })
     }
 

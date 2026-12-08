@@ -661,6 +661,7 @@ async fn descriptor_rejects_missing_optional_fields_and_reference_substitution()
         assert!(LanceManifestDescriptorV1::decode(&changed, &resource, &index).is_err());
     }
     for (field, value) in [
+        ("library_version", serde_json::json!("14.0.2")),
         ("library_version", serde_json::json!("15.0.0")),
         ("library_version", serde_json::json!("16.0.0")),
         ("unknown_field", serde_json::json!(true)),
@@ -4476,6 +4477,7 @@ fn maintenance_index_metadata_matches_persisted_precision_and_fields() {
         files: vec![pb::IndexFile {
             path: "index.idx".into(),
             size_bytes: 64,
+            file_metadata_size_bytes: 0,
         }],
         ..Default::default()
     })
@@ -6457,14 +6459,17 @@ async fn relaxed_validators_accept_btree_and_sq_indices_and_fragment_metadata_wh
             pb::IndexFile {
                 path: "index.idx".into(),
                 size_bytes: 512,
+                file_metadata_size_bytes: 0,
             },
             pb::IndexFile {
                 path: "auxiliary.idx".into(),
                 size_bytes: 1024,
+                file_metadata_size_bytes: 0,
             },
             pb::IndexFile {
                 path: "quantizer_meta.idx".into(),
                 size_bytes: 64,
+                file_metadata_size_bytes: 0,
             },
         ],
         ..Default::default()
@@ -6484,10 +6489,12 @@ async fn relaxed_validators_accept_btree_and_sq_indices_and_fragment_metadata_wh
             pb::IndexFile {
                 path: "page_lookup.lance".into(),
                 size_bytes: 256,
+                file_metadata_size_bytes: 0,
             },
             pb::IndexFile {
                 path: "page_data.lance".into(),
                 size_bytes: 4096,
+                file_metadata_size_bytes: 0,
             },
         ],
         ..Default::default()
@@ -6575,17 +6582,7 @@ async fn tg_p0_1_aborted_cas_candidate_never_poisons_shared_session_caches_or_sp
         .unwrap();
     assert_eq!(uncommitted_b.num_deleted_rows, 1);
 
-    let build_cfg = lance_table::format::ManifestBuildConfig {
-        auto_set_feature_flags: true,
-        timestamp_nanos: 0,
-        use_stable_row_ids: false,
-        use_legacy_format: None,
-        storage_format: None,
-        disable_transaction_file: false,
-        migration_next_row_id: None,
-        activate_non_reusable_field_ids: false,
-        spilled_row_lineage: Default::default(),
-    };
+    let build_cfg = lance_table::format::ManifestBuildConfig::default().with_timestamp_nanos(0);
     let (mut manifest_a, indices_a) = uncommitted_a
         .transaction
         .build_manifest(Some(base_a.dataset.manifest()), Vec::new(), "", &build_cfg)
