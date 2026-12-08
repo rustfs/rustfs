@@ -10844,7 +10844,7 @@ struct BatchDeleteSourceInputs {
 }
 
 fn batch_delete_source_inputs(
-    bucket: &str,
+    is_meta_bucket: bool,
     dobj: &ObjectToDelete,
     opts: &ObjectOptions,
     delete_config_snapshot: &DeleteReplicationConfigSnapshot,
@@ -10871,7 +10871,7 @@ fn batch_delete_source_inputs(
     // persisted object metadata is clean: migrated or corrupt data may
     // still carry an explicit retention or legal hold. Only a real
     // delete-marker creation can skip the object-level WORM check.
-    let object_lock_check_required = !is_meta_bucketname(bucket) && !set_disk_delete_creates_delete_marker(&check_opts);
+    let object_lock_check_required = !is_meta_bucket && !set_disk_delete_creates_delete_marker(&check_opts);
     let replicate_delete = delete_config_snapshot.has_active_rule(&replication_object_name);
     let marker_delete = dobj.version_id.is_none() || dobj.synthetic_version_id;
     let replication_needs_source = replicate_delete
@@ -11814,6 +11814,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         objects: Vec<ObjectToDelete>,
         mut opts: ObjectOptions,
     ) -> (Vec<DeletedObject>, Vec<Option<Error>>, Vec<Option<DeleteAccounting>>) {
+        let is_meta_bucket = is_meta_bucketname(bucket);
         opts.ensure_delete_recovery_work_budget();
         let mut del_objects = vec![DeletedObject::default(); objects.len()];
         let mut accounting = vec![None; objects.len()];
@@ -11846,7 +11847,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         // Preload bucket Object Lock state before acquiring batch object write
         // locks so a batch containing key == bucket cannot self-deadlock on
         // new_ns_lock(bucket, bucket) when metadata_sys performs a cold load.
-        let preloaded_object_lock_config = if !is_meta_bucketname(bucket) && opts.object_lock_config_snapshot.is_none() {
+        let preloaded_object_lock_config = if !is_meta_bucket && opts.object_lock_config_snapshot.is_none() {
             Some(metadata_sys::get_object_lock_config_state_in(&self.ctx, bucket).await)
         } else {
             None
@@ -11953,7 +11954,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
 
         let current_generations_arc = opts.conditional_delete_generations.clone();
         let current_generations = current_generations_arc.as_deref();
-        let object_lock_config = if is_meta_bucketname(bucket) {
+        let object_lock_config = if is_meta_bucket {
             Arc::new(ObjectLockConfigSnapshot::new(ObjectLockConfigState::ConfirmedAbsent))
         } else {
             match opts.object_lock_config_snapshot.clone() {
@@ -11989,7 +11990,8 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 continue;
             }
             let guarded = current_generations.is_some_and(|generations| generations.contains_key(&dobj.object_name));
-            let source = batch_delete_source_inputs(bucket, dobj, &opts, &delete_config_snapshot, &object_lock_config, guarded);
+            let source =
+                batch_delete_source_inputs(is_meta_bucket, dobj, &opts, &delete_config_snapshot, &object_lock_config, guarded);
             if set_disk_delete_creates_delete_marker(&source.check_opts)
                 && !guarded
                 && !dobj.synthetic_version_id
@@ -12022,7 +12024,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         let outer_namespace_lock_fence = opts.namespace_lock_fence.clone();
         let mut prelock_clean_absent_keys: HashSet<&str> = HashSet::new();
         let mut transaction_guards = std::collections::BTreeMap::new();
-        if !is_meta_bucketname(bucket) {
+        if !is_meta_bucket {
             if opts.no_lock
                 && !opts.data_movement
                 && !opts.replication_request
@@ -12158,7 +12160,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         // 1000-key batch pay a full round of drive reads at a time.
         let mut source_reads = Vec::new();
         let recovery_prefetch_allowed =
-            !is_meta_bucketname(bucket) && !opts.data_movement && !opts.replication_request && opts.http_preconditions.is_none();
+            !is_meta_bucket && !opts.data_movement && !opts.replication_request && opts.http_preconditions.is_none();
         let mut vers_map: HashMap<&str, FileInfoVersions> = HashMap::new();
         let mut skipped_clean_missing = vec![false; objects.len()];
         let mut tier_reference_leases: Vec<(usize, String, Option<TierDestinationId>)> = Vec::new();
@@ -12203,7 +12205,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     let object_name = objects[i].object_name.as_str();
                     let check_opts = &source.check_opts;
                     let prefetch_null_lock_check = source.object_lock_check_required
-                        && !is_meta_bucketname(bucket)
+                        && !is_meta_bucket
                         && check_opts.version_id.is_none()
                         && !set_disk_delete_creates_delete_marker(check_opts)
                         && !check_opts.transition.expire_restored;
@@ -12308,7 +12310,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 && gerr
                     .as_ref()
                     .is_some_and(|error| is_err_object_not_found(error) || is_err_version_not_found(error))
-                && !is_meta_bucketname(bucket)
+                && !is_meta_bucket
                 && !opts.data_movement
                 && !opts.replication_request
                 && opts.http_preconditions.is_none()
@@ -12722,7 +12724,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         );
 
         let rollback_dir = Uuid::new_v4();
-        let namespace_owner = (!is_meta_bucketname(bucket)).then(|| {
+        let namespace_owner = (!is_meta_bucket).then(|| {
             Arc::new((
                 self.ctx.begin_namespace_commit_for_bucket(bucket),
                 Arc::clone(&transaction_guards),
@@ -12807,7 +12809,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         let recovery_tickets: Vec<_> = vers
             .iter()
             .map(|group| {
-                (!is_meta_bucketname(bucket))
+                (!is_meta_bucket)
                     .then(|| {
                         self.ctx
                             .delete_recovery_hints()
@@ -12906,7 +12908,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                                 results[index] = error;
                             }
                             if !ordinary.is_empty() {
-                                let errors = if is_meta_bucketname(bucket) {
+                                let errors = if is_meta_bucket {
                                     disk.delete_versions(bucket, ordinary, options).await
                                 } else {
                                     dispatch_delete_versions_recoverable_chunked(
@@ -12926,7 +12928,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                             }
                             results
                         }
-                    } else if is_meta_bucketname(bucket) {
+                    } else if is_meta_bucket {
                         disk.delete_versions(bucket, group_inputs.clone(), options).await
                     } else {
                         dispatch_delete_versions_recoverable_chunked(
@@ -13005,9 +13007,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             }
             disk_errors.clear();
             disk_errors.extend(results.iter().map(|errors| errors[group_index].clone()));
-            let error = if !is_meta_bucketname(bucket)
-                && disk_errors.iter().flatten().any(super::delete_recovery::unsupported_recovery)
-            {
+            let error = if !is_meta_bucket && disk_errors.iter().flatten().any(super::delete_recovery::unsupported_recovery) {
                 Some(DiskError::UnsupportedDisk)
             } else if disk_errors
                 .iter()
@@ -13077,7 +13077,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         pause_delete_before_cleanup(bucket).await;
 
         let mut published_groups = HashSet::new();
-        if !is_meta_bucketname(bucket) {
+        if !is_meta_bucket {
             let groups = vers.iter().enumerate().filter_map(|(index, group)| {
                 group
                     .versions
@@ -34587,7 +34587,7 @@ mod batch_delete_clean_miss_tests {
             no_lock: true,
             ..Default::default()
         };
-        let plain_source = batch_delete_source_inputs("bucket", &plain_dobj, &no_lock_opts, &repl_snapshot, &lock_cfg, false);
+        let plain_source = batch_delete_source_inputs(false, &plain_dobj, &no_lock_opts, &repl_snapshot, &lock_cfg, false);
         assert!(should_prelock_probe_clean_absence("bucket", &plain_dobj, &plain_source, &no_lock_opts,));
         assert!(!should_prelock_probe_clean_absence(
             RUSTFS_META_BUCKET,
@@ -34682,7 +34682,7 @@ mod batch_delete_clean_miss_tests {
         assert!(!should_prelock_probe_clean_absence(
             "bucket",
             &plain_dobj,
-            &batch_delete_source_inputs("bucket", &plain_dobj, &no_lock_opts, &repl_snapshot, &lock_cfg, true),
+            &batch_delete_source_inputs(false, &plain_dobj, &no_lock_opts, &repl_snapshot, &lock_cfg, true),
             &no_lock_opts,
         ));
         assert!(!should_prelock_probe_clean_absence(
@@ -34690,7 +34690,7 @@ mod batch_delete_clean_miss_tests {
             &plain_dobj,
             &BatchDeleteSourceInputs {
                 versioned: true,
-                ..batch_delete_source_inputs("bucket", &plain_dobj, &no_lock_opts, &repl_snapshot, &lock_cfg, false)
+                ..batch_delete_source_inputs(false, &plain_dobj, &no_lock_opts, &repl_snapshot, &lock_cfg, false)
             },
             &no_lock_opts,
         ));
@@ -34699,7 +34699,7 @@ mod batch_delete_clean_miss_tests {
             &plain_dobj,
             &BatchDeleteSourceInputs {
                 version_suspended: true,
-                ..batch_delete_source_inputs("bucket", &plain_dobj, &no_lock_opts, &repl_snapshot, &lock_cfg, false)
+                ..batch_delete_source_inputs(false, &plain_dobj, &no_lock_opts, &repl_snapshot, &lock_cfg, false)
             },
             &no_lock_opts,
         ));
@@ -34708,7 +34708,7 @@ mod batch_delete_clean_miss_tests {
             &plain_dobj,
             &BatchDeleteSourceInputs {
                 replicate_delete: true,
-                ..batch_delete_source_inputs("bucket", &plain_dobj, &no_lock_opts, &repl_snapshot, &lock_cfg, false)
+                ..batch_delete_source_inputs(false, &plain_dobj, &no_lock_opts, &repl_snapshot, &lock_cfg, false)
             },
             &no_lock_opts,
         ));
