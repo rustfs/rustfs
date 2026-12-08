@@ -335,19 +335,21 @@ impl Drop for CollectorLease {
     }
 }
 
-pub async fn collect_runtime_health(
-    request: &HealthServiceRequest,
-    identity: &DeviceIdentity,
-    cancel: &CancellationToken,
-) -> Result<SignedHealthExport, HealthError> {
-    validate_request(request, Utc::now().timestamp())?;
-    check_cancel(cancel)?;
-    let _lease = CollectorLease::acquire()?;
-    let started = Instant::now();
-    let observation = collect_runtime_observation(cancel).await?;
-    check_cancel(cancel)?;
-    let result = evaluate_health_observation(request, observation, Utc::now(), started.elapsed());
-    sign_health_export(request, &result, identity, cancel)
+pub fn collect_runtime_health<'a>(
+    request: &'a HealthServiceRequest,
+    identity: &'a DeviceIdentity,
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<SignedHealthExport, HealthError>> {
+    Box::pin(async move {
+        validate_request(request, Utc::now().timestamp())?;
+        check_cancel(cancel)?;
+        let _lease = CollectorLease::acquire()?;
+        let started = Instant::now();
+        let observation = collect_runtime_observation(cancel).await?;
+        check_cancel(cancel)?;
+        let result = evaluate_health_observation(request, observation, Utc::now(), started.elapsed());
+        sign_health_export(request, &result, identity, cancel)
+    })
 }
 
 pub fn evaluate_health_observation(
@@ -412,138 +414,142 @@ pub fn evaluate_health_observation(
     }
 }
 
-async fn collect_runtime_observation(cancel: &CancellationToken) -> Result<HealthSourceObservation, HealthError> {
-    let store = crate::runtime_sources::current_object_store_handle().ok_or(HealthError::SourceUnavailable)?;
-    let backend = tokio::select! {
-        _ = cancel.cancelled() => return Err(HealthError::Cancelled),
-        backend = StorageAdminApi::backend_info(store.as_ref()) => backend,
-    };
-    let drive_counts = StorageAdminApi::set_drive_counts(store.as_ref());
-    if backend.total_sets.is_empty()
-        || backend.total_sets.len() > MAX_HEALTH_DRIVES
-        || backend.total_sets.len() != drive_counts.len()
-        || drive_counts != backend.drives_per_set
-        || backend
+fn collect_runtime_observation(
+    cancel: &CancellationToken,
+) -> futures::future::BoxFuture<'_, Result<HealthSourceObservation, HealthError>> {
+    Box::pin(async move {
+        let store = crate::runtime_sources::current_object_store_handle().ok_or(HealthError::SourceUnavailable)?;
+        let backend = tokio::select! {
+            _ = cancel.cancelled() => return Err(HealthError::Cancelled),
+            backend = StorageAdminApi::backend_info(store.as_ref()) => backend,
+        };
+        let drive_counts = StorageAdminApi::set_drive_counts(store.as_ref());
+        if backend.total_sets.is_empty()
+            || backend.total_sets.len() > MAX_HEALTH_DRIVES
+            || backend.total_sets.len() != drive_counts.len()
+            || drive_counts != backend.drives_per_set
+            || backend
+                .total_sets
+                .iter()
+                .zip(&drive_counts)
+                .any(|(&sets, &drives)| sets == 0 || drives == 0)
+        {
+            return Err(HealthError::SourceUnavailable);
+        }
+        let data_widths = if backend.standard_sc_data.is_empty() {
+            None
+        } else if backend.standard_sc_data.len() == drive_counts.len()
+            && backend
+                .standard_sc_data
+                .iter()
+                .zip(&drive_counts)
+                .all(|(&data, &drives)| (1..=drives).contains(&data))
+        {
+            Some(backend.standard_sc_data.as_slice())
+        } else {
+            return Err(HealthError::SourceUnavailable);
+        };
+        let expected = backend
             .total_sets
             .iter()
             .zip(&drive_counts)
-            .any(|(&sets, &drives)| sets == 0 || drives == 0)
-    {
-        return Err(HealthError::SourceUnavailable);
-    }
-    let data_widths = if backend.standard_sc_data.is_empty() {
-        None
-    } else if backend.standard_sc_data.len() == drive_counts.len()
-        && backend
-            .standard_sc_data
-            .iter()
-            .zip(&drive_counts)
-            .all(|(&data, &drives)| (1..=drives).contains(&data))
-    {
-        Some(backend.standard_sc_data.as_slice())
-    } else {
-        return Err(HealthError::SourceUnavailable);
-    };
-    let expected = backend
-        .total_sets
-        .iter()
-        .zip(&drive_counts)
-        .try_fold(0usize, |total, (&sets, &drives)| {
-            sets.checked_mul(drives).and_then(|count| total.checked_add(count))
-        })
-        .filter(|count| (1..=MAX_HEALTH_DRIVES).contains(count))
-        .ok_or(HealthError::LimitExceeded)?;
+            .try_fold(0usize, |total, (&sets, &drives)| {
+                sets.checked_mul(drives).and_then(|count| total.checked_add(count))
+            })
+            .filter(|count| (1..=MAX_HEALTH_DRIVES).contains(count))
+            .ok_or(HealthError::LimitExceeded)?;
 
-    let mut disks = Vec::with_capacity(expected);
-    for (pool_idx, (&sets, &drives)) in backend.total_sets.iter().zip(&drive_counts).enumerate() {
-        for set_idx in 0..sets {
-            let set = tokio::select! {
-                _ = cancel.cancelled() => return Err(HealthError::Cancelled),
-                result = StorageAdminApi::disk_set_inventory(store.as_ref(), DiskSetSelector::new(pool_idx, set_idx)) => {
-                    result.map_err(|_| HealthError::SourceUnavailable)?
+        let mut disks = Vec::with_capacity(expected);
+        for (pool_idx, (&sets, &drives)) in backend.total_sets.iter().zip(&drive_counts).enumerate() {
+            for set_idx in 0..sets {
+                let set = tokio::select! {
+                    _ = cancel.cancelled() => return Err(HealthError::Cancelled),
+                    result = StorageAdminApi::disk_set_inventory(store.as_ref(), DiskSetSelector::new(pool_idx, set_idx)) => {
+                        result.map_err(|_| HealthError::SourceUnavailable)?
+                    }
+                };
+                if set.len() != drives || disks.len().saturating_add(set.len()) > expected {
+                    return Err(HealthError::SourceUnavailable);
                 }
-            };
-            if set.len() != drives || disks.len().saturating_add(set.len()) > expected {
-                return Err(HealthError::SourceUnavailable);
+                disks.extend(
+                    set.into_iter()
+                        .enumerate()
+                        .map(|(disk_idx, disk)| (data_widths.is_none_or(|widths| disk_idx < widths[pool_idx]), disk)),
+                );
             }
-            disks.extend(
-                set.into_iter()
-                    .enumerate()
-                    .map(|(disk_idx, disk)| (data_widths.is_none_or(|widths| disk_idx < widths[pool_idx]), disk)),
-            );
         }
-    }
-    if disks.len() != expected {
-        return Err(HealthError::SourceUnavailable);
-    }
-
-    let observed_at_unix = Utc::now().timestamp();
-    let mut total_bytes = 0u64;
-    let mut used_bytes = 0u64;
-    let mut capacity_complete = true;
-    let mut flags_complete = true;
-    let mut flags = BTreeSet::new();
-
-    for (include_capacity, disk) in disks {
-        check_cancel(cancel)?;
-        let Some(disk) = disk else {
-            capacity_complete = false;
-            flags.insert("cluster.degraded".to_owned());
-            flags.insert("drive.offline".to_owned());
-            continue;
-        };
-        let options = DiskInfoOptions {
-            fresh_capacity: true,
-            ..Default::default()
-        };
-        let info = tokio::select! {
-            _ = cancel.cancelled() => return Err(HealthError::Cancelled),
-            result = disk.disk_info(&options) => result,
-        };
-        let Ok(info) = info else {
-            capacity_complete = false;
-            flags_complete = false;
-            continue;
-        };
-        if !info.fresh_capacity || info.used > info.total {
-            capacity_complete = false;
-            flags_complete = false;
-            continue;
+        if disks.len() != expected {
+            return Err(HealthError::SourceUnavailable);
         }
-        match disk.runtime_state().as_str() {
-            "online" | "returning" => {}
-            "offline" => {
+
+        let observed_at_unix = Utc::now().timestamp();
+        let mut total_bytes = 0u64;
+        let mut used_bytes = 0u64;
+        let mut capacity_complete = true;
+        let mut flags_complete = true;
+        let mut flags = BTreeSet::new();
+
+        for (include_capacity, disk) in disks {
+            check_cancel(cancel)?;
+            let Some(disk) = disk else {
+                capacity_complete = false;
                 flags.insert("cluster.degraded".to_owned());
                 flags.insert("drive.offline".to_owned());
+                continue;
+            };
+            let options = DiskInfoOptions {
+                fresh_capacity: true,
+                ..Default::default()
+            };
+            let info = tokio::select! {
+                _ = cancel.cancelled() => return Err(HealthError::Cancelled),
+                result = disk.disk_info(&options) => result,
+            };
+            let Ok(info) = info else {
+                capacity_complete = false;
+                flags_complete = false;
+                continue;
+            };
+            if !info.fresh_capacity || info.used > info.total {
+                capacity_complete = false;
+                flags_complete = false;
+                continue;
             }
-            _ => {
-                flags.insert("cluster.degraded".to_owned());
-            }
-        }
-        if include_capacity {
-            match (
-                total_bytes.checked_add(info.total).filter(|value| *value <= MAX_SAFE_INTEGER),
-                used_bytes.checked_add(info.used).filter(|value| *value <= MAX_SAFE_INTEGER),
-            ) {
-                (Some(total), Some(used)) => {
-                    total_bytes = total;
-                    used_bytes = used;
+            match disk.runtime_state().as_str() {
+                "online" | "returning" => {}
+                "offline" => {
+                    flags.insert("cluster.degraded".to_owned());
+                    flags.insert("drive.offline".to_owned());
                 }
-                _ => capacity_complete = false,
+                _ => {
+                    flags.insert("cluster.degraded".to_owned());
+                }
+            }
+            if include_capacity {
+                match (
+                    total_bytes.checked_add(info.total).filter(|value| *value <= MAX_SAFE_INTEGER),
+                    used_bytes.checked_add(info.used).filter(|value| *value <= MAX_SAFE_INTEGER),
+                ) {
+                    (Some(total), Some(used)) => {
+                        total_bytes = total;
+                        used_bytes = used;
+                    }
+                    _ => capacity_complete = false,
+                }
+            }
+            if info.healing {
+                flags.insert("cluster.healing".to_owned());
             }
         }
-        if info.healing {
-            flags.insert("cluster.healing".to_owned());
-        }
-    }
 
-    Ok(HealthSourceObservation {
-        observed_at_unix: Some(observed_at_unix),
-        capacity_complete,
-        total_bytes: capacity_complete.then_some(total_bytes),
-        used_bytes: capacity_complete.then_some(used_bytes),
-        coarse_flags_complete: flags_complete,
-        coarse_flags: flags_complete.then(|| flags.into_iter().collect()),
+        Ok(HealthSourceObservation {
+            observed_at_unix: Some(observed_at_unix),
+            capacity_complete,
+            total_bytes: capacity_complete.then_some(total_bytes),
+            used_bytes: capacity_complete.then_some(used_bytes),
+            coarse_flags_complete: flags_complete,
+            coarse_flags: flags_complete.then(|| flags.into_iter().collect()),
+        })
     })
 }
 

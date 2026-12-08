@@ -30,32 +30,34 @@ pub struct TopLocksData {
     pub truncated: bool,
 }
 
-pub async fn capture_top_locks(
-    request: &TopCaptureRequest,
-    cancel: &CancellationToken,
-) -> Result<TopResult<TopLocksData>, TopCaptureError> {
-    request.validate_capture(TOOL_ID)?;
-    if cancel.is_cancelled() {
-        return request.cancelled(TOOL_ID);
-    }
-    let Some(global_manager) = rustfs_lock::get_initialized_global_lock_manager() else {
-        return request.failed(TOOL_ID, 0, TopReasonCode::SourceUnavailable);
-    };
-    let Some(manager) = global_manager.as_fast_lock_manager() else {
-        return request.unsupported(TOOL_ID, TopReasonCode::UnsupportedTool);
-    };
-    let Some(_permit) = request.acquire(cancel).await? else {
-        return request.cancelled(TOOL_ID);
-    };
-    if !request.wait_window(TOOL_ID, cancel).await? {
-        return request.cancelled(TOOL_ID);
-    }
-    let (held_count, waiting_count) = manager.current_lock_counts();
-    // Report the admitted capture window. Scheduler wake-up jitter is not part
-    // of the measurement and must not turn an exactly bounded job into a
-    // LIMIT_EXCEEDED result.
-    let duration_millis = u64::try_from(request.window.as_millis()).unwrap_or(u64::MAX).max(1);
-    evaluate_lock_snapshot(request, held_count, waiting_count, duration_millis)
+pub fn capture_top_locks<'a>(
+    request: &'a TopCaptureRequest,
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<TopResult<TopLocksData>, TopCaptureError>> {
+    Box::pin(async move {
+        request.validate_capture(TOOL_ID)?;
+        if cancel.is_cancelled() {
+            return request.cancelled(TOOL_ID);
+        }
+        let Some(global_manager) = rustfs_lock::get_initialized_global_lock_manager() else {
+            return request.failed(TOOL_ID, 0, TopReasonCode::SourceUnavailable);
+        };
+        let Some(manager) = global_manager.as_fast_lock_manager() else {
+            return request.unsupported(TOOL_ID, TopReasonCode::UnsupportedTool);
+        };
+        let Some(_permit) = request.acquire(cancel).await? else {
+            return request.cancelled(TOOL_ID);
+        };
+        if !request.wait_window(TOOL_ID, cancel).await? {
+            return request.cancelled(TOOL_ID);
+        }
+        let (held_count, waiting_count) = manager.current_lock_counts();
+        // Report the admitted capture window. Scheduler wake-up jitter is not part
+        // of the measurement and must not turn an exactly bounded job into a
+        // LIMIT_EXCEEDED result.
+        let duration_millis = u64::try_from(request.window.as_millis()).unwrap_or(u64::MAX).max(1);
+        evaluate_lock_snapshot(request, held_count, waiting_count, duration_millis)
+    })
 }
 
 pub fn evaluate_lock_snapshot(

@@ -360,56 +360,60 @@ impl Drop for CollectorLease {
     }
 }
 
-pub async fn export_logs(
-    request: &LogCaptureRequest,
-    key: &DeviceIdentity,
-    cancel: &CancellationToken,
-) -> Result<SignedLogExport, LogCaptureError> {
-    request.validate(unix_now()?)?;
-    check_cancel(cancel)?;
-    let source = ConfiguredLogSource::discover()?;
-    export_logs_from(request, key, cancel, &source).await
+pub fn export_logs<'a>(
+    request: &'a LogCaptureRequest,
+    key: &'a DeviceIdentity,
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<SignedLogExport, LogCaptureError>> {
+    Box::pin(async move {
+        request.validate(unix_now()?)?;
+        check_cancel(cancel)?;
+        let source = ConfiguredLogSource::discover()?;
+        export_logs_from(request, key, cancel, &source).await
+    })
 }
 
-pub(crate) async fn export_logs_from(
-    request: &LogCaptureRequest,
-    key: &DeviceIdentity,
-    cancel: &CancellationToken,
-    source: &ConfiguredLogSource,
-) -> Result<SignedLogExport, LogCaptureError> {
-    request.validate(unix_now()?)?;
-    check_cancel(cancel)?;
-    let _lease = CollectorLease::acquire()?;
-    let started = Instant::now();
-    let capture = match request.mode {
-        CaptureMode::Batch => capture_batch(source, cancel)?,
-        CaptureMode::Live => capture_live(source, request.duration, cancel).await?,
-    };
-    check_cancel(cancel)?;
+pub(crate) fn export_logs_from<'a>(
+    request: &'a LogCaptureRequest,
+    key: &'a DeviceIdentity,
+    cancel: &'a CancellationToken,
+    source: &'a ConfiguredLogSource,
+) -> futures::future::BoxFuture<'a, Result<SignedLogExport, LogCaptureError>> {
+    Box::pin(async move {
+        request.validate(unix_now()?)?;
+        check_cancel(cancel)?;
+        let _lease = CollectorLease::acquire()?;
+        let started = Instant::now();
+        let capture = match request.mode {
+            CaptureMode::Batch => capture_batch(source, cancel)?,
+            CaptureMode::Live => capture_live(source, request.duration, cancel).await?,
+        };
+        check_cancel(cancel)?;
 
-    let (events, dropped_event_count) = parse_events(capture.bytes, capture.truncated_prefix, request);
-    let result = LogResult {
-        schema_version: LOGS_SCHEMA_VERSION,
-        run_uid: request.run_uid.clone(),
-        tool_id: "logs.capture",
-        capability: LOGS_CAPABILITY,
-        outcome: LogOutcome::Succeeded,
-        reason_code: LogReasonCode::Complete,
-        duration_millis: u64::try_from(started.elapsed().as_millis())
-            .unwrap_or(u64::MAX)
-            .clamp(1, 30_000),
-        provenance: request.provenance.clone(),
-        coverage: Coverage {
-            requested_units: 1,
-            completed_units: 1,
-            unit: "WINDOW",
-        },
-        data: LogData {
-            events,
-            dropped_event_count,
-        },
-    };
-    encode_signed_export(request, result, key, cancel)
+        let (events, dropped_event_count) = parse_events(capture.bytes, capture.truncated_prefix, request);
+        let result = LogResult {
+            schema_version: LOGS_SCHEMA_VERSION,
+            run_uid: request.run_uid.clone(),
+            tool_id: "logs.capture",
+            capability: LOGS_CAPABILITY,
+            outcome: LogOutcome::Succeeded,
+            reason_code: LogReasonCode::Complete,
+            duration_millis: u64::try_from(started.elapsed().as_millis())
+                .unwrap_or(u64::MAX)
+                .clamp(1, 30_000),
+            provenance: request.provenance.clone(),
+            coverage: Coverage {
+                requested_units: 1,
+                completed_units: 1,
+                unit: "WINDOW",
+            },
+            data: LogData {
+                events,
+                dropped_event_count,
+            },
+        };
+        encode_signed_export(request, result, key, cancel)
+    })
 }
 
 fn capture_batch(source: &ConfiguredLogSource, cancel: &CancellationToken) -> Result<SourceChunk, LogCaptureError> {
@@ -421,45 +425,47 @@ fn capture_batch(source: &ConfiguredLogSource, cancel: &CancellationToken) -> Re
     Ok(chunk)
 }
 
-async fn capture_live(
-    source: &ConfiguredLogSource,
+fn capture_live<'a>(
+    source: &'a ConfiguredLogSource,
     duration: Duration,
-    cancel: &CancellationToken,
-) -> Result<SourceChunk, LogCaptureError> {
-    let deadline = Instant::now() + duration;
-    let mut offset = source.len()?;
-    let mut bytes = Vec::new();
-    let mut truncated_prefix = false;
-    loop {
-        check_cancel(cancel)?;
-        let length = source.len()?;
-        if length < offset {
-            offset = 0;
-            truncated_prefix = true;
-        }
-        if length > offset {
-            let remaining = MAX_SOURCE_BYTES.saturating_sub(bytes.len());
-            if remaining == 0 {
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<SourceChunk, LogCaptureError>> {
+    Box::pin(async move {
+        let deadline = Instant::now() + duration;
+        let mut offset = source.len()?;
+        let mut bytes = Vec::new();
+        let mut truncated_prefix = false;
+        loop {
+            check_cancel(cancel)?;
+            let length = source.len()?;
+            if length < offset {
+                offset = 0;
                 truncated_prefix = true;
+            }
+            if length > offset {
+                let remaining = MAX_SOURCE_BYTES.saturating_sub(bytes.len());
+                if remaining == 0 {
+                    truncated_prefix = true;
+                    break;
+                }
+                let chunk = source.read(offset, remaining)?;
+                offset = chunk.next_offset;
+                bytes.extend_from_slice(&chunk.bytes);
+                truncated_prefix |= chunk.truncated_prefix;
+            }
+            if Instant::now() >= deadline {
                 break;
             }
-            let chunk = source.read(offset, remaining)?;
-            offset = chunk.next_offset;
-            bytes.extend_from_slice(&chunk.bytes);
-            truncated_prefix |= chunk.truncated_prefix;
+            tokio::select! {
+                () = cancel.cancelled() => return Err(LogCaptureError::Cancelled),
+                () = tokio::time::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now()))) => {}
+            }
         }
-        if Instant::now() >= deadline {
-            break;
-        }
-        tokio::select! {
-            () = cancel.cancelled() => return Err(LogCaptureError::Cancelled),
-            () = tokio::time::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now()))) => {}
-        }
-    }
-    Ok(SourceChunk {
-        bytes,
-        next_offset: offset,
-        truncated_prefix,
+        Ok(SourceChunk {
+            bytes,
+            next_offset: offset,
+            truncated_prefix,
+        })
     })
 }
 

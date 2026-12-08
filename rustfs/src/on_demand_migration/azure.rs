@@ -42,6 +42,7 @@ use super::source_client::{
 };
 use super::storage_api::HTTPRangeSpec;
 use super::storage_api::remote_s3_client::RemoteS3ClientError;
+use futures::future::BoxFuture;
 #[cfg(test)]
 use hmac::{Hmac, Mac, digest::KeyInit};
 use http::{HeaderMap, HeaderValue, Method};
@@ -168,28 +169,30 @@ impl AzureSourceBackend {
 
     /// A missing blob is distinct from a missing container or version. Only
     /// object reads may use BlobNotFound as positive evidence of absence.
-    async fn send_object_request(&self, request: reqwest::Request) -> Result<reqwest::Response, SourceError> {
-        let is_head = request.method() == Method::HEAD;
-        let versioned = request
-            .url()
-            .query_pairs()
-            .any(|(name, _)| name.eq_ignore_ascii_case("versionid") || name.eq_ignore_ascii_case("snapshot"));
-        let response = self.http.execute(request).await?;
-        if response.status() == http::StatusCode::NOT_FOUND && !versioned {
-            match header(response.headers(), HEADER_ERROR_CODE) {
-                Some("BlobNotFound") => return Err(SourceError::NotFound),
-                None | Some("ResourceNotFound") if is_head => {
-                    // HEAD may omit an error code. One successful container
-                    // probe proves key absence; a failed probe keeps its error.
-                    // These are two independently timed requests, not one deadline.
-                    drop(response);
-                    self.probe().await?;
-                    return Err(SourceError::NotFound);
+    fn send_object_request(&self, request: reqwest::Request) -> BoxFuture<'_, Result<reqwest::Response, SourceError>> {
+        Box::pin(async move {
+            let is_head = request.method() == Method::HEAD;
+            let versioned = request
+                .url()
+                .query_pairs()
+                .any(|(name, _)| name.eq_ignore_ascii_case("versionid") || name.eq_ignore_ascii_case("snapshot"));
+            let response = self.http.execute(request).await?;
+            if response.status() == http::StatusCode::NOT_FOUND && !versioned {
+                match header(response.headers(), HEADER_ERROR_CODE) {
+                    Some("BlobNotFound") => return Err(SourceError::NotFound),
+                    None | Some("ResourceNotFound") if is_head => {
+                        // HEAD may omit an error code. One successful container
+                        // probe proves key absence; a failed probe keeps its error.
+                        // These are two independently timed requests, not one deadline.
+                        drop(response);
+                        self.probe().await?;
+                        return Err(SourceError::NotFound);
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
-        }
-        NativeHttp::check_response(response, Some(HEADER_ERROR_CODE))
+            NativeHttp::check_response(response, Some(HEADER_ERROR_CODE))
+        })
     }
 
     /// Shared mapping for Get Blob and Get Blob Properties.

@@ -14,6 +14,7 @@
 
 use super::*;
 use crate::storage_api::table::{WriteCommitGuard, WriteCompletion};
+use futures::future::BoxFuture;
 
 pub(in crate::table_catalog) mod backup_types;
 pub(in crate::table_catalog) mod cleanup;
@@ -1847,32 +1848,30 @@ where
         }
     }
 
-    pub(crate) async fn resolve_table_data_plane_resource_for_authorization(
-        &self,
-        table_bucket: &str,
-        object: &str,
-    ) -> TableCatalogStoreResult<Option<TableDataPlaneResource>> {
+    pub(crate) fn resolve_table_data_plane_resource_for_authorization<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        object: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<Option<TableDataPlaneResource>>> {
         match self {
-            Self::ObjectBacked(store) => {
-                store
-                    .resolve_table_data_plane_resource_for_authorization(table_bucket, object)
-                    .await
-            }
+            Self::ObjectBacked(store) => store.resolve_table_data_plane_resource_for_authorization(table_bucket, object),
         }
     }
 
-    pub(crate) async fn get_table_catalog_diagnostics_retention(
-        &self,
-        table_bucket: &str,
-        namespace: &str,
-        table: &str,
-    ) -> TableCatalogStoreResult<usize> {
-        match self {
-            Self::ObjectBacked(store) => Ok(store
-                .get_table_maintenance_config(table_bucket, namespace, table)
-                .await?
-                .retain_recent_metadata_files),
-        }
+    pub(crate) fn get_table_catalog_diagnostics_retention<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<usize>> {
+        Box::pin(async move {
+            match self {
+                Self::ObjectBacked(store) => Ok(store
+                    .get_table_maintenance_config(table_bucket, namespace, table)
+                    .await?
+                    .retain_recent_metadata_files),
+            }
+        })
     }
 }
 
@@ -2227,215 +2226,195 @@ impl<B> ConfiguredTableCatalogStore<B>
 where
     B: TableCatalogObjectBackend,
 {
-    pub(crate) async fn get_table_maintenance_config(
-        &self,
-        table_bucket: &str,
-        namespace: &str,
-        table: &str,
-    ) -> TableCatalogStoreResult<TableMaintenanceConfig> {
+    pub(crate) fn get_table_maintenance_config<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMaintenanceConfig>> {
         match self {
-            Self::ObjectBacked(store) => store.get_table_maintenance_config(table_bucket, namespace, table).await,
+            Self::ObjectBacked(store) => store.get_table_maintenance_config(table_bucket, namespace, table),
         }
     }
 
-    pub(crate) async fn put_table_maintenance_config(
-        &self,
-        table_bucket: &str,
-        namespace: &str,
-        table: &str,
+    pub(crate) fn put_table_maintenance_config<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
         config: TableMaintenanceConfig,
-    ) -> TableCatalogStoreResult<TableMaintenanceConfig> {
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMaintenanceConfig>> {
         match self {
-            Self::ObjectBacked(store) => {
-                store
-                    .put_table_maintenance_config(table_bucket, namespace, table, config)
-                    .await
-            }
+            Self::ObjectBacked(store) => store.put_table_maintenance_config(table_bucket, namespace, table, config),
         }
     }
 
-    pub(crate) async fn get_table_metadata_maintenance_report(
-        &self,
-        table_bucket: &str,
-        namespace: &str,
-        table: &str,
-        job_id: &str,
-    ) -> TableCatalogStoreResult<Option<TableMetadataMaintenanceReport>> {
+    pub(crate) fn get_table_metadata_maintenance_report<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        job_id: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<Option<TableMetadataMaintenanceReport>>> {
         match self {
-            Self::ObjectBacked(store) => {
-                store
-                    .get_table_metadata_maintenance_report(table_bucket, namespace, table, job_id)
-                    .await
-            }
+            Self::ObjectBacked(store) => store.get_table_metadata_maintenance_report(table_bucket, namespace, table, job_id),
         }
     }
 
-    pub(crate) async fn get_table_maintenance_scheduler_report(
-        &self,
-        table_bucket: &str,
-        namespace: &str,
-        table: &str,
-    ) -> TableCatalogStoreResult<TableMaintenanceSchedulerReport> {
+    pub(crate) fn get_table_maintenance_scheduler_report<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMaintenanceSchedulerReport>> {
         match self {
-            Self::ObjectBacked(store) => {
-                store
-                    .get_table_maintenance_scheduler_report(table_bucket, namespace, table)
-                    .await
-            }
+            Self::ObjectBacked(store) => store.get_table_maintenance_scheduler_report(table_bucket, namespace, table),
         }
     }
 
-    pub(crate) async fn run_table_maintenance_scheduler_once(
-        &self,
-        table_bucket: &str,
-        namespace: &str,
-        table: &str,
+    pub(crate) fn run_table_maintenance_scheduler_once<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
         scheduler_id: String,
-    ) -> TableCatalogStoreResult<TableMaintenanceSchedulerRunResult> {
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMaintenanceSchedulerRunResult>> {
         match self {
-            Self::ObjectBacked(store) => {
-                store
-                    .run_table_maintenance_scheduler_once(table_bucket, namespace, table, scheduler_id)
-                    .await
-            }
+            Self::ObjectBacked(store) => store.run_table_maintenance_scheduler_once(table_bucket, namespace, table, scheduler_id),
         }
     }
 
-    pub(crate) async fn queue_periodic_table_maintenance(
-        &self,
-        entry: &TableEntry,
+    pub(crate) fn queue_periodic_table_maintenance<'a>(
+        &'a self,
+        entry: &'a TableEntry,
         scheduler_id: String,
-        expected_job: Option<&TableMaintenanceSchedulerJobSummary>,
-    ) -> TableCatalogStoreResult<TableMaintenanceSchedulerRunResult> {
-        let guard = PeriodicTableMaintenanceQueueGuard {
-            table_id: &entry.table_id,
-            current_job: expected_job,
-        };
-        match self {
-            Self::ObjectBacked(store) => {
-                store
-                    .run_table_maintenance_scheduler_once_with_guard_at(
-                        &entry.table_bucket,
-                        &entry.namespace,
-                        &entry.table,
-                        scheduler_id,
-                        OffsetDateTime::now_utc(),
-                        Some(&guard),
-                    )
-                    .await
+        expected_job: Option<&'a TableMaintenanceSchedulerJobSummary>,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMaintenanceSchedulerRunResult>> {
+        Box::pin(async move {
+            let guard = PeriodicTableMaintenanceQueueGuard {
+                table_id: &entry.table_id,
+                current_job: expected_job,
+            };
+            match self {
+                Self::ObjectBacked(store) => {
+                    store
+                        .run_table_maintenance_scheduler_once_with_guard_at(
+                            &entry.table_bucket,
+                            &entry.namespace,
+                            &entry.table,
+                            scheduler_id,
+                            OffsetDateTime::now_utc(),
+                            Some(&guard),
+                        )
+                        .await
+                }
             }
-        }
+        })
     }
 
-    pub(crate) async fn apply_table_maintenance_quarantine_operation(
-        &self,
-        table_bucket: &str,
-        namespace: &str,
-        table: &str,
-        job_id: &str,
+    pub(crate) fn apply_table_maintenance_quarantine_operation<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        job_id: &'a str,
         request: TableMaintenanceQuarantineOperationRequest,
-    ) -> TableCatalogStoreResult<TableMaintenanceQuarantineOperationResult> {
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMaintenanceQuarantineOperationResult>> {
         match self {
             Self::ObjectBacked(store) => {
-                store
-                    .apply_table_maintenance_quarantine_operation(table_bucket, namespace, table, job_id, request)
-                    .await
+                store.apply_table_maintenance_quarantine_operation(table_bucket, namespace, table, job_id, request)
             }
         }
     }
 
-    pub(crate) async fn run_table_metadata_maintenance_worker_once(
-        &self,
-        table_bucket: &str,
-        namespace: &str,
-        table: &str,
+    pub(crate) fn run_table_metadata_maintenance_worker_once<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
         worker_id: String,
-    ) -> TableCatalogStoreResult<TableMetadataMaintenanceReport> {
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>> {
         match self {
             Self::ObjectBacked(store) => {
-                store
-                    .run_table_metadata_maintenance_worker_once(table_bucket, namespace, table, worker_id)
-                    .await
+                store.run_table_metadata_maintenance_worker_once(table_bucket, namespace, table, worker_id)
             }
         }
     }
 
-    pub(crate) async fn run_table_metadata_maintenance_worker_once_conditionally(
-        &self,
-        table_bucket: &str,
-        namespace: &str,
-        table: &str,
+    pub(crate) fn run_table_metadata_maintenance_worker_once_conditionally<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
         worker_id: String,
-        condition: &TableMaintenanceWorkerCondition,
-    ) -> TableCatalogStoreResult<TableMetadataMaintenanceReport> {
+        condition: &'a TableMaintenanceWorkerCondition,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>> {
+        match self {
+            Self::ObjectBacked(store) => store.run_table_metadata_maintenance_worker_once_conditionally(
+                table_bucket,
+                namespace,
+                table,
+                worker_id,
+                condition,
+            ),
+        }
+    }
+
+    pub(crate) fn heartbeat_table_metadata_maintenance_job<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        job_id: &'a str,
+        lease_id: &'a str,
+        worker_id: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>> {
         match self {
             Self::ObjectBacked(store) => {
-                store
-                    .run_table_metadata_maintenance_worker_once_conditionally(
-                        table_bucket,
-                        namespace,
-                        table,
-                        worker_id,
-                        condition,
-                    )
-                    .await
+                store.heartbeat_table_metadata_maintenance_job(table_bucket, namespace, table, job_id, lease_id, worker_id)
             }
         }
     }
 
-    pub(crate) async fn heartbeat_table_metadata_maintenance_job(
-        &self,
-        table_bucket: &str,
-        namespace: &str,
-        table: &str,
-        job_id: &str,
-        lease_id: &str,
-        worker_id: &str,
-    ) -> TableCatalogStoreResult<TableMetadataMaintenanceReport> {
-        match self {
-            Self::ObjectBacked(store) => {
-                store
-                    .heartbeat_table_metadata_maintenance_job(table_bucket, namespace, table, job_id, lease_id, worker_id)
-                    .await
+    pub(crate) fn export_table_catalog_entry<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableCatalogExport>> {
+        Box::pin(async move {
+            match self {
+                Self::ObjectBacked(store) => store.export_table_catalog_entry(table_bucket, namespace, table).await,
             }
-        }
+        })
     }
 
-    pub(crate) async fn export_table_catalog_entry(
-        &self,
-        table_bucket: &str,
-        namespace: &str,
-        table: &str,
-    ) -> TableCatalogStoreResult<TableCatalogExport> {
-        match self {
-            Self::ObjectBacked(store) => store.export_table_catalog_entry(table_bucket, namespace, table).await,
-        }
-    }
-
-    pub(crate) async fn diagnose_table_catalog(
-        &self,
-        table_bucket: &str,
-        namespace: &str,
-        table: &str,
+    pub(crate) fn diagnose_table_catalog<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
         retain_recent_metadata_files: usize,
-    ) -> TableCatalogStoreResult<TableCatalogDiagnosticsReport> {
-        match self {
-            Self::ObjectBacked(store) => {
-                store
-                    .diagnose_table_catalog(table_bucket, namespace, table, retain_recent_metadata_files)
-                    .await
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableCatalogDiagnosticsReport>> {
+        Box::pin(async move {
+            match self {
+                Self::ObjectBacked(store) => {
+                    store
+                        .diagnose_table_catalog(table_bucket, namespace, table, retain_recent_metadata_files)
+                        .await
+                }
             }
-        }
+        })
     }
 
-    pub(crate) async fn recover_table_commits(
-        &self,
-        table_bucket: &str,
-        namespace: &str,
-        table: &str,
-    ) -> TableCatalogStoreResult<TableCommitRecoveryReport> {
+    pub(crate) fn recover_table_commits<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableCommitRecoveryReport>> {
         match self {
-            Self::ObjectBacked(store) => store.recover_table_commits(table_bucket, namespace, table).await,
+            Self::ObjectBacked(store) => store.recover_table_commits(table_bucket, namespace, table),
         }
     }
 
@@ -2443,14 +2422,14 @@ where
         dead_code,
         reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
     )]
-    pub(crate) async fn get_external_catalog_bridge(
-        &self,
-        table_bucket: &str,
-        namespace: &str,
-        table: &str,
-    ) -> TableCatalogStoreResult<Option<ExternalCatalogBridgeEntry>> {
+    pub(crate) fn get_external_catalog_bridge<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<Option<ExternalCatalogBridgeEntry>>> {
         match self {
-            Self::ObjectBacked(store) => store.get_external_catalog_bridge(table_bucket, namespace, table).await,
+            Self::ObjectBacked(store) => store.get_external_catalog_bridge(table_bucket, namespace, table),
         }
     }
 
@@ -2458,12 +2437,12 @@ where
         dead_code,
         reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
     )]
-    pub(crate) async fn put_external_catalog_bridge(
+    pub(crate) fn put_external_catalog_bridge(
         &self,
         entry: ExternalCatalogBridgeEntry,
-    ) -> TableCatalogStoreResult<ExternalCatalogBridgeEntry> {
+    ) -> BoxFuture<'_, TableCatalogStoreResult<ExternalCatalogBridgeEntry>> {
         match self {
-            Self::ObjectBacked(store) => store.put_external_catalog_bridge(entry).await,
+            Self::ObjectBacked(store) => store.put_external_catalog_bridge(entry),
         }
     }
 }
@@ -3098,179 +3077,188 @@ impl<S> EcStoreTableCatalogObjectBackend<S>
 where
     S: TableCatalogStorage,
 {
-    async fn delete_object_if_match_with_fence(
-        &self,
-        bucket: &str,
-        object: &str,
-        expected_etag: &str,
-        fence: Option<&TableCatalogObjectMutationFence>,
+    fn delete_object_if_match_with_fence<'a>(
+        &'a self,
+        bucket: &'a str,
+        object: &'a str,
+        expected_etag: &'a str,
+        fence: Option<&'a TableCatalogObjectMutationFence>,
         expected_incarnation_id: Option<Uuid>,
-    ) -> TableCatalogStoreResult<()> {
-        let mut options = ObjectOptions {
-            http_preconditions: Some(HTTPPreconditions {
-                if_match: Some(expected_etag.to_string()),
+    ) -> BoxFuture<'a, TableCatalogStoreResult<()>> {
+        Box::pin(async move {
+            let mut options = ObjectOptions {
+                http_preconditions: Some(HTTPPreconditions {
+                    if_match: Some(expected_etag.to_string()),
+                    ..Default::default()
+                }),
+                expected_bucket_incarnation_id: expected_incarnation_id,
                 ..Default::default()
-            }),
-            expected_bucket_incarnation_id: expected_incarnation_id,
-            ..Default::default()
-        };
-        if let Some(fence) = fence {
-            fence.add_to_object_options(&mut options);
-        }
-        match self.store.delete_object(bucket, object, options).await {
-            Ok(_) => {
-                if let Some(fence) = fence {
-                    fence.ensure_held()?;
-                }
-                Ok(())
+            };
+            if let Some(fence) = fence {
+                fence.add_to_object_options(&mut options);
             }
-            Err(err) if is_missing_storage_error(&err) => Err(TableCatalogStoreError::Conflict(format!(
-                "delete catalog object: {bucket}/{object} disappeared before conditional cleanup"
-            ))),
-            Err(err) => Err(storage_error_to_catalog("conditionally delete catalog object", err)),
-        }
+            match self.store.delete_object(bucket, object, options).await {
+                Ok(_) => {
+                    if let Some(fence) = fence {
+                        fence.ensure_held()?;
+                    }
+                    Ok(())
+                }
+                Err(err) if is_missing_storage_error(&err) => Err(TableCatalogStoreError::Conflict(format!(
+                    "delete catalog object: {bucket}/{object} disappeared before conditional cleanup"
+                ))),
+                Err(err) => Err(storage_error_to_catalog("conditionally delete catalog object", err)),
+            }
+        })
     }
 
-    async fn read_object_with_options(
-        &self,
-        bucket: &str,
-        object: &str,
+    fn read_object_with_options<'a>(
+        &'a self,
+        bucket: &'a str,
+        object: &'a str,
         opts: ObjectOptions,
         max_size: Option<usize>,
-    ) -> TableCatalogStoreResult<Option<TableCatalogObject>> {
-        let mut reader = match self
-            .store
-            .get_object_reader(bucket, object, None, HeaderMap::new(), &opts)
-            .await
-        {
-            Ok(reader) => reader,
-            Err(err) if is_missing_storage_error(&err) => return Ok(None),
-            Err(err) => return Err(storage_error_to_catalog("read catalog object", err)),
-        };
-        if let Some(max_size) = max_size {
-            let object_size = usize::try_from(reader.object_info.size)
-                .map_err(|_| TableCatalogStoreError::Invalid(format!("catalog object {bucket}/{object} has an invalid size")))?;
-            if object_size > max_size {
-                return Err(TableCatalogStoreError::Invalid(format!(
-                    "catalog object {bucket}/{object} exceeds the maximum size of {max_size} bytes"
-                )));
+    ) -> BoxFuture<'a, TableCatalogStoreResult<Option<TableCatalogObject>>> {
+        Box::pin(async move {
+            let mut reader = match self
+                .store
+                .get_object_reader(bucket, object, None, HeaderMap::new(), &opts)
+                .await
+            {
+                Ok(reader) => reader,
+                Err(err) if is_missing_storage_error(&err) => return Ok(None),
+                Err(err) => return Err(storage_error_to_catalog("read catalog object", err)),
+            };
+            if let Some(max_size) = max_size {
+                let object_size = usize::try_from(reader.object_info.size).map_err(|_| {
+                    TableCatalogStoreError::Invalid(format!("catalog object {bucket}/{object} has an invalid size"))
+                })?;
+                if object_size > max_size {
+                    return Err(TableCatalogStoreError::Invalid(format!(
+                        "catalog object {bucket}/{object} exceeds the maximum size of {max_size} bytes"
+                    )));
+                }
             }
-        }
-        let body_revision = reader.object_info.logical_body_revision();
-        let etag = reader.object_info.etag.clone();
-        let mod_time = reader.object_info.mod_time;
-        let mut data = Vec::new();
-        if let Some(max_size) = max_size {
-            let read_limit = u64::try_from(max_size.saturating_add(1)).unwrap_or(u64::MAX);
-            reader.stream.take(read_limit).read_to_end(&mut data).await.map_err(|err| {
-                TableCatalogStoreError::Internal(format!("failed to read catalog object {bucket}/{object}: {err}"))
-            })?;
-            if data.len() > max_size {
-                return Err(TableCatalogStoreError::Invalid(format!(
-                    "catalog object {bucket}/{object} exceeds the maximum size of {max_size} bytes"
-                )));
+            let body_revision = reader.object_info.logical_body_revision();
+            let etag = reader.object_info.etag.clone();
+            let mod_time = reader.object_info.mod_time;
+            let mut data = Vec::new();
+            if let Some(max_size) = max_size {
+                let read_limit = u64::try_from(max_size.saturating_add(1)).unwrap_or(u64::MAX);
+                reader.stream.take(read_limit).read_to_end(&mut data).await.map_err(|err| {
+                    TableCatalogStoreError::Internal(format!("failed to read catalog object {bucket}/{object}: {err}"))
+                })?;
+                if data.len() > max_size {
+                    return Err(TableCatalogStoreError::Invalid(format!(
+                        "catalog object {bucket}/{object} exceeds the maximum size of {max_size} bytes"
+                    )));
+                }
+            } else {
+                reader.stream.read_to_end(&mut data).await.map_err(|err| {
+                    TableCatalogStoreError::Internal(format!("failed to read catalog object {bucket}/{object}: {err}"))
+                })?;
             }
-        } else {
-            reader.stream.read_to_end(&mut data).await.map_err(|err| {
-                TableCatalogStoreError::Internal(format!("failed to read catalog object {bucket}/{object}: {err}"))
-            })?;
-        }
-        Ok(Some(TableCatalogObject {
-            data,
-            body_revision,
-            etag,
-            mod_time,
-        }))
+            Ok(Some(TableCatalogObject {
+                data,
+                body_revision,
+                etag,
+                mod_time,
+            }))
+        })
     }
 
-    async fn put_object_with_options(
-        &self,
-        bucket: &str,
-        object: &str,
+    fn put_object_with_options<'a>(
+        &'a self,
+        bucket: &'a str,
+        object: &'a str,
         data: Vec<u8>,
         precondition: TableCatalogPutPrecondition,
         write_guards: Option<Vec<WriteCommitGuard>>,
-        fence: Option<&TableCatalogObjectMutationFence>,
-    ) -> TableCatalogStoreResult<()> {
-        #[cfg(not(test))]
-        let mut reader = PutObjReader::from_vec(data);
-        let mut opts = ObjectOptions {
-            http_preconditions: http_preconditions_for_catalog_put(precondition),
-            ..Default::default()
-        };
-        if let Some(fence) = fence {
-            fence.add_to_object_options(&mut opts);
-            opts.write_completion = WriteCompletion::TailDrained;
-        }
-        if let Some(write_guards) = write_guards {
-            if write_guards.is_empty() {
-                return Err(TableCatalogStoreError::Internal("catalog write has no namespace owner".to_string()));
-            }
-            for guard in &write_guards {
-                opts.add_write_commit_guard(guard);
-            }
-            opts.write_completion = WriteCompletion::TailDrained;
-        }
-        #[cfg(test)]
-        let fault_observation = crate::table_catalog::test_support::catalog_write_faults::CatalogWriteObservation::begin(
-            Arc::as_ptr(&self.store) as usize,
-            bucket,
-            object,
-            &data,
-            matches!(&opts.write_completion, WriteCompletion::TailDrained),
-        );
-        #[cfg(test)]
-        let mut reader = PutObjReader::from_vec(data);
-        #[cfg(test)]
-        if let Err(error) = fault_observation
-            .checkpoint(crate::table_catalog::test_support::catalog_write_faults::CatalogWriteFaultPhase::Before)
-            .await
-        {
-            fault_observation.response_ready(false);
-            return Err(error);
-        }
-        #[cfg(test)]
-        fault_observation.native_started();
-        let result = self
-            .store
-            .put_object(bucket, object, &mut reader, &opts)
-            .await
-            .map(|_| ())
-            .map_err(|err| storage_error_to_catalog("write catalog object", err));
-        #[cfg(test)]
-        {
-            use crate::table_catalog::test_support::catalog_write_faults::{CatalogWriteFaultPhase, CatalogWriteFenceOutcome};
-            fault_observation.native_returned(result.is_ok());
-            let after_native = fault_observation.checkpoint(CatalogWriteFaultPhase::AfterNative).await;
-            let (result, fence_outcome) = if result.is_err() {
-                (result, CatalogWriteFenceOutcome::NativeError)
-            } else if let Some(fence) = fence {
-                let checked = fence.ensure_held();
-                let outcome = if checked.is_ok() {
-                    CatalogWriteFenceOutcome::Held
-                } else {
-                    CatalogWriteFenceOutcome::Lost
-                };
-                (checked, outcome)
-            } else {
-                (result, CatalogWriteFenceOutcome::NotProvided)
+        fence: Option<&'a TableCatalogObjectMutationFence>,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<()>> {
+        Box::pin(async move {
+            #[cfg(not(test))]
+            let mut reader = PutObjReader::from_vec(data);
+            let mut opts = ObjectOptions {
+                http_preconditions: http_preconditions_for_catalog_put(precondition),
+                ..Default::default()
             };
-            fault_observation.fence_checked(fence_outcome);
-            let after_fence = fault_observation.checkpoint(CatalogWriteFaultPhase::AfterFence).await;
-            let before_response = fault_observation.checkpoint(CatalogWriteFaultPhase::BeforeResponse).await;
-            let result = result.and(after_native).and(after_fence).and(before_response);
-            fault_observation.response_ready(result.is_ok());
-            result
-        }
-        #[cfg(not(test))]
-        {
-            if result.is_ok()
-                && let Some(fence) = fence
-            {
-                fence.ensure_held()?;
+            if let Some(fence) = fence {
+                fence.add_to_object_options(&mut opts);
+                opts.write_completion = WriteCompletion::TailDrained;
             }
-            result
-        }
+            if let Some(write_guards) = write_guards {
+                if write_guards.is_empty() {
+                    return Err(TableCatalogStoreError::Internal("catalog write has no namespace owner".to_string()));
+                }
+                for guard in &write_guards {
+                    opts.add_write_commit_guard(guard);
+                }
+                opts.write_completion = WriteCompletion::TailDrained;
+            }
+            #[cfg(test)]
+            let fault_observation = crate::table_catalog::test_support::catalog_write_faults::CatalogWriteObservation::begin(
+                Arc::as_ptr(&self.store) as usize,
+                bucket,
+                object,
+                &data,
+                matches!(&opts.write_completion, WriteCompletion::TailDrained),
+            );
+            #[cfg(test)]
+            let mut reader = PutObjReader::from_vec(data);
+            #[cfg(test)]
+            if let Err(error) = fault_observation
+                .checkpoint(crate::table_catalog::test_support::catalog_write_faults::CatalogWriteFaultPhase::Before)
+                .await
+            {
+                fault_observation.response_ready(false);
+                return Err(error);
+            }
+            #[cfg(test)]
+            fault_observation.native_started();
+            let result = self
+                .store
+                .put_object(bucket, object, &mut reader, &opts)
+                .await
+                .map(|_| ())
+                .map_err(|err| storage_error_to_catalog("write catalog object", err));
+            #[cfg(test)]
+            {
+                use crate::table_catalog::test_support::catalog_write_faults::{
+                    CatalogWriteFaultPhase, CatalogWriteFenceOutcome,
+                };
+                fault_observation.native_returned(result.is_ok());
+                let after_native = fault_observation.checkpoint(CatalogWriteFaultPhase::AfterNative).await;
+                let (result, fence_outcome) = if result.is_err() {
+                    (result, CatalogWriteFenceOutcome::NativeError)
+                } else if let Some(fence) = fence {
+                    let checked = fence.ensure_held();
+                    let outcome = if checked.is_ok() {
+                        CatalogWriteFenceOutcome::Held
+                    } else {
+                        CatalogWriteFenceOutcome::Lost
+                    };
+                    (checked, outcome)
+                } else {
+                    (result, CatalogWriteFenceOutcome::NotProvided)
+                };
+                fault_observation.fence_checked(fence_outcome);
+                let after_fence = fault_observation.checkpoint(CatalogWriteFaultPhase::AfterFence).await;
+                let before_response = fault_observation.checkpoint(CatalogWriteFaultPhase::BeforeResponse).await;
+                let result = result.and(after_native).and(after_fence).and(before_response);
+                fault_observation.response_ready(result.is_ok());
+                result
+            }
+            #[cfg(not(test))]
+            {
+                if result.is_ok()
+                    && let Some(fence) = fence
+                {
+                    fence.ensure_held()?;
+                }
+                result
+            }
+        })
     }
 }
 
@@ -3463,27 +3451,29 @@ pub(crate) enum VectorTagUpdate {
 }
 
 impl<S: TableCatalogStorage> EcStoreTableCatalogObjectBackend<S> {
-    async fn reuse_vector_bucket_lifecycle(
-        &self,
-        expected: &BucketHandle,
+    fn reuse_vector_bucket_lifecycle<'a>(
+        &'a self,
+        expected: &'a BucketHandle,
         guard: Arc<BucketIncarnationFenceGuard>,
-    ) -> TableCatalogStoreResult<TableCatalogLockGuard> {
-        self.store
-            .validate_managed_bucket_fence(&guard, expected.storage_bucket_id().as_str())
-            .map_err(|error| storage_error_to_catalog("validate shared managed bucket lifecycle", error))?;
-        self.revalidate_bucket_handle(expected).await?;
-        if guard.is_lock_lost() {
-            return Err(TableCatalogStoreError::Unavailable(
-                "shared managed bucket lifecycle guard was lost".into(),
-            ));
-        }
-        let lock_lost = guard.lock_lost_signal();
-        Ok(TableCatalogLockGuard {
-            _guard: Box::new(()),
-            lifecycle_guard: Some(guard),
-            namespace_read_guard: None,
-            lock_lost,
-            write_commit_guard: None,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableCatalogLockGuard>> {
+        Box::pin(async move {
+            self.store
+                .validate_managed_bucket_fence(&guard, expected.storage_bucket_id().as_str())
+                .map_err(|error| storage_error_to_catalog("validate shared managed bucket lifecycle", error))?;
+            self.revalidate_bucket_handle(expected).await?;
+            if guard.is_lock_lost() {
+                return Err(TableCatalogStoreError::Unavailable(
+                    "shared managed bucket lifecycle guard was lost".into(),
+                ));
+            }
+            let lock_lost = guard.lock_lost_signal();
+            Ok(TableCatalogLockGuard {
+                _guard: Box::new(()),
+                lifecycle_guard: Some(guard),
+                namespace_read_guard: None,
+                lock_lost,
+                write_commit_guard: None,
+            })
         })
     }
 }

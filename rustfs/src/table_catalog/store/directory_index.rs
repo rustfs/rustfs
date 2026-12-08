@@ -14,6 +14,7 @@
 
 use super::object::validate_table_entry_object;
 use super::*;
+use futures::future::BoxFuture;
 
 const DIRECTORY_KIND: &str = "table-entry-directory";
 const DIRECTORY_VERSION: u16 = 1;
@@ -82,36 +83,40 @@ impl TableCatalogObjectPaths {
     }
 }
 
-async fn run_table_directory_worker<F, T>(worker: F) -> TableCatalogStoreResult<T>
+fn run_table_directory_worker<F, T>(worker: F) -> BoxFuture<'static, TableCatalogStoreResult<T>>
 where
     F: std::future::Future<Output = TableCatalogStoreResult<T>> + Send + 'static,
     T: Send + 'static,
 {
-    let credentials = rustfs_keystone::KEYSTONE_CREDENTIALS.try_with(Clone::clone).ok().flatten();
-    let worker = rustfs_keystone::KEYSTONE_CREDENTIALS.scope(credentials, worker);
-    let worker = rustfs_io_metrics::s3_http_metrics::with_s3_http_operation_context(
-        rustfs_io_metrics::s3_http_metrics::current_s3_http_operation_context(),
-        worker,
-    );
-    crate::storage_api::table::spawn_traced_join(worker)
-        .await
-        .map_err(|_| TableCatalogStoreError::Internal("table directory worker failed".to_string()))?
+    Box::pin(async move {
+        let credentials = rustfs_keystone::KEYSTONE_CREDENTIALS.try_with(Clone::clone).ok().flatten();
+        let worker = rustfs_keystone::KEYSTONE_CREDENTIALS.scope(credentials, worker);
+        let worker = rustfs_io_metrics::s3_http_metrics::with_s3_http_operation_context(
+            rustfs_io_metrics::s3_http_metrics::current_s3_http_operation_context(),
+            worker,
+        );
+        crate::storage_api::table::spawn_traced_join(worker)
+            .await
+            .map_err(|_| TableCatalogStoreError::Internal("table directory worker failed".to_string()))?
+    })
 }
 
 impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
-    pub(in crate::table_catalog) async fn read_table_directory_state(
-        &self,
-        table_bucket: &str,
-    ) -> TableCatalogStoreResult<Option<TableDirectoryState>> {
-        let path = self.paths.backing_migration_fence_path(table_bucket);
-        let Some(object) = self
-            .backend
-            .read_object_limited(self.catalog_bucket(), &path, DIRECTORY_STATE_MAX_SIZE)
-            .await?
-        else {
-            return Ok(None);
-        };
-        self.table_directory_state_from_object(table_bucket, &object)
+    pub(in crate::table_catalog) fn read_table_directory_state<'a>(
+        &'a self,
+        table_bucket: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<Option<TableDirectoryState>>> {
+        Box::pin(async move {
+            let path = self.paths.backing_migration_fence_path(table_bucket);
+            let Some(object) = self
+                .backend
+                .read_object_limited(self.catalog_bucket(), &path, DIRECTORY_STATE_MAX_SIZE)
+                .await?
+            else {
+                return Ok(None);
+            };
+            self.table_directory_state_from_object(table_bucket, &object)
+        })
     }
 
     /// Decode the object stored on the migration-fence path as directory
@@ -152,87 +157,100 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         Ok(Some(state))
     }
 
-    pub(crate) async fn table_directory_status(&self, table_bucket: &str) -> TableCatalogStoreResult<TableDirectoryStatus> {
-        self.require_table_bucket(table_bucket).await?;
-        Ok(TableDirectoryStatus {
-            phase: self.read_table_directory_state(table_bucket).await?.map(|state| state.phase),
-            scanned_objects: 0,
-            removed_candidates: 0,
+    pub(crate) fn table_directory_status<'a>(
+        &'a self,
+        table_bucket: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableDirectoryStatus>> {
+        Box::pin(async move {
+            self.require_table_bucket(table_bucket).await?;
+            Ok(TableDirectoryStatus {
+                phase: self.read_table_directory_state(table_bucket).await?.map(|state| state.phase),
+                scanned_objects: 0,
+                removed_candidates: 0,
+            })
         })
     }
 
     // The locked entry writer calls this before the authoritative put. The
     // original entry remains authoritative in every phase, including rollback.
-    pub(in crate::table_catalog) async fn prepare_table_directory_candidate(
-        &self,
-        bucket: &str,
-        object: &str,
-        data: &[u8],
-    ) -> TableCatalogStoreResult<()> {
-        if bucket != self.catalog_bucket() || !object.ends_with(&format!("/{TABLE_ENTRY_FILE}")) {
-            return Ok(());
-        }
-        let entry: TableEntry = serde_json::from_slice(data)
-            .map_err(|err| TableCatalogStoreError::Invalid(format!("invalid table entry for directory publication: {err}")))?;
-        validate_table_entry_object(&self.paths, object, &entry)?;
-        // Without an activated directory there is nothing to keep consistent, and
-        // activation backfills every existing entry; writing candidates regardless
-        // would grow an unreclaimed set on every cluster.
-        if self.read_table_directory_state(&entry.table_bucket).await?.is_none() {
-            return Ok(());
-        }
-        let candidate = self.paths.table_directory_candidate(&entry)?;
-        let expected = object.as_bytes();
-        if let Some(current) = self
-            .backend
-            .read_object_limited(bucket, &candidate, DIRECTORY_STATE_MAX_SIZE)
-            .await?
-        {
-            if current.data.as_slice() != expected {
-                return Err(TableCatalogStoreError::Invalid(
-                    "table directory candidate has an invalid target".to_string(),
-                ));
+    pub(in crate::table_catalog) fn prepare_table_directory_candidate<'a>(
+        &'a self,
+        bucket: &'a str,
+        object: &'a str,
+        data: &'a [u8],
+    ) -> BoxFuture<'a, TableCatalogStoreResult<()>> {
+        Box::pin(async move {
+            if bucket != self.catalog_bucket() || !object.ends_with(&format!("/{TABLE_ENTRY_FILE}")) {
+                return Ok(());
             }
-            return Ok(());
-        }
-        match self
-            .backend
-            .put_object(bucket, &candidate, expected.to_vec(), TableCatalogPutPrecondition::IfAbsent)
-            .await
-        {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                // Concurrent backfill and an entry writer may add the same
-                // immutable candidate. Only the exact persisted target proves it.
-                if self
-                    .backend
-                    .read_object_limited(bucket, &candidate, DIRECTORY_STATE_MAX_SIZE)
-                    .await?
-                    .is_some_and(|current| current.data.as_slice() == expected)
-                {
-                    Ok(())
-                } else {
-                    Err(error)
+            let entry: TableEntry = serde_json::from_slice(data).map_err(|err| {
+                TableCatalogStoreError::Invalid(format!("invalid table entry for directory publication: {err}"))
+            })?;
+            validate_table_entry_object(&self.paths, object, &entry)?;
+            // Without an activated directory there is nothing to keep consistent, and
+            // activation backfills every existing entry; writing candidates regardless
+            // would grow an unreclaimed set on every cluster.
+            if self.read_table_directory_state(&entry.table_bucket).await?.is_none() {
+                return Ok(());
+            }
+            let candidate = self.paths.table_directory_candidate(&entry)?;
+            let expected = object.as_bytes();
+            if let Some(current) = self
+                .backend
+                .read_object_limited(bucket, &candidate, DIRECTORY_STATE_MAX_SIZE)
+                .await?
+            {
+                if current.data.as_slice() != expected {
+                    return Err(TableCatalogStoreError::Invalid(
+                        "table directory candidate has an invalid target".to_string(),
+                    ));
+                }
+                return Ok(());
+            }
+            match self
+                .backend
+                .put_object(bucket, &candidate, expected.to_vec(), TableCatalogPutPrecondition::IfAbsent)
+                .await
+            {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    // Concurrent backfill and an entry writer may add the same
+                    // immutable candidate. Only the exact persisted target proves it.
+                    if self
+                        .backend
+                        .read_object_limited(bucket, &candidate, DIRECTORY_STATE_MAX_SIZE)
+                        .await?
+                        .is_some_and(|current| current.data.as_slice() == expected)
+                    {
+                        Ok(())
+                    } else {
+                        Err(error)
+                    }
                 }
             }
-        }
+        })
     }
 
-    pub(crate) async fn advance_table_directory(&self, table_bucket: &str) -> TableCatalogStoreResult<TableDirectoryStatus> {
-        self.advance_table_directory_with_confirmation(
-            table_bucket,
-            rustfs_utils::get_env_bool(ENV_DIRECTORY_ENABLE, false),
-            rustfs_utils::get_env_bool(ENV_DIRECTORY_FLEET, false),
-        )
-        .await
+    pub(crate) fn advance_table_directory<'a>(
+        &'a self,
+        table_bucket: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableDirectoryStatus>> {
+        Box::pin(async move {
+            self.advance_table_directory_with_confirmation(
+                table_bucket,
+                rustfs_utils::get_env_bool(ENV_DIRECTORY_ENABLE, false),
+                rustfs_utils::get_env_bool(ENV_DIRECTORY_FLEET, false),
+            )
+            .await
+        })
     }
 
-    async fn advance_table_directory_with_confirmation(
+    fn advance_table_directory_with_confirmation(
         &self,
         table_bucket: &str,
         enabled: bool,
         fleet_confirmed: bool,
-    ) -> TableCatalogStoreResult<TableDirectoryStatus> {
+    ) -> BoxFuture<'static, TableCatalogStoreResult<TableDirectoryStatus>> {
         let owner = self.clone();
         let table_bucket = table_bucket.to_string();
         // Once a page starts, keep its migration/progress guards through the
@@ -243,343 +261,363 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 .advance_table_directory_owned(&table_bucket, enabled, fleet_confirmed)
                 .await
         })
-        .await
     }
 
-    async fn advance_table_directory_owned(
-        &self,
-        table_bucket: &str,
+    fn advance_table_directory_owned<'a>(
+        &'a self,
+        table_bucket: &'a str,
         enabled: bool,
         fleet_confirmed: bool,
-    ) -> TableCatalogStoreResult<TableDirectoryStatus> {
-        self.require_table_bucket(table_bucket).await?;
-        let fence_path = self.paths.backing_migration_fence_path(table_bucket);
-        if self.read_table_directory_state(table_bucket).await?.is_none() {
-            if !enabled || !fleet_confirmed {
-                return Err(TableCatalogStoreError::Conflict(
-                    "directory activation requires both directory-index and fleet-confirmed settings after the compatibility rollout".to_string(),
-                ));
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableDirectoryStatus>> {
+        Box::pin(async move {
+            self.require_table_bucket(table_bucket).await?;
+            let fence_path = self.paths.backing_migration_fence_path(table_bucket);
+            if self.read_table_directory_state(table_bucket).await?.is_none() {
+                if !enabled || !fleet_confirmed {
+                    return Err(TableCatalogStoreError::Conflict(
+                        "directory activation requires both directory-index and fleet-confirmed settings after the compatibility rollout".to_string(),
+                    ));
+                }
+                // Drain in-flight legacy writers before publishing the durable
+                // capability fence. Readers still use the original catalog.
+                let guard = self
+                    .backend
+                    .acquire_write_lock(self.catalog_bucket(), &self.paths.backing_migration_fence_lock_path(table_bucket))
+                    .await?;
+                self.ensure_no_active_restore(table_bucket).await?;
+                if self
+                    .backend
+                    .object_metadata(self.catalog_bucket(), &fence_path)
+                    .await?
+                    .is_none()
+                {
+                    let state = TableDirectoryState {
+                        kind: DIRECTORY_KIND.to_string(),
+                        version: DIRECTORY_VERSION,
+                        table_bucket: table_bucket.to_string(),
+                        activation_id: Uuid::new_v4(),
+                        phase: TableDirectoryPhase::Building,
+                        cursor: None,
+                        prune_cursor: None,
+                        etag: None,
+                    };
+                    self.write_table_directory_state(
+                        &state,
+                        TableCatalogPutPrecondition::IfAbsent,
+                        TableCatalogObjectMutationFence::from_signals([guard.lock_lost_signal()]),
+                    )
+                    .await?;
+                    return Ok(TableDirectoryStatus {
+                        phase: Some(state.phase),
+                        scanned_objects: 0,
+                        removed_candidates: 0,
+                    });
+                }
+                if self.read_table_directory_state(table_bucket).await?.is_none() {
+                    return Err(TableCatalogStoreError::Conflict(
+                        "table bucket has an active backing migration".to_string(),
+                    ));
+                }
             }
-            // Drain in-flight legacy writers before publishing the durable
-            // capability fence. Readers still use the original catalog.
+
+            let permit = self.acquire_object_backed_catalog_write_permit(table_bucket).await?;
+            let progress = self
+                .backend
+                .acquire_write_lock(self.catalog_bucket(), &self.paths.table_directory_progress_lock(table_bucket))
+                .await?;
+            let mut state = self
+                .read_table_directory_state(table_bucket)
+                .await?
+                .ok_or_else(|| TableCatalogStoreError::Conflict("directory activation was cancelled".to_string()))?;
+            if state.phase == TableDirectoryPhase::Ready {
+                return self.prune_table_directory_page(state, permit, progress).await;
+            }
+            let prefix = self.paths.namespace_entries_prefix(table_bucket);
+            let page = self
+                .backend
+                .list_catalog_objects_page(
+                    self.catalog_bucket(),
+                    &prefix,
+                    state.cursor.as_deref(),
+                    NonZeroUsize::new(DIRECTORY_PAGE_SIZE)
+                        .ok_or_else(|| TableCatalogStoreError::Internal("directory page size must be positive".to_string()))?,
+                )
+                .await?;
+            let page = catalog_page_names(page)?;
+            validate_directory_page(&page, &prefix, state.cursor.as_deref(), DIRECTORY_PAGE_SIZE)?;
+            for object in &page.objects {
+                if object.ends_with(&format!("/{TABLE_ENTRY_FILE}"))
+                    && let Some((entry, _)) = self.read_entry::<TableEntry>(self.catalog_bucket(), object).await?
+                {
+                    validate_table_entry_object(&self.paths, object, &entry)?;
+                    let data = serde_json::to_vec(&entry).map_err(|err| TableCatalogStoreError::Internal(err.to_string()))?;
+                    self.prepare_table_directory_candidate(self.catalog_bucket(), object, &data)
+                        .await?;
+                }
+            }
+            state.cursor = page.objects.last().cloned();
+            if !page.is_truncated {
+                state.phase = TableDirectoryPhase::Ready;
+                state.cursor = None;
+            }
+            // A cancelled page can leave candidates, but never advances the cursor
+            // before they are durable. Writers behind the cursor publish candidates
+            // first, so reaching EOF does not require a stop-the-world rescan.
+            self.write_table_directory_state(
+                &state,
+                directory_state_precondition(&state)?,
+                TableCatalogObjectMutationFence::from_signals([permit.lock_lost_signal(), progress.lock_lost_signal()]),
+            )
+            .await?;
+            Ok(TableDirectoryStatus {
+                phase: Some(state.phase),
+                scanned_objects: page.objects.len(),
+                removed_candidates: 0,
+            })
+        })
+    }
+
+    pub(crate) fn disable_table_directory(
+        &self,
+        table_bucket: &str,
+    ) -> BoxFuture<'static, TableCatalogStoreResult<TableDirectoryStatus>> {
+        let owner = self.clone();
+        let table_bucket = table_bucket.to_string();
+        run_table_directory_worker(async move { owner.disable_table_directory_owned(&table_bucket).await })
+    }
+
+    fn disable_table_directory_owned<'a>(
+        &'a self,
+        table_bucket: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableDirectoryStatus>> {
+        Box::pin(async move {
+            self.require_table_bucket(table_bucket).await?;
             let guard = self
                 .backend
                 .acquire_write_lock(self.catalog_bucket(), &self.paths.backing_migration_fence_lock_path(table_bucket))
                 .await?;
             self.ensure_no_active_restore(table_bucket).await?;
-            if self
+            if self.read_table_directory_state(table_bucket).await?.is_some() {
+                // Entry publication has always retained the legacy objects. Exclude
+                // backfill and all writers until the old authority is restored.
+                let path = self.paths.backing_migration_fence_path(table_bucket);
+                let etag = self
+                    .backend
+                    .object_metadata(self.catalog_bucket(), &path)
+                    .await?
+                    .and_then(|metadata| metadata.etag)
+                    .ok_or_else(|| TableCatalogStoreError::Unavailable("directory state has no deletion ETag".to_string()))?;
+                let fence = TableCatalogObjectMutationFence::from_signals([guard.lock_lost_signal()]);
+                self.backend
+                    .delete_object_if_match_fenced(self.catalog_bucket(), &path, &etag, &fence)
+                    .await?;
+            } else if self
                 .backend
-                .object_metadata(self.catalog_bucket(), &fence_path)
+                .object_metadata(self.catalog_bucket(), &self.paths.backing_migration_fence_path(table_bucket))
                 .await?
-                .is_none()
+                .is_some()
             {
-                let state = TableDirectoryState {
-                    kind: DIRECTORY_KIND.to_string(),
-                    version: DIRECTORY_VERSION,
-                    table_bucket: table_bucket.to_string(),
-                    activation_id: Uuid::new_v4(),
-                    phase: TableDirectoryPhase::Building,
-                    cursor: None,
-                    prune_cursor: None,
-                    etag: None,
-                };
-                self.write_table_directory_state(
-                    &state,
-                    TableCatalogPutPrecondition::IfAbsent,
-                    TableCatalogObjectMutationFence::from_signals([guard.lock_lost_signal()]),
-                )
-                .await?;
-                return Ok(TableDirectoryStatus {
-                    phase: Some(state.phase),
-                    scanned_objects: 0,
-                    removed_candidates: 0,
-                });
-            }
-            if self.read_table_directory_state(table_bucket).await?.is_none() {
                 return Err(TableCatalogStoreError::Conflict(
-                    "table bucket has an active backing migration".to_string(),
+                    "cannot cancel a backing migration through directory rollback".to_string(),
                 ));
             }
-        }
-
-        let permit = self.acquire_object_backed_catalog_write_permit(table_bucket).await?;
-        let progress = self
-            .backend
-            .acquire_write_lock(self.catalog_bucket(), &self.paths.table_directory_progress_lock(table_bucket))
-            .await?;
-        let mut state = self
-            .read_table_directory_state(table_bucket)
-            .await?
-            .ok_or_else(|| TableCatalogStoreError::Conflict("directory activation was cancelled".to_string()))?;
-        if state.phase == TableDirectoryPhase::Ready {
-            return self.prune_table_directory_page(state, permit, progress).await;
-        }
-        let prefix = self.paths.namespace_entries_prefix(table_bucket);
-        let page = self
-            .backend
-            .list_catalog_objects_page(
-                self.catalog_bucket(),
-                &prefix,
-                state.cursor.as_deref(),
-                NonZeroUsize::new(DIRECTORY_PAGE_SIZE)
-                    .ok_or_else(|| TableCatalogStoreError::Internal("directory page size must be positive".to_string()))?,
-            )
-            .await?;
-        let page = catalog_page_names(page)?;
-        validate_directory_page(&page, &prefix, state.cursor.as_deref(), DIRECTORY_PAGE_SIZE)?;
-        for object in &page.objects {
-            if object.ends_with(&format!("/{TABLE_ENTRY_FILE}"))
-                && let Some((entry, _)) = self.read_entry::<TableEntry>(self.catalog_bucket(), object).await?
-            {
-                validate_table_entry_object(&self.paths, object, &entry)?;
-                let data = serde_json::to_vec(&entry).map_err(|err| TableCatalogStoreError::Internal(err.to_string()))?;
-                self.prepare_table_directory_candidate(self.catalog_bucket(), object, &data)
-                    .await?;
-            }
-        }
-        state.cursor = page.objects.last().cloned();
-        if !page.is_truncated {
-            state.phase = TableDirectoryPhase::Ready;
-            state.cursor = None;
-        }
-        // A cancelled page can leave candidates, but never advances the cursor
-        // before they are durable. Writers behind the cursor publish candidates
-        // first, so reaching EOF does not require a stop-the-world rescan.
-        self.write_table_directory_state(
-            &state,
-            directory_state_precondition(&state)?,
-            TableCatalogObjectMutationFence::from_signals([permit.lock_lost_signal(), progress.lock_lost_signal()]),
-        )
-        .await?;
-        Ok(TableDirectoryStatus {
-            phase: Some(state.phase),
-            scanned_objects: page.objects.len(),
-            removed_candidates: 0,
+            Ok(TableDirectoryStatus {
+                phase: None,
+                scanned_objects: 0,
+                removed_candidates: 0,
+            })
         })
     }
 
-    pub(crate) async fn disable_table_directory(&self, table_bucket: &str) -> TableCatalogStoreResult<TableDirectoryStatus> {
-        let owner = self.clone();
-        let table_bucket = table_bucket.to_string();
-        run_table_directory_worker(async move { owner.disable_table_directory_owned(&table_bucket).await }).await
-    }
-
-    async fn disable_table_directory_owned(&self, table_bucket: &str) -> TableCatalogStoreResult<TableDirectoryStatus> {
-        self.require_table_bucket(table_bucket).await?;
-        let guard = self
-            .backend
-            .acquire_write_lock(self.catalog_bucket(), &self.paths.backing_migration_fence_lock_path(table_bucket))
-            .await?;
-        self.ensure_no_active_restore(table_bucket).await?;
-        if self.read_table_directory_state(table_bucket).await?.is_some() {
-            // Entry publication has always retained the legacy objects. Exclude
-            // backfill and all writers until the old authority is restored.
-            let path = self.paths.backing_migration_fence_path(table_bucket);
-            let etag = self
-                .backend
-                .object_metadata(self.catalog_bucket(), &path)
-                .await?
-                .and_then(|metadata| metadata.etag)
-                .ok_or_else(|| TableCatalogStoreError::Unavailable("directory state has no deletion ETag".to_string()))?;
-            let fence = TableCatalogObjectMutationFence::from_signals([guard.lock_lost_signal()]);
-            self.backend
-                .delete_object_if_match_fenced(self.catalog_bucket(), &path, &etag, &fence)
-                .await?;
-        } else if self
-            .backend
-            .object_metadata(self.catalog_bucket(), &self.paths.backing_migration_fence_path(table_bucket))
-            .await?
-            .is_some()
-        {
-            return Err(TableCatalogStoreError::Conflict(
-                "cannot cancel a backing migration through directory rollback".to_string(),
-            ));
-        }
-        Ok(TableDirectoryStatus {
-            phase: None,
-            scanned_objects: 0,
-            removed_candidates: 0,
-        })
-    }
-
-    async fn write_table_directory_state(
-        &self,
-        state: &TableDirectoryState,
+    fn write_table_directory_state<'a>(
+        &'a self,
+        state: &'a TableDirectoryState,
         precondition: TableCatalogPutPrecondition,
         fence: TableCatalogObjectMutationFence,
-    ) -> TableCatalogStoreResult<()> {
-        let data = serde_json::to_vec(state).map_err(|err| TableCatalogStoreError::Internal(err.to_string()))?;
-        self.backend
-            .put_object_fenced(
-                self.catalog_bucket(),
-                &self.paths.backing_migration_fence_path(&state.table_bucket),
-                data,
-                precondition,
-                &fence,
-            )
-            .await
+    ) -> BoxFuture<'a, TableCatalogStoreResult<()>> {
+        Box::pin(async move {
+            let data = serde_json::to_vec(state).map_err(|err| TableCatalogStoreError::Internal(err.to_string()))?;
+            self.backend
+                .put_object_fenced(
+                    self.catalog_bucket(),
+                    &self.paths.backing_migration_fence_path(&state.table_bucket),
+                    data,
+                    precondition,
+                    &fence,
+                )
+                .await
+        })
     }
 
-    async fn prune_table_directory_page(
+    fn prune_table_directory_page(
         &self,
         mut state: TableDirectoryState,
         permit: TableCatalogLockGuard,
         progress: TableCatalogLockGuard,
-    ) -> TableCatalogStoreResult<TableDirectoryStatus> {
-        let prefix = self.paths.table_directory_prefix(&state.table_bucket);
-        let page = self
-            .backend
-            .list_catalog_objects_page(
-                self.catalog_bucket(),
-                &prefix,
-                state.prune_cursor.as_deref(),
-                NonZeroUsize::new(DIRECTORY_PAGE_SIZE)
-                    .ok_or_else(|| TableCatalogStoreError::Internal("directory page size must be positive".to_string()))?,
+    ) -> BoxFuture<'_, TableCatalogStoreResult<TableDirectoryStatus>> {
+        Box::pin(async move {
+            let prefix = self.paths.table_directory_prefix(&state.table_bucket);
+            let page = self
+                .backend
+                .list_catalog_objects_page(
+                    self.catalog_bucket(),
+                    &prefix,
+                    state.prune_cursor.as_deref(),
+                    NonZeroUsize::new(DIRECTORY_PAGE_SIZE)
+                        .ok_or_else(|| TableCatalogStoreError::Internal("directory page size must be positive".to_string()))?,
+                )
+                .await?;
+            let page = catalog_page_names(page)?;
+            validate_directory_page(&page, &prefix, state.prune_cursor.as_deref(), DIRECTORY_PAGE_SIZE)?;
+            let mut removed = 0;
+            for candidate in &page.objects {
+                let (target, candidate_etag) = self.directory_candidate_target(&state.table_bucket, candidate).await?;
+                // A creator holds the authoritative entry's write lock before
+                // publishing its candidate. Retain this read lock through removal,
+                // so pruning never erases a concurrent creator's only candidate.
+                let entry_guard = self.backend.acquire_read_lock(self.catalog_bucket(), &target).await?;
+                let current = self.read_entry_unlocked::<TableEntry>(self.catalog_bucket(), &target).await?;
+                if let Some((entry, _)) = current.as_ref() {
+                    validate_table_entry_object(&self.paths, &target, entry)?;
+                }
+                if current
+                    .as_ref()
+                    .is_none_or(|(entry, _)| entry.state == TableCatalogEntryState::Deleted)
+                {
+                    let fence = TableCatalogObjectMutationFence::from_signals([
+                        permit.lock_lost_signal(),
+                        progress.lock_lost_signal(),
+                        entry_guard.lock_lost_signal(),
+                    ]);
+                    let etag = candidate_etag.ok_or_else(|| {
+                        TableCatalogStoreError::Unavailable("directory candidate has no deletion ETag".to_string())
+                    })?;
+                    self.backend
+                        .delete_object_if_match_fenced(self.catalog_bucket(), candidate, &etag, &fence)
+                        .await?;
+                    removed += 1;
+                }
+            }
+            state.prune_cursor = if page.is_truncated {
+                page.objects.last().cloned()
+            } else {
+                None
+            };
+            self.write_table_directory_state(
+                &state,
+                directory_state_precondition(&state)?,
+                TableCatalogObjectMutationFence::from_signals([permit.lock_lost_signal(), progress.lock_lost_signal()]),
             )
             .await?;
-        let page = catalog_page_names(page)?;
-        validate_directory_page(&page, &prefix, state.prune_cursor.as_deref(), DIRECTORY_PAGE_SIZE)?;
-        let mut removed = 0;
-        for candidate in &page.objects {
-            let (target, candidate_etag) = self.directory_candidate_target(&state.table_bucket, candidate).await?;
-            // A creator holds the authoritative entry's write lock before
-            // publishing its candidate. Retain this read lock through removal,
-            // so pruning never erases a concurrent creator's only candidate.
-            let entry_guard = self.backend.acquire_read_lock(self.catalog_bucket(), &target).await?;
-            let current = self.read_entry_unlocked::<TableEntry>(self.catalog_bucket(), &target).await?;
-            if let Some((entry, _)) = current.as_ref() {
-                validate_table_entry_object(&self.paths, &target, entry)?;
-            }
-            if current
-                .as_ref()
-                .is_none_or(|(entry, _)| entry.state == TableCatalogEntryState::Deleted)
-            {
-                let fence = TableCatalogObjectMutationFence::from_signals([
-                    permit.lock_lost_signal(),
-                    progress.lock_lost_signal(),
-                    entry_guard.lock_lost_signal(),
-                ]);
-                let etag = candidate_etag
-                    .ok_or_else(|| TableCatalogStoreError::Unavailable("directory candidate has no deletion ETag".to_string()))?;
-                self.backend
-                    .delete_object_if_match_fenced(self.catalog_bucket(), candidate, &etag, &fence)
-                    .await?;
-                removed += 1;
-            }
-        }
-        state.prune_cursor = if page.is_truncated {
-            page.objects.last().cloned()
-        } else {
-            None
-        };
-        self.write_table_directory_state(
-            &state,
-            directory_state_precondition(&state)?,
-            TableCatalogObjectMutationFence::from_signals([permit.lock_lost_signal(), progress.lock_lost_signal()]),
-        )
-        .await?;
-        Ok(TableDirectoryStatus {
-            phase: Some(state.phase),
-            scanned_objects: page.objects.len(),
-            removed_candidates: removed,
+            Ok(TableDirectoryStatus {
+                phase: Some(state.phase),
+                scanned_objects: page.objects.len(),
+                removed_candidates: removed,
+            })
         })
     }
 
-    pub(in crate::table_catalog) async fn directory_candidate_target(
-        &self,
-        table_bucket: &str,
-        candidate: &str,
-    ) -> TableCatalogStoreResult<(String, Option<String>)> {
-        let prefix = self.paths.table_directory_prefix(table_bucket);
-        let suffix = candidate
-            .strip_prefix(&prefix)
-            .ok_or_else(|| TableCatalogStoreError::Invalid("table directory candidate is outside its prefix".to_string()))?;
-        // Namespace segments may themselves be named `tables`; parse the final
-        // table boundary and validate every identifier before trusting this key.
-        let invalid = || TableCatalogStoreError::Invalid("unexpected object in table-entry directory".to_string());
-        let (namespace, name) = suffix
-            .strip_suffix(&format!("/{TABLE_ENTRY_FILE}"))
-            .and_then(|path| path.rsplit_once(&format!("/{TABLE_ROOT}/")))
-            .ok_or_else(invalid)?;
-        let namespace = Namespace::from_segments(namespace.split('/').map(str::to_owned).collect()).map_err(|_| invalid())?;
-        let table = IdentifierSegment::parse(name.to_owned()).map_err(|_| invalid())?;
-        let target = self.paths.table_entry_path(table_bucket, &namespace, &table);
-        let current = self
-            .backend
-            .read_object_limited(self.catalog_bucket(), candidate, DIRECTORY_STATE_MAX_SIZE)
-            .await?
-            .ok_or_else(|| {
-                TableCatalogStoreError::Unavailable("table directory candidate disappeared during scan".to_string())
-            })?;
-        if current.data.as_slice() != target.as_bytes() {
-            return Err(TableCatalogStoreError::Invalid(
-                "table directory target does not match its key".to_string(),
-            ));
-        }
-        Ok((target, current.etag))
-    }
-
-    pub(super) async fn table_directory_objects(
-        &self,
-        table_bucket: &str,
-        max_objects: Option<usize>,
-    ) -> TableCatalogStoreResult<Option<TableDirectoryScan>> {
-        let Some(state) = self.read_table_directory_state(table_bucket).await? else {
-            return Ok(None);
-        };
-        if state.phase != TableDirectoryPhase::Ready {
-            return Ok(None);
-        }
-        let prefix = self.paths.table_directory_prefix(table_bucket);
-        let mut cursor = None;
-        let mut objects = Vec::new();
-        loop {
-            let remaining = max_objects.map_or(TABLE_CATALOG_LIST_MAX_KEYS, |limit| limit.saturating_sub(objects.len()));
-            // A full authoritative page stays truncated until another read
-            // proves EOF. At the inclusive cap, probe one key without admitting
-            // it into the inventory; an empty complete page is still valid.
-            let limit = NonZeroUsize::new(remaining.min(TABLE_CATALOG_LIST_MAX_KEYS)).unwrap_or(NonZeroUsize::MIN);
-            let page = self
+    pub(in crate::table_catalog) fn directory_candidate_target<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        candidate: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<(String, Option<String>)>> {
+        Box::pin(async move {
+            let prefix = self.paths.table_directory_prefix(table_bucket);
+            let suffix = candidate
+                .strip_prefix(&prefix)
+                .ok_or_else(|| TableCatalogStoreError::Invalid("table directory candidate is outside its prefix".to_string()))?;
+            // Namespace segments may themselves be named `tables`; parse the final
+            // table boundary and validate every identifier before trusting this key.
+            let invalid = || TableCatalogStoreError::Invalid("unexpected object in table-entry directory".to_string());
+            let (namespace, name) = suffix
+                .strip_suffix(&format!("/{TABLE_ENTRY_FILE}"))
+                .and_then(|path| path.rsplit_once(&format!("/{TABLE_ROOT}/")))
+                .ok_or_else(invalid)?;
+            let namespace = Namespace::from_segments(namespace.split('/').map(str::to_owned).collect()).map_err(|_| invalid())?;
+            let table = IdentifierSegment::parse(name.to_owned()).map_err(|_| invalid())?;
+            let target = self.paths.table_entry_path(table_bucket, &namespace, &table);
+            let current = self
                 .backend
-                .list_catalog_objects_page(self.catalog_bucket(), &prefix, cursor.as_deref(), limit)
-                .await?;
-            let page = catalog_page_names(page)?;
-            validate_directory_page(&page, &prefix, cursor.as_deref(), limit.get())?;
-            if remaining == 0 && !page.objects.is_empty() {
-                return Err(TableCatalogStoreError::Unavailable(
-                    "table-entry directory exceeds the data-plane scan safety limit".to_string(),
+                .read_object_limited(self.catalog_bucket(), candidate, DIRECTORY_STATE_MAX_SIZE)
+                .await?
+                .ok_or_else(|| {
+                    TableCatalogStoreError::Unavailable("table directory candidate disappeared during scan".to_string())
+                })?;
+            if current.data.as_slice() != target.as_bytes() {
+                return Err(TableCatalogStoreError::Invalid(
+                    "table directory target does not match its key".to_string(),
                 ));
             }
-            for candidate in &page.objects {
-                let (target, _) = self.directory_candidate_target(table_bucket, candidate).await?;
-                objects.push(target);
-            }
-            if !page.is_truncated {
-                self.ensure_table_directory_epoch(table_bucket, state.activation_id).await?;
-                return Ok(Some(TableDirectoryScan {
-                    objects,
-                    activation_id: state.activation_id,
-                }));
-            }
-            cursor = page.objects.last().cloned();
-        }
+            Ok((target, current.etag))
+        })
     }
 
-    pub(super) async fn ensure_table_directory_epoch(
-        &self,
-        table_bucket: &str,
+    pub(super) fn table_directory_objects<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        max_objects: Option<usize>,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<Option<TableDirectoryScan>>> {
+        Box::pin(async move {
+            let Some(state) = self.read_table_directory_state(table_bucket).await? else {
+                return Ok(None);
+            };
+            if state.phase != TableDirectoryPhase::Ready {
+                return Ok(None);
+            }
+            let prefix = self.paths.table_directory_prefix(table_bucket);
+            let mut cursor = None;
+            let mut objects = Vec::new();
+            loop {
+                let remaining = max_objects.map_or(TABLE_CATALOG_LIST_MAX_KEYS, |limit| limit.saturating_sub(objects.len()));
+                // A full authoritative page stays truncated until another read
+                // proves EOF. At the inclusive cap, probe one key without admitting
+                // it into the inventory; an empty complete page is still valid.
+                let limit = NonZeroUsize::new(remaining.min(TABLE_CATALOG_LIST_MAX_KEYS)).unwrap_or(NonZeroUsize::MIN);
+                let page = self
+                    .backend
+                    .list_catalog_objects_page(self.catalog_bucket(), &prefix, cursor.as_deref(), limit)
+                    .await?;
+                let page = catalog_page_names(page)?;
+                validate_directory_page(&page, &prefix, cursor.as_deref(), limit.get())?;
+                if remaining == 0 && !page.objects.is_empty() {
+                    return Err(TableCatalogStoreError::Unavailable(
+                        "table-entry directory exceeds the data-plane scan safety limit".to_string(),
+                    ));
+                }
+                for candidate in &page.objects {
+                    let (target, _) = self.directory_candidate_target(table_bucket, candidate).await?;
+                    objects.push(target);
+                }
+                if !page.is_truncated {
+                    self.ensure_table_directory_epoch(table_bucket, state.activation_id).await?;
+                    return Ok(Some(TableDirectoryScan {
+                        objects,
+                        activation_id: state.activation_id,
+                    }));
+                }
+                cursor = page.objects.last().cloned();
+            }
+        })
+    }
+
+    pub(super) fn ensure_table_directory_epoch<'a>(
+        &'a self,
+        table_bucket: &'a str,
         activation_id: Uuid,
-    ) -> TableCatalogStoreResult<()> {
-        if self
-            .read_table_directory_state(table_bucket)
-            .await?
-            .is_none_or(|state| state.phase != TableDirectoryPhase::Ready || state.activation_id != activation_id)
-        {
-            return Err(TableCatalogStoreError::Unavailable(
-                "table directory activation changed during catalog inventory; retry the request".to_string(),
-            ));
-        }
-        Ok(())
+    ) -> BoxFuture<'a, TableCatalogStoreResult<()>> {
+        Box::pin(async move {
+            if self
+                .read_table_directory_state(table_bucket)
+                .await?
+                .is_none_or(|state| state.phase != TableDirectoryPhase::Ready || state.activation_id != activation_id)
+            {
+                return Err(TableCatalogStoreError::Unavailable(
+                    "table directory activation changed during catalog inventory; retry the request".to_string(),
+                ));
+            }
+            Ok(())
+        })
     }
 }
 

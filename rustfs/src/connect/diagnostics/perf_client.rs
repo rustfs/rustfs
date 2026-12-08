@@ -391,111 +391,115 @@ impl HttpClientProbe {
         })
     }
 
-    async fn execute(
-        &self,
-        request: &ClientPerformanceRequest,
-        cancel: &CancellationToken,
-    ) -> Result<ClientProbeMeasurement, ClientProbeError> {
-        let started = Instant::now();
-        let traffic_bytes = usize::try_from(request.traffic_bytes).map_err(|_| ClientProbeError::ProtocolFailure)?;
-        let payload = match request.operation {
-            ClientOperation::PutObject => Bytes::from(vec![0xa5; traffic_bytes]),
-            ClientOperation::GetObject => Bytes::new(),
-        };
-        let mut url = self
-            .endpoint
-            .join(CLIENT_SPEEDTEST_PATH)
-            .map_err(|_| ClientProbeError::ProtocolFailure)?;
-        let method = match request.operation {
-            ClientOperation::PutObject => Method::POST,
-            ClientOperation::GetObject => {
-                url.query_pairs_mut().append_pair("bytes", &request.traffic_bytes.to_string());
-                Method::GET
-            }
-        };
-        let payload_hash = hex_lower(&Sha256::digest(&payload));
-        let unsigned = http::Request::builder()
-            .method(method.clone())
-            .uri(url.as_str())
-            .header("x-amz-content-sha256", payload_hash)
-            .body(())
-            .map_err(|_| ClientProbeError::ProtocolFailure)?;
-        let signed_headers = rustfs_signer::try_sign_v4_headers(
-            unsigned.into_parts().0,
-            i64::try_from(payload.len()).map_err(|_| ClientProbeError::ProtocolFailure)?,
-            &self.access_key,
-            &self.secret_key,
-            &self.session_token,
-            "us-east-1",
-        )
-        .map_err(|_| ClientProbeError::ProtocolFailure)?;
-        let send = self.client.request(method, url).headers(signed_headers).body(payload).send();
-        let response = tokio::select! {
-            () = cancel.cancelled() => return Err(ClientProbeError::Cancelled),
-            response = send => response.map_err(|error| self.transport_error(&error))?,
-        };
-        let status = response.status();
-        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-            return Err(ClientProbeError::PermissionDenied);
-        }
-        if !status.is_success() {
-            return Err(ClientProbeError::ProtocolFailure);
-        }
-        let transferred_bytes = match request.operation {
-            ClientOperation::PutObject => {
-                let body = self.read_response_body(response, MAX_CLIENT_RESPONSE_BYTES, cancel).await?;
-                let response: ClientDevnullResponse =
-                    serde_json::from_slice(&body).map_err(|_| ClientProbeError::ProtocolFailure)?;
-                if !response.measured || response.kind != "client-devnull" || response.rx_bytes != request.traffic_bytes {
-                    return Err(ClientProbeError::ProtocolFailure);
+    fn execute<'a>(
+        &'a self,
+        request: &'a ClientPerformanceRequest,
+        cancel: &'a CancellationToken,
+    ) -> futures::future::BoxFuture<'a, Result<ClientProbeMeasurement, ClientProbeError>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            let traffic_bytes = usize::try_from(request.traffic_bytes).map_err(|_| ClientProbeError::ProtocolFailure)?;
+            let payload = match request.operation {
+                ClientOperation::PutObject => Bytes::from(vec![0xa5; traffic_bytes]),
+                ClientOperation::GetObject => Bytes::new(),
+            };
+            let mut url = self
+                .endpoint
+                .join(CLIENT_SPEEDTEST_PATH)
+                .map_err(|_| ClientProbeError::ProtocolFailure)?;
+            let method = match request.operation {
+                ClientOperation::PutObject => Method::POST,
+                ClientOperation::GetObject => {
+                    url.query_pairs_mut().append_pair("bytes", &request.traffic_bytes.to_string());
+                    Method::GET
                 }
-                request.traffic_bytes
+            };
+            let payload_hash = hex_lower(&Sha256::digest(&payload));
+            let unsigned = http::Request::builder()
+                .method(method.clone())
+                .uri(url.as_str())
+                .header("x-amz-content-sha256", payload_hash)
+                .body(())
+                .map_err(|_| ClientProbeError::ProtocolFailure)?;
+            let signed_headers = rustfs_signer::try_sign_v4_headers(
+                unsigned.into_parts().0,
+                i64::try_from(payload.len()).map_err(|_| ClientProbeError::ProtocolFailure)?,
+                &self.access_key,
+                &self.secret_key,
+                &self.session_token,
+                "us-east-1",
+            )
+            .map_err(|_| ClientProbeError::ProtocolFailure)?;
+            let send = self.client.request(method, url).headers(signed_headers).body(payload).send();
+            let response = tokio::select! {
+                () = cancel.cancelled() => return Err(ClientProbeError::Cancelled),
+                response = send => response.map_err(|error| self.transport_error(&error))?,
+            };
+            let status = response.status();
+            if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+                return Err(ClientProbeError::PermissionDenied);
             }
-            ClientOperation::GetObject => {
-                let body = self.read_response_body(response, traffic_bytes, cancel).await?;
-                let body_len = u64::try_from(body.len()).map_err(|_| ClientProbeError::ProtocolFailure)?;
-                if body_len != request.traffic_bytes || body.iter().any(|byte| *byte != 0) {
-                    return Err(ClientProbeError::ProtocolFailure);
+            if !status.is_success() {
+                return Err(ClientProbeError::ProtocolFailure);
+            }
+            let transferred_bytes = match request.operation {
+                ClientOperation::PutObject => {
+                    let body = self.read_response_body(response, MAX_CLIENT_RESPONSE_BYTES, cancel).await?;
+                    let response: ClientDevnullResponse =
+                        serde_json::from_slice(&body).map_err(|_| ClientProbeError::ProtocolFailure)?;
+                    if !response.measured || response.kind != "client-devnull" || response.rx_bytes != request.traffic_bytes {
+                        return Err(ClientProbeError::ProtocolFailure);
+                    }
+                    request.traffic_bytes
                 }
-                body_len
-            }
-        };
-        let latency = started.elapsed();
-        Ok(ClientProbeMeasurement {
-            transferred_bytes,
-            duration: latency,
-            latency,
+                ClientOperation::GetObject => {
+                    let body = self.read_response_body(response, traffic_bytes, cancel).await?;
+                    let body_len = u64::try_from(body.len()).map_err(|_| ClientProbeError::ProtocolFailure)?;
+                    if body_len != request.traffic_bytes || body.iter().any(|byte| *byte != 0) {
+                        return Err(ClientProbeError::ProtocolFailure);
+                    }
+                    body_len
+                }
+            };
+            let latency = started.elapsed();
+            Ok(ClientProbeMeasurement {
+                transferred_bytes,
+                duration: latency,
+                latency,
+            })
         })
     }
 
-    async fn read_response_body(
-        &self,
+    fn read_response_body<'a>(
+        &'a self,
         response: Response,
         max_bytes: usize,
-        cancel: &CancellationToken,
-    ) -> Result<Vec<u8>, ClientProbeError> {
-        let max_bytes_u64 = u64::try_from(max_bytes).map_err(|_| ClientProbeError::ProtocolFailure)?;
-        if response.content_length().is_some_and(|length| length > max_bytes_u64) {
-            return Err(ClientProbeError::ProtocolFailure);
-        }
-        let mut body = Vec::with_capacity(max_bytes.min(MAX_CLIENT_RESPONSE_BYTES));
-        let mut stream = response.bytes_stream();
-        loop {
-            let chunk = tokio::select! {
-                () = cancel.cancelled() => return Err(ClientProbeError::Cancelled),
-                chunk = stream.next() => chunk,
-            };
-            let Some(chunk) = chunk else {
-                break;
-            };
-            let chunk = chunk.map_err(|error| self.transport_error(&error))?;
-            let new_length = body.len().checked_add(chunk.len()).ok_or(ClientProbeError::ProtocolFailure)?;
-            if new_length > max_bytes {
+        cancel: &'a CancellationToken,
+    ) -> futures::future::BoxFuture<'a, Result<Vec<u8>, ClientProbeError>> {
+        Box::pin(async move {
+            let max_bytes_u64 = u64::try_from(max_bytes).map_err(|_| ClientProbeError::ProtocolFailure)?;
+            if response.content_length().is_some_and(|length| length > max_bytes_u64) {
                 return Err(ClientProbeError::ProtocolFailure);
             }
-            body.extend_from_slice(&chunk);
-        }
-        Ok(body)
+            let mut body = Vec::with_capacity(max_bytes.min(MAX_CLIENT_RESPONSE_BYTES));
+            let mut stream = response.bytes_stream();
+            loop {
+                let chunk = tokio::select! {
+                    () = cancel.cancelled() => return Err(ClientProbeError::Cancelled),
+                    chunk = stream.next() => chunk,
+                };
+                let Some(chunk) = chunk else {
+                    break;
+                };
+                let chunk = chunk.map_err(|error| self.transport_error(&error))?;
+                let new_length = body.len().checked_add(chunk.len()).ok_or(ClientProbeError::ProtocolFailure)?;
+                if new_length > max_bytes {
+                    return Err(ClientProbeError::ProtocolFailure);
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(body)
+        })
     }
 
     fn transport_error(&self, error: &reqwest::Error) -> ClientProbeError {
@@ -513,7 +517,7 @@ impl HttpClientProbe {
 
 impl ClientProbe for HttpClientProbe {
     fn probe<'a>(&'a self, request: &'a ClientPerformanceRequest, cancel: &'a CancellationToken) -> ClientProbeFuture<'a> {
-        Box::pin(self.execute(request, cancel))
+        self.execute(request, cancel)
     }
 }
 
@@ -585,49 +589,51 @@ pub enum ClientPerformanceError {
     DurabilityAfterCommit(#[source] std::io::Error),
 }
 
-pub async fn measure_client(
-    request: &ClientPerformanceRequest,
-    probe: &impl ClientProbe,
-    cancel: &CancellationToken,
-) -> Result<ClientMeasurement, ClientPerformanceError> {
-    request.validate(unix_now()?)?;
-    if CLIENT_COLLECTOR_ACTIVE
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return Err(ClientPerformanceError::Busy);
-    }
-    let _guard = ActiveGuard;
-    if cancel.is_cancelled() {
-        return Ok(terminal_measurement(
-            request,
-            ClientOutcome::Cancelled,
-            ClientReasonCode::Cancelled,
-            ClientTargetReasonCode::Cancelled,
-            Duration::ZERO,
-        ));
-    }
-    let started = Instant::now();
-    let deadline = tokio::time::sleep(request.duration);
-    tokio::pin!(deadline);
-    let probe = probe.probe(request, cancel);
-    tokio::pin!(probe);
-    let result = tokio::select! {
-        () = cancel.cancelled() => Err(ClientProbeError::Cancelled),
-        () = &mut deadline => Err(ClientProbeError::TimedOut),
-        result = &mut probe => result,
-    };
-    Ok(match result {
-        Ok(sample) if sample.transferred_bytes == request.traffic_bytes => success_measurement(request, sample),
-        Ok(_) => failed_measurement(request, started.elapsed(), ClientTargetReasonCode::ProtocolFailure),
-        Err(ClientProbeError::Cancelled) => terminal_measurement(
-            request,
-            ClientOutcome::Cancelled,
-            ClientReasonCode::Cancelled,
-            ClientTargetReasonCode::Cancelled,
-            started.elapsed(),
-        ),
-        Err(error) => failed_measurement(request, started.elapsed(), target_reason(error)),
+pub fn measure_client<'a>(
+    request: &'a ClientPerformanceRequest,
+    probe: &'a impl ClientProbe,
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<ClientMeasurement, ClientPerformanceError>> {
+    Box::pin(async move {
+        request.validate(unix_now()?)?;
+        if CLIENT_COLLECTOR_ACTIVE
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(ClientPerformanceError::Busy);
+        }
+        let _guard = ActiveGuard;
+        if cancel.is_cancelled() {
+            return Ok(terminal_measurement(
+                request,
+                ClientOutcome::Cancelled,
+                ClientReasonCode::Cancelled,
+                ClientTargetReasonCode::Cancelled,
+                Duration::ZERO,
+            ));
+        }
+        let started = Instant::now();
+        let deadline = tokio::time::sleep(request.duration);
+        tokio::pin!(deadline);
+        let probe = probe.probe(request, cancel);
+        tokio::pin!(probe);
+        let result = tokio::select! {
+            () = cancel.cancelled() => Err(ClientProbeError::Cancelled),
+            () = &mut deadline => Err(ClientProbeError::TimedOut),
+            result = &mut probe => result,
+        };
+        Ok(match result {
+            Ok(sample) if sample.transferred_bytes == request.traffic_bytes => success_measurement(request, sample),
+            Ok(_) => failed_measurement(request, started.elapsed(), ClientTargetReasonCode::ProtocolFailure),
+            Err(ClientProbeError::Cancelled) => terminal_measurement(
+                request,
+                ClientOutcome::Cancelled,
+                ClientReasonCode::Cancelled,
+                ClientTargetReasonCode::Cancelled,
+                started.elapsed(),
+            ),
+            Err(error) => failed_measurement(request, started.elapsed(), target_reason(error)),
+        })
     })
 }
 

@@ -19,6 +19,7 @@ use crate::table_catalog::{
     ConfiguredTableCatalogStore, EcStoreTableCatalogObjectBackend, ObjectTableCatalogStore, TableCatalogBackingMode,
     TableCatalogStoreError, TableCatalogStoreResult,
 };
+use futures::future::BoxFuture;
 use std::{collections::BTreeSet, future::Future, sync::Arc, time::Duration};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -104,12 +105,14 @@ fn tick_delay(interval: Duration) -> Duration {
     interval + Duration::from_secs(rand::random_range(0..=interval.as_secs() / 10))
 }
 
-async fn wait_for_tick(cancellation: &CancellationToken, delay: Duration) -> bool {
-    tokio::select! {
-        biased;
-        _ = cancellation.cancelled() => false,
-        _ = tokio::time::sleep(delay) => true,
-    }
+fn wait_for_tick(cancellation: &CancellationToken, delay: Duration) -> BoxFuture<'_, bool> {
+    Box::pin(async move {
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => false,
+            _ = tokio::time::sleep(delay) => true,
+        }
+    })
 }
 
 async fn finish_owned_pass<F: Future>(pass: F, cancellation: &CancellationToken, deadline: Instant) -> F::Output {
@@ -138,54 +141,60 @@ async fn finish_owned_catalog_pass<F: Future>(
     }
 }
 
-async fn run(config: PeriodicMaintenanceConfig, server: Arc<ServerContextSlot>, cancellation: CancellationToken) {
-    let mut scheduler = None;
-    let mut degraded = false;
-    while wait_for_tick(&cancellation, tick_delay(config.interval)).await {
-        if scheduler.is_none() {
-            // Deferred IAM may not have installed this server yet. Do not use
-            // another embedded server's ambient context as a fallback.
-            let Some(context) = server.installed_app_context() else {
+fn run(
+    config: PeriodicMaintenanceConfig,
+    server: Arc<ServerContextSlot>,
+    cancellation: CancellationToken,
+) -> BoxFuture<'static, ()> {
+    Box::pin(async move {
+        let mut scheduler = None;
+        let mut degraded = false;
+        while wait_for_tick(&cancellation, tick_delay(config.interval)).await {
+            if scheduler.is_none() {
+                // Deferred IAM may not have installed this server yet. Do not use
+                // another embedded server's ambient context as a fallback.
+                let Some(context) = server.installed_app_context() else {
+                    continue;
+                };
+                let backend = EcStoreTableCatalogObjectBackend::new(context.object_store());
+                let store = match config.backing {
+                    TableCatalogBackingMode::ObjectBacked => {
+                        ConfiguredTableCatalogStore::ObjectBacked(ObjectTableCatalogStore::new(backend))
+                    }
+                };
+                scheduler = Some(PeriodicMaintenanceScheduler::new(store, config.buckets.clone(), config.interval));
+            }
+            let deadline = Instant::now() + ADMISSION_BUDGET;
+            let Some(scheduler) = scheduler.as_mut() else {
                 continue;
             };
-            let backend = EcStoreTableCatalogObjectBackend::new(context.object_store());
-            let store = match config.backing {
-                TableCatalogBackingMode::ObjectBacked => {
-                    ConfiguredTableCatalogStore::ObjectBacked(ObjectTableCatalogStore::new(backend))
+            let result = finish_owned_pass(scheduler.run_pass(&cancellation, deadline), &cancellation, deadline).await;
+            match result {
+                Ok(()) if degraded => {
+                    info!(
+                        event = EVENT_PERIODIC_SCHEDULER,
+                        component = LOG_COMPONENT,
+                        subsystem = LOG_SUBSYSTEM,
+                        state = "recovered",
+                        "Maintenance scheduler pass recovered"
+                    );
+                    degraded = false;
                 }
-            };
-            scheduler = Some(PeriodicMaintenanceScheduler::new(store, config.buckets.clone(), config.interval));
-        }
-        let deadline = Instant::now() + ADMISSION_BUDGET;
-        let Some(scheduler) = scheduler.as_mut() else {
-            continue;
-        };
-        let result = finish_owned_pass(scheduler.run_pass(&cancellation, deadline), &cancellation, deadline).await;
-        match result {
-            Ok(()) if degraded => {
-                info!(
-                    event = EVENT_PERIODIC_SCHEDULER,
-                    component = LOG_COMPONENT,
-                    subsystem = LOG_SUBSYSTEM,
-                    state = "recovered",
-                    "Maintenance scheduler pass recovered"
-                );
-                degraded = false;
+                Err(_) if !degraded => {
+                    warn!(
+                        event = EVENT_PERIODIC_SCHEDULER,
+                        component = LOG_COMPONENT,
+                        subsystem = LOG_SUBSYSTEM,
+                        state = "degraded",
+                        reason = "queue_pass_failed",
+                        "Maintenance scheduler could not complete a queueing pass"
+                    );
+                    degraded = true;
+                }
+                _ => {}
             }
-            Err(_) if !degraded => {
-                warn!(
-                    event = EVENT_PERIODIC_SCHEDULER,
-                    component = LOG_COMPONENT,
-                    subsystem = LOG_SUBSYSTEM,
-                    state = "degraded",
-                    reason = "queue_pass_failed",
-                    "Maintenance scheduler could not complete a queueing pass"
-                );
-                degraded = true;
-            }
-            _ => {}
         }
-    }
+    })
 }
 
 #[cfg(test)]
@@ -509,57 +518,60 @@ pub(crate) fn spawn_vector_maintenance<B: TableCatalogObjectBackend>(
     })))
 }
 
-pub(super) async fn run_vector<B: TableCatalogObjectBackend>(
-    mut scheduler: VectorMaintenanceScheduler<B>,
+pub(super) fn run_vector<B: TableCatalogObjectBackend>(
+    scheduler: VectorMaintenanceScheduler<B>,
     server: Arc<ServerContextSlot>,
     interval: Duration,
     pass_budget: Duration,
     cancellation: CancellationToken,
-) -> Result<(), VectorMaintenanceRuntimeFailure> {
-    let mut next_discovery = Instant::now() + tick_delay(interval);
-    let mut degraded = false;
-    loop {
-        if scheduler.has_fatal_failure() {
-            cancellation.cancel();
-            break;
+) -> BoxFuture<'static, Result<(), VectorMaintenanceRuntimeFailure>> {
+    Box::pin(async move {
+        let mut scheduler = scheduler;
+        let mut next_discovery = Instant::now() + tick_delay(interval);
+        let mut degraded = false;
+        loop {
+            if scheduler.has_fatal_failure() {
+                cancellation.cancel();
+                break;
+            }
+            let retry_delay = scheduler.next_retry_delay();
+            let retry_deadline = Instant::now() + retry_delay.unwrap_or(interval);
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => break,
+                result = scheduler.join_next(), if scheduler.has_in_flight() => {
+                    if let Some(report) = result {
+                        observe_vector_pass(Ok(report), &mut degraded);
+                    }
+                    if scheduler.start_ready(&cancellation).await.is_err() {
+                        observe_vector_pass(Err(()), &mut degraded);
+                    }
+                }
+                _ = tokio::time::sleep_until(next_discovery) => {
+                    if server.installed_app_context().is_some() {
+                        let deadline = Instant::now() + pass_budget;
+                        let result = finish_owned_catalog_pass(scheduler.run_pass(&cancellation, deadline), &cancellation, deadline, EVENT_VECTOR_SCHEDULER).await;
+                        observe_vector_pass(result.map_err(|_| ()), &mut degraded);
+                    }
+                    next_discovery = Instant::now() + tick_delay(interval);
+                }
+                _ = tokio::time::sleep_until(retry_deadline), if retry_delay.is_some() => {
+                    if scheduler.start_ready(&cancellation).await.is_err() {
+                        observe_vector_pass(Err(()), &mut degraded);
+                    }
+                }
+            }
         }
-        let retry_delay = scheduler.next_retry_delay();
-        let retry_deadline = Instant::now() + retry_delay.unwrap_or(interval);
-        tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => break,
-            result = scheduler.join_next(), if scheduler.has_in_flight() => {
-                if let Some(report) = result {
-                    observe_vector_pass(Ok(report), &mut degraded);
-                }
-                if scheduler.start_ready(&cancellation).await.is_err() {
-                    observe_vector_pass(Err(()), &mut degraded);
-                }
-            }
-            _ = tokio::time::sleep_until(next_discovery) => {
-                if server.installed_app_context().is_some() {
-                    let deadline = Instant::now() + pass_budget;
-                    let result = finish_owned_catalog_pass(scheduler.run_pass(&cancellation, deadline), &cancellation, deadline, EVENT_VECTOR_SCHEDULER).await;
-                    observe_vector_pass(result.map_err(|_| ()), &mut degraded);
-                }
-                next_discovery = Instant::now() + tick_delay(interval);
-            }
-            _ = tokio::time::sleep_until(retry_deadline), if retry_delay.is_some() => {
-                if scheduler.start_ready(&cancellation).await.is_err() {
-                    observe_vector_pass(Err(()), &mut degraded);
-                }
-            }
+        // JoinHandle owners are retained until every worker has drained its original operations.
+        let report = scheduler.drain().await;
+        if !scheduler.has_failure() || report.failed > 0 {
+            observe_vector_pass(Ok(report), &mut degraded);
         }
-    }
-    // JoinHandle owners are retained until every worker has drained its original operations.
-    let report = scheduler.drain().await;
-    if !scheduler.has_failure() || report.failed > 0 {
-        observe_vector_pass(Ok(report), &mut degraded);
-    }
-    match scheduler.take_failure() {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
+        match scheduler.take_failure() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    })
 }
 
 fn observe_vector_pass(result: Result<VectorMaintenancePassReport, ()>, degraded: &mut bool) {

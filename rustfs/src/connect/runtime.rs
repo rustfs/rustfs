@@ -54,17 +54,19 @@ impl HeartbeatRuntime {
         self.diagnostic_status.clone()
     }
 
-    pub async fn shutdown(mut self) {
-        self.shutdown.cancel();
-        if let Some(task) = self.task.take() {
-            let _ = task.await;
-        }
-        if let Some(task) = self.diagnostic_task.take() {
-            task.shutdown().await;
-        }
-        if let Some(task) = self.diagnostic_receipt_task.take() {
-            let _ = task.await;
-        }
+    pub fn shutdown(mut self) -> futures::future::BoxFuture<'static, ()> {
+        Box::pin(async move {
+            self.shutdown.cancel();
+            if let Some(task) = self.task.take() {
+                let _ = task.await;
+            }
+            if let Some(task) = self.diagnostic_task.take() {
+                task.shutdown().await;
+            }
+            if let Some(task) = self.diagnostic_receipt_task.take() {
+                let _ = task.await;
+            }
+        })
     }
 }
 
@@ -86,11 +88,13 @@ impl InventoryRuntime {
         self.status.clone()
     }
 
-    pub async fn shutdown(mut self) {
-        self.shutdown.cancel();
-        if let Some(task) = self.task.take() {
-            let _ = task.await;
-        }
+    pub fn shutdown(mut self) -> futures::future::BoxFuture<'static, ()> {
+        Box::pin(async move {
+            self.shutdown.cancel();
+            if let Some(task) = self.task.take() {
+                let _ = task.await;
+            }
+        })
     }
 }
 
@@ -100,18 +104,23 @@ impl Drop for InventoryRuntime {
     }
 }
 
-pub(crate) async fn shutdown_connect_runtimes(heartbeat: Option<HeartbeatRuntime>, inventory: Option<InventoryRuntime>) {
-    let heartbeat = async move {
-        if let Some(runtime) = heartbeat {
-            runtime.shutdown().await;
-        }
-    };
-    let inventory = async move {
-        if let Some(runtime) = inventory {
-            runtime.shutdown().await;
-        }
-    };
-    tokio::join!(heartbeat, inventory);
+pub(crate) fn shutdown_connect_runtimes(
+    heartbeat: Option<HeartbeatRuntime>,
+    inventory: Option<InventoryRuntime>,
+) -> futures::future::BoxFuture<'static, ()> {
+    Box::pin(async move {
+        let heartbeat = async move {
+            if let Some(runtime) = heartbeat {
+                runtime.shutdown().await;
+            }
+        };
+        let inventory = async move {
+            if let Some(runtime) = inventory {
+                runtime.shutdown().await;
+            }
+        };
+        tokio::join!(heartbeat, inventory);
+    })
 }
 
 pub fn spawn_heartbeat_runtime<F>(
@@ -269,52 +278,54 @@ where
     }))
 }
 
-async fn run_diagnostic_receipt_delivery(
+fn run_diagnostic_receipt_delivery(
     sender: DiagnosticReceiptSender,
     mut receipts: watch::Receiver<Option<DiagnosticReceipt>>,
     initial_backoff: Duration,
     max_backoff: Duration,
     shutdown: CancellationToken,
-) {
-    let mut last_accepted = None;
-    let mut backoff = initial_backoff;
-    loop {
-        let Some(receipt) = receipts.borrow_and_update().clone() else {
-            tokio::select! {
-                biased;
-                () = shutdown.cancelled() => break,
-                changed = receipts.changed() => if changed.is_err() { break; },
-            }
-            continue;
-        };
-        if last_accepted.as_deref() == Some(receipt.receipt_id.as_str()) {
-            tokio::select! {
-                biased;
-                () = shutdown.cancelled() => break,
-                changed = receipts.changed() => if changed.is_err() { break; },
-            }
-            continue;
-        }
-        let delivery = tokio::select! {
-            biased;
-            () = shutdown.cancelled() => break,
-            delivery = sender.send(&receipt) => delivery,
-        };
-        match delivery {
-            Ok(DiagnosticReceiptDelivery::Accepted) => {
-                last_accepted = Some(receipt.receipt_id.clone());
-                backoff = initial_backoff;
-            }
-            Ok(DiagnosticReceiptDelivery::Retry { retry_after }) => {
-                let delay = retry_after.unwrap_or(backoff).clamp(initial_backoff, max_backoff);
-                backoff = backoff.saturating_mul(2).min(max_backoff);
-                if sleep_or_cancel(&shutdown, delay).await {
-                    break;
+) -> futures::future::BoxFuture<'static, ()> {
+    Box::pin(async move {
+        let mut last_accepted = None;
+        let mut backoff = initial_backoff;
+        loop {
+            let Some(receipt) = receipts.borrow_and_update().clone() else {
+                tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => break,
+                    changed = receipts.changed() => if changed.is_err() { break; },
                 }
+                continue;
+            };
+            if last_accepted.as_deref() == Some(receipt.receipt_id.as_str()) {
+                tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => break,
+                    changed = receipts.changed() => if changed.is_err() { break; },
+                }
+                continue;
             }
-            Ok(DiagnosticReceiptDelivery::AuthenticationStopped | DiagnosticReceiptDelivery::Rejected) | Err(_) => break,
+            let delivery = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                delivery = sender.send(&receipt) => delivery,
+            };
+            match delivery {
+                Ok(DiagnosticReceiptDelivery::Accepted) => {
+                    last_accepted = Some(receipt.receipt_id.clone());
+                    backoff = initial_backoff;
+                }
+                Ok(DiagnosticReceiptDelivery::Retry { retry_after }) => {
+                    let delay = retry_after.unwrap_or(backoff).clamp(initial_backoff, max_backoff);
+                    backoff = backoff.saturating_mul(2).min(max_backoff);
+                    if sleep_or_cancel(&shutdown, delay).await {
+                        break;
+                    }
+                }
+                Ok(DiagnosticReceiptDelivery::AuthenticationStopped | DiagnosticReceiptDelivery::Rejected) | Err(_) => break,
+            }
         }
-    }
+    })
 }
 
 pub fn spawn_inventory_runtime<F, Fut>(
@@ -572,20 +583,27 @@ fn jitter(maximum: Duration) -> Duration {
     }
 }
 
-async fn cancellable<T>(shutdown: &CancellationToken, future: impl Future<Output = T>) -> Option<T> {
-    tokio::select! {
-        biased;
-        () = shutdown.cancelled() => None,
-        value = future => Some(value),
-    }
+fn cancellable<'a, T: Send + 'a>(
+    shutdown: &'a CancellationToken,
+    future: impl Future<Output = T> + Send + 'a,
+) -> futures::future::BoxFuture<'a, Option<T>> {
+    Box::pin(async move {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => None,
+            value = future => Some(value),
+        }
+    })
 }
 
-async fn sleep_or_cancel(shutdown: &CancellationToken, delay: Duration) -> bool {
-    tokio::select! {
-        biased;
-        () = shutdown.cancelled() => true,
-        () = tokio::time::sleep(delay) => false,
-    }
+fn sleep_or_cancel(shutdown: &CancellationToken, delay: Duration) -> futures::future::BoxFuture<'_, bool> {
+    Box::pin(async move {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => true,
+            () = tokio::time::sleep(delay) => false,
+        }
+    })
 }
 
 #[cfg(test)]

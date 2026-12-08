@@ -17,7 +17,7 @@ use super::{
     TableCatalogStoreError,
 };
 use crate::storage_api::startup::services::ServerContextSlot;
-use futures::{StreamExt, stream};
+use futures::{StreamExt, future::BoxFuture, stream};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -56,12 +56,14 @@ pub(crate) fn spawn_table_rename_recovery(server: Arc<ServerContextSlot>, shutdo
     })
 }
 
-async fn wait(cancellation: &CancellationToken, delay: Duration) -> bool {
-    tokio::select! {
-        biased;
-        _ = cancellation.cancelled() => false,
-        _ = tokio::time::sleep(delay) => true,
-    }
+fn wait(cancellation: &CancellationToken, delay: Duration) -> BoxFuture<'_, bool> {
+    Box::pin(async move {
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => false,
+            _ = tokio::time::sleep(delay) => true,
+        }
+    })
 }
 
 // Decode failures can contain persisted values; log only their error category.
@@ -94,110 +96,121 @@ struct RecoveryScan {
 }
 
 impl RecoveryScan {
-    async fn pass<B: TableCatalogObjectBackend>(&mut self, store: &ObjectTableCatalogStore<B>, cancellation: &CancellationToken) {
-        let mut buckets = BTreeSet::new();
-        let mut discovery_failed = false;
-        for _ in 0..SCAN_BATCH_SIZE {
-            if cancellation.is_cancelled() {
-                break;
-            }
-            let previous = self.cursor.clone();
-            match store.next_table_bucket_for_rename_recovery(&mut self.cursor).await {
-                Ok(Some(entry)) => {
-                    if entry.active_rename_id.is_none() {
-                        self.retries.remove(&entry.table_bucket);
-                    } else if self
-                        .retries
-                        .get(&entry.table_bucket)
-                        .is_none_or(|retry| Instant::now() >= retry.after)
-                    {
-                        buckets.insert(entry.table_bucket);
-                    }
-                }
-                Ok(None) => break,
-                Err(error) => {
-                    discovery_failed = true;
-                    if !self.discovery_degraded {
-                        warn!(
-                            event = EVENT_RENAME_RECOVERY,
-                            component = LOG_COMPONENT,
-                            subsystem = LOG_SUBSYSTEM,
-                            state = "deferred",
-                            reason = "discovery_failed",
-                            error_type = recovery_error_kind(&error),
-                            "Table rename recovery discovery failed"
-                        );
-                        self.discovery_degraded = true;
-                    }
-                    // A listing failure cannot advance; retry on the next tick.
-                    // Invalid entries already advanced past their bucket directory.
-                    if previous == self.cursor {
-                        break;
-                    }
-                }
-            }
-        }
-        if !discovery_failed {
-            self.discovery_degraded = false;
-        }
-        let recoveries = stream::iter(buckets)
-            .map(|bucket| async move {
+    fn pass<'a, B: TableCatalogObjectBackend>(
+        &'a mut self,
+        store: &'a ObjectTableCatalogStore<B>,
+        cancellation: &'a CancellationToken,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let mut buckets = BTreeSet::new();
+            let mut discovery_failed = false;
+            for _ in 0..SCAN_BATCH_SIZE {
                 if cancellation.is_cancelled() {
-                    return (bucket, None);
+                    break;
                 }
-                let result = store.recover_pending_table_rename(&bucket).await;
-                (bucket, Some(result))
-            })
-            .buffer_unordered(RECOVERY_CONCURRENCY);
-        tokio::pin!(recoveries);
-        // Never cancel a started recovery: its publication lease must cover every
-        // in-flight storage write, including shutdown and ambiguous write results.
-        while let Some((bucket, result)) = recoveries.next().await {
-            match result {
-                Some(Ok(())) => {
-                    self.retries.remove(&bucket);
-                    info!(event = EVENT_RENAME_RECOVERY, component = LOG_COMPONENT, subsystem = LOG_SUBSYSTEM,
-                        bucket = %bucket, state = "completed", "Table rename recovery completed");
-                }
-                Some(Err(error)) => {
-                    let delay = self
-                        .retries
-                        .get(&bucket)
-                        .map_or(INITIAL_RETRY_DELAY, |retry| (retry.delay * 2).min(MAX_RETRY_DELAY));
-                    if !self.retries.contains_key(&bucket)
-                        && self.retries.len() >= RETRY_CACHE_SIZE
-                        && let Some(oldest) = self
+                let previous = self.cursor.clone();
+                match store.next_table_bucket_for_rename_recovery(&mut self.cursor).await {
+                    Ok(Some(entry)) => {
+                        if entry.active_rename_id.is_none() {
+                            self.retries.remove(&entry.table_bucket);
+                        } else if self
                             .retries
-                            .iter()
-                            .min_by_key(|(_, retry)| retry.after)
-                            .map(|(key, _)| key.clone())
-                    {
-                        self.retries.remove(&oldest);
+                            .get(&entry.table_bucket)
+                            .is_none_or(|retry| Instant::now() >= retry.after)
+                        {
+                            buckets.insert(entry.table_bucket);
+                        }
                     }
-                    self.retries.insert(
-                        bucket.clone(),
-                        Retry {
-                            after: Instant::now() + delay,
-                            delay,
-                        },
-                    );
-                    warn!(event = EVENT_RENAME_RECOVERY, component = LOG_COMPONENT, subsystem = LOG_SUBSYSTEM,
-                        bucket = %bucket, state = "deferred", reason = "recovery_failed", retry_delay_secs = delay.as_secs(), error_type = recovery_error_kind(&error),
-                        "Table rename recovery will retry");
+                    Ok(None) => break,
+                    Err(error) => {
+                        discovery_failed = true;
+                        if !self.discovery_degraded {
+                            warn!(
+                                event = EVENT_RENAME_RECOVERY,
+                                component = LOG_COMPONENT,
+                                subsystem = LOG_SUBSYSTEM,
+                                state = "deferred",
+                                reason = "discovery_failed",
+                                error_type = recovery_error_kind(&error),
+                                "Table rename recovery discovery failed"
+                            );
+                            self.discovery_degraded = true;
+                        }
+                        // A listing failure cannot advance; retry on the next tick.
+                        // Invalid entries already advanced past their bucket directory.
+                        if previous == self.cursor {
+                            break;
+                        }
+                    }
                 }
-                None => {}
             }
-        }
+            if !discovery_failed {
+                self.discovery_degraded = false;
+            }
+            let recoveries = stream::iter(buckets)
+                .map(|bucket| async move {
+                    if cancellation.is_cancelled() {
+                        return (bucket, None);
+                    }
+                    let result = store.recover_pending_table_rename(&bucket).await;
+                    (bucket, Some(result))
+                })
+                .buffer_unordered(RECOVERY_CONCURRENCY);
+            tokio::pin!(recoveries);
+            // Never cancel a started recovery: its publication lease must cover every
+            // in-flight storage write, including shutdown and ambiguous write results.
+            while let Some((bucket, result)) = recoveries.next().await {
+                match result {
+                    Some(Ok(())) => {
+                        self.retries.remove(&bucket);
+                        info!(event = EVENT_RENAME_RECOVERY, component = LOG_COMPONENT, subsystem = LOG_SUBSYSTEM,
+                            bucket = %bucket, state = "completed", "Table rename recovery completed");
+                    }
+                    Some(Err(error)) => {
+                        let delay = self
+                            .retries
+                            .get(&bucket)
+                            .map_or(INITIAL_RETRY_DELAY, |retry| (retry.delay * 2).min(MAX_RETRY_DELAY));
+                        if !self.retries.contains_key(&bucket)
+                            && self.retries.len() >= RETRY_CACHE_SIZE
+                            && let Some(oldest) = self
+                                .retries
+                                .iter()
+                                .min_by_key(|(_, retry)| retry.after)
+                                .map(|(key, _)| key.clone())
+                        {
+                            self.retries.remove(&oldest);
+                        }
+                        self.retries.insert(
+                            bucket.clone(),
+                            Retry {
+                                after: Instant::now() + delay,
+                                delay,
+                            },
+                        );
+                        warn!(event = EVENT_RENAME_RECOVERY, component = LOG_COMPONENT, subsystem = LOG_SUBSYSTEM,
+                            bucket = %bucket, state = "deferred", reason = "recovery_failed", retry_delay_secs = delay.as_secs(), error_type = recovery_error_kind(&error),
+                            "Table rename recovery will retry");
+                    }
+                    None => {}
+                }
+            }
+        })
     }
 }
 
-pub(super) async fn run<B: TableCatalogObjectBackend>(store: ObjectTableCatalogStore<B>, cancellation: CancellationToken) {
-    let mut scan = RecoveryScan::default();
-    loop {
-        scan.pass(&store, &cancellation).await;
-        let delay = SCAN_INTERVAL + Duration::from_millis(rand::random_range(0..=1000));
-        if !wait(&cancellation, delay).await {
-            return;
+pub(super) fn run<B: TableCatalogObjectBackend>(
+    store: ObjectTableCatalogStore<B>,
+    cancellation: CancellationToken,
+) -> BoxFuture<'static, ()> {
+    Box::pin(async move {
+        let mut scan = RecoveryScan::default();
+        loop {
+            scan.pass(&store, &cancellation).await;
+            let delay = SCAN_INTERVAL + Duration::from_millis(rand::random_range(0..=1000));
+            if !wait(&cancellation, delay).await {
+                return;
+            }
         }
-    }
+    })
 }

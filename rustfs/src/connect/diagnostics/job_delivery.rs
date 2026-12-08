@@ -220,17 +220,24 @@ impl DiagnosticJobRuntime {
         });
     }
 
-    async fn deliver_uploaded(&self, result: UploadedDiagnosticJobResult, expire_time: &str, cancel: &CancellationToken) {
-        let job_id = result.job_id.clone();
-        let Some(_lease) = self.deliveries.acquire(&job_id) else {
-            return;
-        };
-        if deliver_result(&self.config, &result, expire_time, cancel).await
-            && self.store.save(&job_id, &JobState::Delivered).is_ok()
-            && let Ok(mut states) = self.states.lock()
-        {
-            states.insert(job_id, JobState::Delivered);
-        }
+    fn deliver_uploaded<'a>(
+        &'a self,
+        result: UploadedDiagnosticJobResult,
+        expire_time: &'a str,
+        cancel: &'a CancellationToken,
+    ) -> futures::future::BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let job_id = result.job_id.clone();
+            let Some(_lease) = self.deliveries.acquire(&job_id) else {
+                return;
+            };
+            if deliver_result(&self.config, &result, expire_time, cancel).await
+                && self.store.save(&job_id, &JobState::Delivered).is_ok()
+                && let Ok(mut states) = self.states.lock()
+            {
+                states.insert(job_id, JobState::Delivered);
+            }
+        })
     }
 }
 
@@ -400,40 +407,42 @@ impl ExecutableProvenanceCache {
         }
     }
 
-    async fn get_or_initialize(
+    fn get_or_initialize(
         &'static self,
         hash: impl FnOnce() -> Result<String, ()> + Send + 'static,
-    ) -> Result<ProfileProvenance, &'static str> {
-        if let Some(provenance) = self.value.get() {
-            return Ok(provenance.clone());
-        }
-        let permit = self.initialization.acquire().await.map_err(|_| "PROVENANCE_FAILED")?;
-        if let Some(provenance) = self.value.get() {
-            return Ok(provenance.clone());
-        }
+    ) -> futures::future::BoxFuture<'static, Result<ProfileProvenance, &'static str>> {
+        Box::pin(async move {
+            if let Some(provenance) = self.value.get() {
+                return Ok(provenance.clone());
+            }
+            let permit = self.initialization.acquire().await.map_err(|_| "PROVENANCE_FAILED")?;
+            if let Some(provenance) = self.value.get() {
+                return Ok(provenance.clone());
+            }
 
-        // The blocking task owns admission and publishes the digest even
-        // when a diagnostic deadline causes its caller to drop the wait.
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let digest = hash().map_err(|_| "PROVENANCE_FAILED")?;
-            let provenance = self.value.get_or_init(|| {
-                ProfileProvenance::new(
-                    crate::version::build::COMMIT_HASH,
-                    digest,
-                    env!("CARGO_PKG_VERSION"),
-                    enabled_build_features(),
-                )
-            });
-            Ok(provenance.clone())
+            // The blocking task owns admission and publishes the digest even
+            // when a diagnostic deadline causes its caller to drop the wait.
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let digest = hash().map_err(|_| "PROVENANCE_FAILED")?;
+                let provenance = self.value.get_or_init(|| {
+                    ProfileProvenance::new(
+                        crate::version::build::COMMIT_HASH,
+                        digest,
+                        env!("CARGO_PKG_VERSION"),
+                        enabled_build_features(),
+                    )
+                });
+                Ok(provenance.clone())
+            })
+            .await
+            .map_err(|_| "PROVENANCE_FAILED")?
         })
-        .await
-        .map_err(|_| "PROVENANCE_FAILED")?
     }
 }
 
-pub(super) async fn executable_provenance() -> Result<ProfileProvenance, &'static str> {
-    EXECUTABLE_PROVENANCE.get_or_initialize(hash_current_executable).await
+pub(super) fn executable_provenance() -> futures::future::BoxFuture<'static, Result<ProfileProvenance, &'static str>> {
+    Box::pin(async move { EXECUTABLE_PROVENANCE.get_or_initialize(hash_current_executable).await })
 }
 
 fn hash_current_executable() -> Result<String, ()> {
@@ -515,92 +524,96 @@ fn failed_execution(job_id: &str, reason: &'static str) -> DiagnosticJobExecutio
     }
 }
 
-async fn prepare_result(
-    runtime: &DiagnosticJobRuntime,
+fn prepare_result<'a>(
+    runtime: &'a DiagnosticJobRuntime,
     result: DiagnosticJobExecution,
-    cancel: &CancellationToken,
-) -> Option<UploadedDiagnosticJobResult> {
-    let uploaded = if let (Some(bytes), true) =
-        (result.artifact_bytes.as_ref(), matches!(result.outcome.as_str(), "SUCCEEDED" | "PARTIAL"))
-    {
-        if runtime.store.ensure_directory().is_err() {
-            return None;
-        }
-        let path = runtime
-            .store
-            .directory
-            .join(format!(".{}.{}.artifact", result.job_id, Uuid::new_v4()));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let mut file = options.open(&path).ok()?;
-        if file.write_all(bytes).and_then(|()| file.sync_all()).is_err() {
-            let _ = fs::remove_file(&path);
-            return None;
-        }
-        drop(file);
-        let receipt = match ReportUploadClient::new(runtime.config.clone(), Duration::from_secs(15 * 60)) {
-            Ok(client) => client.upload(&path, cancel).await.ok(),
-            Err(_) => None,
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Option<UploadedDiagnosticJobResult>> {
+    Box::pin(async move {
+        let uploaded = if let (Some(bytes), true) =
+            (result.artifact_bytes.as_ref(), matches!(result.outcome.as_str(), "SUCCEEDED" | "PARTIAL"))
+        {
+            if runtime.store.ensure_directory().is_err() {
+                return None;
+            }
+            let path = runtime
+                .store
+                .directory
+                .join(format!(".{}.{}.artifact", result.job_id, Uuid::new_v4()));
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            options.mode(0o600);
+            let mut file = options.open(&path).ok()?;
+            if file.write_all(bytes).and_then(|()| file.sync_all()).is_err() {
+                let _ = fs::remove_file(&path);
+                return None;
+            }
+            drop(file);
+            let receipt = match ReportUploadClient::new(runtime.config.clone(), Duration::from_secs(15 * 60)) {
+                Ok(client) => client.upload(&path, cancel).await.ok(),
+                Err(_) => None,
+            };
+            let _ = fs::remove_file(path);
+            let receipt = receipt?;
+            UploadedDiagnosticJobResult {
+                job_id: result.job_id,
+                outcome: result.outcome,
+                reason: result.reason,
+                artifact_name: Some(receipt.name),
+                artifact_sha256: Some(receipt.declared_sha256),
+            }
+        } else {
+            UploadedDiagnosticJobResult {
+                job_id: result.job_id,
+                outcome: result.outcome,
+                reason: result.reason,
+                artifact_name: None,
+                artifact_sha256: None,
+            }
         };
-        let _ = fs::remove_file(path);
-        let receipt = receipt?;
-        UploadedDiagnosticJobResult {
-            job_id: result.job_id,
-            outcome: result.outcome,
-            reason: result.reason,
-            artifact_name: Some(receipt.name),
-            artifact_sha256: Some(receipt.declared_sha256),
+        let state = JobState::Uploaded(uploaded.clone());
+        if runtime.store.save(&uploaded.job_id, &state).is_err() {
+            return None;
         }
-    } else {
-        UploadedDiagnosticJobResult {
-            job_id: result.job_id,
-            outcome: result.outcome,
-            reason: result.reason,
-            artifact_name: None,
-            artifact_sha256: None,
+        if let Ok(mut states) = runtime.states.lock() {
+            states.insert(uploaded.job_id.clone(), state);
         }
-    };
-    let state = JobState::Uploaded(uploaded.clone());
-    if runtime.store.save(&uploaded.job_id, &state).is_err() {
-        return None;
-    }
-    if let Ok(mut states) = runtime.states.lock() {
-        states.insert(uploaded.job_id.clone(), state);
-    }
-    Some(uploaded)
+        Some(uploaded)
+    })
 }
 
-async fn deliver_result(
-    config: &HeartbeatConfig,
-    result: &UploadedDiagnosticJobResult,
-    expire_time: &str,
-    cancel: &CancellationToken,
-) -> bool {
-    let Ok(transport) = TelemetryTransport::new(config.clone()) else {
-        return false;
-    };
-    let request_id = Uuid::new_v4().to_string();
-    let request = DiagnosticJobResultRequest {
-        protocol_version: PROTOCOL_VERSION,
-        request_id: &request_id,
-        job_id: &result.job_id,
-        outcome: &result.outcome,
-        reason: &result.reason,
-        artifact_name: result.artifact_name.as_deref(),
-        artifact_sha256: result.artifact_sha256.as_deref(),
-    };
-    let Some(deadline) = delivery_deadline(expire_time) else {
-        return false;
-    };
-    retry_delivery(deadline, cancel, || async {
-        match transport.post("diagnosticJobResults", &request).await {
-            Ok(delivery) => classify_delivery_attempt(delivery),
-            Err(_) => DeliveryAttempt::Retry,
-        }
+fn deliver_result<'a>(
+    config: &'a HeartbeatConfig,
+    result: &'a UploadedDiagnosticJobResult,
+    expire_time: &'a str,
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, bool> {
+    Box::pin(async move {
+        let Ok(transport) = TelemetryTransport::new(config.clone()) else {
+            return false;
+        };
+        let request_id = Uuid::new_v4().to_string();
+        let request = DiagnosticJobResultRequest {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: &request_id,
+            job_id: &result.job_id,
+            outcome: &result.outcome,
+            reason: &result.reason,
+            artifact_name: result.artifact_name.as_deref(),
+            artifact_sha256: result.artifact_sha256.as_deref(),
+        };
+        let Some(deadline) = delivery_deadline(expire_time) else {
+            return false;
+        };
+        retry_delivery(deadline, cancel, || async {
+            match transport.post("diagnosticJobResults", &request).await {
+                Ok(delivery) => classify_delivery_attempt(delivery),
+                Err(_) => DeliveryAttempt::Retry,
+            }
+        })
+        .await
     })
-    .await
 }
 
 fn classify_delivery_attempt(delivery: TelemetryDelivery) -> DeliveryAttempt {

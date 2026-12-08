@@ -287,40 +287,44 @@ pub(crate) fn build_custom_site_replication_peer_client_with_resolver(
         .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("build site replication peer client failed: {e}")))
 }
 
-pub(crate) async fn site_replication_peer_client() -> S3Result<reqwest::Client> {
-    let generation = current_outbound_tls_generation().0;
-    let cache = SITE_REPLICATION_PEER_CLIENT.lock().await;
-    if let Some(hit) = site_replication_peer_client_cache_hit(&cache, generation) {
-        return hit;
-    }
-    drop(cache);
+pub(crate) fn site_replication_peer_client() -> BoxFuture<'static, S3Result<reqwest::Client>> {
+    Box::pin(async move {
+        let generation = current_outbound_tls_generation().0;
+        let cache = SITE_REPLICATION_PEER_CLIENT.lock().await;
+        if let Some(hit) = site_replication_peer_client_cache_hit(&cache, generation) {
+            return hit;
+        }
+        drop(cache);
 
-    let outbound_tls = current_outbound_tls_state().await;
-    let built = build_site_replication_peer_client(&outbound_tls);
-    let cache_entry = match &built {
-        Ok(client) => SiteReplicationPeerClientCacheEntry::Ready(client.clone()),
-        Err(err) => SiteReplicationPeerClientCacheEntry::Failed(err.to_string()),
-    };
+        let outbound_tls = current_outbound_tls_state().await;
+        let built = build_site_replication_peer_client(&outbound_tls);
+        let cache_entry = match &built {
+            Ok(client) => SiteReplicationPeerClientCacheEntry::Ready(client.clone()),
+            Err(err) => SiteReplicationPeerClientCacheEntry::Failed(err.to_string()),
+        };
 
-    let mut cache = SITE_REPLICATION_PEER_CLIENT.lock().await;
-    if cache.as_ref().is_none_or(|cached| cached.generation <= generation) {
-        *cache = Some(SiteReplicationPeerClientCache {
-            generation,
-            entry: cache_entry,
-        });
-    }
+        let mut cache = SITE_REPLICATION_PEER_CLIENT.lock().await;
+        if cache.as_ref().is_none_or(|cached| cached.generation <= generation) {
+            *cache = Some(SiteReplicationPeerClientCache {
+                generation,
+                entry: cache_entry,
+            });
+        }
 
-    built
+        built
+    })
 }
 
-pub(crate) async fn site_replication_client_for(connection: &PeerConnection) -> S3Result<reqwest::Client> {
-    // Revalidate at the client boundary so callers cannot bypass endpoint/TLS policy.
-    let connection = PeerConnection::new(connection.endpoint(), connection.skip_tls_verify, &connection.ca_cert_pem)?;
-    if connection.uses_default_tls() {
-        return site_replication_peer_client().await;
-    }
-    let outbound_tls = current_outbound_tls_state().await;
-    build_custom_site_replication_peer_client(&outbound_tls, &connection)
+pub(crate) fn site_replication_client_for(connection: &PeerConnection) -> BoxFuture<'_, S3Result<reqwest::Client>> {
+    Box::pin(async move {
+        // Revalidate at the client boundary so callers cannot bypass endpoint/TLS policy.
+        let connection = PeerConnection::new(connection.endpoint(), connection.skip_tls_verify, &connection.ca_cert_pem)?;
+        if connection.uses_default_tls() {
+            return site_replication_peer_client().await;
+        }
+        let outbound_tls = current_outbound_tls_state().await;
+        build_custom_site_replication_peer_client(&outbound_tls, &connection)
+    })
 }
 
 pub(crate) fn runtime_peer_connection(peer: &PeerInfo) -> S3Result<PeerConnection> {
@@ -339,15 +343,17 @@ pub(crate) struct PeerTransport {
 }
 
 impl PeerTransport {
-    pub(crate) async fn for_runtime_peer(peer: &PeerInfo) -> S3Result<Self> {
-        let connection = runtime_peer_connection(peer)?;
-        let client = site_replication_client_for(&connection).await.map_err(|err| {
-            S3Error::with_message(
-                S3ErrorCode::InternalError,
-                format!("initialize persisted site replication peer `{}` transport failed: {err}", peer.endpoint),
-            )
-        })?;
-        Ok(Self { connection, client })
+    pub(crate) fn for_runtime_peer(peer: &PeerInfo) -> BoxFuture<'_, S3Result<Self>> {
+        Box::pin(async move {
+            let connection = runtime_peer_connection(peer)?;
+            let client = site_replication_client_for(&connection).await.map_err(|err| {
+                S3Error::with_message(
+                    S3ErrorCode::InternalError,
+                    format!("initialize persisted site replication peer `{}` transport failed: {err}", peer.endpoint),
+                )
+            })?;
+            Ok(Self { connection, client })
+        })
     }
 }
 
@@ -633,183 +639,229 @@ impl<'a> PeerAdminRequest<'a> {
         self.path
     }
 
-    async fn resolved_client(&self) -> S3Result<reqwest::Client> {
-        match self.client {
-            Some(client) => Ok(client.clone()),
-            None => site_replication_client_for(self.connection).await,
-        }
+    fn resolved_client(&self) -> BoxFuture<'_, S3Result<reqwest::Client>> {
+        Box::pin(async move {
+            match self.client {
+                Some(client) => Ok(client.clone()),
+                None => site_replication_client_for(self.connection).await,
+            }
+        })
     }
 
     /// Send and return the raw status/body without a success check. `body` is
     /// the JSON payload of a `PUT` (serialized and wire-encoded here, which
     /// is where the peer-join encryption applies); `None` sends a bodiless
     /// request (the `GET` flavor).
-    pub(crate) async fn send_raw<T: Serialize>(&self, secret_key: &str, body: Option<&T>) -> S3Result<(StatusCode, Vec<u8>)> {
-        let client = self.resolved_client().await?;
-        let path = site_replication_peer_wire_path(self.path);
-        let url = site_replication_peer_url(self.connection, &path)?;
-        let uri = url
-            .as_str()
-            .parse::<Uri>()
-            .map_err(|e| S3Error::with_message(S3ErrorCode::InvalidRequest, format!("invalid peer endpoint: {e}")))?;
-        let authority = uri
-            .authority()
-            .ok_or_else(|| S3Error::with_message(S3ErrorCode::InvalidRequest, "peer endpoint missing authority".to_string()))?
-            .to_string();
-        let payload = body
-            .map(|body| {
-                let payload = serde_json::to_vec(body).map_err(|e| {
-                    S3Error::with_message(S3ErrorCode::InternalError, format!("serialize peer request failed: {e}"))
-                })?;
-                site_replication_peer_payload(&path, secret_key, payload)
-            })
-            .transpose()?;
+    pub(crate) fn send_raw<'b, T: Serialize>(
+        &'b self,
+        secret_key: &'b str,
+        body: Option<&T>,
+    ) -> BoxFuture<'b, S3Result<(StatusCode, Vec<u8>)>> {
+        let serialized_body = body.map(serialize_peer_body).transpose();
+        self.send_raw_serialized(secret_key, serialized_body)
+    }
 
-        let mut request = http::Request::builder()
-            .method(self.method.clone())
-            .uri(uri)
-            .header(HOST, authority)
-            .header("x-amz-content-sha256", UNSIGNED_PAYLOAD);
-        if let Some((_, content_type)) = &payload {
-            request = request.header(CONTENT_TYPE, *content_type);
-        }
-        let signed = sign_v4(
-            request
-                .body(rustfs_s3_types::Body::empty())
-                .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("build peer request failed: {e}")))?,
-            payload.as_ref().map(|(payload, _)| payload.len() as i64).unwrap_or(0),
-            self.access_key,
-            secret_key,
-            self.session_token,
-            current_region()
-                .map(|region| region.to_string())
-                .as_deref()
-                .unwrap_or("us-east-1"),
-        );
+    fn send_raw_serialized<'b>(
+        &'b self,
+        secret_key: &'b str,
+        serialized_body: Result<Option<Vec<u8>>, String>,
+    ) -> BoxFuture<'b, S3Result<(StatusCode, Vec<u8>)>> {
+        Box::pin(async move {
+            let client = self.resolved_client().await?;
+            let path = site_replication_peer_wire_path(self.path);
+            let url = site_replication_peer_url(self.connection, &path)?;
+            let uri = url
+                .as_str()
+                .parse::<Uri>()
+                .map_err(|e| S3Error::with_message(S3ErrorCode::InvalidRequest, format!("invalid peer endpoint: {e}")))?;
+            let authority = uri
+                .authority()
+                .ok_or_else(|| S3Error::with_message(S3ErrorCode::InvalidRequest, "peer endpoint missing authority".to_string()))?
+                .to_string();
+            let payload = serialized_body
+                .map_err(|msg| S3Error::with_message(S3ErrorCode::InternalError, msg))?
+                .map(|payload| site_replication_peer_payload(&path, secret_key, payload))
+                .transpose()?;
 
-        let mut req = client.request(self.method.clone(), url.clone());
-        for (name, value) in signed.headers() {
-            req = req.header(name, value);
-        }
-        if let Some((payload, _)) = payload {
-            req = req.body(payload);
-        }
+            let mut request = http::Request::builder()
+                .method(self.method.clone())
+                .uri(uri)
+                .header(HOST, authority)
+                .header("x-amz-content-sha256", UNSIGNED_PAYLOAD);
+            if let Some((_, content_type)) = &payload {
+                request = request.header(CONTENT_TYPE, *content_type);
+            }
+            let signed = sign_v4(
+                request
+                    .body(rustfs_s3_types::Body::empty())
+                    .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("build peer request failed: {e}")))?,
+                payload.as_ref().map(|(payload, _)| payload.len() as i64).unwrap_or(0),
+                self.access_key,
+                secret_key,
+                self.session_token,
+                current_region()
+                    .map(|region| region.to_string())
+                    .as_deref()
+                    .unwrap_or("us-east-1"),
+            );
 
-        let response = req.send().await.map_err(|e| {
-            let classify = classify_peer_transport_error(e.is_connect(), e.is_timeout(), &e.to_string());
-            S3Error::with_message(S3ErrorCode::InternalError, format!("peer request to {url} failed ({classify}): {e}"))
-        })?;
+            let mut req = client.request(self.method.clone(), url.clone());
+            for (name, value) in signed.headers() {
+                req = req.header(name, value);
+            }
+            if let Some((payload, _)) = payload {
+                req = req.body(payload);
+            }
 
-        let status = response.status();
-        let body = response
-            .bytes()
-            .await
-            .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("read peer response failed: {e}")))?;
+            let response = req.send().await.map_err(|e| {
+                let classify = classify_peer_transport_error(e.is_connect(), e.is_timeout(), &e.to_string());
+                S3Error::with_message(S3ErrorCode::InternalError, format!("peer request to {url} failed ({classify}): {e}"))
+            })?;
 
-        Ok((status, body.to_vec()))
+            let status = response.status();
+            let body = response
+                .bytes()
+                .await
+                .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("read peer response failed: {e}")))?;
+
+            Ok((status, body.to_vec()))
+        })
     }
 
     /// `PUT` with a success check; a non-success status becomes an error
     /// naming the peer endpoint and the caller's path.
-    pub(crate) async fn send<T: Serialize>(&self, secret_key: &str, body: &T) -> S3Result<Vec<u8>> {
-        let (status, body) = self.send_raw(secret_key, Some(body)).await?;
-        if status.is_success() {
-            return Ok(body);
-        }
+    pub(crate) fn send<'b, T: Serialize>(&'b self, secret_key: &'b str, body: &T) -> BoxFuture<'b, S3Result<Vec<u8>>> {
+        self.send_serialized(secret_key, serialize_peer_body(body))
+    }
 
-        let detail = String::from_utf8_lossy(&body).into_owned();
-        Err(S3Error::with_message(
-            S3ErrorCode::InternalError,
-            format!(
-                "peer request to {}{} failed with {status}: {detail}",
-                self.connection.endpoint(),
-                self.path
-            ),
-        ))
+    fn send_serialized<'b>(
+        &'b self,
+        secret_key: &'b str,
+        serialized_body: Result<Vec<u8>, String>,
+    ) -> BoxFuture<'b, S3Result<Vec<u8>>> {
+        Box::pin(async move {
+            let (status, body) = self.send_raw_serialized(secret_key, serialized_body.map(Some)).await?;
+            if status.is_success() {
+                return Ok(body);
+            }
+
+            let detail = String::from_utf8_lossy(&body).into_owned();
+            Err(S3Error::with_message(
+                S3ErrorCode::InternalError,
+                format!(
+                    "peer request to {}{} failed with {status}: {detail}",
+                    self.connection.endpoint(),
+                    self.path
+                ),
+            ))
+        })
     }
 
     /// Bodiless `GET` with a success check; a non-success status becomes an
     /// error naming the resolved wire URL.
-    pub(crate) async fn send_get(&self, secret_key: &str) -> S3Result<Vec<u8>> {
-        let (status, body) = self.send_raw::<()>(secret_key, None).await?;
-        if !status.is_success() {
-            let url = site_replication_peer_url(self.connection, &site_replication_peer_wire_path(self.path))?;
-            let detail = String::from_utf8_lossy(&body).into_owned();
-            return Err(S3Error::with_message(
-                S3ErrorCode::InternalError,
-                format!("peer request to {url} failed with {status}: {detail}"),
-            ));
-        }
+    pub(crate) fn send_get<'b>(&'b self, secret_key: &'b str) -> BoxFuture<'b, S3Result<Vec<u8>>> {
+        Box::pin(async move {
+            let (status, body) = self.send_raw_serialized(secret_key, Ok(None)).await?;
+            if !status.is_success() {
+                let url = site_replication_peer_url(self.connection, &site_replication_peer_wire_path(self.path))?;
+                let detail = String::from_utf8_lossy(&body).into_owned();
+                return Err(S3Error::with_message(
+                    S3ErrorCode::InternalError,
+                    format!("peer request to {url} failed with {status}: {detail}"),
+                ));
+            }
 
-        Ok(body)
+            Ok(body)
+        })
     }
 
     /// Try each distinct non-empty service-account secret until one is
     /// accepted; stop early on an error that cannot be a secret mismatch.
-    pub(crate) async fn send_with_secret_candidates<T: Serialize>(
-        &self,
-        secret_candidates: &[String],
+    pub(crate) fn send_with_secret_candidates<'b, T: Serialize>(
+        &'b self,
+        secret_candidates: &'b [String],
         body: &T,
-    ) -> S3Result<Vec<u8>> {
-        let client = self.resolved_client().await?;
-        let request = PeerAdminRequest {
-            connection: self.connection,
-            path: self.path,
-            access_key: self.access_key,
-            session_token: self.session_token,
-            method: self.method.clone(),
-            client: Some(&client),
-        };
-        let mut tried = HashSet::new();
-        let mut errors = Vec::new();
+    ) -> BoxFuture<'b, S3Result<Vec<u8>>> {
+        self.send_with_secret_candidates_serialized(secret_candidates, serialize_peer_body(body))
+    }
 
-        for secret_key in secret_candidates.iter().filter(|secret_key| !secret_key.is_empty()) {
-            if !tried.insert(secret_key.as_str()) {
-                continue;
-            }
+    fn send_with_secret_candidates_serialized<'b>(
+        &'b self,
+        secret_candidates: &'b [String],
+        serialized_body: Result<Vec<u8>, String>,
+    ) -> BoxFuture<'b, S3Result<Vec<u8>>> {
+        Box::pin(async move {
+            let client = self.resolved_client().await?;
+            let request = PeerAdminRequest {
+                connection: self.connection,
+                path: self.path,
+                access_key: self.access_key,
+                session_token: self.session_token,
+                method: self.method.clone(),
+                client: Some(&client),
+            };
+            let mut tried = HashSet::new();
+            let mut errors = Vec::new();
 
-            match request.send(secret_key, body).await {
-                Ok(body) => return Ok(body),
-                Err(err) => {
-                    let detail = format!("{err}");
-                    let may_retry_with_next_secret = peer_error_may_be_secret_mismatch(&detail);
-                    errors.push(summarize_peer_error_detail(&detail));
-                    if !may_retry_with_next_secret {
-                        break;
+            for secret_key in secret_candidates.iter().filter(|secret_key| !secret_key.is_empty()) {
+                if !tried.insert(secret_key.as_str()) {
+                    continue;
+                }
+
+                match request.send_serialized(secret_key, serialized_body.clone()).await {
+                    Ok(body) => return Ok(body),
+                    Err(err) => {
+                        let detail = format!("{err}");
+                        let may_retry_with_next_secret = peer_error_may_be_secret_mismatch(&detail);
+                        errors.push(summarize_peer_error_detail(&detail));
+                        if !may_retry_with_next_secret {
+                            break;
+                        }
                     }
                 }
             }
-        }
 
-        Err(S3Error::with_message(
-            S3ErrorCode::InternalError,
-            format!(
-                "peer request to {}{} failed with all service-account secrets: {}",
-                self.connection.endpoint(),
-                self.path,
-                errors.join("; ")
-            ),
-        ))
+            Err(S3Error::with_message(
+                S3ErrorCode::InternalError,
+                format!(
+                    "peer request to {}{} failed with all service-account secrets: {}",
+                    self.connection.endpoint(),
+                    self.path,
+                    errors.join("; ")
+                ),
+            ))
+        })
     }
 
     /// [`Self::send`] plus the retry-queue bookkeeping: a success settles the
     /// peer/path's queued event, a failure enqueues one.
-    pub(crate) async fn send_with_retry_event<T: Serialize>(
-        &self,
-        peer: &PeerInfo,
-        secret_key: &str,
+    pub(crate) fn send_with_retry_event<'b, T: Serialize>(
+        &'b self,
+        peer: &'b PeerInfo,
+        secret_key: &'b str,
         body: &T,
-    ) -> S3Result<Vec<u8>> {
-        match self.send(secret_key, body).await {
-            Ok(body) => {
-                dequeue_site_replication_retry_event(peer, self.path).await;
-                Ok(body)
+    ) -> BoxFuture<'b, S3Result<Vec<u8>>> {
+        self.send_with_retry_event_serialized(peer, secret_key, serialize_peer_body(body))
+    }
+
+    fn send_with_retry_event_serialized<'b>(
+        &'b self,
+        peer: &'b PeerInfo,
+        secret_key: &'b str,
+        serialized_body: Result<Vec<u8>, String>,
+    ) -> BoxFuture<'b, S3Result<Vec<u8>>> {
+        Box::pin(async move {
+            match self.send_serialized(secret_key, serialized_body).await {
+                Ok(body) => {
+                    dequeue_site_replication_retry_event(peer, self.path).await;
+                    Ok(body)
+                }
+                Err(err) => {
+                    enqueue_site_replication_retry_event(peer, self.path, &err).await;
+                    Err(err)
+                }
             }
-            Err(err) => {
-                enqueue_site_replication_retry_event(peer, self.path, &err).await;
-                Err(err)
-            }
-        }
+        })
     }
 }
 
@@ -837,42 +889,57 @@ pub(crate) fn peer_error_may_be_secret_mismatch(detail: &str) -> bool {
         || detail.contains("403")
 }
 
-pub(crate) async fn runtime_site_replication_targets() -> S3Result<Option<SiteReplicationRuntime>> {
-    let state = load_site_replication_state().await?;
-    if !state.enabled() || state.service_account_access_key.is_empty() {
-        return Ok(None);
-    }
-
-    let service_account_secret_key = match site_replicator_service_account_secret(&state.service_account_access_key).await {
-        Ok(secret) => secret,
-        Err(err) => {
-            let Some(secret) = legacy_site_replicator_state_secret(&state) else {
-                return Err(err);
-            };
-            warn!(
-                event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                result = "legacy_state_service_account_secret_fallback",
-                error = ?err,
-                "admin site replication state"
-            );
-            secret
+pub(crate) fn runtime_site_replication_targets() -> BoxFuture<'static, S3Result<Option<SiteReplicationRuntime>>> {
+    Box::pin(async move {
+        let state = load_site_replication_state().await?;
+        if !state.enabled() || state.service_account_access_key.is_empty() {
+            return Ok(None);
         }
-    };
-    let local_peer = current_local_runtime_peer(&state);
-    Ok(Some(SiteReplicationRuntime {
-        state,
-        local_peer,
-        service_account_secret_key,
-    }))
+
+        let service_account_secret_key = match site_replicator_service_account_secret(&state.service_account_access_key).await {
+            Ok(secret) => secret,
+            Err(err) => {
+                let Some(secret) = legacy_site_replicator_state_secret(&state) else {
+                    return Err(err);
+                };
+                warn!(
+                    event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                    component = LOG_COMPONENT_ADMIN,
+                    subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                    result = "legacy_state_service_account_secret_fallback",
+                    error = ?err,
+                    "admin site replication state"
+                );
+                secret
+            }
+        };
+        let local_peer = current_local_runtime_peer(&state);
+        Ok(Some(SiteReplicationRuntime {
+            state,
+            local_peer,
+            service_account_secret_key,
+        }))
+    })
 }
 
-pub(crate) async fn broadcast_site_replication_json<T: Serialize>(path: &str, body: &T) -> S3Result<()> {
-    let Some(runtime) = runtime_site_replication_targets().await? else {
-        return Ok(());
-    };
-    broadcast_site_replication_json_with_runtime(&runtime, path, body).await
+fn serialize_peer_body<T: Serialize>(body: &T) -> Result<Vec<u8>, String> {
+    serde_json::to_vec(body).map_err(|e| format!("serialize peer request failed: {e}"))
+}
+
+pub(crate) fn broadcast_site_replication_json<'a, T: Serialize>(path: &'a str, body: &T) -> BoxFuture<'a, S3Result<()>> {
+    broadcast_site_replication_serialized(path, serialize_peer_body(body))
+}
+
+fn broadcast_site_replication_serialized<'a>(
+    path: &'a str,
+    serialized_body: Result<Vec<u8>, String>,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let Some(runtime) = runtime_site_replication_targets().await? else {
+            return Ok(());
+        };
+        broadcast_site_replication_serialized_with_runtime(&runtime, path, serialized_body).await
+    })
 }
 
 /// PUT `body` to `path` on every remote peer of the runtime.
@@ -883,37 +950,47 @@ pub(crate) async fn broadcast_site_replication_json<T: Serialize>(path: &str, bo
 /// success settles the peer/path's queued retry event, a failure enqueues one
 /// under the request `path` (so the drain classifies it as today), and the
 /// first error is returned once all peers were attempted.
-pub(crate) async fn broadcast_site_replication_json_with_runtime<T: Serialize>(
-    runtime: &SiteReplicationRuntime,
-    path: &str,
+pub(crate) fn broadcast_site_replication_json_with_runtime<'a, T: Serialize>(
+    runtime: &'a SiteReplicationRuntime,
+    path: &'a str,
     body: &T,
-) -> S3Result<()> {
-    let state = &runtime.state;
-    let local_peer = &runtime.local_peer;
-    let mut first_error: Option<S3Error> = None;
+) -> BoxFuture<'a, S3Result<()>> {
+    broadcast_site_replication_serialized_with_runtime(runtime, path, serialize_peer_body(body))
+}
 
-    for peer in state.peers.values() {
-        if peer.deployment_id == local_peer.deployment_id || same_identity_endpoint(&peer.endpoint, &local_peer.endpoint) {
-            continue;
-        }
+fn broadcast_site_replication_serialized_with_runtime<'a>(
+    runtime: &'a SiteReplicationRuntime,
+    path: &'a str,
+    serialized_body: Result<Vec<u8>, String>,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        let state = &runtime.state;
+        let local_peer = &runtime.local_peer;
+        let mut first_error: Option<S3Error> = None;
 
-        let sent = match PeerTransport::for_runtime_peer(peer).await {
-            Ok(transport) => PeerAdminRequest::put(&transport.connection, path, &state.service_account_access_key)
-                .with_client(&transport.client)
-                .send_with_retry_event(peer, &runtime.service_account_secret_key, body)
-                .await
-                .map(|_| ()),
-            Err(err) => {
-                enqueue_site_replication_retry_event(peer, path, &err).await;
-                Err(err)
+        for peer in state.peers.values() {
+            if peer.deployment_id == local_peer.deployment_id || same_identity_endpoint(&peer.endpoint, &local_peer.endpoint) {
+                continue;
             }
-        };
-        if let Err(err) = sent {
-            first_error.get_or_insert(err);
-        }
-    }
 
-    first_error.map_or(Ok(()), Err)
+            let sent = match PeerTransport::for_runtime_peer(peer).await {
+                Ok(transport) => PeerAdminRequest::put(&transport.connection, path, &state.service_account_access_key)
+                    .with_client(&transport.client)
+                    .send_with_retry_event_serialized(peer, &runtime.service_account_secret_key, serialized_body.clone())
+                    .await
+                    .map(|_| ()),
+                Err(err) => {
+                    enqueue_site_replication_retry_event(peer, path, &err).await;
+                    Err(err)
+                }
+            };
+            if let Err(err) = sent {
+                first_error.get_or_insert(err);
+            }
+        }
+
+        first_error.map_or(Ok(()), Err)
+    })
 }
 
 pub(crate) fn parse_endpoint_refresh_status(peer: &PeerInfo, body: &[u8]) -> S3Result<()> {

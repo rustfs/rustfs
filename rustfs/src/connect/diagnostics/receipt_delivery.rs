@@ -56,23 +56,29 @@ impl DiagnosticReceiptSender {
         })
     }
 
-    pub(crate) async fn send(&self, receipt: &DiagnosticReceipt) -> Result<DiagnosticReceiptDelivery, HeartbeatError> {
-        let request = DiagnosticReceiptRequest {
-            protocol_version: PROTOCOL_VERSION,
-            request_id: &receipt.receipt_id,
-            receipt,
-        };
-        Ok(match self.transport.post("diagnosticExecutionReceipts", &request).await? {
-            TelemetryDelivery::Accepted { body, .. } => {
-                let response: DiagnosticReceiptResponse = serde_json::from_slice(&body).map_err(|_| HeartbeatError::Response)?;
-                if response.accepted_version != PROTOCOL_VERSION {
-                    return Err(HeartbeatError::Response);
+    pub(crate) fn send<'a>(
+        &'a self,
+        receipt: &'a DiagnosticReceipt,
+    ) -> futures::future::BoxFuture<'a, Result<DiagnosticReceiptDelivery, HeartbeatError>> {
+        Box::pin(async move {
+            let request = DiagnosticReceiptRequest {
+                protocol_version: PROTOCOL_VERSION,
+                request_id: &receipt.receipt_id,
+                receipt,
+            };
+            Ok(match self.transport.post("diagnosticExecutionReceipts", &request).await? {
+                TelemetryDelivery::Accepted { body, .. } => {
+                    let response: DiagnosticReceiptResponse =
+                        serde_json::from_slice(&body).map_err(|_| HeartbeatError::Response)?;
+                    if response.accepted_version != PROTOCOL_VERSION {
+                        return Err(HeartbeatError::Response);
+                    }
+                    DiagnosticReceiptDelivery::Accepted
                 }
-                DiagnosticReceiptDelivery::Accepted
-            }
-            TelemetryDelivery::Retry { retry_after } => DiagnosticReceiptDelivery::Retry { retry_after },
-            TelemetryDelivery::AuthenticationStopped { .. } => DiagnosticReceiptDelivery::AuthenticationStopped,
-            TelemetryDelivery::Rejected { .. } => DiagnosticReceiptDelivery::Rejected,
+                TelemetryDelivery::Retry { retry_after } => DiagnosticReceiptDelivery::Retry { retry_after },
+                TelemetryDelivery::AuthenticationStopped { .. } => DiagnosticReceiptDelivery::AuthenticationStopped,
+                TelemetryDelivery::Rejected { .. } => DiagnosticReceiptDelivery::Rejected,
+            })
         })
     }
 }

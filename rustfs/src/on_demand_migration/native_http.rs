@@ -32,6 +32,7 @@ use super::storage_api::remote_s3_client::{
 use aws_sdk_s3::primitives::ByteStream;
 use aws_smithy_types::body::SdkBody;
 use futures::StreamExt;
+use futures::future::BoxFuture;
 use http::HeaderMap;
 use rustfs_utils::egress::OutboundDnsResolver;
 use std::collections::HashMap;
@@ -149,39 +150,43 @@ impl NativeHttp {
     /// Non-2xx statuses are classified from the status and an optional provider
     /// error-code header; response bodies are not read, so no provider message
     /// can smuggle credentials or markup into a log line.
-    pub(super) async fn send(
-        &self,
+    pub(super) fn send<'a>(
+        &'a self,
         request: reqwest::Request,
-        error_code_header: Option<&str>,
-    ) -> Result<reqwest::Response, SourceError> {
-        self.send_classified(request, error_code_header, false).await
+        error_code_header: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<reqwest::Response, SourceError>> {
+        self.send_classified(request, error_code_header, false)
     }
 
     #[cfg(feature = "gcs")]
-    pub(super) async fn send_object(
-        &self,
+    pub(super) fn send_object<'a>(
+        &'a self,
         request: reqwest::Request,
-        error_code_header: Option<&str>,
-    ) -> Result<reqwest::Response, SourceError> {
-        self.send_classified(request, error_code_header, true).await
+        error_code_header: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<reqwest::Response, SourceError>> {
+        self.send_classified(request, error_code_header, true)
     }
 
-    async fn send_classified(
-        &self,
+    fn send_classified<'a>(
+        &'a self,
         request: reqwest::Request,
-        error_code_header: Option<&str>,
+        error_code_header: Option<&'a str>,
         not_found_on_404_without_code: bool,
-    ) -> Result<reqwest::Response, SourceError> {
-        let response = self.execute(request).await?;
-        let status = response.status();
-        match Self::check_response(response, error_code_header) {
-            Err(SourceError::Other(_)) if not_found_on_404_without_code && status.as_u16() == 404 => Err(SourceError::NotFound),
-            result => result,
-        }
+    ) -> BoxFuture<'a, Result<reqwest::Response, SourceError>> {
+        Box::pin(async move {
+            let response = self.execute(request).await?;
+            let status = response.status();
+            match Self::check_response(response, error_code_header) {
+                Err(SourceError::Other(_)) if not_found_on_404_without_code && status.as_u16() == 404 => {
+                    Err(SourceError::NotFound)
+                }
+                result => result,
+            }
+        })
     }
 
-    pub(super) async fn execute(&self, request: reqwest::Request) -> Result<reqwest::Response, SourceError> {
-        self.client.execute(request).await.map_err(classify_transport_error)
+    pub(super) fn execute(&self, request: reqwest::Request) -> BoxFuture<'_, Result<reqwest::Response, SourceError>> {
+        Box::pin(async move { self.client.execute(request).await.map_err(classify_transport_error) })
     }
 
     pub(super) fn check_response(
@@ -235,17 +240,19 @@ pub(super) fn response_body(response: reqwest::Response) -> ByteStream {
 }
 
 /// Reads a bounded response body as UTF-8, for the XML and JSON listings.
-pub(super) async fn read_text(response: reqwest::Response, max_bytes: usize) -> Result<String, SourceError> {
-    let mut body = Vec::new();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(classify_transport_error)?;
-        if body.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(SourceError::Other("source listing response exceeded the size limit".to_string()));
+pub(super) fn read_text(response: reqwest::Response, max_bytes: usize) -> BoxFuture<'static, Result<String, SourceError>> {
+    Box::pin(async move {
+        let mut body = Vec::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(classify_transport_error)?;
+            if body.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(SourceError::Other("source listing response exceeded the size limit".to_string()));
+            }
+            body.extend_from_slice(&chunk);
         }
-        body.extend_from_slice(&chunk);
-    }
-    String::from_utf8(body).map_err(|_| SourceError::Other("source listing response is not valid UTF-8".to_string()))
+        String::from_utf8(body).map_err(|_| SourceError::Other("source listing response is not valid UTF-8".to_string()))
+    })
 }
 
 /// Base64 digest (`Content-MD5`, `md5Hash`, `x-goog-hash`) as lowercase hex.

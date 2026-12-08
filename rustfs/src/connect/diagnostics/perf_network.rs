@@ -382,49 +382,51 @@ pub enum NetworkPerformanceError {
 }
 
 /// Return the current native capability state without generating test traffic.
-pub async fn measure_network(
-    request: &NetworkPerformanceRequest,
-    cancel: &CancellationToken,
-) -> Result<NetworkMeasurement, NetworkPerformanceError> {
-    request.validate(unix_now()?)?;
-    if cancel.is_cancelled() {
-        return Ok(terminal_measurement(request, NetworkOutcome::Cancelled, NetworkReasonCode::Cancelled));
-    }
+pub fn measure_network<'a>(
+    request: &'a NetworkPerformanceRequest,
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<NetworkMeasurement, NetworkPerformanceError>> {
+    Box::pin(async move {
+        request.validate(unix_now()?)?;
+        if cancel.is_cancelled() {
+            return Ok(terminal_measurement(request, NetworkOutcome::Cancelled, NetworkReasonCode::Cancelled));
+        }
 
-    let Some(endpoint_pools) = crate::runtime_sources::current_endpoints_handle() else {
-        return Ok(terminal_measurement(
-            request,
-            NetworkOutcome::Unsupported,
-            NetworkReasonCode::SourceUnavailable,
-        ));
-    };
-    let harness = RuntimeNetworkPeerHarness {
-        client: NetworkPeerProbeClient::from_endpoint_pools(&endpoint_pools),
-    };
-    let aliases = harness
-        .client
-        .targets()
-        .into_iter()
-        .map(|target| target.alias)
-        .collect::<Vec<_>>();
-    if aliases.is_empty() {
-        return Ok(terminal_measurement(
-            request,
-            NetworkOutcome::Unsupported,
-            NetworkReasonCode::SourceUnavailable,
-        ));
-    }
-    if aliases != request.peer_aliases {
-        return Err(NetworkPerformanceError::InvalidRequest);
-    }
-    let started = Instant::now();
-    let harness = RuntimeNetworkPeerHarness {
-        client: harness
+        let Some(endpoint_pools) = crate::runtime_sources::current_endpoints_handle() else {
+            return Ok(terminal_measurement(
+                request,
+                NetworkOutcome::Unsupported,
+                NetworkReasonCode::SourceUnavailable,
+            ));
+        };
+        let harness = RuntimeNetworkPeerHarness {
+            client: NetworkPeerProbeClient::from_endpoint_pools(&endpoint_pools),
+        };
+        let aliases = harness
             .client
-            .with_diagnostic_pacing(started, request.duration)
-            .map_err(|_| NetworkPerformanceError::LimitExceeded)?,
-    };
-    measure_network_with_harness_at(request, &harness, cancel, started).await
+            .targets()
+            .into_iter()
+            .map(|target| target.alias)
+            .collect::<Vec<_>>();
+        if aliases.is_empty() {
+            return Ok(terminal_measurement(
+                request,
+                NetworkOutcome::Unsupported,
+                NetworkReasonCode::SourceUnavailable,
+            ));
+        }
+        if aliases != request.peer_aliases {
+            return Err(NetworkPerformanceError::InvalidRequest);
+        }
+        let started = Instant::now();
+        let harness = RuntimeNetworkPeerHarness {
+            client: harness
+                .client
+                .with_diagnostic_pacing(started, request.duration)
+                .map_err(|_| NetworkPerformanceError::LimitExceeded)?,
+        };
+        measure_network_with_harness_at(request, &harness, cancel, started).await
+    })
 }
 
 pub(crate) fn runtime_network_peer_aliases() -> Option<Vec<String>> {
@@ -437,110 +439,114 @@ pub(crate) fn runtime_network_peer_aliases() -> Option<Vec<String>> {
     (!aliases.is_empty()).then_some(aliases)
 }
 
-pub async fn measure_network_with_harness(
-    request: &NetworkPerformanceRequest,
-    harness: &dyn NetworkPeerHarness,
-    cancel: &CancellationToken,
-) -> Result<NetworkMeasurement, NetworkPerformanceError> {
-    measure_network_with_harness_at(request, harness, cancel, Instant::now()).await
+pub fn measure_network_with_harness<'a>(
+    request: &'a NetworkPerformanceRequest,
+    harness: &'a dyn NetworkPeerHarness,
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<NetworkMeasurement, NetworkPerformanceError>> {
+    measure_network_with_harness_at(request, harness, cancel, Instant::now())
 }
 
-async fn measure_network_with_harness_at(
-    request: &NetworkPerformanceRequest,
-    harness: &dyn NetworkPeerHarness,
-    cancel: &CancellationToken,
+fn measure_network_with_harness_at<'a>(
+    request: &'a NetworkPerformanceRequest,
+    harness: &'a dyn NetworkPeerHarness,
+    cancel: &'a CancellationToken,
     started: Instant,
-) -> Result<NetworkMeasurement, NetworkPerformanceError> {
-    request.validate(unix_now()?)?;
-    if cancel.is_cancelled() {
-        return Ok(terminal_measurement(request, NetworkOutcome::Cancelled, NetworkReasonCode::Cancelled));
-    }
-    let _lease = CollectorLease::acquire()?;
-    let deadline = started
-        .checked_add(request.duration)
-        .ok_or(NetworkPerformanceError::LimitExceeded)?;
-    let mut peers = Vec::with_capacity(request.peer_aliases.len());
-    let mut transferred_bytes = 0_u64;
-    let mut completed_units = 0_u32;
+) -> futures::future::BoxFuture<'a, Result<NetworkMeasurement, NetworkPerformanceError>> {
+    Box::pin(async move {
+        request.validate(unix_now()?)?;
+        if cancel.is_cancelled() {
+            return Ok(terminal_measurement(request, NetworkOutcome::Cancelled, NetworkReasonCode::Cancelled));
+        }
+        let _lease = CollectorLease::acquire()?;
+        let deadline = started
+            .checked_add(request.duration)
+            .ok_or(NetworkPerformanceError::LimitExceeded)?;
+        let mut peers = Vec::with_capacity(request.peer_aliases.len());
+        let mut transferred_bytes = 0_u64;
+        let mut completed_units = 0_u32;
 
-    for alias in &request.peer_aliases {
-        let peer_started = Instant::now();
-        let outcome = tokio::select! {
-            biased;
-            () = cancel.cancelled() => {
-                return Ok(cancelled_measurement(request, started.elapsed(), completed_units, peers));
-            }
-            () = tokio::time::sleep_until(deadline) => Err(PeerProbeError::TimedOut),
-            result = harness.probe(alias, request.traffic_bytes_per_peer, cancel) => result,
-        };
-        completed_units = completed_units.saturating_add(1);
-        match outcome {
-            Ok(value) => {
-                let bounded = value.transferred_bytes <= MAX_TRAFFIC_BYTES
-                    && value.duration > Duration::ZERO
-                    && value.duration <= request.duration
-                    && value.latency <= value.duration
-                    && value.duration.as_millis() <= u128::from(u64::MAX)
-                    && value.latency.as_micros() <= u128::from(MAX_SAFE_INTEGER);
-                if bounded && value.transferred_bytes == request.traffic_bytes_per_peer {
-                    transferred_bytes = transferred_bytes
-                        .checked_add(value.transferred_bytes)
-                        .ok_or(NetworkPerformanceError::LimitExceeded)?;
-                    peers.push(NetworkPeerResult {
-                        peer_alias: alias.clone(),
-                        outcome: NetworkOutcome::Succeeded,
-                        reason_code: PeerReasonCode::Complete,
-                        transferred_bytes: value.transferred_bytes,
-                        duration_millis: elapsed_millis(value.duration),
-                        latency_micros: Some(
-                            u64::try_from(value.latency.as_micros()).map_err(|_| NetworkPerformanceError::LimitExceeded)?,
-                        ),
-                    });
-                } else if !bounded || value.transferred_bytes > request.traffic_bytes_per_peer {
-                    peers.push(failed_peer(
-                        alias,
-                        PeerReasonCode::LimitExceeded,
-                        elapsed_millis_allow_zero(peer_started.elapsed()),
-                    ));
-                } else {
-                    peers.push(failed_peer(
-                        alias,
-                        PeerReasonCode::ProtocolFailure,
-                        elapsed_millis_allow_zero(peer_started.elapsed()),
-                    ));
+        for alias in &request.peer_aliases {
+            let peer_started = Instant::now();
+            let outcome = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    return Ok(cancelled_measurement(request, started.elapsed(), completed_units, peers));
+                }
+                () = tokio::time::sleep_until(deadline) => Err(PeerProbeError::TimedOut),
+                result = harness.probe(alias, request.traffic_bytes_per_peer, cancel) => result,
+            };
+            completed_units = completed_units.saturating_add(1);
+            match outcome {
+                Ok(value) => {
+                    let bounded = value.transferred_bytes <= MAX_TRAFFIC_BYTES
+                        && value.duration > Duration::ZERO
+                        && value.duration <= request.duration
+                        && value.latency <= value.duration
+                        && value.duration.as_millis() <= u128::from(u64::MAX)
+                        && value.latency.as_micros() <= u128::from(MAX_SAFE_INTEGER);
+                    if bounded && value.transferred_bytes == request.traffic_bytes_per_peer {
+                        transferred_bytes = transferred_bytes
+                            .checked_add(value.transferred_bytes)
+                            .ok_or(NetworkPerformanceError::LimitExceeded)?;
+                        peers.push(NetworkPeerResult {
+                            peer_alias: alias.clone(),
+                            outcome: NetworkOutcome::Succeeded,
+                            reason_code: PeerReasonCode::Complete,
+                            transferred_bytes: value.transferred_bytes,
+                            duration_millis: elapsed_millis(value.duration),
+                            latency_micros: Some(
+                                u64::try_from(value.latency.as_micros()).map_err(|_| NetworkPerformanceError::LimitExceeded)?,
+                            ),
+                        });
+                    } else if !bounded || value.transferred_bytes > request.traffic_bytes_per_peer {
+                        peers.push(failed_peer(
+                            alias,
+                            PeerReasonCode::LimitExceeded,
+                            elapsed_millis_allow_zero(peer_started.elapsed()),
+                        ));
+                    } else {
+                        peers.push(failed_peer(
+                            alias,
+                            PeerReasonCode::ProtocolFailure,
+                            elapsed_millis_allow_zero(peer_started.elapsed()),
+                        ));
+                    }
+                }
+                Err(PeerProbeError::Cancelled) => {
+                    return Ok(cancelled_measurement(request, started.elapsed(), completed_units, peers));
+                }
+                Err(error) => {
+                    peers.push(failed_peer(alias, peer_reason(error), elapsed_millis_allow_zero(peer_started.elapsed())))
                 }
             }
-            Err(PeerProbeError::Cancelled) => {
-                return Ok(cancelled_measurement(request, started.elapsed(), completed_units, peers));
-            }
-            Err(error) => peers.push(failed_peer(alias, peer_reason(error), elapsed_millis_allow_zero(peer_started.elapsed()))),
         }
-    }
 
-    let elapsed = started.elapsed().min(request.duration);
-    let error_count = peers.iter().filter(|peer| peer.outcome != NetworkOutcome::Succeeded).count() as u64;
-    let outcome = match (error_count, peers.len()) {
-        (0, _) => NetworkOutcome::Succeeded,
-        (errors, count) if errors == count as u64 => NetworkOutcome::Failed,
-        _ => NetworkOutcome::Partial,
-    };
-    let reason_code = if error_count == 0 {
-        NetworkReasonCode::Complete
-    } else {
-        NetworkReasonCode::CollectionFailed
-    };
-    let data = if outcome == NetworkOutcome::Failed {
-        None
-    } else {
-        Some(NetworkPerformanceData {
-            transferred_bytes,
-            duration_millis: elapsed_millis(elapsed),
-            error_count,
-            peer_count: u16::try_from(peers.len()).map_err(|_| NetworkPerformanceError::LimitExceeded)?,
-        })
-    };
-    let result = result(request, outcome, reason_code, elapsed_millis_allow_zero(elapsed), completed_units, data);
-    Ok(NetworkMeasurement { result, peers })
+        let elapsed = started.elapsed().min(request.duration);
+        let error_count = peers.iter().filter(|peer| peer.outcome != NetworkOutcome::Succeeded).count() as u64;
+        let outcome = match (error_count, peers.len()) {
+            (0, _) => NetworkOutcome::Succeeded,
+            (errors, count) if errors == count as u64 => NetworkOutcome::Failed,
+            _ => NetworkOutcome::Partial,
+        };
+        let reason_code = if error_count == 0 {
+            NetworkReasonCode::Complete
+        } else {
+            NetworkReasonCode::CollectionFailed
+        };
+        let data = if outcome == NetworkOutcome::Failed {
+            None
+        } else {
+            Some(NetworkPerformanceData {
+                transferred_bytes,
+                duration_millis: elapsed_millis(elapsed),
+                error_count,
+                peer_count: u16::try_from(peers.len()).map_err(|_| NetworkPerformanceError::LimitExceeded)?,
+            })
+        };
+        let result = result(request, outcome, reason_code, elapsed_millis_allow_zero(elapsed), completed_units, data);
+        Ok(NetworkMeasurement { result, peers })
+    })
 }
 
 pub fn sign_network_export(

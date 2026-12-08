@@ -328,81 +328,83 @@ struct DiagnosticSignature {
     value: String,
 }
 
-pub async fn capture_top_api(
-    request: &TopCaptureRequest,
+pub fn capture_top_api<'a>(
+    request: &'a TopCaptureRequest,
     operation: TopApiOperation,
-    cancel: &CancellationToken,
-) -> Result<TopResult<TopApiData>, TopCaptureError> {
-    const TOOL_ID: &str = "top.api";
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<TopResult<TopApiData>, TopCaptureError>> {
+    Box::pin(async move {
+        const TOOL_ID: &str = "top.api";
 
-    request.validate_capture(TOOL_ID)?;
-    if cancel.is_cancelled() {
-        return request.cancelled(TOOL_ID);
-    }
-    let Some(_permit) = request.acquire(cancel).await? else {
-        return request.cancelled(TOOL_ID);
-    };
-    install_top_api_s3_completion_observer();
-    let mut subscription = subscribe_telemetry_trace_events();
-    let source_operation = telemetry_operation(operation);
-    let started = tokio::time::Instant::now();
-    let deadline = started + request.window;
-    let mut request_count = 0_u64;
-    let mut error_count = 0_u64;
-    let mut total_duration_micros = 0_u64;
+        request.validate_capture(TOOL_ID)?;
+        if cancel.is_cancelled() {
+            return request.cancelled(TOOL_ID);
+        }
+        let Some(_permit) = request.acquire(cancel).await? else {
+            return request.cancelled(TOOL_ID);
+        };
+        install_top_api_s3_completion_observer();
+        let mut subscription = subscribe_telemetry_trace_events();
+        let source_operation = telemetry_operation(operation);
+        let started = tokio::time::Instant::now();
+        let deadline = started + request.window;
+        let mut request_count = 0_u64;
+        let mut error_count = 0_u64;
+        let mut total_duration_micros = 0_u64;
 
-    loop {
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => return request.cancelled(TOOL_ID),
-            () = tokio::time::sleep_until(deadline) => break,
-            received = subscription.recv() => match received {
-                Ok(event) if event.operation == source_operation => {
-                    if request_count >= u64::from(request.limits.max_operations)
-                        || request_count >= u64::from(request.limits.max_records)
-                    {
+        loop {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return request.cancelled(TOOL_ID),
+                () = tokio::time::sleep_until(deadline) => break,
+                received = subscription.recv() => match received {
+                    Ok(event) if event.operation == source_operation => {
+                        if request_count >= u64::from(request.limits.max_operations)
+                            || request_count >= u64::from(request.limits.max_records)
+                        {
+                            return request.failed(TOOL_ID, elapsed_millis(started.elapsed()), TopReasonCode::LimitExceeded);
+                        }
+                        let Ok(duration_micros) = u64::try_from(event.duration.as_micros()) else {
+                            return request.failed(TOOL_ID, elapsed_millis(started.elapsed()), TopReasonCode::CollectionFailed);
+                        };
+                        let Some(next_duration) = total_duration_micros.checked_add(duration_micros) else {
+                            return request.failed(TOOL_ID, elapsed_millis(started.elapsed()), TopReasonCode::CollectionFailed);
+                        };
+                        request_count += 1;
+                        error_count += u64::from(event.status == TelemetryTraceStatus::Error);
+                        total_duration_micros = next_duration;
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         return request.failed(TOOL_ID, elapsed_millis(started.elapsed()), TopReasonCode::LimitExceeded);
                     }
-                    let Ok(duration_micros) = u64::try_from(event.duration.as_micros()) else {
-                        return request.failed(TOOL_ID, elapsed_millis(started.elapsed()), TopReasonCode::CollectionFailed);
-                    };
-                    let Some(next_duration) = total_duration_micros.checked_add(duration_micros) else {
-                        return request.failed(TOOL_ID, elapsed_millis(started.elapsed()), TopReasonCode::CollectionFailed);
-                    };
-                    request_count += 1;
-                    error_count += u64::from(event.status == TelemetryTraceStatus::Error);
-                    total_duration_micros = next_duration;
-                }
-                Ok(_) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    return request.failed(TOOL_ID, elapsed_millis(started.elapsed()), TopReasonCode::LimitExceeded);
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    return request.failed(TOOL_ID, elapsed_millis(started.elapsed()), TopReasonCode::SourceUnavailable);
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        return request.failed(TOOL_ID, elapsed_millis(started.elapsed()), TopReasonCode::SourceUnavailable);
+                    }
                 }
             }
         }
-    }
 
-    request.validate_scope(TOOL_ID)?;
-    if request_count > MAX_SAFE_INTEGER || error_count > MAX_SAFE_INTEGER || total_duration_micros > MAX_SAFE_INTEGER {
-        return request.failed(TOOL_ID, elapsed_millis(started.elapsed()), TopReasonCode::CollectionFailed);
-    }
-    if request_count == 0 {
-        return request.unsupported(TOOL_ID, TopReasonCode::UnsupportedTool);
-    }
-    let window_millis = u64::try_from(request.window.as_millis()).map_err(|_| TopCaptureError::Limits)?;
-    request.succeeded(
-        TOOL_ID,
-        window_millis,
-        TopApiData {
-            operation,
-            request_count,
-            error_count,
+        request.validate_scope(TOOL_ID)?;
+        if request_count > MAX_SAFE_INTEGER || error_count > MAX_SAFE_INTEGER || total_duration_micros > MAX_SAFE_INTEGER {
+            return request.failed(TOOL_ID, elapsed_millis(started.elapsed()), TopReasonCode::CollectionFailed);
+        }
+        if request_count == 0 {
+            return request.unsupported(TOOL_ID, TopReasonCode::UnsupportedTool);
+        }
+        let window_millis = u64::try_from(request.window.as_millis()).map_err(|_| TopCaptureError::Limits)?;
+        request.succeeded(
+            TOOL_ID,
             window_millis,
-            total_duration_micros,
-        },
-    )
+            TopApiData {
+                operation,
+                request_count,
+                error_count,
+                window_millis,
+                total_duration_micros,
+            },
+        )
+    })
 }
 
 fn install_top_api_s3_completion_observer() {
@@ -745,21 +747,32 @@ impl TopCaptureRequest {
         Ok(())
     }
 
-    pub(crate) async fn acquire(&self, cancel: &CancellationToken) -> Result<Option<SemaphorePermit<'static>>, TopCaptureError> {
-        tokio::select! {
-            permit = TOP_CAPTURE.acquire() => Ok(Some(permit.map_err(|_| TopCaptureError::Limits)?)),
-            () = cancel.cancelled() => Ok(None),
-        }
+    pub(crate) fn acquire<'a>(
+        &'a self,
+        cancel: &'a CancellationToken,
+    ) -> futures::future::BoxFuture<'a, Result<Option<SemaphorePermit<'static>>, TopCaptureError>> {
+        Box::pin(async move {
+            tokio::select! {
+                permit = TOP_CAPTURE.acquire() => Ok(Some(permit.map_err(|_| TopCaptureError::Limits)?)),
+                () = cancel.cancelled() => Ok(None),
+            }
+        })
     }
 
-    pub(crate) async fn wait_window(&self, tool_id: &'static str, cancel: &CancellationToken) -> Result<bool, TopCaptureError> {
-        tokio::select! {
-            () = tokio::time::sleep(self.window) => {
-                self.validate_scope(tool_id)?;
-                Ok(true)
+    pub(crate) fn wait_window<'a>(
+        &'a self,
+        tool_id: &'static str,
+        cancel: &'a CancellationToken,
+    ) -> futures::future::BoxFuture<'a, Result<bool, TopCaptureError>> {
+        Box::pin(async move {
+            tokio::select! {
+                () = tokio::time::sleep(self.window) => {
+                    self.validate_scope(tool_id)?;
+                    Ok(true)
+                }
+                () = cancel.cancelled() => Ok(false),
             }
-            () = cancel.cancelled() => Ok(false),
-        }
+        })
     }
 
     pub(crate) fn succeeded<T: Serialize>(

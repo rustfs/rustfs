@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use futures::future::BoxFuture;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CatalogName(String);
@@ -507,21 +508,26 @@ pub fn validate_object_mutation(table_bucket_enabled: bool, object_key: &str) ->
     Ok(())
 }
 
-pub(crate) async fn validate_bucket_object_mutation(bucket: &str, object_key: &str) -> Result<(), TableObjectMutationError> {
-    if is_table_bucket_publication_lock_key(object_key) {
-        return Err(TableObjectMutationError::ReservedCatalogObject);
-    }
+pub(crate) fn validate_bucket_object_mutation<'a>(
+    bucket: &'a str,
+    object_key: &'a str,
+) -> BoxFuture<'a, Result<(), TableObjectMutationError>> {
+    Box::pin(async move {
+        if is_table_bucket_publication_lock_key(object_key) {
+            return Err(TableObjectMutationError::ReservedCatalogObject);
+        }
 
-    if !is_reserved_table_object_key(object_key) {
-        return Ok(());
-    }
+        if !is_reserved_table_object_key(object_key) {
+            return Ok(());
+        }
 
-    let table_bucket_enabled = get_bucket_metadata(bucket)
-        .await
-        .map(|metadata| metadata.table_bucket_enabled())
-        .unwrap_or(true);
+        let table_bucket_enabled = get_bucket_metadata(bucket)
+            .await
+            .map(|metadata| metadata.table_bucket_enabled())
+            .unwrap_or(true);
 
-    validate_object_mutation(table_bucket_enabled, object_key)
+        validate_object_mutation(table_bucket_enabled, object_key)
+    })
 }
 
 fn validate_identifier_segment(value: &str) -> Result<(), CatalogIdentifierError> {

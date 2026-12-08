@@ -193,24 +193,26 @@ impl<S: VectorGatewayService, const N: usize> Handler<Action<N>> for Backend<S> 
 }
 
 impl<S: VectorGatewayService> Backend<S> {
-    async fn dispatch<const N: usize>(&self, request: &Req<Action<N>>) -> Result<Response, ProtocolError> {
-        let context = request.context();
-        let principal = context.principal().ok_or_else(access_denied)?;
-        let scope = principal.verified_scope().ok_or_else(access_denied)?;
-        if principal.scheme().family() != SigFamily::V4
-            || !matches!(principal.scheme().location(), SigLocation::Header | SigLocation::Query)
-            || principal.scheme().service() != SERVICE
-            || scope.service() != "s3vectors"
-            || scope.region() != self.region
-        {
-            return Err(access_denied());
-        }
-        let route = Route::recognize(context.method(), context.raw_path())
-            .filter(|route| route.operation() == OPERATIONS[N])
-            .ok_or_else(|| ProtocolError::validation("request", "Unknown operation route"))?;
-        let input = route.parse(Some(context.raw_query()), request.input(), &self.region)?;
-        let authorization = self.service.authorize(context, &input).await?;
-        self.service.execute(authorization, input).await
+    fn dispatch<'a, const N: usize>(&'a self, request: &'a Req<Action<N>>) -> BoxFuture<'a, Result<Response, ProtocolError>> {
+        Box::pin(async move {
+            let context = request.context();
+            let principal = context.principal().ok_or_else(access_denied)?;
+            let scope = principal.verified_scope().ok_or_else(access_denied)?;
+            if principal.scheme().family() != SigFamily::V4
+                || !matches!(principal.scheme().location(), SigLocation::Header | SigLocation::Query)
+                || principal.scheme().service() != SERVICE
+                || scope.service() != "s3vectors"
+                || scope.region() != self.region
+            {
+                return Err(access_denied());
+            }
+            let route = Route::recognize(context.method(), context.raw_path())
+                .filter(|route| route.operation() == OPERATIONS[N])
+                .ok_or_else(|| ProtocolError::validation("request", "Unknown operation route"))?;
+            let input = route.parse(Some(context.raw_query()), request.input(), &self.region)?;
+            let authorization = self.service.authorize(context, &input).await?;
+            self.service.execute(authorization, input).await
+        })
     }
 }
 

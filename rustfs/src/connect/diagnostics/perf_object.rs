@@ -399,123 +399,134 @@ impl S3ObjectProbe {
         })
     }
 
-    async fn execute(
-        &self,
-        request: &ObjectPerformanceRequest,
-        cancel: &CancellationToken,
-    ) -> Result<ObjectProbeMeasurement, ObjectProbeError> {
-        let started = Instant::now();
-        let reserve = CLEANUP_RESERVE_MAX.min(request.duration / 10);
-        let operation_deadline = started + request.duration.saturating_sub(reserve);
-        let bucket = format!("rustfs-connect-perf-{}", request.artifact_uid.replace('-', ""));
-        let object = "synthetic-object";
-        let bucket_url = self.object_url(&bucket, None)?;
-        let object_url = self.object_url(&bucket, Some(object))?;
-        let payload_len = usize::try_from(request.traffic_bytes).map_err(|_| ObjectProbeError::ProtocolFailure)?;
-        let payload = Bytes::from(vec![0xa5; payload_len]);
+    fn execute<'a>(
+        &'a self,
+        request: &'a ObjectPerformanceRequest,
+        cancel: &'a CancellationToken,
+    ) -> futures::future::BoxFuture<'a, Result<ObjectProbeMeasurement, ObjectProbeError>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            let reserve = CLEANUP_RESERVE_MAX.min(request.duration / 10);
+            let operation_deadline = started + request.duration.saturating_sub(reserve);
+            let bucket = format!("rustfs-connect-perf-{}", request.artifact_uid.replace('-', ""));
+            let object = "synthetic-object";
+            let bucket_url = self.object_url(&bucket, None)?;
+            let object_url = self.object_url(&bucket, Some(object))?;
+            let payload_len = usize::try_from(request.traffic_bytes).map_err(|_| ObjectProbeError::ProtocolFailure)?;
+            let payload = Bytes::from(vec![0xa5; payload_len]);
 
-        let create = self
-            .send(Method::PUT, bucket_url.clone(), Bytes::new(), operation_deadline, Some(cancel))
-            .await?;
-        if create.status() == StatusCode::CONFLICT {
-            return Err(ObjectProbeError::NamespaceConflict);
-        }
-        if !create.status().is_success() {
-            return self.status_error(create.status());
-        }
-        let measurement = match self.require_success(create, operation_deadline, Some(cancel)).await {
-            Ok(()) => {
-                self.measure_in_namespace(request, object_url.clone(), payload, operation_deadline, cancel)
-                    .await
+            let create = self
+                .send(Method::PUT, bucket_url.clone(), Bytes::new(), operation_deadline, Some(cancel))
+                .await?;
+            if create.status() == StatusCode::CONFLICT {
+                return Err(ObjectProbeError::NamespaceConflict);
             }
-            Err(error) => Err(error),
-        };
-        // Cleanup owns two sequential requests and must not inherit only the
-        // fractional tail of the caller's measurement window.
-        let cleanup_deadline = Instant::now() + CLEANUP_TIMEOUT;
-        let cleanup = self.cleanup(object_url, bucket_url, cleanup_deadline).await;
-        if cleanup.is_err() {
-            return Err(ObjectProbeError::CleanupFailed);
-        }
-        measurement.map(|(transferred_bytes, latency)| ObjectProbeMeasurement {
-            transferred_bytes,
-            duration: latency,
-            latency,
+            if !create.status().is_success() {
+                return self.status_error(create.status());
+            }
+            let measurement = match self.require_success(create, operation_deadline, Some(cancel)).await {
+                Ok(()) => {
+                    self.measure_in_namespace(request, object_url.clone(), payload, operation_deadline, cancel)
+                        .await
+                }
+                Err(error) => Err(error),
+            };
+            // Cleanup owns two sequential requests and must not inherit only the
+            // fractional tail of the caller's measurement window.
+            let cleanup_deadline = Instant::now() + CLEANUP_TIMEOUT;
+            let cleanup = self.cleanup(object_url, bucket_url, cleanup_deadline).await;
+            if cleanup.is_err() {
+                return Err(ObjectProbeError::CleanupFailed);
+            }
+            measurement.map(|(transferred_bytes, latency)| ObjectProbeMeasurement {
+                transferred_bytes,
+                duration: latency,
+                latency,
+            })
         })
     }
 
-    async fn measure_in_namespace(
-        &self,
-        request: &ObjectPerformanceRequest,
+    fn measure_in_namespace<'a>(
+        &'a self,
+        request: &'a ObjectPerformanceRequest,
         object_url: Url,
         payload: Bytes,
         deadline: Instant,
-        cancel: &CancellationToken,
-    ) -> Result<(u64, Duration), ObjectProbeError> {
-        if request.operation == ObjectOperation::GetObject {
-            let preload = self
-                .send(Method::PUT, object_url.clone(), payload.clone(), deadline, Some(cancel))
-                .await?;
-            self.require_success(preload, deadline, Some(cancel)).await?;
-        }
+        cancel: &'a CancellationToken,
+    ) -> futures::future::BoxFuture<'a, Result<(u64, Duration), ObjectProbeError>> {
+        Box::pin(async move {
+            if request.operation == ObjectOperation::GetObject {
+                let preload = self
+                    .send(Method::PUT, object_url.clone(), payload.clone(), deadline, Some(cancel))
+                    .await?;
+                self.require_success(preload, deadline, Some(cancel)).await?;
+            }
 
-        let operation_started = Instant::now();
-        match request.operation {
-            ObjectOperation::PutObject => {
-                let response = self.send(Method::PUT, object_url, payload, deadline, Some(cancel)).await?;
-                self.require_success(response, deadline, Some(cancel)).await?;
-            }
-            ObjectOperation::GetObject => {
-                let response = self
-                    .send(Method::GET, object_url, Bytes::new(), deadline, Some(cancel))
-                    .await?;
-                if !response.status().is_success() {
-                    return self.status_error(response.status());
+            let operation_started = Instant::now();
+            match request.operation {
+                ObjectOperation::PutObject => {
+                    let response = self.send(Method::PUT, object_url, payload, deadline, Some(cancel)).await?;
+                    self.require_success(response, deadline, Some(cancel)).await?;
                 }
-                let body = self
-                    .read_response_body(response, request.traffic_bytes, deadline, Some(cancel))
-                    .await?;
-                if body.len() != usize::try_from(request.traffic_bytes).map_err(|_| ObjectProbeError::ProtocolFailure)?
-                    || body.iter().any(|byte| *byte != 0xa5)
-                {
-                    return Err(ObjectProbeError::ProtocolFailure);
+                ObjectOperation::GetObject => {
+                    let response = self
+                        .send(Method::GET, object_url, Bytes::new(), deadline, Some(cancel))
+                        .await?;
+                    if !response.status().is_success() {
+                        return self.status_error(response.status());
+                    }
+                    let body = self
+                        .read_response_body(response, request.traffic_bytes, deadline, Some(cancel))
+                        .await?;
+                    if body.len() != usize::try_from(request.traffic_bytes).map_err(|_| ObjectProbeError::ProtocolFailure)?
+                        || body.iter().any(|byte| *byte != 0xa5)
+                    {
+                        return Err(ObjectProbeError::ProtocolFailure);
+                    }
                 }
             }
-        }
-        Ok((request.traffic_bytes, operation_started.elapsed()))
+            Ok((request.traffic_bytes, operation_started.elapsed()))
+        })
     }
 
-    async fn cleanup(&self, object_url: Url, bucket_url: Url, deadline: Instant) -> Result<(), ObjectProbeError> {
-        let started = Instant::now();
-        let object = self
-            .send(Method::DELETE, object_url, Bytes::new(), deadline, None)
-            .await
-            .inspect_err(|reason| Self::log_cleanup_failure("object_delete", None, *reason, started, deadline))?;
-        if !object.status().is_success() && object.status() != StatusCode::NOT_FOUND {
-            Self::log_cleanup_failure(
-                "object_delete",
-                Some(object.status().as_u16()),
-                ObjectProbeError::CleanupFailed,
-                started,
-                deadline,
-            );
-            return Err(ObjectProbeError::CleanupFailed);
-        }
-        let bucket = self
-            .send(Method::DELETE, bucket_url, Bytes::new(), deadline, None)
-            .await
-            .inspect_err(|reason| Self::log_cleanup_failure("bucket_delete", None, *reason, started, deadline))?;
-        if !bucket.status().is_success() {
-            Self::log_cleanup_failure(
-                "bucket_delete",
-                Some(bucket.status().as_u16()),
-                ObjectProbeError::CleanupFailed,
-                started,
-                deadline,
-            );
-            return Err(ObjectProbeError::CleanupFailed);
-        }
-        Ok(())
+    fn cleanup(
+        &self,
+        object_url: Url,
+        bucket_url: Url,
+        deadline: Instant,
+    ) -> futures::future::BoxFuture<'_, Result<(), ObjectProbeError>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            let object = self
+                .send(Method::DELETE, object_url, Bytes::new(), deadline, None)
+                .await
+                .inspect_err(|reason| Self::log_cleanup_failure("object_delete", None, *reason, started, deadline))?;
+            if !object.status().is_success() && object.status() != StatusCode::NOT_FOUND {
+                Self::log_cleanup_failure(
+                    "object_delete",
+                    Some(object.status().as_u16()),
+                    ObjectProbeError::CleanupFailed,
+                    started,
+                    deadline,
+                );
+                return Err(ObjectProbeError::CleanupFailed);
+            }
+            let bucket = self
+                .send(Method::DELETE, bucket_url, Bytes::new(), deadline, None)
+                .await
+                .inspect_err(|reason| Self::log_cleanup_failure("bucket_delete", None, *reason, started, deadline))?;
+            if !bucket.status().is_success() {
+                Self::log_cleanup_failure(
+                    "bucket_delete",
+                    Some(bucket.status().as_u16()),
+                    ObjectProbeError::CleanupFailed,
+                    started,
+                    deadline,
+                );
+                return Err(ObjectProbeError::CleanupFailed);
+            }
+            Ok(())
+        })
     }
 
     fn log_cleanup_failure(
@@ -541,94 +552,100 @@ impl S3ObjectProbe {
         );
     }
 
-    async fn send(
-        &self,
+    fn send<'a>(
+        &'a self,
         method: Method,
         url: Url,
         payload: Bytes,
         deadline: Instant,
-        cancel: Option<&CancellationToken>,
-    ) -> Result<Response, ObjectProbeError> {
-        let payload_hash = hex_lower(&Sha256::digest(&payload));
-        let unsigned = http::Request::builder()
-            .method(method.clone())
-            .uri(url.as_str())
-            .header("x-amz-content-sha256", payload_hash)
-            .body(())
+        cancel: Option<&'a CancellationToken>,
+    ) -> futures::future::BoxFuture<'a, Result<Response, ObjectProbeError>> {
+        Box::pin(async move {
+            let payload_hash = hex_lower(&Sha256::digest(&payload));
+            let unsigned = http::Request::builder()
+                .method(method.clone())
+                .uri(url.as_str())
+                .header("x-amz-content-sha256", payload_hash)
+                .body(())
+                .map_err(|_| ObjectProbeError::ProtocolFailure)?;
+            let signed_headers = rustfs_signer::try_sign_v4_headers(
+                unsigned.into_parts().0,
+                i64::try_from(payload.len()).map_err(|_| ObjectProbeError::ProtocolFailure)?,
+                &self.access_key,
+                &self.secret_key,
+                &self.session_token,
+                "us-east-1",
+            )
             .map_err(|_| ObjectProbeError::ProtocolFailure)?;
-        let signed_headers = rustfs_signer::try_sign_v4_headers(
-            unsigned.into_parts().0,
-            i64::try_from(payload.len()).map_err(|_| ObjectProbeError::ProtocolFailure)?,
-            &self.access_key,
-            &self.secret_key,
-            &self.session_token,
-            "us-east-1",
-        )
-        .map_err(|_| ObjectProbeError::ProtocolFailure)?;
-        let send = self.client.request(method, url).headers(signed_headers).body(payload).send();
-        let timed = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), send);
-        let response = if let Some(cancel) = cancel {
-            tokio::select! {
-                () = cancel.cancelled() => return Err(ObjectProbeError::Cancelled),
-                response = timed => response,
-            }
-        } else {
-            timed.await
-        };
-        response
-            .map_err(|_| ObjectProbeError::TimedOut)?
-            .map_err(|error| self.transport_error(&error))
+            let send = self.client.request(method, url).headers(signed_headers).body(payload).send();
+            let timed = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), send);
+            let response = if let Some(cancel) = cancel {
+                tokio::select! {
+                    () = cancel.cancelled() => return Err(ObjectProbeError::Cancelled),
+                    response = timed => response,
+                }
+            } else {
+                timed.await
+            };
+            response
+                .map_err(|_| ObjectProbeError::TimedOut)?
+                .map_err(|error| self.transport_error(&error))
+        })
     }
 
-    async fn require_success(
-        &self,
+    fn require_success<'a>(
+        &'a self,
         response: Response,
         deadline: Instant,
-        cancel: Option<&CancellationToken>,
-    ) -> Result<(), ObjectProbeError> {
-        if !response.status().is_success() {
-            return self.status_error(response.status());
-        }
-        self.read_response_body(response, MAX_OBJECT_RESPONSE_BYTES as u64, deadline, cancel)
-            .await
-            .map(|_| ())
+        cancel: Option<&'a CancellationToken>,
+    ) -> futures::future::BoxFuture<'a, Result<(), ObjectProbeError>> {
+        Box::pin(async move {
+            if !response.status().is_success() {
+                return self.status_error(response.status());
+            }
+            self.read_response_body(response, MAX_OBJECT_RESPONSE_BYTES as u64, deadline, cancel)
+                .await
+                .map(|_| ())
+        })
     }
 
-    async fn read_response_body(
-        &self,
+    fn read_response_body<'a>(
+        &'a self,
         response: Response,
         max_bytes: u64,
         deadline: Instant,
-        cancel: Option<&CancellationToken>,
-    ) -> Result<Vec<u8>, ObjectProbeError> {
-        if response.content_length().is_some_and(|length| length > max_bytes) {
-            return Err(ObjectProbeError::ProtocolFailure);
-        }
-        let max_bytes = usize::try_from(max_bytes).map_err(|_| ObjectProbeError::ProtocolFailure)?;
-        let mut body = Vec::with_capacity(max_bytes.min(MAX_OBJECT_RESPONSE_BYTES));
-        let mut stream = response.bytes_stream();
-        loop {
-            let next = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), stream.next());
-            let chunk = if let Some(cancel) = cancel {
-                tokio::select! {
-                    () = cancel.cancelled() => return Err(ObjectProbeError::Cancelled),
-                    chunk = next => chunk,
-                }
-            } else {
-                next.await
-            }
-            .map_err(|_| ObjectProbeError::TimedOut)?;
-            let Some(chunk) = chunk else {
-                break;
-            };
-            let chunk = chunk.map_err(|error| self.transport_error(&error))?;
-            let length = body.len().checked_add(chunk.len()).ok_or(ObjectProbeError::ProtocolFailure)?;
-            if length > max_bytes {
+        cancel: Option<&'a CancellationToken>,
+    ) -> futures::future::BoxFuture<'a, Result<Vec<u8>, ObjectProbeError>> {
+        Box::pin(async move {
+            if response.content_length().is_some_and(|length| length > max_bytes) {
                 return Err(ObjectProbeError::ProtocolFailure);
             }
-            body.extend_from_slice(&chunk);
-        }
-        Ok(body)
+            let max_bytes = usize::try_from(max_bytes).map_err(|_| ObjectProbeError::ProtocolFailure)?;
+            let mut body = Vec::with_capacity(max_bytes.min(MAX_OBJECT_RESPONSE_BYTES));
+            let mut stream = response.bytes_stream();
+            loop {
+                let next = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), stream.next());
+                let chunk = if let Some(cancel) = cancel {
+                    tokio::select! {
+                        () = cancel.cancelled() => return Err(ObjectProbeError::Cancelled),
+                        chunk = next => chunk,
+                    }
+                } else {
+                    next.await
+                }
+                .map_err(|_| ObjectProbeError::TimedOut)?;
+                let Some(chunk) = chunk else {
+                    break;
+                };
+                let chunk = chunk.map_err(|error| self.transport_error(&error))?;
+                let length = body.len().checked_add(chunk.len()).ok_or(ObjectProbeError::ProtocolFailure)?;
+                if length > max_bytes {
+                    return Err(ObjectProbeError::ProtocolFailure);
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(body)
+        })
     }
 
     fn object_url(&self, bucket: &str, object: Option<&str>) -> Result<Url, ObjectProbeError> {
@@ -659,7 +676,7 @@ impl S3ObjectProbe {
 
 impl ObjectProbe for S3ObjectProbe {
     fn probe<'a>(&'a self, request: &'a ObjectPerformanceRequest, cancel: &'a CancellationToken) -> ObjectProbeFuture<'a> {
-        Box::pin(self.execute(request, cancel))
+        self.execute(request, cancel)
     }
 }
 
@@ -724,43 +741,45 @@ pub enum ObjectPerformanceError {
     DurabilityAfterCommit(#[source] std::io::Error),
 }
 
-pub async fn measure_object(
-    request: &ObjectPerformanceRequest,
-    probe: &impl ObjectProbe,
-    cancel: &CancellationToken,
-) -> Result<ObjectMeasurement, ObjectPerformanceError> {
-    request.validate(unix_now()?)?;
-    if OBJECT_COLLECTOR_ACTIVE
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return Err(ObjectPerformanceError::Busy);
-    }
-    let _guard = ActiveGuard;
-    if cancel.is_cancelled() {
-        return Ok(terminal_measurement(
-            request,
-            ObjectOutcome::Cancelled,
-            ObjectReasonCode::Cancelled,
-            ObjectTargetReasonCode::Cancelled,
-            Duration::ZERO,
-        ));
-    }
-    let started = Instant::now();
-    // The concrete probe owns the task namespace and must observe cancellation
-    // before returning so its async cleanup cannot be dropped halfway through.
-    let result = probe.probe(request, cancel).await;
-    Ok(match result {
-        Ok(sample) if sample.transferred_bytes == request.traffic_bytes => success_measurement(request, sample),
-        Ok(_) => failed_measurement(request, started.elapsed(), ObjectTargetReasonCode::ProtocolFailure),
-        Err(ObjectProbeError::Cancelled) => terminal_measurement(
-            request,
-            ObjectOutcome::Cancelled,
-            ObjectReasonCode::Cancelled,
-            ObjectTargetReasonCode::Cancelled,
-            started.elapsed(),
-        ),
-        Err(error) => failed_measurement(request, started.elapsed(), target_reason(error)),
+pub fn measure_object<'a>(
+    request: &'a ObjectPerformanceRequest,
+    probe: &'a impl ObjectProbe,
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<ObjectMeasurement, ObjectPerformanceError>> {
+    Box::pin(async move {
+        request.validate(unix_now()?)?;
+        if OBJECT_COLLECTOR_ACTIVE
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(ObjectPerformanceError::Busy);
+        }
+        let _guard = ActiveGuard;
+        if cancel.is_cancelled() {
+            return Ok(terminal_measurement(
+                request,
+                ObjectOutcome::Cancelled,
+                ObjectReasonCode::Cancelled,
+                ObjectTargetReasonCode::Cancelled,
+                Duration::ZERO,
+            ));
+        }
+        let started = Instant::now();
+        // The concrete probe owns the task namespace and must observe cancellation
+        // before returning so its async cleanup cannot be dropped halfway through.
+        let result = probe.probe(request, cancel).await;
+        Ok(match result {
+            Ok(sample) if sample.transferred_bytes == request.traffic_bytes => success_measurement(request, sample),
+            Ok(_) => failed_measurement(request, started.elapsed(), ObjectTargetReasonCode::ProtocolFailure),
+            Err(ObjectProbeError::Cancelled) => terminal_measurement(
+                request,
+                ObjectOutcome::Cancelled,
+                ObjectReasonCode::Cancelled,
+                ObjectTargetReasonCode::Cancelled,
+                started.elapsed(),
+            ),
+            Err(error) => failed_measurement(request, started.elapsed(), target_reason(error)),
+        })
     })
 }
 

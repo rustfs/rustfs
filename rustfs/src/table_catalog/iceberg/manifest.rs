@@ -15,6 +15,7 @@
 use std::io::Read;
 
 use super::super::*;
+use futures::future::BoxFuture;
 
 const AVRO_ZSTANDARD_MAX_WINDOW_LOG: u32 = 27;
 const AVRO_MANIFEST_MAX_SCHEMA_DEPTH: usize = 64;
@@ -245,10 +246,12 @@ pub(crate) fn decode_manifest_list_avro(data: &[u8]) -> TableCatalogStoreResult<
     })
 }
 
-pub(crate) async fn decode_manifest_list_avro_async(data: Vec<u8>) -> TableCatalogStoreResult<DecodedManifestList> {
-    tokio::task::spawn_blocking(move || decode_manifest_list_avro(&data))
-        .await
-        .map_err(|err| TableCatalogStoreError::Internal(format!("manifest-list parser task failed: {err}")))?
+pub(crate) fn decode_manifest_list_avro_async(data: Vec<u8>) -> BoxFuture<'static, TableCatalogStoreResult<DecodedManifestList>> {
+    Box::pin(async move {
+        tokio::task::spawn_blocking(move || decode_manifest_list_avro(&data))
+            .await
+            .map_err(|err| TableCatalogStoreError::Internal(format!("manifest-list parser task failed: {err}")))?
+    })
 }
 
 #[allow(
@@ -357,10 +360,12 @@ pub(crate) fn decode_manifest_avro(data: &[u8]) -> TableCatalogStoreResult<Decod
     })
 }
 
-pub(crate) async fn decode_manifest_avro_async(data: Vec<u8>) -> TableCatalogStoreResult<DecodedManifest> {
-    tokio::task::spawn_blocking(move || decode_manifest_avro(&data))
-        .await
-        .map_err(|err| TableCatalogStoreError::Internal(format!("manifest parser task failed: {err}")))?
+pub(crate) fn decode_manifest_avro_async(data: Vec<u8>) -> BoxFuture<'static, TableCatalogStoreResult<DecodedManifest>> {
+    Box::pin(async move {
+        tokio::task::spawn_blocking(move || decode_manifest_avro(&data))
+            .await
+            .map_err(|err| TableCatalogStoreError::Internal(format!("manifest parser task failed: {err}")))?
+    })
 }
 
 #[derive(Clone, Copy)]

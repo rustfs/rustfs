@@ -13,26 +13,29 @@
 // limitations under the License.
 
 use super::super::*;
+use futures::future::BoxFuture;
 
-pub(crate) async fn read_table_metadata_value<B>(
-    backend: &B,
-    table_bucket: &str,
-    metadata_location: &str,
-) -> TableCatalogStoreResult<Option<serde_json::Value>>
+pub(crate) fn read_table_metadata_value<'a, B>(
+    backend: &'a B,
+    table_bucket: &'a str,
+    metadata_location: &'a str,
+) -> BoxFuture<'a, TableCatalogStoreResult<Option<serde_json::Value>>>
 where
     B: TableCatalogObjectBackend,
 {
-    let Some(object) = backend
-        .read_object_limited(table_bucket, metadata_location, TABLE_METADATA_JSON_MAX_SIZE)
-        .await?
-    else {
-        return Ok(None);
-    };
-    let metadata_location = metadata_location.to_string();
-    tokio::task::spawn_blocking(move || decode_table_metadata_json(&metadata_location, &object.data))
-        .await
-        .map_err(|err| TableCatalogStoreError::Internal(format!("table metadata parser task failed: {err}")))?
-        .map(Some)
+    Box::pin(async move {
+        let Some(object) = backend
+            .read_object_limited(table_bucket, metadata_location, TABLE_METADATA_JSON_MAX_SIZE)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let metadata_location = metadata_location.to_string();
+        tokio::task::spawn_blocking(move || decode_table_metadata_json(&metadata_location, &object.data))
+            .await
+            .map_err(|err| TableCatalogStoreError::Internal(format!("table metadata parser task failed: {err}")))?
+            .map(Some)
+    })
 }
 
 pub(crate) fn metadata_log_locations_matching(
@@ -61,38 +64,40 @@ pub(crate) fn metadata_log_locations_matching(
     locations
 }
 
-pub(crate) async fn metadata_locations_for_protected_snapshot_refs_matching<B>(
-    backend: &B,
-    table_bucket: &str,
-    current_metadata: &serde_json::Value,
-    metadata_locations: &[String],
-    is_valid_location: impl Fn(&str) -> bool + Send,
-) -> TableCatalogStoreResult<BTreeSet<String>>
+pub(crate) fn metadata_locations_for_protected_snapshot_refs_matching<'a, B>(
+    backend: &'a B,
+    table_bucket: &'a str,
+    current_metadata: &'a serde_json::Value,
+    metadata_locations: &'a [String],
+    is_valid_location: impl Fn(&str) -> bool + Send + 'a,
+) -> BoxFuture<'a, TableCatalogStoreResult<BTreeSet<String>>>
 where
     B: TableCatalogObjectBackend,
 {
-    let protected_snapshot_ids = protected_ref_snapshot_ids(current_metadata);
-    if protected_snapshot_ids.is_empty() {
-        return Ok(BTreeSet::new());
-    }
+    Box::pin(async move {
+        let protected_snapshot_ids = protected_ref_snapshot_ids(current_metadata);
+        if protected_snapshot_ids.is_empty() {
+            return Ok(BTreeSet::new());
+        }
 
-    let mut retained = BTreeSet::new();
-    for metadata_location in metadata_locations {
-        if !is_valid_location(metadata_location) {
-            continue;
-        }
-        match read_table_metadata_value(backend, table_bucket, metadata_location).await {
-            Ok(Some(metadata)) if metadata_contains_protected_snapshot_ref(&metadata, &protected_snapshot_ids) => {
-                retained.insert(metadata_location.clone());
+        let mut retained = BTreeSet::new();
+        for metadata_location in metadata_locations {
+            if !is_valid_location(metadata_location) {
+                continue;
             }
-            Ok(Some(_)) | Ok(None) => {}
-            Err(TableCatalogStoreError::Invalid(_)) => {
-                retained.insert(metadata_location.clone());
+            match read_table_metadata_value(backend, table_bucket, metadata_location).await {
+                Ok(Some(metadata)) if metadata_contains_protected_snapshot_ref(&metadata, &protected_snapshot_ids) => {
+                    retained.insert(metadata_location.clone());
+                }
+                Ok(Some(_)) | Ok(None) => {}
+                Err(TableCatalogStoreError::Invalid(_)) => {
+                    retained.insert(metadata_location.clone());
+                }
+                Err(err) => return Err(err),
             }
-            Err(err) => return Err(err),
         }
-    }
-    Ok(retained)
+        Ok(retained)
+    })
 }
 
 pub(crate) fn protected_ref_snapshot_ids(current_metadata: &serde_json::Value) -> BTreeSet<i64> {

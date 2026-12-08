@@ -129,34 +129,36 @@ impl CredentialStore {
         self.read(CREDENTIAL_FILE)
     }
 
-    pub(crate) async fn lock(&self) -> Result<CredentialLock, CredentialStoreError> {
-        let directory = self.directory.clone();
-        tokio::task::spawn_blocking(move || {
-            fs::create_dir_all(&directory).map_err(|source| CredentialStoreError::Io {
-                path: directory.clone(),
-                source,
-            })?;
-            let path = directory.join(LOCK_FILE);
-            let mut options = fs::OpenOptions::new();
-            options.create(true).truncate(false).read(true).write(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt as _;
-                options.mode(FILE_MODE);
-            }
-            let file = options.open(&path).map_err(|source| CredentialStoreError::Io {
-                path: path.clone(),
-                source,
-            })?;
-            check_mode(&path)?;
-            file.lock().map_err(|source| CredentialStoreError::Io { path, source })?;
-            Ok(CredentialLock { _file: file })
+    pub(crate) fn lock(&self) -> futures::future::BoxFuture<'_, Result<CredentialLock, CredentialStoreError>> {
+        Box::pin(async move {
+            let directory = self.directory.clone();
+            tokio::task::spawn_blocking(move || {
+                fs::create_dir_all(&directory).map_err(|source| CredentialStoreError::Io {
+                    path: directory.clone(),
+                    source,
+                })?;
+                let path = directory.join(LOCK_FILE);
+                let mut options = fs::OpenOptions::new();
+                options.create(true).truncate(false).read(true).write(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    options.mode(FILE_MODE);
+                }
+                let file = options.open(&path).map_err(|source| CredentialStoreError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+                check_mode(&path)?;
+                file.lock().map_err(|source| CredentialStoreError::Io { path, source })?;
+                Ok(CredentialLock { _file: file })
+            })
+            .await
+            .map_err(|source| CredentialStoreError::Io {
+                path: self.directory.join(LOCK_FILE),
+                source: io::Error::other(source),
+            })?
         })
-        .await
-        .map_err(|source| CredentialStoreError::Io {
-            path: self.directory.join(LOCK_FILE),
-            source: io::Error::other(source),
-        })?
     }
 
     pub(crate) fn save(&self, credential: &DeviceCredential) -> Result<(), CredentialStoreError> {

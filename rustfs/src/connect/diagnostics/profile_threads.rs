@@ -210,18 +210,20 @@ fn runtime_sample(
     })
 }
 
-pub async fn export_thread_profile(
-    request: &ProfileCaptureRequest,
+pub fn export_thread_profile<'a>(
+    request: &'a ProfileCaptureRequest,
     scope: ThreadProfileScope,
-    key: &DeviceIdentity,
-    cancel: &CancellationToken,
-) -> Result<SignedProfileExport, ProfileError> {
-    let owned_request = request.clone();
-    let owned_cancel = cancel.clone();
-    let result = tokio::task::spawn_blocking(move || capture_thread_profile(&owned_request, scope, &owned_cancel))
-        .await
-        .map_err(|_| ProfileError::CollectionFailed)??;
-    encode_signed_profile_export(request, &result, key, cancel)
+    key: &'a DeviceIdentity,
+    cancel: &'a CancellationToken,
+) -> futures::future::BoxFuture<'a, Result<SignedProfileExport, ProfileError>> {
+    Box::pin(async move {
+        let owned_request = request.clone();
+        let owned_cancel = cancel.clone();
+        let result = tokio::task::spawn_blocking(move || capture_thread_profile(&owned_request, scope, &owned_cancel))
+            .await
+            .map_err(|_| ProfileError::CollectionFailed)??;
+        encode_signed_profile_export(request, &result, key, cancel)
+    })
 }
 
 #[cfg(target_os = "linux")]
