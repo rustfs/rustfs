@@ -1104,29 +1104,17 @@ fn prepare_cycle_for_usage_floor_bootstrap(
     }
 }
 
-/// Overwrite an unreadable usage floor with a bootstrap marker using the
-/// file's current revision for CAS. A successful publish leaves a
-/// `BootstrapPending` floor that the normal load path picks up on retry.
-/// Returns `Err` when the floor is not even readable (transient I/O) so the
-/// caller keeps the supervisor-retry behavior instead of rebuilding.
+/// Overwrite an unreadable or legacy identity-less usage floor with a fenced
+/// bootstrap marker using CAS and remove stale companion slots. A successful
+/// publish leaves a `BootstrapPending` floor that the normal load path picks
+/// up on retry. Returns `Err` when any slot is unreadable due to transient I/O
+/// so the caller keeps the supervisor-retry behavior instead of rebuilding.
 async fn rebuild_unreadable_usage_floor(
     storeapi: Arc<impl ScannerObjectIO + ScannerConfigObjectDelete>,
+    cycle_leader_epoch: u64,
+    owns_rebuild: impl Fn() -> bool + Sync,
 ) -> Result<(), ScannerError> {
-    let Some(expected_epoch) = scanner_publication_epoch(storeapi.clone()).await else {
-        return Err(ScannerError::Other("scanner usage floor rebuild is blocked by data movement".to_string()));
-    };
-    let (_data, revision) = read_config_with_revision(storeapi.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str())
-        .await
-        .map_err(|err| ScannerError::Other(format!("scanner usage floor revision unreadable for rebuild: {err}")))?;
-    publish_scanner_usage_bootstrap_primary(
-        storeapi,
-        &revision,
-        expected_epoch,
-        None,
-        ScannerUsageBootstrapPublishContext::Recovery,
-        || true,
-    )
-    .await
+    rebuild_unreadable_usage_floor_slots(storeapi, cycle_leader_epoch, owns_rebuild).await
 }
 
 pub async fn init_data_scanner(ctx: CancellationToken, storeapi: Arc<ECStore>) {
@@ -3543,6 +3531,7 @@ where
             Err(err) => usage_floor_result = Err(err),
         }
     }
+    let mut rebuilt_unreadable_usage_floor = false;
     // backlog#2918: after dual-corruption recovery has been attempted an
     // unreadable floor is no longer a quota proof. Report the failure, then
     // rebuild through a CAS overwrite before giving up. Transient I/O errors
@@ -3560,7 +3549,11 @@ where
             "Scanner usage floor is unreadable after recovery; attempting rebuild"
         );
         record_scanner_usage_floor_failure(error);
-        if rebuild_unreadable_usage_floor(storeapi.clone()).await.is_ok() {
+        if rebuild_unreadable_usage_floor(storeapi.clone(), leader_epoch, || !ctx.is_cancelled() && !guard.is_lock_lost())
+            .await
+            .is_ok()
+        {
+            rebuilt_unreadable_usage_floor = true;
             usage_floor_result = persisted_usage_floor_for_startup(storeapi.clone(), true).await;
         }
     }
@@ -3583,8 +3576,16 @@ where
             return Ok(finish_scanner_leader_iteration(false, "usage_floor_load_failed", error).await);
         }
     };
-    let (allow_usage_floor_bootstrap_pending, usage_floor_cycle_reset_policy) =
+    let (allow_usage_floor_bootstrap_pending, mut usage_floor_cycle_reset_policy) =
         prepare_cycle_for_usage_floor_bootstrap(&mut cycle_info, usage_floor, usage_floor_startup);
+    if rebuilt_unreadable_usage_floor && matches!(usage_floor_startup, PersistedUsageFloorStartup::BootstrapPending) {
+        let next = cycle_info.next;
+        cycle_info = CurrentCycle {
+            next,
+            ..Default::default()
+        };
+        usage_floor_cycle_reset_policy = ScannerCycleResetPolicy::ResetCoveragePreservingNext;
+    }
     let mut usage_bootstrap_rebuild = ScannerUsageBootstrapRebuild::from_startup(usage_floor_startup);
     apply_persisted_usage_floor(&mut cycle_info, &mut leader_epoch, usage_floor);
     match usage_floor_startup {

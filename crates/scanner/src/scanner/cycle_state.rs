@@ -2871,6 +2871,112 @@ pub(super) async fn reset_scanner_usage_state_slots_for_full_rebuild(
     Ok(reset_paths)
 }
 
+fn slot_observed_epoch(slot: &ScannerUsageStateResetSlot) -> u64 {
+    let Some(data) = slot.data.as_deref() else {
+        return 0;
+    };
+    if slot.path == DATA_USAGE_RECOVERY_PATH.as_str() {
+        return decode_legacy_incomplete_usage_floor_recovery_marker(data)
+            .map(|marker| marker.leader_epoch)
+            .unwrap_or_default();
+    }
+    serde_json::from_slice::<DataUsageInfo>(data)
+        .map(|usage| usage_epoch(&usage))
+        .unwrap_or_default()
+}
+
+/// Rebuild an unreadable or legacy identity-less usage floor into a fenced
+/// `BootstrapPending` primary at `buckets/.usage.v2.json` and remove stale
+/// companion slots (`buckets/.usage.v2.json.bkp`, `buckets/.usage.json`,
+/// `buckets/.usage.json.bkp`, `buckets/.usage.observed.json`, and any
+/// recovery marker). Transient read errors while inspecting slots fail before
+/// mutating state so the caller keeps the supervisor-retry path.
+pub(super) async fn rebuild_unreadable_usage_floor_slots(
+    storeapi: Arc<impl ScannerObjectIO + ScannerConfigObjectDelete>,
+    cycle_leader_epoch: u64,
+    owns_rebuild: impl Fn() -> bool + Sync,
+) -> Result<(), ScannerError> {
+    if !owns_rebuild() {
+        return Err(ScannerError::Other("scanner usage floor rebuild ownership was lost".to_string()));
+    }
+    let Some(expected_epoch) = scanner_publication_epoch(storeapi.clone()).await else {
+        return Err(ScannerError::Other("scanner usage floor rebuild is blocked by data movement".to_string()));
+    };
+    let slots = read_dual_recovery_slots(storeapi.clone()).await?;
+    let primary = slots
+        .iter()
+        .find(|slot| slot.path == DATA_USAGE_OBJ_NAME_PATH.as_str())
+        .ok_or_else(|| ScannerError::Other("scanner usage floor rebuild primary slot was not inspected".to_string()))?;
+
+    let max_other_epoch = slots
+        .iter()
+        .filter(|slot| slot.path != DATA_USAGE_OBJ_NAME_PATH.as_str())
+        .map(slot_observed_epoch)
+        .max()
+        .unwrap_or_default();
+    let max_observed_epoch = cycle_leader_epoch.max(max_other_epoch).max(slot_observed_epoch(primary));
+
+    if let Ok(Some(resume_epoch)) = usage_state_reset_resume_epoch(&slots)
+        && resume_epoch >= cycle_leader_epoch
+        && resume_epoch > max_other_epoch
+    {
+        reset_scanner_usage_state_slots_for_full_rebuild(storeapi, &slots, expected_epoch, resume_epoch, owns_rebuild).await?;
+        return Ok(());
+    }
+
+    let rebuild_epoch = max_observed_epoch
+        .checked_add(1)
+        // Ordinary leadership claim must still advance once more before work.
+        .filter(|epoch| epoch.checked_add(1).is_some_and(|claimed| claimed < u64::MAX))
+        .ok_or_else(|| ScannerError::Other("scanner usage floor rebuild epoch is exhausted".to_string()))?;
+
+    publish_scanner_usage_bootstrap_primary(
+        storeapi.clone(),
+        &primary.revision,
+        expected_epoch,
+        Some(rebuild_epoch),
+        ScannerUsageBootstrapPublishContext::Recovery,
+        &owns_rebuild,
+    )
+    .await?;
+
+    let (data, intent_revision) = read_config_with_revision(storeapi.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str())
+        .await
+        .map_err(|err| ScannerError::Other(format!("failed to inspect scanner usage rebuild intent: {err}")))?;
+    data.as_deref()
+        .and_then(|data| serde_json::from_slice::<DataUsageInfo>(data).ok())
+        .filter(|usage| data_usage_info_is_bootstrap_pending(usage) && usage.scanner_epoch == Some(rebuild_epoch))
+        .ok_or_else(|| ScannerError::Other("scanner usage rebuild intent changed before cleanup".to_string()))?;
+    if !matches!(intent_revision, DataUsageCacheRevision::Etag(_)) {
+        return Err(ScannerError::Other("scanner usage rebuild intent has no revision".to_string()));
+    }
+
+    for slot in slots.iter().filter(|slot| slot.path != DATA_USAGE_OBJ_NAME_PATH.as_str()) {
+        let revision = read_config_revision(storeapi.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str())
+            .await
+            .map_err(|err| ScannerError::Other(format!("failed to verify scanner usage rebuild intent: {err}")))?;
+        if revision != intent_revision {
+            return Err(ScannerError::Other("scanner usage rebuild intent changed during cleanup".to_string()));
+        }
+        if !owns_rebuild() {
+            return Err(ScannerError::Other("scanner usage floor rebuild ownership was lost".to_string()));
+        }
+        let _ = delete_usage_state_reset_slot(storeapi.clone(), slot, expected_epoch, &owns_rebuild).await?;
+    }
+
+    let revision = read_config_revision(storeapi.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str())
+        .await
+        .map_err(|err| ScannerError::Other(format!("failed to confirm scanner usage rebuild intent: {err}")))?;
+    if revision != intent_revision || !owns_rebuild() {
+        return Err(ScannerError::Other(
+            "scanner usage rebuild intent or ownership changed before completion".to_string(),
+        ));
+    }
+    invalidate_admin_data_usage_snapshot_cache().await;
+    invalidate_data_usage_snapshot_cache().await;
+    Ok(())
+}
+
 fn usage_state_reset_resume_epoch(slots: &[ScannerUsageStateResetSlot]) -> Result<Option<u64>, ScannerError> {
     let primary = slots.iter().find(|slot| slot.path == DATA_USAGE_OBJ_NAME_PATH.as_str());
     let usage = primary

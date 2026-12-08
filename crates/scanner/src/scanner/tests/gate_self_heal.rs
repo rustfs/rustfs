@@ -156,6 +156,155 @@ async fn usage_floor_load_failure_rebuilds_and_recovers_without_restart() {
     crate::runtime_config::refresh_scanner_runtime_config_for_tests();
 }
 
+/// Upgrading from pre-v2 releases such as 1.0.0-beta.11 leaves legacy
+/// `buckets/.usage.json` and `buckets/.usage.json.bkp` snapshots without
+/// `scanner_cycle`, `scanner_epoch`, or `usage_snapshot_complete`. Automatic
+/// rebuild must publish a fenced bootstrap marker at `buckets/.usage.v2.json`
+/// and clean up the legacy slots instead of deadlocking on backup conflicts.
+#[tokio::test]
+#[serial]
+async fn legacy_beta11_usage_floor_with_backup_rebuilds_and_recovers_without_restart() {
+    temp_env::async_with_vars(SUPERVISOR_ENV, async {
+        crate::runtime_config::refresh_scanner_runtime_config_for_tests();
+        crate::scanner_io::clear_dirty_usage_buckets_for_tests();
+        reset_recovery_status();
+        let (_dir, store) = setup_scanner_cycle_store_with_usage_baseline(false).await;
+
+        let legacy_usage = DataUsageInfo {
+            last_update: Some(std::time::SystemTime::UNIX_EPOCH),
+            objects_total_count: 1,
+            versions_total_count: 1,
+            objects_total_size: 16,
+            buckets_count: 1,
+            buckets_usage: HashMap::from([(
+                "legacy-bucket".to_string(),
+                rustfs_data_usage::BucketUsageInfo {
+                    size: 16,
+                    objects_count: 1,
+                    versions_count: 1,
+                    ..Default::default()
+                },
+            )]),
+            bucket_sizes: HashMap::from([("legacy-bucket".to_string(), 16)]),
+            ..Default::default()
+        };
+        let encoded = serde_json::to_vec(&legacy_usage).expect("legacy usage should encode");
+        save_config(store.clone(), LEGACY_DATA_USAGE_OBJ_NAME_PATH.as_str(), encoded.clone())
+            .await
+            .expect("legacy primary usage should persist");
+        save_config(
+            store.clone(),
+            format!("{}.bkp", LEGACY_DATA_USAGE_OBJ_NAME_PATH.as_str()).as_str(),
+            encoded,
+        )
+        .await
+        .expect("legacy backup usage should persist");
+        assert!(
+            persisted_usage_floor_for_startup(store.clone(), true).await.is_err(),
+            "legacy beta.11 usage snapshot without scanner_cycle must trigger rebuild"
+        );
+
+        assert!(!crate::scanner_runtime_initialized(), "test must own the scanner runtime");
+        let ctx = CancellationToken::new();
+        let _cancel_on_drop = ctx.clone().drop_guard();
+        init_data_scanner_with_storage(ctx.clone(), store.clone(), ScannerRuntimeGuard::new()).await;
+
+        let healthy = wait_for_recovery_state("healthy").await;
+        assert!(!healthy.retryable, "rebuild must clear the retry budget: {healthy:?}");
+        assert_ne!(healthy.state, "paused", "rebuild must not report a terminal pause");
+        wait_for_persisted_cycle(&store, |cycle, _| cycle.next >= 1).await;
+        let v2_raw = read_config(store.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str())
+            .await
+            .expect("v2 usage snapshot should be published after legacy rebuild");
+        let v2_usage: DataUsageInfo = serde_json::from_slice(&v2_raw).expect("v2 usage should decode");
+        assert!(v2_usage.usage_snapshot_complete, "rebuilt v2 usage must complete: {v2_usage:?}");
+        assert!(
+            v2_usage.scanner_epoch.is_some_and(|epoch| epoch >= 2),
+            "rebuilt v2 usage must carry a fenced epoch above the legacy rebuild floor: {v2_usage:?}"
+        );
+        if let Ok(legacy_raw) = read_config(store.clone(), LEGACY_DATA_USAGE_OBJ_NAME_PATH.as_str()).await {
+            let legacy_after: DataUsageInfo =
+                serde_json::from_slice(&legacy_raw).expect("re-mirrored legacy usage should decode");
+            assert!(
+                legacy_after.usage_snapshot_complete && legacy_after.scanner_epoch.is_some(),
+                "legacy slot must not retain the stale pre-v2 beta.11 snapshot: {legacy_after:?}"
+            );
+        }
+        stop_supervisor(ctx).await;
+        global_metrics().set_cycle(None).await;
+        crate::scanner_io::clear_dirty_usage_buckets_for_tests();
+    })
+    .await;
+    crate::runtime_config::refresh_scanner_runtime_config_for_tests();
+}
+
+#[tokio::test]
+async fn rebuild_unreadable_usage_floor_fences_epoch_above_backups_and_tolerates_legacy_peer_writes() {
+    let store = Arc::new(MemoryConfigStore::default());
+    let mut v2_backup = complete_usage_with_bucket_count(Some(std::time::SystemTime::UNIX_EPOCH), 0);
+    v2_backup.scanner_epoch = Some(4);
+    v2_backup.scanner_cycle = Some(7);
+    save_config(
+        store.clone(),
+        DATA_USAGE_OBJ_NAME_PATH.as_str(),
+        serde_json::to_vec(&DataUsageInfo::default()).expect("identity-less usage should encode"),
+    )
+    .await
+    .expect("corrupt v2 primary should persist");
+    save_config(
+        store.clone(),
+        format!("{}.bkp", DATA_USAGE_OBJ_NAME_PATH.as_str()).as_str(),
+        serde_json::to_vec(&v2_backup).expect("v2 backup should encode"),
+    )
+    .await
+    .expect("v2 backup should persist");
+    let legacy_usage = DataUsageInfo {
+        last_update: Some(std::time::SystemTime::UNIX_EPOCH),
+        ..Default::default()
+    };
+    let legacy_bytes = serde_json::to_vec(&legacy_usage).expect("legacy usage should encode");
+    save_config(store.clone(), LEGACY_DATA_USAGE_OBJ_NAME_PATH.as_str(), legacy_bytes.clone())
+        .await
+        .expect("legacy primary should persist");
+    save_config(
+        store.clone(),
+        format!("{}.bkp", LEGACY_DATA_USAGE_OBJ_NAME_PATH.as_str()).as_str(),
+        legacy_bytes.clone(),
+    )
+    .await
+    .expect("legacy backup should persist");
+
+    rebuild_unreadable_usage_floor(store.clone(), 3, || true)
+        .await
+        .expect("rebuild should publish a fenced bootstrap marker and clear companion slots");
+
+    let (floor, startup) = persisted_usage_floor_for_startup(store.clone(), true)
+        .await
+        .expect("rebuilt floor must load cleanly");
+    assert_eq!(startup, PersistedUsageFloorStartup::BootstrapPending);
+    assert_eq!(floor.leader_epoch, 5);
+
+    // During a rolling upgrade from 1.0.0-beta.11, an unupgraded peer may still
+    // rewrite legacy `.usage.json` / `.usage.json.bkp` with epoch 0. Because the
+    // rebuilt bootstrap marker is fenced at epoch 5, startup must still accept it.
+    save_config(store.clone(), LEGACY_DATA_USAGE_OBJ_NAME_PATH.as_str(), legacy_bytes.clone())
+        .await
+        .expect("legacy peer primary rewrite should persist");
+    save_config(
+        store.clone(),
+        format!("{}.bkp", LEGACY_DATA_USAGE_OBJ_NAME_PATH.as_str()).as_str(),
+        legacy_bytes,
+    )
+    .await
+    .expect("legacy peer backup rewrite should persist");
+
+    let (floor_after_legacy_write, startup_after_legacy_write) = persisted_usage_floor_for_startup(store, true)
+        .await
+        .expect("fenced bootstrap must stay valid if an older peer rewrites legacy usage files");
+    assert_eq!(startup_after_legacy_write, PersistedUsageFloorStartup::BootstrapPending);
+    assert_eq!(floor_after_legacy_write.leader_epoch, 5);
+}
+
 async fn seed_transient_cycle_read_failure() -> ScannerCycleRecoveryStatus {
     let store = Arc::new(MemoryConfigStore::default());
     store.read_errors.lock().await.insert(
