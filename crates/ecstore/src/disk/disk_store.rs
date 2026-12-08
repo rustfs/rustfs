@@ -2346,6 +2346,7 @@ impl LocalDiskWrapper {
         limit: u32,
     ) -> Result<super::DeleteRecoveryPage> {
         self.check_scanner_handle()?;
+        let reservation = self.disk.reserve_public_delete_discovery(volume, cursor, limit)?;
         let cancel = current_disk_io_context().map_or_else(CancellationToken::new, |context| context.cancellation.child_token());
         let _cancel_on_drop = cancel.clone().drop_guard();
         let retired = self.retirement_token();
@@ -2406,7 +2407,7 @@ impl LocalDiskWrapper {
                 |permit| async move {
                     super::io_admission::spawn_blocking_with_disk_io_permit(permit, move || {
                         let _lease = lease;
-                        disk.advance_public_delete_discovery(&volume, cursor, limit, &cancel, &retired)
+                        disk.advance_public_delete_discovery(&volume, reservation, limit, &cancel, &retired)
                     })
                     .await
                     .map_err(DiskError::other)?
@@ -5004,6 +5005,36 @@ mod tests {
             .expect("first page succeeds");
         assert_eq!(first_page.transactions.len(), 1);
         let cursor = first_page.next.expect("continuation cursor");
+        {
+            let lease = wrapper
+                .disk
+                .lock_delete_discovery_bucket("bucket")
+                .await
+                .expect("hold bucket discovery lease");
+            let mut pending = Box::pin(wrapper.discover_delete_transactions("bucket", None, Some(cursor.clone()), 1));
+            assert!(
+                futures::poll!(&mut pending).is_pending(),
+                "the first continuation waits for the bucket lease"
+            );
+            let too_large = wrapper.discover_delete_transactions("bucket", None, Some(cursor.clone()), 257);
+            let duplicate = wrapper.discover_delete_transactions("bucket", None, Some(cursor.clone()), 1);
+            let missing = wrapper.discover_delete_transactions(
+                "bucket",
+                None,
+                Some(crate::disk::DeleteRecoveryCursor { token: Uuid::new_v4() }),
+                1,
+            );
+            let (too_large, duplicate, missing) =
+                tokio::time::timeout(Duration::from_millis(100), async { tokio::join!(too_large, duplicate, missing) })
+                    .await
+                    .expect("cursor rejection must not wait for the held bucket lease");
+            assert!(matches!(too_large, Err(DiskError::InvalidPath)));
+            assert!(matches!(duplicate, Err(DiskError::DiskOngoingReq)));
+            assert!(matches!(missing, Err(DiskError::FileNotFound)));
+            assert_eq!(wrapper.metrics_snapshot().total_errors_timeout, 0);
+            drop(pending);
+            drop(lease);
+        }
 
         let held = crate::disk::with_background_disk_io(CancellationToken::new(), wrapper.acquire_disk_io_permit())
             .await

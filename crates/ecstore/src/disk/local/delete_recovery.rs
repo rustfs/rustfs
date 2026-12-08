@@ -47,6 +47,8 @@ fn open_discovery_entries(path: &Path) -> std::io::Result<DiscoveryEntries> {
 
 pub(crate) struct DiscoverySession {
     disk_root: PathBuf,
+    #[cfg(target_os = "linux")]
+    mount_identity: Option<ReplacementMountIdentity>,
     volume: String,
     object: Option<String>,
     root: PathBuf,
@@ -2224,10 +2226,29 @@ impl LocalDisk {
         Ok((transactions, (!complete).then_some(session)))
     }
 
-    pub(in crate::disk) fn advance_public_delete_discovery(
+    pub(in crate::disk) fn reserve_public_delete_discovery(
         &self,
         volume: &str,
         cursor: Option<DeleteRecoveryCursor>,
+        limit: u32,
+    ) -> Result<PublicDeleteDiscoveryPage> {
+        if !safe_path(volume, false) || volume.contains('/') {
+            return Err(DiskError::InvalidPath);
+        }
+        let resumed = cursor.is_some();
+        let (token, session) = self.take_delete_discovery_cursor(volume, None, cursor, limit, true)?;
+        Ok(PublicDeleteDiscoveryPage {
+            token,
+            resumed,
+            session,
+            page: None,
+        })
+    }
+
+    pub(in crate::disk) fn advance_public_delete_discovery(
+        &self,
+        volume: &str,
+        mut reply: PublicDeleteDiscoveryPage,
         limit: u32,
         cancel: &tokio_util::sync::CancellationToken,
         retired: &tokio_util::sync::CancellationToken,
@@ -2239,14 +2260,6 @@ impl LocalDisk {
             return Err(DiskError::DiskOngoingReq);
         }
         let path = self.delete_discovery_path(volume, None)?;
-        let resumed = cursor.is_some();
-        let (token, session) = Self::take_delete_discovery_cursor(volume, None, cursor, limit, true)?;
-        let mut reply = PublicDeleteDiscoveryPage {
-            token,
-            resumed,
-            session,
-            page: None,
-        };
         if let Some(session) = reply.session.as_ref() {
             self.validate_delete_discovery_owner(session)?;
         }
@@ -2318,6 +2331,8 @@ impl LocalDisk {
         let (mount, root) = (std::fs::File::open(self.io_root()).map_err(to_file_error)?, path.to_owned());
         Ok(DiscoverySession {
             disk_root: self.io_root().to_path_buf(),
+            #[cfg(target_os = "linux")]
+            mount_identity: self.mount_lease_identity,
             volume: volume.to_owned(),
             object: object.map(str::to_owned),
             root,
@@ -2418,7 +2433,7 @@ impl LocalDisk {
         limit: u32,
     ) -> Result<DeleteRecoveryPage> {
         let path = self.delete_discovery_path(volume, object)?;
-        let (token, session) = Self::take_delete_discovery_cursor(volume, object, cursor, limit, false)?;
+        let (token, session) = self.take_delete_discovery_cursor(volume, object, cursor, limit, false)?;
         let session = match session {
             Some(session) => session,
             None => self.new_delete_discovery_session(volume, object, &path)?,
@@ -2428,6 +2443,7 @@ impl LocalDisk {
     }
 
     fn take_delete_discovery_cursor(
+        &self,
         volume: &str,
         object: Option<&str>,
         cursor: Option<DeleteRecoveryCursor>,
@@ -2443,7 +2459,16 @@ impl LocalDisk {
         let mut sessions = DISCOVERY_SESSIONS.lock();
         let slot = sessions.get_mut(&cursor.token).ok_or(DiskError::FileNotFound)?;
         let session = slot.as_ref().ok_or(DiskError::DiskOngoingReq)?;
-        if session.volume != volume || session.object.as_deref() != object || session.touched.elapsed() > Duration::from_secs(300)
+        if session.disk_root != self.io_root()
+            || session.volume != volume
+            || session.object.as_deref() != object
+            || session.touched.elapsed() > Duration::from_secs(300)
+        {
+            return Err(DiskError::InvalidPath);
+        }
+        #[cfg(target_os = "linux")]
+        if let (Some(original), Some(current)) = (session.mount_identity, self.mount_lease_identity)
+            && original != current
         {
             return Err(DiskError::InvalidPath);
         }
@@ -9240,37 +9265,57 @@ mod tests {
             std::fs::create_dir_all(&proof).expect("transaction directory");
             std::fs::write(proof.join(STORAGE_FORMAT_FILE_BACKUP), b"legacy backup").expect("discoverable backup");
         }
+        let first = disk
+            .reserve_public_delete_discovery("recovery", None, 1)
+            .expect("reserve new scan");
         let initial = disk
-            .advance_public_delete_discovery("recovery", None, 1, &cancel, &cancel)
+            .advance_public_delete_discovery("recovery", first, 1, &cancel, &cancel)
             .expect("first page")
             .finish()
             .expect("publish initial cursor");
         let cursor = initial.next.expect("there are more keys");
+        let (_other_root, other_disk, _, _) = fixture().await;
+        assert!(matches!(
+            other_disk.reserve_public_delete_discovery("recovery", Some(cursor.clone()), 2),
+            Err(DiskError::InvalidPath)
+        ));
+        let reserved = disk
+            .reserve_public_delete_discovery("recovery", Some(cursor.clone()), 2)
+            .expect("reserve cursor");
         let abandoned = disk
-            .advance_public_delete_discovery("recovery", Some(cursor.clone()), 2, &cancel, &cancel)
+            .advance_public_delete_discovery("recovery", reserved, 2, &cancel, &cancel)
             .expect("native walk completes before the caller receives it");
         let expected = abandoned.page.as_ref().expect("page was produced").0.clone();
         assert_eq!(expected.len(), 2);
         assert!(matches!(
-            disk.advance_public_delete_discovery("recovery", Some(cursor.clone()), 2, &cancel, &cancel),
+            disk.reserve_public_delete_discovery("recovery", Some(cursor.clone()), 2),
             Err(DiskError::DiskOngoingReq)
         ));
         drop(abandoned);
 
+        let reserved = disk
+            .reserve_public_delete_discovery("recovery", Some(cursor), 1)
+            .expect("reserve retry");
         let replay = disk
-            .advance_public_delete_discovery("recovery", Some(cursor), 1, &cancel, &cancel)
+            .advance_public_delete_discovery("recovery", reserved, 1, &cancel, &cancel)
             .expect("retry the same cursor with a smaller page")
             .finish()
             .expect("publish replay");
         assert_eq!(replay.transactions, expected[..1]);
+        let reserved = disk
+            .reserve_public_delete_discovery("recovery", replay.next, 1)
+            .expect("reserve remainder");
         let remainder = disk
-            .advance_public_delete_discovery("recovery", replay.next, 1, &cancel, &cancel)
+            .advance_public_delete_discovery("recovery", reserved, 1, &cancel, &cancel)
             .expect("retry retains the remainder")
             .finish()
             .expect("publish the remainder");
         assert_eq!(remainder.transactions, expected[1..]);
+        let reserved = disk
+            .reserve_public_delete_discovery("recovery", remainder.next, 256)
+            .expect("reserve final page");
         let last = disk
-            .advance_public_delete_discovery("recovery", remainder.next, 256, &cancel, &cancel)
+            .advance_public_delete_discovery("recovery", reserved, 256, &cancel, &cancel)
             .expect("continue the actual traversal")
             .finish()
             .expect("finish traversal");
