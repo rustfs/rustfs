@@ -5329,10 +5329,10 @@ impl SetDisks {
             // object's sealed checksum out of band; ignore it on ordinary writes.
             if (opts.replication_request || opts.data_movement)
                 && let Some(cssum) =
-                    rustfs_utils::http::get_header_map(&user_defined, rustfs_utils::http::SUFFIX_REPLICATION_SSEC_CRC)
+                    rustfs_utils::http::get_header_map_ref(&user_defined, rustfs_utils::http::SUFFIX_REPLICATION_SSEC_CRC)
                 && !cssum.is_empty()
             {
-                fi.checksum = base64_simd::STANDARD.decode_to_vec(&cssum).ok().map(bytes::Bytes::from);
+                fi.checksum = base64_simd::STANDARD.decode_to_vec(cssum).ok().map(bytes::Bytes::from);
                 rustfs_utils::http::remove_header_map(&mut user_defined, rustfs_utils::http::SUFFIX_REPLICATION_SSEC_CRC);
             }
 
