@@ -2022,9 +2022,27 @@ impl Disk {
         }
     }
 
-    pub(crate) async fn probe_quorum_recovery_if_faulty(&self) -> bool {
+    pub(crate) fn is_quorum_recovery_bypassed(&self) -> bool {
         match self {
-            Disk::Remote(remote_disk) => remote_disk.probe_quorum_recovery_if_faulty().await,
+            Disk::Remote(remote_disk) => remote_disk.is_quorum_recovery_bypassed(),
+            Disk::Local(_) => false,
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => false,
+        }
+    }
+
+    pub(crate) fn remote_peer_addr(&self) -> Option<&str> {
+        match self {
+            Disk::Remote(remote_disk) => Some(remote_disk.peer_addr()),
+            Disk::Local(_) => None,
+            #[cfg(feature = "dst")]
+            Disk::Sim(_) => None,
+        }
+    }
+
+    pub(crate) async fn probe_quorum_recovery_if_bypassed(&self) -> bool {
+        match self {
+            Disk::Remote(remote_disk) => remote_disk.probe_quorum_recovery_if_bypassed().await,
             Disk::Local(_) => false,
             #[cfg(feature = "dst")]
             Disk::Sim(_) => false,
