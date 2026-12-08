@@ -22,7 +22,9 @@
 use super::ObjectMetaUsecase;
 use super::tagging_proxy::{proxy_delete_object_tagging, proxy_get_object_tagging, proxy_put_object_tagging};
 use crate::app::RequestEnvelope;
-use crate::app::object::shared::{reject_veeam_sosapi_mutation, s3_response_version_id, validate_table_catalog_object_mutation};
+use crate::app::object::shared::{
+    local_replication_delete_code, reject_veeam_sosapi_mutation, s3_response_version_id, validate_table_catalog_object_mutation,
+};
 use crate::app::storage_api::object_meta_usecase::contract::ObjectOperations as _;
 use crate::app::storage_api::object_meta_usecase::{
     VersioningApi as _, decode_stored_tags, encode_stored_tags, parse_object_version_id, validate_tag_set_entries,
@@ -96,23 +98,19 @@ impl ObjectMetaUsecase {
         };
 
         // Tags and response identity must come from the same locked metadata snapshot.
-        let info = match store.get_object_info(bucket, object, &opts).await {
-            Ok(info) if info.delete_marker => {
-                return Err(S3Error::new(if opts.version_id.is_some() {
-                    S3ErrorCode::MethodNotAllowed
-                } else {
-                    S3ErrorCode::NoSuchKey
-                }));
-            }
+        let info = match store.get_object_info_for_delete(bucket, object, &opts).await {
             Ok(info) => info,
             Err(e) => {
-                if (is_err_object_not_found(&e) || is_err_version_not_found(&e))
-                    && proxy_allowed(&envelope)
-                    && let Some(output) = proxy_get_object_tagging(bucket, object, version_id.clone(), envelope.headers()).await
-                {
-                    counter!("rustfs_get_object_tagging_success").increment(1);
-                    record_tagging_duration("get", start_time);
-                    return Ok(output);
+                if (is_err_object_not_found(&e) || is_err_version_not_found(&e)) && proxy_allowed(&envelope) {
+                    match proxy_get_object_tagging(&store, bucket, object, version_id.clone(), envelope.headers()).await {
+                        Ok(Some(output)) => {
+                            counter!("rustfs_get_object_tagging_success").increment(1);
+                            record_tagging_duration("get", start_time);
+                            return Ok(output);
+                        }
+                        Ok(None) => {}
+                        Err(blocked) => return Err(blocked.into_tagging_error(|| ApiError::from(e).into())),
+                    }
                 }
                 if is_err_object_not_found(&e) {
                     debug!(
@@ -143,6 +141,9 @@ impl ObjectMetaUsecase {
             }
         };
 
+        if let Some(code) = local_replication_delete_code(&info, opts.version_id.is_some()) {
+            return Err(S3Error::new(code));
+        }
         let tag_set = stored_tags(&info.user_tags);
         debug!(
             component = LOG_COMPONENT_STORAGE,
@@ -206,23 +207,27 @@ impl ObjectMetaUsecase {
             .await
             .map_err(ApiError::from)?;
         apply_bucket_generation_guard(&envelope, bucket, &mut opts)?;
-        let existing = match store.get_object_info(bucket, object, &opts).await {
+        let existing = match store.get_object_info_for_delete(bucket, object, &opts).await {
             Ok(info) => info,
             Err(error) => {
                 // A write on a remote target emits no local object event.
-                if (is_err_object_not_found(&error) || is_err_version_not_found(&error))
-                    && proxy_allowed(&envelope)
-                    && proxy_put_object_tagging(bucket, object, version_id.clone(), envelope.headers(), &tag_set)
-                        .await
-                        .is_some()
-                {
-                    counter!("rustfs_put_object_tagging_success").increment(1);
-                    record_tagging_duration("put", start_time);
-                    return Ok(PutObjectTaggingOutput { version_id });
+                if (is_err_object_not_found(&error) || is_err_version_not_found(&error)) && proxy_allowed(&envelope) {
+                    match proxy_put_object_tagging(&store, bucket, object, &opts, &tag_set).await {
+                        Ok(Some(())) => {
+                            counter!("rustfs_put_object_tagging_success").increment(1);
+                            record_tagging_duration("put", start_time);
+                            return Ok(PutObjectTaggingOutput { version_id });
+                        }
+                        Ok(None) => {}
+                        Err(blocked) => return Err(blocked.into_tagging_error(|| ApiError::from(error).into())),
+                    }
                 }
                 return Err(ApiError::from(error).into());
             }
         };
+        if let Some(code) = local_replication_delete_code(&existing, opts.version_id.is_some()) {
+            return Err(S3Error::new(code));
+        }
         let decision = must_replicate_metadata(
             bucket,
             object,
@@ -326,24 +331,28 @@ impl ObjectMetaUsecase {
             .await
             .map_err(ApiError::from)?;
         apply_bucket_generation_guard(&envelope, bucket, &mut opts)?;
-        let existing_object_info = match store.get_object_info(bucket, object, &opts).await {
+        let existing_object_info = match store.get_object_info_for_delete(bucket, object, &opts).await {
             Ok(info) => info,
             Err(e) => {
                 // No local object exists, so no bucket notification event is emitted for the
                 // proxied write.
-                if (is_err_object_not_found(&e) || is_err_version_not_found(&e))
-                    && proxy_allowed(&envelope)
-                    && proxy_delete_object_tagging(bucket, object, version_id.clone(), envelope.headers())
-                        .await
-                        .is_some()
-                {
-                    counter!("rustfs_delete_object_tagging_success").increment(1);
-                    record_tagging_duration("delete", start_time);
-                    return Ok(DeleteObjectTaggingOutput { version_id });
+                if (is_err_object_not_found(&e) || is_err_version_not_found(&e)) && proxy_allowed(&envelope) {
+                    match proxy_delete_object_tagging(&store, bucket, object, &opts).await {
+                        Ok(Some(())) => {
+                            counter!("rustfs_delete_object_tagging_success").increment(1);
+                            record_tagging_duration("delete", start_time);
+                            return Ok(DeleteObjectTaggingOutput { version_id });
+                        }
+                        Ok(None) => {}
+                        Err(blocked) => return Err(blocked.into_tagging_error(|| ApiError::from(e).into())),
+                    }
                 }
                 return Err(ApiError::from(e).into());
             }
         };
+        if let Some(code) = local_replication_delete_code(&existing_object_info, opts.version_id.is_some()) {
+            return Err(S3Error::new(code));
+        }
         let dsc = must_replicate_metadata(
             bucket,
             object,

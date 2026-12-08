@@ -83,6 +83,9 @@ connect-e2e-short-credentials = []
 # Builds the dedicated rustfs-cli-e2e target with a build-time public enrollment root.
 offline-enrollment-e2e-root = []
 m-compatible = ["rustfs-ecstore/m-compatible", "rustfs-sse/m-compatible"]
+# Registers the node-local, non-durable `memory` bucket engine (tests and
+# benchmarks of the bucket engine framework; single-node deployments only).
+bucket-engine-memory = []
 # Linux-only cuObject S3-over-RDMA GET into client (GPU) memory; needs libcuobjserver.
 cuobject = ["dep:rustfs-cuobject", "rustfs-cuobject/server"]
 # NIXL/UCX transport for S3-over-RDMA; replaces cuobject when both are enabled.
@@ -114,6 +117,7 @@ hotpath = [
     "hotpath/parking_lot",
     "hotpath/reqwest-0-13",
     "rustfs-audit/hotpath",
+    "rustfs-bucket-engine/hotpath",
     "rustfs-common/hotpath",
     "rustfs-concurrency/hotpath",
     "rustfs-config/hotpath",
@@ -297,6 +301,7 @@ rustfs-security-governance = { workspace = true }
 rustfs-data-usage = { workspace = true }
 rustfs-s3select-api = { workspace = true, default-features = true }
 rustfs-s3select-query = { workspace = true }
+rustfs-bucket-engine = { workspace = true }
 rustfs-extension-schema = { workspace = true }
 rustfs-targets = { workspace = true }
 rustfs-storage-api = { workspace = true }
@@ -421,7 +426,6 @@ rustfs-mimalloc = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 libsystemd.workspace = true
 rustfs-mimalloc = { workspace = true, features = ["no_thp"] }
-rustfs-mimalloc-sys = "0.8.0"
 
 [target.'cfg(any(all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64")), all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64"))))'.dependencies]
 pyroscope = { workspace = true, optional = true, features = ["backend-pprof-rs"] }

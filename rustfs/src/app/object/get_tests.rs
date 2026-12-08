@@ -223,6 +223,39 @@ async fn conditional_read_checks_encryption_before_not_modified() {
 }
 
 #[tokio::test]
+async fn conditional_get_keeps_permanent_deletion_authoritative_without_marker_headers() {
+    let version = Uuid::from_u128(7);
+    let info = ObjectInfo {
+        delete_marker: true,
+        version_id: Some(version),
+        version_purge_status: "PENDING".into(),
+        ..Default::default()
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(http::header::IF_MATCH, HeaderValue::from_static("*"));
+    let envelope = get_envelope(headers, http::Extensions::new());
+    for (version_id, code) in [
+        (Some(version.to_string()), S3ErrorCode::NoSuchVersion),
+        (None, S3ErrorCode::NoSuchKey),
+    ] {
+        let input = get_object_input("bucket", "key", version_id).into();
+        let error = DefaultObjectUsecase::validate_get_object_before_body(&envelope, &input, "bucket", "key", None, &info)
+            .await
+            .expect_err("a purged version must not be readable");
+        assert_eq!(error.code(), &code);
+        assert!(
+            is_local_purge_read_error(&error),
+            "the original snapshot must block a replication fallback"
+        );
+        assert!(
+            !error
+                .headers()
+                .is_some_and(|headers| headers.contains_key("x-amz-delete-marker"))
+        );
+    }
+}
+
+#[tokio::test]
 #[serial_test::serial(body_cache_hook)]
 async fn conditional_get_miss_preserves_full_and_range_bodies() {
     use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};

@@ -2091,6 +2091,11 @@ impl Clone for ObjectInfo {
 }
 
 impl ObjectInfo {
+    /// A pending replicated purge is a local deletion of the selected data version.
+    pub fn replication_purge_read_error(&self, explicit_version: bool) -> Option<crate::error::StorageError> {
+        (!self.version_purge_status.is_empty()).then_some(crate::error::StorageError::ObjectVersionPurged { explicit_version })
+    }
+
     /// Return the persisted EC block size exposed by the response-side
     /// projection.  Callers must not infer this value from request metadata.
     pub fn effective_ec_block_size(&self) -> Option<usize> {

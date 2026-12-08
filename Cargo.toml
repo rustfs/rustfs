@@ -60,6 +60,7 @@ members = [
     "crates/scanner", # Scanner for data integrity checks and health monitoring
     "crates/scanner-metrics", # Scanner metrics and cycle telemetry
     "crates/security-governance", # Security governance contracts
+    "crates/bucket-engine", # Bucket engine contracts
     "crates/extension-schema", # Extension schema contracts
     "crates/signer", # client signer
     "crates/sse", # S3 server-side encryption key resolution and metadata
@@ -149,6 +150,7 @@ rustfs-s3select-api = { path = "crates/s3select-api", version = "1.1.0", default
 rustfs-s3select-query = { path = "crates/s3select-query", version = "1.1.0" }
 rustfs-scanner = { path = "crates/scanner", version = "1.1.0" }
 rustfs-security-governance = { path = "crates/security-governance", version = "1.1.0" }
+rustfs-bucket-engine = { path = "crates/bucket-engine", version = "1.1.0" }
 rustfs-extension-schema = { path = "crates/extension-schema", version = "1.1.0" }
 rustfs-signer = { path = "crates/signer", version = "1.1.0" }
 rustfs-sse = { path = "crates/sse", version = "1.1.0" }

@@ -1,0 +1,3 @@
+/srv/disk1/data
+/mnt/other/data
+/srv/disk1:/mnt/other:relative

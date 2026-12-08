@@ -14,13 +14,14 @@
 
 //! The gateway operations of migration batch E2 (rustfs/backlog#2765): DeleteObject, DeleteObjects, RestoreObject and SelectObjectContent.
 
-use super::{OpRow, Served, resp, row};
+use super::{OpRow, Served, bucket_engine, resp, row};
 use crate::app::RequestEnvelope;
 use crate::app::dto_values::stored_object_key;
 use crate::app::object_usecase::{DefaultObjectUsecase, DeleteBatchETag, DeleteBatchEntry, DeleteBatchInput, DeleteBatchOutput};
 use crate::app::storage_api::object_usecase::bucket::{
     RestoreOutputLocation, RestoreRequest, RestoreS3Location, RestoreTag, RestoreTagging,
 };
+use crate::bucket_engine::dispatch::bound_bucket;
 use crate::runtime_sources::AppContext;
 use crate::storage_api::server::http::access::access_owned::object_misc::{
     authorize_delete_object, authorize_delete_objects, authorize_restore_object, authorize_select_object_content,
@@ -53,6 +54,9 @@ impl Served for dto::DeleteObject {
     }
 
     async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
+        if let Some(bound) = bound_bucket(request.input().bucket.as_str())? {
+            return bucket_engine::delete_object(&bound, request.into_input()).await;
+        }
         let log_error = super::error::object_error_logger("DeleteObject", request.context().transport_extensions().clone());
         let output = DefaultObjectUsecase::with_context(context)
             .execute_delete_object(envelope, request.into_input())

@@ -1,7 +1,7 @@
 # Object I/O (GET/PUT) tuning A/B matrix runbook
 
 **Use this when:** you want to measure the effect of changing one `RUSTFS_*` runtime knob at a time against a fixed binary, or you need the catalog of GET/PUT tuning knobs, their defaults, and the stage metric that validates each.
-**Source of truth:** `crates/io-metrics/src/lib.rs` (stage histogram names and stage tokens); `crates/config/src/constants/object.rs` and `crates/ecstore/src/erasure/coding/encode.rs` (knob defaults); `crates/ecstore/src/set_disk/mod.rs` (codec-streaming rollout and engine defaults); `rustfs/src/app/object/get.rs` (GET experimental switches).
+**Source of truth:** `crates/io-metrics/src/lib.rs` (stage histogram names and stage tokens); `crates/config/src/constants/object.rs` and `crates/ecstore/src/erasure/coding/encode.rs` (knob defaults); `crates/ecstore/src/set_disk/mod.rs` (codec-streaming rollout and engine defaults); `rustfs/src/app/object/get.rs` (GET experimental switches); `rustfs/src/main.rs` (Linux mimalloc purge-delay fallback, removed by #10124).
 
 Scope: **parameter tuning** with a fixed binary. The code-change A/B gate that compares a baseline binary against a candidate binary is [`hotpath-warp-ab-runbook.md`](hotpath-warp-ab-runbook.md); when a knob change turns out to need a code change, validate it there and come back here for the knob-level sweep.
 
@@ -175,6 +175,26 @@ NO_PROXY='*' no_proxy='*' cargo nextest run -p rustfs --lib --no-tests fail \
 | `RUSTFS_GET_OUTPUT_HANDOFF_ATTRIBUTION_ENABLE` [^latched] | `false` | Attributes output-handoff timing to the `response_handoff` stage (metrics only) | `response_handoff` | Small per-request bookkeeping cost; set by `scripts/run_get_codec_streaming_smoke.sh` and `scripts/test_get_1mib_abba_stage_metrics.sh` |
 
 [^latched]: Both switches are startup-latched `OnceLock` booleans in `rustfs/src/app/object/get.rs` (`ENV_RUSTFS_GET_SEEK_BUFFER_ENABLE` / `is_get_seek_buffer_enabled`, `ENV_RUSTFS_GET_OUTPUT_HANDOFF_ATTRIBUTION_ENABLE` / `is_get_output_handoff_attribution_enabled`), read once via `get_env_bool(.., false)`; changing a value requires a process restart. They exist to support A/B runs, are referenced only by the harness scripts named above, and are kept deliberately — do not remove either switch or the seek-buffer path as dead code. Leave both unset in production. The codec-streaming switches above are startup-latched as well.
+
+#### Allocator purge delay for page-cached range GETs
+
+On Linux releases through 1.0.7, including the commits before [PR #10124](https://github.com/rustfs/rustfs/pull/10124), `rustfs/src/main.rs` sets mimalloc's purge delay to `0` with `MiMalloc::option_set_default`, so free arena ranges return to the kernel immediately unless `MIMALLOC_PURGE_DELAY` overrides the fallback at startup. PR #10124 removes that override on main and lets the bundled allocator use its native 1000 ms delay; check the running release before applying this section. A workload that repeatedly serves multi-MiB range GETs from the OS page cache allocates and frees multi-MiB buffers per request; immediate purging makes the next request fault in and zero fresh pages. The single-host A/B reported on [issue #10059](https://github.com/rustfs/rustfs/issues/10059) measured this on RustFS 1.0.7, a 4-core Intel N100, Ubuntu 22.04, cgroup v2, one disk, and 100% page-cache hits.
+
+| `MIMALLOC_PURGE_DELAY` | Minor faults per 4 MiB GET | Minor faults per range (736-GET trace) | System CPU at 0.75 CPU | Anonymous RSS |
+| --- | ---: | ---: | ---: | ---: |
+| `0` (default) | ~4,700 | 1,230 | 3,304 ms | 25-27 MiB |
+| `100` | 123 | 24 | 1,192 ms | ~52 MiB |
+| `1000` | 67 | 9 | 1,207 ms | 45-47 MiB |
+
+The default's roughly 4,700 faults per 4 MiB GET represent about 18 MiB of zeroed pages for a 4 MiB response. Values `100` and `1000` removed 97%-99% of the faults and about 64% of system CPU in that cell; object CPU fell from 5,592 ms to 3,235-3,435 ms against MinIO's 4,216 ms in the same cell. Anonymous RSS rose by about 20-25 MiB, still far below MinIO's 253-267 MiB. Across the tested cells the reporter measured 56%-64% less system CPU.
+
+`MIMALLOC_PURGE_DELAY` is read by mimalloc before startup, and the RustFS fallback does not overwrite an explicit environment value; restart the process to change it. The value is in milliseconds: `0` purges immediately, `-1` disables purging entirely and retained 96-117 MiB anonymous RSS in the reported cells, and mimalloc's own default is `1000`. The reported run could not distinguish `100` from `1000`: `10` returned memory within 20-40 s idle but was slower on the 4 MiB sweep, and neither `100` nor `1000` returned memory within a 60 s idle window. Whether the periodic `allocator_reclaim` path lowers RSS after longer idling was not measured.
+
+Set `MIMALLOC_PURGE_DELAY=100` or `1000` only when the workload matches this profile and the running release still forces immediate purging: repeated 1-4 MiB range GETs on page-cached objects, kernel CPU dominated by page faults, and 20-25 MiB of added anonymous RSS acceptable. The evidence comes from one host and one release, so mixed, write-heavy, or cold-cache workloads may show a different balance. This is an operator workaround for affected releases pending a buffer-pool decision; after #10124 the main default is mimalloc's 1000 ms, and this section does not change any default.
+
+#### Single-drive Range GET
+
+For plain single-part objects on one local drive (EC:0), ordinary 1–4 MiB Range GETs without a specific version or part number use a single-shard range reader when the on-disk stripe is at most 1 MiB and the shard has no legacy padding. It uses the existing shard open strategy and reads only the covering authenticated frames from the persisted layout. When an object uses smaller read-quantum frames, range edges are aligned to those frames. Verified slices can then be served directly from owned buffers. Set `RUSTFS_GET_MID_SIZE_STREAMING_ENABLE=false` at startup to restore the legacy range reader. This switch also controls the existing bounded reader for whole objects larger than 128 KiB and up to 512 KiB.
 
 #### Runtime workers for small-object GETs
 

@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::diagnostics::admin_server_info::get_local_server_property;
 use crate::runtime::sources as runtime_sources;
 use crate::storage_api_contracts::admin::StorageAdminApi;
 use jiff::Timestamp;
@@ -436,19 +435,19 @@ pub async fn collect_local_metrics(types: MetricType, opts: &CollectMetricsOpts)
         return real_time_metrics;
     }
 
-    let mut by_host_name = runtime_sources::rustfs_addr().await;
-    if !opts.hosts.is_empty() {
-        let server = get_local_server_property().await;
-        if opts.hosts.contains(&server.endpoint) {
-            by_host_name = server.endpoint;
-        } else {
-            return real_time_metrics;
-        }
-    }
     let local_node_name = runtime_sources::local_node_name().await;
-    if by_host_name.starts_with(":") && !local_node_name.starts_with(":") {
-        by_host_name = local_node_name;
-    }
+    let by_host_name = if opts.hosts.is_empty() {
+        let addr = runtime_sources::rustfs_addr().await;
+        if addr.starts_with(':') && !local_node_name.starts_with(':') {
+            local_node_name
+        } else {
+            addr
+        }
+    } else if opts.hosts.contains(&local_node_name) {
+        local_node_name
+    } else {
+        return real_time_metrics;
+    };
 
     if types.contains(&MetricType::HTTP) {
         real_time_metrics.aggregated.http = Some(HttpMetrics {
@@ -675,6 +674,24 @@ mod test {
         assert_eq!(decoded.aggregated.http.expect("HTTP field survives RPC").requests, http.requests);
         let excluded = collect_local_metrics(MetricType::NET, &CollectMetricsOpts::default()).await;
         assert!(excluded.aggregated.http.is_none());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn collect_local_metrics_applies_host_filter_to_local_node_name() {
+        let local_node_name = runtime_sources::local_node_name().await;
+        let mut opts = CollectMetricsOpts {
+            hosts: HashSet::from([local_node_name.clone()]),
+            ..Default::default()
+        };
+        let selected = collect_local_metrics(MetricType::HTTP, &opts).await;
+        assert!(selected.aggregated.http.is_some());
+        assert_eq!(selected.by_host.keys().collect::<Vec<_>>(), [&local_node_name]);
+
+        opts.hosts = HashSet::from([format!("{local_node_name}-other")]);
+        let excluded = collect_local_metrics(MetricType::HTTP, &opts).await;
+        assert!(excluded.aggregated.http.is_none());
+        assert!(excluded.by_host.is_empty());
     }
 
     #[tokio::test]
