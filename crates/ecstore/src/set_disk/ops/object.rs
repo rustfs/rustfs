@@ -12803,7 +12803,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     .flatten()
             })
             .collect();
-        let lock_lost_during_commit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let lock_lost_during_commit = std::sync::atomic::AtomicBool::new(false);
         let requires_bounded_delete_recovery = opts.delete_recovery_work_budget.is_some();
         let prepare_object_count = vers.iter().map(|group| group.versions.len()).sum();
         let prepare_generations = (!group_generations.is_empty())
@@ -12818,18 +12818,19 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         // let mut errors = Vec::with_capacity(disks.len());
 
         for (disk_index, disk) in disks.iter().enumerate() {
-            let disk_namespace_owner = namespace_owner.clone();
+            let namespace_owner = &namespace_owner;
             let group_inputs = &vers;
             let prepare_generations = prepare_generations.as_deref();
-            let namespace_lock_fence = opts.namespace_lock_fence.clone();
-            let lock_lost_during_commit = Arc::clone(&lock_lost_during_commit);
+            let namespace_lock_fence = opts.namespace_lock_fence.as_ref();
+            let lock_lost_during_commit = &lock_lost_during_commit;
             futures.push(async move {
-                if namespace_lock_fence.as_ref().is_some_and(NamespaceLockFence::is_lock_lost) {
+                if namespace_lock_fence.is_some_and(NamespaceLockFence::is_lock_lost) {
                     lock_lost_during_commit.store(true, std::sync::atomic::Ordering::Release);
                     return (0..group_inputs.len()).map(|_| Some(DiskError::DiskOngoingReq)).collect();
                 }
                 let mut prepare_summary = DeleteObjectsStageSummary::new("prepare", prepare_object_count, group_inputs.len());
                 let errors = if let Some(disk) = disk {
+                    let disk_namespace_owner = namespace_owner.clone();
                     let vers = group_inputs.clone();
                     let options = DeleteOptions {
                         old_data_dir: Some(rollback_dir),
@@ -12862,8 +12863,8 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                             guarded,
                             options.clone(),
                             disk_namespace_owner.clone(),
-                            namespace_lock_fence.as_ref(),
-                            &lock_lost_during_commit,
+                            namespace_lock_fence,
+                            lock_lost_during_commit,
                         )
                         .await;
                         for (index, error) in guarded_indices.into_iter().zip(guarded_results) {
@@ -12879,8 +12880,8 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                                     ordinary,
                                     options,
                                     disk_namespace_owner,
-                                    namespace_lock_fence.as_ref(),
-                                    &lock_lost_during_commit,
+                                    namespace_lock_fence,
+                                    lock_lost_during_commit,
                                 )
                                 .await
                             };
@@ -12898,8 +12899,8 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                             vers,
                             options,
                             disk_namespace_owner,
-                            namespace_lock_fence.as_ref(),
-                            &lock_lost_during_commit,
+                            namespace_lock_fence,
+                            lock_lost_during_commit,
                         )
                         .await
                     }
