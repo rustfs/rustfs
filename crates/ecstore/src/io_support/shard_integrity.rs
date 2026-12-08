@@ -664,19 +664,20 @@ impl PartProofReader {
         }
 
         // An authenticated inline index supplies all records for this part.
-        let sources = if inline.is_some() || disk_sources.is_empty() {
-            Vec::new()
+        let (sources, volume) = if inline.is_some() || disk_sources.is_empty() {
+            (Vec::new(), String::new())
         } else {
             let file_name = part.file_name();
-            disk_sources
+            let sources = disk_sources
                 .into_iter()
                 .map(|(disk, directory)| (disk.clone(), format!("{object}/{directory}/{file_name}")))
-                .collect()
+                .collect();
+            (sources, volume.to_owned())
         };
         Ok(Arc::new(Self {
             part,
             sources,
-            volume: volume.to_owned(),
+            volume,
             inline,
             read_end,
             cached: Mutex::new(ProofCache::default()),
@@ -1317,6 +1318,7 @@ mod tests {
             PartProofReader::new(prepared.part.clone(), &[external_file, inline_file], &disks, volume, "object", None)
                 .expect("inline proof reader");
         assert!(inline_proof.sources.is_empty(), "inline proofs do not need disk paths");
+        assert!(inline_proof.volume.is_empty(), "inline proofs do not retain a disk volume");
         let offset = prepared.part.record_offset(0).expect("record offset");
         assert_eq!(
             inline_proof.record(0).await.expect("inline record"),
