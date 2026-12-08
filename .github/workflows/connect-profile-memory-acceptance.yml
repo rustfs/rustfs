@@ -190,7 +190,7 @@ jobs:
           PY
           chmod 0755 binary/rustfs
           printf '%s  binary/rustfs\n' "$BINARY_SHA256" | sha256sum --check --strict
-          file binary/rustfs | grep -Eq 'ELF 64-bit LSB.*x86-64'
+          file binary/rustfs | grep -E 'ELF 64-bit LSB.*x86-64' >/dev/null
 
       - name: Run the real service job under S3 workload
         shell: bash
