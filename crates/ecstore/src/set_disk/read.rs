@@ -295,7 +295,6 @@ use crate::object_api::PutObjReader;
 use crate::storage_api_contracts::object::ObjectIO;
 #[cfg(test)]
 use crate::storage_api_contracts::range::HTTPRangeSpec;
-#[cfg(test)]
 use rustfs_filemeta::ObjectPartInfo;
 #[cfg(test)]
 use rustfs_heal_contracts::heal_channel::HealAdmissionResult;
@@ -3170,10 +3169,9 @@ impl SetDisks {
                 files_ref,
                 disks_ref,
                 &erasure,
-                part.number,
+                part,
                 0,
                 part_length,
-                part.size,
                 skip_verify_bitrot,
                 suppress_read_repair,
                 metrics_object_class,
@@ -3235,9 +3233,8 @@ impl SetDisks {
             files,
             disks,
             &erasure,
-            first_part.number,
+            first_part,
             0,
-            first_part.size,
             first_part.size,
             skip_verify_bitrot,
             suppress_read_repair,
@@ -3282,7 +3279,6 @@ impl SetDisks {
                     .parts
                     .get(remaining_index + 1)
                     .ok_or_else(|| Error::other("missing lazy multipart part"))?;
-                let (part_number, part_size) = (part.number, part.size);
                 let (files, disks) = ctx.layout.as_slices();
                 SetDisks::build_codec_streaming_part_reader(
                     &ctx.bucket,
@@ -3293,10 +3289,9 @@ impl SetDisks {
                     files,
                     disks,
                     &ctx.erasure,
-                    part_number,
+                    part,
                     0,
-                    part_size,
-                    part_size,
+                    part.size,
                     ctx.skip_verify_bitrot,
                     ctx.suppress_read_repair,
                     ctx.metrics_object_class,
@@ -3330,10 +3325,9 @@ impl SetDisks {
         files: &[FileInfo],
         disks: &[Option<DiskStore>],
         erasure: &coding::Erasure,
-        part_number: usize,
+        part: &ObjectPartInfo,
         part_offset: usize,
         part_length: usize,
-        part_size: usize,
         skip_verify_bitrot: bool,
         suppress_read_repair: bool,
         metrics_object_class: &'static str,
@@ -3343,6 +3337,8 @@ impl SetDisks {
         allow_inplace_legacy_fallback: bool,
         metrics_path: &'static str,
     ) -> Result<GetCodecStreamingReaderBuildOutcome> {
+        let part_number = part.number;
+        let part_size = part.size;
         if part_length > part_size {
             return Err(Error::other("codec streaming reader part length exceeds part size"));
         }
@@ -3388,11 +3384,7 @@ impl SetDisks {
             }),
         )
         .await;
-        let expected = fi
-            .parts
-            .iter()
-            .find(|part| part.number == part_number)
-            .and_then(|part| part.integrity.as_ref());
+        let expected = part.integrity.as_ref();
         reader_setup.bind_integrity(
             expected,
             files,
@@ -9283,10 +9275,9 @@ mod tests {
             &[],
             &[],
             &erasure,
-            1,
+            &fi.parts[0],
             0,
             9,
-            8,
             false,
             false,
             "test-object-class",
@@ -9308,9 +9299,8 @@ mod tests {
             &[],
             &[],
             &erasure,
-            1,
+            &fi.parts[0],
             0,
-            8,
             8,
             false,
             false,
