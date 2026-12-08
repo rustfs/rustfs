@@ -6427,6 +6427,7 @@ impl SetDisks {
         let mut dispatch_states: smallvec::SmallVec<[RenameDispatchState; MAX_ERASURE_SET_DRIVE_COUNT]> =
             smallvec::smallvec![RenameDispatchState::MayHavePublished; disk_count];
         let mut seen_slots: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]> = smallvec::smallvec![false; disk_count];
+        let mut success_count = 0;
         for outcome in results {
             let idx = outcome.slot;
             if idx >= disk_count || seen_slots[idx] {
@@ -6483,6 +6484,7 @@ impl SetDisks {
                         old_current_sources[idx] = Some(source);
                     }
                     errs[idx] = None;
+                    success_count += 1;
                 }
                 Ok(Err(e)) => {
                     errs[idx] = Some(e);
@@ -6501,7 +6503,6 @@ impl SetDisks {
         }
 
         if issue3031_diag_enabled() {
-            let success_count = errs.iter().filter(|err| err.is_none()).count();
             let failure_count = errs.len().saturating_sub(success_count);
             let ignored_failure_count = errs
                 .iter()
@@ -6528,7 +6529,15 @@ impl SetDisks {
             );
         }
 
-        if let Some(ret_err) = reduce_write_quorum_errs(&errs, OBJECT_OP_IGNORED_ERRS, write_quorum) {
+        // The reducer favors success on ties. Only count slots accepted above,
+        // after any multipart publication proof check.
+        let failures = disk_count - success_count;
+        let quorum_error = if success_count >= write_quorum && success_count >= failures {
+            None
+        } else {
+            reduce_write_quorum_errs(&errs, OBJECT_OP_IGNORED_ERRS, write_quorum)
+        };
+        if let Some(ret_err) = quorum_error {
             if issue3031_diag_enabled() {
                 warn!(
                     target: "rustfs_ecstore::set_disk",
