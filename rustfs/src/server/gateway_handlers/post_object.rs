@@ -25,6 +25,7 @@ use crate::app::object::post_headers::{
     post_metadata_headers,
 };
 use crate::app::object_usecase::{DefaultObjectUsecase, PutObjectWriteInput};
+use crate::bucket_engine::dispatch::refuse_unrouted;
 use crate::server::ssec_transport::report_plaintext_ssec_form_fields;
 use crate::storage_api::server::http::access::access_owned::object_write::{
     PostObjectFormPolicy, PostObjectPolicyFields, PutObjectAuthorization, authorize_post_object, authorize_put_object,
@@ -127,6 +128,8 @@ impl PostObjectHandler for GatewayBackend {
                 .await
                 .map_err(handler_error)?;
             record_s3_op(S3Operation::PostObject);
+            // A browser upload is never routed to a bucket engine.
+            refuse_unrouted(input.bucket.as_str(), dto::PostObject::NAME).map_err(handler_error)?;
 
             install_post_archive_form_metadata(&mut envelope, &input.metadata).map_err(handler_error)?;
             let extract = crate::app::object::is_put_object_extract_requested(envelope.headers());

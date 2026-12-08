@@ -216,6 +216,8 @@ pub enum StorageError {
     ObjectExistsAsDirectory(String, String),
     #[error("Version not found: {0}/{1}-{2}")]
     VersionNotFound(String, String, String),
+    #[error("The selected object version was permanently deleted")]
+    ObjectVersionPurged { explicit_version: bool },
     #[error("Invalid version id: {0}/{1}-{2}")]
     InvalidVersionID(String, String, String),
     #[error("invalid data movement operation, source and destination pool are the same for : {0}/{1}-{2}")]
@@ -295,6 +297,8 @@ pub enum StorageError {
     DecommissionCapacity(String),
     #[error("decommission_capacity_blocked: Storage reached its minimum free drive threshold.: {message}")]
     DecommissionCapacityBlocked { message: String },
+    #[error("decommission_capacity_gate_busy: target pool {target_pool_index} capacity mutation gate is busy")]
+    DecommissionCapacityGateBusy { target_pool_index: usize },
     #[error("Rebalance already running")]
     RebalanceAlreadyRunning,
     #[error("{operation}: stale pool metadata update rejected for pool {pool_index}; {reason}")]
@@ -417,6 +421,7 @@ impl StorageError {
                 | StorageError::ObjectNotFound(_, _)
                 | StorageError::FileVersionNotFound
                 | StorageError::VersionNotFound(_, _, _)
+                | StorageError::ObjectVersionPurged { .. }
                 | StorageError::VolumeNotFound
                 | StorageError::DiskNotFound
                 | StorageError::BucketNotFound(_)
@@ -763,6 +768,9 @@ impl Clone for StorageError {
             StorageError::ObjectNamePrefixAsSlash(a, b) => StorageError::ObjectNamePrefixAsSlash(a.clone(), b.clone()),
             StorageError::ObjectNotFound(a, b) => StorageError::ObjectNotFound(a.clone(), b.clone()),
             StorageError::VersionNotFound(a, b, c) => StorageError::VersionNotFound(a.clone(), b.clone(), c.clone()),
+            StorageError::ObjectVersionPurged { explicit_version } => StorageError::ObjectVersionPurged {
+                explicit_version: *explicit_version,
+            },
             StorageError::InvalidUploadID(a, b, c) => StorageError::InvalidUploadID(a.clone(), b.clone(), c.clone()),
             StorageError::InvalidVersionID(a, b, c) => StorageError::InvalidVersionID(a.clone(), b.clone(), c.clone()),
             StorageError::DataMovementOverwriteErr(a, b, c) => {
@@ -780,6 +788,9 @@ impl Clone for StorageError {
             StorageError::DecommissionCapacity(message) => StorageError::DecommissionCapacity(message.clone()),
             StorageError::DecommissionCapacityBlocked { message } => StorageError::DecommissionCapacityBlocked {
                 message: message.clone(),
+            },
+            StorageError::DecommissionCapacityGateBusy { target_pool_index } => StorageError::DecommissionCapacityGateBusy {
+                target_pool_index: *target_pool_index,
             },
             StorageError::RebalanceAlreadyRunning => StorageError::RebalanceAlreadyRunning,
             StorageError::StalePoolMetadataUpdate {
@@ -906,6 +917,8 @@ impl StorageError {
             StorageError::ObjectNamePrefixAsSlash(_, _) => StorageErrorCode::ObjectNamePrefixAsSlash,
             StorageError::ObjectNotFound(_, _) => StorageErrorCode::ObjectNotFound,
             StorageError::VersionNotFound(_, _, _) => StorageErrorCode::VersionNotFound,
+            StorageError::ObjectVersionPurged { explicit_version: true } => StorageErrorCode::VersionNotFound,
+            StorageError::ObjectVersionPurged { explicit_version: false } => StorageErrorCode::ObjectNotFound,
             StorageError::InvalidUploadID(_, _, _) => StorageErrorCode::InvalidUploadID,
             StorageError::InvalidVersionID(_, _, _) => StorageErrorCode::InvalidVersionID,
             StorageError::DataMovementOverwriteErr(_, _, _) => StorageErrorCode::DataMovementOverwriteErr,
@@ -916,6 +929,7 @@ impl StorageError {
             StorageError::DecommissionAlreadyRunning => StorageErrorCode::DecommissionAlreadyRunning,
             StorageError::DecommissionCapacity(_) => StorageErrorCode::InvalidArgument,
             StorageError::DecommissionCapacityBlocked { .. } => StorageErrorCode::StorageFull,
+            StorageError::DecommissionCapacityGateBusy { .. } => StorageErrorCode::StorageFull,
             StorageError::RebalanceAlreadyRunning => StorageErrorCode::RebalanceAlreadyRunning,
             StorageError::StalePoolMetadataUpdate { .. } => StorageErrorCode::InvalidArgument,
             StorageError::OperationCanceled => StorageErrorCode::OperationCanceled,
@@ -1163,11 +1177,17 @@ impl From<time::error::ComponentRange> for Error {
 }
 
 pub fn is_err_object_not_found(err: &Error) -> bool {
-    matches!(err, &Error::FileNotFound) || matches!(err, &Error::ObjectNotFound(_, _))
+    matches!(
+        err,
+        Error::FileNotFound | Error::ObjectNotFound(_, _) | Error::ObjectVersionPurged { explicit_version: false }
+    )
 }
 
 pub fn is_err_version_not_found(err: &Error) -> bool {
-    matches!(err, &Error::FileVersionNotFound) || matches!(err, &Error::VersionNotFound(_, _, _))
+    matches!(
+        err,
+        Error::FileVersionNotFound | Error::VersionNotFound(_, _, _) | Error::ObjectVersionPurged { explicit_version: true }
+    )
 }
 
 pub fn is_err_bucket_exists(err: &Error) -> bool {

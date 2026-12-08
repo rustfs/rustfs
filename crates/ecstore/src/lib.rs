@@ -104,6 +104,15 @@ pub mod fuzz_exports {
         RPC_CAPABILITY_BITSET_HEADER, RPC_CAPABILITY_BITSET_PROOF_HEADER, RPC_CAPABILITY_BITSET_VERSION_V1,
         fuzz_generate_capability_bitset_headers, fuzz_parse_capability_bitset_header, fuzz_verify_capability_bitset_headers,
     };
+    #[cfg(unix)]
+    pub fn fuzz_configured_mount_root(
+        configured: &std::path::Path,
+        canonical: &std::path::Path,
+        roots: &std::ffi::OsStr,
+    ) -> Option<std::path::PathBuf> {
+        crate::disk::local::configured_mount_root(configured, canonical, std::env::split_paths(roots))
+    }
+
     pub use crate::disk::DeleteOptions;
     pub use crate::erasure::coding::{BitrotReader, BitrotWriter, ShardChunkRead, ShardSource, bitrot_verify};
     pub use crate::set_disk::multipart_object_checksum_record;

@@ -112,7 +112,7 @@ jobs:
           set -euo pipefail
           packages=()
           command -v g++ >/dev/null || packages+=(g++)
-          ldconfig -p | grep -q 'libclang' || packages+=(libclang-dev)
+          ldconfig -p | grep 'libclang' >/dev/null || packages+=(libclang-dev)
           command -v unzip >/dev/null || packages+=(unzip)
           command -v fakeroot >/dev/null || packages+=(fakeroot)
           if (( ${#packages[@]} )); then

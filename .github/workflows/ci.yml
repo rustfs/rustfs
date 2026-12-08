@@ -311,7 +311,7 @@ jobs:
     if: contains(fromJSON('["full", "e2e"]'), needs.classify-changes.outputs.mode) && (github.event_name != 'pull_request' || github.event.action != 'closed')
     needs: [ quick-checks, classify-changes ]
     runs-on: sm-standard-4
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
       CI_PACKAGES: ${{ needs.classify-changes.outputs.packages }}
@@ -350,9 +350,11 @@ jobs:
 
       - name: Archive workspace test binaries
         env:
-          # lld with --threads=2 avoids the GNU ld link-storm bottleneck (#5394)
-          # while keeping peak memory bounded on 28 GB sm-standard-4 pods.
-          CARGO_BUILD_JOBS: "6"
+          # Concurrent rustc test builds (`rustfs_ecstore --test` peaks at
+          # 13-17.5 GiB RSS, `rustfs --test` at ~7 GiB, `rustfs` lib at ~4.4 GiB)
+          # exceed the 28 GiB sm-standard-4 cgroup limit (Swap: 0) at >2 jobs
+          # and wedge the pod in page-cache thrashing even with lld --threads=2.
+          CARGO_BUILD_JOBS: "2"
         run: |
           ./scripts/ci/resource_sampler.sh start workspace-archive
           trap './scripts/ci/resource_sampler.sh stop' EXIT
@@ -610,9 +612,9 @@ jobs:
 
       - name: Run short credential behavior tests
         env:
-          # lld with --threads=2 avoids the GNU ld link-storm bottleneck (#5394)
-          # while keeping peak memory bounded on 28 GB sm-standard-4 pods.
-          CARGO_BUILD_JOBS: "6"
+          # Keep concurrent rustc peak RSS within the 28 GiB sm-standard-4 pod
+          # memory limit (Swap: 0); lld --threads=2 handles linker parallelism.
+          CARGO_BUILD_JOBS: "2"
         run: |
           cargo test --locked -p rustfs --test connect_registration \
             --features connect-e2e-short-credentials -- --exact --test-threads=1 \
@@ -676,9 +678,9 @@ jobs:
       - name: Verify provider installation
         shell: bash
         env:
-          # lld with --threads=2 avoids the GNU ld link-storm bottleneck (#5394)
-          # while keeping peak memory bounded on 28 GB sm-standard-4 pods.
-          CARGO_BUILD_JOBS: "6"
+          # Keep concurrent rustc peak RSS within the 28 GiB sm-standard-4 pod
+          # memory limit (Swap: 0); lld --threads=2 handles linker parallelism.
+          CARGO_BUILD_JOBS: "2"
         run: |
           args=()
           if [[ '${{ matrix.mode }}' == 'fips' ]]; then
@@ -758,10 +760,10 @@ jobs:
         id: protocol-tests
         shell: bash
         env:
-          # lld with --threads=2 avoids the GNU ld link-storm bottleneck (#5394)
-          # while keeping peak memory bounded on 28 GB sm-standard-4 pods; Clippy
-          # is metadata-only and needs no such limit.
-          CARGO_BUILD_JOBS: "6"
+          # Keep concurrent rustc peak RSS within the 28 GiB sm-standard-4 pod
+          # memory limit (Swap: 0); lld --threads=2 handles linker parallelism,
+          # and Clippy is metadata-only so it needs no such limit.
+          CARGO_BUILD_JOBS: "2"
           SAMPLER_INTERVAL_SECS: "15"
         run: |
           # --profile ci so the quarantine list (and its junit flaky markers)
@@ -869,9 +871,9 @@ jobs:
 
       - name: Archive E2E test binaries
         env:
-          # lld with --threads=2 avoids the GNU ld link-storm bottleneck (#5394)
-          # while keeping peak memory bounded on 28 GB sm-standard-4 pods.
-          CARGO_BUILD_JOBS: "6"
+          # Keep concurrent rustc peak RSS within the 28 GiB sm-standard-4 pod
+          # memory limit (Swap: 0); lld --threads=2 handles linker parallelism.
+          CARGO_BUILD_JOBS: "2"
         run: python3 scripts/ci_test_artifact.py build --configuration e2e --archive "$RUNNER_TEMP/e2e-tests.tar.zst"
 
       - name: Run E2E documentation tests

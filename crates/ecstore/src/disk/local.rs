@@ -8885,6 +8885,54 @@ struct ReplacementMountIdentity {
     mount_id: u64,
 }
 
+#[cfg(any(target_os = "linux", all(unix, feature = "fuzzing")))]
+pub(crate) fn configured_mount_root<R: AsRef<Path>>(
+    configured_path: &Path,
+    canonical_path: &Path,
+    roots: impl Iterator<Item = R>,
+) -> Option<R> {
+    roots
+        .filter(|root| {
+            let root = root.as_ref();
+            root.is_absolute() && (configured_path.starts_with(root) || canonical_path.starts_with(root))
+        })
+        .max_by_key(|root| root.as_ref().components().count())
+}
+
+#[cfg(target_os = "linux")]
+fn mount_identity_at_boundary(
+    configured_path: &Path,
+    canonical_path: &Path,
+    expected: &Path,
+    pinned: Option<ReplacementMountIdentity>,
+) -> Option<ReplacementMountIdentity> {
+    use rustix::fs::{AtFlags, Mode, OFlags, open};
+
+    let pinned = pinned?;
+    if !canonical_path.starts_with(expected) {
+        return None;
+    }
+    // Resolve both sides of the boundary relative to one parent descriptor.
+    // A concurrent overmount of the parent cannot manufacture a boundary.
+    let parent =
+        std::fs::File::from(open(expected.parent()?, OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).ok()?);
+    if replacement_mount_identity_for_fd(&parent)?.mount_id == pinned.mount_id {
+        return None;
+    }
+    let boundary = replacement_mount_identity_at(&parent, Path::new(expected.file_name()?), AtFlags::SYMLINK_NOFOLLOW)?;
+    // The relative lookup already observes the endpoint for a direct mount.
+    // Child endpoints still need a full live identity check against the pin.
+    let live_endpoint = if configured_path == expected {
+        boundary
+    } else {
+        if boundary.mount_id != pinned.mount_id {
+            return None;
+        }
+        replacement_mount_identity_for_path(configured_path)?
+    };
+    (live_endpoint == pinned).then_some(pinned)
+}
+
 #[cfg(target_os = "linux")]
 fn statx_replacement_mount_identity(
     dir: impl std::os::fd::AsFd,
@@ -8910,9 +8958,22 @@ fn replacement_mount_identity_for_fd(directory: &std::fs::File) -> Option<Replac
 
 #[cfg(target_os = "linux")]
 fn replacement_mount_identity_for_path(path: &Path) -> Option<ReplacementMountIdentity> {
-    use rustix::fs::{AtFlags, CWD, Mode, OFlags, open};
-    statx_replacement_mount_identity(CWD, path, AtFlags::empty()).or_else(|| {
-        let directory = std::fs::File::from(open(path, OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).ok()?);
+    replacement_mount_identity_at(rustix::fs::CWD, path, rustix::fs::AtFlags::empty())
+}
+
+#[cfg(target_os = "linux")]
+fn replacement_mount_identity_at(
+    dir: impl std::os::fd::AsFd,
+    path: &Path,
+    flags: rustix::fs::AtFlags,
+) -> Option<ReplacementMountIdentity> {
+    use rustix::fs::{AtFlags, Mode, OFlags, openat};
+    statx_replacement_mount_identity(&dir, path, flags).or_else(|| {
+        let mut open_flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        if flags.contains(AtFlags::SYMLINK_NOFOLLOW) {
+            open_flags |= OFlags::NOFOLLOW;
+        }
+        let directory = std::fs::File::from(openat(dir, path, open_flags, Mode::empty()).ok()?);
         replacement_mount_identity_from_fdinfo(&directory)
     })
 }
@@ -9031,24 +9092,9 @@ impl LocalDisk {
             let configured_path = self.endpoint.get_file_path();
             let configured_path = Path::new(&configured_path);
             let canonical_path = std::fs::canonicalize(&self.io_root).ok()?;
-            let expected = _mount_roots
-                .iter()
-                .filter(|root| root.is_absolute() && (configured_path.starts_with(root) || canonical_path.starts_with(root)))
-                .max_by_key(|root| root.components().count())
-                .unwrap_or(&canonical_path);
-            // The expected root must be its own mount boundary. If it is
-            // unmounted, the exposed directory and its parent share a mount ID.
-            if !canonical_path.starts_with(expected) {
-                return None;
-            }
-            // When the configured endpoint is the expected mount root, this
-            // live observation also supplies the mount ID for the boundary.
-            let identity = self.current_replacement_mount_identity(configured_path)?;
-            if (expected != configured_path && replacement_mount_identity_for_path(expected)?.mount_id != identity.mount_id)
-                || replacement_mount_identity_for_path(expected.parent()?)?.mount_id == identity.mount_id
-            {
-                return None;
-            }
+            let expected =
+                configured_mount_root(configured_path, &canonical_path, _mount_roots.iter()).unwrap_or(&canonical_path);
+            let identity = mount_identity_at_boundary(configured_path, &canonical_path, expected, self.mount_lease_identity)?;
             Some(super::ReplacementMount {
                 canonical_path,
                 physical_device_ids: rustfs_utils::os::get_physical_device_ids(self.io_root.to_str()?).ok()?,
@@ -9130,6 +9176,18 @@ impl LocalDisk {
         );
         #[cfg(not(target_os = "linux"))]
         let io_root = Self::open_mount_lease(&root)?;
+
+        #[cfg(target_os = "linux")]
+        if let Some(roots) = std::env::var_os(rustfs_config::ENV_HEAL_REPLACEMENT_MOUNT_ROOTS) {
+            let configured_path = Path::new(&endpoint_path);
+            if let Some(expected) = configured_mount_root(configured_path, &root, std::env::split_paths(&roots))
+                && mount_identity_at_boundary(configured_path, &root, &expected, mount_lease_identity).is_none()
+            {
+                let err = DiskError::VolumeNotFound;
+                log_startup_disk_error("configured_mount_unavailable", &root, &err);
+                return Err(err);
+            }
+        }
 
         // A persisted reserve can also make a full disk writable after restart.
         let reserve_root = io_root.clone();
@@ -15743,9 +15801,9 @@ async fn batch_shard_pread_blocking(requests: Vec<PermittedShardPreadRequest>) -
                         metrics.as_deref(),
                         LocalBatchReadStage::Read,
                         || {
-                            // Preload just this window. Disable automatic readahead
-                            // on this descriptor so pread does not start a second
-                            // read past the window while the explicit hint is in flight.
+                            // Preload just this window and disable automatic readahead
+                            // on this descriptor. Leave the rest of the shard resident:
+                            // a subsequent range read may need pages warmed by another request.
                             #[cfg(target_os = "linux")]
                             if let (Ok(start), Ok(len)) = (u64::try_from(offset), u64::try_from(length)) {
                                 let _ = rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::Random);
@@ -15770,23 +15828,6 @@ async fn batch_shard_pread_blocking(requests: Vec<PermittedShardPreadRequest>) -
                                     return Err(DiskError::FileCorrupt);
                                 }
                                 total += nbytes;
-                            }
-                            // Keep a cold shard window from evicting unrelated data
-                            // when the kernel over-reads. The requested tail page is
-                            // retained because its final bytes may share a page with
-                            // the readahead range.
-                            #[cfg(target_os = "linux")]
-                            if let Ok(page) = mmap_page_size() {
-                                let aligned_end = end
-                                    .checked_add(page.saturating_sub(1))
-                                    .map(|value| value / page * page)
-                                    .unwrap_or(end);
-                                if aligned_end < meta.len()
-                                    && let Some(reclaim_len) = std::num::NonZeroU64::new(meta.len() - aligned_end)
-                                {
-                                    let _ =
-                                        rustix::fs::fadvise(&file, aligned_end, Some(reclaim_len), rustix::fs::Advice::DontNeed);
-                                }
                             }
                             Ok::<_, DiskError>(())
                         }

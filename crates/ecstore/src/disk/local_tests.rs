@@ -23078,6 +23078,35 @@ async fn test_batch_shard_pread_returns_exact_multi_page_windows() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_batch_shard_pread_preserves_warm_pages_outside_its_window() {
+    let dir = tempfile::tempdir().expect("warm window fixture");
+    let path = dir.path().join("shard");
+    let contents = (0..4 * 1024 * 1024).map(|index| (index % 251) as u8).collect::<Vec<_>>();
+    std::fs::write(&path, &contents).expect("write warm window shard");
+    std::fs::File::open(&path)
+        .expect("open fixture for sync")
+        .sync_all()
+        .expect("make the warmed pages clean and reclaimable");
+
+    let page = usize::try_from(mmap_page_size().expect("page size")).expect("page size fits usize");
+    let file_pages = contents.len().div_ceil(page);
+    assert_eq!(std::fs::read(&path).expect("warm the full shard"), contents);
+    assert_eq!(resident_pages(&path), file_pages, "the whole shard must be warm before the range read");
+
+    let offset = page + 7;
+    let length = page * 2 + 32;
+    let results = batch_shard_pread(vec![(path.clone(), offset, length)]).await;
+    let bytes = results[0].as_ref().expect("warm window read");
+    assert_eq!(bytes.as_ref(), &contents[offset..offset + length]);
+    assert_eq!(
+        resident_pages(&path),
+        file_pages,
+        "a range read must leave the other warmed pages resident"
+    );
+}
+
 /// A cold batch read must bring in only its window. Without an exact hint,
 /// kernel readahead sizes the first request from the read size, so a 16 KiB
 /// window at offset 0 caches several times its pages and a 2 MiB window
@@ -23573,6 +23602,34 @@ async fn windows_conditional_file_update_returns_would_block_when_marker_lock_is
     .expect_err("contended conditional update must retry");
 
     assert!(matches!(err, DiskError::Io(ref err) if err.kind() == ErrorKind::WouldBlock));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn configured_mount_root_rejects_unmounted_fallback_before_writes() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let mount = temp.path().join("drive");
+    let data = mount.join("data");
+    std::fs::create_dir_all(&data)?;
+    let unrelated = temp.path().join("unlisted");
+    std::fs::create_dir(&unrelated)?;
+    let unrelated_endpoint = Endpoint::try_from(unrelated.to_str().expect("temp path should be UTF-8"))?;
+    let endpoint = Endpoint::try_from(data.to_str().expect("temp path should be UTF-8"))?;
+
+    temp_env::async_with_vars([(rustfs_config::ENV_HEAL_REPLACEMENT_MOUNT_ROOTS, Some(mount.as_os_str()))], async {
+        assert!(matches!(LocalDisk::new(&endpoint, true).await, Err(DiskError::VolumeNotFound)));
+        assert!(std::fs::read_dir(&data)?.next().is_none(), "startup must leave the fallback untouched");
+
+        let alias = mount.join("alias");
+        std::os::unix::fs::symlink(&unrelated, &alias)?;
+        let alias_endpoint = Endpoint::try_from(alias.to_str().expect("temp path should be UTF-8"))?;
+        assert!(matches!(LocalDisk::new(&alias_endpoint, true).await, Err(DiskError::VolumeNotFound)));
+        assert!(std::fs::read_dir(&unrelated)?.next().is_none(), "an escaping alias must never be written");
+
+        LocalDisk::new(&unrelated_endpoint, false).await?;
+        Ok(())
+    })
+    .await
 }
 
 #[cfg(target_os = "linux")]

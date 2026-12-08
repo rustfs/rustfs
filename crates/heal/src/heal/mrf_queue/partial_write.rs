@@ -269,6 +269,23 @@ impl Responsibility {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct HeldAbsenceBacklog {
+    pub due: usize,
+    pub oldest_due: Option<Instant>,
+}
+
+/// The state and scope conditions shared by the probe scheduler and the
+/// backlog gauge, so the two cannot drift.
+fn is_held_absence_probe_candidate(entry: &Responsibility, now: Instant) -> bool {
+    matches!(entry.state, ResponsibilityState::HeldUnverifiedLegacy { .. })
+        && entry.intent.kind == MrfKind::PartialWrite
+        && entry.intent.scope.is_some()
+        && entry.intent.version_id.is_none_or(|version| version == [0; 16])
+        && !entry.intent.object.ends_with('/')
+        && entry.next_attempt <= now
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct PartialWriteLifecycleSummary {
     pub held_count: usize,
@@ -462,15 +479,7 @@ impl PartialWrites {
                 continue;
             }
 
-            if probe_held
-                && matches!(entry.state, ResponsibilityState::HeldUnverifiedLegacy { .. })
-                && entry.intent.kind == MrfKind::PartialWrite
-                && entry.intent.scope.is_some()
-                && entry.intent.version_id.is_none_or(|version| version == [0; 16])
-                && !entry.intent.object.ends_with('/')
-                && entry.next_attempt <= now
-                && held.is_none_or(|(_, due)| entry.next_attempt < due)
-            {
+            if probe_held && is_held_absence_probe_candidate(entry, now) && held.is_none_or(|(_, due)| entry.next_attempt < due) {
                 held = Some((key, entry.next_attempt));
             }
         }
@@ -495,6 +504,40 @@ impl PartialWrites {
             Some(anchor)
         });
         (retirement, held)
+    }
+
+    /// Count held legacy responsibilities that are due for the bounded absence
+    /// probe, and the oldest scheduled time among them. The scheduler starts at
+    /// most one probe per second, so a sustained due count shows probe backlog
+    /// rather than records retained by a storage or delete-history check.
+    pub(super) fn held_absence_backlog(&self, now: Instant) -> HeldAbsenceBacklog {
+        let mut backlog = HeldAbsenceBacklog::default();
+        for entry in self.entries.values() {
+            if !entry.persisted {
+                continue;
+            }
+            let Some(source) = entry.source_bucket_incarnation_id else {
+                continue;
+            };
+            if !MrfDurableRepairAnchor::is_eligible_for_source(&entry.intent, source)
+                || self
+                    .retirement_checks
+                    .get(&(entry.intent.bucket.clone(), source))
+                    .is_some_and(|(_, retired)| *retired)
+            {
+                continue;
+            }
+            if !is_held_absence_probe_candidate(entry, now) {
+                continue;
+            }
+            backlog.due = backlog.due.saturating_add(1);
+            backlog.oldest_due = Some(
+                backlog
+                    .oldest_due
+                    .map_or(entry.next_attempt, |oldest| oldest.min(entry.next_attempt)),
+            );
+        }
+        backlog
     }
 
     pub(super) fn note_bucket_retired(&mut self, generation: &BucketGeneration) {

@@ -389,6 +389,48 @@ enum DanglingRead {
     /// (`read_latest_past_dangling_versions`).
     SkipDanglingVersions,
     ReportNotFound,
+    RequireAbsenceQuorum,
+}
+
+impl DanglingRead {
+    fn skips_dangling_versions(self) -> bool {
+        matches!(self, Self::SkipDanglingVersions | Self::ReportNotFound)
+    }
+}
+
+/// Foreground not-found permits ignored disk errors. A remote fallback needs
+/// enough definite absence replies to rule out locally committed metadata.
+fn has_replication_proxy_absence_quorum(errors: &[Option<DiskError>], read_quorum: usize) -> bool {
+    SetDisks::all_not_found_metadata(errors)
+        && errors
+            .iter()
+            .filter(|error| {
+                matches!(
+                    error,
+                    Some(DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::VolumeNotFound)
+                )
+            })
+            .count()
+            >= read_quorum
+}
+
+#[cfg(test)]
+#[test]
+fn replication_proxy_needs_definite_absence_from_a_read_quorum() {
+    let missing = Some(DiskError::FileVersionNotFound);
+    let offline = Some(DiskError::DiskNotFound);
+    assert!(has_replication_proxy_absence_quorum(
+        &[missing.clone(), missing.clone(), missing.clone(), offline.clone()],
+        3
+    ));
+    assert!(!has_replication_proxy_absence_quorum(
+        &[missing.clone(), offline.clone(), offline.clone(), offline],
+        3
+    ));
+    assert!(!has_replication_proxy_absence_quorum(
+        &[missing.clone(), missing.clone(), missing, None],
+        3
+    ));
 }
 
 /// Read-only form of MinIO's GET-path dangling check: once
@@ -866,6 +908,31 @@ impl SetDisks {
         .await
     }
 
+    pub(crate) fn get_object_info_for_replication_proxy<'a>(
+        &'a self,
+        bucket: &'a str,
+        object: &'a str,
+        opts: &'a ObjectOptions,
+    ) -> futures::future::BoxFuture<'a, Result<ObjectInfo>> {
+        // A foreground read may report a dangling version as missing. A
+        // fallback to another site needs positive evidence of local absence.
+        // Keep the fallback's future type out of ordinary pool lookups.
+        Box::pin(async move {
+            self.get_object_fileinfo_gated_inner(
+                bucket,
+                object,
+                opts,
+                false,
+                false,
+                MetadataReadPurpose::FullLayout,
+                DanglingRead::RequireAbsenceQuorum,
+            )
+            .await
+            .map(|snapshot| snapshot.into_object_info(bucket, object, opts.versioned || opts.version_suspended))
+            .map_err(|err| to_object_err(err, vec![bucket, object]))
+        })
+    }
+
     /// `get_object_fileinfo` for `get_object_info` and prepared GET metadata:
     /// a provably dangling object or version reads as not found.
     #[tracing::instrument(level = "debug", skip(self))]
@@ -1159,10 +1226,23 @@ impl SetDisks {
         .await;
         #[cfg(not(feature = "diagnostic-read-version-caller"))]
         let metadata_read_result = metadata_read.await;
+        let check_absence = |error: DiskError, valid_absence: bool| {
+            if dangling_read == DanglingRead::RequireAbsenceQuorum
+                && matches!(
+                    error,
+                    DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::VolumeNotFound
+                )
+                && !valid_absence
+            {
+                DiskError::ErasureReadQuorum
+            } else {
+                error
+            }
+        };
         let mut metadata_read = match metadata_read_result {
             Ok(metadata_read) => metadata_read,
             Err(err) => {
-                let err = StorageError::from(err);
+                let err = StorageError::from(check_absence(err, false));
                 rustfs_io_metrics::record_get_object_metadata_quorum_result(metadata_metrics_path, metadata_quorum_outcome(&err));
                 return Err(err);
             }
@@ -1171,6 +1251,12 @@ impl SetDisks {
         let condition_stopped = metadata_read.condition_stopped;
         let verified_inline_body = metadata_read.verified_inline_body.take();
         let (mut parts_metadata, errs, metadata_fanout_diagnostics) = metadata_read.into_legacy();
+        let check_local_absence = |error| {
+            let valid_absence = dangling_read == DanglingRead::RequireAbsenceQuorum
+                && metadata_fanout_complete
+                && has_replication_proxy_absence_quorum(&errs, self.default_read_quorum());
+            check_absence(error, valid_absence)
+        };
         metadata_fanout_diagnostics.record(metadata_metrics_path);
         // warn!("get_object_fileinfo parts_metadata {:?}", &parts_metadata);
         // warn!("get_object_fileinfo {}/{} errs {:?}", bucket, object, &errs);
@@ -1188,13 +1274,13 @@ impl SetDisks {
             }
         };
         let (read_quorum, write_quorum) = match Self::object_quorum_from_meta(&parts_metadata, &errs, self.default_parity_count)
-            .map_err(|err| dangling_not_found(&err).unwrap_or(err))
+            .map_err(|err| check_local_absence(dangling_not_found(&err).unwrap_or(err)))
         {
             Ok(v) => v,
             Err(raw_err) => {
                 if raw_err == DiskError::ErasureReadQuorum
                     && vid.is_empty()
-                    && dangling_read != DanglingRead::KeepQuorumError
+                    && dangling_read.skips_dangling_versions()
                     && metadata_fanout_complete
                     && !crate::bucket::utils::is_meta_bucketname(bucket)
                     && let Some(snapshot) =
@@ -1240,7 +1326,7 @@ impl SetDisks {
                 GET_STAGE_METADATA_RESOLVE,
                 metadata_resolve_stage_start,
             );
-            return Err(to_object_err(err.into(), vec![bucket, object, vid]));
+            return Err(to_object_err(check_local_absence(err).into(), vec![bucket, object, vid]));
         }
 
         let (op_online_disks, mut fi) =
@@ -1249,7 +1335,7 @@ impl SetDisks {
                 Err(err) => {
                     if err == DiskError::ErasureReadQuorum
                         && vid.is_empty()
-                        && dangling_read != DanglingRead::KeepQuorumError
+                        && dangling_read.skips_dangling_versions()
                         && metadata_fanout_complete
                         && !crate::bucket::utils::is_meta_bucketname(bucket)
                         && let Some(snapshot) =
@@ -1259,7 +1345,7 @@ impl SetDisks {
                         rustfs_io_metrics::record_get_object_metadata_quorum_result(metadata_metrics_path, "reached");
                         return Ok(snapshot);
                     }
-                    let err = StorageError::from(err);
+                    let err = StorageError::from(check_local_absence(err));
                     rustfs_io_metrics::record_get_object_metadata_quorum_result(
                         metadata_metrics_path,
                         metadata_quorum_outcome(&err),
@@ -1275,7 +1361,7 @@ impl SetDisks {
                 super::metadata::SubWriteQuorumOverwriteEvidence::None => {}
                 super::metadata::SubWriteQuorumOverwriteEvidence::Witnessed => {
                     if vid.is_empty()
-                        && dangling_read != DanglingRead::KeepQuorumError
+                        && dangling_read.skips_dangling_versions()
                         && let Some(snapshot) =
                             Box::pin(self.read_latest_past_dangling_versions(bucket, object, opts, read_data, purpose, &disks))
                                 .await
@@ -3019,6 +3105,7 @@ impl SetDisks {
             get_codec_streaming_metrics_path(),
             false,
             false,
+            None,
         )
         .await
     }
@@ -3044,7 +3131,7 @@ impl SetDisks {
         metrics_size_bucket: &'static str,
         prefer_data_blocks_first_reader_setup: bool,
     ) -> Result<GetCodecStreamingReaderBuildOutcome> {
-        Self::get_object_mid_size_reader_with_fileinfo_and_shuffled(
+        Self::get_object_bounded_reader_with_fileinfo_and_shuffled(
             bucket,
             object,
             erasure_cache,
@@ -3059,12 +3146,13 @@ impl SetDisks {
             metrics_object_class,
             metrics_size_bucket,
             prefer_data_blocks_first_reader_setup,
+            None,
         )
         .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn get_object_mid_size_reader_with_fileinfo_and_shuffled(
+    pub(super) async fn get_object_bounded_reader_with_fileinfo_and_shuffled(
         bucket: &str,
         object: &str,
         erasure_cache: Arc<ErasureCache>,
@@ -3079,6 +3167,7 @@ impl SetDisks {
         metrics_object_class: &'static str,
         metrics_size_bucket: &'static str,
         prefer_data_blocks_first_reader_setup: bool,
+        requested_window: Option<(usize, usize)>,
     ) -> Result<GetCodecStreamingReaderBuildOutcome> {
         Self::get_object_decode_reader_with_fileinfo_inner(
             bucket,
@@ -3098,6 +3187,7 @@ impl SetDisks {
             GET_OBJECT_PATH_MID_SIZE_STREAMING,
             true,
             true,
+            requested_window,
         )
         .await
     }
@@ -3121,6 +3211,7 @@ impl SetDisks {
         metrics_path: &'static str,
         allow_inplace_legacy_fallback: bool,
         single_inflight: bool,
+        requested_window: Option<(usize, usize)>,
     ) -> Result<GetCodecStreamingReaderBuildOutcome> {
         let erasure = erasure_cache.get_for_file_info(fi)?;
 
@@ -3133,8 +3224,9 @@ impl SetDisks {
                 (owned_shuffled.1.as_slice(), owned_shuffled.0.as_slice())
             };
             let part = &fi.parts[0];
-            let part_length =
+            let object_size =
                 usize::try_from(fi.size).map_err(|_| Error::other("codec streaming reader object size is invalid"))?;
+            let (part_offset, part_length) = requested_window.unwrap_or((0, object_size));
             return Self::build_codec_streaming_part_reader(
                 bucket,
                 object,
@@ -3145,9 +3237,10 @@ impl SetDisks {
                 disks_ref,
                 &erasure,
                 part.number,
-                0,
+                part_offset,
                 part_length,
                 part.size,
+                requested_window.is_some(),
                 skip_verify_bitrot,
                 suppress_read_repair,
                 metrics_object_class,
@@ -3207,6 +3300,7 @@ impl SetDisks {
             0,
             first_part.size,
             first_part.size,
+            false,
             skip_verify_bitrot,
             suppress_read_repair,
             metrics_object_class,
@@ -3265,6 +3359,7 @@ impl SetDisks {
                     0,
                     part_size,
                     part_size,
+                    false,
                     ctx.skip_verify_bitrot,
                     ctx.suppress_read_repair,
                     ctx.metrics_object_class,
@@ -3302,6 +3397,7 @@ impl SetDisks {
         part_offset: usize,
         part_length: usize,
         part_size: usize,
+        local_range: bool,
         skip_verify_bitrot: bool,
         suppress_read_repair: bool,
         metrics_object_class: &'static str,
@@ -3311,15 +3407,33 @@ impl SetDisks {
         allow_inplace_legacy_fallback: bool,
         metrics_path: &'static str,
     ) -> Result<GetCodecStreamingReaderBuildOutcome> {
-        if part_length > part_size {
-            return Err(Error::other("codec streaming reader part length exceeds part size"));
+        if part_offset > part_size || part_length > part_size - part_offset {
+            return Err(Error::other("codec streaming reader range exceeds part size"));
+        }
+        let shard_size = erasure.shard_size();
+        if local_range {
+            let size = i64::try_from(part_size).map_err(|_| Error::other("codec streaming reader part size overflows"))?;
+            // A padded legacy shard has different stored and object offsets.
+            // Check both full stripes and the final, possibly odd, partial stripe.
+            if shard_size != erasure.block_size || erasure.shard_file_size(size) != size {
+                return Ok(GetCodecStreamingReaderBuildOutcome::Fallback(GetCodecStreamingFallbackReason::Range));
+            }
         }
         let frame_size = read_frame_size_for_file_info(fi, erasure)?;
         let checksum_algo = part_checksum_algorithm(fi, part_number);
-        let use_mmap_read = object_mmap_read_enabled();
-        let shard_size = erasure.shard_size();
-        let till_offset = erasure.shard_file_offset(part_offset, part_length, part_size);
-        let read_offset = (part_offset / erasure.block_size) * shard_size;
+        // Bound local ranges by authenticated frames while preserving the
+        // logical shard geometry used by admission and integrity verification.
+        let (read_offset, till_offset) = if local_range {
+            let end = part_offset + part_length;
+            let start = part_offset / frame_size * frame_size;
+            let end = end.div_ceil(frame_size).saturating_mul(frame_size).min(part_size);
+            (start, end)
+        } else {
+            (
+                (part_offset / erasure.block_size) * shard_size,
+                erasure.shard_file_offset(part_offset, part_length, part_size),
+            )
+        };
         let read_length = till_offset.saturating_sub(read_offset);
 
         let stage_metrics_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
@@ -3343,7 +3457,7 @@ impl SetDisks {
             frame_size,
             checksum_algo,
             skip_verify_bitrot,
-            use_mmap_read,
+            object_mmap_read_enabled(),
             erasure.data_shards,
             erasure.parity_shards,
             BitrotReaderSetupMode::VerifyReconstruction,
@@ -3428,6 +3542,23 @@ impl SetDisks {
             return Ok(GetCodecStreamingReaderBuildOutcome::Fallback(reason));
         }
 
+        if local_range {
+            // EC:0 has no reconstruction path. The one verified data shard
+            // supplies response chunks directly, without a decoder worker.
+            let [reader] = reader_setup.readers.as_mut_slice() else {
+                return Err(DiskError::ErasureReadQuorum.into());
+            };
+            let reader = reader.take().ok_or(DiskError::ErasureReadQuorum)?;
+            return Ok(GetCodecStreamingReaderBuildOutcome::Reader(single_disk_range_reader(
+                reader,
+                part_offset - read_offset,
+                part_size - read_offset,
+                part_length,
+                frame_size,
+                metrics_path,
+            )));
+        }
+
         let allow_missing = reader_setup.data_shards_attempted(erasure.data_shards);
         let repair = Arc::new(ShardReadRepair::default());
         let readers = reader_setup.readers;
@@ -3491,6 +3622,36 @@ impl SetDisks {
             )),
         })))
     }
+}
+
+fn single_disk_range_reader(
+    reader: ObjectBitrotReader,
+    prefix: usize,
+    part_remaining: usize,
+    range_remaining: usize,
+    frame_size: usize,
+    metrics_path: &'static str,
+) -> Box<dyn AsyncRead + Unpin + Send + Sync> {
+    let stream = futures::stream::try_unfold(
+        (reader, prefix, part_remaining, range_remaining),
+        move |(mut reader, prefix, part_remaining, range_remaining)| async move {
+            if range_remaining == 0 {
+                return Ok(None);
+            }
+            let frame_len = part_remaining.min(frame_size);
+            let bytes = reader.read_verified_shard(frame_len).await?;
+            let length = (frame_len - prefix).min(range_remaining);
+            Ok::<_, std::io::Error>(Some((
+                bytes.slice(prefix..prefix + length),
+                (reader, 0, part_remaining - frame_len, range_remaining - length),
+            )))
+        },
+    );
+    let reader = tokio_util::io::StreamReader::new(Box::pin(stream));
+    Box::new(coding::decode_reader::SyncErasureDecodeReader::new_with_metrics_path(
+        reader,
+        metrics_path,
+    ))
 }
 
 struct DecodeReadRepairContext {
@@ -9183,6 +9344,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bounded_range_reader_falls_back_before_opening_padded_legacy_shards() {
+        for (block_size, part_size) in [(17, 68), (16, 65)] {
+            let mut fi = codec_streaming_test_fileinfo(part_size, 1);
+            fi.erasure.data_blocks = 1;
+            fi.erasure.parity_blocks = 0;
+            fi.erasure.block_size = block_size;
+            fi.uses_legacy_checksum = true;
+            let files = [fi.clone()];
+            let disks = [None];
+            let result = SetDisks::get_object_bounded_reader_with_fileinfo_and_shuffled(
+                CODEC_STREAMING_TEST_BUCKET,
+                CODEC_STREAMING_TEST_OBJECT,
+                Arc::new(ErasureCache::new()),
+                &fi,
+                &files,
+                &disks,
+                Some((&files, &disks)),
+                0,
+                0,
+                false,
+                false,
+                "range",
+                "small",
+                false,
+                Some((1, usize::try_from(part_size - 1).expect("fixture range length"))),
+            )
+            .await
+            .expect("padded legacy ranges must fall back before shard setup");
+            assert!(
+                matches!(
+                    result,
+                    GetCodecStreamingReaderBuildOutcome::Fallback(GetCodecStreamingFallbackReason::Range)
+                ),
+                "legacy block {block_size} and size {part_size} must use the compatible range reader"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn codec_streaming_part_reader_rejects_oversized_part_and_missing_quorum() {
         let erasure = coding::Erasure::new(4, 2, 8);
         let fi = codec_streaming_test_fileinfo(8, 1);
@@ -9200,6 +9400,7 @@ mod tests {
             0,
             9,
             8,
+            false,
             false,
             false,
             "test-object-class",
@@ -9225,6 +9426,7 @@ mod tests {
             0,
             8,
             8,
+            false,
             false,
             false,
             "test-object-class",

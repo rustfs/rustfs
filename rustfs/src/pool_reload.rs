@@ -1700,7 +1700,7 @@ fn write_config_file_in_place_sync(path: &Path, new_bytes: &[u8]) -> Result<(), 
     use std::io::{Read as _, Seek as _, SeekFrom};
 
     #[cfg(unix)]
-    let mut file = {
+    let file = {
         use std::os::unix::fs::OpenOptionsExt as _;
         std::fs::OpenOptions::new()
             .read(true)
