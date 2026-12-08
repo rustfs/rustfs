@@ -12816,7 +12816,15 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     .flatten()
             })
             .collect();
-        let lock_lost_during_commit = std::sync::atomic::AtomicBool::new(false);
+        let prepare_disks = if vers.is_empty() { &[] } else { disks.as_slice() };
+        let lock_lost_during_commit = std::sync::atomic::AtomicBool::new(
+            prepare_disks.is_empty()
+                && !disks.is_empty()
+                && opts
+                    .namespace_lock_fence
+                    .as_ref()
+                    .is_some_and(NamespaceLockFence::is_lock_lost),
+        );
         let requires_bounded_delete_recovery = opts.delete_recovery_work_budget.is_some();
         let prepare_object_count = vers.iter().map(|group| group.versions.len()).sum();
         let prepare_generations = (!group_generations.is_empty())
@@ -12830,10 +12838,8 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             .as_ref()
             .is_some_and(|generations| generations.iter().all(Option::is_some));
 
-        let mut futures = Vec::with_capacity(disks.len());
-        // let mut errors = Vec::with_capacity(disks.len());
-
-        for (disk_index, disk) in disks.iter().enumerate() {
+        let mut futures = Vec::with_capacity(prepare_disks.len());
+        for (disk_index, disk) in prepare_disks.iter().enumerate() {
             let namespace_owner = &namespace_owner;
             let group_inputs = &vers;
             let prepare_generations = prepare_generations.as_deref();
@@ -12973,7 +12979,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         }
 
         let write_quorum = self.set_drive_count / 2 + 1;
-        let missing_group_error = (results.len() < write_quorum).then_some(DiskError::ErasureWriteQuorum);
+        let missing_group_error = (disks.len() < write_quorum).then_some(DiskError::ErasureWriteQuorum);
         let mut group_by_object = vec![None; objects.len()];
         let mut group_results = Vec::with_capacity(vers.len());
         let mut disk_errors = Vec::with_capacity(disks.len());
