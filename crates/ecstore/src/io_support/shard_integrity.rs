@@ -460,10 +460,10 @@ impl PreparedIntegrity {
                 .iter()
                 .enumerate()
                 .filter_map(|(idx, disk)| {
-                    let disk = disk.clone()?;
-                    let path = path.clone();
+                    let disk = disk.as_ref()?;
+                    let path = &path;
                     Some(async move {
-                        let w = disk.create_file(original_volume, volume, &path, length_i64).await.ok();
+                        let w = disk.create_file(original_volume, volume, path, length_i64).await.ok();
                         (idx, w)
                     })
                 })
@@ -1469,7 +1469,7 @@ mod tests {
         let object = "object";
         let directory = format!("{object}/{data_dir}");
         let part = prepared
-            .write(&mut disk_slots, volume, volume, &directory)
+            .write_with_quorum(&mut disk_slots, volume, volume, &directory, Some(disks.len()))
             .await
             .expect("write spilled index");
 
