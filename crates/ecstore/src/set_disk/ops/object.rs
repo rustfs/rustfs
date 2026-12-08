@@ -12027,11 +12027,12 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                         should_prelock_probe_clean_absence(bucket, dobj, source, &opts, guarded)
                             .then_some((dobj.object_name.as_str(), source.check_opts.incl_free_versions))
                     });
-                    match candidates.get_mut(lock_name) {
-                        None => {
-                            candidates.insert(lock_name, eligible_target.map(|(name, incl_free)| (name, incl_free, false)));
+                    match candidates.entry(lock_name) {
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            entry.insert(eligible_target.map(|(name, incl_free)| (name, incl_free, false)));
                         }
-                        Some(slot) => {
+                        std::collections::btree_map::Entry::Occupied(mut entry) => {
+                            let slot = entry.get_mut();
                             if let (Some((existing_name, existing_incl_free, repeated)), Some((name, incl_free))) =
                                 (slot.as_mut(), eligible_target.as_ref())
                                 && existing_name == name
