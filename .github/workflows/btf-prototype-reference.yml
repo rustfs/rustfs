@@ -43,7 +43,7 @@ jobs:
               fi
             done
             while IFS= read -r candidate; do
-              if [[ -x "$candidate" ]] && file -Lb "$candidate" | grep -q 'ELF' \
+              if [[ -x "$candidate" ]] && file -Lb "$candidate" | grep 'ELF' >/dev/null \
                 && "$candidate" version >/dev/null 2>&1; then
                 printf '%s\n' "$candidate"
                 return 0
