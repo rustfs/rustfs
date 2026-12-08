@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use futures::future::BoxFuture;
 
 pub(in crate::table_catalog) const OBJECT_CATALOG_BACKUP_REFERENCE_MAX_OBJECTS: usize = 1_000_000;
 pub(in crate::table_catalog) const OBJECT_CATALOG_BACKUP_REFERENCE_HASH_MAX_SIZE: u64 = 16 * 1024 * 1024;
@@ -137,55 +138,57 @@ where
         Ok(views)
     }
 
-    pub(in crate::table_catalog) async fn object_catalog_backup_reference_fingerprint(
-        &self,
-        bucket: &str,
-        object: &str,
+    pub(in crate::table_catalog) fn object_catalog_backup_reference_fingerprint<'a>(
+        &'a self,
+        bucket: &'a str,
+        object: &'a str,
         kind: ObjectCatalogBackupReferenceKind,
-    ) -> TableCatalogStoreResult<ObjectCatalogBackupReference> {
-        let metadata = self
-            .backend
-            .object_metadata(bucket, object)
-            .await?
-            .ok_or_else(|| TableCatalogStoreError::NotFound(format!("catalog backup reference {bucket}/{object}")))?;
-        let etag = metadata.etag.as_deref().filter(|etag| !etag.is_empty()).ok_or_else(|| {
-            TableCatalogStoreError::Invalid(format!("catalog backup reference has no stable ETag: {bucket}/{object}"))
-        })?;
-        let sha256 = if metadata.size <= OBJECT_CATALOG_BACKUP_REFERENCE_HASH_MAX_SIZE {
-            let max_size = usize::try_from(OBJECT_CATALOG_BACKUP_REFERENCE_HASH_MAX_SIZE).map_err(|_| {
-                TableCatalogStoreError::Internal("catalog backup hash limit exceeds addressable size".to_string())
-            })?;
-            let stored = self
+    ) -> BoxFuture<'a, TableCatalogStoreResult<ObjectCatalogBackupReference>> {
+        Box::pin(async move {
+            let metadata = self
                 .backend
-                .read_object_limited(bucket, object, max_size)
+                .object_metadata(bucket, object)
                 .await?
-                .ok_or_else(|| {
-                    TableCatalogStoreError::Conflict(format!("catalog backup reference disappeared: {bucket}/{object}"))
+                .ok_or_else(|| TableCatalogStoreError::NotFound(format!("catalog backup reference {bucket}/{object}")))?;
+            let etag = metadata.etag.as_deref().filter(|etag| !etag.is_empty()).ok_or_else(|| {
+                TableCatalogStoreError::Invalid(format!("catalog backup reference has no stable ETag: {bucket}/{object}"))
+            })?;
+            let sha256 = if metadata.size <= OBJECT_CATALOG_BACKUP_REFERENCE_HASH_MAX_SIZE {
+                let max_size = usize::try_from(OBJECT_CATALOG_BACKUP_REFERENCE_HASH_MAX_SIZE).map_err(|_| {
+                    TableCatalogStoreError::Internal("catalog backup hash limit exceeds addressable size".to_string())
                 })?;
-            if u64::try_from(stored.data.len()).ok() != Some(metadata.size) || stored.etag.as_deref() != Some(etag) {
+                let stored = self
+                    .backend
+                    .read_object_limited(bucket, object, max_size)
+                    .await?
+                    .ok_or_else(|| {
+                        TableCatalogStoreError::Conflict(format!("catalog backup reference disappeared: {bucket}/{object}"))
+                    })?;
+                if u64::try_from(stored.data.len()).ok() != Some(metadata.size) || stored.etag.as_deref() != Some(etag) {
+                    return Err(TableCatalogStoreError::Conflict(format!(
+                        "catalog backup reference changed during its read: {bucket}/{object}"
+                    )));
+                }
+                Some(backup_sha256(&stored.data))
+            } else {
+                None
+            };
+            let final_metadata = self.backend.object_metadata(bucket, object).await?.ok_or_else(|| {
+                TableCatalogStoreError::Conflict(format!("catalog backup reference disappeared: {bucket}/{object}"))
+            })?;
+            if final_metadata.size != metadata.size || final_metadata.etag != metadata.etag {
                 return Err(TableCatalogStoreError::Conflict(format!(
-                    "catalog backup reference changed during its read: {bucket}/{object}"
+                    "catalog backup reference changed during verification: {bucket}/{object}"
                 )));
             }
-            Some(backup_sha256(&stored.data))
-        } else {
-            None
-        };
-        let final_metadata = self.backend.object_metadata(bucket, object).await?.ok_or_else(|| {
-            TableCatalogStoreError::Conflict(format!("catalog backup reference disappeared: {bucket}/{object}"))
-        })?;
-        if final_metadata.size != metadata.size || final_metadata.etag != metadata.etag {
-            return Err(TableCatalogStoreError::Conflict(format!(
-                "catalog backup reference changed during verification: {bucket}/{object}"
-            )));
-        }
-        Ok(ObjectCatalogBackupReference {
-            bucket: bucket.to_string(),
-            object: object.to_string(),
-            kind,
-            size_bytes: metadata.size,
-            etag: metadata.etag,
-            sha256,
+            Ok(ObjectCatalogBackupReference {
+                bucket: bucket.to_string(),
+                object: object.to_string(),
+                kind,
+                size_bytes: metadata.size,
+                etag: metadata.etag,
+                sha256,
+            })
         })
     }
 }

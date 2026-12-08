@@ -381,58 +381,60 @@ impl RelayHttpClient {
         })
     }
 
-    pub async fn deliver(
-        &self,
+    pub fn deliver<'a>(
+        &'a self,
         prepared: PreparedRelay,
-        trusted_receipt_signer: &TrustedReceiptSigner,
-    ) -> Result<RelayDelivery, RelayError> {
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Request<'a> {
-            approval_reference: &'a str,
-            envelope: &'a RelayEnvelope,
-        }
+        trusted_receipt_signer: &'a TrustedReceiptSigner,
+    ) -> futures::future::BoxFuture<'a, Result<RelayDelivery, RelayError>> {
+        Box::pin(async move {
+            #[derive(Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Request<'a> {
+                approval_reference: &'a str,
+                envelope: &'a RelayEnvelope,
+            }
 
-        for attempts in 1..=MAX_DELIVERY_ATTEMPTS {
-            let response = self
-                .client
-                .post(self.receive_url.clone())
-                .header(header::ORIGIN, self.receive_url.origin().ascii_serialization())
-                .header(header::COOKIE, self.cookie.clone())
-                .header("X-XSRF-TOKEN", self.csrf_token.clone())
-                .header(header::ACCEPT, "application/json")
-                .json(&Request {
-                    approval_reference: &self.approval_reference,
-                    envelope: &prepared.envelope,
-                })
-                .send()
-                .await;
-            let response = match response {
-                Ok(response) => response,
-                Err(_) if attempts < MAX_DELIVERY_ATTEMPTS => {
+            for attempts in 1..=MAX_DELIVERY_ATTEMPTS {
+                let response = self
+                    .client
+                    .post(self.receive_url.clone())
+                    .header(header::ORIGIN, self.receive_url.origin().ascii_serialization())
+                    .header(header::COOKIE, self.cookie.clone())
+                    .header("X-XSRF-TOKEN", self.csrf_token.clone())
+                    .header(header::ACCEPT, "application/json")
+                    .json(&Request {
+                        approval_reference: &self.approval_reference,
+                        envelope: &prepared.envelope,
+                    })
+                    .send()
+                    .await;
+                let response = match response {
+                    Ok(response) => response,
+                    Err(_) if attempts < MAX_DELIVERY_ATTEMPTS => {
+                        tokio::time::sleep(RETRY_DELAY).await;
+                        continue;
+                    }
+                    Err(_) => return Err(RelayError::Transport),
+                };
+                if retryable_status(response.status()) && attempts < MAX_DELIVERY_ATTEMPTS {
                     tokio::time::sleep(RETRY_DELAY).await;
                     continue;
                 }
-                Err(_) => return Err(RelayError::Transport),
-            };
-            if retryable_status(response.status()) && attempts < MAX_DELIVERY_ATTEMPTS {
-                tokio::time::sleep(RETRY_DELAY).await;
-                continue;
+                if response.status() != StatusCode::OK {
+                    return Err(RelayError::DeliveryRejected(response.status().as_u16()));
+                }
+                let receipt_bytes = bounded_body(response).await?;
+                let receipt = verify_receipt(&receipt_bytes, &prepared.envelope, trusted_receipt_signer)?;
+                return Ok(RelayDelivery {
+                    review: prepared.review,
+                    envelope: prepared.envelope,
+                    receipt,
+                    receipt_bytes,
+                    attempts,
+                });
             }
-            if response.status() != StatusCode::OK {
-                return Err(RelayError::DeliveryRejected(response.status().as_u16()));
-            }
-            let receipt_bytes = bounded_body(response).await?;
-            let receipt = verify_receipt(&receipt_bytes, &prepared.envelope, trusted_receipt_signer)?;
-            return Ok(RelayDelivery {
-                review: prepared.review,
-                envelope: prepared.envelope,
-                receipt,
-                receipt_bytes,
-                attempts,
-            });
-        }
-        Err(RelayError::DeliveryUnknown)
+            Err(RelayError::DeliveryUnknown)
+        })
     }
 }
 
@@ -646,15 +648,17 @@ fn retryable_status(status: StatusCode) -> bool {
     matches!(status.as_u16(), 408 | 425 | 429 | 500 | 502 | 503 | 504)
 }
 
-async fn bounded_body(mut response: reqwest::Response) -> Result<Vec<u8>, RelayError> {
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| RelayError::Transport)? {
-        if body.len().saturating_add(chunk.len()) > MAX_RECEIPT_BYTES {
-            return Err(RelayError::ResponseTooLarge);
+fn bounded_body(mut response: reqwest::Response) -> futures::future::BoxFuture<'static, Result<Vec<u8>, RelayError>> {
+    Box::pin(async move {
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| RelayError::Transport)? {
+            if body.len().saturating_add(chunk.len()) > MAX_RECEIPT_BYTES {
+                return Err(RelayError::ResponseTooLarge);
+            }
+            body.extend_from_slice(&chunk);
         }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
+        Ok(body)
+    })
 }
 
 pub fn read_protected_relay_artifact(path: &Path) -> Result<Vec<u8>, RelayError> {

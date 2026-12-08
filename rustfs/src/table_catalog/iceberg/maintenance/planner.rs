@@ -14,6 +14,7 @@
 
 use crate::table_catalog::*;
 use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use futures::future::BoxFuture;
 
 #[derive(Debug)]
 struct TableSnapshotExpirationDraft {
@@ -171,311 +172,317 @@ pub(crate) struct CompactionManifestListSummary<'a> {
     pub(crate) existing_rows_count: u64,
 }
 
-pub(crate) async fn table_compaction_planning_report<B>(
-    backend: &B,
-    table_bucket: &str,
-    namespace: &Namespace,
-    table: &IdentifierSegment,
-    entry: &TableEntry,
-    current_metadata: &serde_json::Value,
+pub(crate) fn table_compaction_planning_report<'a, B>(
+    backend: &'a B,
+    table_bucket: &'a str,
+    namespace: &'a Namespace,
+    table: &'a IdentifierSegment,
+    entry: &'a TableEntry,
+    current_metadata: &'a serde_json::Value,
     config: TableCompactionPlanningConfig,
-) -> TableCatalogStoreResult<TableCompactionPlanningReport>
+) -> BoxFuture<'a, TableCatalogStoreResult<TableCompactionPlanningReport>>
 where
     B: TableCatalogObjectBackend,
 {
-    let current_snapshot_id = current_metadata
-        .get("current-snapshot-id")
-        .and_then(serde_json::Value::as_i64);
-    let warehouse_object_prefix = table_warehouse_object_prefix(entry).ok();
-    let mut snapshot_reports = Vec::new();
-    let mut candidates = Vec::new();
-    let mut rewrite_groups = Vec::new();
-    let mut row_level_planning = TableRowLevelMaintenancePlanningReport::default();
+    Box::pin(async move {
+        let current_snapshot_id = current_metadata
+            .get("current-snapshot-id")
+            .and_then(serde_json::Value::as_i64);
+        let warehouse_object_prefix = table_warehouse_object_prefix(entry).ok();
+        let mut snapshot_reports = Vec::new();
+        let mut candidates = Vec::new();
+        let mut rewrite_groups = Vec::new();
+        let mut row_level_planning = TableRowLevelMaintenancePlanningReport::default();
 
-    if let Some(current_snapshot_id) = current_snapshot_id {
-        let current_snapshot = current_metadata
-            .get("snapshots")
-            .and_then(serde_json::Value::as_array)
-            .into_iter()
-            .flatten()
-            .find(|snapshot| {
-                snapshot
-                    .get("snapshot-id")
-                    .and_then(serde_json::Value::as_i64)
-                    .is_some_and(|snapshot_id| snapshot_id == current_snapshot_id)
-            });
-        match current_snapshot {
-            Some(snapshot) => {
-                let manifest_list = snapshot
-                    .get("manifest-list")
-                    .and_then(serde_json::Value::as_str)
-                    .map(ToString::to_string);
-                match manifest_list.as_deref() {
-                    Some(manifest_list) => {
-                        let planning = match compaction_data_file_candidates(
-                            backend,
-                            entry,
-                            warehouse_object_prefix.as_deref(),
-                            manifest_list,
-                            &config,
-                        )
-                        .await
-                        {
-                            Ok(planning) => planning,
-                            Err(_) => {
+        if let Some(current_snapshot_id) = current_snapshot_id {
+            let current_snapshot = current_metadata
+                .get("snapshots")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .find(|snapshot| {
+                    snapshot
+                        .get("snapshot-id")
+                        .and_then(serde_json::Value::as_i64)
+                        .is_some_and(|snapshot_id| snapshot_id == current_snapshot_id)
+                });
+            match current_snapshot {
+                Some(snapshot) => {
+                    let manifest_list = snapshot
+                        .get("manifest-list")
+                        .and_then(serde_json::Value::as_str)
+                        .map(ToString::to_string);
+                    match manifest_list.as_deref() {
+                        Some(manifest_list) => {
+                            let planning = match compaction_data_file_candidates(
+                                backend,
+                                entry,
+                                warehouse_object_prefix.as_deref(),
+                                manifest_list,
+                                &config,
+                            )
+                            .await
+                            {
+                                Ok(planning) => planning,
+                                Err(_) => {
+                                    snapshot_reports.push(TableCompactionSnapshotReport {
+                                        snapshot_id: Some(current_snapshot_id),
+                                        manifest_list: Some(manifest_list.to_string()),
+                                        status: TableCompactionPlanningStatus::ManualReviewRequired,
+                                        reasons: vec![
+                                            TableCompactionPlanningReason::ManifestList,
+                                            TableCompactionPlanningReason::ManifestAvroReaderUnavailable,
+                                        ],
+                                    });
+                                    CompactionManifestPlanning::default()
+                                }
+                            };
+                            row_level_planning = planning.row_level_planning;
+                            candidates = planning.candidates;
+                            if row_level_planning.status == TableRowLevelMaintenancePlanningStatus::ManualReviewRequired
+                                && snapshot_reports.is_empty()
+                            {
                                 snapshot_reports.push(TableCompactionSnapshotReport {
                                     snapshot_id: Some(current_snapshot_id),
                                     manifest_list: Some(manifest_list.to_string()),
                                     status: TableCompactionPlanningStatus::ManualReviewRequired,
-                                    reasons: vec![
-                                        TableCompactionPlanningReason::ManifestList,
-                                        TableCompactionPlanningReason::ManifestAvroReaderUnavailable,
-                                    ],
+                                    reasons: compaction_row_level_planning_reasons(&row_level_planning),
                                 });
-                                CompactionManifestPlanning::default()
+                            } else if !candidates.is_empty() && snapshot_reports.is_empty() {
+                                rewrite_groups = compaction_rewrite_groups(&candidates, &config);
+                                let (status, reasons) = if rewrite_groups.is_empty() {
+                                    (
+                                        TableCompactionPlanningStatus::NoCandidates,
+                                        vec![
+                                            TableCompactionPlanningReason::ManifestList,
+                                            TableCompactionPlanningReason::ManifestFile,
+                                        ],
+                                    )
+                                } else {
+                                    (
+                                        TableCompactionPlanningStatus::RewriteCandidates,
+                                        vec![
+                                            TableCompactionPlanningReason::ManifestList,
+                                            TableCompactionPlanningReason::ManifestFile,
+                                            TableCompactionPlanningReason::SmallDataFile,
+                                            TableCompactionPlanningReason::RewriteGroup,
+                                        ],
+                                    )
+                                };
+                                snapshot_reports.push(TableCompactionSnapshotReport {
+                                    snapshot_id: Some(current_snapshot_id),
+                                    manifest_list: Some(manifest_list.to_string()),
+                                    status,
+                                    reasons,
+                                });
                             }
-                        };
-                        row_level_planning = planning.row_level_planning;
-                        candidates = planning.candidates;
-                        if row_level_planning.status == TableRowLevelMaintenancePlanningStatus::ManualReviewRequired
-                            && snapshot_reports.is_empty()
-                        {
-                            snapshot_reports.push(TableCompactionSnapshotReport {
-                                snapshot_id: Some(current_snapshot_id),
-                                manifest_list: Some(manifest_list.to_string()),
-                                status: TableCompactionPlanningStatus::ManualReviewRequired,
-                                reasons: compaction_row_level_planning_reasons(&row_level_planning),
-                            });
-                        } else if !candidates.is_empty() && snapshot_reports.is_empty() {
-                            rewrite_groups = compaction_rewrite_groups(&candidates, &config);
-                            let (status, reasons) = if rewrite_groups.is_empty() {
-                                (
-                                    TableCompactionPlanningStatus::NoCandidates,
-                                    vec![
-                                        TableCompactionPlanningReason::ManifestList,
-                                        TableCompactionPlanningReason::ManifestFile,
-                                    ],
-                                )
-                            } else {
-                                (
-                                    TableCompactionPlanningStatus::RewriteCandidates,
-                                    vec![
-                                        TableCompactionPlanningReason::ManifestList,
-                                        TableCompactionPlanningReason::ManifestFile,
-                                        TableCompactionPlanningReason::SmallDataFile,
-                                        TableCompactionPlanningReason::RewriteGroup,
-                                    ],
-                                )
-                            };
-                            snapshot_reports.push(TableCompactionSnapshotReport {
-                                snapshot_id: Some(current_snapshot_id),
-                                manifest_list: Some(manifest_list.to_string()),
-                                status,
-                                reasons,
-                            });
                         }
+                        None => snapshot_reports.push(TableCompactionSnapshotReport {
+                            snapshot_id: Some(current_snapshot_id),
+                            manifest_list: None,
+                            status: TableCompactionPlanningStatus::ManualReviewRequired,
+                            reasons: vec![TableCompactionPlanningReason::MissingManifestList],
+                        }),
                     }
-                    None => snapshot_reports.push(TableCompactionSnapshotReport {
-                        snapshot_id: Some(current_snapshot_id),
-                        manifest_list: None,
-                        status: TableCompactionPlanningStatus::ManualReviewRequired,
-                        reasons: vec![TableCompactionPlanningReason::MissingManifestList],
-                    }),
                 }
+                None => snapshot_reports.push(TableCompactionSnapshotReport {
+                    snapshot_id: Some(current_snapshot_id),
+                    manifest_list: None,
+                    status: TableCompactionPlanningStatus::ManualReviewRequired,
+                    reasons: vec![TableCompactionPlanningReason::MissingCurrentSnapshot],
+                }),
             }
-            None => snapshot_reports.push(TableCompactionSnapshotReport {
-                snapshot_id: Some(current_snapshot_id),
-                manifest_list: None,
-                status: TableCompactionPlanningStatus::ManualReviewRequired,
-                reasons: vec![TableCompactionPlanningReason::MissingCurrentSnapshot],
-            }),
         }
-    }
 
-    let manual_review_count = snapshot_reports
-        .iter()
-        .filter(|snapshot| snapshot.status == TableCompactionPlanningStatus::ManualReviewRequired)
-        .count();
-    let status = if manual_review_count > 0 {
-        TableCompactionPlanningStatus::ManualReviewRequired
-    } else if rewrite_groups.is_empty() {
-        TableCompactionPlanningStatus::NoCandidates
-    } else {
-        TableCompactionPlanningStatus::RewriteCandidates
-    };
+        let manual_review_count = snapshot_reports
+            .iter()
+            .filter(|snapshot| snapshot.status == TableCompactionPlanningStatus::ManualReviewRequired)
+            .count();
+        let status = if manual_review_count > 0 {
+            TableCompactionPlanningStatus::ManualReviewRequired
+        } else if rewrite_groups.is_empty() {
+            TableCompactionPlanningStatus::NoCandidates
+        } else {
+            TableCompactionPlanningStatus::RewriteCandidates
+        };
 
-    Ok(TableCompactionPlanningReport {
-        table_bucket: table_bucket.to_string(),
-        namespace: namespace.public_name(),
-        table: table.as_str().to_string(),
-        table_id: entry.table_id.clone(),
-        current_metadata_location: entry.metadata_location.clone(),
-        current_snapshot_id,
-        config,
-        status,
-        candidate_file_count: candidates.len(),
-        rewrite_group_count: rewrite_groups.len(),
-        manual_review_count,
-        committed_metadata_location: None,
-        row_level_planning,
-        rewrite_groups,
-        snapshot_reports,
+        Ok(TableCompactionPlanningReport {
+            table_bucket: table_bucket.to_string(),
+            namespace: namespace.public_name(),
+            table: table.as_str().to_string(),
+            table_id: entry.table_id.clone(),
+            current_metadata_location: entry.metadata_location.clone(),
+            current_snapshot_id,
+            config,
+            status,
+            candidate_file_count: candidates.len(),
+            rewrite_group_count: rewrite_groups.len(),
+            manual_review_count,
+            committed_metadata_location: None,
+            row_level_planning,
+            rewrite_groups,
+            snapshot_reports,
+        })
     })
 }
 
-async fn compaction_data_file_candidates<B>(
-    backend: &B,
-    entry: &TableEntry,
-    warehouse_object_prefix: Option<&str>,
-    manifest_list: &str,
-    config: &TableCompactionPlanningConfig,
-) -> TableCatalogStoreResult<CompactionManifestPlanning>
+fn compaction_data_file_candidates<'a, B>(
+    backend: &'a B,
+    entry: &'a TableEntry,
+    warehouse_object_prefix: Option<&'a str>,
+    manifest_list: &'a str,
+    config: &'a TableCompactionPlanningConfig,
+) -> BoxFuture<'a, TableCatalogStoreResult<CompactionManifestPlanning>>
 where
     B: TableCatalogObjectBackend,
 {
-    let table_bucket = &entry.table_bucket;
-    let Some(manifest_list_key) = table_catalog_object_key_from_location(table_bucket, manifest_list) else {
-        return Err(TableCatalogStoreError::Invalid(
-            "compaction manifest list must be inside the table bucket".to_string(),
-        ));
-    };
-    if table_maintenance_object_kind_for_entry(entry, warehouse_object_prefix, &manifest_list_key)
-        != Some(TableMetadataMaintenanceObjectKind::ManifestList)
-    {
-        return Err(TableCatalogStoreError::Invalid(
-            "compaction manifest list must be inside the table metadata directory".to_string(),
-        ));
-    }
-    let Some(manifest_list_object) = backend
-        .read_object_limited(table_bucket, &manifest_list_key, TABLE_MANIFEST_AVRO_MAX_SIZE)
-        .await?
-    else {
-        return Err(TableCatalogStoreError::NotFound(format!("compaction manifest list {manifest_list_key}")));
-    };
-    let manifest_paths = decode_manifest_list_avro_async(manifest_list_object.data)
-        .await?
-        .references
-        .into_iter()
-        .map(|reference| reference.manifest_path)
-        .collect::<Vec<_>>();
-    let mut planning = CompactionManifestPlanning::default();
-    for manifest_location in manifest_paths {
-        let Some(manifest_key) = table_catalog_object_key_from_location(table_bucket, &manifest_location) else {
+    Box::pin(async move {
+        let table_bucket = &entry.table_bucket;
+        let Some(manifest_list_key) = table_catalog_object_key_from_location(table_bucket, manifest_list) else {
             return Err(TableCatalogStoreError::Invalid(
-                "compaction manifest must be inside the table bucket".to_string(),
+                "compaction manifest list must be inside the table bucket".to_string(),
             ));
         };
-        if table_maintenance_object_kind_for_entry(entry, warehouse_object_prefix, &manifest_key)
-            != Some(TableMetadataMaintenanceObjectKind::ManifestFile)
+        if table_maintenance_object_kind_for_entry(entry, warehouse_object_prefix, &manifest_list_key)
+            != Some(TableMetadataMaintenanceObjectKind::ManifestList)
         {
             return Err(TableCatalogStoreError::Invalid(
-                "compaction manifest must be inside the table metadata directory".to_string(),
+                "compaction manifest list must be inside the table metadata directory".to_string(),
             ));
         }
-        let Some(manifest_object) = backend
-            .read_object_limited(table_bucket, &manifest_key, TABLE_MANIFEST_AVRO_MAX_SIZE)
+        let Some(manifest_list_object) = backend
+            .read_object_limited(table_bucket, &manifest_list_key, TABLE_MANIFEST_AVRO_MAX_SIZE)
             .await?
         else {
-            return Err(TableCatalogStoreError::NotFound(format!("compaction manifest {manifest_key}")));
+            return Err(TableCatalogStoreError::NotFound(format!("compaction manifest list {manifest_list_key}")));
         };
-        for reference in decode_manifest_avro_async(manifest_object.data).await?.references {
-            if reference.object_kind != TableMetadataMaintenanceObjectKind::DataFile {
-                record_compaction_row_level_delete_file(
-                    backend,
-                    entry,
-                    warehouse_object_prefix,
-                    &mut planning.row_level_planning,
-                    &reference,
-                )
-                .await?;
-                continue;
-            }
-            validate_compaction_manifest_entry_status(reference.entry_status)?;
-            let Some(data_key) = table_catalog_object_key_from_location(table_bucket, &reference.location) else {
+        let manifest_paths = decode_manifest_list_avro_async(manifest_list_object.data)
+            .await?
+            .references
+            .into_iter()
+            .map(|reference| reference.manifest_path)
+            .collect::<Vec<_>>();
+        let mut planning = CompactionManifestPlanning::default();
+        for manifest_location in manifest_paths {
+            let Some(manifest_key) = table_catalog_object_key_from_location(table_bucket, &manifest_location) else {
                 return Err(TableCatalogStoreError::Invalid(
-                    "compaction data file must be inside the table bucket".to_string(),
+                    "compaction manifest must be inside the table bucket".to_string(),
                 ));
             };
-            if table_maintenance_object_kind_for_entry(entry, warehouse_object_prefix, &data_key)
-                != Some(TableMetadataMaintenanceObjectKind::DataFile)
+            if table_maintenance_object_kind_for_entry(entry, warehouse_object_prefix, &manifest_key)
+                != Some(TableMetadataMaintenanceObjectKind::ManifestFile)
             {
                 return Err(TableCatalogStoreError::Invalid(
-                    "compaction data file must be inside the table data directory".to_string(),
+                    "compaction manifest must be inside the table metadata directory".to_string(),
                 ));
             }
-            let Some(data_metadata) = backend.object_metadata(table_bucket, &data_key).await? else {
-                return Err(TableCatalogStoreError::NotFound(format!("compaction data file {data_key}")));
+            let Some(manifest_object) = backend
+                .read_object_limited(table_bucket, &manifest_key, TABLE_MANIFEST_AVRO_MAX_SIZE)
+                .await?
+            else {
+                return Err(TableCatalogStoreError::NotFound(format!("compaction manifest {manifest_key}")));
             };
-            let size_bytes = data_metadata.size;
-            if size_bytes <= config.small_file_threshold_bytes {
-                planning.candidates.push(TableCompactionDataFileCandidate {
-                    rewrite_prefix: compaction_data_file_rewrite_prefix_for_entry(entry, warehouse_object_prefix, &data_key)
-                        .unwrap_or_else(|| data_key.clone()),
-                    location: data_key,
-                    size_bytes,
-                    sort_order_id: reference.sort_order_id,
-                });
+            for reference in decode_manifest_avro_async(manifest_object.data).await?.references {
+                if reference.object_kind != TableMetadataMaintenanceObjectKind::DataFile {
+                    record_compaction_row_level_delete_file(
+                        backend,
+                        entry,
+                        warehouse_object_prefix,
+                        &mut planning.row_level_planning,
+                        &reference,
+                    )
+                    .await?;
+                    continue;
+                }
+                validate_compaction_manifest_entry_status(reference.entry_status)?;
+                let Some(data_key) = table_catalog_object_key_from_location(table_bucket, &reference.location) else {
+                    return Err(TableCatalogStoreError::Invalid(
+                        "compaction data file must be inside the table bucket".to_string(),
+                    ));
+                };
+                if table_maintenance_object_kind_for_entry(entry, warehouse_object_prefix, &data_key)
+                    != Some(TableMetadataMaintenanceObjectKind::DataFile)
+                {
+                    return Err(TableCatalogStoreError::Invalid(
+                        "compaction data file must be inside the table data directory".to_string(),
+                    ));
+                }
+                let Some(data_metadata) = backend.object_metadata(table_bucket, &data_key).await? else {
+                    return Err(TableCatalogStoreError::NotFound(format!("compaction data file {data_key}")));
+                };
+                let size_bytes = data_metadata.size;
+                if size_bytes <= config.small_file_threshold_bytes {
+                    planning.candidates.push(TableCompactionDataFileCandidate {
+                        rewrite_prefix: compaction_data_file_rewrite_prefix_for_entry(entry, warehouse_object_prefix, &data_key)
+                            .unwrap_or_else(|| data_key.clone()),
+                        location: data_key,
+                        size_bytes,
+                        sort_order_id: reference.sort_order_id,
+                    });
+                }
             }
         }
-    }
-    Ok(planning)
+        Ok(planning)
+    })
 }
 
-async fn record_compaction_row_level_delete_file<B>(
-    backend: &B,
-    entry: &TableEntry,
-    warehouse_object_prefix: Option<&str>,
-    planning: &mut TableRowLevelMaintenancePlanningReport,
-    reference: &ManifestDataFileReference,
-) -> TableCatalogStoreResult<()>
+fn record_compaction_row_level_delete_file<'a, B>(
+    backend: &'a B,
+    entry: &'a TableEntry,
+    warehouse_object_prefix: Option<&'a str>,
+    planning: &'a mut TableRowLevelMaintenancePlanningReport,
+    reference: &'a ManifestDataFileReference,
+) -> BoxFuture<'a, TableCatalogStoreResult<()>>
 where
     B: TableCatalogObjectBackend,
 {
-    let table_bucket = &entry.table_bucket;
-    let Some(content) = row_level_delete_file_content(reference.content) else {
-        return Ok(());
-    };
-    let Some(delete_key) = table_catalog_object_key_from_location(table_bucket, &reference.location) else {
-        return Err(TableCatalogStoreError::Invalid(
-            "compaction delete file must be inside the table bucket".to_string(),
-        ));
-    };
-    if table_maintenance_object_kind_for_entry(entry, warehouse_object_prefix, &delete_key)
-        != Some(TableMetadataMaintenanceObjectKind::DeleteFile)
-    {
-        return Err(TableCatalogStoreError::Invalid(
-            "compaction delete file must be inside the table delete directory".to_string(),
-        ));
-    }
+    Box::pin(async move {
+        let table_bucket = &entry.table_bucket;
+        let Some(content) = row_level_delete_file_content(reference.content) else {
+            return Ok(());
+        };
+        let Some(delete_key) = table_catalog_object_key_from_location(table_bucket, &reference.location) else {
+            return Err(TableCatalogStoreError::Invalid(
+                "compaction delete file must be inside the table bucket".to_string(),
+            ));
+        };
+        if table_maintenance_object_kind_for_entry(entry, warehouse_object_prefix, &delete_key)
+            != Some(TableMetadataMaintenanceObjectKind::DeleteFile)
+        {
+            return Err(TableCatalogStoreError::Invalid(
+                "compaction delete file must be inside the table delete directory".to_string(),
+            ));
+        }
 
-    let object_exists = backend.object_metadata(table_bucket, &delete_key).await?.is_some();
-    planning.status = TableRowLevelMaintenancePlanningStatus::ManualReviewRequired;
-    planning.delete_file_count = planning.delete_file_count.saturating_add(1);
-    planning.manual_review_count = planning.manual_review_count.saturating_add(1);
-    push_row_level_planning_reason(planning, TableRowLevelMaintenancePlanningReason::DeleteFileRewriteUnsupported);
-    match content {
-        TableRowLevelDeleteFileContent::PositionDelete => {
-            planning.position_delete_file_count = planning.position_delete_file_count.saturating_add(1);
-            push_row_level_planning_reason(planning, TableRowLevelMaintenancePlanningReason::PositionDeleteFile);
+        let object_exists = backend.object_metadata(table_bucket, &delete_key).await?.is_some();
+        planning.status = TableRowLevelMaintenancePlanningStatus::ManualReviewRequired;
+        planning.delete_file_count = planning.delete_file_count.saturating_add(1);
+        planning.manual_review_count = planning.manual_review_count.saturating_add(1);
+        push_row_level_planning_reason(planning, TableRowLevelMaintenancePlanningReason::DeleteFileRewriteUnsupported);
+        match content {
+            TableRowLevelDeleteFileContent::PositionDelete => {
+                planning.position_delete_file_count = planning.position_delete_file_count.saturating_add(1);
+                push_row_level_planning_reason(planning, TableRowLevelMaintenancePlanningReason::PositionDeleteFile);
+            }
+            TableRowLevelDeleteFileContent::EqualityDelete => {
+                planning.equality_delete_file_count = planning.equality_delete_file_count.saturating_add(1);
+                push_row_level_planning_reason(planning, TableRowLevelMaintenancePlanningReason::EqualityDeleteFile);
+            }
         }
-        TableRowLevelDeleteFileContent::EqualityDelete => {
-            planning.equality_delete_file_count = planning.equality_delete_file_count.saturating_add(1);
-            push_row_level_planning_reason(planning, TableRowLevelMaintenancePlanningReason::EqualityDeleteFile);
+        if !object_exists {
+            push_row_level_planning_reason(planning, TableRowLevelMaintenancePlanningReason::MissingDeleteFile);
         }
-    }
-    if !object_exists {
-        push_row_level_planning_reason(planning, TableRowLevelMaintenancePlanningReason::MissingDeleteFile);
-    }
-    planning.delete_files.push(TableRowLevelDeleteFilePlanningReport {
-        file_location: delete_key,
-        content,
-        object_exists,
-        record_count: reference.record_count,
-        file_size_bytes: reference.file_size_bytes,
-        sequence_number: reference.sequence_number,
-        file_sequence_number: reference.file_sequence_number,
-    });
-    Ok(())
+        planning.delete_files.push(TableRowLevelDeleteFilePlanningReport {
+            file_location: delete_key,
+            content,
+            object_exists,
+            record_count: reference.record_count,
+            file_size_bytes: reference.file_size_bytes,
+            sequence_number: reference.sequence_number,
+            file_sequence_number: reference.file_sequence_number,
+        });
+        Ok(())
+    })
 }
 
 fn row_level_delete_file_content(content: ManifestDataFileContent) -> Option<TableRowLevelDeleteFileContent> {
@@ -513,151 +520,154 @@ fn compaction_row_level_planning_reasons(
     reasons
 }
 
-pub(crate) async fn compaction_current_data_files<B>(
-    backend: &B,
-    table_bucket: &str,
-    namespace: &Namespace,
-    table: &IdentifierSegment,
-    entry: &TableEntry,
-    current_metadata: &serde_json::Value,
-    admission: &Arc<tokio::sync::OwnedSemaphorePermit>,
-) -> TableCatalogStoreResult<Vec<CompactedDataFile>>
+pub(crate) fn compaction_current_data_files<'a, B>(
+    backend: &'a B,
+    table_bucket: &'a str,
+    namespace: &'a Namespace,
+    table: &'a IdentifierSegment,
+    entry: &'a TableEntry,
+    current_metadata: &'a serde_json::Value,
+    admission: &'a Arc<tokio::sync::OwnedSemaphorePermit>,
+) -> BoxFuture<'a, TableCatalogStoreResult<Vec<CompactedDataFile>>>
 where
     B: TableCatalogObjectBackend,
 {
-    let current_snapshot_id = current_metadata
-        .get("current-snapshot-id")
-        .and_then(serde_json::Value::as_i64)
-        .ok_or_else(|| TableCatalogStoreError::Invalid("compaction requires current snapshot metadata".to_string()))?;
-    let current_snapshot = current_metadata
-        .get("snapshots")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .find(|snapshot| {
-            snapshot
-                .get("snapshot-id")
-                .and_then(serde_json::Value::as_i64)
-                .is_some_and(|snapshot_id| snapshot_id == current_snapshot_id)
-        })
-        .ok_or_else(|| TableCatalogStoreError::Invalid("compaction requires current snapshot entry".to_string()))?;
-    let manifest_list = current_snapshot
-        .get("manifest-list")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| TableCatalogStoreError::Invalid("compaction requires current snapshot manifest list".to_string()))?;
+    Box::pin(async move {
+        let current_snapshot_id = current_metadata
+            .get("current-snapshot-id")
+            .and_then(serde_json::Value::as_i64)
+            .ok_or_else(|| TableCatalogStoreError::Invalid("compaction requires current snapshot metadata".to_string()))?;
+        let current_snapshot = current_metadata
+            .get("snapshots")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|snapshot| {
+                snapshot
+                    .get("snapshot-id")
+                    .and_then(serde_json::Value::as_i64)
+                    .is_some_and(|snapshot_id| snapshot_id == current_snapshot_id)
+            })
+            .ok_or_else(|| TableCatalogStoreError::Invalid("compaction requires current snapshot entry".to_string()))?;
+        let manifest_list = current_snapshot
+            .get("manifest-list")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| TableCatalogStoreError::Invalid("compaction requires current snapshot manifest list".to_string()))?;
 
-    let warehouse_object_prefix = table_warehouse_object_prefix(entry).ok();
-    let Some(manifest_list_key) = table_catalog_object_key_from_location(table_bucket, manifest_list) else {
-        return Err(TableCatalogStoreError::Invalid(
-            "compaction manifest list must be inside the table bucket".to_string(),
-        ));
-    };
-    if table_maintenance_object_kind(namespace, table, warehouse_object_prefix.as_deref(), &manifest_list_key)
-        != Some(TableMetadataMaintenanceObjectKind::ManifestList)
-    {
-        return Err(TableCatalogStoreError::Invalid(
-            "compaction manifest list must be inside the table metadata directory".to_string(),
-        ));
-    }
-    let Some(manifest_list_object) = backend
-        .read_object_limited(table_bucket, &manifest_list_key, TABLE_MANIFEST_AVRO_MAX_SIZE)
-        .await?
-    else {
-        return Err(TableCatalogStoreError::NotFound(format!("compaction manifest list {manifest_list_key}")));
-    };
-
-    let mut data_files = Vec::new();
-    for manifest_reference in decode_manifest_list_avro_async(manifest_list_object.data).await?.references {
-        let Some(manifest_key) = table_catalog_object_key_from_location(table_bucket, &manifest_reference.manifest_path) else {
+        let warehouse_object_prefix = table_warehouse_object_prefix(entry).ok();
+        let Some(manifest_list_key) = table_catalog_object_key_from_location(table_bucket, manifest_list) else {
             return Err(TableCatalogStoreError::Invalid(
-                "compaction manifest must be inside the table bucket".to_string(),
+                "compaction manifest list must be inside the table bucket".to_string(),
             ));
         };
-        if table_maintenance_object_kind(namespace, table, warehouse_object_prefix.as_deref(), &manifest_key)
-            != Some(TableMetadataMaintenanceObjectKind::ManifestFile)
+        if table_maintenance_object_kind(namespace, table, warehouse_object_prefix.as_deref(), &manifest_list_key)
+            != Some(TableMetadataMaintenanceObjectKind::ManifestList)
         {
             return Err(TableCatalogStoreError::Invalid(
-                "compaction manifest must be inside the table metadata directory".to_string(),
+                "compaction manifest list must be inside the table metadata directory".to_string(),
             ));
         }
-        let Some(manifest_object) = backend
-            .read_object_limited(table_bucket, &manifest_key, TABLE_MANIFEST_AVRO_MAX_SIZE)
+        let Some(manifest_list_object) = backend
+            .read_object_limited(table_bucket, &manifest_list_key, TABLE_MANIFEST_AVRO_MAX_SIZE)
             .await?
         else {
-            return Err(TableCatalogStoreError::NotFound(format!("compaction manifest {manifest_key}")));
+            return Err(TableCatalogStoreError::NotFound(format!("compaction manifest list {manifest_list_key}")));
         };
-        for reference in decode_manifest_avro_async(manifest_object.data).await?.references {
-            if reference.object_kind != TableMetadataMaintenanceObjectKind::DataFile {
+
+        let mut data_files = Vec::new();
+        for manifest_reference in decode_manifest_list_avro_async(manifest_list_object.data).await?.references {
+            let Some(manifest_key) = table_catalog_object_key_from_location(table_bucket, &manifest_reference.manifest_path)
+            else {
                 return Err(TableCatalogStoreError::Invalid(
-                    "compaction currently does not support delete files".to_string(),
-                ));
-            }
-            validate_compaction_manifest_entry_status(reference.entry_status)?;
-            let Some(data_key) = table_catalog_object_key_from_location(table_bucket, &reference.location) else {
-                return Err(TableCatalogStoreError::Invalid(
-                    "compaction data file must be inside the table bucket".to_string(),
+                    "compaction manifest must be inside the table bucket".to_string(),
                 ));
             };
-            if table_maintenance_object_kind(namespace, table, warehouse_object_prefix.as_deref(), &data_key)
-                != Some(TableMetadataMaintenanceObjectKind::DataFile)
+            if table_maintenance_object_kind(namespace, table, warehouse_object_prefix.as_deref(), &manifest_key)
+                != Some(TableMetadataMaintenanceObjectKind::ManifestFile)
             {
                 return Err(TableCatalogStoreError::Invalid(
-                    "compaction data file must be inside the table data directory".to_string(),
+                    "compaction manifest must be inside the table metadata directory".to_string(),
                 ));
             }
-            let Some(data_metadata) = backend.object_metadata(table_bucket, &data_key).await? else {
-                return Err(TableCatalogStoreError::NotFound(format!("compaction data file {data_key}")));
+            let Some(manifest_object) = backend
+                .read_object_limited(table_bucket, &manifest_key, TABLE_MANIFEST_AVRO_MAX_SIZE)
+                .await?
+            else {
+                return Err(TableCatalogStoreError::NotFound(format!("compaction manifest {manifest_key}")));
             };
-            let snapshot_id = reference
-                .snapshot_id
-                .or(manifest_reference.added_snapshot_id)
-                .ok_or_else(|| {
-                    TableCatalogStoreError::Invalid("compaction manifest data file missing snapshot id".to_string())
-                })?;
-            let sequence_number = reference
-                .sequence_number
-                .or(manifest_reference.sequence_number)
-                .ok_or_else(|| {
-                    TableCatalogStoreError::Invalid("compaction manifest data file missing sequence number".to_string())
-                })?;
-            let file_sequence_number = reference
-                .file_sequence_number
-                .or(manifest_reference.sequence_number)
-                .ok_or_else(|| {
-                    TableCatalogStoreError::Invalid("compaction manifest data file missing file sequence number".to_string())
-                })?;
-            data_files.push(CompactedDataFile {
-                object_key: data_key.clone(),
-                file_path: reference.location,
-                file_size_bytes: reference.file_size_bytes.unwrap_or(data_metadata.size),
-                record_count: match reference.record_count {
-                    Some(record_count) => record_count,
-                    None => {
-                        let object = backend
-                            .read_object_limited(table_bucket, &data_key, TABLE_COMPACTION_MAX_STORED_BYTES)
-                            .await?
-                            .ok_or_else(|| TableCatalogStoreError::NotFound(format!("compaction data file {data_key}")))?;
-                        let admission = Arc::clone(admission);
-                        tokio::task::spawn_blocking(move || {
-                            let _admission = admission;
-                            parquet_record_count(object.data)
-                        })
-                        .await
-                        .map_err(|_| TableCatalogStoreError::Internal("compaction footer worker failed".to_owned()))??
-                    }
-                },
-                partition_spec_id: manifest_reference.partition_spec_id.unwrap_or(0),
-                partition: reference.partition,
-                sort_order_id: reference.sort_order_id,
-                status: 0,
-                snapshot_id,
-                sequence_number,
-                file_sequence_number,
-            });
+            for reference in decode_manifest_avro_async(manifest_object.data).await?.references {
+                if reference.object_kind != TableMetadataMaintenanceObjectKind::DataFile {
+                    return Err(TableCatalogStoreError::Invalid(
+                        "compaction currently does not support delete files".to_string(),
+                    ));
+                }
+                validate_compaction_manifest_entry_status(reference.entry_status)?;
+                let Some(data_key) = table_catalog_object_key_from_location(table_bucket, &reference.location) else {
+                    return Err(TableCatalogStoreError::Invalid(
+                        "compaction data file must be inside the table bucket".to_string(),
+                    ));
+                };
+                if table_maintenance_object_kind(namespace, table, warehouse_object_prefix.as_deref(), &data_key)
+                    != Some(TableMetadataMaintenanceObjectKind::DataFile)
+                {
+                    return Err(TableCatalogStoreError::Invalid(
+                        "compaction data file must be inside the table data directory".to_string(),
+                    ));
+                }
+                let Some(data_metadata) = backend.object_metadata(table_bucket, &data_key).await? else {
+                    return Err(TableCatalogStoreError::NotFound(format!("compaction data file {data_key}")));
+                };
+                let snapshot_id = reference
+                    .snapshot_id
+                    .or(manifest_reference.added_snapshot_id)
+                    .ok_or_else(|| {
+                        TableCatalogStoreError::Invalid("compaction manifest data file missing snapshot id".to_string())
+                    })?;
+                let sequence_number = reference
+                    .sequence_number
+                    .or(manifest_reference.sequence_number)
+                    .ok_or_else(|| {
+                        TableCatalogStoreError::Invalid("compaction manifest data file missing sequence number".to_string())
+                    })?;
+                let file_sequence_number = reference
+                    .file_sequence_number
+                    .or(manifest_reference.sequence_number)
+                    .ok_or_else(|| {
+                        TableCatalogStoreError::Invalid("compaction manifest data file missing file sequence number".to_string())
+                    })?;
+                data_files.push(CompactedDataFile {
+                    object_key: data_key.clone(),
+                    file_path: reference.location,
+                    file_size_bytes: reference.file_size_bytes.unwrap_or(data_metadata.size),
+                    record_count: match reference.record_count {
+                        Some(record_count) => record_count,
+                        None => {
+                            let object = backend
+                                .read_object_limited(table_bucket, &data_key, TABLE_COMPACTION_MAX_STORED_BYTES)
+                                .await?
+                                .ok_or_else(|| TableCatalogStoreError::NotFound(format!("compaction data file {data_key}")))?;
+                            let admission = Arc::clone(admission);
+                            tokio::task::spawn_blocking(move || {
+                                let _admission = admission;
+                                parquet_record_count(object.data)
+                            })
+                            .await
+                            .map_err(|_| TableCatalogStoreError::Internal("compaction footer worker failed".to_owned()))??
+                        }
+                    },
+                    partition_spec_id: manifest_reference.partition_spec_id.unwrap_or(0),
+                    partition: reference.partition,
+                    sort_order_id: reference.sort_order_id,
+                    status: 0,
+                    snapshot_id,
+                    sequence_number,
+                    file_sequence_number,
+                });
+            }
         }
-    }
 
-    Ok(data_files)
+        Ok(data_files)
+    })
 }
 
 fn compaction_rewrite_groups(

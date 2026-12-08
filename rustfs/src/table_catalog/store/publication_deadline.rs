@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use futures::future::BoxFuture;
 use std::{
     future::Future,
     sync::{
@@ -86,44 +87,59 @@ impl TablePublicationPreparation {
 
     // Only use for pure acquisition/validation. The publication is cleared on
     // timeout or caller cancellation, including partially acquired guards.
-    pub(crate) async fn read<T>(
-        &self,
-        publication: &(dyn TableCommitPublication + Sync),
-        future: impl Future<Output = TableCatalogStoreResult<T>>,
-    ) -> TableCatalogStoreResult<T> {
-        let mut cleanup = PreparationReadCleanup {
-            publication,
-            armed: true,
-        };
-        let result = if self.mutation_started.load(Ordering::Acquire) {
-            future.await
-        } else {
-            tokio::time::timeout_at(self.deadline(), future)
-                .await
-                .map_err(|_| Self::expired())?
-        };
-        if result.is_ok() {
-            self.check()?;
-        }
-        cleanup.armed = false;
-        result
+    pub(crate) fn read<'a, T: Send + 'a>(
+        &'a self,
+        publication: &'a (dyn TableCommitPublication + Sync),
+        future: impl Future<Output = TableCatalogStoreResult<T>> + Send + 'a,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<T>> {
+        self.read_boxed(publication, Box::pin(future))
     }
 
-    async fn run<T>(&self, future: impl Future<Output = TableCatalogStoreResult<T>>) -> TableCatalogStoreResult<T> {
-        let timer = tokio::time::sleep_until(self.deadline());
-        tokio::pin!(timer, future);
-        std::future::poll_fn(|cx| {
-            // Check before polling new work. A mutation boundary also checks
-            // synchronously, so CPU work cannot publish after an expired timer.
-            if !self.mutation_started.load(Ordering::Acquire) && timer.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(Err(Self::expired()));
+    fn read_boxed<'a, T: Send + 'a>(
+        &'a self,
+        publication: &'a (dyn TableCommitPublication + Sync),
+        future: BoxFuture<'a, TableCatalogStoreResult<T>>,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<T>> {
+        Box::pin(async move {
+            let mut cleanup = PreparationReadCleanup {
+                publication,
+                armed: true,
+            };
+            let result = if self.mutation_started.load(Ordering::Acquire) {
+                future.await
+            } else {
+                tokio::time::timeout_at(self.deadline(), future)
+                    .await
+                    .map_err(|_| Self::expired())?
+            };
+            if result.is_ok() {
+                self.check()?;
             }
-            match future.as_mut().poll(cx) {
-                Poll::Ready(result) => Poll::Ready(self.check().and(result)),
-                Poll::Pending => Poll::Pending,
-            }
+            cleanup.armed = false;
+            result
         })
-        .await
+    }
+
+    fn run<'a, T: Send + 'a>(
+        &'a self,
+        mut future: BoxFuture<'a, TableCatalogStoreResult<T>>,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<T>> {
+        Box::pin(async move {
+            let timer = tokio::time::sleep_until(self.deadline());
+            tokio::pin!(timer);
+            std::future::poll_fn(|cx| {
+                // Check before polling new work. A mutation boundary also checks
+                // synchronously, so CPU work cannot publish after an expired timer.
+                if !self.mutation_started.load(Ordering::Acquire) && timer.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Err(Self::expired()));
+                }
+                match future.as_mut().poll(cx) {
+                    Poll::Ready(result) => Poll::Ready(self.check().and(result)),
+                    Poll::Pending => Poll::Pending,
+                }
+            })
+            .await
+        })
     }
 }
 
@@ -140,15 +156,24 @@ impl Drop for PreparationReadCleanup<'_> {
     }
 }
 
-pub(in crate::table_catalog) async fn publication_preparation<T>(
-    publication: &(dyn TableCommitPublication + Sync),
-    future: impl Future<Output = TableCatalogStoreResult<T>>,
-) -> TableCatalogStoreResult<T> {
-    let _completion = TableCommitPublicationCompletion::new(publication);
-    let preparation = publication.preparation_budget();
-    PUBLICATION_PREPARATION
-        .scope(preparation.clone(), preparation.run(future))
-        .await
+pub(in crate::table_catalog) fn publication_preparation<'a, T: Send + 'a>(
+    publication: &'a (dyn TableCommitPublication + Sync),
+    future: impl Future<Output = TableCatalogStoreResult<T>> + Send + 'a,
+) -> BoxFuture<'a, TableCatalogStoreResult<T>> {
+    publication_preparation_boxed(publication, Box::pin(future))
+}
+
+fn publication_preparation_boxed<'a, T: Send + 'a>(
+    publication: &'a (dyn TableCommitPublication + Sync),
+    future: BoxFuture<'a, TableCatalogStoreResult<T>>,
+) -> BoxFuture<'a, TableCatalogStoreResult<T>> {
+    Box::pin(async move {
+        let _completion = TableCommitPublicationCompletion::new(publication);
+        let preparation = publication.preparation_budget();
+        PUBLICATION_PREPARATION
+            .scope(preparation.clone(), preparation.run(future))
+            .await
+    })
 }
 
 pub(super) fn retain_publication_preparation_fence(publication: &(dyn TableCommitPublication + Sync)) {
@@ -169,22 +194,30 @@ pub(super) fn begin_publication_mutation() -> TableCatalogStoreResult<()> {
 /// Recovery is a preceding transaction, not permission for the new transaction
 /// to bypass admission. Complete its original protocol once a write starts,
 /// then resume the unchanged deadline before any new preparation.
-pub(super) async fn publication_recovery<T>(
-    future: impl Future<Output = TableCatalogStoreResult<T>>,
-) -> TableCatalogStoreResult<T> {
-    let preparation = PUBLICATION_PREPARATION.try_with(Arc::clone).ok();
-    let already_mutating = preparation
-        .as_ref()
-        .is_some_and(|budget| budget.mutation_started.load(Ordering::Acquire));
-    let result = future.await;
-    if result.is_ok()
-        && !already_mutating
-        && let Some(preparation) = preparation
-    {
-        preparation.mutation_started.store(false, Ordering::Release);
-        preparation.check()?;
-    }
-    result
+pub(super) fn publication_recovery<'a, T: Send + 'a>(
+    future: impl Future<Output = TableCatalogStoreResult<T>> + Send + 'a,
+) -> BoxFuture<'a, TableCatalogStoreResult<T>> {
+    publication_recovery_boxed(Box::pin(future))
+}
+
+fn publication_recovery_boxed<'a, T: Send + 'a>(
+    future: BoxFuture<'a, TableCatalogStoreResult<T>>,
+) -> BoxFuture<'a, TableCatalogStoreResult<T>> {
+    Box::pin(async move {
+        let preparation = PUBLICATION_PREPARATION.try_with(Arc::clone).ok();
+        let already_mutating = preparation
+            .as_ref()
+            .is_some_and(|budget| budget.mutation_started.load(Ordering::Acquire));
+        let result = future.await;
+        if result.is_ok()
+            && !already_mutating
+            && let Some(preparation) = preparation
+        {
+            preparation.mutation_started.store(false, Ordering::Release);
+            preparation.check()?;
+        }
+        result
+    })
 }
 
 #[cfg(test)]

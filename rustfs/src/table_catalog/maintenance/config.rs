@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::super::*;
+use futures::future::BoxFuture;
 
 fn validate_table_maintenance_config_version(version: u16) -> TableCatalogStoreResult<()> {
     if version != TABLE_MAINTENANCE_CONFIG_VERSION {
@@ -518,16 +519,18 @@ impl VectorMaintenanceControl {
     }
 
     /// Only waiting for admission is cancellable. The returned permit follows real I/O.
-    pub(crate) async fn acquire_io(&self) -> Result<OwnedSemaphorePermit, VectorMaintenanceBudgetError> {
-        self.check_admission()?;
-        let permit = tokio::select! {
-            biased;
-            _ = self.stop_new_work.cancelled() => return Err(VectorMaintenanceBudgetError::Stopped),
-            _ = tokio::time::sleep_until(self.admission_deadline) => return Err(VectorMaintenanceBudgetError::Stopped),
-            permit = self.budgets.io.clone().acquire_owned() => permit.map_err(|_| VectorMaintenanceBudgetError::Unavailable)?,
-        };
-        self.check_admission()?;
-        Ok(permit)
+    pub(crate) fn acquire_io(&self) -> BoxFuture<'_, Result<OwnedSemaphorePermit, VectorMaintenanceBudgetError>> {
+        Box::pin(async move {
+            self.check_admission()?;
+            let permit = tokio::select! {
+                biased;
+                _ = self.stop_new_work.cancelled() => return Err(VectorMaintenanceBudgetError::Stopped),
+                _ = tokio::time::sleep_until(self.admission_deadline) => return Err(VectorMaintenanceBudgetError::Stopped),
+                permit = self.budgets.io.clone().acquire_owned() => permit.map_err(|_| VectorMaintenanceBudgetError::Unavailable)?,
+            };
+            self.check_admission()?;
+            Ok(permit)
+        })
     }
 }
 

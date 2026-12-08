@@ -46,6 +46,7 @@ use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use aws_smithy_runtime_api::client::runtime_components::RuntimeComponents;
 use aws_smithy_types::config_bag::ConfigBag;
 use aws_smithy_types::error::display::DisplayErrorContext;
+use futures::future::BoxFuture;
 use http::HeaderMap;
 use rustfs_utils::http::{SUFFIX_SOURCE_PROXY_REQUEST, insert_header};
 use std::collections::HashMap;
@@ -711,39 +712,41 @@ impl fmt::Debug for SourceClient {
 }
 
 impl SourceClient {
-    pub async fn new(spec: &SourceClientSpec) -> Result<Self, RemoteS3ClientError> {
-        match &spec.backend {
-            SourceBackendSpec::S3 => {
-                let endpoint = spec.endpoint_spec()?;
-                let config = build_remote_s3_config(&endpoint).await?;
-                Ok(Self::from_config_builder(config, endpoint.endpoint_url(), spec))
+    pub fn new(spec: &SourceClientSpec) -> BoxFuture<'_, Result<Self, RemoteS3ClientError>> {
+        Box::pin(async move {
+            match &spec.backend {
+                SourceBackendSpec::S3 => {
+                    let endpoint = spec.endpoint_spec()?;
+                    let config = build_remote_s3_config(&endpoint).await?;
+                    Ok(Self::from_config_builder(config, endpoint.endpoint_url(), spec))
+                }
+                SourceBackendSpec::Azure(azure) => {
+                    let backend = AzureSourceBackend::new(
+                        &spec.endpoint,
+                        &spec.bucket,
+                        azure,
+                        spec.timeouts,
+                        spec.skip_tls_verify,
+                        spec.ca_cert_pem.as_deref(),
+                    )?;
+                    Ok(Self::from_backend(Box::new(backend), spec))
+                }
+                #[cfg(not(feature = "gcs"))]
+                SourceBackendSpec::Gcs(_) => Err(RemoteS3ClientError::BackendNotCompiled("gcs_native")),
+                #[cfg(feature = "gcs")]
+                SourceBackendSpec::Gcs(gcs) => {
+                    let backend = GcsNativeSourceBackend::new(
+                        &spec.endpoint,
+                        &spec.bucket,
+                        gcs,
+                        spec.timeouts,
+                        spec.skip_tls_verify,
+                        spec.ca_cert_pem.as_deref(),
+                    )?;
+                    Ok(Self::from_backend(Box::new(backend), spec))
+                }
             }
-            SourceBackendSpec::Azure(azure) => {
-                let backend = AzureSourceBackend::new(
-                    &spec.endpoint,
-                    &spec.bucket,
-                    azure,
-                    spec.timeouts,
-                    spec.skip_tls_verify,
-                    spec.ca_cert_pem.as_deref(),
-                )?;
-                Ok(Self::from_backend(Box::new(backend), spec))
-            }
-            #[cfg(not(feature = "gcs"))]
-            SourceBackendSpec::Gcs(_) => Err(RemoteS3ClientError::BackendNotCompiled("gcs_native")),
-            #[cfg(feature = "gcs")]
-            SourceBackendSpec::Gcs(gcs) => {
-                let backend = GcsNativeSourceBackend::new(
-                    &spec.endpoint,
-                    &spec.bucket,
-                    gcs,
-                    spec.timeouts,
-                    spec.skip_tls_verify,
-                    spec.ca_cert_pem.as_deref(),
-                )?;
-                Ok(Self::from_backend(Box::new(backend), spec))
-            }
-        }
+        })
     }
 
     /// Wraps a ready backend in the prefix-mapping client. The endpoint is
@@ -809,55 +812,63 @@ impl SourceClient {
         }
     }
 
-    pub async fn head_object(&self, key: &str) -> Result<SourceHead, SourceError> {
-        self.backend.head(&self.source_key(key)).await
+    pub fn head_object<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<SourceHead, SourceError>> {
+        Box::pin(async move { self.backend.head(&self.source_key(key)).await })
     }
 
     /// Streams the object, preserving an optional HTTP byte range.
-    pub async fn get_object(&self, key: &str, range: Option<&HTTPRangeSpec>) -> Result<SourceGet, SourceError> {
-        self.backend.get(&self.source_key(key), range).await
+    pub fn get_object<'a>(
+        &'a self,
+        key: &'a str,
+        range: Option<&'a HTTPRangeSpec>,
+    ) -> BoxFuture<'a, Result<SourceGet, SourceError>> {
+        Box::pin(async move { self.backend.get(&self.source_key(key), range).await })
     }
 
     /// Lists one page under the local prefix.
-    pub async fn list_objects_v2(
-        &self,
-        prefix: Option<&str>,
-        continuation_token: Option<&str>,
+    pub fn list_objects_v2<'a>(
+        &'a self,
+        prefix: Option<&'a str>,
+        continuation_token: Option<&'a str>,
         max_keys: i32,
-    ) -> Result<SourcePage, SourceError> {
-        self.list_page(&SourceListRequest {
-            prefix,
-            continuation_token,
-            max_keys,
-            ..Default::default()
+    ) -> BoxFuture<'a, Result<SourcePage, SourceError>> {
+        Box::pin(async move {
+            self.list_page(&SourceListRequest {
+                prefix,
+                continuation_token,
+                max_keys,
+                ..Default::default()
+            })
+            .await
         })
-        .await
     }
 
     /// Maps keys and common prefixes while leaving opaque cursors untouched.
-    pub async fn list_page(&self, request: &SourceListRequest<'_>) -> Result<SourcePage, SourceError> {
-        let prefix = self.source_key(request.prefix.unwrap_or_default());
-        let start_after = request.start_after.map(|key| self.source_key(key));
-        let mut page = self
-            .backend
-            .list(&SourceListRequest {
-                prefix: Some(&prefix),
-                start_after: start_after.as_deref(),
-                ..*request
-            })
-            .await?;
-        validate_list_page(page.is_truncated, request.continuation_token, page.next_continuation_token.as_deref())?;
-        page.objects = page
-            .objects
-            .into_iter()
-            .filter_map(|object| self.local_object(object))
-            .collect();
-        page.common_prefixes = page
-            .common_prefixes
-            .into_iter()
-            .filter_map(|prefix| self.local_key(&prefix).map(str::to_string))
-            .collect();
-        Ok(page)
+    pub fn list_page<'a>(&'a self, request: &'a SourceListRequest<'a>) -> BoxFuture<'a, Result<SourcePage, SourceError>> {
+        Box::pin(async move {
+            let prefix = self.source_key(request.prefix.unwrap_or_default());
+            let start_after = request.start_after.map(|key| self.source_key(key));
+            let mut page = self
+                .backend
+                .list(&SourceListRequest {
+                    prefix: Some(&prefix),
+                    start_after: start_after.as_deref(),
+                    ..*request
+                })
+                .await?;
+            validate_list_page(page.is_truncated, request.continuation_token, page.next_continuation_token.as_deref())?;
+            page.objects = page
+                .objects
+                .into_iter()
+                .filter_map(|object| self.local_object(object))
+                .collect();
+            page.common_prefixes = page
+                .common_prefixes
+                .into_iter()
+                .filter_map(|prefix| self.local_key(&prefix).map(str::to_string))
+                .collect();
+            Ok(page)
+        })
     }
 
     fn local_object(&self, mut object: SourceObject) -> Option<SourceObject> {
@@ -865,16 +876,18 @@ impl SourceClient {
         Some(object)
     }
 
-    pub async fn get_object_tagging(&self, key: &str) -> Result<HashMap<String, String>, SourceError> {
-        self.backend.tagging(&self.source_key(key)).await
+    pub fn get_object_tagging<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<HashMap<String, String>, SourceError>> {
+        Box::pin(async move { self.backend.tagging(&self.source_key(key)).await })
     }
 
-    pub async fn probe(&self) -> Result<SourceProbe, SourceError> {
-        self.backend.probe().await?;
-        let page = self.list_objects_v2(None, None, 1).await?;
-        Ok(SourceProbe {
-            sample_object: page.objects.into_iter().next(),
-            has_more_objects: page.is_truncated,
+    pub fn probe(&self) -> BoxFuture<'_, Result<SourceProbe, SourceError>> {
+        Box::pin(async move {
+            self.backend.probe().await?;
+            let page = self.list_objects_v2(None, None, 1).await?;
+            Ok(SourceProbe {
+                sample_object: page.objects.into_iter().next(),
+                has_more_objects: page.is_truncated,
+            })
         })
     }
 }

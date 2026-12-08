@@ -45,6 +45,7 @@ use super::source_client::{
 };
 use super::storage_api::HTTPRangeSpec;
 use super::storage_api::remote_s3_client::RemoteS3ClientError;
+use futures::future::BoxFuture;
 use google_cloud_auth::credentials::service_account::{AccessSpecifier, Builder as ServiceAccountBuilder};
 use google_cloud_auth::credentials::{CacheableResource, Credentials};
 use http::{HeaderMap, HeaderValue, Method};
@@ -89,14 +90,16 @@ impl GcsNativeSourceBackend {
     /// Authorization headers for one request. A credential failure is reported
     /// as `AccessDenied` with no message: the renderer of a credential error
     /// has the key material in scope, and the class is what callers act on.
-    async fn auth_headers(&self) -> Result<HeaderMap, SourceError> {
-        match self.credentials.headers(http::Extensions::new()).await {
-            Ok(CacheableResource::New { data, .. }) => Ok(data),
-            // Only returned when the caller passes an entity tag, which this
-            // backend never does; an empty set is still the honest answer.
-            Ok(CacheableResource::NotModified) => Ok(HeaderMap::new()),
-            Err(_) => Err(SourceError::AccessDenied),
-        }
+    fn auth_headers(&self) -> BoxFuture<'_, Result<HeaderMap, SourceError>> {
+        Box::pin(async move {
+            match self.credentials.headers(http::Extensions::new()).await {
+                Ok(CacheableResource::New { data, .. }) => Ok(data),
+                // Only returned when the caller passes an entity tag, which this
+                // backend never does; an empty set is still the honest answer.
+                Ok(CacheableResource::NotModified) => Ok(HeaderMap::new()),
+                Err(_) => Err(SourceError::AccessDenied),
+            }
+        })
     }
 
     /// XML API URL of one object; `/` in the key stay path separators.
@@ -109,27 +112,31 @@ impl GcsNativeSourceBackend {
         self.http.url(["storage", "v1", "b", self.bucket.as_str(), "o"])
     }
 
-    async fn request(&self, method: Method, url: Url, mut headers: HeaderMap) -> Result<reqwest::Request, SourceError> {
-        for (name, value) in self.auth_headers().await? {
-            if let Some(name) = name {
-                headers.insert(name, value);
+    fn request(&self, method: Method, url: Url, mut headers: HeaderMap) -> BoxFuture<'_, Result<reqwest::Request, SourceError>> {
+        Box::pin(async move {
+            for (name, value) in self.auth_headers().await? {
+                if let Some(name) = name {
+                    headers.insert(name, value);
+                }
             }
-        }
-        let mut request = reqwest::Request::new(method, url);
-        *request.headers_mut() = headers;
-        Ok(request)
+            let mut request = reqwest::Request::new(method, url);
+            *request.headers_mut() = headers;
+            Ok(request)
+        })
     }
 
-    async fn send_object(&self, request: reqwest::Request) -> Result<reqwest::Response, SourceError> {
-        match self.http.send_object(request, None).await {
-            Err(SourceError::NotFound) => {
-                // An XML object URL also returns 404 when its bucket is gone.
-                // Reuse the read-only listing probe before caching a key miss.
-                self.probe().await?;
-                Err(SourceError::NotFound)
+    fn send_object(&self, request: reqwest::Request) -> BoxFuture<'_, Result<reqwest::Response, SourceError>> {
+        Box::pin(async move {
+            match self.http.send_object(request, None).await {
+                Err(SourceError::NotFound) => {
+                    // An XML object URL also returns 404 when its bucket is gone.
+                    // Reuse the read-only listing probe before caching a key miss.
+                    self.probe().await?;
+                    Err(SourceError::NotFound)
+                }
+                result => result,
             }
-            result => result,
-        }
+        })
     }
 
     /// Shared mapping for the XML API's HEAD and GET responses.

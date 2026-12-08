@@ -72,57 +72,65 @@ impl LicenseRenewalClient {
 
     /// Checks the license currently installed in `state_directory` and installs
     /// only an operator-approved, signed replacement for the same scope.
-    pub async fn renew_installed(
-        &self,
-        state_directory: &Path,
-        context: &LicenseVerificationContext,
-    ) -> Result<LicenseRenewalOutcome, LicenseRenewalError> {
-        let current = inspect_installed_license(state_directory, context)?;
-        let current = current.license.ok_or(LicenseRenewalError::InstalledLicense)?;
-        let status_request = LicenseRenewalRequest::new(&current)?;
-        let status_body = self.post_with_retry("licenseRenewal:status", &status_request).await?;
-        let status = decode_status(&status_body, &status_request)?;
+    pub fn renew_installed<'a>(
+        &'a self,
+        state_directory: &'a Path,
+        context: &'a LicenseVerificationContext,
+    ) -> futures::future::BoxFuture<'a, Result<LicenseRenewalOutcome, LicenseRenewalError>> {
+        Box::pin(async move {
+            let current = inspect_installed_license(state_directory, context)?;
+            let current = current.license.ok_or(LicenseRenewalError::InstalledLicense)?;
+            let status_request = LicenseRenewalRequest::new(&current)?;
+            let status_body = self.post_with_retry("licenseRenewal:status", &status_request).await?;
+            let status = decode_status(&status_body, &status_request)?;
 
-        match status.status {
-            RenewalStatus::Requested => Ok(LicenseRenewalOutcome::Requested),
-            RenewalStatus::Pending => Ok(LicenseRenewalOutcome::Pending {
-                replacement_license_uid: status.replacement_license_uid.ok_or(LicenseRenewalError::Response)?,
-            }),
-            RenewalStatus::Ready => {
-                let expected_replacement = status
-                    .replacement_license_uid
-                    .as_deref()
-                    .ok_or(LicenseRenewalError::Response)?;
-                let expected_digest = status.artifact_sha256.as_deref().ok_or(LicenseRenewalError::Response)?;
-                let download_request = LicenseRenewalRequest::new(&current)?;
-                let body = self.post_with_retry("licenseRenewal:download", &download_request).await?;
-                let artifact =
-                    decode_artifact(&body, &download_request, expected_replacement, expected_digest, &status.expire_time)?;
-                let mut current_context = context.clone();
-                current_context.now_unix = Utc::now().timestamp();
-                install_downloaded_artifact(state_directory, &current_context, artifact)
+            match status.status {
+                RenewalStatus::Requested => Ok(LicenseRenewalOutcome::Requested),
+                RenewalStatus::Pending => Ok(LicenseRenewalOutcome::Pending {
+                    replacement_license_uid: status.replacement_license_uid.ok_or(LicenseRenewalError::Response)?,
+                }),
+                RenewalStatus::Ready => {
+                    let expected_replacement = status
+                        .replacement_license_uid
+                        .as_deref()
+                        .ok_or(LicenseRenewalError::Response)?;
+                    let expected_digest = status.artifact_sha256.as_deref().ok_or(LicenseRenewalError::Response)?;
+                    let download_request = LicenseRenewalRequest::new(&current)?;
+                    let body = self.post_with_retry("licenseRenewal:download", &download_request).await?;
+                    let artifact =
+                        decode_artifact(&body, &download_request, expected_replacement, expected_digest, &status.expire_time)?;
+                    let mut current_context = context.clone();
+                    current_context.now_unix = Utc::now().timestamp();
+                    install_downloaded_artifact(state_directory, &current_context, artifact)
+                }
             }
-        }
+        })
     }
 
-    async fn post_with_retry<T: Serialize>(&self, operation: &str, body: &T) -> Result<Vec<u8>, LicenseRenewalError> {
-        let mut backoff = self.initial_backoff;
-        for attempt in 0..MAX_ATTEMPTS {
-            match self.transport.post(operation, body).await.map_err(transport_error)? {
-                TelemetryDelivery::Accepted { body, .. } => return Ok(body),
-                TelemetryDelivery::Retry { retry_after } if attempt + 1 < MAX_ATTEMPTS => {
-                    let delay = retry_after.unwrap_or(backoff).clamp(self.initial_backoff, self.max_backoff);
-                    tokio::time::sleep(delay).await;
-                    backoff = backoff.saturating_mul(2).min(self.max_backoff);
+    fn post_with_retry<'a, T: Serialize + Sync>(
+        &'a self,
+        operation: &'a str,
+        body: &'a T,
+    ) -> futures::future::BoxFuture<'a, Result<Vec<u8>, LicenseRenewalError>> {
+        Box::pin(async move {
+            let mut backoff = self.initial_backoff;
+            for attempt in 0..MAX_ATTEMPTS {
+                match self.transport.post(operation, body).await.map_err(transport_error)? {
+                    TelemetryDelivery::Accepted { body, .. } => return Ok(body),
+                    TelemetryDelivery::Retry { retry_after } if attempt + 1 < MAX_ATTEMPTS => {
+                        let delay = retry_after.unwrap_or(backoff).clamp(self.initial_backoff, self.max_backoff);
+                        tokio::time::sleep(delay).await;
+                        backoff = backoff.saturating_mul(2).min(self.max_backoff);
+                    }
+                    TelemetryDelivery::Retry { .. } => return Err(LicenseRenewalError::RetryExhausted),
+                    TelemetryDelivery::AuthenticationStopped { status, .. } => {
+                        return Err(LicenseRenewalError::AuthenticationStopped { status });
+                    }
+                    TelemetryDelivery::Rejected { status, .. } => return Err(LicenseRenewalError::Rejected { status }),
                 }
-                TelemetryDelivery::Retry { .. } => return Err(LicenseRenewalError::RetryExhausted),
-                TelemetryDelivery::AuthenticationStopped { status, .. } => {
-                    return Err(LicenseRenewalError::AuthenticationStopped { status });
-                }
-                TelemetryDelivery::Rejected { status, .. } => return Err(LicenseRenewalError::Rejected { status }),
             }
-        }
-        Err(LicenseRenewalError::RetryExhausted)
+            Err(LicenseRenewalError::RetryExhausted)
+        })
     }
 }
 

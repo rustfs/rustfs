@@ -18,6 +18,7 @@ use super::object::{
     validate_view_entry_object,
 };
 use super::*;
+use futures::future::BoxFuture;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -453,249 +454,275 @@ where
         Ok(state)
     }
 
-    pub(in crate::table_catalog) async fn read_object_catalog_restore_intent(
-        &self,
-        table_bucket: &str,
-        restore_id: &str,
-    ) -> TableCatalogStoreResult<Option<(ObjectCatalogRestoreIntent, String)>> {
-        let path = self.paths.catalog_restore_intent_path(table_bucket, restore_id);
-        let Some(stored) = self
-            .backend
-            .read_object_limited(self.catalog_bucket(), &path, OBJECT_CATALOG_RESTORE_INTENT_MAX_SIZE)
-            .await?
-        else {
-            return Ok(None);
-        };
-        let intent: ObjectCatalogRestoreIntent = serde_json::from_slice(&stored.data)
-            .map_err(|_| TableCatalogStoreError::Invalid("invalid catalog restore intent".to_string()))?;
-        if !matches!(intent.version, 1 | OBJECT_CATALOG_RESTORE_STATE_VERSION)
-            || intent.table_bucket != table_bucket
-            || intent.restore_id != restore_id
-            || Uuid::parse_str(&intent.restore_epoch).is_err()
-            || intent.backup_id.is_empty()
-            || intent.source_catalog_etag.is_empty()
-            || intent.restored_snapshot_etag != intent.source_catalog_etag
-            || intent.request_fingerprint
-                != restore_request_fingerprint(
-                    table_bucket,
-                    restore_id,
-                    &intent.backup_id,
-                    intent.expected_catalog_etag.as_deref(),
-                    intent.allow_replace,
-                )?
-        {
-            return Err(TableCatalogStoreError::Invalid("catalog restore intent identity is invalid".to_string()));
-        }
-        let etag = stored
-            .etag
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| TableCatalogStoreError::Unavailable("catalog restore intent has no usable ETag".to_string()))?;
-        Ok(Some((intent, etag)))
+    pub(in crate::table_catalog) fn read_object_catalog_restore_intent<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        restore_id: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<Option<(ObjectCatalogRestoreIntent, String)>>> {
+        Box::pin(async move {
+            let path = self.paths.catalog_restore_intent_path(table_bucket, restore_id);
+            let Some(stored) = self
+                .backend
+                .read_object_limited(self.catalog_bucket(), &path, OBJECT_CATALOG_RESTORE_INTENT_MAX_SIZE)
+                .await?
+            else {
+                return Ok(None);
+            };
+            let intent: ObjectCatalogRestoreIntent = serde_json::from_slice(&stored.data)
+                .map_err(|_| TableCatalogStoreError::Invalid("invalid catalog restore intent".to_string()))?;
+            if !matches!(intent.version, 1 | OBJECT_CATALOG_RESTORE_STATE_VERSION)
+                || intent.table_bucket != table_bucket
+                || intent.restore_id != restore_id
+                || Uuid::parse_str(&intent.restore_epoch).is_err()
+                || intent.backup_id.is_empty()
+                || intent.source_catalog_etag.is_empty()
+                || intent.restored_snapshot_etag != intent.source_catalog_etag
+                || intent.request_fingerprint
+                    != restore_request_fingerprint(
+                        table_bucket,
+                        restore_id,
+                        &intent.backup_id,
+                        intent.expected_catalog_etag.as_deref(),
+                        intent.allow_replace,
+                    )?
+            {
+                return Err(TableCatalogStoreError::Invalid("catalog restore intent identity is invalid".to_string()));
+            }
+            let etag = stored
+                .etag
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| TableCatalogStoreError::Unavailable("catalog restore intent has no usable ETag".to_string()))?;
+            Ok(Some((intent, etag)))
+        })
     }
 
-    pub(super) async fn reject_legacy_catalog_global_state(&self) -> TableCatalogStoreResult<()> {
-        let paths = &self.paths;
-        for (label, object) in [
-            ("legacy global catalog fence", paths.legacy_backing_migration_global_fence_path()),
-            ("legacy catalog snapshot", paths.legacy_catalog_snapshot_path()),
-        ] {
-            if self.backend.object_exists(self.catalog_bucket(), &object).await? {
+    pub(super) fn reject_legacy_catalog_global_state(&self) -> BoxFuture<'_, TableCatalogStoreResult<()>> {
+        Box::pin(async move {
+            let paths = &self.paths;
+            for (label, object) in [
+                ("legacy global catalog fence", paths.legacy_backing_migration_global_fence_path()),
+                ("legacy catalog snapshot", paths.legacy_catalog_snapshot_path()),
+            ] {
+                if self.backend.object_exists(self.catalog_bucket(), &object).await? {
+                    return Err(TableCatalogStoreError::Unavailable(format!(
+                        "{label} is present; explicit catalog recovery is required"
+                    )));
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub(in crate::table_catalog) fn reject_legacy_catalog_control_state<'a>(
+        &'a self,
+        table_bucket: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<()>> {
+        Box::pin(async move {
+            self.reject_legacy_catalog_global_state().await?;
+            let path = self.paths.legacy_backing_migration_fence_path(table_bucket);
+            if self.backend.object_exists(self.catalog_bucket(), &path).await?
+                && let Some(object) = self
+                    .backend
+                    .read_object_limited(self.catalog_bucket(), &path, super::directory_index::DIRECTORY_STATE_MAX_SIZE)
+                    .await?
+                && !matches!(self.table_directory_state_from_object(table_bucket, &object), Ok(Some(_)))
+            {
                 return Err(TableCatalogStoreError::Unavailable(format!(
-                    "{label} is present; explicit catalog recovery is required"
+                    "legacy per-bucket catalog fence is present for table bucket {table_bucket}; explicit catalog recovery is required"
                 )));
             }
-        }
-        Ok(())
+            let path = self.paths.legacy_catalog_restore_intent_path(table_bucket);
+            if self.backend.object_exists(self.catalog_bucket(), &path).await? {
+                return Err(TableCatalogStoreError::Unavailable(format!(
+                    "legacy catalog restore intent is present for table bucket {table_bucket}; explicit catalog recovery is required"
+                )));
+            }
+            Ok(())
+        })
     }
 
-    pub(in crate::table_catalog) async fn reject_legacy_catalog_control_state(
-        &self,
-        table_bucket: &str,
-    ) -> TableCatalogStoreResult<()> {
-        self.reject_legacy_catalog_global_state().await?;
-        let path = self.paths.legacy_backing_migration_fence_path(table_bucket);
-        if self.backend.object_exists(self.catalog_bucket(), &path).await?
-            && let Some(object) = self
+    pub(in crate::table_catalog) fn read_object_catalog_restore_state<'a>(
+        &'a self,
+        table_bucket: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<Option<(ObjectCatalogRestoreState, String)>>> {
+        Box::pin(async move {
+            let path = self.paths.catalog_restore_state_path(table_bucket);
+            if !self.backend.object_exists(self.catalog_bucket(), &path).await? {
+                return Ok(None);
+            }
+            let Some(stored) = self
                 .backend
-                .read_object_limited(self.catalog_bucket(), &path, super::directory_index::DIRECTORY_STATE_MAX_SIZE)
+                .read_object_limited(self.catalog_bucket(), &path, OBJECT_CATALOG_RESTORE_STATE_MAX_SIZE)
                 .await?
-            && !matches!(self.table_directory_state_from_object(table_bucket, &object), Ok(Some(_)))
-        {
-            return Err(TableCatalogStoreError::Unavailable(format!(
-                "legacy per-bucket catalog fence is present for table bucket {table_bucket}; explicit catalog recovery is required"
-            )));
-        }
-        let path = self.paths.legacy_catalog_restore_intent_path(table_bucket);
-        if self.backend.object_exists(self.catalog_bucket(), &path).await? {
-            return Err(TableCatalogStoreError::Unavailable(format!(
-                "legacy catalog restore intent is present for table bucket {table_bucket}; explicit catalog recovery is required"
-            )));
-        }
-        Ok(())
+            else {
+                return Err(TableCatalogStoreError::Unavailable(
+                    "catalog restore state disappeared during observation".to_string(),
+                ));
+            };
+            let etag = stored
+                .etag
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| TableCatalogStoreError::Unavailable("catalog restore state has no usable ETag".to_string()))?;
+            Ok(Some((self.decode_object_catalog_restore_state(table_bucket, &stored.data)?, etag)))
+        })
     }
 
-    pub(in crate::table_catalog) async fn read_object_catalog_restore_state(
-        &self,
-        table_bucket: &str,
-    ) -> TableCatalogStoreResult<Option<(ObjectCatalogRestoreState, String)>> {
-        let path = self.paths.catalog_restore_state_path(table_bucket);
-        if !self.backend.object_exists(self.catalog_bucket(), &path).await? {
-            return Ok(None);
-        }
-        let Some(stored) = self
-            .backend
-            .read_object_limited(self.catalog_bucket(), &path, OBJECT_CATALOG_RESTORE_STATE_MAX_SIZE)
-            .await?
-        else {
-            return Err(TableCatalogStoreError::Unavailable(
-                "catalog restore state disappeared during observation".to_string(),
-            ));
-        };
-        let etag = stored
-            .etag
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| TableCatalogStoreError::Unavailable("catalog restore state has no usable ETag".to_string()))?;
-        Ok(Some((self.decode_object_catalog_restore_state(table_bucket, &stored.data)?, etag)))
-    }
-
-    pub(in crate::table_catalog) async fn write_object_catalog_restore_state(
-        &self,
-        table_bucket: &str,
-        state: &ObjectCatalogRestoreState,
+    pub(in crate::table_catalog) fn write_object_catalog_restore_state<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        state: &'a ObjectCatalogRestoreState,
         precondition: TableCatalogPutPrecondition,
-        fence: &TableCatalogObjectMutationFence,
-    ) -> TableCatalogStoreResult<String> {
-        let path = self.paths.catalog_restore_state_path(table_bucket);
-        let encoded = serde_json::to_vec(state)
-            .map_err(|error| TableCatalogStoreError::Internal(format!("failed to encode catalog restore state: {error}")))?;
-        if encoded.len() > OBJECT_CATALOG_RESTORE_STATE_MAX_SIZE {
-            return Err(TableCatalogStoreError::Invalid(
-                "catalog restore state exceeds the encoded size limit".to_string(),
-            ));
-        }
-        self.write_restore_record(&path, encoded, precondition, fence).await
+        fence: &'a TableCatalogObjectMutationFence,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<String>> {
+        Box::pin(async move {
+            let path = self.paths.catalog_restore_state_path(table_bucket);
+            let encoded = serde_json::to_vec(state)
+                .map_err(|error| TableCatalogStoreError::Internal(format!("failed to encode catalog restore state: {error}")))?;
+            if encoded.len() > OBJECT_CATALOG_RESTORE_STATE_MAX_SIZE {
+                return Err(TableCatalogStoreError::Invalid(
+                    "catalog restore state exceeds the encoded size limit".to_string(),
+                ));
+            }
+            self.write_restore_record(&path, encoded, precondition, fence).await
+        })
     }
 
-    pub(in crate::table_catalog) async fn write_object_catalog_restore_intent(
-        &self,
-        intent: &ObjectCatalogRestoreIntent,
+    pub(in crate::table_catalog) fn write_object_catalog_restore_intent<'a>(
+        &'a self,
+        intent: &'a ObjectCatalogRestoreIntent,
         precondition: TableCatalogPutPrecondition,
-        fence: &TableCatalogObjectMutationFence,
-    ) -> TableCatalogStoreResult<String> {
-        let path = self
-            .paths
-            .catalog_restore_intent_path(&intent.table_bucket, &intent.restore_id);
-        let encoded = serde_json::to_vec(intent)
-            .map_err(|error| TableCatalogStoreError::Internal(format!("failed to encode catalog restore intent: {error}")))?;
-        if encoded.len() > OBJECT_CATALOG_RESTORE_INTENT_MAX_SIZE {
-            return Err(TableCatalogStoreError::Invalid(
-                "catalog restore intent exceeds the encoded size limit".to_string(),
-            ));
-        }
-        self.write_restore_record(&path, encoded, precondition, fence).await
+        fence: &'a TableCatalogObjectMutationFence,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<String>> {
+        Box::pin(async move {
+            let path = self
+                .paths
+                .catalog_restore_intent_path(&intent.table_bucket, &intent.restore_id);
+            let encoded = serde_json::to_vec(intent)
+                .map_err(|error| TableCatalogStoreError::Internal(format!("failed to encode catalog restore intent: {error}")))?;
+            if encoded.len() > OBJECT_CATALOG_RESTORE_INTENT_MAX_SIZE {
+                return Err(TableCatalogStoreError::Invalid(
+                    "catalog restore intent exceeds the encoded size limit".to_string(),
+                ));
+            }
+            self.write_restore_record(&path, encoded, precondition, fence).await
+        })
     }
 
-    async fn write_restore_record(
-        &self,
-        path: &str,
+    fn write_restore_record<'a>(
+        &'a self,
+        path: &'a str,
         encoded: Vec<u8>,
         precondition: TableCatalogPutPrecondition,
-        fence: &TableCatalogObjectMutationFence,
-    ) -> TableCatalogStoreResult<String> {
-        self.backend
-            .put_object_fenced(self.catalog_bucket(), path, encoded.clone(), precondition, fence)
-            .await?;
-        let stored = self
-            .backend
-            .read_object_limited(self.catalog_bucket(), path, OBJECT_CATALOG_RESTORE_INTENT_MAX_SIZE)
-            .await?
-            .ok_or_else(|| TableCatalogStoreError::Unavailable("catalog restore record disappeared after write".to_string()))?;
-        if stored.data != encoded {
-            return Err(TableCatalogStoreError::Conflict("catalog restore record changed after write".to_string()));
-        }
-        stored
-            .etag
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| TableCatalogStoreError::Unavailable("catalog restore record has no usable ETag".to_string()))
-    }
-
-    pub(in crate::table_catalog) async fn ensure_no_active_restore(&self, table_bucket: &str) -> TableCatalogStoreResult<()> {
-        self.catalog_restore_read_version(table_bucket).await.map(|_| ())
-    }
-
-    pub(super) async fn catalog_restore_read_version(&self, table_bucket: &str) -> TableCatalogStoreResult<Option<String>> {
-        self.reject_legacy_catalog_control_state(table_bucket).await?;
-        match self.read_object_catalog_restore_state(table_bucket).await? {
-            None => Ok(None),
-            Some((state, etag)) if state.state == ObjectCatalogRestoreStateKind::Completed => {
-                // These immutable object versions were fully validated before
-                // publication. Avoid decoding a large backup on every table read.
-                if let (Some(intent_etag), Some(backup_etag)) =
-                    (state.completed_intent_etag.as_deref(), state.backup_etag.as_deref())
-                {
-                    for (path, expected) in [
-                        (self.paths.catalog_restore_intent_path(table_bucket, &state.restore_id), intent_etag),
-                        (self.paths.catalog_backup_path(table_bucket, &state.backup_id), backup_etag),
-                    ] {
-                        let metadata = self.backend.object_metadata(self.catalog_bucket(), &path).await?;
-                        if metadata.as_ref().and_then(|metadata| metadata.etag.as_deref()) != Some(expected) {
-                            return Err(TableCatalogStoreError::Unavailable(
-                                "completed catalog restore control object changed or disappeared".to_string(),
-                            ));
-                        }
-                    }
-                    return Ok(Some(etag));
-                }
-                // Earlier restore barriers have no sealed object versions; keep
-                // their full validation path so no state migration is required.
-                let Some((intent, _)) = self
-                    .read_object_catalog_restore_intent(table_bucket, &state.restore_id)
-                    .await?
-                else {
-                    return Err(TableCatalogStoreError::Unavailable(
-                        "completed catalog restore barrier is missing its durable intent".to_string(),
-                    ));
-                };
-                if intent.state != ObjectCatalogRestoreStateKind::Completed
-                    || intent.restore_epoch != state.restore_epoch
-                    || intent.restore_id != state.restore_id
-                    || intent.backup_id != state.backup_id
-                    || intent.request_fingerprint != state.request_fingerprint
-                {
-                    return Err(TableCatalogStoreError::Unavailable(
-                        "completed catalog restore barrier does not match its durable intent".to_string(),
-                    ));
-                }
-                let backup_path = self.paths.catalog_backup_path(table_bucket, &state.backup_id);
-                let backup = self
-                    .backend
-                    .read_object_limited(self.catalog_bucket(), &backup_path, OBJECT_CATALOG_BACKUP_MAX_SIZE)
-                    .await?
-                    .ok_or_else(|| {
-                        TableCatalogStoreError::Unavailable("completed catalog restore backup is missing".to_string())
-                    })?;
-                let backup = self.decode_object_catalog_backup(table_bucket, &backup.data)?;
-                self.validate_restore_plan(&backup, &intent)?;
-                Ok(Some(etag))
+        fence: &'a TableCatalogObjectMutationFence,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<String>> {
+        Box::pin(async move {
+            self.backend
+                .put_object_fenced(self.catalog_bucket(), path, encoded.clone(), precondition, fence)
+                .await?;
+            let stored = self
+                .backend
+                .read_object_limited(self.catalog_bucket(), path, OBJECT_CATALOG_RESTORE_INTENT_MAX_SIZE)
+                .await?
+                .ok_or_else(|| {
+                    TableCatalogStoreError::Unavailable("catalog restore record disappeared after write".to_string())
+                })?;
+            if stored.data != encoded {
+                return Err(TableCatalogStoreError::Conflict("catalog restore record changed after write".to_string()));
             }
-            Some((state, _)) => Err(TableCatalogStoreError::Unavailable(format!(
-                "table bucket {table_bucket} has an interrupted catalog restore epoch {}; retry restore-id {} with backup-id {}",
-                state.restore_epoch, state.restore_id, state.backup_id
-            ))),
-        }
+            stored
+                .etag
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| TableCatalogStoreError::Unavailable("catalog restore record has no usable ETag".to_string()))
+        })
     }
 
-    pub(super) async fn finish_catalog_restore_read(
-        &self,
-        table_bucket: &str,
-        expected_version: Option<&str>,
-    ) -> TableCatalogStoreResult<()> {
-        if self.catalog_restore_read_version(table_bucket).await?.as_deref() != expected_version {
-            return Err(TableCatalogStoreError::Unavailable(format!(
-                "table bucket {table_bucket} completed a catalog restore while reading"
-            )));
-        }
-        Ok(())
+    pub(in crate::table_catalog) fn ensure_no_active_restore<'a>(
+        &'a self,
+        table_bucket: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<()>> {
+        Box::pin(async move { self.catalog_restore_read_version(table_bucket).await.map(|_| ()) })
+    }
+
+    pub(super) fn catalog_restore_read_version<'a>(
+        &'a self,
+        table_bucket: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<Option<String>>> {
+        Box::pin(async move {
+            self.reject_legacy_catalog_control_state(table_bucket).await?;
+            match self.read_object_catalog_restore_state(table_bucket).await? {
+                None => Ok(None),
+                Some((state, etag)) if state.state == ObjectCatalogRestoreStateKind::Completed => {
+                    // These immutable object versions were fully validated before
+                    // publication. Avoid decoding a large backup on every table read.
+                    if let (Some(intent_etag), Some(backup_etag)) =
+                        (state.completed_intent_etag.as_deref(), state.backup_etag.as_deref())
+                    {
+                        for (path, expected) in [
+                            (self.paths.catalog_restore_intent_path(table_bucket, &state.restore_id), intent_etag),
+                            (self.paths.catalog_backup_path(table_bucket, &state.backup_id), backup_etag),
+                        ] {
+                            let metadata = self.backend.object_metadata(self.catalog_bucket(), &path).await?;
+                            if metadata.as_ref().and_then(|metadata| metadata.etag.as_deref()) != Some(expected) {
+                                return Err(TableCatalogStoreError::Unavailable(
+                                    "completed catalog restore control object changed or disappeared".to_string(),
+                                ));
+                            }
+                        }
+                        return Ok(Some(etag));
+                    }
+                    // Earlier restore barriers have no sealed object versions; keep
+                    // their full validation path so no state migration is required.
+                    let Some((intent, _)) = self
+                        .read_object_catalog_restore_intent(table_bucket, &state.restore_id)
+                        .await?
+                    else {
+                        return Err(TableCatalogStoreError::Unavailable(
+                            "completed catalog restore barrier is missing its durable intent".to_string(),
+                        ));
+                    };
+                    if intent.state != ObjectCatalogRestoreStateKind::Completed
+                        || intent.restore_epoch != state.restore_epoch
+                        || intent.restore_id != state.restore_id
+                        || intent.backup_id != state.backup_id
+                        || intent.request_fingerprint != state.request_fingerprint
+                    {
+                        return Err(TableCatalogStoreError::Unavailable(
+                            "completed catalog restore barrier does not match its durable intent".to_string(),
+                        ));
+                    }
+                    let backup_path = self.paths.catalog_backup_path(table_bucket, &state.backup_id);
+                    let backup = self
+                        .backend
+                        .read_object_limited(self.catalog_bucket(), &backup_path, OBJECT_CATALOG_BACKUP_MAX_SIZE)
+                        .await?
+                        .ok_or_else(|| {
+                            TableCatalogStoreError::Unavailable("completed catalog restore backup is missing".to_string())
+                        })?;
+                    let backup = self.decode_object_catalog_backup(table_bucket, &backup.data)?;
+                    self.validate_restore_plan(&backup, &intent)?;
+                    Ok(Some(etag))
+                }
+                Some((state, _)) => Err(TableCatalogStoreError::Unavailable(format!(
+                    "table bucket {table_bucket} has an interrupted catalog restore epoch {}; retry restore-id {} with backup-id {}",
+                    state.restore_epoch, state.restore_id, state.backup_id
+                ))),
+            }
+        })
+    }
+
+    pub(super) fn finish_catalog_restore_read<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        expected_version: Option<&'a str>,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<()>> {
+        Box::pin(async move {
+            if self.catalog_restore_read_version(table_bucket).await?.as_deref() != expected_version {
+                return Err(TableCatalogStoreError::Unavailable(format!(
+                    "table bucket {table_bucket} completed a catalog restore while reading"
+                )));
+            }
+            Ok(())
+        })
     }
 
     pub(in crate::table_catalog) fn restore_report_from_state(
@@ -714,24 +741,26 @@ where
         }
     }
 
-    pub(in crate::table_catalog) async fn acquire_object_backup_fence(
-        &self,
-        table_bucket: &str,
-    ) -> TableCatalogStoreResult<Vec<TableCatalogLockGuard>> {
-        let paths = TableCatalogObjectPaths::default();
-        let global = self
-            .backend
-            .acquire_write_lock(RUSTFS_META_BUCKET, &paths.catalog_backup_global_fence_lock_path())
-            .await?;
-        let bucket = self
-            .backend
-            .acquire_write_lock(RUSTFS_META_BUCKET, &paths.catalog_backup_fence_lock_path(table_bucket))
-            .await?;
-        let publication = self
-            .backend
-            .acquire_write_lock(table_bucket, &default_table_bucket_publication_lock_path())
-            .await?;
-        Ok(vec![global, bucket, publication])
+    pub(in crate::table_catalog) fn acquire_object_backup_fence<'a>(
+        &'a self,
+        table_bucket: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<Vec<TableCatalogLockGuard>>> {
+        Box::pin(async move {
+            let paths = TableCatalogObjectPaths::default();
+            let global = self
+                .backend
+                .acquire_write_lock(RUSTFS_META_BUCKET, &paths.catalog_backup_global_fence_lock_path())
+                .await?;
+            let bucket = self
+                .backend
+                .acquire_write_lock(RUSTFS_META_BUCKET, &paths.catalog_backup_fence_lock_path(table_bucket))
+                .await?;
+            let publication = self
+                .backend
+                .acquire_write_lock(table_bucket, &default_table_bucket_publication_lock_path())
+                .await?;
+            Ok(vec![global, bucket, publication])
+        })
     }
 
     pub(in crate::table_catalog) fn object_backup_mutation_fence(
@@ -740,32 +769,36 @@ where
         TableCatalogObjectMutationFence::from_signals(guards.iter().map(TableCatalogLockGuard::lock_lost_signal))
     }
 
-    pub(in crate::table_catalog) async fn capture_backup_object(
-        &self,
-        bucket: &str,
-        object: &str,
-    ) -> TableCatalogStoreResult<ObjectCatalogBackupObject> {
-        if !safe_object_key(object) {
-            return Err(TableCatalogStoreError::Invalid(format!(
-                "catalog backup object key is invalid: {bucket}/{object}"
-            )));
-        }
-        let value = self
-            .backend
-            .read_object_limited(bucket, object, OBJECT_CATALOG_BACKUP_OBJECT_MAX_SIZE)
-            .await?
-            .ok_or_else(|| TableCatalogStoreError::NotFound(format!("catalog backup object disappeared: {bucket}/{object}")))?;
-        Ok(ObjectCatalogBackupObject {
-            bucket: bucket.to_string(),
-            object: object.to_string(),
-            size_bytes: value
-                .data
-                .len()
-                .try_into()
-                .map_err(|_| TableCatalogStoreError::Invalid("catalog backup object size exceeds u64".to_string()))?,
-            etag: value.etag,
-            sha256: backup_sha256(&value.data),
-            data: value.data,
+    pub(in crate::table_catalog) fn capture_backup_object<'a>(
+        &'a self,
+        bucket: &'a str,
+        object: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<ObjectCatalogBackupObject>> {
+        Box::pin(async move {
+            if !safe_object_key(object) {
+                return Err(TableCatalogStoreError::Invalid(format!(
+                    "catalog backup object key is invalid: {bucket}/{object}"
+                )));
+            }
+            let value = self
+                .backend
+                .read_object_limited(bucket, object, OBJECT_CATALOG_BACKUP_OBJECT_MAX_SIZE)
+                .await?
+                .ok_or_else(|| {
+                    TableCatalogStoreError::NotFound(format!("catalog backup object disappeared: {bucket}/{object}"))
+                })?;
+            Ok(ObjectCatalogBackupObject {
+                bucket: bucket.to_string(),
+                object: object.to_string(),
+                size_bytes: value
+                    .data
+                    .len()
+                    .try_into()
+                    .map_err(|_| TableCatalogStoreError::Invalid("catalog backup object size exceeds u64".to_string()))?,
+                etag: value.etag,
+                sha256: backup_sha256(&value.data),
+                data: value.data,
+            })
         })
     }
 
@@ -813,85 +846,87 @@ where
         Ok(())
     }
 
-    pub(in crate::table_catalog) async fn apply_object_catalog_restore_plan(
-        &self,
-        backup: &ObjectCatalogBackup,
-        state: &ObjectCatalogRestoreIntent,
-        fence: &TableCatalogObjectMutationFence,
-    ) -> TableCatalogStoreResult<()> {
-        let backup_objects = backup
-            .objects
-            .iter()
-            .map(|object| ((object.bucket.clone(), object.object.clone()), object))
-            .collect::<BTreeMap<_, _>>();
-        for write in &state.writes {
-            let object = backup_objects
-                .get(&(write.bucket.clone(), write.object.clone()))
-                .ok_or_else(|| {
-                    TableCatalogStoreError::Invalid("catalog restore state references an unknown object".to_string())
-                })?;
-            let precondition = match self
-                .backend
-                .read_object_limited(&write.bucket, &write.object, OBJECT_CATALOG_BACKUP_OBJECT_MAX_SIZE)
-                .await?
-            {
-                None if write.expected_etag.is_none() && !write.already_present => TableCatalogPutPrecondition::IfAbsent,
-                None => {
-                    return Err(TableCatalogStoreError::Conflict(format!(
-                        "catalog restore target disappeared: {}/{}",
-                        write.bucket, write.object
-                    )));
-                }
-                Some(existing) if existing.data == object.data => continue,
-                Some(_) if write.already_present => {
-                    return Err(TableCatalogStoreError::Conflict(format!(
-                        "catalog restore previously identical target changed: {}/{}",
-                        write.bucket, write.object
-                    )));
-                }
-                Some(existing) => match write.expected_etag.as_deref() {
-                    Some(expected) if existing.etag.as_deref() == Some(expected) => {
-                        TableCatalogPutPrecondition::IfMatch(expected.to_string())
-                    }
-                    Some(_) => {
-                        return Err(TableCatalogStoreError::Conflict(format!(
-                            "catalog restore target object changed: {}/{}",
-                            write.bucket, write.object
-                        )));
-                    }
+    pub(in crate::table_catalog) fn apply_object_catalog_restore_plan<'a>(
+        &'a self,
+        backup: &'a ObjectCatalogBackup,
+        state: &'a ObjectCatalogRestoreIntent,
+        fence: &'a TableCatalogObjectMutationFence,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<()>> {
+        Box::pin(async move {
+            let backup_objects = backup
+                .objects
+                .iter()
+                .map(|object| ((object.bucket.clone(), object.object.clone()), object))
+                .collect::<BTreeMap<_, _>>();
+            for write in &state.writes {
+                let object = backup_objects
+                    .get(&(write.bucket.clone(), write.object.clone()))
+                    .ok_or_else(|| {
+                        TableCatalogStoreError::Invalid("catalog restore state references an unknown object".to_string())
+                    })?;
+                let precondition = match self
+                    .backend
+                    .read_object_limited(&write.bucket, &write.object, OBJECT_CATALOG_BACKUP_OBJECT_MAX_SIZE)
+                    .await?
+                {
+                    None if write.expected_etag.is_none() && !write.already_present => TableCatalogPutPrecondition::IfAbsent,
                     None => {
                         return Err(TableCatalogStoreError::Conflict(format!(
-                            "catalog restore target object appeared: {}/{}",
+                            "catalog restore target disappeared: {}/{}",
                             write.bucket, write.object
                         )));
                     }
-                },
-            };
-            fence.ensure_held()?;
-            self.backend
-                .put_object_fenced(&write.bucket, &write.object, object.data.clone(), precondition, fence)
-                .await?;
-        }
-        for delete in &state.deletes {
-            let Some(metadata) = self.backend.object_metadata(self.catalog_bucket(), &delete.object).await? else {
-                continue;
-            };
-            let Some(etag) = metadata.etag.filter(|value| !value.is_empty()) else {
-                return Err(TableCatalogStoreError::Unavailable(
-                    "catalog restore deletion target has no usable ETag".to_string(),
-                ));
-            };
-            if etag != delete.expected_etag {
-                return Err(TableCatalogStoreError::Conflict(format!(
-                    "catalog restore deletion target changed: {}",
-                    delete.object
-                )));
+                    Some(existing) if existing.data == object.data => continue,
+                    Some(_) if write.already_present => {
+                        return Err(TableCatalogStoreError::Conflict(format!(
+                            "catalog restore previously identical target changed: {}/{}",
+                            write.bucket, write.object
+                        )));
+                    }
+                    Some(existing) => match write.expected_etag.as_deref() {
+                        Some(expected) if existing.etag.as_deref() == Some(expected) => {
+                            TableCatalogPutPrecondition::IfMatch(expected.to_string())
+                        }
+                        Some(_) => {
+                            return Err(TableCatalogStoreError::Conflict(format!(
+                                "catalog restore target object changed: {}/{}",
+                                write.bucket, write.object
+                            )));
+                        }
+                        None => {
+                            return Err(TableCatalogStoreError::Conflict(format!(
+                                "catalog restore target object appeared: {}/{}",
+                                write.bucket, write.object
+                            )));
+                        }
+                    },
+                };
+                fence.ensure_held()?;
+                self.backend
+                    .put_object_fenced(&write.bucket, &write.object, object.data.clone(), precondition, fence)
+                    .await?;
             }
-            fence.ensure_held()?;
-            self.backend
-                .delete_object_if_match_fenced(self.catalog_bucket(), &delete.object, &etag, fence)
-                .await?;
-        }
-        fence.ensure_held()
+            for delete in &state.deletes {
+                let Some(metadata) = self.backend.object_metadata(self.catalog_bucket(), &delete.object).await? else {
+                    continue;
+                };
+                let Some(etag) = metadata.etag.filter(|value| !value.is_empty()) else {
+                    return Err(TableCatalogStoreError::Unavailable(
+                        "catalog restore deletion target has no usable ETag".to_string(),
+                    ));
+                };
+                if etag != delete.expected_etag {
+                    return Err(TableCatalogStoreError::Conflict(format!(
+                        "catalog restore deletion target changed: {}",
+                        delete.object
+                    )));
+                }
+                fence.ensure_held()?;
+                self.backend
+                    .delete_object_if_match_fenced(self.catalog_bucket(), &delete.object, &etag, fence)
+                    .await?;
+            }
+            fence.ensure_held()
+        })
     }
 }

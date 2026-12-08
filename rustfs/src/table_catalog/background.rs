@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use futures::future::BoxFuture;
 use std::{future::Future, sync::Arc};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -82,21 +83,25 @@ impl CatalogBackgroundTask {
         self.cancellation.cancel();
     }
 
-    pub(crate) async fn join(&mut self) -> Option<Result<(), tokio::task::JoinError>> {
-        // A cancelled waiter leaves the actual task in this owner.
-        let result = self.task.as_mut()?.await;
-        self.task = None;
-        Some(result)
+    pub(crate) fn join(&mut self) -> BoxFuture<'_, Option<Result<(), tokio::task::JoinError>>> {
+        Box::pin(async move {
+            // A cancelled waiter leaves the actual task in this owner.
+            let result = self.task.as_mut()?.await;
+            self.task = None;
+            Some(result)
+        })
     }
 
-    pub(crate) async fn join_result(&mut self) -> Option<Result<(), CatalogBackgroundTaskError>> {
-        match self.join().await? {
-            Err(error) => Some(Err(CatalogBackgroundTaskError::Join(error))),
-            Ok(()) => Some(match self.failure.lock().take() {
-                Some(error) => Err(CatalogBackgroundTaskError::Worker(error)),
-                None => Ok(()),
-            }),
-        }
+    pub(crate) fn join_result(&mut self) -> BoxFuture<'_, Option<Result<(), CatalogBackgroundTaskError>>> {
+        Box::pin(async move {
+            match self.join().await? {
+                Err(error) => Some(Err(CatalogBackgroundTaskError::Join(error))),
+                Ok(()) => Some(match self.failure.lock().take() {
+                    Some(error) => Err(CatalogBackgroundTaskError::Worker(error)),
+                    None => Ok(()),
+                }),
+            }
+        })
     }
 }
 

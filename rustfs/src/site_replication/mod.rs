@@ -74,6 +74,7 @@ use crate::storage_api::site_replication::{
 };
 use base64_simd::STANDARD as BASE64_STANDARD;
 use base64_simd::URL_SAFE_NO_PAD;
+use futures::future::BoxFuture;
 use hmac::{Hmac, Mac};
 use http::header::{CONTENT_TYPE, HOST};
 use http::{HeaderMap, HeaderValue, Uri};
@@ -176,14 +177,16 @@ fn empty_outbound_tls_generation() -> TlsGeneration {
     TlsGeneration(0)
 }
 
-async fn current_outbound_tls_state() -> GlobalPublishedOutboundTlsState {
-    if let Some(state) = crate::runtime_sources::current_outbound_tls_state().await {
-        return state;
-    }
+fn current_outbound_tls_state() -> BoxFuture<'static, GlobalPublishedOutboundTlsState> {
+    Box::pin(async move {
+        if let Some(state) = crate::runtime_sources::current_outbound_tls_state().await {
+            return state;
+        }
 
-    crate::runtime_sources::fallback_outbound_tls_runtime_interface()
-        .state()
-        .await
+        crate::runtime_sources::fallback_outbound_tls_runtime_interface()
+            .state()
+            .await
+    })
 }
 
 fn current_runtime_port() -> u16 {
