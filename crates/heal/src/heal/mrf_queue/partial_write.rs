@@ -1164,7 +1164,8 @@ impl PartialWrites {
     ) -> bool {
         let now = Instant::now();
         let mut lifecycle_changed = self.probe_unknown_generation(manager, config).await;
-        let ready = self.ready_keys(now, config.replay_batch);
+        let cooling_sets = manager.read_quorum_cooling_sets(Instant::now());
+        let ready = self.ready_keys_for_sets(now, config.replay_batch, &cooling_sets);
         if ready.is_empty() {
             return lifecycle_changed;
         }
@@ -1320,7 +1321,17 @@ impl PartialWrites {
         false
     }
 
+    #[cfg(test)]
     fn ready_keys(&mut self, now: Instant, limit: usize) -> Vec<PartialWriteKey> {
+        self.ready_keys_for_sets(now, limit, &HashSet::new())
+    }
+
+    fn ready_keys_for_sets(
+        &mut self,
+        now: Instant,
+        limit: usize,
+        cooling_sets: &HashSet<(usize, usize)>,
+    ) -> Vec<PartialWriteKey> {
         let mut ready = Vec::with_capacity(limit.min(self.entries.len()));
         // Rotation prevents a permanently failing prefix from starving the
         // rest of a backlog larger than one retry interval's batch budget.
@@ -1346,7 +1357,18 @@ impl PartialWrites {
             self.retry_index.insert(key.clone());
             self.retry_order.push_back(key.clone());
             if due {
-                ready.push(key);
+                // Keep journal ownership and reconcile attempts already in flight.
+                let cooled = !entry.attempt_in_flight
+                    && entry.intent.kind == MrfKind::PartialWrite
+                    && entry.intent.scope.is_some_and(|scope| {
+                        usize::try_from(scope.pool_index)
+                            .ok()
+                            .zip(usize::try_from(scope.set_index).ok())
+                            .is_some_and(|set| cooling_sets.contains(&set))
+                    });
+                if !cooled {
+                    ready.push(key);
+                }
             }
         }
         ready
@@ -2144,6 +2166,25 @@ mod tests {
             "c",
             "the old prefix becoming due again cannot starve the next member"
         );
+    }
+
+    #[test]
+    fn partial_write_retention_preserves_batch_capacity_for_healthy_sets() {
+        let mut writes = PartialWrites::default();
+        for (object, set_index) in [("cooling", 0), ("healthy", 1)] {
+            let mut intent = intent(object);
+            intent.scope.as_mut().expect("scoped test intent").set_index = set_index;
+            writes
+                .admit_with_source_incarnation(intent, Some(Uuid::new_v4()), 2, 8192)
+                .expect("durable backlog should fit");
+        }
+        writes.mark_persisted();
+        let now = Instant::now();
+        let ready = writes.ready_keys_for_sets(now, 1, &HashSet::from([(0, 0)]));
+        assert_eq!(ready[0].identity.object.as_ref(), "healthy");
+        assert_eq!(writes.depth(), 2);
+        let ready = writes.ready_keys_for_sets(now, 2, &HashSet::new());
+        assert!(ready.iter().any(|key| key.identity.object.as_ref() == "cooling"));
     }
 
     #[test]

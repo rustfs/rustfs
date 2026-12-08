@@ -3637,6 +3637,21 @@ impl DiskAPI for LocalDiskWrapper {
         cursor: Option<crate::disk::DeleteRecoveryCursor>,
         limit: u32,
     ) -> Result<crate::disk::DeleteRecoveryPage> {
+        if object.is_none() {
+            let (token, session) = LocalDisk::take_delete_discovery_cursor(volume, None, cursor, limit)?;
+            let cancel = CancellationToken::new();
+            let _cancel_on_drop = cancel.clone().drop_guard();
+            let advance = self.advance_background_delete_discovery(volume.to_owned(), session, limit, cancel);
+            let timeout = get_max_timeout_duration();
+            let (transactions, session) = if timeout.is_zero() {
+                advance.await?
+            } else {
+                tokio::time::timeout(timeout, advance)
+                    .await
+                    .map_err(|_| DiskError::Timeout)??
+            };
+            return LocalDisk::finish_delete_discovery_page(token, transactions, session);
+        }
         self.track_disk_health_with_op(
             "discover_delete_transactions",
             || async {
@@ -4883,6 +4898,31 @@ mod tests {
         fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
+    }
+
+    #[tokio::test]
+    async fn raw_delete_recovery_page_obeys_background_disk_admission() {
+        let root = tempfile::tempdir().expect("disk root");
+        let endpoint = Endpoint::try_from(root.path().to_str().expect("UTF-8 path")).expect("endpoint");
+        let disk = Arc::new(LocalDisk::new(&endpoint, false).await.expect("local disk"));
+        let wrapper = LocalDiskWrapper::new(disk, false);
+        wrapper.make_volume("bucket").await.expect("create bucket");
+        let held = crate::disk::with_background_disk_io(CancellationToken::new(), wrapper.acquire_disk_io_permit())
+            .await
+            .expect("acquire existing background slot");
+        assert!(held.is_some());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), wrapper.discover_delete_transactions("bucket", None, None, 1),)
+                .await
+                .is_err(),
+            "a raw page waits for background admission"
+        );
+        drop(held);
+        let page = tokio::time::timeout(Duration::from_secs(2), wrapper.discover_delete_transactions("bucket", None, None, 1))
+            .await
+            .expect("raw page resumes")
+            .expect("empty bucket discovery");
+        assert!(page.transactions.is_empty() && page.next.is_none());
     }
 
     #[tokio::test]

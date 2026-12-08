@@ -2294,26 +2294,44 @@ impl LocalDisk {
         cursor: Option<DeleteRecoveryCursor>,
         limit: u32,
     ) -> Result<DeleteRecoveryPage> {
+        let path = self.delete_discovery_path(volume, object)?;
+        let (token, session) = Self::take_delete_discovery_cursor(volume, object, cursor, limit)?;
+        let session = match session {
+            Some(session) => session,
+            None => self.new_delete_discovery_session(volume, object, &path)?,
+        };
+        let (transactions, session) = self.advance_delete_discovery(&path, session, limit).await?;
+        Self::finish_delete_discovery_page(token, transactions, session)
+    }
+
+    pub(in crate::disk) fn take_delete_discovery_cursor(
+        volume: &str,
+        object: Option<&str>,
+        cursor: Option<DeleteRecoveryCursor>,
+        limit: u32,
+    ) -> Result<(Uuid, Option<DiscoverySession>)> {
         if !(1..=256).contains(&limit) {
             return Err(DiskError::InvalidPath);
         }
-        let path = self.delete_discovery_path(volume, object)?;
-        let (token, session) = if let Some(cursor) = cursor {
-            let session = DISCOVERY_SESSIONS
-                .lock()
-                .remove(&cursor.token)
-                .ok_or(DiskError::FileNotFound)?;
-            if session.volume != volume
-                || session.object.as_deref() != object
-                || session.touched.elapsed() > Duration::from_secs(300)
-            {
-                return Err(DiskError::InvalidPath);
-            }
-            (cursor.token, session)
-        } else {
-            (Uuid::new_v4(), self.new_delete_discovery_session(volume, object, &path)?)
+        let Some(cursor) = cursor else {
+            return Ok((Uuid::new_v4(), None));
         };
-        let (transactions, session) = self.advance_delete_discovery(&path, session, limit).await?;
+        let session = DISCOVERY_SESSIONS
+            .lock()
+            .remove(&cursor.token)
+            .ok_or(DiskError::FileNotFound)?;
+        if session.volume != volume || session.object.as_deref() != object || session.touched.elapsed() > Duration::from_secs(300)
+        {
+            return Err(DiskError::InvalidPath);
+        }
+        Ok((cursor.token, Some(session)))
+    }
+
+    pub(in crate::disk) fn finish_delete_discovery_page(
+        token: Uuid,
+        transactions: Vec<DeleteTransactionId>,
+        session: Option<DiscoverySession>,
+    ) -> Result<DeleteRecoveryPage> {
         let next = if let Some(mut session) = session {
             session.touched = Instant::now();
             let mut sessions = DISCOVERY_SESSIONS.lock();

@@ -158,6 +158,7 @@ pub(crate) struct DeleteRecoveryContext<'a> {
     pub incarnation: Option<Uuid>,
     pub work_budget: Option<Arc<crate::object_api::DeleteRecoveryWorkBudget>>,
     pub dry_run: bool,
+    pub scan_cancel: Option<&'a tokio_util::sync::CancellationToken>,
     pub explicit_delete: bool,
     /// A heal can report a blocked group. Foreground deletes retain the settlement error.
     pub classify_generation_conflicts: bool,
@@ -181,6 +182,7 @@ impl<'a> DeleteRecoveryContext<'a> {
             incarnation,
             work_budget: None,
             dry_run: false,
+            scan_cancel: None,
             explicit_delete: false,
             classify_generation_conflicts: false,
             repair_marker_source: false,
@@ -1565,7 +1567,23 @@ impl SetDisks {
                 ..Default::default()
             });
         }
-        let pages = join_all(disks.iter().flatten().map(|disk| discover(disk, bucket, None))).await;
+        // Bound concurrent raw walks, including the ones executed by remote disks.
+        let pages = futures::stream::iter(
+            disks
+                .into_iter()
+                .flatten()
+                .map(|disk| async move { discover(&disk, bucket, None).await }),
+        )
+        .buffer_unordered(4)
+        .collect::<Vec<_>>();
+        let pages = match context.scan_cancel {
+            Some(cancel) => tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(DiskError::DiskOngoingReq),
+                pages = pages => pages,
+            },
+            None => pages.await,
+        };
         let mut keys = BTreeSet::new();
         let mut summary = DeleteRecoverySummary::default();
         for page in pages {
@@ -1591,6 +1609,9 @@ impl SetDisks {
         }
         // Lock order: caller's bucket lifecycle fence, then one exact key.
         for object in keys {
+            if context.scan_cancel.is_some_and(|cancel| cancel.is_cancelled()) {
+                return Err(DiskError::DiskOngoingReq);
+            }
             match self.recover_delete_object(bucket, &object, context.clone()).await {
                 Ok(result) => summary.add(result),
                 Err(DiskError::FileCorrupt) => summary.failed += 1,
@@ -1700,6 +1721,7 @@ impl SetDisks {
             incarnation,
             work_budget,
             dry_run,
+            scan_cancel: _,
             explicit_delete,
             classify_generation_conflicts,
             repair_marker_source,
