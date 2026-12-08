@@ -42,7 +42,6 @@ rustfs-utils = { workspace = true, features = ["crypto", "egress", "hash", "http
 base64-simd.workspace = true
 bytes = { workspace = true, features = ["serde"] }
 hex-simd = { workspace = true }
-enumset = { workspace = true }
 futures.workspace = true
 futures-util.workspace = true
 http.workspace = true
@@ -53,7 +52,7 @@ hyper-rustls = { workspace = true, default-features = false, features = ["native
 hyper-util = { workspace = true, features = ["tokio", "server-auto", "server-graceful", "tracing"] }
 lazy_static.workspace = true
 md-5.workspace = true
-quick-xml = { workspace = true, features = ["serialize", "async-tokio"] }
+quick-xml = { workspace = true, features = ["serialize"] }
 rand = { workspace = true, features = ["serde"] }
 rustls = { workspace = true, default-features = false, features = ["aws-lc-rs", "logging", "tls12", "prefer-post-quantum", "std"] }
 rustls-pki-types.workspace = true

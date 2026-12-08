@@ -79,6 +79,7 @@ members = [
 ]
 exclude = [
     "vendor/hyper",
+    "vendor/lance-namespace-reqwest-client",
     "vendor/nkeys",
     "vendor/openidconnect",
     "vendor/rustfs-dst-faults",
@@ -314,9 +315,7 @@ crossbeam-channel = "0.5.17"
 crossbeam-deque = "0.8.8"
 crossbeam-utils = "0.8.23"
 datafusion = { default-features = false, version = "=54.2.0" }
-derive_builder = "0.20.2"
 ed25519-dalek = "3.0.0"
-enumset = "1.1.15"
 faster-hex = "2.1.0"
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 glob = "0.3.4"
@@ -499,6 +498,8 @@ strip = "none"
 metrics = { path = "crates/metrics-compat" }
 # Remove after Hyper releases HTTP/2 Expect support (hyperium/hyper#4217).
 hyper = { path = "vendor/hyper" }
+# Remove once lance-namespace-reqwest-client drops reqwest 0.12 / ring (only models::* are used).
+lance-namespace-reqwest-client = { path = "vendor/lance-namespace-reqwest-client" }
 # Remove once async-nats can use a published nkeys release with ed25519-dalek 3 (RUSTSEC-2026-0620).
 nkeys = { path = "vendor/nkeys" }
 # Remove after openidconnect releases an rsa >= 0.10 build (ramosbugs/openidconnect-rs#140).
