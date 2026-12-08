@@ -11994,7 +11994,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             .map(|budget| budget.for_set(self.pool_index, self.set_index));
         let source_limit = set_io.as_ref().map(|io| &io.source_reads);
         let outer_namespace_lock_fence = opts.namespace_lock_fence.clone();
-        let mut prelock_clean_absent_keys: HashSet<String> = HashSet::new();
+        let mut prelock_clean_absent_keys: HashSet<&str> = HashSet::new();
         let mut transaction_guards = std::collections::BTreeMap::new();
         if !is_meta_bucketname(bucket) {
             if opts.no_lock
@@ -12012,7 +12012,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 // non-owning pools bypass transaction lock quorum traffic entirely.
                 // A disk key is eligible only when every non-errored entry sharing
                 // it satisfies clean-miss preconditions and names the same object.
-                let mut candidates: std::collections::BTreeMap<String, Option<(String, bool, bool)>> =
+                let mut candidates: std::collections::BTreeMap<&str, Option<(&str, bool, bool)>> =
                     std::collections::BTreeMap::new();
                 for (i, dobj) in objects.iter().enumerate() {
                     if del_errs[i].is_some() {
@@ -12025,12 +12025,11 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     let guarded = current_generations.is_some_and(|generations| generations.contains_key(&dobj.object_name));
                     let eligible_target = source_inputs[i].as_ref().and_then(|source| {
                         should_prelock_probe_clean_absence(bucket, dobj, source, &opts, guarded)
-                            .then(|| (dobj.object_name.clone(), source.check_opts.incl_free_versions))
+                            .then_some((dobj.object_name.as_str(), source.check_opts.incl_free_versions))
                     });
                     match candidates.get_mut(lock_name) {
                         None => {
-                            candidates
-                                .insert(lock_name.to_owned(), eligible_target.map(|(name, incl_free)| (name, incl_free, false)));
+                            candidates.insert(lock_name, eligible_target.map(|(name, incl_free)| (name, incl_free, false)));
                         }
                         Some(slot) => {
                             if let (Some((existing_name, existing_incl_free, repeated)), Some((name, incl_free))) =
@@ -12045,7 +12044,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                         }
                     }
                 }
-                let probe_targets: Vec<(String, String, bool, bool)> = candidates
+                let probe_targets: Vec<_> = candidates
                     .into_iter()
                     .filter_map(|(lock_name, target)| {
                         target.map(|(object_name, incl_free, repeated)| (lock_name, object_name, incl_free, repeated))
@@ -12054,13 +12053,14 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 if !probe_targets.is_empty() {
                     let recovery_work_budget = opts.delete_recovery_work_budget.as_deref();
                     let outer_fence_ref = outer_namespace_lock_fence.as_ref();
-                    let probed = futures::stream::iter(probe_targets.into_iter().map(
-                        |(lock_name, object_name, incl_free_versions, repeated_in_batch)| async move {
+                    let probed = futures::stream::iter((0..probe_targets.len()).map(|index| {
+                        let (lock_name, object_name, incl_free_versions, repeated_in_batch) = probe_targets[index];
+                        async move {
                             let _permit = bulk_delete_io_permit(source_limit).await;
                             let clean_absent = self
                                 .probe_batch_delete_prelock_clean_absence(
                                     bucket,
-                                    &object_name,
+                                    object_name,
                                     incl_free_versions,
                                     recovery_work_budget,
                                     outer_fence_ref,
@@ -12068,14 +12068,14 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                                 )
                                 .await;
                             (lock_name, clean_absent)
-                        },
-                    ))
+                        }
+                    }))
                     .buffer_unordered(BULK_DELETE_SOURCE_READS)
                     .collect::<Vec<_>>()
                     .await;
                     for (lock_name, clean_absent) in probed {
                         if clean_absent {
-                            locked_objects.remove(lock_name.as_str());
+                            locked_objects.remove(lock_name);
                             prelock_clean_absent_keys.insert(lock_name);
                         }
                     }
