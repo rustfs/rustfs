@@ -12477,12 +12477,12 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 }
             }
 
-            let mut admitted = dobj.clone();
-            admitted.object_name = replication_object_name;
-            if admitted.synthetic_version_id {
-                admitted.version_id = None;
-            }
-            if replicate_delete {
+            let replication_state = if replicate_delete {
+                let mut admitted = dobj.clone();
+                admitted.object_name = replication_object_name;
+                if admitted.synthetic_version_id {
+                    admitted.version_id = None;
+                }
                 let dsc = ReplicationObjectBridge::check_delete_with_snapshot(
                     &admitted,
                     &goi,
@@ -12499,12 +12499,15 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     }
                     admitted.replicate_decision_str = Some(dsc.to_string());
                 }
-            }
+                admitted.replication_state()
+            } else {
+                dobj.replication_state()
+            };
             let mut vr = FileInfo {
                 name: dobj.object_name.clone(),
                 version_id,
                 idx: i,
-                replication_state_internal: Some(admitted.replication_state()),
+                replication_state_internal: Some(replication_state),
                 ..Default::default()
             };
 
