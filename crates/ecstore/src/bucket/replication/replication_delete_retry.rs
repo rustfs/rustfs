@@ -25,7 +25,6 @@ use super::replication_error_boundary::{Error, Result};
 use super::replication_filemeta_boundary::{
     MrfOpKind, MrfReplicateEntry, REPLICATE_HEAL_DELETE, REPLICATE_INCOMING_DELETE, ReplicateDecision, ReplicationStatusType,
     ReplicationType, ReplicationWorkerOperation, VersionPurgeStatusType, replicate_decision_for_admitted_targets,
-    replication_state_from_filemeta, version_purge_status_from_filemeta,
 };
 use super::replication_lock_boundary::ReplicationLockTiming;
 use super::replication_logging::{LOG_COMPONENT_ECSTORE, LOG_SUBSYSTEM_REPLICATION};
@@ -42,8 +41,9 @@ use crate::bucket::metadata_sys::capture_commit_metadata_snapshot_for_options_in
 use crate::bucket::{remote_s3_client::RemoteS3EndpointSpec, target::BucketTarget};
 use crate::error::is_err_strict_volume_not_found;
 use crate::store::{BucketIncarnationFenceGuard, ECStore};
+use rustfs_lifecycle::VersionPurgeStatusType as LifecycleVersionPurgeStatus;
 use rustfs_lock::{NamespaceLockGuard, distributed_lock::LockLostSignal};
-use rustfs_utils::path;
+use rustfs_utils::{crypto::hex, path};
 use tracing::warn;
 
 // Older workers interpret plain deletes in mrf.bin without a bucket identity
@@ -177,7 +177,6 @@ impl DeleteRetryRecord {
     }
 
     fn reconstruct(&self, source: &ObjectInfo) -> DeletedObjectReplicationInfo {
-        let state = replication_state_from_filemeta(&source.replication_state());
         // The authoritative source supplies completed target states and
         // current marker/version mappings, which may have advanced after
         // the first failure. Do not write an older saved copy back.
@@ -189,7 +188,7 @@ impl DeleteRetryRecord {
                 delete_marker_version_id: self.entry.delete_marker_version_id,
                 delete_marker: self.entry.delete_marker,
                 delete_marker_mtime: source.mod_time,
-                replication_state: Some(state),
+                replication_state: Some(source.replication_state()),
                 ..Default::default()
             },
             bucket: self.entry.bucket.clone(),
@@ -209,7 +208,7 @@ fn record_path(incarnation: Uuid, bucket: &str, object: &str, version: Uuid, nan
     digest.update(version.as_bytes());
     digest.update(nanos.to_be_bytes());
     digest.update([u8::from(create_marker)]);
-    format!("{RETRY_PREFIX}{:x}.bin", digest.finalize())
+    format!("{RETRY_PREFIX}{}.bin", hex(digest.finalize()))
 }
 
 async fn persist<S: ReplicationStorage>(storage: &Arc<S>, record: &DeleteRetryRecord) -> Result<()> {
@@ -348,8 +347,8 @@ fn current_source<'a>(record: &DeleteRetryRecord, history: &'a [ObjectInfo]) -> 
     };
     let creates_marker = record.entry.delete_marker && record.entry.version_id.is_none();
     let pending_purge = matches!(
-        version_purge_status_from_filemeta(info.version_purge_status.clone()),
-        VersionPurgeStatusType::Pending | VersionPurgeStatusType::Failed
+        info.version_purge_status,
+        LifecycleVersionPurgeStatus::Pending | LifecycleVersionPurgeStatus::Failed
     );
     if creates_marker && (!info.delete_marker || !info.version_purge_status.is_empty()) || !creates_marker && !pending_purge {
         return Ok(None);
@@ -687,7 +686,7 @@ mod tests {
         let mut source = ObjectInfo {
             version_id: Some(version),
             mod_time: Some(OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1)),
-            version_purge_status: rustfs_filemeta::VersionPurgeStatusType::Pending,
+            version_purge_status: LifecycleVersionPurgeStatus::Pending,
             ..Default::default()
         };
         assert!(matches!(current_source(&purge, &[source.clone()]), Err(Error::PreconditionFailed)));
