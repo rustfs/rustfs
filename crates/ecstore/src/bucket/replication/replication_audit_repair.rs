@@ -16,10 +16,11 @@ use super::replication_error_boundary::{Error, Result};
 use super::replication_storage_boundary::{ObjectIO as _, ObjectInfo, ObjectOptions, ReplicationObjectStore};
 use crate::bucket::{metadata::validate_tag_set_entries, tagging};
 use http::HeaderMap;
+use rustfs_filemeta::metadata_keys;
 use rustfs_gateway_types::cors_tagging::PersistedTag;
 use rustfs_rio::{Checksum, ChecksumType};
 use rustfs_utils::crypto::{hex, is_sha256_checksum};
-use rustfs_utils::http::{is_internal_key, metadata_keys};
+use rustfs_utils::http::is_internal_key;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -65,7 +66,37 @@ pub struct LegacyReplicaVersionSnapshot {
     #[serde(with = "time::serde::rfc3339")]
     pub object_mtime: OffsetDateTime,
     pub user_metadata: BTreeMap<String, String>,
+    #[serde(with = "tag_wire")]
     pub tags: Vec<PersistedTag>,
+}
+
+pub(crate) mod tag_wire {
+    use rustfs_gateway_types::cors_tagging::PersistedTag;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Deserialize, Serialize)]
+    #[serde(remote = "PersistedTag", deny_unknown_fields)]
+    struct Tag {
+        key: Option<String>,
+        value: Option<String>,
+    }
+
+    #[derive(Serialize)]
+    struct TagRef<'a>(#[serde(with = "Tag")] &'a PersistedTag);
+
+    #[derive(Deserialize)]
+    struct OwnedTag(#[serde(with = "Tag")] PersistedTag);
+
+    pub(crate) fn serialize<S: Serializer>(tags: &[PersistedTag], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(tags.iter().map(TagRef))
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<PersistedTag>, D::Error> {
+        Ok(Vec::<OwnedTag>::deserialize(deserializer)?
+            .into_iter()
+            .map(|tag| tag.0)
+            .collect())
+    }
 }
 
 #[derive(Deserialize, Serialize)]
