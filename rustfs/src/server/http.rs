@@ -1776,8 +1776,9 @@ where
 fn assemble_s3_stack(
     config: &config::Config,
     website: Option<crate::app::website::WebsiteHost>,
-    assembly: GatewayAssembly,
+    mut assembly: GatewayAssembly,
 ) -> Result<GatewayS3Service> {
+    assembly.console_origin = config.console_enable;
     let server_ctx = Arc::clone(&assembly.server_ctx);
     let native_admin = GatewayEdgeService(GatewayStack::assemble_admin(assembly.clone()).map_err(Error::other)?);
     let router = admin::make_admin_router(config.console_enable, Arc::clone(&server_ctx))?;
@@ -1806,47 +1807,6 @@ fn assemble_s3_stack(
         .with_native_website(NativeWebsiteEdgeService::claiming(website))
         .with_native_admin(Some(native_admin))
         .with_control_plane(Some(control_plane)))
-}
-
-/// Restricts dedicated console listeners to control-plane routes without reading or buffering any
-/// request body. S3 request integrity and digest checks are enforced post-auth by `rustfs-gateway`
-/// (and post-auth SigV2 `Content-MD5` admission in `gateway_handlers::access`).
-#[derive(Clone)]
-struct ConsoleListenerRouteService<S> {
-    inner: S,
-    console_listener: bool,
-}
-
-impl<S> ConsoleListenerRouteService<S> {
-    fn new(inner: S, console_listener: bool) -> Self {
-        Self { inner, console_listener }
-    }
-}
-
-impl<S, B, R> Service<HttpRequest<B>> for ConsoleListenerRouteService<S>
-where
-    S: Service<HttpRequest<B>, Response = Response<R>> + Clone + Send + 'static,
-    S::Future: Send + 'static,
-    S::Error: Send + 'static,
-    B: Send + 'static,
-    R: Default + Send + 'static,
-{
-    type Response = Response<R>;
-    type Error = S::Error;
-    type Future = Pin<Box<dyn Future<Output = std::result::Result<Self::Response, Self::Error>> + Send>>;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
-        self.inner.poll_ready(cx)
-    }
-
-    fn call(&mut self, request: HttpRequest<B>) -> Self::Future {
-        if self.console_listener && !admin::router::console_listener_route(request.method(), request.uri(), request.headers()) {
-            let mut response = Response::new(R::default());
-            *response.status_mut() = http::StatusCode::NOT_FOUND;
-            return Box::pin(async move { Ok(response) });
-        }
-        Box::pin(self.inner.call(request))
-    }
 }
 
 /// Gates S3 data-plane write requests (`PUT`, `POST`, `DELETE`) against the exact per-instance
@@ -2488,6 +2448,7 @@ async fn start_http_server_inner(
             root_secret_key: config.secret_key.clone(),
             region: config.region.clone(),
             server_domains: vh_domain_hosts.to_vec(),
+            console_origin: false,
             body_read_timeout: http_request_body_read_timeout,
             keystone_auth: keystone_provider_in_configuration().map_err(Error::other)?,
         },
@@ -3219,11 +3180,10 @@ fn process_connection(
                 .prepare(),
         );
 
-        let http_service = ConsoleListenerRouteService::new(s3_service, is_console);
         #[cfg(feature = "swift")]
-        let http_service = SwiftService::new(!is_console, None, http_service);
+        let s3_service = SwiftService::new(!is_console, None, s3_service);
         let http_service =
-            EarlyResponseBodyService::new(http_service, request_body_idle_timeout).with_task_owner(task_owner.clone());
+            EarlyResponseBodyService::new(s3_service, request_body_idle_timeout).with_task_owner(task_owner.clone());
         #[cfg(not(feature = "internode-transport"))]
         let http_service = InternodeRpcService::new(http_service);
         #[cfg(feature = "internode-transport")]
@@ -4185,65 +4145,6 @@ mod tests {
     use tokio::sync::{Notify, mpsc};
     use tower::{Layer, Service, ServiceBuilder};
     use tracing::Level;
-
-    #[tokio::test]
-    async fn console_listener_isolates_object_routes() {
-        use tower::ServiceExt;
-        let inner =
-            tower::service_fn(|_: HttpRequest<Empty<Bytes>>| async { Ok::<_, Infallible>(Response::new(EdgeBody::default())) });
-        let data = ConsoleListenerRouteService::new(inner, false);
-        let console = ConsoleListenerRouteService::new(inner, true);
-        for (uri, expected) in [
-            ("/", StatusCode::NOT_FOUND),
-            ("/bucket/notes.txt", StatusCode::NOT_FOUND),
-            ("/bucket/notes.txt?response-content-type=text%2Fplain", StatusCode::NOT_FOUND),
-            ("/favicon.ico?events", StatusCode::NOT_FOUND),
-            ("/rustfs/admin/v3/info?lambdaArn=example", StatusCode::NOT_FOUND),
-            ("/favicon.ico", StatusCode::OK),
-            ("/rustfs/admin/v3/info", StatusCode::OK),
-        ] {
-            for signed in [false, true] {
-                let request = || {
-                    let mut req = HttpRequest::builder().uri(uri);
-                    if signed {
-                        req = req.header("authorization", "routing-test");
-                    }
-                    req.body(Empty::<Bytes>::new()).unwrap()
-                };
-                assert_eq!(console.clone().oneshot(request()).await.unwrap().status(), expected, "{uri}");
-                assert_eq!(data.clone().oneshot(request()).await.unwrap().status(), StatusCode::OK, "{uri}");
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn console_listener_forwards_delete_objects_without_pre_auth_body_buffering() {
-        use tower::ServiceExt;
-        let (_sender, receiver) = mpsc::unbounded_channel();
-        let polled = Arc::new(AtomicUsize::new(0));
-        let inner_polled = polled.clone();
-        let inner = tower::service_fn(move |_: HttpRequest<TrackedRequestBody>| {
-            assert_eq!(
-                inner_polled.load(Ordering::SeqCst),
-                0,
-                "POST /bucket?delete must reach the gateway stack without pre-auth buffering"
-            );
-            async { Ok::<_, Infallible>(Response::new(EdgeBody::default())) }
-        });
-        let request = HttpRequest::builder()
-            .method(Method::POST)
-            .uri("/bucket?delete")
-            .header("content-md5", "invalid")
-            .body(TrackedRequestBody {
-                receiver,
-                bytes_polled: polled.clone(),
-                dropped: Arc::default(),
-            })
-            .unwrap();
-        let response = ConsoleListenerRouteService::new(inner, false).oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(polled.load(Ordering::SeqCst), 0);
-    }
 
     #[tokio::test]
     #[serial_test::serial]
@@ -5276,6 +5177,7 @@ mod tests {
                 root_secret_key: ROOT_SECRET.to_owned(),
                 region: Some("us-east-1".to_owned()),
                 server_domains: vec!["s3.example.test".to_owned()],
+                console_origin: false,
                 body_read_timeout: Duration::from_secs(300),
                 keystone_auth: None,
             }
@@ -6941,6 +6843,7 @@ mod tests {
                 root_secret_key: "rustfsadmin-secret".to_owned(),
                 region: Some("us-east-1".to_owned()),
                 server_domains: Vec::new(),
+                console_origin: false,
                 body_read_timeout: Duration::from_secs(30),
                 keystone_auth: None,
             };
@@ -8545,6 +8448,7 @@ mod tests {
                 root_secret_key: "rustfs-gateway-root-secret".to_owned(),
                 region: None,
                 server_domains: Vec::new(),
+                console_origin: false,
                 body_read_timeout: timeout,
                 keystone_auth: None,
             },
@@ -8698,6 +8602,7 @@ mod tests {
                 root_secret_key: "rustfs-gateway-root-secret".to_owned(),
                 region: None,
                 server_domains: Vec::new(),
+                console_origin: false,
                 body_read_timeout: timeout,
                 keystone_auth: None,
             })

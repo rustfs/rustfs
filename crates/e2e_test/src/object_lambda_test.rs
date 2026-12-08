@@ -14,7 +14,7 @@
 
 use crate::common::{RustFSTestClusterEnvironment, RustFSTestEnvironment, init_logging, local_http_client, signed_request};
 use aws_sdk_s3::primitives::ByteStream;
-use http::header::{CONTENT_TYPE, HOST};
+use http::header::{CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, HOST, SET_COOKIE, X_CONTENT_TYPE_OPTIONS};
 use reqwest::StatusCode;
 use rustfs_config::{ENV_DRIVE_ACTIVE_CHECK_INTERVAL_SECS, ENV_NOTIFY_ENABLE};
 use rustfs_s3_types::Body;
@@ -804,6 +804,78 @@ async fn test_get_object_lambda_passthroughs_non_success_webhook_response() -> R
     assert!(response.headers().get("x-amz-request-token").is_none());
     assert_eq!(response.text().await?, "lambda upstream rejected");
 
+    webhook_handle.await??;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_console_object_lambda_preserves_representation_and_filters_headers() -> Result<(), Box<dyn Error + Send + Sync>> {
+    init_logging();
+
+    let transformed = b"<p>Transformed object</p>";
+    let (webhook_url, _request_rx, webhook_handle) = spawn_object_lambda_webhook_server_with_response(WebhookResponseSpec {
+        status_line: "200 OK".to_owned(),
+        body: transformed.to_vec(),
+        headers: vec![
+            ("content-type".to_owned(), "text/html".to_owned()),
+            ("etag".to_owned(), "\"lambda-representation\"".to_owned()),
+            ("x-amz-meta-example".to_owned(), "transformed".to_owned()),
+            ("set-cookie".to_owned(), "example=1".to_owned()),
+        ],
+        include_auth_headers: true,
+        auth_route_override: None,
+        auth_token_override: None,
+    })
+    .await?;
+
+    let mut env = RustFSTestEnvironment::new().await?;
+    let console_port = RustFSTestEnvironment::find_available_port().await?;
+    let console_address = format!("127.0.0.1:{console_port}");
+    let console_base = format!("http://{console_address}");
+    let origin = endpoint_origin(&webhook_url)?;
+    env.start_rustfs_server_with_env(
+        vec![],
+        &[
+            (ENV_OUTBOUND_ALLOW_ORIGINS, origin.as_str()),
+            (ENV_NOTIFY_ENABLE, "true"),
+            ("RUSTFS_CONSOLE_ENABLE", "true"),
+            ("RUSTFS_CONSOLE_ADDRESS", console_address.as_str()),
+        ],
+    )
+    .await?;
+    crate::console_smoke_test::wait_for_console_ready(&console_base).await?;
+
+    let bucket = "console-lambda-response";
+    let key = "input.txt";
+    let s3 = env.create_s3_client();
+    s3.create_bucket().bucket(bucket).send().await?;
+    s3.put_object()
+        .bucket(bucket)
+        .key(key)
+        .body(ByteStream::from_static(b"source object"))
+        .send()
+        .await?;
+
+    configure_webhook_target(&env, "transformer", &webhook_url, "secret-token").await?;
+    wait_for_target_visibility(&env, "transformer").await?;
+    let arn = urlencoding::encode("arn:rustfs:s3-object-lambda:us-east-1:transformer:webhook");
+    let lambda_url = format!("{console_base}/{bucket}/{key}?lambdaArn={arn}");
+    let response = presigned_get_request(&lambda_url, &env.access_key, &env.secret_key).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let headers = response.headers();
+    assert_eq!(headers[CONTENT_TYPE], "text/html");
+    assert_eq!(headers[ETAG], "\"lambda-representation\"");
+    assert_eq!(headers["x-amz-meta-example"], "transformed");
+    assert!(!headers.contains_key(SET_COOKIE));
+    assert_eq!(headers[X_CONTENT_TYPE_OPTIONS], "nosniff");
+    assert!(
+        headers[CONTENT_SECURITY_POLICY]
+            .to_str()?
+            .split(';')
+            .any(|directive| directive.trim() == "sandbox")
+    );
+    assert_eq!(response.bytes().await?.as_ref(), transformed);
     webhook_handle.await??;
 
     Ok(())

@@ -330,6 +330,7 @@ fn ordinary_s3_gateway_copy_and_multipart_refuse_vector_storage_without_mutation
             root_secret_key: root.secret_key.clone(),
             region: Some(REGION.into()),
             server_domains: Vec::new(),
+            console_origin: false,
             body_read_timeout: Duration::from_secs(10),
             keystone_auth: None,
         })
