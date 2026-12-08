@@ -34,6 +34,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use storage_api::contract_compat::{
     CompletePart, ECStore, ObjectOptions, PutObjReader, StorageBucketOperations as _, StorageMultipartOperations as _,
+    StorageObjectOperations as _,
 };
 use storage_api::pinned_erasure_fixtures::{
     Endpoint, EndpointServerPools, Endpoints, InstanceContext, MakeBucketOptions, PoolEndpoints, init_bucket_metadata_sys,
@@ -132,6 +133,7 @@ async fn upload_and_complete(
     object: &str,
     checksum_type: ChecksumType,
     parts: &[Vec<u8>],
+    want_checksum: Option<Checksum>,
 ) -> (String, bytes::Bytes) {
     let create_opts = ObjectOptions {
         want_checksum: Some(Checksum {
@@ -167,13 +169,24 @@ async fn upload_and_complete(
         match checksum_type.base() {
             ChecksumType::SHA256 => cp.checksum_sha256 = Some(part_cs.encoded),
             ChecksumType::CRC32 => cp.checksum_crc32 = Some(part_cs.encoded),
+            ChecksumType::CRC32C => cp.checksum_crc32c = Some(part_cs.encoded),
+            ChecksumType::CRC64_NVME => cp.checksum_crc64nvme = Some(part_cs.encoded),
             other => panic!("unexpected checksum type {other:?}"),
         }
         completed_parts.push(cp);
     }
 
     let result = Arc::clone(store)
-        .complete_multipart_upload(bucket, object, &upload.upload_id, completed_parts, &ObjectOptions::default())
+        .complete_multipart_upload(
+            bucket,
+            object,
+            &upload.upload_id,
+            completed_parts,
+            &ObjectOptions {
+                want_checksum,
+                ..Default::default()
+            },
+        )
         .await
         .expect("complete_multipart_upload must succeed");
     let etag = result.etag.expect("completed multipart object must carry ETag");
@@ -181,6 +194,38 @@ async fn upload_and_complete(
         .checksum
         .expect("completed multipart object must persist binary checksum record");
     (etag, checksum_bytes)
+}
+
+#[tokio::test]
+async fn ecstore_complete_empty_single_part_persists_full_object_checksum() {
+    let bucket = "mp-checksum-empty";
+    let fixture = LocalFourDriveStore::new(bucket).await;
+    let parts = [Vec::new()];
+    for base in [ChecksumType::CRC32, ChecksumType::CRC32C, ChecksumType::CRC64_NVME] {
+        let mut checksum_type = base;
+        checksum_type.merge(ChecksumType::FULL_OBJECT);
+        let expected = Checksum::new_from_data(checksum_type, b"").expect("empty object CRC");
+        let algorithm = base.to_string();
+        let object = algorithm.to_ascii_lowercase();
+        let (etag, checksum_bytes) =
+            upload_and_complete(&fixture.store, bucket, &object, checksum_type, &parts, Some(expected.clone())).await;
+        assert_eq!(etag, reference_multipart_etag(&parts));
+
+        let info = fixture
+            .store
+            .get_object_info(bucket, &object, &ObjectOptions::default())
+            .await
+            .expect("read completed empty object metadata");
+        assert_eq!(info.size, 0);
+        let stored = info.checksum.expect("completed empty object must retain its checksum");
+        assert_eq!(stored, checksum_bytes);
+        let (whole, multipart) = rustfs_rio::read_checksums(&stored, 0);
+        assert!(multipart, "{algorithm} must retain multipart framing");
+        assert_eq!(whole.get(&algorithm), Some(&expected.encoded));
+        assert_eq!(whole.get("x-amz-checksum-type").map(String::as_str), Some("FULL_OBJECT"));
+        let (part, _) = rustfs_rio::read_checksums(&stored, 1);
+        assert_eq!(part.get(&algorithm), Some(&expected.encoded));
+    }
 }
 
 #[test]
@@ -215,7 +260,7 @@ fn ecstore_complete_multipart_single_part_proptest_preserves_etag_and_checksum_a
             };
 
             let (actual_etag, checksum_bytes) =
-                rt.block_on(upload_and_complete(&fixture.store, bucket, &object, checksum_type, &parts));
+                rt.block_on(upload_and_complete(&fixture.store, bucket, &object, checksum_type, &parts, None));
 
             let (map, is_multipart) = rustfs_rio::read_checksums(checksum_bytes.as_ref(), 0);
             prop_assert_eq!(actual_etag, expected_etag);
@@ -278,7 +323,7 @@ fn ecstore_complete_multipart_multi_part_proptest_preserves_etag_and_composite_a
             };
 
             let (actual_etag, checksum_bytes) =
-                rt.block_on(upload_and_complete(&fixture.store, bucket, &object, checksum_type, &parts));
+                rt.block_on(upload_and_complete(&fixture.store, bucket, &object, checksum_type, &parts, None));
 
             let (map, is_multipart) = rustfs_rio::read_checksums(checksum_bytes.as_ref(), 0);
             prop_assert_eq!(actual_etag, expected_etag);
