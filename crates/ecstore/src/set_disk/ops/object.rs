@@ -12053,7 +12053,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 if !probe_targets.is_empty() {
                     let recovery_work_budget = opts.delete_recovery_work_budget.as_deref();
                     let outer_fence_ref = outer_namespace_lock_fence.as_ref();
-                    let probed = futures::stream::iter((0..probe_targets.len()).map(|index| {
+                    let probes = futures::stream::iter((0..probe_targets.len()).map(|index| {
                         let (lock_name, object_name, incl_free_versions, repeated_in_batch) = probe_targets[index];
                         async move {
                             let _permit = bulk_delete_io_permit(source_limit).await;
@@ -12070,10 +12070,9 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                             (lock_name, clean_absent)
                         }
                     }))
-                    .buffer_unordered(BULK_DELETE_SOURCE_READS)
-                    .collect::<Vec<_>>()
-                    .await;
-                    for (lock_name, clean_absent) in probed {
+                    .buffer_unordered(BULK_DELETE_SOURCE_READS);
+                    let mut probes = std::pin::pin!(probes);
+                    while let Some((lock_name, clean_absent)) = probes.next().await {
                         if clean_absent {
                             locked_objects.remove(lock_name);
                             prelock_clean_absent_keys.insert(lock_name);
