@@ -137,9 +137,9 @@ jobs:
       - name: Build the workspace with --timings
         if: inputs.emit_timings
         env:
-          # lld with --threads=2 avoids the GNU ld link-storm bottleneck (#5394)
-          # while keeping peak memory bounded on 28 GB sm-standard-4 pods.
-          CARGO_BUILD_JOBS: "6"
+          # Keep concurrent rustc peak RSS within the 28 GiB sm-standard-4 pod
+          # memory limit (Swap: 0); lld --threads=2 handles linker parallelism.
+          CARGO_BUILD_JOBS: "2"
         run: cargo build --workspace --all-targets --timings
 
       - name: Upload cargo timings report
@@ -156,10 +156,10 @@ jobs:
       - name: Build ci-dev reader selections
         if: steps.setup.outputs.cache-hit != 'true'
         env:
-          # Same limit ci.yml puts on its archive steps: lld with --threads=2
-          # avoids the GNU ld link-storm bottleneck (#5394) while keeping peak
-          # memory bounded on 28 GB sm-standard-4 pods.
-          CARGO_BUILD_JOBS: "6"
+          # Same limit ci.yml puts on its archive steps: >2 concurrent rustc
+          # workspace test builds exceed the 28 GiB sm-standard-4 pod memory
+          # limit (Swap: 0) and thrash or OOM even with lld --threads=2.
+          CARGO_BUILD_JOBS: "2"
         run: |
           python3 scripts/ci_test_artifact.py cargo warm --configuration workspace
           python3 scripts/ci_test_artifact.py cargo warm --configuration e2e
@@ -228,9 +228,9 @@ jobs:
       - name: Build ci-feat-proto superset
         if: steps.setup.outputs.cache-hit != 'true'
         env:
-          # lld with --threads=2 avoids the GNU ld link-storm bottleneck (#5394)
-          # while keeping peak memory bounded on 28 GB sm-standard-4 pods.
-          CARGO_BUILD_JOBS: "6"
+          # Keep concurrent rustc peak RSS within the 28 GiB sm-standard-4 pod
+          # memory limit (Swap: 0); lld --threads=2 handles linker parallelism.
+          CARGO_BUILD_JOBS: "2"
         run: |
           cargo build -p rustfs -p rustfs-protocols --all-targets --features swift
           cargo build -p rustfs -p rustfs-protocols --all-targets --features sftp
