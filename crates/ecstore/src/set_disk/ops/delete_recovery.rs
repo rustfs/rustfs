@@ -23,6 +23,7 @@ use crate::disk::{
 use crate::error::StorageError;
 use crate::set_disk::SetDisks;
 use crate::storage_api_contracts::namespace::NamespaceLocking as _;
+use futures::FutureExt as _;
 use futures::future::join_all;
 use futures::stream::{FuturesUnordered, StreamExt};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -931,7 +932,7 @@ impl SetDisks {
         // Lock order matches delete recovery and multi-pool decommission:
         // lifecycle, fixed/target raw object, decommission capacity, transaction, then inventory validation.
         let (fixed_guard, object_guard, capacity_guard) = if let Some(store) = capacity_store {
-            Box::pin(async {
+            async {
                 let (fixed_guard, target_guard) = store.acquire_external_read_namespace(bucket, object, self).await?;
                 let capacity_guard = store
                     .acquire_external_decommission_capacity_fence(
@@ -940,7 +941,8 @@ impl SetDisks {
                     )
                     .await?;
                 crate::error::Result::Ok((Some(fixed_guard), target_guard, Some(capacity_guard)))
-            })
+            }
+            .boxed()
             .await?
         } else {
             let namespace = self.new_ns_lock(bucket, object).await?;
@@ -1679,6 +1681,7 @@ impl SetDisks {
         object: &str,
         mut context: DeleteRecoveryContext<'_>,
     ) -> Result<DeleteRecoverySummary> {
+        async move {
         let transaction_guard = match context.transaction_guard.take() {
             Some(guard) => guard,
             None => self
@@ -1687,8 +1690,8 @@ impl SetDisks {
                 .map_err(DiskError::other)?,
         };
         let outer_can_commit = context.can_commit;
-        let can_commit = || outer_can_commit() && !transaction_guard.is_lock_lost();
-        context.can_commit = &can_commit;
+        let can_commit_guard = || outer_can_commit() && !transaction_guard.is_lock_lost();
+        let can_commit: &(dyn Fn() -> bool + Sync) = &can_commit_guard;
         if !context.dry_run {
             let owner = context
                 .namespace_owner
@@ -1706,7 +1709,7 @@ impl SetDisks {
             discard_superseded_write_backups,
             namespace_owner,
             published_hint,
-            can_commit,
+            can_commit: _,
             recovery_ticket: _,
             transaction_guard: _,
             skip_fast_path: _,
@@ -1841,7 +1844,9 @@ impl SetDisks {
             None
         };
         if let Some((transaction, source)) = prerequisite {
-            Box::pin(self.heal_delete_recovery_source(bucket, object, &source, can_commit, namespace_owner.as_ref())).await?;
+            self.heal_delete_recovery_source(bucket, object, &source, can_commit, namespace_owner.as_ref())
+                .boxed()
+                .await?;
             let refreshed = inspect(&disks, bucket, object, transaction, work_budget.as_deref())
                 .await
                 .into_iter()
@@ -2274,6 +2279,9 @@ impl SetDisks {
             self.invalidate_get_object_metadata_cache(bucket, object).await;
         }
         Ok(summary)
+        }
+        .boxed()
+        .await
     }
 }
 

@@ -28,6 +28,7 @@ use crate::storage_api_contracts::bucket::{
 };
 use crate::store::ECStore;
 use byteorder::{BigEndian, ByteOrder, LittleEndian};
+use futures::FutureExt as _;
 use rustfs_gateway_types::cors_tagging::{PersistedCorsConfiguration as CORSConfiguration, PersistedTagging as Tagging};
 use rustfs_gateway_types::persistence::{
     PersistedAccelerateConfiguration as AccelerateConfiguration,
@@ -2129,8 +2130,8 @@ pub(crate) async fn load_bucket_metadata_parse_with_presence(
     parse: bool,
 ) -> Result<(BucketMetadata, bool)> {
     let (metadata_res, incarnation_res) = tokio::join!(
-        Box::pin(read_bucket_metadata(api.clone(), bucket)),
-        Box::pin(load_bucket_incarnation(api.clone(), bucket)),
+        read_bucket_metadata(api.clone(), bucket).boxed(),
+        load_bucket_incarnation(api.clone(), bucket).boxed(),
     );
     let (mut bm, persisted) = match metadata_res {
         Ok(res) => (res, true),

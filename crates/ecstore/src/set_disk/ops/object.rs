@@ -3374,7 +3374,7 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
         if snapshot.has_late_metadata_fanout() {
             // Keep refresh plus the second decode off the default GET poll stack.
             // The allocation is limited to the opt-in late-materialization path.
-            return Box::pin(async move {
+            return async move {
                 let object_size = usize::try_from(object_info.size)
                     .map_err(|_| to_object_err(Error::other("two-phase GET object size is invalid"), vec![bucket, object]))?;
                 let mut output = Vec::with_capacity(object_size);
@@ -3462,7 +3462,8 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
                     release_materialized_read_lock(bucket, object, read_lock_guard.take());
                 }
                 Ok(reader)
-            })
+            }
+            .boxed()
             .await;
         }
 
@@ -3887,7 +3888,7 @@ async fn run_legacy_producer_segment(
     // The read future is boxed so the producer future stays pointer-sized:
     // `get_object_reader` builds one producer per arm (and per segment), and
     // embedding the whole read pipeline inline there overflows a 2 MiB stack.
-    let read = Box::pin(crate::set_disk::with_get_object_read_policy(
+    let read = crate::set_disk::with_get_object_read_policy(
         context.read_policy,
         SetDisks::get_object_with_shuffled_fileinfo(
             &context.bucket,
@@ -3909,7 +3910,8 @@ async fn run_legacy_producer_segment(
             context.object_class,
             context.size_bucket,
         ),
-    ));
+    )
+    .boxed();
     let read = async move {
         match emitter {
             Some(emitter) => crate::erasure::codec::shard_emit::with_shard_emitter(emitter, read).await,
@@ -5000,7 +5002,7 @@ impl SetDisks {
         opts: &'a ObjectOptions,
         publication_fence: Option<RemoteTuplePublicationFence>,
         commit_store: Option<(&'a ECStore, bool)>,
-    ) -> impl Future<Output = Result<(ObjectInfo, Option<OldCurrentSize>)>> + Send + 'a {
+    ) -> futures::future::BoxFuture<'a, Result<(ObjectInfo, Option<OldCurrentSize>)>> {
         Box::pin(self.put_object_with_old_current_size_inner(bucket, object, data, opts, publication_fence, commit_store))
     }
 
@@ -5221,7 +5223,7 @@ impl SetDisks {
         };
         let rollback_receipt = RenameRollbackReceipt::default();
         let operation_first_poll_delay_started = rustfs_io_metrics::put_stage_timer();
-        let operation = Box::pin(async {
+        let operation = async {
             rustfs_io_metrics::record_put_object_stage_duration_from(
                 rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_OPERATION_FIRST_POLL_DELAY,
                 operation_first_poll_delay_started,
@@ -5865,13 +5867,15 @@ impl SetDisks {
                 if let Some(store) = multipool_locks {
                     #[cfg(any(test, feature = "test-util"))]
                     notify_put_object_commit_namespace_pending(bucket, object);
-                    decommission_object_lock_guard = Box::pin(store.acquire_physical_object_write_locks(
-                        "put_object_commit",
-                        bucket,
-                        object,
-                        write_context.borrowed_write_guards(bucket, object),
-                    ))
-                    .await?;
+                    decommission_object_lock_guard = store
+                        .acquire_physical_object_write_locks(
+                            "put_object_commit",
+                            bucket,
+                            object,
+                            write_context.borrowed_write_guards(bucket, object),
+                        )
+                        .boxed()
+                        .await?;
                     #[cfg(any(test, feature = "test-util"))]
                     notify_put_object_commit_namespace_acquired(bucket, object);
                 } else if let Some(fence) = publication_fence.take() {
@@ -5880,7 +5884,7 @@ impl SetDisks {
                     #[cfg(any(test, feature = "test-util"))]
                     notify_put_object_commit_namespace_pending(bucket, object);
                     decommission_object_lock_guard
-                        .push(Box::pin(store.acquire_external_commit_namespace(bucket, object, self)).await?);
+                        .push(store.acquire_external_commit_namespace(bucket, object, self).boxed().await?);
                     #[cfg(any(test, feature = "test-util"))]
                     notify_put_object_commit_namespace_acquired(bucket, object);
                 } else {
@@ -5907,7 +5911,7 @@ impl SetDisks {
 
             let opts = commit_opts.as_ref();
             let put_predecessors = if let Some(store) = multipool_store {
-                Some(Box::pin(store.multipool_put_predecessors(bucket, object, opts)).await?)
+                Some(store.multipool_put_predecessors(bucket, object, opts).boxed().await?)
             } else {
                 if opts.http_preconditions.is_some()
                     && let Some(err) = self.check_write_precondition(bucket, object, opts).await
@@ -7482,7 +7486,7 @@ impl SetDisks {
                     rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::PutCommitOwner,
                 );
                 let result = tokio::spawn(crate::disk::with_detached_disk_io_context(async move {
-                    let commit = Box::pin(commit(commit_submit_to_closure_enter_started, Some(child_token)));
+                    let commit = commit(commit_submit_to_closure_enter_started, Some(child_token)).boxed();
                     #[cfg(feature = "diagnostic-read-version-caller")]
                     return crate::cluster::rpc::runtime_sources::with_read_version_diagnostic_context(
                         diagnostic_context,
@@ -7508,7 +7512,7 @@ impl SetDisks {
             } else {
                 let commit_task_wait_started = rustfs_io_metrics::put_stage_timer();
                 let commit_submit_to_closure_enter_started = rustfs_io_metrics::put_stage_timer();
-                let result = Box::pin(commit(commit_submit_to_closure_enter_started, None)).await;
+                let result = commit(commit_submit_to_closure_enter_started, None).boxed().await;
                 rustfs_io_metrics::record_put_object_stage_duration_from(
                     rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_TASK_WAIT,
                     commit_task_wait_started,
@@ -7519,7 +7523,8 @@ impl SetDisks {
                 );
                 result
             }
-        });
+        }
+        .boxed();
         let operation_select_wait_started = rustfs_io_metrics::put_stage_timer();
         let result: Result<CommittedPutOutcome> = if let Some((cancellation, mut handoff_rx)) = cancellation_wait {
             let mut operation = operation;
@@ -8623,7 +8628,9 @@ async fn compare_and_save_transition_transaction_if_available(
     let result = if let Some(api) = api {
         // The transition worker already has a deep poll chain. Keep the CAS
         // read/write/receipt future off Tokio's default worker stack.
-        Box::pin(save_transition_transaction_record_if_current(api.clone(), expected, next)).await
+        save_transition_transaction_record_if_current(api.clone(), expected, next)
+            .boxed()
+            .await
     } else {
         #[cfg(test)]
         {
@@ -8807,7 +8814,7 @@ async fn delete_transition_transaction_if_available(
     let result = if let Some(api) = api {
         // Conditional delete now includes a read and terminal receipt; box it
         // for the same transition-worker stack bound as the CAS path above.
-        Box::pin(delete_transition_transaction_record(api.clone(), transaction)).await
+        delete_transition_transaction_record(api.clone(), transaction).boxed().await
     } else {
         Ok(())
     };
@@ -10455,16 +10462,9 @@ impl SetDisks {
         commit_context: DeleteCommitContext<'_>,
     ) -> Result<()> {
         // Keep the per-disk delete and rollback futures out of the caller's state.
-        Box::pin(self.delete_object_versions_with_purge(
-            bucket,
-            object,
-            None,
-            fi,
-            force_del_marker,
-            delete_marker_purge,
-            commit_context,
-        ))
-        .await
+        self.delete_object_versions_with_purge(bucket, object, None, fi, force_del_marker, delete_marker_purge, commit_context)
+            .boxed()
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10918,7 +10918,7 @@ impl SetDisks {
         object: &'a str,
         latest: &'a ObjectInfo,
         opts: &'a ObjectOptions,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<bool>> + Send + 'a>> {
+    ) -> futures::future::BoxFuture<'a, Result<bool>> {
         Box::pin(self.check_null_version_object_lock_delete_inner(bucket, object, latest.version_id, opts))
     }
 
@@ -10928,7 +10928,7 @@ impl SetDisks {
         object: &'a str,
         latest_version_id: Option<Uuid>,
         opts: &'a ObjectOptions,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<bool>> + Send + 'a>> {
+    ) -> futures::future::BoxFuture<'a, Result<bool>> {
         Box::pin(self.check_null_version_object_lock_delete_inner(bucket, object, latest_version_id, opts))
     }
 
@@ -13803,8 +13803,10 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 .await;
             match recovery {
                 Ok(recovery) if recovery.pending == 0 && recovery.blocked == 0 => {
-                    let (mut deleted, mut errors, mut receipts) =
-                        Box::pin(self.delete_objects_with_accounting(bucket, vec![object.clone()], opts.clone())).await;
+                    let (mut deleted, mut errors, mut receipts) = self
+                        .delete_objects_with_accounting(bucket, vec![object.clone()], opts.clone())
+                        .boxed()
+                        .await;
                     del_objects[index] = deleted.remove(0);
                     del_errs[index] = errors.remove(0);
                     accounting[index] = receipts.remove(0);
@@ -14386,7 +14388,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 &fi,
             )
             .then(|| null_delete_marker_removal_request(object, &find_vid, opts.skip_free_version, 0));
-            Box::pin(self.delete_object_versions_with_purge(
+            self.delete_object_versions_with_purge(
                 bucket,
                 object,
                 pre_mutation.as_ref(),
@@ -14394,7 +14396,8 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 should_force_delete_marker_for_missing_version(&opts),
                 delete_marker_purge.clone(),
                 DeleteCommitContext::request(&opts, _lock_guard.as_ref()).with_transaction_guard(transaction_guard.as_ref()),
-            ))
+            )
+            .boxed()
             .await
             .map_err(|e| to_object_err(e, vec![bucket, object]))?;
             if republishes_data_movement_delete_marker(&opts, &goi, version_found)

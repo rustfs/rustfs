@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use futures::future::BoxFuture;
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
@@ -22,7 +23,7 @@ use std::{
     time::Duration,
 };
 
-use futures::StreamExt;
+use futures::{FutureExt as _, StreamExt};
 use rand::RngExt as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -61,6 +62,10 @@ use crate::storage_api_contracts::{
 };
 use crate::store::ECStore;
 use rustfs_filemeta::FileInfo;
+
+type DispatchManifestWithEtag = (TierDeleteDispatchManifest, String);
+type DispatchRecordWithEtag = (TierDeleteDispatchRecord, String);
+type JournalEntryWithEtag = (Jentry, String);
 
 pub(crate) const LOG_COMPONENT_ECSTORE: &str = "ecstore";
 pub(crate) const LOG_SUBSYSTEM_LIFECYCLE: &str = "lifecycle";
@@ -1212,49 +1217,55 @@ pub(crate) fn encode_tier_delete_journal_entry(je: &Jentry) -> Result<Vec<u8>> {
         .map_err(|err| Error::other(format!("encode tier delete journal failed: {err}")))
 }
 
-async fn read_tier_delete_dispatch_manifest(
+fn read_tier_delete_dispatch_manifest(
     api: Arc<ECStore>,
     object_name: &str,
-) -> Result<Option<(TierDeleteDispatchManifest, String)>> {
-    match config_boundary::read_config_with_metadata(api, object_name, &ObjectOptions::default()).await {
-        Ok((data, metadata)) => {
-            let etag = metadata
-                .etag
-                .ok_or_else(|| Error::other("tier delete dispatch manifest has no entity tag"))?;
-            Ok(Some((decode_tier_delete_dispatch_manifest(&data, object_name)?, etag)))
+) -> BoxFuture<'_, Result<Option<DispatchManifestWithEtag>>> {
+    Box::pin(async move {
+        match config_boundary::read_config_with_metadata(api, object_name, &ObjectOptions::default()).await {
+            Ok((data, metadata)) => {
+                let etag = metadata
+                    .etag
+                    .ok_or_else(|| Error::other("tier delete dispatch manifest has no entity tag"))?;
+                Ok(Some((decode_tier_delete_dispatch_manifest(&data, object_name)?, etag)))
+            }
+            Err(Error::ConfigNotFound) | Err(Error::FileNotFound) => Ok(None),
+            Err(err) => Err(err),
         }
-        Err(Error::ConfigNotFound) | Err(Error::FileNotFound) => Ok(None),
-        Err(err) => Err(err),
-    }
+    })
 }
 
-async fn read_tier_delete_dispatch_record(
+fn read_tier_delete_dispatch_record(
     api: Arc<ECStore>,
     object_name: &str,
-) -> Result<Option<(TierDeleteDispatchRecord, String)>> {
-    match config_boundary::read_config_with_metadata(api, object_name, &ObjectOptions::default()).await {
-        Ok((data, metadata)) => {
-            let etag = metadata
-                .etag
-                .ok_or_else(|| Error::other("tier delete dispatch record has no entity tag"))?;
-            Ok(Some((decode_tier_delete_dispatch_record(&data, object_name)?, etag)))
+) -> BoxFuture<'_, Result<Option<DispatchRecordWithEtag>>> {
+    Box::pin(async move {
+        match config_boundary::read_config_with_metadata(api, object_name, &ObjectOptions::default()).await {
+            Ok((data, metadata)) => {
+                let etag = metadata
+                    .etag
+                    .ok_or_else(|| Error::other("tier delete dispatch record has no entity tag"))?;
+                Ok(Some((decode_tier_delete_dispatch_record(&data, object_name)?, etag)))
+            }
+            Err(Error::ConfigNotFound) | Err(Error::FileNotFound) => Ok(None),
+            Err(err) => Err(err),
         }
-        Err(Error::ConfigNotFound) | Err(Error::FileNotFound) => Ok(None),
-        Err(err) => Err(err),
-    }
+    })
 }
 
-async fn read_tier_delete_journal_with_etag(api: Arc<ECStore>, name: &str) -> Result<Option<(Jentry, String)>> {
-    match config_boundary::read_config_with_metadata(api, name, &ObjectOptions::default()).await {
-        Ok((data, metadata)) => {
-            let etag = metadata
-                .etag
-                .ok_or_else(|| Error::other("tier delete journal has no entity tag"))?;
-            Ok(Some((decode_tier_delete_journal_entry(&data)?, etag)))
+fn read_tier_delete_journal_with_etag(api: Arc<ECStore>, name: &str) -> BoxFuture<'_, Result<Option<JournalEntryWithEtag>>> {
+    Box::pin(async move {
+        match config_boundary::read_config_with_metadata(api, name, &ObjectOptions::default()).await {
+            Ok((data, metadata)) => {
+                let etag = metadata
+                    .etag
+                    .ok_or_else(|| Error::other("tier delete journal has no entity tag"))?;
+                Ok(Some((decode_tier_delete_journal_entry(&data)?, etag)))
+            }
+            Err(Error::ConfigNotFound) | Err(Error::FileNotFound) => Ok(None),
+            Err(err) => Err(err),
         }
-        Err(Error::ConfigNotFound) | Err(Error::FileNotFound) => Ok(None),
-        Err(err) => Err(err),
-    }
+    })
 }
 
 #[cfg(all(test, feature = "test-util"))]
@@ -1750,183 +1761,71 @@ fn fail_decommission_checkpoint_target_for_test(target_pool_index: usize) -> boo
         .is_some_and(|state| state.target_pool_index == target_pool_index)
 }
 
-async fn save_config_if_none_fenced(
+fn save_config_if_none_fenced<'a>(
     api: Arc<ECStore>,
-    name: &str,
+    name: &'a str,
     data: Vec<u8>,
-    fences_current: &impl Fn() -> bool,
-) -> Result<()> {
-    ensure_durable_write_fence(fences_current, "before If-None-Match save")?;
-    let write = config_boundary::save_config_with_opts(
-        api.clone(),
-        name,
-        data.clone(),
-        &ObjectOptions {
-            max_parity: true,
-            write_completion: crate::object_api::WriteCompletion::TailDrained,
-            http_preconditions: Some(HTTPPreconditions {
-                if_none_match: Some("*".to_string()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-    )
-    .await;
-    ensure_durable_write_fence(fences_current, "during If-None-Match save")?;
-    match write {
-        Ok(()) => record_durable_config_progress_fenced(api, name, &data, fences_current).await,
-        Err(Error::PreconditionFailed) => {
-            let observed = config_boundary::read_config(api.clone(), name).await;
-            ensure_durable_write_fence(fences_current, "during If-None-Match confirmation read")?;
-            match observed {
-                Ok(observed) if observed == data => record_durable_config_progress_fenced(api, name, &data, fences_current).await,
-                _ => Err(Error::PreconditionFailed),
-            }
-        }
-        Err(write_err) => {
-            let observed = config_boundary::read_config(api.clone(), name).await;
-            ensure_durable_write_fence(fences_current, "during ambiguous If-None-Match confirmation read")?;
-            match observed {
-                Ok(observed) if observed == data => record_durable_config_progress_fenced(api, name, &data, fences_current).await,
-                _ => Err(write_err),
-            }
-        }
-    }
-}
-
-async fn save_decommission_manifest_checkpoint_if_match(
-    api: Arc<ECStore>,
-    name: &str,
-    next_data: &[u8],
-    etag: &str,
-    fences_current: &impl Fn() -> bool,
-) -> Result<bool> {
-    let Some(targets) = api.decommission_durable_ilm_checkpoint_targets(name, next_data, etag).await? else {
-        return Ok(false);
-    };
-    let encoded_name = rustfs_utils::path::encode_dir_object(name);
-    let mut first_write_error = None;
-    for target in &targets {
-        ensure_durable_write_fence(fences_current, "before decommission checkpoint namespace lock")?;
-        let guards = api
-            .acquire_data_movement_publication_write_locks(
-                RUSTFS_META_BUCKET,
-                &encoded_name,
-                target.source_pool_index,
-                target.target_pool_index,
-                true,
-            )
-            .await?;
-        ensure_durable_write_fence(fences_current, "before decommission checkpoint capacity admission")?;
-        if guards.iter().any(crate::store::ObjectLockDiagGuard::is_lock_lost) {
-            return Err(Error::other("decommission checkpoint publication lock was lost"));
-        }
-
-        let pool = api.pools[target.target_pool_index].clone();
-        let (observed_data, observed_metadata) = config_boundary::read_config_with_metadata(
-            pool.clone(),
+    fences_current: &'a (impl Fn() -> bool + Sync),
+) -> BoxFuture<'a, Result<()>> {
+    Box::pin(async move {
+        ensure_durable_write_fence(fences_current, "before If-None-Match save")?;
+        let write = config_boundary::save_config_with_opts(
+            api.clone(),
             name,
+            data.clone(),
             &ObjectOptions {
-                no_lock: true,
+                max_parity: true,
+                write_completion: crate::object_api::WriteCompletion::TailDrained,
+                http_preconditions: Some(HTTPPreconditions {
+                    if_none_match: Some("*".to_string()),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
         )
-        .await?;
-        if observed_data.len() > MAX_TIER_DELETE_DISPATCH_MANIFEST_SIZE {
-            return Err(Error::other("decommission checkpoint target exceeds the manifest size limit"));
-        }
-        let observed_etag = observed_metadata
-            .etag
-            .filter(|etag| !etag.trim().is_empty())
-            .ok_or_else(|| Error::other("decommission checkpoint target is missing an ETag"))?;
-        if observed_data.as_slice() == next_data {
-            if api
-                .has_decommission_capacity_temporary_mutation_state(target.target_pool_index, target.capacity_owner)
-                .await
-            {
-                api.reconcile_decommission_capacity_after_equivalent_temporary_target(
-                    target.capacity_owner,
-                    target.target_pool_index,
-                    next_data.len(),
-                )
-                .await?;
+        .await;
+        ensure_durable_write_fence(fences_current, "during If-None-Match save")?;
+        match write {
+            Ok(()) => record_durable_config_progress_fenced(api, name, &data, fences_current).await,
+            Err(Error::PreconditionFailed) => {
+                let observed = config_boundary::read_config(api.clone(), name).await;
+                ensure_durable_write_fence(fences_current, "during If-None-Match confirmation read")?;
+                match observed {
+                    Ok(observed) if observed == data => {
+                        record_durable_config_progress_fenced(api, name, &data, fences_current).await
+                    }
+                    _ => Err(Error::PreconditionFailed),
+                }
             }
-            if guards.iter().any(crate::store::ObjectLockDiagGuard::is_lock_lost) {
-                return Err(Error::other("decommission checkpoint publication lock was lost during capacity replay"));
+            Err(write_err) => {
+                let observed = config_boundary::read_config(api.clone(), name).await;
+                ensure_durable_write_fence(fences_current, "during ambiguous If-None-Match confirmation read")?;
+                match observed {
+                    Ok(observed) if observed == data => {
+                        record_durable_config_progress_fenced(api, name, &data, fences_current).await
+                    }
+                    _ => Err(write_err),
+                }
             }
-            continue;
         }
-        if target.already_committed || target.target_etag.as_deref() != Some(observed_etag.as_str()) {
-            first_write_error = Some(Error::PreconditionFailed);
-            break;
-        }
+    })
+}
 
-        let mut opts = ObjectOptions {
-            max_parity: true,
-            write_completion: crate::object_api::WriteCompletion::TailDrained,
-            no_lock: true,
-            http_preconditions: Some(HTTPPreconditions {
-                if_match: Some(observed_etag),
-                ..Default::default()
-            }),
-            ..Default::default()
+fn save_decommission_manifest_checkpoint_if_match<'a>(
+    api: Arc<ECStore>,
+    name: &'a str,
+    next_data: &'a [u8],
+    etag: &'a str,
+    fences_current: &'a (impl Fn() -> bool + Sync),
+) -> BoxFuture<'a, Result<bool>> {
+    Box::pin(async move {
+        let Some(targets) = api.decommission_durable_ilm_checkpoint_targets(name, next_data, etag).await? else {
+            return Ok(false);
         };
-        for guard in &guards {
-            guard.add_namespace_lock_fence(&mut opts);
-        }
-        target.capacity_owner.apply_to(&mut opts);
-        #[cfg(all(test, feature = "test-util"))]
-        if fail_decommission_checkpoint_target_for_test(target.target_pool_index) {
-            first_write_error = Some(Error::other_with_context(
-                "injected decommission checkpoint target failure",
-                format!("target pool {}", target.target_pool_index),
-            ));
-            break;
-        }
-        let write_data = next_data.to_vec();
-        let write = api
-            .run_decommission_capacity_non_growing_replacement_with_capacity_lease(
-                target.target_pool_index,
-                Some(target.capacity_owner),
-                Some(next_data.len()),
-                |capacity_lease| async move {
-                    let mut opts = opts;
-                    if let Some(signal) = capacity_lease.as_ref() {
-                        opts.add_namespace_lock_lost_signal(signal.clone());
-                        if signal.is_lost() {
-                            return Err(Error::other("decommission checkpoint capacity lease was lost before save"));
-                        }
-                    }
-                    let result = config_boundary::save_config_with_opts(pool, name, write_data, &opts).await;
-                    if capacity_lease.as_ref().is_some_and(|signal| signal.is_lost()) {
-                        return Err(Error::other("decommission checkpoint capacity lease was lost during save"));
-                    }
-                    result
-                },
-            )
-            .await;
-        let publication_lost = guards.iter().any(crate::store::ObjectLockDiagGuard::is_lock_lost);
-        if let Err(err) = ensure_durable_write_fence(fences_current, "during decommission checkpoint save") {
-            first_write_error = Some(err);
-            break;
-        }
-        if publication_lost {
-            first_write_error = Some(Error::other("decommission checkpoint publication lock was lost during save"));
-            break;
-        }
-        if let Err(err) = write {
-            first_write_error = Some(err);
-            break;
-        }
-        drop(guards);
-    }
-
-    if let Some(write_error) = first_write_error {
-        // A target PUT may have committed even when its caller observed an
-        // error. Confirm every receipt-bearing target independently; never let
-        // one globally visible copy advance receipts for a partial update.
+        let encoded_name = rustfs_utils::path::encode_dir_object(name);
+        let mut first_write_error = None;
         for target in &targets {
-            ensure_durable_write_fence(fences_current, "before decommission checkpoint confirmation")?;
+            ensure_durable_write_fence(fences_current, "before decommission checkpoint namespace lock")?;
             let guards = api
                 .acquire_data_movement_publication_write_locks(
                     RUSTFS_META_BUCKET,
@@ -1936,239 +1835,378 @@ async fn save_decommission_manifest_checkpoint_if_match(
                     true,
                 )
                 .await?;
-            let observed = config_boundary::read_config_with_metadata(
-                api.pools[target.target_pool_index].clone(),
+            ensure_durable_write_fence(fences_current, "before decommission checkpoint capacity admission")?;
+            if guards.iter().any(crate::store::ObjectLockDiagGuard::is_lock_lost) {
+                return Err(Error::other("decommission checkpoint publication lock was lost"));
+            }
+
+            let pool = api.pools[target.target_pool_index].clone();
+            let (observed_data, observed_metadata) = config_boundary::read_config_with_metadata(
+                pool.clone(),
                 name,
                 &ObjectOptions {
                     no_lock: true,
                     ..Default::default()
                 },
             )
-            .await;
-            let Ok((observed_data, _)) = observed else {
-                return Err(write_error);
-            };
-            if observed_data.as_slice() != next_data {
-                return Err(write_error);
+            .await?;
+            if observed_data.len() > MAX_TIER_DELETE_DISPATCH_MANIFEST_SIZE {
+                return Err(Error::other("decommission checkpoint target exceeds the manifest size limit"));
             }
-            if api
-                .has_decommission_capacity_temporary_mutation_state(target.target_pool_index, target.capacity_owner)
-                .await
-            {
-                api.reconcile_decommission_capacity_after_equivalent_temporary_target(
-                    target.capacity_owner,
-                    target.target_pool_index,
-                    next_data.len(),
-                )
-                .await?;
-            }
-            if guards.iter().any(crate::store::ObjectLockDiagGuard::is_lock_lost) {
-                return Err(Error::other("decommission checkpoint publication lock was lost during confirmation"));
-            }
-        }
-    }
-    Ok(true)
-}
-
-async fn save_config_if_match_fenced(
-    api: Arc<ECStore>,
-    name: &str,
-    data: Vec<u8>,
-    etag: &str,
-    fences_current: &impl Fn() -> bool,
-) -> Result<()> {
-    ensure_durable_write_fence(fences_current, "before If-Match save")?;
-    match save_decommission_manifest_checkpoint_if_match(api.clone(), name, &data, etag, fences_current).await {
-        Ok(true) => {
-            ensure_durable_write_fence(fences_current, "during decommission If-Match save")?;
-            return record_durable_config_progress_fenced(api, name, &data, fences_current).await;
-        }
-        Ok(false) => {}
-        Err(err) => return Err(decommission_checkpoint_targets_incomplete(err)),
-    }
-    let write = config_boundary::save_config_with_opts(
-        api.clone(),
-        name,
-        data.clone(),
-        &ObjectOptions {
-            max_parity: true,
-            write_completion: crate::object_api::WriteCompletion::TailDrained,
-            http_preconditions: Some(HTTPPreconditions {
-                if_match: Some(etag.to_string()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-    )
-    .await;
-    ensure_durable_write_fence(fences_current, "during If-Match save")?;
-    match write {
-        Ok(()) => record_durable_config_progress_fenced(api, name, &data, fences_current).await,
-        Err(Error::PreconditionFailed) => {
-            let observed = config_boundary::read_config(api.clone(), name).await;
-            ensure_durable_write_fence(fences_current, "during If-Match confirmation read")?;
-            match observed {
-                Ok(observed) if observed == data => record_durable_config_progress_fenced(api, name, &data, fences_current).await,
-                _ => Err(Error::PreconditionFailed),
-            }
-        }
-        Err(write_err) => {
-            let observed = config_boundary::read_config(api.clone(), name).await;
-            ensure_durable_write_fence(fences_current, "during ambiguous If-Match confirmation read")?;
-            match observed {
-                Ok(observed) if observed == data => record_durable_config_progress_fenced(api, name, &data, fences_current).await,
-                _ => Err(write_err),
-            }
-        }
-    }
-}
-
-async fn record_durable_config_progress_fenced(
-    api: Arc<ECStore>,
-    name: &str,
-    data: &[u8],
-    fences_current: &impl Fn() -> bool,
-) -> Result<()> {
-    // Keep this receipt update retryable independently from the config write:
-    // both save helpers recognize an already-persisted byte-identical target
-    // and repair a crash between the quorum write and receipt advancement.
-    ensure_durable_write_fence(fences_current, "before decommission progress receipt")?;
-    let result = Box::pin(api.record_durable_ilm_decommission_progress(name, data)).await;
-    ensure_durable_write_fence(fences_current, "during decommission progress receipt")?;
-    result
-}
-
-async fn record_tier_delete_journal_progress_fenced(
-    api: Arc<ECStore>,
-    name: &str,
-    entry: &Jentry,
-    fences_current: &impl Fn() -> bool,
-) -> Result<()> {
-    record_durable_config_progress_fenced(api, name, &encode_tier_delete_journal_entry(entry)?, fences_current).await
-}
-
-async fn record_tier_delete_dispatch_manifest_progress_fenced(
-    api: Arc<ECStore>,
-    name: &str,
-    manifest: &TierDeleteDispatchManifest,
-    fences_current: &impl Fn() -> bool,
-) -> Result<()> {
-    record_durable_config_progress_fenced(api, name, &encode_tier_delete_dispatch_manifest(manifest)?, fences_current).await
-}
-
-async fn record_tier_delete_dispatch_parent_progress_fenced(
-    api: Arc<ECStore>,
-    name: &str,
-    parent: &TierDeleteDispatchParent,
-    fences_current: &impl Fn() -> bool,
-) -> Result<()> {
-    record_durable_config_progress_fenced(api, name, &encode_tier_delete_dispatch_parent(parent)?, fences_current).await
-}
-
-async fn delete_durable_config_if_match(
-    api: Arc<ECStore>,
-    name: &str,
-    current_data: &[u8],
-    current_etag: &str,
-    fences_current: &impl Fn() -> bool,
-) -> Result<()> {
-    if !fences_current() {
-        return Err(Error::other("durable ILM terminal cleanup fence changed before terminal receipt"));
-    }
-    // Terminal receipt is the durable authorization to remove every copy a
-    // pool decommission may have staged. It must precede the first delete.
-    let target_pool_indices = Box::pin(api.record_durable_ilm_decommission_terminal_target_pools(name, current_data)).await?;
-    if !fences_current() {
-        return Err(Error::other("durable ILM terminal cleanup fence changed after terminal receipt"));
-    }
-    let terminal_record = validate_durable_ilm_record(name, current_data)?;
-    if let Some(target_pool_indices) = target_pool_indices {
-        for target_pool_idx in target_pool_indices {
-            if !fences_current() {
-                return Err(Error::other("durable ILM terminal cleanup fence changed before target cleanup"));
-            }
-            match config_boundary::delete_config(api.pools[target_pool_idx].clone(), name).await {
-                Ok(()) | Err(Error::ConfigNotFound) | Err(Error::FileNotFound) => {}
-                Err(err) => return Err(err),
-            }
-            if !fences_current() {
-                return Err(Error::other("durable ILM terminal cleanup fence changed during target cleanup"));
-            }
-        }
-        // The source pool remains the decommission owner's durable checkpoint
-        // until its verified cleanup consumes the terminal receipt. A global
-        // delete here would erase that source after only proving target-copy
-        // cleanup, defeating restart recovery.
-        return Ok(());
-    }
-
-    // A logical config key may be visible from more than one pool while a
-    // decommission is active. Delete one byte-identical ETag generation at a
-    // time and strongly re-read after every attempt; never delete a successor
-    // operation that reuses a manifest path.
-    let mut etag = current_etag.to_string();
-    for _ in 0..api.pools.len().saturating_add(3) {
-        if !fences_current() {
-            return Err(Error::other("durable ILM terminal cleanup fence changed before ETag deletion"));
-        }
-        let delete = config_boundary::delete_config_if_match(api.clone(), name, &etag).await;
-        let observed = match config_boundary::read_config_with_metadata(api.clone(), name, &ObjectOptions::default()).await {
-            Ok(observed) => Some(observed),
-            Err(Error::ConfigNotFound) | Err(Error::FileNotFound) => None,
-            Err(err) => return Err(err),
-        };
-        if !fences_current() {
-            return Err(Error::other("durable ILM terminal cleanup fence changed during ETag deletion"));
-        }
-        let Some((observed_data, metadata)) = observed else {
-            return Ok(());
-        };
-        let observed_etag = metadata
-            .etag
-            .filter(|etag| !etag.trim().is_empty())
-            .ok_or_else(|| Error::other("durable ILM record has no entity tag during terminal cleanup"))?;
-        if observed_data != current_data {
-            let observed_record = validate_durable_ilm_record(name, &observed_data)?;
-            let same_terminal_history = observed_record.namespace == terminal_record.namespace
-                && observed_record.id_kind == terminal_record.id_kind
-                && observed_record.id == terminal_record.id
-                && observed_record
-                    .checkpoint
-                    .is_predecessor_of_terminal(&terminal_record.checkpoint);
-            if !same_terminal_history
-                || !matches!(
-                    &delete,
-                    Ok(()) | Err(Error::ConfigNotFound) | Err(Error::FileNotFound) | Err(Error::PreconditionFailed)
-                )
-            {
-                return Err(Error::PreconditionFailed);
-            }
-            // The exact terminal ETag was removed and exposed an older
-            // generation of the same immutable operation. The operation lock
-            // (manifest) or operation-scoped v6 path (journal) excludes ABA,
-            // so purge the remaining historical versions before confirming.
-            if !fences_current() {
-                return Err(Error::other("durable ILM terminal cleanup fence changed before history purge"));
-            }
-            match config_boundary::delete_config(api.clone(), name).await {
-                Ok(()) | Err(Error::ConfigNotFound) | Err(Error::FileNotFound) => {
-                    if !fences_current() {
-                        return Err(Error::other("durable ILM terminal cleanup fence changed during history purge"));
-                    }
-                    continue;
+            let observed_etag = observed_metadata
+                .etag
+                .filter(|etag| !etag.trim().is_empty())
+                .ok_or_else(|| Error::other("decommission checkpoint target is missing an ETag"))?;
+            if observed_data.as_slice() == next_data {
+                if api
+                    .has_decommission_capacity_temporary_mutation_state(target.target_pool_index, target.capacity_owner)
+                    .await
+                {
+                    api.reconcile_decommission_capacity_after_equivalent_temporary_target(
+                        target.capacity_owner,
+                        target.target_pool_index,
+                        next_data.len(),
+                    )
+                    .await?;
                 }
+                if guards.iter().any(crate::store::ObjectLockDiagGuard::is_lock_lost) {
+                    return Err(Error::other("decommission checkpoint publication lock was lost during capacity replay"));
+                }
+                continue;
+            }
+            if target.already_committed || target.target_etag.as_deref() != Some(observed_etag.as_str()) {
+                first_write_error = Some(Error::PreconditionFailed);
+                break;
+            }
+
+            let mut opts = ObjectOptions {
+                max_parity: true,
+                write_completion: crate::object_api::WriteCompletion::TailDrained,
+                no_lock: true,
+                http_preconditions: Some(HTTPPreconditions {
+                    if_match: Some(observed_etag),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            for guard in &guards {
+                guard.add_namespace_lock_fence(&mut opts);
+            }
+            target.capacity_owner.apply_to(&mut opts);
+            #[cfg(all(test, feature = "test-util"))]
+            if fail_decommission_checkpoint_target_for_test(target.target_pool_index) {
+                first_write_error = Some(Error::other_with_context(
+                    "injected decommission checkpoint target failure",
+                    format!("target pool {}", target.target_pool_index),
+                ));
+                break;
+            }
+            let write_data = next_data.to_vec();
+            let write = api
+                .run_decommission_capacity_non_growing_replacement_with_capacity_lease(
+                    target.target_pool_index,
+                    Some(target.capacity_owner),
+                    Some(next_data.len()),
+                    |capacity_lease| async move {
+                        let mut opts = opts;
+                        if let Some(signal) = capacity_lease.as_ref() {
+                            opts.add_namespace_lock_lost_signal(signal.clone());
+                            if signal.is_lost() {
+                                return Err(Error::other("decommission checkpoint capacity lease was lost before save"));
+                            }
+                        }
+                        let result = config_boundary::save_config_with_opts(pool, name, write_data, &opts).await;
+                        if capacity_lease.as_ref().is_some_and(|signal| signal.is_lost()) {
+                            return Err(Error::other("decommission checkpoint capacity lease was lost during save"));
+                        }
+                        result
+                    },
+                )
+                .await;
+            let publication_lost = guards.iter().any(crate::store::ObjectLockDiagGuard::is_lock_lost);
+            if let Err(err) = ensure_durable_write_fence(fences_current, "during decommission checkpoint save") {
+                first_write_error = Some(err);
+                break;
+            }
+            if publication_lost {
+                first_write_error = Some(Error::other("decommission checkpoint publication lock was lost during save"));
+                break;
+            }
+            if let Err(err) = write {
+                first_write_error = Some(err);
+                break;
+            }
+            drop(guards);
+        }
+
+        if let Some(write_error) = first_write_error {
+            // A target PUT may have committed even when its caller observed an
+            // error. Confirm every receipt-bearing target independently; never let
+            // one globally visible copy advance receipts for a partial update.
+            for target in &targets {
+                ensure_durable_write_fence(fences_current, "before decommission checkpoint confirmation")?;
+                let guards = api
+                    .acquire_data_movement_publication_write_locks(
+                        RUSTFS_META_BUCKET,
+                        &encoded_name,
+                        target.source_pool_index,
+                        target.target_pool_index,
+                        true,
+                    )
+                    .await?;
+                let observed = config_boundary::read_config_with_metadata(
+                    api.pools[target.target_pool_index].clone(),
+                    name,
+                    &ObjectOptions {
+                        no_lock: true,
+                        ..Default::default()
+                    },
+                )
+                .await;
+                let Ok((observed_data, _)) = observed else {
+                    return Err(write_error);
+                };
+                if observed_data.as_slice() != next_data {
+                    return Err(write_error);
+                }
+                if api
+                    .has_decommission_capacity_temporary_mutation_state(target.target_pool_index, target.capacity_owner)
+                    .await
+                {
+                    api.reconcile_decommission_capacity_after_equivalent_temporary_target(
+                        target.capacity_owner,
+                        target.target_pool_index,
+                        next_data.len(),
+                    )
+                    .await?;
+                }
+                if guards.iter().any(crate::store::ObjectLockDiagGuard::is_lock_lost) {
+                    return Err(Error::other("decommission checkpoint publication lock was lost during confirmation"));
+                }
+            }
+        }
+        Ok(true)
+    })
+}
+
+fn save_config_if_match_fenced<'a>(
+    api: Arc<ECStore>,
+    name: &'a str,
+    data: Vec<u8>,
+    etag: &'a str,
+    fences_current: &'a (impl Fn() -> bool + Sync),
+) -> BoxFuture<'a, Result<()>> {
+    Box::pin(async move {
+        ensure_durable_write_fence(fences_current, "before If-Match save")?;
+        match save_decommission_manifest_checkpoint_if_match(api.clone(), name, &data, etag, fences_current).await {
+            Ok(true) => {
+                ensure_durable_write_fence(fences_current, "during decommission If-Match save")?;
+                return record_durable_config_progress_fenced(api, name, &data, fences_current).await;
+            }
+            Ok(false) => {}
+            Err(err) => return Err(decommission_checkpoint_targets_incomplete(err)),
+        }
+        let write = config_boundary::save_config_with_opts(
+            api.clone(),
+            name,
+            data.clone(),
+            &ObjectOptions {
+                max_parity: true,
+                write_completion: crate::object_api::WriteCompletion::TailDrained,
+                http_preconditions: Some(HTTPPreconditions {
+                    if_match: Some(etag.to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await;
+        ensure_durable_write_fence(fences_current, "during If-Match save")?;
+        match write {
+            Ok(()) => record_durable_config_progress_fenced(api, name, &data, fences_current).await,
+            Err(Error::PreconditionFailed) => {
+                let observed = config_boundary::read_config(api.clone(), name).await;
+                ensure_durable_write_fence(fences_current, "during If-Match confirmation read")?;
+                match observed {
+                    Ok(observed) if observed == data => {
+                        record_durable_config_progress_fenced(api, name, &data, fences_current).await
+                    }
+                    _ => Err(Error::PreconditionFailed),
+                }
+            }
+            Err(write_err) => {
+                let observed = config_boundary::read_config(api.clone(), name).await;
+                ensure_durable_write_fence(fences_current, "during ambiguous If-Match confirmation read")?;
+                match observed {
+                    Ok(observed) if observed == data => {
+                        record_durable_config_progress_fenced(api, name, &data, fences_current).await
+                    }
+                    _ => Err(write_err),
+                }
+            }
+        }
+    })
+}
+
+fn record_durable_config_progress_fenced<'a>(
+    api: Arc<ECStore>,
+    name: &'a str,
+    data: &'a [u8],
+    fences_current: &'a (impl Fn() -> bool + Sync),
+) -> BoxFuture<'a, Result<()>> {
+    Box::pin(async move {
+        // Keep this receipt update retryable independently from the config write:
+        // both save helpers recognize an already-persisted byte-identical target
+        // and repair a crash between the quorum write and receipt advancement.
+        ensure_durable_write_fence(fences_current, "before decommission progress receipt")?;
+        let result = api.record_durable_ilm_decommission_progress(name, data).boxed().await;
+        ensure_durable_write_fence(fences_current, "during decommission progress receipt")?;
+        result
+    })
+}
+
+fn record_tier_delete_journal_progress_fenced<'a>(
+    api: Arc<ECStore>,
+    name: &'a str,
+    entry: &'a Jentry,
+    fences_current: &'a (impl Fn() -> bool + Sync),
+) -> BoxFuture<'a, Result<()>> {
+    Box::pin(async move {
+        record_durable_config_progress_fenced(api, name, &encode_tier_delete_journal_entry(entry)?, fences_current).await
+    })
+}
+
+fn record_tier_delete_dispatch_manifest_progress_fenced<'a>(
+    api: Arc<ECStore>,
+    name: &'a str,
+    manifest: &'a TierDeleteDispatchManifest,
+    fences_current: &'a (impl Fn() -> bool + Sync),
+) -> BoxFuture<'a, Result<()>> {
+    Box::pin(async move {
+        record_durable_config_progress_fenced(api, name, &encode_tier_delete_dispatch_manifest(manifest)?, fences_current).await
+    })
+}
+
+fn record_tier_delete_dispatch_parent_progress_fenced<'a>(
+    api: Arc<ECStore>,
+    name: &'a str,
+    parent: &'a TierDeleteDispatchParent,
+    fences_current: &'a (impl Fn() -> bool + Sync),
+) -> BoxFuture<'a, Result<()>> {
+    Box::pin(async move {
+        record_durable_config_progress_fenced(api, name, &encode_tier_delete_dispatch_parent(parent)?, fences_current).await
+    })
+}
+
+fn delete_durable_config_if_match<'a>(
+    api: Arc<ECStore>,
+    name: &'a str,
+    current_data: &'a [u8],
+    current_etag: &'a str,
+    fences_current: &'a (impl Fn() -> bool + Sync),
+) -> BoxFuture<'a, Result<()>> {
+    Box::pin(async move {
+        if !fences_current() {
+            return Err(Error::other("durable ILM terminal cleanup fence changed before terminal receipt"));
+        }
+        // Terminal receipt is the durable authorization to remove every copy a
+        // pool decommission may have staged. It must precede the first delete.
+        let target_pool_indices = api
+            .record_durable_ilm_decommission_terminal_target_pools(name, current_data)
+            .boxed()
+            .await?;
+        if !fences_current() {
+            return Err(Error::other("durable ILM terminal cleanup fence changed after terminal receipt"));
+        }
+        let terminal_record = validate_durable_ilm_record(name, current_data)?;
+        if let Some(target_pool_indices) = target_pool_indices {
+            for target_pool_idx in target_pool_indices {
+                if !fences_current() {
+                    return Err(Error::other("durable ILM terminal cleanup fence changed before target cleanup"));
+                }
+                match config_boundary::delete_config(api.pools[target_pool_idx].clone(), name).await {
+                    Ok(()) | Err(Error::ConfigNotFound) | Err(Error::FileNotFound) => {}
+                    Err(err) => return Err(err),
+                }
+                if !fences_current() {
+                    return Err(Error::other("durable ILM terminal cleanup fence changed during target cleanup"));
+                }
+            }
+            // The source pool remains the decommission owner's durable checkpoint
+            // until its verified cleanup consumes the terminal receipt. A global
+            // delete here would erase that source after only proving target-copy
+            // cleanup, defeating restart recovery.
+            return Ok(());
+        }
+
+        // A logical config key may be visible from more than one pool while a
+        // decommission is active. Delete one byte-identical ETag generation at a
+        // time and strongly re-read after every attempt; never delete a successor
+        // operation that reuses a manifest path.
+        let mut etag = current_etag.to_string();
+        for _ in 0..api.pools.len().saturating_add(3) {
+            if !fences_current() {
+                return Err(Error::other("durable ILM terminal cleanup fence changed before ETag deletion"));
+            }
+            let delete = config_boundary::delete_config_if_match(api.clone(), name, &etag).await;
+            let observed = match config_boundary::read_config_with_metadata(api.clone(), name, &ObjectOptions::default()).await {
+                Ok(observed) => Some(observed),
+                Err(Error::ConfigNotFound) | Err(Error::FileNotFound) => None,
+                Err(err) => return Err(err),
+            };
+            if !fences_current() {
+                return Err(Error::other("durable ILM terminal cleanup fence changed during ETag deletion"));
+            }
+            let Some((observed_data, metadata)) = observed else {
+                return Ok(());
+            };
+            let observed_etag = metadata
+                .etag
+                .filter(|etag| !etag.trim().is_empty())
+                .ok_or_else(|| Error::other("durable ILM record has no entity tag during terminal cleanup"))?;
+            if observed_data != current_data {
+                let observed_record = validate_durable_ilm_record(name, &observed_data)?;
+                let same_terminal_history = observed_record.namespace == terminal_record.namespace
+                    && observed_record.id_kind == terminal_record.id_kind
+                    && observed_record.id == terminal_record.id
+                    && observed_record
+                        .checkpoint
+                        .is_predecessor_of_terminal(&terminal_record.checkpoint);
+                if !same_terminal_history
+                    || !matches!(
+                        &delete,
+                        Ok(()) | Err(Error::ConfigNotFound) | Err(Error::FileNotFound) | Err(Error::PreconditionFailed)
+                    )
+                {
+                    return Err(Error::PreconditionFailed);
+                }
+                // The exact terminal ETag was removed and exposed an older
+                // generation of the same immutable operation. The operation lock
+                // (manifest) or operation-scoped v6 path (journal) excludes ABA,
+                // so purge the remaining historical versions before confirming.
+                if !fences_current() {
+                    return Err(Error::other("durable ILM terminal cleanup fence changed before history purge"));
+                }
+                match config_boundary::delete_config(api.clone(), name).await {
+                    Ok(()) | Err(Error::ConfigNotFound) | Err(Error::FileNotFound) => {
+                        if !fences_current() {
+                            return Err(Error::other("durable ILM terminal cleanup fence changed during history purge"));
+                        }
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            match delete {
+                Ok(()) | Err(Error::ConfigNotFound) | Err(Error::FileNotFound) | Err(Error::PreconditionFailed) => {
+                    etag = observed_etag;
+                }
+                Err(_) if observed_etag != etag => etag = observed_etag,
                 Err(err) => return Err(err),
             }
         }
-        match delete {
-            Ok(()) | Err(Error::ConfigNotFound) | Err(Error::FileNotFound) | Err(Error::PreconditionFailed) => {
-                etag = observed_etag;
-            }
-            Err(_) if observed_etag != etag => etag = observed_etag,
-            Err(err) => return Err(err),
-        }
-    }
-    Err(Error::other("durable ILM terminal cleanup retained too many visible pool generations"))
+        Err(Error::other("durable ILM terminal cleanup retained too many visible pool generations"))
+    })
 }
 
 #[cfg(all(test, feature = "test-util"))]
@@ -2338,113 +2376,125 @@ fn validate_bound_journal(
     Ok(())
 }
 
-async fn load_complete_dispatch_journal_set(
+fn load_complete_dispatch_journal_set<'a>(
     api: Arc<ECStore>,
-    manifest_object: &str,
-    manifest: &TierDeleteDispatchManifest,
-    allowed_states: &[TierDeleteJournalState],
-    fences_current: &impl Fn() -> bool,
-) -> Result<Vec<Jentry>> {
-    let mut reads = futures::stream::iter((0..manifest.journal_names.len()).map(|index| {
-        let api = api.clone();
-        let name = manifest.journal_names[index].clone();
-        async move {
-            let (entry, _) = read_tier_delete_journal_with_etag(api.clone(), &name)
-                .await?
-                .ok_or_else(|| Error::other("tier delete dispatch manifest references a missing journal"))?;
-            validate_bound_journal(manifest, manifest_object, &name, &entry)?;
-            if !allowed_states.contains(&entry.state) {
-                return Err(Error::other("tier delete dispatch journal has an invalid state"));
-            }
-            record_tier_delete_journal_progress_fenced(api, &name, &entry, fences_current).await?;
-            Ok::<_, Error>((index, entry))
-        }
-    }))
-    .buffer_unordered(TIER_DELETE_DISPATCH_MEMBER_READ_CONCURRENCY);
-    let mut entries = vec![None; manifest.journal_names.len()];
-    let mut first_error = None;
-    while let Some(result) = reads.next().await {
-        match result {
-            Ok((index, entry)) => entries[index] = Some(entry),
-            Err(err) if first_error.is_none() => first_error = Some(err),
-            Err(_) => {}
-        }
-    }
-    if let Some(err) = first_error {
-        return Err(err);
-    }
-    entries
-        .into_iter()
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| Error::other("tier delete dispatch journal validation produced an incomplete set"))
-}
-
-async fn persist_prepared_dispatch_journal(
-    api: Arc<ECStore>,
-    manifest_object: &str,
-    manifest: &TierDeleteDispatchManifest,
-    entry: &Jentry,
-    fences_current: &impl Fn() -> bool,
-) -> Result<()> {
-    let name = tier_delete_journal_object_name(entry);
-    for _ in 0..4 {
-        if let Some((current, _)) = read_tier_delete_journal_with_etag(api.clone(), &name).await? {
-            validate_bound_journal(manifest, manifest_object, &name, &current)?;
-            if !same_tier_delete_journal_identity(&current, entry) {
-                return Err(Error::other("tier delete journal key is occupied by another cleanup identity"));
-            }
-            record_tier_delete_journal_progress_fenced(api.clone(), &name, &current, fences_current).await?;
-            return match current.state {
-                TierDeleteJournalState::Prepared | TierDeleteJournalState::Dispatched => Ok(()),
-                TierDeleteJournalState::Committed => {
-                    Err(Error::other("a completed tier delete journal cannot be rebound to a preparing operation"))
+    manifest_object: &'a str,
+    manifest: &'a TierDeleteDispatchManifest,
+    allowed_states: &'a [TierDeleteJournalState],
+    fences_current: &'a (impl Fn() -> bool + Sync),
+) -> BoxFuture<'a, Result<Vec<Jentry>>> {
+    Box::pin(async move {
+        let mut reads = futures::stream::iter((0..manifest.journal_names.len()).map(|index| {
+            let api = api.clone();
+            let name = manifest.journal_names[index].clone();
+            async move {
+                let (entry, _) = read_tier_delete_journal_with_etag(api.clone(), &name)
+                    .await?
+                    .ok_or_else(|| Error::other("tier delete dispatch manifest references a missing journal"))?;
+                validate_bound_journal(manifest, manifest_object, &name, &entry)?;
+                if !allowed_states.contains(&entry.state) {
+                    return Err(Error::other("tier delete dispatch journal has an invalid state"));
                 }
-            };
+                record_tier_delete_journal_progress_fenced(api, &name, &entry, fences_current).await?;
+                Ok::<_, Error>((index, entry))
+            }
+        }))
+        .buffer_unordered(TIER_DELETE_DISPATCH_MEMBER_READ_CONCURRENCY);
+        let mut entries = vec![None; manifest.journal_names.len()];
+        let mut first_error = None;
+        while let Some(result) = reads.next().await {
+            match result {
+                Ok((index, entry)) => entries[index] = Some(entry),
+                Err(err) if first_error.is_none() => first_error = Some(err),
+                Err(_) => {}
+            }
         }
-        match save_config_if_none_fenced(api.clone(), &name, encode_tier_delete_journal_entry(entry)?, fences_current).await {
-            Ok(()) | Err(Error::PreconditionFailed) => continue,
-            Err(err) => return Err(err),
+        if let Some(err) = first_error {
+            return Err(err);
         }
-    }
-    Err(Error::other("tier delete journal changed repeatedly during prepare"))
+        entries
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| Error::other("tier delete dispatch journal validation produced an incomplete set"))
+    })
 }
 
-async fn dispatch_prepared_journal(
+fn persist_prepared_dispatch_journal<'a>(
     api: Arc<ECStore>,
-    manifest_object: &str,
-    manifest: &TierDeleteDispatchManifest,
-    expected: &Jentry,
-    fences_current: &impl Fn() -> bool,
-) -> Result<Jentry> {
-    let name = tier_delete_journal_object_name(expected);
-    for _ in 0..4 {
-        let (mut current, etag) = read_tier_delete_journal_with_etag(api.clone(), &name)
-            .await?
-            .ok_or_else(|| Error::other("prepared tier delete journal disappeared before dispatch"))?;
-        validate_bound_journal(manifest, manifest_object, &name, &current)?;
-        if !same_tier_delete_journal_identity(&current, expected) {
-            return Err(Error::other("prepared tier delete journal changed identity before dispatch"));
-        }
-        match current.state {
-            TierDeleteJournalState::Dispatched => {
+    manifest_object: &'a str,
+    manifest: &'a TierDeleteDispatchManifest,
+    entry: &'a Jentry,
+    fences_current: &'a (impl Fn() -> bool + Sync),
+) -> BoxFuture<'a, Result<()>> {
+    Box::pin(async move {
+        let name = tier_delete_journal_object_name(entry);
+        for _ in 0..4 {
+            if let Some((current, _)) = read_tier_delete_journal_with_etag(api.clone(), &name).await? {
+                validate_bound_journal(manifest, manifest_object, &name, &current)?;
+                if !same_tier_delete_journal_identity(&current, entry) {
+                    return Err(Error::other("tier delete journal key is occupied by another cleanup identity"));
+                }
                 record_tier_delete_journal_progress_fenced(api.clone(), &name, &current, fences_current).await?;
-                return Ok(current);
+                return match current.state {
+                    TierDeleteJournalState::Prepared | TierDeleteJournalState::Dispatched => Ok(()),
+                    TierDeleteJournalState::Committed => {
+                        Err(Error::other("a completed tier delete journal cannot be rebound to a preparing operation"))
+                    }
+                };
             }
-            TierDeleteJournalState::Committed => {
-                record_tier_delete_journal_progress_fenced(api.clone(), &name, &current, fences_current).await?;
-                return Err(Error::other("prepared tier delete journal was committed before dispatch authorization"));
+            match save_config_if_none_fenced(api.clone(), &name, encode_tier_delete_journal_entry(entry)?, fences_current).await {
+                Ok(()) | Err(Error::PreconditionFailed) => continue,
+                Err(err) => return Err(err),
             }
-            TierDeleteJournalState::Prepared => {}
         }
-        current.state = TierDeleteJournalState::Dispatched;
-        match save_config_if_match_fenced(api.clone(), &name, encode_tier_delete_journal_entry(&current)?, &etag, fences_current)
+        Err(Error::other("tier delete journal changed repeatedly during prepare"))
+    })
+}
+
+fn dispatch_prepared_journal<'a>(
+    api: Arc<ECStore>,
+    manifest_object: &'a str,
+    manifest: &'a TierDeleteDispatchManifest,
+    expected: &'a Jentry,
+    fences_current: &'a (impl Fn() -> bool + Sync),
+) -> BoxFuture<'a, Result<Jentry>> {
+    Box::pin(async move {
+        let name = tier_delete_journal_object_name(expected);
+        for _ in 0..4 {
+            let (mut current, etag) = read_tier_delete_journal_with_etag(api.clone(), &name)
+                .await?
+                .ok_or_else(|| Error::other("prepared tier delete journal disappeared before dispatch"))?;
+            validate_bound_journal(manifest, manifest_object, &name, &current)?;
+            if !same_tier_delete_journal_identity(&current, expected) {
+                return Err(Error::other("prepared tier delete journal changed identity before dispatch"));
+            }
+            match current.state {
+                TierDeleteJournalState::Dispatched => {
+                    record_tier_delete_journal_progress_fenced(api.clone(), &name, &current, fences_current).await?;
+                    return Ok(current);
+                }
+                TierDeleteJournalState::Committed => {
+                    record_tier_delete_journal_progress_fenced(api.clone(), &name, &current, fences_current).await?;
+                    return Err(Error::other("prepared tier delete journal was committed before dispatch authorization"));
+                }
+                TierDeleteJournalState::Prepared => {}
+            }
+            current.state = TierDeleteJournalState::Dispatched;
+            match save_config_if_match_fenced(
+                api.clone(),
+                &name,
+                encode_tier_delete_journal_entry(&current)?,
+                &etag,
+                fences_current,
+            )
             .await
-        {
-            Ok(()) | Err(Error::PreconditionFailed) => continue,
-            Err(err) => return Err(err),
+            {
+                Ok(()) | Err(Error::PreconditionFailed) => continue,
+                Err(err) => return Err(err),
+            }
         }
-    }
-    Err(Error::other("tier delete journal changed repeatedly during dispatch"))
+        Err(Error::other("tier delete journal changed repeatedly during dispatch"))
+    })
 }
 
 fn ensure_tier_delete_dispatch_member_scan_fence(fences_current: &impl Fn() -> bool) -> Result<()> {
@@ -2455,302 +2505,314 @@ fn ensure_tier_delete_dispatch_member_scan_fence(fences_current: &impl Fn() -> b
     }
 }
 
-async fn validate_staged_dispatch_journal_set(
+fn validate_staged_dispatch_journal_set<'a>(
     api: Arc<ECStore>,
-    manifest_object: &str,
-    manifest: &TierDeleteDispatchManifest,
-    fences_current: &impl Fn() -> bool,
-) -> Result<()> {
-    ensure_tier_delete_dispatch_member_scan_fence(fences_current)?;
-    let stopped = Arc::new(AtomicBool::new(false));
-    let make_read = |name: String| {
-        let api = api.clone();
-        let stopped = stopped.clone();
-        async move {
-            if stopped.load(Ordering::Acquire) {
-                return Ok::<_, Error>(());
-            }
-            let result = async {
-                ensure_tier_delete_dispatch_member_scan_fence(fences_current)?;
-                #[cfg(all(test, feature = "test-util"))]
-                let _test_permit =
-                    tier_delete_dispatch_member_read_test_hook(TierDeleteDispatchMemberReadTestStage::Validation).await;
-                ensure_tier_delete_dispatch_member_scan_fence(fences_current)?;
-                let observed = read_tier_delete_journal_with_etag(api, &name).await?;
-                ensure_tier_delete_dispatch_member_scan_fence(fences_current)?;
-                let Some((entry, _)) = observed else {
-                    return Ok(());
-                };
-                validate_bound_journal(manifest, manifest_object, &name, &entry)?;
-                if !matches!(entry.state, TierDeleteJournalState::Prepared | TierDeleteJournalState::Dispatched) {
-                    return Err(Error::other("an uncommitted tier delete dispatch contains a committed journal"));
+    manifest_object: &'a str,
+    manifest: &'a TierDeleteDispatchManifest,
+    fences_current: &'a (impl Fn() -> bool + Sync),
+) -> BoxFuture<'a, Result<()>> {
+    Box::pin(async move {
+        ensure_tier_delete_dispatch_member_scan_fence(fences_current)?;
+        let stopped = Arc::new(AtomicBool::new(false));
+        let make_read = |name: String| {
+            let api = api.clone();
+            let stopped = stopped.clone();
+            async move {
+                if stopped.load(Ordering::Acquire) {
+                    return Ok::<_, Error>(());
                 }
-                Ok(())
+                let result = async {
+                    ensure_tier_delete_dispatch_member_scan_fence(fences_current)?;
+                    #[cfg(all(test, feature = "test-util"))]
+                    let _test_permit =
+                        tier_delete_dispatch_member_read_test_hook(TierDeleteDispatchMemberReadTestStage::Validation).await;
+                    ensure_tier_delete_dispatch_member_scan_fence(fences_current)?;
+                    let observed = read_tier_delete_journal_with_etag(api, &name).await?;
+                    ensure_tier_delete_dispatch_member_scan_fence(fences_current)?;
+                    let Some((entry, _)) = observed else {
+                        return Ok(());
+                    };
+                    validate_bound_journal(manifest, manifest_object, &name, &entry)?;
+                    if !matches!(entry.state, TierDeleteJournalState::Prepared | TierDeleteJournalState::Dispatched) {
+                        return Err(Error::other("an uncommitted tier delete dispatch contains a committed journal"));
+                    }
+                    Ok(())
+                }
+                .await;
+                if result.is_err() {
+                    stopped.store(true, Ordering::Release);
+                }
+                result
             }
-            .await;
-            if result.is_err() {
-                stopped.store(true, Ordering::Release);
-            }
-            result
+        };
+        let mut next = 0;
+        let mut reads = futures::stream::FuturesUnordered::new();
+        while next < manifest.journal_names.len() && reads.len() < TIER_DELETE_DISPATCH_MEMBER_READ_CONCURRENCY {
+            reads.push(make_read(manifest.journal_names[next].clone()));
+            next += 1;
         }
-    };
-    let mut next = 0;
-    let mut reads = futures::stream::FuturesUnordered::new();
-    while next < manifest.journal_names.len() && reads.len() < TIER_DELETE_DISPATCH_MEMBER_READ_CONCURRENCY {
-        reads.push(make_read(manifest.journal_names[next].clone()));
-        next += 1;
-    }
-    let mut first_error = None;
-    while let Some(result) = reads.next().await {
-        if let Err(err) = result
-            && first_error.is_none()
-        {
-            first_error = Some(err);
-        }
-        if first_error.is_none() && !stopped.load(Ordering::Acquire) {
-            if let Err(err) = ensure_tier_delete_dispatch_member_scan_fence(fences_current) {
-                stopped.store(true, Ordering::Release);
+        let mut first_error = None;
+        while let Some(result) = reads.next().await {
+            if let Err(err) = result
+                && first_error.is_none()
+            {
                 first_error = Some(err);
-            } else if next < manifest.journal_names.len() {
-                reads.push(make_read(manifest.journal_names[next].clone()));
-                next += 1;
+            }
+            if first_error.is_none() && !stopped.load(Ordering::Acquire) {
+                if let Err(err) = ensure_tier_delete_dispatch_member_scan_fence(fences_current) {
+                    stopped.store(true, Ordering::Release);
+                    first_error = Some(err);
+                } else if next < manifest.journal_names.len() {
+                    reads.push(make_read(manifest.journal_names[next].clone()));
+                    next += 1;
+                }
             }
         }
-    }
-    match first_error {
-        Some(err) => Err(err),
-        None => Ok(()),
-    }
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    })
 }
 
-async fn delete_staged_dispatch_journal_set<F>(
+fn delete_staged_dispatch_journal_set<'a, F>(
     api: Arc<ECStore>,
-    manifest_object: &str,
-    manifest: &TierDeleteDispatchManifest,
-    fences_current: &F,
-) -> Result<()>
+    manifest_object: &'a str,
+    manifest: &'a TierDeleteDispatchManifest,
+    fences_current: &'a F,
+) -> BoxFuture<'a, Result<()>>
 where
-    F: Fn() -> bool + Sync,
+    F: Fn() -> bool + Sync + 'a,
 {
-    // Validate the complete immutable set before deleting its first member so
-    // a corrupt binding or impossible Committed state quarantines the whole
-    // operation rather than producing a partial rollback.
-    validate_staged_dispatch_journal_set(api.clone(), manifest_object, manifest, fences_current).await?;
+    Box::pin(async move {
+        // Validate the complete immutable set before deleting its first member so
+        // a corrupt binding or impossible Committed state quarantines the whole
+        // operation rather than producing a partial rollback.
+        validate_staged_dispatch_journal_set(api.clone(), manifest_object, manifest, fences_current).await?;
 
-    // The validation barrier above must drain before this stream is created.
-    // Once deletion starts, stop admitting useful work after the first error
-    // but drain the at-most-bounded in-flight set so no detached mutation
-    // escapes the manifest operation/fleet fences.
-    let delete_stopped = Arc::new(AtomicBool::new(false));
-    let mut deletes = futures::stream::iter(manifest.journal_names.iter().cloned().map(|name| {
-        let api = api.clone();
-        let delete_stopped = delete_stopped.clone();
-        async move {
-            if delete_stopped.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            let result = async {
-                #[cfg(all(test, feature = "test-util"))]
-                let _test_permit =
-                    tier_delete_dispatch_rollback_test_hook(TierDeleteDispatchRollbackTestStage::Delete, &name).await?;
-                if !fences_current() {
-                    return Err(Error::other("tier delete dispatch rollback fence changed"));
-                }
-                let Some((entry, etag)) = read_tier_delete_journal_with_etag(api.clone(), &name).await? else {
+        // The validation barrier above must drain before this stream is created.
+        // Once deletion starts, stop admitting useful work after the first error
+        // but drain the at-most-bounded in-flight set so no detached mutation
+        // escapes the manifest operation/fleet fences.
+        let delete_stopped = Arc::new(AtomicBool::new(false));
+        let mut deletes = futures::stream::iter(manifest.journal_names.iter().cloned().map(|name| {
+            let api = api.clone();
+            let delete_stopped = delete_stopped.clone();
+            async move {
+                if delete_stopped.load(Ordering::Acquire) {
                     return Ok(());
-                };
-                validate_bound_journal(manifest, manifest_object, &name, &entry)?;
-                if !matches!(entry.state, TierDeleteJournalState::Prepared | TierDeleteJournalState::Dispatched) {
-                    return Err(Error::other("an uncommitted tier delete dispatch contains a committed journal"));
                 }
-                if !fences_current() {
-                    return Err(Error::other("tier delete dispatch rollback fence changed"));
-                }
-                let data = encode_tier_delete_journal_entry(&entry)?;
-                match delete_durable_config_if_match(api, &name, &data, &etag, fences_current).await {
-                    Ok(()) | Err(Error::ConfigNotFound) => Ok(()),
-                    Err(Error::PreconditionFailed) => Err(Error::other("tier delete dispatch journal changed during rollback")),
-                    Err(err) => Err(err),
-                }
-            }
-            .await;
-            if result.is_err() {
-                delete_stopped.store(true, Ordering::Release);
-            }
-            result
-        }
-    }))
-    .buffer_unordered(TIER_DELETE_DISPATCH_MEMBER_DELETE_CONCURRENCY);
-    let mut first_error = None;
-    while let Some(result) = deletes.next().await {
-        if let Err(err) = result
-            && first_error.is_none()
-        {
-            first_error = Some(err);
-        }
-    }
-    drop(deletes);
-    if let Some(err) = first_error {
-        return Err(err);
-    }
-
-    let confirmation_stopped = Arc::new(AtomicBool::new(false));
-    let mut confirmations = futures::stream::iter(manifest.journal_names.iter().cloned().map(|name| {
-        let api = api.clone();
-        let confirmation_stopped = confirmation_stopped.clone();
-        async move {
-            if confirmation_stopped.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            let result = async {
-                #[cfg(all(test, feature = "test-util"))]
-                let _test_permit =
-                    tier_delete_dispatch_rollback_test_hook(TierDeleteDispatchRollbackTestStage::Confirmation, &name).await?;
-                if !fences_current() {
-                    return Err(Error::other("tier delete dispatch rollback fence changed"));
-                }
-                if let Some((entry, _)) = read_tier_delete_journal_with_etag(api.clone(), &name).await? {
+                let result = async {
+                    #[cfg(all(test, feature = "test-util"))]
+                    let _test_permit =
+                        tier_delete_dispatch_rollback_test_hook(TierDeleteDispatchRollbackTestStage::Delete, &name).await?;
+                    if !fences_current() {
+                        return Err(Error::other("tier delete dispatch rollback fence changed"));
+                    }
+                    let Some((entry, etag)) = read_tier_delete_journal_with_etag(api.clone(), &name).await? else {
+                        return Ok(());
+                    };
+                    validate_bound_journal(manifest, manifest_object, &name, &entry)?;
+                    if !matches!(entry.state, TierDeleteJournalState::Prepared | TierDeleteJournalState::Dispatched) {
+                        return Err(Error::other("an uncommitted tier delete dispatch contains a committed journal"));
+                    }
+                    if !fences_current() {
+                        return Err(Error::other("tier delete dispatch rollback fence changed"));
+                    }
                     let data = encode_tier_delete_journal_entry(&entry)?;
-                    if !api.durable_ilm_terminal_receipt_covers_active_source(&name, &data).await? {
-                        return Err(Error::other("tier delete dispatch rollback retained a journal"));
+                    match delete_durable_config_if_match(api, &name, &data, &etag, fences_current).await {
+                        Ok(()) | Err(Error::ConfigNotFound) => Ok(()),
+                        Err(Error::PreconditionFailed) => {
+                            Err(Error::other("tier delete dispatch journal changed during rollback"))
+                        }
+                        Err(err) => Err(err),
                     }
                 }
-                Ok(())
+                .await;
+                if result.is_err() {
+                    delete_stopped.store(true, Ordering::Release);
+                }
+                result
             }
-            .await;
-            if result.is_err() {
-                confirmation_stopped.store(true, Ordering::Release);
+        }))
+        .buffer_unordered(TIER_DELETE_DISPATCH_MEMBER_DELETE_CONCURRENCY);
+        let mut first_error = None;
+        while let Some(result) = deletes.next().await {
+            if let Err(err) = result
+                && first_error.is_none()
+            {
+                first_error = Some(err);
             }
-            result
         }
-    }))
-    .buffer_unordered(TIER_DELETE_DISPATCH_MEMBER_READ_CONCURRENCY);
-    let mut first_error = None;
-    while let Some(result) = confirmations.next().await {
-        if let Err(err) = result
-            && first_error.is_none()
-        {
-            first_error = Some(err);
+        drop(deletes);
+        if let Some(err) = first_error {
+            return Err(err);
         }
-    }
-    drop(confirmations);
-    match first_error {
-        Some(err) => Err(err),
-        None => Ok(()),
-    }
+
+        let confirmation_stopped = Arc::new(AtomicBool::new(false));
+        let mut confirmations = futures::stream::iter(manifest.journal_names.iter().cloned().map(|name| {
+            let api = api.clone();
+            let confirmation_stopped = confirmation_stopped.clone();
+            async move {
+                if confirmation_stopped.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                let result = async {
+                    #[cfg(all(test, feature = "test-util"))]
+                    let _test_permit =
+                        tier_delete_dispatch_rollback_test_hook(TierDeleteDispatchRollbackTestStage::Confirmation, &name).await?;
+                    if !fences_current() {
+                        return Err(Error::other("tier delete dispatch rollback fence changed"));
+                    }
+                    if let Some((entry, _)) = read_tier_delete_journal_with_etag(api.clone(), &name).await? {
+                        let data = encode_tier_delete_journal_entry(&entry)?;
+                        if !api.durable_ilm_terminal_receipt_covers_active_source(&name, &data).await? {
+                            return Err(Error::other("tier delete dispatch rollback retained a journal"));
+                        }
+                    }
+                    Ok(())
+                }
+                .await;
+                if result.is_err() {
+                    confirmation_stopped.store(true, Ordering::Release);
+                }
+                result
+            }
+        }))
+        .buffer_unordered(TIER_DELETE_DISPATCH_MEMBER_READ_CONCURRENCY);
+        let mut first_error = None;
+        while let Some(result) = confirmations.next().await {
+            if let Err(err) = result
+                && first_error.is_none()
+            {
+                first_error = Some(err);
+            }
+        }
+        drop(confirmations);
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    })
 }
 
-async fn seal_and_rollback_preparing_dispatch(
+fn seal_and_rollback_preparing_dispatch<'a>(
     api: Arc<ECStore>,
-    manifest_name: &str,
-    expected: &TierDeleteDispatchManifest,
-    fleet_proof: &TierDeleteJournalFleetProofToken,
-    bucket_fence: &crate::object_api::NamespaceLockFence,
-    operation_guard: &rustfs_lock::NamespaceLockGuard,
-) -> Result<()> {
-    let fences_current =
-        || dispatch_write_fences_current(bucket_fence, operation_guard, fleet_proof, &expected.topology_generation);
-    if !fences_current() {
-        return Err(Error::other("tier delete dispatch rollback fence changed"));
-    }
-    let Some((mut current, etag)) = read_tier_delete_dispatch_manifest(api.clone(), manifest_name).await? else {
-        return Ok(());
-    };
-    if current.operation_id != expected.operation_id
-        || current.journal_set_sha256 != expected.journal_set_sha256
-        || current.state != TierDeleteDispatchManifestState::Preparing
-    {
-        return Err(Error::other(
-            "tier delete dispatch cannot be rolled back after authorization or identity change",
-        ));
-    }
-    current.state = TierDeleteDispatchManifestState::Aborting;
-    if !fences_current() {
-        return Err(Error::other("tier delete dispatch rollback fence changed"));
-    }
-    save_config_if_match_fenced(
-        api.clone(),
-        manifest_name,
-        encode_tier_delete_dispatch_manifest(&current)?,
-        &etag,
-        &fences_current,
-    )
-    .await?;
-    let (mut sealed, sealed_etag) = read_tier_delete_dispatch_manifest(api.clone(), manifest_name)
-        .await?
-        .ok_or_else(|| Error::other("sealed tier delete dispatch manifest disappeared"))?;
-    if sealed.operation_id != expected.operation_id || sealed.state != TierDeleteDispatchManifestState::Aborting {
-        return Err(Error::other("tier delete dispatch rollback seal changed"));
-    }
-    delete_staged_dispatch_journal_set(api.clone(), manifest_name, &sealed, &fences_current).await?;
-    sealed.state = TierDeleteDispatchManifestState::Aborted;
-    if !fences_current() {
-        return Err(Error::other("tier delete dispatch rollback fence changed"));
-    }
-    save_config_if_match_fenced(
-        api,
-        manifest_name,
-        encode_tier_delete_dispatch_manifest(&sealed)?,
-        &sealed_etag,
-        &fences_current,
-    )
-    .await
-}
-
-async fn authorized_dispatch_permit(
-    api: Arc<ECStore>,
-    manifest_name: &str,
-    fleet_proof: TierDeleteJournalFleetProofToken,
-    bucket_fence: &crate::object_api::NamespaceLockFence,
-    operation_guard: &rustfs_lock::NamespaceLockGuard,
-) -> Result<PreparedTierDeleteDispatch> {
-    authorized_dispatch_permit_with_parent(api, manifest_name, fleet_proof, bucket_fence, operation_guard, None, None).await
-}
-
-async fn authorized_dispatch_permit_with_parent(
-    api: Arc<ECStore>,
-    manifest_name: &str,
-    fleet_proof: TierDeleteJournalFleetProofToken,
-    bucket_fence: &crate::object_api::NamespaceLockFence,
-    operation_guard: &rustfs_lock::NamespaceLockGuard,
-    parent_operation_guard: Option<&rustfs_lock::NamespaceLockGuard>,
-    parent_advance: Option<TierDeleteDispatchParentAdvance>,
-) -> Result<PreparedTierDeleteDispatch> {
-    let is_chunked = parent_advance.is_some();
-    let (manifest, authorized_etag) = read_tier_delete_dispatch_manifest(api.clone(), manifest_name)
-        .await?
-        .ok_or_else(|| Error::other("authorized tier delete dispatch manifest disappeared"))?;
-    if manifest.state != TierDeleteDispatchManifestState::DispatchAuthorized
-        || !tier_delete_journal_fleet_proof_matches(&fleet_proof)
-        || tier_delete_journal_topology_generation(&fleet_proof) != manifest.topology_generation
-    {
-        return Err(Error::other("tier delete dispatch authorization is stale or unconfirmed"));
-    }
-    let entries = {
-        let fences_current = || {
-            dispatch_write_fences_current(bucket_fence, operation_guard, &fleet_proof, &manifest.topology_generation)
-                && parent_operation_guard.is_none_or(|guard| !guard.is_lock_lost())
+    manifest_name: &'a str,
+    expected: &'a TierDeleteDispatchManifest,
+    fleet_proof: &'a TierDeleteJournalFleetProofToken,
+    bucket_fence: &'a crate::object_api::NamespaceLockFence,
+    operation_guard: &'a rustfs_lock::NamespaceLockGuard,
+) -> BoxFuture<'a, Result<()>> {
+    Box::pin(async move {
+        let fences_current =
+            || dispatch_write_fences_current(bucket_fence, operation_guard, fleet_proof, &expected.topology_generation);
+        if !fences_current() {
+            return Err(Error::other("tier delete dispatch rollback fence changed"));
+        }
+        let Some((mut current, etag)) = read_tier_delete_dispatch_manifest(api.clone(), manifest_name).await? else {
+            return Ok(());
         };
-        record_tier_delete_dispatch_manifest_progress_fenced(api.clone(), manifest_name, &manifest, &fences_current).await?;
-        load_complete_dispatch_journal_set(
-            api,
+        if current.operation_id != expected.operation_id
+            || current.journal_set_sha256 != expected.journal_set_sha256
+            || current.state != TierDeleteDispatchManifestState::Preparing
+        {
+            return Err(Error::other(
+                "tier delete dispatch cannot be rolled back after authorization or identity change",
+            ));
+        }
+        current.state = TierDeleteDispatchManifestState::Aborting;
+        if !fences_current() {
+            return Err(Error::other("tier delete dispatch rollback fence changed"));
+        }
+        save_config_if_match_fenced(
+            api.clone(),
             manifest_name,
-            &manifest,
-            &[TierDeleteJournalState::Dispatched, TierDeleteJournalState::Committed],
+            encode_tier_delete_dispatch_manifest(&current)?,
+            &etag,
             &fences_current,
         )
-        .await?
-    };
-    Ok(PreparedTierDeleteDispatch {
-        permit: Some(DispatchedJournalPermit {
-            manifest_object: manifest_name.to_string(),
-            manifest,
-            authorized_etag,
-            entries,
-            fleet_proof,
-            parent_advance,
-        }),
-        predecessor_replay_required: is_chunked,
+        .await?;
+        let (mut sealed, sealed_etag) = read_tier_delete_dispatch_manifest(api.clone(), manifest_name)
+            .await?
+            .ok_or_else(|| Error::other("sealed tier delete dispatch manifest disappeared"))?;
+        if sealed.operation_id != expected.operation_id || sealed.state != TierDeleteDispatchManifestState::Aborting {
+            return Err(Error::other("tier delete dispatch rollback seal changed"));
+        }
+        delete_staged_dispatch_journal_set(api.clone(), manifest_name, &sealed, &fences_current).await?;
+        sealed.state = TierDeleteDispatchManifestState::Aborted;
+        if !fences_current() {
+            return Err(Error::other("tier delete dispatch rollback fence changed"));
+        }
+        save_config_if_match_fenced(
+            api,
+            manifest_name,
+            encode_tier_delete_dispatch_manifest(&sealed)?,
+            &sealed_etag,
+            &fences_current,
+        )
+        .await
+    })
+}
+
+fn authorized_dispatch_permit<'a>(
+    api: Arc<ECStore>,
+    manifest_name: &'a str,
+    fleet_proof: TierDeleteJournalFleetProofToken,
+    bucket_fence: &'a crate::object_api::NamespaceLockFence,
+    operation_guard: &'a rustfs_lock::NamespaceLockGuard,
+) -> BoxFuture<'a, Result<PreparedTierDeleteDispatch>> {
+    Box::pin(async move {
+        authorized_dispatch_permit_with_parent(api, manifest_name, fleet_proof, bucket_fence, operation_guard, None, None).await
+    })
+}
+
+fn authorized_dispatch_permit_with_parent<'a>(
+    api: Arc<ECStore>,
+    manifest_name: &'a str,
+    fleet_proof: TierDeleteJournalFleetProofToken,
+    bucket_fence: &'a crate::object_api::NamespaceLockFence,
+    operation_guard: &'a rustfs_lock::NamespaceLockGuard,
+    parent_operation_guard: Option<&'a rustfs_lock::NamespaceLockGuard>,
+    parent_advance: Option<TierDeleteDispatchParentAdvance>,
+) -> BoxFuture<'a, Result<PreparedTierDeleteDispatch>> {
+    Box::pin(async move {
+        let is_chunked = parent_advance.is_some();
+        let (manifest, authorized_etag) = read_tier_delete_dispatch_manifest(api.clone(), manifest_name)
+            .await?
+            .ok_or_else(|| Error::other("authorized tier delete dispatch manifest disappeared"))?;
+        if manifest.state != TierDeleteDispatchManifestState::DispatchAuthorized
+            || !tier_delete_journal_fleet_proof_matches(&fleet_proof)
+            || tier_delete_journal_topology_generation(&fleet_proof) != manifest.topology_generation
+        {
+            return Err(Error::other("tier delete dispatch authorization is stale or unconfirmed"));
+        }
+        let entries = {
+            let fences_current = || {
+                dispatch_write_fences_current(bucket_fence, operation_guard, &fleet_proof, &manifest.topology_generation)
+                    && parent_operation_guard.is_none_or(|guard| !guard.is_lock_lost())
+            };
+            record_tier_delete_dispatch_manifest_progress_fenced(api.clone(), manifest_name, &manifest, &fences_current).await?;
+            load_complete_dispatch_journal_set(
+                api,
+                manifest_name,
+                &manifest,
+                &[TierDeleteJournalState::Dispatched, TierDeleteJournalState::Committed],
+                &fences_current,
+            )
+            .await?
+        };
+        Ok(PreparedTierDeleteDispatch {
+            permit: Some(DispatchedJournalPermit {
+                manifest_object: manifest_name.to_string(),
+                manifest,
+                authorized_etag,
+                entries,
+                fleet_proof,
+                parent_advance,
+            }),
+            predecessor_replay_required: is_chunked,
+        })
     })
 }
 
@@ -2780,1005 +2842,1054 @@ fn tier_delete_dispatch_parent_fences_current(
     dispatch_write_fences_current(bucket_fence, operation_guard, fleet_proof, &parent.topology_generation)
 }
 
-async fn cas_tier_delete_dispatch_parent(
+fn cas_tier_delete_dispatch_parent<'a>(
     api: Arc<ECStore>,
-    object_name: &str,
-    expected: &TierDeleteDispatchParent,
-    expected_etag: &str,
-    next: &TierDeleteDispatchParent,
-    fences_current: &impl Fn() -> bool,
-) -> Result<(TierDeleteDispatchParent, String)> {
-    expected.validate(object_name)?;
-    next.validate(object_name)?;
-    if expected.operation_id != next.operation_id || !fences_current() {
-        return Err(Error::other("tier delete dispatch parent fence changed before progress"));
-    }
-    let write = save_config_if_match_fenced(
-        api.clone(),
-        object_name,
-        encode_tier_delete_dispatch_parent(next)?,
-        expected_etag,
-        fences_current,
-    )
-    .await;
-    if write.as_ref().is_err_and(is_decommission_checkpoint_targets_incomplete) {
-        return Err(write.expect_err("decommission checkpoint result should remain an error"));
-    }
-    let observed = read_tier_delete_dispatch_record(api, object_name).await?;
-    if !fences_current() {
-        return Err(Error::other("tier delete dispatch parent fence changed during progress"));
-    }
-    match observed {
-        Some((TierDeleteDispatchRecord::Parent(observed), etag)) if observed == *next => Ok((observed, etag)),
-        _ => match write {
-            Ok(()) | Err(Error::PreconditionFailed) => Err(Error::other("tier delete dispatch parent changed during progress")),
-            Err(err) => Err(err),
-        },
-    }
+    object_name: &'a str,
+    expected: &'a TierDeleteDispatchParent,
+    expected_etag: &'a str,
+    next: &'a TierDeleteDispatchParent,
+    fences_current: &'a (impl Fn() -> bool + Sync),
+) -> BoxFuture<'a, Result<(TierDeleteDispatchParent, String)>> {
+    Box::pin(async move {
+        expected.validate(object_name)?;
+        next.validate(object_name)?;
+        if expected.operation_id != next.operation_id || !fences_current() {
+            return Err(Error::other("tier delete dispatch parent fence changed before progress"));
+        }
+        let write = save_config_if_match_fenced(
+            api.clone(),
+            object_name,
+            encode_tier_delete_dispatch_parent(next)?,
+            expected_etag,
+            fences_current,
+        )
+        .await;
+        if write.as_ref().is_err_and(is_decommission_checkpoint_targets_incomplete) {
+            return Err(write.expect_err("decommission checkpoint result should remain an error"));
+        }
+        let observed = read_tier_delete_dispatch_record(api, object_name).await?;
+        if !fences_current() {
+            return Err(Error::other("tier delete dispatch parent fence changed during progress"));
+        }
+        match observed {
+            Some((TierDeleteDispatchRecord::Parent(observed), etag)) if observed == *next => Ok((observed, etag)),
+            _ => match write {
+                Ok(()) | Err(Error::PreconditionFailed) => {
+                    Err(Error::other("tier delete dispatch parent changed during progress"))
+                }
+                Err(err) => Err(err),
+            },
+        }
+    })
 }
 
-async fn tier_delete_dispatch_chunk_journal_namespace_empty(api: Arc<ECStore>, operation_id: uuid::Uuid) -> Result<bool> {
-    let prefix = format!("{TIER_DELETE_JOURNAL_V6_PREFIX}{}/", operation_id.simple());
-    let list = api
-        .list_objects_v2(RUSTFS_META_BUCKET, &prefix, None, None, 1, false, None, false)
-        .await?;
-    Ok(list.objects.is_empty())
-}
-
-pub(crate) async fn inspect_tier_delete_chunk_parent(
+fn tier_delete_dispatch_chunk_journal_namespace_empty(
     api: Arc<ECStore>,
-    bucket: &str,
-    bucket_incarnation: uuid::Uuid,
-    prefix: &str,
-    bucket_fence: &crate::object_api::NamespaceLockFence,
-) -> Result<TierDeleteChunkParentInspection> {
-    let parent_name = tier_delete_dispatch_manifest_object_name(bucket, bucket_incarnation, prefix);
-    let Some((record, _)) = read_tier_delete_dispatch_record(api.clone(), &parent_name).await? else {
-        return Ok(TierDeleteChunkParentInspection::NoParent);
-    };
-    let TierDeleteDispatchRecord::Parent(observed_parent) = record else {
-        return Ok(TierDeleteChunkParentInspection::LegacyManifest);
-    };
-    let fleet_proof = acquire_tier_delete_journal_fleet_proof()
-        .ok_or_else(|| Error::other("tier delete chunk parent fleet capability is unavailable"))?;
-    if observed_parent.bucket != bucket
-        || observed_parent.bucket_incarnation != bucket_incarnation
-        || observed_parent.prefix != prefix
-        || tier_delete_journal_topology_generation(&fleet_proof) != observed_parent.topology_generation
-    {
-        return Err(Error::other("an incompatible tier delete chunk parent already owns this prefix"));
-    }
-    // Lock order: caller-held bucket lifecycle WRITE -> parent operation ->
-    // child operation (only while reconstructing an Authorized child permit).
-    let parent_lock = api
-        .new_ns_lock(RUSTFS_META_BUCKET, &tier_delete_dispatch_operation_lock_name(&parent_name))
-        .await?;
-    let parent_guard = parent_lock
-        .get_write_lock(crate::set_disk::get_lock_acquire_timeout())
-        .await?;
-    let (parent, parent_etag) = match read_tier_delete_dispatch_record(api.clone(), &parent_name).await? {
-        Some((TierDeleteDispatchRecord::Parent(parent), etag)) => (parent, etag),
-        Some((TierDeleteDispatchRecord::Manifest(_), _)) => {
-            return Err(Error::other("tier delete chunk parent was replaced by a legacy manifest"));
-        }
-        None => return Ok(TierDeleteChunkParentInspection::RetryRequired),
-    };
-    if parent != observed_parent
-        || !tier_delete_dispatch_parent_fences_current(bucket_fence, &parent_guard, &fleet_proof, &parent)
-    {
-        return Err(Error::other("tier delete chunk parent changed during inspection"));
-    }
-    {
-        let fences_current = || tier_delete_dispatch_parent_fences_current(bucket_fence, &parent_guard, &fleet_proof, &parent);
-        record_tier_delete_dispatch_parent_progress_fenced(api.clone(), &parent_name, &parent, &fences_current).await?;
-    }
-    if parent.state == TierDeleteDispatchParentState::Completed {
-        return Ok(TierDeleteChunkParentInspection::RetryRequired);
-    }
-    let Some(binding) = parent.active_chunk.clone() else {
-        return Ok(TierDeleteChunkParentInspection::Ready(parent.topology_generation.clone()));
-    };
-    let fences_current = || tier_delete_dispatch_parent_fences_current(bucket_fence, &parent_guard, &fleet_proof, &parent);
-    let child = read_tier_delete_dispatch_manifest(api.clone(), &binding.manifest_object).await?;
-    let Some((child, _)) = child else {
-        if !tier_delete_dispatch_chunk_journal_namespace_empty(api.clone(), binding.operation_id).await? {
-            return Err(Error::other("tier delete chunk parent references a missing child with retained journals"));
-        }
-        let mut next = parent.clone();
-        next.revision = next
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| Error::other("tier delete chunk parent revision overflow"))?;
-        next.active_chunk = None;
-        cas_tier_delete_dispatch_parent(api, &parent_name, &parent, &parent_etag, &next, &fences_current).await?;
-        return Ok(TierDeleteChunkParentInspection::RetryRequired);
-    };
-    if !tier_delete_dispatch_child_matches_parent(&parent, &binding, &child) {
-        return Err(Error::other("tier delete chunk parent child binding changed"));
-    }
-    match child.state {
-        TierDeleteDispatchManifestState::DispatchAuthorized => {
-            let child_lock = api
-                .new_ns_lock(RUSTFS_META_BUCKET, &tier_delete_dispatch_operation_lock_name(&binding.manifest_object))
-                .await?;
-            let child_guard = child_lock.get_write_lock(crate::set_disk::get_lock_acquire_timeout()).await?;
-            let advance = TierDeleteDispatchParentAdvance {
-                parent_manifest_object: parent_name,
-                parent_operation_id: parent.operation_id,
-                chunk: binding,
-            };
-            let child_manifest_object = advance.chunk.manifest_object.clone();
-            let prepared = authorized_dispatch_permit_with_parent(
-                api,
-                &child_manifest_object,
-                fleet_proof,
-                bucket_fence,
-                &child_guard,
-                Some(&parent_guard),
-                Some(advance),
-            )
+    operation_id: uuid::Uuid,
+) -> BoxFuture<'static, Result<bool>> {
+    Box::pin(async move {
+        let prefix = format!("{TIER_DELETE_JOURNAL_V6_PREFIX}{}/", operation_id.simple());
+        let list = api
+            .list_objects_v2(RUSTFS_META_BUCKET, &prefix, None, None, 1, false, None, false)
             .await?;
-            Ok(TierDeleteChunkParentInspection::Resume(Box::new(prepared)))
+        Ok(list.objects.is_empty())
+    })
+}
+
+pub(crate) fn inspect_tier_delete_chunk_parent<'a>(
+    api: Arc<ECStore>,
+    bucket: &'a str,
+    bucket_incarnation: uuid::Uuid,
+    prefix: &'a str,
+    bucket_fence: &'a crate::object_api::NamespaceLockFence,
+) -> BoxFuture<'a, Result<TierDeleteChunkParentInspection>> {
+    Box::pin(async move {
+        let parent_name = tier_delete_dispatch_manifest_object_name(bucket, bucket_incarnation, prefix);
+        let Some((record, _)) = read_tier_delete_dispatch_record(api.clone(), &parent_name).await? else {
+            return Ok(TierDeleteChunkParentInspection::NoParent);
+        };
+        let TierDeleteDispatchRecord::Parent(observed_parent) = record else {
+            return Ok(TierDeleteChunkParentInspection::LegacyManifest);
+        };
+        let fleet_proof = acquire_tier_delete_journal_fleet_proof()
+            .ok_or_else(|| Error::other("tier delete chunk parent fleet capability is unavailable"))?;
+        if observed_parent.bucket != bucket
+            || observed_parent.bucket_incarnation != bucket_incarnation
+            || observed_parent.prefix != prefix
+            || tier_delete_journal_topology_generation(&fleet_proof) != observed_parent.topology_generation
+        {
+            return Err(Error::other("an incompatible tier delete chunk parent already owns this prefix"));
         }
-        TierDeleteDispatchManifestState::Completed => {
+        // Lock order: caller-held bucket lifecycle WRITE -> parent operation ->
+        // child operation (only while reconstructing an Authorized child permit).
+        let parent_lock = api
+            .new_ns_lock(RUSTFS_META_BUCKET, &tier_delete_dispatch_operation_lock_name(&parent_name))
+            .await?;
+        let parent_guard = parent_lock
+            .get_write_lock(crate::set_disk::get_lock_acquire_timeout())
+            .await?;
+        let (parent, parent_etag) = match read_tier_delete_dispatch_record(api.clone(), &parent_name).await? {
+            Some((TierDeleteDispatchRecord::Parent(parent), etag)) => (parent, etag),
+            Some((TierDeleteDispatchRecord::Manifest(_), _)) => {
+                return Err(Error::other("tier delete chunk parent was replaced by a legacy manifest"));
+            }
+            None => return Ok(TierDeleteChunkParentInspection::RetryRequired),
+        };
+        if parent != observed_parent
+            || !tier_delete_dispatch_parent_fences_current(bucket_fence, &parent_guard, &fleet_proof, &parent)
+        {
+            return Err(Error::other("tier delete chunk parent changed during inspection"));
+        }
+        {
+            let fences_current =
+                || tier_delete_dispatch_parent_fences_current(bucket_fence, &parent_guard, &fleet_proof, &parent);
+            record_tier_delete_dispatch_parent_progress_fenced(api.clone(), &parent_name, &parent, &fences_current).await?;
+        }
+        if parent.state == TierDeleteDispatchParentState::Completed {
+            return Ok(TierDeleteChunkParentInspection::RetryRequired);
+        }
+        let Some(binding) = parent.active_chunk.clone() else {
+            return Ok(TierDeleteChunkParentInspection::Ready(parent.topology_generation.clone()));
+        };
+        let fences_current = || tier_delete_dispatch_parent_fences_current(bucket_fence, &parent_guard, &fleet_proof, &parent);
+        let child = read_tier_delete_dispatch_manifest(api.clone(), &binding.manifest_object).await?;
+        let Some((child, _)) = child else {
+            if !tier_delete_dispatch_chunk_journal_namespace_empty(api.clone(), binding.operation_id).await? {
+                return Err(Error::other("tier delete chunk parent references a missing child with retained journals"));
+            }
             let mut next = parent.clone();
             next.revision = next
                 .revision
                 .checked_add(1)
                 .ok_or_else(|| Error::other("tier delete chunk parent revision overflow"))?;
-            next.next_chunk_sequence = next
-                .next_chunk_sequence
-                .checked_add(1)
-                .ok_or_else(|| Error::other("tier delete chunk parent sequence overflow"))?;
-            next.completed_journal_count = next
-                .completed_journal_count
-                .checked_add(binding.journal_count)
-                .ok_or_else(|| Error::other("tier delete chunk parent journal count overflow"))?;
             next.active_chunk = None;
             cas_tier_delete_dispatch_parent(api, &parent_name, &parent, &parent_etag, &next, &fences_current).await?;
-            Ok(TierDeleteChunkParentInspection::RetryRequired)
+            return Ok(TierDeleteChunkParentInspection::RetryRequired);
+        };
+        if !tier_delete_dispatch_child_matches_parent(&parent, &binding, &child) {
+            return Err(Error::other("tier delete chunk parent child binding changed"));
         }
-        TierDeleteDispatchManifestState::Preparing
-        | TierDeleteDispatchManifestState::Aborting
-        | TierDeleteDispatchManifestState::Aborted => Ok(TierDeleteChunkParentInspection::RetryRequired),
-    }
+        match child.state {
+            TierDeleteDispatchManifestState::DispatchAuthorized => {
+                let child_lock = api
+                    .new_ns_lock(RUSTFS_META_BUCKET, &tier_delete_dispatch_operation_lock_name(&binding.manifest_object))
+                    .await?;
+                let child_guard = child_lock.get_write_lock(crate::set_disk::get_lock_acquire_timeout()).await?;
+                let advance = TierDeleteDispatchParentAdvance {
+                    parent_manifest_object: parent_name,
+                    parent_operation_id: parent.operation_id,
+                    chunk: binding,
+                };
+                let child_manifest_object = advance.chunk.manifest_object.clone();
+                let prepared = authorized_dispatch_permit_with_parent(
+                    api,
+                    &child_manifest_object,
+                    fleet_proof,
+                    bucket_fence,
+                    &child_guard,
+                    Some(&parent_guard),
+                    Some(advance),
+                )
+                .await?;
+                Ok(TierDeleteChunkParentInspection::Resume(Box::new(prepared)))
+            }
+            TierDeleteDispatchManifestState::Completed => {
+                let mut next = parent.clone();
+                next.revision = next
+                    .revision
+                    .checked_add(1)
+                    .ok_or_else(|| Error::other("tier delete chunk parent revision overflow"))?;
+                next.next_chunk_sequence = next
+                    .next_chunk_sequence
+                    .checked_add(1)
+                    .ok_or_else(|| Error::other("tier delete chunk parent sequence overflow"))?;
+                next.completed_journal_count = next
+                    .completed_journal_count
+                    .checked_add(binding.journal_count)
+                    .ok_or_else(|| Error::other("tier delete chunk parent journal count overflow"))?;
+                next.active_chunk = None;
+                cas_tier_delete_dispatch_parent(api, &parent_name, &parent, &parent_etag, &next, &fences_current).await?;
+                Ok(TierDeleteChunkParentInspection::RetryRequired)
+            }
+            TierDeleteDispatchManifestState::Preparing
+            | TierDeleteDispatchManifestState::Aborting
+            | TierDeleteDispatchManifestState::Aborted => Ok(TierDeleteChunkParentInspection::RetryRequired),
+        }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn prepare_tier_delete_chunk_dispatch(
+pub(crate) fn prepare_tier_delete_chunk_dispatch<'a>(
     api: Arc<ECStore>,
-    bucket: &str,
+    bucket: &'a str,
     bucket_incarnation: uuid::Uuid,
-    prefix: &str,
+    prefix: &'a str,
     entries: Vec<Jentry>,
     create_parent_if_missing: bool,
     fleet_proof: TierDeleteJournalFleetProofToken,
-    bucket_fence: &crate::object_api::NamespaceLockFence,
-) -> Result<PreparedTierDeleteDispatch> {
-    if entries.is_empty()
-        || entries.len() > tier_delete_dispatch_batch_limit()
-        || bucket_incarnation.is_nil()
-        || bucket_fence.is_lock_lost()
-        || !tier_delete_journal_fleet_proof_matches(&fleet_proof)
-    {
-        return Err(Error::other("tier delete chunk dispatch input is invalid or stale"));
-    }
-    let topology_generation = tier_delete_journal_topology_generation(&fleet_proof);
-    let parent_name = tier_delete_dispatch_manifest_object_name(bucket, bucket_incarnation, prefix);
-    // Lock order: caller-held bucket lifecycle WRITE -> parent operation ->
-    // newly created child operation. Completion releases the child lock before
-    // reacquiring the parent lock, so no child -> parent nesting exists.
-    let parent_lock = api
-        .new_ns_lock(RUSTFS_META_BUCKET, &tier_delete_dispatch_operation_lock_name(&parent_name))
-        .await?;
-    let parent_guard = parent_lock
-        .get_write_lock(crate::set_disk::get_lock_acquire_timeout())
-        .await?;
-    let (parent, parent_etag) = loop {
-        let observed = read_tier_delete_dispatch_record(api.clone(), &parent_name).await?;
-        match observed {
-            Some((TierDeleteDispatchRecord::Parent(parent), etag)) => break (parent, etag),
-            Some((TierDeleteDispatchRecord::Manifest(_), _)) => {
-                return Err(Error::other("a legacy tier delete dispatch already owns this prefix"));
-            }
-            None if !create_parent_if_missing => {
-                return Err(Error::other("tier delete chunk parent disappeared before batch creation"));
-            }
-            None => {
-                let parent = TierDeleteDispatchParent {
-                    version: TIER_DELETE_DISPATCH_PARENT_VERSION,
-                    record_type: TIER_DELETE_DISPATCH_PARENT_RECORD_TYPE.to_string(),
-                    operation_id: uuid::Uuid::new_v4(),
-                    bucket: bucket.to_string(),
-                    bucket_incarnation,
-                    prefix: prefix.to_string(),
-                    topology_generation: topology_generation.clone(),
-                    revision: 0,
-                    next_chunk_sequence: 0,
-                    completed_journal_count: 0,
-                    active_chunk: None,
-                    state: TierDeleteDispatchParentState::Active,
-                };
-                parent.validate(&parent_name)?;
-                let fences_current =
-                    || tier_delete_dispatch_parent_fences_current(bucket_fence, &parent_guard, &fleet_proof, &parent);
-                match save_config_if_none_fenced(
-                    api.clone(),
-                    &parent_name,
-                    encode_tier_delete_dispatch_parent(&parent)?,
-                    &fences_current,
-                )
-                .await
-                {
-                    Ok(()) | Err(Error::PreconditionFailed) => continue,
-                    Err(err) => return Err(err),
+    bucket_fence: &'a crate::object_api::NamespaceLockFence,
+) -> BoxFuture<'a, Result<PreparedTierDeleteDispatch>> {
+    Box::pin(async move {
+        if entries.is_empty()
+            || entries.len() > tier_delete_dispatch_batch_limit()
+            || bucket_incarnation.is_nil()
+            || bucket_fence.is_lock_lost()
+            || !tier_delete_journal_fleet_proof_matches(&fleet_proof)
+        {
+            return Err(Error::other("tier delete chunk dispatch input is invalid or stale"));
+        }
+        let topology_generation = tier_delete_journal_topology_generation(&fleet_proof);
+        let parent_name = tier_delete_dispatch_manifest_object_name(bucket, bucket_incarnation, prefix);
+        // Lock order: caller-held bucket lifecycle WRITE -> parent operation ->
+        // newly created child operation. Completion releases the child lock before
+        // reacquiring the parent lock, so no child -> parent nesting exists.
+        let parent_lock = api
+            .new_ns_lock(RUSTFS_META_BUCKET, &tier_delete_dispatch_operation_lock_name(&parent_name))
+            .await?;
+        let parent_guard = parent_lock
+            .get_write_lock(crate::set_disk::get_lock_acquire_timeout())
+            .await?;
+        let (parent, parent_etag) = loop {
+            let observed = read_tier_delete_dispatch_record(api.clone(), &parent_name).await?;
+            match observed {
+                Some((TierDeleteDispatchRecord::Parent(parent), etag)) => break (parent, etag),
+                Some((TierDeleteDispatchRecord::Manifest(_), _)) => {
+                    return Err(Error::other("a legacy tier delete dispatch already owns this prefix"));
+                }
+                None if !create_parent_if_missing => {
+                    return Err(Error::other("tier delete chunk parent disappeared before batch creation"));
+                }
+                None => {
+                    let parent = TierDeleteDispatchParent {
+                        version: TIER_DELETE_DISPATCH_PARENT_VERSION,
+                        record_type: TIER_DELETE_DISPATCH_PARENT_RECORD_TYPE.to_string(),
+                        operation_id: uuid::Uuid::new_v4(),
+                        bucket: bucket.to_string(),
+                        bucket_incarnation,
+                        prefix: prefix.to_string(),
+                        topology_generation: topology_generation.clone(),
+                        revision: 0,
+                        next_chunk_sequence: 0,
+                        completed_journal_count: 0,
+                        active_chunk: None,
+                        state: TierDeleteDispatchParentState::Active,
+                    };
+                    parent.validate(&parent_name)?;
+                    let fences_current =
+                        || tier_delete_dispatch_parent_fences_current(bucket_fence, &parent_guard, &fleet_proof, &parent);
+                    match save_config_if_none_fenced(
+                        api.clone(),
+                        &parent_name,
+                        encode_tier_delete_dispatch_parent(&parent)?,
+                        &fences_current,
+                    )
+                    .await
+                    {
+                        Ok(()) | Err(Error::PreconditionFailed) => continue,
+                        Err(err) => return Err(err),
+                    }
                 }
             }
-        }
-    };
-    if parent.bucket != bucket
-        || parent.bucket_incarnation != bucket_incarnation
-        || parent.prefix != prefix
-        || parent.topology_generation != topology_generation
-        || parent.state != TierDeleteDispatchParentState::Active
-        || parent.active_chunk.is_some()
-    {
-        return Err(Error::other("tier delete chunk parent is not ready for a successor batch"));
-    }
-    #[cfg(all(test, feature = "test-util"))]
-    tier_delete_chunk_test_pause(TierDeleteChunkTestStage::ParentPersisted).await;
-    let child_operation_id = uuid::Uuid::new_v4();
-    let journal_names = tier_delete_dispatch_desired_names(&entries, child_operation_id)?;
-    let journal_set_sha256 = tier_delete_dispatch_journal_set_digest(&journal_names);
-    let child_name = tier_delete_dispatch_chunk_manifest_object_name(bucket, bucket_incarnation, prefix, child_operation_id);
-    let child = TierDeleteDispatchManifest {
-        version: TIER_DELETE_DISPATCH_MANIFEST_VERSION,
-        operation_id: child_operation_id,
-        bucket: bucket.to_string(),
-        bucket_incarnation,
-        prefix: prefix.to_string(),
-        journal_count: journal_names
-            .len()
-            .try_into()
-            .map_err(|_| Error::other("tier delete chunk journal count is not representable"))?,
-        journal_names,
-        journal_set_sha256: journal_set_sha256.clone(),
-        topology_generation,
-        state: TierDeleteDispatchManifestState::Preparing,
-    };
-    let child_lock = api
-        .new_ns_lock(RUSTFS_META_BUCKET, &tier_delete_dispatch_operation_lock_name(&child_name))
-        .await?;
-    let child_guard = child_lock.get_write_lock(crate::set_disk::get_lock_acquire_timeout()).await?;
-    let (child_etag, binding) = {
-        let write_fences_current = || {
-            tier_delete_dispatch_parent_fences_current(bucket_fence, &parent_guard, &fleet_proof, &parent)
-                && !child_guard.is_lock_lost()
         };
-        match save_config_if_none_fenced(
-            api.clone(),
-            &child_name,
-            encode_tier_delete_dispatch_manifest(&child)?,
-            &write_fences_current,
-        )
-        .await
+        if parent.bucket != bucket
+            || parent.bucket_incarnation != bucket_incarnation
+            || parent.prefix != prefix
+            || parent.topology_generation != topology_generation
+            || parent.state != TierDeleteDispatchParentState::Active
+            || parent.active_chunk.is_some()
         {
-            Ok(()) | Err(Error::PreconditionFailed) => {}
-            Err(err) => return Err(err),
-        }
-        let (observed_child, child_etag) = read_tier_delete_dispatch_manifest(api.clone(), &child_name)
-            .await?
-            .ok_or_else(|| Error::other("tier delete chunk manifest disappeared after creation"))?;
-        if observed_child != child || !write_fences_current() {
-            return Err(Error::other("tier delete chunk manifest changed during creation"));
+            return Err(Error::other("tier delete chunk parent is not ready for a successor batch"));
         }
         #[cfg(all(test, feature = "test-util"))]
-        tier_delete_chunk_test_pause(TierDeleteChunkTestStage::ChildManifestPersisted).await;
-        let binding = TierDeleteDispatchChunkBinding {
-            sequence: parent.next_chunk_sequence,
+        tier_delete_chunk_test_pause(TierDeleteChunkTestStage::ParentPersisted).await;
+        let child_operation_id = uuid::Uuid::new_v4();
+        let journal_names = tier_delete_dispatch_desired_names(&entries, child_operation_id)?;
+        let journal_set_sha256 = tier_delete_dispatch_journal_set_digest(&journal_names);
+        let child_name = tier_delete_dispatch_chunk_manifest_object_name(bucket, bucket_incarnation, prefix, child_operation_id);
+        let child = TierDeleteDispatchManifest {
+            version: TIER_DELETE_DISPATCH_MANIFEST_VERSION,
             operation_id: child_operation_id,
-            manifest_object: child_name.clone(),
-            journal_set_sha256,
-            journal_count: child.journal_count,
+            bucket: bucket.to_string(),
+            bucket_incarnation,
+            prefix: prefix.to_string(),
+            journal_count: journal_names
+                .len()
+                .try_into()
+                .map_err(|_| Error::other("tier delete chunk journal count is not representable"))?,
+            journal_names,
+            journal_set_sha256: journal_set_sha256.clone(),
+            topology_generation,
+            state: TierDeleteDispatchManifestState::Preparing,
         };
-        let mut bound_parent = parent.clone();
-        bound_parent.revision = bound_parent
+        let child_lock = api
+            .new_ns_lock(RUSTFS_META_BUCKET, &tier_delete_dispatch_operation_lock_name(&child_name))
+            .await?;
+        let child_guard = child_lock.get_write_lock(crate::set_disk::get_lock_acquire_timeout()).await?;
+        let (child_etag, binding) = {
+            let write_fences_current = || {
+                tier_delete_dispatch_parent_fences_current(bucket_fence, &parent_guard, &fleet_proof, &parent)
+                    && !child_guard.is_lock_lost()
+            };
+            match save_config_if_none_fenced(
+                api.clone(),
+                &child_name,
+                encode_tier_delete_dispatch_manifest(&child)?,
+                &write_fences_current,
+            )
+            .await
+            {
+                Ok(()) | Err(Error::PreconditionFailed) => {}
+                Err(err) => return Err(err),
+            }
+            let (observed_child, child_etag) = read_tier_delete_dispatch_manifest(api.clone(), &child_name)
+                .await?
+                .ok_or_else(|| Error::other("tier delete chunk manifest disappeared after creation"))?;
+            if observed_child != child || !write_fences_current() {
+                return Err(Error::other("tier delete chunk manifest changed during creation"));
+            }
+            #[cfg(all(test, feature = "test-util"))]
+            tier_delete_chunk_test_pause(TierDeleteChunkTestStage::ChildManifestPersisted).await;
+            let binding = TierDeleteDispatchChunkBinding {
+                sequence: parent.next_chunk_sequence,
+                operation_id: child_operation_id,
+                manifest_object: child_name.clone(),
+                journal_set_sha256,
+                journal_count: child.journal_count,
+            };
+            let mut bound_parent = parent.clone();
+            bound_parent.revision = bound_parent
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| Error::other("tier delete chunk parent revision overflow"))?;
+            bound_parent.active_chunk = Some(binding.clone());
+            if let Err(err) = cas_tier_delete_dispatch_parent(
+                api.clone(),
+                &parent_name,
+                &parent,
+                &parent_etag,
+                &bound_parent,
+                &write_fences_current,
+            )
+            .await
+            {
+                let _ = seal_and_rollback_preparing_dispatch(api, &child_name, &child, &fleet_proof, bucket_fence, &child_guard)
+                    .await;
+                return Err(err);
+            }
+            (child_etag, binding)
+        };
+        #[cfg(all(test, feature = "test-util"))]
+        tier_delete_chunk_test_pause(TierDeleteChunkTestStage::ParentBound).await;
+        let parent_advance = TierDeleteDispatchParentAdvance {
+            parent_manifest_object: parent_name,
+            parent_operation_id: parent.operation_id,
+            chunk: binding,
+        };
+        let prepared = finish_preparing_tier_delete_dispatch(
+            api,
+            &child_name,
+            child,
+            child_etag,
+            entries,
+            fleet_proof,
+            bucket_fence,
+            &child_guard,
+            Some(&parent_guard),
+            Some(parent_advance),
+        )
+        .await?;
+        #[cfg(all(test, feature = "test-util"))]
+        tier_delete_chunk_test_pause(TierDeleteChunkTestStage::DispatchAuthorized).await;
+        Ok(prepared)
+    })
+}
+
+pub(crate) fn complete_tier_delete_chunk_parent<'a>(
+    api: Arc<ECStore>,
+    bucket: &'a str,
+    bucket_incarnation: uuid::Uuid,
+    prefix: &'a str,
+    bucket_fence: &'a crate::object_api::NamespaceLockFence,
+    fleet_proof: &'a TierDeleteJournalFleetProofToken,
+) -> BoxFuture<'a, Result<bool>> {
+    Box::pin(async move {
+        let parent_name = tier_delete_dispatch_manifest_object_name(bucket, bucket_incarnation, prefix);
+        let Some((record, _)) = read_tier_delete_dispatch_record(api.clone(), &parent_name).await? else {
+            return Ok(false);
+        };
+        if matches!(record, TierDeleteDispatchRecord::Manifest(_)) {
+            return Ok(false);
+        }
+        let parent_lock = api
+            .new_ns_lock(RUSTFS_META_BUCKET, &tier_delete_dispatch_operation_lock_name(&parent_name))
+            .await?;
+        let parent_guard = parent_lock
+            .get_write_lock(crate::set_disk::get_lock_acquire_timeout())
+            .await?;
+        let (parent, etag) = match read_tier_delete_dispatch_record(api.clone(), &parent_name).await? {
+            Some((TierDeleteDispatchRecord::Parent(parent), etag)) => (parent, etag),
+            _ => return Err(Error::other("tier delete chunk parent changed before final completion")),
+        };
+        if parent.bucket != bucket
+            || parent.bucket_incarnation != bucket_incarnation
+            || parent.prefix != prefix
+            || parent.active_chunk.is_some()
+            || tier_delete_journal_topology_generation(fleet_proof) != parent.topology_generation
+        {
+            return Err(Error::other("tier delete chunk parent is not ready for final completion"));
+        }
+        if !tier_delete_dispatch_parent_fences_current(bucket_fence, &parent_guard, fleet_proof, &parent) {
+            return Err(Error::other("tier delete chunk parent completion fence changed"));
+        }
+        if parent.state == TierDeleteDispatchParentState::Completed {
+            return Ok(true);
+        }
+        let fences_current = || tier_delete_dispatch_parent_fences_current(bucket_fence, &parent_guard, fleet_proof, &parent);
+        record_tier_delete_dispatch_parent_progress_fenced(api.clone(), &parent_name, &parent, &fences_current).await?;
+        let mut completed = parent.clone();
+        completed.revision = completed
             .revision
             .checked_add(1)
             .ok_or_else(|| Error::other("tier delete chunk parent revision overflow"))?;
-        bound_parent.active_chunk = Some(binding.clone());
-        if let Err(err) = cas_tier_delete_dispatch_parent(
-            api.clone(),
-            &parent_name,
-            &parent,
-            &parent_etag,
-            &bound_parent,
-            &write_fences_current,
-        )
-        .await
-        {
-            let _ =
-                seal_and_rollback_preparing_dispatch(api, &child_name, &child, &fleet_proof, bucket_fence, &child_guard).await;
-            return Err(err);
-        }
-        (child_etag, binding)
-    };
-    #[cfg(all(test, feature = "test-util"))]
-    tier_delete_chunk_test_pause(TierDeleteChunkTestStage::ParentBound).await;
-    let parent_advance = TierDeleteDispatchParentAdvance {
-        parent_manifest_object: parent_name,
-        parent_operation_id: parent.operation_id,
-        chunk: binding,
-    };
-    let prepared = finish_preparing_tier_delete_dispatch(
-        api,
-        &child_name,
-        child,
-        child_etag,
-        entries,
-        fleet_proof,
-        bucket_fence,
-        &child_guard,
-        Some(&parent_guard),
-        Some(parent_advance),
-    )
-    .await?;
-    #[cfg(all(test, feature = "test-util"))]
-    tier_delete_chunk_test_pause(TierDeleteChunkTestStage::DispatchAuthorized).await;
-    Ok(prepared)
+        completed.state = TierDeleteDispatchParentState::Completed;
+        cas_tier_delete_dispatch_parent(api, &parent_name, &parent, &etag, &completed, &fences_current).await?;
+        #[cfg(all(test, feature = "test-util"))]
+        tier_delete_chunk_test_pause(TierDeleteChunkTestStage::ParentCompleted).await;
+        Ok(true)
+    })
 }
 
-pub(crate) async fn complete_tier_delete_chunk_parent(
+pub(crate) fn prepare_tier_delete_dispatch<'a>(
     api: Arc<ECStore>,
-    bucket: &str,
+    bucket: &'a str,
     bucket_incarnation: uuid::Uuid,
-    prefix: &str,
-    bucket_fence: &crate::object_api::NamespaceLockFence,
-    fleet_proof: &TierDeleteJournalFleetProofToken,
-) -> Result<bool> {
-    let parent_name = tier_delete_dispatch_manifest_object_name(bucket, bucket_incarnation, prefix);
-    let Some((record, _)) = read_tier_delete_dispatch_record(api.clone(), &parent_name).await? else {
-        return Ok(false);
-    };
-    if matches!(record, TierDeleteDispatchRecord::Manifest(_)) {
-        return Ok(false);
-    }
-    let parent_lock = api
-        .new_ns_lock(RUSTFS_META_BUCKET, &tier_delete_dispatch_operation_lock_name(&parent_name))
-        .await?;
-    let parent_guard = parent_lock
-        .get_write_lock(crate::set_disk::get_lock_acquire_timeout())
-        .await?;
-    let (parent, etag) = match read_tier_delete_dispatch_record(api.clone(), &parent_name).await? {
-        Some((TierDeleteDispatchRecord::Parent(parent), etag)) => (parent, etag),
-        _ => return Err(Error::other("tier delete chunk parent changed before final completion")),
-    };
-    if parent.bucket != bucket
-        || parent.bucket_incarnation != bucket_incarnation
-        || parent.prefix != prefix
-        || parent.active_chunk.is_some()
-        || tier_delete_journal_topology_generation(fleet_proof) != parent.topology_generation
-    {
-        return Err(Error::other("tier delete chunk parent is not ready for final completion"));
-    }
-    if !tier_delete_dispatch_parent_fences_current(bucket_fence, &parent_guard, fleet_proof, &parent) {
-        return Err(Error::other("tier delete chunk parent completion fence changed"));
-    }
-    if parent.state == TierDeleteDispatchParentState::Completed {
-        return Ok(true);
-    }
-    let fences_current = || tier_delete_dispatch_parent_fences_current(bucket_fence, &parent_guard, fleet_proof, &parent);
-    record_tier_delete_dispatch_parent_progress_fenced(api.clone(), &parent_name, &parent, &fences_current).await?;
-    let mut completed = parent.clone();
-    completed.revision = completed
-        .revision
-        .checked_add(1)
-        .ok_or_else(|| Error::other("tier delete chunk parent revision overflow"))?;
-    completed.state = TierDeleteDispatchParentState::Completed;
-    cas_tier_delete_dispatch_parent(api, &parent_name, &parent, &etag, &completed, &fences_current).await?;
-    #[cfg(all(test, feature = "test-util"))]
-    tier_delete_chunk_test_pause(TierDeleteChunkTestStage::ParentCompleted).await;
-    Ok(true)
-}
-
-pub(crate) async fn prepare_tier_delete_dispatch(
-    api: Arc<ECStore>,
-    bucket: &str,
-    bucket_incarnation: uuid::Uuid,
-    prefix: &str,
+    prefix: &'a str,
     entries: Vec<Jentry>,
     fleet_proof: TierDeleteJournalFleetProofToken,
-    bucket_fence: &crate::object_api::NamespaceLockFence,
-) -> Result<PreparedTierDeleteDispatch> {
-    Box::pin(prepare_tier_delete_dispatch_inner(
-        api,
-        bucket,
-        bucket_incarnation,
-        prefix,
-        entries,
-        fleet_proof,
-        bucket_fence,
-        true,
-    ))
-    .await
+    bucket_fence: &'a crate::object_api::NamespaceLockFence,
+) -> BoxFuture<'a, Result<PreparedTierDeleteDispatch>> {
+    Box::pin(async move {
+        prepare_tier_delete_dispatch_inner(api, bucket, bucket_incarnation, prefix, entries, fleet_proof, bucket_fence, true)
+            .boxed()
+            .await
+    })
 }
 
-pub(crate) async fn resume_tier_delete_dispatch(
+pub(crate) fn resume_tier_delete_dispatch<'a>(
     api: Arc<ECStore>,
-    bucket: &str,
+    bucket: &'a str,
     bucket_incarnation: uuid::Uuid,
-    prefix: &str,
+    prefix: &'a str,
     entries: Vec<Jentry>,
     fleet_proof: TierDeleteJournalFleetProofToken,
-    bucket_fence: &crate::object_api::NamespaceLockFence,
-) -> Result<PreparedTierDeleteDispatch> {
-    Box::pin(prepare_tier_delete_dispatch_inner(
-        api,
-        bucket,
-        bucket_incarnation,
-        prefix,
-        entries,
-        fleet_proof,
-        bucket_fence,
-        false,
-    ))
-    .await
+    bucket_fence: &'a crate::object_api::NamespaceLockFence,
+) -> BoxFuture<'a, Result<PreparedTierDeleteDispatch>> {
+    Box::pin(async move {
+        prepare_tier_delete_dispatch_inner(api, bucket, bucket_incarnation, prefix, entries, fleet_proof, bucket_fence, false)
+            .boxed()
+            .await
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn prepare_tier_delete_dispatch_inner(
+fn prepare_tier_delete_dispatch_inner<'a>(
     api: Arc<ECStore>,
-    bucket: &str,
+    bucket: &'a str,
     bucket_incarnation: uuid::Uuid,
-    prefix: &str,
+    prefix: &'a str,
     entries: Vec<Jentry>,
     fleet_proof: TierDeleteJournalFleetProofToken,
-    bucket_fence: &crate::object_api::NamespaceLockFence,
+    bucket_fence: &'a crate::object_api::NamespaceLockFence,
     create_if_missing: bool,
-) -> Result<PreparedTierDeleteDispatch> {
-    if bucket_incarnation.is_nil() || bucket_fence.is_lock_lost() || !tier_delete_journal_fleet_proof_matches(&fleet_proof) {
-        return Err(Error::other("tier delete journal v6 fleet capability is unavailable"));
-    }
-    let topology_generation = tier_delete_journal_topology_generation(&fleet_proof);
-    let manifest_name = tier_delete_dispatch_manifest_object_name(bucket, bucket_incarnation, prefix);
-    let operation_lock = api
-        .new_ns_lock(RUSTFS_META_BUCKET, &tier_delete_dispatch_operation_lock_name(&manifest_name))
-        .await?;
-    let operation_guard = operation_lock
-        .get_write_lock(crate::set_disk::get_lock_acquire_timeout())
-        .await?;
-    ensure_dispatch_lock_current(bucket_fence, &operation_guard)?;
-
-    let (manifest, manifest_etag) = loop {
-        ensure_dispatch_lock_current(bucket_fence, &operation_guard)?;
-        match read_tier_delete_dispatch_manifest(api.clone(), &manifest_name).await? {
-            Some((existing, etag)) => {
-                if existing.bucket != bucket
-                    || existing.bucket_incarnation != bucket_incarnation
-                    || existing.prefix != prefix
-                    || existing.topology_generation != topology_generation
-                {
-                    return Err(Error::other("an incompatible tier delete dispatch operation already owns this prefix"));
-                }
-                {
-                    let fences_current = || {
-                        dispatch_write_fences_current(bucket_fence, &operation_guard, &fleet_proof, &existing.topology_generation)
-                    };
-                    record_tier_delete_dispatch_manifest_progress_fenced(api.clone(), &manifest_name, &existing, &fences_current)
-                        .await?;
-                }
-                let desired_names = tier_delete_dispatch_desired_names(&entries, existing.operation_id)?;
-                let desired_digest = tier_delete_dispatch_journal_set_digest(&desired_names);
-                match existing.state {
-                    TierDeleteDispatchManifestState::Preparing => {
-                        if existing.journal_names != desired_names || existing.journal_set_sha256 != desired_digest {
-                            return Err(Error::other("preparing tier delete dispatch no longer matches the complete source set"));
-                        }
-                        break (existing, etag);
-                    }
-                    TierDeleteDispatchManifestState::DispatchAuthorized => {
-                        let predecessor_replay_required = desired_names
-                            .iter()
-                            .any(|name| existing.journal_names.binary_search(name).is_err());
-                        ensure_dispatch_lock_current(bucket_fence, &operation_guard)?;
-                        let mut prepared =
-                            authorized_dispatch_permit(api, &manifest_name, fleet_proof, bucket_fence, &operation_guard).await?;
-                        prepared.predecessor_replay_required = predecessor_replay_required;
-                        return Ok(prepared);
-                    }
-                    TierDeleteDispatchManifestState::Completed => {
-                        return Err(Error::other("a completed tier delete dispatch is still awaiting durable cleanup"));
-                    }
-                    TierDeleteDispatchManifestState::Aborting => {
-                        return Err(Error::other("a tier delete dispatch rollback is still in progress"));
-                    }
-                    TierDeleteDispatchManifestState::Aborted => {
-                        schedule_aborted_tier_delete_dispatch_cleanup(api.clone(), manifest_name.clone());
-                        return Err(Error::other("an aborted tier delete dispatch is awaiting bounded recovery cleanup"));
-                    }
-                }
-            }
-            None => {
-                if !create_if_missing {
-                    return Err(Error::other(
-                        "legacy tier delete dispatch disappeared; retry to establish a chunk parent if still required",
-                    ));
-                }
-                let operation_id = uuid::Uuid::new_v4();
-                let desired_names = tier_delete_dispatch_desired_names(&entries, operation_id)?;
-                let desired_digest = tier_delete_dispatch_journal_set_digest(&desired_names);
-                let new_manifest = TierDeleteDispatchManifest {
-                    version: TIER_DELETE_DISPATCH_MANIFEST_VERSION,
-                    operation_id,
-                    bucket: bucket.to_string(),
-                    bucket_incarnation,
-                    prefix: prefix.to_string(),
-                    journal_names: desired_names.clone(),
-                    journal_set_sha256: desired_digest.clone(),
-                    journal_count: desired_names.len() as u64,
-                    topology_generation: topology_generation.clone(),
-                    state: TierDeleteDispatchManifestState::Preparing,
-                };
-                let fences_current =
-                    || dispatch_write_fences_current(bucket_fence, &operation_guard, &fleet_proof, &topology_generation);
-                match save_config_if_none_fenced(
-                    api.clone(),
-                    &manifest_name,
-                    encode_tier_delete_dispatch_manifest(&new_manifest)?,
-                    &fences_current,
-                )
-                .await
-                {
-                    Ok(()) | Err(Error::PreconditionFailed) => continue,
-                    Err(err) => return Err(err),
-                }
-            }
+) -> BoxFuture<'a, Result<PreparedTierDeleteDispatch>> {
+    Box::pin(async move {
+        if bucket_incarnation.is_nil() || bucket_fence.is_lock_lost() || !tier_delete_journal_fleet_proof_matches(&fleet_proof) {
+            return Err(Error::other("tier delete journal v6 fleet capability is unavailable"));
         }
-    };
-
-    finish_preparing_tier_delete_dispatch(
-        api,
-        &manifest_name,
-        manifest,
-        manifest_etag,
-        entries,
-        fleet_proof,
-        bucket_fence,
-        &operation_guard,
-        None,
-        None,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn finish_preparing_tier_delete_dispatch(
-    api: Arc<ECStore>,
-    manifest_name: &str,
-    mut manifest: TierDeleteDispatchManifest,
-    manifest_etag: String,
-    entries: Vec<Jentry>,
-    fleet_proof: TierDeleteJournalFleetProofToken,
-    bucket_fence: &crate::object_api::NamespaceLockFence,
-    operation_guard: &rustfs_lock::NamespaceLockGuard,
-    parent_operation_guard: Option<&rustfs_lock::NamespaceLockGuard>,
-    parent_advance: Option<TierDeleteDispatchParentAdvance>,
-) -> Result<PreparedTierDeleteDispatch> {
-    let bound = bind_dispatch_entries(
-        entries,
-        manifest.operation_id,
-        manifest_name,
-        &manifest.journal_set_sha256,
-        &manifest.topology_generation,
-    )?;
-    let attempt = async {
-        let fences_current = || {
-            dispatch_write_fences_current(bucket_fence, operation_guard, &fleet_proof, &manifest.topology_generation)
-                && parent_operation_guard.is_none_or(|guard| !guard.is_lock_lost())
-        };
-        let manifest_ref = &manifest;
-        let operation_guard_ref = operation_guard;
-        let prepare_stopped = Arc::new(AtomicBool::new(false));
-        let mut prepare_writes = futures::stream::iter((0..bound.len()).map(|index| {
-            let api = api.clone();
-            let prepare_stopped = prepare_stopped.clone();
-            let fences_current = &fences_current;
-            let manifest = manifest_ref;
-            let operation_guard = operation_guard_ref;
-            let entry = bound[index].clone();
-            async move {
-                if prepare_stopped.load(Ordering::Acquire) {
-                    return Ok(());
-                }
-                let result = match ensure_dispatch_lock_current(bucket_fence, operation_guard) {
-                    Ok(()) => persist_prepared_dispatch_journal(api, manifest_name, manifest, &entry, fences_current).await,
-                    Err(err) => Err(err),
-                };
-                if result.is_err() {
-                    prepare_stopped.store(true, Ordering::Release);
-                }
-                result
-            }
-        }))
-        .buffer_unordered(TIER_DELETE_DISPATCH_PREPARE_CONCURRENCY);
-        let mut prepare_error = None;
-        while let Some(result) = prepare_writes.next().await {
-            if let Err(err) = result
-                && prepare_error.is_none()
-            {
-                prepare_error = Some(err);
-            }
-        }
-        drop(prepare_writes);
-        if let Some(err) = prepare_error {
-            return Err(err);
-        }
-
-        // Preserve the phase barrier: every Prepared write is durable before
-        // any journal is advanced to Dispatched. On the first failure, stop
-        // admitting new writes but drain the already-started bounded set
-        // before the caller seals and rolls the operation back.
-        let dispatch_stopped = Arc::new(AtomicBool::new(false));
-        let mut dispatch_writes = futures::stream::iter((0..bound.len()).map(|index| {
-            let api = api.clone();
-            let dispatch_stopped = dispatch_stopped.clone();
-            let fences_current = &fences_current;
-            let manifest = manifest_ref;
-            let operation_guard = operation_guard_ref;
-            let entry = bound[index].clone();
-            async move {
-                if dispatch_stopped.load(Ordering::Acquire) {
-                    return Ok(());
-                }
-                let result = match ensure_dispatch_lock_current(bucket_fence, operation_guard) {
-                    Ok(()) => dispatch_prepared_journal(api, manifest_name, manifest, &entry, fences_current)
-                        .await
-                        .map(|_| ()),
-                    Err(err) => Err(err),
-                };
-                if result.is_err() {
-                    dispatch_stopped.store(true, Ordering::Release);
-                }
-                result
-            }
-        }))
-        .buffer_unordered(TIER_DELETE_DISPATCH_CAS_CONCURRENCY);
-        let mut dispatch_error = None;
-        while let Some(result) = dispatch_writes.next().await {
-            if let Err(err) = result
-                && dispatch_error.is_none()
-            {
-                dispatch_error = Some(err);
-            }
-        }
-        drop(dispatch_writes);
-        if let Some(err) = dispatch_error {
-            return Err(err);
-        }
-        ensure_dispatch_lock_current(bucket_fence, operation_guard)?;
-        if !tier_delete_journal_fleet_proof_matches(&fleet_proof)
-            || tier_delete_journal_topology_generation(&fleet_proof) != manifest.topology_generation
-        {
-            return Err(Error::other("tier delete dispatch fleet proof changed before authorization"));
-        }
-        manifest.state = TierDeleteDispatchManifestState::DispatchAuthorized;
-        let authorized_data = encode_tier_delete_dispatch_manifest(&manifest)?;
-        match save_config_if_match_fenced(api.clone(), manifest_name, authorized_data, &manifest_etag, &fences_current).await {
-            Ok(()) => {}
-            Err(Error::PreconditionFailed) => {
-                return Err(Error::other("tier delete dispatch manifest changed before authorization"));
-            }
-            Err(cas_err) if is_decommission_checkpoint_targets_incomplete(&cas_err) => return Err(cas_err),
-            Err(cas_err) => {
-                // The write may have reached quorum even if the client saw a
-                // timeout. Only a strong read confirming Authorized permits
-                // mutation; every other outcome is retained for recovery.
-                match read_tier_delete_dispatch_manifest(api.clone(), manifest_name).await {
-                    Ok(Some((observed, _)))
-                        if observed.operation_id == manifest.operation_id
-                            && observed.state == TierDeleteDispatchManifestState::DispatchAuthorized => {}
-                    _ => return Err(cas_err),
-                }
-            }
-        }
-        Ok(())
-    }
-    .await;
-
-    if let Err(err) = attempt {
-        let authorized = read_tier_delete_dispatch_manifest(api.clone(), manifest_name)
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|(current, _)| {
-                current.operation_id == manifest.operation_id
-                    && current.state == TierDeleteDispatchManifestState::DispatchAuthorized
-            });
-        if !authorized
-            && let Err(rollback_err) = seal_and_rollback_preparing_dispatch(
-                api.clone(),
-                manifest_name,
-                &manifest,
-                &fleet_proof,
-                bucket_fence,
-                operation_guard,
-            )
-            .await
-        {
-            warn!(
-                event = EVENT_LIFECYCLE_TIER_DELETE_JOURNAL,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_LIFECYCLE,
-                operation_id = %manifest.operation_id,
-                error = ?rollback_err,
-                "Tier delete dispatch preparation failed and its rollback remains durable for recovery"
-            );
-        }
-        return Err(err);
-    }
-
-    // Re-read the exact Authorized manifest and every bound journal before
-    // constructing the private one-shot permit.
-    ensure_dispatch_lock_current(bucket_fence, operation_guard)?;
-    authorized_dispatch_permit_with_parent(
-        api,
-        manifest_name,
-        fleet_proof,
-        bucket_fence,
-        operation_guard,
-        parent_operation_guard,
-        parent_advance,
-    )
-    .await
-}
-
-async fn commit_dispatched_journal(
-    api: Arc<ECStore>,
-    manifest: &TierDeleteDispatchManifest,
-    expected: &Jentry,
-    authorization: &TierDeleteDispatchAuthorization,
-    fences_current: &impl Fn() -> bool,
-) -> Result<Jentry> {
-    let name = tier_delete_journal_object_name(expected);
-    #[cfg(all(test, feature = "test-util"))]
-    let _test_permit = tier_delete_dispatch_member_read_test_hook(TierDeleteDispatchMemberReadTestStage::Completion).await;
-    authorization.ensure_current(&manifest.bucket, manifest.bucket_incarnation, &manifest.prefix)?;
-    for _ in 0..4 {
-        authorization.ensure_current(&manifest.bucket, manifest.bucket_incarnation, &manifest.prefix)?;
-        let (mut current, etag) = read_tier_delete_journal_with_etag(api.clone(), &name)
-            .await?
-            .ok_or_else(|| Error::other("dispatched tier delete journal disappeared before commit"))?;
-        validate_bound_journal(manifest, &authorization.0.manifest_object, &name, &current)?;
-        if !same_tier_delete_journal_identity(&current, expected) {
-            return Err(Error::other("dispatched tier delete journal changed identity before commit"));
-        }
-        match current.state {
-            TierDeleteJournalState::Committed => {
-                record_tier_delete_journal_progress_fenced(api.clone(), &name, &current, fences_current).await?;
-                authorization.ensure_current(&manifest.bucket, manifest.bucket_incarnation, &manifest.prefix)?;
-                return Ok(current);
-            }
-            TierDeleteJournalState::Prepared => {
-                return Err(Error::other("prepared tier delete journal was never dispatch-authorized"));
-            }
-            TierDeleteJournalState::Dispatched => {}
-        }
-        current.state = TierDeleteJournalState::Committed;
-        authorization.ensure_current(&manifest.bucket, manifest.bucket_incarnation, &manifest.prefix)?;
-        let result =
-            save_config_if_match_fenced(api.clone(), &name, encode_tier_delete_journal_entry(&current)?, &etag, fences_current)
-                .await;
-        authorization.ensure_current(&manifest.bucket, manifest.bucket_incarnation, &manifest.prefix)?;
-        match result {
-            Ok(()) | Err(Error::PreconditionFailed) => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    Err(Error::other("tier delete journal changed repeatedly during commit"))
-}
-
-async fn advance_tier_delete_chunk_parent(
-    api: Arc<ECStore>,
-    active: &ActiveTierDeleteDispatch,
-    bucket_fence: &crate::object_api::NamespaceLockFence,
-) -> Result<()> {
-    let Some(advance) = active.parent_advance.as_ref() else {
-        return Ok(());
-    };
-    let parent_lock = api
-        .new_ns_lock(
-            RUSTFS_META_BUCKET,
-            &tier_delete_dispatch_operation_lock_name(&advance.parent_manifest_object),
-        )
-        .await?;
-    let parent_guard = parent_lock
-        .get_write_lock(crate::set_disk::get_lock_acquire_timeout())
-        .await?;
-    let (parent, parent_etag) = match read_tier_delete_dispatch_record(api.clone(), &advance.parent_manifest_object).await? {
-        Some((TierDeleteDispatchRecord::Parent(parent), etag)) => (parent, etag),
-        _ => return Err(Error::other("tier delete chunk parent disappeared before batch progress")),
-    };
-    if parent.operation_id != advance.parent_operation_id
-        || parent.state != TierDeleteDispatchParentState::Active
-        || parent.active_chunk.as_ref() != Some(&advance.chunk)
-        || parent.bucket != active.manifest.bucket
-        || parent.bucket_incarnation != active.manifest.bucket_incarnation
-        || parent.prefix != active.manifest.prefix
-        || parent.topology_generation != active.manifest.topology_generation
-    {
-        return Err(Error::other("tier delete chunk parent changed before batch progress"));
-    }
-    let (child, _) = read_tier_delete_dispatch_manifest(api.clone(), &advance.chunk.manifest_object)
-        .await?
-        .ok_or_else(|| Error::other("completed tier delete child manifest disappeared before parent progress"))?;
-    if child.state != TierDeleteDispatchManifestState::Completed
-        || !tier_delete_dispatch_child_matches_parent(&parent, &advance.chunk, &child)
-    {
-        return Err(Error::other("tier delete child is not durably completed before parent progress"));
-    }
-    let fences_current = || {
-        !bucket_fence.is_lock_lost()
-            && !parent_guard.is_lock_lost()
-            && active
-                .authorization
-                .ensure_current(&active.manifest.bucket, active.manifest.bucket_incarnation, &active.manifest.prefix)
-                .is_ok()
-    };
-    record_tier_delete_dispatch_parent_progress_fenced(api.clone(), &advance.parent_manifest_object, &parent, &fences_current)
-        .await?;
-    let mut next = parent.clone();
-    next.revision = next
-        .revision
-        .checked_add(1)
-        .ok_or_else(|| Error::other("tier delete chunk parent revision overflow"))?;
-    next.next_chunk_sequence = next
-        .next_chunk_sequence
-        .checked_add(1)
-        .ok_or_else(|| Error::other("tier delete chunk parent sequence overflow"))?;
-    next.completed_journal_count = next
-        .completed_journal_count
-        .checked_add(advance.chunk.journal_count)
-        .ok_or_else(|| Error::other("tier delete chunk parent journal count overflow"))?;
-    next.active_chunk = None;
-    cas_tier_delete_dispatch_parent(api, &advance.parent_manifest_object, &parent, &parent_etag, &next, &fences_current).await?;
-    #[cfg(all(test, feature = "test-util"))]
-    tier_delete_chunk_test_pause(TierDeleteChunkTestStage::ParentProgressed).await;
-    Ok(())
-}
-
-pub(crate) async fn complete_tier_delete_dispatch(
-    api: Arc<ECStore>,
-    active: &ActiveTierDeleteDispatch,
-    bucket_fence: &crate::object_api::NamespaceLockFence,
-) -> Result<()> {
-    active
-        .authorization
-        .ensure_current(&active.manifest.bucket, active.manifest.bucket_incarnation, &active.manifest.prefix)?;
-    if !active.authorization.mutation_started() {
-        return Err(Error::other("tier delete dispatch cannot commit before its local mutation starts"));
-    }
-    // The caller holds bucket lifecycle WRITE. Scope the child operation lock
-    // so it is released before `advance_tier_delete_chunk_parent` takes the
-    // parent operation lock.
-    {
-        let manifest_name = active.manifest_object.clone();
+        let topology_generation = tier_delete_journal_topology_generation(&fleet_proof);
+        let manifest_name = tier_delete_dispatch_manifest_object_name(bucket, bucket_incarnation, prefix);
         let operation_lock = api
             .new_ns_lock(RUSTFS_META_BUCKET, &tier_delete_dispatch_operation_lock_name(&manifest_name))
             .await?;
         let operation_guard = operation_lock
             .get_write_lock(crate::set_disk::get_lock_acquire_timeout())
             .await?;
+        ensure_dispatch_lock_current(bucket_fence, &operation_guard)?;
+
+        let (manifest, manifest_etag) = loop {
+            ensure_dispatch_lock_current(bucket_fence, &operation_guard)?;
+            match read_tier_delete_dispatch_manifest(api.clone(), &manifest_name).await? {
+                Some((existing, etag)) => {
+                    if existing.bucket != bucket
+                        || existing.bucket_incarnation != bucket_incarnation
+                        || existing.prefix != prefix
+                        || existing.topology_generation != topology_generation
+                    {
+                        return Err(Error::other("an incompatible tier delete dispatch operation already owns this prefix"));
+                    }
+                    {
+                        let fences_current = || {
+                            dispatch_write_fences_current(
+                                bucket_fence,
+                                &operation_guard,
+                                &fleet_proof,
+                                &existing.topology_generation,
+                            )
+                        };
+                        record_tier_delete_dispatch_manifest_progress_fenced(
+                            api.clone(),
+                            &manifest_name,
+                            &existing,
+                            &fences_current,
+                        )
+                        .await?;
+                    }
+                    let desired_names = tier_delete_dispatch_desired_names(&entries, existing.operation_id)?;
+                    let desired_digest = tier_delete_dispatch_journal_set_digest(&desired_names);
+                    match existing.state {
+                        TierDeleteDispatchManifestState::Preparing => {
+                            if existing.journal_names != desired_names || existing.journal_set_sha256 != desired_digest {
+                                return Err(Error::other(
+                                    "preparing tier delete dispatch no longer matches the complete source set",
+                                ));
+                            }
+                            break (existing, etag);
+                        }
+                        TierDeleteDispatchManifestState::DispatchAuthorized => {
+                            let predecessor_replay_required = desired_names
+                                .iter()
+                                .any(|name| existing.journal_names.binary_search(name).is_err());
+                            ensure_dispatch_lock_current(bucket_fence, &operation_guard)?;
+                            let mut prepared =
+                                authorized_dispatch_permit(api, &manifest_name, fleet_proof, bucket_fence, &operation_guard)
+                                    .await?;
+                            prepared.predecessor_replay_required = predecessor_replay_required;
+                            return Ok(prepared);
+                        }
+                        TierDeleteDispatchManifestState::Completed => {
+                            return Err(Error::other("a completed tier delete dispatch is still awaiting durable cleanup"));
+                        }
+                        TierDeleteDispatchManifestState::Aborting => {
+                            return Err(Error::other("a tier delete dispatch rollback is still in progress"));
+                        }
+                        TierDeleteDispatchManifestState::Aborted => {
+                            schedule_aborted_tier_delete_dispatch_cleanup(api.clone(), manifest_name.clone());
+                            return Err(Error::other("an aborted tier delete dispatch is awaiting bounded recovery cleanup"));
+                        }
+                    }
+                }
+                None => {
+                    if !create_if_missing {
+                        return Err(Error::other(
+                            "legacy tier delete dispatch disappeared; retry to establish a chunk parent if still required",
+                        ));
+                    }
+                    let operation_id = uuid::Uuid::new_v4();
+                    let desired_names = tier_delete_dispatch_desired_names(&entries, operation_id)?;
+                    let desired_digest = tier_delete_dispatch_journal_set_digest(&desired_names);
+                    let new_manifest = TierDeleteDispatchManifest {
+                        version: TIER_DELETE_DISPATCH_MANIFEST_VERSION,
+                        operation_id,
+                        bucket: bucket.to_string(),
+                        bucket_incarnation,
+                        prefix: prefix.to_string(),
+                        journal_names: desired_names.clone(),
+                        journal_set_sha256: desired_digest.clone(),
+                        journal_count: desired_names.len() as u64,
+                        topology_generation: topology_generation.clone(),
+                        state: TierDeleteDispatchManifestState::Preparing,
+                    };
+                    let fences_current =
+                        || dispatch_write_fences_current(bucket_fence, &operation_guard, &fleet_proof, &topology_generation);
+                    match save_config_if_none_fenced(
+                        api.clone(),
+                        &manifest_name,
+                        encode_tier_delete_dispatch_manifest(&new_manifest)?,
+                        &fences_current,
+                    )
+                    .await
+                    {
+                        Ok(()) | Err(Error::PreconditionFailed) => continue,
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+        };
+
+        finish_preparing_tier_delete_dispatch(
+            api,
+            &manifest_name,
+            manifest,
+            manifest_etag,
+            entries,
+            fleet_proof,
+            bucket_fence,
+            &operation_guard,
+            None,
+            None,
+        )
+        .await
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_preparing_tier_delete_dispatch<'a>(
+    api: Arc<ECStore>,
+    manifest_name: &'a str,
+    manifest: TierDeleteDispatchManifest,
+    manifest_etag: String,
+    entries: Vec<Jentry>,
+    fleet_proof: TierDeleteJournalFleetProofToken,
+    bucket_fence: &'a crate::object_api::NamespaceLockFence,
+    operation_guard: &'a rustfs_lock::NamespaceLockGuard,
+    parent_operation_guard: Option<&'a rustfs_lock::NamespaceLockGuard>,
+    parent_advance: Option<TierDeleteDispatchParentAdvance>,
+) -> BoxFuture<'a, Result<PreparedTierDeleteDispatch>> {
+    Box::pin(async move {
+        let mut manifest = manifest;
+
+        let bound = bind_dispatch_entries(
+            entries,
+            manifest.operation_id,
+            manifest_name,
+            &manifest.journal_set_sha256,
+            &manifest.topology_generation,
+        )?;
+        let attempt = async {
+            let fences_current = || {
+                dispatch_write_fences_current(bucket_fence, operation_guard, &fleet_proof, &manifest.topology_generation)
+                    && parent_operation_guard.is_none_or(|guard| !guard.is_lock_lost())
+            };
+            let manifest_ref = &manifest;
+            let operation_guard_ref = operation_guard;
+            let prepare_stopped = Arc::new(AtomicBool::new(false));
+            let mut prepare_writes = futures::stream::iter((0..bound.len()).map(|index| {
+                let api = api.clone();
+                let prepare_stopped = prepare_stopped.clone();
+                let fences_current = &fences_current;
+                let manifest = manifest_ref;
+                let operation_guard = operation_guard_ref;
+                let entry = bound[index].clone();
+                async move {
+                    if prepare_stopped.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    let result = match ensure_dispatch_lock_current(bucket_fence, operation_guard) {
+                        Ok(()) => persist_prepared_dispatch_journal(api, manifest_name, manifest, &entry, fences_current).await,
+                        Err(err) => Err(err),
+                    };
+                    if result.is_err() {
+                        prepare_stopped.store(true, Ordering::Release);
+                    }
+                    result
+                }
+            }))
+            .buffer_unordered(TIER_DELETE_DISPATCH_PREPARE_CONCURRENCY);
+            let mut prepare_error = None;
+            while let Some(result) = prepare_writes.next().await {
+                if let Err(err) = result
+                    && prepare_error.is_none()
+                {
+                    prepare_error = Some(err);
+                }
+            }
+            drop(prepare_writes);
+            if let Some(err) = prepare_error {
+                return Err(err);
+            }
+
+            // Preserve the phase barrier: every Prepared write is durable before
+            // any journal is advanced to Dispatched. On the first failure, stop
+            // admitting new writes but drain the already-started bounded set
+            // before the caller seals and rolls the operation back.
+            let dispatch_stopped = Arc::new(AtomicBool::new(false));
+            let mut dispatch_writes = futures::stream::iter((0..bound.len()).map(|index| {
+                let api = api.clone();
+                let dispatch_stopped = dispatch_stopped.clone();
+                let fences_current = &fences_current;
+                let manifest = manifest_ref;
+                let operation_guard = operation_guard_ref;
+                let entry = bound[index].clone();
+                async move {
+                    if dispatch_stopped.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    let result = match ensure_dispatch_lock_current(bucket_fence, operation_guard) {
+                        Ok(()) => dispatch_prepared_journal(api, manifest_name, manifest, &entry, fences_current)
+                            .await
+                            .map(|_| ()),
+                        Err(err) => Err(err),
+                    };
+                    if result.is_err() {
+                        dispatch_stopped.store(true, Ordering::Release);
+                    }
+                    result
+                }
+            }))
+            .buffer_unordered(TIER_DELETE_DISPATCH_CAS_CONCURRENCY);
+            let mut dispatch_error = None;
+            while let Some(result) = dispatch_writes.next().await {
+                if let Err(err) = result
+                    && dispatch_error.is_none()
+                {
+                    dispatch_error = Some(err);
+                }
+            }
+            drop(dispatch_writes);
+            if let Some(err) = dispatch_error {
+                return Err(err);
+            }
+            ensure_dispatch_lock_current(bucket_fence, operation_guard)?;
+            if !tier_delete_journal_fleet_proof_matches(&fleet_proof)
+                || tier_delete_journal_topology_generation(&fleet_proof) != manifest.topology_generation
+            {
+                return Err(Error::other("tier delete dispatch fleet proof changed before authorization"));
+            }
+            manifest.state = TierDeleteDispatchManifestState::DispatchAuthorized;
+            let authorized_data = encode_tier_delete_dispatch_manifest(&manifest)?;
+            match save_config_if_match_fenced(api.clone(), manifest_name, authorized_data, &manifest_etag, &fences_current).await
+            {
+                Ok(()) => {}
+                Err(Error::PreconditionFailed) => {
+                    return Err(Error::other("tier delete dispatch manifest changed before authorization"));
+                }
+                Err(cas_err) if is_decommission_checkpoint_targets_incomplete(&cas_err) => return Err(cas_err),
+                Err(cas_err) => {
+                    // The write may have reached quorum even if the client saw a
+                    // timeout. Only a strong read confirming Authorized permits
+                    // mutation; every other outcome is retained for recovery.
+                    match read_tier_delete_dispatch_manifest(api.clone(), manifest_name).await {
+                        Ok(Some((observed, _)))
+                            if observed.operation_id == manifest.operation_id
+                                && observed.state == TierDeleteDispatchManifestState::DispatchAuthorized => {}
+                        _ => return Err(cas_err),
+                    }
+                }
+            }
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = attempt {
+            let authorized = read_tier_delete_dispatch_manifest(api.clone(), manifest_name)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|(current, _)| {
+                    current.operation_id == manifest.operation_id
+                        && current.state == TierDeleteDispatchManifestState::DispatchAuthorized
+                });
+            if !authorized
+                && let Err(rollback_err) = seal_and_rollback_preparing_dispatch(
+                    api.clone(),
+                    manifest_name,
+                    &manifest,
+                    &fleet_proof,
+                    bucket_fence,
+                    operation_guard,
+                )
+                .await
+            {
+                warn!(
+                    event = EVENT_LIFECYCLE_TIER_DELETE_JOURNAL,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_LIFECYCLE,
+                    operation_id = %manifest.operation_id,
+                    error = ?rollback_err,
+                    "Tier delete dispatch preparation failed and its rollback remains durable for recovery"
+                );
+            }
+            return Err(err);
+        }
+
+        // Re-read the exact Authorized manifest and every bound journal before
+        // constructing the private one-shot permit.
+        ensure_dispatch_lock_current(bucket_fence, operation_guard)?;
+        authorized_dispatch_permit_with_parent(
+            api,
+            manifest_name,
+            fleet_proof,
+            bucket_fence,
+            operation_guard,
+            parent_operation_guard,
+            parent_advance,
+        )
+        .await
+    })
+}
+
+fn commit_dispatched_journal<'a>(
+    api: Arc<ECStore>,
+    manifest: &'a TierDeleteDispatchManifest,
+    expected: &'a Jentry,
+    authorization: &'a TierDeleteDispatchAuthorization,
+    fences_current: &'a (impl Fn() -> bool + Sync),
+) -> BoxFuture<'a, Result<Jentry>> {
+    Box::pin(async move {
+        let name = tier_delete_journal_object_name(expected);
+        #[cfg(all(test, feature = "test-util"))]
+        let _test_permit = tier_delete_dispatch_member_read_test_hook(TierDeleteDispatchMemberReadTestStage::Completion).await;
+        authorization.ensure_current(&manifest.bucket, manifest.bucket_incarnation, &manifest.prefix)?;
+        for _ in 0..4 {
+            authorization.ensure_current(&manifest.bucket, manifest.bucket_incarnation, &manifest.prefix)?;
+            let (mut current, etag) = read_tier_delete_journal_with_etag(api.clone(), &name)
+                .await?
+                .ok_or_else(|| Error::other("dispatched tier delete journal disappeared before commit"))?;
+            validate_bound_journal(manifest, &authorization.0.manifest_object, &name, &current)?;
+            if !same_tier_delete_journal_identity(&current, expected) {
+                return Err(Error::other("dispatched tier delete journal changed identity before commit"));
+            }
+            match current.state {
+                TierDeleteJournalState::Committed => {
+                    record_tier_delete_journal_progress_fenced(api.clone(), &name, &current, fences_current).await?;
+                    authorization.ensure_current(&manifest.bucket, manifest.bucket_incarnation, &manifest.prefix)?;
+                    return Ok(current);
+                }
+                TierDeleteJournalState::Prepared => {
+                    return Err(Error::other("prepared tier delete journal was never dispatch-authorized"));
+                }
+                TierDeleteJournalState::Dispatched => {}
+            }
+            current.state = TierDeleteJournalState::Committed;
+            authorization.ensure_current(&manifest.bucket, manifest.bucket_incarnation, &manifest.prefix)?;
+            let result = save_config_if_match_fenced(
+                api.clone(),
+                &name,
+                encode_tier_delete_journal_entry(&current)?,
+                &etag,
+                fences_current,
+            )
+            .await;
+            authorization.ensure_current(&manifest.bucket, manifest.bucket_incarnation, &manifest.prefix)?;
+            match result {
+                Ok(()) | Err(Error::PreconditionFailed) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(Error::other("tier delete journal changed repeatedly during commit"))
+    })
+}
+
+fn advance_tier_delete_chunk_parent<'a>(
+    api: Arc<ECStore>,
+    active: &'a ActiveTierDeleteDispatch,
+    bucket_fence: &'a crate::object_api::NamespaceLockFence,
+) -> BoxFuture<'a, Result<()>> {
+    Box::pin(async move {
+        let Some(advance) = active.parent_advance.as_ref() else {
+            return Ok(());
+        };
+        let parent_lock = api
+            .new_ns_lock(
+                RUSTFS_META_BUCKET,
+                &tier_delete_dispatch_operation_lock_name(&advance.parent_manifest_object),
+            )
+            .await?;
+        let parent_guard = parent_lock
+            .get_write_lock(crate::set_disk::get_lock_acquire_timeout())
+            .await?;
+        let (parent, parent_etag) = match read_tier_delete_dispatch_record(api.clone(), &advance.parent_manifest_object).await? {
+            Some((TierDeleteDispatchRecord::Parent(parent), etag)) => (parent, etag),
+            _ => return Err(Error::other("tier delete chunk parent disappeared before batch progress")),
+        };
+        if parent.operation_id != advance.parent_operation_id
+            || parent.state != TierDeleteDispatchParentState::Active
+            || parent.active_chunk.as_ref() != Some(&advance.chunk)
+            || parent.bucket != active.manifest.bucket
+            || parent.bucket_incarnation != active.manifest.bucket_incarnation
+            || parent.prefix != active.manifest.prefix
+            || parent.topology_generation != active.manifest.topology_generation
+        {
+            return Err(Error::other("tier delete chunk parent changed before batch progress"));
+        }
+        let (child, _) = read_tier_delete_dispatch_manifest(api.clone(), &advance.chunk.manifest_object)
+            .await?
+            .ok_or_else(|| Error::other("completed tier delete child manifest disappeared before parent progress"))?;
+        if child.state != TierDeleteDispatchManifestState::Completed
+            || !tier_delete_dispatch_child_matches_parent(&parent, &advance.chunk, &child)
+        {
+            return Err(Error::other("tier delete child is not durably completed before parent progress"));
+        }
         let fences_current = || {
             !bucket_fence.is_lock_lost()
-                && !operation_guard.is_lock_lost()
+                && !parent_guard.is_lock_lost()
                 && active
                     .authorization
                     .ensure_current(&active.manifest.bucket, active.manifest.bucket_incarnation, &active.manifest.prefix)
                     .is_ok()
         };
-        ensure_durable_write_fence(&fences_current, "before tier delete dispatch completion")?;
-        let make_commit = |index: usize| {
-            let api = api.clone();
-            let fences_current = &fences_current;
-            async move {
-                active.authorization.ensure_current(
-                    &active.manifest.bucket,
-                    active.manifest.bucket_incarnation,
-                    &active.manifest.prefix,
-                )?;
-                commit_dispatched_journal(api, &active.manifest, &active.entries[index], &active.authorization, fences_current)
+        record_tier_delete_dispatch_parent_progress_fenced(
+            api.clone(),
+            &advance.parent_manifest_object,
+            &parent,
+            &fences_current,
+        )
+        .await?;
+        let mut next = parent.clone();
+        next.revision = next
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| Error::other("tier delete chunk parent revision overflow"))?;
+        next.next_chunk_sequence = next
+            .next_chunk_sequence
+            .checked_add(1)
+            .ok_or_else(|| Error::other("tier delete chunk parent sequence overflow"))?;
+        next.completed_journal_count = next
+            .completed_journal_count
+            .checked_add(advance.chunk.journal_count)
+            .ok_or_else(|| Error::other("tier delete chunk parent journal count overflow"))?;
+        next.active_chunk = None;
+        cas_tier_delete_dispatch_parent(api, &advance.parent_manifest_object, &parent, &parent_etag, &next, &fences_current)
+            .await?;
+        #[cfg(all(test, feature = "test-util"))]
+        tier_delete_chunk_test_pause(TierDeleteChunkTestStage::ParentProgressed).await;
+        Ok(())
+    })
+}
+
+pub(crate) fn complete_tier_delete_dispatch<'a>(
+    api: Arc<ECStore>,
+    active: &'a ActiveTierDeleteDispatch,
+    bucket_fence: &'a crate::object_api::NamespaceLockFence,
+) -> BoxFuture<'a, Result<()>> {
+    Box::pin(async move {
+        active.authorization.ensure_current(
+            &active.manifest.bucket,
+            active.manifest.bucket_incarnation,
+            &active.manifest.prefix,
+        )?;
+        if !active.authorization.mutation_started() {
+            return Err(Error::other("tier delete dispatch cannot commit before its local mutation starts"));
+        }
+        // The caller holds bucket lifecycle WRITE. Scope the child operation lock
+        // so it is released before `advance_tier_delete_chunk_parent` takes the
+        // parent operation lock.
+        {
+            let manifest_name = active.manifest_object.clone();
+            let operation_lock = api
+                .new_ns_lock(RUSTFS_META_BUCKET, &tier_delete_dispatch_operation_lock_name(&manifest_name))
+                .await?;
+            let operation_guard = operation_lock
+                .get_write_lock(crate::set_disk::get_lock_acquire_timeout())
+                .await?;
+            let fences_current = || {
+                !bucket_fence.is_lock_lost()
+                    && !operation_guard.is_lock_lost()
+                    && active
+                        .authorization
+                        .ensure_current(&active.manifest.bucket, active.manifest.bucket_incarnation, &active.manifest.prefix)
+                        .is_ok()
+            };
+            ensure_durable_write_fence(&fences_current, "before tier delete dispatch completion")?;
+            let make_commit = |index: usize| {
+                let api = api.clone();
+                let fences_current = &fences_current;
+                async move {
+                    active.authorization.ensure_current(
+                        &active.manifest.bucket,
+                        active.manifest.bucket_incarnation,
+                        &active.manifest.prefix,
+                    )?;
+                    commit_dispatched_journal(
+                        api,
+                        &active.manifest,
+                        &active.entries[index],
+                        &active.authorization,
+                        fences_current,
+                    )
                     .await
                     .map(|entry| (index, entry))
-            }
-        };
-        let mut next = 0;
-        let mut commits = futures::stream::FuturesUnordered::new();
-        while next < active.entries.len() && commits.len() < TIER_DELETE_DISPATCH_CAS_CONCURRENCY {
-            commits.push(make_commit(next));
-            next += 1;
-        }
-        let mut committed_entries = vec![None; active.entries.len()];
-        let mut first_error = None;
-        while let Some(result) = commits.next().await {
-            match result {
-                Ok((index, entry)) => committed_entries[index] = Some(entry),
-                Err(err) if first_error.is_none() => first_error = Some(err),
-                Err(_) => {}
-            }
-            // A failed member CAS leaves the Authorized manifest and every
-            // already-committed member recoverable. Stop admitting tail work,
-            // but drain the bounded in-flight set before releasing the operation lock.
-            if first_error.is_none() && next < active.entries.len() {
+                }
+            };
+            let mut next = 0;
+            let mut commits = futures::stream::FuturesUnordered::new();
+            while next < active.entries.len() && commits.len() < TIER_DELETE_DISPATCH_CAS_CONCURRENCY {
                 commits.push(make_commit(next));
                 next += 1;
             }
-        }
-        if let Some(err) = first_error {
-            return Err(err);
-        }
-        let committed_entries = committed_entries
-            .into_iter()
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| Error::other("tier delete dispatch completion omitted a journal"))?;
+            let mut committed_entries = vec![None; active.entries.len()];
+            let mut first_error = None;
+            while let Some(result) = commits.next().await {
+                match result {
+                    Ok((index, entry)) => committed_entries[index] = Some(entry),
+                    Err(err) if first_error.is_none() => first_error = Some(err),
+                    Err(_) => {}
+                }
+                // A failed member CAS leaves the Authorized manifest and every
+                // already-committed member recoverable. Stop admitting tail work,
+                // but drain the bounded in-flight set before releasing the operation lock.
+                if first_error.is_none() && next < active.entries.len() {
+                    commits.push(make_commit(next));
+                    next += 1;
+                }
+            }
+            if let Some(err) = first_error {
+                return Err(err);
+            }
+            let committed_entries = committed_entries
+                .into_iter()
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| Error::other("tier delete dispatch completion omitted a journal"))?;
 
-        active.authorization.ensure_current(
-            &active.manifest.bucket,
-            active.manifest.bucket_incarnation,
-            &active.manifest.prefix,
-        )?;
-        let (mut current, etag) = read_tier_delete_dispatch_manifest(api.clone(), &manifest_name)
-            .await?
-            .ok_or_else(|| Error::other("authorized tier delete dispatch manifest disappeared before completion"))?;
-        if current.operation_id != active.manifest.operation_id
-            || current.journal_set_sha256 != active.manifest.journal_set_sha256
-            || current.state != TierDeleteDispatchManifestState::DispatchAuthorized
-            || (etag != active.authorized_etag && current != active.manifest)
-        {
-            return Err(Error::other("tier delete dispatch manifest changed before completion"));
-        }
-        current.state = TierDeleteDispatchManifestState::Completed;
-        active.authorization.ensure_current(
-            &active.manifest.bucket,
-            active.manifest.bucket_incarnation,
-            &active.manifest.prefix,
-        )?;
-        let completion = save_config_if_match_fenced(
-            api.clone(),
-            &manifest_name,
-            encode_tier_delete_dispatch_manifest(&current)?,
-            &etag,
-            &fences_current,
-        )
-        .await;
-        active.authorization.ensure_current(
-            &active.manifest.bucket,
-            active.manifest.bucket_incarnation,
-            &active.manifest.prefix,
-        )?;
-        completion?;
+            active.authorization.ensure_current(
+                &active.manifest.bucket,
+                active.manifest.bucket_incarnation,
+                &active.manifest.prefix,
+            )?;
+            let (mut current, etag) = read_tier_delete_dispatch_manifest(api.clone(), &manifest_name)
+                .await?
+                .ok_or_else(|| Error::other("authorized tier delete dispatch manifest disappeared before completion"))?;
+            if current.operation_id != active.manifest.operation_id
+                || current.journal_set_sha256 != active.manifest.journal_set_sha256
+                || current.state != TierDeleteDispatchManifestState::DispatchAuthorized
+                || (etag != active.authorized_etag && current != active.manifest)
+            {
+                return Err(Error::other("tier delete dispatch manifest changed before completion"));
+            }
+            current.state = TierDeleteDispatchManifestState::Completed;
+            active.authorization.ensure_current(
+                &active.manifest.bucket,
+                active.manifest.bucket_incarnation,
+                &active.manifest.prefix,
+            )?;
+            let completion = save_config_if_match_fenced(
+                api.clone(),
+                &manifest_name,
+                encode_tier_delete_dispatch_manifest(&current)?,
+                &etag,
+                &fences_current,
+            )
+            .await;
+            active.authorization.ensure_current(
+                &active.manifest.bucket,
+                active.manifest.bucket_incarnation,
+                &active.manifest.prefix,
+            )?;
+            completion?;
 
-        #[cfg(all(test, feature = "test-util"))]
-        if active.is_chunked() {
-            tier_delete_chunk_test_pause(TierDeleteChunkTestStage::ChildCompleted).await;
-        }
+            #[cfg(all(test, feature = "test-util"))]
+            if active.is_chunked() {
+                tier_delete_chunk_test_pause(TierDeleteChunkTestStage::ChildCompleted).await;
+            }
 
-        for entry in committed_entries {
-            if let Err(err) = enqueue_committed_tier_delete_journal_entry(&entry).await {
-                debug!(
-                    event = EVENT_LIFECYCLE_TIER_DELETE_JOURNAL,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_LIFECYCLE,
-                    operation_id = %current.operation_id,
-                    error = ?err,
-                    "Committed tier delete dispatch will be picked up by periodic recovery"
-                );
+            for entry in committed_entries {
+                if let Err(err) = enqueue_committed_tier_delete_journal_entry(&entry).await {
+                    debug!(
+                        event = EVENT_LIFECYCLE_TIER_DELETE_JOURNAL,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_LIFECYCLE,
+                        operation_id = %current.operation_id,
+                        error = ?err,
+                        "Committed tier delete dispatch will be picked up by periodic recovery"
+                    );
+                }
             }
         }
-    }
 
-    advance_tier_delete_chunk_parent(api, active, bucket_fence).await?;
+        advance_tier_delete_chunk_parent(api, active, bucket_fence).await?;
 
-    Ok(())
+        Ok(())
+    })
 }
 
 pub fn record_tier_delete_journal_backend_identity(
@@ -3791,7 +3902,7 @@ pub fn record_tier_delete_journal_backend_identity(
     Ok(())
 }
 
-pub async fn persist_tier_delete_journal_entry<S>(api: Arc<S>, je: &Jentry) -> std::io::Result<()>
+pub fn persist_tier_delete_journal_entry<'a, S>(api: Arc<S>, je: &'a Jentry) -> BoxFuture<'a, std::io::Result<()>>
 where
     S: ObjectIO<
             Error = Error,
@@ -3801,64 +3912,68 @@ where
             ObjectInfo = ObjectInfo,
             GetObjectReader = GetObjectReader,
             PutObjectReader = PutObjReader,
-        >,
+        > + Send
+        + Sync
+        + 'a,
 {
-    let data = encode_tier_delete_journal_entry(je).map_err(std::io::Error::other)?;
-    if je.state == TierDeleteJournalState::Prepared && je.source.is_some() {
-        let name = tier_delete_journal_object_name(je);
-        for _ in 0..3 {
-            match config_boundary::save_config_with_opts(
-                api.clone(),
-                &name,
-                data.clone(),
-                &ObjectOptions {
-                    max_parity: true,
-                    write_completion: crate::object_api::WriteCompletion::TailDrained,
-                    http_preconditions: Some(HTTPPreconditions {
-                        if_none_match: Some("*".to_string()),
+    Box::pin(async move {
+        let data = encode_tier_delete_journal_entry(je).map_err(std::io::Error::other)?;
+        if je.state == TierDeleteJournalState::Prepared && je.source.is_some() {
+            let name = tier_delete_journal_object_name(je);
+            for _ in 0..3 {
+                match config_boundary::save_config_with_opts(
+                    api.clone(),
+                    &name,
+                    data.clone(),
+                    &ObjectOptions {
+                        max_parity: true,
+                        write_completion: crate::object_api::WriteCompletion::TailDrained,
+                        http_preconditions: Some(HTTPPreconditions {
+                            if_none_match: Some("*".to_string()),
+                            ..Default::default()
+                        }),
                         ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-            )
-            .await
-            {
-                Ok(()) => return Ok(()),
-                Err(Error::PreconditionFailed) => {
-                    let current = match config_boundary::read_config(api.clone(), &name).await {
-                        Ok(current) => decode_tier_delete_journal_entry(&current).map_err(std::io::Error::other)?,
-                        Err(Error::ConfigNotFound) | Err(Error::FileNotFound) => continue,
-                        Err(err) => return Err(std::io::Error::other(err)),
-                    };
-                    if !same_tier_delete_journal_identity(&current, je) {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::WouldBlock,
-                            "tier delete journal key is occupied by a different transaction",
-                        ));
+                    },
+                )
+                .await
+                {
+                    Ok(()) => return Ok(()),
+                    Err(Error::PreconditionFailed) => {
+                        let current = match config_boundary::read_config(api.clone(), &name).await {
+                            Ok(current) => decode_tier_delete_journal_entry(&current).map_err(std::io::Error::other)?,
+                            Err(Error::ConfigNotFound) | Err(Error::FileNotFound) => continue,
+                            Err(err) => return Err(std::io::Error::other(err)),
+                        };
+                        if !same_tier_delete_journal_identity(&current, je) {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::WouldBlock,
+                                "tier delete journal key is occupied by a different transaction",
+                            ));
+                        }
+                        // A replayed Prepare is idempotent. In particular, never
+                        // regress a concurrently committed transaction back to
+                        // Prepared.
+                        return Ok(());
                     }
-                    // A replayed Prepare is idempotent. In particular, never
-                    // regress a concurrently committed transaction back to
-                    // Prepared.
-                    return Ok(());
+                    Err(err) => return Err(std::io::Error::other(err)),
                 }
-                Err(err) => return Err(std::io::Error::other(err)),
             }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "tier delete journal changed repeatedly during prepare",
+            ));
         }
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            "tier delete journal changed repeatedly during prepare",
-        ));
-    }
-    config_boundary::save_config(api, &tier_delete_journal_object_name(je), data)
-        .await
-        .map_err(std::io::Error::other)
+        config_boundary::save_config(api, &tier_delete_journal_object_name(je), data)
+            .await
+            .map_err(std::io::Error::other)
+    })
 }
 
 #[allow(
     dead_code,
     reason = "legacy v1-v5 journal writer retained for rollback/source compatibility"
 )]
-pub async fn commit_tier_delete_journal_entry<S>(api: Arc<S>, je: &Jentry) -> std::io::Result<()>
+pub fn commit_tier_delete_journal_entry<'a, S>(api: Arc<S>, je: &'a Jentry) -> BoxFuture<'a, std::io::Result<()>>
 where
     S: ObjectIO<
             Error = Error,
@@ -3868,86 +3983,90 @@ where
             ObjectInfo = ObjectInfo,
             GetObjectReader = GetObjectReader,
             PutObjectReader = PutObjReader,
-        >,
+        > + Send
+        + Sync
+        + 'a,
 {
-    let name = tier_delete_journal_object_name(je);
-    let mut committed = je.clone();
-    committed.state = TierDeleteJournalState::Committed;
-    let data = encode_tier_delete_journal_entry(&committed).map_err(std::io::Error::other)?;
+    Box::pin(async move {
+        let name = tier_delete_journal_object_name(je);
+        let mut committed = je.clone();
+        committed.state = TierDeleteJournalState::Committed;
+        let data = encode_tier_delete_journal_entry(&committed).map_err(std::io::Error::other)?;
 
-    for _ in 0..3 {
-        let (current, etag) =
-            match config_boundary::read_config_with_metadata(api.clone(), &name, &ObjectOptions::default()).await {
-                Ok((current, metadata)) => (
-                    Some(decode_tier_delete_journal_entry(&current).map_err(std::io::Error::other)?),
-                    metadata.etag,
-                ),
-                Err(Error::ConfigNotFound) | Err(Error::FileNotFound) => (None, None),
-                Err(err) => return Err(std::io::Error::other(err)),
-            };
+        for _ in 0..3 {
+            let (current, etag) =
+                match config_boundary::read_config_with_metadata(api.clone(), &name, &ObjectOptions::default()).await {
+                    Ok((current, metadata)) => (
+                        Some(decode_tier_delete_journal_entry(&current).map_err(std::io::Error::other)?),
+                        metadata.etag,
+                    ),
+                    Err(Error::ConfigNotFound) | Err(Error::FileNotFound) => (None, None),
+                    Err(err) => return Err(std::io::Error::other(err)),
+                };
 
-        if let Some(current) = current {
-            if !same_tier_delete_journal_identity(&current, je) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
-                    "tier delete journal changed identity before commit",
-                ));
-            }
-            if current.state == TierDeleteJournalState::Committed {
-                return Ok(());
-            }
-            let etag = etag.ok_or_else(|| std::io::Error::other("prepared tier delete journal has no entity tag"))?;
-            match config_boundary::save_config_with_opts(
-                api.clone(),
-                &name,
-                data.clone(),
-                &ObjectOptions {
-                    max_parity: true,
-                    write_completion: crate::object_api::WriteCompletion::TailDrained,
-                    http_preconditions: Some(HTTPPreconditions {
-                        if_match: Some(etag),
+            if let Some(current) = current {
+                if !same_tier_delete_journal_identity(&current, je) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "tier delete journal changed identity before commit",
+                    ));
+                }
+                if current.state == TierDeleteJournalState::Committed {
+                    return Ok(());
+                }
+                let etag = etag.ok_or_else(|| std::io::Error::other("prepared tier delete journal has no entity tag"))?;
+                match config_boundary::save_config_with_opts(
+                    api.clone(),
+                    &name,
+                    data.clone(),
+                    &ObjectOptions {
+                        max_parity: true,
+                        write_completion: crate::object_api::WriteCompletion::TailDrained,
+                        http_preconditions: Some(HTTPPreconditions {
+                            if_match: Some(etag),
+                            ..Default::default()
+                        }),
                         ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-            )
-            .await
-            {
-                Ok(()) => return Ok(()),
-                Err(Error::PreconditionFailed) | Err(Error::ConfigNotFound) => continue,
-                Err(err) => return Err(std::io::Error::other(err)),
-            }
-        } else {
-            // Another participant may have aborted the shared Prepared key
-            // while this participant committed locally. Recreate only this
-            // exact committed identity; its all-pool live-source gate still
-            // prevents an early remote deletion.
-            match config_boundary::save_config_with_opts(
-                api.clone(),
-                &name,
-                data.clone(),
-                &ObjectOptions {
-                    max_parity: true,
-                    write_completion: crate::object_api::WriteCompletion::TailDrained,
-                    http_preconditions: Some(HTTPPreconditions {
-                        if_none_match: Some("*".to_string()),
+                    },
+                )
+                .await
+                {
+                    Ok(()) => return Ok(()),
+                    Err(Error::PreconditionFailed) | Err(Error::ConfigNotFound) => continue,
+                    Err(err) => return Err(std::io::Error::other(err)),
+                }
+            } else {
+                // Another participant may have aborted the shared Prepared key
+                // while this participant committed locally. Recreate only this
+                // exact committed identity; its all-pool live-source gate still
+                // prevents an early remote deletion.
+                match config_boundary::save_config_with_opts(
+                    api.clone(),
+                    &name,
+                    data.clone(),
+                    &ObjectOptions {
+                        max_parity: true,
+                        write_completion: crate::object_api::WriteCompletion::TailDrained,
+                        http_preconditions: Some(HTTPPreconditions {
+                            if_none_match: Some("*".to_string()),
+                            ..Default::default()
+                        }),
                         ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-            )
-            .await
-            {
-                Ok(()) => return Ok(()),
-                Err(Error::PreconditionFailed) => continue,
-                Err(err) => return Err(std::io::Error::other(err)),
+                    },
+                )
+                .await
+                {
+                    Ok(()) => return Ok(()),
+                    Err(Error::PreconditionFailed) => continue,
+                    Err(err) => return Err(std::io::Error::other(err)),
+                }
             }
         }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::WouldBlock,
-        "tier delete journal changed repeatedly during commit",
-    ))
+        Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "tier delete journal changed repeatedly during commit",
+        ))
+    })
 }
 
 fn same_tier_delete_journal_identity(left: &Jentry, right: &Jentry) -> bool {
@@ -3974,7 +4093,7 @@ fn same_tier_delete_authorization_identity(expected: &Jentry, candidate: &Jentry
 }
 
 #[allow(dead_code, reason = "abort path for a pending tier delete (backlog#1823)")]
-pub async fn abort_tier_delete_journal_entry<S>(api: Arc<S>, je: &Jentry) -> std::io::Result<()>
+pub fn abort_tier_delete_journal_entry<'a, S>(api: Arc<S>, je: &'a Jentry) -> BoxFuture<'a, std::io::Result<()>>
 where
     S: ObjectOperations<
             Error = Error,
@@ -3983,51 +4102,58 @@ where
             FileInfo = FileInfo,
             ObjectToDelete = ObjectToDelete,
             DeletedObject = DeletedObject,
-        >,
+        > + Send
+        + Sync
+        + 'a,
 {
-    remove_tier_delete_journal_entry(api, je).await
+    Box::pin(async move { remove_tier_delete_journal_entry(api, je).await })
 }
 
 #[allow(
     dead_code,
     reason = "legacy v1-v5 prepared-journal cleanup retained for rollback/source compatibility"
 )]
-pub async fn abort_prepared_tier_delete_journal_entry(api: Arc<ECStore>, je: &Jentry) -> std::io::Result<()> {
-    let name = tier_delete_journal_object_name(je);
-    let (data, metadata) = match config_boundary::read_config_with_metadata(api.clone(), &name, &ObjectOptions::default()).await {
-        Ok(result) => result,
-        Err(Error::ConfigNotFound) | Err(Error::FileNotFound) => return Ok(()),
-        Err(err) => return Err(std::io::Error::other(err)),
-    };
-    let current = decode_tier_delete_journal_entry(&data).map_err(std::io::Error::other)?;
-    if !same_tier_delete_journal_identity(&current, je) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            "prepared tier delete journal changed identity before abort",
-        ));
-    }
-    if current.state != TierDeleteJournalState::Prepared {
-        return Ok(());
-    }
-    let etag = metadata
-        .etag
-        .ok_or_else(|| std::io::Error::other("prepared tier delete journal has no entity tag"))?;
-    match config_boundary::delete_config_if_match(api, &name, &etag).await {
-        Ok(()) | Err(Error::ConfigNotFound) => Ok(()),
-        Err(Error::PreconditionFailed) => Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            "prepared tier delete journal changed before abort",
-        )),
-        Err(err) => Err(std::io::Error::other(err)),
-    }
+pub fn abort_prepared_tier_delete_journal_entry(api: Arc<ECStore>, je: &Jentry) -> BoxFuture<'_, std::io::Result<()>> {
+    Box::pin(async move {
+        let name = tier_delete_journal_object_name(je);
+        let (data, metadata) =
+            match config_boundary::read_config_with_metadata(api.clone(), &name, &ObjectOptions::default()).await {
+                Ok(result) => result,
+                Err(Error::ConfigNotFound) | Err(Error::FileNotFound) => return Ok(()),
+                Err(err) => return Err(std::io::Error::other(err)),
+            };
+        let current = decode_tier_delete_journal_entry(&data).map_err(std::io::Error::other)?;
+        if !same_tier_delete_journal_identity(&current, je) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "prepared tier delete journal changed identity before abort",
+            ));
+        }
+        if current.state != TierDeleteJournalState::Prepared {
+            return Ok(());
+        }
+        let etag = metadata
+            .etag
+            .ok_or_else(|| std::io::Error::other("prepared tier delete journal has no entity tag"))?;
+        match config_boundary::delete_config_if_match(api, &name, &etag).await {
+            Ok(()) | Err(Error::ConfigNotFound) => Ok(()),
+            Err(Error::PreconditionFailed) => Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "prepared tier delete journal changed before abort",
+            )),
+            Err(err) => Err(std::io::Error::other(err)),
+        }
+    })
 }
 
-pub(crate) async fn enqueue_committed_tier_delete_journal_entry(je: &Jentry) -> std::io::Result<()> {
-    let expiry_state = runtime_boundary::expiry_state_handle();
-    expiry_state.write().await.enqueue_tier_journal_entry(je)
+pub(crate) fn enqueue_committed_tier_delete_journal_entry(je: &Jentry) -> BoxFuture<'_, std::io::Result<()>> {
+    Box::pin(async move {
+        let expiry_state = runtime_boundary::expiry_state_handle();
+        expiry_state.write().await.enqueue_tier_journal_entry(je)
+    })
 }
 
-pub async fn remove_tier_delete_journal_entry<S>(api: Arc<S>, je: &Jentry) -> std::io::Result<()>
+pub fn remove_tier_delete_journal_entry<'a, S>(api: Arc<S>, je: &'a Jentry) -> BoxFuture<'a, std::io::Result<()>>
 where
     S: ObjectOperations<
             Error = Error,
@@ -4036,83 +4162,89 @@ where
             FileInfo = FileInfo,
             ObjectToDelete = ObjectToDelete,
             DeletedObject = DeletedObject,
-        >,
+        > + Send
+        + Sync
+        + 'a,
 {
-    match config_boundary::delete_config(api, &tier_delete_journal_object_name(je)).await {
-        Ok(()) | Err(Error::ConfigNotFound) => Ok(()),
-        Err(err) => Err(std::io::Error::other(err)),
-    }
+    Box::pin(async move {
+        match config_boundary::delete_config(api, &tier_delete_journal_object_name(je)).await {
+            Ok(()) | Err(Error::ConfigNotFound) => Ok(()),
+            Err(err) => Err(std::io::Error::other(err)),
+        }
+    })
 }
 
-pub async fn process_tier_delete_journal_entry(api: Arc<ECStore>, je: &Jentry) -> std::io::Result<()> {
-    let journal_name = tier_delete_journal_object_name(je);
-    // The lock lives at a synthetic namespace key so config I/O on the journal
-    // object can still acquire its normal object lock. It serializes the
-    // strong-read -> remote DELETE -> ETag-delete transaction across recovery
-    // workers and nodes, avoiding avoidable duplicate backend calls.
-    let recovery_lock_name = format!("{journal_name}.recovery-lock");
-    let recovery_lock = api
-        .new_ns_lock(RUSTFS_META_BUCKET, &recovery_lock_name)
-        .await
-        .map_err(std::io::Error::other)?;
-    let _recovery_guard = recovery_lock
-        .get_write_lock(crate::set_disk::get_lock_acquire_timeout())
-        .await
-        .map_err(std::io::Error::other)?;
-    let (current, journal_etag) = read_tier_delete_journal_with_etag(api.clone(), &journal_name)
-        .await
-        .map_err(std::io::Error::other)?
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "tier delete journal disappeared"))?;
-    if !same_tier_delete_journal_identity(&current, je) {
-        metrics::counter!(
-            "rustfs_ilm_tier_delete_journal_quarantined_total",
-            "reason" => "identity_mismatch"
-        )
-        .increment(1);
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            "mismatched tier delete journal is quarantined",
-        ));
-    }
-    match current.persisted_version {
-        1 | TIER_DELETE_JOURNAL_VERSION => {
+pub fn process_tier_delete_journal_entry(api: Arc<ECStore>, je: &Jentry) -> BoxFuture<'_, std::io::Result<()>> {
+    Box::pin(async move {
+        let journal_name = tier_delete_journal_object_name(je);
+        // The lock lives at a synthetic namespace key so config I/O on the journal
+        // object can still acquire its normal object lock. It serializes the
+        // strong-read -> remote DELETE -> ETag-delete transaction across recovery
+        // workers and nodes, avoiding avoidable duplicate backend calls.
+        let recovery_lock_name = format!("{journal_name}.recovery-lock");
+        let recovery_lock = api
+            .new_ns_lock(RUSTFS_META_BUCKET, &recovery_lock_name)
+            .await
+            .map_err(std::io::Error::other)?;
+        let _recovery_guard = recovery_lock
+            .get_write_lock(crate::set_disk::get_lock_acquire_timeout())
+            .await
+            .map_err(std::io::Error::other)?;
+        let (current, journal_etag) = read_tier_delete_journal_with_etag(api.clone(), &journal_name)
+            .await
+            .map_err(std::io::Error::other)?
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "tier delete journal disappeared"))?;
+        if !same_tier_delete_journal_identity(&current, je) {
             metrics::counter!(
                 "rustfs_ilm_tier_delete_journal_quarantined_total",
-                "reason" => "legacy_unknown_version_state"
+                "reason" => "identity_mismatch"
             )
             .increment(1);
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
-                "v1/v2 tier delete journal with unknown remote version state is quarantined",
+                "mismatched tier delete journal is quarantined",
             ));
         }
-        TIER_DELETE_JOURNAL_EXACT_VERSION | TIER_DELETE_JOURNAL_STATE_VERSION => {
-            return process_committed_v3_v4_journal(api, current, journal_etag).await;
+        match current.persisted_version {
+            1 | TIER_DELETE_JOURNAL_VERSION => {
+                metrics::counter!(
+                    "rustfs_ilm_tier_delete_journal_quarantined_total",
+                    "reason" => "legacy_unknown_version_state"
+                )
+                .increment(1);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "v1/v2 tier delete journal with unknown remote version state is quarantined",
+                ));
+            }
+            TIER_DELETE_JOURNAL_EXACT_VERSION | TIER_DELETE_JOURNAL_STATE_VERSION => {
+                return process_committed_v3_v4_journal(api, current, journal_etag).await;
+            }
+            TIER_DELETE_JOURNAL_TRANSACTION_VERSION => {
+                return process_v5_journal(api, current, journal_etag).await;
+            }
+            TIER_DELETE_JOURNAL_SOLE_OWNER_VERSION => {}
+            _ => {
+                metrics::counter!(
+                    "rustfs_ilm_tier_delete_journal_quarantined_total",
+                    "reason" => "unsupported_version"
+                )
+                .increment(1);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "unsupported tier delete journal version is quarantined",
+                ));
+            }
         }
-        TIER_DELETE_JOURNAL_TRANSACTION_VERSION => {
-            return process_v5_journal(api, current, journal_etag).await;
+        let manifest = load_manifest_for_journal(api.clone(), &journal_name, &current)
+            .await
+            .map_err(std::io::Error::other)?;
+        match current.state {
+            TierDeleteJournalState::Prepared => reconcile_prepared_v6_journal(api, current, journal_etag, manifest).await,
+            TierDeleteJournalState::Dispatched => reconcile_dispatched_v6_journal(api, current, journal_etag, manifest).await,
+            TierDeleteJournalState::Committed => process_committed_v6_journal(api, current, journal_etag, manifest).await,
         }
-        TIER_DELETE_JOURNAL_SOLE_OWNER_VERSION => {}
-        _ => {
-            metrics::counter!(
-                "rustfs_ilm_tier_delete_journal_quarantined_total",
-                "reason" => "unsupported_version"
-            )
-            .increment(1);
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                "unsupported tier delete journal version is quarantined",
-            ));
-        }
-    }
-    let manifest = load_manifest_for_journal(api.clone(), &journal_name, &current)
-        .await
-        .map_err(std::io::Error::other)?;
-    match current.state {
-        TierDeleteJournalState::Prepared => reconcile_prepared_v6_journal(api, current, journal_etag, manifest).await,
-        TierDeleteJournalState::Dispatched => reconcile_dispatched_v6_journal(api, current, journal_etag, manifest).await,
-        TierDeleteJournalState::Committed => process_committed_v6_journal(api, current, journal_etag, manifest).await,
-    }
+    })
 }
 
 fn object_info_references_tier_delete(info: &ObjectInfo, je: &Jentry) -> std::io::Result<bool> {
@@ -4138,38 +4270,43 @@ fn object_info_references_tier_delete(info: &ObjectInfo, je: &Jentry) -> std::io
     })
 }
 
-async fn tier_delete_has_durable_source_or_free_version(
-    api: &ECStore,
-    source: &TierDeleteSourceIdentity,
-    je: &Jentry,
-) -> std::io::Result<(bool, Vec<crate::store::ObjectLockDiagGuard>)> {
-    let lock_object = rustfs_utils::path::encode_dir_object(&source.object);
-    let mut lock_opts = ObjectOptions::default();
-    let read_guards = api
-        .acquire_all_physical_object_read_locks("tier_delete_journal_recovery", &source.bucket, &lock_object, &mut lock_opts)
-        .await
-        .map_err(std::io::Error::other)?;
-    if api.ctx.lock_manager().is_disabled() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            "tier delete journal recovery requires namespace locking",
-        ));
-    }
-    let mut has_durable_owner = false;
-    for pool in &api.pools {
-        for set in &pool.disk_set {
-            let versions = match set.load_file_info_versions_exact(&source.bucket, &source.object).await {
-                Ok(Some(versions)) => versions,
-                Ok(None) => continue,
-                // A quorum-confirmed missing physical volume proves absence in
-                // this set. Every other read/parse/quorum outcome is Unknown.
-                Err(err) if is_err_strict_volume_not_found(&err) => continue,
-                Err(err) => return Err(std::io::Error::other(err)),
-            };
-            for version in versions.versions.iter().chain(versions.free_versions.iter()) {
-                let info = ObjectInfo::from_file_info(version, &source.bucket, &source.object, source.versioned);
-                if object_info_references_tier_delete(&info, je)? {
-                    has_durable_owner = true;
+fn tier_delete_has_durable_source_or_free_version<'a>(
+    api: &'a ECStore,
+    source: &'a TierDeleteSourceIdentity,
+    je: &'a Jentry,
+) -> BoxFuture<'a, std::io::Result<(bool, Vec<crate::store::ObjectLockDiagGuard>)>> {
+    Box::pin(async move {
+        let lock_object = rustfs_utils::path::encode_dir_object(&source.object);
+        let mut lock_opts = ObjectOptions::default();
+        let read_guards = api
+            .acquire_all_physical_object_read_locks("tier_delete_journal_recovery", &source.bucket, &lock_object, &mut lock_opts)
+            .await
+            .map_err(std::io::Error::other)?;
+        if api.ctx.lock_manager().is_disabled() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "tier delete journal recovery requires namespace locking",
+            ));
+        }
+        let mut has_durable_owner = false;
+        for pool in &api.pools {
+            for set in &pool.disk_set {
+                let versions = match set.load_file_info_versions_exact(&source.bucket, &source.object).await {
+                    Ok(Some(versions)) => versions,
+                    Ok(None) => continue,
+                    // A quorum-confirmed missing physical volume proves absence in
+                    // this set. Every other read/parse/quorum outcome is Unknown.
+                    Err(err) if is_err_strict_volume_not_found(&err) => continue,
+                    Err(err) => return Err(std::io::Error::other(err)),
+                };
+                for version in versions.versions.iter().chain(versions.free_versions.iter()) {
+                    let info = ObjectInfo::from_file_info(version, &source.bucket, &source.object, source.versioned);
+                    if object_info_references_tier_delete(&info, je)? {
+                        has_durable_owner = true;
+                        break;
+                    }
+                }
+                if has_durable_owner {
                     break;
                 }
             }
@@ -4177,215 +4314,231 @@ async fn tier_delete_has_durable_source_or_free_version(
                 break;
             }
         }
-        if has_durable_owner {
-            break;
-        }
-    }
-    if read_guards.iter().any(crate::store::ObjectLockDiagGuard::is_lock_lost) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            "tier delete journal recovery object read lock was lost",
-        ));
-    }
-    Ok((has_durable_owner, read_guards))
-}
-
-async fn delete_remote_tier_journal_target_with_lease(
-    journal: &Jentry,
-    lease: &crate::services::tier::tier::TierOperationLease,
-) -> std::io::Result<()> {
-    let delete = async {
-        if journal.version_id_exact {
-            delete_confirmed_transition_candidate_exact_with_lease_idempotent(&journal.obj_name, &journal.version_id, lease).await
-        } else {
-            delete_object_from_remote_tier_with_lease_idempotent(&journal.obj_name, &journal.version_id, lease, false).await
-        }
-    };
-    tokio::time::timeout(TIER_DELETE_REMOTE_DEADLINE, delete)
-        .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "remote tier delete exceeded its deadline"))??;
-    Ok(())
-}
-
-async fn process_committed_v3_v4_journal(api: Arc<ECStore>, current: Jentry, etag: String) -> std::io::Result<()> {
-    if current.state != TierDeleteJournalState::Committed
-        || current.version_state == rustfs_filemeta::TransitionVersionState::Unknown
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "v3/v4 tier delete journal has no committed exact remote-version state",
-        ));
-    }
-    let backend_identity = current
-        .backend_identity
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "v3/v4 journal has no backend identity"))?;
-    let lease =
-        TierConfigMgr::acquire_operation_lease_for_backend_identity(&api.tier_config_mgr(), &current.tier_name, backend_identity)
-            .await
-            .map_err(std::io::Error::other)?;
-    delete_remote_tier_journal_target_with_lease(&current, &lease).await?;
-    if !lease.is_current_generation() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            "legacy tier generation changed after remote delete; journal retained",
-        ));
-    }
-
-    let path = tier_delete_journal_object_name(&current);
-    let (observed, observed_etag) = read_tier_delete_journal_with_etag(api.clone(), &path)
-        .await
-        .map_err(std::io::Error::other)?
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "legacy journal disappeared"))?;
-    if observed_etag != etag
-        || observed.state != TierDeleteJournalState::Committed
-        || !same_tier_delete_journal_identity(&observed, &current)
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            "legacy tier delete journal changed during remote deletion",
-        ));
-    }
-    let observed_data = encode_tier_delete_journal_entry(&observed).map_err(std::io::Error::other)?;
-    let fences_current = || lease.is_current_generation();
-    delete_durable_config_if_match(api, &path, &observed_data, &observed_etag, &fences_current)
-        .await
-        .map_err(std::io::Error::other)
-}
-
-async fn process_v5_journal(api: Arc<ECStore>, mut current: Jentry, mut etag: String) -> std::io::Result<()> {
-    let source = current
-        .source
-        .as_ref()
-        .filter(|source| source.has_stable_identity())
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "v5 journal has no stable source identity"))?;
-    let bucket_guard = api
-        .acquire_bucket_lifecycle_read_lock(&source.bucket)
-        .await
-        .map_err(std::io::Error::other)?;
-    let backend_identity = current
-        .backend_identity
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "v5 journal has no backend identity"))?;
-    let lease =
-        TierConfigMgr::acquire_operation_lease_for_backend_identity(&api.tier_config_mgr(), &current.tier_name, backend_identity)
-            .await
-            .map_err(std::io::Error::other)?;
-    let (present, guards) = tier_delete_has_durable_source_or_free_version(&api, source, &current).await?;
-    let fences_current =
-        || !bucket_guard.is_lock_lost() && guards.iter().all(|guard| !guard.is_lock_lost()) && lease.is_current_generation();
-    if !fences_current() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            "v5 tier delete recovery fence changed",
-        ));
-    }
-
-    match current.state {
-        TierDeleteJournalState::Prepared if present => {
-            let path = tier_delete_journal_object_name(&current);
-            let result = config_boundary::delete_config_if_match(api, &path, &etag).await;
-            if !fences_current() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
-                    "v5 prepared journal fence changed during abort",
-                ));
-            }
-            return match result {
-                Ok(()) | Err(Error::ConfigNotFound) => Ok(()),
-                Err(Error::PreconditionFailed) => Err(std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
-                    "v5 prepared journal changed before abort",
-                )),
-                Err(err) => Err(std::io::Error::other(err)),
-            };
-        }
-        TierDeleteJournalState::Dispatched | TierDeleteJournalState::Committed if present => {
+        if read_guards.iter().any(crate::store::ObjectLockDiagGuard::is_lock_lost) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
-                "v5 tier delete journal retains a durable source or free-version owner",
+                "tier delete journal recovery object read lock was lost",
             ));
         }
-        TierDeleteJournalState::Prepared | TierDeleteJournalState::Dispatched => {
-            current.state = TierDeleteJournalState::Committed;
-            let path = tier_delete_journal_object_name(&current);
-            save_config_if_match_fenced(
-                api.clone(),
-                &path,
-                encode_tier_delete_journal_entry(&current).map_err(std::io::Error::other)?,
-                &etag,
-                &fences_current,
-            )
-            .await
-            .map_err(std::io::Error::other)?;
-            let (observed, observed_etag) = read_tier_delete_journal_with_etag(api.clone(), &path)
-                .await
-                .map_err(std::io::Error::other)?
-                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "committed v5 journal disappeared"))?;
-            if observed.state != TierDeleteJournalState::Committed || !same_tier_delete_journal_identity(&observed, &current) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
-                    "v5 journal changed after committed CAS",
-                ));
-            }
-            current = observed;
-            etag = observed_etag;
-        }
-        TierDeleteJournalState::Committed => {}
-    }
-
-    if !fences_current() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            "v5 tier delete fence changed before remote deletion",
-        ));
-    }
-    delete_remote_tier_journal_target_with_lease(&current, &lease).await?;
-    if !fences_current() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            "v5 tier delete fence changed after remote deletion; journal retained",
-        ));
-    }
-    let path = tier_delete_journal_object_name(&current);
-    let (observed, observed_etag) = read_tier_delete_journal_with_etag(api.clone(), &path)
-        .await
-        .map_err(std::io::Error::other)?
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "committed v5 journal disappeared"))?;
-    if observed_etag != etag
-        || observed.state != TierDeleteJournalState::Committed
-        || !same_tier_delete_journal_identity(&observed, &current)
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            "v5 tier delete journal changed during remote deletion",
-        ));
-    }
-    let observed_data = encode_tier_delete_journal_entry(&observed).map_err(std::io::Error::other)?;
-    delete_durable_config_if_match(api, &path, &observed_data, &observed_etag, &fences_current)
-        .await
-        .map_err(std::io::Error::other)
+        Ok((has_durable_owner, read_guards))
+    })
 }
 
-async fn load_manifest_for_journal(
+fn delete_remote_tier_journal_target_with_lease<'a>(
+    journal: &'a Jentry,
+    lease: &'a crate::services::tier::tier::TierOperationLease,
+) -> BoxFuture<'a, std::io::Result<()>> {
+    Box::pin(async move {
+        let delete = async {
+            if journal.version_id_exact {
+                delete_confirmed_transition_candidate_exact_with_lease_idempotent(&journal.obj_name, &journal.version_id, lease)
+                    .await
+            } else {
+                delete_object_from_remote_tier_with_lease_idempotent(&journal.obj_name, &journal.version_id, lease, false).await
+            }
+        };
+        tokio::time::timeout(TIER_DELETE_REMOTE_DEADLINE, delete)
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "remote tier delete exceeded its deadline"))??;
+        Ok(())
+    })
+}
+
+fn process_committed_v3_v4_journal(api: Arc<ECStore>, current: Jentry, etag: String) -> BoxFuture<'static, std::io::Result<()>> {
+    Box::pin(async move {
+        if current.state != TierDeleteJournalState::Committed
+            || current.version_state == rustfs_filemeta::TransitionVersionState::Unknown
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "v3/v4 tier delete journal has no committed exact remote-version state",
+            ));
+        }
+        let backend_identity = current
+            .backend_identity
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "v3/v4 journal has no backend identity"))?;
+        let lease = TierConfigMgr::acquire_operation_lease_for_backend_identity(
+            &api.tier_config_mgr(),
+            &current.tier_name,
+            backend_identity,
+        )
+        .await
+        .map_err(std::io::Error::other)?;
+        delete_remote_tier_journal_target_with_lease(&current, &lease).await?;
+        if !lease.is_current_generation() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "legacy tier generation changed after remote delete; journal retained",
+            ));
+        }
+
+        let path = tier_delete_journal_object_name(&current);
+        let (observed, observed_etag) = read_tier_delete_journal_with_etag(api.clone(), &path)
+            .await
+            .map_err(std::io::Error::other)?
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "legacy journal disappeared"))?;
+        if observed_etag != etag
+            || observed.state != TierDeleteJournalState::Committed
+            || !same_tier_delete_journal_identity(&observed, &current)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "legacy tier delete journal changed during remote deletion",
+            ));
+        }
+        let observed_data = encode_tier_delete_journal_entry(&observed).map_err(std::io::Error::other)?;
+        let fences_current = || lease.is_current_generation();
+        delete_durable_config_if_match(api, &path, &observed_data, &observed_etag, &fences_current)
+            .await
+            .map_err(std::io::Error::other)
+    })
+}
+
+fn process_v5_journal(api: Arc<ECStore>, current: Jentry, etag: String) -> BoxFuture<'static, std::io::Result<()>> {
+    Box::pin(async move {
+        let mut current = current;
+        let mut etag = etag;
+
+        let source = current
+            .source
+            .as_ref()
+            .filter(|source| source.has_stable_identity())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "v5 journal has no stable source identity"))?;
+        let bucket_guard = api
+            .acquire_bucket_lifecycle_read_lock(&source.bucket)
+            .await
+            .map_err(std::io::Error::other)?;
+        let backend_identity = current
+            .backend_identity
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "v5 journal has no backend identity"))?;
+        let lease = TierConfigMgr::acquire_operation_lease_for_backend_identity(
+            &api.tier_config_mgr(),
+            &current.tier_name,
+            backend_identity,
+        )
+        .await
+        .map_err(std::io::Error::other)?;
+        let (present, guards) = tier_delete_has_durable_source_or_free_version(&api, source, &current).await?;
+        let fences_current =
+            || !bucket_guard.is_lock_lost() && guards.iter().all(|guard| !guard.is_lock_lost()) && lease.is_current_generation();
+        if !fences_current() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "v5 tier delete recovery fence changed",
+            ));
+        }
+
+        match current.state {
+            TierDeleteJournalState::Prepared if present => {
+                let path = tier_delete_journal_object_name(&current);
+                let result = config_boundary::delete_config_if_match(api, &path, &etag).await;
+                if !fences_current() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "v5 prepared journal fence changed during abort",
+                    ));
+                }
+                return match result {
+                    Ok(()) | Err(Error::ConfigNotFound) => Ok(()),
+                    Err(Error::PreconditionFailed) => Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "v5 prepared journal changed before abort",
+                    )),
+                    Err(err) => Err(std::io::Error::other(err)),
+                };
+            }
+            TierDeleteJournalState::Dispatched | TierDeleteJournalState::Committed if present => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "v5 tier delete journal retains a durable source or free-version owner",
+                ));
+            }
+            TierDeleteJournalState::Prepared | TierDeleteJournalState::Dispatched => {
+                current.state = TierDeleteJournalState::Committed;
+                let path = tier_delete_journal_object_name(&current);
+                save_config_if_match_fenced(
+                    api.clone(),
+                    &path,
+                    encode_tier_delete_journal_entry(&current).map_err(std::io::Error::other)?,
+                    &etag,
+                    &fences_current,
+                )
+                .await
+                .map_err(std::io::Error::other)?;
+                let (observed, observed_etag) = read_tier_delete_journal_with_etag(api.clone(), &path)
+                    .await
+                    .map_err(std::io::Error::other)?
+                    .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "committed v5 journal disappeared"))?;
+                if observed.state != TierDeleteJournalState::Committed || !same_tier_delete_journal_identity(&observed, &current)
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "v5 journal changed after committed CAS",
+                    ));
+                }
+                current = observed;
+                etag = observed_etag;
+            }
+            TierDeleteJournalState::Committed => {}
+        }
+
+        if !fences_current() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "v5 tier delete fence changed before remote deletion",
+            ));
+        }
+        delete_remote_tier_journal_target_with_lease(&current, &lease).await?;
+        if !fences_current() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "v5 tier delete fence changed after remote deletion; journal retained",
+            ));
+        }
+        let path = tier_delete_journal_object_name(&current);
+        let (observed, observed_etag) = read_tier_delete_journal_with_etag(api.clone(), &path)
+            .await
+            .map_err(std::io::Error::other)?
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "committed v5 journal disappeared"))?;
+        if observed_etag != etag
+            || observed.state != TierDeleteJournalState::Committed
+            || !same_tier_delete_journal_identity(&observed, &current)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "v5 tier delete journal changed during remote deletion",
+            ));
+        }
+        let observed_data = encode_tier_delete_journal_entry(&observed).map_err(std::io::Error::other)?;
+        delete_durable_config_if_match(api, &path, &observed_data, &observed_etag, &fences_current)
+            .await
+            .map_err(std::io::Error::other)
+    })
+}
+
+fn load_manifest_for_journal<'a>(
     api: Arc<ECStore>,
-    journal_name: &str,
-    journal: &Jentry,
-) -> Result<TierDeleteDispatchManifest> {
-    let binding = journal
-        .dispatch
-        .as_ref()
-        .ok_or_else(|| Error::other("tier delete journal v6 is missing its dispatch binding"))?;
-    let (manifest, _) = read_tier_delete_dispatch_manifest(api, &binding.manifest_object)
-        .await?
-        .ok_or_else(|| Error::other("tier delete dispatch manifest is missing"))?;
-    validate_bound_journal(&manifest, &binding.manifest_object, journal_name, journal)?;
-    if manifest
-        .journal_names
-        .binary_search_by(|name| name.as_str().cmp(journal_name))
-        .is_err()
-    {
-        return Err(Error::other("tier delete dispatch manifest does not contain its journal"));
-    }
-    Ok(manifest)
+    journal_name: &'a str,
+    journal: &'a Jentry,
+) -> BoxFuture<'a, Result<TierDeleteDispatchManifest>> {
+    Box::pin(async move {
+        let binding = journal
+            .dispatch
+            .as_ref()
+            .ok_or_else(|| Error::other("tier delete journal v6 is missing its dispatch binding"))?;
+        let (manifest, _) = read_tier_delete_dispatch_manifest(api, &binding.manifest_object)
+            .await?
+            .ok_or_else(|| Error::other("tier delete dispatch manifest is missing"))?;
+        validate_bound_journal(&manifest, &binding.manifest_object, journal_name, journal)?;
+        if manifest
+            .journal_names
+            .binary_search_by(|name| name.as_str().cmp(journal_name))
+            .is_err()
+        {
+            return Err(Error::other("tier delete dispatch manifest does not contain its journal"));
+        }
+        Ok(manifest)
+    })
 }
 
 fn acquire_matching_manifest_fleet_proof(
@@ -4403,103 +4556,110 @@ fn acquire_matching_manifest_fleet_proof(
     Ok(proof)
 }
 
-async fn reconcile_prepared_v6_journal(
+fn reconcile_prepared_v6_journal(
     _api: Arc<ECStore>,
     _current: Jentry,
     _etag: String,
     manifest: TierDeleteDispatchManifest,
-) -> std::io::Result<()> {
-    // A Prepared journal is negative authorization evidence. Only the
-    // manifest coordinator, while holding the bucket WRITE lock, operation
-    // lock, and matching fleet proof, may seal rollback and remove the full
-    // immutable journal set. A single-journal worker must never punch a hole
-    // in that set even when it observes Aborting/Aborted.
-    Err(std::io::Error::new(
-        std::io::ErrorKind::WouldBlock,
-        format!("prepared tier delete journal is owned by the {:?} manifest coordinator", manifest.state),
-    ))
+) -> BoxFuture<'static, std::io::Result<()>> {
+    Box::pin(async move {
+        // A Prepared journal is negative authorization evidence. Only the
+        // manifest coordinator, while holding the bucket WRITE lock, operation
+        // lock, and matching fleet proof, may seal rollback and remove the full
+        // immutable journal set. A single-journal worker must never punch a hole
+        // in that set even when it observes Aborting/Aborted.
+        Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            format!("prepared tier delete journal is owned by the {:?} manifest coordinator", manifest.state),
+        ))
+    })
 }
 
-async fn reconcile_dispatched_v6_journal(
+fn reconcile_dispatched_v6_journal(
     api: Arc<ECStore>,
     current: Jentry,
     etag: String,
     manifest: TierDeleteDispatchManifest,
-) -> std::io::Result<()> {
-    if !matches!(
-        manifest.state,
-        TierDeleteDispatchManifestState::DispatchAuthorized | TierDeleteDispatchManifestState::Completed
-    ) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            "dispatched tier delete journal has no authorized manifest",
-        ));
-    }
-    let fleet_proof = acquire_matching_manifest_fleet_proof(&manifest)?;
-    let source = current
-        .source
-        .as_ref()
-        .filter(|source| source.has_stable_identity())
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "v6 journal has no stable source identity"))?;
-    let bucket_guard = api
-        .acquire_bucket_lifecycle_read_lock(&source.bucket)
-        .await
-        .map_err(std::io::Error::other)?;
-    let backend_identity = current
-        .backend_identity
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "v6 journal has no backend identity"))?;
-    let lease =
-        TierConfigMgr::acquire_operation_lease_for_backend_identity(&api.tier_config_mgr(), &current.tier_name, backend_identity)
+) -> BoxFuture<'static, std::io::Result<()>> {
+    Box::pin(async move {
+        if !matches!(
+            manifest.state,
+            TierDeleteDispatchManifestState::DispatchAuthorized | TierDeleteDispatchManifestState::Completed
+        ) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "dispatched tier delete journal has no authorized manifest",
+            ));
+        }
+        let fleet_proof = acquire_matching_manifest_fleet_proof(&manifest)?;
+        let source = current
+            .source
+            .as_ref()
+            .filter(|source| source.has_stable_identity())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "v6 journal has no stable source identity"))?;
+        let bucket_guard = api
+            .acquire_bucket_lifecycle_read_lock(&source.bucket)
             .await
             .map_err(std::io::Error::other)?;
-    let (present, guards) = tier_delete_has_durable_source_or_free_version(&api, source, &current).await?;
-    let fences_current = || journal_remote_fences_current(&bucket_guard, &guards, &lease, &fleet_proof, &manifest);
-    if present || !fences_current() {
-        return Err(std::io::Error::new(
+        let backend_identity = current
+            .backend_identity
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "v6 journal has no backend identity"))?;
+        let lease = TierConfigMgr::acquire_operation_lease_for_backend_identity(
+            &api.tier_config_mgr(),
+            &current.tier_name,
+            backend_identity,
+        )
+        .await
+        .map_err(std::io::Error::other)?;
+        let (present, guards) = tier_delete_has_durable_source_or_free_version(&api, source, &current).await?;
+        let fences_current = || journal_remote_fences_current(&bucket_guard, &guards, &lease, &fleet_proof, &manifest);
+        if present || !fences_current() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "dispatched tier delete journal still has a source, free-version, or invalid fence",
+            ));
+        }
+        record_tier_delete_journal_progress_fenced(
+            api.clone(),
+            &tier_delete_journal_object_name(&current),
+            &current,
+            &fences_current,
+        )
+        .await
+        .map_err(std::io::Error::other)?;
+        let mut committed = current.clone();
+        committed.state = TierDeleteJournalState::Committed;
+        if !fences_current() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "dispatched tier delete journal fence changed before commit",
+            ));
+        }
+        let commit = save_config_if_match_fenced(
+            api.clone(),
+            &tier_delete_journal_object_name(&committed),
+            encode_tier_delete_journal_entry(&committed).map_err(std::io::Error::other)?,
+            &etag,
+            &fences_current,
+        )
+        .await;
+        if !fences_current() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "dispatched tier delete journal fence changed during commit; durable state retained",
+            ));
+        }
+        commit.map_err(std::io::Error::other)?;
+        drop(guards);
+        drop(lease);
+        drop(bucket_guard);
+        // The journal CAS is complete, but manifest completion belongs exclusively
+        // to the coordinator with its operation lock and bucket WRITE fence.
+        Err(std::io::Error::new(
             std::io::ErrorKind::WouldBlock,
-            "dispatched tier delete journal still has a source, free-version, or invalid fence",
-        ));
-    }
-    record_tier_delete_journal_progress_fenced(
-        api.clone(),
-        &tier_delete_journal_object_name(&current),
-        &current,
-        &fences_current,
-    )
-    .await
-    .map_err(std::io::Error::other)?;
-    let mut committed = current.clone();
-    committed.state = TierDeleteJournalState::Committed;
-    if !fences_current() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            "dispatched tier delete journal fence changed before commit",
-        ));
-    }
-    let commit = save_config_if_match_fenced(
-        api.clone(),
-        &tier_delete_journal_object_name(&committed),
-        encode_tier_delete_journal_entry(&committed).map_err(std::io::Error::other)?,
-        &etag,
-        &fences_current,
-    )
-    .await;
-    if !fences_current() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            "dispatched tier delete journal fence changed during commit; durable state retained",
-        ));
-    }
-    commit.map_err(std::io::Error::other)?;
-    drop(guards);
-    drop(lease);
-    drop(bucket_guard);
-    // The journal CAS is complete, but manifest completion belongs exclusively
-    // to the coordinator with its operation lock and bucket WRITE fence.
-    Err(std::io::Error::new(
-        std::io::ErrorKind::WouldBlock,
-        "committed tier delete journal waits for manifest coordinator completion",
-    ))
+            "committed tier delete journal waits for manifest coordinator completion",
+        ))
+    })
 }
 
 fn journal_remote_fences_current(
@@ -4516,106 +4676,111 @@ fn journal_remote_fences_current(
         && tier_delete_journal_topology_generation(fleet_proof) == manifest.topology_generation
 }
 
-async fn process_committed_v6_journal(
+fn process_committed_v6_journal(
     api: Arc<ECStore>,
     current: Jentry,
     etag: String,
     manifest: TierDeleteDispatchManifest,
-) -> std::io::Result<()> {
-    if manifest.state != TierDeleteDispatchManifestState::Completed {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            "committed tier delete journal waits for its completed manifest",
-        ));
-    }
-    let fleet_proof = acquire_matching_manifest_fleet_proof(&manifest)?;
-    let source = current
-        .source
-        .as_ref()
-        .filter(|source| source.has_stable_identity())
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "v6 journal has no stable source identity"))?;
-    let bucket_guard = api
-        .acquire_bucket_lifecycle_read_lock(&source.bucket)
-        .await
-        .map_err(std::io::Error::other)?;
-    let backend_identity = current
-        .backend_identity
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "v6 journal has no backend identity"))?;
-    let lease =
-        TierConfigMgr::acquire_operation_lease_for_backend_identity(&api.tier_config_mgr(), &current.tier_name, backend_identity)
+) -> BoxFuture<'static, std::io::Result<()>> {
+    Box::pin(async move {
+        if manifest.state != TierDeleteDispatchManifestState::Completed {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "committed tier delete journal waits for its completed manifest",
+            ));
+        }
+        let fleet_proof = acquire_matching_manifest_fleet_proof(&manifest)?;
+        let source = current
+            .source
+            .as_ref()
+            .filter(|source| source.has_stable_identity())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "v6 journal has no stable source identity"))?;
+        let bucket_guard = api
+            .acquire_bucket_lifecycle_read_lock(&source.bucket)
             .await
             .map_err(std::io::Error::other)?;
-    let (present, guards) = tier_delete_has_durable_source_or_free_version(&api, source, &current).await?;
-    let fences_current = || journal_remote_fences_current(&bucket_guard, &guards, &lease, &fleet_proof, &manifest);
-    if present || !fences_current() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            "committed tier delete journal has a durable source owner or invalid fence",
-        ));
-    }
-    record_tier_delete_journal_progress_fenced(
-        api.clone(),
-        &tier_delete_journal_object_name(&current),
-        &current,
-        &fences_current,
-    )
-    .await
-    .map_err(std::io::Error::other)?;
-
-    let remote_delete = async {
-        if current.version_id_exact {
-            delete_confirmed_transition_candidate_exact_with_lease_idempotent(&current.obj_name, &current.version_id, &lease)
-                .await
-        } else {
-            delete_object_from_remote_tier_with_lease_idempotent(&current.obj_name, &current.version_id, &lease, false).await
+        let backend_identity = current
+            .backend_identity
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "v6 journal has no backend identity"))?;
+        let lease = TierConfigMgr::acquire_operation_lease_for_backend_identity(
+            &api.tier_config_mgr(),
+            &current.tier_name,
+            backend_identity,
+        )
+        .await
+        .map_err(std::io::Error::other)?;
+        let (present, guards) = tier_delete_has_durable_source_or_free_version(&api, source, &current).await?;
+        let fences_current = || journal_remote_fences_current(&bucket_guard, &guards, &lease, &fleet_proof, &manifest);
+        if present || !fences_current() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "committed tier delete journal has a durable source owner or invalid fence",
+            ));
         }
-    };
-    tokio::time::timeout(TIER_DELETE_REMOTE_DEADLINE, remote_delete)
+        record_tier_delete_journal_progress_fenced(
+            api.clone(),
+            &tier_delete_journal_object_name(&current),
+            &current,
+            &fences_current,
+        )
         .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "remote tier delete exceeded its deadline"))??;
-    if !fences_current() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            "tier delete fence changed after remote deletion; durable journal retained",
-        ));
-    }
-    let path = tier_delete_journal_object_name(&current);
-    let (observed, observed_etag) = read_tier_delete_journal_with_etag(api.clone(), &path)
-        .await
-        .map_err(std::io::Error::other)?
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "committed journal disappeared"))?;
-    if observed_etag != etag
-        || observed.state != TierDeleteJournalState::Committed
-        || !same_tier_delete_journal_identity(&observed, &current)
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            "committed tier delete journal changed during remote deletion",
-        ));
-    }
-    if !fences_current() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            "tier delete fence changed before committed journal cleanup; durable journal retained",
-        ));
-    }
-    let observed_data = encode_tier_delete_journal_entry(&observed).map_err(std::io::Error::other)?;
-    match delete_durable_config_if_match(api.clone(), &path, &observed_data, &observed_etag, &fences_current).await {
-        Ok(()) | Err(Error::ConfigNotFound) => {}
-        Err(err) => return Err(std::io::Error::other(err)),
-    }
-    if !fences_current() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            "tier delete fence changed during committed journal cleanup",
-        ));
-    }
-    drop(guards);
-    drop(lease);
-    drop(bucket_guard);
-    // Completed manifest GC belongs to the manifest coordinator so a stale
-    // journal worker cannot erase the last durable operation record.
-    Ok(())
+        .map_err(std::io::Error::other)?;
+
+        let remote_delete = async {
+            if current.version_id_exact {
+                delete_confirmed_transition_candidate_exact_with_lease_idempotent(&current.obj_name, &current.version_id, &lease)
+                    .await
+            } else {
+                delete_object_from_remote_tier_with_lease_idempotent(&current.obj_name, &current.version_id, &lease, false).await
+            }
+        };
+        tokio::time::timeout(TIER_DELETE_REMOTE_DEADLINE, remote_delete)
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "remote tier delete exceeded its deadline"))??;
+        if !fences_current() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "tier delete fence changed after remote deletion; durable journal retained",
+            ));
+        }
+        let path = tier_delete_journal_object_name(&current);
+        let (observed, observed_etag) = read_tier_delete_journal_with_etag(api.clone(), &path)
+            .await
+            .map_err(std::io::Error::other)?
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "committed journal disappeared"))?;
+        if observed_etag != etag
+            || observed.state != TierDeleteJournalState::Committed
+            || !same_tier_delete_journal_identity(&observed, &current)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "committed tier delete journal changed during remote deletion",
+            ));
+        }
+        if !fences_current() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "tier delete fence changed before committed journal cleanup; durable journal retained",
+            ));
+        }
+        let observed_data = encode_tier_delete_journal_entry(&observed).map_err(std::io::Error::other)?;
+        match delete_durable_config_if_match(api.clone(), &path, &observed_data, &observed_etag, &fences_current).await {
+            Ok(()) | Err(Error::ConfigNotFound) => {}
+            Err(err) => return Err(std::io::Error::other(err)),
+        }
+        if !fences_current() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "tier delete fence changed during committed journal cleanup",
+            ));
+        }
+        drop(guards);
+        drop(lease);
+        drop(bucket_guard);
+        // Completed manifest GC belongs to the manifest coordinator so a stale
+        // journal worker cannot erase the last durable operation record.
+        Ok(())
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4639,89 +4804,108 @@ fn parent_recovery_fences_current(
         && tier_delete_journal_topology_generation(fleet_proof) == parent.topology_generation
 }
 
-async fn delete_tier_delete_dispatch_parent_if_match_confirmed(
+fn delete_tier_delete_dispatch_parent_if_match_confirmed<'a>(
     api: Arc<ECStore>,
-    parent_name: &str,
-    parent: &TierDeleteDispatchParent,
-    etag: &str,
-    fences_current: &impl Fn() -> bool,
-) -> Result<()> {
-    let data = encode_tier_delete_dispatch_parent(parent)?;
-    let delete = delete_durable_config_if_match(api.clone(), parent_name, &data, etag, fences_current).await;
-    let observed = read_tier_delete_dispatch_record(api.clone(), parent_name).await?;
-    if !fences_current() {
-        return Err(Error::other("tier delete dispatch parent recovery fence changed during deletion"));
-    }
-    match observed {
-        None => Ok(()),
-        Some((TierDeleteDispatchRecord::Parent(observed), _)) => {
-            let observed_data = encode_tier_delete_dispatch_parent(&observed)?;
-            if api
-                .durable_ilm_terminal_receipt_covers_active_source(parent_name, &observed_data)
-                .await?
-            {
-                Ok(())
-            } else {
-                Err(Error::other_with_context(
-                    "tier delete dispatch parent changed during deletion",
-                    format!("observed {:?}, delete result {:?}", observed.state, delete.as_ref().err()),
-                ))
+    parent_name: &'a str,
+    parent: &'a TierDeleteDispatchParent,
+    etag: &'a str,
+    fences_current: &'a (impl Fn() -> bool + Sync),
+) -> BoxFuture<'a, Result<()>> {
+    Box::pin(async move {
+        let data = encode_tier_delete_dispatch_parent(parent)?;
+        let delete = delete_durable_config_if_match(api.clone(), parent_name, &data, etag, fences_current).await;
+        let observed = read_tier_delete_dispatch_record(api.clone(), parent_name).await?;
+        if !fences_current() {
+            return Err(Error::other("tier delete dispatch parent recovery fence changed during deletion"));
+        }
+        match observed {
+            None => Ok(()),
+            Some((TierDeleteDispatchRecord::Parent(observed), _)) => {
+                let observed_data = encode_tier_delete_dispatch_parent(&observed)?;
+                if api
+                    .durable_ilm_terminal_receipt_covers_active_source(parent_name, &observed_data)
+                    .await?
+                {
+                    Ok(())
+                } else {
+                    Err(Error::other_with_context(
+                        "tier delete dispatch parent changed during deletion",
+                        format!("observed {:?}, delete result {:?}", observed.state, delete.as_ref().err()),
+                    ))
+                }
+            }
+            Some((TierDeleteDispatchRecord::Manifest(_), _)) => {
+                Err(Error::other("tier delete dispatch parent was replaced during deletion"))
             }
         }
-        Some((TierDeleteDispatchRecord::Manifest(_), _)) => {
-            Err(Error::other("tier delete dispatch parent was replaced during deletion"))
-        }
-    }
+    })
 }
 
-async fn process_tier_delete_dispatch_parent(
+fn process_tier_delete_dispatch_parent<'a>(
     api: Arc<ECStore>,
-    parent_name: &str,
-    observed_before_lock: &TierDeleteDispatchParent,
-    cancel_token: Option<&CancellationToken>,
-) -> Result<TierDeleteDispatchManifestRecoveryOutcome> {
-    if cancel_token.is_some_and(CancellationToken::is_cancelled) {
-        return Ok(TierDeleteDispatchManifestRecoveryOutcome::Retained);
-    }
-    let fleet_proof = acquire_tier_delete_journal_fleet_proof()
-        .ok_or_else(|| Error::other("tier delete chunk parent fleet capability is unavailable"))?;
-    if tier_delete_journal_topology_generation(&fleet_proof) != observed_before_lock.topology_generation {
-        return Err(Error::other("tier delete chunk parent topology generation changed"));
-    }
-    // Background lock order matches the request path: bucket lifecycle WRITE
-    // precedes the parent operation lock. This path never takes a child lock.
-    let bucket_guard = api.acquire_bucket_lifecycle_write_lock(&observed_before_lock.bucket).await?;
-    let operation_lock = api
-        .new_ns_lock(RUSTFS_META_BUCKET, &tier_delete_dispatch_operation_lock_name(parent_name))
-        .await?;
-    let operation_guard = operation_lock
-        .get_write_lock(crate::set_disk::get_lock_acquire_timeout())
-        .await?;
-    let (parent, etag) = match read_tier_delete_dispatch_record(api.clone(), parent_name).await? {
-        Some((TierDeleteDispatchRecord::Parent(parent), etag)) => (parent, etag),
-        Some((TierDeleteDispatchRecord::Manifest(_), _)) => {
-            return Err(Error::other("tier delete chunk parent was replaced by a legacy manifest"));
+    parent_name: &'a str,
+    observed_before_lock: &'a TierDeleteDispatchParent,
+    cancel_token: Option<&'a CancellationToken>,
+) -> BoxFuture<'a, Result<TierDeleteDispatchManifestRecoveryOutcome>> {
+    Box::pin(async move {
+        if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+            return Ok(TierDeleteDispatchManifestRecoveryOutcome::Retained);
         }
-        None => return Err(Error::ConfigNotFound),
-    };
-    if parent.operation_id != observed_before_lock.operation_id
-        || parent.bucket != observed_before_lock.bucket
-        || !parent_recovery_fences_current(&bucket_guard, &operation_guard, &fleet_proof, &parent, cancel_token)
-    {
-        return Err(Error::other("tier delete chunk parent recovery fence changed"));
-    }
-    let fences_current = || parent_recovery_fences_current(&bucket_guard, &operation_guard, &fleet_proof, &parent, cancel_token);
-    record_tier_delete_dispatch_parent_progress_fenced(api.clone(), parent_name, &parent, &fences_current).await?;
-    if parent.state == TierDeleteDispatchParentState::Completed {
-        delete_tier_delete_dispatch_parent_if_match_confirmed(api, parent_name, &parent, &etag, &fences_current).await?;
-        return Ok(TierDeleteDispatchManifestRecoveryOutcome::Deleted);
-    }
-    let Some(binding) = parent.active_chunk.clone() else {
-        return Ok(TierDeleteDispatchManifestRecoveryOutcome::Retained);
-    };
-    let child = read_tier_delete_dispatch_manifest(api.clone(), &binding.manifest_object).await?;
-    let Some((child, _)) = child else {
-        if !tier_delete_dispatch_chunk_journal_namespace_empty(api.clone(), binding.operation_id).await? {
+        let fleet_proof = acquire_tier_delete_journal_fleet_proof()
+            .ok_or_else(|| Error::other("tier delete chunk parent fleet capability is unavailable"))?;
+        if tier_delete_journal_topology_generation(&fleet_proof) != observed_before_lock.topology_generation {
+            return Err(Error::other("tier delete chunk parent topology generation changed"));
+        }
+        // Background lock order matches the request path: bucket lifecycle WRITE
+        // precedes the parent operation lock. This path never takes a child lock.
+        let bucket_guard = api.acquire_bucket_lifecycle_write_lock(&observed_before_lock.bucket).await?;
+        let operation_lock = api
+            .new_ns_lock(RUSTFS_META_BUCKET, &tier_delete_dispatch_operation_lock_name(parent_name))
+            .await?;
+        let operation_guard = operation_lock
+            .get_write_lock(crate::set_disk::get_lock_acquire_timeout())
+            .await?;
+        let (parent, etag) = match read_tier_delete_dispatch_record(api.clone(), parent_name).await? {
+            Some((TierDeleteDispatchRecord::Parent(parent), etag)) => (parent, etag),
+            Some((TierDeleteDispatchRecord::Manifest(_), _)) => {
+                return Err(Error::other("tier delete chunk parent was replaced by a legacy manifest"));
+            }
+            None => return Err(Error::ConfigNotFound),
+        };
+        if parent.operation_id != observed_before_lock.operation_id
+            || parent.bucket != observed_before_lock.bucket
+            || !parent_recovery_fences_current(&bucket_guard, &operation_guard, &fleet_proof, &parent, cancel_token)
+        {
+            return Err(Error::other("tier delete chunk parent recovery fence changed"));
+        }
+        let fences_current =
+            || parent_recovery_fences_current(&bucket_guard, &operation_guard, &fleet_proof, &parent, cancel_token);
+        record_tier_delete_dispatch_parent_progress_fenced(api.clone(), parent_name, &parent, &fences_current).await?;
+        if parent.state == TierDeleteDispatchParentState::Completed {
+            delete_tier_delete_dispatch_parent_if_match_confirmed(api, parent_name, &parent, &etag, &fences_current).await?;
+            return Ok(TierDeleteDispatchManifestRecoveryOutcome::Deleted);
+        }
+        let Some(binding) = parent.active_chunk.clone() else {
+            return Ok(TierDeleteDispatchManifestRecoveryOutcome::Retained);
+        };
+        let child = read_tier_delete_dispatch_manifest(api.clone(), &binding.manifest_object).await?;
+        let Some((child, _)) = child else {
+            if !tier_delete_dispatch_chunk_journal_namespace_empty(api.clone(), binding.operation_id).await? {
+                return Ok(TierDeleteDispatchManifestRecoveryOutcome::Retained);
+            }
+            let mut next = parent.clone();
+            next.revision = next
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| Error::other("tier delete chunk parent revision overflow"))?;
+            next.active_chunk = None;
+            cas_tier_delete_dispatch_parent(api, parent_name, &parent, &etag, &next, &fences_current).await?;
+            return Ok(TierDeleteDispatchManifestRecoveryOutcome::Advanced);
+        };
+        if !tier_delete_dispatch_child_matches_parent(&parent, &binding, &child) {
+            return Err(Error::other("tier delete chunk parent child binding changed during recovery"));
+        }
+        if child.state != TierDeleteDispatchManifestState::Completed {
             return Ok(TierDeleteDispatchManifestRecoveryOutcome::Retained);
         }
         let mut next = parent.clone();
@@ -4729,32 +4913,18 @@ async fn process_tier_delete_dispatch_parent(
             .revision
             .checked_add(1)
             .ok_or_else(|| Error::other("tier delete chunk parent revision overflow"))?;
+        next.next_chunk_sequence = next
+            .next_chunk_sequence
+            .checked_add(1)
+            .ok_or_else(|| Error::other("tier delete chunk parent sequence overflow"))?;
+        next.completed_journal_count = next
+            .completed_journal_count
+            .checked_add(binding.journal_count)
+            .ok_or_else(|| Error::other("tier delete chunk parent journal count overflow"))?;
         next.active_chunk = None;
         cas_tier_delete_dispatch_parent(api, parent_name, &parent, &etag, &next, &fences_current).await?;
-        return Ok(TierDeleteDispatchManifestRecoveryOutcome::Advanced);
-    };
-    if !tier_delete_dispatch_child_matches_parent(&parent, &binding, &child) {
-        return Err(Error::other("tier delete chunk parent child binding changed during recovery"));
-    }
-    if child.state != TierDeleteDispatchManifestState::Completed {
-        return Ok(TierDeleteDispatchManifestRecoveryOutcome::Retained);
-    }
-    let mut next = parent.clone();
-    next.revision = next
-        .revision
-        .checked_add(1)
-        .ok_or_else(|| Error::other("tier delete chunk parent revision overflow"))?;
-    next.next_chunk_sequence = next
-        .next_chunk_sequence
-        .checked_add(1)
-        .ok_or_else(|| Error::other("tier delete chunk parent sequence overflow"))?;
-    next.completed_journal_count = next
-        .completed_journal_count
-        .checked_add(binding.journal_count)
-        .ok_or_else(|| Error::other("tier delete chunk parent journal count overflow"))?;
-    next.active_chunk = None;
-    cas_tier_delete_dispatch_parent(api, parent_name, &parent, &etag, &next, &fences_current).await?;
-    Ok(TierDeleteDispatchManifestRecoveryOutcome::Advanced)
+        Ok(TierDeleteDispatchManifestRecoveryOutcome::Advanced)
+    })
 }
 
 fn manifest_recovery_fences_current(
@@ -4771,82 +4941,86 @@ fn manifest_recovery_fences_current(
         && tier_delete_journal_topology_generation(fleet_proof) == manifest.topology_generation
 }
 
-async fn cas_tier_delete_dispatch_manifest_state(
+fn cas_tier_delete_dispatch_manifest_state<'a>(
     api: Arc<ECStore>,
-    manifest_name: &str,
-    expected: &TierDeleteDispatchManifest,
-    expected_etag: &str,
+    manifest_name: &'a str,
+    expected: &'a TierDeleteDispatchManifest,
+    expected_etag: &'a str,
     next_state: TierDeleteDispatchManifestState,
-    fences_current: &impl Fn() -> bool,
-) -> Result<(TierDeleteDispatchManifest, String)> {
-    if !fences_current() {
-        return Err(Error::other(
-            "tier delete dispatch manifest recovery fence changed before state transition",
-        ));
-    }
-    let mut next = expected.clone();
-    next.state = next_state;
-    let write = save_config_if_match_fenced(
-        api.clone(),
-        manifest_name,
-        encode_tier_delete_dispatch_manifest(&next)?,
-        expected_etag,
-        fences_current,
-    )
-    .await;
-    if write.as_ref().is_err_and(is_decommission_checkpoint_targets_incomplete) {
-        return Err(write.expect_err("the decommission checkpoint result should remain an error"));
-    }
-    let observed = read_tier_delete_dispatch_manifest(api.clone(), manifest_name).await?;
-    if !fences_current() {
-        return Err(Error::other(
-            "tier delete dispatch manifest recovery fence changed during state transition",
-        ));
-    }
-    match observed {
-        Some((observed, etag)) if observed == next => Ok((observed, etag)),
-        _ => match write {
-            Ok(()) | Err(Error::PreconditionFailed) => {
-                Err(Error::other("tier delete dispatch manifest changed during state transition"))
-            }
-            Err(err) => Err(err),
-        },
-    }
+    fences_current: &'a (impl Fn() -> bool + Sync),
+) -> BoxFuture<'a, Result<(TierDeleteDispatchManifest, String)>> {
+    Box::pin(async move {
+        if !fences_current() {
+            return Err(Error::other(
+                "tier delete dispatch manifest recovery fence changed before state transition",
+            ));
+        }
+        let mut next = expected.clone();
+        next.state = next_state;
+        let write = save_config_if_match_fenced(
+            api.clone(),
+            manifest_name,
+            encode_tier_delete_dispatch_manifest(&next)?,
+            expected_etag,
+            fences_current,
+        )
+        .await;
+        if write.as_ref().is_err_and(is_decommission_checkpoint_targets_incomplete) {
+            return Err(write.expect_err("the decommission checkpoint result should remain an error"));
+        }
+        let observed = read_tier_delete_dispatch_manifest(api.clone(), manifest_name).await?;
+        if !fences_current() {
+            return Err(Error::other(
+                "tier delete dispatch manifest recovery fence changed during state transition",
+            ));
+        }
+        match observed {
+            Some((observed, etag)) if observed == next => Ok((observed, etag)),
+            _ => match write {
+                Ok(()) | Err(Error::PreconditionFailed) => {
+                    Err(Error::other("tier delete dispatch manifest changed during state transition"))
+                }
+                Err(err) => Err(err),
+            },
+        }
+    })
 }
 
-async fn delete_tier_delete_dispatch_manifest_if_match_confirmed(
+fn delete_tier_delete_dispatch_manifest_if_match_confirmed<'a>(
     api: Arc<ECStore>,
-    manifest_name: &str,
-    manifest: &TierDeleteDispatchManifest,
-    etag: &str,
-    fences_current: &impl Fn() -> bool,
-) -> Result<()> {
-    if !fences_current() {
-        return Err(Error::other("tier delete dispatch manifest recovery fence changed before deletion"));
-    }
-    let data = encode_tier_delete_dispatch_manifest(manifest)?;
-    let delete = delete_durable_config_if_match(api.clone(), manifest_name, &data, etag, fences_current).await;
-    let observed = read_tier_delete_dispatch_manifest(api.clone(), manifest_name).await?;
-    if !fences_current() {
-        return Err(Error::other("tier delete dispatch manifest recovery fence changed during deletion"));
-    }
-    match observed {
-        None => Ok(()),
-        Some((observed, _)) => {
-            let observed_data = encode_tier_delete_dispatch_manifest(&observed)?;
-            if api
-                .durable_ilm_terminal_receipt_covers_active_source(manifest_name, &observed_data)
-                .await?
-            {
-                Ok(())
-            } else {
-                Err(Error::other_with_context(
-                    "tier delete dispatch manifest changed during deletion",
-                    format!("observed {:?}, delete result {:?}", observed.state, delete.as_ref().err()),
-                ))
+    manifest_name: &'a str,
+    manifest: &'a TierDeleteDispatchManifest,
+    etag: &'a str,
+    fences_current: &'a (impl Fn() -> bool + Sync),
+) -> BoxFuture<'a, Result<()>> {
+    Box::pin(async move {
+        if !fences_current() {
+            return Err(Error::other("tier delete dispatch manifest recovery fence changed before deletion"));
+        }
+        let data = encode_tier_delete_dispatch_manifest(manifest)?;
+        let delete = delete_durable_config_if_match(api.clone(), manifest_name, &data, etag, fences_current).await;
+        let observed = read_tier_delete_dispatch_manifest(api.clone(), manifest_name).await?;
+        if !fences_current() {
+            return Err(Error::other("tier delete dispatch manifest recovery fence changed during deletion"));
+        }
+        match observed {
+            None => Ok(()),
+            Some((observed, _)) => {
+                let observed_data = encode_tier_delete_dispatch_manifest(&observed)?;
+                if api
+                    .durable_ilm_terminal_receipt_covers_active_source(manifest_name, &observed_data)
+                    .await?
+                {
+                    Ok(())
+                } else {
+                    Err(Error::other_with_context(
+                        "tier delete dispatch manifest changed during deletion",
+                        format!("observed {:?}, delete result {:?}", observed.state, delete.as_ref().err()),
+                    ))
+                }
             }
         }
-    }
+    })
 }
 
 /// Child manifests share the dispatch-record namespace with the legacy/root
@@ -4856,151 +5030,76 @@ async fn delete_tier_delete_dispatch_manifest_if_match_confirmed(
 /// The bucket lifecycle WRITE lock held by the caller serializes this check
 /// with request-side parent inspection/progress, so no parent lock nesting is
 /// needed here.
-async fn child_dispatch_manifest_is_bound_to_active_parent(
+fn child_dispatch_manifest_is_bound_to_active_parent<'a>(
     api: Arc<ECStore>,
-    manifest_name: &str,
-    manifest: &TierDeleteDispatchManifest,
-) -> Result<bool> {
-    let parent_name = tier_delete_dispatch_manifest_object_name(&manifest.bucket, manifest.bucket_incarnation, &manifest.prefix);
-    if parent_name == manifest_name {
-        return Ok(false);
-    }
-    let Some((record, _)) = read_tier_delete_dispatch_record(api, &parent_name).await? else {
-        return Ok(false);
-    };
-    let TierDeleteDispatchRecord::Parent(parent) = record else {
-        return Err(Error::other("tier delete child exists beside a legacy root manifest"));
-    };
-    if parent.bucket != manifest.bucket
-        || parent.bucket_incarnation != manifest.bucket_incarnation
-        || parent.prefix != manifest.prefix
-        || parent.topology_generation != manifest.topology_generation
-    {
-        return Err(Error::other("tier delete child parent identity changed during recovery"));
-    }
-    let Some(binding) = parent.active_chunk.as_ref() else {
-        return Ok(false);
-    };
-    if binding.manifest_object != manifest_name {
-        return Ok(false);
-    }
-    if parent.state != TierDeleteDispatchParentState::Active
-        || !tier_delete_dispatch_child_matches_parent(&parent, binding, manifest)
-    {
-        return Err(Error::other("tier delete child binding is inconsistent during recovery"));
-    }
-    Ok(true)
+    manifest_name: &'a str,
+    manifest: &'a TierDeleteDispatchManifest,
+) -> BoxFuture<'a, Result<bool>> {
+    Box::pin(async move {
+        let parent_name =
+            tier_delete_dispatch_manifest_object_name(&manifest.bucket, manifest.bucket_incarnation, &manifest.prefix);
+        if parent_name == manifest_name {
+            return Ok(false);
+        }
+        let Some((record, _)) = read_tier_delete_dispatch_record(api, &parent_name).await? else {
+            return Ok(false);
+        };
+        let TierDeleteDispatchRecord::Parent(parent) = record else {
+            return Err(Error::other("tier delete child exists beside a legacy root manifest"));
+        };
+        if parent.bucket != manifest.bucket
+            || parent.bucket_incarnation != manifest.bucket_incarnation
+            || parent.prefix != manifest.prefix
+            || parent.topology_generation != manifest.topology_generation
+        {
+            return Err(Error::other("tier delete child parent identity changed during recovery"));
+        }
+        let Some(binding) = parent.active_chunk.as_ref() else {
+            return Ok(false);
+        };
+        if binding.manifest_object != manifest_name {
+            return Ok(false);
+        }
+        if parent.state != TierDeleteDispatchParentState::Active
+            || !tier_delete_dispatch_child_matches_parent(&parent, binding, manifest)
+        {
+            return Err(Error::other("tier delete child binding is inconsistent during recovery"));
+        }
+        Ok(true)
+    })
 }
 
-async fn authorized_dispatch_all_committed(
+fn authorized_dispatch_all_committed<'a>(
     api: Arc<ECStore>,
-    manifest_object: &str,
-    manifest: &TierDeleteDispatchManifest,
-    fences_current: &impl Fn() -> bool,
-) -> Result<bool> {
-    ensure_tier_delete_dispatch_member_scan_fence(fences_current)?;
-    let stopped = Arc::new(AtomicBool::new(false));
-    let make_read = |name: String| {
-        let api = api.clone();
-        let stopped = stopped.clone();
-        async move {
-            if stopped.load(Ordering::Acquire) {
-                return Ok::<_, Error>(TierDeleteJournalState::Committed);
-            }
-            let result = async {
-                ensure_tier_delete_dispatch_member_scan_fence(fences_current)?;
-                #[cfg(all(test, feature = "test-util"))]
-                let _test_permit =
-                    tier_delete_dispatch_member_read_test_hook(TierDeleteDispatchMemberReadTestStage::Authorized).await;
-                ensure_tier_delete_dispatch_member_scan_fence(fences_current)?;
-                let observed = read_tier_delete_journal_with_etag(api.clone(), &name).await?;
-                ensure_tier_delete_dispatch_member_scan_fence(fences_current)?;
-                let (entry, _) = observed
-                    .ok_or_else(|| Error::other("authorized tier delete dispatch manifest references a missing journal"))?;
-                validate_bound_journal(manifest, manifest_object, &name, &entry)?;
-                #[cfg(all(test, feature = "test-util"))]
-                tier_delete_dispatch_authorized_progress_test_observed();
-                record_tier_delete_journal_progress_fenced(api, &name, &entry, fences_current).await?;
-                Ok(entry.state)
-            }
-            .await;
-            if result.is_err() {
-                stopped.store(true, Ordering::Release);
-            }
-            result
-        }
-    };
-    let mut next = 0;
-    let mut reads = futures::stream::FuturesUnordered::new();
-    while next < manifest.journal_names.len() && reads.len() < TIER_DELETE_DISPATCH_MEMBER_READ_CONCURRENCY {
-        reads.push(make_read(manifest.journal_names[next].clone()));
-        next += 1;
-    }
-    let mut all_committed = true;
-    let mut first_error = None;
-    while let Some(result) = reads.next().await {
-        match result {
-            Ok(TierDeleteJournalState::Committed) => {}
-            Ok(TierDeleteJournalState::Dispatched) => all_committed = false,
-            Ok(TierDeleteJournalState::Prepared) if first_error.is_none() => {
-                first_error = Some(Error::other(
-                    "authorized tier delete dispatch contains a journal that was never dispatched",
-                ));
-            }
-            Ok(TierDeleteJournalState::Prepared) => {}
-            Err(err) if first_error.is_none() => first_error = Some(err),
-            Err(_) => {}
-        }
-        if first_error.is_some() {
-            stopped.store(true, Ordering::Release);
-        } else if !stopped.load(Ordering::Acquire) {
-            if let Err(err) = ensure_tier_delete_dispatch_member_scan_fence(fences_current) {
-                stopped.store(true, Ordering::Release);
-                first_error = Some(err);
-            } else if next < manifest.journal_names.len() {
-                reads.push(make_read(manifest.journal_names[next].clone()));
-                next += 1;
-            }
-        }
-    }
-    match first_error {
-        Some(err) => Err(err),
-        None => Ok(all_committed),
-    }
-}
-
-async fn completed_dispatch_has_present_journal(
-    api: Arc<ECStore>,
-    manifest_object: &str,
-    manifest: &TierDeleteDispatchManifest,
-    fences_current: &impl Fn() -> bool,
-) -> Result<bool> {
-    for chunk in manifest.journal_names.chunks(TIER_DELETE_DISPATCH_MEMBER_READ_CONCURRENCY) {
+    manifest_object: &'a str,
+    manifest: &'a TierDeleteDispatchManifest,
+    fences_current: &'a (impl Fn() -> bool + Sync),
+) -> BoxFuture<'a, Result<bool>> {
+    Box::pin(async move {
         ensure_tier_delete_dispatch_member_scan_fence(fences_current)?;
         let stopped = Arc::new(AtomicBool::new(false));
-        let mut reads = futures::stream::iter(chunk.iter().cloned().map(|name| {
+        let make_read = |name: String| {
             let api = api.clone();
             let stopped = stopped.clone();
             async move {
                 if stopped.load(Ordering::Acquire) {
-                    return Ok::<_, Error>(None);
+                    return Ok::<_, Error>(TierDeleteJournalState::Committed);
                 }
                 let result = async {
                     ensure_tier_delete_dispatch_member_scan_fence(fences_current)?;
                     #[cfg(all(test, feature = "test-util"))]
                     let _test_permit =
-                        tier_delete_dispatch_member_read_test_hook(TierDeleteDispatchMemberReadTestStage::Completed).await;
+                        tier_delete_dispatch_member_read_test_hook(TierDeleteDispatchMemberReadTestStage::Authorized).await;
                     ensure_tier_delete_dispatch_member_scan_fence(fences_current)?;
-                    let observed = read_tier_delete_journal_with_etag(api, &name).await?;
+                    let observed = read_tier_delete_journal_with_etag(api.clone(), &name).await?;
                     ensure_tier_delete_dispatch_member_scan_fence(fences_current)?;
-                    let Some((entry, _)) = observed else {
-                        return Ok(None);
-                    };
+                    let (entry, _) = observed
+                        .ok_or_else(|| Error::other("authorized tier delete dispatch manifest references a missing journal"))?;
                     validate_bound_journal(manifest, manifest_object, &name, &entry)?;
-                    if entry.state != TierDeleteJournalState::Committed {
-                        return Err(Error::other("completed tier delete dispatch contains an uncommitted journal"));
-                    }
-                    Ok(Some((name, entry)))
+                    #[cfg(all(test, feature = "test-util"))]
+                    tier_delete_dispatch_authorized_progress_test_observed();
+                    record_tier_delete_journal_progress_fenced(api, &name, &entry, fences_current).await?;
+                    Ok(entry.state)
                 }
                 .await;
                 if result.is_err() {
@@ -5008,106 +5107,164 @@ async fn completed_dispatch_has_present_journal(
                 }
                 result
             }
-        }))
-        .buffer_unordered(TIER_DELETE_DISPATCH_MEMBER_READ_CONCURRENCY);
-        let mut present = None;
+        };
+        let mut next = 0;
+        let mut reads = futures::stream::FuturesUnordered::new();
+        while next < manifest.journal_names.len() && reads.len() < TIER_DELETE_DISPATCH_MEMBER_READ_CONCURRENCY {
+            reads.push(make_read(manifest.journal_names[next].clone()));
+            next += 1;
+        }
+        let mut all_committed = true;
         let mut first_error = None;
         while let Some(result) = reads.next().await {
             match result {
-                Ok(Some(found)) if present.is_none() => present = Some(found),
-                Ok(_) => {}
+                Ok(TierDeleteJournalState::Committed) => {}
+                Ok(TierDeleteJournalState::Dispatched) => all_committed = false,
+                Ok(TierDeleteJournalState::Prepared) if first_error.is_none() => {
+                    first_error = Some(Error::other(
+                        "authorized tier delete dispatch contains a journal that was never dispatched",
+                    ));
+                }
+                Ok(TierDeleteJournalState::Prepared) => {}
                 Err(err) if first_error.is_none() => first_error = Some(err),
                 Err(_) => {}
             }
+            if first_error.is_some() {
+                stopped.store(true, Ordering::Release);
+            } else if !stopped.load(Ordering::Acquire) {
+                if let Err(err) = ensure_tier_delete_dispatch_member_scan_fence(fences_current) {
+                    stopped.store(true, Ordering::Release);
+                    first_error = Some(err);
+                } else if next < manifest.journal_names.len() {
+                    reads.push(make_read(manifest.journal_names[next].clone()));
+                    next += 1;
+                }
+            }
         }
-        if let Some(err) = first_error {
-            return Err(err);
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(all_committed),
         }
-        ensure_tier_delete_dispatch_member_scan_fence(fences_current)?;
-        if let Some((name, entry)) = present {
-            record_tier_delete_journal_progress_fenced(api.clone(), &name, &entry, fences_current).await?;
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    })
 }
 
-async fn process_tier_delete_dispatch_manifest(
+fn completed_dispatch_has_present_journal<'a>(
     api: Arc<ECStore>,
-    manifest_name: &str,
-    observed_before_lock: &TierDeleteDispatchManifest,
-    cancel_token: Option<&CancellationToken>,
-) -> Result<TierDeleteDispatchManifestRecoveryOutcome> {
-    if cancel_token.is_some_and(CancellationToken::is_cancelled) {
-        return Ok(TierDeleteDispatchManifestRecoveryOutcome::Retained);
-    }
-    // A stale/missing capability may inspect records but must never mutate or
-    // delete v6 evidence. The same proof is revalidated at every write edge.
-    let fleet_proof = acquire_matching_manifest_fleet_proof(observed_before_lock).map_err(Error::other)?;
-    let bucket_guard = api.acquire_bucket_lifecycle_write_lock(&observed_before_lock.bucket).await?;
-    if cancel_token.is_some_and(CancellationToken::is_cancelled) {
-        return Ok(TierDeleteDispatchManifestRecoveryOutcome::Retained);
-    }
-    let operation_lock = api
-        .new_ns_lock(RUSTFS_META_BUCKET, &tier_delete_dispatch_operation_lock_name(manifest_name))
-        .await?;
-    let operation_guard = operation_lock
-        .get_write_lock(crate::set_disk::get_lock_acquire_timeout())
-        .await?;
-    let (mut current, mut etag) = read_tier_delete_dispatch_manifest(api.clone(), manifest_name)
-        .await?
-        .ok_or_else(|| Error::ConfigNotFound)?;
-    if current.bucket != observed_before_lock.bucket
-        || !manifest_recovery_fences_current(&bucket_guard, &operation_guard, &fleet_proof, &current, cancel_token)
-    {
+    manifest_object: &'a str,
+    manifest: &'a TierDeleteDispatchManifest,
+    fences_current: &'a (impl Fn() -> bool + Sync),
+) -> BoxFuture<'a, Result<bool>> {
+    Box::pin(async move {
+        for chunk in manifest.journal_names.chunks(TIER_DELETE_DISPATCH_MEMBER_READ_CONCURRENCY) {
+            ensure_tier_delete_dispatch_member_scan_fence(fences_current)?;
+            let stopped = Arc::new(AtomicBool::new(false));
+            let mut reads = futures::stream::iter(chunk.iter().cloned().map(|name| {
+                let api = api.clone();
+                let stopped = stopped.clone();
+                async move {
+                    if stopped.load(Ordering::Acquire) {
+                        return Ok::<_, Error>(None);
+                    }
+                    let result = async {
+                        ensure_tier_delete_dispatch_member_scan_fence(fences_current)?;
+                        #[cfg(all(test, feature = "test-util"))]
+                        let _test_permit =
+                            tier_delete_dispatch_member_read_test_hook(TierDeleteDispatchMemberReadTestStage::Completed).await;
+                        ensure_tier_delete_dispatch_member_scan_fence(fences_current)?;
+                        let observed = read_tier_delete_journal_with_etag(api, &name).await?;
+                        ensure_tier_delete_dispatch_member_scan_fence(fences_current)?;
+                        let Some((entry, _)) = observed else {
+                            return Ok(None);
+                        };
+                        validate_bound_journal(manifest, manifest_object, &name, &entry)?;
+                        if entry.state != TierDeleteJournalState::Committed {
+                            return Err(Error::other("completed tier delete dispatch contains an uncommitted journal"));
+                        }
+                        Ok(Some((name, entry)))
+                    }
+                    .await;
+                    if result.is_err() {
+                        stopped.store(true, Ordering::Release);
+                    }
+                    result
+                }
+            }))
+            .buffer_unordered(TIER_DELETE_DISPATCH_MEMBER_READ_CONCURRENCY);
+            let mut present = None;
+            let mut first_error = None;
+            while let Some(result) = reads.next().await {
+                match result {
+                    Ok(Some(found)) if present.is_none() => present = Some(found),
+                    Ok(_) => {}
+                    Err(err) if first_error.is_none() => first_error = Some(err),
+                    Err(_) => {}
+                }
+            }
+            if let Some(err) = first_error {
+                return Err(err);
+            }
+            ensure_tier_delete_dispatch_member_scan_fence(fences_current)?;
+            if let Some((name, entry)) = present {
+                record_tier_delete_journal_progress_fenced(api.clone(), &name, &entry, fences_current).await?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })
+}
+
+fn process_tier_delete_dispatch_manifest<'a>(
+    api: Arc<ECStore>,
+    manifest_name: &'a str,
+    observed_before_lock: &'a TierDeleteDispatchManifest,
+    cancel_token: Option<&'a CancellationToken>,
+) -> BoxFuture<'a, Result<TierDeleteDispatchManifestRecoveryOutcome>> {
+    Box::pin(async move {
         if cancel_token.is_some_and(CancellationToken::is_cancelled) {
             return Ok(TierDeleteDispatchManifestRecoveryOutcome::Retained);
         }
-        return Err(Error::other("tier delete dispatch manifest recovery fence changed"));
-    }
-    let child_bound_to_active_parent =
-        child_dispatch_manifest_is_bound_to_active_parent(api.clone(), manifest_name, &current).await?;
-    {
-        let fences_current =
-            || manifest_recovery_fences_current(&bucket_guard, &operation_guard, &fleet_proof, &current, cancel_token);
-        // A prior target PUT may have committed before its temporary capacity
-        // progress save. When recovery observes that checkpoint as current,
-        // no state CAS is left to trigger the normal already-committed path;
-        // reconcile the exact deterministic intent before any later journal
-        // mutation can be admitted.
-        let current_data = encode_tier_delete_dispatch_manifest(&current)?;
-        let _ = save_decommission_manifest_checkpoint_if_match(api.clone(), manifest_name, &current_data, &etag, &fences_current)
+        // A stale/missing capability may inspect records but must never mutate or
+        // delete v6 evidence. The same proof is revalidated at every write edge.
+        let fleet_proof = acquire_matching_manifest_fleet_proof(observed_before_lock).map_err(Error::other)?;
+        let bucket_guard = api.acquire_bucket_lifecycle_write_lock(&observed_before_lock.bucket).await?;
+        if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+            return Ok(TierDeleteDispatchManifestRecoveryOutcome::Retained);
+        }
+        let operation_lock = api
+            .new_ns_lock(RUSTFS_META_BUCKET, &tier_delete_dispatch_operation_lock_name(manifest_name))
             .await?;
-        record_tier_delete_dispatch_manifest_progress_fenced(api.clone(), manifest_name, &current, &fences_current).await?;
-    }
-
-    if current.state == TierDeleteDispatchManifestState::Preparing {
-        let next = {
-            let fences_current =
-                || manifest_recovery_fences_current(&bucket_guard, &operation_guard, &fleet_proof, &current, cancel_token);
-            cas_tier_delete_dispatch_manifest_state(
-                api.clone(),
-                manifest_name,
-                &current,
-                &etag,
-                TierDeleteDispatchManifestState::Aborting,
-                &fences_current,
-            )
+        let operation_guard = operation_lock
+            .get_write_lock(crate::set_disk::get_lock_acquire_timeout())
+            .await?;
+        let (mut current, mut etag) = read_tier_delete_dispatch_manifest(api.clone(), manifest_name)
             .await?
-        };
-        (current, etag) = next;
-    }
-
-    if matches!(
-        current.state,
-        TierDeleteDispatchManifestState::Aborting | TierDeleteDispatchManifestState::Aborted
-    ) {
+            .ok_or_else(|| Error::ConfigNotFound)?;
+        if current.bucket != observed_before_lock.bucket
+            || !manifest_recovery_fences_current(&bucket_guard, &operation_guard, &fleet_proof, &current, cancel_token)
+        {
+            if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+                return Ok(TierDeleteDispatchManifestRecoveryOutcome::Retained);
+            }
+            return Err(Error::other("tier delete dispatch manifest recovery fence changed"));
+        }
+        let child_bound_to_active_parent =
+            child_dispatch_manifest_is_bound_to_active_parent(api.clone(), manifest_name, &current).await?;
         {
             let fences_current =
                 || manifest_recovery_fences_current(&bucket_guard, &operation_guard, &fleet_proof, &current, cancel_token);
-            delete_staged_dispatch_journal_set(api.clone(), manifest_name, &current, &fences_current).await?;
+            // A prior target PUT may have committed before its temporary capacity
+            // progress save. When recovery observes that checkpoint as current,
+            // no state CAS is left to trigger the normal already-committed path;
+            // reconcile the exact deterministic intent before any later journal
+            // mutation can be admitted.
+            let current_data = encode_tier_delete_dispatch_manifest(&current)?;
+            let _ =
+                save_decommission_manifest_checkpoint_if_match(api.clone(), manifest_name, &current_data, &etag, &fences_current)
+                    .await?;
+            record_tier_delete_dispatch_manifest_progress_fenced(api.clone(), manifest_name, &current, &fences_current).await?;
         }
-        if current.state == TierDeleteDispatchManifestState::Aborting {
+
+        if current.state == TierDeleteDispatchManifestState::Preparing {
             let next = {
                 let fences_current =
                     || manifest_recovery_fences_current(&bucket_guard, &operation_guard, &fleet_proof, &current, cancel_token);
@@ -5116,12 +5273,95 @@ async fn process_tier_delete_dispatch_manifest(
                     manifest_name,
                     &current,
                     &etag,
-                    TierDeleteDispatchManifestState::Aborted,
+                    TierDeleteDispatchManifestState::Aborting,
                     &fences_current,
                 )
                 .await?
             };
             (current, etag) = next;
+        }
+
+        if matches!(
+            current.state,
+            TierDeleteDispatchManifestState::Aborting | TierDeleteDispatchManifestState::Aborted
+        ) {
+            {
+                let fences_current =
+                    || manifest_recovery_fences_current(&bucket_guard, &operation_guard, &fleet_proof, &current, cancel_token);
+                delete_staged_dispatch_journal_set(api.clone(), manifest_name, &current, &fences_current).await?;
+            }
+            if current.state == TierDeleteDispatchManifestState::Aborting {
+                let next = {
+                    let fences_current = || {
+                        manifest_recovery_fences_current(&bucket_guard, &operation_guard, &fleet_proof, &current, cancel_token)
+                    };
+                    cas_tier_delete_dispatch_manifest_state(
+                        api.clone(),
+                        manifest_name,
+                        &current,
+                        &etag,
+                        TierDeleteDispatchManifestState::Aborted,
+                        &fences_current,
+                    )
+                    .await?
+                };
+                (current, etag) = next;
+            }
+            if !manifest_recovery_fences_current(&bucket_guard, &operation_guard, &fleet_proof, &current, cancel_token) {
+                if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+                    return Ok(TierDeleteDispatchManifestRecoveryOutcome::Retained);
+                }
+                return Err(Error::other("tier delete dispatch manifest recovery fence changed"));
+            }
+            validate_staged_dispatch_journal_set(api.clone(), manifest_name, &current, &|| {
+                manifest_recovery_fences_current(&bucket_guard, &operation_guard, &fleet_proof, &current, cancel_token)
+            })
+            .await?;
+            let fences_current =
+                || manifest_recovery_fences_current(&bucket_guard, &operation_guard, &fleet_proof, &current, cancel_token);
+            delete_tier_delete_dispatch_manifest_if_match_confirmed(api, manifest_name, &current, &etag, &fences_current).await?;
+            return Ok(TierDeleteDispatchManifestRecoveryOutcome::Deleted);
+        }
+
+        if current.state == TierDeleteDispatchManifestState::DispatchAuthorized {
+            let fences_current =
+                || manifest_recovery_fences_current(&bucket_guard, &operation_guard, &fleet_proof, &current, cancel_token);
+            if !authorized_dispatch_all_committed(api.clone(), manifest_name, &current, &fences_current).await? {
+                return Ok(TierDeleteDispatchManifestRecoveryOutcome::Retained);
+            }
+            let next = {
+                let fences_current =
+                    || manifest_recovery_fences_current(&bucket_guard, &operation_guard, &fleet_proof, &current, cancel_token);
+                cas_tier_delete_dispatch_manifest_state(
+                    api.clone(),
+                    manifest_name,
+                    &current,
+                    &etag,
+                    TierDeleteDispatchManifestState::Completed,
+                    &fences_current,
+                )
+                .await?
+            };
+            (current, etag) = next;
+            if !current.journal_names.is_empty() {
+                return Ok(TierDeleteDispatchManifestRecoveryOutcome::Advanced);
+            }
+        }
+
+        if current.state != TierDeleteDispatchManifestState::Completed {
+            return Err(Error::other("tier delete dispatch manifest has an unsupported recovery state"));
+        }
+        let fences_current =
+            || manifest_recovery_fences_current(&bucket_guard, &operation_guard, &fleet_proof, &current, cancel_token);
+        if completed_dispatch_has_present_journal(api.clone(), manifest_name, &current, &fences_current).await? {
+            return Ok(TierDeleteDispatchManifestRecoveryOutcome::Retained);
+        }
+        if child_bound_to_active_parent {
+            // The parent must observe the completed child and durably add its
+            // journal count before the child record can be removed.  Otherwise a
+            // concurrent child recovery could erase the only evidence needed to
+            // advance the parent's sequence.
+            return Ok(TierDeleteDispatchManifestRecoveryOutcome::Retained);
         }
         if !manifest_recovery_fences_current(&bucket_guard, &operation_guard, &fleet_proof, &current, cancel_token) {
             if cancel_token.is_some_and(CancellationToken::is_cancelled) {
@@ -5129,64 +5369,9 @@ async fn process_tier_delete_dispatch_manifest(
             }
             return Err(Error::other("tier delete dispatch manifest recovery fence changed"));
         }
-        validate_staged_dispatch_journal_set(api.clone(), manifest_name, &current, &|| {
-            manifest_recovery_fences_current(&bucket_guard, &operation_guard, &fleet_proof, &current, cancel_token)
-        })
-        .await?;
-        let fences_current =
-            || manifest_recovery_fences_current(&bucket_guard, &operation_guard, &fleet_proof, &current, cancel_token);
         delete_tier_delete_dispatch_manifest_if_match_confirmed(api, manifest_name, &current, &etag, &fences_current).await?;
-        return Ok(TierDeleteDispatchManifestRecoveryOutcome::Deleted);
-    }
-
-    if current.state == TierDeleteDispatchManifestState::DispatchAuthorized {
-        let fences_current =
-            || manifest_recovery_fences_current(&bucket_guard, &operation_guard, &fleet_proof, &current, cancel_token);
-        if !authorized_dispatch_all_committed(api.clone(), manifest_name, &current, &fences_current).await? {
-            return Ok(TierDeleteDispatchManifestRecoveryOutcome::Retained);
-        }
-        let next = {
-            let fences_current =
-                || manifest_recovery_fences_current(&bucket_guard, &operation_guard, &fleet_proof, &current, cancel_token);
-            cas_tier_delete_dispatch_manifest_state(
-                api.clone(),
-                manifest_name,
-                &current,
-                &etag,
-                TierDeleteDispatchManifestState::Completed,
-                &fences_current,
-            )
-            .await?
-        };
-        (current, etag) = next;
-        if !current.journal_names.is_empty() {
-            return Ok(TierDeleteDispatchManifestRecoveryOutcome::Advanced);
-        }
-    }
-
-    if current.state != TierDeleteDispatchManifestState::Completed {
-        return Err(Error::other("tier delete dispatch manifest has an unsupported recovery state"));
-    }
-    let fences_current =
-        || manifest_recovery_fences_current(&bucket_guard, &operation_guard, &fleet_proof, &current, cancel_token);
-    if completed_dispatch_has_present_journal(api.clone(), manifest_name, &current, &fences_current).await? {
-        return Ok(TierDeleteDispatchManifestRecoveryOutcome::Retained);
-    }
-    if child_bound_to_active_parent {
-        // The parent must observe the completed child and durably add its
-        // journal count before the child record can be removed.  Otherwise a
-        // concurrent child recovery could erase the only evidence needed to
-        // advance the parent's sequence.
-        return Ok(TierDeleteDispatchManifestRecoveryOutcome::Retained);
-    }
-    if !manifest_recovery_fences_current(&bucket_guard, &operation_guard, &fleet_proof, &current, cancel_token) {
-        if cancel_token.is_some_and(CancellationToken::is_cancelled) {
-            return Ok(TierDeleteDispatchManifestRecoveryOutcome::Retained);
-        }
-        return Err(Error::other("tier delete dispatch manifest recovery fence changed"));
-    }
-    delete_tier_delete_dispatch_manifest_if_match_confirmed(api, manifest_name, &current, &etag, &fences_current).await?;
-    Ok(TierDeleteDispatchManifestRecoveryOutcome::Deleted)
+        Ok(TierDeleteDispatchManifestRecoveryOutcome::Deleted)
+    })
 }
 
 #[cfg(all(test, feature = "test-util"))]
@@ -5263,164 +5448,168 @@ impl Drop for TierDeleteDispatchManifestRecoveryGuard {
     }
 }
 
-async fn recover_tier_delete_dispatch_manifest_object(
+fn recover_tier_delete_dispatch_manifest_object(
     api: Arc<ECStore>,
     object_name: String,
     cancel_token: Option<CancellationToken>,
-) -> TierDeleteDispatchManifestScanOutcome {
-    if cancel_token.as_ref().is_some_and(CancellationToken::is_cancelled) {
-        return TierDeleteDispatchManifestScanOutcome::Retained;
-    }
-    let data = match config_boundary::read_config(api.clone(), &object_name).await {
-        Ok(data) => data,
-        Err(Error::ConfigNotFound) | Err(Error::FileNotFound) => {
-            return TierDeleteDispatchManifestScanOutcome::Converged;
-        }
-        Err(err) => {
-            warn!(
-                event = EVENT_LIFECYCLE_TIER_DELETE_JOURNAL,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_LIFECYCLE,
-                manifest_object = %object_name,
-                error = ?err,
-                "Failed to read tier delete dispatch manifest"
-            );
-            return TierDeleteDispatchManifestScanOutcome::Failed;
-        }
-    };
-    let record = match decode_tier_delete_dispatch_record(&data, &object_name) {
-        Ok(record) => record,
-        Err(err) => {
-            warn!(
-                event = EVENT_LIFECYCLE_TIER_DELETE_JOURNAL,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_LIFECYCLE,
-                manifest_object = %object_name,
-                error = ?err,
-                "Invalid tier delete dispatch record is quarantined"
-            );
-            return TierDeleteDispatchManifestScanOutcome::Failed;
-        }
-    };
-    let operation_id = match &record {
-        TierDeleteDispatchRecord::Manifest(manifest) => manifest.operation_id,
-        TierDeleteDispatchRecord::Parent(parent) => parent.operation_id,
-    };
-    match api
-        .durable_ilm_terminal_receipt_covers_active_source(&object_name, &data)
-        .await
-    {
-        Ok(true) => {
-            // The remaining copy is the decommission source checkpoint. Its
-            // target-side terminal receipt makes the logical operation
-            // complete; only decommission verification may remove it.
+) -> BoxFuture<'static, TierDeleteDispatchManifestScanOutcome> {
+    Box::pin(async move {
+        if cancel_token.as_ref().is_some_and(CancellationToken::is_cancelled) {
             return TierDeleteDispatchManifestScanOutcome::Retained;
         }
-        Ok(false) => {}
-        Err(err) => {
-            debug!(
-                event = EVENT_LIFECYCLE_TIER_DELETE_JOURNAL,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_LIFECYCLE,
-                manifest_object = %object_name,
-                operation_id = %operation_id,
-                error = ?err,
-                "Tier delete dispatch terminal source proof will retry later"
-            );
-            return TierDeleteDispatchManifestScanOutcome::Failed;
+        let data = match config_boundary::read_config(api.clone(), &object_name).await {
+            Ok(data) => data,
+            Err(Error::ConfigNotFound) | Err(Error::FileNotFound) => {
+                return TierDeleteDispatchManifestScanOutcome::Converged;
+            }
+            Err(err) => {
+                warn!(
+                    event = EVENT_LIFECYCLE_TIER_DELETE_JOURNAL,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_LIFECYCLE,
+                    manifest_object = %object_name,
+                    error = ?err,
+                    "Failed to read tier delete dispatch manifest"
+                );
+                return TierDeleteDispatchManifestScanOutcome::Failed;
+            }
+        };
+        let record = match decode_tier_delete_dispatch_record(&data, &object_name) {
+            Ok(record) => record,
+            Err(err) => {
+                warn!(
+                    event = EVENT_LIFECYCLE_TIER_DELETE_JOURNAL,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_LIFECYCLE,
+                    manifest_object = %object_name,
+                    error = ?err,
+                    "Invalid tier delete dispatch record is quarantined"
+                );
+                return TierDeleteDispatchManifestScanOutcome::Failed;
+            }
+        };
+        let operation_id = match &record {
+            TierDeleteDispatchRecord::Manifest(manifest) => manifest.operation_id,
+            TierDeleteDispatchRecord::Parent(parent) => parent.operation_id,
+        };
+        match api
+            .durable_ilm_terminal_receipt_covers_active_source(&object_name, &data)
+            .await
+        {
+            Ok(true) => {
+                // The remaining copy is the decommission source checkpoint. Its
+                // target-side terminal receipt makes the logical operation
+                // complete; only decommission verification may remove it.
+                return TierDeleteDispatchManifestScanOutcome::Retained;
+            }
+            Ok(false) => {}
+            Err(err) => {
+                debug!(
+                    event = EVENT_LIFECYCLE_TIER_DELETE_JOURNAL,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_LIFECYCLE,
+                    manifest_object = %object_name,
+                    operation_id = %operation_id,
+                    error = ?err,
+                    "Tier delete dispatch terminal source proof will retry later"
+                );
+                return TierDeleteDispatchManifestScanOutcome::Failed;
+            }
         }
-    }
-    let state = match &record {
-        TierDeleteDispatchRecord::Manifest(manifest) => format!("{:?}", manifest.state),
-        TierDeleteDispatchRecord::Parent(parent) => format!("parent::{:?}", parent.state),
-    };
-    let result = match &record {
-        TierDeleteDispatchRecord::Manifest(manifest) => {
-            process_tier_delete_dispatch_manifest(api, &object_name, manifest, cancel_token.as_ref()).await
+        let state = match &record {
+            TierDeleteDispatchRecord::Manifest(manifest) => format!("{:?}", manifest.state),
+            TierDeleteDispatchRecord::Parent(parent) => format!("parent::{:?}", parent.state),
+        };
+        let result = match &record {
+            TierDeleteDispatchRecord::Manifest(manifest) => {
+                process_tier_delete_dispatch_manifest(api, &object_name, manifest, cancel_token.as_ref()).await
+            }
+            TierDeleteDispatchRecord::Parent(parent) => {
+                process_tier_delete_dispatch_parent(api, &object_name, parent, cancel_token.as_ref()).await
+            }
+        };
+        if cancel_token.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            // Cancellation is cooperative: every admitted mutation above has
+            // already returned while the operation/fleet guards and registry
+            // permit were still held. Durable partial progress is intentionally
+            // retained for a fresh store instance to replay.
+            return TierDeleteDispatchManifestScanOutcome::Retained;
         }
-        TierDeleteDispatchRecord::Parent(parent) => {
-            process_tier_delete_dispatch_parent(api, &object_name, parent, cancel_token.as_ref()).await
+        match result {
+            Ok(TierDeleteDispatchManifestRecoveryOutcome::Advanced) => TierDeleteDispatchManifestScanOutcome::Advanced,
+            Ok(TierDeleteDispatchManifestRecoveryOutcome::Deleted) => TierDeleteDispatchManifestScanOutcome::Deleted,
+            Ok(TierDeleteDispatchManifestRecoveryOutcome::Retained) => TierDeleteDispatchManifestScanOutcome::Retained,
+            Err(Error::ConfigNotFound) => TierDeleteDispatchManifestScanOutcome::Converged,
+            Err(err) => {
+                debug!(
+                    event = EVENT_LIFECYCLE_TIER_DELETE_JOURNAL,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_LIFECYCLE,
+                    manifest_object = %object_name,
+                    operation_id = %operation_id,
+                    state = %state,
+                    error = ?err,
+                    "Tier delete dispatch manifest recovery will retry later"
+                );
+                TierDeleteDispatchManifestScanOutcome::Failed
+            }
         }
-    };
-    if cancel_token.as_ref().is_some_and(CancellationToken::is_cancelled) {
-        // Cancellation is cooperative: every admitted mutation above has
-        // already returned while the operation/fleet guards and registry
-        // permit were still held. Durable partial progress is intentionally
-        // retained for a fresh store instance to replay.
-        return TierDeleteDispatchManifestScanOutcome::Retained;
-    }
-    match result {
-        Ok(TierDeleteDispatchManifestRecoveryOutcome::Advanced) => TierDeleteDispatchManifestScanOutcome::Advanced,
-        Ok(TierDeleteDispatchManifestRecoveryOutcome::Deleted) => TierDeleteDispatchManifestScanOutcome::Deleted,
-        Ok(TierDeleteDispatchManifestRecoveryOutcome::Retained) => TierDeleteDispatchManifestScanOutcome::Retained,
-        Err(Error::ConfigNotFound) => TierDeleteDispatchManifestScanOutcome::Converged,
-        Err(err) => {
-            debug!(
-                event = EVENT_LIFECYCLE_TIER_DELETE_JOURNAL,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_LIFECYCLE,
-                manifest_object = %object_name,
-                operation_id = %operation_id,
-                state = %state,
-                error = ?err,
-                "Tier delete dispatch manifest recovery will retry later"
-            );
-            TierDeleteDispatchManifestScanOutcome::Failed
-        }
-    }
+    })
 }
 
-async fn schedule_tier_delete_dispatch_manifest_recovery(
+fn schedule_tier_delete_dispatch_manifest_recovery(
     api: Arc<ECStore>,
     object_name: String,
     recovery_timeout: Duration,
-) -> TierDeleteDispatchManifestScanOutcome {
-    let Some(guard) = TierDeleteDispatchManifestRecoveryGuard::try_acquire(api.id, &object_name) else {
-        // A prior page timed out while this manifest was still running, or the
-        // per-store worker budget is full. Do not queue an operation-lock or
-        // worker-permit waiter: the durable record will be observed by a later
-        // page after an active worker converges or releases its permit.
-        return TierDeleteDispatchManifestScanOutcome::Retained;
-    };
-    let log_name = object_name.clone();
-    let cancel_token = api.ctx.background_cancel_token();
-    let mut recovery = tokio::spawn(async move {
-        let _guard = guard;
-        // Never drop an in-flight recovery on shutdown: lower config writes
-        // may hand their physical commit to a detached task. The token is a
-        // cooperative admission fence, so already-started mutations drain
-        // under the same bucket/operation/fleet guards and registry permit.
-        recover_tier_delete_dispatch_manifest_object(api, object_name, cancel_token).await
-    });
-    match tokio::time::timeout(recovery_timeout, &mut recovery).await {
-        Ok(Ok(outcome)) => outcome,
-        Ok(Err(err)) => {
-            warn!(
-                event = EVENT_LIFECYCLE_TIER_DELETE_JOURNAL,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_LIFECYCLE,
-                manifest_object = %log_name,
-                error = ?err,
-                "Tier delete dispatch manifest recovery task failed and will retry later"
-            );
-            TierDeleteDispatchManifestScanOutcome::Failed
+) -> BoxFuture<'static, TierDeleteDispatchManifestScanOutcome> {
+    Box::pin(async move {
+        let Some(guard) = TierDeleteDispatchManifestRecoveryGuard::try_acquire(api.id, &object_name) else {
+            // A prior page timed out while this manifest was still running, or the
+            // per-store worker budget is full. Do not queue an operation-lock or
+            // worker-permit waiter: the durable record will be observed by a later
+            // page after an active worker converges or releases its permit.
+            return TierDeleteDispatchManifestScanOutcome::Retained;
+        };
+        let log_name = object_name.clone();
+        let cancel_token = api.ctx.background_cancel_token();
+        let mut recovery = tokio::spawn(async move {
+            let _guard = guard;
+            // Never drop an in-flight recovery on shutdown: lower config writes
+            // may hand their physical commit to a detached task. The token is a
+            // cooperative admission fence, so already-started mutations drain
+            // under the same bucket/operation/fleet guards and registry permit.
+            recover_tier_delete_dispatch_manifest_object(api, object_name, cancel_token).await
+        });
+        match tokio::time::timeout(recovery_timeout, &mut recovery).await {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(err)) => {
+                warn!(
+                    event = EVENT_LIFECYCLE_TIER_DELETE_JOURNAL,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_LIFECYCLE,
+                    manifest_object = %log_name,
+                    error = ?err,
+                    "Tier delete dispatch manifest recovery task failed and will retry later"
+                );
+                TierDeleteDispatchManifestScanOutcome::Failed
+            }
+            Err(_) => {
+                // Dropping a Tokio JoinHandle detaches rather than cancels the
+                // task. The per-store/object guard keeps later pages from queuing
+                // duplicates while this bounded worker continues toward the tail
+                // of a large manifest under the same operation/fleet fences.
+                warn!(
+                    event = EVENT_LIFECYCLE_TIER_DELETE_JOURNAL,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_LIFECYCLE,
+                    manifest_object = %log_name,
+                    timeout_seconds = recovery_timeout.as_secs_f64(),
+                    "Tier delete dispatch manifest recovery exceeded its page budget and continues in the background"
+                );
+                TierDeleteDispatchManifestScanOutcome::Failed
+            }
         }
-        Err(_) => {
-            // Dropping a Tokio JoinHandle detaches rather than cancels the
-            // task. The per-store/object guard keeps later pages from queuing
-            // duplicates while this bounded worker continues toward the tail
-            // of a large manifest under the same operation/fleet fences.
-            warn!(
-                event = EVENT_LIFECYCLE_TIER_DELETE_JOURNAL,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_LIFECYCLE,
-                manifest_object = %log_name,
-                timeout_seconds = recovery_timeout.as_secs_f64(),
-                "Tier delete dispatch manifest recovery exceeded its page budget and continues in the background"
-            );
-            TierDeleteDispatchManifestScanOutcome::Failed
-        }
-    }
+    })
 }
 
 fn schedule_aborted_tier_delete_dispatch_cleanup(api: Arc<ECStore>, manifest_name: String) {
@@ -5477,55 +5666,57 @@ pub(crate) async fn tier_delete_dispatch_manifest_operation_lock_held_for_test(a
     lock.get_write_lock(Duration::from_millis(20)).await.is_err()
 }
 
-pub async fn recover_tier_delete_dispatch_manifests(
+pub fn recover_tier_delete_dispatch_manifests(
     api: Arc<ECStore>,
     limit: usize,
     marker: Option<String>,
-) -> Result<TierDeleteDispatchManifestRecoveryStats> {
-    if limit == 0 {
-        return Err(Error::other("tier delete dispatch manifest recovery limit must be greater than zero"));
-    }
-    let list = api
-        .clone()
-        .list_objects_v2(
-            RUSTFS_META_BUCKET,
-            TIER_DELETE_DISPATCH_MANIFEST_PREFIX,
-            marker,
-            None,
-            i32::try_from(limit).unwrap_or(i32::MAX),
-            false,
-            None,
-            false,
-        )
-        .await?;
-    let mut stats = TierDeleteDispatchManifestRecoveryStats {
-        scanned: 0,
-        advanced: 0,
-        deleted: 0,
-        retained: 0,
-        failed: 0,
-        next_marker: list.next_continuation_token,
-        truncated: list.is_truncated,
-    };
-    let mut recoveries = futures::stream::iter(list.objects.into_iter().map(|object| {
-        let api = api.clone();
-        async move {
-            schedule_tier_delete_dispatch_manifest_recovery(api, object.name, TIER_DELETE_DISPATCH_MANIFEST_RECOVERY_TIMEOUT)
-                .await
+) -> BoxFuture<'static, Result<TierDeleteDispatchManifestRecoveryStats>> {
+    Box::pin(async move {
+        if limit == 0 {
+            return Err(Error::other("tier delete dispatch manifest recovery limit must be greater than zero"));
         }
-    }))
-    .buffer_unordered(TIER_DELETE_DISPATCH_MANIFEST_RECOVERY_CONCURRENCY);
-    while let Some(outcome) = recoveries.next().await {
-        stats.scanned += 1;
-        match outcome {
-            TierDeleteDispatchManifestScanOutcome::Advanced => stats.advanced += 1,
-            TierDeleteDispatchManifestScanOutcome::Deleted => stats.deleted += 1,
-            TierDeleteDispatchManifestScanOutcome::Retained => stats.retained += 1,
-            TierDeleteDispatchManifestScanOutcome::Failed => stats.failed += 1,
-            TierDeleteDispatchManifestScanOutcome::Converged => {}
+        let list = api
+            .clone()
+            .list_objects_v2(
+                RUSTFS_META_BUCKET,
+                TIER_DELETE_DISPATCH_MANIFEST_PREFIX,
+                marker,
+                None,
+                i32::try_from(limit).unwrap_or(i32::MAX),
+                false,
+                None,
+                false,
+            )
+            .await?;
+        let mut stats = TierDeleteDispatchManifestRecoveryStats {
+            scanned: 0,
+            advanced: 0,
+            deleted: 0,
+            retained: 0,
+            failed: 0,
+            next_marker: list.next_continuation_token,
+            truncated: list.is_truncated,
+        };
+        let mut recoveries = futures::stream::iter(list.objects.into_iter().map(|object| {
+            let api = api.clone();
+            async move {
+                schedule_tier_delete_dispatch_manifest_recovery(api, object.name, TIER_DELETE_DISPATCH_MANIFEST_RECOVERY_TIMEOUT)
+                    .await
+            }
+        }))
+        .buffer_unordered(TIER_DELETE_DISPATCH_MANIFEST_RECOVERY_CONCURRENCY);
+        while let Some(outcome) = recoveries.next().await {
+            stats.scanned += 1;
+            match outcome {
+                TierDeleteDispatchManifestScanOutcome::Advanced => stats.advanced += 1,
+                TierDeleteDispatchManifestScanOutcome::Deleted => stats.deleted += 1,
+                TierDeleteDispatchManifestScanOutcome::Retained => stats.retained += 1,
+                TierDeleteDispatchManifestScanOutcome::Failed => stats.failed += 1,
+                TierDeleteDispatchManifestScanOutcome::Converged => {}
+            }
         }
-    }
-    Ok(stats)
+        Ok(stats)
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5596,117 +5787,160 @@ fn legacy_tier_delete_control_is_scheduler_fence(control: &IlmRecoveryControl, i
     control.identity == *identity && control.owner.is_none() && !control.classification.permits_automatic_attempt()
 }
 
-async fn persist_legacy_tier_delete_recovery_control(
+fn persist_legacy_tier_delete_recovery_control<'a>(
     api: Arc<ECStore>,
-    object_name: &str,
-    observed_data: &[u8],
+    object_name: &'a str,
+    observed_data: &'a [u8],
     stable_operation_identity: String,
     (source_schema, record_class): (&'static str, &'static str),
     intended_classification: IlmRecoveryClassification,
     intended_error_code: IlmRecoveryErrorCode,
-) -> Result<()> {
-    let identity = IlmRecoveryControlIdentity {
-        protocol: IlmRecoveryProtocol::TierDeleteJournal,
-        canonical_source_path: object_name.to_string(),
-        stable_operation_identity,
-        record_class: record_class.to_string(),
-    };
-    let control_id = identity.source_operation_digest().map_err(Error::other)?;
-    match load_recovery_control(api.clone(), IlmRecoveryProtocol::TierDeleteJournal, &control_id).await {
-        Ok(observed) if legacy_tier_delete_control_is_scheduler_fence(&observed.control, &identity) => return Ok(()),
-        Ok(_) => return Err(Error::PreconditionFailed),
-        Err(Error::ConfigNotFound) => {}
-        Err(err) => return Err(err),
-    }
-
-    let source = observe_recovery_source(api.clone(), object_name, source_schema).await?;
-    let exact_source = source.is_consistent() && source.canonical_data.as_deref() == Some(observed_data);
-    let (classification, error_code) = if exact_source {
-        (intended_classification, intended_error_code)
-    } else {
-        (IlmRecoveryClassification::Corrupt, IlmRecoveryErrorCode::SourceDivergent)
-    };
-    let candidate = IlmRecoveryControl::new(
-        identity.clone(),
-        source.generation.clone(),
-        classification,
-        i64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos())
-            .map_err(|_| Error::other("tier delete journal recovery timestamp does not fit i64"))?,
-        error_code,
-    )
-    .map_err(Error::other)?;
-
-    match save_recovery_control_if_absent(api.clone(), &candidate).await {
-        Ok(()) | Err(Error::PreconditionFailed) => {}
-        Err(save_error) => match load_recovery_control(api.clone(), IlmRecoveryProtocol::TierDeleteJournal, &control_id).await {
-            Ok(observed)
-                if legacy_tier_delete_control_matches(
-                    &observed.control,
-                    &identity,
-                    &source.generation,
-                    classification,
-                    error_code,
-                ) =>
-            {
-                return Ok(());
-            }
-            Ok(_) | Err(_) => return Err(save_error),
-        },
-    }
-
-    let observed = load_recovery_control(api, IlmRecoveryProtocol::TierDeleteJournal, &control_id).await?;
-    if !legacy_tier_delete_control_matches(&observed.control, &identity, &source.generation, classification, error_code) {
-        return Err(Error::PreconditionFailed);
-    }
-    Ok(())
-}
-
-async fn retain_corrupt_legacy_tier_delete_journal(api: Arc<ECStore>, object_name: &str, data: &[u8]) -> Result<()> {
-    canonical_legacy_tier_delete_journal_identity(object_name)
-        .ok_or_else(|| Error::other("tier delete journal path is not canonical"))?;
-    persist_legacy_tier_delete_recovery_control(
-        api,
-        object_name,
-        data,
-        CORRUPT_TIER_DELETE_JOURNAL_IDENTITY.to_string(),
-        (TIER_DELETE_JOURNAL_UNKNOWN_RECOVERY_SCHEMA, TIER_DELETE_JOURNAL_CORRUPT_RECOVERY_CLASS),
-        IlmRecoveryClassification::Corrupt,
-        IlmRecoveryErrorCode::SourceCorrupt,
-    )
-    .await
-}
-
-async fn recover_tier_delete_journal_entry(api: Arc<ECStore>, object_name: String) -> TierDeleteJournalEntryRecoveryOutcome {
-    let data = match config_boundary::read_config(api.clone(), &object_name).await {
-        Ok(data) => data,
-        Err(Error::ConfigNotFound) => return TierDeleteJournalEntryRecoveryOutcome::Converged,
-        Err(err) => {
-            warn!(
-                event = EVENT_LIFECYCLE_TIER_DELETE_JOURNAL,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_LIFECYCLE,
-                journal_object = %object_name,
-                error = ?err,
-                "Failed to read tier delete journal entry"
-            );
-            return TierDeleteJournalEntryRecoveryOutcome::Failed;
+) -> BoxFuture<'a, Result<()>> {
+    Box::pin(async move {
+        let identity = IlmRecoveryControlIdentity {
+            protocol: IlmRecoveryProtocol::TierDeleteJournal,
+            canonical_source_path: object_name.to_string(),
+            stable_operation_identity,
+            record_class: record_class.to_string(),
+        };
+        let control_id = identity.source_operation_digest().map_err(Error::other)?;
+        match load_recovery_control(api.clone(), IlmRecoveryProtocol::TierDeleteJournal, &control_id).await {
+            Ok(observed) if legacy_tier_delete_control_is_scheduler_fence(&observed.control, &identity) => return Ok(()),
+            Ok(_) => return Err(Error::PreconditionFailed),
+            Err(Error::ConfigNotFound) => {}
+            Err(err) => return Err(err),
         }
-    };
 
-    let je = match decode_tier_delete_journal_entry(&data) {
-        Ok(je) => je,
-        Err(err) => {
+        let source = observe_recovery_source(api.clone(), object_name, source_schema).await?;
+        let exact_source = source.is_consistent() && source.canonical_data.as_deref() == Some(observed_data);
+        let (classification, error_code) = if exact_source {
+            (intended_classification, intended_error_code)
+        } else {
+            (IlmRecoveryClassification::Corrupt, IlmRecoveryErrorCode::SourceDivergent)
+        };
+        let candidate = IlmRecoveryControl::new(
+            identity.clone(),
+            source.generation.clone(),
+            classification,
+            i64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos())
+                .map_err(|_| Error::other("tier delete journal recovery timestamp does not fit i64"))?,
+            error_code,
+        )
+        .map_err(Error::other)?;
+
+        match save_recovery_control_if_absent(api.clone(), &candidate).await {
+            Ok(()) | Err(Error::PreconditionFailed) => {}
+            Err(save_error) => {
+                match load_recovery_control(api.clone(), IlmRecoveryProtocol::TierDeleteJournal, &control_id).await {
+                    Ok(observed)
+                        if legacy_tier_delete_control_matches(
+                            &observed.control,
+                            &identity,
+                            &source.generation,
+                            classification,
+                            error_code,
+                        ) =>
+                    {
+                        return Ok(());
+                    }
+                    Ok(_) | Err(_) => return Err(save_error),
+                }
+            }
+        }
+
+        let observed = load_recovery_control(api, IlmRecoveryProtocol::TierDeleteJournal, &control_id).await?;
+        if !legacy_tier_delete_control_matches(&observed.control, &identity, &source.generation, classification, error_code) {
+            return Err(Error::PreconditionFailed);
+        }
+        Ok(())
+    })
+}
+
+fn retain_corrupt_legacy_tier_delete_journal<'a>(
+    api: Arc<ECStore>,
+    object_name: &'a str,
+    data: &'a [u8],
+) -> BoxFuture<'a, Result<()>> {
+    Box::pin(async move {
+        canonical_legacy_tier_delete_journal_identity(object_name)
+            .ok_or_else(|| Error::other("tier delete journal path is not canonical"))?;
+        persist_legacy_tier_delete_recovery_control(
+            api,
+            object_name,
+            data,
+            CORRUPT_TIER_DELETE_JOURNAL_IDENTITY.to_string(),
+            (TIER_DELETE_JOURNAL_UNKNOWN_RECOVERY_SCHEMA, TIER_DELETE_JOURNAL_CORRUPT_RECOVERY_CLASS),
+            IlmRecoveryClassification::Corrupt,
+            IlmRecoveryErrorCode::SourceCorrupt,
+        )
+        .await
+    })
+}
+
+fn recover_tier_delete_journal_entry(
+    api: Arc<ECStore>,
+    object_name: String,
+) -> BoxFuture<'static, TierDeleteJournalEntryRecoveryOutcome> {
+    Box::pin(async move {
+        let data = match config_boundary::read_config(api.clone(), &object_name).await {
+            Ok(data) => data,
+            Err(Error::ConfigNotFound) => return TierDeleteJournalEntryRecoveryOutcome::Converged,
+            Err(err) => {
+                warn!(
+                    event = EVENT_LIFECYCLE_TIER_DELETE_JOURNAL,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_LIFECYCLE,
+                    journal_object = %object_name,
+                    error = ?err,
+                    "Failed to read tier delete journal entry"
+                );
+                return TierDeleteJournalEntryRecoveryOutcome::Failed;
+            }
+        };
+
+        let je = match decode_tier_delete_journal_entry(&data) {
+            Ok(je) => je,
+            Err(err) => {
+                if canonical_legacy_tier_delete_journal_identity(&object_name).is_some() {
+                    return match retain_corrupt_legacy_tier_delete_journal(api, &object_name, &data).await {
+                        Ok(()) => TierDeleteJournalEntryRecoveryOutcome::Retained,
+                        Err(control_error) => {
+                            warn!(
+                                event = EVENT_LIFECYCLE_TIER_DELETE_JOURNAL,
+                                component = LOG_COMPONENT_ECSTORE,
+                                subsystem = LOG_SUBSYSTEM_LIFECYCLE,
+                                journal_object = %object_name,
+                                error = ?control_error,
+                                "Failed to retain corrupt tier delete journal recovery control"
+                            );
+                            TierDeleteJournalEntryRecoveryOutcome::Failed
+                        }
+                    };
+                }
+                warn!(
+                    event = EVENT_LIFECYCLE_TIER_DELETE_JOURNAL,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_LIFECYCLE,
+                    journal_object = %object_name,
+                    error = ?err,
+                    "Failed to decode tier delete journal entry"
+                );
+                return TierDeleteJournalEntryRecoveryOutcome::Failed;
+            }
+        };
+
+        if tier_delete_journal_object_name(&je) != object_name {
             if canonical_legacy_tier_delete_journal_identity(&object_name).is_some() {
                 return match retain_corrupt_legacy_tier_delete_journal(api, &object_name, &data).await {
                     Ok(()) => TierDeleteJournalEntryRecoveryOutcome::Retained,
-                    Err(control_error) => {
+                    Err(err) => {
                         warn!(
                             event = EVENT_LIFECYCLE_TIER_DELETE_JOURNAL,
                             component = LOG_COMPONENT_ECSTORE,
                             subsystem = LOG_SUBSYSTEM_LIFECYCLE,
                             journal_object = %object_name,
-                            error = ?control_error,
-                            "Failed to retain corrupt tier delete journal recovery control"
+                            error = ?err,
+                            "Failed to retain mismatched tier delete journal recovery control"
                         );
                         TierDeleteJournalEntryRecoveryOutcome::Failed
                     }
@@ -5717,16 +5951,26 @@ async fn recover_tier_delete_journal_entry(api: Arc<ECStore>, object_name: Strin
                 component = LOG_COMPONENT_ECSTORE,
                 subsystem = LOG_SUBSYSTEM_LIFECYCLE,
                 journal_object = %object_name,
-                error = ?err,
-                "Failed to decode tier delete journal entry"
+                "Tier delete journal content does not match its object name and will be retained"
             );
             return TierDeleteJournalEntryRecoveryOutcome::Failed;
         }
-    };
 
-    if tier_delete_journal_object_name(&je) != object_name {
-        if canonical_legacy_tier_delete_journal_identity(&object_name).is_some() {
-            return match retain_corrupt_legacy_tier_delete_journal(api, &object_name, &data).await {
+        if let Some((source_schema, record_class)) = legacy_tier_delete_recovery_descriptor(&je) {
+            let stable_operation_identity = canonical_legacy_tier_delete_journal_identity(&object_name)
+                .expect("decoded legacy journal path was validated against its canonical object name")
+                .to_string();
+            return match persist_legacy_tier_delete_recovery_control(
+                api,
+                &object_name,
+                &data,
+                stable_operation_identity,
+                (source_schema, record_class),
+                IlmRecoveryClassification::RetainedAmbiguous,
+                IlmRecoveryErrorCode::RemoteVersionUnknown,
+            )
+            .await
+            {
                 Ok(()) => TierDeleteJournalEntryRecoveryOutcome::Retained,
                 Err(err) => {
                     warn!(
@@ -5735,95 +5979,34 @@ async fn recover_tier_delete_journal_entry(api: Arc<ECStore>, object_name: Strin
                         subsystem = LOG_SUBSYSTEM_LIFECYCLE,
                         journal_object = %object_name,
                         error = ?err,
-                        "Failed to retain mismatched tier delete journal recovery control"
+                        "Failed to retain legacy tier delete journal recovery control"
                     );
                     TierDeleteJournalEntryRecoveryOutcome::Failed
                 }
             };
         }
-        warn!(
-            event = EVENT_LIFECYCLE_TIER_DELETE_JOURNAL,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_LIFECYCLE,
-            journal_object = %object_name,
-            "Tier delete journal content does not match its object name and will be retained"
-        );
-        return TierDeleteJournalEntryRecoveryOutcome::Failed;
-    }
 
-    if let Some((source_schema, record_class)) = legacy_tier_delete_recovery_descriptor(&je) {
-        let stable_operation_identity = canonical_legacy_tier_delete_journal_identity(&object_name)
-            .expect("decoded legacy journal path was validated against its canonical object name")
-            .to_string();
-        return match persist_legacy_tier_delete_recovery_control(
-            api,
-            &object_name,
-            &data,
-            stable_operation_identity,
-            (source_schema, record_class),
-            IlmRecoveryClassification::RetainedAmbiguous,
-            IlmRecoveryErrorCode::RemoteVersionUnknown,
-        )
-        .await
+        match api
+            .durable_ilm_terminal_receipt_covers_active_source(&object_name, &data)
+            .await
         {
-            Ok(()) => TierDeleteJournalEntryRecoveryOutcome::Retained,
+            Ok(true) => return TierDeleteJournalEntryRecoveryOutcome::Retained,
+            Ok(false) => {}
             Err(err) => {
-                warn!(
+                debug!(
                     event = EVENT_LIFECYCLE_TIER_DELETE_JOURNAL,
                     component = LOG_COMPONENT_ECSTORE,
                     subsystem = LOG_SUBSYSTEM_LIFECYCLE,
                     journal_object = %object_name,
                     error = ?err,
-                    "Failed to retain legacy tier delete journal recovery control"
+                    "Tier delete journal terminal source proof will retry later"
                 );
-                TierDeleteJournalEntryRecoveryOutcome::Failed
+                return TierDeleteJournalEntryRecoveryOutcome::Failed;
             }
-        };
-    }
-
-    match api
-        .durable_ilm_terminal_receipt_covers_active_source(&object_name, &data)
-        .await
-    {
-        Ok(true) => return TierDeleteJournalEntryRecoveryOutcome::Retained,
-        Ok(false) => {}
-        Err(err) => {
-            debug!(
-                event = EVENT_LIFECYCLE_TIER_DELETE_JOURNAL,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_LIFECYCLE,
-                journal_object = %object_name,
-                error = ?err,
-                "Tier delete journal terminal source proof will retry later"
-            );
-            return TierDeleteJournalEntryRecoveryOutcome::Failed;
         }
-    }
 
-    if je.backend_identity.is_none() {
-        warn!(
-            event = EVENT_LIFECYCLE_TIER_DELETE_JOURNAL,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_LIFECYCLE,
-            journal_object = %object_name,
-            remote_object = %je.obj_name,
-            remote_version_id = %je.version_id,
-            tier = %je.tier_name,
-            "Legacy tier delete journal entry has no durable backend identity and will be retained"
-        );
-        return TierDeleteJournalEntryRecoveryOutcome::Failed;
-    }
-
-    match process_tier_delete_journal_entry(api, &je).await {
-        Ok(()) => TierDeleteJournalEntryRecoveryOutcome::Deleted,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            // Another recovery worker may have completed the same journal
-            // after this page was listed but before we acquired its recovery
-            // lock. The durable obligation has converged.
-            TierDeleteJournalEntryRecoveryOutcome::Converged
-        }
-        Err(err) => {
-            debug!(
+        if je.backend_identity.is_none() {
+            warn!(
                 event = EVENT_LIFECYCLE_TIER_DELETE_JOURNAL,
                 component = LOG_COMPONENT_ECSTORE,
                 subsystem = LOG_SUBSYSTEM_LIFECYCLE,
@@ -5831,81 +6014,106 @@ async fn recover_tier_delete_journal_entry(api: Arc<ECStore>, object_name: Strin
                 remote_object = %je.obj_name,
                 remote_version_id = %je.version_id,
                 tier = %je.tier_name,
-                error = ?err,
-                "Tier delete journal recovery will retry later"
+                "Legacy tier delete journal entry has no durable backend identity and will be retained"
             );
-            TierDeleteJournalEntryRecoveryOutcome::Failed
+            return TierDeleteJournalEntryRecoveryOutcome::Failed;
         }
-    }
+
+        match process_tier_delete_journal_entry(api, &je).await {
+            Ok(()) => TierDeleteJournalEntryRecoveryOutcome::Deleted,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // Another recovery worker may have completed the same journal
+                // after this page was listed but before we acquired its recovery
+                // lock. The durable obligation has converged.
+                TierDeleteJournalEntryRecoveryOutcome::Converged
+            }
+            Err(err) => {
+                debug!(
+                    event = EVENT_LIFECYCLE_TIER_DELETE_JOURNAL,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_LIFECYCLE,
+                    journal_object = %object_name,
+                    remote_object = %je.obj_name,
+                    remote_version_id = %je.version_id,
+                    tier = %je.tier_name,
+                    error = ?err,
+                    "Tier delete journal recovery will retry later"
+                );
+                TierDeleteJournalEntryRecoveryOutcome::Failed
+            }
+        }
+    })
 }
 
-pub async fn recover_tier_delete_journal_entries(
+pub fn recover_tier_delete_journal_entries(
     api: Arc<ECStore>,
     limit: usize,
     marker: Option<String>,
-) -> Result<TierDeleteJournalRecoveryStats> {
-    if limit == 0 {
-        return Err(Error::other("tier delete journal recovery limit must be greater than zero"));
-    }
+) -> BoxFuture<'static, Result<TierDeleteJournalRecoveryStats>> {
+    Box::pin(async move {
+        if limit == 0 {
+            return Err(Error::other("tier delete journal recovery limit must be greater than zero"));
+        }
 
-    let list = api
-        .clone()
-        .list_objects_v2(
-            RUSTFS_META_BUCKET,
-            TIER_DELETE_JOURNAL_PREFIX,
-            marker,
-            None,
-            i32::try_from(limit).unwrap_or(i32::MAX),
-            false,
-            None,
-            false,
-        )
-        .await?;
-
-    let mut stats = TierDeleteJournalRecoveryStats {
-        scanned: 0,
-        deleted: 0,
-        failed: 0,
-        next_marker: list.next_continuation_token,
-        truncated: list.is_truncated,
-    };
-    let mut recoveries = futures::stream::iter(list.objects.into_iter().map(|object| {
-        let api = api.clone();
-        async move {
-            let object_name = object.name;
-            match tokio::time::timeout(
-                TIER_DELETE_JOURNAL_ENTRY_RECOVERY_TIMEOUT,
-                recover_tier_delete_journal_entry(api, object_name.clone()),
+        let list = api
+            .clone()
+            .list_objects_v2(
+                RUSTFS_META_BUCKET,
+                TIER_DELETE_JOURNAL_PREFIX,
+                marker,
+                None,
+                i32::try_from(limit).unwrap_or(i32::MAX),
+                false,
+                None,
+                false,
             )
-            .await
-            {
-                Ok(outcome) => outcome,
-                Err(_) => {
-                    warn!(
-                        event = EVENT_LIFECYCLE_TIER_DELETE_JOURNAL,
-                        component = LOG_COMPONENT_ECSTORE,
-                        subsystem = LOG_SUBSYSTEM_LIFECYCLE,
-                        journal_object = %object_name,
-                        timeout_seconds = TIER_DELETE_JOURNAL_ENTRY_RECOVERY_TIMEOUT.as_secs(),
-                        "Tier delete journal entry recovery timed out and will retry after marker rotation"
-                    );
-                    TierDeleteJournalEntryRecoveryOutcome::Failed
+            .await?;
+
+        let mut stats = TierDeleteJournalRecoveryStats {
+            scanned: 0,
+            deleted: 0,
+            failed: 0,
+            next_marker: list.next_continuation_token,
+            truncated: list.is_truncated,
+        };
+        let mut recoveries = futures::stream::iter(list.objects.into_iter().map(|object| {
+            let api = api.clone();
+            async move {
+                let object_name = object.name;
+                match tokio::time::timeout(
+                    TIER_DELETE_JOURNAL_ENTRY_RECOVERY_TIMEOUT,
+                    recover_tier_delete_journal_entry(api, object_name.clone()),
+                )
+                .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(_) => {
+                        warn!(
+                            event = EVENT_LIFECYCLE_TIER_DELETE_JOURNAL,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_LIFECYCLE,
+                            journal_object = %object_name,
+                            timeout_seconds = TIER_DELETE_JOURNAL_ENTRY_RECOVERY_TIMEOUT.as_secs(),
+                            "Tier delete journal entry recovery timed out and will retry after marker rotation"
+                        );
+                        TierDeleteJournalEntryRecoveryOutcome::Failed
+                    }
                 }
             }
-        }
-    }))
-    .buffer_unordered(TIER_DELETE_JOURNAL_RECOVERY_CONCURRENCY);
+        }))
+        .buffer_unordered(TIER_DELETE_JOURNAL_RECOVERY_CONCURRENCY);
 
-    while let Some(outcome) = recoveries.next().await {
-        stats.scanned += 1;
-        match outcome {
-            TierDeleteJournalEntryRecoveryOutcome::Deleted => stats.deleted += 1,
-            TierDeleteJournalEntryRecoveryOutcome::Failed => stats.failed += 1,
-            TierDeleteJournalEntryRecoveryOutcome::Converged | TierDeleteJournalEntryRecoveryOutcome::Retained => {}
+        while let Some(outcome) = recoveries.next().await {
+            stats.scanned += 1;
+            match outcome {
+                TierDeleteJournalEntryRecoveryOutcome::Deleted => stats.deleted += 1,
+                TierDeleteJournalEntryRecoveryOutcome::Failed => stats.failed += 1,
+                TierDeleteJournalEntryRecoveryOutcome::Converged | TierDeleteJournalEntryRecoveryOutcome::Retained => {}
+            }
         }
-    }
 
-    Ok(stats)
+        Ok(stats)
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5951,145 +6159,157 @@ fn accumulate_tier_delete_journal_recovery_stats(
     total.truncated = page.truncated;
 }
 
-async fn recover_tier_delete_dispatch_manifest_pass_page(
+fn recover_tier_delete_dispatch_manifest_pass_page<'a>(
     api: Arc<ECStore>,
-    cancel_token: &CancellationToken,
-    marker: &mut Option<String>,
+    cancel_token: &'a CancellationToken,
+    marker: &'a mut Option<String>,
     deadline: tokio::time::Instant,
-    stats: &mut TierDeleteJournalRecoveryPassStats,
-) -> Option<TierDeleteJournalRecoveryPageStep> {
-    if cancel_token.is_cancelled() {
-        stats.canceled = true;
-        return None;
-    }
-    let remaining = remaining_recovery_pass_budget(deadline, stats)?;
-    let page_marker = marker.clone();
-    let recovery = recover_tier_delete_dispatch_manifests(api, DEFAULT_TIER_DELETE_JOURNAL_RECOVERY_LIMIT, page_marker.clone());
-    let page =
-        await_tier_delete_journal_recovery(cancel_token, remaining.min(TIER_DELETE_JOURNAL_RECOVERY_TIMEOUT), recovery).await;
-    let Some(page) = page else {
-        stats.canceled = true;
-        return None;
-    };
-    match page {
-        Ok(page) => {
-            stats.manifest_pages += 1;
-            let made_progress = page.advanced > 0 || page.deleted > 0;
-            let stop_queue = !page.truncated || !made_progress;
-            *marker = page.next_marker.clone();
-            accumulate_dispatch_manifest_recovery_stats(&mut stats.manifests, page);
-            Some(TierDeleteJournalRecoveryPageStep {
-                stop_queue,
-                made_progress,
-            })
+    stats: &'a mut TierDeleteJournalRecoveryPassStats,
+) -> BoxFuture<'a, Option<TierDeleteJournalRecoveryPageStep>> {
+    Box::pin(async move {
+        if cancel_token.is_cancelled() {
+            stats.canceled = true;
+            return None;
         }
-        Err(err) => {
-            stats.manifest_errors += 1;
-            warn!(
-                event = EVENT_LIFECYCLE_TIER_DELETE_JOURNAL,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_LIFECYCLE,
-                next_marker = ?page_marker,
-                error = ?err,
-                "Failed to recover tier delete dispatch manifest page"
-            );
-            Some(TierDeleteJournalRecoveryPageStep {
-                stop_queue: true,
-                made_progress: false,
-            })
+        let remaining = remaining_recovery_pass_budget(deadline, stats)?;
+        let page_marker = marker.clone();
+        let recovery =
+            recover_tier_delete_dispatch_manifests(api, DEFAULT_TIER_DELETE_JOURNAL_RECOVERY_LIMIT, page_marker.clone());
+        let page =
+            await_tier_delete_journal_recovery(cancel_token, remaining.min(TIER_DELETE_JOURNAL_RECOVERY_TIMEOUT), recovery).await;
+        let Some(page) = page else {
+            stats.canceled = true;
+            return None;
+        };
+        match page {
+            Ok(page) => {
+                stats.manifest_pages += 1;
+                let made_progress = page.advanced > 0 || page.deleted > 0;
+                let stop_queue = !page.truncated || !made_progress;
+                *marker = page.next_marker.clone();
+                accumulate_dispatch_manifest_recovery_stats(&mut stats.manifests, page);
+                Some(TierDeleteJournalRecoveryPageStep {
+                    stop_queue,
+                    made_progress,
+                })
+            }
+            Err(err) => {
+                stats.manifest_errors += 1;
+                warn!(
+                    event = EVENT_LIFECYCLE_TIER_DELETE_JOURNAL,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_LIFECYCLE,
+                    next_marker = ?page_marker,
+                    error = ?err,
+                    "Failed to recover tier delete dispatch manifest page"
+                );
+                Some(TierDeleteJournalRecoveryPageStep {
+                    stop_queue: true,
+                    made_progress: false,
+                })
+            }
         }
-    }
+    })
 }
 
-async fn recover_tier_delete_journal_pass_page(
+fn recover_tier_delete_journal_pass_page<'a>(
     api: Arc<ECStore>,
-    cancel_token: &CancellationToken,
-    marker: &mut Option<String>,
+    cancel_token: &'a CancellationToken,
+    marker: &'a mut Option<String>,
     deadline: tokio::time::Instant,
-    stats: &mut TierDeleteJournalRecoveryPassStats,
-) -> Option<TierDeleteJournalRecoveryPageStep> {
-    if cancel_token.is_cancelled() {
-        stats.canceled = true;
-        return None;
-    }
-    let remaining = remaining_recovery_pass_budget(deadline, stats)?;
-    let page_marker = marker.clone();
-    let recovery = recover_tier_delete_journal_entries(api, DEFAULT_TIER_DELETE_JOURNAL_RECOVERY_LIMIT, page_marker.clone());
-    let page =
-        await_tier_delete_journal_recovery(cancel_token, remaining.min(TIER_DELETE_JOURNAL_RECOVERY_TIMEOUT), recovery).await;
-    let Some(page) = page else {
-        stats.canceled = true;
-        return None;
-    };
-    match page {
-        Ok(page) => {
-            stats.journal_pages += 1;
-            let made_progress = page.deleted > 0;
-            let stop_queue = !page.truncated || !made_progress;
-            *marker = page.next_marker.clone();
-            accumulate_tier_delete_journal_recovery_stats(&mut stats.journals, page);
-            Some(TierDeleteJournalRecoveryPageStep {
-                stop_queue,
-                made_progress,
-            })
+    stats: &'a mut TierDeleteJournalRecoveryPassStats,
+) -> BoxFuture<'a, Option<TierDeleteJournalRecoveryPageStep>> {
+    Box::pin(async move {
+        if cancel_token.is_cancelled() {
+            stats.canceled = true;
+            return None;
         }
-        Err(err) => {
-            stats.journal_errors += 1;
-            warn!(
-                event = EVENT_LIFECYCLE_TIER_DELETE_JOURNAL,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_LIFECYCLE,
-                next_marker = ?page_marker,
-                error = ?err,
-                "Failed to recover tier delete journal page"
-            );
-            Some(TierDeleteJournalRecoveryPageStep {
-                stop_queue: true,
-                made_progress: false,
-            })
+        let remaining = remaining_recovery_pass_budget(deadline, stats)?;
+        let page_marker = marker.clone();
+        let recovery = recover_tier_delete_journal_entries(api, DEFAULT_TIER_DELETE_JOURNAL_RECOVERY_LIMIT, page_marker.clone());
+        let page =
+            await_tier_delete_journal_recovery(cancel_token, remaining.min(TIER_DELETE_JOURNAL_RECOVERY_TIMEOUT), recovery).await;
+        let Some(page) = page else {
+            stats.canceled = true;
+            return None;
+        };
+        match page {
+            Ok(page) => {
+                stats.journal_pages += 1;
+                let made_progress = page.deleted > 0;
+                let stop_queue = !page.truncated || !made_progress;
+                *marker = page.next_marker.clone();
+                accumulate_tier_delete_journal_recovery_stats(&mut stats.journals, page);
+                Some(TierDeleteJournalRecoveryPageStep {
+                    stop_queue,
+                    made_progress,
+                })
+            }
+            Err(err) => {
+                stats.journal_errors += 1;
+                warn!(
+                    event = EVENT_LIFECYCLE_TIER_DELETE_JOURNAL,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_LIFECYCLE,
+                    next_marker = ?page_marker,
+                    error = ?err,
+                    "Failed to recover tier delete journal page"
+                );
+                Some(TierDeleteJournalRecoveryPageStep {
+                    stop_queue: true,
+                    made_progress: false,
+                })
+            }
         }
-    }
+    })
 }
 
-async fn recover_tier_delete_journal_pass(
+fn recover_tier_delete_journal_pass<'a>(
     api: Arc<ECStore>,
-    cancel_token: &CancellationToken,
-    manifest_marker: &mut Option<String>,
-    journal_marker: &mut Option<String>,
+    cancel_token: &'a CancellationToken,
+    manifest_marker: &'a mut Option<String>,
+    journal_marker: &'a mut Option<String>,
     budget: Duration,
-) -> TierDeleteJournalRecoveryPassStats {
-    let deadline = tokio::time::Instant::now() + budget;
-    let mut stats = TierDeleteJournalRecoveryPassStats::default();
-    let mut manifest_stopped = false;
-    let mut journal_stopped = false;
+) -> BoxFuture<'a, TierDeleteJournalRecoveryPassStats> {
+    Box::pin(async move {
+        let deadline = tokio::time::Instant::now() + budget;
+        let mut stats = TierDeleteJournalRecoveryPassStats::default();
+        let mut manifest_stopped = false;
+        let mut journal_stopped = false;
 
-    while !manifest_stopped || !journal_stopped {
-        let mut made_progress = false;
-        if !manifest_stopped {
-            let Some(step) =
-                recover_tier_delete_dispatch_manifest_pass_page(api.clone(), cancel_token, manifest_marker, deadline, &mut stats)
-                    .await
-            else {
-                return stats;
-            };
-            manifest_stopped = step.stop_queue;
-            made_progress |= step.made_progress;
+        while !manifest_stopped || !journal_stopped {
+            let mut made_progress = false;
+            if !manifest_stopped {
+                let Some(step) = recover_tier_delete_dispatch_manifest_pass_page(
+                    api.clone(),
+                    cancel_token,
+                    manifest_marker,
+                    deadline,
+                    &mut stats,
+                )
+                .await
+                else {
+                    return stats;
+                };
+                manifest_stopped = step.stop_queue;
+                made_progress |= step.made_progress;
+            }
+            if !journal_stopped {
+                let Some(step) =
+                    recover_tier_delete_journal_pass_page(api.clone(), cancel_token, journal_marker, deadline, &mut stats).await
+                else {
+                    return stats;
+                };
+                journal_stopped = step.stop_queue;
+                made_progress |= step.made_progress;
+            }
+            if !made_progress {
+                break;
+            }
         }
-        if !journal_stopped {
-            let Some(step) =
-                recover_tier_delete_journal_pass_page(api.clone(), cancel_token, journal_marker, deadline, &mut stats).await
-            else {
-                return stats;
-            };
-            journal_stopped = step.stop_queue;
-            made_progress |= step.made_progress;
-        }
-        if !made_progress {
-            break;
-        }
-    }
 
-    stats
+        stats
+    })
 }
 
 #[cfg(all(test, feature = "test-util"))]
@@ -6161,84 +6381,88 @@ async fn drive_tier_delete_journal_recovery(
     }
 }
 
-pub async fn run_tier_delete_journal_recovery_loop(api: Arc<ECStore>, cancel_token: CancellationToken) {
-    let mut marker: Option<String> = None;
-    let mut manifest_marker: Option<String> = None;
-    let instance_ctx = api.ctx.clone();
-    let fallback_api = std::sync::Arc::downgrade(&api);
-    drop(api);
-    let wake_context = instance_ctx.clone();
-    let recovery_cancel_token = cancel_token.clone();
-    drive_tier_delete_journal_recovery(
-        &cancel_token,
-        async move || wake_context.wait_for_tier_delete_journal_recovery().await,
-        async move || {
-            let Some(api) = instance_ctx.live_store().or_else(|| fallback_api.upgrade()) else {
-                recovery_cancel_token.cancel();
-                return TierDeleteJournalRecoveryPassStats {
-                    canceled: true,
-                    ..Default::default()
+pub fn run_tier_delete_journal_recovery_loop(api: Arc<ECStore>, cancel_token: CancellationToken) -> BoxFuture<'static, ()> {
+    Box::pin(async move {
+        let mut marker: Option<String> = None;
+        let mut manifest_marker: Option<String> = None;
+        let instance_ctx = api.ctx.clone();
+        let fallback_api = std::sync::Arc::downgrade(&api);
+        drop(api);
+        let wake_context = instance_ctx.clone();
+        let recovery_cancel_token = cancel_token.clone();
+        drive_tier_delete_journal_recovery(
+            &cancel_token,
+            async move || wake_context.wait_for_tier_delete_journal_recovery().await,
+            async move || {
+                let Some(api) = instance_ctx.live_store().or_else(|| fallback_api.upgrade()) else {
+                    recovery_cancel_token.cancel();
+                    return TierDeleteJournalRecoveryPassStats {
+                        canceled: true,
+                        ..Default::default()
+                    };
                 };
-            };
-            let stats = recover_tier_delete_journal_pass(
-                api,
-                &recovery_cancel_token,
-                &mut manifest_marker,
-                &mut marker,
-                TIER_DELETE_JOURNAL_RECOVERY_PASS_BUDGET,
-            )
-            .await;
-            if stats.canceled {
-                return stats;
-            }
-            debug!(
-                event = EVENT_LIFECYCLE_TIER_DELETE_JOURNAL,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_LIFECYCLE,
-                manifest_pages = stats.manifest_pages,
-                manifest_scanned = stats.manifests.scanned,
-                manifest_advanced = stats.manifests.advanced,
-                manifest_deleted = stats.manifests.deleted,
-                manifest_retained = stats.manifests.retained,
-                manifest_failed = stats.manifests.failed,
-                manifest_errors = stats.manifest_errors,
-                manifest_truncated = stats.manifests.truncated,
-                manifest_next_marker = ?manifest_marker,
-                journal_pages = stats.journal_pages,
-                journal_scanned = stats.journals.scanned,
-                journal_deleted = stats.journals.deleted,
-                journal_failed = stats.journals.failed,
-                journal_errors = stats.journal_errors,
-                journal_truncated = stats.journals.truncated,
-                journal_next_marker = ?marker,
-                deadline_exhausted = stats.deadline_exhausted,
-                "Recovered tier delete journal pass"
-            );
-            stats
-        },
-        jitter_tier_delete_journal_recovery_delay,
-    )
-    .await;
+                let stats = recover_tier_delete_journal_pass(
+                    api,
+                    &recovery_cancel_token,
+                    &mut manifest_marker,
+                    &mut marker,
+                    TIER_DELETE_JOURNAL_RECOVERY_PASS_BUDGET,
+                )
+                .await;
+                if stats.canceled {
+                    return stats;
+                }
+                debug!(
+                    event = EVENT_LIFECYCLE_TIER_DELETE_JOURNAL,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_LIFECYCLE,
+                    manifest_pages = stats.manifest_pages,
+                    manifest_scanned = stats.manifests.scanned,
+                    manifest_advanced = stats.manifests.advanced,
+                    manifest_deleted = stats.manifests.deleted,
+                    manifest_retained = stats.manifests.retained,
+                    manifest_failed = stats.manifests.failed,
+                    manifest_errors = stats.manifest_errors,
+                    manifest_truncated = stats.manifests.truncated,
+                    manifest_next_marker = ?manifest_marker,
+                    journal_pages = stats.journal_pages,
+                    journal_scanned = stats.journals.scanned,
+                    journal_deleted = stats.journals.deleted,
+                    journal_failed = stats.journals.failed,
+                    journal_errors = stats.journal_errors,
+                    journal_truncated = stats.journals.truncated,
+                    journal_next_marker = ?marker,
+                    deadline_exhausted = stats.deadline_exhausted,
+                    "Recovered tier delete journal pass"
+                );
+                stats
+            },
+            jitter_tier_delete_journal_recovery_delay,
+        )
+        .await;
+    })
 }
 
-async fn await_tier_delete_journal_recovery<T, F>(
-    cancel_token: &CancellationToken,
+fn await_tier_delete_journal_recovery<'a, T, F>(
+    cancel_token: &'a CancellationToken,
     timeout: Duration,
     recovery: F,
-) -> Option<Result<T>>
+) -> BoxFuture<'a, Option<Result<T>>>
 where
-    F: Future<Output = Result<T>>,
+    F: Future<Output = Result<T>> + Send + 'a,
 {
-    tokio::select! {
-        _ = cancel_token.cancelled() => None,
-        result = tokio::time::timeout(timeout, recovery) => Some(match result {
-            Ok(result) => result,
-            Err(_) => Err(Error::other(format!(
-                "tier delete journal recovery timed out after {} seconds",
-                timeout.as_secs()
-            ))),
-        }),
-    }
+    Box::pin(async move {
+        tokio::select! {
+            _ = cancel_token.cancelled() => None,
+            result = tokio::time::timeout(timeout, recovery) => Some(match result {
+                Ok(result) => result,
+                Err(_) => Err(Error::other(format!(
+                    "tier delete journal recovery timed out after {} seconds",
+                    timeout.as_secs()
+                ))),
+            }),
+        }
+    })
 }
 
 #[cfg(test)]

@@ -66,16 +66,10 @@ impl S3HttpOperationContext {
 /// Return the current S3 operation, when the task is inside a dispatched S3 request.
 pub fn current_s3_http_operation_context() -> Option<S3HttpOperationContext> {
     #[cfg(feature = "diagnostic-read-version-caller")]
-    if let Ok(index) = ISOLATED_OPERATION.try_with(Cell::get) {
+    if let Ok(Some(index)) = ISOLATED_OPERATION.try_with(Cell::get) {
         return S3Operation::ALL.get(index).copied().map(S3HttpOperationContext);
     }
-    CURRENT_OPERATION
-        .try_with(|current| {
-            let index = current.get().operation;
-            S3Operation::ALL.get(index).copied().map(S3HttpOperationContext)
-        })
-        .ok()
-        .flatten()
+    active_operation_state().and_then(|state| S3Operation::ALL.get(state.operation).copied().map(S3HttpOperationContext))
 }
 
 /// Return the current S3 operation label, or `None` for internal/non-S3 work.
@@ -84,48 +78,43 @@ pub fn current_s3_http_operation_name() -> Option<&'static str> {
 }
 
 /// Reapply a captured S3 operation while polling work on a child Tokio task.
-pub async fn with_s3_http_operation_context<F>(context: Option<S3HttpOperationContext>, future: F) -> F::Output
+pub fn with_s3_http_operation_context<F>(context: Option<S3HttpOperationContext>, future: F) -> impl Future<Output = F::Output>
 where
     F: Future,
 {
-    match context {
-        Some(context) => {
-            #[cfg(feature = "diagnostic-read-version-caller")]
-            return with_isolated_s3_http_operation_context(Some(context), future).await;
-            #[cfg(not(feature = "diagnostic-read-version-caller"))]
-            CURRENT_OPERATION
-                .scope(Cell::new(RequestScopeState::operation_only(context.operation_index())), future)
-                .await
-        }
-        None => future.await,
+    let override_state = context.map(|context| RequestScopeState::operation_only(context.operation_index()));
+    let scoped = OVERRIDE_OPERATION.scope(Cell::new(override_state), future);
+    #[cfg(feature = "diagnostic-read-version-caller")]
+    {
+        let isolated = context.map(S3HttpOperationContext::operation_index);
+        ISOLATED_OPERATION.scope(Cell::new(isolated), scoped)
+    }
+    #[cfg(not(feature = "diagnostic-read-version-caller"))]
+    {
+        scoped
     }
 }
 
 /// Restore an item's operation, including explicit absence, without changing
 /// the ambient HTTP request guard or borrowing the request that flushed a batch.
 #[cfg(feature = "diagnostic-read-version-caller")]
-pub async fn with_isolated_s3_http_operation_context<F>(context: Option<S3HttpOperationContext>, future: F) -> F::Output
+pub fn with_isolated_s3_http_operation_context<F>(
+    context: Option<S3HttpOperationContext>,
+    future: F,
+) -> impl Future<Output = F::Output>
 where
     F: Future,
 {
     let index = context.map_or(UNKNOWN_OPERATION, S3HttpOperationContext::operation_index);
-    ISOLATED_OPERATION
-        .scope(Cell::new(index), async {
-            match context {
-                Some(context) => {
-                    CURRENT_OPERATION
-                        .scope(Cell::new(RequestScopeState::operation_only(context.operation_index())), future)
-                        .await
-                }
-                None => future.await,
-            }
-        })
-        .await
+    let override_state = context
+        .map(|context| RequestScopeState::operation_only(context.operation_index()))
+        .or_else(|| OVERRIDE_OPERATION.try_with(Cell::get).ok().flatten());
+    ISOLATED_OPERATION.scope(Cell::new(Some(index)), OVERRIDE_OPERATION.scope(Cell::new(override_state), future))
 }
 
 #[cfg(feature = "diagnostic-read-version-caller")]
 tokio::task_local! {
-    static ISOLATED_OPERATION: Cell<usize>;
+    static ISOLATED_OPERATION: Cell<Option<usize>>;
 }
 
 #[derive(Clone, Copy)]
@@ -148,6 +137,27 @@ impl RequestScopeState {
 
 tokio::task_local! {
     static CURRENT_OPERATION: Cell<RequestScopeState>;
+    static OVERRIDE_OPERATION: Cell<Option<RequestScopeState>>;
+}
+
+fn active_operation_state() -> Option<RequestScopeState> {
+    if let Ok(Some(state)) = OVERRIDE_OPERATION.try_with(Cell::get) {
+        return Some(state);
+    }
+    CURRENT_OPERATION.try_with(Cell::get).ok()
+}
+
+fn update_active_operation_state(f: impl FnOnce(&mut RequestScopeState)) {
+    if let Ok(Some(mut state)) = OVERRIDE_OPERATION.try_with(Cell::get) {
+        f(&mut state);
+        let _ = OVERRIDE_OPERATION.try_with(|cell| cell.set(Some(state)));
+        return;
+    }
+    let _ = CURRENT_OPERATION.try_with(|current| {
+        let mut state = current.get();
+        f(&mut state);
+        current.set(state);
+    });
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -213,43 +223,39 @@ fn operation_label(index: usize) -> &'static str {
 
 /// Set the request's first dispatched operation without counting another handler entry.
 pub fn observe_s3_http_operation(op: S3Operation) {
-    let _ = CURRENT_OPERATION.try_with(|current| {
+    let mut started_to_record = None;
+    update_active_operation_state(|state| {
         // Internal operations must not overwrite the external request's first
         // dispatched operation. No task-local scope means non-HTTP work.
-        let mut state = current.get();
         if state.operation == UNKNOWN_OPERATION {
             state.operation = op.metric_index();
-            let started = state.entry_started.take();
-            current.set(state);
-            if let Some(started) = started {
-                record_entry_to_dispatch(op.metric_index(), "dispatched", started);
-            }
+            started_to_record = state.entry_started.take();
         }
     });
+    if let Some(started) = started_to_record {
+        record_entry_to_dispatch(op.metric_index(), "dispatched", started);
+    }
 }
 
 /// Attribute a lock-related S3 failure to the request operation without
 /// exporting bucket, object, owner, or request identifiers as metric labels.
 pub fn record_s3_http_lock_failure(resource_class: &'static str, mode: &'static str, reason: &'static str) {
-    let _ = CURRENT_OPERATION.try_with(|current| {
+    if let Some(state) = active_operation_state() {
         counter!(
             LOCK_FAILURE_METRIC,
-            "op" => operation_label(current.get().operation),
+            "op" => operation_label(state.operation),
             "resource_class" => resource_class,
             "mode" => mode,
             "reason" => reason
         )
         .increment(1);
-    });
+    }
 }
 
 /// Capture a bounded 503 subcause while its typed error is still available.
 pub fn observe_s3_http_503_subcause(classify: impl FnOnce() -> &'static str) {
-    let _ = CURRENT_OPERATION.try_with(|current| {
-        let subcause = classify();
-        let mut state = current.get();
-        state.subcause_503 = Some(subcause);
-        current.set(state);
+    update_active_operation_state(|state| {
+        state.subcause_503 = Some(classify());
     });
 }
 
@@ -288,7 +294,7 @@ impl S3HttpRequestGuard {
     }
 
     pub fn is_active() -> bool {
-        CURRENT_OPERATION.try_with(|_| ()).is_ok()
+        active_operation_state().is_some()
     }
 
     pub fn new(method: &str) -> Self {
@@ -330,9 +336,11 @@ impl S3HttpRequestGuard {
             entry_started: self.entry_started,
             subcause_503: self.subcause_503,
         };
-        CURRENT_OPERATION.sync_scope(Cell::new(state), || {
-            let _copy_back = CopyBack(self);
-            f()
+        OVERRIDE_OPERATION.sync_scope(Cell::new(None), || {
+            CURRENT_OPERATION.sync_scope(Cell::new(state), || {
+                let _copy_back = CopyBack(self);
+                f()
+            })
         })
     }
 
@@ -603,7 +611,12 @@ mod tests {
                 let outer_started = CURRENT_OPERATION.with(Cell::get).entry_started;
                 let mut child = std::pin::pin!(with_s3_http_operation_context(Some(context), async {
                     assert_eq!(current_s3_http_operation_name(), Some("s3:GetObject"));
-                    assert!(CURRENT_OPERATION.with(Cell::get).entry_started.is_none());
+                    assert!(
+                        active_operation_state()
+                            .expect("child operation scope")
+                            .entry_started
+                            .is_none()
+                    );
                     observe_s3_http_operation(S3Operation::DeleteObject);
                 }));
                 assert!(

@@ -107,7 +107,7 @@ where
     Box::pin(make_future())
 }
 use futures::{
-    StreamExt,
+    FutureExt as _, StreamExt,
     future::join_all,
     stream::{self, FuturesUnordered},
 };
@@ -5805,14 +5805,16 @@ impl SetDisks {
                     pause_multipart_commit(bucket, object, MultipartCommitPause::BeforeConditionalNamespace).await;
                 }
                 store_object_guards = Some(
-                    Box::pin(store.acquire_physical_object_write_locks(
-                        "complete_multipart_upload_commit",
-                        bucket,
-                        object,
-                        write_context.borrowed_write_guards(bucket, object),
-                    ))
-                    .await?
-                    .into(),
+                    store
+                        .acquire_physical_object_write_locks(
+                            "complete_multipart_upload_commit",
+                            bucket,
+                            object,
+                            write_context.borrowed_write_guards(bucket, object),
+                        )
+                        .boxed()
+                        .await?
+                        .into(),
                 );
                 true
             } else if write_context.acquires_namespace() {
@@ -5832,9 +5834,7 @@ impl SetDisks {
             );
         }
         let conditional_current = match multipool_store {
-            Some(store) if opts.http_preconditions.is_some() => {
-                Box::pin(store.read_current_for_put(bucket, object, opts)).await?
-            }
+            Some(store) if opts.http_preconditions.is_some() => store.read_current_for_put(bucket, object, opts).boxed().await?,
             Some(_) => None,
             None => {
                 if opts.http_preconditions.is_some()
@@ -6133,14 +6133,19 @@ impl SetDisks {
                     conditional_current
                 } else {
                     // An unconditional replay returns before it needs the current head.
-                    Box::pin(store.read_current_for_put(bucket, object, opts)).await?
+                    store.read_current_for_put(bucket, object, opts).boxed().await?
                 };
                 // A version already visible under this UUID is an overwrite, even
                 // if Create generated it. Legacy uploads can also name a historical version.
                 let target = fi.version_id.unwrap_or_default();
                 let matches_head = current.as_ref().is_some_and(|info| info.version_id == Some(target));
                 let replaced = (matches_head || Some(target) != generated_version).then_some(target);
-                Some(Box::pin(store.resolve_put_predecessors(bucket, object, opts, current, replaced)).await?)
+                Some(
+                    store
+                        .resolve_put_predecessors(bucket, object, opts, current, replaced)
+                        .boxed()
+                        .await?,
+                )
             }
             None => None,
         };

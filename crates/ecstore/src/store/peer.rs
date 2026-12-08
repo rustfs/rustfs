@@ -60,8 +60,13 @@ impl BootstrapLocalTarget {
     /// # Errors
     /// Returns a disk error for an unsupported path, unavailable local endpoint,
     /// publication failure, or failed durability barrier.
-    pub async fn write_local_format_control(&self, disk_ref: &str, path: &str, data: bytes::Bytes) -> DiskResult<()> {
-        write_local_format_control_with_ctx(&self.ctx, disk_ref, path, data).await
+    pub fn write_local_format_control<'a>(
+        &'a self,
+        disk_ref: &'a str,
+        path: &'a str,
+        data: bytes::Bytes,
+    ) -> futures::future::BoxFuture<'a, DiskResult<()>> {
+        Box::pin(async move { write_local_format_control_with_ctx(&self.ctx, disk_ref, path, data).await })
     }
 
     pub async fn rename_local_data(
@@ -108,205 +113,228 @@ impl ECStore {
     /// # Errors
     /// Returns a disk error for an unsupported path, unavailable local endpoint,
     /// publication failure, or failed durability barrier.
-    pub async fn write_local_format_control(&self, disk_ref: &str, path: &str, data: bytes::Bytes) -> DiskResult<()> {
-        write_local_format_control_with_ctx(&self.ctx, disk_ref, path, data).await
+    pub fn write_local_format_control<'a>(
+        &'a self,
+        disk_ref: &'a str,
+        path: &'a str,
+        data: bytes::Bytes,
+    ) -> futures::future::BoxFuture<'a, DiskResult<()>> {
+        Box::pin(async move { write_local_format_control_with_ctx(&self.ctx, disk_ref, path, data).await })
     }
 
     /// Resolve a quota lease against this request's captured storage instance.
-    pub async fn quota_mutation_fence_disk(&self, disk_ref: &str) -> DiskResult<DiskStore> {
-        let (disk, id) = local_disk_candidate(&self.ctx, disk_ref).await?;
-        let _owner = admit_local_disk(&self.ctx, &disk, id, false, None).await?;
-        Ok(disk)
+    pub fn quota_mutation_fence_disk<'a>(&'a self, disk_ref: &'a str) -> futures::future::BoxFuture<'a, DiskResult<DiskStore>> {
+        Box::pin(async move {
+            let (disk, id) = local_disk_candidate(&self.ctx, disk_ref).await?;
+            let _owner = admit_local_disk(&self.ctx, &disk, id, false, None).await?;
+            Ok(disk)
+        })
     }
 
-    pub async fn write_local_metadata_at_incarnation(
-        self: &Arc<Self>,
-        disk_ref: &str,
-        target: (&str, &str),
+    pub fn write_local_metadata_at_incarnation<'a>(
+        self: &'a Arc<Self>,
+        disk_ref: &'a str,
+        target: (&'a str, &'a str),
         fi: FileInfo,
         expected: Uuid,
-    ) -> DiskResult<()> {
-        if crate::disk::remote_io_admission::active() {
-            local_disk_candidate(&self.ctx, disk_ref).await?;
-        }
-        let disk_ref = disk_ref.to_owned();
-        let path = target.1.to_owned();
-        self.run_bucket_heal_at_incarnation(target.0, expected, &Default::default(), move |store, volume, _| async move {
-            let (disk, id) = match local_disk_candidate(&store.ctx, &disk_ref).await {
-                Ok(candidate) => candidate,
-                Err(err) => return Ok(Err(err)),
-            };
-            let _owner = match admit_local_disk(&store.ctx, &disk, id, true, Some(&volume)).await {
-                Ok(owner) => owner,
-                Err(err) => return Ok(Err(err)),
-            };
-            Ok(disk.write_metadata("", &volume, &path, fi).await)
+    ) -> futures::future::BoxFuture<'a, DiskResult<()>> {
+        Box::pin(async move {
+            if crate::disk::remote_io_admission::active() {
+                local_disk_candidate(&self.ctx, disk_ref).await?;
+            }
+            let disk_ref = disk_ref.to_owned();
+            let path = target.1.to_owned();
+            self.run_bucket_heal_at_incarnation(target.0, expected, &Default::default(), move |store, volume, _| async move {
+                let (disk, id) = match local_disk_candidate(&store.ctx, &disk_ref).await {
+                    Ok(candidate) => candidate,
+                    Err(err) => return Ok(Err(err)),
+                };
+                let _owner = match admit_local_disk(&store.ctx, &disk, id, true, Some(&volume)).await {
+                    Ok(owner) => owner,
+                    Err(err) => return Ok(Err(err)),
+                };
+                Ok(disk.write_metadata("", &volume, &path, fi).await)
+            })
+            .await
+            .map_err(|error| DiskError::other(error.to_string()))?
         })
-        .await
-        .map_err(|error| DiskError::other(error.to_string()))?
     }
 
-    pub async fn delete_local_path_at_incarnation(
-        self: &Arc<Self>,
-        disk_ref: &str,
-        target: (&str, &str),
+    pub fn delete_local_path_at_incarnation<'a>(
+        self: &'a Arc<Self>,
+        disk_ref: &'a str,
+        target: (&'a str, &'a str),
         opts: DeleteOptions,
         expected: Uuid,
-    ) -> DiskResult<()> {
-        if crate::disk::remote_io_admission::active() {
-            local_disk_candidate(&self.ctx, disk_ref).await?;
-        }
-        let disk_ref = disk_ref.to_owned();
-        let path = target.1.to_owned();
-        self.run_bucket_heal_at_incarnation(target.0, expected, &Default::default(), move |store, volume, _| async move {
-            let (disk, id) = match local_disk_candidate(&store.ctx, &disk_ref).await {
-                Ok(candidate) => candidate,
-                Err(err) => return Ok(Err(err)),
-            };
-            let owner = match admit_local_disk(&store.ctx, &disk, id, true, Some(&volume)).await {
-                Ok(owner) => owner,
-                Err(err) => return Ok(Err(err)),
-            };
-            let scope = super::bucket_heal_scope(&volume).ok_or_else(|| StorageError::other("missing bucket heal scope"))?;
-            scope.check()?;
-            Ok(disk
-                .delete_with_namespace_owner(&volume, &path, opts, Some(Arc::new((scope, owner))))
-                .await)
+    ) -> futures::future::BoxFuture<'a, DiskResult<()>> {
+        Box::pin(async move {
+            if crate::disk::remote_io_admission::active() {
+                local_disk_candidate(&self.ctx, disk_ref).await?;
+            }
+            let disk_ref = disk_ref.to_owned();
+            let path = target.1.to_owned();
+            self.run_bucket_heal_at_incarnation(target.0, expected, &Default::default(), move |store, volume, _| async move {
+                let (disk, id) = match local_disk_candidate(&store.ctx, &disk_ref).await {
+                    Ok(candidate) => candidate,
+                    Err(err) => return Ok(Err(err)),
+                };
+                let owner = match admit_local_disk(&store.ctx, &disk, id, true, Some(&volume)).await {
+                    Ok(owner) => owner,
+                    Err(err) => return Ok(Err(err)),
+                };
+                let scope = super::bucket_heal_scope(&volume).ok_or_else(|| StorageError::other("missing bucket heal scope"))?;
+                scope.check()?;
+                Ok(disk
+                    .delete_with_namespace_owner(&volume, &path, opts, Some(Arc::new((scope, owner))))
+                    .await)
+            })
+            .await
+            .map_err(|error| DiskError::other(error.to_string()))?
         })
-        .await
-        .map_err(|error| DiskError::other(error.to_string()))?
     }
 
-    pub async fn delete_local_version_at_incarnation(
-        self: &Arc<Self>,
-        disk_ref: &str,
-        target: (&str, &str),
+    pub fn delete_local_version_at_incarnation<'a>(
+        self: &'a Arc<Self>,
+        disk_ref: &'a str,
+        target: (&'a str, &'a str),
         fi: FileInfo,
         force_del_marker: bool,
         opts: DeleteOptions,
         expected: Uuid,
-    ) -> DiskResult<()> {
-        if expected.is_nil()
-            || (opts.undo_write && opts.expected_overwrite.is_none() && opts.original_overwrite.is_none())
-            || ((opts.expected_overwrite.is_some() || opts.original_overwrite.is_some())
-                && (!opts.undo_write || force_del_marker))
-            || self.ctx.lock_manager().is_disabled()
-        {
-            return Err(DiskError::other("invalid incarnation-bound heal deletion"));
-        }
-        if crate::disk::remote_io_admission::active() {
-            local_disk_candidate(&self.ctx, disk_ref).await?;
-        }
-        if opts.expected_overwrite.is_some() || opts.original_overwrite.is_some() {
-            let disk_ref = disk_ref.to_owned();
-            let path = target.1.to_owned();
-            return self
-                .run_bucket_heal_at_incarnation(target.0, expected, &Default::default(), move |store, volume, _| async move {
-                    let (disk, id) = match local_disk_candidate(&store.ctx, &disk_ref).await {
-                        Ok(candidate) => candidate,
-                        Err(err) => return Ok(Err(err)),
-                    };
-                    let owner = match admit_local_disk(&store.ctx, &disk, id, true, Some(&volume)).await {
-                        Ok(owner) => owner,
-                        Err(err) => return Ok(Err(err)),
-                    };
-                    let scope =
-                        super::bucket_heal_scope(&volume).ok_or_else(|| StorageError::other("missing overwrite repair scope"))?;
-                    scope.check()?;
-                    Ok(disk
-                        .undo_write_with_namespace_owner(&volume, &path, fi, opts, Some(Arc::new((scope, owner))))
-                        .await)
-                })
-                .await
-                .map_err(|error| DiskError::other(error.to_string()))?;
-        }
-        let fence = Arc::new(
-            self.acquire_bucket_incarnation_fence(target.0, expected)
-                .await
-                .map_err(|error| DiskError::other(error.to_string()))?,
-        );
-        let (disk, id) = local_disk_candidate(&self.ctx, disk_ref).await?;
-        let owner = admit_local_disk(&self.ctx, &disk, id, true, Some(target.0)).await?;
-        if fence.is_lock_lost() {
-            return Err(DiskError::other("bucket heal incarnation fence was lost"));
-        }
-        disk.delete_version_with_namespace_owner(target.0, target.1, fi, force_del_marker, opts, Some(Arc::new((fence, owner))))
+    ) -> futures::future::BoxFuture<'a, DiskResult<()>> {
+        Box::pin(async move {
+            if expected.is_nil()
+                || (opts.undo_write && opts.expected_overwrite.is_none() && opts.original_overwrite.is_none())
+                || ((opts.expected_overwrite.is_some() || opts.original_overwrite.is_some())
+                    && (!opts.undo_write || force_del_marker))
+                || self.ctx.lock_manager().is_disabled()
+            {
+                return Err(DiskError::other("invalid incarnation-bound heal deletion"));
+            }
+            if crate::disk::remote_io_admission::active() {
+                local_disk_candidate(&self.ctx, disk_ref).await?;
+            }
+            if opts.expected_overwrite.is_some() || opts.original_overwrite.is_some() {
+                let disk_ref = disk_ref.to_owned();
+                let path = target.1.to_owned();
+                return self
+                    .run_bucket_heal_at_incarnation(target.0, expected, &Default::default(), move |store, volume, _| async move {
+                        let (disk, id) = match local_disk_candidate(&store.ctx, &disk_ref).await {
+                            Ok(candidate) => candidate,
+                            Err(err) => return Ok(Err(err)),
+                        };
+                        let owner = match admit_local_disk(&store.ctx, &disk, id, true, Some(&volume)).await {
+                            Ok(owner) => owner,
+                            Err(err) => return Ok(Err(err)),
+                        };
+                        let scope = super::bucket_heal_scope(&volume)
+                            .ok_or_else(|| StorageError::other("missing overwrite repair scope"))?;
+                        scope.check()?;
+                        Ok(disk
+                            .undo_write_with_namespace_owner(&volume, &path, fi, opts, Some(Arc::new((scope, owner))))
+                            .await)
+                    })
+                    .await
+                    .map_err(|error| DiskError::other(error.to_string()))?;
+            }
+            let fence = Arc::new(
+                self.acquire_bucket_incarnation_fence(target.0, expected)
+                    .await
+                    .map_err(|error| DiskError::other(error.to_string()))?,
+            );
+            let (disk, id) = local_disk_candidate(&self.ctx, disk_ref).await?;
+            let owner = admit_local_disk(&self.ctx, &disk, id, true, Some(target.0)).await?;
+            if fence.is_lock_lost() {
+                return Err(DiskError::other("bucket heal incarnation fence was lost"));
+            }
+            disk.delete_version_with_namespace_owner(
+                target.0,
+                target.1,
+                fi,
+                force_del_marker,
+                opts,
+                Some(Arc::new((fence, owner))),
+            )
             .await
+        })
     }
 
     /// Target-side admission for an incarnation-bound heal rename. The physical
     /// namespace operations retain the lifecycle owner after RPC cancellation.
-    pub async fn rename_local_data_at_incarnation(
-        &self,
-        disk_ref: &str,
-        source: (&str, &str),
-        fi: &FileInfo,
-        destination: (&str, &str),
+    pub fn rename_local_data_at_incarnation<'a>(
+        &'a self,
+        disk_ref: &'a str,
+        source: (&'a str, &'a str),
+        fi: &'a FileInfo,
+        destination: (&'a str, &'a str),
         expected: Uuid,
-    ) -> DiskResult<RenameDataResp> {
-        if expected.is_nil() || self.ctx.lock_manager().is_disabled() {
-            return Err(DiskError::other(
-                "incarnation-bound rename requires namespace locking and a non-nil identity",
-            ));
-        }
-        let bucket = if destination.0 == RUSTFS_META_BUCKET {
-            super::heal::bucket_metadata_owner(destination.1).ok_or(DiskError::FileAccessDenied)?
-        } else {
-            destination.0
-        };
-        let guard = Arc::new(
-            self.acquire_bucket_incarnation_fence(bucket, expected)
-                .await
-                .map_err(|error| DiskError::other(error.to_string()))?,
-        );
-        if guard.is_lock_lost() {
-            return Err(DiskError::other("bucket heal incarnation fence was lost"));
-        }
-        let transaction = if destination.0 == RUSTFS_META_BUCKET {
-            // The receiver must retain the config fence after an RPC timeout.
-            // A delayed request must also reject a newer config in the same
-            // bucket incarnation before publishing its older repair payload.
-            let transaction = crate::bucket::metadata_sys::acquire_bucket_metadata_transaction_read_lock_in(&self.ctx, bucket)
-                .await
-                .map_err(|error| DiskError::other(error.to_string()))?;
-            let (current, _) = self
-                .get_pool_info_for_delete_marker(
-                    destination.0,
-                    destination.1,
-                    &ObjectOptions {
-                        no_lock: true,
-                        ..Default::default()
-                    },
-                )
-                .await
-                .map_err(|error| DiskError::other(error.to_string()))?;
-            let current = current.object_info;
-            if transaction.is_lock_lost()
-                || guard.is_lock_lost()
-                || fi.mod_time.is_none()
-                || current.mod_time != fi.mod_time
-                || current.data_dir != fi.data_dir
-                || current.size != fi.size
-                || current.etag != fi.get_etag()
-            {
-                return Err(DiskError::FileAccessDenied);
+    ) -> futures::future::BoxFuture<'a, DiskResult<RenameDataResp>> {
+        Box::pin(async move {
+            if expected.is_nil() || self.ctx.lock_manager().is_disabled() {
+                return Err(DiskError::other(
+                    "incarnation-bound rename requires namespace locking and a non-nil identity",
+                ));
             }
-            Some(transaction)
-        } else {
-            None
-        };
-        rename_local_data_with_ctx(
-            &self.ctx,
-            disk_ref,
-            source,
-            fi,
-            destination,
-            RenameDataGuards {
-                external_guard: Some(Arc::new((guard, transaction))),
-                ..Default::default()
-            },
-        )
-        .await
+            let bucket = if destination.0 == RUSTFS_META_BUCKET {
+                super::heal::bucket_metadata_owner(destination.1).ok_or(DiskError::FileAccessDenied)?
+            } else {
+                destination.0
+            };
+            let guard = Arc::new(
+                self.acquire_bucket_incarnation_fence(bucket, expected)
+                    .await
+                    .map_err(|error| DiskError::other(error.to_string()))?,
+            );
+            if guard.is_lock_lost() {
+                return Err(DiskError::other("bucket heal incarnation fence was lost"));
+            }
+            let transaction = if destination.0 == RUSTFS_META_BUCKET {
+                // The receiver must retain the config fence after an RPC timeout.
+                // A delayed request must also reject a newer config in the same
+                // bucket incarnation before publishing its older repair payload.
+                let transaction =
+                    crate::bucket::metadata_sys::acquire_bucket_metadata_transaction_read_lock_in(&self.ctx, bucket)
+                        .await
+                        .map_err(|error| DiskError::other(error.to_string()))?;
+                let (current, _) = self
+                    .get_pool_info_for_delete_marker(
+                        destination.0,
+                        destination.1,
+                        &ObjectOptions {
+                            no_lock: true,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .map_err(|error| DiskError::other(error.to_string()))?;
+                let current = current.object_info;
+                if transaction.is_lock_lost()
+                    || guard.is_lock_lost()
+                    || fi.mod_time.is_none()
+                    || current.mod_time != fi.mod_time
+                    || current.data_dir != fi.data_dir
+                    || current.size != fi.size
+                    || current.etag != fi.get_etag()
+                {
+                    return Err(DiskError::FileAccessDenied);
+                }
+                Some(transaction)
+            } else {
+                None
+            };
+            rename_local_data_with_ctx(
+                &self.ctx,
+                disk_ref,
+                source,
+                fi,
+                destination,
+                RenameDataGuards {
+                    external_guard: Some(Arc::new((guard, transaction))),
+                    ..Default::default()
+                },
+            )
+            .await
+        })
     }
 
     /// Execute on this instance's active local disk through the physical owner.
@@ -348,40 +376,44 @@ impl ECStore {
     }
 
     /// Recovery stays bound to this admitted instance even after RPC cancellation.
-    pub async fn recover_local_multipart_source(
-        &self,
-        disk_ref: &str,
+    pub fn recover_local_multipart_source<'a>(
+        &'a self,
+        disk_ref: &'a str,
         request: crate::disk::multipart_source::MultipartSourceRequest,
-    ) -> DiskResult<crate::disk::multipart_source::MultipartSourceResponse> {
-        request.validate()?;
-        let (disk, id) = local_disk_candidate(&self.ctx, disk_ref).await?;
-        let owner = admit_local_disk(&self.ctx, &disk, id, request.operation.is_mutation(), None).await?;
-        let Disk::Local(wrapper) = disk.as_ref() else {
-            return Err(DiskError::DiskNotFound);
-        };
-        wrapper
-            .get_disk()
-            .bind_multipart_proof_authority(&self.ctx.multipart_proof_verification_context())?;
-        let owner = owner.map(|owner| owner as Arc<dyn Send + Sync>);
-        wrapper.recover_multipart_source_with_namespace_owner(request, owner).await
+    ) -> futures::future::BoxFuture<'a, DiskResult<crate::disk::multipart_source::MultipartSourceResponse>> {
+        Box::pin(async move {
+            request.validate()?;
+            let (disk, id) = local_disk_candidate(&self.ctx, disk_ref).await?;
+            let owner = admit_local_disk(&self.ctx, &disk, id, request.operation.is_mutation(), None).await?;
+            let Disk::Local(wrapper) = disk.as_ref() else {
+                return Err(DiskError::DiskNotFound);
+            };
+            wrapper
+                .get_disk()
+                .bind_multipart_proof_authority(&self.ctx.multipart_proof_verification_context())?;
+            let owner = owner.map(|owner| owner as Arc<dyn Send + Sync>);
+            wrapper.recover_multipart_source_with_namespace_owner(request, owner).await
+        })
     }
 
-    pub async fn recover_local_multipart_source_v2(
-        &self,
-        disk_ref: &str,
+    pub fn recover_local_multipart_source_v2<'a>(
+        &'a self,
+        disk_ref: &'a str,
         request: crate::disk::multipart_source::MultipartSourceV2Request,
-    ) -> DiskResult<crate::disk::multipart_source::MultipartSourceV2Response> {
-        request.validate()?;
-        let (disk, id) = local_disk_candidate(&self.ctx, disk_ref).await?;
-        let owner = admit_local_disk(&self.ctx, &disk, id, request.operation.is_mutation(), None).await?;
-        let Disk::Local(wrapper) = disk.as_ref() else {
-            return Err(DiskError::DiskNotFound);
-        };
-        wrapper
-            .get_disk()
-            .bind_multipart_proof_authority(&self.ctx.multipart_proof_verification_context())?;
-        let owner = owner.map(|owner| owner as Arc<dyn Send + Sync>);
-        wrapper.recover_multipart_source_v2_with_namespace_owner(request, owner).await
+    ) -> futures::future::BoxFuture<'a, DiskResult<crate::disk::multipart_source::MultipartSourceV2Response>> {
+        Box::pin(async move {
+            request.validate()?;
+            let (disk, id) = local_disk_candidate(&self.ctx, disk_ref).await?;
+            let owner = admit_local_disk(&self.ctx, &disk, id, request.operation.is_mutation(), None).await?;
+            let Disk::Local(wrapper) = disk.as_ref() else {
+                return Err(DiskError::DiskNotFound);
+            };
+            wrapper
+                .get_disk()
+                .bind_multipart_proof_authority(&self.ctx.multipart_proof_verification_context())?;
+            let owner = owner.map(|owner| owner as Arc<dyn Send + Sync>);
+            wrapper.recover_multipart_source_v2_with_namespace_owner(request, owner).await
+        })
     }
 
     pub async fn undo_local_write(
@@ -732,65 +764,69 @@ pub async fn all_local_disk() -> Vec<DiskStore> {
     runtime_sources::local_disks().await
 }
 
-pub async fn prewarm_local_disk_id_map() {
-    prewarm_local_disk_id_map_with_instance_ctx(&crate::runtime::global::current_ctx()).await
+pub fn prewarm_local_disk_id_map() -> futures::future::BoxFuture<'static, ()> {
+    Box::pin(async move { prewarm_local_disk_id_map_with_instance_ctx(&crate::runtime::global::current_ctx()).await })
 }
 
 /// Prewarm the disk-id map of an explicit instance context (Phase 5 follow-up,
 /// backlog#1052): startup passes the context whose disk map it just populated
 /// instead of resolving the process-level default.
-pub async fn prewarm_local_disk_id_map_with_instance_ctx(instance_ctx: &Arc<InstanceContext>) {
-    let disks: Vec<DiskStore> = instance_ctx
-        .local_disk_map()
-        .read()
-        .await
-        .values()
-        .filter_map(|v| v.as_ref().cloned())
-        .collect();
-    for disk in disks {
-        if let Err(err) = disk.get_disk_id().await {
-            debug!(
-                event = EVENT_LOCAL_DISK_ID_PREWARM_SKIPPED,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_DISK_STARTUP,
-                disk_endpoint = %disk.endpoint(),
-                error = %err,
-                "Skipped local disk id prewarm"
-            );
-            continue;
-        }
+pub fn prewarm_local_disk_id_map_with_instance_ctx(instance_ctx: &Arc<InstanceContext>) -> futures::future::BoxFuture<'_, ()> {
+    Box::pin(async move {
+        let disks: Vec<DiskStore> = instance_ctx
+            .local_disk_map()
+            .read()
+            .await
+            .values()
+            .filter_map(|v| v.as_ref().cloned())
+            .collect();
+        for disk in disks {
+            if let Err(err) = disk.get_disk_id().await {
+                debug!(
+                    event = EVENT_LOCAL_DISK_ID_PREWARM_SKIPPED,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_DISK_STARTUP,
+                    disk_endpoint = %disk.endpoint(),
+                    error = %err,
+                    "Skipped local disk id prewarm"
+                );
+                continue;
+            }
 
-        let _ = remember_local_disk_id_with_instance_ctx(instance_ctx, &disk).await;
-    }
+            let _ = remember_local_disk_id_with_instance_ctx(instance_ctx, &disk).await;
+        }
+    })
 }
 
-pub async fn init_local_disks(endpoint_pools: EndpointServerPools) -> Result<()> {
-    init_local_disks_with_instance_ctx(&crate::runtime::global::current_ctx(), endpoint_pools).await
+pub fn init_local_disks(endpoint_pools: EndpointServerPools) -> futures::future::BoxFuture<'static, Result<()>> {
+    Box::pin(async move { init_local_disks_with_instance_ctx(&crate::runtime::global::current_ctx(), endpoint_pools).await })
 }
 
 /// Register the pools' local disks into an explicit instance context (Phase 5
 /// follow-up, backlog#1052). The legacy [`init_local_disks`] entry resolves the
 /// process-level default context; startup paths that own a context pass it here
 /// so a future second instance's disks cannot leak into the first one's registry.
-pub async fn init_local_disks_with_instance_ctx(
+pub fn init_local_disks_with_instance_ctx(
     instance_ctx: &Arc<InstanceContext>,
     endpoint_pools: EndpointServerPools,
-) -> Result<()> {
-    let opt = &DiskOption {
-        cleanup: true,
-        health_check: true,
-    };
+) -> futures::future::BoxFuture<'_, Result<()>> {
+    Box::pin(async move {
+        let opt = &DiskOption {
+            cleanup: true,
+            health_check: true,
+        };
 
-    runtime_sources::initialize_local_disk_maps(instance_ctx, endpoint_pools, opt).await
+        runtime_sources::initialize_local_disk_maps(instance_ctx, endpoint_pools, opt).await
+    })
 }
 
 /// Refresh local disks for a live topology hot-reload without running
 /// destructive startup cleanup on active disks.
-pub async fn refresh_local_disks_for_topology_reload(
+pub fn refresh_local_disks_for_topology_reload(
     instance_ctx: &Arc<InstanceContext>,
     endpoint_pools: EndpointServerPools,
-) -> Result<()> {
-    runtime_sources::refresh_local_disk_maps_for_reload(instance_ctx, endpoint_pools).await
+) -> futures::future::BoxFuture<'_, Result<()>> {
+    Box::pin(async move { runtime_sources::refresh_local_disk_maps_for_reload(instance_ctx, endpoint_pools).await })
 }
 
 fn build_lock_clients_map(endpoint_pools: &EndpointServerPools) -> HashMap<String, Arc<dyn LockClient>> {
@@ -926,12 +962,14 @@ where
     join_all(futures).await
 }
 
-pub async fn get_disk_infos(disks: &[Option<DiskStore>]) -> Vec<Option<DiskInfo>> {
-    get_disk_infos_with(disks, |disk| async move {
-        let opts = DiskInfoOptions::default();
-        disk.disk_info(&opts).await
+pub fn get_disk_infos(disks: &[Option<DiskStore>]) -> futures::future::BoxFuture<'_, Vec<Option<DiskInfo>>> {
+    Box::pin(async move {
+        get_disk_infos_with(disks, |disk| async move {
+            let opts = DiskInfoOptions::default();
+            disk.disk_info(&opts).await
+        })
+        .await
     })
-    .await
 }
 
 #[cfg(test)]

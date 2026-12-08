@@ -46,51 +46,54 @@ const LEGACY_FORMAT_READ_CONCURRENCY: usize = 16;
 const LEGACY_FORMAT_BASE_MAX_BYTES: usize = 16 * 1024;
 const LEGACY_FORMAT_MAX_BYTES_PER_DISK: usize = 64;
 
-pub async fn init_disks(
-    instance_ctx: &InstanceContext,
-    eps: &Endpoints,
-    opt: &DiskOption,
-) -> (Vec<Option<DiskStore>>, Vec<Option<DiskError>>) {
-    let mut futures = Vec::with_capacity(eps.as_ref().len());
-    let local_disk_map = instance_ctx.local_disk_map();
-    let local_disks = local_disk_map.read().await;
+#[allow(clippy::type_complexity)]
+pub fn init_disks<'a>(
+    instance_ctx: &'a InstanceContext,
+    eps: &'a Endpoints,
+    opt: &'a DiskOption,
+) -> futures::future::BoxFuture<'a, (Vec<Option<DiskStore>>, Vec<Option<DiskError>>)> {
+    Box::pin(async move {
+        let mut futures = Vec::with_capacity(eps.as_ref().len());
+        let local_disk_map = instance_ctx.local_disk_map();
+        let local_disks = local_disk_map.read().await;
 
-    for ep in eps.as_ref().iter() {
-        // Foundation disks may already serve RPC writes. Opening them again
-        // with startup cleanup can move live staging out from under a writer.
-        let registered = if ep.is_local {
-            local_disks.get(&ep.to_string()).cloned().flatten()
-        } else {
-            None
-        };
-        futures.push(async move {
-            match registered {
-                Some(disk) if disk.endpoint() == *ep => Ok(disk),
-                Some(_) => Err(DiskError::InconsistentDisk),
-                None => crate::disk::new_disk_for_instance(instance_ctx, ep, opt).await,
-            }
-        });
-    }
-    drop(local_disks);
+        for ep in eps.as_ref().iter() {
+            // Foundation disks may already serve RPC writes. Opening them again
+            // with startup cleanup can move live staging out from under a writer.
+            let registered = if ep.is_local {
+                local_disks.get(&ep.to_string()).cloned().flatten()
+            } else {
+                None
+            };
+            futures.push(async move {
+                match registered {
+                    Some(disk) if disk.endpoint() == *ep => Ok(disk),
+                    Some(_) => Err(DiskError::InconsistentDisk),
+                    None => crate::disk::new_disk_for_instance(instance_ctx, ep, opt).await,
+                }
+            });
+        }
+        drop(local_disks);
 
-    let mut res = Vec::with_capacity(eps.as_ref().len());
-    let mut errors = Vec::with_capacity(eps.as_ref().len());
+        let mut res = Vec::with_capacity(eps.as_ref().len());
+        let mut errors = Vec::with_capacity(eps.as_ref().len());
 
-    let results = join_all(futures).await;
-    for result in results {
-        match result {
-            Ok(s) => {
-                res.push(Some(s));
-                errors.push(None);
-            }
-            Err(e) => {
-                res.push(None);
-                errors.push(Some(e));
+        let results = join_all(futures).await;
+        for result in results {
+            match result {
+                Ok(s) => {
+                    res.push(Some(s));
+                    errors.push(None);
+                }
+                Err(e) => {
+                    res.push(None);
+                    errors.push(Some(e));
+                }
             }
         }
-    }
 
-    (res, errors)
+        (res, errors)
+    })
 }
 
 /// Initialize pool disk handles during staged topology reload without reading
@@ -1066,9 +1069,15 @@ fn validate_format_erasure_layout(format: &FormatV3) -> Result<usize> {
 }
 
 // load_format_erasure_all reads all format.json files
-pub async fn load_format_erasure_all(disks: &[Option<DiskStore>], heal: bool) -> (Vec<Option<FormatV3>>, Vec<Option<DiskError>>) {
-    let (formats, errors, _) = load_format_erasure_all_observing_bootstrap_routes(disks, heal).await;
-    (formats, errors)
+#[allow(clippy::type_complexity)]
+pub fn load_format_erasure_all(
+    disks: &[Option<DiskStore>],
+    heal: bool,
+) -> futures::future::BoxFuture<'_, (Vec<Option<FormatV3>>, Vec<Option<DiskError>>)> {
+    Box::pin(async move {
+        let (formats, errors, _) = load_format_erasure_all_observing_bootstrap_routes(disks, heal).await;
+        (formats, errors)
+    })
 }
 
 async fn load_format_erasure_all_observing_bootstrap_routes(
@@ -1128,9 +1137,11 @@ async fn load_format_erasure_all_observing_bootstrap_routes(
     (datas, errors, unformatted_bootstrap_routes)
 }
 
-pub async fn load_format_erasure(disk: &DiskStore, heal: bool) -> disk::error::Result<FormatV3> {
-    let mut unformatted_bootstrap_route = false;
-    load_format_erasure_observing_bootstrap_route(disk, heal, &mut unformatted_bootstrap_route).await
+pub fn load_format_erasure(disk: &DiskStore, heal: bool) -> futures::future::BoxFuture<'_, disk::error::Result<FormatV3>> {
+    Box::pin(async move {
+        let mut unformatted_bootstrap_route = false;
+        load_format_erasure_observing_bootstrap_route(disk, heal, &mut unformatted_bootstrap_route).await
+    })
 }
 
 async fn load_format_erasure_observing_bootstrap_route(
@@ -1198,25 +1209,30 @@ async fn write_format_file_all(disks: &[Option<DiskStore>], formats: &[Option<Fo
     Ok(())
 }
 
-pub async fn save_format_file(disk: &Option<DiskStore>, format: &Option<FormatV3>) -> disk::error::Result<()> {
-    let Some(disk) = disk else {
-        return Err(DiskError::DiskNotFound);
-    };
+pub fn save_format_file<'a>(
+    disk: &'a Option<DiskStore>,
+    format: &'a Option<FormatV3>,
+) -> futures::future::BoxFuture<'a, disk::error::Result<()>> {
+    Box::pin(async move {
+        let Some(disk) = disk else {
+            return Err(DiskError::DiskNotFound);
+        };
 
-    let Some(format) = format else {
-        return Err(DiskError::other("format is none"));
-    };
+        let Some(format) = format else {
+            return Err(DiskError::other("format is none"));
+        };
 
-    // Replacement healing retains the interoperable write/rename contract
-    // while configured peers are upgraded independently.
-    let temporary = Uuid::new_v4().to_string();
-    disk.write_all(RUSTFS_META_BUCKET, &temporary, format.to_json()?.into_bytes().into())
-        .await?;
-    disk.rename_file_durable(RUSTFS_META_BUCKET, &temporary, RUSTFS_META_BUCKET, FORMAT_CONFIG_FILE)
-        .await?;
-    disk.set_disk_id(Some(format.erasure.this)).await?;
+        // Replacement healing retains the interoperable write/rename contract
+        // while configured peers are upgraded independently.
+        let temporary = Uuid::new_v4().to_string();
+        disk.write_all(RUSTFS_META_BUCKET, &temporary, format.to_json()?.into_bytes().into())
+            .await?;
+        disk.rename_file_durable(RUSTFS_META_BUCKET, &temporary, RUSTFS_META_BUCKET, FORMAT_CONFIG_FILE)
+            .await?;
+        disk.set_disk_id(Some(format.erasure.this)).await?;
 
-    Ok(())
+        Ok(())
+    })
 }
 
 pub(super) async fn write_format_file(disk: &DiskStore, format: &FormatV3) -> disk::error::Result<()> {
