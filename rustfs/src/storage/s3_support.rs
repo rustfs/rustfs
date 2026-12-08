@@ -656,11 +656,13 @@ pub(crate) fn evaluate_read_preconditions(
         return Err(S3ErrorCode::NotModified);
     }
 
-    // If-Modified-Since (only when If-None-Match is absent — semantics per RFC 7232; dates use RFC 1123 format)
+    // If-Modified-Since (only when If-None-Match is absent — semantics per RFC 7232; dates use RFC 1123 format).
+    // S3 ignores a date later than the current time and serves the object (the rule of RFC 2616 section 14.25).
     if if_none_match.is_none()
         && let Some(t) = mod_time
         && let Some(if_modified_since) = if_modified_since
         && let Ok(given_time) = time::PrimitiveDateTime::parse(if_modified_since, &RFC1123).map(|dt| dt.assume_utc())
+        && given_time <= OffsetDateTime::now_utc()
         && t.unix_timestamp() <= given_time.unix_timestamp()
     {
         return Err(S3ErrorCode::NotModified);

@@ -820,6 +820,7 @@ fn veeam_sosapi_http_contract() {
             let future = (OffsetDateTime::UNIX_EPOCH + time::Duration::days(40_000))
                 .format(&super::super::RFC1123)
                 .expect("future http date");
+            let now = OffsetDateTime::now_utc().format(&super::super::RFC1123).expect("current http date");
             let precondition_cases = [
                 (Method::GET, system_uri.as_str(), "if-match", system_etag.as_str(), http::StatusCode::OK),
                 (Method::HEAD, system_uri.as_str(), "if-match", system_etag.as_str(), http::StatusCode::OK),
@@ -839,16 +840,20 @@ fn veeam_sosapi_http_contract() {
                 (Method::HEAD, capacity_uri.as_str(), "if-none-match", other_etag, http::StatusCode::OK),
                 (Method::GET, system_uri.as_str(), "if-modified-since", past.as_str(), http::StatusCode::OK),
                 (Method::HEAD, system_uri.as_str(), "if-modified-since", past.as_str(), http::StatusCode::OK),
-                (Method::GET, system_uri.as_str(), "if-modified-since", future.as_str(), http::StatusCode::NOT_MODIFIED),
-                (Method::HEAD, system_uri.as_str(), "if-modified-since", future.as_str(), http::StatusCode::NOT_MODIFIED),
+                (Method::GET, system_uri.as_str(), "if-modified-since", now.as_str(), http::StatusCode::NOT_MODIFIED),
+                (Method::GET, system_uri.as_str(), "if-modified-since", future.as_str(), http::StatusCode::OK),
+                (Method::HEAD, system_uri.as_str(), "if-modified-since", now.as_str(), http::StatusCode::NOT_MODIFIED),
+                (Method::HEAD, system_uri.as_str(), "if-modified-since", future.as_str(), http::StatusCode::OK),
                 (Method::GET, system_uri.as_str(), "if-unmodified-since", future.as_str(), http::StatusCode::OK),
                 (Method::HEAD, system_uri.as_str(), "if-unmodified-since", future.as_str(), http::StatusCode::OK),
                 (Method::GET, system_uri.as_str(), "if-unmodified-since", past.as_str(), http::StatusCode::PRECONDITION_FAILED),
                 (Method::HEAD, system_uri.as_str(), "if-unmodified-since", past.as_str(), http::StatusCode::PRECONDITION_FAILED),
                 (Method::GET, capacity_uri.as_str(), "if-modified-since", past.as_str(), http::StatusCode::OK),
                 (Method::HEAD, capacity_uri.as_str(), "if-modified-since", past.as_str(), http::StatusCode::OK),
-                (Method::GET, capacity_uri.as_str(), "if-modified-since", future.as_str(), http::StatusCode::NOT_MODIFIED),
-                (Method::HEAD, capacity_uri.as_str(), "if-modified-since", future.as_str(), http::StatusCode::NOT_MODIFIED),
+                (Method::GET, capacity_uri.as_str(), "if-modified-since", now.as_str(), http::StatusCode::NOT_MODIFIED),
+                (Method::GET, capacity_uri.as_str(), "if-modified-since", future.as_str(), http::StatusCode::OK),
+                (Method::HEAD, capacity_uri.as_str(), "if-modified-since", now.as_str(), http::StatusCode::NOT_MODIFIED),
+                (Method::HEAD, capacity_uri.as_str(), "if-modified-since", future.as_str(), http::StatusCode::OK),
                 (Method::GET, capacity_uri.as_str(), "if-unmodified-since", future.as_str(), http::StatusCode::OK),
                 (Method::HEAD, capacity_uri.as_str(), "if-unmodified-since", future.as_str(), http::StatusCode::OK),
                 (Method::GET, capacity_uri.as_str(), "if-unmodified-since", past.as_str(), http::StatusCode::PRECONDITION_FAILED),

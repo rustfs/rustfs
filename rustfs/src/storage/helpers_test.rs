@@ -979,6 +979,16 @@ mod tests {
         let info14 = info3;
         assert!(check_preconditions(&headers14, &info14).is_ok());
 
+        // [14b] If-Modified-Since later than the current time is ignored → Ok
+        let mut headers14b = HeaderMap::new();
+        headers14b.insert("if-modified-since", HeaderValue::from_static("Fri, 01 Jan 2100 00:00:00 GMT"));
+        let info14b = ObjectInfo {
+            mod_time: Some(valid_mod_time),
+            etag: Some(valid_etag.to_string()),
+            ..Default::default()
+        };
+        assert!(check_preconditions(&headers14b, &info14b).is_ok());
+
         // [15] If-Match with no ETag → PreconditionFailed
         let mut headers15 = HeaderMap::new();
         headers15.insert("if-match", HeaderValue::from_str(valid_etag).unwrap());
