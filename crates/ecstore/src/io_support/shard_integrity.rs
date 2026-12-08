@@ -652,9 +652,8 @@ impl PartProofReader {
             if part_index.and_then(|index| file.parts[index].integrity.as_ref()) != Some(&part) {
                 continue;
             }
-            if contains_key_str(&file.metadata, SUFFIX_INLINE_INTEGRITY)
-                && let Some(candidate) = get_consistent_str(&file.metadata, SUFFIX_INLINE_INTEGRITY)
-                    .and_then(|value| decode_inline_index(&part, value))
+            if let Some(candidate) =
+                get_consistent_str(&file.metadata, SUFFIX_INLINE_INTEGRITY).and_then(|value| decode_inline_index(&part, value))
             {
                 inline = Some(candidate);
                 break;
