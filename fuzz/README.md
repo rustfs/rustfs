@@ -42,7 +42,7 @@ Crash reproducers are written under `fuzz/artifacts/<target>/`.
 - `path_containment`
   - Exercises object-path acceptance and containment invariants using public path helpers.
 - `heal_admission`
-  - Exercises the production best-effort repair queue with saturation, abandoned receipts, FIFO dequeue, and receiptless cleanup submissions.
+  - Exercises the production best-effort repair queue with saturation, abandoned receipts, FIFO dequeue, and receiptless cleanup submissions. Checks that a durable absence receipt can retire only its exact unversioned responsibility, preserving the same key with a newer replay lease.
 - `local_metadata`
   - Exercises `rustfs-filemeta` metadata decoding and `rustfs-utils` block decompression.
 - `policy_ingress`
