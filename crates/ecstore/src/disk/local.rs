@@ -5182,6 +5182,8 @@ fn open_lazy_local_file_std(
     _reclaim_on_shutdown: bool,
     parent_exists: bool,
 ) -> std::io::Result<std::fs::File> {
+    // Creates the file and possibly its parent directories.
+    let _listing_ticket = dir_listing_cache::DirMutationTicket::begin([file_path]);
     let mut open_opts = std::fs::OpenOptions::new();
     open_opts.write(true).create(true).truncate(true);
     let file = match parent_exists.then(|| open_opts.open(file_path)) {
@@ -11462,6 +11464,10 @@ impl LocalDisk {
                 let callback = check.callback();
                 let lease = os::acquire_namespace_mutation_lease_with_owner(&trash_path_owned, namespace_owner.clone()).await;
                 os::run_blocking_namespace_operation(lease, move || {
+                    // The lease covers the trash path; the source directory and
+                    // any pruned ancestors change too.
+                    let _listing_ticket =
+                        dir_listing_cache::DirMutationTicket::begin([delete_path_owned.as_path(), trash_path_owned.as_path()]);
                     callback()?;
                     match std::fs::symlink_metadata(&delete_path_owned) {
                         Ok(meta) if meta.is_file() => {
@@ -11510,6 +11516,8 @@ impl LocalDisk {
                     .map(Path::to_path_buf);
                 let lease = os::acquire_namespace_mutation_lease_with_owner(&trash_path_owned, namespace_owner.clone()).await;
                 match os::run_blocking_namespace_operation(lease, move || -> std::io::Result<Result<bool>> {
+                    let _listing_ticket =
+                        dir_listing_cache::DirMutationTicket::begin([delete_path_owned.as_path(), trash_path_owned.as_path()]);
                     if let Err(err) = os::rename_all_with_precondition_and_parent_sync_std(
                         &delete_path_owned,
                         &trash_path_owned,
@@ -12138,6 +12146,9 @@ impl LocalDisk {
                     if check_cancel && is_cancelled() {
                         return Err(DiskError::Io(std::io::Error::other("blocking namespace operation cancelled")));
                     }
+                    // Without an owner there is no lease; the pruned directories
+                    // are all ancestors of the target.
+                    let _listing_ticket = dir_listing_cache::DirMutationTicket::begin([target_path.as_path()]);
                     #[cfg(all(any(test, feature = "test-util"), not(windows)))]
                     os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, &target_path);
                     #[cfg(not(target_os = "linux"))]
@@ -16497,6 +16508,7 @@ impl DiskAPI for LocalDisk {
             return Ok(spawn_blocking_with_disk_io_permit(None, move || {
                 #[cfg(target_os = "linux")]
                 let _mount_lease = mount_lease;
+                let _listing_ticket = dir_listing_cache::DirMutationTicket::begin([file_path.as_path()]);
                 commit_allowed()?;
                 #[cfg(test)]
                 run_owned_file_before_open(&file_path);
@@ -19401,6 +19413,7 @@ impl DiskAPI for LocalDisk {
             let _usage_owner = usage_owner;
             let _volume_mutation_guard = _volume_mutation_guard;
             let _delete_fence_guard = delete_fence_guard;
+            let _listing_ticket = dir_listing_cache::DirMutationTicket::begin([physical_path.as_path()]);
             let result = if force_delete {
                 fs::remove_dir_all(&physical_path).await
             } else {

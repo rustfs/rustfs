@@ -31,15 +31,20 @@
 //!    "racy" margin before the read started (the git index rule), so a
 //!    change made in the same timestamp tick as the snapshot cannot hide
 //!    behind an equal stamp.
-//! 2. **RustFS generation.** Namespace mutations made through
-//!    [`DirMutationTicket`] (taken by every namespace mutation lease, which
-//!    covers object commit, delete and delete-recovery publication) bump a
-//!    generation for the touched path and all its ancestors below the disk
-//!    root, before and after the mutation, and keep an in-flight count while
-//!    it runs. A listing is installed only if no ticket started or was in
-//!    flight while the directory was read, and served only while the
-//!    generation is unchanged and nothing is in flight. This also covers a
-//!    wall-clock step backwards that could reproduce an identical stamp.
+//! 2. **RustFS generation.** Every RustFS namespace mutation holds a
+//!    [`DirMutationTicket`] for the paths it touches: namespace mutation
+//!    leases take one for their paths, and each primitive that creates,
+//!    removes or renames an entry takes one for both ends through
+//!    [`with_namespace_change`], with or without a lease or owner. A ticket
+//!    bumps a generation for each path and all its ancestors below the disk
+//!    root, before and after the mutation, and keeps an in-flight count while
+//!    it runs, so a rename or removal invalidates the directory it leaves as
+//!    well as the one it enters. A listing is installed only if no ticket
+//!    started or was in flight while the directory was read, and served only
+//!    while the generation is unchanged and nothing is in flight. The stamp
+//!    alone is not enough: a change in the same timestamp tick as the last
+//!    one, or after the wall clock stepped back (NTP, VM resume), can leave
+//!    the device, inode, mtime and ctime identical.
 //!
 //! Entries also expire after a TTL and the cache is bounded in bytes.
 
@@ -266,6 +271,16 @@ impl Drop for DirMutationTicket {
             slot.in_flight.fetch_sub(1, Ordering::SeqCst);
         }
     }
+}
+
+/// Runs `op`, which creates, removes or renames entries at `paths`, as one
+/// RustFS namespace mutation for directory listings. Pass both ends of a
+/// rename: the directory an entry leaves changes as much as the one it
+/// enters. Call it inside the blocking closure that makes the system calls,
+/// so a cancelled async caller cannot end the mutation before they return.
+pub(crate) fn with_namespace_change<'a, T>(paths: impl IntoIterator<Item = &'a Path>, op: impl FnOnce() -> T) -> T {
+    let _ticket = DirMutationTicket::begin(paths);
+    op()
 }
 
 // ---------------------------------------------------------------------------

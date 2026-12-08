@@ -4425,7 +4425,7 @@ pub(crate) async fn remove_file_with_owner(
                 }
                 #[cfg(all(any(test, feature = "test-util"), not(windows)))]
                 prepared_publication_test_hooks::run(prepared_publication_test_hooks::Stage::Remove, &path);
-                std::fs::remove_file(path)
+                super::dir_listing_cache::with_namespace_change([path.as_path()], || std::fs::remove_file(&path))
             })
             .await;
     }
@@ -4510,7 +4510,7 @@ pub(crate) async fn remove_dir_with_owner(
                 }
                 #[cfg(all(any(test, feature = "test-util"), not(windows)))]
                 prepared_publication_test_hooks::run(prepared_publication_test_hooks::Stage::Remove, &path);
-                std::fs::remove_dir(path)
+                super::dir_listing_cache::with_namespace_change([path.as_path()], || std::fs::remove_dir(&path))
             })
             .await;
     }
@@ -4538,7 +4538,7 @@ pub(in crate::disk) async fn rename_with_namespace_owner(
 ) -> io::Result<()> {
     record_native_publication(dst);
     if namespace_owner.is_none() {
-        return tokio::fs::rename(src, dst).await;
+        return super::fs::rename(src, dst).await;
     }
     let src = src.to_path_buf();
     let dst = dst.to_path_buf();
@@ -4549,7 +4549,7 @@ pub(in crate::disk) async fn rename_with_namespace_owner(
             prepared_publication_test_hooks::run(prepared_publication_test_hooks::Stage::Rename, &src);
             prepared_publication_test_hooks::run(prepared_publication_test_hooks::Stage::Rename, &dst);
         }
-        std::fs::rename(src, dst)
+        super::dir_listing_cache::with_namespace_change([src.as_path(), dst.as_path()], || std::fs::rename(&src, &dst))
     })
     .await
 }
@@ -4560,7 +4560,7 @@ pub(in crate::disk) async fn create_dir_all_with_namespace_owner(
 ) -> io::Result<()> {
     record_native_publication(path);
     if namespace_owner.is_none() {
-        return tokio::fs::create_dir_all(path).await;
+        return super::fs::make_dir_all(path).await;
     }
     let path = path.to_path_buf();
     let lease = acquire_namespace_mutation_lease_with_owner(&path, namespace_owner).await;
@@ -6245,6 +6245,8 @@ fn prepare_rename_with_retry(
 fn rename_prepared(_src_file_path: &Path, dst_file_path: &Path, preparation: &RenamePreparation) -> io::Result<()> {
     #[cfg(test)]
     multipart_source_syscall_failures::check(multipart_source_syscall_failures::Stage::Rename, dst_file_path)?;
+    // The source's directory loses an entry and the destination's gains one.
+    let _listing_ticket = super::dir_listing_cache::DirMutationTicket::begin([_src_file_path, dst_file_path]);
     #[cfg(windows)]
     {
         let parent_guard = preparation
@@ -6999,6 +7001,7 @@ impl LinuxCommitDirectories {
 
     fn rename(&self, source: &Path, destination: &Path, prepared: Option<&PreparedRenameSource>) -> io::Result<()> {
         record_native_publication(destination);
+        let _listing_ticket = super::dir_listing_cache::DirMutationTicket::begin([source, destination]);
         let source_name = self.file_name(source, true)?;
         let destination_name = self.file_name(destination, false)?;
         let destination_was_prepared = self.destination.get().is_some();
@@ -9652,6 +9655,8 @@ pub(crate) fn mkdir_all_below_existing_base_std(
     publication_root: &PublicationRoot,
 ) -> io::Result<ExistingBaseDirectoryGuard> {
     record_native_publication(dir_path);
+    // Every directory created here gains an entry in its parent.
+    let _listing_ticket = super::dir_listing_cache::DirMutationTicket::begin([dir_path]);
     let relative = existing_base_directory_suffix(dir_path, base_dir)?;
 
     #[cfg(unix)]
