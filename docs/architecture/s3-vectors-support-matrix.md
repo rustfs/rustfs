@@ -1,7 +1,7 @@
 # S3 Vectors Support Matrix
 
 **Use this when:** writing a release note, operator configuration guide, or client-compatibility statement about RustFS S3 Vectors, or deciding whether an S3 Vectors capability is supported, opt-in/preview, intentionally different from AWS cloud S3 Vectors, or not claimed.
-**Source of truth:** HTTP dispatch in `rustfs/src/server/vector.rs`, REST-JSON protocol and validation in `rustfs/src/vector/protocol/`, authorization in `rustfs/src/vector/access_core.rs`, `crates/iam/src/sys.rs`, and `crates/policy/src/policy/`, engine and Lance storage/index publication in `rustfs/src/vector/` and `rustfs/src/vector/lance/`, and Catalog/maintenance orchestration in `rustfs/src/table_catalog/` and `rustfs/src/app/vector_usecase/`.
+**Source of truth:** HTTP dispatch in `rustfs/src/server/vector.rs`, REST-JSON protocol and validation in `rustfs/src/vector/protocol/`, authorization in `rustfs/src/vector/access_core.rs`, `crates/iam/src/sys.rs`, and `crates/policy/src/policy/`, engine and Lance storage/index publication in `rustfs/src/vector/` and `rustfs/src/vector/lance/`, and Catalog/maintenance orchestration in `crates/table-catalog/` and `rustfs/src/app/vector_usecase/`.
 
 RustFS S3 Vectors implements an AWS S3 Vectors REST-JSON vector bucket and index service on top of managed ECStore objects, a 4-column cold/hot UTF-8 JSON Lance `2.2` storage layout behind an internal `VectorEngine` boundary, zero-knob adaptive `BTree` + `IVF_FLAT`/`IVF_SQ` indexing, opt-in background maintenance, and `ObjectBackedCatalog`. External HTTP ingress is active by default and can be disabled via `RUSTFS_S3VECTORS_ENABLE=false`.
 
