@@ -595,26 +595,27 @@ impl SetDisks {
         Ok(disk)
     }
 
-    async fn get_object_metadata_cache_bypass_reason(
+    async fn get_object_metadata_cache_authority<'a>(
         &self,
         bucket: &str,
-        opts: &ObjectOptions,
+        opts: &'a ObjectOptions,
         read_data: bool,
-    ) -> Option<&'static str> {
+    ) -> std::result::Result<Option<MetadataCacheAuthority<'a>>, &'static str> {
         if let Some(reason) = get_object_metadata_cache_request_bypass_reason(bucket, opts, read_data) {
-            return Some(reason);
+            return Err(reason);
         }
         if self.ctx.is_dist_erasure().await {
             if !super::is_get_object_metadata_cache_distributed_proof_enabled() {
-                return Some(GET_METADATA_CACHE_REASON_DIST_ERASURE);
+                return Err(GET_METADATA_CACHE_REASON_DIST_ERASURE);
             }
-            return match MetadataCacheAuthority::from_options(opts) {
-                None => Some(GET_METADATA_CACHE_REASON_FENCE_PROOF_UNAVAILABLE),
-                Some(authority) if !authority.is_current() => Some(GET_METADATA_CACHE_REASON_FENCE_LOCK_LOST),
-                Some(_) => None,
-            };
+            let authority =
+                MetadataCacheAuthority::from_options(opts).ok_or(GET_METADATA_CACHE_REASON_FENCE_PROOF_UNAVAILABLE)?;
+            if !authority.is_current() {
+                return Err(GET_METADATA_CACHE_REASON_FENCE_LOCK_LOST);
+            }
+            return Ok(Some(authority));
         }
-        None
+        Ok(MetadataCacheAuthority::from_options(opts))
     }
 
     #[allow(dead_code, reason = "asserted by this file's tests (backlog#1823)")]
@@ -1095,12 +1096,13 @@ impl SetDisks {
         let stage_metrics_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
 
         let metadata_cache_lookup_start = get_stage_timer_if_enabled(stage_metrics_enabled);
-        let cache_bypass_reason = self.get_object_metadata_cache_bypass_reason(bucket, opts, read_data).await;
+        let (metadata_cache_authority, cache_bypass_reason) =
+            match self.get_object_metadata_cache_authority(bucket, opts, read_data).await {
+                Ok(authority) => (authority, None),
+                Err(reason) => (None, Some(reason)),
+            };
         let use_metadata_cache = cache_bypass_reason.is_none();
         let cache_hash = use_metadata_cache.then(|| self.get_object_metadata_cache_hash(bucket, object));
-        let metadata_cache_authority = use_metadata_cache
-            .then(|| MetadataCacheAuthority::from_options(opts))
-            .flatten();
         if let Some(reason) = cache_bypass_reason {
             rustfs_io_metrics::record_get_object_metadata_cache_decision(
                 GET_OBJECT_PATH_SET_DISK,
@@ -5437,8 +5439,9 @@ mod metadata_cache_tests {
                         ..Default::default()
                     };
                     assert!(
-                        set.get_object_metadata_cache_bypass_reason(bucket, &opts, true)
+                        set.get_object_metadata_cache_authority(bucket, &opts, true)
                             .await
+                            .err()
                             .is_none()
                     );
                     temp_env::async_with_vars(
@@ -6152,8 +6155,9 @@ mod metadata_cache_tests {
                 drop(snapshot);
                 assert!(set.cached_get_object_fileinfo(bucket, object).await.is_none(), "cold real object");
                 assert!(
-                    set.get_object_metadata_cache_bypass_reason(bucket, &opts, true)
+                    set.get_object_metadata_cache_authority(bucket, &opts, true)
                         .await
+                        .err()
                         .is_none()
                 );
 
@@ -7049,14 +7053,16 @@ mod metadata_cache_tests {
 
                 assert_eq!(
                     distributed
-                        .get_object_metadata_cache_bypass_reason("bucket", &ObjectOptions::default(), true)
-                        .await,
+                        .get_object_metadata_cache_authority("bucket", &ObjectOptions::default(), true)
+                        .await
+                        .err(),
                     Some(GET_METADATA_CACHE_REASON_DIST_ERASURE)
                 );
                 assert_eq!(
                     standalone
-                        .get_object_metadata_cache_bypass_reason("bucket", &ObjectOptions::default(), true)
-                        .await,
+                        .get_object_metadata_cache_authority("bucket", &ObjectOptions::default(), true)
+                        .await
+                        .err(),
                     None
                 );
             },
@@ -7082,8 +7088,9 @@ mod metadata_cache_tests {
                     .await;
                 let set = new_metadata_cache_test_set_with_ctx(ctx).await;
                 assert_eq!(
-                    set.get_object_metadata_cache_bypass_reason("bucket", &ObjectOptions::default(), true)
-                        .await,
+                    set.get_object_metadata_cache_authority("bucket", &ObjectOptions::default(), true)
+                        .await
+                        .err(),
                     Some(GET_METADATA_CACHE_REASON_FENCE_PROOF_UNAVAILABLE)
                 );
 
@@ -7100,11 +7107,19 @@ mod metadata_cache_tests {
                 };
                 opts.add_metadata_cache_read_guard(&guard);
                 assert!(opts.metadata_cache_fence_proof.is_some());
-                assert_eq!(set.get_object_metadata_cache_bypass_reason("bucket", &opts, true).await, None);
+                let validated = set
+                    .get_object_metadata_cache_authority("bucket", &opts, true)
+                    .await
+                    .expect("live proof is eligible")
+                    .expect("the validated proof accompanies the cache request");
+                assert!(std::ptr::eq(
+                    validated.proof,
+                    opts.metadata_cache_fence_proof.as_ref().expect("fixture proof")
+                ));
 
                 opts.namespace_lock_fence = Some(crate::object_api::NamespaceLockFence::lost_for_test());
                 assert_eq!(
-                    set.get_object_metadata_cache_bypass_reason("bucket", &opts, true).await,
+                    set.get_object_metadata_cache_authority("bucket", &opts, true).await.err(),
                     Some(GET_METADATA_CACHE_REASON_FENCE_LOCK_LOST)
                 );
             },
