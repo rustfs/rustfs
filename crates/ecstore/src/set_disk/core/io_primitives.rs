@@ -6250,6 +6250,14 @@ impl SetDisks {
                 let resource_unit = crate::disk::current_resource_unit();
                 let mut tasks = JoinSet::new();
                 for context in producers.unary_slots(0, &successful_completion_rank) {
+                    if context.disk.is_none() {
+                        accept(SlotRenameOutcome {
+                            slot: context.slot,
+                            dispatch_state: RenameDispatchState::NotDispatched,
+                            completion: Ok(Err(DiskError::DiskNotFound)),
+                        });
+                        continue;
+                    }
                     #[cfg(test)]
                     let (paths, slot) = (context.paths.clone(), context.slot);
                     let producer = Self::run_unary_rename_slot(context);
