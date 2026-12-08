@@ -1551,15 +1551,16 @@ fn apply_extra_headers(mut req: HttpRequest, headers: &HeaderMap) -> Result<Http
     Ok(req)
 }
 
-fn replica_metadata_repair_request(
-    mut req: HttpRequest,
-    route: &str,
-    bucket: &str,
-) -> Result<HttpRequest, Box<dyn std::error::Error + Send + Sync>> {
-    let mut uri = req.uri().parse::<http::Uri>()?.into_parts();
-    uri.path_and_query = Some(format!("{route}/{}", urlencoding::encode(bucket)).parse()?);
-    req.set_uri(http::Uri::from_parts(uri)?.to_string())?;
-    req.set_method("POST")?;
+fn replica_metadata_repair_request(mut req: HttpRequest, route: &str, bucket: &str) -> Result<HttpRequest, std::io::Error> {
+    let mut uri = req.uri().parse::<http::Uri>().map_err(std::io::Error::other)?.into_parts();
+    uri.path_and_query = Some(
+        format!("{route}/{}", urlencoding::encode(bucket))
+            .parse()
+            .map_err(std::io::Error::other)?,
+    );
+    let uri = http::Uri::from_parts(uri).map_err(std::io::Error::other)?;
+    req.set_uri(uri.to_string()).map_err(std::io::Error::other)?;
+    req.set_method("POST").map_err(std::io::Error::other)?;
     Ok(req)
 }
 
@@ -2103,7 +2104,7 @@ impl TargetClient {
             .map_request(move |req| {
                 let mut req = replica_metadata_repair_request(req, route, &bucket)?;
                 req.headers_mut().insert(REPLICA_REPAIR_EVIDENCE_SHA256, digest.clone());
-                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(req)
+                Ok::<_, std::io::Error>(req)
             })
             .send()
             .await

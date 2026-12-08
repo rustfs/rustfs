@@ -410,7 +410,11 @@ mod tests {
             "tagging_timestamp": "1970-01-02T00:00:00Z",
             "tags": [{"key": "repaired", "value": "yes"}],
         });
-        assert!(decode_replica_tag_repair(&serde_json::to_vec(&payload).unwrap()).is_ok());
+        let request = decode_replica_tag_repair(&serde_json::to_vec(&payload).expect("encode valid payload"))
+            .expect("decode valid replica tags");
+        assert_eq!(serde_json::to_value(&request).expect("serialize replica tags"), payload);
+        payload["tags"][0]["force"] = serde_json::json!(true);
+        assert!(decode_replica_tag_repair(&serde_json::to_vec(&payload).expect("encode invalid tag")).is_err());
         payload["tags"] = serde_json::json!([{"key": "duplicate", "value": "one"}, {"key": "duplicate", "value": "two"}]);
         assert!(decode_replica_tag_repair(&serde_json::to_vec(&payload).unwrap()).is_err());
         payload["tags"] = serde_json::json!([{"key": "repaired", "value": "yes"}]);
