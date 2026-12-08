@@ -63,12 +63,29 @@ impl Served for dto::ListBuckets {
         request: Req<Self>,
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
+            // The decoder fills an omitted `max-buckets` with its wire default, so an
+            // unparameterized listing would otherwise look paginated. Only a parameter
+            // present on the wire may select the parameterized listing shape.
+            let max_buckets_requested = max_buckets_was_requested(request.context().raw_query());
+            let mut input = request.into_input();
+            if !max_buckets_requested {
+                input.max_buckets = None;
+            }
             let output = DefaultBucketUsecase::with_context(context)
-                .execute_list_buckets(envelope, request.into_input())
+                .execute_list_buckets(envelope, input)
                 .await?;
             Ok(Resp::new(output))
         })
     }
+}
+
+/// Whether the request carried `max-buckets` on the wire.
+///
+/// The gateway decoder applies the wire default (`10000`) to an omitted parameter,
+/// which is indistinguishable from a client explicitly asking for the maximum. The
+/// raw query is the only place the two can be told apart.
+fn max_buckets_was_requested(raw_query: &str) -> bool {
+    url::form_urlencoded::parse(raw_query.as_bytes()).any(|(name, _)| name == "max-buckets")
 }
 
 impl Served for dto::HeadBucket {
@@ -482,8 +499,23 @@ impl Served for dto::DeleteBucketWebsite {
 
 #[cfg(test)]
 mod tests {
-    use super::reject_unsupported_delete_bucket_query;
+    use super::{max_buckets_was_requested, reject_unsupported_delete_bucket_query};
     use rustfs_s3_types::S3ErrorCode;
+
+    #[test]
+    fn list_buckets_is_parameterized_only_when_max_buckets_is_on_the_wire() {
+        for query in ["", "prefix=team", "continuation-token=abc", "bucket-region=us-east-1"] {
+            assert!(!max_buckets_was_requested(query), "{query}");
+        }
+        for query in [
+            "max-buckets=1",
+            "prefix=team&max-buckets=1",
+            "max-buckets=",
+            "max%2Dbuckets=5",
+        ] {
+            assert!(max_buckets_was_requested(query), "{query}");
+        }
+    }
 
     #[test]
     fn delete_bucket_query_guard_permits_plain_sdk_and_presigned_queries() {
