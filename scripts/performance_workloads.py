@@ -172,7 +172,12 @@ def run_list(context: Context, args: argparse.Namespace) -> dict[str, Any]:
             break
     duration = time.perf_counter() - started
     verification: dict[str, Any] = {"passed": None, "expected_objects": None, "observed_objects": seen}
-    if complete and not args.no_verify:
+    if not args.no_verify:
+        if not complete:
+            raise VerificationError(
+                f"listing stopped after {pages} pages before the prefix was exhausted; "
+                "pass --no-verify to accept a partial listing"
+            )
         verification["expected_objects"] = args.seed_objects
         if seen != args.seed_objects:
             raise VerificationError(f"listed {seen} objects under the run prefix, expected {args.seed_objects}")
@@ -305,14 +310,22 @@ def run_multipart(context: Context, args: argparse.Namespace) -> dict[str, Any]:
             except Exception:  # noqa: BLE001 - preserve the original failure
                 pass
             raise
-        if not args.no_verify:
-            head = context.client.head_object(Bucket=context.bucket, Key=key)
-            expected = args.parts * args.part_size
-            if head["ContentLength"] != expected:
-                raise VerificationError(f"completed {key} with {head['ContentLength']} bytes, expected {expected}")
 
     run_concurrently(range(args.uploads), args.concurrency, upload)
     duration = time.perf_counter() - started
+    verification: dict[str, Any] = {"passed": None, "checked_uploads": None}
+    if not args.no_verify:
+        expected = args.parts * args.part_size
+
+        def verify(index: int) -> None:
+            key = key_for(context, index)
+            head = context.client.head_object(Bucket=context.bucket, Key=key)
+            if head["ContentLength"] != expected:
+                raise VerificationError(f"completed {key} with {head['ContentLength']} bytes, expected {expected}")
+
+        run_concurrently(range(args.uploads), args.concurrency, verify)
+        verification["passed"] = True
+        verification["checked_uploads"] = args.uploads
     return {
         "name": "multipart",
         "started_at": started_at,
@@ -333,7 +346,7 @@ def run_multipart(context: Context, args: argparse.Namespace) -> dict[str, Any]:
         },
         "latency_ms": latency_summary(part_samples),
         "complete_latency_ms": latency_summary(complete_samples),
-        "verification": {"passed": None if args.no_verify else True, "checked_uploads": args.uploads},
+        "verification": verification,
     }
 
 
@@ -388,7 +401,7 @@ def validate(args: argparse.Namespace) -> None:
         raise WorkloadError("--bucket is required")
     if args.run_id and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", args.run_id):
         raise WorkloadError("--run-id must be 1-64 characters of letters, digits, '_' or '-'")
-    if args.workload in ("list", "delete"):
+    if args.workload in ("list", "delete", "all"):
         if args.seed_objects < 0:
             raise WorkloadError("--seed-objects must be non-negative")
         if args.object_size < 1:

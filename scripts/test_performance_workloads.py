@@ -151,6 +151,24 @@ class ListWorkloadTests(unittest.TestCase):
         document = workload.execute(args, client)
         self.assertIsNone(document["workloads"][0]["verification"]["passed"])
 
+    def test_list_max_pages_requires_no_verify_to_accept_a_partial_walk(self):
+        client = FakeS3()
+        args = make_args("list", seed_objects=5, page_size=2, object_size=16, run_id="run", max_pages=1)
+        with self.assertRaises(workload.VerificationError):
+            workload.execute(args, client)
+
+        args = make_args(
+            "list", seed_objects=5, page_size=2, object_size=16, run_id="run", max_pages=1, no_verify=True
+        )
+        document = workload.execute(args, client)
+        self.assertIsNone(document["workloads"][0]["verification"]["passed"])
+
+    def test_all_workloads_validate_seed_options(self):
+        for overrides in ({"seed_objects": -1}, {"object_size": 0}, {"seed_concurrency": 0}):
+            args = make_args("all", **overrides)
+            with self.assertRaises(workload.WorkloadError):
+                workload.validate(args)
+
 
 class DeleteWorkloadTests(unittest.TestCase):
     def test_delete_batches_every_seeded_object_and_verifies_absence(self):
@@ -198,6 +216,14 @@ class MultipartWorkloadTests(unittest.TestCase):
         args = make_args("multipart", parts=2, part_size=1024)
         with self.assertRaises(workload.WorkloadError):
             workload.validate(args)
+
+    def test_no_verify_reports_no_checked_uploads(self):
+        client = FakeS3()
+        args = make_args(
+            "multipart", uploads=2, parts=1, part_size=1024, concurrency=2, run_id="run", no_verify=True
+        )
+        document = workload.execute(args, client)
+        self.assertEqual(document["workloads"][0]["verification"], {"passed": None, "checked_uploads": None})
 
     def test_failed_part_aborts_the_upload(self):
         client = FakeS3()
