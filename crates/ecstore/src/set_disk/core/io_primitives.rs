@@ -3865,6 +3865,33 @@ impl RenameSlotPaths {
             slow_unary_trace: None,
         }
     }
+
+    fn spawn_rollback_backup_reclaim(
+        self: &Arc<Self>,
+        disk: DiskStore,
+        rollback_dir: Uuid,
+        first_path: &mut Option<(Uuid, Arc<String>)>,
+    ) -> tokio::task::JoinHandle<disk::error::Result<()>> {
+        let (first_dir, first_path) = first_path.get_or_insert_with(|| {
+            (
+                rollback_dir,
+                Arc::new(format!("{}/{rollback_dir}/{STORAGE_FORMAT_FILE_BACKUP}", self.dst_object)),
+            )
+        });
+        let shared_path = (*first_dir == rollback_dir).then(|| Arc::clone(first_path));
+        let paths = Arc::clone(self);
+        tokio::spawn(async move {
+            let distinct_path;
+            let backup_path = match shared_path.as_deref() {
+                Some(path) => path,
+                None => {
+                    distinct_path = format!("{}/{rollback_dir}/{STORAGE_FORMAT_FILE_BACKUP}", paths.dst_object);
+                    &distinct_path
+                }
+            };
+            disk.delete(&paths.dst_bucket, backup_path, DeleteOptions::default()).await
+        })
+    }
 }
 
 struct SlowUnaryRenameTrace {
@@ -5930,6 +5957,7 @@ impl SetDisks {
                 });
 
                 let mut backup_reclaims: smallvec::SmallVec<[_; MAX_ERASURE_SET_DRIVE_COUNT]> = smallvec::SmallVec::new();
+                let mut first_backup_path = None;
                 for (idx, disk) in coordinator_disks.iter().enumerate() {
                     if errs[idx].is_some() {
                         continue;
@@ -5945,11 +5973,7 @@ impl SetDisks {
                     let Some(disk) = disk.clone() else {
                         continue;
                     };
-                    let paths = paths.clone();
-                    backup_reclaims.push(tokio::spawn(async move {
-                        let backup_path = format!("{}/{rollback_dir}/{STORAGE_FORMAT_FILE_BACKUP}", paths.dst_object);
-                        disk.delete(&paths.dst_bucket, &backup_path, DeleteOptions::default()).await
-                    }));
+                    backup_reclaims.push(paths.spawn_rollback_backup_reclaim(disk, rollback_dir, &mut first_backup_path));
                 }
                 for result in join_all(backup_reclaims).await {
                     match result {
@@ -6556,6 +6580,7 @@ impl SetDisks {
         // ACK.
         let data_dir = Self::reduce_common_data_dir(&cleanup_data_dirs, write_quorum);
         let mut backup_reclaims: smallvec::SmallVec<[_; MAX_ERASURE_SET_DRIVE_COUNT]> = smallvec::SmallVec::new();
+        let mut first_backup_path = None;
         for (idx, disk) in disks.iter().enumerate() {
             if errs[idx].is_some() {
                 continue;
@@ -6569,11 +6594,7 @@ impl SetDisks {
             let Some(disk) = disk.clone() else {
                 continue;
             };
-            let paths = paths.clone();
-            backup_reclaims.push(tokio::spawn(async move {
-                let backup_path = format!("{}/{rollback_dir}/{STORAGE_FORMAT_FILE_BACKUP}", paths.dst_object);
-                disk.delete(&paths.dst_bucket, &backup_path, DeleteOptions::default()).await
-            }));
+            backup_reclaims.push(paths.spawn_rollback_backup_reclaim(disk, rollback_dir, &mut first_backup_path));
         }
         for result in join_all(backup_reclaims).await {
             match result {
