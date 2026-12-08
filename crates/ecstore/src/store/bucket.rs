@@ -1274,6 +1274,17 @@ impl ECStore {
         metadata_sys::get_bucket_incarnation_id_in(&self.ctx, bucket).await
     }
 
+    /// Admit a new repair or migration on the current bucket generation.
+    /// A proven legacy bucket may initialize its durable identity here. A retry
+    /// reads the same identity after a completed or interrupted initialization.
+    ///
+    /// # Errors
+    /// Returns the storage error when the bucket or its metadata cannot be
+    /// verified. The caller must retain the returned identity when fencing work.
+    pub async fn admit_bucket_mutation(&self, bucket: &str) -> Result<Uuid> {
+        metadata_sys::admit_bucket_incarnation_for_mutation(self, bucket).await
+    }
+
     /// The object commit path acquires this sentinel before bucket metadata and
     /// exact-object namespace locks.
     pub(crate) async fn acquire_bucket_lifecycle_read_lock(&self, bucket: &str) -> Result<rustfs_lock::NamespaceLockGuard> {

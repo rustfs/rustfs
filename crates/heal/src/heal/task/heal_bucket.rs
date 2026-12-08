@@ -285,7 +285,7 @@ impl HealTask {
                     !heal_opts.remove && self.recover_bucket_delete_transactions(bucket, &recovery_opts).await?;
 
                 if self.options.recursive {
-                    self.heal_bucket_objects(bucket, "").await?;
+                    self.heal_bucket_objects(bucket, "", self.bucket_incarnation_id).await?;
                 }
                 if unresolved_delete_recovery {
                     return Err(Error::transient_skip("Delete recovery remains unresolved after ordinary bucket heal"));
@@ -349,7 +349,7 @@ impl HealTask {
                     .await?
                 {
                     let incarnation = self
-                        .await_with_control(self.storage.admit_bucket_incarnation(&bucket.name))
+                        .await_with_control(self.storage.admit_bucket_heal(&bucket.name, !self.options.no_lock))
                         .await?;
                     buckets.insert(bucket.name, incarnation);
                 }
@@ -573,21 +573,20 @@ impl HealTask {
             set: self.options.set_index,
             ..Default::default()
         };
+        let bucket_incarnation = self.bucket_incarnation_for_repair(bucket).await?;
         let mut unresolved_delete_recovery = false;
         if let Some(result) = self
-            .await_with_control(self.storage.recover_delete_prefix_transactions(
-                bucket,
-                prefix,
-                self.bucket_incarnation_id,
-                &opts,
-            ))
+            .await_with_control(
+                self.storage
+                    .recover_delete_prefix_transactions(bucket, prefix, bucket_incarnation, &opts),
+            )
             .await?
         {
             unresolved_delete_recovery = result.delete_recovery.is_some_and(|status| status.has_unresolved());
             self.record_result_item(result).await;
         }
 
-        self.heal_bucket_objects(bucket, prefix).await?;
+        self.heal_bucket_objects(bucket, prefix, bucket_incarnation).await?;
         if unresolved_delete_recovery {
             return Err(Error::transient_skip("Delete recovery remains unresolved after ordinary prefix heal"));
         }
@@ -595,7 +594,7 @@ impl HealTask {
     }
 
     #[hotpath::measure]
-    async fn heal_bucket_objects(&self, bucket: &str, prefix: &str) -> Result<()> {
+    async fn heal_bucket_objects(&self, bucket: &str, prefix: &str, traversal_incarnation_id: Option<Uuid>) -> Result<()> {
         let previous_progress = self.get_progress().await;
         let mut scanned = 0u64;
         let mut healed = 0u64;
@@ -635,17 +634,6 @@ impl HealTask {
                     (Some(format_set_disk_id(pool_idx, set_idx)), scoped_opts)
                 })
                 .collect(),
-        };
-
-        // Cluster and prefix requests have no bucket identity at admission.
-        // Pin it before enumeration and retain it across sets and object retries:
-        // a deleted candidate must never be repaired or certified in a successor bucket.
-        let traversal_incarnation_id = match self.bucket_incarnation_id {
-            Some(expected) => Some(expected),
-            None if self.source == HealRequestSource::Admin && !heal_opts.dry_run => {
-                Some(self.await_with_control(self.storage.admit_bucket_incarnation(bucket)).await?)
-            }
-            None => None,
         };
 
         for (set_disk_id, heal_opts) in listing_scopes {

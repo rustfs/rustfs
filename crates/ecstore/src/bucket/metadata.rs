@@ -18,7 +18,7 @@ use super::versioning::VersioningApi;
 use super::{quota::BucketQuota, target::BucketTargets};
 use crate::bucket::replication::invalid_replication_config_status_field;
 use crate::bucket::utils::deserialize;
-use crate::config::com::{read_config, read_config_preserve_empty, save_config, save_config_with_opts};
+use crate::config::com::{read_config_preserve_empty, save_config, save_config_with_opts};
 use crate::disk::BUCKET_META_PREFIX;
 use crate::error::{Error, Result};
 use crate::object_api::WriteCompletion;
@@ -2192,7 +2192,7 @@ async fn read_bucket_metadata(api: Arc<ECStore>, bucket: &str) -> Result<BucketM
 
     let file_path = bucket_metadata_path(bucket);
 
-    let data = read_config(api, &file_path).await?;
+    let data = read_config_preserve_empty(api, &file_path).await?;
 
     BucketMetadata::check_header(&data)?;
 

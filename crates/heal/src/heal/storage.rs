@@ -98,6 +98,17 @@ fn incarnation_storage_error(bucket: &str, expected: Uuid, error: StorageError) 
     }
 }
 
+fn admitted_bucket_incarnation(bucket: &str, identity: std::result::Result<Uuid, StorageError>) -> Result<Uuid> {
+    match identity {
+        Ok(id) if !id.is_nil() => Ok(id),
+        Ok(_) | Err(StorageError::BucketNotFound(_)) => Err(Error::StaleBucketIncarnation {
+            bucket: bucket.to_owned(),
+            expected: None,
+        }),
+        Err(error) => Err(Error::Storage(error)),
+    }
+}
+
 impl From<(HealResultItem, Option<Error>)> for HealStorageObjectResult {
     fn from((item, error): (HealResultItem, Option<Error>)) -> Self {
         Self {
@@ -530,7 +541,7 @@ pub trait HealStorageAPI: Send + Sync {
         Ok(None)
     }
 
-    /// Admission must use authoritative metadata, not an outcome cache.
+    /// Read the authoritative identity for a dry run, validation or recovery.
     async fn admit_bucket_incarnation(&self, bucket: &str) -> Result<Uuid> {
         self.bucket_incarnation_id(bucket)
             .await?
@@ -539,6 +550,15 @@ pub trait HealStorageAPI: Send + Sync {
                 bucket: bucket.to_owned(),
                 expected: None,
             })
+    }
+
+    /// Admit a new heal. A storage backend may initialize legacy identity for a
+    /// repair that will run with namespace locking.
+    ///
+    /// # Errors
+    /// Returns an error if the bucket generation cannot be established.
+    async fn admit_bucket_heal(&self, bucket: &str, _initialize_legacy_identity: bool) -> Result<Uuid> {
+        self.admit_bucket_incarnation(bucket).await
     }
 
     async fn validate_bucket_incarnation(&self, bucket: &str, expected: Option<Uuid>) -> Result<()> {
@@ -1352,13 +1372,14 @@ impl HealStorageAPI for ECStoreHealStorage {
     }
 
     async fn admit_bucket_incarnation(&self, bucket: &str) -> Result<Uuid> {
-        match self.live_ecstore().bucket_incarnation_id_from_disk(bucket).await {
-            Ok(id) if !id.is_nil() => Ok(id),
-            Ok(_) | Err(StorageError::BucketNotFound(_)) => Err(Error::StaleBucketIncarnation {
-                bucket: bucket.to_owned(),
-                expected: None,
-            }),
-            Err(error) => Err(Error::Storage(error)),
+        admitted_bucket_incarnation(bucket, self.live_ecstore().bucket_incarnation_id_from_disk(bucket).await)
+    }
+
+    async fn admit_bucket_heal(&self, bucket: &str, initialize_legacy_identity: bool) -> Result<Uuid> {
+        if initialize_legacy_identity {
+            admitted_bucket_incarnation(bucket, self.live_ecstore().admit_bucket_heal(bucket).await)
+        } else {
+            self.admit_bucket_incarnation(bucket).await
         }
     }
 
