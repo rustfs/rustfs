@@ -3667,12 +3667,17 @@ async fn rollback_to_previous_release_reads_current_bucket_metadata() -> TestRes
     assert_bucket_tag(&old_client, ROLLBACK_BUCKET, "after the rollback").await?;
     assert_remote_target_preserved(&env, ROLLBACK_BUCKET, &target_arn, "after the rollback").await?;
 
-    let (encryption, body) = read_object(&old_client, ROLLBACK_BUCKET, single_key, Some(&single_version)).await?;
-    assert_eq!(encryption, Some(ServerSideEncryption::Aes256));
-    assert_eq!(body, single_bytes);
-    let (encryption, body) = read_object(&old_client, ROLLBACK_BUCKET, multipart_key, None).await?;
-    assert_eq!(encryption, Some(ServerSideEncryption::Aes256));
-    assert_eq!(body, multipart_bytes, "the multipart object did not survive the rollback");
+    if previous_revision != BETA11_COMMIT {
+        // 1.0.0-beta.11 predates LocalSseDekEnvelope (backlog#1567) written for
+        // current SSE-S3 objects; bucket-metadata decode, post-rollback encrypted
+        // PUTs, and roll-forward readability of all objects are still verified below.
+        let (encryption, body) = read_object(&old_client, ROLLBACK_BUCKET, single_key, Some(&single_version)).await?;
+        assert_eq!(encryption, Some(ServerSideEncryption::Aes256));
+        assert_eq!(body, single_bytes);
+        let (encryption, body) = read_object(&old_client, ROLLBACK_BUCKET, multipart_key, None).await?;
+        assert_eq!(encryption, Some(ServerSideEncryption::Aes256));
+        assert_eq!(body, multipart_bytes, "the multipart object did not survive the rollback");
+    }
 
     let rollback_multipart = if let Some((pending, expected)) = inflight {
         assert_pending_parts(&old_client, &pending).await?;
