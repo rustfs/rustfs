@@ -724,12 +724,8 @@ fn is_get_mid_size_streaming_enabled() -> bool {
     }
 }
 
-/// Return the object size when the bounded non-duplex reader is safe.
-///
-/// This predicate deliberately has a narrower contract than the general
-/// codec-streaming gate: only a whole, plain, single-part object is eligible.
-/// Ranges, transforms, remote objects, multipart reads, copy-source reads and
-/// special movement/version requests retain their existing legacy semantics.
+/// Return the requested length for the bounded plain single-part reader.
+/// The caller also checks the actual disk topology before admitting a range.
 #[allow(dead_code, reason = "asserted by this file's gate tests")]
 fn get_mid_size_streaming_object_size(
     range: &Option<HTTPRangeSpec>,
@@ -759,7 +755,7 @@ fn get_mid_size_streaming_object_size_with_flags(
     mid_size_enabled: bool,
     codec_base_enabled: bool,
 ) -> Option<usize> {
-    get_mid_size_streaming_object_size_with_flags_and_plan(
+    bounded_streaming_read_len_with_flags_and_plan(
         range,
         object_info,
         opts,
@@ -770,7 +766,7 @@ fn get_mid_size_streaming_object_size_with_flags(
     )
 }
 
-fn get_mid_size_streaming_object_size_with_flags_and_plan(
+fn bounded_streaming_read_len_with_flags_and_plan(
     range: &Option<HTTPRangeSpec>,
     object_info: &ObjectInfo,
     opts: &ObjectOptions,
@@ -782,7 +778,6 @@ fn get_mid_size_streaming_object_size_with_flags_and_plan(
     if !mid_size_enabled
         || !codec_base_enabled
         || !lock_optimization_enabled
-        || range.is_some()
         || opts.part_number.is_some()
         || opts.version_id.is_some()
         || opts.incl_free_versions
@@ -800,6 +795,10 @@ fn get_mid_size_streaming_object_size_with_flags_and_plan(
     let shape = plan.shape()?;
     if !plan.is_plain() {
         return None;
+    }
+    if let Some(range) = range {
+        let len = usize::try_from(range.get_length(object_info.size).ok()?).ok()?;
+        return (1024 * 1024..=4 * 1024 * 1024).contains(&len).then_some(len);
     }
     (GET_MID_SIZE_STREAMING_MIN_SIZE..=GET_MID_SIZE_STREAMING_MAX_SIZE)
         .contains(&shape.object_size)
@@ -851,6 +850,7 @@ use crate::disk::format::FormatV3;
 use crate::disk::new_disk;
 use crate::disk::{DataDirDeleteStatus, OldCurrentSize};
 use crate::error::is_err_invalid_upload_id;
+use crate::object_api::ReadPlan;
 #[cfg(test)]
 use crate::object_api::WriteCompletion;
 use crate::object_api::write_commit_context::WriteCommitContext;
@@ -3102,6 +3102,12 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
             );
         }
 
+        if let Some(error) = object_info.replication_purge_read_error(opts.version_id.is_some()) {
+            if read_lock_guard.as_ref().is_some_and(|guard| guard.is_lock_lost()) {
+                return Err(StorageError::SlowDown);
+            }
+            return Err(error);
+        }
         if object_info.delete_marker {
             if opts.version_id.is_none() {
                 return Err(to_object_err(Error::FileNotFound, vec![bucket, object]));
@@ -3546,23 +3552,36 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
             return Ok(reader);
         }
 
-        // Mid-size plain objects use a bounded, non-duplex reader. Keep this
-        // path independent from the general codec-streaming rollout: that
-        // rollout remains off by default because its worker overhead is not a
-        // win for tiny objects. A failed setup degrades to the existing codec
-        // gate/legacy path before any response bytes are returned.
-        if get_mid_size_streaming_object_size_with_flags_and_plan(
-            &range,
-            &object_info,
-            opts,
-            lock_optimization_enabled,
-            is_get_mid_size_streaming_enabled(),
-            is_get_codec_streaming_base_enabled(),
-            read_path_plan,
-        )
-        .is_some()
+        // Local EC:0 ranges can read verified shard bytes directly. Other layouts
+        // and callers that supply a destination sink use their existing readers.
+        let bounded_range_eligible = range.is_none()
+            || (fi.erasure.data_blocks == 1
+                && fi.erasure.parity_blocks == 0
+                && (1..=crate::object_api::BLOCK_SIZE_V2).contains(&fi.erasure.block_size)
+                && opts.get_object_sink.is_none()
+                && matches!(disks, [Some(disk)] if disk.is_local()));
+        if bounded_range_eligible
+            && bounded_streaming_read_len_with_flags_and_plan(
+                &range,
+                &object_info,
+                opts,
+                lock_optimization_enabled,
+                is_get_mid_size_streaming_enabled(),
+                is_get_codec_streaming_base_enabled(),
+                read_path_plan,
+            )
+            .is_some()
         {
-            match Self::get_object_mid_size_reader_with_fileinfo_and_shuffled(
+            let storage_plan =
+                ReadPlan::build_for_request(range.clone(), &object_info, opts, &h, self.ctx.object_encryption_resolver()).await?;
+            let requested_window = if range.is_some() {
+                let length = usize::try_from(storage_plan.storage_length())
+                    .map_err(|_| Error::other("bounded GET length does not fit usize"))?;
+                Some((storage_plan.storage_offset(), length))
+            } else {
+                None
+            };
+            match Self::get_object_bounded_reader_with_fileinfo_and_shuffled(
                 bucket,
                 object,
                 Arc::clone(&self.erasure_cache),
@@ -3577,20 +3596,18 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
                 object_class.as_str(),
                 size_bucket,
                 false,
+                requested_window,
             )
             .await?
             {
                 GetCodecStreamingReaderBuildOutcome::Reader(stream) => {
                     record_get_object_reader_path_observation(GET_OBJECT_PATH_MID_SIZE_STREAMING, object_class, size_bucket);
-                    let (mut reader, _offset, _length) =
-                        get_object_reader_with_context(&self.ctx, stream, range, &object_info, opts, &h).await?;
+                    let mut reader = storage_plan.into_object_reader(stream, &object_info)?;
                     reader.body_source = body_source;
                     return Ok(finish_set_disk_read_lock(reader, read_lock_guard.take(), bucket, object));
                 }
                 GetCodecStreamingReaderBuildOutcome::Fallback(_) => {
-                    // The setup found a degraded-but-readable layout. Let the
-                    // established codec gate and then legacy path handle it;
-                    // this preserves whole-request fallback semantics.
+                    // Setup degraded before exposing any response bytes.
                 }
             }
         }
@@ -15186,7 +15203,7 @@ mod mid_size_streaming_gate_tests {
 
     #[test]
     #[serial]
-    fn mid_size_streaming_rejects_ranges_and_transformed_objects() {
+    fn bounded_streaming_rejects_tiny_ranges_and_transformed_objects() {
         let (object_info, fi) = plain_metadata(256 * 1024);
         let range = Some(HTTPRangeSpec {
             is_suffix_length: false,
@@ -17559,6 +17576,251 @@ mod inline_put_commit_path_tests {
 
     #[tokio::test]
     #[serial]
+    async fn single_disk_range_streams_verified_bytes_from_a_positioned_shard() {
+        use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+
+        const MIB: usize = 1024 * 1024;
+        let (roots, disks, set_disks) = crate::set_disk::hermetic_set_disks_isolated(1).await;
+        let bucket = "local-range-reader";
+        let object = "object.bin";
+        let payload: Vec<u8> = (0..6 * MIB + 17).map(|index| (index % 251) as u8).collect();
+        make_bucket(&disks, bucket).await;
+        let length = i64::try_from(payload.len()).expect("fixture length");
+        let closed_start = i64::try_from(MIB + 7).expect("fixture range start");
+        let closed_end = i64::try_from(3 * MIB + 8).expect("fixture range end");
+        let suffix = i64::try_from(2 * MIB + 7).expect("fixture suffix length");
+        let mut writer = PutObjReader::from_vec(payload.clone());
+        let opts = ObjectOptions::default();
+
+        temp_env::async_with_vars(
+            [
+                (ENV_RUSTFS_GET_MID_SIZE_STREAMING_ENABLE, Some("true")),
+                (crate::set_disk::ENV_RUSTFS_GET_CODEC_STREAMING_ENABLE, Some("true")),
+                (crate::set_disk::ENV_RUSTFS_GET_CODEC_STREAMING_BODY_COMPAT_CONFIRMED, Some("true")),
+                (crate::set_disk::ENV_RUSTFS_GET_CODEC_STREAMING_HEADER_COMPAT_CONFIRMED, Some("true")),
+                (crate::set_disk::ENV_RUSTFS_GET_CODEC_STREAMING_ROLLOUT, Some("off")),
+                (rustfs_config::ENV_OBJECT_LOCK_OPTIMIZATION_ENABLE, Some("true")),
+            ],
+            async {
+                set_disks
+                    .put_object(bucket, object, &mut writer, &opts)
+                    .await
+                    .expect("write EC:0 fixture");
+                for mmap in ["true", "false"] {
+                    temp_env::async_with_vars([("RUSTFS_OBJECT_MMAP_READ_ENABLE", Some(mmap))], async {
+                        for (range, expected) in [
+                            (
+                                HTTPRangeSpec {
+                                    start: closed_start,
+                                    end: closed_end,
+                                    is_suffix_length: false,
+                                },
+                                MIB + 7..3 * MIB + 9,
+                            ),
+                            (
+                                HTTPRangeSpec {
+                                    start: -suffix,
+                                    end: -1,
+                                    is_suffix_length: true,
+                                },
+                                payload.len() - (2 * MIB + 7)..payload.len(),
+                            ),
+                        ] {
+                            crate::set_disk::reset_test_get_object_reader_path();
+                            let mut reader = set_disks
+                                .get_object_reader(bucket, object, Some(range), HeaderMap::new(), &opts)
+                                .await
+                                .expect("bounded range GET");
+                            assert!(crate::set_disk::test_get_object_reader_selected_mid_size(), "expected bounded decoder");
+                            assert_eq!(reader.object_info.size, length);
+                            assert_eq!(reader.read_all().await.expect("verified range"), payload[expected]);
+                        }
+                    })
+                    .await;
+                }
+
+                let fi = disks[0]
+                    .read_version("", bucket, object, "", &ReadOptions::default())
+                    .await
+                    .expect("read layout");
+                let block_size = fi.erasure.block_size;
+                let generation = fi.data_dir.expect("non-inline shard");
+                let path = roots[0]
+                    .path()
+                    .join(bucket)
+                    .join(object)
+                    .join(generation.to_string())
+                    .join("part.1");
+                let mut part = tokio::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(path)
+                    .await
+                    .expect("open fixture shard");
+                let offset = std::io::SeekFrom::Start(u64::try_from(block_size + block_size / 2).expect("second frame position"));
+                part.seek(offset).await.expect("seek to the second frame");
+                let original = part.read_u8().await.expect("read a payload byte");
+                part.seek(offset).await.expect("rewind one byte");
+                part.write_u8(original ^ 1).await.expect("damage only the second frame");
+                part.flush().await.expect("make corruption visible");
+                drop(part);
+
+                let range = HTTPRangeSpec {
+                    start: 7,
+                    end: closed_end,
+                    is_suffix_length: false,
+                };
+                let mut reader = set_disks
+                    .get_object_reader(bucket, object, Some(range), HeaderMap::new(), &opts)
+                    .await
+                    .expect("corruption in a later frame must not fail setup");
+                let mut body = Vec::new();
+                assert!(reader.stream.read_to_end(&mut body).await.is_err());
+                assert_eq!(body, payload[7..block_size], "only the verified prefix may be returned");
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn single_disk_quantized_range_only_verifies_covering_frames() {
+        use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+
+        const MIB: usize = 1024 * 1024;
+        const BLOCK: usize = 256 * 1024;
+        const FRAME: usize = 128 * 1024;
+        let (roots, disks, set_disks) = crate::set_disk::hermetic_set_disks_isolated(1).await;
+        let bucket = "local-quantized-range";
+        let object = "object.bin";
+        let payload: Vec<u8> = (0..3 * MIB + 17).map(|index| (index % 251) as u8).collect();
+        make_bucket(&disks, bucket).await;
+        let mut put_opts = ObjectOptions::default();
+        put_opts
+            .user_defined
+            .insert(crate::object_api::EC_BLOCK_SIZE_HINT_INTERNAL_KEY.to_owned(), BLOCK.to_string());
+
+        temp_env::async_with_vars(
+            [
+                (rustfs_config::ENV_EC_READ_QUANTUM_ENABLE, Some("true")),
+                (rustfs_config::ENV_EC_READ_QUANTUM_FLEET_CONFIRMED, Some("true")),
+                (rustfs_config::ENV_SHARD_INTEGRITY_WRITE, Some("false")),
+                (ENV_RUSTFS_GET_MID_SIZE_STREAMING_ENABLE, Some("true")),
+                (crate::set_disk::ENV_RUSTFS_GET_CODEC_STREAMING_ENABLE, Some("true")),
+                (crate::set_disk::ENV_RUSTFS_GET_CODEC_STREAMING_BODY_COMPAT_CONFIRMED, Some("true")),
+                (crate::set_disk::ENV_RUSTFS_GET_CODEC_STREAMING_HEADER_COMPAT_CONFIRMED, Some("true")),
+                (rustfs_config::ENV_OBJECT_LOCK_OPTIMIZATION_ENABLE, Some("true")),
+            ],
+            async {
+                set_disks
+                    .put_object(bucket, object, &mut PutObjReader::from_vec(payload.clone()), &put_opts)
+                    .await
+                    .expect("write quantized EC:0 fixture");
+                let fi = disks[0]
+                    .read_version("", bucket, object, "", &ReadOptions::default())
+                    .await
+                    .expect("read persisted layout");
+                assert_eq!(fi.erasure.block_size, BLOCK);
+                assert_eq!(
+                    crate::object_api::persisted_ec_read_quantum(&fi.metadata, BLOCK, 1, BLOCK).expect("fixture frame geometry"),
+                    Some(FRAME),
+                );
+
+                // Damage the first frame of the second stripe. The next frame
+                // of that same stripe is the first one covered by this range.
+                let hash_size = rustfs_utils::HashAlgorithm::HighwayHash256S.size();
+                let damaged_at = (BLOCK / FRAME) * (FRAME + hash_size) + hash_size;
+                let generation = fi.data_dir.expect("non-inline shard");
+                let path = roots[0]
+                    .path()
+                    .join(bucket)
+                    .join(object)
+                    .join(generation.to_string())
+                    .join("part.1");
+                let mut part = tokio::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(path)
+                    .await
+                    .expect("open fixture");
+                let offset = std::io::SeekFrom::Start(u64::try_from(damaged_at).expect("fixture offset"));
+                part.seek(offset).await.expect("seek to corrupt frame");
+                let old = part.read_u8().await.expect("read payload byte");
+                part.seek(offset).await.expect("rewind");
+                part.write_u8(old ^ 1).await.expect("damage frame");
+                part.flush().await.expect("make corruption visible");
+                drop(part);
+
+                let range_start = BLOCK + FRAME + 7;
+                let range_end = range_start + MIB + 19;
+                let suffix_length = MIB + 49;
+                for (range, expected) in [
+                    (
+                        HTTPRangeSpec {
+                            start: i64::try_from(range_start).expect("range start"),
+                            end: i64::try_from(range_end - 1).expect("range end"),
+                            is_suffix_length: false,
+                        },
+                        range_start..range_end,
+                    ),
+                    (
+                        HTTPRangeSpec {
+                            start: -i64::try_from(suffix_length).expect("suffix length"),
+                            end: -1,
+                            is_suffix_length: true,
+                        },
+                        payload.len() - suffix_length..payload.len(),
+                    ),
+                ] {
+                    crate::set_disk::reset_test_get_object_reader_path();
+                    let mut reader = set_disks
+                        .get_object_reader(bucket, object, Some(range), HeaderMap::new(), &ObjectOptions::default())
+                        .await
+                        .expect("open bounded frame range");
+                    assert!(crate::set_disk::test_get_object_reader_selected_mid_size());
+                    assert_eq!(reader.read_all().await.expect("verified frame range"), payload[expected]);
+                }
+
+                let memory = crate::disk::BackgroundMemoryBudget::new();
+                memory.set_sampled_limit(0, std::time::Duration::from_secs(30));
+                let (resources, _gates) = crate::disk::test_resource_units(1);
+                crate::disk::with_optional_resource_unit(Some(resources.with_memory_budget(memory.clone())), async {
+                    let range = HTTPRangeSpec {
+                        start: i64::try_from(range_start).expect("scoped range start"),
+                        end: i64::try_from(range_end - 1).expect("scoped range end"),
+                        is_suffix_length: false,
+                    };
+                    let result = match set_disks
+                        .get_object_reader(bucket, object, Some(range), HeaderMap::new(), &ObjectOptions::default())
+                        .await
+                    {
+                        Ok(mut reader) => reader.read_all().await,
+                        Err(error) => Err(error),
+                    };
+                    assert!(result.is_err(), "frame-addressed reads must obey a closed resource budget");
+                })
+                .await;
+                assert_eq!(memory.snapshot().used, 0);
+
+                let range = HTTPRangeSpec {
+                    start: i64::try_from(BLOCK + 7).expect("damaged range start"),
+                    end: i64::try_from(range_end - 1).expect("range end"),
+                    is_suffix_length: false,
+                };
+                let mut reader = set_disks
+                    .get_object_reader(bucket, object, Some(range), HeaderMap::new(), &ObjectOptions::default())
+                    .await
+                    .expect("open damaged shard without reading the response");
+                let mut body = Vec::new();
+                assert!(reader.stream.read_to_end(&mut body).await.is_err());
+                assert!(body.is_empty(), "corrupt first frame must never reach the reader");
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn get_object_reader_routes_one_mib_away_from_mid_size_reader() {
         let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
         let bucket = "one-mib-legacy-reader";
@@ -19357,6 +19619,33 @@ mod metadata_mutation_generation_tests {
             .await
             .expect("the canonicalized generic metadata generation should accept terminal CAS");
         assert_eq!(failed.replication_status_internal.as_deref(), Some("arn:test=FAILED;"));
+    }
+
+    #[tokio::test]
+    async fn replication_proxy_requires_real_absence_on_a_degraded_set() {
+        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
+        let bucket = "replication-proxy-absence";
+        for disk in &disk_stores {
+            disk.make_volume(bucket).await.expect("bucket exists on every drive");
+        }
+        let opts = ObjectOptions {
+            version_id: Some(Uuid::from_u128(1).to_string()),
+            versioned: true,
+            suppress_read_repair: true,
+            ..Default::default()
+        };
+        let healthy = set_disks
+            .get_object_info_for_replication_proxy(bucket, "absent", &opts)
+            .await
+            .expect_err("the selected version was never written");
+        assert!(crate::error::is_err_object_not_found(&healthy) || crate::error::is_err_version_not_found(&healthy));
+
+        set_disks.disks.write().await[1..].fill(None);
+        let degraded = set_disks
+            .get_object_info_for_replication_proxy(bucket, "absent", &opts)
+            .await
+            .expect_err("one definite absence cannot authorize a proxy");
+        assert!(crate::error::is_err_read_quorum(&degraded), "unexpected degraded read error: {degraded}");
     }
 
     #[tokio::test]

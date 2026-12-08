@@ -31,6 +31,7 @@ mod envelope;
 mod error;
 
 mod bucket_access;
+pub(crate) mod bucket_engine;
 #[cfg(test)]
 pub(crate) use bucket_access::prepare_notification_configuration;
 pub(crate) mod bucket_config_delete;
@@ -76,7 +77,7 @@ impl GatewayBackend {
     }
 
     /// The fixed sequence: the shared access phase, the operation's own authorization, the SSE
-    /// refusal the gateway deferred, the count, the use case. Nothing is skipped and nothing is
+    /// refusal the gateway deferred, the count, the bucket engine gate, the use case. Nothing is skipped and nothing is
     /// reordered per operation.
     async fn serve<O: Served>(&self, request: Req<O>) -> HandlerResult<O> {
         let mut envelope = access::admit(&self.server_ctx, request.context())
@@ -88,7 +89,13 @@ impl GatewayBackend {
             && crate::app::object::is_put_object_extract_requested(envelope.headers());
         authorized_then(authorized, deferred, || {
             record_s3_op(O::METRIC);
-            O::execute(self.server_ctx.app_context(), envelope, request)
+            // An engine-bound bucket never reaches a use case of the object layer it does not serve.
+            let admitted = bucket_engine::admit(O::NAME, request.context().bucket().map(|bucket| bucket.as_str()));
+            let app_context = self.server_ctx.app_context();
+            async move {
+                admitted?;
+                O::execute(app_context, envelope, request).await
+            }
         })
         .await
         .map_err(|error| preserve_partial_extract_refusal(extracts_archive, error))

@@ -199,8 +199,9 @@ pub mod bucket {
             load_bucket_metadata, table_catalog_path_hash, unreadable_config_refusal,
         };
         pub use crate::bucket::metadata::{
-            BUCKET_DURABILITY_CONFIG, BUCKET_ETAG_CONFIG, BUCKET_ON_DEMAND_MIGRATION_CONFIG, MAX_SWIFT_METADATA_COUNT,
-            MAX_SWIFT_METADATA_VALUE_SIZE, SWIFT_ACCOUNT_META_TAG_PREFIX, SWIFT_CONTAINER_META_TAG_PREFIX, SWIFT_TAGGING_MARKER,
+            BUCKET_DURABILITY_CONFIG, BUCKET_ENGINE_CONFIG, BUCKET_ETAG_CONFIG, BUCKET_ON_DEMAND_MIGRATION_CONFIG,
+            MAX_SWIFT_METADATA_COUNT, MAX_SWIFT_METADATA_VALUE_SIZE, SWIFT_ACCOUNT_META_TAG_PREFIX,
+            SWIFT_CONTAINER_META_TAG_PREFIX, SWIFT_TAGGING_MARKER,
         };
         pub use crate::bucket::metadata::{MAX_BUCKET_TAGS, is_swift_bucket_metadata_tag_key, validate_tag_set_entries};
     }
@@ -232,23 +233,22 @@ pub mod bucket {
         pub use rustfs_lifecycle::{HourlyLifecycleConfiguration, HourlyLifecycleUpdate};
 
         pub use crate::bucket::metadata_sys::{
-            BUCKET_CONFIG_PUBLISH_HOOK, BucketConfigPublishHook, BucketMetadataMutationGuard, BucketMetadataSys,
-            MAX_HOURLY_LIFECYCLE_CONFIG_BYTES, ObjectLockConfigState, ScannerBucketIncarnationReadGuard,
-            acquire_bucket_metadata_transaction_lock, acquire_bucket_metadata_transaction_lock_for_incarnation,
-            acquire_scanner_bucket_incarnation_fence, acquire_scanner_bucket_incarnation_read_fence,
-            capture_bucket_metadata_incarnation, delete, delete_if_incarnation, delete_if_incarnation_at,
-            delete_under_transaction_lock, find_object_lock_config_state, get, get_accelerate_config, get_bucket_policy,
-            get_bucket_policy_raw, get_bucket_targets_config, get_config_from_disk, get_cors_config, get_durability_config,
-            get_etag_config, get_global_bucket_metadata_sys, get_hourly_lifecycle_config, get_lifecycle_config,
-            get_logging_config, get_notification_config, get_object_lock_config, get_object_lock_config_state,
-            get_on_demand_migration_config, get_on_demand_migration_config_in, get_public_access_block_config, get_quota_config,
-            get_replication_config, get_request_payment_config, get_s3_tagging_config, get_sse_config, get_tagging_config,
-            get_versioning_config, get_website_config, init_bucket_metadata_sys, list_bucket_targets,
-            read_hourly_lifecycle_config, reload_bucket_metadata, remove_bucket_metadata, remove_bucket_metadata_if_absent,
-            replace_hourly_lifecycle_config, set_bucket_metadata, update, update_bucket_targets_under_transaction_lock,
-            update_config_with, update_if_incarnation, update_if_incarnation_at, update_quota_if_incarnation,
-            update_quota_if_incarnation_at, update_s3_tagging_config, update_under_transaction_lock,
-            update_under_transaction_lock_at,
+            BucketConfigPublishHook, BucketMetadataMutationGuard, BucketMetadataSys, MAX_HOURLY_LIFECYCLE_CONFIG_BYTES,
+            ObjectLockConfigState, ScannerBucketIncarnationReadGuard, acquire_bucket_metadata_transaction_lock,
+            acquire_bucket_metadata_transaction_lock_for_incarnation, acquire_scanner_bucket_incarnation_fence,
+            acquire_scanner_bucket_incarnation_read_fence, capture_bucket_metadata_incarnation, delete, delete_if_incarnation,
+            delete_if_incarnation_at, delete_under_transaction_lock, find_object_lock_config_state, get, get_accelerate_config,
+            get_bucket_policy, get_bucket_policy_raw, get_bucket_targets_config, get_config_from_disk, get_cors_config,
+            get_durability_config, get_etag_config, get_global_bucket_metadata_sys, get_hourly_lifecycle_config,
+            get_lifecycle_config, get_logging_config, get_notification_config, get_object_lock_config,
+            get_object_lock_config_state, get_on_demand_migration_config, get_on_demand_migration_config_in,
+            get_public_access_block_config, get_quota_config, get_replication_config, get_request_payment_config,
+            get_s3_tagging_config, get_sse_config, get_tagging_config, get_versioning_config, get_website_config,
+            init_bucket_metadata_sys, list_bucket_targets, read_hourly_lifecycle_config, register_bucket_config_subscriber,
+            reload_bucket_metadata, remove_bucket_metadata, remove_bucket_metadata_if_absent, replace_hourly_lifecycle_config,
+            set_bucket_metadata, update, update_bucket_targets_under_transaction_lock, update_config_with, update_if_incarnation,
+            update_if_incarnation_at, update_quota_if_incarnation, update_quota_if_incarnation_at, update_s3_tagging_config,
+            update_under_transaction_lock, update_under_transaction_lock_at,
         };
         #[cfg(feature = "test-util")]
         pub use crate::bucket::metadata_sys::{ConfigWriteLockProbe, test_support};
@@ -736,7 +736,7 @@ pub mod rpc {
         LocalPeerS3Client, MAX_NETWORK_PROBE_BYTES, MAX_NETWORK_PROBE_DURATION, NetworkPeerProbeClient, NetworkPeerProbeError,
         NetworkPeerProbeMeasurement, NetworkPeerTarget, PEER_REST_POOL_RELOAD_OP, PEER_REST_POOL_RELOAD_PAYLOAD,
         PEER_RESTDRY_RUN, PEER_RESTSIGNAL, PEER_RESTSUB_SYS, POOL_RELOAD_SIGNAL_SUBSYSTEM, PeerCapabilityBitsetObservation,
-        PeerFleetCapabilityObservation, PeerRestClient, PeerS3Client, RPC_CAPABILITY_BITSET_HEADER,
+        PeerDriveAdmissionView, PeerFleetCapabilityObservation, PeerRestClient, PeerS3Client, RPC_CAPABILITY_BITSET_HEADER,
         RPC_CAPABILITY_BITSET_PROOF_HEADER, RPC_CAPABILITY_BITSET_VERSION_V1, RpcReplayCacheAdmissionError, S3PeerSys,
         SERVICE_SIGNAL_REFRESH_CONFIG, SERVICE_SIGNAL_RELOAD_DYNAMIC, ScannerBucketListing, ScannerDirtyUsageAcknowledgement,
         ScannerPeerActivity, ScannerPeerDirtyUsageBucket, ScannerPeerDirtyUsageSnapshot, ScannerPublicationLease,

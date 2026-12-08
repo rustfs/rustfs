@@ -20,6 +20,7 @@ from functional_case_report import generate_report
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/rustfs-security-test.yml"
 CASE_ROW = "| IAM-101 | user CRUD lifecycle | PASS |"
+PERFORMANCE_REPORT_STEP = "Upload report to performance (reports/YYYY-MM-DD.md)"
 
 
 def named_steps(job: list[str]) -> dict[str, list[str]]:
@@ -520,7 +521,7 @@ class FunctionalWorkflowTests(unittest.TestCase):
             source = (ROOT / f".github/workflows/rustfs-{suite}-test.yml").read_text().splitlines()
             steps = named_steps(yaml_block(source, job_id, 2))
             verdict = steps["Enforce suite and report result"]
-            report_name = "Upload report to dashboard (reports/YYYY-MM-DD.md)" if suite == "performance" else "Generate report"
+            report_name = PERFORMANCE_REPORT_STEP if suite == "performance" else "Generate report"
             report_id = next(line.split(": ", 1)[1] for line in steps[report_name] if line.startswith("        id: "))
             self.assertIn("          REPORT_OUTCOME: ${{ steps." + report_id + ".outcome }}", verdict)
             suite_id = "benchmark" if suite == "performance" else "pool_test" if suite == "pool-expand" else "test"
@@ -1144,23 +1145,103 @@ emit_step_result() {
         self.assertEqual(self.env["VERSION_FILE"], str(self.artifacts / "version.txt"))
         version = self.run_step("Collect RustFS version info")
         self.assertEqual(version.returncode, 0, version.stderr)
-        self.assertIn("fixture-version", Path(self.env["VERSION_FILE"]).read_text())
+        self.assertEqual(Path(self.env["VERSION_FILE"]).read_text(), "fixture-version\n")
+        self.assertNotIn("rustfs/dashboard", self.source)
+        self.assertIn("repos/rustfs/performance/contents/${REPORT_PATH}", self.source)
         old_summary = self.directory / "old-results/summary.md"
         old_summary.parent.mkdir()
         old_summary.write_text("OLD RUN EVIDENCE")
-        upload = "Upload report to dashboard (reports/YYYY-MM-DD.md)"
-        self.assertNotEqual(self.run_step(upload).returncode, 0)
+        calls = self.directory / "gh-calls.txt"
+        self.env["CAPTURE_GH"] = str(calls)
+        (self.directory / "bin" / "gh").write_text(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$CAPTURE_GH\"\n"
+            "if [ \"$1 $2\" = \"api --method\" ]; then cat >/dev/null; fi\n"
+        )
+        self.assertNotEqual(self.run_step(PERFORMANCE_REPORT_STEP).returncode, 0)
         self.assertFalse(Path(self.env["REPORT_FILE"]).exists())
+        self.assertFalse(calls.exists())
         results = Path(self.env["RUSTFS_RESULT_DIR"])
         results.mkdir()
-        (results / "summary.md").write_text("CURRENT PERFORMANCE RESULTS\n")
-        report = self.run_step(upload)
+        (results / "summary.md").write_text(
+            "CURRENT PERFORMANCE RESULTS\n"
+            "- Target: rustfs-node1:9000\n"
+            "- Address: 10.1.2.3\n"
+            "结果\n"
+        )
+        self.context["inputs.package_url || 'nightly (R2 latest)'"] = "https://10.9.8.7/package.deb"
+        report = self.run_step(PERFORMANCE_REPORT_STEP)
         self.assertEqual(report.returncode, 0, report.stderr)
         contents = Path(self.env["REPORT_FILE"]).read_text()
         for value in ("actions/runs/314159", "**Attempt**: 2", "**Workflow Commit**: " + self.context["github.sha"],
-                      "CURRENT PERFORMANCE RESULTS", "fixture-version"):
+                      "CURRENT PERFORMANCE RESULTS", "## Version info", "```text", "fixture-version",
+                      "**Package**: provided package"):
             self.assertIn(value, contents)
-        self.assertNotIn("OLD RUN EVIDENCE", contents)
+        for value in ("OLD RUN EVIDENCE", "## RustFS version", "rustfs-node", "10.1.2.3", "10.9.8.7", "结果",
+                      "fixture-node"):
+            self.assertNotIn(value, contents)
+        recorded = calls.read_text()
+        self.assertIn("repos/rustfs/performance/contents/reports/", recorded)
+        self.assertNotIn("dashboard", recorded)
+
+    def test_performance_version_collection_reads_the_installed_binary(self):
+        self.prepare("performance")
+        self.assertEqual(self.run_step("Initialize functional evidence").returncode, 0)
+        capture = self.directory / "ssh-calls.txt"
+        self.env.update(CAPTURE_SSH=str(capture), RUSTFS_NODES="alpha beta")
+        ssh = self.directory / "bin" / "ssh"
+        ssh.write_text(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$CAPTURE_SSH\"\n"
+            "printf 'rustfs fixture-version\\nbuild time   : 2026-08-29 16:27:30 +00:00\\n'\n"
+        )
+        collected = self.run_step("Collect RustFS version info")
+        self.assertEqual(collected.returncode, 0, collected.stderr)
+        calls = capture.read_text().splitlines()
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(all(call.endswith("/usr/bin/rustfs --version") for call in calls))
+        version = Path(self.env["VERSION_FILE"]).read_text()
+        self.assertIn("fixture-version", version)
+        self.assertNotIn("alpha", version)
+        self.assertNotIn("beta", version)
+        ssh.write_text("#!/bin/sh\nprintf '   \\n'\n")
+        self.assertNotEqual(self.run_step("Collect RustFS version info").returncode, 0)
+        ssh.write_text("#!/bin/sh\nexit 9\n")
+        self.assertNotEqual(self.run_step("Collect RustFS version info").returncode, 0)
+        ssh.write_text(
+            "#!/bin/sh\ncase \"$*\" in\n"
+            "  *alpha*) printf 'rustfs one\\n' ;;\n"
+            "  *) printf 'rustfs two\\n' ;;\n"
+            "esac\n"
+        )
+        mismatched = self.run_step("Collect RustFS version info")
+        self.assertNotEqual(mismatched.returncode, 0, mismatched.stderr)
+        self.assertIn("differs", mismatched.stdout + mismatched.stderr)
+
+    def test_performance_upload_rejects_missing_or_unpublishable_version(self):
+        self.prepare("performance")
+        self.assertEqual(self.run_step("Initialize functional evidence").returncode, 0)
+        results = Path(self.env["RUSTFS_RESULT_DIR"])
+        results.mkdir()
+        (results / "summary.md").write_text("CURRENT PERFORMANCE RESULTS\n")
+        missing = self.run_step(PERFORMANCE_REPORT_STEP)
+        self.assertNotEqual(missing.returncode, 0, missing.stderr)
+        self.assertIn("missing or empty", missing.stdout + missing.stderr)
+        self.assertFalse(Path(self.env["REPORT_FILE"]).exists())
+        Path(self.env["VERSION_FILE"]).write_text(" \n\t\n")
+        blank = self.run_step(PERFORMANCE_REPORT_STEP)
+        self.assertNotEqual(blank.returncode, 0, blank.stderr)
+        self.assertFalse(Path(self.env["REPORT_FILE"]).exists())
+        Path(self.env["VERSION_FILE"]).write_text("rustfs vm001\n")
+        rejected = self.run_step(PERFORMANCE_REPORT_STEP)
+        self.assertNotEqual(rejected.returncode, 0, rejected.stderr)
+        self.assertIn("not publishable", rejected.stderr)
+        self.assertNotIn("vm001", rejected.stdout + rejected.stderr)
+        self.assertFalse(Path(self.env["REPORT_FILE"]).exists())
+        Path(self.env["VERSION_FILE"]).write_text("rustfs fixture-version\n")
+        (results / "summary.md").write_text("结果\n")
+        empty_summary = self.run_step(PERFORMANCE_REPORT_STEP)
+        self.assertNotEqual(empty_summary.returncode, 0, empty_summary.stderr)
+        self.assertIn("no publishable content", empty_summary.stderr)
+        self.assertFalse(Path(self.env["REPORT_FILE"]).exists())
 
     def test_performance_commands_bind_runner_selection_and_preserve_failures(self) -> None:
         self.prepare("performance")

@@ -2748,17 +2748,8 @@ impl DefaultObjectUsecase {
         part_number: Option<usize>,
         info: &ObjectInfo,
     ) -> S3Result<()> {
-        if info.delete_marker {
-            let code = if input.version_id.is_some() {
-                S3ErrorCode::MethodNotAllowed
-            } else {
-                S3ErrorCode::NoSuchKey
-            };
-            return Err(with_delete_marker_read_headers(
-                S3Error::with_default_message(code),
-                info,
-                input.version_id.as_deref(),
-            ));
+        if let Some(error) = local_replication_delete_error(info, input.version_id.as_deref()) {
+            return Err(error);
         }
         // An ETag condition is compared with the ETag the response carries,
         // the only one a client has seen for this object, and a 304 carries
@@ -4644,15 +4635,16 @@ impl DefaultObjectUsecase {
     /// backlog#1675 P1-5). Returns None when no target can serve the object;
     /// the caller then returns the original local error.
     async fn proxy_get_object_to_replication_targets(
+        store: &ECStore,
         envelope: &RequestEnvelope,
         input: &GetObjectFields,
         bucket: &str,
         key: &str,
         opts: &ObjectOptions,
-    ) -> Option<GetObjectOutputFacts> {
-        let targets = get_read_proxy_targets(bucket, key, opts).await;
+    ) -> Result<Option<GetObjectOutputFacts>, ReplicationProxyBlocked> {
+        let targets = replication_proxy_targets_for_miss(store, bucket, key, opts).await?;
         if targets.is_empty() {
-            return None;
+            return Ok(None);
         }
         let extra_headers = Self::proxy_read_passthrough_headers(envelope.headers());
         let range = envelope
@@ -4679,7 +4671,7 @@ impl DefaultObjectUsecase {
                     // (targets were available), one failed when no target
                     // served it — never per target.
                     record_replication_proxy(bucket, "GetObject", false).await;
-                    return Some(Self::proxy_sdk_get_output(remote));
+                    return Ok(Some(Self::proxy_sdk_get_output(remote)));
                 }
                 Err(err) if Self::proxy_sdk_error_is_not_found(&err) => {
                     debug!(bucket, key, arn = %target.arn, "read proxy: target does not have the object");
@@ -4690,7 +4682,7 @@ impl DefaultObjectUsecase {
             }
         }
         record_replication_proxy(bucket, "GetObject", true).await;
-        None
+        Ok(None)
     }
 
     /// Translate a proxied SDK GET response into native output facts, forwarding
@@ -4759,6 +4751,7 @@ impl DefaultObjectUsecase {
         range: Option<&HTTPRangeSpec>,
         opts: &ObjectOptions,
         part_number: Option<usize>,
+        known_local_deletion: bool,
     ) -> Option<OdmGetOutcome> {
         if !odm_get_may_consult_source(opts, part_number) {
             return None;
@@ -4769,10 +4762,14 @@ impl DefaultObjectUsecase {
         }
         let state = sys.state(bucket).filter(|state| state.matches_prefix(key))?;
         let policy = &state.config().policy;
-        // The read path reports a latest delete marker as a plain 404, so the
-        // marker is classified here, and only where one can exist.
+        if policy.respect_local_delete_marker && known_local_deletion {
+            return None;
+        }
         if policy.respect_local_delete_marker && (opts.versioned || opts.version_suspended) {
-            let lookup = store.get_object_info(bucket, key, opts).await;
+            // The failed read may have discarded marker metadata.
+            let lookup = store
+                .get_object_info_for_delete(bucket, key, &internal_object_info_lookup_opts(opts.clone()))
+                .await;
             match odm_local_miss(lookup.as_ref()) {
                 Some(miss) if odm_policy_admits_miss(policy, miss) => {}
                 Some(_) => return None,
@@ -5004,7 +5001,7 @@ impl DefaultObjectUsecase {
         let manager = get_concurrency_manager();
 
         let prepare_read_start = stage_metrics_enabled.then(std::time::Instant::now);
-        let mut prepared_read = self
+        let prepared_read = self
             .prepare_get_object_read_execution(
                 &envelope,
                 &input,
@@ -5023,72 +5020,104 @@ impl DefaultObjectUsecase {
         record_get_object_s3_handler_stage_duration(GET_OBJECT_STAGE_PREPARE_READ_EXECUTION, prepare_read_start);
         // An object missing locally (and only missing — other errors keep
         // their semantics) may still be served by a remote copy.
-        if let Err(err) = &prepared_read
-            && matches!(*err.code(), S3ErrorCode::NoSuchKey | S3ErrorCode::NoSuchVersion)
-            && envelope.object_tag_conditions().is_none()
-        {
-            // Active-active replication lag window: proxy the GET to a
-            // replication target (backlog#1675 P1-5).
-            if let Some(mut output) = Self::proxy_get_object_to_replication_targets(&envelope, &input, &bucket, &key, &opts).await
+        let prepared_read = match prepared_read {
+            Err(err)
+                if matches!(*err.code(), S3ErrorCode::NoSuchKey | S3ErrorCode::NoSuchVersion)
+                    && envelope.object_tag_conditions().is_none() =>
             {
-                if envelope.website_read().is_none() {
-                    output.dto.website_redirect_location = None;
-                }
-                lifecycle.finish_ok();
-                let mut response = read_answer(&bucket, envelope.method(), envelope.headers(), output).await;
-                inject_accept_ranges_header(&mut response.headers);
-                let result = Ok(response);
-                complete_read(helper.version_id(version_id_for_event), &result);
-                return result;
-            }
-            // On-demand migration source (rustfs/backlog#2156): the
-            // authoritative external copy, after the cheaper replication
-            // proxy.
-            match self
-                .on_demand_migration_get(&envelope, &store, &bucket, &key, rs.as_ref(), &opts, part_number)
-                .await
-            {
-                None => {}
-                Some(OdmGetOutcome::Respond(Ok(mut output))) => {
-                    if envelope.website_read().is_none() {
-                        output.dto.website_redirect_location = None;
+                // Active-active replication lag window: proxy the GET to a
+                // replication target (backlog#1675 P1-5).
+                let known_purge = is_local_purge_read_error(&err);
+                let marker_error = if known_purge {
+                    None
+                } else {
+                    match Self::proxy_get_object_to_replication_targets(&store, &envelope, &input, &bucket, &key, &opts).await {
+                        Ok(Some(mut output)) => {
+                            if envelope.website_read().is_none() {
+                                output.dto.website_redirect_location = None;
+                            }
+                            lifecycle.finish_ok();
+                            let mut response = read_answer(&bucket, envelope.method(), envelope.headers(), output).await;
+                            inject_accept_ranges_header(&mut response.headers);
+                            let result = Ok(response);
+                            complete_read(helper.version_id(version_id_for_event), &result);
+                            return result;
+                        }
+                        Ok(None) => None,
+                        Err(ReplicationProxyBlocked::LocalDeletion(error)) if opts.version_id.is_none() => Some(error),
+                        Err(blocked) => {
+                            lifecycle.finish_err();
+                            let error = blocked.into_error(|| err);
+                            return finish_object_read_error(&mut envelope, helper.version_id(version_id_for_event), error).await;
+                        }
                     }
-                    lifecycle.finish_ok();
-                    let mut response = read_answer(&bucket, envelope.method(), envelope.headers(), *output).await;
-                    mark_on_demand_migration_response(&mut response.headers);
-                    let result = Ok(response);
-                    complete_read(helper.version_id(version_id_for_event), &result);
-                    return result;
-                }
-                Some(OdmGetOutcome::Respond(Err(err))) => {
-                    lifecycle.finish_err();
-                    return finish_object_read_error(&mut envelope, helper.version_id(version_id_for_event), err).await;
-                }
-                Some(OdmGetOutcome::RetryLocal) => {
-                    let prepare_read_retry_start = stage_metrics_enabled.then(std::time::Instant::now);
-                    prepared_read = self
-                        .prepare_get_object_read_execution(
-                            &envelope,
-                            &input,
-                            manager,
-                            store.clone(),
-                            &wrapper,
-                            &timeout_config,
-                            &bucket,
-                            &key,
-                            rs,
-                            &opts,
-                            part_number,
-                            object_traffic_health,
-                        )
-                        .await;
-                    record_get_object_s3_handler_stage_duration(
-                        GET_OBJECT_STAGE_PREPARE_READ_EXECUTION,
-                        prepare_read_retry_start,
-                    );
+                };
+                // On-demand migration source (rustfs/backlog#2156): the
+                // authoritative external copy, after the cheaper replication
+                // proxy.
+                match self
+                    .on_demand_migration_get(
+                        &envelope,
+                        &store,
+                        &bucket,
+                        &key,
+                        rs.as_ref(),
+                        &opts,
+                        part_number,
+                        known_purge || marker_error.is_some(),
+                    )
+                    .await
+                {
+                    None => {
+                        if let Some(error) = marker_error {
+                            lifecycle.finish_err();
+                            return finish_object_read_error(&mut envelope, helper.version_id(version_id_for_event), error).await;
+                        }
+                        Err(err)
+                    }
+                    Some(OdmGetOutcome::Respond(Ok(mut output))) => {
+                        if envelope.website_read().is_none() {
+                            output.dto.website_redirect_location = None;
+                        }
+                        lifecycle.finish_ok();
+                        let mut response = read_answer(&bucket, envelope.method(), envelope.headers(), *output).await;
+                        mark_on_demand_migration_response(&mut response.headers);
+                        let result = Ok(response);
+                        complete_read(helper.version_id(version_id_for_event), &result);
+                        return result;
+                    }
+                    Some(OdmGetOutcome::Respond(Err(err))) => {
+                        lifecycle.finish_err();
+                        return finish_object_read_error(&mut envelope, helper.version_id(version_id_for_event), err).await;
+                    }
+                    Some(OdmGetOutcome::RetryLocal) => {
+                        let prepare_read_retry_start = stage_metrics_enabled.then(std::time::Instant::now);
+                        let prepared_read = self
+                            .prepare_get_object_read_execution(
+                                &envelope,
+                                &input,
+                                manager,
+                                store.clone(),
+                                &wrapper,
+                                &timeout_config,
+                                &bucket,
+                                &key,
+                                rs,
+                                &opts,
+                                part_number,
+                                object_traffic_health,
+                            )
+                            .await;
+                        record_get_object_s3_handler_stage_duration(
+                            GET_OBJECT_STAGE_PREPARE_READ_EXECUTION,
+                            prepare_read_retry_start,
+                        );
+                        prepared_read
+                    }
                 }
             }
-        }
+            result => result,
+        };
         let prepared_read = match prepared_read {
             Ok(prepared_read) => prepared_read,
             Err(err) => {

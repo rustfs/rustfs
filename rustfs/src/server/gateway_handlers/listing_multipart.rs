@@ -16,7 +16,7 @@
 //! listings, and multipart create and abort.
 
 use super::{
-    OpRow, Served,
+    OpRow, Served, bucket_engine,
     object_write::{request_version_id, retain_until_with_offset},
     row,
 };
@@ -28,6 +28,7 @@ use crate::app::multipart_usecase::{
     ListPartsTarget, reject_abort_capabilities,
 };
 use crate::app::storage_api::storage_class::effective_class;
+use crate::bucket_engine::dispatch::bound_bucket;
 use crate::runtime_sources::{AppContext, ServerContextSlot};
 use crate::storage_api::server::http::access::access_owned::listing_multipart::{
     CreateMultipartAuthorization, authorize_abort_multipart_upload, authorize_bucket_listing, authorize_create_multipart_upload,
@@ -61,6 +62,9 @@ impl Served for dto::ListObjectsV2 {
     }
 
     async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
+        if let Some(bound) = bound_bucket(request.input().bucket.as_str())? {
+            return bucket_engine::list_objects_v2(&bound, request.into_input()).await;
+        }
         let output = DefaultBucketUsecase::with_context(context)
             .execute_list_objects_v2(envelope, request.into_input())
             .await?;
@@ -76,6 +80,9 @@ impl Served for dto::ListObjects {
     }
 
     async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
+        if let Some(bound) = bound_bucket(request.input().bucket.as_str())? {
+            return bucket_engine::list_objects(&bound, request.into_input()).await;
+        }
         let output = DefaultBucketUsecase::with_context(context)
             .execute_list_objects(envelope, request.into_input())
             .await?;
