@@ -156,6 +156,8 @@ their issue closes.
 | `run_gt1g_multipart_put_matrix.sh` | dev-tool | >1 GiB multipart PUT matrix | `docs/testing/ecstore-validation-suite-design.md` |
 | `sample_remote_rustfs_rss.sh` | dev-tool | Remote RustFS PID CPU/RSS TSV sampler for hotpath profiling runs | `test_sample_remote_rustfs_rss.sh`; backlog#1647 |
 | `summarize_samply_profile_symbols.py` | dev-tool | Offline samply `profile.json.gz` + `.syms.json` function-level hotpath summarizer | `test_summarize_samply_profile_symbols.py`; backlog#1647 |
+| `performance_workloads.py` | dev-tool | Seeds a run-scoped prefix and measures LIST, batch DELETE, or multipart workloads with schema-versioned JSON; the endpoint is omitted unless `--include-endpoint`; repository-owned half of #9849 (the dashboard stays in rustfs/performance) | rustfs/rustfs#9849; `test_performance_workloads.py` |
+| `test_performance_workloads.py` | ci-gate | Contract tests for the workload runner: pagination, fail-closed state verification, per-key delete errors, multipart abort, JSON endpoint handling, and failure documents | `make script-tests` |
 | `run_scanner_benchmarks.sh` | dev-tool (disposition pending) | Scanner performance benchmark runner. Contains a hardcoded stale path; **disposition owned by backlog perf-10 — do not fix, move, or delete it here** | — |
 
 ## Local development & operations
