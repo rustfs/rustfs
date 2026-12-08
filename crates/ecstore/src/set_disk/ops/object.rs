@@ -4989,13 +4989,13 @@ impl SetDisks {
         let mut tmp_dir_buffer = Uuid::encode_buffer();
         let tmp_dir: &str = tmp_id.as_hyphenated().encode_lower(&mut tmp_dir_buffer);
 
-        let (operation_cancellation, mut commit_cancellation_handoff_tx, cancellation_wait) =
-            if let Some(cancellation) = opts.put_object_cancellation.clone() {
-                let (handoff_tx, handoff_rx) = tokio::sync::oneshot::channel();
-                (Some(cancellation.clone()), Some(handoff_tx), Some((cancellation, handoff_rx)))
-            } else {
-                (None, None, None)
-            };
+        let operation_cancellation = opts.put_object_cancellation.as_ref();
+        let (mut commit_cancellation_handoff_tx, cancellation_wait) = if let Some(cancellation) = operation_cancellation {
+            let (handoff_tx, handoff_rx) = tokio::sync::oneshot::channel();
+            (Some(handoff_tx), Some((cancellation, handoff_rx)))
+        } else {
+            (None, None)
+        };
         let mut tmp_cleanup_owned = false;
         let mut staging_cleanup = PutObjectStagingCleanup {
             set: self,
@@ -6300,7 +6300,7 @@ impl SetDisks {
                 Cow::Owned(opts) => opts.object_lock_config_snapshot,
                 Cow::Borrowed(opts) => opts.object_lock_config_snapshot.clone(),
             };
-            let request_cancellation = operation_cancellation.clone();
+            let request_cancellation = operation_cancellation.cloned();
             let commit_cleanup_reservation = cleanup_reservation.clone();
             tmp_cleanup_owned = true;
             // No await separates this handoff from starting the commit owner.
