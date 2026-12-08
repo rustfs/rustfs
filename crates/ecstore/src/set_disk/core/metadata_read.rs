@@ -480,16 +480,19 @@ pub(super) fn map_batch_read_version_responses(
     expected_items: &[ExpectedBatchReadVersionItem],
     mut responses: Vec<BatchReadVersionResp>,
 ) -> impl Iterator<Item = crate::disk::error::Result<FileInfo>> {
-    let (ordered, indexed) = if responses.len() == expected_items.len()
-        && responses
+    let complete = responses.len() == expected_items.len() && {
+        let verified_prefix = responses
             .iter()
             .zip(expected_items)
             .enumerate()
-            .all(|(index, (response, expected))| {
-                response.index == index && batch_read_version_identity_matches(expected, response)
+            .take_while(|(index, (response, expected))| {
+                response.index == *index && batch_read_version_identity_matches(expected, response)
             })
-        || try_restore_complete_batch_read_version_order(expected_items, &mut responses)
-    {
+            .count();
+        verified_prefix == responses.len()
+            || try_restore_complete_batch_read_version_order(expected_items, &mut responses, verified_prefix)
+    };
+    let (ordered, indexed) = if complete {
         (responses, Vec::new())
     } else {
         let mut results = Vec::new();
@@ -519,12 +522,14 @@ pub(super) fn map_batch_read_version_responses(
 fn try_restore_complete_batch_read_version_order(
     expected_items: &[ExpectedBatchReadVersionItem],
     responses: &mut [BatchReadVersionResp],
+    verified_prefix: usize,
 ) -> bool {
     if responses.len() != expected_items.len() || responses.len() > u128::BITS as usize {
         return false;
     }
-    let mut seen = 0_u128;
-    for response in responses.iter() {
+    // These responses already matched both their position and identity.
+    let mut seen = (1_u128 << verified_prefix) - 1;
+    for response in &responses[verified_prefix..] {
         let Some(expected) = expected_items.get(response.index) else {
             return false;
         };
@@ -1987,7 +1992,7 @@ mod tests {
 
     #[test]
     fn complete_batch_read_version_responses_reorder_in_place_only_after_validation() {
-        let expected = ["a", "b"].map(|name| ExpectedBatchReadVersionItem {
+        let expected = ["a", "b", "c"].map(|name| ExpectedBatchReadVersionItem {
             path: name.to_owned(),
             version_id: "version".to_owned(),
         });
@@ -1997,16 +2002,16 @@ mod tests {
             version_id: expected[index].version_id.clone(),
             ..Default::default()
         };
-        let mut shuffled = [response(1), response(0)];
-        assert!(try_restore_complete_batch_read_version_order(&expected, &mut shuffled));
-        assert_eq!(shuffled.map(|response| response.index), [0, 1]);
+        let mut shuffled = [response(0), response(2), response(1)];
+        assert!(try_restore_complete_batch_read_version_order(&expected, &mut shuffled, 1));
+        assert_eq!(shuffled.map(|response| response.index), [0, 1, 2]);
 
-        let mut duplicate = [response(0), response(0)];
-        assert!(!try_restore_complete_batch_read_version_order(&expected, &mut duplicate));
-        let mut wrong_version = [response(1), response(0)];
+        let mut duplicate = [response(0), response(0), response(2)];
+        assert!(!try_restore_complete_batch_read_version_order(&expected, &mut duplicate, 1));
+        let mut wrong_version = [response(0), response(2), response(1)];
         wrong_version[1].version_id.clear();
-        assert!(!try_restore_complete_batch_read_version_order(&expected, &mut wrong_version));
-        assert_eq!(wrong_version.map(|response| response.index), [1, 0]);
+        assert!(!try_restore_complete_batch_read_version_order(&expected, &mut wrong_version, 1));
+        assert_eq!(wrong_version.map(|response| response.index), [0, 2, 1]);
     }
 
     #[test]
