@@ -12653,17 +12653,25 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     }
                 }
             }
-            fi_vers.versions.sort_by_key(|a| a.deleted);
-            fi_vers.versions.retain(|fi| del_errs[fi.idx].is_none());
-
-            if let Some(index) = fi_vers.versions.iter().position(|fi| fi.deleted) {
-                let representative = fi_vers.versions[index].idx;
-                coalesced_markers.extend(
-                    fi_vers.versions[index + 1..]
-                        .iter()
-                        .map(|version| (version.idx, representative)),
-                );
-                fi_vers.versions.truncate(index + 1);
+            let mut first_marker: Option<FileInfo> = None;
+            fi_vers.versions.retain_mut(|version| {
+                if del_errs[version.idx].is_some() {
+                    return false;
+                }
+                if !version.deleted {
+                    return true;
+                }
+                if let Some(marker) = &first_marker {
+                    coalesced_markers.push((version.idx, marker.idx));
+                } else {
+                    first_marker = Some(std::mem::take(version));
+                }
+                false
+            });
+            if let Some(marker) = first_marker {
+                // Keep explicit version mutations in wire order before the
+                // one marker that represents the coalesced requests.
+                fi_vers.versions.push(marker);
             }
 
             if !fi_vers.versions.is_empty() {
