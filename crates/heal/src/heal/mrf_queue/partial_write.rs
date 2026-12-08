@@ -1176,17 +1176,20 @@ impl PartialWrites {
             let Some(entry) = self.entries.get_mut(key) else {
                 continue;
             };
-            if entry.attempt_in_flight
-                && let Some(in_flight) = in_flight.as_ref()
-            {
-                if entry.anchor.as_ref().is_some_and(|anchor| in_flight.contains(anchor)) {
-                    entry.next_attempt = Instant::now() + config.admission_backoff;
+            if entry.attempt_in_flight {
+                if let Some(in_flight) = in_flight.as_ref() {
+                    if entry.anchor.as_ref().is_some_and(|anchor| in_flight.contains(anchor)) {
+                        entry.next_attempt = Instant::now() + config.admission_backoff;
+                        continue;
+                    }
+                    // A terminal attempt without proof remains owned by the journal.
+                    // Count that completion once, rather than once per consumer tick.
+                    entry.defer_unverified_attempt(Instant::now(), config.admission_backoff);
                     continue;
                 }
-                // A terminal attempt without proof remains owned by the journal.
-                // Count that completion once, rather than once per consumer tick.
-                entry.defer_unverified_attempt(Instant::now(), config.admission_backoff);
-                continue;
+                if Self::is_cooled_partial_write(entry, &cooling_sets) {
+                    continue;
+                }
             }
             // The observation belongs to this batch. The storage repair
             // still acquires its own fence for the expected incarnation.
@@ -1321,6 +1324,17 @@ impl PartialWrites {
         false
     }
 
+    fn is_cooled_partial_write(entry: &Responsibility, cooling_sets: &HashSet<(usize, usize)>) -> bool {
+        !cooling_sets.is_empty()
+            && entry.intent.kind == MrfKind::PartialWrite
+            && entry.intent.scope.is_some_and(|scope| {
+                usize::try_from(scope.pool_index)
+                    .ok()
+                    .zip(usize::try_from(scope.set_index).ok())
+                    .is_some_and(|set| cooling_sets.contains(&set))
+            })
+    }
+
     #[cfg(test)]
     fn ready_keys(&mut self, now: Instant, limit: usize) -> Vec<PartialWriteKey> {
         self.ready_keys_for_sets(now, limit, &HashSet::new())
@@ -1356,15 +1370,7 @@ impl PartialWrites {
             entry.retry_queued = true;
             if due {
                 // Keep journal ownership and reconcile attempts already in flight.
-                let cooled = !cooling_sets.is_empty()
-                    && !entry.attempt_in_flight
-                    && entry.intent.kind == MrfKind::PartialWrite
-                    && entry.intent.scope.is_some_and(|scope| {
-                        usize::try_from(scope.pool_index)
-                            .ok()
-                            .zip(usize::try_from(scope.set_index).ok())
-                            .is_some_and(|set| cooling_sets.contains(&set))
-                    });
+                let cooled = !entry.attempt_in_flight && Self::is_cooled_partial_write(entry, cooling_sets);
                 if !cooled {
                     ready.push(key.clone());
                 }

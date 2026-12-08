@@ -18,6 +18,7 @@ use tokio::time::Instant;
 const WINDOW: Duration = Duration::from_secs(2);
 
 /// Evidence for backing off ordinary object heal within a single erasure set.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadQuorumWindow {
     Witnessed { bucket: String, object: String, until: Instant },
     Cooling { until: Instant },

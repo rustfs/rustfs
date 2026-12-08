@@ -2218,6 +2218,9 @@ impl LocalDisk {
         };
         self.validate_delete_discovery_owner(&session)?;
         let (transactions, session, complete) = session.advance_background(limit, cancel, retired)?;
+        if retired.is_cancelled() {
+            return Err(DiskError::DiskNotFound);
+        }
         Ok((transactions, (!complete).then_some(session)))
     }
 
@@ -2268,6 +2271,9 @@ impl LocalDisk {
         };
         reply.session = Some(session);
         reply.page = Some((transactions, complete));
+        if retired.is_cancelled() {
+            return Err(DiskError::DiskNotFound);
+        }
         Ok(reply)
     }
 

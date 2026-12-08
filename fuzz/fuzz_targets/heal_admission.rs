@@ -131,7 +131,6 @@ fn check_read_quorum_window(input: &[u8]) {
 }
 
 thread_local! {
-
     static HARNESS: RefCell<(Runtime, BestEffortHealReceiver)> = RefCell::new({
         let runtime = Builder::new_current_thread().enable_time().build().expect("build timer runtime");
         let (_, _, receiver) = init_heal_channels_with_best_effort().expect("initialize the process-local queue");

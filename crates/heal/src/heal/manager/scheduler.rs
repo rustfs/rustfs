@@ -82,8 +82,12 @@ pub(super) fn running_mainline_pacer(
 
 pub(super) type QuorumCooldowns = StdMutex<HashMap<(usize, usize), ReadQuorumWindow>>;
 
+fn request_bypasses_quorum_cooldown(request: &HealRequest) -> bool {
+    request.force_start || request.source == HealRequestSource::Admin || request.priority > HealPriority::Normal
+}
+
 fn cooldown_scope(request: &HealRequest) -> Option<(usize, usize)> {
-    if !matches!(request.heal_type, HealType::Object { .. }) || HealManager::request_bypasses_mainline_throttle(request) {
+    if !matches!(request.heal_type, HealType::Object { .. }) || request_bypasses_quorum_cooldown(request) {
         return None;
     }
     request.options.pool_index.zip(request.options.set_index)
@@ -143,9 +147,18 @@ fn heal_quorum_cooldown_preserves_healthy_sets_and_expires() {
     record_read_quorum_failure(&windows, (0, 0), ("bucket", "late"), now + Duration::from_secs(1));
     let snapshot = cooling_sets(&windows, now);
     assert!(cooling(&degraded, &snapshot));
+    let mut internal_background = degraded.clone();
+    internal_background.source = HealRequestSource::Internal;
+    assert!(cooling(&internal_background, &snapshot));
     assert!(!cooling(&request(0, 1), &snapshot));
     assert!(!cooling(&request(1, 0), &snapshot));
     assert!(!cooling(&degraded, &cooling_sets(&windows, now + Duration::from_secs(2))));
+    let mut admin = degraded.clone();
+    admin.source = HealRequestSource::Admin;
+    assert!(!cooling(&admin, &snapshot));
+    let mut forced = degraded.clone();
+    forced.force_start = true;
+    assert!(!cooling(&forced, &snapshot));
     let mut urgent = degraded;
     urgent.priority = HealPriority::Urgent;
     assert!(!cooling(&urgent, &snapshot));
