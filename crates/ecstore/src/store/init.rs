@@ -24,7 +24,7 @@ use crate::storage_api_contracts::{namespace::NamespaceLocking as _, object::Ecs
 use rustfs_config::server_config::KVS;
 use rustfs_credentials::{RPC_SECRET_REQUIRED_OPERATOR_MESSAGE, try_get_rpc_token};
 use std::future::Future;
-use tracing::{debug, error, info, warn};
+use tracing::{Instrument as _, debug, error, info, warn};
 
 const LOG_COMPONENT_ECSTORE: &str = "ecstore";
 const LOG_SUBSYSTEM_STORE_INIT: &str = "store_init";
@@ -765,9 +765,18 @@ impl ECStore {
     }
 
     #[allow(clippy::new_ret_no_self)]
-    #[instrument(level = "debug", skip(endpoint_pools))]
-    pub async fn new(address: SocketAddr, endpoint_pools: EndpointServerPools, ctx: CancellationToken) -> Result<Arc<Self>> {
-        Self::new_with_instance_ctx(address, endpoint_pools, ctx, crate::runtime::instance::bootstrap_ctx()).await
+    pub fn new(
+        address: SocketAddr,
+        endpoint_pools: EndpointServerPools,
+        ctx: CancellationToken,
+    ) -> futures::future::BoxFuture<'static, Result<Arc<Self>>> {
+        let span = tracing::debug_span!("new", ?address, ?ctx);
+        Box::pin(
+            async move {
+                Self::new_with_instance_ctx(address, endpoint_pools, ctx, crate::runtime::instance::bootstrap_ctx()).await
+            }
+            .instrument(span),
+        )
     }
 
     /// Build a store around an explicit instance context (Phase 5 follow-up,
@@ -778,14 +787,14 @@ impl ECStore {
     /// local-disk registry, deployment id — lands on that context instead of
     /// the shared bootstrap one.
     #[allow(clippy::new_ret_no_self)]
-    #[instrument(level = "debug", skip(endpoint_pools, instance_ctx))]
-    pub async fn new_with_instance_ctx(
+    pub fn new_with_instance_ctx(
         address: SocketAddr,
         endpoint_pools: EndpointServerPools,
         ctx: CancellationToken,
         instance_ctx: Arc<InstanceContext>,
-    ) -> Result<Arc<Self>> {
-        Box::pin(Self::new_with_instance_ctx_inner(address, endpoint_pools, ctx, instance_ctx)).await
+    ) -> futures::future::BoxFuture<'static, Result<Arc<Self>>> {
+        let span = tracing::debug_span!("new_with_instance_ctx", ?address, ?ctx);
+        Box::pin(Self::new_with_instance_ctx_inner(address, endpoint_pools, ctx, instance_ctx).instrument(span))
     }
 
     async fn new_with_instance_ctx_inner(
@@ -1116,141 +1125,170 @@ impl ECStore {
     }
 
     pub(super) async fn init_pool_metadata_for_startup(self: &Arc<Self>) -> Result<(PoolMeta, PoolMetaReplicaState)> {
-        let should_persist_pool_meta = self
-            .pools
-            .first()
-            .is_some_and(|pool| pool_first_endpoint_is_local(&pool.endpoints));
-        // Lock order is save gate -> distributed metadata fence, matching
-        // runtime mutations. RPC locks are available before ECStore publication
-        // and do not depend on the later fleet proof.
-        let mut startup_write_state = self.pool_meta_save_gate.write().await;
-        #[cfg(feature = "e2e-test-hooks")]
-        let startup_attempt = uuid::Uuid::new_v4();
-        // A committed snapshot needs only a shared namespace fence. A writer
-        // transition releases this reader and re-reads every observation below
-        // under the existing exclusive fence before applying side effects.
-        if !startup_write_state.bootstrap_identity_proven() && startup_write_state.attested_pool_indices().is_empty() {
-            let pool = self
+        async move {
+            let should_persist_pool_meta = self
                 .pools
                 .first()
-                .ok_or_else(|| Error::other("startup has no storage pools"))?;
-            let lock = pool.new_ns_lock(crate::disk::RUSTFS_META_BUCKET, "pool.bin").await?;
-            let reader = lock.get_read_lock(crate::set_disk::get_lock_acquire_timeout()).await?;
-            let load = load_pool_meta_for_startup(self.pools.clone(), &mut startup_write_state);
+                .is_some_and(|pool| pool_first_endpoint_is_local(&pool.endpoints));
+            // Lock order is save gate -> distributed metadata fence, matching
+            // runtime mutations. RPC locks are available before ECStore publication
+            // and do not depend on the later fleet proof.
+            let mut startup_write_state = self.pool_meta_save_gate.write().await;
             #[cfg(feature = "e2e-test-hooks")]
-            let load = crate::core::pools::startup_cas_test_scope(startup_attempt, "load", &self.pools, load);
-            match load.await {
-                Ok((meta, replicas)) => {
-                    let topology_update = meta.validate(self.pools.clone())?;
-                    let requires_writer = should_persist_pool_meta
-                        && (topology_update
-                            || (replicas.needs_repair && replicas.repair_write_safe)
-                            || startup_write_state.identity_requires_repair());
-                    if !topology_update && !requires_writer {
-                        startup_write_state.ensure_startup_identity_initialized()?;
-                        #[cfg(feature = "e2e-test-hooks")]
-                        crate::core::pools::startup_cas_test_observe(serde_json::json!({
-                            "kind": "startup-classifier", "attempt": startup_attempt,
-                            "elected_writer": should_persist_pool_meta,
-                            "needs_repair": replicas.needs_repair,
-                            "repair_write_safe": replicas.repair_write_safe,
-                            "topology_update": topology_update,
-                        }));
-                        self.install_startup_pool_metadata(&meta, Some(&reader)).await?;
-                        return Ok((meta, replicas));
+            let startup_attempt = uuid::Uuid::new_v4();
+            // A committed snapshot needs only a shared namespace fence. A writer
+            // transition releases this reader and re-reads every observation below
+            // under the existing exclusive fence before applying side effects.
+            if !startup_write_state.bootstrap_identity_proven() && startup_write_state.attested_pool_indices().is_empty() {
+                let pool = self
+                    .pools
+                    .first()
+                    .ok_or_else(|| Error::other("startup has no storage pools"))?;
+                let lock = pool.new_ns_lock(crate::disk::RUSTFS_META_BUCKET, "pool.bin").await?;
+                let reader = lock.get_read_lock(crate::set_disk::get_lock_acquire_timeout()).await?;
+                let load = load_pool_meta_for_startup(self.pools.clone(), &mut startup_write_state);
+                #[cfg(feature = "e2e-test-hooks")]
+                let load = crate::core::pools::startup_cas_test_scope(startup_attempt, "load", &self.pools, load);
+                match load.await {
+                    Ok((meta, replicas)) => {
+                        let topology_update = meta.validate(self.pools.clone())?;
+                        let requires_writer = should_persist_pool_meta
+                            && (topology_update
+                                || (replicas.needs_repair && replicas.repair_write_safe)
+                                || startup_write_state.identity_requires_repair());
+                        if !topology_update && !requires_writer {
+                            startup_write_state.ensure_startup_identity_initialized()?;
+                            #[cfg(feature = "e2e-test-hooks")]
+                            crate::core::pools::startup_cas_test_observe(serde_json::json!({
+                                "kind": "startup-classifier", "attempt": startup_attempt,
+                                "elected_writer": should_persist_pool_meta,
+                                "needs_repair": replicas.needs_repair,
+                                "repair_write_safe": replicas.repair_write_safe,
+                                "topology_update": topology_update,
+                            }));
+                            self.install_startup_pool_metadata(&meta, Some(&reader)).await?;
+                            return Ok((meta, replicas));
+                        }
                     }
+                    Err(err)
+                        if should_persist_pool_meta
+                            && err
+                                .pool_metadata_failure()
+                                .is_some_and(|failure| failure.kind == crate::error::PoolMetadataFailure::ReadUnavailable) => {}
+                    Err(err) => return Err(err),
                 }
-                Err(err)
-                    if should_persist_pool_meta
-                        && err
-                            .pool_metadata_failure()
-                            .is_some_and(|failure| failure.kind == crate::error::PoolMetadataFailure::ReadUnavailable) => {}
-                Err(err) => return Err(err),
+                drop(reader);
             }
-            drop(reader);
-        }
-        let startup_pool_meta_guard = if should_persist_pool_meta {
-            let pool = self
-                .pools
-                .first()
-                .ok_or_else(|| Error::other("startup has no storage pools"))?;
-            let lock = pool.new_ns_lock(crate::disk::RUSTFS_META_BUCKET, "pool.bin").await?;
-            Some(Arc::new(lock.get_write_lock(crate::set_disk::get_lock_acquire_timeout()).await?))
-        } else {
-            None
-        };
-        #[cfg(feature = "e2e-test-hooks")]
-        let startup_attempt = uuid::Uuid::new_v4();
-        let (meta, pool_meta_replica_state) = {
-            let write_state = &mut *startup_write_state;
-            let establish = async {
-                if should_persist_pool_meta && write_state.bootstrap_identity_proven() {
-                    persist_startup_identity_with_guard(self.pools.clone(), write_state, false, startup_pool_meta_guard.as_ref())
+            let startup_pool_meta_guard = if should_persist_pool_meta {
+                let pool = self
+                    .pools
+                    .first()
+                    .ok_or_else(|| Error::other("startup has no storage pools"))?;
+                let lock = pool.new_ns_lock(crate::disk::RUSTFS_META_BUCKET, "pool.bin").await?;
+                Some(Arc::new(lock.get_write_lock(crate::set_disk::get_lock_acquire_timeout()).await?))
+            } else {
+                None
+            };
+            #[cfg(feature = "e2e-test-hooks")]
+            let startup_attempt = uuid::Uuid::new_v4();
+            let (meta, pool_meta_replica_state) = {
+                let write_state = &mut *startup_write_state;
+                let establish = async {
+                    if should_persist_pool_meta && write_state.bootstrap_identity_proven() {
+                        persist_startup_identity_with_guard(
+                            self.pools.clone(),
+                            write_state,
+                            false,
+                            startup_pool_meta_guard.as_ref(),
+                        )
                         .await
-                } else {
-                    establish_pool_meta_bootstrap_identity_if_proven(self.pools.clone(), write_state, should_persist_pool_meta)
+                    } else {
+                        establish_pool_meta_bootstrap_identity_if_proven(
+                            self.pools.clone(),
+                            write_state,
+                            should_persist_pool_meta,
+                        )
                         .await
+                    }
+                };
+                establish.await.map_err(|err| {
+                    Error::other(format!("store init failed during establish_pool_meta_bootstrap_identity: {err}"))
+                })?;
+                let load = load_pool_meta_for_startup(self.pools.clone(), write_state);
+                #[cfg(feature = "e2e-test-hooks")]
+                let load = crate::core::pools::startup_cas_test_scope(startup_attempt, "load", &self.pools, load);
+                match load.await {
+                    Ok(loaded) => loaded,
+                    Err(err)
+                        if err
+                            .pool_metadata_failure()
+                            .is_some_and(|failure| failure.kind == crate::error::PoolMetadataFailure::ReadUnavailable)
+                            && startup_pool_meta_guard.is_some() =>
+                    {
+                        self.recover_native_pool_meta_for_startup(
+                            write_state,
+                            Arc::clone(
+                                startup_pool_meta_guard
+                                    .as_ref()
+                                    .ok_or_else(|| Error::other("startup writer fence missing"))?,
+                            ),
+                        )
+                        .await?;
+                        load_pool_meta_for_startup(self.pools.clone(), write_state).await?
+                    }
+                    Err(err) => return Err(err),
                 }
             };
-            establish
-                .await
-                .map_err(|err| Error::other(format!("store init failed during establish_pool_meta_bootstrap_identity: {err}")))?;
-            let load = load_pool_meta_for_startup(self.pools.clone(), write_state);
+            let update = meta.validate(self.pools.clone())?;
             #[cfg(feature = "e2e-test-hooks")]
-            let load = crate::core::pools::startup_cas_test_scope(startup_attempt, "load", &self.pools, load);
-            match load.await {
-                Ok(loaded) => loaded,
-                Err(err)
-                    if err
-                        .pool_metadata_failure()
-                        .is_some_and(|failure| failure.kind == crate::error::PoolMetadataFailure::ReadUnavailable)
-                        && startup_pool_meta_guard.is_some() =>
-                {
-                    self.recover_native_pool_meta_for_startup(
+            crate::core::pools::startup_cas_test_observe(serde_json::json!({
+                "kind": "startup-classifier", "attempt": startup_attempt,
+                "elected_writer": should_persist_pool_meta,
+                "needs_repair": pool_meta_replica_state.needs_repair,
+                "repair_write_safe": pool_meta_replica_state.repair_write_safe,
+                "topology_update": update,
+            }));
+
+            let mut installed_pool_meta = if update {
+                PoolMeta::new(&self.pools, &meta)?
+            } else {
+                meta.clone()
+            };
+            // Only one local node should persist validated pool metadata here; otherwise
+            // distributed startup can race on the same lock and replay the prior init bug.
+            {
+                let write_state = &mut *startup_write_state;
+                let persist = async {
+                    let mut retirement = std::pin::pin!(async {
+                        for pool in &self.pools {
+                            let mut disks = Vec::with_capacity(pool.set_count * pool.set_drive_count);
+                            for set in &pool.disk_set {
+                                disks.extend(set.disk_inventory().await);
+                            }
+                            super::format_bootstrap::retire_format_bootstrap_authority(&disks).await?;
+                        }
+                        Ok(())
+                    });
+                    if write_state.startup_identity_precedes_metadata_write() {
+                        complete_pool_meta_for_startup(
+                            self.pools.clone(),
+                            write_state,
+                            should_persist_pool_meta,
+                            startup_pool_meta_guard.as_ref(),
+                            retirement.as_mut(),
+                        )
+                        .await?;
+                    }
+                    let committed = persist_pool_meta_for_startup_guarded(
+                        &installed_pool_meta,
+                        self.pools.clone(),
+                        pool_meta_replica_state,
                         write_state,
-                        Arc::clone(
-                            startup_pool_meta_guard
-                                .as_ref()
-                                .ok_or_else(|| Error::other("startup writer fence missing"))?,
-                        ),
+                        update,
+                        should_persist_pool_meta,
+                        startup_pool_meta_guard.clone(),
                     )
                     .await?;
-                    load_pool_meta_for_startup(self.pools.clone(), write_state).await?
-                }
-                Err(err) => return Err(err),
-            }
-        };
-        let update = meta.validate(self.pools.clone())?;
-        #[cfg(feature = "e2e-test-hooks")]
-        crate::core::pools::startup_cas_test_observe(serde_json::json!({
-            "kind": "startup-classifier", "attempt": startup_attempt,
-            "elected_writer": should_persist_pool_meta,
-            "needs_repair": pool_meta_replica_state.needs_repair,
-            "repair_write_safe": pool_meta_replica_state.repair_write_safe,
-            "topology_update": update,
-        }));
-
-        let mut installed_pool_meta = if update {
-            PoolMeta::new(&self.pools, &meta)?
-        } else {
-            meta.clone()
-        };
-        // Only one local node should persist validated pool metadata here; otherwise
-        // distributed startup can race on the same lock and replay the prior init bug.
-        {
-            let write_state = &mut *startup_write_state;
-            let persist = async {
-                let mut retirement = std::pin::pin!(async {
-                    for pool in &self.pools {
-                        let mut disks = Vec::with_capacity(pool.set_count * pool.set_drive_count);
-                        for set in &pool.disk_set {
-                            disks.extend(set.disk_inventory().await);
-                        }
-                        super::format_bootstrap::retire_format_bootstrap_authority(&disks).await?;
-                    }
-                    Ok(())
-                });
-                if write_state.startup_identity_precedes_metadata_write() {
                     complete_pool_meta_for_startup(
                         self.pools.clone(),
                         write_state,
@@ -1259,38 +1297,22 @@ impl ECStore {
                         retirement.as_mut(),
                     )
                     .await?;
-                }
-                let committed = persist_pool_meta_for_startup_guarded(
-                    &installed_pool_meta,
-                    self.pools.clone(),
-                    pool_meta_replica_state,
-                    write_state,
-                    update,
-                    should_persist_pool_meta,
-                    startup_pool_meta_guard.clone(),
-                )
+                    Ok::<_, Error>(committed)
+                };
+                #[cfg(feature = "e2e-test-hooks")]
+                let persist = crate::core::pools::startup_cas_test_scope(startup_attempt, "persist", &self.pools, persist);
+                installed_pool_meta = persist.await?;
+            }
+
+            self.install_startup_pool_metadata(&installed_pool_meta, startup_pool_meta_guard.as_deref())
                 .await?;
-                complete_pool_meta_for_startup(
-                    self.pools.clone(),
-                    write_state,
-                    should_persist_pool_meta,
-                    startup_pool_meta_guard.as_ref(),
-                    retirement.as_mut(),
-                )
-                .await?;
-                Ok::<_, Error>(committed)
-            };
-            #[cfg(feature = "e2e-test-hooks")]
-            let persist = crate::core::pools::startup_cas_test_scope(startup_attempt, "persist", &self.pools, persist);
-            installed_pool_meta = persist.await?;
+            drop(startup_pool_meta_guard);
+            drop(startup_write_state);
+
+            Ok((installed_pool_meta, pool_meta_replica_state))
         }
-
-        self.install_startup_pool_metadata(&installed_pool_meta, startup_pool_meta_guard.as_deref())
-            .await?;
-        drop(startup_pool_meta_guard);
-        drop(startup_write_state);
-
-        Ok((installed_pool_meta, pool_meta_replica_state))
+        .boxed()
+        .await
     }
 
     async fn install_startup_pool_metadata(
@@ -1306,130 +1328,135 @@ impl ECStore {
         Ok(())
     }
 
-    #[instrument(level = "debug", skip(self, rx))]
-    pub async fn init(self: &Arc<Self>, rx: CancellationToken) -> Result<()> {
-        runtime_sources::ensure_boot_time().await;
+    pub fn init(self: &Arc<Self>, rx: CancellationToken) -> futures::future::BoxFuture<'_, Result<()>> {
+        let span = tracing::debug_span!("init");
+        Box::pin(
+            async move {
+                runtime_sources::ensure_boot_time().await;
 
-        let (installed_pool_meta, pool_meta_replica_state) = self.init_pool_metadata_for_startup().await?;
-        let endpoints = runtime_sources::endpoint_pools_or_default();
+                let (installed_pool_meta, pool_meta_replica_state) = self.init_pool_metadata_for_startup().await?;
+                let endpoints = runtime_sources::endpoint_pools_or_default();
 
-        resolve_store_init_stage_result(self.load_rebalance_meta().await, "load_rebalance_meta")?;
-        let rebalance_resume_required = {
-            let rebalance_meta = self.rebalance_meta.read().await;
-            rebalance_meta
-                .as_ref()
-                .is_some_and(crate::services::rebalance::rebalance_requires_worker_activation)
-        };
-        let decommission_running =
-            pool_meta_has_active_decommission(&installed_pool_meta) || self.is_decommission_running().await;
-        let distributed = self.ctx.is_dist_erasure().await;
-        let fleet_proof_available = crate::services::notification_sys::acquire_cross_pool_fence_fleet_proof().is_some();
-        let mut rebalance_auto_start_deferred = false;
-        if should_auto_start_rebalance_after_init(decommission_running, rebalance_resume_required) {
-            if should_defer_rebalance_auto_start(distributed, fleet_proof_available) {
-                rebalance_auto_start_deferred = true;
-                warn!(
-                    event = EVENT_ECSTORE_INIT_STATUS,
-                    component = LOG_COMPONENT_ECSTORE,
-                    subsystem = LOG_SUBSYSTEM_STORE_INIT,
-                    stage = "start_rebalance",
-                    state = "deferred",
-                    reason = "fleet_capability_proof_unavailable",
-                    retry_delay_secs = REBALANCE_RESUME_RETRY_DELAY.as_secs(),
-                    "Deferred rebalance auto-start until a live fleet capability proof is available"
-                );
-            } else if let Err(err) = self.start_rebalance().await {
-                if crate::core::pools::is_pool_activation_fleet_proof_error(&err)
-                    || crate::services::rebalance::is_transient_rebalance_error(&err)
-                {
-                    let reason = if crate::core::pools::is_pool_activation_fleet_proof_error(&err) {
-                        "fleet_capability_proof_changed"
-                    } else {
-                        "transient_rebalance_error"
-                    };
-                    rebalance_auto_start_deferred = true;
+                resolve_store_init_stage_result(self.load_rebalance_meta().await, "load_rebalance_meta")?;
+                let rebalance_resume_required = {
+                    let rebalance_meta = self.rebalance_meta.read().await;
+                    rebalance_meta
+                        .as_ref()
+                        .is_some_and(crate::services::rebalance::rebalance_requires_worker_activation)
+                };
+                let decommission_running =
+                    pool_meta_has_active_decommission(&installed_pool_meta) || self.is_decommission_running().await;
+                let distributed = self.ctx.is_dist_erasure().await;
+                let fleet_proof_available = crate::services::notification_sys::acquire_cross_pool_fence_fleet_proof().is_some();
+                let mut rebalance_auto_start_deferred = false;
+                if should_auto_start_rebalance_after_init(decommission_running, rebalance_resume_required) {
+                    if should_defer_rebalance_auto_start(distributed, fleet_proof_available) {
+                        rebalance_auto_start_deferred = true;
+                        warn!(
+                            event = EVENT_ECSTORE_INIT_STATUS,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_STORE_INIT,
+                            stage = "start_rebalance",
+                            state = "deferred",
+                            reason = "fleet_capability_proof_unavailable",
+                            retry_delay_secs = REBALANCE_RESUME_RETRY_DELAY.as_secs(),
+                            "Deferred rebalance auto-start until a live fleet capability proof is available"
+                        );
+                    } else if let Err(err) = self.start_rebalance().await {
+                        if crate::core::pools::is_pool_activation_fleet_proof_error(&err)
+                            || crate::services::rebalance::is_transient_rebalance_error(&err)
+                        {
+                            let reason = if crate::core::pools::is_pool_activation_fleet_proof_error(&err) {
+                                "fleet_capability_proof_changed"
+                            } else {
+                                "transient_rebalance_error"
+                            };
+                            rebalance_auto_start_deferred = true;
+                            warn!(
+                                event = EVENT_ECSTORE_INIT_STATUS,
+                                component = LOG_COMPONENT_ECSTORE,
+                                subsystem = LOG_SUBSYSTEM_STORE_INIT,
+                                stage = "start_rebalance",
+                                state = "deferred",
+                                reason = reason,
+                                error = %err,
+                                retry_delay_secs = REBALANCE_RESUME_RETRY_DELAY.as_secs(),
+                                "Deferred rebalance auto-start after transient startup failure"
+                            );
+                        } else {
+                            return resolve_store_init_stage_result(Err(err), "start_rebalance");
+                        }
+                    }
+                } else if decommission_running && rebalance_resume_required {
                     warn!(
                         event = EVENT_ECSTORE_INIT_STATUS,
                         component = LOG_COMPONENT_ECSTORE,
                         subsystem = LOG_SUBSYSTEM_STORE_INIT,
                         stage = "start_rebalance",
-                        state = "deferred",
-                        reason = reason,
-                        error = %err,
-                        retry_delay_secs = REBALANCE_RESUME_RETRY_DELAY.as_secs(),
-                        "Deferred rebalance auto-start after transient startup failure"
+                        reason = "active_decommission",
+                        "Deferred rebalance auto-start during store init because decommission is active"
                     );
-                } else {
-                    return resolve_store_init_stage_result(Err(err), "start_rebalance");
                 }
+
+                // Initialize the storage-owned scanner publication state only after
+                // both movement metadata sources have been loaded. SetDisks cache
+                // writers remain fail-closed until this snapshot is available.
+                let _ = self.scanner_data_usage_publication_blocked().await;
+
+                let pools = installed_pool_meta.return_resumable_pools();
+                let mut pool_indices = Vec::with_capacity(pools.len());
+
+                for p in pools.iter() {
+                    if let Some(idx) = endpoints.get_pool_idx(&p.cmd_line) {
+                        pool_indices.push(idx);
+                    } else {
+                        return Err(Error::other(format!(
+                            "store init failed to resolve resumable decommission pool `{}` from current endpoints",
+                            p.cmd_line
+                        )));
+                    }
+                }
+
+                let local_pool_indices = local_decommission_queue_prefix(&endpoints, &pool_indices)?;
+                let pool_meta_write_safe = self
+                    .ensure_pool_meta_side_effects_safe("decommission resume blocked while pool metadata requires recovery")
+                    .await
+                    .is_ok();
+                if !pool_meta_replica_state.repair_write_safe || !pool_meta_write_safe {
+                    warn!(
+                        event = EVENT_DECOMMISSION_RESUME_RETRY,
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_STORE_INIT,
+                        state = "blocked",
+                        pool_indices = ?local_pool_indices,
+                        reason = "pool_meta_write_blocked",
+                        "Decommission watchdog waiting for pool metadata recovery"
+                    );
+                }
+                let gen_rx = self.spawn_generation_background_workers(&endpoints, &rx);
+
+                runtime_sources::init_bucket_monitor_for_current_endpoints();
+                crate::bucket::bucket_target_sys::BucketTargetSys::get().start_heartbeat();
+
+                init_background_expiry(self.clone()).await;
+                crate::bucket::lifecycle::bucket_lifecycle_ops::init_background_stale_multipart_upload_cleanup(self.clone());
+
+                TransitionState::init(self.clone()).await;
+                crate::services::tier::tier::try_migrate_tiering_config(self.clone()).await;
+
+                if let Err(err) = runtime_sources::init_tier_config_mgr(self.clone()).await {
+                    info!("TierConfigMgr init error: {}", err);
+                }
+
+                if rebalance_auto_start_deferred {
+                    let store = self.clone();
+                    tokio::spawn(resume_rebalance_after_init(store, gen_rx));
+                }
+
+                Ok(())
             }
-        } else if decommission_running && rebalance_resume_required {
-            warn!(
-                event = EVENT_ECSTORE_INIT_STATUS,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_STORE_INIT,
-                stage = "start_rebalance",
-                reason = "active_decommission",
-                "Deferred rebalance auto-start during store init because decommission is active"
-            );
-        }
-
-        // Initialize the storage-owned scanner publication state only after
-        // both movement metadata sources have been loaded. SetDisks cache
-        // writers remain fail-closed until this snapshot is available.
-        let _ = self.scanner_data_usage_publication_blocked().await;
-
-        let pools = installed_pool_meta.return_resumable_pools();
-        let mut pool_indices = Vec::with_capacity(pools.len());
-
-        for p in pools.iter() {
-            if let Some(idx) = endpoints.get_pool_idx(&p.cmd_line) {
-                pool_indices.push(idx);
-            } else {
-                return Err(Error::other(format!(
-                    "store init failed to resolve resumable decommission pool `{}` from current endpoints",
-                    p.cmd_line
-                )));
-            }
-        }
-
-        let local_pool_indices = local_decommission_queue_prefix(&endpoints, &pool_indices)?;
-        let pool_meta_write_safe = self
-            .ensure_pool_meta_side_effects_safe("decommission resume blocked while pool metadata requires recovery")
-            .await
-            .is_ok();
-        if !pool_meta_replica_state.repair_write_safe || !pool_meta_write_safe {
-            warn!(
-                event = EVENT_DECOMMISSION_RESUME_RETRY,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_STORE_INIT,
-                state = "blocked",
-                pool_indices = ?local_pool_indices,
-                reason = "pool_meta_write_blocked",
-                "Decommission watchdog waiting for pool metadata recovery"
-            );
-        }
-        let gen_rx = self.spawn_generation_background_workers(&endpoints, &rx);
-
-        runtime_sources::init_bucket_monitor_for_current_endpoints();
-        crate::bucket::bucket_target_sys::BucketTargetSys::get().start_heartbeat();
-
-        init_background_expiry(self.clone()).await;
-        crate::bucket::lifecycle::bucket_lifecycle_ops::init_background_stale_multipart_upload_cleanup(self.clone());
-
-        TransitionState::init(self.clone()).await;
-        crate::services::tier::tier::try_migrate_tiering_config(self.clone()).await;
-
-        if let Err(err) = runtime_sources::init_tier_config_mgr(self.clone()).await {
-            info!("TierConfigMgr init error: {}", err);
-        }
-
-        if rebalance_auto_start_deferred {
-            let store = self.clone();
-            tokio::spawn(resume_rebalance_after_init(store, gen_rx));
-        }
-
-        Ok(())
+            .instrument(span),
+        )
     }
 
     /// Rotate the per-generation worker cancellation token (cancelling any retired

@@ -35,6 +35,7 @@ use crate::storage_api_contracts::{
 };
 use crate::store::{DecommissionFixedReadAnchor, ECStore, SourceCleanupMutationFence};
 use bytes::Bytes;
+use futures::FutureExt as _;
 use rustfs_filemeta::shard_integrity::{
     SUFFIX_INLINE_INTEGRITY, SUFFIX_SHARD_INTEGRITY, SUFFIX_UPLOAD_INTEGRITY, descriptor_from_metadata,
 };
@@ -2301,375 +2302,317 @@ async fn migrate_object_inner(
     capacity_owner: Option<DecommissionCapacityOwner>,
     mutation_fence: Option<DecommissionFixedReadAnchor>,
 ) -> Result<DataMovementCopy> {
-    if scanner_backlog::is_scanner_pause_backlog(&bucket, &rd.object_info.name) {
-        return Err(Error::other("scanner pause backlog requires native retirement handoff"));
-    }
-    let mut mutation_fence = mutation_fence;
-    let object_info = rd.object_info.clone();
-    let capacity_owner = capacity_owner.map(|owner| {
-        let version_id = object_info.version_id.map(|version_id| version_id.to_string());
-        let mutation_id = owner.mutation_id.unwrap_or_else(|| {
-            decommission_capacity_mutation_id(
-                owner,
-                &bucket,
-                &object_info.name,
-                version_id.as_deref(),
-                object_info.delete_marker,
-                object_info.mod_time,
-            )
+    async move {
+        if scanner_backlog::is_scanner_pause_backlog(&bucket, &rd.object_info.name) {
+            return Err(Error::other("scanner pause backlog requires native retirement handoff"));
+        }
+        let mut mutation_fence = mutation_fence;
+        let object_info = rd.object_info.clone();
+        let capacity_owner = capacity_owner.map(|owner| {
+            let version_id = object_info.version_id.map(|version_id| version_id.to_string());
+            let mutation_id = owner.mutation_id.unwrap_or_else(|| {
+                decommission_capacity_mutation_id(
+                    owner,
+                    &bucket,
+                    &object_info.name,
+                    version_id.as_deref(),
+                    object_info.delete_marker,
+                    object_info.mod_time,
+                )
+            });
+            owner.with_mutation_id(mutation_id)
         });
-        owner.with_mutation_id(mutation_id)
-    });
-    // Capture the exact source/tier identity before any client-paced read, but
-    // defer both the tier lease and source/target write locks to the final
-    // publication. Decommission already owns main's fixed-domain mutation
-    // fence, so reacquiring that domain as a write lock would self-deadlock.
-    let remote_tuple_publication_fence = store
-        .acquire_remote_tuple_publication_fence(&bucket, pool_idx, &object_info, false)
-        .await?;
-    let has_part_checksums = object_info
-        .parts
-        .iter()
-        .any(|part| part.checksums.as_ref().is_some_and(|checksums| !checksums.is_empty()));
+        // Capture the exact source/tier identity before any client-paced read, but
+        // defer both the tier lease and source/target write locks to the final
+        // publication. Decommission already owns main's fixed-domain mutation
+        // fence, so reacquiring that domain as a write lock would self-deadlock.
+        let remote_tuple_publication_fence = store
+            .acquire_remote_tuple_publication_fence(&bucket, pool_idx, &object_info, false)
+            .await?;
+        let has_part_checksums = object_info
+            .parts
+            .iter()
+            .any(|part| part.checksums.as_ref().is_some_and(|checksums| !checksums.is_empty()));
 
-    let preserve_part_checksums = data_movement_part_checksum_writer_enabled();
-    let capacity_expected_data_bytes = usize::try_from(object_info.size).ok();
+        let preserve_part_checksums = data_movement_part_checksum_writer_enabled();
+        let capacity_expected_data_bytes = usize::try_from(object_info.size).ok();
 
-    if should_use_multipart_data_movement(&object_info, has_part_checksums) {
-        // The decommission object fence already covers the source/target
-        // namespace for this migration. Acquiring the synthetic multipart
-        // fence while holding that read lock deadlocks local lock domains;
-        // retain the extra fence only for callers without the outer fence.
-        let multipart_mutation_fence = match (capacity_owner, mutation_fence.is_some()) {
-            (Some(owner), false) => Some(store.acquire_decommission_multipart_mutation_fence(owner).await?),
-            _ => None,
-        };
-        let mut new_multipart_opts = data_movement_new_multipart_opts(&object_info, pool_idx);
-        if let Some(capacity_owner) = capacity_owner {
-            capacity_owner.apply_to(&mut new_multipart_opts);
-        }
-        new_multipart_opts.expected_bucket_incarnation_id = source_bucket_incarnation_id;
-        if let Some(signal) = lock_lost_signal.as_ref() {
-            new_multipart_opts.add_namespace_lock_lost_signal(Arc::clone(signal));
-        }
-        if let Some(fence) = multipart_mutation_fence.as_ref() {
-            fence.add_namespace_lock_fence(&mut new_multipart_opts);
-        }
-        if let Some(owner) = capacity_owner {
-            let existing_target_pool_idx = store
-                .select_data_movement_pool_idx(&bucket, &object_info.name, -1, &new_multipart_opts, false)
-                .await?;
-            if existing_target_pool_idx != pool_idx
-                && reconcile_existing_decommission_copy(store.as_ref(), existing_target_pool_idx, &bucket, &object_info, owner)
+        if should_use_multipart_data_movement(&object_info, has_part_checksums) {
+            // The decommission object fence already covers the source/target
+            // namespace for this migration. Acquiring the synthetic multipart
+            // fence while holding that read lock deadlocks local lock domains;
+            // retain the extra fence only for callers without the outer fence.
+            let multipart_mutation_fence = match (capacity_owner, mutation_fence.is_some()) {
+                (Some(owner), false) => Some(store.acquire_decommission_multipart_mutation_fence(owner).await?),
+                _ => None,
+            };
+            let mut new_multipart_opts = data_movement_new_multipart_opts(&object_info, pool_idx);
+            if let Some(capacity_owner) = capacity_owner {
+                capacity_owner.apply_to(&mut new_multipart_opts);
+            }
+            new_multipart_opts.expected_bucket_incarnation_id = source_bucket_incarnation_id;
+            if let Some(signal) = lock_lost_signal.as_ref() {
+                new_multipart_opts.add_namespace_lock_lost_signal(Arc::clone(signal));
+            }
+            if let Some(fence) = multipart_mutation_fence.as_ref() {
+                fence.add_namespace_lock_fence(&mut new_multipart_opts);
+            }
+            if let Some(owner) = capacity_owner {
+                let existing_target_pool_idx = store
+                    .select_data_movement_pool_idx(&bucket, &object_info.name, -1, &new_multipart_opts, false)
+                    .await?;
+                if existing_target_pool_idx != pool_idx
+                    && reconcile_existing_decommission_copy(
+                        store.as_ref(),
+                        existing_target_pool_idx,
+                        &bucket,
+                        &object_info,
+                        owner,
+                    )
                     .await?
                     .is_some()
+                {
+                    info!(
+                        "{op_label}: multipart upload restart reconciled equivalent target for {}/{}",
+                        bucket.as_str(),
+                        object_info.name.as_str()
+                    );
+                    return Ok(DataMovementCopy::Committed);
+                }
+                let mut cleanup_opts = data_movement_abort_opts(
+                    &object_info,
+                    pool_idx,
+                    source_bucket_incarnation_id,
+                    lock_lost_signal.as_ref(),
+                    capacity_owner,
+                );
+                if let Some(anchor) = mutation_fence.as_ref() {
+                    anchor.guard().add_namespace_lock_fence(&mut cleanup_opts);
+                }
+                if let Some(fence) = multipart_mutation_fence.as_ref() {
+                    fence.add_namespace_lock_fence(&mut cleanup_opts);
+                }
+                for target_pool_idx in store.decommission_capacity_cleanup_target_indices(owner).await? {
+                    store
+                        .reconcile_multipart_uploads_for_data_movement(
+                            target_pool_idx,
+                            &bucket,
+                            &object_info.name,
+                            &data_movement_upload_identity(&object_info),
+                            &cleanup_opts,
+                        )
+                        .await
+                        .map_err(|err| {
+                            data_movement_stage_error(
+                                op_label,
+                                "reconcile_multipart_upload",
+                                bucket.as_str(),
+                                object_info.name.as_str(),
+                                err,
+                            )
+                        })?;
+                }
+            } else if let Some(target_pool_idx) = find_equivalent_multipart_target(
+                store.as_ref(),
+                pool_idx,
+                &bucket,
+                &object_info,
+                &new_multipart_opts,
+                preserve_part_checksums,
+            )
+            .await
             {
                 info!(
-                    "{op_label}: multipart upload restart reconciled equivalent target for {}/{}",
-                    bucket.as_str(),
-                    object_info.name.as_str()
+                    event = EVENT_DATA_MOVEMENT_EQUIVALENT_TARGET,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_DATA_MOVEMENT,
+                    result = "skipped",
+                    operation = op_label,
+                    bucket = bucket.as_str(),
+                    object = object_info.name.as_str(),
+                    target_pool = target_pool_idx,
+                    "data movement multipart copy skipped for an equivalent target"
                 );
                 return Ok(DataMovementCopy::Committed);
             }
-            let mut cleanup_opts = data_movement_abort_opts(
-                &object_info,
-                pool_idx,
-                source_bucket_incarnation_id,
-                lock_lost_signal.as_ref(),
-                capacity_owner,
-            );
-            if let Some(anchor) = mutation_fence.as_ref() {
-                anchor.guard().add_namespace_lock_fence(&mut cleanup_opts);
-            }
-            if let Some(fence) = multipart_mutation_fence.as_ref() {
-                fence.add_namespace_lock_fence(&mut cleanup_opts);
-            }
-            for target_pool_idx in store.decommission_capacity_cleanup_target_indices(owner).await? {
-                store
-                    .reconcile_multipart_uploads_for_data_movement(
-                        target_pool_idx,
-                        &bucket,
-                        &object_info.name,
-                        &data_movement_upload_identity(&object_info),
-                        &cleanup_opts,
-                    )
-                    .await
-                    .map_err(|err| {
-                        data_movement_stage_error(
-                            op_label,
-                            "reconcile_multipart_upload",
-                            bucket.as_str(),
-                            object_info.name.as_str(),
-                            err,
-                        )
-                    })?;
-            }
-        } else if let Some(target_pool_idx) = find_equivalent_multipart_target(
-            store.as_ref(),
-            pool_idx,
-            &bucket,
-            &object_info,
-            &new_multipart_opts,
-            preserve_part_checksums,
-        )
-        .await
-        {
-            info!(
-                event = EVENT_DATA_MOVEMENT_EQUIVALENT_TARGET,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_DATA_MOVEMENT,
-                result = "skipped",
-                operation = op_label,
-                bucket = bucket.as_str(),
-                object = object_info.name.as_str(),
-                target_pool = target_pool_idx,
-                "data movement multipart copy skipped for an equivalent target"
-            );
-            return Ok(DataMovementCopy::Committed);
-        }
-        let (res, target_pool_idx, expected_bucket_incarnation_id) = match store
-            .handle_new_multipart_upload_with_pool_idx(
-                &bucket,
-                &object_info.name,
-                &new_multipart_opts,
-                mutation_fence.as_ref().map(DecommissionFixedReadAnchor::guard),
-            )
-            .await
-        {
-            Ok(res) => res,
-            Err(err) => {
-                log_data_movement_stage_error(op_label, "new_multipart_upload", bucket.as_str(), object_info.name.as_str(), &err);
-                return Err(data_movement_stage_error(
-                    op_label,
-                    "new_multipart_upload",
-                    bucket.as_str(),
-                    object_info.name.as_str(),
-                    err,
-                ));
-            }
-        };
-        let abort_multipart_flag = new_multipart_abort_flag();
-        let multipart_result: Result<DataMovementCopy> = async {
-            let mut parts = vec![CompletePart::default(); object_info.parts.len()];
-            let reader = Arc::new(Mutex::new(rd.stream));
-            for (i, part) in object_info.parts.iter().enumerate() {
-                let part_size = i64::try_from(part.size).map_err(|_| {
-                    data_movement_part_stage_error(
+            let (res, target_pool_idx, expected_bucket_incarnation_id) = match store
+                .handle_new_multipart_upload_with_pool_idx(
+                    &bucket,
+                    &object_info.name,
+                    &new_multipart_opts,
+                    mutation_fence.as_ref().map(DecommissionFixedReadAnchor::guard),
+                )
+                .await
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    log_data_movement_stage_error(
                         op_label,
-                        "prepare_part",
+                        "new_multipart_upload",
                         bucket.as_str(),
                         object_info.name.as_str(),
-                        part.number,
-                        Error::other("part size overflow"),
-                    )
-                })?;
-                let part_actual_size = if part.actual_size == 0 { part_size } else { part.actual_size };
-                let index = decode_part_index(part.index.as_ref());
-                let mut data =
-                    put_obj_reader_from_part_stream(reader.clone(), part_size, part_actual_size, index).map_err(|err| {
+                        &err,
+                    );
+                    return Err(data_movement_stage_error(
+                        op_label,
+                        "new_multipart_upload",
+                        bucket.as_str(),
+                        object_info.name.as_str(),
+                        err,
+                    ));
+                }
+            };
+            let abort_multipart_flag = new_multipart_abort_flag();
+            let multipart_result: Result<DataMovementCopy> = async {
+                let mut parts = vec![CompletePart::default(); object_info.parts.len()];
+                let reader = Arc::new(Mutex::new(rd.stream));
+                for (i, part) in object_info.parts.iter().enumerate() {
+                    let part_size = i64::try_from(part.size).map_err(|_| {
                         data_movement_part_stage_error(
                             op_label,
                             "prepare_part",
                             bucket.as_str(),
                             object_info.name.as_str(),
                             part.number,
+                            Error::other("part size overflow"),
+                        )
+                    })?;
+                    let part_actual_size = if part.actual_size == 0 { part_size } else { part.actual_size };
+                    let index = decode_part_index(part.index.as_ref());
+                    let mut data =
+                        put_obj_reader_from_part_stream(reader.clone(), part_size, part_actual_size, index).map_err(|err| {
+                            data_movement_part_stage_error(
+                                op_label,
+                                "prepare_part",
+                                bucket.as_str(),
+                                object_info.name.as_str(),
+                                part.number,
+                                err,
+                            )
+                        })?;
+                    let mut part_opts = ObjectOptions {
+                        part_number: Some(part.number),
+                        preserve_etag: Some(part.etag.clone()),
+                        data_movement: true,
+                        src_pool_idx: pool_idx,
+                        expected_bucket_incarnation_id,
+                        ..Default::default()
+                    };
+                    if let Some(capacity_owner) = capacity_owner {
+                        capacity_owner.apply_to(&mut part_opts);
+                    }
+                    if let Some(signal) = lock_lost_signal.as_ref() {
+                        part_opts.add_namespace_lock_lost_signal(Arc::clone(signal));
+                    }
+                    if let Some(fence) = multipart_mutation_fence.as_ref() {
+                        fence.add_namespace_lock_fence(&mut part_opts);
+                    }
+                    let pi = match store
+                        .put_object_part_for_data_movement(
+                            target_pool_idx,
+                            &bucket,
+                            &object_info.name,
+                            &res.upload_id,
+                            &mut data,
+                            &part_opts,
+                        )
+                        .await
+                    {
+                        Ok(pi) => pi,
+                        Err(err) => {
+                            match classify_data_movement_stage_error_severity(&err) {
+                                DataMovementStageErrorSeverity::RetryableTargetCapacityGateBusy { .. } => {
+                                    log_data_movement_stage_error(
+                                        op_label,
+                                        "put_object_part",
+                                        bucket.as_str(),
+                                        object_info.name.as_str(),
+                                        &err,
+                                    );
+                                }
+                                DataMovementStageErrorSeverity::Error => {
+                                    error!("{op_label}: put_object_part {i} err {:?}", &err);
+                                }
+                            }
+                            let stage = data_movement_part_upload_failure_stage(&err);
+                            return Err(data_movement_part_stage_error(
+                                op_label,
+                                stage,
+                                bucket.as_str(),
+                                object_info.name.as_str(),
+                                part.number,
+                                err,
+                            ));
+                        }
+                    };
+
+                    parts[i] = CompletePart {
+                        part_num: pi.part_num,
+                        etag: pi.etag,
+                        ..Default::default()
+                    };
+                }
+
+                #[cfg(feature = "e2e-test-hooks")]
+                e2e_barrier::wait(
+                    op_label,
+                    bucket.as_str(),
+                    object_info.name.as_str(),
+                    e2e_barrier::STAGE_BEFORE_TARGET_COMMIT,
+                )
+                .await
+                .map_err(|err| {
+                    data_movement_stage_error(
+                        op_label,
+                        "complete_multipart_upload",
+                        bucket.as_str(),
+                        object_info.name.as_str(),
+                        Error::from(err),
+                    )
+                })?;
+                let mut complete_multipart_opts =
+                    data_movement_complete_multipart_opts(&object_info, pool_idx, preserve_part_checksums).map_err(|err| {
+                        data_movement_stage_error(
+                            op_label,
+                            "prepare_complete_multipart",
+                            bucket.as_str(),
+                            object_info.name.as_str(),
                             err,
                         )
                     })?;
-                let mut part_opts = ObjectOptions {
-                    part_number: Some(part.number),
-                    preserve_etag: Some(part.etag.clone()),
-                    data_movement: true,
-                    src_pool_idx: pool_idx,
-                    expected_bucket_incarnation_id,
-                    ..Default::default()
-                };
                 if let Some(capacity_owner) = capacity_owner {
-                    capacity_owner.apply_to(&mut part_opts);
+                    capacity_owner.apply_to(&mut complete_multipart_opts);
                 }
+                complete_multipart_opts.expected_bucket_incarnation_id = expected_bucket_incarnation_id;
                 if let Some(signal) = lock_lost_signal.as_ref() {
-                    part_opts.add_namespace_lock_lost_signal(Arc::clone(signal));
+                    complete_multipart_opts.add_namespace_lock_lost_signal(Arc::clone(signal));
                 }
                 if let Some(fence) = multipart_mutation_fence.as_ref() {
-                    fence.add_namespace_lock_fence(&mut part_opts);
+                    fence.add_namespace_lock_fence(&mut complete_multipart_opts);
                 }
-                let pi = match store
-                    .put_object_part_for_data_movement(
+                let remote_tuple_publication_fence = match mutation_fence.take() {
+                    Some(anchor) => remote_tuple_publication_fence.under_fixed_read_anchor(anchor)?,
+                    None => remote_tuple_publication_fence,
+                };
+                if let Err(err) = store
+                    .clone()
+                    .complete_multipart_upload_for_data_movement_with_publication_fence(
                         target_pool_idx,
                         &bucket,
                         &object_info.name,
                         &res.upload_id,
-                        &mut data,
-                        &part_opts,
+                        parts,
+                        &complete_multipart_opts,
+                        remote_tuple_publication_fence,
                     )
                     .await
                 {
-                    Ok(pi) => pi,
-                    Err(err) => {
-                        match classify_data_movement_stage_error_severity(&err) {
-                            DataMovementStageErrorSeverity::RetryableTargetCapacityGateBusy { .. } => {
-                                log_data_movement_stage_error(
-                                    op_label,
-                                    "put_object_part",
-                                    bucket.as_str(),
-                                    object_info.name.as_str(),
-                                    &err,
-                                );
-                            }
-                            DataMovementStageErrorSeverity::Error => {
-                                error!("{op_label}: put_object_part {i} err {:?}", &err);
-                            }
-                        }
-                        let stage = data_movement_part_upload_failure_stage(&err);
-                        return Err(data_movement_part_stage_error(
-                            op_label,
-                            stage,
-                            bucket.as_str(),
-                            object_info.name.as_str(),
-                            part.number,
-                            err,
-                        ));
-                    }
-                };
-
-                parts[i] = CompletePart {
-                    part_num: pi.part_num,
-                    etag: pi.etag,
-                    ..Default::default()
-                };
-            }
-
-            #[cfg(feature = "e2e-test-hooks")]
-            e2e_barrier::wait(
-                op_label,
-                bucket.as_str(),
-                object_info.name.as_str(),
-                e2e_barrier::STAGE_BEFORE_TARGET_COMMIT,
-            )
-            .await
-            .map_err(|err| {
-                data_movement_stage_error(
-                    op_label,
-                    "complete_multipart_upload",
-                    bucket.as_str(),
-                    object_info.name.as_str(),
-                    Error::from(err),
-                )
-            })?;
-            let mut complete_multipart_opts =
-                data_movement_complete_multipart_opts(&object_info, pool_idx, preserve_part_checksums).map_err(|err| {
-                    data_movement_stage_error(
-                        op_label,
-                        "prepare_complete_multipart",
-                        bucket.as_str(),
-                        object_info.name.as_str(),
-                        err,
-                    )
-                })?;
-            if let Some(capacity_owner) = capacity_owner {
-                capacity_owner.apply_to(&mut complete_multipart_opts);
-            }
-            complete_multipart_opts.expected_bucket_incarnation_id = expected_bucket_incarnation_id;
-            if let Some(signal) = lock_lost_signal.as_ref() {
-                complete_multipart_opts.add_namespace_lock_lost_signal(Arc::clone(signal));
-            }
-            if let Some(fence) = multipart_mutation_fence.as_ref() {
-                fence.add_namespace_lock_fence(&mut complete_multipart_opts);
-            }
-            let remote_tuple_publication_fence = match mutation_fence.take() {
-                Some(anchor) => remote_tuple_publication_fence.under_fixed_read_anchor(anchor)?,
-                None => remote_tuple_publication_fence,
-            };
-            if let Err(err) = store
-                .clone()
-                .complete_multipart_upload_for_data_movement_with_publication_fence(
-                    target_pool_idx,
-                    &bucket,
-                    &object_info.name,
-                    &res.upload_id,
-                    parts,
-                    &complete_multipart_opts,
-                    remote_tuple_publication_fence,
-                )
-                .await
-            {
-                if let Some(copy) = should_treat_data_movement_overwrite_as_complete(
-                    store.as_ref(),
-                    (pool_idx, target_pool_idx),
-                    bucket.as_str(),
-                    &object_info,
-                    &err,
-                    preserve_part_checksums,
-                    DataMovementOverwriteCapacity {
-                        owner: capacity_owner,
-                        expected_data_bytes: capacity_expected_data_bytes,
-                    },
-                )
-                .await?
-                {
-                    info!(
-                        "{op_label}: complete_multipart_upload overwrite resolved by equivalent target for {}/{}",
-                        bucket.as_str(),
-                        object_info.name.as_str()
-                    );
-                    return Ok(copy);
-                }
-
-                log_data_movement_stage_error(
-                    op_label,
-                    "complete_multipart_upload",
-                    bucket.as_str(),
-                    object_info.name.as_str(),
-                    &err,
-                );
-                return Err(data_movement_stage_error(
-                    op_label,
-                    "complete_multipart_upload",
-                    bucket.as_str(),
-                    object_info.name.as_str(),
-                    err,
-                ));
-            }
-
-            mark_multipart_upload_completed(&abort_multipart_flag);
-            Ok(DataMovementCopy::Committed)
-        }
-        .await;
-
-        if let Ok(copy) = multipart_result
-            && should_abort_multipart_upload(&abort_multipart_flag)
-        {
-            let mut abort_opts = data_movement_abort_opts(
-                &object_info,
-                pool_idx,
-                expected_bucket_incarnation_id,
-                lock_lost_signal.as_ref(),
-                capacity_owner,
-            );
-            if let Some(anchor) = mutation_fence.as_ref() {
-                anchor.guard().add_namespace_lock_fence(&mut abort_opts);
-            }
-            if let Some(fence) = multipart_mutation_fence.as_ref() {
-                fence.add_namespace_lock_fence(&mut abort_opts);
-            }
-            let abort_result = store
-                .abort_multipart_upload_for_data_movement(
-                    target_pool_idx,
-                    &bucket,
-                    &object_info.name,
-                    &res.upload_id,
-                    &abort_opts,
-                )
-                .await;
-            match abort_result {
-                Ok(()) => return Ok(copy),
-                Err(abort_err) if is_err_invalid_upload_id(&abort_err) => {
                     if let Some(copy) = should_treat_data_movement_overwrite_as_complete(
                         store.as_ref(),
                         (pool_idx, target_pool_idx),
                         bucket.as_str(),
                         &object_info,
-                        &abort_err,
+                        &err,
                         preserve_part_checksums,
                         DataMovementOverwriteCapacity {
                             owner: capacity_owner,
@@ -2678,65 +2621,38 @@ async fn migrate_object_inner(
                     )
                     .await?
                     {
+                        info!(
+                            "{op_label}: complete_multipart_upload overwrite resolved by equivalent target for {}/{}",
+                            bucket.as_str(),
+                            object_info.name.as_str()
+                        );
                         return Ok(copy);
                     }
-                    return Err(data_movement_stage_error(
-                        op_label,
-                        "verify_superseded_multipart",
-                        bucket.as_str(),
-                        object_info.name.as_str(),
-                        abort_err,
-                    ));
-                }
-                Err(abort_err) => {
-                    let gate_busy = matches!(
-                        classify_data_movement_stage_error_severity(&abort_err),
-                        DataMovementStageErrorSeverity::RetryableTargetCapacityGateBusy { .. }
-                    );
-                    if gate_busy {
-                        log_data_movement_stage_error(
-                            op_label,
-                            "abort_superseded_multipart",
-                            bucket.as_str(),
-                            object_info.name.as_str(),
-                            &abort_err,
-                        );
-                    } else {
-                        error!(
-                            event = EVENT_DATA_MOVEMENT_MULTIPART_ABORT_FAILED,
-                            component = LOG_COMPONENT_ECSTORE,
-                            subsystem = LOG_SUBSYSTEM_DATA_MOVEMENT,
-                            result = "error",
-                            operation = op_label,
-                            error = ?abort_err,
-                            "data movement multipart abort failed"
-                        );
-                    }
-                    schedule_data_movement_multipart_abort_cleanup(
-                        store.clone(),
-                        target_pool_idx,
-                        bucket.clone(),
-                        object_info.name.clone(),
-                        res.upload_id.clone(),
-                        abort_opts,
-                        op_label,
-                        gate_busy,
-                    );
-                    return Err(data_movement_stage_error(
-                        op_label,
-                        "abort_superseded_multipart",
-                        bucket.as_str(),
-                        object_info.name.as_str(),
-                        abort_err,
-                    ));
-                }
-            }
-        }
 
-        if let Err(primary_err) = multipart_result {
-            if should_abort_multipart_upload(&abort_multipart_flag) {
-                #[cfg(all(test, feature = "test-util"))]
-                pause_data_movement_multipart_before_abort(&bucket, &object_info.name).await;
+                    log_data_movement_stage_error(
+                        op_label,
+                        "complete_multipart_upload",
+                        bucket.as_str(),
+                        object_info.name.as_str(),
+                        &err,
+                    );
+                    return Err(data_movement_stage_error(
+                        op_label,
+                        "complete_multipart_upload",
+                        bucket.as_str(),
+                        object_info.name.as_str(),
+                        err,
+                    ));
+                }
+
+                mark_multipart_upload_completed(&abort_multipart_flag);
+                Ok(DataMovementCopy::Committed)
+            }
+            .await;
+
+            if let Ok(copy) = multipart_result
+                && should_abort_multipart_upload(&abort_multipart_flag)
+            {
                 let mut abort_opts = data_movement_abort_opts(
                     &object_info,
                     pool_idx,
@@ -2750,7 +2666,7 @@ async fn migrate_object_inner(
                 if let Some(fence) = multipart_mutation_fence.as_ref() {
                     fence.add_namespace_lock_fence(&mut abort_opts);
                 }
-                return match store
+                let abort_result = store
                     .abort_multipart_upload_for_data_movement(
                         target_pool_idx,
                         &bucket,
@@ -2758,21 +2674,58 @@ async fn migrate_object_inner(
                         &res.upload_id,
                         &abort_opts,
                     )
-                    .await
-                {
-                    Ok(()) => Err(primary_err),
+                    .await;
+                match abort_result {
+                    Ok(()) => return Ok(copy),
+                    Err(abort_err) if is_err_invalid_upload_id(&abort_err) => {
+                        if let Some(copy) = should_treat_data_movement_overwrite_as_complete(
+                            store.as_ref(),
+                            (pool_idx, target_pool_idx),
+                            bucket.as_str(),
+                            &object_info,
+                            &abort_err,
+                            preserve_part_checksums,
+                            DataMovementOverwriteCapacity {
+                                owner: capacity_owner,
+                                expected_data_bytes: capacity_expected_data_bytes,
+                            },
+                        )
+                        .await?
+                        {
+                            return Ok(copy);
+                        }
+                        return Err(data_movement_stage_error(
+                            op_label,
+                            "verify_superseded_multipart",
+                            bucket.as_str(),
+                            object_info.name.as_str(),
+                            abort_err,
+                        ));
+                    }
                     Err(abort_err) => {
                         let gate_busy = matches!(
                             classify_data_movement_stage_error_severity(&abort_err),
                             DataMovementStageErrorSeverity::RetryableTargetCapacityGateBusy { .. }
                         );
-                        log_data_movement_stage_error(
-                            op_label,
-                            "abort_multipart_upload",
-                            bucket.as_str(),
-                            object_info.name.as_str(),
-                            &abort_err,
-                        );
+                        if gate_busy {
+                            log_data_movement_stage_error(
+                                op_label,
+                                "abort_superseded_multipart",
+                                bucket.as_str(),
+                                object_info.name.as_str(),
+                                &abort_err,
+                            );
+                        } else {
+                            error!(
+                                event = EVENT_DATA_MOVEMENT_MULTIPART_ABORT_FAILED,
+                                component = LOG_COMPONENT_ECSTORE,
+                                subsystem = LOG_SUBSYSTEM_DATA_MOVEMENT,
+                                result = "error",
+                                operation = op_label,
+                                error = ?abort_err,
+                                "data movement multipart abort failed"
+                            );
+                        }
                         schedule_data_movement_multipart_abort_cleanup(
                             store.clone(),
                             target_pool_idx,
@@ -2783,81 +2736,145 @@ async fn migrate_object_inner(
                             op_label,
                             gate_busy,
                         );
-                        Err(resolve_data_movement_abort_result(
+                        return Err(data_movement_stage_error(
                             op_label,
+                            "abort_superseded_multipart",
                             bucket.as_str(),
                             object_info.name.as_str(),
-                            res.upload_id.as_str(),
-                            primary_err,
                             abort_err,
-                        ))
+                        ));
                     }
-                };
+                }
             }
-            return Err(primary_err);
+
+            if let Err(primary_err) = multipart_result {
+                if should_abort_multipart_upload(&abort_multipart_flag) {
+                    #[cfg(all(test, feature = "test-util"))]
+                    pause_data_movement_multipart_before_abort(&bucket, &object_info.name).await;
+                    let mut abort_opts = data_movement_abort_opts(
+                        &object_info,
+                        pool_idx,
+                        expected_bucket_incarnation_id,
+                        lock_lost_signal.as_ref(),
+                        capacity_owner,
+                    );
+                    if let Some(anchor) = mutation_fence.as_ref() {
+                        anchor.guard().add_namespace_lock_fence(&mut abort_opts);
+                    }
+                    if let Some(fence) = multipart_mutation_fence.as_ref() {
+                        fence.add_namespace_lock_fence(&mut abort_opts);
+                    }
+                    return match store
+                        .abort_multipart_upload_for_data_movement(
+                            target_pool_idx,
+                            &bucket,
+                            &object_info.name,
+                            &res.upload_id,
+                            &abort_opts,
+                        )
+                        .await
+                    {
+                        Ok(()) => Err(primary_err),
+                        Err(abort_err) => {
+                            let gate_busy = matches!(
+                                classify_data_movement_stage_error_severity(&abort_err),
+                                DataMovementStageErrorSeverity::RetryableTargetCapacityGateBusy { .. }
+                            );
+                            log_data_movement_stage_error(
+                                op_label,
+                                "abort_multipart_upload",
+                                bucket.as_str(),
+                                object_info.name.as_str(),
+                                &abort_err,
+                            );
+                            schedule_data_movement_multipart_abort_cleanup(
+                                store.clone(),
+                                target_pool_idx,
+                                bucket.clone(),
+                                object_info.name.clone(),
+                                res.upload_id.clone(),
+                                abort_opts,
+                                op_label,
+                                gate_busy,
+                            );
+                            Err(resolve_data_movement_abort_result(
+                                op_label,
+                                bucket.as_str(),
+                                object_info.name.as_str(),
+                                res.upload_id.as_str(),
+                                primary_err,
+                                abort_err,
+                            ))
+                        }
+                    };
+                }
+                return Err(primary_err);
+            }
+
+            return multipart_result;
         }
 
-        return multipart_result;
-    }
+        let mut data = data_movement_put_object_reader(bucket.as_str(), &object_info, rd, op_label)?;
 
-    let mut data = data_movement_put_object_reader(bucket.as_str(), &object_info, rd, op_label)?;
-
-    let mut put_opts = data_movement_put_object_opts(&object_info, pool_idx);
-    if let Some(capacity_owner) = capacity_owner {
-        capacity_owner.apply_to(&mut put_opts);
-    }
-    put_opts.expected_bucket_incarnation_id = source_bucket_incarnation_id;
-    if let Some(signal) = lock_lost_signal {
-        put_opts.add_namespace_lock_lost_signal(signal);
-    }
-    let remote_tuple_publication_fence = match mutation_fence.take() {
-        Some(anchor) => remote_tuple_publication_fence.under_fixed_read_anchor(anchor)?,
-        None => remote_tuple_publication_fence,
-    };
-    let (target_pool_idx, put_result) = store
-        .put_object_for_data_movement_with_publication_fence(
-            &bucket,
-            &object_info.name,
-            &mut data,
-            &put_opts,
-            remote_tuple_publication_fence,
-        )
-        .await
-        .map_err(|err| data_movement_stage_error(op_label, "prepare_put_object", &bucket, &object_info.name, err))?;
-    if let Err(err) = put_result {
-        if let Some(copy) = should_treat_data_movement_overwrite_as_complete(
-            store.as_ref(),
-            (pool_idx, target_pool_idx),
-            bucket.as_str(),
-            &object_info,
-            &err,
-            preserve_part_checksums,
-            DataMovementOverwriteCapacity {
-                owner: capacity_owner,
-                expected_data_bytes: capacity_expected_data_bytes,
-            },
-        )
-        .await?
-        {
-            info!(
-                "{op_label}: put_object overwrite resolved by equivalent target for {}/{}",
+        let mut put_opts = data_movement_put_object_opts(&object_info, pool_idx);
+        if let Some(capacity_owner) = capacity_owner {
+            capacity_owner.apply_to(&mut put_opts);
+        }
+        put_opts.expected_bucket_incarnation_id = source_bucket_incarnation_id;
+        if let Some(signal) = lock_lost_signal {
+            put_opts.add_namespace_lock_lost_signal(signal);
+        }
+        let remote_tuple_publication_fence = match mutation_fence.take() {
+            Some(anchor) => remote_tuple_publication_fence.under_fixed_read_anchor(anchor)?,
+            None => remote_tuple_publication_fence,
+        };
+        let (target_pool_idx, put_result) = store
+            .put_object_for_data_movement_with_publication_fence(
+                &bucket,
+                &object_info.name,
+                &mut data,
+                &put_opts,
+                remote_tuple_publication_fence,
+            )
+            .await
+            .map_err(|err| data_movement_stage_error(op_label, "prepare_put_object", &bucket, &object_info.name, err))?;
+        if let Err(err) = put_result {
+            if let Some(copy) = should_treat_data_movement_overwrite_as_complete(
+                store.as_ref(),
+                (pool_idx, target_pool_idx),
                 bucket.as_str(),
-                object_info.name.as_str()
-            );
-            return Ok(copy);
+                &object_info,
+                &err,
+                preserve_part_checksums,
+                DataMovementOverwriteCapacity {
+                    owner: capacity_owner,
+                    expected_data_bytes: capacity_expected_data_bytes,
+                },
+            )
+            .await?
+            {
+                info!(
+                    "{op_label}: put_object overwrite resolved by equivalent target for {}/{}",
+                    bucket.as_str(),
+                    object_info.name.as_str()
+                );
+                return Ok(copy);
+            }
+
+            log_data_movement_stage_error(op_label, "put_object", bucket.as_str(), object_info.name.as_str(), &err);
+            return Err(data_movement_stage_error(
+                op_label,
+                "put_object",
+                bucket.as_str(),
+                object_info.name.as_str(),
+                err,
+            ));
         }
 
-        log_data_movement_stage_error(op_label, "put_object", bucket.as_str(), object_info.name.as_str(), &err);
-        return Err(data_movement_stage_error(
-            op_label,
-            "put_object",
-            bucket.as_str(),
-            object_info.name.as_str(),
-            err,
-        ));
+        Ok(DataMovementCopy::Committed)
     }
-
-    Ok(DataMovementCopy::Committed)
+    .boxed()
+    .await
 }
 
 #[cfg(test)]

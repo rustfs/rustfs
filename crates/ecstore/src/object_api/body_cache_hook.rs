@@ -122,11 +122,11 @@ pub(crate) fn get_object_body_cache_hook_suppressed() -> bool {
     SKIP_GET_OBJECT_BODY_CACHE_HOOK.try_with(|skip| *skip).unwrap_or(false)
 }
 
-pub(crate) async fn without_get_object_body_cache_hook<F>(future: F) -> F::Output
+pub(crate) fn without_get_object_body_cache_hook<F>(future: F) -> impl Future<Output = F::Output>
 where
     F: Future,
 {
-    SKIP_GET_OBJECT_BODY_CACHE_HOOK.scope(true, future).await
+    SKIP_GET_OBJECT_BODY_CACHE_HOOK.scope(true, future)
 }
 
 /// Test-only: unregister the hook so tests can register and clear the slot

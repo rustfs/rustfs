@@ -30,6 +30,7 @@ use crate::disk::{
 };
 use crate::runtime::sources as runtime_sources;
 use bytes::Bytes;
+use futures::FutureExt as _;
 use metrics::counter;
 use rustfs_filemeta::{FileInfo, ObjectPartInfo, RawFileInfo};
 use rustfs_io_metrics::walk_metrics::LocalWalkGuard;
@@ -592,10 +593,9 @@ impl LocalDiskWrapper {
             "delete_version",
             DiskMetricMutation::Delete,
             || {
-                Box::pin(
-                    self.disk
-                        .delete_version_with_namespace_owner(volume, path, fi, force_del_marker, opts, namespace_owner),
-                )
+                self.disk
+                    .delete_version_with_namespace_owner(volume, path, fi, force_del_marker, opts, namespace_owner)
+                    .boxed()
             },
             get_max_timeout_duration(),
         )
@@ -612,7 +612,7 @@ impl LocalDiskWrapper {
         self.track_cleanup_mutation(
             "delete",
             DiskMetricMutation::Delete,
-            || async { Box::pin(self.cleanup_delete(volume, path, opts, namespace_owner)).await },
+            || async { self.cleanup_delete(volume, path, opts, namespace_owner).boxed().await },
             get_max_timeout_duration(),
         )
         .await
@@ -631,11 +631,10 @@ impl LocalDiskWrapper {
             DiskMetricMutation::Delete,
             || async {
                 // Preserve the old DiskAPI future's boxing boundary.
-                Box::pin(
-                    self.disk
-                        .undo_write_with_namespace_owner(volume, path, fi, opts, namespace_owner),
-                )
-                .await
+                self.disk
+                    .undo_write_with_namespace_owner(volume, path, fi, opts, namespace_owner)
+                    .boxed()
+                    .await
             },
             get_max_timeout_duration(),
         )
@@ -722,15 +721,11 @@ impl LocalDiskWrapper {
                 DiskMetricMutation::Write,
                 || async {
                     // Preserve the former DiskAPI future's single boxing boundary.
-                    let observed = Box::pin(self.disk.rename_data_observed(
-                        source.0,
-                        source.1,
-                        fi,
-                        destination.0,
-                        destination.1,
-                        namespace_owner,
-                    ))
-                    .await;
+                    let observed = self
+                        .disk
+                        .rename_data_observed(source.0, source.1, fi, destination.0, destination.1, namespace_owner)
+                        .boxed()
+                        .await;
                     rejected_before_publication = observed.rejected_before_publication();
                     observed.result
                 },
@@ -3016,11 +3011,12 @@ impl LocalDiskWrapper {
             "settle_delete_transaction",
             DiskMetricMutation::Delete,
             || {
-                Box::pin(async {
+                async {
                     self.disk
                         .delete_recovery_settle(volume, object, transaction, expected_fingerprint, action, namespace_owner)
                         .await
-                })
+                }
+                .boxed()
             },
             crate::disk::get_delete_recovery_timeout()?,
         )
@@ -3070,11 +3066,12 @@ impl LocalDiskWrapper {
             "settle_delete_transaction",
             DiskMetricMutation::Delete,
             || {
-                Box::pin(async {
+                async {
                     self.disk
                         .try_publish_prepared_delete_local_with_budget(volume, object, transaction, namespace_owner, work_budget)
                         .await
-                })
+                }
+                .boxed()
             },
             crate::disk::get_delete_recovery_timeout()?,
         )
@@ -3096,7 +3093,7 @@ impl LocalDiskWrapper {
             "settle_delete_transaction",
             DiskMetricMutation::Delete,
             || {
-                Box::pin(async {
+                async {
                     self.disk
                         .try_finish_and_finalize_prepared_delete_local_with_budget(
                             volume,
@@ -3108,7 +3105,8 @@ impl LocalDiskWrapper {
                             published_state,
                         )
                         .await
-                })
+                }
+                .boxed()
             },
             crate::disk::get_delete_recovery_timeout()?,
         )
@@ -3126,11 +3124,12 @@ impl LocalDiskWrapper {
             "settle_delete_transaction",
             DiskMetricMutation::Delete,
             || {
-                Box::pin(async {
+                async {
                     self.disk
                         .try_publish_prepared_delete_batch_local_with_budget(volume, items, namespace_owner, work_budget)
                         .await
-                })
+                }
+                .boxed()
             },
             crate::disk::get_delete_recovery_timeout()?,
         )
@@ -3149,7 +3148,7 @@ impl LocalDiskWrapper {
             "settle_delete_transaction",
             DiskMetricMutation::Delete,
             || {
-                Box::pin(async {
+                async {
                     self.disk
                         .try_finish_and_finalize_prepared_delete_batch_local_with_budget(
                             volume,
@@ -3159,7 +3158,8 @@ impl LocalDiskWrapper {
                             published_states,
                         )
                         .await
-                })
+                }
+                .boxed()
             },
             crate::disk::get_delete_recovery_timeout()?,
         )

@@ -18,6 +18,7 @@ use super::{
     FederationError, OpaqueLogoutContinuation, Result, StandardOidcAuthentication,
 };
 use crate::{EVENT_OIDC_DIAGNOSTICS, LOG_COMPONENT_IAM, LOG_SUBSYSTEM_OIDC};
+use futures::future::BoxFuture;
 use std::sync::Arc;
 
 const DEFAULT_OIDC_PROVIDER_ID: &str = "default";
@@ -95,91 +96,100 @@ impl FederatedIdentityService {
         self.provider_query.redirect_policy(provider_id)
     }
 
-    pub async fn authorize_url(&self, provider_id: &str, redirect_uri: &str, redirect_after: Option<String>) -> Result<String> {
-        self.authentication
-            .authorize_url(provider_id, redirect_uri, redirect_after)
-            .await
+    pub fn authorize_url<'a>(
+        &'a self,
+        provider_id: &'a str,
+        redirect_uri: &'a str,
+        redirect_after: Option<String>,
+    ) -> BoxFuture<'a, Result<String>> {
+        self.authentication.authorize_url(provider_id, redirect_uri, redirect_after)
     }
 
-    pub async fn complete_authorization_code(
-        &self,
-        provider_id: &str,
-        state: &str,
-        code: &str,
-        redirect_uri: &str,
+    pub fn complete_authorization_code<'a>(
+        &'a self,
+        provider_id: &'a str,
+        state: &'a str,
+        code: &'a str,
+        redirect_uri: &'a str,
         duration_seconds: usize,
-        binding: &dyn FederatedSessionBinding,
-    ) -> Result<FederatedLoginSession> {
-        let exchange = self.exchange_code(provider_id, state, code, redirect_uri).await?;
-        let transaction = FederatedSessionTransaction {
-            authorization: exchange.authorization,
-            duration_seconds,
-            session_policy: None,
-        };
-        let credentials = binding.bind(&transaction).await?;
-        let logout_token = self.create_logout_token(exchange.logout_continuation).await?;
-        Ok(FederatedLoginSession {
-            session: FederatedSession {
-                credentials,
-                authorization: transaction.authorization,
-            },
-            redirect_after: exchange.redirect_after,
-            logout_token,
+        binding: &'a dyn FederatedSessionBinding,
+    ) -> BoxFuture<'a, Result<FederatedLoginSession>> {
+        Box::pin(async move {
+            let exchange = self.exchange_code(provider_id, state, code, redirect_uri).await?;
+            let transaction = FederatedSessionTransaction {
+                authorization: exchange.authorization,
+                duration_seconds,
+                session_policy: None,
+            };
+            let credentials = binding.bind(&transaction).await?;
+            let logout_token = self.create_logout_token(exchange.logout_continuation).await?;
+            Ok::<_, FederationError>(FederatedLoginSession {
+                session: FederatedSession {
+                    credentials,
+                    authorization: transaction.authorization,
+                },
+                redirect_after: exchange.redirect_after,
+                logout_token,
+            })
         })
     }
 
-    pub async fn assume_role_with_web_identity(
-        &self,
-        jwt: &str,
+    pub fn assume_role_with_web_identity<'a>(
+        &'a self,
+        jwt: &'a str,
         duration_seconds: usize,
         session_policy: Option<String>,
-        binding: &dyn FederatedSessionBinding,
-    ) -> Result<FederatedSession> {
-        let authorization = self.verify_identity(jwt).await?;
-        if !authorization.has_authorization_context() {
-            tracing::warn!(
+        binding: &'a dyn FederatedSessionBinding,
+    ) -> BoxFuture<'a, Result<FederatedSession>> {
+        Box::pin(async move {
+            let authorization = self.verify_identity(jwt).await?;
+            if !authorization.has_authorization_context() {
+                tracing::warn!(
+                    event = EVENT_OIDC_DIAGNOSTICS,
+                    component = LOG_COMPONENT_IAM,
+                    subsystem = LOG_SUBSYSTEM_OIDC,
+                    provider_id = %authorization.provider_id(),
+                    username = %authorization.username(),
+                    sub = %authorization.subject(),
+                    policy_count = authorization.policies().len(),
+                    group_count = authorization.mapped_iam_groups().len(),
+                    "AssumeRoleWithWebIdentity has no mapped policies or groups"
+                );
+                return Err(FederationError::NoAuthorizationContext);
+            }
+            tracing::debug!(
                 event = EVENT_OIDC_DIAGNOSTICS,
                 component = LOG_COMPONENT_IAM,
                 subsystem = LOG_SUBSYSTEM_OIDC,
                 provider_id = %authorization.provider_id(),
                 username = %authorization.username(),
-                sub = %authorization.subject(),
                 policy_count = authorization.policies().len(),
                 group_count = authorization.mapped_iam_groups().len(),
-                "AssumeRoleWithWebIdentity has no mapped policies or groups"
+                policies = ?authorization.policies(),
+                groups = ?authorization.mapped_iam_groups(),
+                "AssumeRoleWithWebIdentity mapped OIDC policies and groups"
             );
-            return Err(FederationError::NoAuthorizationContext);
-        }
-        tracing::debug!(
-            event = EVENT_OIDC_DIAGNOSTICS,
-            component = LOG_COMPONENT_IAM,
-            subsystem = LOG_SUBSYSTEM_OIDC,
-            provider_id = %authorization.provider_id(),
-            username = %authorization.username(),
-            policy_count = authorization.policies().len(),
-            group_count = authorization.mapped_iam_groups().len(),
-            policies = ?authorization.policies(),
-            groups = ?authorization.mapped_iam_groups(),
-            "AssumeRoleWithWebIdentity mapped OIDC policies and groups"
-        );
 
-        let transaction = FederatedSessionTransaction {
-            authorization,
-            duration_seconds,
-            session_policy,
-        };
-        let credentials = binding.bind(&transaction).await?;
+            let transaction = FederatedSessionTransaction {
+                authorization,
+                duration_seconds,
+                session_policy,
+            };
+            let credentials = binding.bind(&transaction).await?;
 
-        Ok(FederatedSession {
-            credentials,
-            authorization: transaction.authorization,
+            Ok(FederatedSession {
+                credentials,
+                authorization: transaction.authorization,
+            })
         })
     }
 
-    pub async fn build_logout_url(&self, logout_token: &str, post_logout_redirect_uri: &str) -> Result<Option<String>> {
-        self.authentication
-            .build_logout_url(logout_token, post_logout_redirect_uri)
-            .await
+    pub fn build_logout_url<'a>(
+        &'a self,
+        logout_token: &'a str,
+        post_logout_redirect_uri: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
+        self.authentication.build_logout_url(logout_token, post_logout_redirect_uri)
     }
 }
 

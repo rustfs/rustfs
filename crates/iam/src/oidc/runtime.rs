@@ -31,6 +31,7 @@ use crate::{
         StandardOidcAuthentication, VerifiedFederatedCodeExchange, VerifiedFederatedIdentity,
     },
 };
+use futures::future::BoxFuture;
 use openidconnect::core::{CoreAuthenticationFlow, CoreClient, CoreIdToken};
 use openidconnect::{
     AsyncHttpClient, Audience, AuthType, AuthorizationCode, ClaimsVerificationError, ClientId, ClientSecret, CsrfToken,
@@ -153,71 +154,73 @@ impl OidcSys {
     /// Recover providers that failed startup discovery due to a transient error.
     /// The server owns and cancels this future; dropping it cancels all outstanding requests.
     /// Pending providers are claimed once so concurrent callers cannot duplicate recovery.
-    pub async fn recover_failed_providers(&self) {
-        let pending = std::mem::take(&mut *self.pending_discovery.lock().await);
-        let permits = Semaphore::new(OIDC_DISCOVERY_RECOVERY_CONCURRENCY);
-        futures::future::join_all(pending.iter().filter_map(|id| self.get_provider_config(id)).map(|config| {
-            let permits = &permits;
-            async move {
-                let mut delay_ms = 1_000_u64;
-                let failure_log = LogThrottle::new(60_000);
-                loop {
-                    let sleep_ms = rand::random_range(delay_ms * 3 / 4..=delay_ms);
-                    tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
-                    let Ok(permit) = permits.acquire().await else {
-                        return;
-                    };
-                    let result = tokio::time::timeout(
-                        OIDC_DISCOVERY_RECOVERY_TIMEOUT,
-                        self.provider_runtime.recover_provider_state(&config.id, config),
-                    )
-                    .await;
-                    drop(permit);
-                    let (error_kind, error_detail) = match result {
-                        Ok(Ok(_)) => {
-                            info!(
+    pub fn recover_failed_providers(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let pending = std::mem::take(&mut *self.pending_discovery.lock().await);
+            let permits = Semaphore::new(OIDC_DISCOVERY_RECOVERY_CONCURRENCY);
+            futures::future::join_all(pending.iter().filter_map(|id| self.get_provider_config(id)).map(|config| {
+                let permits = &permits;
+                async move {
+                    let mut delay_ms = 1_000_u64;
+                    let failure_log = LogThrottle::new(60_000);
+                    loop {
+                        let sleep_ms = rand::random_range(delay_ms * 3 / 4..=delay_ms);
+                        tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                        let Ok(permit) = permits.acquire().await else {
+                            return;
+                        };
+                        let result = tokio::time::timeout(
+                            OIDC_DISCOVERY_RECOVERY_TIMEOUT,
+                            self.provider_runtime.recover_provider_state(&config.id, config),
+                        )
+                        .await;
+                        drop(permit);
+                        let (error_kind, error_detail) = match result {
+                            Ok(Ok(_)) => {
+                                info!(
+                                    event = EVENT_OIDC_DIAGNOSTICS,
+                                    component = LOG_COMPONENT_IAM,
+                                    subsystem = LOG_SUBSYSTEM_OIDC,
+                                    result = "provider_discovery_recovered",
+                                    provider_id = %config.id,
+                                    "oidc provider discovery recovered"
+                                );
+                                return;
+                            }
+                            Ok(Err(error)) if !error.retryable => {
+                                error!(
+                                    event = EVENT_OIDC_DIAGNOSTICS,
+                                    component = LOG_COMPONENT_IAM,
+                                    subsystem = LOG_SUBSYSTEM_OIDC,
+                                    result = "provider_discovery_recovery_stopped",
+                                    provider_id = %config.id,
+                                    error = %error,
+                                    "oidc provider discovery requires configuration correction"
+                                );
+                                return;
+                            }
+                            Ok(Err(error)) => error.diagnostics,
+                            Err(_) => ("attempt_timeout", OIDC_DISCOVERY_RECOVERY_TIMEOUT.as_secs().to_string()),
+                        };
+                        if let Some(suppressed) = failure_log.claim() {
+                            warn!(
                                 event = EVENT_OIDC_DIAGNOSTICS,
                                 component = LOG_COMPONENT_IAM,
                                 subsystem = LOG_SUBSYSTEM_OIDC,
-                                result = "provider_discovery_recovered",
+                                result = "provider_discovery_recovery_pending",
                                 provider_id = %config.id,
-                                "oidc provider discovery recovered"
+                                error_kind,
+                                error_detail = %error_detail,
+                                suppressed,
+                                "oidc provider discovery remains unavailable"
                             );
-                            return;
                         }
-                        Ok(Err(error)) if !error.retryable => {
-                            error!(
-                                event = EVENT_OIDC_DIAGNOSTICS,
-                                component = LOG_COMPONENT_IAM,
-                                subsystem = LOG_SUBSYSTEM_OIDC,
-                                result = "provider_discovery_recovery_stopped",
-                                provider_id = %config.id,
-                                error = %error,
-                                "oidc provider discovery requires configuration correction"
-                            );
-                            return;
-                        }
-                        Ok(Err(error)) => error.diagnostics,
-                        Err(_) => ("attempt_timeout", OIDC_DISCOVERY_RECOVERY_TIMEOUT.as_secs().to_string()),
-                    };
-                    if let Some(suppressed) = failure_log.claim() {
-                        warn!(
-                            event = EVENT_OIDC_DIAGNOSTICS,
-                            component = LOG_COMPONENT_IAM,
-                            subsystem = LOG_SUBSYSTEM_OIDC,
-                            result = "provider_discovery_recovery_pending",
-                            provider_id = %config.id,
-                            error_kind,
-                            error_detail = %error_detail,
-                            suppressed,
-                            "oidc provider discovery remains unavailable"
-                        );
+                        delay_ms = delay_ms.saturating_mul(2).min(OIDC_DISCOVERY_RECOVERY_MAX_DELAY_MS);
                     }
-                    delay_ms = delay_ms.saturating_mul(2).min(OIDC_DISCOVERY_RECOVERY_MAX_DELAY_MS);
                 }
-            }
-        }))
-        .await;
+            }))
+            .await;
+        })
     }
 
     /// Create an OidcSys with no providers (useful for when OIDC is not configured).

@@ -19,6 +19,7 @@ use super::{
 use crate::error::{Error, Result};
 use crate::runtime::sources as runtime_sources;
 use crate::store::ECStore;
+use futures::FutureExt as _;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -440,6 +441,7 @@ impl ECStore {
         pool_index: usize,
         rebalance_id: Arc<str>,
     ) -> Result<()> {
+        async move {
         ensure_valid_rebalance_pool_index(self.pools.len(), pool_index)?;
 
         let (done_tx, mut done_rx) = tokio::sync::mpsc::channel::<Result<()>>(1);
@@ -870,6 +872,9 @@ impl ECStore {
             "Rebalance worker result returned"
         );
         final_result
+        }
+        .boxed()
+        .await
     }
 
     async fn propagate_rebalance_terminal_reload(&self, pool_index: usize, rebalance_id: &str) {

@@ -25,8 +25,10 @@
 use rustfs_s3_ops::S3Operation;
 use std::cell::Cell;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, OnceLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 /// Receives a finished external request's first dispatched operation, its
@@ -83,44 +85,117 @@ pub fn current_s3_http_operation_name() -> Option<&'static str> {
     current_s3_http_operation_context().map(S3HttpOperationContext::operation_name)
 }
 
+#[cfg(feature = "diagnostic-read-version-caller")]
+type IsolatedIndexSlot = Option<usize>;
+#[cfg(not(feature = "diagnostic-read-version-caller"))]
+type IsolatedIndexSlot = ();
+
+pin_project_lite::pin_project! {
+    /// Linear-size (`1x F`) task-local scope wrapper preserving exact poll-time
+    /// and drop-time `tokio::task_local!` semantics without `2^N` future-size
+    /// doubling across nested `match`/`if` async branches.
+    #[project(!Unpin)]
+    struct ScopedS3HttpOperation<F> {
+        #[pin]
+        inner: Option<F>,
+        current_state: Option<RequestScopeState>,
+        isolated_index: IsolatedIndexSlot,
+    }
+
+    impl<F> PinnedDrop for ScopedS3HttpOperation<F> {
+        fn drop(this: Pin<&mut Self>) {
+            let mut this = this.project();
+            let mut drop_inner = || this.inner.set(None);
+            let mut drop_with_current = || {
+                if let Some(state) = *this.current_state {
+                    CURRENT_OPERATION.sync_scope(Cell::new(state), &mut drop_inner);
+                } else {
+                    drop_inner();
+                }
+            };
+            #[cfg(feature = "diagnostic-read-version-caller")]
+            if let Some(index) = *this.isolated_index {
+                ISOLATED_OPERATION.sync_scope(Cell::new(index), drop_with_current);
+                return;
+            }
+            drop_with_current();
+        }
+    }
+}
+
+impl<F: Future> Future for ScopedS3HttpOperation<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        struct CurrentCopyBack<'a>(&'a mut Option<RequestScopeState>);
+        impl Drop for CurrentCopyBack<'_> {
+            fn drop(&mut self) {
+                *self.0 = Some(CURRENT_OPERATION.with(Cell::get));
+            }
+        }
+
+        let this = self.project();
+        let inner = this.inner.as_pin_mut().expect("ScopedS3HttpOperation polled after drop");
+        let poll_current = || {
+            if let Some(state) = *this.current_state {
+                CURRENT_OPERATION.sync_scope(Cell::new(state), || {
+                    let _copy_back = CurrentCopyBack(this.current_state);
+                    inner.poll(cx)
+                })
+            } else {
+                inner.poll(cx)
+            }
+        };
+
+        #[cfg(feature = "diagnostic-read-version-caller")]
+        if let Some(index) = *this.isolated_index {
+            struct IsolatedCopyBack<'a>(&'a mut Option<usize>);
+            impl Drop for IsolatedCopyBack<'_> {
+                fn drop(&mut self) {
+                    *self.0 = Some(ISOLATED_OPERATION.with(Cell::get));
+                }
+            }
+            return ISOLATED_OPERATION.sync_scope(Cell::new(index), || {
+                let _copy_back = IsolatedCopyBack(this.isolated_index);
+                poll_current()
+            });
+        }
+
+        poll_current()
+    }
+}
+
 /// Reapply a captured S3 operation while polling work on a child Tokio task.
-pub async fn with_s3_http_operation_context<F>(context: Option<S3HttpOperationContext>, future: F) -> F::Output
+pub fn with_s3_http_operation_context<F>(context: Option<S3HttpOperationContext>, future: F) -> impl Future<Output = F::Output>
 where
     F: Future,
 {
-    match context {
-        Some(context) => {
-            #[cfg(feature = "diagnostic-read-version-caller")]
-            return with_isolated_s3_http_operation_context(Some(context), future).await;
-            #[cfg(not(feature = "diagnostic-read-version-caller"))]
-            CURRENT_OPERATION
-                .scope(Cell::new(RequestScopeState::operation_only(context.operation_index())), future)
-                .await
-        }
-        None => future.await,
+    #[cfg(feature = "diagnostic-read-version-caller")]
+    let isolated_index = context.map(S3HttpOperationContext::operation_index);
+    #[cfg(not(feature = "diagnostic-read-version-caller"))]
+    let isolated_index = ();
+    ScopedS3HttpOperation {
+        inner: Some(future),
+        current_state: context.map(|context| RequestScopeState::operation_only(context.operation_index())),
+        isolated_index,
     }
 }
 
 /// Restore an item's operation, including explicit absence, without changing
 /// the ambient HTTP request guard or borrowing the request that flushed a batch.
 #[cfg(feature = "diagnostic-read-version-caller")]
-pub async fn with_isolated_s3_http_operation_context<F>(context: Option<S3HttpOperationContext>, future: F) -> F::Output
+pub fn with_isolated_s3_http_operation_context<F>(
+    context: Option<S3HttpOperationContext>,
+    future: F,
+) -> impl Future<Output = F::Output>
 where
     F: Future,
 {
-    let index = context.map_or(UNKNOWN_OPERATION, S3HttpOperationContext::operation_index);
-    ISOLATED_OPERATION
-        .scope(Cell::new(index), async {
-            match context {
-                Some(context) => {
-                    CURRENT_OPERATION
-                        .scope(Cell::new(RequestScopeState::operation_only(context.operation_index())), future)
-                        .await
-                }
-                None => future.await,
-            }
-        })
-        .await
+    ScopedS3HttpOperation {
+        inner: Some(future),
+        current_state: context.map(|context| RequestScopeState::operation_only(context.operation_index())),
+        isolated_index: Some(context.map_or(UNKNOWN_OPERATION, S3HttpOperationContext::operation_index)),
+    }
 }
 
 #[cfg(feature = "diagnostic-read-version-caller")]
@@ -888,5 +963,63 @@ mod tests {
                 ("resource_class", "system_metadata"),
             ])
         );
+    }
+
+    #[tokio::test]
+    async fn with_s3_http_operation_context_none_is_noop_and_preserves_outer_scopes() {
+        let mut outer = S3HttpRequestGuard::new("PUT");
+        let get_ctx = S3HttpOperationContext(S3Operation::GetObject);
+        with_s3_http_operation_context(Some(get_ctx), async {
+            assert_eq!(current_s3_http_operation_name(), Some("s3:GetObject"));
+            // Passing `None` must not clobber the outer operation scope.
+            with_s3_http_operation_context(None, async {
+                assert_eq!(current_s3_http_operation_name(), Some("s3:GetObject"));
+            })
+            .await;
+            assert_eq!(current_s3_http_operation_name(), Some("s3:GetObject"));
+        })
+        .await;
+
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        outer.in_scope(|| {
+            observe_s3_http_operation(S3Operation::PutObject);
+            let mut inner = std::pin::pin!(with_s3_http_operation_context(None, async {
+                assert_eq!(current_s3_http_operation_name(), Some("s3:PutObject"));
+            }));
+            assert!(inner.as_mut().poll(&mut cx).is_ready());
+        });
+        outer.response(200);
+    }
+
+    #[cfg(feature = "diagnostic-read-version-caller")]
+    #[tokio::test]
+    async fn with_isolated_none_does_not_leak_construction_scope_or_clobber_on_noop() {
+        let get_ctx = S3HttpOperationContext(S3Operation::GetObject);
+        // Constructing the isolated `None` future inside an active scope and
+        // polling it on a spawned task must never capture/leak the construction scope.
+        with_s3_http_operation_context(Some(get_ctx), async {
+            let isolated_fut = with_isolated_s3_http_operation_context(None, async {
+                assert_eq!(current_s3_http_operation_context(), None);
+                assert!(!S3HttpRequestGuard::is_active());
+            });
+            tokio::spawn(isolated_fut).await.expect("spawned isolated task");
+        })
+        .await;
+
+        // Inside an isolated `None` boundary, `with_s3_http_operation_context(None, ...)`
+        // must remain a no-op rather than clearing the isolation boundary.
+        let mut outer = S3HttpRequestGuard::new("GET");
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        outer.in_scope(|| {
+            observe_s3_http_operation(S3Operation::GetObject);
+            let mut isolated = std::pin::pin!(with_isolated_s3_http_operation_context(
+                None,
+                with_s3_http_operation_context(None, async {
+                    assert_eq!(current_s3_http_operation_context(), None);
+                }),
+            ));
+            assert!(isolated.as_mut().poll(&mut cx).is_ready());
+        });
+        outer.response(200);
     }
 }

@@ -560,7 +560,9 @@ pub(super) struct RenameDataState {
 // Construct the future here as well as pinning it, so its temporary stays off
 // the caller's poll stack. Call only from the existing native MPU branches.
 #[inline(never)]
-fn pin_multipart_future<F: std::future::Future>(build: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+fn pin_multipart_future<'a, F: std::future::Future + Send + 'a>(
+    build: impl FnOnce() -> F,
+) -> futures::future::BoxFuture<'a, F::Output> {
     Box::pin(build())
 }
 
