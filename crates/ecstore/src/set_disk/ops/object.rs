@@ -10839,6 +10839,7 @@ struct BatchDeleteSourceInputs {
     check_opts: ObjectOptions,
     object_lock_check_required: bool,
     replicate_delete: bool,
+    guarded: bool,
     needs_source_read: bool,
 }
 
@@ -10893,6 +10894,7 @@ fn batch_delete_source_inputs(
         check_opts,
         object_lock_check_required,
         replicate_delete,
+        guarded,
         needs_source_read,
     }
 }
@@ -10973,7 +10975,6 @@ fn should_prelock_probe_clean_absence(
     dobj: &ObjectToDelete,
     source: &BatchDeleteSourceInputs,
     opts: &ObjectOptions,
-    guarded: bool,
 ) -> bool {
     !is_meta_bucketname(bucket)
         && opts.no_lock
@@ -10986,7 +10987,7 @@ fn should_prelock_probe_clean_absence(
             .as_ref()
             .is_some_and(NamespaceLockFence::is_lock_lost)
         && source.needs_source_read
-        && !guarded
+        && !source.guarded
         && dobj.delete_condition.is_none()
         && dobj.version_id.is_none()
         && !dobj.synthetic_version_id
@@ -12039,9 +12040,8 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     if !locked_objects.contains(lock_name) {
                         continue;
                     }
-                    let guarded = current_generations.is_some_and(|generations| generations.contains_key(&dobj.object_name));
                     let eligible_target = source_inputs[i].as_ref().and_then(|source| {
-                        should_prelock_probe_clean_absence(bucket, dobj, source, &opts, guarded)
+                        should_prelock_probe_clean_absence(bucket, dobj, source, &opts)
                             .then_some((dobj.object_name.as_str(), source.check_opts.incl_free_versions))
                     });
                     match candidates.entry(lock_name) {
@@ -12174,10 +12174,8 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                     if !source.needs_source_read {
                         return None;
                     }
-                    let guarded_prefetch =
-                        current_generations.is_some_and(|generations| generations.contains_key(&objects[i].object_name));
                     let can_check_empty_recovery = recovery_prefetch_allowed
-                        && !guarded_prefetch
+                        && !source.guarded
                         && transaction_guards
                             .get(lock_names[i].as_ref())
                             .is_some_and(|guard| !guard.is_lock_lost());
@@ -12228,8 +12226,10 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 continue;
             }
 
-            let guarded = current_generations.is_some_and(|generations| generations.contains_key(&dobj.object_name));
-            if guarded && dobj.version_id.is_some() {
+            let Some(source) = source_inputs[i].take() else {
+                continue;
+            };
+            if source.guarded && dobj.version_id.is_some() {
                 del_errs[i] = Some(StorageError::InvalidArgument(
                     bucket.to_owned(),
                     dobj.object_name.clone(),
@@ -12237,9 +12237,6 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 ));
                 continue;
             }
-            let Some(source) = source_inputs[i].take() else {
-                continue;
-            };
             let BatchDeleteSourceInputs {
                 replication_object_name,
                 explicit_null_version,
@@ -12249,6 +12246,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 check_opts,
                 object_lock_check_required,
                 replicate_delete,
+                guarded,
                 needs_source_read,
             } = source;
             let BatchDeletePrefetchRead {
@@ -34579,27 +34577,14 @@ mod batch_delete_clean_miss_tests {
             ..Default::default()
         };
         let plain_source = batch_delete_source_inputs("bucket", &plain_dobj, &no_lock_opts, &repl_snapshot, &lock_cfg, false);
-        assert!(should_prelock_probe_clean_absence(
-            "bucket",
-            &plain_dobj,
-            &plain_source,
-            &no_lock_opts,
-            false
-        ));
+        assert!(should_prelock_probe_clean_absence("bucket", &plain_dobj, &plain_source, &no_lock_opts,));
         assert!(!should_prelock_probe_clean_absence(
             RUSTFS_META_BUCKET,
             &plain_dobj,
             &plain_source,
             &no_lock_opts,
-            false
         ));
-        assert!(!should_prelock_probe_clean_absence(
-            "bucket",
-            &plain_dobj,
-            &plain_source,
-            &plain_opts,
-            false
-        ));
+        assert!(!should_prelock_probe_clean_absence("bucket", &plain_dobj, &plain_source, &plain_opts,));
         assert!(!should_prelock_probe_clean_absence(
             "bucket",
             &plain_dobj,
@@ -34608,7 +34593,6 @@ mod batch_delete_clean_miss_tests {
                 data_movement: true,
                 ..no_lock_opts.clone()
             },
-            false
         ));
         assert!(!should_prelock_probe_clean_absence(
             "bucket",
@@ -34618,7 +34602,6 @@ mod batch_delete_clean_miss_tests {
                 replication_request: true,
                 ..no_lock_opts.clone()
             },
-            false
         ));
         assert!(!should_prelock_probe_clean_absence(
             "bucket",
@@ -34628,7 +34611,6 @@ mod batch_delete_clean_miss_tests {
                 http_preconditions: precond_opts.http_preconditions,
                 ..no_lock_opts.clone()
             },
-            false
         ));
         let movement_gate = Arc::new(tokio::sync::RwLock::new(()));
         let scanner_scope = crate::object_api::ScannerPublicationCommitScope::new_storage_owned(
@@ -34645,7 +34627,6 @@ mod batch_delete_clean_miss_tests {
                 scanner_publication_commit_scope: Some(scanner_scope),
                 ..no_lock_opts.clone()
             },
-            false
         ));
         let (lost_fence, lost_flag) = NamespaceLockFence::loss_handle_for_test();
         lost_flag.store(true, Ordering::Release);
@@ -34657,28 +34638,24 @@ mod batch_delete_clean_miss_tests {
                 namespace_lock_fence: Some(lost_fence),
                 ..no_lock_opts.clone()
             },
-            false
         ));
         assert!(!should_prelock_probe_clean_absence(
             "bucket",
             &versioned_dobj,
             &plain_source,
             &no_lock_opts,
-            false
         ));
         assert!(!should_prelock_probe_clean_absence(
             "bucket",
             &synthetic_dobj,
             &plain_source,
             &no_lock_opts,
-            false
         ));
         assert!(!should_prelock_probe_clean_absence(
             "bucket",
             &identity_dobj,
             &plain_source,
             &no_lock_opts,
-            false
         ));
         let conditional_dobj = ObjectToDelete {
             object_name: "missing".to_owned(),
@@ -34690,14 +34667,12 @@ mod batch_delete_clean_miss_tests {
             &conditional_dobj,
             &plain_source,
             &no_lock_opts,
-            false
         ));
         assert!(!should_prelock_probe_clean_absence(
             "bucket",
             &plain_dobj,
-            &plain_source,
+            &batch_delete_source_inputs("bucket", &plain_dobj, &no_lock_opts, &repl_snapshot, &lock_cfg, true),
             &no_lock_opts,
-            true
         ));
         assert!(!should_prelock_probe_clean_absence(
             "bucket",
@@ -34707,7 +34682,6 @@ mod batch_delete_clean_miss_tests {
                 ..batch_delete_source_inputs("bucket", &plain_dobj, &no_lock_opts, &repl_snapshot, &lock_cfg, false)
             },
             &no_lock_opts,
-            false
         ));
         assert!(!should_prelock_probe_clean_absence(
             "bucket",
@@ -34717,7 +34691,6 @@ mod batch_delete_clean_miss_tests {
                 ..batch_delete_source_inputs("bucket", &plain_dobj, &no_lock_opts, &repl_snapshot, &lock_cfg, false)
             },
             &no_lock_opts,
-            false
         ));
         assert!(!should_prelock_probe_clean_absence(
             "bucket",
@@ -34727,7 +34700,6 @@ mod batch_delete_clean_miss_tests {
                 ..batch_delete_source_inputs("bucket", &plain_dobj, &no_lock_opts, &repl_snapshot, &lock_cfg, false)
             },
             &no_lock_opts,
-            false
         ));
     }
 
