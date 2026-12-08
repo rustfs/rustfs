@@ -1475,7 +1475,9 @@ impl SetDisks {
         let selected_header = |snapshot: &GetObjectFileInfo| {
             let mut selected = snapshot.fi().clone();
             selected.data = None;
-            let version_id = selected.version_id.unwrap_or_else(uuid::Uuid::nil).to_string();
+            let selected_version = selected.version_id.unwrap_or_else(uuid::Uuid::nil);
+            let mut version_buffer = uuid::Uuid::encode_buffer();
+            let version_id = selected_version.as_hyphenated().encode_lower(&mut version_buffer);
             let include_part_checksums =
                 opts.include_part_checksums || opts.part_number.is_some() || opts.data_movement || opts.raw_data_movement_read;
             metadata.iter().find_map(|meta| {
@@ -1485,17 +1487,16 @@ impl SetDisks {
                     .filter(|version| !version.header.free_version())
                     .take(MAX_DANGLING_LATEST_VERSIONS)
                     .find(|version| {
-                        version.header.version_id.unwrap_or_else(uuid::Uuid::nil)
-                            == selected.version_id.unwrap_or_else(uuid::Uuid::nil)
+                        version.header.version_id.unwrap_or_else(uuid::Uuid::nil) == selected_version
                             && version.header.mod_time == selected.mod_time
                     })?;
                 let mut original = if include_part_checksums {
-                    meta.into_fileinfo(&selected.volume, &selected.name, &version_id, false, opts.incl_free_versions, true)
+                    meta.into_fileinfo(&selected.volume, &selected.name, version_id, false, opts.incl_free_versions, true)
                 } else {
                     meta.into_fileinfo_without_part_checksums(
                         &selected.volume,
                         &selected.name,
-                        &version_id,
+                        version_id,
                         false,
                         opts.incl_free_versions,
                     )
@@ -1525,9 +1526,9 @@ impl SetDisks {
                 return None;
             }
             // The nil UUID addresses the null version slot at this layer.
-            let version_id = version_id.unwrap_or_else(uuid::Uuid::nil).to_string();
+            let version_id = version_id.unwrap_or_else(uuid::Uuid::nil);
             let exact = ObjectOptions {
-                version_id: Some(version_id.clone()),
+                version_id: Some(version_id.to_string()),
                 ..opts.clone()
             };
             let resolved_snapshot = match Box::pin(self.get_object_fileinfo_gated_inner(
@@ -1543,12 +1544,12 @@ impl SetDisks {
             {
                 Ok(snapshot) => Some((snapshot, true)),
                 Err(StorageError::VersionNotFound(..)) => {
-                    skipped.push(version_id);
+                    if !opts.suppress_read_repair {
+                        skipped.push(version_id);
+                    }
                     None
                 }
-                Err(StorageError::ErasureReadQuorum | StorageError::InsufficientReadQuorum(..))
-                    if version_id == uuid::Uuid::nil().to_string() =>
-                {
+                Err(StorageError::ErasureReadQuorum | StorageError::InsufficientReadQuorum(..)) if version_id.is_nil() => {
                     let snapshot = self
                         .read_null_version_past_incomplete_overwrites(bucket, object, &exact, read_data, disks)
                         .await?;
@@ -1586,7 +1587,9 @@ impl SetDisks {
         let (_, mut snapshot) = best?;
         snapshot.mark_selected_as_latest();
         if !opts.suppress_read_repair {
-            for version_id in &skipped {
+            let mut version_buffer = uuid::Uuid::encode_buffer();
+            for version_id in skipped {
+                let version_id = version_id.as_hyphenated().encode_lower(&mut version_buffer);
                 submit_read_repair_heal(
                     bucket,
                     object,
