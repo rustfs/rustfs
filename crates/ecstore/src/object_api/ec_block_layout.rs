@@ -236,11 +236,22 @@ pub fn is_supported_ec_block_size(value: usize) -> bool {
 /// Read it on the write path so each new object uses the active process
 /// environment values.
 pub fn ec_read_quantum_write_enabled() -> bool {
-    rustfs_utils::get_env_bool(rustfs_config::ENV_EC_READ_QUANTUM_ENABLE, rustfs_config::DEFAULT_EC_READ_QUANTUM_ENABLE)
-        && rustfs_utils::get_env_bool(
-            rustfs_config::ENV_EC_READ_QUANTUM_FLEET_CONFIRMED,
-            rustfs_config::DEFAULT_EC_READ_QUANTUM_FLEET_CONFIRMED,
-        )
+    fn read_env() -> bool {
+        rustfs_utils::get_env_bool(rustfs_config::ENV_EC_READ_QUANTUM_ENABLE, rustfs_config::DEFAULT_EC_READ_QUANTUM_ENABLE)
+            && rustfs_utils::get_env_bool(
+                rustfs_config::ENV_EC_READ_QUANTUM_FLEET_CONFIRMED,
+                rustfs_config::DEFAULT_EC_READ_QUANTUM_FLEET_CONFIRMED,
+            )
+    }
+    #[cfg(test)]
+    {
+        read_env()
+    }
+    #[cfg(not(test))]
+    {
+        static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(read_env);
+        *ENABLED
+    }
 }
 
 /// Select a frame size that preserves exact EC geometry.  A candidate must be

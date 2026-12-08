@@ -881,6 +881,234 @@ impl StreamResponseAuthDomain {
     }
 }
 
+/// Wire version of framed internode HTTP stream response authentication.
+///
+/// - `V1` (`framed-v1`): EOF frame binds `SHA256(payload_0 || payload_1 || ...)`.
+/// - `V2` (`framed-v2`): Each data frame is already authenticated by per-frame HMAC-SHA256;
+///   EOF frame binds `SHA256(MAC_0 || MAC_1 || ...)` under a distinct `eof-v2\0` domain,
+///   eliminating the redundant second full-payload SHA-256 pass on both sender and receiver
+///   while retaining identical 256-bit anti-truncation, anti-reorder, and anti-tamper security.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamAuthVersion {
+    V1,
+    V2,
+}
+
+/// Precomputed per-stream HMAC-SHA256 states for framed internode HTTP response streams.
+///
+/// Cloning the prefix HMAC state avoids re-parsing the request URL, resolving the shared
+/// secret, re-keying HMAC-SHA256, and re-hashing the constant stream prefix on every
+/// frame while producing bit-for-bit identical tags to the stateless helpers.
+#[derive(Clone)]
+pub struct StreamAuthMacTemplate {
+    data_prefix: HmacSha256,
+    eof_prefix: HmacSha256,
+    eof_v2_prefix: HmacSha256,
+}
+
+impl StreamAuthMacTemplate {
+    pub fn new(domain: StreamResponseAuthDomain, url: &str, method: &Method, nonce: Uuid) -> std::io::Result<Self> {
+        if nonce.is_nil() {
+            return Err(std::io::Error::other("Invalid stream response auth nonce"));
+        }
+        let path_and_query = canonical_path_and_query(url)?;
+        let secret = get_shared_secret()?;
+        let mut base = <HmacSha256 as KeyInit>::new_from_slice(secret.as_bytes())
+            .map_err(|_| std::io::Error::other("Invalid RPC HMAC key"))?;
+        base.update(domain.domain_bytes());
+
+        let mut data_prefix = base.clone();
+        data_prefix.update(b"data\0");
+        data_prefix.update(path_and_query.as_bytes());
+        data_prefix.update(b"|");
+        data_prefix.update(method.as_str().as_bytes());
+        data_prefix.update(b"|");
+        data_prefix.update(nonce.as_bytes());
+        data_prefix.update(b"|");
+
+        let mut eof_prefix = base.clone();
+        eof_prefix.update(b"eof\0");
+        eof_prefix.update(path_and_query.as_bytes());
+        eof_prefix.update(b"|");
+        eof_prefix.update(method.as_str().as_bytes());
+        eof_prefix.update(b"|");
+        eof_prefix.update(nonce.as_bytes());
+        eof_prefix.update(b"|");
+
+        let mut eof_v2_prefix = base;
+        eof_v2_prefix.update(b"eof-v2\0");
+        eof_v2_prefix.update(path_and_query.as_bytes());
+        eof_v2_prefix.update(b"|");
+        eof_v2_prefix.update(method.as_str().as_bytes());
+        eof_v2_prefix.update(b"|");
+        eof_v2_prefix.update(nonce.as_bytes());
+        eof_v2_prefix.update(b"|");
+
+        Ok(Self {
+            data_prefix,
+            eof_prefix,
+            eof_v2_prefix,
+        })
+    }
+
+    fn data_frame_mac(&self, seq: u64, payload: &[u8]) -> std::io::Result<HmacSha256> {
+        if payload.is_empty() || payload.len() > STREAM_RESPONSE_FRAME_MAX_PAYLOAD {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "stream response auth frame payload size is out of bounds",
+            ));
+        }
+        let payload_len = u32::try_from(payload.len())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "stream response frame length overflow"))?;
+        let mut mac = self.data_prefix.clone();
+        mac.update(&seq.to_be_bytes());
+        mac.update(&payload_len.to_be_bytes());
+        mac.update(payload);
+        Ok(mac)
+    }
+
+    pub fn encode_data_header(&self, seq: u64, payload: &[u8]) -> std::io::Result<[u8; STREAM_RESPONSE_DATA_HEADER_LEN]> {
+        let payload_len = u32::try_from(payload.len())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "stream response frame length overflow"))?;
+        let mac = self.data_frame_mac(seq, payload)?.finalize().into_bytes();
+        let mut header = [0u8; STREAM_RESPONSE_DATA_HEADER_LEN];
+        header[..8].copy_from_slice(STREAM_RESPONSE_FRAME_MAGIC);
+        header[8] = STREAM_RESPONSE_FRAME_KIND_DATA;
+        header[9..17].copy_from_slice(&seq.to_be_bytes());
+        header[17..21].copy_from_slice(&payload_len.to_be_bytes());
+        header[21..53].copy_from_slice(&mac);
+        Ok(header)
+    }
+
+    pub fn verify_data_frame(
+        &self,
+        expected_seq: u64,
+        header: &[u8; STREAM_RESPONSE_DATA_HEADER_LEN],
+        payload: &[u8],
+    ) -> std::io::Result<()> {
+        if &header[..8] != STREAM_RESPONSE_FRAME_MAGIC || header[8] != STREAM_RESPONSE_FRAME_KIND_DATA {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid authenticated internode stream data frame header",
+            ));
+        }
+        let seq = u64::from_be_bytes(
+            header[9..17]
+                .try_into()
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid stream frame sequence"))?,
+        );
+        if seq != expected_seq {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "authenticated internode stream frame sequence mismatch",
+            ));
+        }
+        let declared_len = u32::from_be_bytes(
+            header[17..21]
+                .try_into()
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid stream frame length"))?,
+        ) as usize;
+        if declared_len == 0 || declared_len != payload.len() || declared_len > STREAM_RESPONSE_FRAME_MAX_PAYLOAD {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "authenticated internode stream frame length mismatch",
+            ));
+        }
+        self.data_frame_mac(expected_seq, payload)?
+            .verify_slice(&header[21..53])
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "invalid authenticated internode stream data frame MAC",
+                )
+            })
+    }
+
+    pub fn encode_eof_frame(&self, seq: u64, total_bytes: u64, running_sha256: &[u8; 32]) -> [u8; STREAM_RESPONSE_EOF_FRAME_LEN] {
+        self.encode_eof_frame_for_version(StreamAuthVersion::V1, seq, total_bytes, running_sha256)
+    }
+
+    pub fn encode_eof_frame_for_version(
+        &self,
+        version: StreamAuthVersion,
+        seq: u64,
+        total_bytes: u64,
+        running_sha256: &[u8; 32],
+    ) -> [u8; STREAM_RESPONSE_EOF_FRAME_LEN] {
+        let mut mac = match version {
+            StreamAuthVersion::V1 => self.eof_prefix.clone(),
+            StreamAuthVersion::V2 => self.eof_v2_prefix.clone(),
+        };
+        mac.update(&seq.to_be_bytes());
+        mac.update(&total_bytes.to_be_bytes());
+        mac.update(running_sha256);
+        let mac = mac.finalize().into_bytes();
+        let mut frame = [0u8; STREAM_RESPONSE_EOF_FRAME_LEN];
+        frame[..8].copy_from_slice(STREAM_RESPONSE_FRAME_MAGIC);
+        frame[8] = STREAM_RESPONSE_FRAME_KIND_EOF;
+        frame[9..17].copy_from_slice(&seq.to_be_bytes());
+        frame[17..25].copy_from_slice(&total_bytes.to_be_bytes());
+        frame[25..57].copy_from_slice(running_sha256);
+        frame[57..89].copy_from_slice(&mac);
+        frame
+    }
+
+    pub fn verify_eof_frame(
+        &self,
+        expected_seq: u64,
+        expected_total_bytes: u64,
+        expected_sha256: &[u8; 32],
+        frame: &[u8; STREAM_RESPONSE_EOF_FRAME_LEN],
+    ) -> std::io::Result<()> {
+        self.verify_eof_frame_for_version(StreamAuthVersion::V1, expected_seq, expected_total_bytes, expected_sha256, frame)
+    }
+
+    pub fn verify_eof_frame_for_version(
+        &self,
+        version: StreamAuthVersion,
+        expected_seq: u64,
+        expected_total_bytes: u64,
+        expected_sha256: &[u8; 32],
+        frame: &[u8; STREAM_RESPONSE_EOF_FRAME_LEN],
+    ) -> std::io::Result<()> {
+        if &frame[..8] != STREAM_RESPONSE_FRAME_MAGIC || frame[8] != STREAM_RESPONSE_FRAME_KIND_EOF {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid authenticated internode stream EOF frame header",
+            ));
+        }
+        let seq = u64::from_be_bytes(
+            frame[9..17]
+                .try_into()
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid stream EOF sequence"))?,
+        );
+        let total_bytes = u64::from_be_bytes(
+            frame[17..25]
+                .try_into()
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid stream EOF byte count"))?,
+        );
+        if seq != expected_seq || total_bytes != expected_total_bytes || &frame[25..57] != expected_sha256 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "authenticated internode stream EOF summary mismatch",
+            ));
+        }
+        let mut mac = match version {
+            StreamAuthVersion::V1 => self.eof_prefix.clone(),
+            StreamAuthVersion::V2 => self.eof_v2_prefix.clone(),
+        };
+        mac.update(&expected_seq.to_be_bytes());
+        mac.update(&expected_total_bytes.to_be_bytes());
+        mac.update(expected_sha256);
+        mac.verify_slice(&frame[57..89]).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "invalid authenticated internode stream EOF frame MAC",
+            )
+        })
+    }
+}
+
 fn stream_auth_data_frame_mac(
     domain: StreamResponseAuthDomain,
     url: &str,
@@ -2542,17 +2770,59 @@ pub fn gen_tonic_signature_headers(
     Ok(headers)
 }
 
+/// Streaming SHA-256 sink for canonical RPC request bodies, eliminating intermediate `Vec<u8>`
+/// allocations and copies on hot-path mutations such as `rename_data` and `delete_version`.
+#[derive(Default)]
+pub struct CanonicalSha256Sink(Sha256);
+
+impl CanonicalSha256Sink {
+    pub fn new() -> Self {
+        Self(Sha256::new())
+    }
+
+    pub fn finalize(self) -> [u8; 32] {
+        self.0.finalize().into()
+    }
+}
+
+impl rustfs_protos::CanonicalBodySink for CanonicalSha256Sink {
+    #[inline]
+    fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+}
+
+pub fn hash_canonical_body<F>(write: F) -> Result<[u8; 32], std::num::TryFromIntError>
+where
+    F: FnOnce(&mut CanonicalSha256Sink) -> Result<(), std::num::TryFromIntError>,
+{
+    let mut sink = CanonicalSha256Sink::new();
+    write(&mut sink)?;
+    Ok(sink.finalize())
+}
+
+pub fn set_tonic_canonical_body_sha256<T>(request: &mut tonic::Request<T>, sha256: [u8; 32]) -> std::io::Result<()> {
+    let mut hex_buf = [0u8; 64];
+    let digest = hex_simd::encode_as_str(&sha256, hex_simd::Out::from_slice(&mut hex_buf), hex_simd::AsciiCase::Lower);
+    request
+        .metadata_mut()
+        .as_mut()
+        .insert(RPC_CONTENT_SHA256_HEADER, header_value(digest, RPC_CONTENT_SHA256_HEADER)?);
+    Ok(())
+}
+
+pub fn set_tonic_rolling_canonical_body_sha256<T>(request: &mut tonic::Request<T>, sha256: [u8; 32]) -> std::io::Result<()> {
+    set_tonic_canonical_body_sha256(request, sha256)?;
+    request.extensions_mut().insert(RollingMutationBodyDigest);
+    Ok(())
+}
+
 /// Bind a mutation to a versioned, deterministic canonical payload.
 ///
 /// Do not pass a protobuf re-encoding here: unknown fields and map ordering are
 /// not a stable mixed-version contract.
 pub fn set_tonic_canonical_body_digest<T>(request: &mut tonic::Request<T>, canonical_body: &[u8]) -> std::io::Result<()> {
-    let digest = hex_simd::encode_to_string(Sha256::digest(canonical_body), hex_simd::AsciiCase::Lower);
-    request
-        .metadata_mut()
-        .as_mut()
-        .insert(RPC_CONTENT_SHA256_HEADER, header_value(&digest, RPC_CONTENT_SHA256_HEADER)?);
-    Ok(())
+    set_tonic_canonical_body_sha256(request, Sha256::digest(canonical_body).into())
 }
 
 pub fn set_tonic_mutation_body_digest<T: rustfs_protos::CanonicalMutationBody>(
@@ -2582,7 +2852,7 @@ pub fn set_tonic_rolling_canonical_body_digest<T>(request: &mut tonic::Request<T
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RollingMutationBodyDigest;
 
-pub fn verify_tonic_canonical_body_digest<T>(request: &tonic::Request<T>, canonical_body: &[u8]) -> std::io::Result<()> {
+pub fn verify_tonic_canonical_body_sha256<T>(request: &tonic::Request<T>, sha256: [u8; 32]) -> std::io::Result<()> {
     let version = request
         .metadata()
         .get(RPC_AUTH_VERSION_HEADER)
@@ -2598,11 +2868,33 @@ pub fn verify_tonic_canonical_body_digest<T>(request: &tonic::Request<T>, canoni
     if expected == UNSIGNED_PAYLOAD || !valid_content_sha256(expected) {
         return Err(std::io::Error::other("RPC body is not bound to the signature"));
     }
-    let actual = hex_simd::encode_to_string(Sha256::digest(canonical_body), hex_simd::AsciiCase::Lower);
+    let mut hex_buf = [0u8; 64];
+    let actual = hex_simd::encode_as_str(&sha256, hex_simd::Out::from_slice(&mut hex_buf), hex_simd::AsciiCase::Lower);
     if actual != expected {
         return Err(std::io::Error::other("RPC content SHA-256 mismatch"));
     }
     Ok(())
+}
+
+pub fn verify_tonic_canonical_body_digest<T>(request: &tonic::Request<T>, canonical_body: &[u8]) -> std::io::Result<()> {
+    verify_tonic_canonical_body_sha256(request, Sha256::digest(canonical_body).into())
+}
+
+pub fn verify_tonic_mutation_body_sha256<T>(request: &tonic::Request<T>, sha256: [u8; 32]) -> std::io::Result<()> {
+    let digest = request
+        .metadata()
+        .get(RPC_CONTENT_SHA256_HEADER)
+        .and_then(|value| value.to_str().ok());
+    match digest {
+        Some(digest) if digest != UNSIGNED_PAYLOAD => verify_tonic_canonical_body_sha256(request, sha256),
+        _ => {
+            if internode_rpc_body_digest_strict() {
+                return Err(std::io::Error::other("RPC mutation requires a body-bound v2 signature"));
+            }
+            global_internode_metrics().record_body_digest_fallback();
+            Ok(())
+        }
+    }
 }
 
 /// Verify a mutating RPC's canonical body digest with a rolling-upgrade fallback.
@@ -5979,5 +6271,70 @@ mod tests {
         fn capability_bitset_header_parser_never_panics_on_arbitrary_input(raw in ".*") {
             let _ = parse_capability_bitset_header(&raw);
         }
+    }
+
+    #[test]
+    fn stream_auth_mac_template_matches_stateless_helpers_byte_for_byte() {
+        crate::runtime::sources::ensure_test_rpc_secret();
+        let nonce = Uuid::new_v4();
+        let url =
+            format!("http://127.0.0.1:9000/rustfs/rpc/read_file_stream?disk=d1&stream_auth=framed-v1&stream_auth_nonce={nonce}");
+        let payload = b"erasure-shard-bytes-for-template-check";
+        let template = StreamAuthMacTemplate::new(StreamResponseAuthDomain::ReadFileStream, &url, &Method::GET, nonce)
+            .expect("template init");
+
+        let legacy_frame =
+            encode_stream_auth_data_frame(StreamResponseAuthDomain::ReadFileStream, &url, &Method::GET, nonce, 7, payload)
+                .expect("legacy encode");
+        let fast_header = template.encode_data_header(7, payload).expect("template encode");
+        assert_eq!(&fast_header[..], &legacy_frame[..STREAM_RESPONSE_DATA_HEADER_LEN]);
+        template.verify_data_frame(7, &fast_header, payload).expect("template verify");
+        verify_stream_auth_data_frame(
+            StreamResponseAuthDomain::ReadFileStream,
+            &url,
+            &Method::GET,
+            nonce,
+            7,
+            &fast_header,
+            payload,
+        )
+        .expect("legacy verify");
+
+        let digest: [u8; 32] = Sha256::digest(payload).into();
+        let legacy_eof = encode_stream_auth_eof_frame(
+            StreamResponseAuthDomain::ReadFileStream,
+            &url,
+            &Method::GET,
+            nonce,
+            8,
+            payload.len() as u64,
+            &digest,
+        )
+        .expect("legacy eof");
+        let fast_eof = template.encode_eof_frame(8, payload.len() as u64, &digest);
+        assert_eq!(fast_eof, legacy_eof);
+        template
+            .verify_eof_frame(8, payload.len() as u64, &digest, &fast_eof)
+            .expect("template eof verify");
+    }
+
+    #[test]
+    fn hash_canonical_body_matches_vec_builder_sha256() {
+        let req = rustfs_protos::proto_gen::node_service::RenameDataRequest {
+            disk: "/data/1".to_string(),
+            src_volume: ".rustfs.sys".to_string(),
+            src_path: "tmp/abc".to_string(),
+            file_info: "{\"volume\":\"b\"}".to_string(),
+            dst_volume: "b".to_string(),
+            dst_path: "obj".to_string(),
+            file_info_bin: bytes::Bytes::from_static(b"\x81\xa1a\x01"),
+            scanner_publication_lease_token: bytes::Bytes::from_static(b"lease-1"),
+            bucket_incarnation_id: bytes::Bytes::from_static(b"0123456789abcdef"),
+        };
+        let legacy_bytes = rustfs_protos::canonical_rename_data_request_body(&req).expect("legacy body");
+        let legacy_sha: [u8; 32] = Sha256::digest(&legacy_bytes).into();
+        let streaming_sha = hash_canonical_body(|sink| rustfs_protos::write_canonical_rename_data_request_body(&req, sink))
+            .expect("streaming sha");
+        assert_eq!(streaming_sha, legacy_sha);
     }
 }

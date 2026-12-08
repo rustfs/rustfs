@@ -1564,16 +1564,27 @@ impl ObjectOptions {
     }
 
     pub(crate) fn shard_integrity_write_enabled(&self) -> bool {
+        fn read_env() -> bool {
+            rustfs_utils::get_env_bool(rustfs_config::ENV_SHARD_INTEGRITY_WRITE, rustfs_config::DEFAULT_SHARD_INTEGRITY_WRITE)
+                && rustfs_utils::get_env_bool(
+                    rustfs_config::ENV_SHARD_INTEGRITY_FLEET_CONFIRMED,
+                    rustfs_config::DEFAULT_SHARD_INTEGRITY_FLEET_CONFIRMED,
+                )
+        }
         match self.shard_integrity_write_mode {
             Some(ShardIntegrityWriteMode::Protected) => true,
             Some(ShardIntegrityWriteMode::Legacy) => false,
             None if self.data_movement => false,
             None => {
-                rustfs_utils::get_env_bool(rustfs_config::ENV_SHARD_INTEGRITY_WRITE, rustfs_config::DEFAULT_SHARD_INTEGRITY_WRITE)
-                    && rustfs_utils::get_env_bool(
-                        rustfs_config::ENV_SHARD_INTEGRITY_FLEET_CONFIRMED,
-                        rustfs_config::DEFAULT_SHARD_INTEGRITY_FLEET_CONFIRMED,
-                    )
+                #[cfg(test)]
+                {
+                    read_env()
+                }
+                #[cfg(not(test))]
+                {
+                    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(read_env);
+                    *ENABLED
+                }
             }
         }
     }
