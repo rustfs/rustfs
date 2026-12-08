@@ -5016,11 +5016,13 @@ mod tests {
         let set = &store.pools[0].disk_set[0];
         let returning_key = dirs[3].path().join(bucket).join("object");
         let before_outage = snapshot(&returning_key);
-        // A missing slot can be renewed by the endpoint monitor. Keep its
-        // original identity attached while rejecting I/O until explicit return.
-        disks[3].close().await.expect("stop returning drive's health monitor");
+        // Simulate a recoverable outage on the attached handle. Reconnect
+        // retires the old handle even when it cannot publish a replacement.
+        let crate::disk::Disk::Local(returning_disk) = disks[3].as_ref() else {
+            panic!("fixture must provide a local disk");
+        };
+        returning_disk.stop_monitoring().await;
         disks[3].force_offline_for_test();
-        set.connect_disks().await;
         assert!(Arc::ptr_eq(set.disks.read().await[3].as_ref().unwrap(), &disks[3]));
         assert_eq!(disks[3].runtime_state(), crate::disk::health_state::RuntimeDriveHealthState::Offline);
         assert!(matches!(discover(&disks[3], bucket, Some("object")).await, Err(DiskError::FaultyDisk)));
@@ -5047,6 +5049,9 @@ mod tests {
         assert_eq!(snapshot(&returning_key), before_outage, "offline peer retains both deleted versions");
         assert_eq!(disks[3].runtime_state(), crate::disk::health_state::RuntimeDriveHealthState::Offline);
         disks[3].reset_health_for_store_init_retry();
+        returning_disk
+            .check_scanner_handle()
+            .expect("returning disk must retain a usable attached handle");
         let report = store
             .recover_delete_transactions(bucket, &HealOpts::default())
             .await
