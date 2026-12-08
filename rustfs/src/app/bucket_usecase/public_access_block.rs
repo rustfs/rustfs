@@ -78,7 +78,7 @@ impl DefaultBucketUsecase {
                     Err(err) => Err(ApiError::from(err).into()),
                 }
             },
-            tracing::debug_span!("execute_get_public_access_block"),
+            tracing::debug_span!("execute_get_public_access_block", bucket),
         )
         .boxed()
     }

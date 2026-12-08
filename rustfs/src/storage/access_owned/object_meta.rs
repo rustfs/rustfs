@@ -164,42 +164,67 @@ fn authorize_put_object_tagging_erased<'a>(
     })
 }
 
-pub(crate) async fn authorize_replica_tag_repair<R: AuthorizationRequest + ?Sized>(
-    req: &mut R,
-    server: &ServerContextSlot,
-    bucket: &str,
-    key: &str,
-    version_id: &str,
+pub(crate) fn authorize_replica_tag_repair<'a, R: AuthorizationRequest + ?Sized>(
+    req: &'a mut R,
+    server: &'a ServerContextSlot,
+    bucket: &'a str,
+    key: &'a str,
+    version_id: &'a str,
     tags: RequestedObjectTags,
-) -> S3Result<()> {
-    req.install_requested_object_tags(tags);
-    authorize_metadata_mutation(
-        req,
-        server,
-        bucket,
-        key,
-        Some(version_id),
-        Action::S3Action(S3Action::ReplicateTagsAction),
-    )
-    .await
+) -> BoxFuture<'a, S3Result<()>> {
+    authorize_replica_tag_repair_erased(req.as_dyn_mut(), server, bucket, key, version_id, tags)
 }
 
-pub(crate) async fn authorize_replica_checksum_repair<R: AuthorizationRequest + ?Sized>(
-    req: &mut R,
-    server: &ServerContextSlot,
-    bucket: &str,
-    key: &str,
-    version_id: &str,
-) -> S3Result<()> {
-    authorize_metadata_mutation(
-        req,
-        server,
-        bucket,
-        key,
-        Some(version_id),
-        Action::S3Action(S3Action::ReplicateObjectAction),
-    )
-    .await
+fn authorize_replica_tag_repair_erased<'a>(
+    req: &'a mut dyn AuthorizationRequest,
+    server: &'a ServerContextSlot,
+    bucket: &'a str,
+    key: &'a str,
+    version_id: &'a str,
+    tags: RequestedObjectTags,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        req.install_requested_object_tags(tags);
+        authorize_metadata_mutation(
+            req,
+            server,
+            bucket,
+            key,
+            Some(version_id),
+            Action::S3Action(S3Action::ReplicateTagsAction),
+        )
+        .await
+    })
+}
+
+pub(crate) fn authorize_replica_checksum_repair<'a, R: AuthorizationRequest + ?Sized>(
+    req: &'a mut R,
+    server: &'a ServerContextSlot,
+    bucket: &'a str,
+    key: &'a str,
+    version_id: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
+    authorize_replica_checksum_repair_erased(req.as_dyn_mut(), server, bucket, key, version_id)
+}
+
+fn authorize_replica_checksum_repair_erased<'a>(
+    req: &'a mut dyn AuthorizationRequest,
+    server: &'a ServerContextSlot,
+    bucket: &'a str,
+    key: &'a str,
+    version_id: &'a str,
+) -> BoxFuture<'a, S3Result<()>> {
+    Box::pin(async move {
+        authorize_metadata_mutation(
+            req,
+            server,
+            bucket,
+            key,
+            Some(version_id),
+            Action::S3Action(S3Action::ReplicateObjectAction),
+        )
+        .await
+    })
 }
 
 /// Authorize the hold from the decoded XML for the exact version the request names.
