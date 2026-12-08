@@ -790,6 +790,9 @@ impl PartProofReader {
             .await
             .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?
         };
+        if let [_] = self.sources.as_slice() {
+            return read(preferred, window).await.map_err(|_| corrupt());
+        }
         let primary = read(preferred, window);
         tokio::pin!(primary);
         let mut primary_pending = match tokio::time::timeout(std::time::Duration::from_millis(50), primary.as_mut()).await {
