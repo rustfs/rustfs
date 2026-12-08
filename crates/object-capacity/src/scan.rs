@@ -837,7 +837,7 @@ fn scan_dir_blocking(path: &Path, limits: &ScanLimits, cancelled: &AtomicBool) -
         // and always tracked 0 bytes, so it was removed along with the no-op
         // RUSTFS_CAPACITY_MAX_SYMLINK_DEPTH knob (backlog#1018 S12). The root
         // itself is pre-resolved above (backlog#1015).
-        let walker = WalkDir::new(path).follow_links(follow_symlinks).into_iter();
+        let walker = WalkDir::new(path).max_open(10).follow_links(follow_symlinks).into_iter();
 
         for entry_result in walker {
             if cancelled.load(Ordering::Relaxed) {
