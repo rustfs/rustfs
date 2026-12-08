@@ -12853,7 +12853,6 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 let mut prepare_summary = DeleteObjectsStageSummary::new("prepare", prepare_object_count, group_inputs.len());
                 let errors = if let Some(disk) = disk {
                     let disk_namespace_owner = namespace_owner.clone();
-                    let vers = group_inputs.clone();
                     let options = DeleteOptions {
                         old_data_dir: Some(rollback_dir),
                         delete_recovery_bucket_incarnation: opts.expected_bucket_incarnation_id,
@@ -12861,12 +12860,14 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                         ..Default::default()
                     };
                     if let Some(generations) = prepare_generations {
-                        let mut guarded = Vec::new();
+                        let count = group_inputs.len();
+                        let mut guarded = Vec::with_capacity(if all_groups_guarded { count } else { 0 });
                         let mut ordinary = Vec::new();
                         let mut guarded_indices = Vec::new();
                         let mut ordinary_indices = Vec::new();
-                        let count = vers.len();
-                        for (index, (group, generation)) in vers.into_iter().zip(generations.iter().copied()).enumerate() {
+                        for (index, (group, generation)) in
+                            group_inputs.iter().cloned().zip(generations.iter().copied()).enumerate()
+                        {
                             if let Some(generation) = generation {
                                 if !all_groups_guarded {
                                     guarded_indices.push(index);
@@ -12920,12 +12921,12 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                             results
                         }
                     } else if is_meta_bucketname(bucket) {
-                        disk.delete_versions(bucket, vers, options).await
+                        disk.delete_versions(bucket, group_inputs.clone(), options).await
                     } else {
                         dispatch_delete_versions_recoverable_chunked(
                             disk,
                             bucket,
-                            vers,
+                            group_inputs.clone(),
                             options,
                             disk_namespace_owner,
                             namespace_lock_fence,
