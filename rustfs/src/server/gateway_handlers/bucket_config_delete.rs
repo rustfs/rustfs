@@ -120,13 +120,25 @@ macro_rules! config_delete {
         impl Served for $type {
             const METRIC: S3Operation = S3Operation::$type;
 
-            async fn authorize(envelope: &mut RequestEnvelope, request: &Req<Self>) -> S3Result<()> {
-                authorize_bucket_config_mutation(envelope, request.input().as_str(), Action::S3Action(S3Action::$action)).await
+            fn authorize<'a>(
+                envelope: &'a mut RequestEnvelope,
+                request: &'a Req<Self>,
+            ) -> futures::future::BoxFuture<'a, S3Result<()>> {
+                Box::pin(async move {
+                    authorize_bucket_config_mutation(envelope, request.input().as_str(), Action::S3Action(S3Action::$action))
+                        .await
+                })
             }
 
-            async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
-                DefaultBucketUsecase::with_context(context).$execute(envelope, request.input().as_str()).await?;
-                Ok(Resp::new(()))
+            fn execute(
+                context: Option<Arc<AppContext>>,
+                envelope: RequestEnvelope,
+                request: Req<Self>,
+            ) -> futures::future::BoxFuture<'static, S3Result<Resp<Self>>> {
+                Box::pin(async move {
+                    DefaultBucketUsecase::with_context(context).$execute(envelope, request.input().as_str()).await?;
+                    Ok(Resp::new(()))
+                })
             }
         }
     };

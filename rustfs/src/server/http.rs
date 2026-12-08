@@ -125,7 +125,80 @@ type Http3ExternalService = tower::util::BoxCloneService<
     >,
     Box<dyn std::error::Error + Send + Sync>,
 >;
-use tracing::{Span, debug, error, info, instrument, trace, warn};
+
+#[derive(Debug)]
+struct TcpServiceError(EdgeError);
+
+impl std::fmt::Display for TcpServiceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for TcpServiceError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
+struct TcpExternalBody(super::layer::ForegroundResponseBody<tower_http::body::UnsyncBoxBody<Bytes, EdgeError>>);
+
+impl http_body::Body for TcpExternalBody {
+    type Data = Bytes;
+    type Error = TcpServiceError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.0)
+            .poll_frame(cx)
+            .map(|opt| opt.map(|res| res.map_err(TcpServiceError)))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.0.size_hint()
+    }
+}
+
+struct TcpInternodeBody(tower_http::body::UnsyncBoxBody<Bytes, EdgeError>);
+
+impl http_body::Body for TcpInternodeBody {
+    type Data = Bytes;
+    type Error = TcpServiceError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.0)
+            .poll_frame(cx)
+            .map(|opt| opt.map(|res| res.map_err(TcpServiceError)))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.0.size_hint()
+    }
+}
+
+type TcpCoreService = tower::util::BoxCloneService<
+    HttpRequest<Incoming>,
+    Response<super::hybrid::HybridBody<EdgeBody, RpcCompletionBody<tonic::body::Body>>>,
+    EdgeError,
+>;
+
+type TcpExternalService = tower::util::BoxCloneService<HttpRequest<Incoming>, Response<TcpExternalBody>, TcpServiceError>;
+
+type TcpInternodeService = tower::util::BoxCloneService<HttpRequest<Incoming>, Response<TcpInternodeBody>, TcpServiceError>;
+use tracing::{Instrument as _, Span, debug, error, info, trace, warn};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 const LABEL_HTTP_METHOD: &str = "method";
@@ -3091,6 +3164,136 @@ impl<'a> opentelemetry::propagation::Extractor for HeaderMapCarrier<'a> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_tcp_external_stack(
+    service: TcpCoreService,
+    remote_addr: Option<RemoteAddr>,
+    trusted_proxy_layer: Option<rustfs_trusted_proxies::TrustedProxyLayer>,
+    is_console: bool,
+    rate_limit_layer: Option<RateLimitLayer>,
+    connection_is_tls: bool,
+    readiness: Arc<GlobalReadiness>,
+    keystone_auth: Option<Arc<rustfs_keystone::KeystoneAuthProvider>>,
+    compression_config: HttpCompressionConfig,
+    server_ctx: Arc<ServerContextSlot>,
+    vh_domain_hosts: Arc<[String]>,
+) -> TcpExternalService {
+    TcpExternalService::new(
+        ServiceBuilder::new()
+            .map_response(|response: Response<_>| response.map(TcpExternalBody))
+            .map_err(TcpServiceError)
+            .service(external_service_stack!(
+                service,
+                remote_addr,
+                trusted_proxy_layer,
+                is_console,
+                rate_limit_layer,
+                connection_is_tls,
+                readiness,
+                keystone_auth,
+                compression_config,
+                server_ctx,
+                vh_domain_hosts
+            )),
+    )
+}
+
+fn build_tcp_internode_stack(
+    service: TcpCoreService,
+    remote_addr: Option<RemoteAddr>,
+    trusted_proxy_layer: Option<rustfs_trusted_proxies::TrustedProxyLayer>,
+    readiness: Arc<GlobalReadiness>,
+    keystone_auth: Option<Arc<rustfs_keystone::KeystoneAuthProvider>>,
+    compression_config: HttpCompressionConfig,
+) -> TcpInternodeService {
+    let compression_enabled = compression_config.enabled;
+    TcpInternodeService::new(
+        ServiceBuilder::new()
+            .map_response(|response: Response<_>| response.map(TcpInternodeBody))
+            .map_err(TcpServiceError)
+            .layer(AddExtensionLayer::new(remote_addr))
+            .option_layer(remote_addr.map(|ra| AddExtensionLayer::new(ra.0)))
+            .option_layer(trusted_proxy_layer)
+            .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
+            .layer(RequestContextLayer)
+            .layer(EmptyBodyContentLengthCompatLayer)
+            .layer(CatchPanicLayer::new())
+            .layer(ReadinessGateLayer::new(readiness))
+            .layer(KeystoneAuthLayer::new(keystone_auth))
+            // Maintain the in-flight request gauge with an RAII guard so it is
+            // decremented exactly once per request (backlog#806-35). Placed just
+            // outside TraceLayer so the counting window matches the old on_request
+            // timing while avoiding the 5xx double-decrement.
+            .layer(InFlightLayer)
+            .layer(
+                TraceLayer::new_for_http()
+                    .make_span_with(make_http_trace_span)
+                    .on_request(|request: &HttpRequest<_>, span: &Span| {
+                        let _enter = span.enter();
+                        trace!("HTTP request started");
+                        let method_metrics = http_method_metrics(request.method());
+                        // In-flight counting is handled by InFlightLayer's RAII guard
+                        // (backlog#806-35); do not adjust the active-requests gauge here.
+                        method_metrics.requests.increment(1);
+
+                        if let Some(cl) = request.headers().get("content-length")
+                            && let Some(len) = cl.to_str().ok().and_then(|s| s.parse::<u64>().ok())
+                        {
+                            REQUEST_BODY_BYTES_COUNTER.increment(len);
+                            method_metrics.request_body_size.record(len as f64);
+                        }
+                    })
+                    .on_response(trace_on_response)
+                    .on_body_chunk(|chunk: &Bytes, latency: Duration, span: &Span| {
+                        RESP_BODY_BYTES_COUNTER.increment(usize_to_u64_saturating(chunk.len()));
+                        record_response_body_chunk_observation(chunk.len(), latency);
+                        #[cfg(feature = "tracing-chunk-debug")]
+                        {
+                            let _enter = span.enter();
+                            debug!(
+                                chunk_bytes = chunk.len(),
+                                duration_ms = duration_ms(latency),
+                                "HTTP response body chunk sent"
+                            );
+                        }
+                        #[cfg(not(feature = "tracing-chunk-debug"))]
+                        {
+                            let _ = (latency, span);
+                        }
+                    })
+                    .on_eos(|_trailers: Option<&HeaderMap>, stream_duration: Duration, span: &Span| {
+                        record_response_body_stream_duration(stream_duration);
+                        #[cfg(feature = "tracing-chunk-debug")]
+                        {
+                            let _enter = span.enter();
+                            debug!(duration_ms = duration_ms(stream_duration), "HTTP response stream closed");
+                        }
+                        #[cfg(not(feature = "tracing-chunk-debug"))]
+                        {
+                            let _ = (_trailers, stream_duration, span);
+                        }
+                    })
+                    .on_failure(|error, latency: Duration, span: &Span| {
+                        let _enter = span.enter();
+                        // In-flight counting is handled by InFlightLayer's RAII guard
+                        // (backlog#806-35). This hook previously also fired for 5xx
+                        // responses (which ALSO hit on_response), double-decrementing
+                        // the gauge; only the failure metric is recorded here now.
+                        HTTP_TRANSPORT_FAILURES_COUNTER.increment(1);
+                        record_http_transport_failure_if_body_error(&error);
+                        trace!(error = ?error, duration_ms = duration_ms(latency), "HTTP request failure captured by trace layer");
+                    }),
+            )
+            .layer(PropagateRequestIdLayer::x_request_id())
+            .layer(CompressionLayer::new().compress_when(PathAwareHttpCompressionPredicate::new(compression_config)))
+            .option_layer(compression_enabled.then_some(PathCategoryInjectionLayer))
+            // The internode lane only serves `/rustfs/rpc/...` gRPC requests.
+            // Keep safety/observability layers above, but leave S3/REST
+            // compatibility rewrites on the external lane.
+            .service(service),
+    )
+}
+
 /// Process a single incoming TCP connection.
 ///
 /// This function is executed in a new Tokio task, and it will:
@@ -3098,328 +3301,259 @@ impl<'a> opentelemetry::propagation::Extractor for HeaderMapCarrier<'a> {
 /// 2. Build a complete service stack for this connection, including S3, RPC services, and all middleware.
 /// 3. Use Hyper to handle HTTP requests on this connection.
 /// 4. Incorporate connections into the management of elegant closures.
-#[instrument(skip_all, fields(peer_addr = %socket.peer_addr().map(|a| a.to_string()).unwrap_or_else(|_| "unknown".to_string())
-))]
 fn process_connection(
     socket: TcpStream,
     tls_acceptor: Option<Arc<TlsAcceptorHolder>>,
     context: ConnectionContext,
     graceful: Watcher,
     connection_permit: Option<OwnedSemaphorePermit>,
-) -> impl std::future::Future<Output = ()> + Send + 'static {
-    async move {
-        // Hold the connection-cap permit for the lifetime of this task; RAII
-        // release covers TLS handshake failures and normal close alike.
-        let _connection_permit = connection_permit;
-        let ConnectionContext {
-            http_server,
-            internode_http_server,
-            cluster_peer_ips,
-            task_owner,
-            s3_service,
-            compression_config,
-            is_console,
-            vh_domain_hosts,
-            readiness,
-            keystone_auth,
-            trusted_proxy_layer,
-            rate_limit_layer,
-            server_ctx,
-            tls_handshake_timeout,
-            tls_handshake_stop,
-            request_body_idle_timeout,
-        } = context;
+) -> futures::future::BoxFuture<'static, ()> {
+    let span = tracing::info_span!(
+        "process_connection",
+        peer_addr = %socket.peer_addr().map(|a| a.to_string()).unwrap_or_else(|_| "unknown".to_string())
+    );
+    Box::pin(
+        async move {
+            // Hold the connection-cap permit for the lifetime of this task; RAII
+            // release covers TLS handshake failures and normal close alike.
+            let _connection_permit = connection_permit;
+            let ConnectionContext {
+                http_server,
+                internode_http_server,
+                cluster_peer_ips,
+                task_owner,
+                s3_service,
+                compression_config,
+                is_console,
+                vh_domain_hosts,
+                readiness,
+                keystone_auth,
+                trusted_proxy_layer,
+                rate_limit_layer,
+                server_ctx,
+                tls_handshake_timeout,
+                tls_handshake_stop,
+                request_body_idle_timeout,
+            } = context;
 
-        // Whether this listener terminated TLS for this connection; the SSE-C
-        // transport policy needs the connection's own answer, not a
-        // deployment-wide setting.
-        let connection_is_tls = tls_acceptor.is_some();
+            // Whether this listener terminated TLS for this connection; the SSE-C
+            // transport policy needs the connection's own answer, not a
+            // deployment-wide setting.
+            let connection_is_tls = tls_acceptor.is_some();
 
-        // Build the hybrid service per-connection.
-        // Note: NodeService is not Clone (holds LocalPeerS3Client), and the SwiftService
-        // type is feature-gated, so we cannot pre-build the full hybrid service.
-        // The construction cost is negligible (struct wrapping only, no I/O).
-        // Align the server codec limit with the client (both default to
-        // `DEFAULT_GRPC_SERVER_MESSAGE_LEN`, 100 MiB) so `bytes`-carrying unary RPCs are not
-        // capped by tonic's 4 MiB default. Env-overridable via RUSTFS_INTERNODE_RPC_MAX_MESSAGE_SIZE.
-        // Codec size limits live on the generated service servers, so set them before wrapping
-        // each service in the auth interceptor.
-        let rpc_max_message_size = rustfs_protos::internode_rpc_max_message_size();
-        let node_service = InterceptedService::new(
-            NodeServiceServer::new(make_server_for_slot(Arc::clone(&server_ctx)))
-                .max_decoding_message_size(rpc_max_message_size)
-                .max_encoding_message_size(rpc_max_message_size),
-            check_auth,
-        );
-        let heal_control_max_message_size = rustfs_protos::HEAL_CONTROL_RPC_MAX_MESSAGE_SIZE;
-        let heal_control_service = InterceptedService::new(
-            HealControlServiceServer::new(storage::tonic_service::make_heal_control_server_with_cache(
-                server_ctx.heal_topology_fingerprint(),
-            ))
-            .max_decoding_message_size(heal_control_max_message_size)
-            .max_encoding_message_size(heal_control_max_message_size),
-            check_auth,
-        );
-        let tier_mutation_control_max_message_size = rustfs_protos::TIER_MUTATION_RPC_MAX_MESSAGE_SIZE;
-        let tier_mutation_control_service = InterceptedService::new(
-            TierMutationControlServiceServer::new(storage::tonic_service::make_tier_mutation_control_server_for_slot(
-                Arc::clone(&server_ctx),
-            ))
-            .max_decoding_message_size(tier_mutation_control_max_message_size)
-            .max_encoding_message_size(tier_mutation_control_max_message_size),
-            check_auth,
-        );
-        let rpc_service = RpcRequestPathService::new(
-            Routes::new(node_service)
-                .add_service(InterceptedService::new(
-                    storage::tonic_service::make_scanner_control_server_for_slot(Arc::clone(&server_ctx)),
-                    check_auth,
+            // Build the hybrid service per-connection.
+            // Note: NodeService is not Clone (holds LocalPeerS3Client), and the SwiftService
+            // type is feature-gated, so we cannot pre-build the full hybrid service.
+            // The construction cost is negligible (struct wrapping only, no I/O).
+            // Align the server codec limit with the client (both default to
+            // `DEFAULT_GRPC_SERVER_MESSAGE_LEN`, 100 MiB) so `bytes`-carrying unary RPCs are not
+            // capped by tonic's 4 MiB default. Env-overridable via RUSTFS_INTERNODE_RPC_MAX_MESSAGE_SIZE.
+            // Codec size limits live on the generated service servers, so set them before wrapping
+            // each service in the auth interceptor.
+            let rpc_max_message_size = rustfs_protos::internode_rpc_max_message_size();
+            let node_service = InterceptedService::new(
+                NodeServiceServer::new(make_server_for_slot(Arc::clone(&server_ctx)))
+                    .max_decoding_message_size(rpc_max_message_size)
+                    .max_encoding_message_size(rpc_max_message_size),
+                check_auth,
+            );
+            let heal_control_max_message_size = rustfs_protos::HEAL_CONTROL_RPC_MAX_MESSAGE_SIZE;
+            let heal_control_service = InterceptedService::new(
+                HealControlServiceServer::new(storage::tonic_service::make_heal_control_server_with_cache(
+                    server_ctx.heal_topology_fingerprint(),
                 ))
-                .add_service(heal_control_service)
-                .add_service(tier_mutation_control_service)
-                .prepare(),
-        );
+                .max_decoding_message_size(heal_control_max_message_size)
+                .max_encoding_message_size(heal_control_max_message_size),
+                check_auth,
+            );
+            let tier_mutation_control_max_message_size = rustfs_protos::TIER_MUTATION_RPC_MAX_MESSAGE_SIZE;
+            let tier_mutation_control_service = InterceptedService::new(
+                TierMutationControlServiceServer::new(storage::tonic_service::make_tier_mutation_control_server_for_slot(
+                    Arc::clone(&server_ctx),
+                ))
+                .max_decoding_message_size(tier_mutation_control_max_message_size)
+                .max_encoding_message_size(tier_mutation_control_max_message_size),
+                check_auth,
+            );
+            let rpc_service = RpcRequestPathService::new(
+                Routes::new(node_service)
+                    .add_service(InterceptedService::new(
+                        storage::tonic_service::make_scanner_control_server_for_slot(Arc::clone(&server_ctx)),
+                        check_auth,
+                    ))
+                    .add_service(heal_control_service)
+                    .add_service(tier_mutation_control_service)
+                    .prepare(),
+            );
 
-        #[cfg(feature = "swift")]
-        let s3_service = SwiftService::new(!is_console, None, s3_service);
-        let http_service =
-            EarlyResponseBodyService::new(s3_service, request_body_idle_timeout).with_task_owner(task_owner.clone());
-        #[cfg(not(feature = "internode-transport"))]
-        let http_service = InternodeRpcService::new(http_service);
-        #[cfg(feature = "internode-transport")]
-        let http_service =
-            InternodeRpcService::with_external_control(http_service, if is_console { None } else { server_ctx.peer_control() });
+            #[cfg(feature = "swift")]
+            let s3_service = SwiftService::new(!is_console, None, s3_service);
+            let http_service =
+                EarlyResponseBodyService::new(s3_service, request_body_idle_timeout).with_task_owner(task_owner.clone());
+            #[cfg(not(feature = "internode-transport"))]
+            let http_service = InternodeRpcService::new(http_service);
+            #[cfg(feature = "internode-transport")]
+            let http_service = InternodeRpcService::with_external_control(
+                http_service,
+                if is_console { None } else { server_ctx.peer_control() },
+            );
 
-        let external_service = hybrid(http_service.clone(), rpc_service.clone());
-        let internode_service = hybrid(http_service, rpc_service);
+            let core_service = TcpCoreService::new(hybrid(http_service, rpc_service));
 
-        let remote_addr = match socket.peer_addr() {
-            Ok(addr) => Some(RemoteAddr(addr)),
-            Err(e) => {
-                warn!(
-                    event = EVENT_PEER_ADDR_UNAVAILABLE,
-                    component = LOG_COMPONENT_SERVER,
-                    subsystem = LOG_SUBSYSTEM_HTTP,
-                    error = %e,
-                    "Failed to obtain peer address; policy evaluation may fall back to a default source IP"
-                );
-                None
-            }
-        };
-        // ── Canonical External Middleware Stack Order (outermost → innermost) ──
-        // This order MUST be preserved across refactorings.
-        // Only AddExtensionLayer (layers 1-2) are per-connection; layers 3-24 are stateless or conditional.
-        //
-        //  1. AddExtensionLayer<RemoteAddr>           — per-connection peer address
-        //  2. AddExtensionLayer<SocketAddr>           — per-connection raw socket addr (TrustedProxy)
-        //  3. TrustedProxyLayer                       — conditional, parses X-Forwarded-For
-        //  4. MapRequest                              — HTTP/3 forwarded-proto normalization
-        //  5. ExternalRequestContextLayer             — S3 canonical ID / control-plane propagated ID
-        //  6. StsQueryApiCompatLayer                  — route-scoped STS envelopes, including outer short-circuit errors
-        //  7. EmptyBodyContentLengthCompatLayer       — adds Content-Length: 0 for admin, console and internode routes (S3 half retired)
-        //  8. CatchPanicLayer                         — panic → 500
-        //  9. RateLimitLayer                          — conditional (external stack only), per-client 429 throttling
-        // 10. SsecTransportLayer                      — SSE-C plaintext transport check / RUSTFS_SSE_C_REQUIRE_TLS
-        // 11. ReadinessGateLayer                      — blocks until ready
-        // 12. KeystoneAuthLayer                       — X-Auth-Token validation
-        // 13. InFlightLayer                           — RAII in-flight request gauge guard
-        // 14. TraceLayer                              — request span creation + metrics
-        // 15. RequestLoggingLayer                     — single completion event per request
-        // 16. CompressionLayer                        — response compression predicate (whitelist, path-aware)
-        // 17. PathCategoryInjectionLayer              — conditional, injects path category when compression is enabled
-        // 18. IcebergRestErrorCompatLayer             — Iceberg REST JSON error compatibility
-        // 19. PostObjectLocationFixLayer              — absolute, encoded POST Object Location
-        // 20. ConditionalCorsLayer                    — S3 API CORS
-        // 21. RedirectLayer                           — console redirect (conditional)
-        // 22. BodylessStatusFixLayer                  — clears body for 1xx/204/205/304 responses across gateway/website/console
-        // 23. HeadRequestBodyFixLayer                 — strips actual body bytes from HEAD responses across gateway/website/console
-        // 24. PublicHealthEndpointLayer               — handles public health before the stack
-        // `tests::stack_census` and `tests::middleware_matrix_census` pin this 24-layer order
-        // against the real `external_service_stack!` expansion. Per T2.12 (rustfs/backlog#2771),
-        // the five S3-only s3s patch layers were deleted (SigV4HeaderGuard, S3ErrorMessageCompat,
-        // DoubleSlashListBucketsCompat, VirtualHostStyleHint, ObjectAttributesEtagFix), while
-        // layers 6, 7, 18, 22 and 23 in `server::legacy_compat` remain retained on the outer stack
-        // for their active non-S3 / shared outer-edge responsibilities.
-        // The internode lane below intentionally keeps only the shared
-        // transport/auth/observability subset needed by `/rustfs/rpc/...`.
-        // ─────────────────────────────────────────────────────────────
-        let build_external_stack = |service| {
-            external_service_stack!(
-                service,
+            let remote_addr = match socket.peer_addr() {
+                Ok(addr) => Some(RemoteAddr(addr)),
+                Err(e) => {
+                    warn!(
+                        event = EVENT_PEER_ADDR_UNAVAILABLE,
+                        component = LOG_COMPONENT_SERVER,
+                        subsystem = LOG_SUBSYSTEM_HTTP,
+                        error = %e,
+                        "Failed to obtain peer address; policy evaluation may fall back to a default source IP"
+                    );
+                    None
+                }
+            };
+            // ── Canonical External Middleware Stack Order (outermost → innermost) ──
+            // This order MUST be preserved across refactorings.
+            // Only AddExtensionLayer (layers 1-2) are per-connection; layers 3-24 are stateless or conditional.
+            //
+            //  1. AddExtensionLayer<RemoteAddr>           — per-connection peer address
+            //  2. AddExtensionLayer<SocketAddr>           — per-connection raw socket addr (TrustedProxy)
+            //  3. TrustedProxyLayer                       — conditional, parses X-Forwarded-For
+            //  4. MapRequest                              — HTTP/3 forwarded-proto normalization
+            //  5. ExternalRequestContextLayer             — S3 canonical ID / control-plane propagated ID
+            //  6. StsQueryApiCompatLayer                  — route-scoped STS envelopes, including outer short-circuit errors
+            //  7. EmptyBodyContentLengthCompatLayer       — adds Content-Length: 0 for admin, console and internode routes (S3 half retired)
+            //  8. CatchPanicLayer                         — panic → 500
+            //  9. RateLimitLayer                          — conditional (external stack only), per-client 429 throttling
+            // 10. SsecTransportLayer                      — SSE-C plaintext transport check / RUSTFS_SSE_C_REQUIRE_TLS
+            // 11. ReadinessGateLayer                      — blocks until ready
+            // 12. KeystoneAuthLayer                       — X-Auth-Token validation
+            // 13. InFlightLayer                           — RAII in-flight request gauge guard
+            // 14. TraceLayer                              — request span creation + metrics
+            // 15. RequestLoggingLayer                     — single completion event per request
+            // 16. CompressionLayer                        — response compression predicate (whitelist, path-aware)
+            // 17. PathCategoryInjectionLayer              — conditional, injects path category when compression is enabled
+            // 18. IcebergRestErrorCompatLayer             — Iceberg REST JSON error compatibility
+            // 19. PostObjectLocationFixLayer              — absolute, encoded POST Object Location
+            // 20. ConditionalCorsLayer                    — S3 API CORS
+            // 21. RedirectLayer                           — console redirect (conditional)
+            // 22. BodylessStatusFixLayer                  — clears body for 1xx/204/205/304 responses across gateway/website/console
+            // 23. HeadRequestBodyFixLayer                 — strips actual body bytes from HEAD responses across gateway/website/console
+            // 24. PublicHealthEndpointLayer               — handles public health before the stack
+            // `tests::stack_census` and `tests::middleware_matrix_census` pin this 24-layer order
+            // against the real `external_service_stack!` expansion. Per T2.12 (rustfs/backlog#2771),
+            // the five S3-only s3s patch layers were deleted (SigV4HeaderGuard, S3ErrorMessageCompat,
+            // DoubleSlashListBucketsCompat, VirtualHostStyleHint, ObjectAttributesEtagFix), while
+            // layers 6, 7, 18, 22 and 23 in `server::legacy_compat` remain retained on the outer stack
+            // for their active non-S3 / shared outer-edge responsibilities.
+            // The internode lane below intentionally keeps only the shared
+            // transport/auth/observability subset needed by `/rustfs/rpc/...`.
+            // ─────────────────────────────────────────────────────────────
+            let external_stack_service = build_tcp_external_stack(
+                core_service.clone(),
                 remote_addr,
                 trusted_proxy_layer.clone(),
                 is_console,
-                rate_limit_layer.clone(),
+                rate_limit_layer,
                 connection_is_tls,
                 readiness.clone(),
                 keystone_auth.clone(),
                 compression_config.clone(),
-                server_ctx.clone(),
-                vh_domain_hosts.clone()
-            )
-        };
-        let build_internode_stack = |service| {
-            ServiceBuilder::new()
-                .layer(AddExtensionLayer::new(remote_addr))
-                .option_layer(remote_addr.map(|ra| AddExtensionLayer::new(ra.0)))
-                .option_layer(trusted_proxy_layer.clone())
-                .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
-                .layer(RequestContextLayer)
-                .layer(EmptyBodyContentLengthCompatLayer)
-                .layer(CatchPanicLayer::new())
-                .layer(ReadinessGateLayer::new(readiness.clone()))
-                .layer(KeystoneAuthLayer::new(keystone_auth.clone()))
-                // Maintain the in-flight request gauge with an RAII guard so it is
-                // decremented exactly once per request (backlog#806-35). Placed just
-                // outside TraceLayer so the counting window matches the old on_request
-                // timing while avoiding the 5xx double-decrement.
-                .layer(InFlightLayer)
-                .layer(
-                    TraceLayer::new_for_http()
-                        .make_span_with(make_http_trace_span)
-                        .on_request(|request: &HttpRequest<_>, span: &Span| {
-                            let _enter = span.enter();
-                            trace!("HTTP request started");
-                            let method_metrics = http_method_metrics(request.method());
-                            // In-flight counting is handled by InFlightLayer's RAII guard
-                            // (backlog#806-35); do not adjust the active-requests gauge here.
-                            method_metrics.requests.increment(1);
+                server_ctx,
+                vh_domain_hosts,
+            );
+            let internode_stack_service = build_tcp_internode_stack(
+                core_service,
+                remote_addr,
+                trusted_proxy_layer,
+                readiness,
+                keystone_auth,
+                compression_config,
+            );
+            let hybrid_service = PathDispatchService::new(external_stack_service, internode_stack_service);
 
-                            if let Some(cl) = request.headers().get("content-length")
-                                && let Some(len) = cl.to_str().ok().and_then(|s| s.parse::<u64>().ok())
-                            {
-                                REQUEST_BODY_BYTES_COUNTER.increment(len);
-                                method_metrics.request_body_size.record(len as f64);
-                            }
-                        })
-                        .on_response(trace_on_response)
-                        .on_body_chunk(|chunk: &Bytes, latency: Duration, span: &Span| {
-                            RESP_BODY_BYTES_COUNTER.increment(usize_to_u64_saturating(chunk.len()));
-                            record_response_body_chunk_observation(chunk.len(), latency);
-                            #[cfg(feature = "tracing-chunk-debug")]
-                            {
-                                let _enter = span.enter();
-                                debug!(chunk_bytes = chunk.len(), duration_ms = duration_ms(latency), "HTTP response body chunk sent");
-                            }
-                            #[cfg(not(feature = "tracing-chunk-debug"))]
-                            {
-                                let _ = (latency, span);
-                            }
-                        })
-                        .on_eos(|_trailers: Option<&HeaderMap>, stream_duration: Duration, span: &Span| {
-                            record_response_body_stream_duration(stream_duration);
-                            #[cfg(feature = "tracing-chunk-debug")]
-                            {
-                                let _enter = span.enter();
-                                debug!(duration_ms = duration_ms(stream_duration), "HTTP response stream closed");
-                            }
-                            #[cfg(not(feature = "tracing-chunk-debug"))]
-                            {
-                                let _ = (_trailers, stream_duration, span);
-                            }
-                        })
-                        .on_failure(|error, latency: Duration, span: &Span| {
-                            let _enter = span.enter();
-                            // In-flight counting is handled by InFlightLayer's RAII guard
-                            // (backlog#806-35). This hook previously also fired for 5xx
-                            // responses (which ALSO hit on_response), double-decrementing
-                            // the gauge; only the failure metric is recorded here now.
-                            HTTP_TRANSPORT_FAILURES_COUNTER.increment(1);
-                            record_http_transport_failure_if_body_error(&error);
-                            trace!(error = ?error, duration_ms = duration_ms(latency), "HTTP request failure captured by trace layer");
-                        }),
-                )
-                .layer(PropagateRequestIdLayer::x_request_id())
-                .layer(CompressionLayer::new().compress_when(PathAwareHttpCompressionPredicate::new(compression_config.clone())))
-                .option_layer(compression_config.enabled.then_some(PathCategoryInjectionLayer))
-                // The internode lane only serves `/rustfs/rpc/...` gRPC requests.
-                // Keep safety/observability layers above, but leave S3/REST
-                // compatibility rewrites on the external lane.
-                .service(service)
-        };
-        let external_stack_service = build_external_stack(external_service);
-        let internode_stack_service = build_internode_stack(internode_service);
-        let hybrid_service = PathDispatchService::new(external_stack_service, internode_stack_service);
-
-        #[cfg(test)]
-        let hybrid_service = HttpLeafTestService {
-            inner: hybrid_service,
-            control: task_owner.test_control(),
-        };
-        let hybrid_service = TowerToHyperService::new(hybrid_service);
-
-        let conn_server = || {
-            if !is_console
-                && let Some(remote) = remote_addr
-                && cluster_peer_ips.contains(remote.0.ip())
-            {
-                &internode_http_server
-            } else {
-                &http_server
-            }
-        };
-
-        // Decide whether to handle HTTPS or HTTP connections based on the existence of TLS Acceptor
-        if let Some(holder) = tls_acceptor {
-            trace!("TLS handshake start");
-            let peer_addr = socket
-                .peer_addr()
-                .ok()
-                .map_or_else(|| "unknown".to_string(), |addr| addr.to_string());
-            let acceptor = holder.get();
             #[cfg(test)]
-            if let Some(control) = task_owner.test_control() {
-                control.tls_handshake_started.cancel();
-            }
-            let accepted = tokio::select! {
-                biased;
-                () = tls_handshake_stop.cancelled() => return,
-                accepted = accept_tls_with_deadline(&acceptor, socket, tls_handshake_timeout) => accepted,
+            let hybrid_service = HttpLeafTestService {
+                inner: hybrid_service,
+                control: task_owner.test_control(),
             };
-            match accepted {
-                Ok(tls_socket) => {
-                    trace!("TLS handshake successful");
-                    let stream = TokioIo::new(tls_socket);
-                    let conn = conn_server().serve_connection(stream, hybrid_service);
-                    if let Err(err) = graceful.watch(conn).await {
-                        handle_connection_error(Some(peer_addr.as_str()), &*err);
+            let hybrid_service = TowerToHyperService::new(hybrid_service);
+
+            let conn_server = || {
+                if !is_console
+                    && let Some(remote) = remote_addr
+                    && cluster_peer_ips.contains(remote.0.ip())
+                {
+                    &internode_http_server
+                } else {
+                    &http_server
+                }
+            };
+
+            // Decide whether to handle HTTPS or HTTP connections based on the existence of TLS Acceptor
+            if let Some(holder) = tls_acceptor {
+                trace!("TLS handshake start");
+                let peer_addr = socket
+                    .peer_addr()
+                    .ok()
+                    .map_or_else(|| "unknown".to_string(), |addr| addr.to_string());
+                let acceptor = holder.get();
+                #[cfg(test)]
+                if let Some(control) = task_owner.test_control() {
+                    control.tls_handshake_started.cancel();
+                }
+                let accepted = tokio::select! {
+                    biased;
+                    () = tls_handshake_stop.cancelled() => return,
+                    accepted = accept_tls_with_deadline(&acceptor, socket, tls_handshake_timeout) => accepted,
+                };
+                match accepted {
+                    Ok(tls_socket) => {
+                        trace!("TLS handshake successful");
+                        let stream = TokioIo::new(tls_socket);
+                        let conn = conn_server().serve_connection(stream, hybrid_service);
+                        if let Err(err) = graceful.watch(conn).await {
+                            handle_connection_error(Some(peer_addr.as_str()), &*err);
+                        }
+                    }
+                    Err(TlsAcceptFailure::Timeout) => {
+                        let kind = TlsHandshakeFailureKind::Timeout;
+                        let err = format!("TLS handshake did not complete within {}s", tls_handshake_timeout.as_secs());
+                        log_tls_handshake_failure(&peer_addr, kind, &err);
+                        counter!("rustfs_tls_handshake_failures", &[("failure_type", kind.as_str())]).increment(1);
+
+                        return;
+                    }
+                    Err(TlsAcceptFailure::Handshake(err)) => {
+                        let err_str = err.to_string();
+                        let kind = TlsHandshakeFailureKind::classify(&err_str);
+                        log_tls_handshake_failure(&peer_addr, kind, &err);
+                        counter!("rustfs_tls_handshake_failures", &[("failure_type", kind.as_str())]).increment(1);
+                        trace!(
+                            peer_addr = %peer_addr,
+                            error_type = %std::any::type_name_of_val(&err),
+                            error_details = %err,
+                            "TLS handshake failure details"
+                        );
+
+                        return;
                     }
                 }
-                Err(TlsAcceptFailure::Timeout) => {
-                    let kind = TlsHandshakeFailureKind::Timeout;
-                    let err = format!("TLS handshake did not complete within {}s", tls_handshake_timeout.as_secs());
-                    log_tls_handshake_failure(&peer_addr, kind, &err);
-                    counter!("rustfs_tls_handshake_failures", &[("failure_type", kind.as_str())]).increment(1);
-
-                    return;
+                trace!("TLS handshake success");
+            } else {
+                trace!("HTTP connection handling start");
+                let peer_addr = socket.peer_addr().ok().map(|addr| addr.to_string());
+                let stream = TokioIo::new(socket);
+                let conn = conn_server().serve_connection(stream, hybrid_service);
+                if let Err(err) = graceful.watch(conn).await {
+                    handle_connection_error(peer_addr.as_deref(), &*err);
                 }
-                Err(TlsAcceptFailure::Handshake(err)) => {
-                    let err_str = err.to_string();
-                    let kind = TlsHandshakeFailureKind::classify(&err_str);
-                    log_tls_handshake_failure(&peer_addr, kind, &err);
-                    counter!("rustfs_tls_handshake_failures", &[("failure_type", kind.as_str())]).increment(1);
-                    trace!(
-                        peer_addr = %peer_addr,
-                        error_type = %std::any::type_name_of_val(&err),
-                        error_details = %err,
-                        "TLS handshake failure details"
-                    );
-
-                    return;
-                }
-            }
-            trace!("TLS handshake success");
-        } else {
-            trace!("HTTP connection handling start");
-            let peer_addr = socket.peer_addr().ok().map(|addr| addr.to_string());
-            let stream = TokioIo::new(socket);
-            let conn = conn_server().serve_connection(stream, hybrid_service);
-            if let Err(err) = graceful.watch(conn).await {
-                handle_connection_error(peer_addr.as_deref(), &*err);
-            }
-            trace!("HTTP connection handling finished");
-        };
-    }
+                trace!("HTTP connection handling finished");
+            };
+        }
+        .instrument(span),
+    )
 }
 
 /// Handles connection errors by logging them with appropriate severity

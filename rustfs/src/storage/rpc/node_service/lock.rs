@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::NodeService;
+use futures::future::BoxFuture;
 use rustfs_lock::{BatchAcquireOutcome, LockRequest};
 use rustfs_protos::proto_gen::node_service::*;
 use tokio::time::Instant;
@@ -69,41 +70,43 @@ fn lock_result_from_error(error: impl Into<String>) -> GenerallyLockResult {
 /// coordinator heartbeat) rather than `Err`. `error_info` is reserved for genuine RPC/backend
 /// errors. TODO(backlog#899): maintainers to confirm whether not-found should instead carry a
 /// distinguishable error_info prefix that `RemoteClient::refresh` decodes explicitly.
-async fn refresh_lock(
-    lock_client: &std::sync::Arc<dyn rustfs_lock::client::LockClient>,
-    args: &LockRequest,
-) -> GenerallyLockResponse {
-    if args
-        .owner_incarnation
-        .is_some_and(|incarnation| rustfs_lock::client::local::is_local_owner_incarnation_retired(&args.owner, incarnation))
-    {
-        return GenerallyLockResponse {
-            success: false,
-            error_info: None,
-            lock_info: None,
-            ..Default::default()
-        };
-    }
-    match lock_client.refresh(&args.lock_id).await {
-        Ok(true) => GenerallyLockResponse {
-            success: true,
-            error_info: None,
-            lock_info: None,
-            ..Default::default()
-        },
-        Ok(false) => GenerallyLockResponse {
-            success: false,
-            error_info: None,
-            lock_info: None,
-            ..Default::default()
-        },
-        Err(err) => GenerallyLockResponse {
-            success: false,
-            error_info: Some(format!("can not refresh, resource: {0}, err: {1}", args.resource, err)),
-            lock_info: None,
-            ..Default::default()
-        },
-    }
+fn refresh_lock<'a>(
+    lock_client: &'a std::sync::Arc<dyn rustfs_lock::client::LockClient>,
+    args: &'a LockRequest,
+) -> BoxFuture<'a, GenerallyLockResponse> {
+    Box::pin(async move {
+        if args
+            .owner_incarnation
+            .is_some_and(|incarnation| rustfs_lock::client::local::is_local_owner_incarnation_retired(&args.owner, incarnation))
+        {
+            return GenerallyLockResponse {
+                success: false,
+                error_info: None,
+                lock_info: None,
+                ..Default::default()
+            };
+        }
+        match lock_client.refresh(&args.lock_id).await {
+            Ok(true) => GenerallyLockResponse {
+                success: true,
+                error_info: None,
+                lock_info: None,
+                ..Default::default()
+            },
+            Ok(false) => GenerallyLockResponse {
+                success: false,
+                error_info: None,
+                lock_info: None,
+                ..Default::default()
+            },
+            Err(err) => GenerallyLockResponse {
+                success: false,
+                error_info: Some(format!("can not refresh, resource: {0}, err: {1}", args.resource, err)),
+                lock_info: None,
+                ..Default::default()
+            },
+        }
+    })
 }
 
 fn lock_result_from_release(lock_id: &rustfs_lock::LockId, success: bool) -> GenerallyLockResult {
@@ -120,49 +123,53 @@ fn lock_result_from_release(lock_id: &rustfs_lock::LockId, success: bool) -> Gen
     }
 }
 
-async fn release_lock(
-    lock_client: &std::sync::Arc<dyn rustfs_lock::client::LockClient>,
-    args: &LockRequest,
-) -> GenerallyLockResponse {
-    match lock_client.release(&args.lock_id).await {
-        Ok(success) => {
-            let result = lock_result_from_release(&args.lock_id, success);
-            GenerallyLockResponse {
-                success: result.success,
-                error_info: result.error_info,
-                lock_info: None,
-                release_status: result.release_status,
-                cache_fence_stamp: None,
+fn release_lock<'a>(
+    lock_client: &'a std::sync::Arc<dyn rustfs_lock::client::LockClient>,
+    args: &'a LockRequest,
+) -> BoxFuture<'a, GenerallyLockResponse> {
+    Box::pin(async move {
+        match lock_client.release(&args.lock_id).await {
+            Ok(success) => {
+                let result = lock_result_from_release(&args.lock_id, success);
+                GenerallyLockResponse {
+                    success: result.success,
+                    error_info: result.error_info,
+                    lock_info: None,
+                    release_status: result.release_status,
+                    cache_fence_stamp: None,
+                }
             }
+            Err(err) => GenerallyLockResponse {
+                success: false,
+                error_info: Some(format!(
+                    "can not unlock, resource: {0}, owner: {1}, err: {2}",
+                    args.resource, args.owner, err
+                )),
+                lock_info: None,
+                ..Default::default()
+            },
         }
-        Err(err) => GenerallyLockResponse {
-            success: false,
-            error_info: Some(format!(
-                "can not unlock, resource: {0}, owner: {1}, err: {2}",
-                args.resource, args.owner, err
-            )),
-            lock_info: None,
-            ..Default::default()
-        },
-    }
+    })
 }
 
-async fn release_locks_batch(
-    lock_client: &std::sync::Arc<dyn rustfs_lock::client::LockClient>,
-    requests: &[LockRequest],
-) -> Vec<GenerallyLockResult> {
-    let lock_ids: Vec<rustfs_lock::LockId> = requests.iter().map(|req| req.lock_id.clone()).collect();
-    match lock_client.release_locks_batch(&lock_ids).await {
-        Ok(batch_results) => (0..lock_ids.len())
-            .map(|result_idx| match (lock_ids.get(result_idx), batch_results.get(result_idx)) {
-                (Some(lock_id), Some(&success)) => lock_result_from_release(lock_id, success),
-                _ => lock_result_from_error(format!("unlock response index out of range: {result_idx}")),
-            })
-            .collect(),
-        Err(err) => (0..lock_ids.len())
-            .map(|_| lock_result_from_error(format!("can not batch unlock, err: {err}")))
-            .collect(),
-    }
+fn release_locks_batch<'a>(
+    lock_client: &'a std::sync::Arc<dyn rustfs_lock::client::LockClient>,
+    requests: &'a [LockRequest],
+) -> BoxFuture<'a, Vec<GenerallyLockResult>> {
+    Box::pin(async move {
+        let lock_ids: Vec<rustfs_lock::LockId> = requests.iter().map(|req| req.lock_id.clone()).collect();
+        match lock_client.release_locks_batch(&lock_ids).await {
+            Ok(batch_results) => (0..lock_ids.len())
+                .map(|result_idx| match (lock_ids.get(result_idx), batch_results.get(result_idx)) {
+                    (Some(lock_id), Some(&success)) => lock_result_from_release(lock_id, success),
+                    _ => lock_result_from_error(format!("unlock response index out of range: {result_idx}")),
+                })
+                .collect(),
+            Err(err) => (0..lock_ids.len())
+                .map(|_| lock_result_from_error(format!("can not batch unlock, err: {err}")))
+                .collect(),
+        }
+    })
 }
 
 /// Maximum accepted past age (`now - signed_at`) and forward skew (`signed_at - now`)
@@ -202,328 +209,357 @@ fn request_signed_timestamp<T>(request: &Request<T>) -> Option<i64> {
         .and_then(|value| value.parse::<i64>().ok())
 }
 
-async fn observe_inbound_lock_incarnation(owner: &str, owner_incarnation: Option<uuid::Uuid>, signed_at: Option<i64>) {
-    let Some(incarnation) = owner_incarnation.filter(|id| !id.is_nil()) else {
-        return;
-    };
-    if owner.trim().is_empty() {
-        return;
-    }
-    let (reclaimed, retired_incarnations) =
-        rustfs_lock::client::local::observe_inbound_owner_incarnation_and_reclaim(owner, incarnation, signed_at).await;
-    if reclaimed > 0 {
-        tracing::info!(
-            event = "internode_peer_locks_reclaimed_on_inbound_incarnation",
-            component = "rpc",
-            subsystem = "node_service_lock",
-            owner = %owner,
-            new_incarnation = %incarnation,
-            retired_incarnations = ?retired_incarnations,
-            reclaimed,
-            "Reclaimed stale local lock guards after observing new inbound peer incarnation"
-        );
-    }
-}
-
-async fn observe_inbound_lock_batch_incarnations(requests: &[LockRequest], signed_at: Option<i64>) {
-    let mut seen: Vec<(&str, uuid::Uuid)> = Vec::new();
-    for request in requests {
-        let Some(incarnation) = request.owner_incarnation.filter(|id| !id.is_nil()) else {
-            continue;
+fn observe_inbound_lock_incarnation<'a>(
+    owner: &'a str,
+    owner_incarnation: Option<uuid::Uuid>,
+    signed_at: Option<i64>,
+) -> BoxFuture<'a, ()> {
+    Box::pin(async move {
+        let Some(incarnation) = owner_incarnation.filter(|id| !id.is_nil()) else {
+            return;
         };
-        let owner = request.owner.as_str();
         if owner.trim().is_empty() {
-            continue;
+            return;
         }
-        if seen
-            .iter()
-            .any(|(seen_owner, seen_incarnation)| *seen_incarnation == incarnation && seen_owner.eq_ignore_ascii_case(owner))
-        {
-            continue;
+        let (reclaimed, retired_incarnations) =
+            rustfs_lock::client::local::observe_inbound_owner_incarnation_and_reclaim(owner, incarnation, signed_at).await;
+        if reclaimed > 0 {
+            tracing::info!(
+                event = "internode_peer_locks_reclaimed_on_inbound_incarnation",
+                component = "rpc",
+                subsystem = "node_service_lock",
+                owner = %owner,
+                new_incarnation = %incarnation,
+                retired_incarnations = ?retired_incarnations,
+                reclaimed,
+                "Reclaimed stale local lock guards after observing new inbound peer incarnation"
+            );
         }
-        seen.push((owner, incarnation));
-        observe_inbound_lock_incarnation(owner, Some(incarnation), signed_at).await;
-    }
+    })
 }
 
-async fn acquire_lock_for_request(
-    lock_client: &std::sync::Arc<dyn rustfs_lock::client::LockClient>,
-    args: &LockRequest,
+fn observe_inbound_lock_batch_incarnations<'a>(requests: &'a [LockRequest], signed_at: Option<i64>) -> BoxFuture<'a, ()> {
+    Box::pin(async move {
+        let mut seen: Vec<(&str, uuid::Uuid)> = Vec::new();
+        for request in requests {
+            let Some(incarnation) = request.owner_incarnation.filter(|id| !id.is_nil()) else {
+                continue;
+            };
+            let owner = request.owner.as_str();
+            if owner.trim().is_empty() {
+                continue;
+            }
+            if seen
+                .iter()
+                .any(|(seen_owner, seen_incarnation)| *seen_incarnation == incarnation && seen_owner.eq_ignore_ascii_case(owner))
+            {
+                continue;
+            }
+            seen.push((owner, incarnation));
+            observe_inbound_lock_incarnation(owner, Some(incarnation), signed_at).await;
+        }
+    })
+}
+
+fn acquire_lock_for_request<'a>(
+    lock_client: &'a std::sync::Arc<dyn rustfs_lock::client::LockClient>,
+    args: &'a LockRequest,
     signed_at: Option<i64>,
-) -> GenerallyLockResponse {
-    acquire_lock_for_request_at(lock_client, args, signed_at, time::OffsetDateTime::now_utc().unix_timestamp()).await
+) -> BoxFuture<'a, GenerallyLockResponse> {
+    Box::pin(async move {
+        acquire_lock_for_request_at(lock_client, args, signed_at, time::OffsetDateTime::now_utc().unix_timestamp()).await
+    })
 }
 
-async fn acquire_lock_for_request_at(
-    lock_client: &std::sync::Arc<dyn rustfs_lock::client::LockClient>,
-    args: &LockRequest,
+fn acquire_lock_for_request_at<'a>(
+    lock_client: &'a std::sync::Arc<dyn rustfs_lock::client::LockClient>,
+    args: &'a LockRequest,
     signed_at: Option<i64>,
     now_unix_secs: i64,
-) -> GenerallyLockResponse {
-    if let Err(reason) = validate_inbound_lock_signed_timestamp(signed_at, now_unix_secs) {
-        return GenerallyLockResponse {
-            success: false,
-            error_info: Some(reason.to_string()),
-            lock_info: None,
-            ..Default::default()
-        };
-    }
-    observe_inbound_lock_incarnation(&args.owner, args.owner_incarnation, signed_at).await;
-    match lock_client.acquire_lock(args).await {
-        Ok(result) => {
-            // Serialize lock_info if available
-            let lock_info_json = result.lock_info.as_ref().and_then(|info| serde_json::to_string(info).ok());
-            GenerallyLockResponse {
-                success: result.success,
-                error_info: result.error,
-                lock_info: lock_info_json,
-                cache_fence_stamp: result.cache_fence_stamp.map(|stamp| stamp.encode().to_vec().into()),
+) -> BoxFuture<'a, GenerallyLockResponse> {
+    Box::pin(async move {
+        if let Err(reason) = validate_inbound_lock_signed_timestamp(signed_at, now_unix_secs) {
+            return GenerallyLockResponse {
+                success: false,
+                error_info: Some(reason.to_string()),
+                lock_info: None,
                 ..Default::default()
-            }
+            };
         }
-        Err(err) => GenerallyLockResponse {
-            success: false,
-            error_info: Some(format!(
-                "can not lock, resource: {0}, owner: {1}, err: {2}",
-                args.resource, args.owner, err
-            )),
-            lock_info: None,
-            ..Default::default()
-        },
-    }
-}
-
-async fn acquire_locks_batch_for_request(
-    lock_client: &std::sync::Arc<dyn rustfs_lock::client::LockClient>,
-    valid_requests: &[LockRequest],
-    deadline: Instant,
-    signed_at: Option<i64>,
-) -> Vec<BatchAcquireOutcome> {
-    acquire_locks_batch_for_request_at(
-        lock_client,
-        valid_requests,
-        deadline,
-        signed_at,
-        time::OffsetDateTime::now_utc().unix_timestamp(),
-    )
-    .await
-}
-
-async fn acquire_locks_batch_for_request_at(
-    lock_client: &std::sync::Arc<dyn rustfs_lock::client::LockClient>,
-    valid_requests: &[LockRequest],
-    deadline: Instant,
-    signed_at: Option<i64>,
-    now_unix_secs: i64,
-) -> Vec<BatchAcquireOutcome> {
-    if let Err(reason) = validate_inbound_lock_signed_timestamp(signed_at, now_unix_secs) {
-        return valid_requests
-            .iter()
-            .map(|_| BatchAcquireOutcome::TerminalNoGrant {
-                error: rustfs_lock::LockError::internal(reason),
-            })
-            .collect();
-    }
-    observe_inbound_lock_batch_incarnations(valid_requests, signed_at).await;
-    lock_client.acquire_locks_batch_until(valid_requests, deadline).await
-}
-
-impl NodeService {
-    pub(super) async fn handle_refresh(
-        &self,
-        request: Request<GenerallyLockRequest>,
-    ) -> Result<Response<GenerallyLockResponse>, Status> {
-        let request = request.into_inner();
-        let args: LockRequest = match serde_json::from_str(&request.args) {
-            Ok(args) => args,
-            Err(err) => {
-                return Ok(Response::new(GenerallyLockResponse {
-                    success: false,
-                    error_info: Some(format!("can not decode args, err: {err}")),
-                    lock_info: None,
-                    ..Default::default()
-                }));
-            }
-        };
-
-        let lock_client = self.get_lock_client()?;
-        Ok(Response::new(refresh_lock(&lock_client, &args).await))
-    }
-
-    pub(super) async fn handle_force_un_lock(
-        &self,
-        request: Request<GenerallyLockRequest>,
-    ) -> Result<Response<GenerallyLockResponse>, Status> {
-        let request = request.into_inner();
-        let args: LockRequest = match serde_json::from_str(&request.args) {
-            Ok(args) => args,
-            Err(err) => {
-                return Ok(Response::new(GenerallyLockResponse {
-                    success: false,
-                    error_info: Some(format!("can not decode args, err: {err}")),
-                    lock_info: None,
-                    ..Default::default()
-                }));
-            }
-        };
-
-        let lock_client = self.get_lock_client()?;
-        match lock_client.force_release(&args.lock_id).await {
-            Ok(success) => {
-                let result = lock_result_from_release(&args.lock_id, success);
-                Ok(Response::new(GenerallyLockResponse {
+        observe_inbound_lock_incarnation(&args.owner, args.owner_incarnation, signed_at).await;
+        match lock_client.acquire_lock(args).await {
+            Ok(result) => {
+                // Serialize lock_info if available
+                let lock_info_json = result.lock_info.as_ref().and_then(|info| serde_json::to_string(info).ok());
+                GenerallyLockResponse {
                     success: result.success,
-                    error_info: result.error_info,
-                    lock_info: None,
-                    release_status: result.release_status,
-                    cache_fence_stamp: None,
-                }))
+                    error_info: result.error,
+                    lock_info: lock_info_json,
+                    cache_fence_stamp: result.cache_fence_stamp.map(|stamp| stamp.encode().to_vec().into()),
+                    ..Default::default()
+                }
             }
-            Err(err) => Ok(Response::new(GenerallyLockResponse {
+            Err(err) => GenerallyLockResponse {
                 success: false,
                 error_info: Some(format!(
-                    "can not force_unlock, resource: {0}, owner: {1}, err: {2}",
+                    "can not lock, resource: {0}, owner: {1}, err: {2}",
                     args.resource, args.owner, err
                 )),
                 lock_info: None,
                 ..Default::default()
-            })),
+            },
         }
-    }
+    })
+}
 
-    pub(super) async fn handle_un_lock(
-        &self,
-        request: Request<GenerallyLockRequest>,
-    ) -> Result<Response<GenerallyLockResponse>, Status> {
-        let request = request.into_inner();
-        let args: LockRequest = match serde_json::from_str(&request.args) {
-            Ok(args) => args,
-            Err(err) => {
-                return Ok(Response::new(GenerallyLockResponse {
-                    success: false,
-                    error_info: Some(format!("can not decode args, err: {err}")),
-                    lock_info: None,
-                    ..Default::default()
-                }));
-            }
-        };
+fn acquire_locks_batch_for_request<'a>(
+    lock_client: &'a std::sync::Arc<dyn rustfs_lock::client::LockClient>,
+    valid_requests: &'a [LockRequest],
+    deadline: Instant,
+    signed_at: Option<i64>,
+) -> BoxFuture<'a, Vec<BatchAcquireOutcome>> {
+    Box::pin(async move {
+        acquire_locks_batch_for_request_at(
+            lock_client,
+            valid_requests,
+            deadline,
+            signed_at,
+            time::OffsetDateTime::now_utc().unix_timestamp(),
+        )
+        .await
+    })
+}
 
-        let lock_client = self.get_lock_client()?;
-        Ok(Response::new(release_lock(&lock_client, &args).await))
-    }
-
-    pub(super) async fn handle_lock(
-        &self,
-        request: Request<GenerallyLockRequest>,
-    ) -> Result<Response<GenerallyLockResponse>, Status> {
-        let signed_at = request_signed_timestamp(&request);
-        #[cfg(feature = "e2e-test-hooks")]
-        let request_id = super::e2e_rpc_delay::request_id(&request);
-        let request = request.into_inner();
-        // Parse the request to extract resource and owner
-        let args: LockRequest = match serde_json::from_str(&request.args) {
-            Ok(args) => args,
-            Err(err) => {
-                return Ok(Response::new(GenerallyLockResponse {
-                    success: false,
-                    error_info: Some(format!("can not decode args, err: {err}")),
-                    lock_info: None,
-                    ..Default::default()
-                }));
-            }
-        };
-
-        #[cfg(feature = "e2e-test-hooks")]
-        super::e2e_rpc_delay::locks(super::e2e_rpc_delay::Method::Lock, std::slice::from_ref(&args), request_id.as_deref()).await;
-        let lock_client = self.get_lock_client()?;
-        Ok(Response::new(acquire_lock_for_request(&lock_client, &args, signed_at).await))
-    }
-
-    pub(super) async fn handle_lock_batch(
-        &self,
-        request: Request<BatchGenerallyLockRequest>,
-    ) -> Result<Response<BatchGenerallyLockResponse>, Status> {
-        let entered = Instant::now();
-        let signed_at = request_signed_timestamp(&request);
-        #[cfg(feature = "e2e-test-hooks")]
-        let request_id = super::e2e_rpc_delay::request_id(&request);
-        let request = request.into_inner();
-        let mut results = vec![lock_result_from_error("request was not processed"); request.args.len()];
-        let mut valid_requests = Vec::with_capacity(request.args.len());
-        let mut valid_indices = Vec::with_capacity(request.args.len());
-
-        for (idx, arg) in request.args.iter().enumerate() {
-            match serde_json::from_str::<LockRequest>(arg) {
-                Ok(args) => {
-                    valid_requests.push(args);
-                    valid_indices.push(idx);
-                }
-                Err(err) => {
-                    results[idx] = GenerallyLockResult {
-                        acquire_status: LockAcquireStatus::RejectedNoGrant.into(),
-                        ..lock_result_from_error(format!("can not decode args, err: {err}"))
-                    };
-                }
-            }
-        }
-
-        if !valid_requests.is_empty() {
-            #[cfg(feature = "e2e-test-hooks")]
-            if valid_requests.len() == request.args.len() {
-                super::e2e_rpc_delay::locks(super::e2e_rpc_delay::Method::LockBatch, &valid_requests, request_id.as_deref())
-                    .await;
-            }
-            let lock_client = self.get_lock_client()?;
-            // The payload's wait budget also pays for decoding and handler admission.
-            let wait = valid_requests
+fn acquire_locks_batch_for_request_at<'a>(
+    lock_client: &'a std::sync::Arc<dyn rustfs_lock::client::LockClient>,
+    valid_requests: &'a [LockRequest],
+    deadline: Instant,
+    signed_at: Option<i64>,
+    now_unix_secs: i64,
+) -> BoxFuture<'a, Vec<BatchAcquireOutcome>> {
+    Box::pin(async move {
+        if let Err(reason) = validate_inbound_lock_signed_timestamp(signed_at, now_unix_secs) {
+            return valid_requests
                 .iter()
-                .map(|request| request.acquire_timeout)
-                .max()
-                .unwrap_or_default();
-            let deadline = entered.checked_add(wait).unwrap_or(entered);
-            let batch_results = acquire_locks_batch_for_request(&lock_client, &valid_requests, deadline, signed_at).await;
-            for (result_idx, outcome) in batch_results.into_iter().enumerate() {
-                if let Some(request_idx) = valid_indices.get(result_idx) {
-                    results[*request_idx] = lock_result_from_acquire(outcome);
-                }
-            }
+                .map(|_| BatchAcquireOutcome::TerminalNoGrant {
+                    error: rustfs_lock::LockError::internal(reason),
+                })
+                .collect();
         }
+        observe_inbound_lock_batch_incarnations(valid_requests, signed_at).await;
+        lock_client.acquire_locks_batch_until(valid_requests, deadline).await
+    })
+}
 
-        Ok(Response::new(BatchGenerallyLockResponse { results }))
+impl NodeService {
+    pub(super) fn handle_refresh<'a>(
+        &'a self,
+        request: Request<GenerallyLockRequest>,
+    ) -> BoxFuture<'a, Result<Response<GenerallyLockResponse>, Status>> {
+        Box::pin(async move {
+            let request = request.into_inner();
+            let args: LockRequest = match serde_json::from_str(&request.args) {
+                Ok(args) => args,
+                Err(err) => {
+                    return Ok(Response::new(GenerallyLockResponse {
+                        success: false,
+                        error_info: Some(format!("can not decode args, err: {err}")),
+                        lock_info: None,
+                        ..Default::default()
+                    }));
+                }
+            };
+
+            let lock_client = self.get_lock_client()?;
+            Ok(Response::new(refresh_lock(&lock_client, &args).await))
+        })
     }
 
-    pub(super) async fn handle_un_lock_batch(
-        &self,
-        request: Request<BatchGenerallyLockRequest>,
-    ) -> Result<Response<BatchGenerallyLockResponse>, Status> {
-        let request = request.into_inner();
-        let mut results = vec![lock_result_from_error("request was not processed"); request.args.len()];
-        let mut valid_requests = Vec::with_capacity(request.args.len());
-        let mut valid_indices = Vec::with_capacity(request.args.len());
-
-        for (idx, arg) in request.args.iter().enumerate() {
-            match serde_json::from_str::<LockRequest>(arg) {
-                Ok(args) => {
-                    valid_requests.push(args);
-                    valid_indices.push(idx);
-                }
+    pub(super) fn handle_force_un_lock<'a>(
+        &'a self,
+        request: Request<GenerallyLockRequest>,
+    ) -> BoxFuture<'a, Result<Response<GenerallyLockResponse>, Status>> {
+        Box::pin(async move {
+            let request = request.into_inner();
+            let args: LockRequest = match serde_json::from_str(&request.args) {
+                Ok(args) => args,
                 Err(err) => {
-                    results[idx] = lock_result_from_error(format!("can not decode args, err: {err}"));
+                    return Ok(Response::new(GenerallyLockResponse {
+                        success: false,
+                        error_info: Some(format!("can not decode args, err: {err}")),
+                        lock_info: None,
+                        ..Default::default()
+                    }));
                 }
-            }
-        }
+            };
 
-        if !valid_requests.is_empty() {
             let lock_client = self.get_lock_client()?;
-            let batch_results = release_locks_batch(&lock_client, &valid_requests).await;
-            for (result_idx, result) in batch_results.into_iter().enumerate() {
-                if let Some(request_idx) = valid_indices.get(result_idx) {
-                    results[*request_idx] = result;
+            match lock_client.force_release(&args.lock_id).await {
+                Ok(success) => {
+                    let result = lock_result_from_release(&args.lock_id, success);
+                    Ok(Response::new(GenerallyLockResponse {
+                        success: result.success,
+                        error_info: result.error_info,
+                        lock_info: None,
+                        release_status: result.release_status,
+                        cache_fence_stamp: None,
+                    }))
+                }
+                Err(err) => Ok(Response::new(GenerallyLockResponse {
+                    success: false,
+                    error_info: Some(format!(
+                        "can not force_unlock, resource: {0}, owner: {1}, err: {2}",
+                        args.resource, args.owner, err
+                    )),
+                    lock_info: None,
+                    ..Default::default()
+                })),
+            }
+        })
+    }
+
+    pub(super) fn handle_un_lock<'a>(
+        &'a self,
+        request: Request<GenerallyLockRequest>,
+    ) -> BoxFuture<'a, Result<Response<GenerallyLockResponse>, Status>> {
+        Box::pin(async move {
+            let request = request.into_inner();
+            let args: LockRequest = match serde_json::from_str(&request.args) {
+                Ok(args) => args,
+                Err(err) => {
+                    return Ok(Response::new(GenerallyLockResponse {
+                        success: false,
+                        error_info: Some(format!("can not decode args, err: {err}")),
+                        lock_info: None,
+                        ..Default::default()
+                    }));
+                }
+            };
+
+            let lock_client = self.get_lock_client()?;
+            Ok(Response::new(release_lock(&lock_client, &args).await))
+        })
+    }
+
+    pub(super) fn handle_lock<'a>(
+        &'a self,
+        request: Request<GenerallyLockRequest>,
+    ) -> BoxFuture<'a, Result<Response<GenerallyLockResponse>, Status>> {
+        Box::pin(async move {
+            let signed_at = request_signed_timestamp(&request);
+            #[cfg(feature = "e2e-test-hooks")]
+            let request_id = super::e2e_rpc_delay::request_id(&request);
+            let request = request.into_inner();
+            // Parse the request to extract resource and owner
+            let args: LockRequest = match serde_json::from_str(&request.args) {
+                Ok(args) => args,
+                Err(err) => {
+                    return Ok(Response::new(GenerallyLockResponse {
+                        success: false,
+                        error_info: Some(format!("can not decode args, err: {err}")),
+                        lock_info: None,
+                        ..Default::default()
+                    }));
+                }
+            };
+
+            #[cfg(feature = "e2e-test-hooks")]
+            super::e2e_rpc_delay::locks(super::e2e_rpc_delay::Method::Lock, std::slice::from_ref(&args), request_id.as_deref())
+                .await;
+            let lock_client = self.get_lock_client()?;
+            Ok(Response::new(acquire_lock_for_request(&lock_client, &args, signed_at).await))
+        })
+    }
+
+    pub(super) fn handle_lock_batch<'a>(
+        &'a self,
+        request: Request<BatchGenerallyLockRequest>,
+    ) -> BoxFuture<'a, Result<Response<BatchGenerallyLockResponse>, Status>> {
+        Box::pin(async move {
+            let entered = Instant::now();
+            let signed_at = request_signed_timestamp(&request);
+            #[cfg(feature = "e2e-test-hooks")]
+            let request_id = super::e2e_rpc_delay::request_id(&request);
+            let request = request.into_inner();
+            let mut results = vec![lock_result_from_error("request was not processed"); request.args.len()];
+            let mut valid_requests = Vec::with_capacity(request.args.len());
+            let mut valid_indices = Vec::with_capacity(request.args.len());
+
+            for (idx, arg) in request.args.iter().enumerate() {
+                match serde_json::from_str::<LockRequest>(arg) {
+                    Ok(args) => {
+                        valid_requests.push(args);
+                        valid_indices.push(idx);
+                    }
+                    Err(err) => {
+                        results[idx] = GenerallyLockResult {
+                            acquire_status: LockAcquireStatus::RejectedNoGrant.into(),
+                            ..lock_result_from_error(format!("can not decode args, err: {err}"))
+                        };
+                    }
                 }
             }
-        }
 
-        Ok(Response::new(BatchGenerallyLockResponse { results }))
+            if !valid_requests.is_empty() {
+                #[cfg(feature = "e2e-test-hooks")]
+                if valid_requests.len() == request.args.len() {
+                    super::e2e_rpc_delay::locks(super::e2e_rpc_delay::Method::LockBatch, &valid_requests, request_id.as_deref())
+                        .await;
+                }
+                let lock_client = self.get_lock_client()?;
+                // The payload's wait budget also pays for decoding and handler admission.
+                let wait = valid_requests
+                    .iter()
+                    .map(|request| request.acquire_timeout)
+                    .max()
+                    .unwrap_or_default();
+                let deadline = entered.checked_add(wait).unwrap_or(entered);
+                let batch_results = acquire_locks_batch_for_request(&lock_client, &valid_requests, deadline, signed_at).await;
+                for (result_idx, outcome) in batch_results.into_iter().enumerate() {
+                    if let Some(request_idx) = valid_indices.get(result_idx) {
+                        results[*request_idx] = lock_result_from_acquire(outcome);
+                    }
+                }
+            }
+
+            Ok(Response::new(BatchGenerallyLockResponse { results }))
+        })
+    }
+
+    pub(super) fn handle_un_lock_batch<'a>(
+        &'a self,
+        request: Request<BatchGenerallyLockRequest>,
+    ) -> BoxFuture<'a, Result<Response<BatchGenerallyLockResponse>, Status>> {
+        Box::pin(async move {
+            let request = request.into_inner();
+            let mut results = vec![lock_result_from_error("request was not processed"); request.args.len()];
+            let mut valid_requests = Vec::with_capacity(request.args.len());
+            let mut valid_indices = Vec::with_capacity(request.args.len());
+
+            for (idx, arg) in request.args.iter().enumerate() {
+                match serde_json::from_str::<LockRequest>(arg) {
+                    Ok(args) => {
+                        valid_requests.push(args);
+                        valid_indices.push(idx);
+                    }
+                    Err(err) => {
+                        results[idx] = lock_result_from_error(format!("can not decode args, err: {err}"));
+                    }
+                }
+            }
+
+            if !valid_requests.is_empty() {
+                let lock_client = self.get_lock_client()?;
+                let batch_results = release_locks_batch(&lock_client, &valid_requests).await;
+                for (result_idx, result) in batch_results.into_iter().enumerate() {
+                    if let Some(request_idx) = valid_indices.get(result_idx) {
+                        results[*request_idx] = result;
+                    }
+                }
+            }
+
+            Ok(Response::new(BatchGenerallyLockResponse { results }))
+        })
     }
 }
 

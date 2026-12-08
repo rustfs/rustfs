@@ -24,6 +24,8 @@ use super::storage_api::managed::{
     StorageBucketId,
 };
 
+pub(crate) type ManagedBucketSnapshotList = Vec<(BucketHandle, Arc<managed::BucketMetadata>)>;
+
 use super::storage_api::bucket_usecase::StorageObjectInfo as ObjectInfo;
 #[cfg(test)]
 use super::storage_api::bucket_usecase::access::ReqInfo;
@@ -87,6 +89,7 @@ use crate::site_replication::{
     site_replication_bucket_meta_hook, site_replication_make_bucket_hook, with_site_replication_bucket_mutation_lock,
 };
 use crate::storage::storage_api::lock_bucket_targets_metadata;
+use futures::{FutureExt as _, future::BoxFuture};
 use http::StatusCode;
 use metrics::counter;
 use rustfs_config::RUSTFS_REGION;
@@ -179,30 +182,33 @@ impl BucketOperationAdmission {
         }
     }
 
-    async fn acquire(&self, operation: &'static str) -> S3Result<(OwnedSemaphorePermit, OwnedSemaphorePermit)> {
-        // Reserve the entire operation before mutation, including post-commit
-        // work that can outlive both its execution slot and the request.
-        let in_flight = self.in_flight.clone().try_acquire_owned().map_err(|err| match err {
-            TryAcquireError::NoPermits => bucket_admission_slow_down(operation, "in-flight limit reached"),
-            TryAcquireError::Closed => bucket_admission_closed(operation),
-        })?;
-        match self.active.clone().try_acquire_owned() {
-            Ok(permit) => return Ok((permit, in_flight)),
-            Err(TryAcquireError::Closed) => return Err(bucket_admission_closed(operation)),
-            Err(TryAcquireError::NoPermits) => {}
-        }
+    fn acquire(&self, operation: &'static str) -> BoxFuture<'_, S3Result<(OwnedSemaphorePermit, OwnedSemaphorePermit)>> {
+        async move {
+            // Reserve the entire operation before mutation, including post-commit
+            // work that can outlive both its execution slot and the request.
+            let in_flight = self.in_flight.clone().try_acquire_owned().map_err(|err| match err {
+                TryAcquireError::NoPermits => bucket_admission_slow_down(operation, "in-flight limit reached"),
+                TryAcquireError::Closed => bucket_admission_closed(operation),
+            })?;
+            match self.active.clone().try_acquire_owned() {
+                Ok(permit) => return Ok((permit, in_flight)),
+                Err(TryAcquireError::Closed) => return Err(bucket_admission_closed(operation)),
+                Err(TryAcquireError::NoPermits) => {}
+            }
 
-        // Wait on the request task; only admitted mutations become detached tasks.
-        // The queue permit bounds waiting requests and is released on cancellation.
-        let _waiting = self.waiting.try_acquire().map_err(|err| match err {
-            TryAcquireError::NoPermits => bucket_admission_slow_down(operation, "queue is full"),
-            TryAcquireError::Closed => bucket_admission_closed(operation),
-        })?;
-        let active = tokio::time::timeout(BUCKET_OPERATION_QUEUE_TIMEOUT, self.active.clone().acquire_owned())
-            .await
-            .map_err(|_| bucket_admission_slow_down(operation, "queue wait timed out"))?
-            .map_err(|_| bucket_admission_closed(operation))?;
-        Ok((active, in_flight))
+            // Wait on the request task; only admitted mutations become detached tasks.
+            // The queue permit bounds waiting requests and is released on cancellation.
+            let _waiting = self.waiting.try_acquire().map_err(|err| match err {
+                TryAcquireError::NoPermits => bucket_admission_slow_down(operation, "queue is full"),
+                TryAcquireError::Closed => bucket_admission_closed(operation),
+            })?;
+            let active = tokio::time::timeout(BUCKET_OPERATION_QUEUE_TIMEOUT, self.active.clone().acquire_owned())
+                .await
+                .map_err(|_| bucket_admission_slow_down(operation, "queue wait timed out"))?
+                .map_err(|_| bucket_admission_closed(operation))?;
+            Ok((active, in_flight))
+        }
+        .boxed()
     }
 }
 
@@ -223,27 +229,33 @@ fn serialize_config<T: BucketConfigXml>(value: &T) -> S3Result<Vec<u8>> {
     serialize(value).map_err(to_internal_error)
 }
 
-async fn update_bucket_config_for_incarnation(
-    bucket: &str,
-    config_file: &str,
+fn update_bucket_config_for_incarnation<'a>(
+    bucket: &'a str,
+    config_file: &'a str,
     data: Vec<u8>,
     expected_incarnation_id: Option<uuid::Uuid>,
-) -> Result<time::OffsetDateTime, StorageError> {
-    match expected_incarnation_id {
-        Some(incarnation_id) => metadata_sys::update_if_incarnation(bucket, config_file, data, incarnation_id).await,
-        None => metadata_sys::update(bucket, config_file, data).await,
+) -> BoxFuture<'a, Result<time::OffsetDateTime, StorageError>> {
+    async move {
+        match expected_incarnation_id {
+            Some(incarnation_id) => metadata_sys::update_if_incarnation(bucket, config_file, data, incarnation_id).await,
+            None => metadata_sys::update(bucket, config_file, data).await,
+        }
     }
+    .boxed()
 }
 
-async fn delete_bucket_config_for_incarnation(
-    bucket: &str,
-    config_file: &str,
+fn delete_bucket_config_for_incarnation<'a>(
+    bucket: &'a str,
+    config_file: &'a str,
     expected_incarnation_id: Option<uuid::Uuid>,
-) -> Result<time::OffsetDateTime, StorageError> {
-    match expected_incarnation_id {
-        Some(incarnation_id) => metadata_sys::delete_if_incarnation(bucket, config_file, incarnation_id).await,
-        None => metadata_sys::delete(bucket, config_file).await,
+) -> BoxFuture<'a, Result<time::OffsetDateTime, StorageError>> {
+    async move {
+        match expected_incarnation_id {
+            Some(incarnation_id) => metadata_sys::delete_if_incarnation(bucket, config_file, incarnation_id).await,
+            None => metadata_sys::delete(bucket, config_file).await,
+        }
     }
+    .boxed()
 }
 
 fn to_internal_error(err: impl Display) -> S3Error {
@@ -261,41 +273,44 @@ fn sr_bucket_meta_item(bucket: String, item_type: &str) -> SRBucketMeta {
     }
 }
 
-async fn notify_bucket_metadata_reload(
+fn notify_bucket_metadata_reload(
     bucket: String,
     operation: &'static str,
     request_context: Option<request_context::RequestContext>,
     scanner_maintenance_change: bool,
-) {
-    notify_bucket_metadata_reload_with_context(bucket, operation, request_context, scanner_maintenance_change, None).await;
+) -> BoxFuture<'static, ()> {
+    notify_bucket_metadata_reload_with_context(bucket, operation, request_context, scanner_maintenance_change, None)
 }
 
-pub(crate) async fn publish_hourly_lifecycle_update(
+pub(crate) fn publish_hourly_lifecycle_update<'a>(
     bucket: String,
     store: Arc<ECStore>,
     context: Arc<AppContext>,
     request_context: Option<request_context::RequestContext>,
-    config: &metadata_sys::HourlyLifecycleConfiguration,
-) {
-    notify_bucket_metadata_reload_with_context(
-        bucket.clone(),
-        "put hourly lifecycle",
-        request_context.clone(),
-        true,
-        Some(context),
-    )
-    .await;
-    if config.has_active_rules("") {
-        lifecycle::spawn_expiry_scan(store, bucket, request_context);
+    config: &'a metadata_sys::HourlyLifecycleConfiguration,
+) -> BoxFuture<'a, ()> {
+    async move {
+        notify_bucket_metadata_reload_with_context(
+            bucket.clone(),
+            "put hourly lifecycle",
+            request_context.clone(),
+            true,
+            Some(context),
+        )
+        .await;
+        if config.has_active_rules("") {
+            lifecycle::spawn_expiry_scan(store, bucket, request_context);
+        }
     }
+    .boxed()
 }
 
-pub(crate) async fn notify_table_bucket_metadata_reload(
+pub(crate) fn notify_table_bucket_metadata_reload(
     bucket: String,
     operation: &'static str,
     app_context: Option<Arc<AppContext>>,
-) {
-    notify_bucket_metadata_reload_with_context(bucket, operation, None, false, app_context).await;
+) -> BoxFuture<'static, ()> {
+    notify_bucket_metadata_reload_with_context(bucket, operation, None, false, app_context)
 }
 
 #[cfg(test)]
@@ -347,45 +362,48 @@ fn record_bucket_metadata_reload(bucket: &str, completed: bool, operation: &'sta
     });
 }
 
-async fn notify_bucket_metadata_reload_with_context(
+fn notify_bucket_metadata_reload_with_context(
     bucket: String,
     operation: &'static str,
     request_context: Option<request_context::RequestContext>,
     scanner_maintenance_change: bool,
     app_context: Option<Arc<AppContext>>,
-) {
-    #[cfg(test)]
-    record_bucket_metadata_reload(&bucket, false, operation, scanner_maintenance_change);
-    #[cfg(test)]
-    let observed_bucket = bucket.clone();
+) -> BoxFuture<'static, ()> {
+    async move {
+        #[cfg(test)]
+        record_bucket_metadata_reload(&bucket, false, operation, scanner_maintenance_change);
+        #[cfg(test)]
+        let observed_bucket = bucket.clone();
 
-    record_local_scanner_maintenance_reload(&bucket, scanner_maintenance_change);
-    // Keep reload detached across request cancellation, but wait before a healthy peer can serve the previous config.
-    let (completed_tx, completed_rx) = tokio::sync::oneshot::channel();
-    spawn_background_with_context(request_context, async move {
-        let notification_sys = if let Some(context) = app_context.as_deref() {
-            current_notification_system_for_context(Some(context))
-        } else {
-            current_notification_system()
-        };
-        if let Some(notification_sys) = notification_sys {
-            let result = if scanner_maintenance_change {
-                notification_sys.load_bucket_metadata_for_scanner_maintenance(&bucket).await
+        record_local_scanner_maintenance_reload(&bucket, scanner_maintenance_change);
+        // Keep reload detached across request cancellation, but wait before a healthy peer can serve the previous config.
+        let (completed_tx, completed_rx) = tokio::sync::oneshot::channel();
+        spawn_background_with_context(request_context, async move {
+            let notification_sys = if let Some(context) = app_context.as_deref() {
+                current_notification_system_for_context(Some(context))
             } else {
-                notification_sys.load_bucket_metadata(&bucket).await
+                current_notification_system()
             };
-            if let Err(err) = result {
-                warn!(bucket = %bucket, error = %err, "failed to notify peers after {operation}");
+            if let Some(notification_sys) = notification_sys {
+                let result = if scanner_maintenance_change {
+                    notification_sys.load_bucket_metadata_for_scanner_maintenance(&bucket).await
+                } else {
+                    notification_sys.load_bucket_metadata(&bucket).await
+                };
+                if let Err(err) = result {
+                    warn!(bucket = %bucket, error = %err, "failed to notify peers after {operation}");
+                }
             }
+            let _ = completed_tx.send(());
+        });
+        let completed = completed_rx.await;
+        #[cfg(test)]
+        if completed.is_ok() {
+            record_bucket_metadata_reload(&observed_bucket, true, operation, scanner_maintenance_change);
         }
-        let _ = completed_tx.send(());
-    });
-    let completed = completed_rx.await;
-    #[cfg(test)]
-    if completed.is_ok() {
-        record_bucket_metadata_reload(&observed_bucket, true, operation, scanner_maintenance_change);
+        let _ = completed;
     }
-    let _ = completed;
+    .boxed()
 }
 
 fn record_local_scanner_maintenance_reload(bucket: &str, scanner_maintenance_change: bool) {
@@ -460,40 +478,46 @@ pub struct DefaultBucketUsecase {
     context: Option<Arc<AppContext>>,
 }
 
-async fn await_bucket_usecase_on_fresh_task<T, F, MakeFuture>(operation: &'static str, make_future: MakeFuture) -> S3Result<T>
+fn await_bucket_usecase_on_fresh_task<T, F, MakeFuture>(
+    operation: &'static str,
+    make_future: MakeFuture,
+) -> BoxFuture<'static, S3Result<T>>
 where
     T: Send + 'static,
     F: Future<Output = S3Result<T>> + Send + 'static,
     MakeFuture: FnOnce(OwnedSemaphorePermit) -> F + Send + 'static,
 {
-    await_bucket_usecase_on_fresh_task_with_admission(operation, Arc::clone(&BUCKET_OPERATION_ADMISSION), make_future).await
+    await_bucket_usecase_on_fresh_task_with_admission(operation, Arc::clone(&BUCKET_OPERATION_ADMISSION), make_future)
 }
 
-async fn await_bucket_usecase_on_fresh_task_with_admission<T, F, MakeFuture>(
+fn await_bucket_usecase_on_fresh_task_with_admission<T, F, MakeFuture>(
     operation: &'static str,
     admission: Arc<BucketOperationAdmission>,
     make_future: MakeFuture,
-) -> S3Result<T>
+) -> BoxFuture<'static, S3Result<T>>
 where
     T: Send + 'static,
     F: Future<Output = S3Result<T>> + Send + 'static,
     MakeFuture: FnOnce(OwnedSemaphorePermit) -> F + Send + 'static,
 {
-    let (mutation_permit, in_flight) = admission.acquire(operation).await?;
-    let future = async move {
-        let _in_flight = in_flight;
-        make_future(mutation_permit).await
-    };
-    #[cfg(feature = "diagnostic-read-version-caller")]
-    let future = diagnostic::with_captured_read_version_context(diagnostic::ReadVersionContextBoundary::BucketTask, future);
-    #[cfg(not(feature = "diagnostic-read-version-caller"))]
-    let future = rustfs_io_metrics::s3_http_metrics::with_s3_http_operation_context(
-        rustfs_io_metrics::s3_http_metrics::current_s3_http_operation_context(),
-        future,
-    );
-    tokio::spawn(future.in_current_span())
-        .await
-        .map_err(|err| S3Error::with_message(S3ErrorCode::InternalError, format!("{operation} task failed: {err}")))?
+    async move {
+        let (mutation_permit, in_flight) = admission.acquire(operation).await?;
+        let future = async move {
+            let _in_flight = in_flight;
+            make_future(mutation_permit).await
+        };
+        #[cfg(feature = "diagnostic-read-version-caller")]
+        let future = diagnostic::with_captured_read_version_context(diagnostic::ReadVersionContextBoundary::BucketTask, future);
+        #[cfg(not(feature = "diagnostic-read-version-caller"))]
+        let future = rustfs_io_metrics::s3_http_metrics::with_s3_http_operation_context(
+            rustfs_io_metrics::s3_http_metrics::current_s3_http_operation_context(),
+            future,
+        );
+        tokio::spawn(future.in_current_span())
+            .await
+            .map_err(|err| S3Error::with_message(S3ErrorCode::InternalError, format!("{operation} task failed: {err}")))?
+    }
+    .boxed()
 }
 
 fn is_managed_bucket_absent_error(error: &StorageError) -> bool {
@@ -506,32 +530,35 @@ fn is_managed_bucket_absent_error(error: &StorageError) -> bool {
     )
 }
 
-async fn acquire_managed_bucket_incarnation_fence_checked(
-    store: &Arc<ECStore>,
-    bucket_id: &str,
+fn acquire_managed_bucket_incarnation_fence_checked<'a>(
+    store: &'a Arc<ECStore>,
+    bucket_id: &'a str,
     expected: uuid::Uuid,
-) -> Result<BucketIncarnationFenceGuard, StorageError> {
-    match managed::acquire_bucket_incarnation_fence(store, bucket_id, expected).await {
-        Ok(guard) => Ok(guard),
-        Err(error) if is_managed_bucket_absent_error(&error) => Err(StorageError::BucketNotFound(bucket_id.to_owned())),
-        Err(error)
-            if matches!(
-                &error,
-                StorageError::Io(io_err)
-                    if io_err
-                        .to_string()
-                        .contains("bucket incarnation metadata is not authoritative")
-            ) =>
-        {
-            match managed::get_bucket_metadata(store, bucket_id).await {
-                Err(meta_err) if is_managed_bucket_absent_error(&meta_err) => {
-                    Err(StorageError::BucketNotFound(bucket_id.to_owned()))
+) -> BoxFuture<'a, Result<BucketIncarnationFenceGuard, StorageError>> {
+    async move {
+        match managed::acquire_bucket_incarnation_fence(store, bucket_id, expected).await {
+            Ok(guard) => Ok(guard),
+            Err(error) if is_managed_bucket_absent_error(&error) => Err(StorageError::BucketNotFound(bucket_id.to_owned())),
+            Err(error)
+                if matches!(
+                    &error,
+                    StorageError::Io(io_err)
+                        if io_err
+                            .to_string()
+                            .contains("bucket incarnation metadata is not authoritative")
+                ) =>
+            {
+                match managed::get_bucket_metadata(store, bucket_id).await {
+                    Err(meta_err) if is_managed_bucket_absent_error(&meta_err) => {
+                        Err(StorageError::BucketNotFound(bucket_id.to_owned()))
+                    }
+                    Ok(_) | Err(_) => Err(error),
                 }
-                Ok(_) | Err(_) => Err(error),
             }
+            Err(error) => Err(error),
         }
-        Err(error) => Err(error),
     }
+    .boxed()
 }
 
 impl DefaultBucketUsecase {
@@ -574,114 +601,125 @@ impl DefaultBucketUsecase {
         }
     }
 
-    pub(crate) async fn resolve_bucket_handle(
-        &self,
+    pub(crate) fn resolve_bucket_handle<'a>(
+        &'a self,
         kind: BucketKind,
-        account_namespace_id: &AccountNamespaceId,
-        region: &str,
-        public_name: &BucketPublicName,
-    ) -> Result<BucketHandle, BucketResolveError> {
-        let storage_id = self.checked_storage_bucket_id(kind, account_namespace_id, region, public_name)?;
-        let store = self.object_store().ok_or(BucketResolveError::CapabilityUnavailable)?;
-        let metadata = managed::get_bucket_metadata(&store, storage_id.as_str())
-            .await
-            .map_err(|error| match error {
-                StorageError::ConfigNotFound => BucketResolveError::MissingIdentity,
-                other => BucketResolveError::Storage(other),
-            })?;
-        if metadata.bucket_kind()? != kind {
-            return Err(BucketResolveError::KindMismatch);
+        account_namespace_id: &'a AccountNamespaceId,
+        region: &'a str,
+        public_name: &'a BucketPublicName,
+    ) -> BoxFuture<'a, Result<BucketHandle, BucketResolveError>> {
+        async move {
+            let storage_id = self.checked_storage_bucket_id(kind, account_namespace_id, region, public_name)?;
+            let store = self.object_store().ok_or(BucketResolveError::CapabilityUnavailable)?;
+            let metadata = managed::get_bucket_metadata(&store, storage_id.as_str())
+                .await
+                .map_err(|error| match error {
+                    StorageError::ConfigNotFound => BucketResolveError::MissingIdentity,
+                    other => BucketResolveError::Storage(other),
+                })?;
+            if metadata.bucket_kind()? != kind {
+                return Err(BucketResolveError::KindMismatch);
+            }
+            let handle = metadata.bucket_handle(account_namespace_id, region)?;
+            if handle.public_name() != public_name || handle.storage_bucket_id() != &storage_id {
+                return Err(BucketResolveError::IdentityMismatch);
+            }
+            self.validate_bucket_handle(&handle).await?;
+            Ok(handle)
         }
-        let handle = metadata.bucket_handle(account_namespace_id, region)?;
-        if handle.public_name() != public_name || handle.storage_bucket_id() != &storage_id {
-            return Err(BucketResolveError::IdentityMismatch);
-        }
-        self.validate_bucket_handle(&handle).await?;
-        Ok(handle)
+        .boxed()
     }
 
     /// Creation retains the existing lifecycle/metadata/namespace lock order and EC commit behavior.
-    pub(crate) async fn create_managed_bucket(
+    pub(crate) fn create_managed_bucket(
         &self,
         identity: BucketHandle,
         encryption_config_xml: Vec<u8>,
         tagging_config_xml: Vec<u8>,
-    ) -> Result<BucketHandle, BucketResolveError> {
-        if identity.kind() != BucketKind::Vector {
-            return Err(BucketResolveError::KindMismatch);
-        }
-        let expected_storage = self.checked_storage_bucket_id(
-            identity.kind(),
-            identity.account_namespace_id(),
-            identity.region(),
-            identity.public_name(),
-        )?;
-        if &expected_storage != identity.storage_bucket_id() {
-            return Err(BucketResolveError::IdentityMismatch);
-        }
-        let store = self.object_store().ok_or(BucketResolveError::CapabilityUnavailable)?;
-        match managed::make_managed_bucket(
-            &store,
-            &identity,
-            &encryption_config_xml,
-            &tagging_config_xml,
-            &MakeBucketOptions::default(),
-        )
-        .await
-        {
-            Ok(()) => self.validate_bucket_handle(&identity).await?,
-            Err(StorageError::PreconditionFailed) => {
-                let _guard = match self.acquire_bucket_handle_guard(&identity).await {
-                    Ok(guard) => guard,
-                    Err(BucketResolveError::Storage(StorageError::BucketNotFound(_))) => {
-                        return Err(StorageError::PreconditionFailed.into());
+    ) -> BoxFuture<'_, Result<BucketHandle, BucketResolveError>> {
+        async move {
+            if identity.kind() != BucketKind::Vector {
+                return Err(BucketResolveError::KindMismatch);
+            }
+            let expected_storage = self.checked_storage_bucket_id(
+                identity.kind(),
+                identity.account_namespace_id(),
+                identity.region(),
+                identity.public_name(),
+            )?;
+            if &expected_storage != identity.storage_bucket_id() {
+                return Err(BucketResolveError::IdentityMismatch);
+            }
+            let store = self.object_store().ok_or(BucketResolveError::CapabilityUnavailable)?;
+            match managed::make_managed_bucket(
+                &store,
+                &identity,
+                &encryption_config_xml,
+                &tagging_config_xml,
+                &MakeBucketOptions::default(),
+            )
+            .await
+            {
+                Ok(()) => self.validate_bucket_handle(&identity).await?,
+                Err(StorageError::PreconditionFailed) => {
+                    let _guard = match self.acquire_bucket_handle_guard(&identity).await {
+                        Ok(guard) => guard,
+                        Err(BucketResolveError::Storage(StorageError::BucketNotFound(_))) => {
+                            return Err(StorageError::PreconditionFailed.into());
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    let metadata = managed::get_bucket_metadata(&store, identity.storage_bucket_id().as_str()).await?;
+                    if metadata.encryption_config_xml != encryption_config_xml
+                        || metadata.tagging_config_xml != tagging_config_xml
+                    {
+                        return Err(BucketResolveError::IdentityMismatch);
                     }
-                    Err(error) => return Err(error),
-                };
-                let metadata = managed::get_bucket_metadata(&store, identity.storage_bucket_id().as_str()).await?;
-                if metadata.encryption_config_xml != encryption_config_xml || metadata.tagging_config_xml != tagging_config_xml {
+                }
+                Err(error) => return Err(error.into()),
+            }
+            Ok(identity)
+        }
+        .boxed()
+    }
+
+    pub(crate) fn acquire_bucket_handle_guard<'a>(
+        &'a self,
+        expected: &'a BucketHandle,
+    ) -> BoxFuture<'a, Result<BucketIncarnationFenceGuard, BucketResolveError>> {
+        async move {
+            if self.context.is_none() {
+                return Err(BucketResolveError::CapabilityUnavailable);
+            }
+            if expected.kind() == BucketKind::Vector {
+                let storage_id = self.checked_storage_bucket_id(
+                    expected.kind(),
+                    expected.account_namespace_id(),
+                    expected.region(),
+                    expected.public_name(),
+                )?;
+                if &storage_id != expected.storage_bucket_id() {
                     return Err(BucketResolveError::IdentityMismatch);
                 }
             }
-            Err(error) => return Err(error.into()),
-        }
-        Ok(identity)
-    }
-
-    pub(crate) async fn acquire_bucket_handle_guard(
-        &self,
-        expected: &BucketHandle,
-    ) -> Result<BucketIncarnationFenceGuard, BucketResolveError> {
-        if self.context.is_none() {
-            return Err(BucketResolveError::CapabilityUnavailable);
-        }
-        if expected.kind() == BucketKind::Vector {
-            let storage_id = self.checked_storage_bucket_id(
-                expected.kind(),
-                expected.account_namespace_id(),
-                expected.region(),
-                expected.public_name(),
-            )?;
-            if &storage_id != expected.storage_bucket_id() {
-                return Err(BucketResolveError::IdentityMismatch);
+            let store = self.object_store().ok_or(BucketResolveError::CapabilityUnavailable)?;
+            let storage_id = expected.storage_bucket_id().as_str();
+            let guard =
+                acquire_managed_bucket_incarnation_fence_checked(&store, storage_id, expected.incarnation().as_uuid()).await?;
+            let metadata = match managed::get_bucket_metadata(&store, storage_id).await {
+                Ok(metadata) => metadata,
+                Err(error) if is_managed_bucket_absent_error(&error) => {
+                    return Err(StorageError::BucketNotFound(storage_id.to_owned()).into());
+                }
+                Err(error) => return Err(error.into()),
+            };
+            metadata.validate_bucket_handle(expected)?;
+            if guard.is_lock_lost() {
+                return Err(StorageError::PreconditionFailed.into());
             }
+            Ok(guard)
         }
-        let store = self.object_store().ok_or(BucketResolveError::CapabilityUnavailable)?;
-        let storage_id = expected.storage_bucket_id().as_str();
-        let guard =
-            acquire_managed_bucket_incarnation_fence_checked(&store, storage_id, expected.incarnation().as_uuid()).await?;
-        let metadata = match managed::get_bucket_metadata(&store, storage_id).await {
-            Ok(metadata) => metadata,
-            Err(error) if is_managed_bucket_absent_error(&error) => {
-                return Err(StorageError::BucketNotFound(storage_id.to_owned()).into());
-            }
-            Err(error) => return Err(error.into()),
-        };
-        metadata.validate_bucket_handle(expected)?;
-        if guard.is_lock_lost() {
-            return Err(StorageError::PreconditionFailed.into());
-        }
-        Ok(guard)
+        .boxed()
     }
 
     pub(crate) fn checked_vector_store(&self, identity: &BucketHandle) -> Result<Arc<ECStore>, BucketResolveError> {
@@ -705,26 +743,31 @@ impl DefaultBucketUsecase {
     ///
     /// The caller owns the accepted operation through storage and Vector audit completion,
     /// and must not hold a separate lifecycle guard across this call.
-    pub(crate) async fn mutate_managed_bucket_config_with_precheck<P, PFut, E>(
-        &self,
-        identity: &BucketHandle,
+    pub(crate) fn mutate_managed_bucket_config_with_precheck<'a, P, PFut, E>(
+        &'a self,
+        identity: &'a BucketHandle,
         mutation: managed::ManagedBucketConfigMutation,
         precheck: P,
-    ) -> Result<time::OffsetDateTime, managed::ManagedBucketPrecheckError<E, BucketResolveError>>
+    ) -> BoxFuture<'a, Result<time::OffsetDateTime, managed::ManagedBucketPrecheckError<E, BucketResolveError>>>
     where
-        P: FnOnce(&managed::BucketMetadata) -> PFut + Send,
-        PFut: Future<Output = Result<(), E>> + Send,
-        E: Send,
+        P: FnOnce(&managed::BucketMetadata) -> PFut + Send + 'a,
+        PFut: Future<Output = Result<(), E>> + Send + 'a,
+        E: Send + 'a,
     {
-        let store = self
-            .checked_vector_store(identity)
-            .map_err(managed::ManagedBucketPrecheckError::Storage)?;
-        managed::mutate_managed_bucket_config_with_precheck(&store, identity, mutation, precheck)
-            .await
-            .map_err(|error| match error {
-                managed::ManagedBucketPrecheckError::Precheck(error) => managed::ManagedBucketPrecheckError::Precheck(error),
-                managed::ManagedBucketPrecheckError::Storage(error) => managed::ManagedBucketPrecheckError::Storage(error.into()),
-            })
+        async move {
+            let store = self
+                .checked_vector_store(identity)
+                .map_err(managed::ManagedBucketPrecheckError::Storage)?;
+            managed::mutate_managed_bucket_config_with_precheck(&store, identity, mutation, precheck)
+                .await
+                .map_err(|error| match error {
+                    managed::ManagedBucketPrecheckError::Precheck(error) => managed::ManagedBucketPrecheckError::Precheck(error),
+                    managed::ManagedBucketPrecheckError::Storage(error) => {
+                        managed::ManagedBucketPrecheckError::Storage(error.into())
+                    }
+                })
+        }
+        .boxed()
     }
 
     #[cfg(test)]
@@ -744,113 +787,125 @@ impl DefaultBucketUsecase {
     }
 
     /// The service retains its admitted lifecycle guard and owns Vector authorization and audit.
-    pub(crate) async fn read_managed_bucket_metadata(
-        &self,
-        expected: &BucketHandle,
-        guard: &BucketIncarnationFenceGuard,
-    ) -> Result<Arc<managed::BucketMetadata>, BucketResolveError> {
-        use rustfs_policy::policy::Validator;
-        let store = self.checked_vector_store(expected)?;
-        let storage_id = expected.storage_bucket_id();
-        managed::validate_bucket_incarnation_fence(&store, guard, storage_id.as_str())?;
-        let metadata = match managed::get_bucket_metadata(&store, storage_id.as_str()).await {
-            Ok(metadata) => metadata,
-            Err(error) if is_managed_bucket_absent_error(&error) => {
-                return Err(StorageError::BucketNotFound(storage_id.as_str().to_owned()).into());
+    pub(crate) fn read_managed_bucket_metadata<'a>(
+        &'a self,
+        expected: &'a BucketHandle,
+        guard: &'a BucketIncarnationFenceGuard,
+    ) -> BoxFuture<'a, Result<Arc<managed::BucketMetadata>, BucketResolveError>> {
+        async move {
+            use rustfs_policy::policy::Validator;
+            let store = self.checked_vector_store(expected)?;
+            let storage_id = expected.storage_bucket_id();
+            managed::validate_bucket_incarnation_fence(&store, guard, storage_id.as_str())?;
+            let metadata = match managed::get_bucket_metadata(&store, storage_id.as_str()).await {
+                Ok(metadata) => metadata,
+                Err(error) if is_managed_bucket_absent_error(&error) => {
+                    return Err(StorageError::BucketNotFound(storage_id.as_str().to_owned()).into());
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if let Some(policy) = managed::ConfigState::of(&metadata.policy_config_json, &metadata.policy_config)
+                .require(storage_id.as_str(), BUCKET_POLICY_CONFIG)?
+            {
+                policy.is_valid().map_err(StorageError::other)?;
             }
-            Err(error) => return Err(error.into()),
-        };
-        if let Some(policy) = managed::ConfigState::of(&metadata.policy_config_json, &metadata.policy_config)
-            .require(storage_id.as_str(), BUCKET_POLICY_CONFIG)?
-        {
-            policy.is_valid().map_err(StorageError::other)?;
+            managed::ConfigState::of(&metadata.encryption_config_xml, &metadata.sse_config)
+                .require(storage_id.as_str(), BUCKET_SSECONFIG)?;
+            managed::ConfigState::of(&metadata.tagging_config_xml, &metadata.tagging_config)
+                .require(storage_id.as_str(), managed::BUCKET_TAGGING_CONFIG)?;
+            metadata.validate_bucket_handle(expected)?;
+            if guard.is_lock_lost() {
+                return Err(StorageError::PreconditionFailed.into());
+            }
+            Ok(metadata)
         }
-        managed::ConfigState::of(&metadata.encryption_config_xml, &metadata.sse_config)
-            .require(storage_id.as_str(), BUCKET_SSECONFIG)?;
-        managed::ConfigState::of(&metadata.tagging_config_xml, &metadata.tagging_config)
-            .require(storage_id.as_str(), managed::BUCKET_TAGGING_CONFIG)?;
-        metadata.validate_bucket_handle(expected)?;
-        if guard.is_lock_lost() {
-            return Err(StorageError::PreconditionFailed.into());
-        }
-        Ok(metadata)
+        .boxed()
     }
 
     /// Returns current validated snapshots for an already-authorized Vector list request.
     /// Later resource operations must reacquire their protection and resolve current authorization.
-    pub(crate) async fn list_managed_buckets(
-        &self,
-        account: &AccountNamespaceId,
-        region: &str,
-    ) -> Result<Vec<(BucketHandle, Arc<managed::BucketMetadata>)>, BucketResolveError> {
-        self.validate_managed_bucket_deployment(account, region)?;
-        let store = self.object_store().ok_or(BucketResolveError::CapabilityUnavailable)?;
-        let buckets = store
-            .list_bucket(&BucketOptions {
-                no_metadata: true,
-                ..Default::default()
-            })
-            .await?;
-        #[cfg(test)]
-        {
-            let hook = LIST_MANAGED_BUCKETS_PAUSE_HOOK
-                .lock()
-                .expect("list managed buckets hook")
-                .clone();
-            if let Some(hook) = hook {
-                hook().await;
-            }
-        }
-        let mut snapshots = Vec::new();
-        for bucket in buckets {
-            if !managed::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
-                continue;
-            }
-            let mut observed = None;
-            for _attempt in 0..2 {
-                let metadata = match managed::get_bucket_metadata(&store, &bucket.name).await {
-                    Ok(metadata) => metadata,
-                    Err(error) if is_managed_bucket_absent_error(&error) => break,
-                    Err(error) => return Err(error.into()),
-                };
-                if metadata.is_uncommitted_vector_creation_intent()? {
-                    break;
+    pub(crate) fn list_managed_buckets<'a>(
+        &'a self,
+        account: &'a AccountNamespaceId,
+        region: &'a str,
+    ) -> BoxFuture<'a, Result<ManagedBucketSnapshotList, BucketResolveError>> {
+        async move {
+            self.validate_managed_bucket_deployment(account, region)?;
+            let store = self.object_store().ok_or(BucketResolveError::CapabilityUnavailable)?;
+            let buckets = store
+                .list_bucket(&BucketOptions {
+                    no_metadata: true,
+                    ..Default::default()
+                })
+                .await?;
+            #[cfg(test)]
+            {
+                let hook = LIST_MANAGED_BUCKETS_PAUSE_HOOK
+                    .lock()
+                    .expect("list managed buckets hook")
+                    .clone();
+                if let Some(hook) = hook {
+                    hook().await;
                 }
-                if metadata.bucket_kind()? != BucketKind::Vector {
-                    break;
+            }
+            let mut snapshots = Vec::new();
+            for bucket in buckets {
+                if !managed::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
+                    continue;
                 }
-                let identity = metadata.bucket_handle(account, region)?;
-                let guard = match acquire_managed_bucket_incarnation_fence_checked(
-                    &store,
-                    &bucket.name,
-                    identity.incarnation().as_uuid(),
-                )
-                .await
-                {
-                    Ok(guard) => guard,
-                    Err(error) if is_managed_bucket_absent_error(&error) => continue,
-                    Err(error) => return Err(error.into()),
-                };
-                match self.read_managed_bucket_metadata(&identity, &guard).await {
-                    Ok(snapshot) => {
-                        observed = Some((identity, snapshot));
+                let mut observed = None;
+                for _attempt in 0..2 {
+                    let metadata = match managed::get_bucket_metadata(&store, &bucket.name).await {
+                        Ok(metadata) => metadata,
+                        Err(error) if is_managed_bucket_absent_error(&error) => break,
+                        Err(error) => return Err(error.into()),
+                    };
+                    if metadata.is_uncommitted_vector_creation_intent()? {
                         break;
                     }
-                    Err(BucketResolveError::Storage(error)) if is_managed_bucket_absent_error(&error) => continue,
-                    Err(error) => return Err(error),
+                    if metadata.bucket_kind()? != BucketKind::Vector {
+                        break;
+                    }
+                    let identity = metadata.bucket_handle(account, region)?;
+                    let guard = match acquire_managed_bucket_incarnation_fence_checked(
+                        &store,
+                        &bucket.name,
+                        identity.incarnation().as_uuid(),
+                    )
+                    .await
+                    {
+                        Ok(guard) => guard,
+                        Err(error) if is_managed_bucket_absent_error(&error) => continue,
+                        Err(error) => return Err(error.into()),
+                    };
+                    match self.read_managed_bucket_metadata(&identity, &guard).await {
+                        Ok(snapshot) => {
+                            observed = Some((identity, snapshot));
+                            break;
+                        }
+                        Err(BucketResolveError::Storage(error)) if is_managed_bucket_absent_error(&error) => continue,
+                        Err(error) => return Err(error),
+                    }
+                }
+                if let Some(entry) = observed {
+                    snapshots.push(entry);
                 }
             }
-            if let Some(entry) = observed {
-                snapshots.push(entry);
-            }
+            snapshots.sort_by(|left, right| left.0.public_name().as_str().cmp(right.0.public_name().as_str()));
+            Ok(snapshots)
         }
-        snapshots.sort_by(|left, right| left.0.public_name().as_str().cmp(right.0.public_name().as_str()));
-        Ok(snapshots)
+        .boxed()
     }
 
-    pub(crate) async fn validate_bucket_handle(&self, expected: &BucketHandle) -> Result<(), BucketResolveError> {
-        let _guard = self.acquire_bucket_handle_guard(expected).await?;
-        Ok(())
+    pub(crate) fn validate_bucket_handle<'a>(
+        &'a self,
+        expected: &'a BucketHandle,
+    ) -> BoxFuture<'a, Result<(), BucketResolveError>> {
+        async move {
+            let _guard = self.acquire_bucket_handle_guard(expected).await?;
+            Ok(())
+        }
+        .boxed()
     }
 
     #[cfg(test)]
@@ -899,72 +954,75 @@ impl DefaultBucketUsecase {
     /// `AccessDenied` for an anonymous caller and for one that may see no bucket; `InternalError`
     /// when the store or IAM is not initialized or the access phase did not run; otherwise the
     /// storage error of the listing.
-    #[instrument(level = "debug", skip(self, envelope, _input))]
-    pub async fn execute_list_buckets(
+    pub fn execute_list_buckets(
         &self,
         envelope: RequestEnvelope,
         _input: gateway_dto::ListBucketsInput,
-    ) -> rustfs_s3_types::S3Result<gateway_dto::ListBucketsOutput> {
-        let Some(store) = self.object_store() else {
-            return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
-        };
+    ) -> BoxFuture<'_, rustfs_s3_types::S3Result<gateway_dto::ListBucketsOutput>> {
+        async move {
+            let Some(store) = self.object_store() else {
+                return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
+            };
 
-        if envelope
-            .credentials()
-            .is_none_or(|credentials| credentials.access_key().is_empty())
-        {
-            return Err(rustfs_s3_types::s3_error!(AccessDenied, "Access Denied"));
-        }
-
-        let iam_authorization = prepare_list_buckets_iam_authorization(&envelope).await?;
-        let bucket_infos = if iam_authorization.is_allowed("", S3Action::ListAllMyBucketsAction).await {
-            store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?
-        } else {
-            log_list_buckets_iam_implicit_deny(&envelope)?;
-            let bucket_infos = store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?;
-            let mut had_buckets = false;
-            let mut visible_bucket_infos = Vec::new();
-            for info in bucket_infos {
-                if managed::BucketMetadata::is_canonical_vector_storage_bucket_id(&info.name) {
-                    continue;
-                }
-                had_buckets = true;
-                if iam_authorization.is_allowed(&info.name, S3Action::ListBucketAction).await
-                    || iam_authorization
-                        .is_allowed(&info.name, S3Action::GetBucketLocationAction)
-                        .await
-                {
-                    visible_bucket_infos.push(info);
-                }
+            if envelope
+                .credentials()
+                .is_none_or(|credentials| credentials.access_key().is_empty())
+            {
+                return Err(rustfs_s3_types::s3_error!(AccessDenied, "Access Denied"));
             }
 
-            if !had_buckets {
-                if !iam_authorization.has_bucket_discovery_potential().await {
+            let iam_authorization = prepare_list_buckets_iam_authorization(&envelope).await?;
+            let bucket_infos = if iam_authorization.is_allowed("", S3Action::ListAllMyBucketsAction).await {
+                store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?
+            } else {
+                log_list_buckets_iam_implicit_deny(&envelope)?;
+                let bucket_infos = store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?;
+                let mut had_buckets = false;
+                let mut visible_bucket_infos = Vec::new();
+                for info in bucket_infos {
+                    if managed::BucketMetadata::is_canonical_vector_storage_bucket_id(&info.name) {
+                        continue;
+                    }
+                    had_buckets = true;
+                    if iam_authorization.is_allowed(&info.name, S3Action::ListBucketAction).await
+                        || iam_authorization
+                            .is_allowed(&info.name, S3Action::GetBucketLocationAction)
+                            .await
+                    {
+                        visible_bucket_infos.push(info);
+                    }
+                }
+
+                if !had_buckets {
+                    if !iam_authorization.has_bucket_discovery_potential().await {
+                        return Err(ApiError::access_denied().into());
+                    }
+                } else if visible_bucket_infos.is_empty() {
                     return Err(ApiError::access_denied().into());
                 }
-            } else if visible_bucket_infos.is_empty() {
-                return Err(ApiError::access_denied().into());
-            }
-            visible_bucket_infos
-        };
+                visible_bucket_infos
+            };
 
-        let buckets = bucket_infos
-            .iter()
-            .filter(|info| !managed::BucketMetadata::is_canonical_vector_storage_bucket_id(&info.name))
-            .map(|info| {
-                Ok(gateway_dto::Bucket {
-                    name: dto_values::stored_bucket_name(&info.name)?,
-                    creation_date: dto_values::timestamp(info.created.unwrap_or(time::OffsetDateTime::UNIX_EPOCH)),
-                    ..Default::default()
+            let buckets = bucket_infos
+                .iter()
+                .filter(|info| !managed::BucketMetadata::is_canonical_vector_storage_bucket_id(&info.name))
+                .map(|info| {
+                    Ok(gateway_dto::Bucket {
+                        name: dto_values::stored_bucket_name(&info.name)?,
+                        creation_date: dto_values::timestamp(info.created.unwrap_or(time::OffsetDateTime::UNIX_EPOCH)),
+                        ..Default::default()
+                    })
                 })
+                .collect::<rustfs_s3_types::S3Result<_>>()?;
+            Ok(gateway_dto::ListBucketsOutput {
+                buckets,
+                owner: dto_values::owner(),
+                continuation_token: None,
+                prefix: None,
             })
-            .collect::<rustfs_s3_types::S3Result<_>>()?;
-        Ok(gateway_dto::ListBucketsOutput {
-            buckets,
-            owner: dto_values::owner(),
-            continuation_token: None,
-            prefix: None,
-        })
+        }
+        .instrument(tracing::debug_span!("execute_list_buckets"))
+        .boxed()
     }
 }
 

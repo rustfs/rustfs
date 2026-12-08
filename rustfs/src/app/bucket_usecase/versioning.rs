@@ -64,63 +64,74 @@ fn validate_versioning_configuration_shape(config: &PersistedVersioningConfigura
     Ok(())
 }
 
-async fn validate_bucket_versioning_update(bucket: &str, config: &PersistedVersioningConfiguration) -> S3Result<()> {
-    validate_versioning_configuration_shape(config)?;
-    match metadata_sys::get_object_lock_config(bucket).await {
-        Ok((object_lock_config, _)) => {
-            if object_lock_config.enabled() && versioning_configuration_has_object_lock_incompatible_settings(config) {
-                return Err(S3Error::with_message(
-                    S3ErrorCode::InvalidBucketState,
-                    "An Object Lock configuration is present on this bucket, versioning cannot be suspended.".to_string(),
-                ));
-            }
-        }
-        Err(StorageError::ConfigNotFound) => {}
-        Err(err) => return Err(ApiError::from(err).into()),
-    }
-    // AWS S3 and MinIO both refuse to suspend versioning while a replication
-    // configuration exists: suspension would start minting null versions that
-    // the replication engine (versioned by contract) can never converge.
-    if config.suspended() {
-        match metadata_sys::get_replication_config(bucket).await {
-            Ok(_) => {
-                return Err(S3Error::with_message(
-                    S3ErrorCode::InvalidBucketState,
-                    "A replication configuration is present on this bucket, bucket wide versioning cannot be suspended."
-                        .to_string(),
-                ));
+fn validate_bucket_versioning_update<'a>(
+    bucket: &'a str,
+    config: &'a PersistedVersioningConfiguration,
+) -> BoxFuture<'a, S3Result<()>> {
+    async move {
+        validate_versioning_configuration_shape(config)?;
+        match metadata_sys::get_object_lock_config(bucket).await {
+            Ok((object_lock_config, _)) => {
+                if object_lock_config.enabled() && versioning_configuration_has_object_lock_incompatible_settings(config) {
+                    return Err(S3Error::with_message(
+                        S3ErrorCode::InvalidBucketState,
+                        "An Object Lock configuration is present on this bucket, versioning cannot be suspended.".to_string(),
+                    ));
+                }
             }
             Err(StorageError::ConfigNotFound) => {}
             Err(err) => return Err(ApiError::from(err).into()),
         }
-    }
+        // AWS S3 and MinIO both refuse to suspend versioning while a replication
+        // configuration exists: suspension would start minting null versions that
+        // the replication engine (versioned by contract) can never converge.
+        if config.suspended() {
+            match metadata_sys::get_replication_config(bucket).await {
+                Ok(_) => {
+                    return Err(S3Error::with_message(
+                        S3ErrorCode::InvalidBucketState,
+                        "A replication configuration is present on this bucket, bucket wide versioning cannot be suspended."
+                            .to_string(),
+                    ));
+                }
+                Err(StorageError::ConfigNotFound) => {}
+                Err(err) => return Err(ApiError::from(err).into()),
+            }
+        }
 
-    Ok(())
+        Ok(())
+    }
+    .boxed()
 }
 
 impl DefaultBucketUsecase {
     /// The bucket's versioning status. A bucket that never configured versioning answers no status.
-    #[instrument(level = "debug", skip(self, input))]
-    pub async fn execute_get_bucket_versioning(
-        &self,
+    pub fn execute_get_bucket_versioning<'a>(
+        &'a self,
         input: gateway_dto::GetBucketVersioningInput,
-    ) -> rustfs_s3_types::S3Result<gateway_dto::GetBucketVersioningOutput> {
-        let Some(store) = self.object_store() else {
-            return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
-        };
+    ) -> BoxFuture<'a, rustfs_s3_types::S3Result<gateway_dto::GetBucketVersioningOutput>> {
+        tracing::Instrument::instrument(
+            async move {
+                let Some(store) = self.object_store() else {
+                    return Err(rustfs_s3_types::s3_error!(InternalError, "Not init"));
+                };
 
-        store
-            .get_bucket_info(input.bucket.as_str(), &BucketOptions::default())
-            .await
-            .map_err(ApiError::from)?;
+                store
+                    .get_bucket_info(input.bucket.as_str(), &BucketOptions::default())
+                    .await
+                    .map_err(ApiError::from)?;
 
-        let config = BucketVersioningSys::get(input.bucket.as_str())
-            .await
-            .map_err(ApiError::from)?;
-        Ok(gateway_dto::GetBucketVersioningOutput {
-            status: config.status.map(gateway_dto::Status::custom),
-            ..Default::default()
-        })
+                let config = BucketVersioningSys::get(input.bucket.as_str())
+                    .await
+                    .map_err(ApiError::from)?;
+                Ok(gateway_dto::GetBucketVersioningOutput {
+                    status: config.status.map(gateway_dto::Status::custom),
+                    ..Default::default()
+                })
+            },
+            tracing::debug_span!("execute_get_bucket_versioning"),
+        )
+        .boxed()
     }
 
     /// Stores the versioning configuration prepared by the request edge.
@@ -131,35 +142,42 @@ impl DefaultBucketUsecase {
         bucket: &str,
         prepared: S3Result<PersistedVersioningConfiguration>,
     ) -> S3Result<gateway_dto::PutBucketVersioningOutput> {
-        RequestEnvelope::audit_only_operation(envelope, S3Operation::PutBucketVersioning, StatusCode::OK, |envelope| async move {
-            let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
-            let request_context = envelope.request_context().cloned();
+        async move {
+            RequestEnvelope::audit_only_operation(envelope, S3Operation::PutBucketVersioning, StatusCode::OK, |envelope| {
+                async move {
+                    let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
+                    let request_context = envelope.request_context().cloned();
 
-            let versioning_configuration = prepared?;
-            validate_bucket_versioning_update(bucket, &versioning_configuration).await?;
+                    let versioning_configuration = prepared?;
+                    validate_bucket_versioning_update(bucket, &versioning_configuration).await?;
 
-            let data = serialize_config(&versioning_configuration)?;
-            update_bucket_config_for_incarnation(bucket, BUCKET_VERSIONING_CONFIG, data, expected_incarnation_id)
-                .await
-                .map_err(ApiError::from)?;
+                    let data = serialize_config(&versioning_configuration)?;
+                    update_bucket_config_for_incarnation(bucket, BUCKET_VERSIONING_CONFIG, data, expected_incarnation_id)
+                        .await
+                        .map_err(ApiError::from)?;
 
-            notify_bucket_metadata_reload(bucket.to_owned(), "put bucket versioning", request_context, false).await;
+                    notify_bucket_metadata_reload(bucket.to_owned(), "put bucket versioning", request_context, false).await;
 
-            let mut item = sr_bucket_meta_item(bucket.to_owned(), "version-config");
-            item.versioning = Some(
-                serialize_config(&versioning_configuration)
-                    .and_then(|bytes| String::from_utf8(bytes).map_err(to_internal_error))?,
-            );
-            if let Err(err) = site_replication_bucket_meta_hook(item).await {
-                warn!(bucket = %bucket, error = ?err, "site replication bucket versioning hook failed");
-            }
+                    let mut item = sr_bucket_meta_item(bucket.to_owned(), "version-config");
+                    item.versioning = Some(
+                        serialize_config(&versioning_configuration)
+                            .and_then(|bytes| String::from_utf8(bytes).map_err(to_internal_error))?,
+                    );
+                    if let Err(err) = site_replication_bucket_meta_hook(item).await {
+                        warn!(bucket = %bucket, error = ?err, "site replication bucket versioning hook failed");
+                    }
 
-            rustfs_scanner::record_dirty_usage_bucket_from_producer(
-                bucket,
-                rustfs_scanner::SegmentInvalidationProducerIdentity::BucketMetadata,
-            );
-            Ok(gateway_dto::PutBucketVersioningOutput::default())
-        })
+                    rustfs_scanner::record_dirty_usage_bucket_from_producer(
+                        bucket,
+                        rustfs_scanner::SegmentInvalidationProducerIdentity::BucketMetadata,
+                    );
+                    Ok(gateway_dto::PutBucketVersioningOutput::default())
+                }
+                .boxed()
+            })
+            .await
+        }
+        .boxed()
         .await
     }
 }

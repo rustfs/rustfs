@@ -20,6 +20,7 @@ use crate::app::RequestEnvelope;
 use crate::app::bucket_usecase::{DefaultBucketUsecase, NotificationDestination};
 use crate::runtime_sources::AppContext;
 use crate::storage_api::server::http::access::authorize_bucket_request;
+use futures::future::BoxFuture;
 use rustfs_gateway::{Req, Resp, dto};
 use rustfs_gateway_types::persistence::{
     PersistedNotificationConfiguration, parse_notification, parse_versioning, serialize_notification_dto,
@@ -46,167 +47,247 @@ pub(super) const ROWS: &[OpRow] = &[
 impl Served for dto::GetBucketVersioning {
     const METRIC: S3Operation = S3Operation::GetBucketVersioning;
 
-    async fn authorize(envelope: &mut RequestEnvelope, request: &Req<Self>) -> S3Result<()> {
-        let action = Action::S3Action(S3Action::GetBucketVersioningAction);
-        authorize_bucket_request(envelope, request.input().bucket.as_str(), action).await
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move {
+            let action = Action::S3Action(S3Action::GetBucketVersioningAction);
+            authorize_bucket_request(envelope, request.input().bucket.as_str(), action).await
+        })
     }
 
-    async fn execute(context: Option<Arc<AppContext>>, _envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
-        let output = DefaultBucketUsecase::with_context(context)
-            .execute_get_bucket_versioning(request.into_input())
-            .await?;
-        Ok(Resp::new(output))
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        _envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            let output = DefaultBucketUsecase::with_context(context)
+                .execute_get_bucket_versioning(request.into_input())
+                .await?;
+            Ok(Resp::new(output))
+        })
     }
 }
 
 impl Served for dto::PutBucketVersioning {
     const METRIC: S3Operation = S3Operation::PutBucketVersioning;
 
-    async fn authorize(envelope: &mut RequestEnvelope, request: &Req<Self>) -> S3Result<()> {
-        let action = Action::S3Action(S3Action::PutBucketVersioningAction);
-        authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move {
+            let action = Action::S3Action(S3Action::PutBucketVersioningAction);
+            authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
+        })
     }
 
-    async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
-        let input = request.into_input();
-        let prepared = parse_versioning(&serialize_versioning_dto(&input.versioning_configuration))
-            .map_err(|err| rustfs_s3_types::s3_error!(MalformedXML, "{err}"));
-        let output = DefaultBucketUsecase::with_context(context)
-            .execute_put_bucket_versioning(envelope, input.bucket.as_str(), prepared)
-            .await?;
-        Ok(Resp::new(output))
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            let input = request.into_input();
+            let prepared = parse_versioning(&serialize_versioning_dto(&input.versioning_configuration))
+                .map_err(|err| rustfs_s3_types::s3_error!(MalformedXML, "{err}"));
+            let output = DefaultBucketUsecase::with_context(context)
+                .execute_put_bucket_versioning(envelope, input.bucket.as_str(), prepared)
+                .await?;
+            Ok(Resp::new(output))
+        })
     }
 }
 
 impl Served for dto::DeleteBucketPolicy {
     const METRIC: S3Operation = S3Operation::DeleteBucketPolicy;
 
-    async fn authorize(envelope: &mut RequestEnvelope, request: &Req<Self>) -> S3Result<()> {
-        let action = Action::S3Action(S3Action::DeleteBucketPolicyAction);
-        authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move {
+            let action = Action::S3Action(S3Action::DeleteBucketPolicyAction);
+            authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
+        })
     }
 
-    async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
-        DefaultBucketUsecase::with_context(context)
-            .execute_delete_bucket_policy(envelope, request.input().bucket.as_str())
-            .await?;
-        Ok(Resp::new(dto::DeleteBucketPolicyOutput::default()))
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            DefaultBucketUsecase::with_context(context)
+                .execute_delete_bucket_policy(envelope, request.input().bucket.as_str())
+                .await?;
+            Ok(Resp::new(dto::DeleteBucketPolicyOutput::default()))
+        })
     }
 }
 
 impl Served for dto::PutBucketPolicy {
     const METRIC: S3Operation = S3Operation::PutBucketPolicy;
 
-    async fn authorize(envelope: &mut RequestEnvelope, request: &Req<Self>) -> S3Result<()> {
-        let action = Action::S3Action(S3Action::PutBucketPolicyAction);
-        authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move {
+            let action = Action::S3Action(S3Action::PutBucketPolicyAction);
+            authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
+        })
     }
 
-    async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
-        let input = request.into_input();
-        DefaultBucketUsecase::with_context(context)
-            .execute_put_bucket_policy(envelope, input.bucket.as_str(), &input.policy)
-            .await?;
-        Ok(Resp::new(dto::PutBucketPolicyOutput::default()))
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            let input = request.into_input();
+            DefaultBucketUsecase::with_context(context)
+                .execute_put_bucket_policy(envelope, input.bucket.as_str(), &input.policy)
+                .await?;
+            Ok(Resp::new(dto::PutBucketPolicyOutput::default()))
+        })
     }
 }
 
 impl Served for dto::GetBucketPolicy {
     const METRIC: S3Operation = S3Operation::GetBucketPolicy;
 
-    async fn authorize(envelope: &mut RequestEnvelope, request: &Req<Self>) -> S3Result<()> {
-        let action = Action::S3Action(S3Action::GetBucketPolicyAction);
-        authorize_bucket_request(envelope, request.input().bucket.as_str(), action).await
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move {
+            let action = Action::S3Action(S3Action::GetBucketPolicyAction);
+            authorize_bucket_request(envelope, request.input().bucket.as_str(), action).await
+        })
     }
 
-    async fn execute(context: Option<Arc<AppContext>>, _envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
-        let output = DefaultBucketUsecase::with_context(context)
-            .execute_get_bucket_policy(request.into_input())
-            .await?;
-        Ok(Resp::new(output))
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        _envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            let output = DefaultBucketUsecase::with_context(context)
+                .execute_get_bucket_policy(request.into_input())
+                .await?;
+            Ok(Resp::new(output))
+        })
     }
 }
 
 impl Served for dto::GetBucketPolicyStatus {
     const METRIC: S3Operation = S3Operation::GetBucketPolicyStatus;
 
-    async fn authorize(envelope: &mut RequestEnvelope, request: &Req<Self>) -> S3Result<()> {
-        let action = Action::S3Action(S3Action::GetBucketPolicyStatusAction);
-        authorize_bucket_request(envelope, request.input().bucket.as_str(), action).await
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move {
+            let action = Action::S3Action(S3Action::GetBucketPolicyStatusAction);
+            authorize_bucket_request(envelope, request.input().bucket.as_str(), action).await
+        })
     }
 
-    async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
-        let output = DefaultBucketUsecase::with_context(context)
-            .execute_get_bucket_policy_status(envelope, request.into_input())
-            .await?;
-        Ok(Resp::new(output))
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            let output = DefaultBucketUsecase::with_context(context)
+                .execute_get_bucket_policy_status(envelope, request.into_input())
+                .await?;
+            Ok(Resp::new(output))
+        })
     }
 }
 
 impl Served for dto::GetBucketAcl {
     const METRIC: S3Operation = S3Operation::GetBucketAcl;
 
-    async fn authorize(envelope: &mut RequestEnvelope, request: &Req<Self>) -> S3Result<()> {
-        let action = Action::S3Action(S3Action::GetBucketAclAction);
-        authorize_bucket_request(envelope, request.input().bucket.as_str(), action).await
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move {
+            let action = Action::S3Action(S3Action::GetBucketAclAction);
+            authorize_bucket_request(envelope, request.input().bucket.as_str(), action).await
+        })
     }
 
-    async fn execute(context: Option<Arc<AppContext>>, _envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
-        let output = DefaultBucketUsecase::with_context(context)
-            .execute_get_bucket_acl(request.into_input())
-            .await?;
-        Ok(Resp::new(output))
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        _envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            let output = DefaultBucketUsecase::with_context(context)
+                .execute_get_bucket_acl(request.into_input())
+                .await?;
+            Ok(Resp::new(output))
+        })
     }
 }
 
 impl Served for dto::PutBucketAcl {
     const METRIC: S3Operation = S3Operation::PutBucketAcl;
 
-    async fn authorize(envelope: &mut RequestEnvelope, request: &Req<Self>) -> S3Result<()> {
-        let action = Action::S3Action(S3Action::PutBucketAclAction);
-        authorize_bucket_request(envelope, request.input().bucket.as_str(), action).await
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move {
+            let action = Action::S3Action(S3Action::PutBucketAclAction);
+            authorize_bucket_request(envelope, request.input().bucket.as_str(), action).await
+        })
     }
 
-    async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
-        let input = request.into_input();
-        DefaultBucketUsecase::with_context(context)
-            .execute_put_bucket_acl(envelope, input.bucket.as_str(), input.access_control_policy.is_some())
-            .await?;
-        Ok(Resp::new(dto::PutBucketAclOutput::default()))
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            let input = request.into_input();
+            DefaultBucketUsecase::with_context(context)
+                .execute_put_bucket_acl(envelope, input.bucket.as_str(), input.access_control_policy.is_some())
+                .await?;
+            Ok(Resp::new(dto::PutBucketAclOutput::default()))
+        })
     }
 }
 
 impl Served for dto::GetBucketNotificationConfiguration {
     const METRIC: S3Operation = S3Operation::GetBucketNotificationConfiguration;
 
-    async fn authorize(envelope: &mut RequestEnvelope, request: &Req<Self>) -> S3Result<()> {
-        let action = Action::S3Action(S3Action::GetBucketNotificationAction);
-        authorize_bucket_request(envelope, request.input().bucket.as_str(), action).await
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move {
+            let action = Action::S3Action(S3Action::GetBucketNotificationAction);
+            authorize_bucket_request(envelope, request.input().bucket.as_str(), action).await
+        })
     }
 
-    async fn execute(context: Option<Arc<AppContext>>, _envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
-        let output = DefaultBucketUsecase::with_context(context)
-            .execute_get_bucket_notification_configuration(request.into_input())
-            .await?;
-        Ok(Resp::new(output))
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        _envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            let output = DefaultBucketUsecase::with_context(context)
+                .execute_get_bucket_notification_configuration(request.into_input())
+                .await?;
+            Ok(Resp::new(output))
+        })
     }
 }
 
 impl Served for dto::PutBucketNotificationConfiguration {
     const METRIC: S3Operation = S3Operation::PutBucketNotificationConfiguration;
 
-    async fn authorize(envelope: &mut RequestEnvelope, request: &Req<Self>) -> S3Result<()> {
-        let action = Action::S3Action(S3Action::PutBucketNotificationAction);
-        authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move {
+            let action = Action::S3Action(S3Action::PutBucketNotificationAction);
+            authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
+        })
     }
 
-    async fn execute(context: Option<Arc<AppContext>>, envelope: RequestEnvelope, request: Req<Self>) -> S3Result<Resp<Self>> {
-        let input = request.into_input();
-        let (destinations, prepared) = prepare_notification_configuration(input.notification_configuration);
-        let output = DefaultBucketUsecase::with_context(context)
-            .execute_put_bucket_notification_configuration(envelope, input.bucket.as_str(), destinations, prepared)
-            .await?;
-        Ok(Resp::new(output))
+    fn execute(
+        context: Option<Arc<AppContext>>,
+        envelope: RequestEnvelope,
+        request: Req<Self>,
+    ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
+        Box::pin(async move {
+            let input = request.into_input();
+            let (destinations, prepared) = prepare_notification_configuration(input.notification_configuration);
+            let output = DefaultBucketUsecase::with_context(context)
+                .execute_put_bucket_notification_configuration(envelope, input.bucket.as_str(), destinations, prepared)
+                .await?;
+            Ok(Resp::new(output))
+        })
     }
 }
 

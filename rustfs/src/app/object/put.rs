@@ -1368,7 +1368,7 @@ impl DefaultObjectUsecase {
         envelope: RequestEnvelope,
         input: PutObjectWriteInput,
     ) -> rustfs_s3_types::S3Result<PutObjectWriteOutput> {
-        (Box::pin(self.execute_put_object_inner(envelope, input)) as futures::future::BoxFuture<'_, _>).await
+        self.execute_put_object_inner(envelope, input).boxed().await
     }
 
     async fn replication_put_may_bypass_governance(envelope: &mut RequestEnvelope) -> S3Result<bool> {
@@ -1460,7 +1460,7 @@ impl DefaultObjectUsecase {
         }
         reject_veeam_sosapi_mutation(|| self.object_store(), input.bucket.as_str(), input.key.as_str()).await?;
         if is_put_object_extract_requested(envelope.headers()) && !inbound_replication_put {
-            return Box::pin(self.execute_put_object_extract_owned(envelope, input)).await;
+            return self.execute_put_object_extract_owned(envelope, input).boxed().await;
         }
         // SSE-C ciphertext passthrough (authorized replication only): the body
         // is already ciphertext and must be stored verbatim — no compression,

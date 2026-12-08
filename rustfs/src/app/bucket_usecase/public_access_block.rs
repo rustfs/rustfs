@@ -24,10 +24,37 @@ impl DefaultBucketUsecase {
             envelope,
             S3Operation::DeletePublicAccessBlock,
             StatusCode::NO_CONTENT,
-            |envelope| async move {
-                let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
-                let request_context = envelope.request_context().cloned();
+            |envelope| {
+                async move {
+                    let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
+                    let request_context = envelope.request_context().cloned();
 
+                    let Some(store) = self.object_store() else {
+                        return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init"));
+                    };
+                    store
+                        .get_bucket_info(bucket, &BucketOptions::default())
+                        .await
+                        .map_err(ApiError::from)?;
+
+                    delete_bucket_config_for_incarnation(bucket, BUCKET_PUBLIC_ACCESS_BLOCK_CONFIG, expected_incarnation_id)
+                        .await
+                        .map_err(ApiError::from)?;
+                    notify_bucket_metadata_reload(bucket.to_owned(), "delete public access block", request_context, false).await;
+                    Ok(())
+                }
+                .boxed()
+            },
+        )
+        .await
+    }
+
+    pub(crate) fn execute_get_public_access_block<'a>(
+        &'a self,
+        bucket: &'a str,
+    ) -> BoxFuture<'a, S3Result<PersistedPublicAccessBlockConfiguration>> {
+        tracing::Instrument::instrument(
+            async move {
                 let Some(store) = self.object_store() else {
                     return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init"));
                 };
@@ -36,43 +63,24 @@ impl DefaultBucketUsecase {
                     .await
                     .map_err(ApiError::from)?;
 
-                delete_bucket_config_for_incarnation(bucket, BUCKET_PUBLIC_ACCESS_BLOCK_CONFIG, expected_incarnation_id)
-                    .await
-                    .map_err(ApiError::from)?;
-                notify_bucket_metadata_reload(bucket.to_owned(), "delete public access block", request_context, false).await;
-                Ok(())
+                match metadata_sys::get_public_access_block_config(bucket).await {
+                    Ok((config, _)) => Ok(config),
+                    Err(StorageError::ConfigNotFound) => {
+                        let mut error = S3Error::with_message(
+                            S3ErrorCode::Custom("NoSuchPublicAccessBlockConfiguration".into()),
+                            "Public access block configuration does not exist",
+                        );
+                        // `s3s` has no named variant for `NoSuchPublicAccessBlockConfiguration`, and
+                        // `S3ErrorCode::Custom` carries no built-in HTTP status, so set 404 explicitly.
+                        error.set_status_code(StatusCode::NOT_FOUND);
+                        Err(error)
+                    }
+                    Err(err) => Err(ApiError::from(err).into()),
+                }
             },
+            tracing::debug_span!("execute_get_public_access_block"),
         )
-        .await
-    }
-
-    #[instrument(level = "debug", skip(self))]
-    pub(crate) async fn execute_get_public_access_block(
-        &self,
-        bucket: &str,
-    ) -> S3Result<PersistedPublicAccessBlockConfiguration> {
-        let Some(store) = self.object_store() else {
-            return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init"));
-        };
-        store
-            .get_bucket_info(bucket, &BucketOptions::default())
-            .await
-            .map_err(ApiError::from)?;
-
-        match metadata_sys::get_public_access_block_config(bucket).await {
-            Ok((config, _)) => Ok(config),
-            Err(StorageError::ConfigNotFound) => {
-                let mut error = S3Error::with_message(
-                    S3ErrorCode::Custom("NoSuchPublicAccessBlockConfiguration".into()),
-                    "Public access block configuration does not exist",
-                );
-                // `s3s` has no named variant for `NoSuchPublicAccessBlockConfiguration`, and
-                // `S3ErrorCode::Custom` carries no built-in HTTP status, so set 404 explicitly.
-                error.set_status_code(StatusCode::NOT_FOUND);
-                Err(error)
-            }
-            Err(err) => Err(ApiError::from(err).into()),
-        }
+        .boxed()
     }
 
     #[instrument(level = "debug", skip(self, envelope, prepared))]
@@ -82,30 +90,37 @@ impl DefaultBucketUsecase {
         bucket: &str,
         prepared: S3Result<PersistedPublicAccessBlockConfiguration>,
     ) -> S3Result<()> {
-        RequestEnvelope::audit_only_operation(
-            envelope,
-            S3Operation::PutPublicAccessBlock,
-            StatusCode::OK,
-            |envelope| async move {
-                let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
-                let request_context = envelope.request_context().cloned();
+        async move {
+            RequestEnvelope::audit_only_operation(envelope, S3Operation::PutPublicAccessBlock, StatusCode::OK, |envelope| {
+                async move {
+                    let expected_incarnation_id = bucket_config_mutation_incarnation(&envelope, bucket)?;
+                    let request_context = envelope.request_context().cloned();
 
-                let Some(store) = self.object_store() else {
-                    return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init"));
-                };
-                store
-                    .get_bucket_info(bucket, &BucketOptions::default())
+                    let Some(store) = self.object_store() else {
+                        return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init"));
+                    };
+                    store
+                        .get_bucket_info(bucket, &BucketOptions::default())
+                        .await
+                        .map_err(ApiError::from)?;
+
+                    let data = serialize_config(&prepared?)?;
+                    update_bucket_config_for_incarnation(
+                        bucket,
+                        BUCKET_PUBLIC_ACCESS_BLOCK_CONFIG,
+                        data,
+                        expected_incarnation_id,
+                    )
                     .await
                     .map_err(ApiError::from)?;
-
-                let data = serialize_config(&prepared?)?;
-                update_bucket_config_for_incarnation(bucket, BUCKET_PUBLIC_ACCESS_BLOCK_CONFIG, data, expected_incarnation_id)
-                    .await
-                    .map_err(ApiError::from)?;
-                notify_bucket_metadata_reload(bucket.to_owned(), "put public access block", request_context, false).await;
-                Ok(())
-            },
-        )
+                    notify_bucket_metadata_reload(bucket.to_owned(), "put public access block", request_context, false).await;
+                    Ok(())
+                }
+                .boxed()
+            })
+            .await
+        }
+        .boxed()
         .await
     }
 }
