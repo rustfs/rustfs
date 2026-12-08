@@ -444,7 +444,9 @@ impl FileMeta {
                 insert_str(&mut repaired_metadata, SUFFIX_TAGGING_TIMESTAMP, authored_timestamp.clone());
             }
             ReplicaMetadataChange::Crc32 { artifact, checksum } => {
-                if repaired_checksum.is_some() || repaired_metadata.remove("crc32").as_ref() != Some(artifact) {
+                if repaired_checksum.as_ref().is_some_and(|existing| existing != checksum)
+                    || repaired_metadata.remove("crc32").as_ref() != Some(artifact)
+                {
                     return Err(Error::FileVersionNotFound);
                 }
                 repaired_checksum = Some(checksum.clone());
@@ -470,7 +472,9 @@ impl FileMeta {
                 if object.meta_user.remove("crc32").as_ref() != Some(artifact) {
                     return Err(Error::FileVersionNotFound);
                 }
-                insert_bytes(&mut object.meta_sys, SUFFIX_CRC, checksum.to_vec());
+                if patch.expected_checksum.is_none() {
+                    insert_bytes(&mut object.meta_sys, SUFFIX_CRC, checksum.to_vec());
+                }
             }
         }
         if patch.phase == ReplicaMetadataPatchPhase::Validate {

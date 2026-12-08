@@ -4499,7 +4499,8 @@ fn apply_audited_replica_change(
     lock_state: &ObjectLockConfigState,
 ) -> Result<bool> {
     use crate::bucket::replication::replication_audit_repair::{
-        AuditedReplicaRepairKind, crc32, plaintext_single_put, replica_user_metadata, snapshot_tags_match, valid_tagging_clock,
+        AuditedReplicaRepairKind, LegacyChecksumReceipt, crc32, matches_single_put_crc32, plaintext_single_put,
+        replica_user_metadata, snapshot_tags_match, valid_tagging_clock,
     };
 
     let info = ObjectInfo::from_file_info(fi, bucket, object, true);
@@ -4512,14 +4513,15 @@ fn apply_audited_replica_change(
     {
         return Err(Error::PreconditionFailed);
     }
-    let mut user_metadata = replica_user_metadata(&info);
+    // Bind the historical comparison to the repaired category. The disk
+    // patch still compares the complete live metadata under its write lease.
     match &evidence.repair {
         AuditedReplicaRepairKind::Tags {
             source_tagging_timestamp,
             ..
         } => {
             let clock = valid_tagging_clock(&info).ok_or(Error::PreconditionFailed)?;
-            if user_metadata != evidence.target.user_metadata || clock.is_some_and(|clock| clock > *source_tagging_timestamp) {
+            if clock.is_some_and(|clock| clock > *source_tagging_timestamp) {
                 return Err(Error::PreconditionFailed);
             }
             if clock == Some(*source_tagging_timestamp) && snapshot_tags_match(&evidence.source.tags, &info) {
@@ -4549,7 +4551,7 @@ fn apply_audited_replica_change(
             }
             Ok(changed)
         }
-        AuditedReplicaRepairKind::Crc32 { value, .. } => {
+        AuditedReplicaRepairKind::Crc32 { value, target_receipt } => {
             let ambiguous_lock_metadata = fi.metadata.keys().any(|stored| {
                 [
                     metadata_keys::OBJECT_LOCK_MODE,
@@ -4560,26 +4562,36 @@ fn apply_audited_replica_change(
                 .any(|canonical| stored.eq_ignore_ascii_case(canonical) && stored != canonical)
             });
             if !plaintext_single_put(&info)
-                || !snapshot_tags_match(&evidence.target.tags, &info)
                 || ambiguous_lock_metadata
                 || check_object_lock_for_deletion_with_state(lock_state, &info, false)?.is_some()
             {
                 return Err(Error::PreconditionFailed);
             }
-            let checksum = crc32(value).ok_or(Error::PreconditionFailed)?.to_bytes(&[]);
+            let checksum = crc32(value).ok_or(Error::PreconditionFailed)?;
+            let matching_checksum = fi
+                .checksum
+                .as_deref()
+                .is_some_and(|stored| matches_single_put_crc32(stored, &checksum));
+            let mut user_metadata = replica_user_metadata(&info);
             let mut expected_after = evidence.target.user_metadata.clone();
             expected_after.remove("crc32");
-            if fi.checksum.as_ref() == Some(&checksum) && user_metadata == expected_after {
+            if matching_checksum && user_metadata == expected_after {
                 return Ok(false);
             }
-            if fi.checksum.is_some()
+            let matches_receipt = match target_receipt {
+                LegacyChecksumReceipt::SinglePutWithoutProtocolChecksum => fi.checksum.is_none(),
+                LegacyChecksumReceipt::SinglePutWithMatchingProtocolCrc32 => matching_checksum,
+            };
+            if !matches_receipt
                 || user_metadata.remove("crc32").as_ref() != Some(value)
                 || user_metadata != expected_after
                 || fi.metadata.remove("crc32").as_ref() != Some(value)
             {
                 return Err(Error::PreconditionFailed);
             }
-            fi.checksum = Some(checksum);
+            if fi.checksum.is_none() {
+                fi.checksum = Some(checksum.to_bytes(&[]));
+            }
             Ok(true)
         }
     }
@@ -10249,11 +10261,13 @@ impl SetDisks {
             }
         }
         let locks_lost = || {
+            // A set-held local lock has no distributed loss signal. A caller
+            // that inherited the object lock must still supply its fence.
             guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
                 || opts
                     .namespace_lock_fence
                     .as_ref()
-                    .is_none_or(NamespaceLockFence::is_lock_lost)
+                    .map_or(guard.is_none(), NamespaceLockFence::is_lock_lost)
                 || opts
                     .bucket_lifecycle_lock_fence
                     .as_ref()
@@ -17008,6 +17022,148 @@ mod replication_lww_tests {
             .marshal_msg()
             .expect("encode adjacent version");
         assert_eq!(other_after, other_before);
+    }
+
+    #[test]
+    fn audited_replica_crc32_removes_artifact_without_replacing_matching_protocol_checksum() {
+        use crate::bucket::replication::{AuditedReplicaRepairKind, LegacyChecksumReceipt};
+        use rustfs_filemeta::{ReplicaMetadataChange, ReplicaMetadataPatch, ReplicaMetadataPatchPhase};
+        use rustfs_rio::{Checksum, ChecksumType};
+
+        let mut fi = legacy_replica_file_info();
+        let crc32 = Checksum::new_from_data(ChecksumType::CRC32, b"replica body").expect("CRC32 fixture");
+        let protocol_checksum = Checksum {
+            checksum_type: ChecksumType(ChecksumType::CRC32.0 | ChecksumType::TRAILING.0),
+            ..crc32.clone()
+        }
+        .to_bytes(&[]);
+        fi.metadata.insert("crc32".to_owned(), crc32.encoded.clone());
+        fi.checksum = Some(protocol_checksum.clone());
+        let evidence = audited_replica_fixture(
+            &fi,
+            AuditedReplicaRepairKind::Crc32 {
+                value: crc32.encoded.clone(),
+                target_receipt: LegacyChecksumReceipt::SinglePutWithMatchingProtocolCrc32,
+            },
+        );
+        let state = ObjectLockConfigState::ConfirmedAbsent;
+        let mut absent = fi.clone();
+        absent.checksum = None;
+        let mut different = fi.clone();
+        different.checksum = Some(
+            Checksum::new_from_data(ChecksumType::CRC32, b"different body")
+                .expect("conflicting CRC32 fixture")
+                .to_bytes(&[]),
+        );
+        let mut held = fi.clone();
+        held.metadata
+            .insert(metadata_keys::OBJECT_LOCK_LEGAL_HOLD.to_owned(), "ON".to_owned());
+        for mut conflict in [absent, different, held] {
+            let before = conflict.clone();
+            assert!(matches!(
+                apply_audited_replica_change(&mut conflict, "destination", "object", &evidence, &state),
+                Err(Error::PreconditionFailed)
+            ));
+            assert_eq!(conflict, before);
+        }
+
+        let mut disk = rustfs_filemeta::FileMeta::new();
+        disk.add_version(fi.clone()).expect("persist the contaminated version");
+        let version = fi.version_id;
+        let (_, before) = disk.find_version(version).expect("read original disk version");
+        let expected = before
+            .into_fileinfo("destination", "object", true)
+            .expect("decode original version");
+        let patch = ReplicaMetadataPatch {
+            data_dir: expected.data_dir.expect("fixture has a data directory"),
+            mod_time: expected.mod_time.expect("fixture has a version time"),
+            expected_metadata: expected.metadata,
+            expected_checksum: expected.checksum,
+            change: ReplicaMetadataChange::Crc32 {
+                artifact: crc32.encoded,
+                checksum: protocol_checksum.clone(),
+            },
+            phase: ReplicaMetadataPatchPhase::Apply,
+        };
+        assert!(
+            apply_audited_replica_change(&mut fi, "destination", "object", &evidence, &state)
+                .expect("remove only the proven user metadata artifact")
+        );
+        assert!(
+            disk.apply_replica_metadata_patch("destination", "object", version, &patch)
+                .expect("persist repair")
+        );
+        assert!(
+            !disk
+                .apply_replica_metadata_patch("destination", "object", version, &patch)
+                .expect("repeat repair safely")
+        );
+        assert!(
+            !apply_audited_replica_change(&mut fi, "destination", "object", &evidence, &state).expect("repeat admission safely")
+        );
+        let (_, stored) = disk.find_version(version).expect("read repaired version");
+        let stored = stored
+            .into_fileinfo("destination", "object", true)
+            .expect("decode repaired version");
+        assert_eq!(stored.version_id, version);
+        assert_eq!(stored.data_dir, Some(patch.data_dir));
+        assert_eq!(stored.mod_time, Some(patch.mod_time));
+        assert_eq!(stored.checksum, Some(protocol_checksum));
+        assert_eq!(stored.metadata, fi.metadata);
+        assert!(!stored.metadata.contains_key("crc32"));
+    }
+
+    #[test]
+    fn audited_replica_tags_and_crc32_can_be_repaired_in_either_order() {
+        use crate::bucket::replication::{AuditedReplicaRepairKind, LegacyChecksumReceipt};
+        use rustfs_gateway_types::cors_tagging::PersistedTag;
+        use rustfs_rio::{Checksum, ChecksumType};
+
+        let mut original = legacy_replica_file_info();
+        let crc32 = Checksum::new_from_data(ChecksumType::CRC32, b"replica body").expect("CRC32 fixture");
+        original.metadata.insert("crc32".to_owned(), crc32.encoded.clone());
+        original.checksum = Some(crc32.to_bytes(&[]));
+        let mut tags = audited_replica_fixture(
+            &original,
+            AuditedReplicaRepairKind::Tags {
+                source_tag_request_id: "historical-tag-write".to_owned(),
+                source_tagging_timestamp: parse_ts(T_NEW),
+            },
+        );
+        tags.source.tags.push(PersistedTag {
+            key: Some("team".to_owned()),
+            value: Some("storage".to_owned()),
+        });
+        let crc = audited_replica_fixture(
+            &original,
+            AuditedReplicaRepairKind::Crc32 {
+                value: crc32.encoded,
+                target_receipt: LegacyChecksumReceipt::SinglePutWithMatchingProtocolCrc32,
+            },
+        );
+        let state = ObjectLockConfigState::ConfirmedAbsent;
+        for repairs in [[&tags, &crc], [&crc, &tags]] {
+            let mut replica = original.clone();
+            for evidence in repairs {
+                assert!(
+                    apply_audited_replica_change(&mut replica, "destination", "object", evidence, &state)
+                        .expect("repair each category against the same historical receipt")
+                );
+            }
+            for evidence in repairs {
+                assert!(
+                    !apply_audited_replica_change(&mut replica, "destination", "object", evidence, &state)
+                        .expect("repeat each repair after both have committed")
+                );
+            }
+            assert_eq!(replica.version_id, original.version_id);
+            assert_eq!(replica.data_dir, original.data_dir);
+            assert_eq!(replica.mod_time, original.mod_time);
+            assert_eq!(replica.checksum, original.checksum);
+            assert_eq!(replica.metadata.get("owner"), original.metadata.get("owner"));
+            assert_eq!(replica.metadata.get(AMZ_OBJECT_TAGGING).map(String::as_str), Some("team=storage"));
+            assert!(!replica.metadata.contains_key("crc32"));
+        }
     }
 
     async fn make_bucket(disks: &[DiskStore], bucket: &str) {

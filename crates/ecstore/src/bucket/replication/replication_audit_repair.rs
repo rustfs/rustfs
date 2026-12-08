@@ -117,6 +117,8 @@ pub enum AuditedReplicaRepairKind {
 #[serde(rename_all = "snake_case")]
 pub enum LegacyChecksumReceipt {
     SinglePutWithoutProtocolChecksum,
+    /// The original receipt confirms the target stored the same full-object CRC32.
+    SinglePutWithMatchingProtocolCrc32,
 }
 
 impl LegacyReplicaVersionSnapshot {
@@ -198,9 +200,9 @@ impl LegacyReplicaRepairEvidence {
                     plaintext_single_put(info)
                         && info
                             .checksum
-                            .as_ref()
+                            .as_deref()
                             .zip(crc32(value))
-                            .is_some_and(|(stored, checksum)| stored.as_ref() == checksum.to_bytes(&[]).as_ref())
+                            .is_some_and(|(stored, checksum)| matches_single_put_crc32(stored, &checksum))
                 }
             }
     }
@@ -272,6 +274,20 @@ fn valid_record_id(id: &str) -> bool {
 pub(crate) fn crc32(value: &str) -> Option<Checksum> {
     let checksum = Checksum::new_with_type(ChecksumType::CRC32, value)?;
     (checksum.checksum_type == ChecksumType::CRC32 && checksum.encoded == value).then_some(checksum)
+}
+
+pub(crate) fn matches_single_put_crc32(stored: &[u8], checksum: &Checksum) -> bool {
+    let trailer = ChecksumType::TRAILING.0;
+    let full = ChecksumType::FULL_OBJECT.0;
+    // PUTs keep the trailer and full-object flags in the stored checksum.
+    // Compare only the exact encodings of a single CRC32, with those flags.
+    [0, trailer, full, trailer | full].into_iter().any(|flags| {
+        let checksum = Checksum {
+            checksum_type: ChecksumType(ChecksumType::CRC32.0 | flags),
+            ..checksum.clone()
+        };
+        stored == checksum.to_bytes(&[]).as_ref()
+    })
 }
 
 fn crc32_user_field(key: &str) -> bool {

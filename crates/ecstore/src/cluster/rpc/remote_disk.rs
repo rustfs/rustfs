@@ -3952,6 +3952,14 @@ fn encode_delete_options_msgpack(value: &DeleteOptions) -> Result<Vec<u8>> {
     Ok(rmp_serde::to_vec_named(value)?)
 }
 
+fn encode_update_metadata_options_msgpack(value: &UpdateMetadataOpts) -> Result<Vec<u8>> {
+    if value.audited_replica_patch.is_some() {
+        // The omitted transition repair must not shift the audited patch into its slot.
+        return Ok(rmp_serde::to_vec_named(value)?);
+    }
+    encode_msgpack(value)
+}
+
 fn encode_file_info_msgpack(value: &FileInfo) -> Result<Vec<u8>> {
     // Inline shards dominate the encoded payload. Reserving their known size
     // avoids repeated growth while retaining the bounded base hint for metadata.
@@ -5684,7 +5692,7 @@ impl DiskAPI for RemoteDisk {
             "Remote disk RPC started"
         );
         let file_info_bin = Bytes::from(encode_file_info_msgpack(&fi)?);
-        let opts_bin = Bytes::from(encode_msgpack(opts)?);
+        let opts_bin = Bytes::from(encode_update_metadata_options_msgpack(opts)?);
 
         self.execute_with_timeout_for_op(
             "update_metadata",
@@ -8521,6 +8529,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn audited_replica_metadata_rpc_preserves_optional_fields_and_legacy_encoding() {
+        use rustfs_filemeta::{ReplicaMetadataChange, ReplicaMetadataPatch, ReplicaMetadataPatchPhase};
+
+        let mut opts = UpdateMetadataOpts::default();
+        assert_eq!(
+            encode_update_metadata_options_msgpack(&opts).expect("encode ordinary metadata options"),
+            encode_msgpack(&opts).expect("encode the established positional format")
+        );
+        let data_dir = Uuid::new_v4();
+        let mod_time = ::time::OffsetDateTime::now_utc();
+        opts.audited_replica_patch = Some(Box::new(ReplicaMetadataPatch {
+            data_dir,
+            mod_time,
+            expected_metadata: Default::default(),
+            expected_checksum: Some(Bytes::from_static(&[8, 1, 2, 3, 4])),
+            change: ReplicaMetadataChange::Tags {
+                encoded: "team=storage".to_owned(),
+                authored_timestamp: "2026-01-01T00:00:00Z".to_owned(),
+            },
+            phase: ReplicaMetadataPatchPhase::Validate,
+        }));
+        let payload = encode_update_metadata_options_msgpack(&opts).expect("encode audited metadata options");
+        let decoded: UpdateMetadataOpts = rmp_serde::from_slice(&payload).expect("decode audited options on the disk");
+        assert!(decoded.transition_reconcile.is_none());
+        let patch = decoded.audited_replica_patch.expect("audited patch occupies its own field");
+        assert_eq!(patch.data_dir, data_dir);
+        assert_eq!(patch.mod_time, mod_time);
+        assert_eq!(patch.expected_checksum, Some(Bytes::from_static(&[8, 1, 2, 3, 4])));
+        assert_eq!(patch.phase, ReplicaMetadataPatchPhase::Validate);
+        assert!(matches!(patch.change, ReplicaMetadataChange::Tags { encoded, .. } if encoded == "team=storage"));
     }
 
     #[test]
