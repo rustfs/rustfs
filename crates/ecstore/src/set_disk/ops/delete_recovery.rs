@@ -33,6 +33,7 @@ use uuid::Uuid;
 pub(crate) mod scoped;
 
 const DISCOVERY_PAGE_SIZE: u32 = 128;
+const RAW_DISCOVERY_CONCURRENCY: usize = 4;
 const MAX_DISCOVERED_TRANSACTIONS: usize = 1_000_000;
 /// Inline cleanup attempts after a certified decision. Later attempts start
 /// from a fresh inspection; the recovery hint retains any remaining work.
@@ -679,6 +680,25 @@ async fn discover(disk: &DiskStore, bucket: &str, object: Option<&str>) -> Resul
         .into_iter()
         .map(|(object, transaction)| DeleteTransactionId { object, transaction })
         .collect())
+}
+
+fn discover_on_disks<'a>(
+    disks: Vec<Option<DiskStore>>,
+    bucket: &'a str,
+    object: Option<&'a str>,
+) -> impl futures::Stream<Item = Result<Vec<DeleteTransactionId>>> + Unpin + use<'a> {
+    let concurrency = if object.is_none() {
+        RAW_DISCOVERY_CONCURRENCY
+    } else {
+        disks.len().max(1)
+    };
+    futures::stream::iter(
+        disks
+            .into_iter()
+            .flatten()
+            .map(move |disk| async move { discover(&disk, bucket, object).await }),
+    )
+    .buffer_unordered(concurrency)
 }
 
 #[derive(Clone, Copy)]
@@ -1474,8 +1494,9 @@ impl SetDisks {
         if disks.len() != self.set_drive_count || disks.iter().any(Option::is_none) {
             return false;
         }
-        let pages = join_all(disks.iter().flatten().map(|disk| discover(disk, bucket, object))).await;
-        pages.into_iter().any(|page| matches!(page, Ok(ids) if !ids.is_empty()))
+        discover_on_disks(disks, bucket, object)
+            .any(|result| std::future::ready(matches!(result, Ok(ids) if !ids.is_empty())))
+            .await
     }
 
     pub(crate) async fn recover_delete_bucket_with_bucket_ns_lock(
@@ -1484,42 +1505,8 @@ impl SetDisks {
         bucket_ns_guard: Option<&Arc<rustfs_lock::NamespaceLockGuard>>,
         context: DeleteRecoveryContext<'_>,
     ) -> Result<DeleteRecoverySummary> {
-        let disks = self.disk_inventory().await;
-        if disks.len() != self.set_drive_count || disks.iter().any(Option::is_none) {
-            return Ok(DeleteRecoverySummary {
-                pending: 1,
-                ..Default::default()
-            });
-        }
-        let pages = join_all(disks.iter().flatten().map(|disk| discover(disk, bucket, None))).await;
-        let mut keys = BTreeSet::new();
-        let mut summary = DeleteRecoverySummary::default();
-        for page in pages {
-            match page {
-                Ok(ids) => {
-                    keys.extend(ids.into_iter().map(|id| id.object));
-                }
-                Err(error) if unavailable(&error) => {
-                    summary.pending += 1;
-                }
-                Err(DiskError::FileCorrupt) => summary.failed += 1,
-                Err(error) => return Err(error),
-            }
-        }
-        if summary.pending > 0 {
-            return Ok(summary);
-        }
-        for object in keys {
-            match self
-                .recover_delete_object_with_bucket_ns_lock(bucket, &object, bucket_ns_guard, context.clone())
-                .await
-            {
-                Ok(result) => summary.add(result),
-                Err(DiskError::FileCorrupt) => summary.failed += 1,
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(summary)
+        self.recover_scoped_delete_transactions(bucket, "", bucket_ns_guard, context)
+            .await
     }
 
     pub(crate) async fn recover_delete_object_with_bucket_ns_lock(
@@ -1560,6 +1547,16 @@ impl SetDisks {
         prefix: &str,
         context: DeleteRecoveryContext<'_>,
     ) -> Result<DeleteRecoverySummary> {
+        self.recover_scoped_delete_transactions(bucket, prefix, None, context).await
+    }
+
+    async fn recover_scoped_delete_transactions(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        bucket_ns_guard: Option<&Arc<rustfs_lock::NamespaceLockGuard>>,
+        context: DeleteRecoveryContext<'_>,
+    ) -> Result<DeleteRecoverySummary> {
         let disks = self.disk_inventory().await;
         if disks.len() != self.set_drive_count || disks.iter().any(Option::is_none) {
             return Ok(DeleteRecoverySummary {
@@ -1569,13 +1566,7 @@ impl SetDisks {
         }
         let discover_keys = async {
             // Keep only active disk walks and the unique keys already found.
-            let mut results = futures::stream::iter(
-                disks
-                    .into_iter()
-                    .flatten()
-                    .map(|disk| async move { discover(&disk, bucket, None).await }),
-            )
-            .buffer_unordered(4);
+            let mut results = discover_on_disks(disks, bucket, None);
             let mut keys = BTreeSet::new();
             let mut summary = DeleteRecoverySummary::default();
             while let Some(result) = results.next().await {
@@ -1610,7 +1601,10 @@ impl SetDisks {
             if context.scan_cancel.is_some_and(|cancel| cancel.is_cancelled()) {
                 return Err(DiskError::DiskOngoingReq);
             }
-            match self.recover_delete_object(bucket, &object, context.clone()).await {
+            match self
+                .recover_delete_object_with_bucket_ns_lock(bucket, &object, bucket_ns_guard, context.clone())
+                .await
+            {
                 Ok(result) => summary.add(result),
                 Err(DiskError::FileCorrupt) => summary.failed += 1,
                 Err(error) => return Err(error),
@@ -3603,6 +3597,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn delete_recovery_preprobe_does_not_wait_for_unrelated_disk() {
+        let bucket = "recover-preprobe-slow-peer";
+        let (_dirs, store, disks) = fixture(bucket).await;
+        put(&store, bucket, b"pending source", false).await;
+        applied(&store, &disks, bucket, None, 1).await;
+
+        let peer = disks.last().expect("fixture has a peer");
+        let crate::disk::Disk::Local(slow_disk) = peer.as_ref() else {
+            panic!("fixture must provide a local disk");
+        };
+        let _held = slow_disk
+            .get_disk()
+            .lock_delete_discovery_bucket(bucket)
+            .await
+            .expect("hold the unrelated disk's raw discovery lease");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), discover(peer, bucket, None))
+                .await
+                .is_err(),
+            "the held lease must actually stall that disk's discovery"
+        );
+
+        let set = &store.pools[0].disk_set[0];
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                set.has_pending_delete_recovery_transactions(bucket, None),
+            )
+            .await
+            .expect("positive evidence on the healthy disk must finish the read-only probe")
+        );
     }
 
     #[tokio::test]
