@@ -206,6 +206,13 @@ const FIND_VERSION_BY_ETAG_MAX_MATCHES: usize = 16;
 pub type GetObjectSdkError = Box<SdkError<GetObjectError>>;
 pub type GetObjectTaggingSdkError = Box<SdkError<GetObjectTaggingError>>;
 pub type PutObjectTaggingSdkError = Box<SdkError<PutObjectTaggingError>>;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ReplicaTagRepairError {
+    Unsupported,
+    Conflict,
+    Refused,
+}
 pub type DeleteObjectTaggingSdkError = Box<SdkError<DeleteObjectTaggingError>>;
 
 pub static GLOBAL_BUCKET_TARGET_SYS: OnceLock<BucketTargetSys> = OnceLock::new();
@@ -1544,6 +1551,19 @@ fn apply_extra_headers(mut req: HttpRequest, headers: &HeaderMap) -> Result<Http
     Ok(req)
 }
 
+fn replica_metadata_repair_request(mut req: HttpRequest, route: &str, bucket: &str) -> Result<HttpRequest, std::io::Error> {
+    let mut uri = req.uri().parse::<http::Uri>().map_err(std::io::Error::other)?.into_parts();
+    uri.path_and_query = Some(
+        format!("{route}/{}", urlencoding::encode(bucket))
+            .parse()
+            .map_err(std::io::Error::other)?,
+    );
+    let uri = http::Uri::from_parts(uri).map_err(std::io::Error::other)?;
+    req.set_uri(uri.to_string()).map_err(std::io::Error::other)?;
+    req.set_method("POST").map_err(std::io::Error::other)?;
+    Ok(req)
+}
+
 /// Append `versionId=<id>` to an already-built request URI. aws-sdk-s3's
 /// `PutObjectInput` / `CreateMultipartUploadInput` expose no version id
 /// member, so the query is spliced in via `map_request`, which runs at
@@ -2024,6 +2044,78 @@ pub struct TargetClient {
 }
 
 impl TargetClient {
+    pub(crate) async fn head_replica_checksum(
+        &self,
+        object: &str,
+        version_id: &str,
+    ) -> Result<HeadObjectOutput, HeadObjectSdkError> {
+        let mut headers = proxy_outbound_headers(HeaderMap::new());
+        insert_header(&mut headers, SUFFIX_SOURCE_REPLICATION_CHECK, "true");
+        self.client
+            .head_object()
+            .bucket(&self.bucket)
+            .key(object)
+            .version_id(version_id)
+            .checksum_mode(ChecksumMode::Enabled)
+            .customize()
+            .map_request(move |req| apply_extra_headers(req, &headers))
+            .send()
+            .await
+            .map_err(Box::new)
+    }
+
+    pub(crate) async fn repair_replica_tags(
+        &self,
+        repair: &crate::bucket::replication::ReplicaTagRepairRequest,
+    ) -> Result<Option<String>, ReplicaTagRepairError> {
+        let payload = serde_json::to_vec(repair).map_err(|_| ReplicaTagRepairError::Refused)?;
+        self.send_replica_metadata_repair(crate::bucket::replication::REPLICA_TAG_REPAIR_PATH, &repair.key, payload)
+            .await
+    }
+
+    pub(crate) async fn repair_replica_from_evidence(
+        &self,
+        evidence: &crate::bucket::replication::LegacyReplicaRepairEvidence,
+    ) -> Result<Option<String>, ReplicaTagRepairError> {
+        let payload = serde_json::to_vec(evidence).map_err(|_| ReplicaTagRepairError::Refused)?;
+        self.send_replica_metadata_repair(crate::bucket::replication::AUDITED_REPLICA_REPAIR_PATH, &evidence.key, payload)
+            .await
+    }
+
+    async fn send_replica_metadata_repair(
+        &self,
+        route: &'static str,
+        key: &str,
+        payload: Vec<u8>,
+    ) -> Result<Option<String>, ReplicaTagRepairError> {
+        use crate::bucket::replication::REPLICA_REPAIR_EVIDENCE_SHA256;
+
+        let digest = rustfs_utils::crypto::hex_sha256(&payload, str::to_owned);
+        let bucket = self.bucket.clone();
+        // The SDK provides signing and the configured transport. The wire request
+        // is always the dedicated POST; a rewrite failure sends no request.
+        self.client
+            .put_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .body(ByteStream::from(payload))
+            .content_type("application/json")
+            .customize()
+            .map_request(move |req| {
+                let mut req = replica_metadata_repair_request(req, route, &bucket)?;
+                req.headers_mut().insert(REPLICA_REPAIR_EVIDENCE_SHA256, digest.clone());
+                Ok::<_, std::io::Error>(req)
+            })
+            .send()
+            .await
+            .map(|output| output.version_id)
+            .map_err(|err| match err.raw_response().map(|response| response.status().as_u16()) {
+                Some(404 | 405 | 501) => ReplicaTagRepairError::Unsupported,
+                Some(409 | 412) => ReplicaTagRepairError::Conflict,
+                _ => ReplicaTagRepairError::Refused,
+            })
+    }
+
     fn is_published_in(self: &Arc<Self>, remotes: &BucketArnMap<ArnTarget>) -> bool {
         remotes
             .get(&self.source_bucket)
@@ -5803,5 +5895,23 @@ mod tests {
         down_stop.send(()).expect("offline test HTTP server should be running");
         let _ = ok_server.join().expect("online test HTTP server should stop");
         let _ = down_server.join().expect("offline test HTTP server should stop");
+    }
+
+    #[test]
+    fn replica_tag_repair_sdk_never_sends_the_underlying_put_route() {
+        let mut original = HttpRequest::new(aws_smithy_types::body::SdkBody::from(r#"{"key":"candidate"}"#));
+        original.set_method("PUT").expect("set initial SDK method");
+        original
+            .set_uri("https://replication.example/destination/candidate")
+            .expect("set initial SDK URI");
+        let request =
+            replica_metadata_repair_request(original, crate::bucket::replication::REPLICA_TAG_REPAIR_PATH, "destination")
+                .expect("rewrite before signing");
+        assert_eq!(request.method(), "POST");
+        assert_eq!(
+            request.uri(),
+            "https://replication.example/rustfs/admin/v3/replication/replica-tags/destination"
+        );
+        assert_eq!(request.body().bytes(), Some(br#"{"key":"candidate"}"#.as_slice()));
     }
 }

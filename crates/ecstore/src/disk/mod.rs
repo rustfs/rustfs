@@ -2690,6 +2690,8 @@ pub struct UpdateMetadataOpts {
     pub replace_user_metadata: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition_reconcile: Option<Box<TransitionStateReconcileCondition>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audited_replica_patch: Option<Box<rustfs_filemeta::ReplicaMetadataPatch>>,
 }
 
 /// An exact-copy precondition for the single-version tier repair protocol.

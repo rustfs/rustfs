@@ -42,6 +42,22 @@ pub(crate) fn replication_status_from_filemeta(status: rustfs_filemeta::Replicat
     ReplicationStatusType::from(status.as_str())
 }
 
+/// Resolve the legacy metadata marker only when the structured state has no status.
+pub(crate) fn object_replication_status(
+    info: &rustfs_filemeta::FileInfo,
+    metadata: &std::collections::HashMap<String, String>,
+) -> ReplicationStatusType {
+    let status = replication_status_from_filemeta(info.replication_status());
+    if status.is_empty()
+        && metadata
+            .get(metadata_keys::REPLICATION_STATUS)
+            .is_some_and(|value| value == ReplicationStatusType::Replica.as_str())
+    {
+        return ReplicationStatusType::Replica;
+    }
+    status
+}
+
 pub(crate) fn version_purge_status_from_filemeta(status: rustfs_filemeta::VersionPurgeStatusType) -> VersionPurgeStatusType {
     VersionPurgeStatusType::from(status.as_str())
 }
