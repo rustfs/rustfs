@@ -6206,7 +6206,8 @@ impl SetDisks {
             let _fanout_publication_scope = fanout_publication_scope;
             let _namespace_commit_guard = fanout_namespace_commit_guard.clone();
             let allow_batch = !protected_multipart && scanner_publication_commit_scope.is_none();
-            let has_straggler_margin = fanout_disks.iter().flatten().count() > write_quorum;
+            let has_straggler_margin =
+                (!require_tail_drain || bound_dispatch_after_quorum) && fanout_disks.iter().flatten().nth(write_quorum).is_some();
             let (dispatch_deadline_tx, dispatch_deadline) = if bound_dispatch_after_quorum && has_straggler_margin {
                 let (tx, rx) = watch::channel(None);
                 (Some(tx), Some(rx))
