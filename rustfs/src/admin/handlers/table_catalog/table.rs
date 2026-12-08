@@ -39,7 +39,7 @@ impl Operation for RestRenameTableHandler {
         let warehouse = warehouse_from_params(&params)?;
         let principal = table_catalog_request_principal(&req).await?;
         let body = req.take_body();
-        let request = read_bounded_json_body::<RenameTableRequest>(
+        let raw_body = read_bounded_json_body::<serde_json::Value>(
             req.headers(),
             body,
             RENAME_TABLE_BODY_MAX_SIZE,
@@ -47,6 +47,8 @@ impl Operation for RestRenameTableHandler {
             "rename table",
         )
         .await?;
+        let request = serde_json::from_value::<RenameTableRequest>(raw_body.clone())
+            .map_err(|err| S3Error::from(ApiError::invalid_request(format!("invalid JSON: {err}"))))?;
         let (source_namespace, source_table) = table_identifier_from_request(request.source)?;
         let (destination_namespace, destination_table) = table_identifier_from_request(request.destination)?;
 
@@ -55,11 +57,28 @@ impl Operation for RestRenameTableHandler {
         let destination_resource = TableCatalogResource::table(&warehouse, &destination_namespace, destination_table.as_str());
         authorize_table_catalog_resource_for_principal(&req, &principal, &destination_resource, AdminAction::SetTableAction)
             .await?;
+        let idempotency_key = extract_rest_idempotency_key(req.headers())?;
         ensure_table_bucket_enabled_from_envelope(req.envelope(), &warehouse).await?;
+        let principal_scope = principal.idempotency_principal_scope();
 
         let store = table_catalog_store_from_envelope(req.envelope())?;
-        rename_table_response(store, warehouse, source_namespace, source_table, destination_namespace, destination_table).await?;
-        Ok(owned_empty_response(StatusCode::NO_CONTENT))
+        let descriptor = RestMutationRequestDescriptor {
+            operation_label: "table rename",
+            idempotency_key,
+            warehouse: warehouse.clone(),
+            principal_scope,
+            method: "POST",
+            canonical_operation_path: "/tables/rename".to_string(),
+            canonical_query: String::new(),
+            body_for_fingerprint: Some(raw_body),
+            supervise_without_idempotency: false,
+        };
+        execute_rest_catalog_mutation(store, descriptor, move |store| async move {
+            rename_table_response(store, warehouse, source_namespace, source_table, destination_namespace, destination_table)
+                .await?;
+            Ok(RestMutationResponsePayload::EmptyNoContent)
+        })
+        .await
     }
 }
 
@@ -99,18 +118,35 @@ impl Operation for RestCreateTableHandler {
         let warehouse = warehouse_from_params(&params)?;
         let namespace = namespace_from_params(&params)?;
         let resource = TableCatalogResource::namespace(&warehouse, &namespace);
-        authorize_table_catalog_resource_request(&req, &resource, AdminAction::CreateTableAction).await?;
-        let request = read_json_body::<CreateTableRequest>(req.take_body()).await?;
+        let principal = authorize_table_catalog_resource_request(&req, &resource, AdminAction::CreateTableAction).await?;
+        let idempotency_key = extract_rest_idempotency_key(req.headers())?;
+        let (request, raw_body) = read_json_body_with_value::<CreateTableRequest>(req.take_body()).await?;
         if let Some(location) = request.location.as_deref() {
-            authorize_table_warehouse_location_request(&req, &warehouse, location).await?;
+            authorize_table_warehouse_location_for_principal(&req, &principal, &warehouse, location).await?;
         }
+        let principal_scope = principal.idempotency_principal_scope();
         let metadata_backend = table_catalog_backend_from_envelope(req.envelope())?;
         let store = table_catalog_store_from_backend(metadata_backend.clone())?;
         let table_bucket_enabled = table_bucket_enabled_from_envelope(req.envelope(), &warehouse).await?;
-        let commit_backend = TableCommitObjectBackend::preauthorized(metadata_backend);
-        let response =
-            create_table_response(&store, &commit_backend, &warehouse, &namespace, request, table_bucket_enabled).await?;
-        build_json_response(StatusCode::OK, &response)
+        let supervise_without_idempotency = !request.stage_create;
+        let descriptor = RestMutationRequestDescriptor {
+            operation_label: "table creation",
+            idempotency_key,
+            warehouse: warehouse.clone(),
+            principal_scope,
+            method: "POST",
+            canonical_operation_path: format!("/namespaces/{}/tables", namespace.public_name()),
+            canonical_query: String::new(),
+            body_for_fingerprint: Some(raw_body),
+            supervise_without_idempotency,
+        };
+        execute_rest_catalog_mutation(store, descriptor, move |store| async move {
+            let commit_backend = TableCommitObjectBackend::preauthorized(metadata_backend);
+            let response =
+                create_table_response(&store, &commit_backend, &warehouse, &namespace, request, table_bucket_enabled).await?;
+            RestMutationResponsePayload::from_serializable(&response)
+        })
+        .await
     }
 }
 
@@ -123,16 +159,32 @@ impl Operation for RestRegisterTableHandler {
         let namespace = namespace_from_params(&params)?;
         let resource = TableCatalogResource::namespace(&warehouse, &namespace);
         let principal = authorize_table_catalog_resource_request(&req, &resource, AdminAction::RegisterTableAction).await?;
+        let principal_scope = principal.idempotency_principal_scope();
         install_table_catalog_s3_request_info(&mut req, &principal)?;
-        let request = read_json_body::<RegisterTableRequest>(req.take_body()).await?;
+        let idempotency_key = extract_rest_idempotency_key(req.headers())?;
+        let (request, raw_body) = read_json_body_with_value::<RegisterTableRequest>(req.take_body()).await?;
         let metadata_backend = table_catalog_backend_from_envelope(req.envelope())?;
         let store = table_catalog_store_from_backend(metadata_backend.clone())?;
         let table_bucket_enabled = table_bucket_enabled_from_envelope(req.envelope(), &warehouse).await?;
-        let commit_backend = TableCommitObjectBackend::for_request(metadata_backend, req);
-        let result =
-            register_table_response(&store, &commit_backend, &warehouse, &namespace, request, table_bucket_enabled).await;
-        let response = commit_backend.finish(result).await?;
-        build_json_response(StatusCode::OK, &response)
+        let descriptor = RestMutationRequestDescriptor {
+            operation_label: "table registration",
+            idempotency_key,
+            warehouse: warehouse.clone(),
+            principal_scope,
+            method: "POST",
+            canonical_operation_path: format!("/namespaces/{}/register", namespace.public_name()),
+            canonical_query: String::new(),
+            body_for_fingerprint: Some(raw_body),
+            supervise_without_idempotency: false,
+        };
+        execute_rest_catalog_mutation(store, descriptor, move |store| async move {
+            let commit_backend = TableCommitObjectBackend::for_request(metadata_backend, req);
+            let result =
+                register_table_response(&store, &commit_backend, &warehouse, &namespace, request, table_bucket_enabled).await;
+            let response = commit_backend.finish(result).await?;
+            RestMutationResponsePayload::from_serializable(&response)
+        })
+        .await
     }
 }
 
@@ -225,18 +277,36 @@ impl Operation for RestCommitTableHandler {
         let resource = TableCatalogResource::table(&warehouse, &namespace, &table);
         let principal = authorize_table_catalog_resource_request(&req, &resource, AdminAction::CommitTableAction).await?;
         install_table_catalog_s3_request_info(&mut req, &principal)?;
+        let idempotency_key = extract_rest_idempotency_key(req.headers())?;
         ensure_table_bucket_enabled_from_envelope(req.envelope(), &warehouse).await?;
-        let request = read_rest_commit_table_request(req.take_body()).await?;
+        let (mut request, mut raw_body) = read_rest_commit_table_request_with_value(req.take_body()).await?;
         if request_has_assert_create_requirement(&request) {
             let namespace_resource = TableCatalogResource::namespace(&warehouse, &namespace);
-            authorize_table_catalog_resource_request(&req, &namespace_resource, AdminAction::CreateTableAction).await?;
+            authorize_table_catalog_resource_for_principal(&req, &principal, &namespace_resource, AdminAction::CreateTableAction)
+                .await?;
         }
+        let principal_scope = principal.idempotency_principal_scope();
+        reconcile_header_and_body_idempotency_key(idempotency_key.as_deref(), &mut request.idempotency_key, Some(&mut raw_body))?;
         let metadata_backend = table_catalog_backend_from_envelope(req.envelope())?;
         let store = table_catalog_store_from_backend(metadata_backend.clone())?;
-        let commit_backend = TableCommitObjectBackend::for_request(metadata_backend, req);
-        let result = commit_table_response(&store, &commit_backend, &warehouse, &namespace, &table, request).await;
-        let response = commit_backend.finish(result).await?;
-        build_json_response(StatusCode::OK, &response)
+        let descriptor = RestMutationRequestDescriptor {
+            operation_label: "table commit",
+            idempotency_key,
+            warehouse: warehouse.clone(),
+            principal_scope,
+            method: "POST",
+            canonical_operation_path: format!("/namespaces/{}/tables/{table}", namespace.public_name()),
+            canonical_query: String::new(),
+            body_for_fingerprint: Some(raw_body),
+            supervise_without_idempotency: false,
+        };
+        execute_rest_catalog_mutation(store, descriptor, move |store| async move {
+            let commit_backend = TableCommitObjectBackend::for_request(metadata_backend, req);
+            let result = commit_table_response(&store, &commit_backend, &warehouse, &namespace, &table, request).await;
+            let response = commit_backend.finish(result).await?;
+            RestMutationResponsePayload::from_serializable(&response)
+        })
+        .await
     }
 }
 
@@ -249,19 +319,35 @@ impl Operation for RestDropTableHandler {
         let namespace = namespace_from_params(&params)?;
         let table = table_name_from_params(&params)?;
         let resource = TableCatalogResource::table(&warehouse, &namespace, &table);
-        authorize_table_catalog_resource_request(&req, &resource, AdminAction::DeleteTableAction).await?;
+        let principal = authorize_table_catalog_resource_request(&req, &resource, AdminAction::DeleteTableAction).await?;
+        let principal_scope = principal.idempotency_principal_scope();
+        let idempotency_key = extract_rest_idempotency_key(req.headers())?;
         let purge_requested = rest_purge_requested_from_query(req.uri())?;
-        if purge_requested {
-            return Err(iceberg_rest_error(
-                ICEBERG_ERROR_UNSUPPORTED_OPERATION,
-                StatusCode::NOT_ACCEPTABLE,
-                "purgeRequested=true is not supported",
-            ));
-        }
         ensure_table_bucket_enabled_from_envelope(req.envelope(), &warehouse).await?;
         let store = table_catalog_store_from_envelope(req.envelope())?;
-        drop_table_in_store(&store, &warehouse, &namespace, &table).await?;
-        Ok(owned_empty_response(StatusCode::NO_CONTENT))
+        let descriptor = RestMutationRequestDescriptor {
+            operation_label: "table drop",
+            idempotency_key,
+            warehouse: warehouse.clone(),
+            principal_scope,
+            method: "DELETE",
+            canonical_operation_path: format!("/namespaces/{}/tables/{table}", namespace.public_name()),
+            canonical_query: format!("purgeRequested={purge_requested}"),
+            body_for_fingerprint: None,
+            supervise_without_idempotency: false,
+        };
+        execute_rest_catalog_mutation(store, descriptor, move |store| async move {
+            if purge_requested {
+                return Err(iceberg_rest_error(
+                    ICEBERG_ERROR_UNSUPPORTED_OPERATION,
+                    StatusCode::NOT_ACCEPTABLE,
+                    "purgeRequested=true is not supported",
+                ));
+            }
+            drop_table_in_store(&store, &warehouse, &namespace, &table).await?;
+            Ok(RestMutationResponsePayload::EmptyNoContent)
+        })
+        .await
     }
 }
 
@@ -293,16 +379,34 @@ impl Operation for UpdateTableMetadataLocationHandler {
         let resource = TableCatalogResource::table(&warehouse, &namespace, &table);
         let principal =
             authorize_table_catalog_resource_request(&req, &resource, AdminAction::SetTableMetadataLocationAction).await?;
+        let principal_scope = principal.idempotency_principal_scope();
         install_table_catalog_s3_request_info(&mut req, &principal)?;
+        let idempotency_key = extract_rest_idempotency_key(req.headers())?;
         ensure_table_bucket_enabled_from_envelope(req.envelope(), &warehouse).await?;
-        let request = read_json_body::<UpdateTableMetadataLocationRequest>(req.take_body()).await?;
+        let (mut request, mut raw_body) =
+            read_json_body_with_value::<UpdateTableMetadataLocationRequest>(req.take_body()).await?;
+        reconcile_header_and_body_idempotency_key(idempotency_key.as_deref(), &mut request.idempotency_key, Some(&mut raw_body))?;
         let metadata_backend = table_catalog_backend_from_envelope(req.envelope())?;
         let store = table_catalog_store_from_backend(metadata_backend.clone())?;
-        let commit_backend = TableCommitObjectBackend::for_request(metadata_backend, req);
-        let result =
-            update_table_metadata_location_response(&store, &commit_backend, &warehouse, &namespace, &table, request).await;
-        let response = commit_backend.finish(result).await?;
-        build_json_response(StatusCode::OK, &response)
+        let descriptor = RestMutationRequestDescriptor {
+            operation_label: "table metadata-location update",
+            idempotency_key,
+            warehouse: warehouse.clone(),
+            principal_scope,
+            method: "PUT",
+            canonical_operation_path: format!("/namespaces/{}/tables/{table}/metadata-location", namespace.public_name()),
+            canonical_query: String::new(),
+            body_for_fingerprint: Some(raw_body),
+            supervise_without_idempotency: false,
+        };
+        execute_rest_catalog_mutation(store, descriptor, move |store| async move {
+            let commit_backend = TableCommitObjectBackend::for_request(metadata_backend, req);
+            let result =
+                update_table_metadata_location_response(&store, &commit_backend, &warehouse, &namespace, &table, request).await;
+            let response = commit_backend.finish(result).await?;
+            RestMutationResponsePayload::from_serializable(&response)
+        })
+        .await
     }
 }
 

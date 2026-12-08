@@ -236,11 +236,22 @@ pub fn is_supported_ec_block_size(value: usize) -> bool {
 /// Read it on the write path so each new object uses the active process
 /// environment values.
 pub fn ec_read_quantum_write_enabled() -> bool {
-    rustfs_utils::get_env_bool(rustfs_config::ENV_EC_READ_QUANTUM_ENABLE, rustfs_config::DEFAULT_EC_READ_QUANTUM_ENABLE)
-        && rustfs_utils::get_env_bool(
-            rustfs_config::ENV_EC_READ_QUANTUM_FLEET_CONFIRMED,
-            rustfs_config::DEFAULT_EC_READ_QUANTUM_FLEET_CONFIRMED,
-        )
+    fn read_env() -> bool {
+        rustfs_utils::get_env_bool(rustfs_config::ENV_EC_READ_QUANTUM_ENABLE, rustfs_config::DEFAULT_EC_READ_QUANTUM_ENABLE)
+            && rustfs_utils::get_env_bool(
+                rustfs_config::ENV_EC_READ_QUANTUM_FLEET_CONFIRMED,
+                rustfs_config::DEFAULT_EC_READ_QUANTUM_FLEET_CONFIRMED,
+            )
+    }
+    #[cfg(test)]
+    {
+        read_env()
+    }
+    #[cfg(not(test))]
+    {
+        static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(read_env);
+        *ENABLED
+    }
 }
 
 /// Select a frame size that preserves exact EC geometry.  A candidate must be
@@ -320,10 +331,10 @@ pub fn insert_ec_read_quantum(metadata: &mut HashMap<String, String>, quantum: u
 
 /// Consume a trusted transient marker from storage options.
 pub fn take_ec_block_size_hint(metadata: &mut std::collections::HashMap<String, String>) -> Option<usize> {
-    let parsed = rustfs_utils::http::metadata_compat::get_consistent_str(metadata, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX)
-        .and_then(|value| value.parse::<usize>().ok());
-    rustfs_utils::http::metadata_compat::remove_str(metadata, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX);
-    parsed.filter(|&size| is_supported_ec_block_size(size))
+    rustfs_utils::http::metadata_compat::take_consistent_str(metadata, EC_BLOCK_SIZE_HINT_INTERNAL_SUFFIX)?
+        .parse()
+        .ok()
+        .filter(|&size| is_supported_ec_block_size(size))
 }
 
 #[cfg(test)]
@@ -398,6 +409,26 @@ mod tests {
         ]);
         assert_eq!(take_ec_block_size_hint(&mut conflicting), None);
         assert!(conflicting.is_empty());
+
+        let unrelated = ("content-type".to_owned(), "application/octet-stream".to_owned());
+        let mut aliases = std::collections::HashMap::from([
+            (EC_BLOCK_SIZE_HINT_INTERNAL_KEY.to_owned(), "262144".to_owned()),
+            ("X-Rustfs-Internal-EC-Block-Size-Hint".to_owned(), "262144".to_owned()),
+            ("X-Minio-Internal-EC-Block-Size-Hint".to_owned(), "262144".to_owned()),
+            unrelated.clone(),
+        ]);
+        assert_eq!(take_ec_block_size_hint(&mut aliases), Some(262_144));
+        assert_eq!(aliases, std::collections::HashMap::from([unrelated.clone()]));
+
+        for rejected_value in ["0262144", ""] {
+            aliases.extend([
+                (EC_BLOCK_SIZE_HINT_INTERNAL_KEY.to_owned(), "262144".to_owned()),
+                ("X-Rustfs-Internal-EC-Block-Size-Hint".to_owned(), rejected_value.to_owned()),
+                ("X-Minio-Internal-EC-Block-Size-Hint".to_owned(), "262144".to_owned()),
+            ]);
+            assert_eq!(take_ec_block_size_hint(&mut aliases), None);
+            assert_eq!(aliases, std::collections::HashMap::from([unrelated.clone()]));
+        }
     }
 
     #[test]

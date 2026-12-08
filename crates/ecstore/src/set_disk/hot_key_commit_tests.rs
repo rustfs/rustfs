@@ -1194,6 +1194,17 @@ fn preferred_voter_offline_set_disks_hot_and_cold_control_commits_and_stage_trac
     assert!(!cold_hold.is_empty(), "cold non-hot control hold samples must be recorded");
     assert!(!hot_rename.is_empty(), "hot held-rename samples must be recorded");
     assert!(!cold_rename.is_empty(), "cold held-rename samples must be recorded");
+    let rename_stage_ms = histogram_samples(
+        &rows,
+        "rustfs_s3_put_object_stage_duration_ms",
+        &[("stage", rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_NAMESPACE_LOCK_HELD_RENAME)],
+    );
+    for elapsed_seconds in hot_rename.iter().chain(&cold_rename) {
+        assert!(
+            rename_stage_ms.contains(&(elapsed_seconds * 1000.0)),
+            "both rename histograms must use the same elapsed duration"
+        );
+    }
     assert!(!hot_rpcs.is_empty(), "hot vote RPCs per commit must be recorded");
     assert!(!cold_rpcs.is_empty(), "cold vote RPCs per commit must be recorded");
 

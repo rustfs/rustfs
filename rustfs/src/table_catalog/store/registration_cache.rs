@@ -21,6 +21,29 @@ use futures::{StreamExt, TryStreamExt, stream};
 use std::sync::OnceLock;
 
 const REGISTRATION_CACHE_BYTES: u64 = 16 * 1024 * 1024;
+const REST_IDEMPOTENCY_REAP_COOLDOWN_MAX_BUCKETS: usize = 1024;
+
+pub(in crate::table_catalog) fn claim_bucket_reap_cooldown_slot(
+    cooldowns: &parking_lot::Mutex<BTreeMap<String, tokio::time::Instant>>,
+    table_bucket: &str,
+    cooldown: std::time::Duration,
+) -> bool {
+    let now = tokio::time::Instant::now();
+    let mut map = cooldowns.lock();
+    if let Some(last) = map.get(table_bucket)
+        && now.saturating_duration_since(*last) < cooldown
+    {
+        return false;
+    }
+    if map.len() >= REST_IDEMPOTENCY_REAP_COOLDOWN_MAX_BUCKETS && !map.contains_key(table_bucket) {
+        map.retain(|_, last| now.saturating_duration_since(*last) < cooldown);
+        if map.len() >= REST_IDEMPOTENCY_REAP_COOLDOWN_MAX_BUCKETS {
+            map.clear();
+        }
+    }
+    map.insert(table_bucket.to_string(), now);
+    true
+}
 
 #[derive(Clone)]
 struct CachedOwner {
@@ -33,6 +56,7 @@ struct CachedOwner {
 pub(crate) struct TableCatalogRegistrationCache {
     entries: Arc<OnceLock<moka::sync::Cache<String, CachedOwner>>>,
     capacity_bytes: u64,
+    rest_idempotency_reap_cooldowns: Arc<parking_lot::Mutex<BTreeMap<String, tokio::time::Instant>>>,
 }
 
 impl Default for TableCatalogRegistrationCache {
@@ -46,7 +70,16 @@ impl TableCatalogRegistrationCache {
         Self {
             entries: Arc::new(OnceLock::new()),
             capacity_bytes: bytes,
+            rest_idempotency_reap_cooldowns: Arc::new(parking_lot::Mutex::new(BTreeMap::new())),
         }
+    }
+
+    pub(in crate::table_catalog) fn claim_rest_idempotency_reap_slot(
+        &self,
+        table_bucket: &str,
+        cooldown: std::time::Duration,
+    ) -> bool {
+        claim_bucket_reap_cooldown_slot(&self.rest_idempotency_reap_cooldowns, table_bucket, cooldown)
     }
 
     fn entries(&self) -> &moka::sync::Cache<String, CachedOwner> {
@@ -88,11 +121,12 @@ impl TableCatalogRegistrationCache {
     }
 
     #[cfg(test)]
-    pub(in crate::table_catalog) fn clear(&self) {
+    pub(crate) fn clear(&self) {
         if let Some(entries) = self.entries.get() {
             entries.invalidate_all();
             entries.run_pending_tasks();
         }
+        self.rest_idempotency_reap_cooldowns.lock().clear();
     }
 }
 

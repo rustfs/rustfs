@@ -16,8 +16,10 @@
 members = [
     "rustfs", # Core file system implementation
     "crates/audit", # Audit target management system with multi-target fan-out
+    "crates/build-info", # Isolated shadow-rs build metadata with stable rmeta
     "crates/checksums", # client checksums
     "crates/common", # Shared utilities and data structures
+    "crates/console-assets", # Isolated rust-embed console static assets
     "crates/data-usage", # Shared data usage models and algorithms
     "crates/config", # Configuration management
     "crates/connect-symbol-catalog", # Release-only CPU profile symbol catalog generator
@@ -61,6 +63,7 @@ members = [
     "crates/scanner-metrics", # Scanner metrics and cycle telemetry
     "crates/security-governance", # Security governance contracts
     "crates/bucket-engine", # Bucket engine contracts
+    "crates/kvcache", # KV cache engine store core
     "crates/extension-schema", # Extension schema contracts
     "crates/signer", # client signer
     "crates/sse", # S3 server-side encryption key resolution and metadata
@@ -78,6 +81,7 @@ members = [
 ]
 exclude = [
     "vendor/hyper",
+    "vendor/lance-namespace-reqwest-client",
     "vendor/nkeys",
     "vendor/openidconnect",
     "vendor/rustfs-dst-faults",
@@ -111,8 +115,10 @@ rustfs-heal = { path = "crates/heal", version = "1.1.0" }
 rustfs-heal-contracts = { path = "crates/heal-contracts", version = "1.1.0" }
 rustfs-scanner-metrics = { path = "crates/scanner-metrics", version = "1.1.0" }
 rustfs-audit = { path = "crates/audit", version = "1.1.0" }
+rustfs-build-info = { path = "crates/build-info", version = "1.1.0" }
 rustfs-checksums = { path = "crates/checksums", version = "1.1.0" }
 rustfs-common = { path = "crates/common", version = "1.1.0" }
+rustfs-console-assets = { path = "crates/console-assets", version = "1.1.0" }
 rustfs-data-usage = { path = "crates/data-usage", version = "1.1.0" }
 rustfs-config = { path = "./crates/config", version = "1.1.0" }
 rustfs-concurrency = { path = "./crates/concurrency", version = "1.1.0" }
@@ -151,6 +157,7 @@ rustfs-s3select-query = { path = "crates/s3select-query", version = "1.1.0" }
 rustfs-scanner = { path = "crates/scanner", version = "1.1.0" }
 rustfs-security-governance = { path = "crates/security-governance", version = "1.1.0" }
 rustfs-bucket-engine = { path = "crates/bucket-engine", version = "1.1.0" }
+rustfs-kvcache = { path = "crates/kvcache", version = "1.1.0" }
 rustfs-extension-schema = { path = "crates/extension-schema", version = "1.1.0" }
 rustfs-signer = { path = "crates/signer", version = "1.1.0" }
 rustfs-sse = { path = "crates/sse", version = "1.1.0" }
@@ -312,9 +319,7 @@ crossbeam-channel = "0.5.17"
 crossbeam-deque = "0.8.8"
 crossbeam-utils = "0.8.23"
 datafusion = { default-features = false, version = "=54.2.0" }
-derive_builder = "0.20.2"
 ed25519-dalek = "3.0.0"
-enumset = "1.1.15"
 faster-hex = "2.1.0"
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 glob = "0.3.4"
@@ -497,6 +502,8 @@ strip = "none"
 metrics = { path = "crates/metrics-compat" }
 # Remove after Hyper releases HTTP/2 Expect support (hyperium/hyper#4217).
 hyper = { path = "vendor/hyper" }
+# Remove once lance-namespace-reqwest-client drops reqwest 0.12 / ring (only models::* are used).
+lance-namespace-reqwest-client = { path = "vendor/lance-namespace-reqwest-client" }
 # Remove once async-nats can use a published nkeys release with ed25519-dalek 3 (RUSTSEC-2026-0620).
 nkeys = { path = "vendor/nkeys" }
 # Remove after openidconnect releases an rsa >= 0.10 build (ramosbugs/openidconnect-rs#140).

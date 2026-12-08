@@ -65,6 +65,7 @@ fn assembly() -> GatewayAssembly {
         root_secret_key: ROOT_SECRET_KEY.to_owned(),
         region: Some("us-east-1".to_owned()),
         server_domains: Vec::new(),
+        console_origin: false,
         body_read_timeout: Duration::from_secs(300),
         keystone_auth: None,
     }

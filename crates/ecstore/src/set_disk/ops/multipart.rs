@@ -5781,7 +5781,7 @@ impl SetDisks {
                 &self.ctx,
                 bucket,
                 opts.expected_bucket_incarnation_id,
-                opts,
+                opts.clone(),
             )
             .await?;
             &commit_snapshot_opts
@@ -6445,6 +6445,14 @@ impl SetDisks {
         if !transformed_object && data_movement_actual_size.is_some_and(|actual_size| actual_size < object_actual_size) {
             return Err(Error::PartMissingOrCorrupt);
         }
+        // Zero-length parts leave the CRC accumulator uninitialized. Materialize
+        // the empty digest before checking a client value or writing the record.
+        if checksum_type.full_object_requested() && checksum.raw.is_empty() && !checksum_combined.is_empty() {
+            if object_actual_size != 0 {
+                return Err(Error::PartMissingOrCorrupt);
+            }
+            checksum = rustfs_rio::Checksum::new_from_data(checksum_type, b"").ok_or(Error::PartMissingOrCorrupt)?;
+        }
         if let Some(wtcs) = opts.want_checksum.as_ref() {
             if checksum_type.full_object_requested() {
                 // A wire `-N` suffix (including `-0`) sets MULTIPART without INCLUDES_MULTIPART;
@@ -6822,8 +6830,7 @@ impl SetDisks {
                         }
                     }
                     if replication_lww_applicable {
-                        let stored = crate::set_disk::ops::object::stored_replication_category_metadata(existing);
-                        crate::set_disk::ops::object::merge_replication_metadata_lww(&mut fi.metadata, &stored, opts);
+                        crate::set_disk::ops::object::merge_replication_metadata_lww(&mut fi.metadata, Some(existing), opts);
                     }
                 }
                 Ok(None) => {}

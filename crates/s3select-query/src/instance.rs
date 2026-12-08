@@ -18,7 +18,6 @@ use std::{
 };
 
 use async_trait::async_trait;
-use derive_builder::Builder;
 use rustfs_s3select_api::request::SelectObjectContentInput;
 use rustfs_s3select_api::{
     QueryResult,
@@ -53,10 +52,35 @@ const TEST_MAX_CONCURRENT_QUERIES: usize = 1024;
 static QUERY_ADMISSION: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(S3SelectRuntimeConfig::from_env().max_concurrent_queries)));
 
-#[derive(Builder)]
 pub struct RustFSms<D: QueryDispatcher> {
     // query dispatcher & query execution
     query_dispatcher: Arc<D>,
+}
+
+pub struct RustFSmsBuilder<D: QueryDispatcher> {
+    query_dispatcher: Option<Arc<D>>,
+}
+
+impl<D: QueryDispatcher> Default for RustFSmsBuilder<D> {
+    fn default() -> Self {
+        Self { query_dispatcher: None }
+    }
+}
+
+impl<D: QueryDispatcher> RustFSmsBuilder<D> {
+    pub fn query_dispatcher(&mut self, value: Arc<D>) -> &mut Self {
+        self.query_dispatcher = Some(value);
+        self
+    }
+
+    pub fn build(&self) -> Result<RustFSms<D>, String> {
+        let query_dispatcher = self
+            .query_dispatcher
+            .as_ref()
+            .map(Arc::clone)
+            .ok_or_else(|| "query_dispatcher must be initialized".to_string())?;
+        Ok(RustFSms { query_dispatcher })
+    }
 }
 
 #[async_trait]

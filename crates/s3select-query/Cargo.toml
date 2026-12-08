@@ -41,7 +41,6 @@ async-trait.workspace = true
 bytes.workspace = true
 csv-core.workspace = true
 datafusion = { workspace = true, default-features = false, features = ["recursive_protection", "sql"] }
-derive_builder = { workspace = true }
 futures = { workspace = true }
 parking_lot = { workspace = true }
 serde.workspace = true

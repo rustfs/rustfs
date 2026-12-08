@@ -42,14 +42,8 @@ pub trait GetObjectBodyCacheHook: Send + Sync + 'static {
     async fn lookup(&self, bucket: &str, object: &str, info: &ObjectInfo) -> Option<Bytes>;
 }
 
-// A `HookSlot` (RwLock<Option<Arc<dyn ...>>>) rather than `ArcSwapOption`:
-// arc-swap's `RefCnt` is implemented only for the sized `Arc<T>` (it stores a
-// thin `*mut T`), so it cannot hold an `Arc<dyn GetObjectBodyCacheHook>`
-// without a sized newtype wrapper. The probe reads this slot once per
-// full-object GET, but the read guard only clones an `Arc`, which is negligible
-// next to the metadata quorum fan-out already completed before the probe.
-// Registration is a startup / config-reload event, so writer contention is a
-// non-issue.
+// A disabled cache leaves the slot empty. Only probes with a registered hook
+// need the read guard to clone its Arc.
 static GET_OBJECT_BODY_CACHE_HOOK: HookSlot<dyn GetObjectBodyCacheHook> = HookSlot::new();
 
 /// Register (or re-register) the process-wide GET body cache hook.

@@ -199,10 +199,21 @@ fn internode_http2_keep_alive_timeout() -> Duration {
 }
 
 fn internode_rpc_timeout() -> Duration {
-    normalize_internode_rpc_timeout(Duration::from_secs(rustfs_utils::get_env_u64(
-        rustfs_config::ENV_INTERNODE_RPC_TIMEOUT_SECS,
-        rustfs_config::DEFAULT_INTERNODE_RPC_TIMEOUT_SECS,
-    )))
+    fn read() -> Duration {
+        normalize_internode_rpc_timeout(Duration::from_secs(rustfs_utils::get_env_u64(
+            rustfs_config::ENV_INTERNODE_RPC_TIMEOUT_SECS,
+            rustfs_config::DEFAULT_INTERNODE_RPC_TIMEOUT_SECS,
+        )))
+    }
+    #[cfg(test)]
+    {
+        read()
+    }
+    #[cfg(not(test))]
+    {
+        static TIMEOUT: std::sync::LazyLock<Duration> = std::sync::LazyLock::new(read);
+        *TIMEOUT
+    }
 }
 
 fn normalize_internode_rpc_timeout(timeout: Duration) -> Duration {
@@ -901,14 +912,36 @@ pub fn canonical_scanner_publication_lease_release_response_body(
     Ok(body)
 }
 
+/// Streaming sink for canonical RPC body encoding.
+///
+/// Allows callers to hash canonical request bytes directly into SHA-256 without
+/// allocating and copying an intermediate `Vec<u8>`.
+pub trait CanonicalBodySink {
+    fn update(&mut self, bytes: &[u8]);
+}
+
+impl CanonicalBodySink for Vec<u8> {
+    #[inline]
+    fn update(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+}
+
+impl<S: CanonicalBodySink + ?Sized> CanonicalBodySink for &mut S {
+    #[inline]
+    fn update(&mut self, bytes: &[u8]) {
+        (**self).update(bytes);
+    }
+}
+
 /// Length-prefixed, domain-separated byte builder for the disk-mutation canonical bodies below.
 /// Every variable-length field is u64-length-prefixed and every list u64-count-prefixed, so
 /// distinct field values can never collide into the same canonical bytes.
-struct CanonicalBodyBuilder {
-    body: Vec<u8>,
+struct CanonicalBodyBuilder<S = Vec<u8>> {
+    body: S,
 }
 
-impl CanonicalBodyBuilder {
+impl CanonicalBodyBuilder<Vec<u8>> {
     fn new(domain: &'static [u8]) -> Self {
         Self::with_capacity(domain, domain.len() + 128)
     }
@@ -919,40 +952,54 @@ impl CanonicalBodyBuilder {
         Self { body }
     }
 
+    fn finish(self) -> Vec<u8> {
+        self.body
+    }
+}
+
+impl<S: CanonicalBodySink> CanonicalBodyBuilder<S> {
+    fn from_sink(domain: &'static [u8], mut body: S) -> Self {
+        body.update(domain);
+        Self { body }
+    }
+
+    #[inline]
     fn push_bytes(&mut self, field: &[u8]) -> Result<(), std::num::TryFromIntError> {
-        self.body.extend_from_slice(&u64::try_from(field.len())?.to_be_bytes());
-        self.body.extend_from_slice(field);
+        self.body.update(&u64::try_from(field.len())?.to_be_bytes());
+        self.body.update(field);
         Ok(())
     }
 
+    #[inline]
     fn push_str(&mut self, field: &str) -> Result<(), std::num::TryFromIntError> {
         self.push_bytes(field.as_bytes())
     }
 
+    #[inline]
     fn push_optional_str(&mut self, field: Option<&str>) -> Result<(), std::num::TryFromIntError> {
-        self.body.push(u8::from(field.is_some()));
+        self.body.update(&[u8::from(field.is_some())]);
         self.push_str(field.unwrap_or_default())
     }
 
+    #[inline]
     fn push_bool(&mut self, field: bool) {
-        self.body.push(u8::from(field));
+        self.body.update(&[u8::from(field)]);
     }
 
+    #[inline]
     fn push_u32(&mut self, field: u32) {
-        self.body.extend_from_slice(&field.to_be_bytes());
+        self.body.update(&field.to_be_bytes());
     }
 
+    #[inline]
     fn push_u64(&mut self, field: u64) {
-        self.body.extend_from_slice(&field.to_be_bytes());
+        self.body.update(&field.to_be_bytes());
     }
 
+    #[inline]
     fn push_count(&mut self, count: usize) -> Result<(), std::num::TryFromIntError> {
-        self.body.extend_from_slice(&u64::try_from(count)?.to_be_bytes());
+        self.body.update(&u64::try_from(count)?.to_be_bytes());
         Ok(())
-    }
-
-    fn finish(self) -> Vec<u8> {
-        self.body
     }
 }
 
@@ -1209,10 +1256,11 @@ impl_canonical_mutation_body!(
 // its JSON compatibility copy — so tampering with either encoding, or stripping `_bin` to force
 // the JSON fallback decode path, breaks the signature-bound digest.
 
-pub fn canonical_rename_data_request_body(
+pub fn write_canonical_rename_data_request_body<S: CanonicalBodySink>(
     request: &proto_gen::node_service::RenameDataRequest,
-) -> Result<Vec<u8>, std::num::TryFromIntError> {
-    let mut body = CanonicalBodyBuilder::new(b"rustfs-rename-data-request-v1\0");
+    sink: &mut S,
+) -> Result<(), std::num::TryFromIntError> {
+    let mut body = CanonicalBodyBuilder::from_sink(b"rustfs-rename-data-request-v1\0", sink);
     body.push_str(&request.disk)?;
     body.push_str(&request.src_volume)?;
     body.push_str(&request.src_path)?;
@@ -1229,7 +1277,15 @@ pub fn canonical_rename_data_request_body(
         body.push_str("bucket-incarnation-v1")?;
         body.push_bytes(&request.bucket_incarnation_id)?;
     }
-    Ok(body.finish())
+    Ok(())
+}
+
+pub fn canonical_rename_data_request_body(
+    request: &proto_gen::node_service::RenameDataRequest,
+) -> Result<Vec<u8>, std::num::TryFromIntError> {
+    let mut out = Vec::with_capacity(128 + request.file_info.len() + request.file_info_bin.len());
+    write_canonical_rename_data_request_body(request, &mut out)?;
+    Ok(out)
 }
 
 const RENAME_DATA_BATCH_CANONICAL_DOMAIN: &[u8] = b"rustfs-rename-data-batch-request-v1\0";
@@ -1498,10 +1554,11 @@ pub fn canonical_quota_mutation_request_body(
     Ok(body.finish())
 }
 
-pub fn canonical_delete_version_request_body(
+pub fn write_canonical_delete_version_request_body<S: CanonicalBodySink>(
     request: &proto_gen::node_service::DeleteVersionRequest,
-) -> Result<Vec<u8>, std::num::TryFromIntError> {
-    let mut body = CanonicalBodyBuilder::new(b"rustfs-delete-version-request-v1\0");
+    sink: &mut S,
+) -> Result<(), std::num::TryFromIntError> {
+    let mut body = CanonicalBodyBuilder::from_sink(b"rustfs-delete-version-request-v1\0", sink);
     body.push_str(&request.disk)?;
     body.push_str(&request.volume)?;
     body.push_str(&request.path)?;
@@ -1513,13 +1570,22 @@ pub fn canonical_delete_version_request_body(
     if !request.bucket_incarnation_id.is_empty() {
         body.push_bytes(&request.bucket_incarnation_id)?;
     }
-    Ok(body.finish())
+    Ok(())
 }
 
-pub fn canonical_delete_versions_request_body(
-    request: &proto_gen::node_service::DeleteVersionsRequest,
+pub fn canonical_delete_version_request_body(
+    request: &proto_gen::node_service::DeleteVersionRequest,
 ) -> Result<Vec<u8>, std::num::TryFromIntError> {
-    let mut body = CanonicalBodyBuilder::new(b"rustfs-delete-versions-request-v1\0");
+    let mut out = Vec::with_capacity(128 + request.file_info.len() + request.file_info_bin.len());
+    write_canonical_delete_version_request_body(request, &mut out)?;
+    Ok(out)
+}
+
+pub fn write_canonical_delete_versions_request_body<S: CanonicalBodySink>(
+    request: &proto_gen::node_service::DeleteVersionsRequest,
+    sink: &mut S,
+) -> Result<(), std::num::TryFromIntError> {
+    let mut body = CanonicalBodyBuilder::from_sink(b"rustfs-delete-versions-request-v1\0", sink);
     body.push_str(&request.disk)?;
     body.push_str(&request.volume)?;
     body.push_count(request.versions.len())?;
@@ -1532,7 +1598,15 @@ pub fn canonical_delete_versions_request_body(
         body.push_bytes(version_bin)?;
     }
     body.push_bytes(&request.opts_bin)?;
-    Ok(body.finish())
+    Ok(())
+}
+
+pub fn canonical_delete_versions_request_body(
+    request: &proto_gen::node_service::DeleteVersionsRequest,
+) -> Result<Vec<u8>, std::num::TryFromIntError> {
+    let mut out = Vec::with_capacity(256);
+    write_canonical_delete_versions_request_body(request, &mut out)?;
+    Ok(out)
 }
 
 pub fn canonical_guarded_delete_versions_request_body(
@@ -1546,10 +1620,11 @@ pub fn canonical_guarded_delete_versions_request_body(
     Ok(body.finish())
 }
 
-pub fn canonical_write_metadata_request_body(
+pub fn write_canonical_write_metadata_request_body<S: CanonicalBodySink>(
     request: &proto_gen::node_service::WriteMetadataRequest,
-) -> Result<Vec<u8>, std::num::TryFromIntError> {
-    let mut body = CanonicalBodyBuilder::new(b"rustfs-write-metadata-request-v1\0");
+    sink: &mut S,
+) -> Result<(), std::num::TryFromIntError> {
+    let mut body = CanonicalBodyBuilder::from_sink(b"rustfs-write-metadata-request-v1\0", sink);
     body.push_str(&request.disk)?;
     body.push_str(&request.volume)?;
     body.push_str(&request.path)?;
@@ -1559,13 +1634,22 @@ pub fn canonical_write_metadata_request_body(
         body.push_str("bucket-incarnation-v1")?;
         body.push_bytes(&request.bucket_incarnation_id)?;
     }
-    Ok(body.finish())
+    Ok(())
 }
 
-pub fn canonical_update_metadata_request_body(
-    request: &proto_gen::node_service::UpdateMetadataRequest,
+pub fn canonical_write_metadata_request_body(
+    request: &proto_gen::node_service::WriteMetadataRequest,
 ) -> Result<Vec<u8>, std::num::TryFromIntError> {
-    let mut body = CanonicalBodyBuilder::new(b"rustfs-update-metadata-request-v1\0");
+    let mut out = Vec::with_capacity(128 + request.file_info.len() + request.file_info_bin.len());
+    write_canonical_write_metadata_request_body(request, &mut out)?;
+    Ok(out)
+}
+
+pub fn write_canonical_update_metadata_request_body<S: CanonicalBodySink>(
+    request: &proto_gen::node_service::UpdateMetadataRequest,
+    sink: &mut S,
+) -> Result<(), std::num::TryFromIntError> {
+    let mut body = CanonicalBodyBuilder::from_sink(b"rustfs-update-metadata-request-v1\0", sink);
     body.push_str(&request.disk)?;
     body.push_str(&request.volume)?;
     body.push_str(&request.path)?;
@@ -1573,18 +1657,35 @@ pub fn canonical_update_metadata_request_body(
     body.push_str(&request.opts)?;
     body.push_bytes(&request.file_info_bin)?;
     body.push_bytes(&request.opts_bin)?;
-    Ok(body.finish())
+    Ok(())
+}
+
+pub fn canonical_update_metadata_request_body(
+    request: &proto_gen::node_service::UpdateMetadataRequest,
+) -> Result<Vec<u8>, std::num::TryFromIntError> {
+    let mut out = Vec::with_capacity(128 + request.file_info.len() + request.file_info_bin.len());
+    write_canonical_update_metadata_request_body(request, &mut out)?;
+    Ok(out)
+}
+
+pub fn write_canonical_write_all_request_body<S: CanonicalBodySink>(
+    request: &proto_gen::node_service::WriteAllRequest,
+    sink: &mut S,
+) -> Result<(), std::num::TryFromIntError> {
+    let mut body = CanonicalBodyBuilder::from_sink(b"rustfs-write-all-request-v1\0", sink);
+    body.push_str(&request.disk)?;
+    body.push_str(&request.volume)?;
+    body.push_str(&request.path)?;
+    body.push_bytes(&request.data)?;
+    Ok(())
 }
 
 pub fn canonical_write_all_request_body(
     request: &proto_gen::node_service::WriteAllRequest,
 ) -> Result<Vec<u8>, std::num::TryFromIntError> {
-    let mut body = CanonicalBodyBuilder::new(b"rustfs-write-all-request-v1\0");
-    body.push_str(&request.disk)?;
-    body.push_str(&request.volume)?;
-    body.push_str(&request.path)?;
-    body.push_bytes(&request.data)?;
-    Ok(body.finish())
+    let mut out = Vec::with_capacity(128 + request.data.len());
+    write_canonical_write_all_request_body(request, &mut out)?;
+    Ok(out)
 }
 
 /// Build the signed semantic body for atomic format-control publication.

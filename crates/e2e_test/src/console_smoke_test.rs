@@ -13,12 +13,8 @@
 // limitations under the License.
 
 //! Over-the-wire smoke net for the embedded console listener (backlog#1154
-//! peri-4). The console is a second HTTP listener for the control-plane and
-//! unauthenticated console routes under `/rustfs/console`;
-//! before this test its behaviour was only covered by in-process router tests
-//! (`rustfs/src/admin/console.rs`), so a misconfiguration that exposed
-//! credentials through the public console endpoints or fail-opened the
-//! protected surface on the console port had no regression net.
+//! peri-4). Exercises the public console endpoints, protected admin routes,
+//! and same-origin S3 requests issued by the embedded Console.
 //!
 //! Pinned wire contract (real binary, real TCP):
 //!   * `/rustfs/console/version` and `/rustfs/console/license` answer 200 JSON
@@ -27,12 +23,17 @@
 //!   * the console SPA prefix dispatches to the static handler, never to the
 //!     S3 API (no S3 error XML), whether or not console assets are embedded.
 //!   * unauthenticated admin API requests are denied with 403 AccessDenied.
-//!   * S3 root/object requests on the console listener return an empty 404,
-//!     including authenticated requests, before S3 dispatch.
+//!   * the same console endpoint supports authorized S3 operations and
+//!     presigned downloads while protecting private objects and the Console origin.
 //!   * a listener with the console disabled (the main S3 port here) does not
 //!     serve the unauthenticated console endpoints at all.
 
-use crate::common::{RustFSTestEnvironment, init_logging, local_http_client, signed_request_with_client};
+use crate::common::{
+    AdminTransport, RustFSTestEnvironment, admin_create_user_via, build_test_s3_config, init_logging, local_http_client,
+    signed_request_with_client,
+};
+use aws_sdk_s3::{Client, error::ProvideErrorMetadata, presigning::PresigningConfig, primitives::ByteStream};
+use reqwest::{StatusCode, header};
 use std::error::Error;
 use tokio::time::{Duration, sleep};
 
@@ -41,13 +42,13 @@ type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
 /// Polls the console version endpoint until the console listener accepts
 /// requests. The harness readiness check only covers the S3 listener; the
 /// console listener of the same process may come up moments later.
-async fn wait_for_console_ready(console_base: &str) -> Result<reqwest::Response, Box<dyn Error + Send + Sync>> {
+pub(crate) async fn wait_for_console_ready(console_base: &str) -> Result<reqwest::Response, Box<dyn Error + Send + Sync>> {
     let client = local_http_client();
     let url = format!("{console_base}/rustfs/console/version");
     let mut last_err = String::new();
     for _ in 0..40 {
         match client.get(&url).send().await {
-            Ok(response) if response.status() == reqwest::StatusCode::OK => return Ok(response),
+            Ok(response) if response.status() == StatusCode::OK => return Ok(response),
             Ok(response) => last_err = format!("status {}", response.status()),
             Err(err) => last_err = err.to_string(),
         }
@@ -85,7 +86,7 @@ async fn test_console_over_the_wire_smoke() -> TestResult {
     let version_response = wait_for_console_ready(&console_base).await?;
     let content_type = version_response
         .headers()
-        .get(reqwest::header::CONTENT_TYPE)
+        .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .to_string();
@@ -105,7 +106,7 @@ async fn test_console_over_the_wire_smoke() -> TestResult {
 
     // --- /rustfs/console/license: coarse licensed flag only ------------------
     let license_response = client.get(format!("{console_base}/rustfs/console/license")).send().await?;
-    assert_eq!(license_response.status(), reqwest::StatusCode::OK);
+    assert_eq!(license_response.status(), StatusCode::OK);
     let license_body = license_response.text().await?;
     let license_json: serde_json::Value = serde_json::from_str(&license_body)?;
     assert!(
@@ -129,9 +130,13 @@ async fn test_console_over_the_wire_smoke() -> TestResult {
     // Either way it must never fall through to an S3 handler (S3 error XML).
     let spa_response = client.get(format!("{console_base}/rustfs/console/")).send().await?;
     let spa_status = spa_response.status();
+    assert!(
+        !spa_response.headers().contains_key(header::CONTENT_SECURITY_POLICY),
+        "the object sandbox must not apply to the Console page"
+    );
     let spa_content_type = spa_response
         .headers()
-        .get(reqwest::header::CONTENT_TYPE)
+        .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .to_string();
@@ -141,13 +146,13 @@ async fn test_console_over_the_wire_smoke() -> TestResult {
         "console SPA route fell through to the S3 API: status {spa_status}, body {spa_body}"
     );
     match spa_status {
-        reqwest::StatusCode::OK => {
+        StatusCode::OK => {
             assert!(
                 spa_content_type.starts_with("text/html"),
                 "embedded console index must be html, got {spa_content_type}"
             );
         }
-        reqwest::StatusCode::NOT_FOUND => {
+        StatusCode::NOT_FOUND => {
             assert!(
                 spa_body.contains("RustFS"),
                 "asset-less console 404 must come from the console static handler: {spa_body}"
@@ -160,43 +165,179 @@ async fn test_console_over_the_wire_smoke() -> TestResult {
     let admin_response = client.get(format!("{console_base}/rustfs/admin/v3/info")).send().await?;
     assert_eq!(
         admin_response.status(),
-        reqwest::StatusCode::FORBIDDEN,
+        StatusCode::FORBIDDEN,
         "unauthenticated admin API on the console listener must be denied"
     );
     let admin_body = admin_response.text().await?;
     assert!(admin_body.contains("AccessDenied"), "admin denial must be AccessDenied: {admin_body}");
 
-    let signed_data_root = signed_request_with_client(
+    let console_s3 = Client::from_conf(build_test_s3_config(
+        &console_base,
+        &env.access_key,
+        &env.secret_key,
+        None,
+        "console-smoke",
+    ));
+    let bucket = "console-object-bucket";
+    let key = "document.html";
+    let document = "<p>Console download</p>";
+    console_s3.create_bucket().bucket(bucket).send().await?;
+    let buckets = signed_request_with_client(
         &client,
         http::Method::GET,
-        &format!("{}/", env.url),
+        &format!("{console_base}/?max-buckets=1000&x-id=ListBuckets"),
         &env.access_key,
         &env.secret_key,
         None,
         None,
     )
     .await?;
-    assert_eq!(
-        signed_data_root.status(),
-        reqwest::StatusCode::OK,
-        "the same credentials must reach S3 on the data listener"
+    assert_eq!(buckets.status(), StatusCode::OK);
+    assert!(
+        buckets.headers()[header::CONTENT_TYPE]
+            .to_str()?
+            .starts_with("application/xml")
     );
+    assert!(!buckets.headers().contains_key(header::CONTENT_SECURITY_POLICY));
+    assert!(
+        buckets.text().await?.contains(&format!("<Name>{bucket}</Name>")),
+        "same-origin ListBuckets must include the newly created bucket"
+    );
+    let notifications = signed_request_with_client(
+        &client,
+        http::Method::GET,
+        &format!("{console_base}/{bucket}?events=s3%3AObjectCreated%3A%2A&ping=1"),
+        &env.access_key,
+        &env.secret_key,
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(notifications.status(), StatusCode::OK);
+    assert_eq!(notifications.headers()[header::CONTENT_TYPE], "text/event-stream");
+    assert!(!notifications.headers().contains_key(header::CONTENT_SECURITY_POLICY));
+    drop(notifications);
 
-    for path in ["/", "/console-object-bucket/key"] {
-        let url = format!("{console_base}{path}");
-        for signed in [false, true] {
-            let response = if signed {
-                signed_request_with_client(&client, http::Method::GET, &url, &env.access_key, &env.secret_key, None, None).await?
-            } else {
-                client.get(&url).send().await?
-            };
-            assert_eq!(
-                response.status(),
-                reqwest::StatusCode::NOT_FOUND,
-                "S3 route {path}, signed={signed} must be isolated from the console listener"
-            );
-            assert!(response.bytes().await?.is_empty(), "isolated S3 routes must not reach a handler");
+    console_s3
+        .put_object()
+        .bucket(bucket)
+        .key(key)
+        .content_type("text/html")
+        .cache_control("max-age=600")
+        .body(ByteStream::from_static(document.as_bytes()))
+        .send()
+        .await?;
+
+    for url in [
+        format!("{console_base}/?max-buckets=1000"),
+        format!("{console_base}/{bucket}/{key}"),
+    ] {
+        let denied = client.get(url).send().await?;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        assert!(denied.text().await?.contains("AccessDenied"));
+    }
+
+    let reader = "console-denied-reader";
+    let reader_secret = uuid::Uuid::new_v4().to_string();
+    admin_create_user_via(
+        AdminTransport::Signed,
+        &console_base,
+        &env.access_key,
+        &env.secret_key,
+        reader,
+        &reader_secret,
+    )
+    .await?;
+    let denied_reader = Client::from_conf(build_test_s3_config(&console_base, reader, &reader_secret, None, "console-smoke"));
+    let denied = denied_reader
+        .get_object()
+        .bucket(bucket)
+        .key(key)
+        .send()
+        .await
+        .expect_err("a signed user without object permissions must be denied");
+    assert_eq!(denied.as_service_error().and_then(ProvideErrorMetadata::code), Some("AccessDenied"));
+
+    let download = console_s3
+        .get_object()
+        .bucket(bucket)
+        .key(key)
+        .presigned(PresigningConfig::expires_in(Duration::from_secs(300))?)
+        .await?;
+    let response = client.get(download.uri()).send().await?;
+    assert_eq!(response.url().port_or_known_default(), Some(console_port));
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "text/html");
+    assert_eq!(response.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    let policy = response.headers()[header::CONTENT_SECURITY_POLICY].to_str()?;
+    assert!(policy.split(';').any(|directive| directive.trim() == "sandbox"));
+    assert_eq!(response.bytes().await?.as_ref(), document.as_bytes());
+
+    for s3 in [&console_s3, &env.create_s3_client()] {
+        let head = s3.head_object().bucket(bucket).key(key).send().await?;
+        assert_eq!(head.content_type(), Some("text/html"));
+        assert_eq!(head.cache_control(), Some("max-age=600"));
+    }
+
+    let pdf = b"%PDF-1.7\n%%EOF";
+    console_s3
+        .put_object()
+        .bucket(bucket)
+        .key("document.pdf")
+        .content_type("application/pdf")
+        .cache_control("max-age=600")
+        .body(ByteStream::from_static(pdf))
+        .send()
+        .await?;
+    let preview = console_s3
+        .get_object()
+        .bucket(bucket)
+        .key("document.pdf")
+        .presigned(PresigningConfig::expires_in(Duration::from_secs(300))?)
+        .await?;
+    let response = client.get(preview.uri()).send().await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/pdf");
+    let etag = response.headers()[header::ETAG].clone();
+    assert_eq!(response.bytes().await?.as_ref(), pdf);
+    let partial = client.get(preview.uri()).header(header::RANGE, "bytes=0-4").send().await?;
+    assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(partial.headers()[header::CONTENT_RANGE], format!("bytes 0-4/{}", pdf.len()));
+    assert_eq!(partial.headers()[header::CONTENT_TYPE], "application/pdf");
+    assert!(partial.headers().contains_key(header::CONTENT_SECURITY_POLICY));
+    assert_eq!(partial.bytes().await?.as_ref(), &pdf[..5]);
+
+    let cached = client
+        .get(preview.uri())
+        .header(header::IF_NONE_MATCH, etag.clone())
+        .send()
+        .await?;
+    assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
+    assert!(!cached.headers().contains_key(header::CONTENT_TYPE));
+    assert_eq!(cached.headers()[header::CACHE_CONTROL], "max-age=600");
+    assert_eq!(cached.headers()[header::ETAG], etag);
+
+    // The Console decides presentation after applying the presigned response override.
+    for (s3, content_type, console) in [
+        (&console_s3, "application/octet-stream", true),
+        (&env.create_s3_client(), "application/javascript", false),
+    ] {
+        let script = s3
+            .get_object()
+            .bucket(bucket)
+            .key(key)
+            .response_content_type("application/javascript")
+            .presigned(PresigningConfig::expires_in(Duration::from_secs(300))?)
+            .await?;
+        let download = client.get(script.uri()).send().await?;
+        assert_eq!(download.status(), StatusCode::OK);
+        assert_eq!(download.headers()[header::CONTENT_TYPE], content_type);
+        assert_eq!(download.headers().contains_key(header::CONTENT_SECURITY_POLICY), console);
+        if console {
+            assert_eq!(download.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+            assert_eq!(download.headers()[header::CACHE_CONTROL], "no-store");
         }
+        assert_eq!(download.bytes().await?.as_ref(), document.as_bytes());
     }
 
     // --- console disabled on a listener means no console surface at all ------
@@ -206,7 +347,7 @@ async fn test_console_over_the_wire_smoke() -> TestResult {
     let s3_listener_console = client.get(format!("{}/rustfs/console/version", env.url)).send().await?;
     assert_ne!(
         s3_listener_console.status(),
-        reqwest::StatusCode::OK,
+        StatusCode::OK,
         "console endpoints must not be served on a console-disabled listener"
     );
 

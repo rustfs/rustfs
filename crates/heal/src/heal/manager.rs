@@ -2466,7 +2466,9 @@ impl HealManager {
             && let HealType::Bucket { bucket } = &request.heal_type
             && request.bucket_incarnation_id.is_none()
         {
-            request.bucket_incarnation_id = Some(self.storage.admit_bucket_incarnation(bucket).await?);
+            let initialize_legacy_identity = !request.options.dry_run && !request.options.no_lock;
+            let incarnation = self.storage.admit_bucket_heal(bucket, initialize_legacy_identity).await?;
+            request.bucket_incarnation_id = Some(incarnation);
         }
 
         let config = self.config.read().await;

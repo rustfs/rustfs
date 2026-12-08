@@ -38,6 +38,7 @@ http = "1.6.0"
 jiff = { version = "1.0.2", features = ["serde"] }
 libfuzzer-sys = "0.4"
 quick-xml = { version = "0.42.0", features = ["serialize", "serde-types", "encoding"] }
+rustfs-common = { path = "../crates/common" }
 rustfs-concurrency = { path = "../crates/concurrency" }
 rustfs-ecstore = { path = "../crates/ecstore", features = ["fuzzing"], optional = true }
 rustfs-heal-contracts = { path = "../crates/heal-contracts" }

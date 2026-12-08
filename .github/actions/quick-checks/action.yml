@@ -19,12 +19,12 @@ runs:
   using: composite
   steps:
     - name: Install quality tools
-      uses: taiki-e/install-action@7623a79cdfecb99d681017af368ca353d9f49bb5 # v2
+      uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
       with:
         tool: |
-          ripgrep@15.2.0
-          shellcheck@0.11.0
-          cargo-nextest@0.9.138
+          ripgrep@16.0.0
+          shellcheck@0.12.0
+          cargo-nextest@0.9.152
 
     - name: Install actionlint
       shell: bash
@@ -66,6 +66,16 @@ runs:
           /crates/dialect-rustfs-admin/src/native.rs
           /crates/dialect-rustfs-admin/src/native/
           /crates/dialect-rustfs-admin/src/ops/
+
+    - name: Patch and test the pinned route collector
+      shell: bash
+      env:
+        CENSUS_PATCH: ${{ github.action_path }}/gateway-admin-census-bucket-engine.patch
+      run: |
+        # Remove this compatibility patch when the Gateway Cargo pin supports bucket-engine assembly.
+        git -C target/gateway-admin-census apply --index "$CENSUS_PATCH"
+        python3 -B target/gateway-admin-census/scripts/test_metadata_listing_routes.py \
+          NativeMetadataTests.test_counted_listing_rechecks_authorization_before_metrics_and_answer
 
     - name: Compare registered admin routes with the gateway native inventory
       shell: bash

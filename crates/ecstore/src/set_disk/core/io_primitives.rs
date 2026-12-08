@@ -397,8 +397,22 @@ pub(in crate::set_disk) fn shard_read_costs_for_disks(disks: &[Option<DiskStore>
         .collect()
 }
 
+/// Cheap local-vs-remote classification with zero string allocations, used to
+/// select a local verification parity shard when deferred parity is enabled.
+pub(in crate::set_disk) fn shard_read_costs_for_local_parity(disks: &[Option<DiskStore>]) -> Vec<ShardReadCost> {
+    disks
+        .iter()
+        .map(|disk| match disk {
+            Some(disk) if disk.is_local() => ShardReadCost::Local,
+            Some(_) => ShardReadCost::Remote,
+            None => ShardReadCost::Unknown,
+        })
+        .collect()
+}
+
 pub(in crate::set_disk) fn shard_read_cost_for_disk(disk: Option<&DiskStore>, local_endpoint_hosts: &[String]) -> ShardReadCost {
-    match disk {
+    match disk.map(Arc::as_ref) {
+        Some(Disk::Remote(remote)) => shard_read_cost_for_endpoint(false, remote.host_port_ref(), local_endpoint_hosts),
         Some(disk) if disk.is_local() => ShardReadCost::Local,
         Some(disk) => shard_read_cost_for_endpoint(false, &disk.host_name(), local_endpoint_hosts),
         None => ShardReadCost::Unknown,
@@ -807,22 +821,48 @@ pub(in crate::set_disk) fn get_bitrot_reader_setup_strategy(
     }
 
     match mode {
-        BitrotReaderSetupMode::ReadQuorum
-            if prefer_data_blocks_first
-                || rustfs_utils::get_env_bool(
-                    ENV_RUSTFS_GET_DATA_BLOCKS_FIRST_READER_SETUP,
-                    DEFAULT_RUSTFS_GET_DATA_BLOCKS_FIRST_READER_SETUP,
-                ) =>
-        {
+        BitrotReaderSetupMode::ReadQuorum if prefer_data_blocks_first || data_blocks_first_reader_setup_enabled() => {
             BitrotReaderSetupStrategy::DataBlocksFirst
         }
         BitrotReaderSetupMode::VerifyReconstruction
-            if prefer_data_blocks_first
-                || rustfs_utils::get_env_bool(ENV_RUSTFS_GET_CODEC_STREAMING_DATA_BLOCKS_FIRST_READER_SETUP, false) =>
+            if prefer_data_blocks_first || codec_streaming_data_blocks_first_reader_setup_enabled() =>
         {
             BitrotReaderSetupStrategy::DataBlocksFirst
         }
         _ => BitrotReaderSetupStrategy::AllShards,
+    }
+}
+
+fn data_blocks_first_reader_setup_enabled() -> bool {
+    fn read() -> bool {
+        rustfs_utils::get_env_bool(
+            ENV_RUSTFS_GET_DATA_BLOCKS_FIRST_READER_SETUP,
+            DEFAULT_RUSTFS_GET_DATA_BLOCKS_FIRST_READER_SETUP,
+        )
+    }
+    #[cfg(test)]
+    {
+        read()
+    }
+    #[cfg(not(test))]
+    {
+        static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(read);
+        *ENABLED
+    }
+}
+
+fn codec_streaming_data_blocks_first_reader_setup_enabled() -> bool {
+    fn read() -> bool {
+        rustfs_utils::get_env_bool(ENV_RUSTFS_GET_CODEC_STREAMING_DATA_BLOCKS_FIRST_READER_SETUP, false)
+    }
+    #[cfg(test)]
+    {
+        read()
+    }
+    #[cfg(not(test))]
+    {
+        static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(read);
+        *ENABLED
     }
 }
 
@@ -3290,7 +3330,7 @@ struct RenameDataObservations<'a> {
     old_current_sizes: &'a [Option<OldCurrentSize>],
     old_current_source_checked_count: usize,
     old_current_source_all_successful_checked: bool,
-    old_current_sources: &'a [Option<FileInfo>],
+    old_current_sources: &'a mut [Option<FileInfo>],
 }
 
 pub(in crate::set_disk) struct RenameDataCommit {
@@ -3836,6 +3876,16 @@ struct SlotRenameOutcome {
     completion: std::thread::Result<disk::error::Result<disk::RenameDataResp>>,
 }
 
+impl SlotRenameOutcome {
+    fn unavailable_disk(slot: usize) -> Self {
+        Self {
+            slot,
+            dispatch_state: RenameDispatchState::NotDispatched,
+            completion: Ok(Err(DiskError::DiskNotFound)),
+        }
+    }
+}
+
 #[derive(Default)]
 struct RenameFanoutPlan {
     batch_slot_mask: u16,
@@ -3864,6 +3914,33 @@ impl RenameSlotPaths {
             dst_object: dst_object.to_owned(),
             slow_unary_trace: None,
         }
+    }
+
+    fn spawn_rollback_backup_reclaim(
+        self: &Arc<Self>,
+        disk: DiskStore,
+        rollback_dir: Uuid,
+        first_path: &mut Option<(Uuid, Arc<String>)>,
+    ) -> tokio::task::JoinHandle<disk::error::Result<()>> {
+        let (first_dir, first_path) = first_path.get_or_insert_with(|| {
+            (
+                rollback_dir,
+                Arc::new(format!("{}/{rollback_dir}/{STORAGE_FORMAT_FILE_BACKUP}", self.dst_object)),
+            )
+        });
+        let shared_path = (*first_dir == rollback_dir).then(|| Arc::clone(first_path));
+        let paths = Arc::clone(self);
+        tokio::spawn(async move {
+            let distinct_path;
+            let backup_path = match shared_path.as_deref() {
+                Some(path) => path,
+                None => {
+                    distinct_path = format!("{}/{rollback_dir}/{STORAGE_FORMAT_FILE_BACKUP}", paths.dst_object);
+                    &distinct_path
+                }
+            };
+            disk.delete(&paths.dst_bucket, backup_path, DeleteOptions::default()).await
+        })
     }
 }
 
@@ -3984,19 +4061,18 @@ impl RenameOutcomeProducerArgs {
         &'a self,
         batch_slot_mask: u16,
         completion_rank: &'a Option<Arc<AtomicUsize>>,
-    ) -> impl Iterator<Item = RenameSlotContext> + 'a {
+    ) -> impl Iterator<Item = (usize, Option<RenameSlotContext>)> + 'a {
         self.disks.iter().enumerate().filter_map(move |(slot, disk)| {
             if batch_slot_mask != 0 && batch_slot_mask & (1_u16 << slot) != 0 {
                 return None;
             }
-            let dispatch_deadline = self
-                .dispatch_deadline
-                .as_ref()
-                .filter(|_| disk.as_ref().is_some_and(|disk| !disk.is_local()))
-                .cloned();
-            Some(RenameSlotContext {
+            let Some(disk) = disk.as_ref() else {
+                return Some((slot, None));
+            };
+            let dispatch_deadline = self.dispatch_deadline.as_ref().filter(|_| !disk.is_local()).cloned();
+            let context = RenameSlotContext {
                 slot,
-                disk: disk.clone(),
+                disk: Some(disk.clone()),
                 file_infos: self.file_infos.clone(),
                 scanner_token: self.fence_tokens.as_ref().and_then(|tokens| tokens[slot]),
                 namespace_owner: self.namespace_owner.clone(),
@@ -4005,7 +4081,8 @@ impl RenameOutcomeProducerArgs {
                 successful_completion_rank: completion_rank.clone(),
                 write_quorum: self.write_quorum,
                 dispatch_deadline,
-            })
+            };
+            Some((slot, Some(context)))
         })
     }
 }
@@ -4661,7 +4738,18 @@ type RenameDataLegacyTuple = (
 );
 
 fn put_rename_early_ack_enabled() -> bool {
-    rustfs_utils::get_env_bool(ENV_RUSTFS_PUT_RENAME_EARLY_ACK_ENABLE, true)
+    fn read() -> bool {
+        rustfs_utils::get_env_bool(ENV_RUSTFS_PUT_RENAME_EARLY_ACK_ENABLE, true)
+    }
+    #[cfg(test)]
+    {
+        read()
+    }
+    #[cfg(not(test))]
+    {
+        static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(read);
+        *ENABLED
+    }
 }
 
 impl RenameDataCommit {
@@ -4912,7 +5000,8 @@ impl SetDisks {
     ) -> Result<(Vec<Option<DiskStore>>, Vec<Option<SnapshotLeaseToken>>)> {
         const QUOTA_FENCE_POST_QUORUM_GRACE: Duration = Duration::from_millis(300);
         let fence_path = Arc::new(disk::quota_mutation_fence_path(bucket, object));
-        let mut results: Vec<Option<(DiskStore, SnapshotLeaseToken)>> = vec![None; disks.len()];
+        let mut fenced_disks = vec![None; disks.len()];
+        let mut tokens = vec![None; disks.len()];
         let mut pending: futures::stream::FuturesUnordered<_> = disks
             .iter()
             .enumerate()
@@ -4944,10 +5033,11 @@ impl SetDisks {
             let Some((idx, lease)) = next else {
                 break;
             };
-            if lease.is_some() {
+            if let Some((disk, token)) = lease {
                 acquired = acquired.saturating_add(1);
+                fenced_disks[idx] = Some(disk);
+                tokens[idx] = Some(token);
             }
-            results[idx] = lease;
             if grace_deadline.is_none() && acquired >= write_quorum && !pending.is_empty() {
                 grace_deadline = Some(tokio::time::Instant::now() + QUOTA_FENCE_POST_QUORUM_GRACE);
             }
@@ -4964,25 +5054,9 @@ impl SetDisks {
                 }
             });
         }
-        if results.iter().flatten().count() < write_quorum {
-            for (disk, token) in results.iter().flatten() {
-                let _ = disk.release_snapshot_lease(RUSTFS_META_BUCKET, &fence_path, *token).await;
-            }
+        if acquired < write_quorum {
+            Self::release_quota_mutation_fences_at_path(&fenced_disks, &tokens, &fence_path).await;
             return Err(StorageError::ErasureWriteQuorum);
-        }
-        let mut fenced_disks = Vec::with_capacity(results.len());
-        let mut tokens = Vec::with_capacity(results.len());
-        for result in results {
-            match result {
-                Some((disk, token)) => {
-                    fenced_disks.push(Some(disk));
-                    tokens.push(Some(token));
-                }
-                None => {
-                    fenced_disks.push(None);
-                    tokens.push(None);
-                }
-            }
         }
         Ok((fenced_disks, tokens))
     }
@@ -4995,17 +5069,24 @@ impl SetDisks {
         write_quorum: usize,
     ) -> Result<()> {
         let fence_path = disk::quota_mutation_fence_path(bucket, object);
-        let results = join_all(disks.iter().zip(tokens).filter_map(|(disk, token)| {
-            let disk = disk.as_ref()?;
-            let token = (*token)?;
-            let fence_path = fence_path.as_str();
-            Some(async move { disk.release_snapshot_lease(RUSTFS_META_BUCKET, fence_path, token).await })
-        }))
-        .await;
-        if results.iter().filter(|result| result.is_ok()).count() < write_quorum {
+        if Self::release_quota_mutation_fences_at_path(disks, tokens, &fence_path).await < write_quorum {
             return Err(StorageError::ErasureWriteQuorum);
         }
         Ok(())
+    }
+
+    async fn release_quota_mutation_fences_at_path(
+        disks: &[Option<DiskStore>],
+        tokens: &[Option<SnapshotLeaseToken>],
+        fence_path: &str,
+    ) -> usize {
+        let results = join_all(disks.iter().zip(tokens).filter_map(|(disk, token)| {
+            let disk = disk.as_ref()?;
+            let token = (*token)?;
+            Some(async move { disk.release_snapshot_lease(RUSTFS_META_BUCKET, fence_path, token).await })
+        }))
+        .await;
+        results.into_iter().filter(|result| result.is_ok()).count()
     }
 
     pub(in crate::set_disk) fn assign_rename_data_indexes(file_infos: &mut [FileInfo]) {
@@ -5038,7 +5119,7 @@ impl SetDisks {
         let old_current_source_quorum_checked = old_current_source_checked_count >= write_quorum;
         let old_current_source = if old_current_source_quorum_checked {
             Self::common_old_current_source_index(old_current_sources, write_quorum)
-                .and_then(|slot| old_current_sources[slot].clone())
+                .and_then(|slot| old_current_sources[slot].take())
         } else {
             None
         };
@@ -5341,11 +5422,19 @@ impl SetDisks {
         dst_bucket: &str,
         dst_object: &str,
     ) -> RenameFanoutPlan {
-        let batch_enabled = disks
+        let remote_slots = disks
             .iter()
-            .flatten()
-            .any(|disk| matches!(disk.as_ref(), Disk::Remote(remote) if remote.rename_stream_batch_enabled()));
-        if !batch_enabled {
+            .zip(file_infos)
+            .enumerate()
+            .filter_map(|(slot, (disk, file_info))| {
+                let disk = disk.as_ref()?;
+                match disk.as_ref() {
+                    Disk::Remote(remote) if remote.rename_stream_batch_enabled() => Some((slot, disk, remote, file_info)),
+                    _ => None,
+                }
+            });
+        let mut remote_slots = remote_slots.peekable();
+        if remote_slots.peek().is_none() {
             return RenameFanoutPlan::default();
         }
         let multipart = src_bucket == crate::disk::RUSTFS_META_MULTIPART_BUCKET;
@@ -5356,17 +5445,9 @@ impl SetDisks {
             slots: smallvec::SmallVec<[usize; 4]>,
         }
         let mut candidates = smallvec::SmallVec::<[BatchCandidate<'_>; MAX_ERASURE_SET_DRIVE_COUNT]>::new();
-        for (slot, (disk, file_info)) in disks.iter().zip(file_infos.iter()).enumerate() {
-            let Some(disk) = disk.as_ref() else {
-                continue;
-            };
-            let Disk::Remote(remote) = disk.as_ref() else {
-                continue;
-            };
+        for (slot, disk, remote, file_info) in remote_slots {
             let scanner_lease = scanner_publication_lease_tokens.and_then(|tokens| tokens[slot]);
-            if !remote.rename_stream_batch_enabled()
-                || !Self::ordinary_rename_batch_eligible(file_info, scanner_lease, multipart, incarnation_bound)
-            {
+            if !Self::ordinary_rename_batch_eligible(file_info, scanner_lease, multipart, incarnation_bound) {
                 continue;
             }
             if let Some(candidate) = candidates.iter_mut().find(|candidate| candidate.addr == remote.addr) {
@@ -5440,7 +5521,12 @@ impl SetDisks {
         let resource_unit = crate::disk::current_resource_unit();
         let mut tasks = JoinSet::new();
         let (outcome_tx, outcome_rx) = mpsc::channel(disk_count.max(1));
-        for context in args.unary_slots(fanout_plan.batch_slot_mask, &successful_completion_rank) {
+        for (slot, context) in args.unary_slots(fanout_plan.batch_slot_mask, &successful_completion_rank) {
+            let Some(context) = context else {
+                // The channel has room for one outcome per physical slot.
+                assert!(outcome_tx.try_send(SlotRenameOutcome::unavailable_disk(slot)).is_ok());
+                continue;
+            };
             let outcome_tx = outcome_tx.clone();
             let producer = crate::disk::with_optional_resource_unit(resource_unit.clone(), async move {
                 let outcome = Self::run_unary_rename_slot(context).await;
@@ -5703,9 +5789,9 @@ impl SetDisks {
             async move {
                 let allow_batch = scanner_publication_commit_scope.is_none();
                 let producers = RenameOutcomeProducerArgs {
-                    disks: fanout_disks.clone(),
+                    disks: fanout_disks,
                     file_infos: file_infos.clone(),
-                    fence_tokens: fanout_fence_tokens.clone(),
+                    fence_tokens: fanout_fence_tokens,
                     paths: paths.clone(),
                     namespace_owner: namespace_commit_guard.clone().map(|owner| owner as Arc<dyn Send + Sync>),
                     publication_scope: scanner_publication_commit_scope,
@@ -5778,11 +5864,13 @@ impl SetDisks {
                                         cleanup_data_dirs[idx] = Some(cleanup_dir);
                                     }
                                     signatures.record(res.sign);
-                                    old_current_sizes[idx] = res.old_current_size;
                                     old_current_source_checked_count += usize::from(res.old_current_source_checked);
-                                    if let Some(source) = res.old_current_source {
-                                        old_current_sources.resize_with(disk_count, || None);
-                                        old_current_sources[idx] = Some(source);
+                                    if !sent_commit {
+                                        old_current_sizes[idx] = res.old_current_size;
+                                        if let Some(source) = res.old_current_source {
+                                            old_current_sources.resize_with(disk_count, || None);
+                                            old_current_sources[idx] = Some(source);
+                                        }
                                     }
                                     errs[idx] = None;
                                     success_count += 1;
@@ -5825,7 +5913,7 @@ impl SetDisks {
                                 old_current_sizes: &old_current_sizes,
                                 old_current_source_checked_count,
                                 old_current_source_all_successful_checked: old_current_source_checked_count == success_count,
-                                old_current_sources: &old_current_sources,
+                                old_current_sources: &mut old_current_sources,
                             },
                             write_quorum,
                         );
@@ -5838,6 +5926,7 @@ impl SetDisks {
                             rename_fanout_barrier::wait_for_armed_rename_before_early_ack(&paths.dst_object).await;
                             let _ = commit_tx.send(snapshot_commit);
                         }
+                        old_current_sources = Vec::new();
                         sent_commit = true;
                         tail_after_quorum_started = rustfs_io_metrics::put_stage_timer();
                         if results_seen < disk_count {
@@ -5930,6 +6019,7 @@ impl SetDisks {
                 });
 
                 let mut backup_reclaims: smallvec::SmallVec<[_; MAX_ERASURE_SET_DRIVE_COUNT]> = smallvec::SmallVec::new();
+                let mut first_backup_path = None;
                 for (idx, disk) in coordinator_disks.iter().enumerate() {
                     if errs[idx].is_some() {
                         continue;
@@ -5945,11 +6035,7 @@ impl SetDisks {
                     let Some(disk) = disk.clone() else {
                         continue;
                     };
-                    let paths = paths.clone();
-                    backup_reclaims.push(tokio::spawn(async move {
-                        let backup_path = format!("{}/{rollback_dir}/{STORAGE_FORMAT_FILE_BACKUP}", paths.dst_object);
-                        disk.delete(&paths.dst_bucket, &backup_path, DeleteOptions::default()).await
-                    }));
+                    backup_reclaims.push(paths.spawn_rollback_backup_reclaim(disk, rollback_dir, &mut first_backup_path));
                 }
                 for result in join_all(backup_reclaims).await {
                     match result {
@@ -6173,7 +6259,8 @@ impl SetDisks {
             let _fanout_publication_scope = fanout_publication_scope;
             let _namespace_commit_guard = fanout_namespace_commit_guard.clone();
             let allow_batch = !protected_multipart && scanner_publication_commit_scope.is_none();
-            let has_straggler_margin = fanout_disks.iter().flatten().count() > write_quorum;
+            let has_straggler_margin =
+                (!require_tail_drain || bound_dispatch_after_quorum) && fanout_disks.iter().flatten().nth(write_quorum).is_some();
             let (dispatch_deadline_tx, dispatch_deadline) = if bound_dispatch_after_quorum && has_straggler_margin {
                 let (tx, rx) = watch::channel(None);
                 (Some(tx), Some(rx))
@@ -6231,7 +6318,11 @@ impl SetDisks {
                     rustfs_io_metrics::put_stage_metrics_enabled().then(|| Arc::new(AtomicUsize::new(0)));
                 let resource_unit = crate::disk::current_resource_unit();
                 let mut tasks = JoinSet::new();
-                for context in producers.unary_slots(0, &successful_completion_rank) {
+                for (slot, context) in producers.unary_slots(0, &successful_completion_rank) {
+                    let Some(context) = context else {
+                        accept(SlotRenameOutcome::unavailable_disk(slot));
+                        continue;
+                    };
                     #[cfg(test)]
                     let (paths, slot) = (context.paths.clone(), context.slot);
                     let producer = Self::run_unary_rename_slot(context);
@@ -6390,6 +6481,7 @@ impl SetDisks {
         let mut dispatch_states: smallvec::SmallVec<[RenameDispatchState; MAX_ERASURE_SET_DRIVE_COUNT]> =
             smallvec::smallvec![RenameDispatchState::MayHavePublished; disk_count];
         let mut seen_slots: smallvec::SmallVec<[bool; MAX_ERASURE_SET_DRIVE_COUNT]> = smallvec::smallvec![false; disk_count];
+        let mut success_count = 0;
         for outcome in results {
             let idx = outcome.slot;
             if idx >= disk_count || seen_slots[idx] {
@@ -6446,6 +6538,7 @@ impl SetDisks {
                         old_current_sources[idx] = Some(source);
                     }
                     errs[idx] = None;
+                    success_count += 1;
                 }
                 Ok(Err(e)) => {
                     errs[idx] = Some(e);
@@ -6464,7 +6557,6 @@ impl SetDisks {
         }
 
         if issue3031_diag_enabled() {
-            let success_count = errs.iter().filter(|err| err.is_none()).count();
             let failure_count = errs.len().saturating_sub(success_count);
             let ignored_failure_count = errs
                 .iter()
@@ -6491,7 +6583,15 @@ impl SetDisks {
             );
         }
 
-        if let Some(ret_err) = reduce_write_quorum_errs(&errs, OBJECT_OP_IGNORED_ERRS, write_quorum) {
+        // The reducer favors success on ties. Only count slots accepted above,
+        // after any multipart publication proof check.
+        let failures = disk_count - success_count;
+        let quorum_error = if success_count >= write_quorum && success_count >= failures {
+            None
+        } else {
+            reduce_write_quorum_errs(&errs, OBJECT_OP_IGNORED_ERRS, write_quorum)
+        };
+        if let Some(ret_err) = quorum_error {
             if issue3031_diag_enabled() {
                 warn!(
                     target: "rustfs_ecstore::set_disk",
@@ -6556,6 +6656,7 @@ impl SetDisks {
         // ACK.
         let data_dir = Self::reduce_common_data_dir(&cleanup_data_dirs, write_quorum);
         let mut backup_reclaims: smallvec::SmallVec<[_; MAX_ERASURE_SET_DRIVE_COUNT]> = smallvec::SmallVec::new();
+        let mut first_backup_path = None;
         for (idx, disk) in disks.iter().enumerate() {
             if errs[idx].is_some() {
                 continue;
@@ -6569,11 +6670,7 @@ impl SetDisks {
             let Some(disk) = disk.clone() else {
                 continue;
             };
-            let paths = paths.clone();
-            backup_reclaims.push(tokio::spawn(async move {
-                let backup_path = format!("{}/{rollback_dir}/{STORAGE_FORMAT_FILE_BACKUP}", paths.dst_object);
-                disk.delete(&paths.dst_bucket, &backup_path, DeleteOptions::default()).await
-            }));
+            backup_reclaims.push(paths.spawn_rollback_backup_reclaim(disk, rollback_dir, &mut first_backup_path));
         }
         for result in join_all(backup_reclaims).await {
             match result {
@@ -6668,16 +6765,41 @@ impl SetDisks {
             return true;
         }
 
-        let max_source_votes = Self::max_common_old_current_source_votes(old_current_sources);
-        max_source_votes < write_quorum && max_source_votes + pending_slots >= write_quorum
-    }
-
-    fn max_common_old_current_source_votes(old_current_sources: &[Option<FileInfo>]) -> usize {
-        let mut counts: HashMap<[u8; 32], usize> = HashMap::new();
-        for source in old_current_sources.iter().flatten() {
-            *counts.entry(Self::file_info_quorum_hash(source)).or_insert(0) += 1;
+        let source_count = old_current_sources.iter().flatten().count();
+        if source_count + pending_slots < write_quorum {
+            return false;
         }
-        counts.into_values().max().unwrap_or(0)
+        if source_count <= 1 {
+            return source_count < write_quorum;
+        }
+
+        let mut hashes = old_current_sources.iter().flatten().map(Self::file_info_quorum_hash);
+        let Some(first) = hashes.next() else {
+            return false;
+        };
+        let mut first_votes = 1;
+        let dissent = loop {
+            if first_votes >= write_quorum {
+                return false;
+            }
+            match hashes.next() {
+                Some(hash) if hash == first => first_votes += 1,
+                Some(hash) => break hash,
+                None => return first_votes + pending_slots >= write_quorum,
+            }
+        };
+
+        let mut counts = HashMap::from([(first, first_votes), (dissent, 1)]);
+        let mut max_votes = first_votes;
+        for hash in hashes {
+            let votes = counts.entry(hash).or_insert(0);
+            *votes += 1;
+            if *votes >= write_quorum {
+                return false;
+            }
+            max_votes = max_votes.max(*votes);
+        }
+        max_votes + pending_slots >= write_quorum
     }
 
     fn common_old_current_source_index(old_current_sources: &[Option<FileInfo>], write_quorum: usize) -> Option<usize> {
@@ -9622,6 +9744,31 @@ mod tests {
         assert!(online[1].is_none() && online[2].is_none());
         assert!(Arc::ptr_eq(shared[2].as_ref().expect("shared snapshot is intact"), &disk));
         assert!(SetDisks::reuse_completed_rename_disks(Arc::new(vec![Some(disk)]), &errs).is_empty());
+    }
+
+    #[tokio::test]
+    async fn rename_fanout_reports_absent_slots_without_spawning_tasks() {
+        let args = RenameOutcomeProducerArgs {
+            disks: Arc::new(vec![None; 4]),
+            file_infos: Arc::new(Vec::new()),
+            fence_tokens: None,
+            paths: Arc::new(RenameSlotPaths::new("src-bucket", "src", "dst-bucket", "dst")),
+            namespace_owner: None,
+            publication_scope: None,
+            write_quorum: 3,
+            allow_batch: true,
+            dispatch_deadline: None,
+        };
+        let RenameOutcomeProducers { mut outcomes, tasks } =
+            SetDisks::spawn_rename_outcome_producers(args, RenameFanoutPlan::default());
+        assert!(tasks.is_empty());
+        for slot in 0..4 {
+            let outcome = outcomes.recv().await.expect("one outcome per slot");
+            assert_eq!(outcome.slot, slot);
+            assert!(matches!(outcome.dispatch_state, RenameDispatchState::NotDispatched));
+            assert!(matches!(outcome.completion, Ok(Err(DiskError::DiskNotFound))));
+        }
+        assert!(outcomes.recv().await.is_none());
     }
 
     #[tokio::test]
@@ -17846,6 +17993,35 @@ mod tests {
         different.transitioned_objname = "a-different-remote-object".to_owned();
 
         assert!(SetDisks::old_current_source_can_change(2, &[], 1, 3));
+        assert!(!SetDisks::old_current_source_can_change(
+            4,
+            &[
+                Some(source.clone()),
+                Some(source.clone()),
+                Some(source.clone()),
+                Some(different.clone())
+            ],
+            1,
+            3,
+        ));
+        assert!(!SetDisks::old_current_source_can_change(
+            4,
+            &[
+                Some(different.clone()),
+                Some(source.clone()),
+                Some(source.clone()),
+                Some(source.clone())
+            ],
+            1,
+            3,
+        ));
+        assert!(SetDisks::old_current_source_can_change(3, &[Some(source.clone())], 2, 3));
+        assert!(!SetDisks::old_current_source_can_change(
+            4,
+            &[Some(source.clone()), None, Some(different.clone())],
+            1,
+            4,
+        ));
         assert!(SetDisks::old_current_source_can_change(
             3,
             &[Some(source.clone()), Some(source.clone()), None, None],

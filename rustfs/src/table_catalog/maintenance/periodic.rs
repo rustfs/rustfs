@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 
 const PERIODIC_MAINTENANCE_TABLES_PER_PASS: usize = 8;
 const PERIODIC_MAINTENANCE_DISCOVERY_STEPS_PER_PASS: usize = 64;
+const PERIODIC_REST_IDEMPOTENCY_REAP_PER_BUCKET: usize = 16;
 
 struct BucketCursor {
     bucket: String,
@@ -77,6 +78,7 @@ impl<B: TableCatalogObjectBackend> PeriodicMaintenanceScheduler<B> {
         }
         let mut visited = BTreeSet::new();
         let mut unavailable_buckets = BTreeSet::new();
+        let mut reaped_buckets = BTreeSet::new();
         let mut first_error = None;
         for _ in 0..PERIODIC_MAINTENANCE_DISCOVERY_STEPS_PER_PASS {
             if !admission_open(cancellation, admission_deadline) || visited.len() == PERIODIC_MAINTENANCE_TABLES_PER_PASS {
@@ -87,7 +89,10 @@ impl<B: TableCatalogObjectBackend> PeriodicMaintenanceScheduler<B> {
             if unavailable_buckets.contains(&bucket_index) {
                 continue;
             }
-            let table = match self.discover_next_table(bucket_index, cancellation, admission_deadline).await {
+            let table = match self
+                .discover_next_table(bucket_index, &mut reaped_buckets, &mut first_error, cancellation, admission_deadline)
+                .await
+            {
                 Ok(Some(table)) => table,
                 Ok(None) => continue,
                 Err(error) => {
@@ -117,6 +122,8 @@ impl<B: TableCatalogObjectBackend> PeriodicMaintenanceScheduler<B> {
     async fn discover_next_table(
         &mut self,
         bucket_index: usize,
+        reaped_buckets: &mut BTreeSet<usize>,
+        first_error: &mut Option<TableCatalogStoreError>,
         cancellation: &CancellationToken,
         admission_deadline: Instant,
     ) -> TableCatalogStoreResult<Option<TableEntry>> {
@@ -132,6 +139,19 @@ impl<B: TableCatalogObjectBackend> PeriodicMaintenanceScheduler<B> {
         {
             cursor.reset();
             return Ok(None);
+        }
+        if reaped_buckets.insert(bucket_index)
+            && admission_open(cancellation, admission_deadline)
+            && let Err(error) = self
+                .store
+                .reap_expired_rest_idempotency_receipts(
+                    &cursor.bucket,
+                    OffsetDateTime::now_utc().unix_timestamp(),
+                    PERIODIC_REST_IDEMPOTENCY_REAP_PER_BUCKET,
+                )
+                .await
+        {
+            first_error.get_or_insert(error);
         }
         if cursor.namespace.is_none() {
             if !admission_open(cancellation, admission_deadline) {
@@ -807,6 +827,127 @@ mod tests {
                 .job
                 .status,
             TableMetadataMaintenanceJobStatus::Queued
+        );
+    }
+
+    #[tokio::test]
+    async fn periodic_pass_reaps_expired_rest_idempotency_receipts_and_disable_purges_bucket() {
+        let backend = TestCatalogObjectBackend::default();
+        let store = TestStore::new_for_test(backend.clone(), TableCatalogBackingMode::ObjectBacked);
+        store
+            .put_table_bucket(test_bucket_entry("active-reap"))
+            .await
+            .expect("seed active bucket");
+        let mut inactive = test_bucket_entry("inactive-reap");
+        inactive.state = TableCatalogEntryState::Deleted;
+        store.put_table_bucket(inactive).await.expect("seed inactive bucket");
+
+        let now = OffsetDateTime::now_utc();
+        let past = now - time::Duration::seconds(ICEBERG_REST_IDEMPOTENCY_KEY_LIFETIME_SECONDS + 30);
+        let expired_key = "550e8400-e29b-41d4-a716-000000000901";
+        let active_key = "550e8400-e29b-41d4-a716-000000000902";
+        let principal_scope = "1".repeat(64);
+        let other_principal_scope = "2".repeat(64);
+        let paths = TableCatalogObjectPaths::default();
+        let expired_path = paths.rest_idempotency_entry_path("active-reap", &principal_scope, expired_key);
+        let active_path = paths.rest_idempotency_entry_path("active-reap", &other_principal_scope, active_key);
+        let inactive_expired_path = paths.rest_idempotency_entry_path("inactive-reap", &principal_scope, expired_key);
+
+        let lease_expired = store
+            .acquire_rest_idempotency_lease("active-reap", &principal_scope, expired_key, past.unix_timestamp())
+            .await
+            .unwrap();
+        let receipt_expired = RestMutationIdempotencyReceipt::new_at(
+            "active-reap".to_string(),
+            principal_scope.clone(),
+            expired_key.to_string(),
+            "a".repeat(64),
+            past,
+            RestMutationReceiptOutcome::Completed,
+        )
+        .unwrap();
+        store
+            .finalize_rest_idempotency_receipt(lease_expired, receipt_expired)
+            .await
+            .unwrap();
+
+        let lease_active = store
+            .acquire_rest_idempotency_lease("active-reap", &other_principal_scope, active_key, now.unix_timestamp())
+            .await
+            .unwrap();
+        let receipt_active = RestMutationIdempotencyReceipt::new_at(
+            "active-reap".to_string(),
+            other_principal_scope,
+            active_key.to_string(),
+            "b".repeat(64),
+            now,
+            RestMutationReceiptOutcome::Completed,
+        )
+        .unwrap();
+        store
+            .finalize_rest_idempotency_receipt(lease_active, receipt_active)
+            .await
+            .unwrap();
+
+        let inactive_receipt = RestMutationIdempotencyReceipt::new_at(
+            "inactive-reap".to_string(),
+            principal_scope,
+            expired_key.to_string(),
+            "c".repeat(64),
+            past,
+            RestMutationReceiptOutcome::Completed,
+        )
+        .unwrap();
+        backend
+            .seed_object(RUSTFS_META_BUCKET, &inactive_expired_path, serde_json::to_vec(&inactive_receipt).unwrap())
+            .await;
+
+        assert!(
+            backend
+                .read_object(RUSTFS_META_BUCKET, &expired_path)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(backend.read_object(RUSTFS_META_BUCKET, &active_path).await.unwrap().is_some());
+
+        let mut scheduler = PeriodicMaintenanceScheduler::new(
+            store.clone(),
+            vec!["active-reap".to_string(), "inactive-reap".to_string()],
+            StdDuration::from_secs(300),
+        );
+        run_pass(&mut scheduler)
+            .await
+            .expect("periodic pass with idempotency reaping");
+
+        assert!(
+            backend
+                .read_object(RUSTFS_META_BUCKET, &expired_path)
+                .await
+                .unwrap()
+                .is_none(),
+            "periodic pass must reap expired REST idempotency receipts on active buckets"
+        );
+        assert!(
+            backend.read_object(RUSTFS_META_BUCKET, &active_path).await.unwrap().is_some(),
+            "periodic pass must preserve unexpired REST idempotency receipts"
+        );
+        assert!(
+            backend
+                .read_object(RUSTFS_META_BUCKET, &inactive_expired_path)
+                .await
+                .unwrap()
+                .is_some(),
+            "periodic pass must skip inactive buckets"
+        );
+
+        store
+            .disable_empty_table_bucket(test_bucket_entry("active-reap"))
+            .await
+            .expect("disable empty active-reap bucket");
+        assert!(
+            backend.read_object(RUSTFS_META_BUCKET, &active_path).await.unwrap().is_none(),
+            "disabling an empty table bucket must purge its warehouse-scoped REST idempotency receipts"
         );
     }
 }

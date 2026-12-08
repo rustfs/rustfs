@@ -687,7 +687,7 @@ impl ReadPlan {
         }
 
         if is_compressed && !is_encrypted {
-            let actual_size = oi.get_actual_size()?;
+            let actual_size = oi.compressed_actual_size()?;
             let (storage_offset, storage_length, decompressed_offset, decompressed_length) = if let Some(rs) = rs {
                 let (req_off, req_length) = rs.get_offset_length(actual_size)?;
                 let (storage_offset, storage_length, skip) = if req_length < actual_size {

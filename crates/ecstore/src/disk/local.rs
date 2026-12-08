@@ -5588,8 +5588,17 @@ fn should_reclaim_file_cache_after_read(length: usize) -> bool {
 /// The access-check asymmetry is preserved historical behavior.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum WriteMode {
-    Truncate { size_hint: i64 },
-    TruncateSync { size_hint: i64, sync_parent_dir: bool },
+    Truncate {
+        size_hint: i64,
+    },
+    TruncateReclaim {
+        size_hint: i64,
+    },
+    TruncateSync {
+        size_hint: i64,
+        sync_parent_dir: bool,
+        reclaim_cache_on_close: bool,
+    },
     Append,
 }
 
@@ -5830,9 +5839,24 @@ impl StdBackend {
             options.write(true).create(true);
             let (reclaim_len, reclaim_on_shutdown) = match mode {
                 // Leaving the data directory unmarked keeps commit's full file sync.
-                WriteMode::Truncate { size_hint } | WriteMode::TruncateSync { size_hint, .. } => {
+                WriteMode::Truncate { size_hint } => {
                     options.truncate(true);
                     (size_hint.max(0) as usize, should_reclaim_file_cache_after_write(size_hint))
+                }
+                WriteMode::TruncateReclaim { size_hint } => {
+                    options.truncate(true);
+                    (size_hint.max(0) as usize, true)
+                }
+                WriteMode::TruncateSync {
+                    size_hint,
+                    reclaim_cache_on_close,
+                    ..
+                } => {
+                    options.truncate(true);
+                    (
+                        size_hint.max(0) as usize,
+                        reclaim_cache_on_close || should_reclaim_file_cache_after_write(size_hint),
+                    )
                 }
                 WriteMode::Append => {
                     options.append(true);
@@ -6481,10 +6505,17 @@ impl LocalIoBackend for StdBackend {
     async fn open_write(&self, volume: &str, path: &str, mode: WriteMode) -> Result<FileWriter> {
         self.invalidate_cached_fd(volume, path).await;
         match mode {
-            WriteMode::Truncate { size_hint } | WriteMode::TruncateSync { size_hint, .. } => {
-                let (sync_on_close, sync_parent_dir) = match mode {
-                    WriteMode::TruncateSync { sync_parent_dir, .. } => (true, sync_parent_dir),
-                    _ => (false, false),
+            WriteMode::Truncate { size_hint }
+            | WriteMode::TruncateReclaim { size_hint }
+            | WriteMode::TruncateSync { size_hint, .. } => {
+                let (sync_on_close, sync_parent_dir, force_reclaim_cache) = match mode {
+                    WriteMode::TruncateSync {
+                        sync_parent_dir,
+                        reclaim_cache_on_close,
+                        ..
+                    } => (true, sync_parent_dir, reclaim_cache_on_close),
+                    WriteMode::TruncateReclaim { .. } => (false, false, true),
+                    _ => (false, false, false),
                 };
                 let (volume_dir, file_path) = self.resolve_bucket_and_object_path(volume, path)?;
                 check_path_length(file_path.to_string_lossy().as_ref())?;
@@ -6544,7 +6575,7 @@ impl LocalIoBackend for StdBackend {
                     return self.open_resource_writer(file_path, mode, resources).await;
                 }
 
-                let reclaim_on_shutdown = should_reclaim_file_cache_after_write(size_hint);
+                let reclaim_on_shutdown = force_reclaim_cache || should_reclaim_file_cache_after_write(size_hint);
                 Ok(Box::new(LazyLocalFileWriter::new(
                     file_path,
                     volume_dir,
@@ -15829,6 +15860,11 @@ async fn batch_shard_pread_blocking(requests: Vec<PermittedShardPreadRequest>) -
                                 }
                                 total += nbytes;
                             }
+                            // `Advice::Random` above already disables kernel
+                            // sequential readahead on this descriptor so a cold
+                            // window read only brings in its own pages without
+                            // evicting subsequent hot stripes of multi-stripe
+                            // objects via `Advice::DontNeed`.
                             Ok::<_, DiskError>(())
                         }
                     ))?;
@@ -17965,7 +18001,20 @@ impl DiskAPI for LocalDisk {
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
-    async fn create_file(&self, origvolume: &str, volume: &str, path: &str, _file_size: i64) -> Result<FileWriter> {
+    async fn create_file(&self, origvolume: &str, volume: &str, path: &str, file_size: i64) -> Result<FileWriter> {
+        self.create_file_with_cache_reclaim(origvolume, volume, path, file_size, false)
+            .await
+    }
+
+    #[tracing::instrument(level = "trace", skip_all)]
+    async fn create_file_with_cache_reclaim(
+        &self,
+        origvolume: &str,
+        volume: &str,
+        path: &str,
+        _file_size: i64,
+        reclaim_cache_on_close: bool,
+    ) -> Result<FileWriter> {
         // Normal PUT streams into the internal staging volume and is covered
         // by rename_data. A raw stream into a live user volume has no retained
         // physical completion owner, so it revokes the watch capability.
@@ -18006,7 +18055,10 @@ impl DiskAPI for LocalDisk {
             WriteMode::TruncateSync {
                 size_hint: _file_size,
                 sync_parent_dir: origvolume != RUSTFS_META_MULTIPART_BUCKET,
+                reclaim_cache_on_close,
             }
+        } else if reclaim_cache_on_close {
+            WriteMode::TruncateReclaim { size_hint: _file_size }
         } else {
             WriteMode::Truncate { size_hint: _file_size }
         };

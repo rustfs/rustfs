@@ -41,9 +41,11 @@ impl Operation for RestCreateNamespaceHandler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let warehouse = warehouse_from_params(&params)?;
         let resource = TableCatalogResource::warehouse(&warehouse);
-        authorize_table_catalog_resource_request(&req, &resource, AdminAction::SetTableNamespaceAction).await?;
+        let principal = authorize_table_catalog_resource_request(&req, &resource, AdminAction::SetTableNamespaceAction).await?;
+        let principal_scope = principal.idempotency_principal_scope();
+        let idempotency_key = extract_rest_idempotency_key(req.headers())?;
         let body = req.take_body();
-        let request = read_bounded_json_body::<CreateNamespaceRequest>(
+        let raw_body = read_bounded_json_body::<serde_json::Value>(
             req.headers(),
             body,
             NAMESPACE_REQUEST_BODY_MAX_SIZE,
@@ -51,10 +53,26 @@ impl Operation for RestCreateNamespaceHandler {
             "namespace creation",
         )
         .await?;
+        let request = serde_json::from_value::<CreateNamespaceRequest>(raw_body.clone())
+            .map_err(|err| S3Error::from(ApiError::invalid_request(format!("invalid JSON: {err}"))))?;
         let store = table_catalog_store_from_envelope(req.envelope())?;
         let table_bucket_enabled = table_bucket_enabled_from_envelope(req.envelope(), &warehouse).await?;
-        let response = create_namespace_response(&store, &warehouse, request, table_bucket_enabled).await?;
-        build_json_response(StatusCode::OK, &response)
+        let descriptor = RestMutationRequestDescriptor {
+            operation_label: "namespace creation",
+            idempotency_key,
+            warehouse: warehouse.clone(),
+            principal_scope,
+            method: "POST",
+            canonical_operation_path: "/namespaces".to_string(),
+            canonical_query: String::new(),
+            body_for_fingerprint: Some(raw_body),
+            supervise_without_idempotency: false,
+        };
+        execute_rest_catalog_mutation(store, descriptor, move |store| async move {
+            let response = create_namespace_response(&store, &warehouse, request, table_bucket_enabled).await?;
+            RestMutationResponsePayload::from_serializable(&response)
+        })
+        .await
     }
 }
 
@@ -82,11 +100,29 @@ impl Operation for RestDropNamespaceHandler {
         let warehouse = warehouse_from_params(&params)?;
         let namespace = namespace_from_params(&params)?;
         let resource = TableCatalogResource::namespace(&warehouse, &namespace);
-        authorize_table_catalog_resource_request(&req, &resource, AdminAction::DeleteTableNamespaceAction).await?;
+        let principal =
+            authorize_table_catalog_resource_request(&req, &resource, AdminAction::DeleteTableNamespaceAction).await?;
+        let principal_scope = principal.idempotency_principal_scope();
+        let idempotency_key = extract_rest_idempotency_key(req.headers())?;
         ensure_table_bucket_enabled_from_envelope(req.envelope(), &warehouse).await?;
         let store = table_catalog_store_from_envelope(req.envelope())?;
-        drop_namespace_in_store(&store, &warehouse, &namespace.public_name()).await?;
-        Ok(owned_empty_response(StatusCode::NO_CONTENT))
+        let namespace_name = namespace.public_name();
+        let descriptor = RestMutationRequestDescriptor {
+            operation_label: "namespace drop",
+            idempotency_key,
+            warehouse: warehouse.clone(),
+            principal_scope,
+            method: "DELETE",
+            canonical_operation_path: format!("/namespaces/{namespace_name}"),
+            canonical_query: String::new(),
+            body_for_fingerprint: None,
+            supervise_without_idempotency: false,
+        };
+        execute_rest_catalog_mutation(store, descriptor, move |store| async move {
+            drop_namespace_in_store(&store, &warehouse, &namespace_name).await?;
+            Ok(RestMutationResponsePayload::EmptyNoContent)
+        })
+        .await
     }
 }
 
@@ -98,10 +134,13 @@ impl Operation for RestUpdateNamespacePropertiesHandler {
         let warehouse = warehouse_from_params(&params)?;
         let namespace = namespace_from_params(&params)?;
         let resource = TableCatalogResource::namespace(&warehouse, &namespace);
-        authorize_table_catalog_resource_request(&req, &resource, AdminAction::UpdateTableNamespacePropertiesAction).await?;
+        let principal =
+            authorize_table_catalog_resource_request(&req, &resource, AdminAction::UpdateTableNamespacePropertiesAction).await?;
+        let principal_scope = principal.idempotency_principal_scope();
+        let idempotency_key = extract_rest_idempotency_key(req.headers())?;
         ensure_table_bucket_enabled_from_envelope(req.envelope(), &warehouse).await?;
         let body = req.take_body();
-        let request = read_bounded_json_body::<UpdateNamespacePropertiesRequest>(
+        let raw_body = read_bounded_json_body::<serde_json::Value>(
             req.headers(),
             body,
             NAMESPACE_REQUEST_BODY_MAX_SIZE,
@@ -109,9 +148,25 @@ impl Operation for RestUpdateNamespacePropertiesHandler {
             "namespace properties",
         )
         .await?;
+        let request = serde_json::from_value::<UpdateNamespacePropertiesRequest>(raw_body.clone())
+            .map_err(|err| S3Error::from(ApiError::invalid_request(format!("invalid JSON: {err}"))))?;
         let store = table_catalog_store_from_envelope(req.envelope())?;
-        let response = update_namespace_properties_response(&store, &warehouse, &namespace, request).await?;
-        build_json_response(StatusCode::OK, &response)
+        let descriptor = RestMutationRequestDescriptor {
+            operation_label: "namespace properties update",
+            idempotency_key,
+            warehouse: warehouse.clone(),
+            principal_scope,
+            method: "POST",
+            canonical_operation_path: format!("/namespaces/{}/properties", namespace.public_name()),
+            canonical_query: String::new(),
+            body_for_fingerprint: Some(raw_body),
+            supervise_without_idempotency: false,
+        };
+        execute_rest_catalog_mutation(store, descriptor, move |store| async move {
+            let response = update_namespace_properties_response(&store, &warehouse, &namespace, request).await?;
+            RestMutationResponsePayload::from_serializable(&response)
+        })
+        .await
     }
 }
 

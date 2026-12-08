@@ -142,14 +142,30 @@ pub fn force_delete_header(headers: &HeaderMap) -> std::io::Result<Option<bool>>
     }
 }
 
+/// Look up `prefix + suffix` on a stack buffer when it fits (avoiding heap allocation on hot paths).
+#[inline]
+fn with_prefixed_key<R>(prefix: &str, suffix: &str, f: impl FnOnce(&str) -> R) -> R {
+    let total = prefix.len() + suffix.len();
+    if total <= 128 {
+        let mut buf = [0u8; 128];
+        buf[..prefix.len()].copy_from_slice(prefix.as_bytes());
+        buf[prefix.len()..total].copy_from_slice(suffix.as_bytes());
+        // Both `prefix` and `suffix` are valid UTF-8, so their concatenation is valid UTF-8.
+        let key = std::str::from_utf8(&buf[..total]).unwrap_or("");
+        f(key)
+    } else {
+        let mut s = String::with_capacity(total);
+        s.push_str(prefix);
+        s.push_str(suffix);
+        f(&s)
+    }
+}
+
 /// Get header value: tries x-rustfs-{suffix} first, then x-minio-{suffix}. Case-insensitive.
 pub fn get_header<'a>(headers: &'a HeaderMap, suffix: &str) -> Option<Cow<'a, str>> {
-    let rk = rustfs_key(suffix);
-    let mk = minio_key(suffix);
-    headers
-        .get(&rk)
-        .or_else(|| headers.get(&mk))
-        .and_then(|v| v.to_str().ok().map(Cow::Borrowed))
+    let val = with_prefixed_key(RUSTFS_PREFIX, suffix, |k| headers.get(k))
+        .or_else(|| with_prefixed_key(MINIO_PREFIX, suffix, |k| headers.get(k)));
+    val.and_then(|v| v.to_str().ok().map(Cow::Borrowed))
 }
 
 /// Insert header with both x-rustfs-{suffix} and x-minio-{suffix}.
@@ -166,9 +182,13 @@ pub fn insert_header(headers: &mut HeaderMap, suffix: &str, value: impl AsRef<[u
 
 /// Get from HashMap: tries x-rustfs-{suffix} first, then x-minio-{suffix}.
 pub fn get_header_map(map: &std::collections::HashMap<String, String>, suffix: &str) -> Option<String> {
-    let rk = rustfs_key(suffix);
-    let mk = minio_key(suffix);
-    map.get(&rk).cloned().or_else(|| map.get(&mk).cloned())
+    get_header_map_ref(map, suffix).map(str::to_owned)
+}
+
+/// Borrow the compatibility value, preferring the RustFS spelling.
+pub fn get_header_map_ref<'a>(map: &'a std::collections::HashMap<String, String>, suffix: &str) -> Option<&'a str> {
+    with_prefixed_key(RUSTFS_PREFIX, suffix, |k| map.get(k).map(String::as_str))
+        .or_else(|| with_prefixed_key(MINIO_PREFIX, suffix, |k| map.get(k).map(String::as_str)))
 }
 
 /// Insert into HashMap with both x-rustfs-{suffix} and x-minio-{suffix}.
@@ -187,6 +207,17 @@ pub fn remove_header_map(map: &mut std::collections::HashMap<String, String>, su
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_map_ref_preserves_rustfs_precedence_and_minio_fallback() {
+        let suffix = SUFFIX_REPLICATION_SSEC_CRC;
+        let mut headers = std::collections::HashMap::from([(minio_key(suffix), "minio".to_owned())]);
+        assert_eq!(get_header_map_ref(&headers, suffix), Some("minio"));
+        headers.insert(rustfs_key(suffix), "rustfs".to_owned());
+        let borrowed = get_header_map_ref(&headers, suffix).expect("find RustFS header");
+        assert_eq!(borrowed, "rustfs");
+        assert_eq!(borrowed.as_ptr(), headers[&rustfs_key(suffix)].as_ptr());
+    }
 
     #[test]
     fn test_is_encryption_metadata_key() {

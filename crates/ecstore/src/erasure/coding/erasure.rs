@@ -146,16 +146,27 @@ pub(crate) const MAX_LOCALIZE_CANDIDATES_HEAL: usize = 160;
 pub(crate) const MAX_LOCALIZE_CANDIDATES_FOREGROUND: usize = 64;
 const MAX_LOCALIZE_PROBE_WINDOWS: usize = 4;
 
+const MAX_FOREGROUND_PARITY_SCRATCH_BYTES: usize = 4 * 1024 * 1024;
+
+thread_local! {
+    /// Reusable scratch buffer for foreground RS parity checks when no background memory budget applies.
+    /// Avoids allocating/zeroing and dropping a multi-hundred-KiB buffer on every healthy GET stripe.
+    static FOREGROUND_PARITY_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 struct LocalizationScratch {
     reconstruct_buf: BackgroundBuffer,
     parity_buf: BackgroundBuffer,
+    use_thread_local_parity: bool,
 }
 
 impl LocalizationScratch {
     fn new(budget: Option<Arc<BackgroundMemoryBudget>>) -> Self {
+        let use_thread_local_parity = budget.is_none();
         Self {
             reconstruct_buf: BackgroundBuffer::new(budget.clone()),
             parity_buf: BackgroundBuffer::new(budget),
+            use_thread_local_parity,
         }
     }
 }
@@ -1881,32 +1892,40 @@ impl Erasure {
                     .as_deref()
                     .ok_or_else(|| io::Error::other("missing Reed-Solomon encoder"))?;
                 let scratch_len = check_len.checked_mul(m).ok_or(io::ErrorKind::OutOfMemory)?;
-                scratch.parity_buf.ensure_len(scratch_len)?;
-                let mut outputs: SmallVec<[&mut [u8]; 16]> = scratch.parity_buf.as_mut_slice()[..scratch_len]
-                    .chunks_exact_mut(check_len)
-                    .collect();
-                rs.encode_sep(&data_refs, &mut outputs)
-                    .map_err(|_| io::Error::other("Reed-Solomon encode failed"))?;
-                drop(outputs);
-                for (p_offset, expected_parity) in scratch.parity_buf.as_slice()[..scratch_len]
-                    .chunks_exact(check_len)
-                    .enumerate()
-                {
-                    let idx = k + p_offset;
-                    if active_mask[idx] {
-                        let actual = shards[idx].ok_or_else(|| io::Error::other("missing active parity shard slice"))?;
-                        let actual_window = &actual[offset..offset + check_len];
-                        if actual_window != expected_parity {
-                            let pos = actual_window
-                                .iter()
-                                .zip(expected_parity)
-                                .position(|(a, b)| a != b)
-                                .unwrap_or(0);
-                            return Ok(Some(pos));
+                let verify_with_buf = |buf: &mut [u8]| -> io::Result<Option<usize>> {
+                    let mut outputs: SmallVec<[&mut [u8]; 16]> = buf[..scratch_len].chunks_exact_mut(check_len).collect();
+                    rs.encode_sep(&data_refs, &mut outputs)
+                        .map_err(|_| io::Error::other("Reed-Solomon encode failed"))?;
+                    drop(outputs);
+                    for (p_offset, expected_parity) in buf[..scratch_len].chunks_exact(check_len).enumerate() {
+                        let idx = k + p_offset;
+                        if active_mask[idx] {
+                            let actual = shards[idx].ok_or_else(|| io::Error::other("missing active parity shard slice"))?;
+                            let actual_window = &actual[offset..offset + check_len];
+                            if actual_window != expected_parity {
+                                let pos = actual_window
+                                    .iter()
+                                    .zip(expected_parity)
+                                    .position(|(a, b)| a != b)
+                                    .unwrap_or(0);
+                                return Ok(Some(pos));
+                            }
                         }
                     }
+                    Ok(None)
+                };
+                if scratch.use_thread_local_parity && scratch_len <= MAX_FOREGROUND_PARITY_SCRATCH_BYTES {
+                    FOREGROUND_PARITY_SCRATCH.with(|cell| {
+                        let mut buf = cell.borrow_mut();
+                        if buf.len() < scratch_len {
+                            buf.resize(scratch_len, 0);
+                        }
+                        verify_with_buf(&mut buf[..scratch_len])
+                    })
+                } else {
+                    scratch.parity_buf.ensure_len(scratch_len)?;
+                    verify_with_buf(scratch.parity_buf.as_mut_slice())
                 }
-                Ok(None)
             };
         }
 

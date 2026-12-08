@@ -48,6 +48,8 @@ const ENV_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES: &str = "RUSTFS_ERASURE_ENCOD
 const ENV_RUSTFS_ERASURE_ENCODE_BATCH_BLOCKS: &str = "RUSTFS_ERASURE_ENCODE_BATCH_BLOCKS";
 const ENV_RUSTFS_ERASURE_ENCODE_BYTESMUT_INGEST: &str = "RUSTFS_ERASURE_ENCODE_BYTESMUT_INGEST";
 const DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES: usize = 32 * 1024 * 1024;
+const SMALL_MEMORY_ENCODE_QUEUE_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+const SMALL_MEMORY_ENCODE_QUEUE_MIN_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BLOCKS: usize = 32;
 const DEFAULT_RUSTFS_ERASURE_ENCODE_BATCH_BLOCKS: usize = 4;
 const DEFAULT_RUSTFS_ERASURE_ENCODE_BYTESMUT_INGEST: bool = true;
@@ -82,11 +84,18 @@ enum EncodeQueueBudget {
 
 impl EncodeQueueBudget {
     fn resolve(fixed: EnvParseOutcome<usize>, auto: impl FnOnce() -> Option<Self>) -> Self {
-        let fallback = Self::Fixed(DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES);
+        Self::resolve_with_fallback(fixed, auto, || DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES)
+    }
+
+    fn resolve_with_fallback(
+        fixed: EnvParseOutcome<usize>,
+        auto: impl FnOnce() -> Option<Self>,
+        absent_fallback_bytes: impl FnOnce() -> usize,
+    ) -> Self {
         match fixed {
             EnvParseOutcome::Parsed(bytes) => Self::Fixed(bytes),
-            EnvParseOutcome::Invalid => fallback,
-            EnvParseOutcome::Absent => auto().unwrap_or(fallback),
+            EnvParseOutcome::Invalid => Self::Fixed(DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES),
+            EnvParseOutcome::Absent => auto().unwrap_or_else(|| Self::Fixed(absent_fallback_bytes())),
         }
     }
 
@@ -235,6 +244,20 @@ fn start_encode_queue(block_size: usize, expanded_block_bytes: usize, batch_bloc
     (capacity, stream)
 }
 
+fn default_encode_queue_bytes_for_memory(total_bytes: u64) -> usize {
+    if total_bytes == 0 || total_bytes > SMALL_MEMORY_ENCODE_QUEUE_THRESHOLD_BYTES {
+        return DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES;
+    }
+    // On small-memory hosts (<= 8 GiB), an uncapped 32 MiB per-PUT channel lets
+    // concurrent large PUTs pin 200+ MiB in heap and starve Linux Page Cache.
+    // Scaling to ~total_bytes / 1024 (4 MiB on 4 GiB nodes -> 2 queued + 1
+    // encoding + 1 writing = 4 blocks pipelined) preserves producer/writer
+    // overlap while capping peak per-PUT memory.
+    usize::try_from(total_bytes / 1024)
+        .unwrap_or(DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES)
+        .clamp(SMALL_MEMORY_ENCODE_QUEUE_MIN_BYTES, DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES)
+}
+
 pub(crate) async fn init_encode_queue_budget() {
     if ENCODE_QUEUE_BUDGET.get().is_some() {
         return;
@@ -242,14 +265,22 @@ pub(crate) async fn init_encode_queue_budget() {
     // Standalone encoders and an interrupted startup probe use the fixed policy.
     let _ = tokio::task::spawn_blocking(|| {
         ENCODE_QUEUE_BUDGET.get_or_init(|| {
-            let budget = EncodeQueueBudget::resolve(fixed_encode_queue_bytes(), || {
-                EncodeQueueBudget::auto(
-                    rustfs_utils::get_env_opt_u64(ENV_ERASURE_ENCODE_AUTO_STREAM_MIB_PER_SEC)?,
-                    rustfs_utils::get_env_opt_u64(ENV_ERASURE_ENCODE_AUTO_BUFFER_MS)?,
-                    rustfs_utils::get_env_opt_u64(ENV_ERASURE_ENCODE_AUTO_PEAK_STREAMS)?,
-                    resolve_effective_memory,
-                )
-            });
+            let fixed = fixed_encode_queue_bytes();
+            let auto_stream = rustfs_utils::get_env_opt_u64(ENV_ERASURE_ENCODE_AUTO_STREAM_MIB_PER_SEC);
+            let auto_buffer = rustfs_utils::get_env_opt_u64(ENV_ERASURE_ENCODE_AUTO_BUFFER_MS);
+            let auto_streams = rustfs_utils::get_env_opt_u64(ENV_ERASURE_ENCODE_AUTO_PEAK_STREAMS);
+            let any_auto_env = auto_stream.is_some() || auto_buffer.is_some() || auto_streams.is_some();
+            let budget = EncodeQueueBudget::resolve_with_fallback(
+                fixed,
+                || EncodeQueueBudget::auto(auto_stream?, auto_buffer?, auto_streams?, resolve_effective_memory),
+                || {
+                    if any_auto_env {
+                        DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES
+                    } else {
+                        default_encode_queue_bytes_for_memory(resolve_effective_memory().total_bytes)
+                    }
+                },
+            );
             if let EncodeQueueBudget::Auto {
                 target_logical_bytes,
                 memory,
@@ -573,7 +604,12 @@ impl ShardWritePolicy {
 /// Once quorum exists, waiting out that whole budget pins the caller for as
 /// long as the client request timeout, so the client gives up on a write the
 /// remaining disks have already accepted.
-const WRITE_QUORUM_STRAGGLER_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+///
+/// 1500ms remains 20x shorter than the 30s stall budget so truly hung peers are
+/// dropped promptly, while giving healthy cloud/NVMe disks enough headroom for
+/// normal 250-800ms write/fdatasync tail latency spikes without triggering
+/// false degraded writes and metastable background heal storms.
+const WRITE_QUORUM_STRAGGLER_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
 
 fn post_quorum_straggler_grace(stall_timeout: Option<std::time::Duration>) -> Option<std::time::Duration> {
     stall_timeout.map(|stall| stall.min(WRITE_QUORUM_STRAGGLER_GRACE))
@@ -2892,6 +2928,44 @@ mod tests {
         assert!(
             writers.iter().all(Option::is_some),
             "a shard that finishes within the grace window must not be dropped"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn multi_writer_quorum_keeps_cloud_disk_tail_straggler_at_600ms() {
+        let committed: Vec<Arc<Mutex<Vec<u8>>>> = (0..4).map(|_| Arc::new(Mutex::new(Vec::new()))).collect();
+        let mut writers = vec![
+            Some(bitrot_writer_plain(SlowWriter::new(Duration::from_millis(600)), 64)),
+            Some(bitrot_writer_plain(DeferredCommitWriter::new(committed[1].clone()), 64)),
+            Some(bitrot_writer_plain(DeferredCommitWriter::new(committed[2].clone()), 64)),
+            Some(bitrot_writer_plain(DeferredCommitWriter::new(committed[3].clone()), 64)),
+        ];
+
+        {
+            let policy = WriteProgressPolicy::new(Duration::from_secs(5), Duration::ZERO);
+            let mut mw = MultiWriter::with_policy(&mut writers, ShardWritePolicy::object(3), policy);
+            mw.write(four_shards())
+                .await
+                .expect("a healthy disk experiencing a 600ms tail spike must finish within grace");
+        }
+
+        assert!(
+            writers.iter().all(Option::is_some),
+            "healthy disk with 600ms tail latency must not be dropped into a degraded write"
+        );
+    }
+
+    #[test]
+    fn default_encode_queue_bytes_for_memory_bounds_small_hosts_and_preserves_large_hosts() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: usize = 1024 * 1024;
+        assert_eq!(default_encode_queue_bytes_for_memory(0), DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES);
+        assert_eq!(default_encode_queue_bytes_for_memory(2 * GIB), 4 * MIB);
+        assert_eq!(default_encode_queue_bytes_for_memory(4 * GIB), 4 * MIB);
+        assert_eq!(default_encode_queue_bytes_for_memory(8 * GIB), 8 * MIB);
+        assert_eq!(
+            default_encode_queue_bytes_for_memory(16 * GIB),
+            DEFAULT_RUSTFS_ERASURE_ENCODE_MAX_INFLIGHT_BYTES
         );
     }
 

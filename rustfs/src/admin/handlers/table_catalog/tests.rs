@@ -2225,6 +2225,12 @@ fn catalog_config_response_lists_standard_rest_endpoints() {
             .contains(&"POST /v1/{prefix}/namespaces/{namespace}/properties")
     );
     assert!(response.endpoints.contains(&"POST /v1/{prefix}/tables/rename"));
+    assert_eq!(
+        response.idempotency_key_lifetime,
+        crate::table_catalog::ICEBERG_REST_IDEMPOTENCY_KEY_LIFETIME_ISO8601
+    );
+    let serialized = serde_json::to_value(&response).expect("catalog config should serialize");
+    assert_eq!(serialized["idempotency-key-lifetime"], "PT30M");
     assert_eq!(response.admin_discovery.runtime_capabilities, "/rustfs/admin/v4/runtime/capabilities");
     assert_eq!(response.admin_discovery.cluster_snapshot, "/rustfs/admin/v4/cluster/snapshot");
     assert_eq!(response.admin_discovery.extensions_catalog, "/rustfs/admin/v4/extensions/catalog");
@@ -5388,7 +5394,10 @@ fn catalog_assigns_read_only_schema_spec_and_sort_order_ids() {
                 "schema": {
                     "type": "struct",
                     "schema-id": 41,
-                    "fields": [{"id": 1, "name": "id", "required": true, "type": "long"}]
+                    "fields": [
+                        {"id": 1, "name": "id", "required": true, "type": "long"},
+                        {"id": 2, "name": "label", "required": false, "type": "string"}
+                    ]
                 }
             }),
             serde_json::json!({"action": "set-current-schema", "schema-id": -1}),
@@ -21830,4 +21839,2569 @@ async fn envelope_helpers_fail_closed_on_an_empty_server_slot() {
             .message(),
         enabled.message()
     );
+}
+
+#[test]
+fn staged_create_updates_validate_spec_and_sort_order_before_set_current_schema() {
+    let updates = vec![
+        serde_json::json!({
+            "action": "assign-uuid",
+            "uuid": "11111111-2222-4333-8444-555555555555"
+        }),
+        serde_json::json!({
+            "action": "upgrade-format-version",
+            "format-version": 2
+        }),
+        serde_json::json!({
+            "action": "add-schema",
+            "schema": {
+                "type": "struct",
+                "fields": [
+                    { "id": 1, "name": "event_ts", "required": true, "type": "timestamp" },
+                    { "id": 2, "name": "user_id", "required": true, "type": "long" }
+                ]
+            }
+        }),
+        serde_json::json!({
+            "action": "add-spec",
+            "spec": {
+                "fields": [
+                    { "source-id": 1, "name": "event_day", "transform": "day" }
+                ]
+            }
+        }),
+        serde_json::json!({
+            "action": "set-default-spec",
+            "spec-id": -1
+        }),
+        serde_json::json!({
+            "action": "add-sort-order",
+            "sort-order": {
+                "fields": [
+                    { "source-id": 2, "transform": "identity", "direction": "asc", "null-order": "nulls-last" }
+                ]
+            }
+        }),
+        serde_json::json!({
+            "action": "set-default-sort-order",
+            "sort-order-id": -1
+        }),
+        serde_json::json!({
+            "action": "set-current-schema",
+            "schema-id": -1
+        }),
+        serde_json::json!({
+            "action": "set-location",
+            "location": "s3://warehouse/analytics/duckdb_ctas"
+        }),
+    ];
+
+    let metadata = apply_table_create_updates_at(&updates, 5000)
+        .expect("DuckDB staged create ordering with set-current-schema after spec and sort-order must succeed");
+    assert_eq!(metadata["current-schema-id"], 0);
+    assert_eq!(metadata["default-spec-id"], 0);
+    assert_eq!(metadata["default-sort-order-id"], 1);
+    assert_eq!(metadata["last-column-id"], 2);
+
+    // Multiple add-schema updates before set-current-schema validate against the most recently added schema.
+    let multi_schema_updates = vec![
+        serde_json::json!({
+            "action": "assign-uuid",
+            "uuid": "11111111-2222-4333-8444-555555555556"
+        }),
+        serde_json::json!({
+            "action": "add-schema",
+            "schema": {
+                "type": "struct",
+                "fields": [{ "id": 1, "name": "id", "required": true, "type": "long" }]
+            }
+        }),
+        serde_json::json!({
+            "action": "add-schema",
+            "schema": {
+                "type": "struct",
+                "fields": [
+                    { "id": 1, "name": "id", "required": true, "type": "long" },
+                    { "id": 2, "name": "ts", "required": false, "type": "timestamp" }
+                ]
+            }
+        }),
+        serde_json::json!({
+            "action": "add-spec",
+            "spec": {
+                "fields": [{ "source-id": 2, "name": "ts_day", "transform": "day" }]
+            }
+        }),
+        serde_json::json!({ "action": "set-default-spec", "spec-id": -1 }),
+        serde_json::json!({
+            "action": "add-sort-order",
+            "sort-order": { "fields": [] }
+        }),
+        serde_json::json!({ "action": "set-default-sort-order", "sort-order-id": -1 }),
+        serde_json::json!({ "action": "set-current-schema", "schema-id": -1 }),
+        serde_json::json!({ "action": "set-location", "location": "s3://warehouse/analytics/multi_schema" }),
+    ];
+    let multi_metadata = apply_table_create_updates_at(&multi_schema_updates, 5001)
+        .expect("latest added schema should be used while current-schema-id is -1");
+    assert_eq!(multi_metadata["current-schema-id"], 1);
+    assert_eq!(multi_metadata["schemas"].as_array().unwrap().len(), 2);
+
+    // Negative: add-spec before any add-schema must fail with 400 BadRequestException.
+    let spec_before_schema = vec![
+        serde_json::json!({
+            "action": "add-spec",
+            "spec": { "fields": [{ "source-id": 1, "name": "event_day", "transform": "day" }] }
+        }),
+        serde_json::json!({
+            "action": "add-schema",
+            "schema": {
+                "type": "struct",
+                "fields": [{ "id": 1, "name": "event_ts", "required": true, "type": "timestamp" }]
+            }
+        }),
+        serde_json::json!({ "action": "set-current-schema", "schema-id": -1 }),
+    ];
+    let err = apply_table_create_updates_at(&spec_before_schema, 5002).expect_err("add-spec before any add-schema must fail");
+    assert_eq!(err.code(), &S3ErrorCode::Custom(ICEBERG_ERROR_BAD_REQUEST.into()));
+
+    // Negative: omitting set-current-schema in Create mode must still fail final metadata validation with 400.
+    let without_set_current = updates
+        .into_iter()
+        .filter(|update| update.get("action").and_then(serde_json::Value::as_str) != Some("set-current-schema"))
+        .collect::<Vec<_>>();
+    let err =
+        apply_table_create_updates_at(&without_set_current, 5003).expect_err("create batch missing set-current-schema must fail");
+    assert_eq!(err.code(), &S3ErrorCode::Custom(ICEBERG_ERROR_BAD_REQUEST.into()));
+}
+
+#[test]
+fn add_schema_reuses_equivalent_existing_schema_without_consuming_next_schema_id() {
+    let initial = serde_json::json!({
+        "format-version": 2,
+        "table-uuid": "22222222-3333-4444-8555-666666666666",
+        "location": "s3://warehouse/analytics/orders",
+        "last-sequence-number": 0,
+        "last-updated-ms": 1000,
+        "last-column-id": 5,
+        "current-schema-id": 0,
+        "schemas": [
+            {
+                "type": "struct",
+                "schema-id": 0,
+                "identifier-field-ids": [1, 2],
+                "fields": [
+                    { "id": 1, "name": "id", "required": true, "type": "long" },
+                    { "id": 2, "name": "price", "required": true, "type": "decimal(10,2)", "doc": null },
+                    {
+                        "id": 3,
+                        "name": "tags",
+                        "required": false,
+                        "type": {
+                            "type": "list",
+                            "element-id": 4,
+                            "element-required": true,
+                            "element": "string"
+                        }
+                    },
+                    { "id": 5, "name": "note", "required": false, "type": "string", "write-default": "n/a" }
+                ]
+            }
+        ],
+        "default-spec-id": 0,
+        "partition-specs": [{ "spec-id": 0, "fields": [] }],
+        "last-partition-id": 999,
+        "default-sort-order-id": 0,
+        "sort-orders": [{ "order-id": 0, "fields": [] }],
+        "properties": {},
+        "current-snapshot-id": -1,
+        "snapshots": [],
+        "snapshot-log": [],
+        "metadata-log": [],
+        "refs": {}
+    });
+
+    let duplicate_candidate = serde_json::json!({
+        "type": "struct",
+        "schema-id": 99,
+        "identifier-field-ids": [2, 1],
+        "fields": [
+            { "id": 1, "name": "id", "required": true, "type": "long" },
+            { "id": 2, "name": "price", "required": true, "type": "decimal(10, 2)" },
+            {
+                "id": 3,
+                "name": "tags",
+                "required": false,
+                "type": {
+                    "type": "list",
+                    "element-id": 4,
+                    "element-required": true,
+                    "element": "string"
+                }
+            },
+            { "id": 5, "name": "note", "required": false, "type": "string", "initial-default": null, "write-default": "n/a" }
+        ]
+    });
+
+    // Re-adding an equivalent schema with set-current-schema(-1) reuses schema-id 0 without duplicating.
+    let reused = apply_table_commit_updates_at(
+        initial.clone(),
+        &[
+            serde_json::json!({ "action": "add-schema", "schema": duplicate_candidate }),
+            serde_json::json!({ "action": "set-current-schema", "schema-id": -1 }),
+        ],
+        "s3://warehouse/analytics/orders/metadata/00000-init.metadata.json",
+        2000,
+    )
+    .expect("re-adding equivalent schema should deduplicate cleanly");
+    assert_eq!(reused["schemas"].as_array().unwrap().len(), 1);
+    assert_eq!(reused["current-schema-id"], 0);
+    assert_eq!(reused["last-column-id"], 5);
+
+    // Re-adding an equivalent schema followed by a genuinely new schema in the same batch must assign schema-id 1 (not 2).
+    let evolved_schema = serde_json::json!({
+        "type": "struct",
+        "identifier-field-ids": [1, 2],
+        "fields": [
+            { "id": 1, "name": "id", "required": true, "type": "long" },
+            { "id": 2, "name": "price", "required": true, "type": "decimal(10,2)" },
+            {
+                "id": 3,
+                "name": "tags",
+                "required": false,
+                "type": {
+                    "type": "list",
+                    "element-id": 4,
+                    "element-required": true,
+                    "element": "string"
+                }
+            },
+            { "id": 5, "name": "note", "required": false, "type": "string", "write-default": "n/a" },
+            { "id": 6, "name": "region", "required": false, "type": "string" }
+        ]
+    });
+    let evolved = apply_table_commit_updates_at(
+        initial,
+        &[
+            serde_json::json!({ "action": "add-schema", "schema": duplicate_candidate }),
+            serde_json::json!({ "action": "set-current-schema", "schema-id": 0 }),
+            serde_json::json!({ "action": "add-schema", "schema": evolved_schema }),
+            serde_json::json!({ "action": "set-current-schema", "schema-id": -1 }),
+        ],
+        "s3://warehouse/analytics/orders/metadata/00000-init.metadata.json",
+        3000,
+    )
+    .expect("distinct schema after deduplicated schema should receive next sequential id");
+    let schemas = evolved["schemas"].as_array().unwrap();
+    assert_eq!(schemas.len(), 2);
+    assert_eq!(schemas[0]["schema-id"], 0);
+    assert_eq!(schemas[1]["schema-id"], 1);
+    assert_eq!(evolved["current-schema-id"], 1);
+    assert_eq!(evolved["last-column-id"], 6);
+}
+
+#[tokio::test]
+async fn concurrent_create_view_responses_remove_loser_unpublished_initial_metadata() {
+    let catalog_backend = TestTableCatalogObjectBackend::content_addressed();
+    let store = crate::table_catalog::ObjectTableCatalogStore::new(catalog_backend);
+    let metadata_backend = TestTableCatalogObjectBackend::content_addressed();
+    let namespace = crate::table_catalog::Namespace::parse("analytics").expect("namespace should parse");
+    ensure_table_bucket_entry(&store, "warehouse", true)
+        .await
+        .expect("table bucket entry should be seeded");
+    create_namespace_response(
+        &store,
+        "warehouse",
+        CreateNamespaceRequest {
+            namespace: vec!["analytics".to_string()],
+            properties: BTreeMap::new(),
+        },
+        true,
+    )
+    .await
+    .expect("namespace should be created");
+
+    let view_request = || {
+        serde_json::from_value::<CreateViewRequest>(serde_json::json!({
+            "name": "daily_summary",
+            "schema": {
+                "type": "struct",
+                "schema-id": 0,
+                "fields": [{ "id": 1, "name": "id", "required": true, "type": "long" }]
+            },
+            "view-version": {
+                "version-id": 1,
+                "timestamp-ms": 1000,
+                "schema-id": 0,
+                "summary": {},
+                "default-namespace": ["analytics"],
+                "representations": [{ "type": "sql", "sql": "SELECT 1 AS id", "dialect": "duckdb" }]
+            }
+        }))
+        .expect("create view request should parse")
+    };
+
+    let first_backend = TableCommitObjectBackend::trusted(metadata_backend.clone());
+    let second_backend = TableCommitObjectBackend::trusted(metadata_backend.clone());
+    let (first, second) = tokio::join!(
+        create_view_response(&store, &first_backend, "warehouse", &namespace, view_request(), true),
+        create_view_response(&store, &second_backend, "warehouse", &namespace, view_request(), true)
+    );
+    assert_ne!(first.is_ok(), second.is_ok(), "exactly one concurrent create_view should succeed");
+    let (winner, loser) = match (first, second) {
+        (Ok(winner), Err(loser)) | (Err(loser), Ok(winner)) => (winner, loser),
+        _ => unreachable!(),
+    };
+    assert_eq!(loser.code(), &S3ErrorCode::Custom(ICEBERG_ERROR_ALREADY_EXISTS.into()));
+
+    let views = store.list_views("warehouse", "analytics").await.expect("list_views");
+    assert_eq!(views.len(), 1);
+    let winner_entry = &views[0];
+    assert_eq!(
+        winner.metadata_location,
+        table_metadata_location_for_client("warehouse", &winner_entry.metadata_location)
+    );
+
+    let all_view_objects = metadata_backend
+        .list_objects("warehouse", "")
+        .await
+        .expect("list view metadata objects");
+    assert_eq!(
+        all_view_objects,
+        vec![winner_entry.metadata_location.clone()],
+        "loser's unpublished initial view metadata must be cleaned up on registration conflict"
+    );
+}
+
+#[tokio::test]
+async fn create_view_response_preserves_metadata_on_ambiguous_post_mutation_error_and_cleans_pre_mutation_failures() {
+    let catalog_backend = TestTableCatalogObjectBackend::content_addressed();
+    let store = crate::table_catalog::ObjectTableCatalogStore::new(catalog_backend.clone());
+    let metadata_backend = TestTableCatalogObjectBackend::content_addressed();
+    let namespace = crate::table_catalog::Namespace::parse("analytics").expect("namespace should parse");
+    ensure_table_bucket_entry(&store, "warehouse", true)
+        .await
+        .expect("table bucket entry should be seeded");
+    create_namespace_response(
+        &store,
+        "warehouse",
+        CreateNamespaceRequest {
+            namespace: vec!["analytics".to_string()],
+            properties: BTreeMap::new(),
+        },
+        true,
+    )
+    .await
+    .expect("namespace should be created");
+
+    let make_view_request = |name: &str| {
+        serde_json::from_value::<CreateViewRequest>(serde_json::json!({
+            "name": name,
+            "schema": {
+                "type": "struct",
+                "schema-id": 0,
+                "fields": [{ "id": 1, "name": "id", "required": true, "type": "long" }]
+            },
+            "view-version": {
+                "version-id": 1,
+                "timestamp-ms": 1000,
+                "schema-id": 0,
+                "summary": {},
+                "default-namespace": ["analytics"],
+                "representations": [{ "type": "sql", "sql": "SELECT 1 AS id", "dialect": "duckdb" }]
+            }
+        }))
+        .expect("create view request should parse")
+    };
+
+    // (a) Pre-mutation 404 (missing namespace): mutation_started() remains false and unpublished metadata is deleted.
+    let missing_ns = crate::table_catalog::Namespace::parse("missing_ns").unwrap();
+    let pre_backend_404 = TableCommitObjectBackend::trusted(metadata_backend.clone());
+    let err_404 = create_view_response(&store, &pre_backend_404, "warehouse", &missing_ns, make_view_request("orphan_404"), true)
+        .await
+        .expect_err("create view in missing namespace must fail");
+    assert_eq!(err_404.status_code(), Some(StatusCode::NOT_FOUND));
+    assert!(!crate::table_catalog::TableCommitPublication::preparation_budget(&pre_backend_404).mutation_started());
+    assert!(
+        metadata_backend.list_objects("warehouse", "").await.unwrap().is_empty(),
+        "pre-mutation 404 must delete unpublished initial view metadata"
+    );
+
+    // (b) Pre-mutation 409 (existing table with same name): mutation_started() remains false and unpublished metadata is deleted.
+    let table_commit_backend = TableCommitObjectBackend::trusted(metadata_backend.clone());
+    create_table_response(
+        &store,
+        &table_commit_backend,
+        "warehouse",
+        &namespace,
+        serde_json::from_value::<CreateTableRequest>(serde_json::json!({
+            "name": "occupied_name",
+            "schema": { "type": "struct", "fields": [{ "id": 1, "name": "id", "required": true, "type": "long" }] }
+        }))
+        .unwrap(),
+        true,
+    )
+    .await
+    .expect("seed existing table");
+    let objects_after_table = metadata_backend.list_objects("warehouse", "").await.unwrap();
+    let pre_backend_409 = TableCommitObjectBackend::trusted(metadata_backend.clone());
+    let err_409 = create_view_response(
+        &store,
+        &pre_backend_409,
+        "warehouse",
+        &namespace,
+        make_view_request("occupied_name"),
+        true,
+    )
+    .await
+    .expect_err("create view colliding with existing table must fail with 409");
+    assert_eq!(err_409.code(), &S3ErrorCode::Custom(ICEBERG_ERROR_ALREADY_EXISTS.into()));
+    assert!(!crate::table_catalog::TableCommitPublication::preparation_budget(&pre_backend_409).mutation_started());
+    assert_eq!(
+        metadata_backend.list_objects("warehouse", "").await.unwrap(),
+        objects_after_table,
+        "pre-mutation 409 must delete unpublished initial view metadata"
+    );
+
+    // (c) Ambiguous post-mutation write failure after view-entry.json is persisted:
+    // mutation_started() MUST be true and the committed view's initial metadata object MUST be preserved!
+    let view_ident = crate::table_catalog::IdentifierSegment::parse("committed_ambiguous_view").unwrap();
+    let view_entry_path =
+        crate::table_catalog::TableCatalogObjectPaths::default().view_entry_path("warehouse", &namespace, &view_ident);
+    catalog_backend
+        .state
+        .lock()
+        .await
+        .fail_after_put_attempts
+        .entry((crate::admin::storage_api::RUSTFS_META_BUCKET.to_string(), view_entry_path))
+        .or_default()
+        .insert(1);
+    let delete_attempts_before = metadata_backend.state.lock().await.delete_attempts.len();
+    let ambig_backend = TableCommitObjectBackend::trusted(metadata_backend.clone());
+    let ambig_err = create_view_response(
+        &store,
+        &ambig_backend,
+        "warehouse",
+        &namespace,
+        make_view_request("committed_ambiguous_view"),
+        true,
+    )
+    .await
+    .expect_err("injected ambiguous post-put failure must surface error");
+    assert!(ambig_err.status_code().is_some_and(|status| status.is_server_error()));
+    assert!(
+        crate::table_catalog::TableCommitPublication::preparation_budget(&ambig_backend).mutation_started(),
+        "write_view_entry_with_publication must scope publication_preparation and flip mutation_started before persisting view-entry.json"
+    );
+    let persisted_view = store
+        .load_view("warehouse", "analytics", "committed_ambiguous_view")
+        .await
+        .unwrap()
+        .expect("view-entry.json was persisted before the ambiguous post-put failure");
+    assert!(
+        metadata_backend
+            .read_object("warehouse", &persisted_view.metadata_location)
+            .await
+            .unwrap()
+            .is_some(),
+        "committed view's initial metadata object must be preserved when failure occurs after begin_publication_mutation()"
+    );
+    assert_eq!(
+        metadata_backend.state.lock().await.delete_attempts.len(),
+        delete_attempts_before,
+        "remove_unpublished_initial_metadata must not issue a delete after mutation_started() is true"
+    );
+}
+
+#[tokio::test]
+async fn rest_idempotency_executor_handles_concurrency_transient_5xx_ttl_and_bucket_cleanup() {
+    let catalog_backend = TestTableCatalogObjectBackend::content_addressed();
+    let object_store = crate::table_catalog::ObjectTableCatalogStore::new(catalog_backend.clone());
+    let configured_store = crate::table_catalog::ConfiguredTableCatalogStore::ObjectBacked(object_store.clone());
+    let metadata_backend = TestTableCatalogObjectBackend::content_addressed();
+    let namespace = crate::table_catalog::Namespace::parse("analytics").expect("namespace");
+    ensure_table_bucket_entry(&configured_store, "warehouse", true)
+        .await
+        .expect("seed bucket");
+    create_namespace_response(
+        &configured_store,
+        "warehouse",
+        CreateNamespaceRequest {
+            namespace: vec!["analytics".to_string()],
+            properties: BTreeMap::new(),
+        },
+        true,
+    )
+    .await
+    .expect("seed namespace");
+
+    // 1. Transient 5xx (503 Service Unavailable) must NOT be finalized; subsequent retry with the same key succeeds.
+    let principal_scope_a =
+        crate::table_catalog::compute_rest_idempotency_principal_scope(false, "principal-a", "principal-a", &[], None);
+    let principal_scope_b =
+        crate::table_catalog::compute_rest_idempotency_principal_scope(false, "principal-b", "principal-b", &[], None);
+    let transient_key = "018f3e32-7c94-7a6b-9f10-111111111111".to_string();
+    let body_json = serde_json::json!({
+        "name": "retryable_events",
+        "schema": {
+            "type": "struct",
+            "fields": [{ "id": 1, "name": "id", "required": true, "type": "long" }]
+        }
+    });
+    let err = execute_rest_catalog_mutation(
+        configured_store.clone(),
+        RestMutationRequestDescriptor {
+            operation_label: "table creation",
+            idempotency_key: Some(transient_key.clone()),
+            warehouse: "warehouse".to_string(),
+            principal_scope: principal_scope_a.clone(),
+            method: "POST",
+            canonical_operation_path: "/namespaces/analytics/tables".to_string(),
+            canonical_query: String::new(),
+            body_for_fingerprint: Some(body_json.clone()),
+            supervise_without_idempotency: true,
+        },
+        move |_store| async move {
+            Err(iceberg_rest_error(
+                ICEBERG_ERROR_REST,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "injected transient storage outage",
+            ))
+        },
+    )
+    .await
+    .expect_err("transient 503 must propagate");
+    assert_eq!(err.status_code(), Some(StatusCode::SERVICE_UNAVAILABLE));
+
+    let create_req = serde_json::from_value::<CreateTableRequest>(body_json.clone()).unwrap();
+    let meta_for_retry = metadata_backend.clone();
+    let ns_for_retry = namespace.clone();
+    let recovered = execute_rest_catalog_mutation(
+        configured_store.clone(),
+        RestMutationRequestDescriptor {
+            operation_label: "table creation",
+            idempotency_key: Some(transient_key),
+            warehouse: "warehouse".to_string(),
+            principal_scope: principal_scope_a.clone(),
+            method: "POST",
+            canonical_operation_path: "/namespaces/analytics/tables".to_string(),
+            canonical_query: String::new(),
+            body_for_fingerprint: Some(body_json),
+            supervise_without_idempotency: true,
+        },
+        move |store| async move {
+            let commit_backend = TableCommitObjectBackend::preauthorized(meta_for_retry);
+            let resp = create_table_response(&store, &commit_backend, "warehouse", &ns_for_retry, create_req, true).await?;
+            RestMutationResponsePayload::from_serializable(&resp)
+        },
+    )
+    .await
+    .expect("retry after unfinalized 503 must execute and succeed");
+    let (status, _, first_bytes) = response_parts(recovered).await;
+    assert_eq!(status, StatusCode::OK);
+    let first_json: serde_json::Value = serde_json::from_slice(&first_bytes).unwrap();
+
+    // 2. Concurrent in-flight duplicate with the same Idempotency-Key waits on per-key lock and replays 200 (never 409).
+    let concurrent_key = "550e8400-e29b-41d4-a716-222222222222".to_string();
+    let concurrent_body = serde_json::json!({
+        "name": "concurrent_orders",
+        "schema": {
+            "type": "struct",
+            "fields": [{ "id": 1, "name": "id", "required": true, "type": "long" }]
+        }
+    });
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let started_clone = Arc::clone(&started);
+    let release_clone = Arc::clone(&release);
+    let meta_a = metadata_backend.clone();
+    let ns_a = namespace.clone();
+    let req_a = serde_json::from_value::<CreateTableRequest>(concurrent_body.clone()).unwrap();
+    let body_a = concurrent_body.clone();
+    let store_a = configured_store.clone();
+    let key_a = concurrent_key.clone();
+    let scope_for_a = principal_scope_a.clone();
+    let inflight_a = tokio::spawn(async move {
+        execute_rest_catalog_mutation(
+            store_a,
+            RestMutationRequestDescriptor {
+                operation_label: "table creation",
+                idempotency_key: Some(key_a),
+                warehouse: "warehouse".to_string(),
+                principal_scope: scope_for_a,
+                method: "POST",
+                canonical_operation_path: "/namespaces/analytics/tables".to_string(),
+                canonical_query: String::new(),
+                body_for_fingerprint: Some(body_a),
+                supervise_without_idempotency: true,
+            },
+            move |store| async move {
+                started_clone.notify_one();
+                release_clone.notified().await;
+                let commit_backend = TableCommitObjectBackend::preauthorized(meta_a);
+                let resp = create_table_response(&store, &commit_backend, "warehouse", &ns_a, req_a, true).await?;
+                RestMutationResponsePayload::from_serializable(&resp)
+            },
+        )
+        .await
+    });
+    started.notified().await;
+
+    let meta_b = metadata_backend;
+    let ns_b = namespace.clone();
+    let req_b = serde_json::from_value::<CreateTableRequest>(concurrent_body.clone()).unwrap();
+    let body_b = concurrent_body;
+    let store_b = configured_store.clone();
+    let key_b = concurrent_key;
+    let scope_for_b = principal_scope_a.clone();
+    let inflight_b = tokio::spawn(async move {
+        execute_rest_catalog_mutation(
+            store_b,
+            RestMutationRequestDescriptor {
+                operation_label: "table creation",
+                idempotency_key: Some(key_b),
+                warehouse: "warehouse".to_string(),
+                principal_scope: scope_for_b,
+                method: "POST",
+                canonical_operation_path: "/namespaces/analytics/tables".to_string(),
+                canonical_query: String::new(),
+                body_for_fingerprint: Some(body_b),
+                supervise_without_idempotency: true,
+            },
+            move |store| async move {
+                let commit_backend = TableCommitObjectBackend::preauthorized(meta_b);
+                let resp = create_table_response(&store, &commit_backend, "warehouse", &ns_b, req_b, true).await?;
+                RestMutationResponsePayload::from_serializable(&resp)
+            },
+        )
+        .await
+    });
+    tokio::task::yield_now().await;
+    release.notify_one();
+
+    let resp_a = inflight_a.await.unwrap().expect("primary in-flight request succeeds");
+    let resp_b = inflight_b
+        .await
+        .unwrap()
+        .expect("concurrent duplicate retry must replay 200 instead of 409");
+    let (_, _, bytes_a) = response_parts(resp_a).await;
+    let (_, _, bytes_b) = response_parts(resp_b).await;
+    let json_a: serde_json::Value = serde_json::from_slice(&bytes_a).unwrap();
+    let json_b: serde_json::Value = serde_json::from_slice(&bytes_b).unwrap();
+    assert_eq!(json_a["metadata"]["table-uuid"], json_b["metadata"]["table-uuid"]);
+    assert_eq!(json_a["metadata-location"], json_b["metadata-location"]);
+
+    // 3. Disconnect cancellation safety: aborting an in-flight non-staged create still completes cleanly in background.
+    let disconnect_pause = TestCatalogPublishPause::default();
+    let disconnect_store = Arc::new(TestTableCatalogStore {
+        register_table_pause: Some(disconnect_pause.clone()),
+        ..Default::default()
+    });
+    ensure_table_bucket_entry(disconnect_store.as_ref(), "warehouse", true)
+        .await
+        .unwrap();
+    create_namespace_response(
+        disconnect_store.as_ref(),
+        "warehouse",
+        CreateNamespaceRequest {
+            namespace: vec!["analytics".to_string()],
+            properties: BTreeMap::new(),
+        },
+        true,
+    )
+    .await
+    .unwrap();
+    let disconnect_meta = TestTableCatalogObjectBackend::content_addressed();
+    let disconnect_ns = namespace.clone();
+    let disconnect_store_for_task = Arc::clone(&disconnect_store);
+    let disconnected = tokio::spawn(async move {
+        crate::admin::handlers::supervise_admin_mutation("table creation", async move {
+            let commit_backend = TableCommitObjectBackend::preauthorized(disconnect_meta);
+            create_table_response(
+                disconnect_store_for_task.as_ref(),
+                &commit_backend,
+                "warehouse",
+                &disconnect_ns,
+                serde_json::from_value::<CreateTableRequest>(serde_json::json!({
+                    "name": "disconnected_table",
+                    "schema": { "type": "struct", "fields": [{ "id": 1, "name": "id", "required": true, "type": "long" }] }
+                }))
+                .unwrap(),
+                true,
+            )
+            .await
+        })
+        .await
+    });
+    disconnect_pause.wait_started().await;
+    disconnected.abort();
+    assert!(disconnected.await.unwrap_err().is_cancelled());
+    disconnect_pause.release();
+    tokio::time::timeout(StdDuration::from_secs(5), async {
+        while disconnect_store
+            .load_table("warehouse", "analytics", "disconnected_table")
+            .await
+            .unwrap()
+            .is_none()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("supervised table create finishes cleanly after client disconnect");
+
+    // 4. TTL expiration: an expired receipt allows fresh execution under the same key.
+    let ttl_key = "550e8400-e29b-41d4-a716-333333333333";
+    let past = OffsetDateTime::now_utc()
+        - time::Duration::seconds(crate::table_catalog::ICEBERG_REST_IDEMPOTENCY_KEY_LIFETIME_SECONDS + 10);
+    let lease = crate::table_catalog::TableCatalogStore::acquire_rest_idempotency_lease(
+        &object_store,
+        "warehouse",
+        &principal_scope_a,
+        ttl_key,
+        past.unix_timestamp(),
+    )
+    .await
+    .unwrap();
+    assert!(lease.active_receipt().is_none());
+    let expired_receipt = crate::table_catalog::RestMutationIdempotencyReceipt::new_at(
+        "warehouse".to_string(),
+        principal_scope_a.clone(),
+        ttl_key.to_string(),
+        "a".repeat(64),
+        past,
+        crate::table_catalog::RestMutationReceiptOutcome::Completed,
+    )
+    .unwrap();
+    crate::table_catalog::TableCatalogStore::finalize_rest_idempotency_receipt(&object_store, lease, expired_receipt)
+        .await
+        .unwrap();
+    let reacquired = crate::table_catalog::TableCatalogStore::acquire_rest_idempotency_lease(
+        &object_store,
+        "warehouse",
+        &principal_scope_a,
+        ttl_key,
+        OffsetDateTime::now_utc().unix_timestamp(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        reacquired.active_receipt().is_none(),
+        "expired receipt must not block or replay after its 30-minute lifetime"
+    );
+    drop(reacquired);
+
+    // 5. Cross-warehouse & cross-principal isolation: identical UUID Idempotency-Key in a second warehouse OR under a
+    // second principal uses an isolated receipt slot (no cross-warehouse/cross-principal lock contention or 422 interference),
+    // while cross-request reuse by the SAME principal in the same warehouse returns 422.
+    ensure_table_bucket_entry(&configured_store, "warehouse-b", true)
+        .await
+        .expect("seed warehouse-b");
+    create_namespace_response(
+        &configured_store,
+        "warehouse-b",
+        CreateNamespaceRequest {
+            namespace: vec!["analytics".to_string()],
+            properties: BTreeMap::new(),
+        },
+        true,
+    )
+    .await
+    .expect("seed warehouse-b namespace");
+    let wh_b_body = serde_json::json!({
+        "name": "warehouse_b_orders",
+        "schema": {
+            "type": "struct",
+            "fields": [{ "id": 1, "name": "id", "required": true, "type": "long" }]
+        }
+    });
+    let same_wh_mismatch = execute_rest_catalog_mutation(
+        configured_store.clone(),
+        RestMutationRequestDescriptor {
+            operation_label: "table creation",
+            idempotency_key: Some("550e8400-e29b-41d4-a716-222222222222".to_string()),
+            warehouse: "warehouse".to_string(),
+            principal_scope: principal_scope_a.clone(),
+            method: "POST",
+            canonical_operation_path: "/namespaces/analytics/tables".to_string(),
+            canonical_query: String::new(),
+            body_for_fingerprint: Some(wh_b_body.clone()),
+            supervise_without_idempotency: true,
+        },
+        move |_store| async move { Ok(RestMutationResponsePayload::EmptyNoContent) },
+    )
+    .await
+    .expect_err("reusing concurrent_key for a different table by the same principal in the same warehouse must return 422");
+    assert_eq!(same_wh_mismatch.status_code(), Some(StatusCode::UNPROCESSABLE_ENTITY));
+
+    let different_principal_same_wh = execute_rest_catalog_mutation(
+        configured_store.clone(),
+        RestMutationRequestDescriptor {
+            operation_label: "namespace drop",
+            idempotency_key: Some("550e8400-e29b-41d4-a716-222222222222".to_string()),
+            warehouse: "warehouse".to_string(),
+            principal_scope: principal_scope_b.clone(),
+            method: "DELETE",
+            canonical_operation_path: "/namespaces/nonexistent".to_string(),
+            canonical_query: String::new(),
+            body_for_fingerprint: None,
+            supervise_without_idempotency: false,
+        },
+        move |_store| async move { Ok(RestMutationResponsePayload::EmptyNoContent) },
+    )
+    .await
+    .expect("distinct principal using identical Idempotency-Key in the same warehouse must not hit 422");
+    assert_eq!(different_principal_same_wh.into_parts().0, StatusCode::NO_CONTENT);
+
+    let wh_b_req = serde_json::from_value::<CreateTableRequest>(wh_b_body.clone()).unwrap();
+    let wh_b_meta = TestTableCatalogObjectBackend::content_addressed();
+    let wh_b_ns = namespace.clone();
+    let wh_b_resp = execute_rest_catalog_mutation(
+        configured_store.clone(),
+        RestMutationRequestDescriptor {
+            operation_label: "table creation",
+            idempotency_key: Some("550e8400-e29b-41d4-a716-222222222222".to_string()),
+            warehouse: "warehouse-b".to_string(),
+            principal_scope: principal_scope_a.clone(),
+            method: "POST",
+            canonical_operation_path: "/namespaces/analytics/tables".to_string(),
+            canonical_query: String::new(),
+            body_for_fingerprint: Some(wh_b_body),
+            supervise_without_idempotency: true,
+        },
+        move |store| async move {
+            let commit_backend = TableCommitObjectBackend::preauthorized(wh_b_meta);
+            let resp = create_table_response(&store, &commit_backend, "warehouse-b", &wh_b_ns, wh_b_req, true).await?;
+            RestMutationResponsePayload::from_serializable(&resp)
+        },
+    )
+    .await
+    .expect("identical Idempotency-Key in a different warehouse must succeed independently without 422");
+    assert_eq!(wh_b_resp.into_parts().0, StatusCode::OK);
+
+    // Defense-in-depth sensitive storage-credentials guard: if a mutation response ever contains non-empty
+    // `storage-credentials`, execute_rest_catalog_mutation must emit Cache-Control: no-store, private AND refuse
+    // to persist plaintext secrets in `.rustfs.meta`.
+    let sensitive_key = "550e8400-e29b-41d4-a716-777777777777";
+    let paths = crate::table_catalog::TableCatalogObjectPaths::default();
+    let sensitive_path = paths.rest_idempotency_entry_path("warehouse", &principal_scope_a, sensitive_key);
+    let sensitive_resp = execute_rest_catalog_mutation(
+        configured_store.clone(),
+        RestMutationRequestDescriptor {
+            operation_label: "table creation",
+            idempotency_key: Some(sensitive_key.to_string()),
+            warehouse: "warehouse".to_string(),
+            principal_scope: principal_scope_a.clone(),
+            method: "POST",
+            canonical_operation_path: "/namespaces/analytics/tables".to_string(),
+            canonical_query: String::new(),
+            body_for_fingerprint: Some(serde_json::json!({ "name": "vended_secret_test" })),
+            supervise_without_idempotency: false,
+        },
+        move |_store| async move {
+            Ok(RestMutationResponsePayload::Json(serde_json::json!({
+                "metadata-location": "s3://warehouse/tables/t1/metadata/00000-init.metadata.json",
+                "storage-credentials": [{
+                    "prefix": "s3://warehouse/tables/t1/",
+                    "config": { "s3.secret-access-key": "top-secret" }
+                }]
+            })))
+        },
+    )
+    .await
+    .expect("sensitive mutation response");
+    let (sensitive_status, sensitive_headers, _) = response_parts(sensitive_resp).await;
+    assert_eq!(sensitive_status, StatusCode::OK);
+    assert_eq!(
+        sensitive_headers
+            .get(http::header::CACHE_CONTROL)
+            .and_then(|val| val.to_str().ok()),
+        Some("no-store, private"),
+        "responses carrying storage-credentials must set Cache-Control: no-store, private"
+    );
+    assert!(
+        catalog_backend
+            .read_object(crate::admin::storage_api::RUSTFS_META_BUCKET, &sensitive_path)
+            .await
+            .unwrap()
+            .is_none(),
+        "responses carrying storage-credentials must never be persisted in plaintext receipts"
+    );
+
+    // 6. TOCTOU-safe TTL reaper & opportunistic write-path sweep:
+    let ttl_path = paths.rest_idempotency_entry_path("warehouse", &principal_scope_a, ttl_key);
+    assert!(
+        catalog_backend
+            .read_object(crate::admin::storage_api::RUSTFS_META_BUCKET, &ttl_path)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let reaped_count = crate::table_catalog::TableCatalogStore::reap_expired_rest_idempotency_receipts(
+        &configured_store,
+        "warehouse",
+        OffsetDateTime::now_utc().unix_timestamp(),
+        16,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reaped_count, 1, "expired receipt in warehouse must be reaped");
+    assert!(
+        catalog_backend
+            .read_object(crate::admin::storage_api::RUSTFS_META_BUCKET, &ttl_path)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // TOCTOU race check: unlocked pre-read observes an expired receipt, then a concurrent writer refreshes it
+    // before the reaper acquires the per-key write lock — reaper must preserve the refreshed active receipt!
+    let toctou_key = "550e8400-e29b-41d4-a716-444444444444";
+    let toctou_path = paths.rest_idempotency_entry_path("warehouse", &principal_scope_a, toctou_key);
+    let stale_lease = crate::table_catalog::TableCatalogStore::acquire_rest_idempotency_lease(
+        &object_store,
+        "warehouse",
+        &principal_scope_a,
+        toctou_key,
+        past.unix_timestamp(),
+    )
+    .await
+    .unwrap();
+    let stale_receipt = crate::table_catalog::RestMutationIdempotencyReceipt::new_at(
+        "warehouse".to_string(),
+        principal_scope_a.clone(),
+        toctou_key.to_string(),
+        "d".repeat(64),
+        past,
+        crate::table_catalog::RestMutationReceiptOutcome::Completed,
+    )
+    .unwrap();
+    crate::table_catalog::TableCatalogStore::finalize_rest_idempotency_receipt(&object_store, stale_lease, stale_receipt)
+        .await
+        .unwrap();
+
+    let read_pause = catalog_backend
+        .pause_next_read(crate::admin::storage_api::RUSTFS_META_BUCKET, &toctou_path)
+        .await;
+    let reaper_store = configured_store.clone();
+    let reap_now = OffsetDateTime::now_utc().unix_timestamp();
+    let reaper_task = tokio::spawn(async move {
+        crate::table_catalog::TableCatalogStore::reap_expired_rest_idempotency_receipts(&reaper_store, "warehouse", reap_now, 16)
+            .await
+    });
+    read_pause.wait_started().await;
+
+    let refresh_now = OffsetDateTime::now_utc();
+    let refresh_lease = crate::table_catalog::TableCatalogStore::acquire_rest_idempotency_lease(
+        &object_store,
+        "warehouse",
+        &principal_scope_a,
+        toctou_key,
+        refresh_now.unix_timestamp(),
+    )
+    .await
+    .unwrap();
+    assert!(refresh_lease.active_receipt().is_none());
+    let refreshed_receipt = crate::table_catalog::RestMutationIdempotencyReceipt::new_at(
+        "warehouse".to_string(),
+        principal_scope_a.clone(),
+        toctou_key.to_string(),
+        "e".repeat(64),
+        refresh_now,
+        crate::table_catalog::RestMutationReceiptOutcome::Completed,
+    )
+    .unwrap();
+    crate::table_catalog::TableCatalogStore::finalize_rest_idempotency_receipt(
+        &object_store,
+        refresh_lease,
+        refreshed_receipt.clone(),
+    )
+    .await
+    .unwrap();
+    read_pause.release();
+
+    let toctou_reaped = reaper_task.await.unwrap().unwrap();
+    assert_eq!(
+        toctou_reaped, 0,
+        "TOCTOU-safe reaper must not delete a concurrently refreshed active receipt"
+    );
+    let check_refreshed = crate::table_catalog::TableCatalogStore::acquire_rest_idempotency_lease(
+        &object_store,
+        "warehouse",
+        &principal_scope_a,
+        toctou_key,
+        refresh_now.unix_timestamp(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(check_refreshed.active_receipt(), Some(&refreshed_receipt));
+    drop(check_refreshed);
+
+    // Opportunistic write-path sweep: finalizing a new receipt when cooldown is clear reaps expired receipts automatically.
+    let opp_expired_key = "550e8400-e29b-41d4-a716-555555555555";
+    let opp_fresh_key = "550e8400-e29b-41d4-a716-666666666666";
+    let opp_expired_path = paths.rest_idempotency_entry_path("warehouse-b", &principal_scope_a, opp_expired_key);
+    let opp_fresh_path = paths.rest_idempotency_entry_path("warehouse-b", &principal_scope_b, opp_fresh_key);
+    let opp_expired = crate::table_catalog::RestMutationIdempotencyReceipt::new_at(
+        "warehouse-b".to_string(),
+        principal_scope_a.clone(),
+        opp_expired_key.to_string(),
+        "f".repeat(64),
+        past,
+        crate::table_catalog::RestMutationReceiptOutcome::Completed,
+    )
+    .unwrap();
+    catalog_backend
+        .put_json(
+            crate::admin::storage_api::RUSTFS_META_BUCKET,
+            &opp_expired_path,
+            serde_json::to_value(&opp_expired).unwrap(),
+        )
+        .await;
+    catalog_backend.registration_cache.clear();
+    let fresh_store_instance = crate::table_catalog::ObjectTableCatalogStore::new(catalog_backend.clone());
+    let fresh_now = OffsetDateTime::now_utc();
+    let opp_lease = crate::table_catalog::TableCatalogStore::acquire_rest_idempotency_lease(
+        &fresh_store_instance,
+        "warehouse-b",
+        &principal_scope_b,
+        opp_fresh_key,
+        fresh_now.unix_timestamp(),
+    )
+    .await
+    .unwrap();
+    let opp_fresh = crate::table_catalog::RestMutationIdempotencyReceipt::new_at(
+        "warehouse-b".to_string(),
+        principal_scope_b.clone(),
+        opp_fresh_key.to_string(),
+        "1".repeat(64),
+        fresh_now,
+        crate::table_catalog::RestMutationReceiptOutcome::Completed,
+    )
+    .unwrap();
+    crate::table_catalog::TableCatalogStore::finalize_rest_idempotency_receipt(&fresh_store_instance, opp_lease, opp_fresh)
+        .await
+        .unwrap();
+    assert!(
+        catalog_backend
+            .read_object(crate::admin::storage_api::RUSTFS_META_BUCKET, &opp_expired_path)
+            .await
+            .unwrap()
+            .is_none(),
+        "opportunistic write-path sweep must reap expired receipts in the same warehouse"
+    );
+    assert!(
+        catalog_backend
+            .read_object(crate::admin::storage_api::RUSTFS_META_BUCKET, &opp_fresh_path)
+            .await
+            .unwrap()
+            .is_some(),
+        "opportunistic write-path sweep must preserve newly finalized active receipt"
+    );
+
+    // 7. Lock-order discipline (`Lock_Idem` ALWAYS outer) & post-unlock disablement purge:
+    // (a) Verify zero bucket/catalog/migration locks are held when `purge_rest_idempotency_receipts` runs.
+    drop_table_in_store(&configured_store, "warehouse", &namespace, "retryable_events")
+        .await
+        .unwrap();
+    drop_table_in_store(&configured_store, "warehouse", &namespace, "concurrent_orders")
+        .await
+        .unwrap();
+    drop_namespace_in_store(&configured_store, "warehouse", "analytics")
+        .await
+        .unwrap();
+    let _ = first_json;
+    let bucket_objects = catalog_backend
+        .list_objects(crate::admin::storage_api::RUSTFS_META_BUCKET, &paths.table_bucket_entries_prefix())
+        .await
+        .unwrap();
+    assert!(
+        bucket_objects.iter().all(|key| !key.contains("rest-idempotency")),
+        "REST idempotency receipts must never live under per-bucket catalog prefixes: {bucket_objects:?}"
+    );
+    let purge_list_pause = catalog_backend
+        .pause_next_list_page(
+            crate::admin::storage_api::RUSTFS_META_BUCKET,
+            &paths.rest_idempotency_bucket_prefix("warehouse"),
+        )
+        .await;
+    let disable_store_for_lock_check = configured_store.clone();
+    let disable_task = tokio::spawn(async move {
+        crate::table_catalog::TableCatalogStore::disable_empty_table_bucket(
+            &disable_store_for_lock_check,
+            table_bucket_entry_from_metadata_marker("warehouse"),
+        )
+        .await
+    });
+    purge_list_pause.wait_started().await;
+    let held_during_purge = catalog_backend.currently_held_locks().await;
+    assert!(
+        held_during_purge.is_empty(),
+        "all bucket, catalog, and migration locks MUST be released before rest-idempotency purge runs, found: {held_during_purge:?}"
+    );
+    purge_list_pause.release();
+    disable_task.await.unwrap().expect("disable empty warehouse bucket");
+    assert!(
+        catalog_backend
+            .list_objects(
+                crate::admin::storage_api::RUSTFS_META_BUCKET,
+                &paths.rest_idempotency_bucket_prefix("warehouse"),
+            )
+            .await
+            .unwrap()
+            .is_empty(),
+        "disabling an empty table bucket must purge all REST idempotency receipts for that warehouse"
+    );
+    assert!(
+        !catalog_backend
+            .list_objects(
+                crate::admin::storage_api::RUSTFS_META_BUCKET,
+                &paths.rest_idempotency_bucket_prefix("warehouse-b"),
+            )
+            .await
+            .unwrap()
+            .is_empty(),
+        "purging retired warehouse receipts must not touch active receipts in other warehouses"
+    );
+
+    // (b) Deterministic ABBA concurrency race: Task 1 holds `Lock_Idem(abba_key)` and pauses before acquiring
+    // `Lock_Bucket("abba-wh")` (`create_namespace`), while Task 2 (`disable_empty_table_bucket("abba-wh")`)
+    // acquires `Lock_Bucket("abba-wh")`, retires the bucket, releases `Lock_Bucket("abba-wh")`, and purges receipts.
+    ensure_table_bucket_entry(&configured_store, "abba-wh", true)
+        .await
+        .expect("seed abba-wh");
+    let abba_key = "550e8400-e29b-41d4-a716-888888888888";
+    let abba_seed_lease = crate::table_catalog::TableCatalogStore::acquire_rest_idempotency_lease(
+        &object_store,
+        "abba-wh",
+        &principal_scope_a,
+        abba_key,
+        past.unix_timestamp(),
+    )
+    .await
+    .unwrap();
+    let abba_seed_receipt = crate::table_catalog::RestMutationIdempotencyReceipt::new_at(
+        "abba-wh".to_string(),
+        principal_scope_a.clone(),
+        abba_key.to_string(),
+        "9".repeat(64),
+        past,
+        crate::table_catalog::RestMutationReceiptOutcome::Completed,
+    )
+    .unwrap();
+    crate::table_catalog::TableCatalogStore::finalize_rest_idempotency_receipt(&object_store, abba_seed_lease, abba_seed_receipt)
+        .await
+        .unwrap();
+
+    let idem_held_notify = Arc::new(tokio::sync::Notify::new());
+    let idem_proceed_notify = Arc::new(tokio::sync::Notify::new());
+    let idem_held_clone = Arc::clone(&idem_held_notify);
+    let idem_proceed_clone = Arc::clone(&idem_proceed_notify);
+    let abba_store_mutation = configured_store.clone();
+    let abba_scope = principal_scope_a.clone();
+    let abba_mutation_task = tokio::spawn(async move {
+        execute_rest_catalog_mutation(
+            abba_store_mutation,
+            RestMutationRequestDescriptor {
+                operation_label: "namespace creation",
+                idempotency_key: Some(abba_key.to_string()),
+                warehouse: "abba-wh".to_string(),
+                principal_scope: abba_scope,
+                method: "POST",
+                canonical_operation_path: "/namespaces".to_string(),
+                canonical_query: String::new(),
+                body_for_fingerprint: Some(serde_json::json!({ "namespace": ["sales"] })),
+                supervise_without_idempotency: false,
+            },
+            move |store| async move {
+                idem_held_clone.notify_one();
+                idem_proceed_clone.notified().await;
+                let resp = create_namespace_response(
+                    &store,
+                    "abba-wh",
+                    CreateNamespaceRequest {
+                        namespace: vec!["sales".to_string()],
+                        properties: BTreeMap::new(),
+                    },
+                    true,
+                )
+                .await?;
+                RestMutationResponsePayload::from_serializable(&resp)
+            },
+        )
+        .await
+    });
+    idem_held_notify.notified().await;
+
+    let abba_purge_pause = catalog_backend
+        .pause_next_list_page(
+            crate::admin::storage_api::RUSTFS_META_BUCKET,
+            &paths.rest_idempotency_bucket_prefix("abba-wh"),
+        )
+        .await;
+    let abba_store_disable = configured_store.clone();
+    let abba_disable_task = tokio::spawn(async move {
+        crate::table_catalog::TableCatalogStore::disable_empty_table_bucket(
+            &abba_store_disable,
+            table_bucket_entry_from_metadata_marker("abba-wh"),
+        )
+        .await
+    });
+    // Wait until disablement has retired `abba-wh` and released `Lock_Bucket`, reaching post-unlock purge!
+    tokio::time::timeout(StdDuration::from_secs(5), abba_purge_pause.wait_started())
+        .await
+        .expect("disable_empty_table_bucket must retire bucket without deadlocking on Lock_Idem");
+    abba_purge_pause.release();
+    idem_proceed_notify.notify_one();
+
+    let (mut_outcome, dis_outcome) =
+        tokio::time::timeout(StdDuration::from_secs(5), async { tokio::join!(abba_mutation_task, abba_disable_task) })
+            .await
+            .expect("concurrent keyed REST mutation and bucket disablement must never ABBA-deadlock");
+    let mut_err = mut_outcome
+        .unwrap()
+        .expect_err("create_namespace after bucket retirement must fail cleanly");
+    assert_eq!(mut_err.status_code(), Some(StatusCode::NOT_FOUND));
+    dis_outcome.unwrap().expect("bucket disablement succeeds cleanly");
+    assert!(
+        catalog_backend
+            .list_objects(
+                crate::admin::storage_api::RUSTFS_META_BUCKET,
+                &paths.rest_idempotency_bucket_prefix("abba-wh"),
+            )
+            .await
+            .unwrap()
+            .is_empty(),
+        "post-unlock disablement purge must remove receipt cleanly once concurrent Lock_Idem holder finishes"
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn rest_catalog_mutation_handlers_honor_idempotency_key_across_all_advertised_endpoints() {
+    temp_env::async_with_vars([(crate::table_catalog::ENV_TABLE_CATALOG_BACKING, Some("object"))], async {
+        let (_temp_dir, _disks, object_store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+        object_store
+            .make_bucket("warehouse", &MakeBucketOptions::default())
+            .await
+            .unwrap();
+        rustfs_iam::store::object::ObjectStore::new(object_store.clone())
+            .save_iam_config(
+                serde_json::json!({"version": 1}),
+                format!("{}/format.json", *rustfs_iam::store::object::IAM_CONFIG_PREFIX),
+            )
+            .await
+            .unwrap();
+        let iam = rustfs_iam::build_iam_sys(object_store.clone()).await.unwrap();
+        let admin_ak = "iceberg-idem-admin";
+        let admin_sk = "iceberg-idem-admin-secret";
+        let denied_ak = "iceberg-idem-denied";
+        let denied_sk = "iceberg-idem-denied-secret";
+        let catalog_only_ak = "iceberg-idem-catalog-only";
+        let catalog_only_sk = "iceberg-idem-catalog-only-secret";
+        let peer_admin_ak = "iceberg-idem-peer";
+        let peer_admin_sk = "iceberg-idem-peer-secret";
+        for (ak, sk) in [
+            (admin_ak, admin_sk),
+            (denied_ak, denied_sk),
+            (catalog_only_ak, catalog_only_sk),
+            (peer_admin_ak, peer_admin_sk),
+        ] {
+            iam.create_user(
+                ak,
+                &AddOrUpdateUserReq {
+                    secret_key: sk.to_string(),
+                    policy: None,
+                    status: AccountStatus::Enabled,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let allow_all = serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [
+                { "Effect": "Allow", "Action": ["admin:*"] },
+                { "Effect": "Allow", "Action": ["s3:*"], "Resource": ["arn:aws:s3:::*"] }
+            ]
+        });
+        let catalog_only_policy = serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [
+                { "Effect": "Allow", "Action": ["admin:*"] },
+                { "Effect": "Deny", "Action": ["s3:*"], "Resource": ["arn:aws:s3:::*"] }
+            ]
+        });
+        iam.set_policy("iceberg-all", Policy::parse_config(&serde_json::to_vec(&allow_all).unwrap()).unwrap())
+            .await
+            .unwrap();
+        iam.set_policy(
+            "iceberg-catalog-only",
+            Policy::parse_config(&serde_json::to_vec(&catalog_only_policy).unwrap()).unwrap(),
+        )
+        .await
+        .unwrap();
+        iam.policy_db_set(admin_ak, UserType::Reg, false, "iceberg-all")
+            .await
+            .unwrap();
+        iam.policy_db_set(peer_admin_ak, UserType::Reg, false, "iceberg-all")
+            .await
+            .unwrap();
+        iam.policy_db_set(catalog_only_ak, UserType::Reg, false, "iceberg-catalog-only")
+            .await
+            .unwrap();
+
+        let context = Arc::new(AppContext::new(
+            object_store.clone(),
+            Arc::new(RequestIam { handle: iam }),
+            Arc::new(RequestKms),
+        ));
+        assert!(context.publish_action_credentials(rustfs_credentials::Credentials {
+            access_key: "iceberg-root".to_string(),
+            secret_key: "iceberg-root-secret".to_string(),
+            status: "on".to_string(),
+            ..Default::default()
+        }));
+
+        let setup = table_catalog_handler_request(context.clone(), admin_ak, admin_sk);
+        let backend = table_catalog_backend_from_envelope(setup.envelope()).unwrap();
+        let ecstore_backend = backend.clone();
+        let configured = table_catalog_store_from_backend(backend).unwrap();
+        enable_table_bucket_marker(object_store.as_ref(), "warehouse").await.unwrap();
+        ensure_table_bucket_entry(&configured, "warehouse", true).await.unwrap();
+
+        let call_op = |op: &'static (dyn Operation + Sync),
+                       route_pattern: &'static str,
+                       method: Method,
+                       uri: String,
+                       creds: (&'static str, &'static str),
+                       idem_headers: Vec<&'static str>,
+                       body: Option<serde_json::Value>| {
+            let ctx = context.clone();
+            async move {
+                let mut router = matchit::Router::new();
+                router.insert(route_pattern, ()).unwrap();
+                let mut builder = table_catalog_request_builder(ctx, Some(creds), method, &uri);
+                for header_val in idem_headers {
+                    builder = builder.header("idempotency-key", header_val);
+                }
+                if let Some(json_body) = body {
+                    builder = builder.body(Bytes::from(serde_json::to_vec(&json_body).unwrap()));
+                }
+                let req = builder.build();
+                let path = req.uri().path().to_string();
+                let matched = router.at(&path).unwrap();
+                op.call(req, matched.params).await
+            }
+        };
+
+        // (a) Malformed & multi-valued Idempotency-Key headers -> 400 BadRequestException.
+        for bad_headers in [
+            vec!["not-a-uuid"],
+            vec!["550e8400e29b41d4a716446655440000"],
+            vec!["550e8400-e29b-41d4-a716-446655440001", "550e8400-e29b-41d4-a716-446655440002"],
+        ] {
+            let err = call_op(
+                &CREATE_NAMESPACE_HANDLER,
+                "/iceberg/v1/{warehouse}/namespaces",
+                Method::POST,
+                "/iceberg/v1/warehouse/namespaces".to_string(),
+                (admin_ak, admin_sk),
+                bad_headers,
+                Some(serde_json::json!({ "namespace": ["bad_hdr"] })),
+            )
+            .await
+            .expect_err("invalid Idempotency-Key header must fail");
+            assert_eq!(err.code(), &S3ErrorCode::Custom(ICEBERG_ERROR_BAD_REQUEST.into()));
+            assert_eq!(err.status_code(), Some(StatusCode::BAD_REQUEST));
+        }
+
+        // Endpoint 1: CreateNamespace (UUIDv7) + cross-prefix /_iceberg/v1 replay + payload mismatch 422.
+        let k_ns_create = "018f3e32-7c94-7a6b-9f10-000000000001";
+        let r1 = call_op(
+            &CREATE_NAMESPACE_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces",
+            Method::POST,
+            "/iceberg/v1/warehouse/namespaces".to_string(),
+            (admin_ak, admin_sk),
+            vec![k_ns_create],
+            Some(serde_json::json!({ "namespace": ["analytics"], "properties": { "owner": "team-a" } })),
+        )
+        .await
+        .expect("CreateNamespace attempt 1");
+        let (s1, _, b1) = response_parts(r1).await;
+        assert_eq!(s1, StatusCode::OK);
+
+        let r2 = call_op(
+            &CREATE_NAMESPACE_HANDLER,
+            "/_iceberg/v1/{warehouse}/namespaces",
+            Method::POST,
+            "/_iceberg/v1/warehouse/namespaces".to_string(),
+            (admin_ak, admin_sk),
+            vec![k_ns_create],
+            Some(serde_json::json!({ "properties": { "owner": "team-a" }, "namespace": ["analytics"] })),
+        )
+        .await
+        .expect("CreateNamespace replay with reordered JSON keys across /_iceberg/v1");
+        let (s2, _, b2) = response_parts(r2).await;
+        assert_eq!(s2, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&b1).unwrap(),
+            serde_json::from_slice::<serde_json::Value>(&b2).unwrap()
+        );
+
+        let mismatch_ns = call_op(
+            &CREATE_NAMESPACE_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces",
+            Method::POST,
+            "/iceberg/v1/warehouse/namespaces".to_string(),
+            (admin_ak, admin_sk),
+            vec![k_ns_create],
+            Some(serde_json::json!({ "namespace": ["other_ns"] })),
+        )
+        .await
+        .expect_err("reusing key with different payload must return 422");
+        assert_eq!(mismatch_ns.code(), &S3ErrorCode::Custom(ICEBERG_ERROR_UNPROCESSABLE_ENTITY.into()));
+        assert_eq!(mismatch_ns.status_code(), Some(StatusCode::UNPROCESSABLE_ENTITY));
+
+        // Cross-principal collision isolation: a second authorized principal (`peer_admin_ak`) using the exact same
+        // UUID `k_ns_create` for a DIFFERENT namespace in the same warehouse must succeed without cross-principal 422.
+        let peer_ns_resp = call_op(
+            &CREATE_NAMESPACE_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces",
+            Method::POST,
+            "/iceberg/v1/warehouse/namespaces".to_string(),
+            (peer_admin_ak, peer_admin_sk),
+            vec![k_ns_create],
+            Some(serde_json::json!({ "namespace": ["peer_analytics"] })),
+        )
+        .await
+        .expect("distinct principal using identical Idempotency-Key for a different request must not hit 422");
+        assert_eq!(peer_ns_resp.into_parts().0, StatusCode::OK);
+        call_op(
+            &DROP_NAMESPACE_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}",
+            Method::DELETE,
+            "/iceberg/v1/warehouse/namespaces/peer_analytics".to_string(),
+            (peer_admin_ak, peer_admin_sk),
+            vec![],
+            None,
+        )
+        .await
+        .expect("cleanup peer_analytics namespace");
+
+        // Endpoint 3: UpdateNamespaceProperties (UUIDv4 uppercase) replays exact `removed` array on retry.
+        let k_ns_props = "550E8400-E29B-41D4-A716-000000000003";
+        let p1 = call_op(
+            &UPDATE_NAMESPACE_PROPERTIES_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/properties",
+            Method::POST,
+            "/iceberg/v1/warehouse/namespaces/analytics/properties".to_string(),
+            (admin_ak, admin_sk),
+            vec![k_ns_props],
+            Some(serde_json::json!({ "removals": ["owner"], "updates": { "tier": "gold" } })),
+        )
+        .await
+        .expect("UpdateNamespaceProperties attempt 1");
+        let (_, _, pb1) = response_parts(p1).await;
+        let pj1: serde_json::Value = serde_json::from_slice(&pb1).unwrap();
+        assert_eq!(pj1["removed"], serde_json::json!(["owner"]));
+
+        let p2 = call_op(
+            &UPDATE_NAMESPACE_PROPERTIES_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/properties",
+            Method::POST,
+            "/iceberg/v1/warehouse/namespaces/analytics/properties".to_string(),
+            (admin_ak, admin_sk),
+            vec!["550e8400-e29b-41d4-a716-000000000003"],
+            Some(serde_json::json!({ "updates": { "tier": "gold" }, "removals": ["owner"] })),
+        )
+        .await
+        .expect("UpdateNamespaceProperties case-insensitive UUID replay");
+        let (_, _, pb2) = response_parts(p2).await;
+        assert_eq!(pj1, serde_json::from_slice::<serde_json::Value>(&pb2).unwrap());
+
+        // Endpoint 4a: CreateTable (stage-create: false) — keyed replay returns 200; unauthorized caller gets 403; unkeyed duplicate returns 409!
+        let k_tbl_create = "550e8400-e29b-41d4-a716-000000000004";
+        let tbl_body = serde_json::json!({
+            "name": "orders",
+            "schema": {
+                "type": "struct",
+                "fields": [{ "id": 1, "name": "id", "required": true, "type": "long" }]
+            }
+        });
+        let ct1 = call_op(
+            &CREATE_TABLE_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables",
+            Method::POST,
+            "/iceberg/v1/warehouse/namespaces/analytics/tables".to_string(),
+            (admin_ak, admin_sk),
+            vec![k_tbl_create],
+            Some(tbl_body.clone()),
+        )
+        .await
+        .expect("CreateTable keyed attempt 1");
+        let (_, _, ctb1) = response_parts(ct1).await;
+        let ctj1: serde_json::Value = serde_json::from_slice(&ctb1).unwrap();
+
+        // Authorization BEFORE replay: denied user must receive 403 AccessDenied, never cached 200!
+        let denied_err = call_op(
+            &CREATE_TABLE_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables",
+            Method::POST,
+            "/iceberg/v1/warehouse/namespaces/analytics/tables".to_string(),
+            (denied_ak, denied_sk),
+            vec![k_tbl_create],
+            Some(tbl_body.clone()),
+        )
+        .await
+        .expect_err("unauthorized caller must not replay receipt");
+        assert_eq!(denied_err.code(), &S3ErrorCode::AccessDenied);
+
+        let ct2 = call_op(
+            &CREATE_TABLE_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables",
+            Method::POST,
+            "/iceberg/v1/warehouse/namespaces/analytics/tables".to_string(),
+            (admin_ak, admin_sk),
+            vec![k_tbl_create],
+            Some(tbl_body.clone()),
+        )
+        .await
+        .expect("CreateTable keyed retry must replay 200 instead of 409");
+        let (_, _, ctb2) = response_parts(ct2).await;
+        let ctj2: serde_json::Value = serde_json::from_slice(&ctb2).unwrap();
+        assert_eq!(ctj1["metadata"]["table-uuid"], ctj2["metadata"]["table-uuid"]);
+        assert_eq!(ctj1["metadata-location"], ctj2["metadata-location"]);
+
+        // Unkeyed duplicate CreateTable strictly preserves 409 AlreadyExistsException (#3451 invariant)!
+        let unkeyed_dup = call_op(
+            &CREATE_TABLE_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables",
+            Method::POST,
+            "/iceberg/v1/warehouse/namespaces/analytics/tables".to_string(),
+            (admin_ak, admin_sk),
+            vec![],
+            Some(tbl_body.clone()),
+        )
+        .await
+        .expect_err("unkeyed duplicate CreateTable must return 409 AlreadyExistsException");
+        assert_eq!(unkeyed_dup.code(), &S3ErrorCode::Custom(ICEBERG_ERROR_ALREADY_EXISTS.into()));
+        assert_eq!(unkeyed_dup.status_code(), Some(StatusCode::CONFLICT));
+
+        // Deterministic terminal 409 under a fresh Idempotency-Key is finalized and replayed.
+        let k_dup_409 = "550e8400-e29b-41d4-a716-000000000409";
+        let dup_err1 = call_op(
+            &CREATE_TABLE_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables",
+            Method::POST,
+            "/iceberg/v1/warehouse/namespaces/analytics/tables".to_string(),
+            (admin_ak, admin_sk),
+            vec![k_dup_409],
+            Some(tbl_body.clone()),
+        )
+        .await
+        .expect_err("first attempt with fresh key on existing table returns 409");
+        assert_eq!(dup_err1.code(), &S3ErrorCode::Custom(ICEBERG_ERROR_ALREADY_EXISTS.into()));
+        let dup_err2 = call_op(
+            &CREATE_TABLE_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables",
+            Method::POST,
+            "/iceberg/v1/warehouse/namespaces/analytics/tables".to_string(),
+            (admin_ak, admin_sk),
+            vec![k_dup_409],
+            Some(tbl_body),
+        )
+        .await
+        .expect_err("retrying finalized 409 replays 409");
+        assert_eq!(dup_err2.code(), &S3ErrorCode::Custom(ICEBERG_ERROR_ALREADY_EXISTS.into()));
+
+        // Endpoint 4b + Endpoint 6: CreateTable (stage-create: true) + CommitTable (assert-create & standard commit + body key reconciliation).
+        let k_staged = "550e8400-e29b-41d4-a716-000000000041";
+        let staged_body = serde_json::json!({
+            "name": "staged_ctas",
+            "stage-create": true,
+            "schema": {
+                "type": "struct",
+                "fields": [{ "id": 1, "name": "ts", "required": true, "type": "timestamp" }]
+            }
+        });
+        let st1 = call_op(
+            &CREATE_TABLE_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables",
+            Method::POST,
+            "/iceberg/v1/warehouse/namespaces/analytics/tables".to_string(),
+            (admin_ak, admin_sk),
+            vec![k_staged],
+            Some(staged_body.clone()),
+        )
+        .await
+        .expect("staged CreateTable attempt 1");
+        let (_, _, stb1) = response_parts(st1).await;
+        let stj1: serde_json::Value = serde_json::from_slice(&stb1).unwrap();
+        let st2 = call_op(
+            &CREATE_TABLE_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables",
+            Method::POST,
+            "/iceberg/v1/warehouse/namespaces/analytics/tables".to_string(),
+            (admin_ak, admin_sk),
+            vec![k_staged],
+            Some(staged_body),
+        )
+        .await
+        .expect("staged CreateTable replay preserves generated table-uuid");
+        let (_, _, stb2) = response_parts(st2).await;
+        let stj2: serde_json::Value = serde_json::from_slice(&stb2).unwrap();
+        assert_eq!(stj1["metadata"]["table-uuid"], stj2["metadata"]["table-uuid"]);
+
+        // Reusing stage-create key on CommitTable -> 422 UnprocessableEntityException.
+        let staged_loc = stj1["metadata"]["location"].as_str().unwrap();
+        let assert_create_body = serde_json::json!({
+            "requirements": [{ "type": "assert-create" }],
+            "updates": [
+                { "action": "assign-uuid", "uuid": stj1["metadata"]["table-uuid"] },
+                { "action": "upgrade-format-version", "format-version": 2 },
+                {
+                    "action": "add-schema",
+                    "schema": {
+                        "type": "struct",
+                        "fields": [{ "id": 1, "name": "ts", "required": true, "type": "timestamp" }]
+                    }
+                },
+                {
+                    "action": "add-spec",
+                    "spec": { "fields": [{ "source-id": 1, "name": "ts_day", "transform": "day" }] }
+                },
+                { "action": "set-default-spec", "spec-id": -1 },
+                {
+                    "action": "add-sort-order",
+                    "sort-order": {
+                        "fields": [{ "source-id": 1, "transform": "identity", "direction": "asc", "null-order": "nulls-last" }]
+                    }
+                },
+                { "action": "set-default-sort-order", "sort-order-id": -1 },
+                { "action": "set-current-schema", "schema-id": -1 },
+                { "action": "set-location", "location": staged_loc }
+            ]
+        });
+        let cross_op_422 = call_op(
+            &COMMIT_TABLE_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}",
+            Method::POST,
+            "/iceberg/v1/warehouse/namespaces/analytics/tables/staged_ctas".to_string(),
+            (admin_ak, admin_sk),
+            vec![k_staged],
+            Some(assert_create_body.clone()),
+        )
+        .await
+        .expect_err("reusing stage-create key on commitTable must return 422");
+        assert_eq!(cross_op_422.code(), &S3ErrorCode::Custom(ICEBERG_ERROR_UNPROCESSABLE_ENTITY.into()));
+
+        let k_commit_create = "550e8400-e29b-41d4-a716-000000000006";
+        let cm1 = call_op(
+            &COMMIT_TABLE_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}",
+            Method::POST,
+            "/iceberg/v1/warehouse/namespaces/analytics/tables/staged_ctas".to_string(),
+            (admin_ak, admin_sk),
+            vec![k_commit_create],
+            Some(assert_create_body.clone()),
+        )
+        .await
+        .expect("CommitTable assert-create with DuckDB ordering (#3426) succeeds");
+        let (_, _, cmb1) = response_parts(cm1).await;
+        let cm2 = call_op(
+            &COMMIT_TABLE_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}",
+            Method::POST,
+            "/iceberg/v1/warehouse/namespaces/analytics/tables/staged_ctas".to_string(),
+            (admin_ak, admin_sk),
+            vec![k_commit_create],
+            Some(assert_create_body),
+        )
+        .await
+        .expect("CommitTable assert-create retry replays 200 instead of 409 assert-create failure");
+        let (_, _, cmb2) = response_parts(cm2).await;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&cmb1).unwrap(),
+            serde_json::from_slice::<serde_json::Value>(&cmb2).unwrap()
+        );
+
+        // Header-vs-body idempotency-key mismatch on CommitTable -> 400 BadRequestException; header-only populates CommitLogEntry.
+        let bad_body_key = call_op(
+            &COMMIT_TABLE_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}",
+            Method::POST,
+            "/iceberg/v1/warehouse/namespaces/analytics/tables/orders".to_string(),
+            (admin_ak, admin_sk),
+            vec!["550e8400-e29b-41d4-a716-000000000061"],
+            Some(serde_json::json!({
+                "idempotency-key": "550e8400-e29b-41d4-a716-999999999999",
+                "requirements": [],
+                "updates": [{ "action": "set-properties", "updates": { "k": "v" } }]
+            })),
+        )
+        .await
+        .expect_err("header vs body idempotency-key mismatch must return 400");
+        assert_eq!(bad_body_key.code(), &S3ErrorCode::Custom(ICEBERG_ERROR_BAD_REQUEST.into()));
+
+        let k_std_commit = "550e8400-e29b-41d4-a716-000000000062";
+        call_op(
+            &COMMIT_TABLE_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}",
+            Method::POST,
+            "/iceberg/v1/warehouse/namespaces/analytics/tables/orders".to_string(),
+            (admin_ak, admin_sk),
+            vec![k_std_commit],
+            Some(serde_json::json!({
+                "requirements": [],
+                "updates": [{ "action": "set-properties", "updates": { "owner": "duckdb" } }]
+            })),
+        )
+        .await
+        .expect("standard commit with header Idempotency-Key");
+        let orders_entry = configured
+            .load_table("warehouse", "analytics", "orders")
+            .await
+            .unwrap()
+            .unwrap();
+        let indexed_commit = configured
+            .get_commit_by_idempotency_key("warehouse", &orders_entry.table_id, k_std_commit)
+            .await
+            .unwrap()
+            .expect("header Idempotency-Key must populate commit-idempotency index");
+        assert_eq!(indexed_commit.idempotency_key.as_deref(), Some(k_std_commit));
+
+        // Legacy body-only non-UUID idempotency-key without header continues to work unchanged!
+        call_op(
+            &COMMIT_TABLE_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}",
+            Method::POST,
+            "/iceberg/v1/warehouse/namespaces/analytics/tables/orders".to_string(),
+            (admin_ak, admin_sk),
+            vec![],
+            Some(serde_json::json!({
+                "idempotency-key": "legacy-request-a",
+                "requirements": [],
+                "updates": [{ "action": "set-properties", "updates": { "legacy": "true" } }]
+            })),
+        )
+        .await
+        .expect("legacy body-only non-UUID idempotency-key must remain backward compatible");
+
+        // Sub-resource handlers on `orders` before rename:
+        // (1) PutTableRefHandler (`PUT .../refs/{ref}` -> 200 OK RestCommitTableResponse),
+        // (2) DeleteTableRefHandler (`DELETE .../refs/{ref}` -> 200 OK RestCommitTableResponse),
+        // (3) UpdateTableMetadataLocationHandler (`PUT .../metadata-location` -> 200 OK TableMetadataLocationResponse),
+        // plus end-to-end cross-warehouse Idempotency-Key isolation (`warehouse` vs `warehouse-two`).
+        object_store
+            .make_bucket("warehouse-two", &MakeBucketOptions::default())
+            .await
+            .unwrap();
+        enable_table_bucket_marker(object_store.as_ref(), "warehouse-two")
+            .await
+            .unwrap();
+        ensure_table_bucket_entry(&configured, "warehouse-two", true).await.unwrap();
+        let cross_wh_ns = call_op(
+            &CREATE_NAMESPACE_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces",
+            Method::POST,
+            "/iceberg/v1/warehouse-two/namespaces".to_string(),
+            (admin_ak, admin_sk),
+            vec![k_ns_create],
+            Some(serde_json::json!({ "namespace": ["finance"] })),
+        )
+        .await
+        .expect("reusing CreateNamespace Idempotency-Key in a second warehouse must succeed independently");
+        assert_eq!(cross_wh_ns.into_parts().0, StatusCode::OK);
+
+        // Seed snapshot 10 on `orders` so ref put/delete handlers exercise real Iceberg ref commits.
+        let orders_before_snap = configured
+            .load_table("warehouse", "analytics", "orders")
+            .await
+            .unwrap()
+            .unwrap();
+        let snap_manifest_list_key = format!(
+            "{}/metadata/snap-10.avro",
+            orders_before_snap.warehouse_location.trim_start_matches("s3://warehouse/")
+        );
+        let snap_manifest_list_uri = format!("s3://warehouse/{snap_manifest_list_key}");
+        crate::table_catalog::TableCatalogObjectBackend::put_object(
+            &ecstore_backend,
+            "warehouse",
+            &snap_manifest_list_key,
+            test_manifest_list_avro_bytes(&[], 1, 10),
+            crate::table_catalog::TableCatalogPutPrecondition::Any,
+        )
+        .await
+        .unwrap();
+        call_op(
+            &COMMIT_TABLE_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}",
+            Method::POST,
+            "/iceberg/v1/warehouse/namespaces/analytics/tables/orders".to_string(),
+            (admin_ak, admin_sk),
+            vec![],
+            Some(serde_json::json!({
+                "requirements": [],
+                "updates": [
+                    {
+                        "action": "add-snapshot",
+                        "snapshot": {
+                            "snapshot-id": 10,
+                            "sequence-number": 1,
+                            "timestamp-ms": 2000,
+                            "manifest-list": snap_manifest_list_uri,
+                            "summary": { "operation": "append" }
+                        }
+                    },
+                    {
+                        "action": "set-snapshot-ref",
+                        "ref-name": "main",
+                        "snapshot-id": 10,
+                        "type": "branch"
+                    }
+                ]
+            })),
+        )
+        .await
+        .expect("seed snapshot 10 on orders");
+
+        // Sub-resource 1: PutTableRefHandler (`PUT .../refs/{ref}` -> 200 OK).
+        let k_put_ref = "550e8400-e29b-41d4-a716-000000000101";
+        let put_ref_body = serde_json::json!({
+            "snapshot-id": 10,
+            "type": "tag",
+            "expected-snapshot-id": null
+        });
+        let gen_before_put_ref = configured
+            .load_table("warehouse", "analytics", "orders")
+            .await
+            .unwrap()
+            .unwrap()
+            .generation;
+        let pr1 = call_op(
+            &PUT_TABLE_REF_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/refs/{ref}",
+            Method::PUT,
+            "/iceberg/v1/warehouse/namespaces/analytics/tables/orders/refs/release_v1".to_string(),
+            (admin_ak, admin_sk),
+            vec![k_put_ref],
+            Some(put_ref_body.clone()),
+        )
+        .await
+        .expect("PutTableRefHandler attempt 1");
+        let (prs1, _, prb1) = response_parts(pr1).await;
+        assert_eq!(prs1, StatusCode::OK);
+        let prj1: serde_json::Value = serde_json::from_slice(&prb1).unwrap();
+        let gen_after_put_ref = configured
+            .load_table("warehouse", "analytics", "orders")
+            .await
+            .unwrap()
+            .unwrap()
+            .generation;
+        assert_eq!(gen_after_put_ref, gen_before_put_ref + 1);
+
+        // Unauthorized caller on PutTableRefHandler gets 403 before replay.
+        let pr_denied = call_op(
+            &PUT_TABLE_REF_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/refs/{ref}",
+            Method::PUT,
+            "/iceberg/v1/warehouse/namespaces/analytics/tables/orders/refs/release_v1".to_string(),
+            (denied_ak, denied_sk),
+            vec![k_put_ref],
+            Some(put_ref_body.clone()),
+        )
+        .await
+        .expect_err("PutTableRefHandler must enforce authz before replay");
+        assert_eq!(pr_denied.code(), &S3ErrorCode::AccessDenied);
+
+        // Header-vs-body key mismatch on PutTableRefHandler -> 400 BadRequestException.
+        let pr_bad_key = call_op(
+            &PUT_TABLE_REF_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/refs/{ref}",
+            Method::PUT,
+            "/iceberg/v1/warehouse/namespaces/analytics/tables/orders/refs/release_v1".to_string(),
+            (admin_ak, admin_sk),
+            vec!["550e8400-e29b-41d4-a716-000000000199"],
+            Some(serde_json::json!({
+                "idempotency-key": "550e8400-e29b-41d4-a716-999999999999",
+                "snapshot-id": 10,
+                "type": "tag"
+            })),
+        )
+        .await
+        .expect_err("PutTableRefHandler header vs body idempotency-key mismatch must return 400");
+        assert_eq!(pr_bad_key.code(), &S3ErrorCode::Custom(ICEBERG_ERROR_BAD_REQUEST.into()));
+
+        // Retry PutTableRefHandler with `expected-snapshot-id: null` (and matching body `idempotency-key`) replays 200 OK without 409 or extra commit.
+        let pr2 = call_op(
+            &PUT_TABLE_REF_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/refs/{ref}",
+            Method::PUT,
+            "/iceberg/v1/warehouse/namespaces/analytics/tables/orders/refs/release_v1".to_string(),
+            (admin_ak, admin_sk),
+            vec![k_put_ref],
+            Some(serde_json::json!({
+                "idempotency-key": k_put_ref,
+                "snapshot-id": 10,
+                "type": "tag",
+                "expected-snapshot-id": null
+            })),
+        )
+        .await
+        .expect("PutTableRefHandler replay must return cached 200 OK instead of 409");
+        let (prs2, _, prb2) = response_parts(pr2).await;
+        assert_eq!(prs2, StatusCode::OK);
+        assert_eq!(prj1, serde_json::from_slice::<serde_json::Value>(&prb2).unwrap());
+        assert_eq!(
+            configured
+                .load_table("warehouse", "analytics", "orders")
+                .await
+                .unwrap()
+                .unwrap()
+                .generation,
+            gen_after_put_ref,
+            "PutTableRefHandler replay must not execute a second commit"
+        );
+
+        // Cross-principal privilege isolation on PutTableRefHandler:
+        // `catalog_only_ak` holds catalog `admin:*` (so control-plane `CommitTableAction` passes) but is denied
+        // S3 object `GetObject`/`PutObject` (checked inside `mutate` via `TableCommitObjectBackend::for_request`).
+        // Sending the identical request + `Idempotency-Key` `k_put_ref` MUST NOT replay `admin_ak`'s 200 OK receipt!
+        let pr_catalog_only = call_op(
+            &PUT_TABLE_REF_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/refs/{ref}",
+            Method::PUT,
+            "/iceberg/v1/warehouse/namespaces/analytics/tables/orders/refs/release_v1".to_string(),
+            (catalog_only_ak, catalog_only_sk),
+            vec![k_put_ref],
+            Some(put_ref_body.clone()),
+        )
+        .await
+        .expect_err(
+            "principal without S3 object permissions must fail with 403 instead of replaying another principal's receipt",
+        );
+        assert_eq!(pr_catalog_only.code(), &S3ErrorCode::AccessDenied);
+
+        let pr_admin_after_denied = call_op(
+            &PUT_TABLE_REF_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/refs/{ref}",
+            Method::PUT,
+            "/iceberg/v1/warehouse/namespaces/analytics/tables/orders/refs/release_v1".to_string(),
+            (admin_ak, admin_sk),
+            vec![k_put_ref],
+            Some(put_ref_body.clone()),
+        )
+        .await
+        .expect("original principal retrying k_put_ref after another principal's 403 must still replay 200 OK");
+        assert_eq!(pr_admin_after_denied.into_parts().0, StatusCode::OK);
+
+        // Reusing PutTableRefHandler key on different ref target or payload -> 422 UnprocessableEntityException.
+        let pr_mismatch = call_op(
+            &PUT_TABLE_REF_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/refs/{ref}",
+            Method::PUT,
+            "/iceberg/v1/warehouse/namespaces/analytics/tables/orders/refs/other_tag".to_string(),
+            (admin_ak, admin_sk),
+            vec![k_put_ref],
+            Some(put_ref_body),
+        )
+        .await
+        .expect_err("reusing PutTableRefHandler key for a different ref target must return 422");
+        assert_eq!(pr_mismatch.code(), &S3ErrorCode::Custom(ICEBERG_ERROR_UNPROCESSABLE_ENTITY.into()));
+
+        // Sub-resource 2: DeleteTableRefHandler (`DELETE .../refs/{ref}` -> 200 OK RestCommitTableResponse).
+        let k_del_ref = "550e8400-e29b-41d4-a716-000000000102";
+        let del_ref_body = serde_json::json!({ "expected-snapshot-id": 10 });
+        let dr1 = call_op(
+            &DELETE_TABLE_REF_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/refs/{ref}",
+            Method::DELETE,
+            "/iceberg/v1/warehouse/namespaces/analytics/tables/orders/refs/release_v1".to_string(),
+            (admin_ak, admin_sk),
+            vec![k_del_ref],
+            Some(del_ref_body.clone()),
+        )
+        .await
+        .expect("DeleteTableRefHandler attempt 1");
+        let (drs1, _, drb1) = response_parts(dr1).await;
+        assert_eq!(drs1, StatusCode::OK);
+        let drj1: serde_json::Value = serde_json::from_slice(&drb1).unwrap();
+        assert!(drj1["metadata"]["refs"].get("release_v1").is_none());
+        let gen_after_del_ref = configured
+            .load_table("warehouse", "analytics", "orders")
+            .await
+            .unwrap()
+            .unwrap()
+            .generation;
+        assert_eq!(gen_after_del_ref, gen_after_put_ref + 1);
+
+        let dr_denied = call_op(
+            &DELETE_TABLE_REF_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/refs/{ref}",
+            Method::DELETE,
+            "/iceberg/v1/warehouse/namespaces/analytics/tables/orders/refs/release_v1".to_string(),
+            (denied_ak, denied_sk),
+            vec![k_del_ref],
+            Some(del_ref_body.clone()),
+        )
+        .await
+        .expect_err("DeleteTableRefHandler must enforce authz before replay");
+        assert_eq!(dr_denied.code(), &S3ErrorCode::AccessDenied);
+
+        let dr2 = call_op(
+            &DELETE_TABLE_REF_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/refs/{ref}",
+            Method::DELETE,
+            "/iceberg/v1/warehouse/namespaces/analytics/tables/orders/refs/release_v1".to_string(),
+            (admin_ak, admin_sk),
+            vec![k_del_ref],
+            Some(del_ref_body),
+        )
+        .await
+        .expect("DeleteTableRefHandler retry with expected-snapshot-id must replay 200 OK instead of 409");
+        let (drs2, _, drb2) = response_parts(dr2).await;
+        assert_eq!(drs2, StatusCode::OK);
+        assert_eq!(drj1, serde_json::from_slice::<serde_json::Value>(&drb2).unwrap());
+        assert_eq!(
+            configured
+                .load_table("warehouse", "analytics", "orders")
+                .await
+                .unwrap()
+                .unwrap()
+                .generation,
+            gen_after_del_ref,
+            "DeleteTableRefHandler replay must not execute a second commit"
+        );
+
+        // Optional-body equivalence on DeleteTableRefHandler: body `{"idempotency-key": K}` vs empty body `None` vs `{}` all replay 200 OK,
+        // while reusing K with `{"expected-snapshot-id": 10}` returns 422.
+        call_op(
+            &PUT_TABLE_REF_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/refs/{ref}",
+            Method::PUT,
+            "/iceberg/v1/warehouse/namespaces/analytics/tables/orders/refs/feature_opt".to_string(),
+            (admin_ak, admin_sk),
+            vec![],
+            Some(serde_json::json!({ "snapshot-id": 10, "type": "branch" })),
+        )
+        .await
+        .expect("create feature_opt branch");
+        let k_del_opt = "550e8400-e29b-41d4-a716-000000000103";
+        let del_opt_resp_1 = call_op(
+            &DELETE_TABLE_REF_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/refs/{ref}",
+            Method::DELETE,
+            "/iceberg/v1/warehouse/namespaces/analytics/tables/orders/refs/feature_opt".to_string(),
+            (admin_ak, admin_sk),
+            vec![k_del_opt],
+            Some(serde_json::json!({ "idempotency-key": k_del_opt })),
+        )
+        .await
+        .expect("DeleteTableRefHandler with body idempotency-key");
+        let (_, _, del_opt_body_1) = response_parts(del_opt_resp_1).await;
+        let gen_after_opt_del = configured
+            .load_table("warehouse", "analytics", "orders")
+            .await
+            .unwrap()
+            .unwrap()
+            .generation;
+        let del_opt_resp_2 = call_op(
+            &DELETE_TABLE_REF_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/refs/{ref}",
+            Method::DELETE,
+            "/iceberg/v1/warehouse/namespaces/analytics/tables/orders/refs/feature_opt".to_string(),
+            (admin_ak, admin_sk),
+            vec![k_del_opt],
+            None,
+        )
+        .await
+        .expect("DeleteTableRefHandler empty-body retry replays 200 OK");
+        let (_, _, del_opt_body_2) = response_parts(del_opt_resp_2).await;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&del_opt_body_1).unwrap(),
+            serde_json::from_slice::<serde_json::Value>(&del_opt_body_2).unwrap()
+        );
+        assert_eq!(
+            configured
+                .load_table("warehouse", "analytics", "orders")
+                .await
+                .unwrap()
+                .unwrap()
+                .generation,
+            gen_after_opt_del
+        );
+        let del_opt_mismatch = call_op(
+            &DELETE_TABLE_REF_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/refs/{ref}",
+            Method::DELETE,
+            "/iceberg/v1/warehouse/namespaces/analytics/tables/orders/refs/feature_opt".to_string(),
+            (admin_ak, admin_sk),
+            vec![k_del_opt],
+            Some(serde_json::json!({ "expected-snapshot-id": 10 })),
+        )
+        .await
+        .expect_err("DeleteTableRefHandler payload mismatch must return 422");
+        assert_eq!(del_opt_mismatch.code(), &S3ErrorCode::Custom(ICEBERG_ERROR_UNPROCESSABLE_ENTITY.into()));
+
+        // Sub-resource 3: UpdateTableMetadataLocationHandler (`PUT .../metadata-location` -> 200 OK TableMetadataLocationResponse).
+        let orders_pre_pointer = configured
+            .load_table("warehouse", "analytics", "orders")
+            .await
+            .unwrap()
+            .unwrap();
+        let current_meta_obj = crate::table_catalog::TableCatalogObjectBackend::read_object(
+            &ecstore_backend,
+            "warehouse",
+            &orders_pre_pointer.metadata_location,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let next_pointer_key = orders_pre_pointer
+            .metadata_location
+            .rsplit_once('/')
+            .map(|(dir, _)| format!("{dir}/00099-pointer-update.metadata.json"))
+            .unwrap();
+        crate::table_catalog::TableCatalogObjectBackend::put_object(
+            &ecstore_backend,
+            "warehouse",
+            &next_pointer_key,
+            current_meta_obj.data,
+            crate::table_catalog::TableCatalogPutPrecondition::Any,
+        )
+        .await
+        .unwrap();
+        let next_pointer_uri = table_metadata_location_for_client("warehouse", &next_pointer_key);
+        let k_meta_loc = "550e8400-e29b-41d4-a716-000000000104";
+        let meta_loc_body = serde_json::json!({
+            "metadata-location": next_pointer_uri,
+            "version-token": orders_pre_pointer.version_token
+        });
+        let ml1 = call_op(
+            &UPDATE_TABLE_METADATA_LOCATION_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/metadata-location",
+            Method::PUT,
+            "/iceberg/v1/warehouse/namespaces/analytics/tables/orders/metadata-location".to_string(),
+            (admin_ak, admin_sk),
+            vec![k_meta_loc],
+            Some(meta_loc_body.clone()),
+        )
+        .await
+        .expect("UpdateTableMetadataLocationHandler attempt 1");
+        let (mls1, _, mlb1) = response_parts(ml1).await;
+        assert_eq!(mls1, StatusCode::OK);
+        let mlj1: serde_json::Value = serde_json::from_slice(&mlb1).unwrap();
+        assert_eq!(mlj1["generation"], serde_json::Value::from(orders_pre_pointer.generation + 1));
+
+        let ml_denied = call_op(
+            &UPDATE_TABLE_METADATA_LOCATION_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/metadata-location",
+            Method::PUT,
+            "/iceberg/v1/warehouse/namespaces/analytics/tables/orders/metadata-location".to_string(),
+            (denied_ak, denied_sk),
+            vec![k_meta_loc],
+            Some(meta_loc_body.clone()),
+        )
+        .await
+        .expect_err("UpdateTableMetadataLocationHandler must enforce authz before replay");
+        assert_eq!(ml_denied.code(), &S3ErrorCode::AccessDenied);
+
+        let ml_bad_key = call_op(
+            &UPDATE_TABLE_METADATA_LOCATION_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/metadata-location",
+            Method::PUT,
+            "/iceberg/v1/warehouse/namespaces/analytics/tables/orders/metadata-location".to_string(),
+            (admin_ak, admin_sk),
+            vec!["550e8400-e29b-41d4-a716-000000000198"],
+            Some(serde_json::json!({
+                "idempotency-key": "550e8400-e29b-41d4-a716-999999999999",
+                "metadata-location": next_pointer_uri,
+                "version-token": orders_pre_pointer.version_token
+            })),
+        )
+        .await
+        .expect_err("UpdateTableMetadataLocationHandler header vs body idempotency-key mismatch must return 400");
+        assert_eq!(ml_bad_key.code(), &S3ErrorCode::Custom(ICEBERG_ERROR_BAD_REQUEST.into()));
+
+        // Retry UpdateTableMetadataLocationHandler with the now-stale `orders_pre_pointer.version_token` replays 200 OK instead of 409 CAS conflict!
+        let ml2 = call_op(
+            &UPDATE_TABLE_METADATA_LOCATION_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/metadata-location",
+            Method::PUT,
+            "/iceberg/v1/warehouse/namespaces/analytics/tables/orders/metadata-location".to_string(),
+            (admin_ak, admin_sk),
+            vec![k_meta_loc],
+            Some(meta_loc_body),
+        )
+        .await
+        .expect("UpdateTableMetadataLocationHandler retry with stale version-token must replay cached 200 OK");
+        let (mls2, _, mlb2) = response_parts(ml2).await;
+        assert_eq!(mls2, StatusCode::OK);
+        assert_eq!(mlj1, serde_json::from_slice::<serde_json::Value>(&mlb2).unwrap());
+        assert_eq!(
+            configured
+                .load_table("warehouse", "analytics", "orders")
+                .await
+                .unwrap()
+                .unwrap()
+                .generation,
+            orders_pre_pointer.generation + 1,
+            "UpdateTableMetadataLocationHandler replay must not increment generation again"
+        );
+
+        let ml_mismatch = call_op(
+            &UPDATE_TABLE_METADATA_LOCATION_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/metadata-location",
+            Method::PUT,
+            "/iceberg/v1/warehouse/namespaces/analytics/tables/orders/metadata-location".to_string(),
+            (admin_ak, admin_sk),
+            vec![k_meta_loc],
+            Some(serde_json::json!({
+                "metadata-location": next_pointer_uri,
+                "version-token": "different-version-token"
+            })),
+        )
+        .await
+        .expect_err("UpdateTableMetadataLocationHandler payload mismatch must return 422");
+        assert_eq!(ml_mismatch.code(), &S3ErrorCode::Custom(ICEBERG_ERROR_UNPROCESSABLE_ENTITY.into()));
+
+        // Endpoint 8: RenameTable -> 204 + replay 204 (instead of 404 NoSuchTableException).
+        let k_rename = "550e8400-e29b-41d4-a716-000000000008";
+        let rename_body = serde_json::json!({
+            "source": { "namespace": ["analytics"], "name": "orders" },
+            "destination": { "namespace": ["analytics"], "name": "orders_renamed" }
+        });
+        for _ in 0..2 {
+            let rn = call_op(
+                &RENAME_TABLE_HANDLER,
+                "/iceberg/v1/{warehouse}/tables/rename",
+                Method::POST,
+                "/iceberg/v1/warehouse/tables/rename".to_string(),
+                (admin_ak, admin_sk),
+                vec![k_rename],
+                Some(rename_body.clone()),
+            )
+            .await
+            .expect("RenameTable attempt and replay");
+            assert_eq!(rn.into_parts().0, StatusCode::NO_CONTENT);
+        }
+
+        // Endpoint 5: RegisterTable -> drop orders_renamed (unkeyed), then RegisterTable using its metadata-location + replay 200.
+        let renamed_entry = configured
+            .load_table("warehouse", "analytics", "orders_renamed")
+            .await
+            .unwrap()
+            .unwrap();
+        let register_meta_loc = table_metadata_location_for_client("warehouse", &renamed_entry.metadata_location);
+        call_op(
+            &DROP_TABLE_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}",
+            Method::DELETE,
+            "/iceberg/v1/warehouse/namespaces/analytics/tables/orders_renamed".to_string(),
+            (admin_ak, admin_sk),
+            vec![],
+            None,
+        )
+        .await
+        .expect("unkeyed drop before register");
+
+        let k_register = "550e8400-e29b-41d4-a716-000000000005";
+        let reg_body = serde_json::json!({
+            "name": "orders",
+            "metadata-location": register_meta_loc
+        });
+        let rg1 = call_op(
+            &REGISTER_TABLE_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/register",
+            Method::POST,
+            "/iceberg/v1/warehouse/namespaces/analytics/register".to_string(),
+            (admin_ak, admin_sk),
+            vec![k_register],
+            Some(reg_body.clone()),
+        )
+        .await
+        .expect("RegisterTable attempt 1");
+        let (_, _, rgb1) = response_parts(rg1).await;
+
+        // Cross-principal privilege isolation on RegisterTableHandler:
+        // `catalog_only_ak` holds `admin:RegisterTable` on the namespace, so control-plane authorization succeeds,
+        // while `TableCommitObjectBackend::for_request` denies reading `metadata-location` in S3 (`403 AccessDenied`).
+        let rg_catalog_only = call_op(
+            &REGISTER_TABLE_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/register",
+            Method::POST,
+            "/iceberg/v1/warehouse/namespaces/analytics/register".to_string(),
+            (catalog_only_ak, catalog_only_sk),
+            vec![k_register],
+            Some(reg_body.clone()),
+        )
+        .await
+        .expect_err("RegisterTable with another principal's Idempotency-Key must enforce caller S3 permissions (403)");
+        assert_eq!(rg_catalog_only.code(), &S3ErrorCode::AccessDenied);
+
+        let rg2 = call_op(
+            &REGISTER_TABLE_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/register",
+            Method::POST,
+            "/iceberg/v1/warehouse/namespaces/analytics/register".to_string(),
+            (admin_ak, admin_sk),
+            vec![k_register],
+            Some(reg_body),
+        )
+        .await
+        .expect("RegisterTable replay 200");
+        let (_, _, rgb2) = response_parts(rg2).await;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&rgb1).unwrap(),
+            serde_json::from_slice::<serde_json::Value>(&rgb2).unwrap()
+        );
+
+        // Endpoint 7: DropTable -> 204 + replay 204, query mismatch (`?purgeRequested=true`) -> 422, fresh `?purgeRequested=true` -> 406 + replay 406.
+        let k_drop_tbl = "550e8400-e29b-41d4-a716-000000000007";
+        for _ in 0..2 {
+            let dt = call_op(
+                &DROP_TABLE_HANDLER,
+                "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}",
+                Method::DELETE,
+                "/iceberg/v1/warehouse/namespaces/analytics/tables/orders".to_string(),
+                (admin_ak, admin_sk),
+                vec![k_drop_tbl],
+                None,
+            )
+            .await
+            .expect("DropTable attempt and replay");
+            assert_eq!(dt.into_parts().0, StatusCode::NO_CONTENT);
+        }
+        let purge_mismatch = call_op(
+            &DROP_TABLE_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}",
+            Method::DELETE,
+            "/iceberg/v1/warehouse/namespaces/analytics/tables/orders?purgeRequested=true".to_string(),
+            (admin_ak, admin_sk),
+            vec![k_drop_tbl],
+            None,
+        )
+        .await
+        .expect_err("reusing DropTable key with different purgeRequested query must return 422");
+        assert_eq!(purge_mismatch.code(), &S3ErrorCode::Custom(ICEBERG_ERROR_UNPROCESSABLE_ENTITY.into()));
+
+        let k_purge_406 = "550e8400-e29b-41d4-a716-000000000406";
+        for _ in 0..2 {
+            let purge_err = call_op(
+                &DROP_TABLE_HANDLER,
+                "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}",
+                Method::DELETE,
+                "/iceberg/v1/warehouse/namespaces/analytics/tables/staged_ctas?purgeRequested=true".to_string(),
+                (admin_ak, admin_sk),
+                vec![k_purge_406],
+                None,
+            )
+            .await
+            .expect_err("purgeRequested=true returns and replays 406");
+            assert_eq!(purge_err.code(), &S3ErrorCode::Custom(ICEBERG_ERROR_UNSUPPORTED_OPERATION.into()));
+        }
+        call_op(
+            &DROP_TABLE_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}",
+            Method::DELETE,
+            "/iceberg/v1/warehouse/namespaces/analytics/tables/staged_ctas".to_string(),
+            (admin_ak, admin_sk),
+            vec![],
+            None,
+        )
+        .await
+        .expect("drop staged_ctas");
+
+        // Endpoints 9, 10, 11: CreateView (200), ReplaceView (200), DropView (204).
+        let k_view_create = "550e8400-e29b-41d4-a716-000000000009";
+        let create_view_body = serde_json::json!({
+            "name": "v_events",
+            "schema": {
+                "type": "struct",
+                "schema-id": 0,
+                "fields": [{ "id": 1, "name": "id", "required": true, "type": "long" }]
+            },
+            "view-version": {
+                "version-id": 1,
+                "timestamp-ms": 1000,
+                "schema-id": 0,
+                "summary": {},
+                "default-namespace": ["analytics"],
+                "representations": [{ "type": "sql", "sql": "SELECT 1 AS id", "dialect": "duckdb" }]
+            }
+        });
+        let cv1 = call_op(
+            &CREATE_VIEW_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/views",
+            Method::POST,
+            "/iceberg/v1/warehouse/namespaces/analytics/views".to_string(),
+            (admin_ak, admin_sk),
+            vec![k_view_create],
+            Some(create_view_body.clone()),
+        )
+        .await
+        .expect("CreateView attempt 1");
+        let (_, _, cvb1) = response_parts(cv1).await;
+        let cv2 = call_op(
+            &CREATE_VIEW_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/views",
+            Method::POST,
+            "/iceberg/v1/warehouse/namespaces/analytics/views".to_string(),
+            (admin_ak, admin_sk),
+            vec![k_view_create],
+            Some(create_view_body),
+        )
+        .await
+        .expect("CreateView replay 200");
+        let (_, _, cvb2) = response_parts(cv2).await;
+        let cvj1: serde_json::Value = serde_json::from_slice(&cvb1).unwrap();
+        assert_eq!(cvj1, serde_json::from_slice::<serde_json::Value>(&cvb2).unwrap());
+
+        let k_view_replace = "550e8400-e29b-41d4-a716-000000000010";
+        let replace_view_body = serde_json::json!({
+            "requirements": [{ "type": "assert-view-uuid", "uuid": cvj1["metadata"]["view-uuid"] }],
+            "updates": [{ "action": "set-properties", "updates": { "comment": "updated" } }]
+        });
+        let rv1 = call_op(
+            &REPLACE_VIEW_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/views/{view}",
+            Method::POST,
+            "/iceberg/v1/warehouse/namespaces/analytics/views/v_events".to_string(),
+            (admin_ak, admin_sk),
+            vec![k_view_replace],
+            Some(replace_view_body.clone()),
+        )
+        .await
+        .expect("ReplaceView attempt 1");
+        let (_, _, rvb1) = response_parts(rv1).await;
+        let rv2 = call_op(
+            &REPLACE_VIEW_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/views/{view}",
+            Method::POST,
+            "/iceberg/v1/warehouse/namespaces/analytics/views/v_events".to_string(),
+            (admin_ak, admin_sk),
+            vec![k_view_replace],
+            Some(replace_view_body),
+        )
+        .await
+        .expect("ReplaceView replay 200");
+        let (_, _, rvb2) = response_parts(rv2).await;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&rvb1).unwrap(),
+            serde_json::from_slice::<serde_json::Value>(&rvb2).unwrap()
+        );
+
+        let k_view_drop = "550e8400-e29b-41d4-a716-000000000011";
+        for _ in 0..2 {
+            let dv = call_op(
+                &DROP_VIEW_HANDLER,
+                "/iceberg/v1/{warehouse}/namespaces/{namespace}/views/{view}",
+                Method::DELETE,
+                "/iceberg/v1/warehouse/namespaces/analytics/views/v_events".to_string(),
+                (admin_ak, admin_sk),
+                vec![k_view_drop],
+                None,
+            )
+            .await
+            .expect("DropView attempt and replay");
+            assert_eq!(dv.into_parts().0, StatusCode::NO_CONTENT);
+        }
+
+        // Endpoint 2: DropNamespace -> 204 + replay 204 (instead of 404 NoSuchNamespaceException).
+        let k_ns_drop = "550e8400-e29b-41d4-a716-000000000002";
+        for _ in 0..2 {
+            let dn = call_op(
+                &DROP_NAMESPACE_HANDLER,
+                "/iceberg/v1/{warehouse}/namespaces/{namespace}",
+                Method::DELETE,
+                "/iceberg/v1/warehouse/namespaces/analytics".to_string(),
+                (admin_ak, admin_sk),
+                vec![k_ns_drop],
+                None,
+            )
+            .await
+            .expect("DropNamespace attempt and replay");
+            assert_eq!(dn.into_parts().0, StatusCode::NO_CONTENT);
+        }
+
+        // Real multi-pool ecstore reaper check: active receipts are preserved at current time,
+        // and once expired, reaping `"warehouse"` removes its receipts under distributed NsLocks
+        // without touching `"warehouse-two"`.
+        let now_ts = time::OffsetDateTime::now_utc().unix_timestamp();
+        assert_eq!(
+            configured
+                .reap_expired_rest_idempotency_receipts("warehouse", now_ts, 64)
+                .await
+                .expect("active receipts on real ecstore must not be reaped"),
+            0
+        );
+        let future_ts = now_ts + crate::table_catalog::ICEBERG_REST_IDEMPOTENCY_KEY_LIFETIME_SECONDS + 60;
+        let reaped_warehouse = configured
+            .reap_expired_rest_idempotency_receipts("warehouse", future_ts, 64)
+            .await
+            .expect("expired receipts on real ecstore must be reaped cleanly");
+        assert!(
+            reaped_warehouse >= 10,
+            "expected all expired warehouse receipts to be reaped, got {reaped_warehouse}"
+        );
+        assert_eq!(
+            configured
+                .reap_expired_rest_idempotency_receipts("warehouse", future_ts, 64)
+                .await
+                .expect("second reap pass on real ecstore must find zero remaining receipts"),
+            0
+        );
+
+        // End-to-end DisableTableBucketHandler post-unlock purge on real multi-pool ecstore:
+        // Drop `finance` in `warehouse-two` with a keyed request (leaving active receipts in `warehouse-two`),
+        // invoke `DisableTableBucketHandler`, and verify all `warehouse-two` receipts are purged without deadlock.
+        let wh_two_drop_ns = call_op(
+            &DROP_NAMESPACE_HANDLER,
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}",
+            Method::DELETE,
+            "/iceberg/v1/warehouse-two/namespaces/finance".to_string(),
+            (admin_ak, admin_sk),
+            vec![k_ns_drop],
+            None,
+        )
+        .await
+        .expect("drop finance namespace in warehouse-two");
+        assert_eq!(wh_two_drop_ns.into_parts().0, StatusCode::NO_CONTENT);
+        let paths = crate::table_catalog::TableCatalogObjectPaths::default();
+        assert!(
+            !crate::table_catalog::TableCatalogObjectBackend::list_objects(
+                &ecstore_backend,
+                crate::admin::storage_api::RUSTFS_META_BUCKET,
+                &paths.rest_idempotency_bucket_prefix("warehouse-two"),
+            )
+            .await
+            .unwrap()
+            .is_empty(),
+            "warehouse-two should have persisted receipts prior to DisableTableBucketHandler"
+        );
+        let disable_req = table_catalog_request_builder(
+            context.clone(),
+            Some((admin_ak, admin_sk)),
+            Method::DELETE,
+            "/iceberg/v1/buckets/warehouse-two",
+        )
+        .build();
+        let disable_resp = call_disable_table_bucket_handler(disable_req)
+            .await
+            .expect("DisableTableBucketHandler on empty warehouse-two");
+        assert_eq!(disable_resp.into_parts().0, StatusCode::OK);
+        assert!(
+            crate::table_catalog::TableCatalogObjectBackend::list_objects(
+                &ecstore_backend,
+                crate::admin::storage_api::RUSTFS_META_BUCKET,
+                &paths.rest_idempotency_bucket_prefix("warehouse-two"),
+            )
+            .await
+            .unwrap()
+            .is_empty(),
+            "DisableTableBucketHandler must purge warehouse-two REST idempotency receipts after releasing disablement locks"
+        );
+    })
+    .await;
 }

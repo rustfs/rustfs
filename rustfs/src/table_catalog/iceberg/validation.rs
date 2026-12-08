@@ -1397,14 +1397,27 @@ fn current_table_schema_fields(
     metadata: &serde_json::Value,
     format_version: u16,
 ) -> TableCatalogStoreResult<IcebergSchemaFields> {
+    target_table_schema_fields(metadata, format_version, None)
+}
+
+fn target_table_schema_fields(
+    metadata: &serde_json::Value,
+    format_version: u16,
+    create_fallback_schema_id: Option<i64>,
+) -> TableCatalogStoreResult<IcebergSchemaFields> {
     if metadata.get("schemas").is_some() {
-        let current_schema_id = require_metadata_i32(metadata, "current-schema-id")?;
+        let current_schema_id = i64::from(require_metadata_i32(metadata, "current-schema-id")?);
+        let target_schema_id = if current_schema_id == -1 {
+            create_fallback_schema_id.unwrap_or(current_schema_id)
+        } else {
+            current_schema_id
+        };
         let schema = require_metadata_array(metadata, "schemas")?
             .iter()
-            .find(|schema| schema.get("schema-id").and_then(serde_json::Value::as_i64) == Some(i64::from(current_schema_id)))
+            .find(|schema| schema.get("schema-id").and_then(serde_json::Value::as_i64) == Some(target_schema_id))
             .ok_or_else(|| {
                 TableCatalogStoreError::Invalid(format!(
-                    "current-schema-id targets schema {current_schema_id}, which does not exist"
+                    "current-schema-id targets schema {target_schema_id}, which does not exist"
                 ))
             })?;
         return validate_iceberg_schema_fields(schema, "current schema");
@@ -1418,11 +1431,21 @@ fn current_table_schema_fields(
     Err(TableCatalogStoreError::Invalid("schemas must be an array".to_string()))
 }
 
+#[cfg(test)]
 pub(crate) fn validate_partition_spec_sources_against_current_schema(
     metadata: &serde_json::Value,
     spec: &serde_json::Value,
 ) -> TableCatalogStoreResult<()> {
-    let current_schema_fields = current_table_schema_fields(metadata, table_metadata_format_version(metadata)?)?;
+    validate_partition_spec_sources_against_target_schema(metadata, spec, None)
+}
+
+pub(crate) fn validate_partition_spec_sources_against_target_schema(
+    metadata: &serde_json::Value,
+    spec: &serde_json::Value,
+    create_fallback_schema_id: Option<i64>,
+) -> TableCatalogStoreResult<()> {
+    let current_schema_fields =
+        target_table_schema_fields(metadata, table_metadata_format_version(metadata)?, create_fallback_schema_id)?;
     let fields = spec
         .get("fields")
         .and_then(serde_json::Value::as_array)
@@ -1453,11 +1476,21 @@ pub(crate) fn validate_partition_spec_sources_against_current_schema(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn validate_sort_order_sources_against_current_schema(
     metadata: &serde_json::Value,
     sort_order: &serde_json::Value,
 ) -> TableCatalogStoreResult<()> {
-    let current_schema_fields = current_table_schema_fields(metadata, table_metadata_format_version(metadata)?)?;
+    validate_sort_order_sources_against_target_schema(metadata, sort_order, None)
+}
+
+pub(crate) fn validate_sort_order_sources_against_target_schema(
+    metadata: &serde_json::Value,
+    sort_order: &serde_json::Value,
+    create_fallback_schema_id: Option<i64>,
+) -> TableCatalogStoreResult<()> {
+    let current_schema_fields =
+        target_table_schema_fields(metadata, table_metadata_format_version(metadata)?, create_fallback_schema_id)?;
     let fields = sort_order
         .get("fields")
         .and_then(serde_json::Value::as_array)
@@ -1478,6 +1511,252 @@ pub(crate) fn validate_sort_order_sources_against_current_schema(
         validate_transform_for_source(transform, source_type, "sort field")?;
     }
     Ok(())
+}
+
+/// Finds an existing schema in `schemas` that is structurally equivalent to
+/// `candidate` under Apache Iceberg `Schema.sameSchema` rules (ignoring
+/// top-level `schema-id`).
+pub(crate) fn find_equivalent_table_schema_id(schemas: &[serde_json::Value], candidate: &serde_json::Value) -> Option<i64> {
+    validate_iceberg_schema_fields(candidate, "schema").ok()?;
+    schemas.iter().find_map(|existing| {
+        let schema_id = existing.get("schema-id").and_then(serde_json::Value::as_i64)?;
+        iceberg_schemas_structurally_equal(existing, candidate).then_some(schema_id)
+    })
+}
+
+/// Compares two Apache Iceberg table schemas for structural equivalence
+/// (`Schema.sameSchema(other)`), ignoring top-level `schema-id`.
+pub(crate) fn iceberg_schemas_structurally_equal(left: &serde_json::Value, right: &serde_json::Value) -> bool {
+    let (Some(left_obj), Some(right_obj)) = (left.as_object(), right.as_object()) else {
+        return false;
+    };
+    if left_obj.get("schema-id").is_some_and(|id| !id.is_i64()) || right_obj.get("schema-id").is_some_and(|id| !id.is_i64()) {
+        return false;
+    }
+    if left_obj.get("type").and_then(serde_json::Value::as_str) != Some("struct")
+        || right_obj.get("type").and_then(serde_json::Value::as_str) != Some("struct")
+    {
+        return false;
+    }
+    let (Some(left_ids), Some(right_ids)) = (schema_identifier_field_id_set(left_obj), schema_identifier_field_id_set(right_obj))
+    else {
+        return false;
+    };
+    if left_ids != right_ids {
+        return false;
+    }
+    const KNOWN_ROOT_KEYS: &[&str] = &["schema-id", "type", "fields", "identifier-field-ids"];
+    if !extra_json_object_fields_equal(left_obj, right_obj, KNOWN_ROOT_KEYS) {
+        return false;
+    }
+    let (Some(left_fields), Some(right_fields)) = (
+        left_obj.get("fields").and_then(serde_json::Value::as_array),
+        right_obj.get("fields").and_then(serde_json::Value::as_array),
+    ) else {
+        return false;
+    };
+    iceberg_struct_fields_structurally_equal(left_fields, right_fields)
+}
+
+fn schema_identifier_field_id_set(schema: &serde_json::Map<String, serde_json::Value>) -> Option<BTreeSet<i64>> {
+    let Some(raw_ids) = schema.get("identifier-field-ids") else {
+        return Some(BTreeSet::new());
+    };
+    let array = raw_ids.as_array()?;
+    let mut set = BTreeSet::new();
+    for item in array {
+        let id = item.as_i64()?;
+        if !set.insert(id) {
+            return None;
+        }
+    }
+    Some(set)
+}
+
+fn extra_json_object_fields_equal(
+    left: &serde_json::Map<String, serde_json::Value>,
+    right: &serde_json::Map<String, serde_json::Value>,
+    known_keys: &[&str],
+) -> bool {
+    fn collect_extra<'a>(
+        map: &'a serde_json::Map<String, serde_json::Value>,
+        known_keys: &[&str],
+    ) -> BTreeMap<&'a str, &'a serde_json::Value> {
+        map.iter()
+            .filter(|(key, _)| !known_keys.contains(&key.as_str()))
+            .map(|(key, value)| (key.as_str(), value))
+            .collect()
+    }
+    collect_extra(left, known_keys) == collect_extra(right, known_keys)
+}
+
+fn optional_schema_doc(field: &serde_json::Map<String, serde_json::Value>) -> Result<Option<&str>, ()> {
+    match field.get("doc") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(doc)) => Ok(Some(doc.as_str())),
+        Some(_) => Err(()),
+    }
+}
+
+fn optional_non_null_field<'a>(
+    field: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Option<&'a serde_json::Value> {
+    match field.get(key) {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(value),
+    }
+}
+
+fn iceberg_struct_fields_structurally_equal(left: &[serde_json::Value], right: &[serde_json::Value]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    const KNOWN_FIELD_KEYS: &[&str] = &["id", "name", "required", "type", "doc", "initial-default", "write-default"];
+    left.iter().zip(right.iter()).all(|(left_field, right_field)| {
+        let (Some(left_obj), Some(right_obj)) = (left_field.as_object(), right_field.as_object()) else {
+            return false;
+        };
+        let (Some(left_id), Some(right_id)) = (
+            left_obj.get("id").and_then(serde_json::Value::as_i64),
+            right_obj.get("id").and_then(serde_json::Value::as_i64),
+        ) else {
+            return false;
+        };
+        let (Some(left_name), Some(right_name)) = (
+            left_obj.get("name").and_then(serde_json::Value::as_str),
+            right_obj.get("name").and_then(serde_json::Value::as_str),
+        ) else {
+            return false;
+        };
+        let (Some(left_required), Some(right_required)) = (
+            left_obj.get("required").and_then(serde_json::Value::as_bool),
+            right_obj.get("required").and_then(serde_json::Value::as_bool),
+        ) else {
+            return false;
+        };
+        let (Ok(left_doc), Ok(right_doc)) = (optional_schema_doc(left_obj), optional_schema_doc(right_obj)) else {
+            return false;
+        };
+        let (Some(left_type), Some(right_type)) = (left_obj.get("type"), right_obj.get("type")) else {
+            return false;
+        };
+        !left_name.is_empty()
+            && left_id == right_id
+            && left_name == right_name
+            && left_required == right_required
+            && left_doc == right_doc
+            && optional_non_null_field(left_obj, "initial-default") == optional_non_null_field(right_obj, "initial-default")
+            && optional_non_null_field(left_obj, "write-default") == optional_non_null_field(right_obj, "write-default")
+            && extra_json_object_fields_equal(left_obj, right_obj, KNOWN_FIELD_KEYS)
+            && iceberg_types_structurally_equal(left_type, right_type)
+    })
+}
+
+fn iceberg_types_structurally_equal(left: &serde_json::Value, right: &serde_json::Value) -> bool {
+    if let (Some(left_prim), Some(right_prim)) = (left.as_str(), right.as_str()) {
+        let (Some(left_canon), Some(right_canon)) =
+            (canonical_iceberg_primitive_type(left_prim), canonical_iceberg_primitive_type(right_prim))
+        else {
+            return false;
+        };
+        return left_canon == right_canon;
+    }
+    let (Some(left_obj), Some(right_obj)) = (left.as_object(), right.as_object()) else {
+        return false;
+    };
+    let (Some(left_kind), Some(right_kind)) = (
+        left_obj.get("type").and_then(serde_json::Value::as_str),
+        right_obj.get("type").and_then(serde_json::Value::as_str),
+    ) else {
+        return false;
+    };
+    if left_kind != right_kind {
+        return false;
+    }
+    match left_kind {
+        "struct" => {
+            const KNOWN_STRUCT_KEYS: &[&str] = &["type", "fields"];
+            let (Some(left_fields), Some(right_fields)) = (
+                left_obj.get("fields").and_then(serde_json::Value::as_array),
+                right_obj.get("fields").and_then(serde_json::Value::as_array),
+            ) else {
+                return false;
+            };
+            extra_json_object_fields_equal(left_obj, right_obj, KNOWN_STRUCT_KEYS)
+                && iceberg_struct_fields_structurally_equal(left_fields, right_fields)
+        }
+        "list" => {
+            const KNOWN_LIST_KEYS: &[&str] = &["type", "element-id", "element-required", "element"];
+            let (Some(left_elem_id), Some(right_elem_id)) = (
+                left_obj.get("element-id").and_then(serde_json::Value::as_i64),
+                right_obj.get("element-id").and_then(serde_json::Value::as_i64),
+            ) else {
+                return false;
+            };
+            let (Some(left_req), Some(right_req)) = (
+                left_obj.get("element-required").and_then(serde_json::Value::as_bool),
+                right_obj.get("element-required").and_then(serde_json::Value::as_bool),
+            ) else {
+                return false;
+            };
+            let (Some(left_elem), Some(right_elem)) = (left_obj.get("element"), right_obj.get("element")) else {
+                return false;
+            };
+            left_elem_id == right_elem_id
+                && left_req == right_req
+                && extra_json_object_fields_equal(left_obj, right_obj, KNOWN_LIST_KEYS)
+                && iceberg_types_structurally_equal(left_elem, right_elem)
+        }
+        "map" => {
+            const KNOWN_MAP_KEYS: &[&str] = &["type", "key-id", "key", "value-id", "value-required", "value"];
+            let (Some(left_key_id), Some(right_key_id)) = (
+                left_obj.get("key-id").and_then(serde_json::Value::as_i64),
+                right_obj.get("key-id").and_then(serde_json::Value::as_i64),
+            ) else {
+                return false;
+            };
+            let (Some(left_val_id), Some(right_val_id)) = (
+                left_obj.get("value-id").and_then(serde_json::Value::as_i64),
+                right_obj.get("value-id").and_then(serde_json::Value::as_i64),
+            ) else {
+                return false;
+            };
+            let (Some(left_val_req), Some(right_val_req)) = (
+                left_obj.get("value-required").and_then(serde_json::Value::as_bool),
+                right_obj.get("value-required").and_then(serde_json::Value::as_bool),
+            ) else {
+                return false;
+            };
+            let (Some(left_key), Some(right_key), Some(left_val), Some(right_val)) =
+                (left_obj.get("key"), right_obj.get("key"), left_obj.get("value"), right_obj.get("value"))
+            else {
+                return false;
+            };
+            left_key_id == right_key_id
+                && left_val_id == right_val_id
+                && left_val_req == right_val_req
+                && extra_json_object_fields_equal(left_obj, right_obj, KNOWN_MAP_KEYS)
+                && iceberg_types_structurally_equal(left_key, right_key)
+                && iceberg_types_structurally_equal(left_val, right_val)
+        }
+        _ => false,
+    }
+}
+
+fn canonical_iceberg_primitive_type(primitive: &str) -> Option<String> {
+    validate_iceberg_primitive_type(primitive, "schema").ok()?;
+    if let Some(length) = primitive.strip_prefix("fixed[").and_then(|value| value.strip_suffix(']')) {
+        let parsed = length.trim().parse::<i32>().ok()?;
+        return Some(format!("fixed[{parsed}]"));
+    }
+    if let Some(parameters) = primitive.strip_prefix("decimal(").and_then(|value| value.strip_suffix(')')) {
+        let (precision, scale) = parameters.split_once(',')?;
+        let precision = precision.trim().parse::<u8>().ok()?;
+        let scale = scale.trim().parse::<u8>().ok()?;
+        return Some(format!("decimal({precision},{scale})"));
+    }
+    Some(primitive.to_string())
 }
 
 fn validate_iceberg_schema(schema: &serde_json::Value, label: &str) -> TableCatalogStoreResult<BTreeSet<i32>> {
@@ -3756,4 +4035,220 @@ fn validate_ref_snapshot_requirement(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod schema_equivalence_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn iceberg_schemas_structurally_equal_matches_same_schema_semantics() {
+        let left = json!({
+            "type": "struct",
+            "schema-id": 0,
+            "identifier-field-ids": [1, 2],
+            "fields": [
+                {
+                    "id": 1,
+                    "name": "id",
+                    "required": true,
+                    "type": "long",
+                    "doc": null
+                },
+                {
+                    "id": 2,
+                    "name": "amount",
+                    "required": true,
+                    "type": "decimal(10, 2)",
+                    "initial-default": null,
+                    "write-default": "0.00"
+                },
+                {
+                    "id": 3,
+                    "name": "payload",
+                    "required": false,
+                    "type": {
+                        "type": "struct",
+                        "fields": [
+                            {
+                                "id": 4,
+                                "name": "tags",
+                                "required": false,
+                                "type": {
+                                    "type": "list",
+                                    "element-id": 5,
+                                    "element-required": true,
+                                    "element": "fixed[16]"
+                                }
+                            },
+                            {
+                                "id": 6,
+                                "name": "attrs",
+                                "required": false,
+                                "type": {
+                                    "type": "map",
+                                    "key-id": 7,
+                                    "key": "string",
+                                    "value-id": 8,
+                                    "value-required": false,
+                                    "value": "int"
+                                }
+                            }
+                        ]
+                    }
+                }
+            ]
+        });
+        let right = json!({
+            "type": "struct",
+            "schema-id": 42,
+            "identifier-field-ids": [2, 1],
+            "fields": [
+                {
+                    "id": 1,
+                    "name": "id",
+                    "required": true,
+                    "type": "long"
+                },
+                {
+                    "id": 2,
+                    "name": "amount",
+                    "required": true,
+                    "type": "decimal(10,2)",
+                    "write-default": "0.00"
+                },
+                {
+                    "id": 3,
+                    "name": "payload",
+                    "required": false,
+                    "type": {
+                        "type": "struct",
+                        "fields": [
+                            {
+                                "id": 4,
+                                "name": "tags",
+                                "required": false,
+                                "type": {
+                                    "type": "list",
+                                    "element-id": 5,
+                                    "element-required": true,
+                                    "element": "fixed[ 16 ]"
+                                }
+                            },
+                            {
+                                "id": 6,
+                                "name": "attrs",
+                                "required": false,
+                                "type": {
+                                    "type": "map",
+                                    "key-id": 7,
+                                    "key": "string",
+                                    "value-id": 8,
+                                    "value-required": false,
+                                    "value": "int"
+                                }
+                            }
+                        ]
+                    }
+                }
+            ]
+        });
+
+        assert!(iceberg_schemas_structurally_equal(&left, &right));
+        assert_eq!(find_equivalent_table_schema_id(std::slice::from_ref(&left), &right), Some(0));
+
+        let missing_identifier_ids = json!({
+            "type": "struct",
+            "schema-id": 0,
+            "fields": [{ "id": 1, "name": "id", "required": true, "type": "long" }]
+        });
+        let empty_identifier_ids = json!({
+            "type": "struct",
+            "identifier-field-ids": [],
+            "fields": [{ "id": 1, "name": "id", "required": true, "type": "long" }]
+        });
+        assert!(iceberg_schemas_structurally_equal(&missing_identifier_ids, &empty_identifier_ids));
+    }
+
+    #[test]
+    fn iceberg_schemas_structurally_equal_distinguishes_meaningful_differences() {
+        let base = json!({
+            "type": "struct",
+            "schema-id": 0,
+            "identifier-field-ids": [1],
+            "fields": [
+                { "id": 1, "name": "id", "required": true, "type": "long" },
+                { "id": 2, "name": "label", "required": false, "type": "string", "doc": "primary label" }
+            ]
+        });
+
+        let reordered_fields = json!({
+            "type": "struct",
+            "identifier-field-ids": [1],
+            "fields": [
+                { "id": 2, "name": "label", "required": false, "type": "string", "doc": "primary label" },
+                { "id": 1, "name": "id", "required": true, "type": "long" }
+            ]
+        });
+        assert!(!iceberg_schemas_structurally_equal(&base, &reordered_fields));
+
+        let changed_doc = json!({
+            "type": "struct",
+            "identifier-field-ids": [1],
+            "fields": [
+                { "id": 1, "name": "id", "required": true, "type": "long" },
+                { "id": 2, "name": "label", "required": false, "type": "string" }
+            ]
+        });
+        assert!(!iceberg_schemas_structurally_equal(&base, &changed_doc));
+
+        let changed_default = json!({
+            "type": "struct",
+            "identifier-field-ids": [1],
+            "fields": [
+                { "id": 1, "name": "id", "required": true, "type": "long" },
+                { "id": 2, "name": "label", "required": false, "type": "string", "doc": "primary label", "write-default": "x" }
+            ]
+        });
+        assert!(!iceberg_schemas_structurally_equal(&base, &changed_default));
+
+        let changed_identifier_ids = json!({
+            "type": "struct",
+            "fields": [
+                { "id": 1, "name": "id", "required": true, "type": "long" },
+                { "id": 2, "name": "label", "required": false, "type": "string", "doc": "primary label" }
+            ]
+        });
+        assert!(!iceberg_schemas_structurally_equal(&base, &changed_identifier_ids));
+    }
+
+    #[test]
+    fn target_schema_validation_uses_create_fallback_only_while_current_schema_is_unset() {
+        let metadata = json!({
+            "format-version": 2,
+            "current-schema-id": -1,
+            "schemas": [
+                {
+                    "type": "struct",
+                    "schema-id": 0,
+                    "fields": [{ "id": 1, "name": "ts", "required": true, "type": "timestamp" }]
+                }
+            ]
+        });
+        let spec = json!({
+            "spec-id": 0,
+            "fields": [{ "source-id": 1, "field-id": 1000, "name": "ts_day", "transform": "day" }]
+        });
+        let sort_order = json!({
+            "order-id": 1,
+            "fields": [{ "source-id": 1, "transform": "identity", "direction": "asc", "null-order": "nulls-last" }]
+        });
+
+        assert!(validate_partition_spec_sources_against_current_schema(&metadata, &spec).is_err());
+        assert!(validate_sort_order_sources_against_current_schema(&metadata, &sort_order).is_err());
+        assert!(validate_partition_spec_sources_against_target_schema(&metadata, &spec, Some(0)).is_ok());
+        assert!(validate_sort_order_sources_against_target_schema(&metadata, &sort_order, Some(0)).is_ok());
+    }
 }

@@ -69,7 +69,7 @@ impl ErasureSetHealer {
                 let incarnation = if self.heal_opts.dry_run {
                     None
                 } else {
-                    Some(self.storage.admit_bucket_incarnation(bucket).await?)
+                    Some(self.storage.admit_bucket_heal(bucket, !self.heal_opts.no_lock).await?)
                 };
                 identities.insert(bucket.clone(), incarnation);
             }

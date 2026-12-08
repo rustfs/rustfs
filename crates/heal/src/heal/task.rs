@@ -837,6 +837,16 @@ impl HealTask {
         }
     }
 
+    async fn bucket_incarnation_for_repair(&self, bucket: &str) -> Result<Option<Uuid>> {
+        match self.bucket_incarnation_id {
+            None if self.source == HealRequestSource::Admin && !self.options.dry_run && !self.options.no_lock => self
+                .await_with_control(self.storage.admit_bucket_heal(bucket, true))
+                .await
+                .map(Some),
+            incarnation => Ok(incarnation),
+        }
+    }
+
     pub(super) async fn outcome_bucket_incarnation_id(&self, bucket: &str, dry_run: bool) -> Result<Option<Uuid>> {
         if dry_run {
             return Ok(None);
