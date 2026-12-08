@@ -12962,33 +12962,29 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             if del_errs[obj_idx].is_some() || skipped_clean_missing[obj_idx] {
                 continue;
             }
-            let mut has_err = match group_by_object[obj_idx] {
-                Some(group_index) => group_results[group_index].1.clone(),
-                None => missing_group_error.clone(),
+            let disk_error = match group_by_object[obj_idx] {
+                Some(group_index) => group_results[group_index].1.as_ref(),
+                None => missing_group_error.as_ref(),
             };
-            if let Some(err) = has_err.clone() {
-                let er = err.into();
-                if (is_err_object_not_found(&er) || is_err_version_not_found(&er)) && !del_objects[obj_idx].delete_marker {
-                    has_err = None;
-                }
-            } else {
+            let Some(disk_error) = disk_error else {
                 del_objects[obj_idx].found = true;
+                continue;
+            };
+            if matches!(disk_error, DiskError::FileNotFound | DiskError::FileVersionNotFound)
+                && !del_objects[obj_idx].delete_marker
+            {
+                continue;
             }
-
-            if let Some(err) = has_err {
-                if del_objects[obj_idx].version_id.is_some() {
-                    del_errs[obj_idx] = Some(to_object_err(
-                        err.into(),
-                        vec![
-                            bucket,
-                            &objects[obj_idx].object_name.clone(),
-                            &objects[obj_idx].version_id.unwrap_or_default().to_string(),
-                        ],
-                    ));
-                } else {
-                    del_errs[obj_idx] = Some(to_object_err(err.into(), vec![bucket, &objects[obj_idx].object_name.clone()]));
-                }
-            }
+            let object_name = objects[obj_idx].object_name.as_str();
+            let object_error = disk_error.clone().into();
+            del_errs[obj_idx] = Some(if del_objects[obj_idx].version_id.is_some() {
+                let mut version_buffer = Uuid::encode_buffer();
+                let version_id = objects[obj_idx].version_id.unwrap_or_default();
+                let version = version_id.as_hyphenated().encode_lower(&mut version_buffer);
+                to_object_err(object_error, vec![bucket, object_name, version])
+            } else {
+                to_object_err(object_error, vec![bucket, object_name])
+            });
         }
 
         if lock_lost_during_commit.load(std::sync::atomic::Ordering::Acquire) {
