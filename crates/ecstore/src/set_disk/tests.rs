@@ -3638,12 +3638,22 @@ async fn test_acquire_dist_delete_object_locks_batch_rolls_back_when_quorum_not_
 
     let batch = rustfs_lock::BatchLockRequest::new(set_disks.locker_owner.as_str())
         .with_all_or_nothing(false)
-        .add_write_lock(ObjectKey::new("bucket", "object-a"));
+        .add_write_lock(ObjectKey::new("bucket", "object-a"))
+        .add_write_lock(ObjectKey::new("other-bucket", "object-a"));
 
     let (failed_map, locked_objects, held_lock_ids_by_client) = set_disks.acquire_dist_delete_object_locks_batch(&batch).await;
 
     assert!(locked_objects.is_empty());
-    assert!(failed_map.contains_key(&("bucket".to_string(), "object-a".to_string())));
+    assert!(
+        failed_map
+            .get("bucket")
+            .is_some_and(|failures| failures.contains_key("object-a"))
+    );
+    assert!(
+        failed_map
+            .get("other-bucket")
+            .is_some_and(|failures| failures.contains_key("object-a"))
+    );
     assert_eq!(held_lock_ids_by_client.iter().map(Vec::len).sum::<usize>(), 0);
 
     let local_lock = NamespaceLock::with_local_manager("node-1".to_string(), manager);
@@ -3740,8 +3750,16 @@ async fn test_acquire_dist_delete_object_locks_batch_fails_early_and_cleans_up_l
         "batch distributed delete locks should fail as soon as quorum becomes impossible"
     );
     assert!(locked_objects.is_empty());
-    assert!(failed_map.contains_key(&("bucket".to_string(), "object-a".to_string())));
-    assert!(failed_map.contains_key(&("bucket".to_string(), "object-b".to_string())));
+    assert!(
+        failed_map
+            .get("bucket")
+            .is_some_and(|failures| failures.contains_key("object-a"))
+    );
+    assert!(
+        failed_map
+            .get("bucket")
+            .is_some_and(|failures| failures.contains_key("object-b"))
+    );
     assert_eq!(held_lock_ids_by_client.iter().map(Vec::len).sum::<usize>(), 0);
 
     tokio::time::sleep(Duration::from_millis(350)).await;
