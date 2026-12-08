@@ -2331,9 +2331,15 @@ pub(in crate::set_disk::ops) fn assign_object_transaction_epoch(
     parts_metadatas: &mut [FileInfo],
 ) -> Uuid {
     let epoch = Uuid::new_v4();
+    let mut epoch_buffer = Uuid::encode_buffer();
+    let epoch_text = epoch.as_hyphenated().encode_lower(&mut epoch_buffer);
     for (disk, file_info) in shuffle_disks.iter().zip(parts_metadatas.iter_mut()) {
         if disk.is_some() {
-            file_info.set_object_transaction_epoch(epoch);
+            insert_str(
+                &mut file_info.metadata,
+                rustfs_utils::http::metadata_compat::SUFFIX_OBJECT_TRANSACTION_EPOCH,
+                epoch_text.to_owned(),
+            );
         }
     }
     epoch
@@ -2390,7 +2396,9 @@ impl OldDataCleanupReceipt {
 }
 
 pub(in crate::set_disk::ops) fn old_data_cleanup_receipt_path(object: &str, old_data_dir: Uuid) -> String {
-    path_join_buf(&[object, &old_data_dir.to_string(), OLD_DATA_CLEANUP_RECEIPT_FILE])
+    let mut uuid_buffer = Uuid::encode_buffer();
+    let old_data_dir = old_data_dir.as_hyphenated().encode_lower(&mut uuid_buffer);
+    path_join_buf(&[object, old_data_dir, OLD_DATA_CLEANUP_RECEIPT_FILE])
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -4249,18 +4257,6 @@ pub(in crate::set_disk) fn replication_lww_applicable(opts: &ObjectOptions) -> b
             || opts.replication_legalhold_timestamp.is_some())
 }
 
-/// The stored per-category state of a destination version, as compared by
-/// [`merge_replication_metadata_lww`]. `ObjectInfo::from_file_info`
-/// externalizes tags into `user_tags` (stripping the metadata key), so the
-/// tag value is folded back into map form here.
-pub(in crate::set_disk) fn stored_replication_category_metadata(existing: &ObjectInfo) -> HashMap<String, String> {
-    let mut stored = (*existing.user_defined).clone();
-    if !existing.user_tags.is_empty() {
-        stored.insert(rustfs_utils::http::headers::AMZ_OBJECT_TAGGING.to_string(), (*existing.user_tags).clone());
-    }
-    stored
-}
-
 /// Receiver-side last-writer-wins for authorized replication writes
 /// (rustfs/backlog#1953, audit A4/P1-6). Metadata-only replication reuses the
 /// whole-object transports, so in active-active topologies an inbound write
@@ -4287,12 +4283,12 @@ pub(in crate::set_disk) fn stored_replication_category_metadata(existing: &Objec
 /// lock so the stored values compared here are the ones being replaced.
 pub(in crate::set_disk) fn merge_replication_metadata_lww(
     inbound: &mut HashMap<String, String>,
-    existing: &HashMap<String, String>,
+    existing: Option<&ObjectInfo>,
     opts: &ObjectOptions,
 ) -> bool {
     use rustfs_utils::http::headers::AMZ_OBJECT_TAGGING;
     use rustfs_utils::http::metadata_compat::{
-        SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP, SUFFIX_OBJECTLOCK_RETENTION_TIMESTAMP, SUFFIX_TAGGING_TIMESTAMP, get_str,
+        SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP, SUFFIX_OBJECTLOCK_RETENTION_TIMESTAMP, SUFFIX_TAGGING_TIMESTAMP, get_str_ref,
         remove_str,
     };
     use time::format_description::well_known::Rfc3339;
@@ -4315,25 +4311,29 @@ pub(in crate::set_disk) fn merge_replication_metadata_lww(
     for (inbound_timestamp, timestamp_suffix, value_keys) in categories {
         let Some(inbound_timestamp) = inbound_timestamp else { continue };
         let is_category_value_key = |key: &str| value_keys.iter().any(|value_key| key.eq_ignore_ascii_case(value_key));
-        let stored_timestamp = get_str(existing, timestamp_suffix).and_then(|value| OffsetDateTime::parse(&value, &Rfc3339).ok());
-        if stored_timestamp.is_some_and(|stored| stored > inbound_timestamp) {
+        if let Some(existing) = existing
+            && let Some(stored_value) = get_str_ref(&existing.user_defined, timestamp_suffix)
+            && OffsetDateTime::parse(stored_value, &Rfc3339).is_ok_and(|stored| stored > inbound_timestamp)
+        {
             inbound.retain(|key, _| !is_category_value_key(key));
             remove_str(inbound, timestamp_suffix);
-            for (key, value) in existing {
+            for (key, value) in existing.user_defined.iter() {
                 if is_category_value_key(key) {
                     inbound.insert(key.clone(), value.clone());
                 }
+            }
+            // ObjectInfo extracts the canonical tag value out of user_defined.
+            if timestamp_suffix == SUFFIX_TAGGING_TIMESTAMP && !existing.user_tags.is_empty() {
+                inbound.insert(AMZ_OBJECT_TAGGING.to_owned(), existing.user_tags.as_str().to_owned());
             }
             // Restore the winning timestamp via insert_str, not a verbatim key
             // copy: a MinIO-written version may carry only the
             // x-minio-internal- key, and the dual-key invariant requires every
             // write to produce both keys.
-            if let Some(stored_value) = get_str(existing, timestamp_suffix) {
-                rustfs_utils::http::insert_str(inbound, timestamp_suffix, stored_value);
-            }
+            rustfs_utils::http::insert_str(inbound, timestamp_suffix, stored_value.to_owned());
             changed = true;
         } else if let Ok(source_authored) = inbound_timestamp.format(&Rfc3339)
-            && get_str(inbound, timestamp_suffix).as_deref() != Some(source_authored.as_str())
+            && get_str_ref(inbound, timestamp_suffix) != Some(source_authored.as_str())
         {
             rustfs_utils::http::insert_str(inbound, timestamp_suffix, source_authored);
             changed = true;
@@ -4357,7 +4357,7 @@ pub(in crate::set_disk) fn apply_replication_lww_categories_to_locked_metadata(
 ) -> bool {
     use rustfs_utils::http::headers::AMZ_OBJECT_TAGGING;
     use rustfs_utils::http::metadata_compat::{
-        SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP, SUFFIX_OBJECTLOCK_RETENTION_TIMESTAMP, SUFFIX_TAGGING_TIMESTAMP, get_str,
+        SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP, SUFFIX_OBJECTLOCK_RETENTION_TIMESTAMP, SUFFIX_TAGGING_TIMESTAMP, get_str_ref,
         insert_str,
     };
     use time::format_description::well_known::Rfc3339;
@@ -4380,38 +4380,38 @@ pub(in crate::set_disk) fn apply_replication_lww_categories_to_locked_metadata(
     for (inbound_timestamp, timestamp_suffix, value_keys) in categories {
         let Some(inbound_timestamp) = inbound_timestamp else { continue };
         let is_category_value_key = |key: &str| value_keys.iter().any(|value_key| key.eq_ignore_ascii_case(value_key));
-        let stored_timestamp = get_str(target, timestamp_suffix).and_then(|value| OffsetDateTime::parse(&value, &Rfc3339).ok());
-        if stored_timestamp.is_some_and(|stored| stored > inbound_timestamp) {
-            if let Some(stored_value) = get_str(target, timestamp_suffix) {
-                let rustfs_key = format!("{}{timestamp_suffix}", rustfs_utils::http::RUSTFS_INTERNAL_PREFIX);
-                let minio_key = format!("{}{timestamp_suffix}", rustfs_utils::http::MINIO_INTERNAL_PREFIX);
-                if target.get(&rustfs_key).map(String::as_str) != Some(stored_value.as_str())
-                    || target.get(&minio_key).map(String::as_str) != Some(stored_value.as_str())
-                {
-                    insert_str(target, timestamp_suffix, stored_value);
-                    changed = true;
-                }
+        if let Some(stored_value) = get_str_ref(target, timestamp_suffix)
+            && OffsetDateTime::parse(stored_value, &Rfc3339).is_ok_and(|stored| stored > inbound_timestamp)
+        {
+            let rustfs_key = format!("{}{timestamp_suffix}", rustfs_utils::http::RUSTFS_INTERNAL_PREFIX);
+            let minio_key = format!("{}{timestamp_suffix}", rustfs_utils::http::MINIO_INTERNAL_PREFIX);
+            if target.get(&rustfs_key).map(String::as_str) != Some(stored_value)
+                || target.get(&minio_key).map(String::as_str) != Some(stored_value)
+            {
+                let stored_value = stored_value.to_owned();
+                insert_str(target, timestamp_suffix, stored_value);
+                changed = true;
             }
             continue;
         }
 
-        let mut next_values: Vec<(&str, String)> = Vec::new();
+        let mut next_values = smallvec::SmallVec::<[(&str, &str); 2]>::new();
         for &canonical_key in value_keys {
             if let Some(value) = inbound.get(canonical_key) {
                 if canonical_key == AMZ_OBJECT_TAGGING && value.is_empty() {
                     continue;
                 }
-                next_values.push((canonical_key, value.clone()));
+                next_values.push((canonical_key, value.as_str()));
             }
         }
         let existing_matches = target.iter().filter(|(key, _)| is_category_value_key(key)).count() == next_values.len()
             && next_values
                 .iter()
-                .all(|(key, value)| target.get(*key).is_some_and(|stored| stored == value));
+                .all(|(key, value)| target.get(*key).is_some_and(|stored| stored.as_str() == *value));
         if !existing_matches {
             target.retain(|key, _| !is_category_value_key(key));
             for (key, value) in next_values {
-                target.insert(key.to_string(), value);
+                target.insert(key.to_owned(), value.to_owned());
             }
             changed = true;
         }
@@ -4933,7 +4933,7 @@ impl SetDisks {
             // before the first copy of a version is committed; the existing-
             // version branch below may still replace them with newer local
             // state.
-            merge_replication_metadata_lww(&mut user_defined, &HashMap::new(), opts);
+            merge_replication_metadata_lww(&mut user_defined, None, opts);
         }
         // Pending copy-back keeps its recovery identity until finalization.
         if expected_restore_operation_id.is_some()
@@ -5008,19 +5008,35 @@ impl SetDisks {
             );
         }
 
-        let mut shuffle_disks = Self::shuffle_disks_owned(disks, &fi.erasure.distribution);
+        // FileInfo::new_for_object generated this cyclic distribution locally.
+        let distribution = &fi.erasure.distribution;
+        let mut shuffle_disks = disks;
+        if distribution.len() == shuffle_disks.len()
+            && let Some(offset) = distribution.first().and_then(|index| index.checked_sub(1))
+            && offset < shuffle_disks.len()
+        {
+            debug_assert!(
+                distribution
+                    .iter()
+                    .copied()
+                    .eq((offset + 1..=shuffle_disks.len()).chain(1..=offset))
+            );
+            shuffle_disks.rotate_right(offset);
+        } else {
+            shuffle_disks = Self::shuffle_disks_owned(shuffle_disks, distribution);
+        }
 
         let tmp_id = Uuid::new_v4();
         let mut tmp_dir_buffer = Uuid::encode_buffer();
         let tmp_dir: &str = tmp_id.as_hyphenated().encode_lower(&mut tmp_dir_buffer);
 
-        let (operation_cancellation, mut commit_cancellation_handoff_tx, cancellation_wait) =
-            if let Some(cancellation) = opts.put_object_cancellation.clone() {
-                let (handoff_tx, handoff_rx) = tokio::sync::oneshot::channel();
-                (Some(cancellation.clone()), Some(handoff_tx), Some((cancellation, handoff_rx)))
-            } else {
-                (None, None, None)
-            };
+        let operation_cancellation = opts.put_object_cancellation.as_ref();
+        let (mut commit_cancellation_handoff_tx, cancellation_wait) = if let Some(cancellation) = operation_cancellation {
+            let (handoff_tx, handoff_rx) = tokio::sync::oneshot::channel();
+            (Some(handoff_tx), Some((cancellation, handoff_rx)))
+        } else {
+            (None, None)
+        };
         let mut tmp_cleanup_owned = false;
         let mut staging_cleanup = PutObjectStagingCleanup {
             set: self,
@@ -5092,15 +5108,26 @@ impl SetDisks {
                 let disk_count = shuffle_disks.len();
                 let mut errors: Vec<Option<DiskError>> = vec![Some(DiskError::Timeout); disk_count];
                 let mut pending = futures::stream::FuturesUnordered::new();
+                let mut ready_count = 0usize;
                 for (slot_idx, disk_op) in shuffle_disks.iter().enumerate() {
                     let Some(disk) = disk_op else {
                         errors[slot_idx] = Some(DiskError::DiskNotFound);
                         continue;
                     };
+                    if let disk::Disk::Remote(remote) = disk.as_ref() {
+                        // RemoteDisk::is_online only reads its cached health.
+                        if remote.is_faulty() {
+                            errors[slot_idx] = Some(DiskError::DiskNotFound);
+                        } else {
+                            ready_count = ready_count.saturating_add(1);
+                            errors[slot_idx] = None;
+                        }
+                        continue;
+                    }
                     pending.push(async move { (slot_idx, disk.is_online().await) });
                 }
-                let mut ready_count = 0usize;
-                let grace_sleep = None;
+                let grace_sleep = (ready_count >= write_quorum && !pending.is_empty())
+                    .then(|| tokio::time::sleep(INLINE_ONLINE_CHECK_POST_QUORUM_GRACE));
                 tokio::pin!(grace_sleep);
                 loop {
                     let next = if let Some(sleep) = grace_sleep.as_mut().as_pin_mut() {
@@ -5317,20 +5344,24 @@ impl SetDisks {
                 .try_get_index()
                 .map(crate::io_support::rio::compression_index_storage_bytes);
 
-            let mut etag = data.stream.try_resolve_etag().unwrap_or_default();
-            if data.stream.encrypted_etag {
-                if opts.preserve_etag.as_ref().is_none_or(|preserved| preserved == &etag) {
-                    insert_str(&mut user_defined, rustfs_utils::http::SUFFIX_OPAQUE_ENCRYPTED_ETAG, "v1".to_owned());
-                } else {
-                    rustfs_utils::http::metadata_compat::remove_str(
-                        &mut user_defined,
-                        rustfs_utils::http::SUFFIX_OPAQUE_ENCRYPTED_ETAG,
-                    );
+            let etag = if let Some(preserved) = &opts.preserve_etag
+                && !data.stream.encrypted_etag
+            {
+                preserved.clone()
+            } else {
+                let generated = data.stream.try_resolve_etag().unwrap_or_default();
+                if data.stream.encrypted_etag {
+                    if opts.preserve_etag.as_ref().is_none_or(|preserved| preserved == &generated) {
+                        insert_str(&mut user_defined, rustfs_utils::http::SUFFIX_OPAQUE_ENCRYPTED_ETAG, "v1".to_owned());
+                    } else {
+                        rustfs_utils::http::metadata_compat::remove_str(
+                            &mut user_defined,
+                            rustfs_utils::http::SUFFIX_OPAQUE_ENCRYPTED_ETAG,
+                        );
+                    }
                 }
-            }
-            if let Some(ref tag) = opts.preserve_etag {
-                etag = tag.clone();
-            }
+                opts.preserve_etag.clone().unwrap_or(generated)
+            };
 
             user_defined.insert("etag".to_owned(), etag.clone());
 
@@ -5350,10 +5381,10 @@ impl SetDisks {
             // object's sealed checksum out of band; ignore it on ordinary writes.
             if (opts.replication_request || opts.data_movement)
                 && let Some(cssum) =
-                    rustfs_utils::http::get_header_map(&user_defined, rustfs_utils::http::SUFFIX_REPLICATION_SSEC_CRC)
+                    rustfs_utils::http::get_header_map_ref(&user_defined, rustfs_utils::http::SUFFIX_REPLICATION_SSEC_CRC)
                 && !cssum.is_empty()
             {
-                fi.checksum = base64_simd::STANDARD.decode_to_vec(&cssum).ok().map(bytes::Bytes::from);
+                fi.checksum = base64_simd::STANDARD.decode_to_vec(cssum).ok().map(bytes::Bytes::from);
                 rustfs_utils::http::remove_header_map(&mut user_defined, rustfs_utils::http::SUFFIX_REPLICATION_SSEC_CRC);
             }
 
@@ -5461,8 +5492,10 @@ impl SetDisks {
                 .iter()
                 .rposition(Option::is_some)
                 .ok_or_else(|| Error::other("put_object write quorum unavailable after encode"))?;
-            // The new encoding owns the layout marker for every shard.
-            if !is_inline_buffer {
+            // Apply the encoding's marker once before cloning the metadata for each disk.
+            if is_inline_buffer {
+                fi.set_inline_data();
+            } else {
                 rustfs_utils::http::remove_str(&mut fi.metadata, rustfs_utils::http::SUFFIX_INLINE_DATA);
             }
             let mut base_file_info = fi;
@@ -5478,6 +5511,9 @@ impl SetDisks {
                 } else {
                     base_file_info.clone()
                 };
+                // The disks are already in shard order. Rename can borrow
+                // this metadata directly when its shard index is assigned.
+                pfi.erasure.index = i + 1;
                 if is_inline_buffer {
                     if let Some(shards) = inline_shards.as_mut() {
                         pfi.data = Some(
@@ -5489,8 +5525,6 @@ impl SetDisks {
                     } else if let Some(writer) = writers.get_mut(i).and_then(Option::take) {
                         pfi.data = Some(writer.into_inline_data().unwrap_or_default());
                     }
-
-                    pfi.set_inline_data();
                 }
                 parts_metadatas.push(pfi);
             }
@@ -5533,6 +5567,13 @@ impl SetDisks {
                 .await?;
             }
 
+            let assign_rename_indexes_started = rustfs_io_metrics::put_stage_timer();
+            Self::assign_rename_data_indexes(&mut parts_metadatas);
+            rustfs_io_metrics::record_put_object_stage_duration_from(
+                rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_PRE_RENAME_ASSIGN_RENAME_INDEXES,
+                assign_rename_indexes_started,
+            );
+
             // Lock order: lifecycle, metadata transaction, then object namespace.
             // No body reads occur below this point. The snapshot must describe the
             // configuration at commit, not the pre-body advisory object lookup.
@@ -5570,7 +5611,7 @@ impl SetDisks {
                         &self.ctx,
                         bucket,
                         source_bucket_incarnation_id,
-                        opts,
+                        opts.clone(),
                     )
                     .await?,
                 )
@@ -5613,7 +5654,7 @@ impl SetDisks {
                 // new_ns_lock(bucket, bucket) (preventing self-deadlock on key == bucket
                 // and avoiding bucket-namespace contention with concurrent writers).
                 if metadata_sys::needs_commit_metadata_snapshot(&self.ctx, bucket, opts) {
-                    let mut pre_snapshot_opts = opts.clone();
+                    let mut pre_snapshot_opts = commit_opts.into_owned();
                     if let Some(guard) = bucket_lifecycle_guard.as_ref() {
                         guard.attach_to_object_options(&mut pre_snapshot_opts);
                     }
@@ -5622,7 +5663,7 @@ impl SetDisks {
                             &self.ctx,
                             bucket,
                             source_bucket_incarnation_id,
-                            &pre_snapshot_opts,
+                            pre_snapshot_opts,
                         )
                         .await?,
                     );
@@ -5983,12 +6024,13 @@ impl SetDisks {
                         // more recently on this site is kept instead of being
                         // overwritten by the inbound replication metadata.
                         if replication_lww_applicable(opts) {
-                            let stored = stored_replication_category_metadata(existing);
-                            let mut merged = parts_metadatas[response_metadata_slot].metadata.clone();
-                            if merge_replication_metadata_lww(&mut merged, &stored, opts) {
-                                for (pfi, disk) in parts_metadatas.iter_mut().zip(shuffle_disks.iter()) {
+                            let (earlier_slots, response_and_later) = parts_metadatas.split_at_mut(response_metadata_slot);
+                            let response_metadata = &mut response_and_later[0].metadata;
+                            if merge_replication_metadata_lww(response_metadata, Some(existing), opts) {
+                                // The response slot is the last online disk in this layout.
+                                for (pfi, disk) in earlier_slots.iter_mut().zip(&shuffle_disks) {
                                     if disk.is_some() {
-                                        pfi.metadata = merged.clone();
+                                        pfi.metadata = response_metadata.clone();
                                     }
                                 }
                             }
@@ -6152,16 +6194,18 @@ impl SetDisks {
                     };
                     replication_quota_size = Some(logical_size.max(physical_size));
                     actual_size = i64::try_from(persisted_size).map_err(|_| Error::PartMissingOrCorrupt)?;
+                    let size_str = persisted_size.to_string();
                     for metadata in &mut parts_metadatas {
-                        insert_str(&mut metadata.metadata, SUFFIX_ACTUAL_SIZE, persisted_size.to_string());
+                        let Some(part) = metadata.parts.first_mut() else {
+                            continue;
+                        };
+                        insert_str(&mut metadata.metadata, SUFFIX_ACTUAL_SIZE, size_str.clone());
                         if should_persist_encryption_original_size(&metadata.metadata) {
                             metadata
                                 .metadata
-                                .insert("x-rustfs-encryption-original-size".to_string(), persisted_size.to_string());
+                                .insert("x-rustfs-encryption-original-size".to_string(), size_str.clone());
                         }
-                        if let Some(part) = metadata.parts.first_mut() {
-                            part.actual_size = actual_size;
-                        }
+                        part.actual_size = actual_size;
                     }
                 }
             } else if actual_size >= 0 && !actual_size_prepopulated {
@@ -6221,7 +6265,7 @@ impl SetDisks {
                 rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_READY_QUOTA_RESERVE,
                 quota_reserve_started,
             );
-            let (commit_disks, quota_fence_tokens) = if quota_mutation_fence {
+            let (mut commit_disks, mut quota_fence_tokens) = if quota_mutation_fence {
                 let quota_mutation_fence_prepare_started = rustfs_io_metrics::put_stage_timer();
                 let prepared = match Self::prepare_quota_mutation_fences(&shuffle_disks, bucket, object, write_quorum).await {
                     Ok((disks, tokens)) => {
@@ -6301,7 +6345,7 @@ impl SetDisks {
             let commit_namespace_lock_fence = opts.namespace_lock_fence.clone();
             let commit_bucket_lifecycle_lock_fence = opts.bucket_lifecycle_lock_fence.clone();
             let commit_capacity_scope_token = opts.capacity_scope_token;
-            let commit_replication_state = replication_state_to_filemeta(&opts.put_replication_state());
+            let commit_replication_state = replication_state_to_filemeta(&opts.put_replication_state_ref());
             let commit_scanner_publication_lease_tokens = scanner_publication_lease_tokens;
             let commit_put_tier_free_version_id = put_tier_free_version_id;
             let commit_tier_free_version_receipt_sink = opts.tier_free_version_receipt_sink.clone();
@@ -6312,7 +6356,7 @@ impl SetDisks {
                 Cow::Owned(opts) => opts.object_lock_config_snapshot,
                 Cow::Borrowed(opts) => opts.object_lock_config_snapshot.clone(),
             };
-            let request_cancellation = operation_cancellation.clone();
+            let request_cancellation = operation_cancellation.cloned();
             let commit_cleanup_reservation = cleanup_reservation.clone();
             tmp_cleanup_owned = true;
             // No await separates this handoff from starting the commit owner.
@@ -6545,11 +6589,13 @@ impl SetDisks {
 
                 let tier_free_version_source_lookup_started = rustfs_io_metrics::put_stage_timer();
                 let all_commit_disks_local = commit_disks.iter().flatten().all(|disk| disk.is_local());
-                let reuse_rename_data_source_for_tier_free_version = tier_free_version_source_reuse_rename_data_enabled()
+                let has_tier_free_version_id = commit_put_tier_free_version_id.is_some();
+                let reuse_rename_data_source_for_tier_free_version = has_tier_free_version_id
+                    && tier_free_version_source_reuse_rename_data_enabled()
                     && (all_commit_disks_local
                         || commit_set.tier_free_version_rename_data_source_capable()
                         || tier_free_version_source_reuse_rename_data_assume_homogeneous_enabled());
-                let mut put_tier_free_version_source = if commit_put_tier_free_version_id.is_some()
+                let mut put_tier_free_version_source = if has_tier_free_version_id
                     && commit_tier_free_version_receipt_sink.is_some()
                     && !tier_free_version_source_lookup_counterfactual_skip_enabled()
                     && !reuse_rename_data_source_for_tier_free_version
@@ -6595,12 +6641,6 @@ impl SetDisks {
                     tier_free_version_source_lookup_started,
                 );
 
-                let assign_rename_indexes_started = rustfs_io_metrics::put_stage_timer();
-                Self::assign_rename_data_indexes(&mut parts_metadatas);
-                rustfs_io_metrics::record_put_object_stage_duration_from(
-                    rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_PRE_RENAME_ASSIGN_RENAME_INDEXES,
-                    assign_rename_indexes_started,
-                );
                 rustfs_io_metrics::record_put_object_stage_duration_from(
                     rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_PRE_RENAME_POST_AWAIT_TO_RENAME,
                     pre_rename_post_await_to_rename_started,
@@ -6609,8 +6649,8 @@ impl SetDisks {
                     rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_BEFORE_RENAME,
                     commit_before_rename_started,
                 );
-                let lock_held_rename_started = rustfs_io_metrics::put_stage_timer();
-                let commit_rename_started = Instant::now();
+                let record_rename_stage = rustfs_io_metrics::put_stage_metrics_enabled();
+                let rename_started = (record_rename_stage || commit_lock_telemetry.is_some()).then(Instant::now);
                 let mut rename_result = SetDisks::rename_data_owned_with_fence(
                     &commit_disks,
                     (RUSTFS_META_TMP_BUCKET, commit_tmp_dir),
@@ -6632,17 +6672,23 @@ impl SetDisks {
                     ),
                 )
                 .await;
-                let commit_rename_elapsed = commit_rename_started.elapsed();
-                if rename_result.is_ok()
-                    && let Some((contended, vote_rpcs)) = commit_lock_telemetry
+                if let Some(started) = rename_started
+                    && (record_rename_stage || rename_result.is_ok())
                 {
-                    rustfs_io_metrics::record_commit_lock_held_rename(contended, commit_rename_elapsed);
-                    rustfs_io_metrics::record_commit_vote_rpcs("put_object_commit", contended, u64::from(vote_rpcs));
+                    let elapsed = started.elapsed();
+                    if rename_result.is_ok()
+                        && let Some((contended, vote_rpcs)) = commit_lock_telemetry
+                    {
+                        rustfs_io_metrics::record_commit_lock_held_rename(contended, elapsed);
+                        rustfs_io_metrics::record_commit_vote_rpcs("put_object_commit", contended, u64::from(vote_rpcs));
+                    }
+                    if record_rename_stage {
+                        rustfs_io_metrics::record_put_object_stage_duration(
+                            rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_NAMESPACE_LOCK_HELD_RENAME,
+                            duration_millis_f64(elapsed),
+                        );
+                    }
                 }
-                rustfs_io_metrics::record_put_object_stage_duration_from(
-                    rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_NAMESPACE_LOCK_HELD_RENAME,
-                    lock_held_rename_started,
-                );
                 let commit_after_rename_to_return_started = rustfs_io_metrics::put_stage_timer();
                 let lock_held_rename_result_to_tail_handoff_started = rustfs_io_metrics::put_stage_timer();
                 if let Some(scope) = commit_scanner_publication_scope.as_ref() {
@@ -6703,8 +6749,8 @@ impl SetDisks {
                         let cleanup_set = commit_set.clone();
                         let tail_quota_fences = quota_mutation_fence.then(|| {
                             (
-                                commit_disks.clone(),
-                                quota_fence_tokens.clone(),
+                                std::mem::take(&mut commit_disks),
+                                std::mem::take(&mut quota_fence_tokens),
                                 commit_bucket.clone(),
                                 commit_object.clone(),
                             )
@@ -6904,8 +6950,9 @@ impl SetDisks {
                 {
                     put_tier_free_version_source = rename_commit
                         .old_current_source
-                        .as_ref()
-                        .map(|source| build_get_object_info(source, &commit_bucket, &commit_object, commit_versioned));
+                        // Restored objects can still own a remote payload.
+                        .filter(|source| !source.deleted && source.transition_status == TRANSITION_COMPLETE)
+                        .map(|source| ObjectInfo::from_owned_file_info(source, &commit_bucket, &commit_object, commit_versioned));
                 }
                 let mut fi = rename_commit.committed_file_info;
                 let lock_held_post_rename_started = rustfs_io_metrics::put_stage_timer();
@@ -15324,6 +15371,34 @@ mod object_encryption_resolver_wiring_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test]
+    async fn plaintext_put_returns_and_persists_the_preserved_etag() {
+        use super::hermetic_set_disks_support::hermetic_set_disks_isolated;
+
+        let (_temp_dirs, disks, set_disks) = hermetic_set_disks_isolated(4).await;
+        let bucket = "plaintext-preserved-etag";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create bucket volume");
+        }
+        let payload = b"plaintext with a supplied ETag";
+        let etag = "preserved-source-etag";
+        let opts = ObjectOptions {
+            preserve_etag: Some(etag.to_owned()),
+            ..Default::default()
+        };
+        let written = set_disks
+            .put_object(bucket, "object", &mut PutObjReader::from_vec(payload.to_vec()), &opts)
+            .await
+            .expect("store plaintext");
+        let stored = set_disks
+            .get_object_info(bucket, "object", &ObjectOptions::default())
+            .await
+            .expect("read persisted metadata");
+        assert_eq!(written.etag.as_deref(), Some(etag));
+        assert_eq!(stored.etag.as_deref(), Some(etag));
+        assert_eq!(stored.size, payload.len() as i64);
+    }
+
+    #[tokio::test]
     async fn encrypted_put_attests_only_etags_produced_by_its_encryption_reader() {
         use super::hermetic_set_disks_support::hermetic_set_disks_isolated;
         use crate::io_support::rio::{WriteEncryption, WritePlan};
@@ -16055,6 +16130,8 @@ mod replication_quota_safety_tests {
             .expect_err("server-observed bytes must prevent a tiny replication quota claim");
         assert!(matches!(err, StorageError::QuotaExceeded { current: 0, limit: 4095 }));
 
+        // The exact-boundary write also has to admit a missing shard slot.
+        set_disks.disks.write().await[0] = None;
         let mut allowed_opts = ObjectOptions {
             replication_request: true,
             user_defined,
@@ -16381,14 +16458,18 @@ mod replication_lww_tests {
         make_bucket(&disk_stores, bucket).await;
         seed_local_tagged_version(&set_disks, bucket, object, &version_id).await;
 
-        put_version(
-            &set_disks,
-            bucket,
-            object,
-            &version_id,
-            &inbound_tagging_opts(&version_id, "site=remote", T_OLD),
-        )
-        .await;
+        let mut incoming = inbound_tagging_opts(&version_id, "site=remote", T_OLD);
+        incoming.write_completion = crate::object_api::WriteCompletion::TailDrained;
+        put_version(&set_disks, bucket, object, &version_id, &incoming).await;
+
+        for disk in &disk_stores {
+            let stored = disk
+                .read_version("", bucket, object, &version_id, &ReadOptions::default())
+                .await
+                .expect("tail-drained PUT must commit metadata on every disk");
+            assert_eq!(stored.metadata.get(AMZ_OBJECT_TAGGING).map(String::as_str), Some("site=local"));
+            assert_eq!(get_str(&stored.metadata, SUFFIX_TAGGING_TIMESTAMP).as_deref(), Some(T_LOCAL));
+        }
 
         let info = version_info(&set_disks, bucket, object, &version_id).await;
         assert_eq!(
@@ -16554,17 +16635,21 @@ mod replication_lww_tests {
         let mut inbound = HashMap::new();
         inbound.insert(AMZ_OBJECT_TAGGING.to_string(), "site=remote".to_string());
         insert_str(&mut inbound, SUFFIX_TAGGING_TIMESTAMP, T_OLD.to_string());
-        let existing = HashMap::from([
-            (AMZ_OBJECT_TAGGING.to_string(), "site=local".to_string()),
-            ("X-Minio-Internal-Tagging-Timestamp".to_string(), T_LOCAL.to_string()),
-        ]);
+        let existing = ObjectInfo {
+            user_defined: Arc::new(HashMap::from([
+                (AMZ_OBJECT_TAGGING.to_owned(), "site=shadowed".to_owned()),
+                ("X-Minio-Internal-Tagging-Timestamp".to_owned(), T_LOCAL.to_owned()),
+            ])),
+            user_tags: Arc::new("site=local".to_owned()),
+            ..Default::default()
+        };
         let opts = ObjectOptions {
             replication_request: true,
             replication_tagging_timestamp: Some(parse_ts(T_OLD)),
             ..Default::default()
         };
 
-        assert!(merge_replication_metadata_lww(&mut inbound, &existing, &opts));
+        assert!(merge_replication_metadata_lww(&mut inbound, Some(&existing), &opts));
         assert_eq!(inbound.get(AMZ_OBJECT_TAGGING).map(String::as_str), Some("site=local"));
         assert_eq!(
             inbound.get("x-rustfs-internal-tagging-timestamp").map(String::as_str),
@@ -16719,6 +16804,25 @@ mod replication_lww_tests {
     /// retention change) can only reach this site through the authorized
     /// replication write, so the commit-time WORM gate must not reject it
     /// because the destination version is currently locked.
+    #[test]
+    fn locked_replication_tagging_replay_preserves_timestamp_and_can_clear_tags() {
+        let mut target = HashMap::from([(AMZ_OBJECT_TAGGING.to_owned(), "site=local".to_owned())]);
+        insert_str(&mut target, SUFFIX_TAGGING_TIMESTAMP, T_NEW.to_owned());
+        let opts = ObjectOptions {
+            replication_request: true,
+            replication_tagging_timestamp: Some(parse_ts(T_NEW)),
+            ..Default::default()
+        };
+        let mut inbound = target.clone();
+        assert!(!apply_replication_lww_categories_to_locked_metadata(&mut target, &inbound, &opts));
+
+        inbound.insert(AMZ_OBJECT_TAGGING.to_owned(), String::new());
+        assert!(apply_replication_lww_categories_to_locked_metadata(&mut target, &inbound, &opts));
+        assert!(!target.contains_key(AMZ_OBJECT_TAGGING));
+        assert_eq!(get_str(&target, SUFFIX_TAGGING_TIMESTAMP).as_deref(), Some(T_NEW));
+        assert!(!apply_replication_lww_categories_to_locked_metadata(&mut target, &inbound, &opts));
+    }
+
     #[tokio::test]
     async fn inbound_newer_legal_hold_release_updates_locked_version() {
         let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
@@ -17152,6 +17256,7 @@ mod inline_put_commit_path_tests {
         for suffix in inherited_integrity_suffixes {
             insert_str(&mut user_defined, suffix, "stale proof".to_owned());
         }
+        insert_str(&mut user_defined, rustfs_utils::http::SUFFIX_INLINE_DATA, "stale marker".to_owned());
         // This test asserts the committed inline shard on every individual
         // disk. A lock-owning PUT may quorum-ack before its rename tail
         // drains, so keep the setup on the full-fanout commit path.
@@ -17179,7 +17284,15 @@ mod inline_put_commit_path_tests {
                 .read_version("", bucket, object, "", &read_data)
                 .await
                 .unwrap_or_else(|err| panic!("disk {disk_index} should persist inline metadata: {err}"));
+            assert_eq!(file_info.erasure.index, file_info.erasure.distribution[disk_index]);
             assert!(file_info.inline_data(), "disk {disk_index} should mark the shard inline");
+            for key in ["x-rustfs-internal-inline-data", "x-minio-internal-inline-data"] {
+                assert_eq!(
+                    file_info.metadata.get(key).map(String::as_str),
+                    Some("true"),
+                    "disk {disk_index} should persist the current layout in {key}",
+                );
+            }
             assert!(file_info.parts[0].integrity.is_none());
             for suffix in inherited_integrity_suffixes {
                 assert!(!contains_key_str(&file_info.metadata, suffix), "disk {disk_index} retained {suffix}");
@@ -25129,6 +25242,7 @@ mod heterogeneous_pool_put_tests {
                     let stored = disk.read_version("", bucket, object, "", &ReadOptions::default()).await;
                     if index < first_missing {
                         let fi = stored.expect("participating drive should persist object metadata");
+                        assert_eq!(fi.erasure.index, fi.erasure.distribution[index], "{object}, slot {index}");
                         assert_eq!(
                             (fi.erasure.data_blocks, fi.erasure.parity_blocks),
                             (data, parity),

@@ -166,9 +166,14 @@ pub fn insert_header(headers: &mut HeaderMap, suffix: &str, value: impl AsRef<[u
 
 /// Get from HashMap: tries x-rustfs-{suffix} first, then x-minio-{suffix}.
 pub fn get_header_map(map: &std::collections::HashMap<String, String>, suffix: &str) -> Option<String> {
-    let rk = rustfs_key(suffix);
-    let mk = minio_key(suffix);
-    map.get(&rk).cloned().or_else(|| map.get(&mk).cloned())
+    get_header_map_ref(map, suffix).map(str::to_owned)
+}
+
+/// Borrow the compatibility value, preferring the RustFS spelling.
+pub fn get_header_map_ref<'a>(map: &'a std::collections::HashMap<String, String>, suffix: &str) -> Option<&'a str> {
+    map.get(&rustfs_key(suffix))
+        .or_else(|| map.get(&minio_key(suffix)))
+        .map(String::as_str)
 }
 
 /// Insert into HashMap with both x-rustfs-{suffix} and x-minio-{suffix}.
@@ -187,6 +192,17 @@ pub fn remove_header_map(map: &mut std::collections::HashMap<String, String>, su
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_map_ref_preserves_rustfs_precedence_and_minio_fallback() {
+        let suffix = SUFFIX_REPLICATION_SSEC_CRC;
+        let mut headers = std::collections::HashMap::from([(minio_key(suffix), "minio".to_owned())]);
+        assert_eq!(get_header_map_ref(&headers, suffix), Some("minio"));
+        headers.insert(rustfs_key(suffix), "rustfs".to_owned());
+        let borrowed = get_header_map_ref(&headers, suffix).expect("find RustFS header");
+        assert_eq!(borrowed, "rustfs");
+        assert_eq!(borrowed.as_ptr(), headers[&rustfs_key(suffix)].as_ptr());
+    }
 
     #[test]
     fn test_is_encryption_metadata_key() {

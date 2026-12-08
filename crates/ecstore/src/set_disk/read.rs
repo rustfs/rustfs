@@ -7237,6 +7237,18 @@ mod metadata_cache_tests {
             "object-b"
         );
         assert!(set.get_object_metadata_cache.get(&unrelated_lookup).await.is_none());
+
+        set.invalidate_get_object_metadata_cache("bucket-a", "object-a").await;
+        assert!(set.get_object_metadata_cache.get(&first_key).await.is_none());
+        assert_eq!(
+            set.get_object_metadata_cache
+                .get(&second_key)
+                .await
+                .expect("invalidation must leave the other colliding identity in the cache")
+                .fi
+                .name,
+            "object-b"
+        );
     }
 
     #[tokio::test]

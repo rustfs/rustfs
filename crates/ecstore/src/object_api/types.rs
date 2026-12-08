@@ -21,6 +21,7 @@ use crate::storage_api_contracts::{
     },
 };
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use tokio::sync::{Mutex, Notify, OwnedRwLockReadGuard};
@@ -1842,24 +1843,28 @@ impl ObjectOptions {
     }
 
     pub fn put_replication_state(&self) -> ReplicationState {
-        if self
+        self.put_replication_state_ref().into_owned()
+    }
+
+    pub(crate) fn put_replication_state_ref(&self) -> Cow<'_, ReplicationState> {
+        if let Some(state) = self
             .delete_replication
             .as_ref()
-            .is_some_and(|state| !state.replica_status.is_empty())
+            .filter(|state| !state.replica_status.is_empty())
         {
-            return self.delete_replication.clone().unwrap_or_default();
+            return Cow::Borrowed(state);
         }
 
         let rs = match rustfs_utils::http::get_str(&self.user_defined, rustfs_utils::http::SUFFIX_REPLICATION_STATUS) {
             Some(v) => v,
-            None => return ReplicationState::default(),
+            None => return Cow::Owned(ReplicationState::default()),
         };
 
-        ReplicationState {
+        Cow::Owned(ReplicationState {
             replication_status_internal: Some(rs.to_string()),
             targets: replication_statuses_map(rs.as_str()),
             ..Default::default()
-        }
+        })
     }
 
     pub fn precondition_check(&self, obj_info: &ObjectInfo) -> Result<()> {
@@ -3225,6 +3230,10 @@ mod tests {
         let state = opts.put_replication_state();
 
         assert_eq!(state.composite_replication_status(), ReplicationStatusType::Replica);
+        let borrowed = opts.put_replication_state_ref();
+        assert!(matches!(&borrowed, Cow::Borrowed(value) if std::ptr::eq(*value, opts.delete_replication.as_ref().unwrap())));
+        let filemeta = crate::bucket::replication::replication_state_to_filemeta(&borrowed);
+        assert_eq!(filemeta.replica_status.as_str(), ReplicationStatusType::Replica.as_str());
     }
 
     #[test]

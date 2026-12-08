@@ -5107,10 +5107,15 @@ impl ECStore {
         Ok(Self::attach_read_lock_guard(reader, read_lock_guard))
     }
 
-    async fn prepare_put_object(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<(String, ObjectOptions)> {
+    async fn prepare_put_object<'a>(
+        &self,
+        bucket: &str,
+        object: &'a str,
+        opts: &ObjectOptions,
+    ) -> Result<(std::borrow::Cow<'a, str>, ObjectOptions)> {
         check_new_object_args(bucket, object, opts.data_movement)?;
 
-        let object = encode_dir_object(object);
+        let object = rustfs_utils::path::encode_dir_object_ref(object);
         let mut opts = opts.clone();
         if !is_meta_bucketname(bucket) && opts.expected_bucket_incarnation_id.is_none() {
             opts.expected_bucket_incarnation_id = Some(self.bucket_incarnation_id(bucket).await?);
@@ -5211,12 +5216,12 @@ impl ECStore {
         let (object, mut opts) = self.prepare_put_object(bucket, object, opts).await?;
         ensure_decommission_capacity_mutation_id(bucket, &object, &mut opts);
         let idx = self
-            .select_put_object_pool_idx(bucket, object.as_str(), data.size(), &opts)
+            .select_put_object_pool_idx(bucket, object.as_ref(), data.size(), &opts)
             .await?;
         let fixed_read_anchor = publication_fence
             .as_ref()
             .and_then(RemoteTuplePublicationFence::fixed_read_anchor_guard);
-        self.apply_decommission_target_mutation_fence(idx, object.as_str(), &mut opts, mutation_fence.or(fixed_read_anchor))
+        self.apply_decommission_target_mutation_fence(idx, object.as_ref(), &mut opts, mutation_fence.or(fixed_read_anchor))
             .await;
         let capacity_owner = DecommissionCapacityOwner::from_options(&opts);
         if let Some(owner) = capacity_owner
@@ -11577,6 +11582,29 @@ mod tests {
             .expect("read the cleaned baseline");
         assert!(!usage.buckets_usage.contains_key(bucket));
         assert!(store.scanner_data_usage_publication_blocked().await);
+    }
+
+    #[tokio::test]
+    async fn put_preparation_borrows_regular_names_and_encodes_directory_names() {
+        let store = new_read_lock_test_store().await;
+        let opts = ObjectOptions {
+            versioned: true,
+            expected_bucket_incarnation_id: Some(Uuid::new_v4()),
+            ..Default::default()
+        };
+        let object = String::from("nested/object");
+        let (prepared, _) = store
+            .prepare_put_object("bucket", &object, &opts)
+            .await
+            .expect("prepare object");
+        assert!(matches!(prepared, std::borrow::Cow::Borrowed(name) if name == object));
+
+        let object = "nested/directory/";
+        let (prepared, _) = store
+            .prepare_put_object("bucket", object, &opts)
+            .await
+            .expect("prepare directory");
+        assert!(matches!(prepared, std::borrow::Cow::Owned(name) if name == encode_dir_object(object)));
     }
 
     #[tokio::test]
