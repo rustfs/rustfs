@@ -13,10 +13,10 @@
 // limitations under the License.
 
 use super::replication_error_boundary::{Error, Result};
+use super::replication_filemeta_boundary::metadata_keys;
 use super::replication_storage_boundary::{ObjectIO as _, ObjectInfo, ObjectOptions, ReplicationObjectStore};
 use crate::bucket::{metadata::validate_tag_set_entries, tagging};
 use http::HeaderMap;
-use rustfs_filemeta::metadata_keys;
 use rustfs_gateway_types::cors_tagging::PersistedTag;
 use rustfs_rio::{Checksum, ChecksumType};
 use rustfs_utils::crypto::{hex, is_sha256_checksum};

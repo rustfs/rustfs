@@ -16789,10 +16789,12 @@ mod replication_lww_tests {
         let mut info = FileInfo::new("replica", 2, 2);
         info.version_id = Some(version);
         info.metadata.insert("etag".to_owned(), "content-etag".to_owned());
-        info.replication_state_internal = Some(rustfs_filemeta::ReplicationState {
-            replica_status: rustfs_filemeta::ReplicationStatusType::Replica,
-            ..Default::default()
-        });
+        info.replication_state_internal = Some(crate::bucket::replication::replication_state_to_filemeta(
+            &crate::bucket::replication::ReplicationState {
+                replica_status: crate::bucket::replication::ReplicationStatusType::Replica,
+                ..Default::default()
+            },
+        ));
         let repair = ReplicaTagRepairCondition {
             version_id: version,
             etag: "content-etag".to_owned(),
