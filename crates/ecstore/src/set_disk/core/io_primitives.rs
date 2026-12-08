@@ -5738,9 +5738,9 @@ impl SetDisks {
             async move {
                 let allow_batch = scanner_publication_commit_scope.is_none();
                 let producers = RenameOutcomeProducerArgs {
-                    disks: fanout_disks.clone(),
+                    disks: fanout_disks,
                     file_infos: file_infos.clone(),
-                    fence_tokens: fanout_fence_tokens.clone(),
+                    fence_tokens: fanout_fence_tokens,
                     paths: paths.clone(),
                     namespace_owner: namespace_commit_guard.clone().map(|owner| owner as Arc<dyn Send + Sync>),
                     publication_scope: scanner_publication_commit_scope,
@@ -5813,11 +5813,13 @@ impl SetDisks {
                                         cleanup_data_dirs[idx] = Some(cleanup_dir);
                                     }
                                     signatures.record(res.sign);
-                                    old_current_sizes[idx] = res.old_current_size;
                                     old_current_source_checked_count += usize::from(res.old_current_source_checked);
-                                    if !sent_commit && let Some(source) = res.old_current_source {
-                                        old_current_sources.resize_with(disk_count, || None);
-                                        old_current_sources[idx] = Some(source);
+                                    if !sent_commit {
+                                        old_current_sizes[idx] = res.old_current_size;
+                                        if let Some(source) = res.old_current_source {
+                                            old_current_sources.resize_with(disk_count, || None);
+                                            old_current_sources[idx] = Some(source);
+                                        }
                                     }
                                     errs[idx] = None;
                                     success_count += 1;
@@ -5873,7 +5875,7 @@ impl SetDisks {
                             rename_fanout_barrier::wait_for_armed_rename_before_early_ack(&paths.dst_object).await;
                             let _ = commit_tx.send(snapshot_commit);
                         }
-                        old_current_sources.clear();
+                        old_current_sources = Vec::new();
                         sent_commit = true;
                         tail_after_quorum_started = rustfs_io_metrics::put_stage_timer();
                         if results_seen < disk_count {
