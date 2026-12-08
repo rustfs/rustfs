@@ -1612,15 +1612,48 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn peer_readmission_reads_only_the_requested_sets() {
+        let mut store = runtime_inventory(&[(2, 3, 1), (1, 3, 1)]).await;
+        store.failed_set = Some(DiskSetSelector::new(0, 1));
+        let sets = std::collections::BTreeSet::from([(0, 0), (1, 0)]);
+        let host = "node-2:9000";
+        let drives = peer_readmission::host_drive_observations(&store, &sets, host, true)
+            .await
+            .expect("an unrelated set failure does not suppress the requested inventory");
+        assert_eq!(
+            drives
+                .iter()
+                .map(|drive| (drive.pool_index, drive.set_index, drive.disk_index))
+                .collect::<Vec<_>>(),
+            [(0, 0, 2), (1, 0, 2)]
+        );
+
+        store.disks.get_mut(&DiskSetSelector::new(0, 0)).expect("first requested set")[2] = None;
+        let drives = peer_readmission::host_drive_observations(&store, &sets, host, true)
+            .await
+            .expect("a missing slot contributes no observation");
+        assert_eq!(drives.len(), 1);
+        assert_eq!(drives[0].pool_index, 1);
+
+        store.failed_set = Some(DiskSetSelector::new(1, 0));
+        assert!(
+            peer_readmission::host_drive_observations(&store, &sets, host, true)
+                .await
+                .is_err()
+        );
+    }
+
     /// Two-node model of rustfs#8669: `node-2` restarts while the survivor's
     /// lock client still cannot dial it. The restarted node must keep the
     /// startup readiness gate closed until the survivor's own readiness
     /// predicate counts node-2's drive online, then publish.
     #[tokio::test(start_paused = true)]
     async fn restarted_node_stays_unready_until_survivor_counts_its_drive_online() {
+        use crate::storage_api::server::readiness::PeerDriveAdmissionView;
         use futures::StreamExt;
         use peer_readmission::{
-            PeerDriveView, PeerProbe, ReadmissionOutcome, UNREACHABLE_PEER_GRACE, host_drive_observations, readmission_plan,
+            PeerProbe, ReadmissionOutcome, UNREACHABLE_PEER_GRACE, host_drive_observations, readmission_plan,
             wait_for_peer_readmission_with,
         };
         use std::sync::atomic::AtomicBool;
@@ -1649,6 +1682,7 @@ mod tests {
         let plan = readmission_plan(&restarted_topology).expect("restarted node plan");
         assert_eq!(plan.local_host, "node-2:9000");
 
+        let sets = std::collections::BTreeSet::from([(0, 0)]);
         let survivor_reaches_restarted = AtomicBool::new(false);
         let readiness = GlobalReadiness::new();
         readiness.mark_stage(rustfs_common::SystemStage::IamReady);
@@ -1658,14 +1692,14 @@ mod tests {
             let outcome = wait_for_peer_readmission_with(&plan, deadline, Duration::from_secs(1), UNREACHABLE_PEER_GRACE, || {
                 futures::stream::once(async {
                     let host_online = survivor_reaches_restarted.load(Ordering::SeqCst);
-                    let drives = host_drive_observations(&survivor, &plan.local_host, host_online)
+                    let drives = host_drive_observations(&survivor, &sets, &plan.local_host, host_online)
                         .await
                         .expect("survivor inventory");
                     assert_eq!(drives.len(), 1, "the survivor reports only the restarted host's drives");
                     let view = PeerProbe::Answered(
                         drives
                             .into_iter()
-                            .map(|drive| PeerDriveView {
+                            .map(|drive| PeerDriveAdmissionView {
                                 pool_index: drive.pool_index,
                                 set_index: drive.set_index,
                                 disk_index: drive.disk_index,

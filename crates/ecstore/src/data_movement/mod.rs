@@ -1959,15 +1959,17 @@ fn data_movement_part_stage_error(
     err: Error,
 ) -> Error {
     let rendered = format!("{op_label}: {stage} failed for {bucket}/{object} part {part_number}: {err}");
-    if matches!(&err, Error::DecommissionCapacityBlocked { .. })
-        || (stage == "put_object_part"
-            && matches!(
-                &err,
-                Error::ErasureReadQuorum
-                    | Error::ErasureWriteQuorum
-                    | Error::InsufficientReadQuorum(_, _)
-                    | Error::InsufficientWriteQuorum(_, _)
-            ))
+    if matches!(
+        &err,
+        Error::DecommissionCapacityBlocked { .. } | Error::DecommissionCapacityGateBusy { .. }
+    ) || (stage == "put_object_part"
+        && matches!(
+            &err,
+            Error::ErasureReadQuorum
+                | Error::ErasureWriteQuorum
+                | Error::InsufficientReadQuorum(_, _)
+                | Error::InsufficientWriteQuorum(_, _)
+        ))
     {
         return data_movement_context_error(rendered, err);
     }

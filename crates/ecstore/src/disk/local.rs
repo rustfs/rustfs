@@ -8600,6 +8600,54 @@ struct ReplacementMountIdentity {
     mount_id: u64,
 }
 
+#[cfg(any(target_os = "linux", all(unix, feature = "fuzzing")))]
+pub(crate) fn configured_mount_root<R: AsRef<Path>>(
+    configured_path: &Path,
+    canonical_path: &Path,
+    roots: impl Iterator<Item = R>,
+) -> Option<R> {
+    roots
+        .filter(|root| {
+            let root = root.as_ref();
+            root.is_absolute() && (configured_path.starts_with(root) || canonical_path.starts_with(root))
+        })
+        .max_by_key(|root| root.as_ref().components().count())
+}
+
+#[cfg(target_os = "linux")]
+fn mount_identity_at_boundary(
+    configured_path: &Path,
+    canonical_path: &Path,
+    expected: &Path,
+    pinned: Option<ReplacementMountIdentity>,
+) -> Option<ReplacementMountIdentity> {
+    use rustix::fs::{AtFlags, Mode, OFlags, open};
+
+    let pinned = pinned?;
+    if !canonical_path.starts_with(expected) {
+        return None;
+    }
+    // Resolve both sides of the boundary relative to one parent descriptor.
+    // A concurrent overmount of the parent cannot manufacture a boundary.
+    let parent =
+        std::fs::File::from(open(expected.parent()?, OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).ok()?);
+    if replacement_mount_identity_for_fd(&parent)?.mount_id == pinned.mount_id {
+        return None;
+    }
+    let boundary = replacement_mount_identity_at(&parent, Path::new(expected.file_name()?), AtFlags::SYMLINK_NOFOLLOW)?;
+    // The relative lookup already observes the endpoint for a direct mount.
+    // Child endpoints still need a full live identity check against the pin.
+    let live_endpoint = if configured_path == expected {
+        boundary
+    } else {
+        if boundary.mount_id != pinned.mount_id {
+            return None;
+        }
+        replacement_mount_identity_for_path(configured_path)?
+    };
+    (live_endpoint == pinned).then_some(pinned)
+}
+
 #[cfg(target_os = "linux")]
 fn statx_replacement_mount_identity(
     dir: impl std::os::fd::AsFd,
@@ -8625,9 +8673,22 @@ fn replacement_mount_identity_for_fd(directory: &std::fs::File) -> Option<Replac
 
 #[cfg(target_os = "linux")]
 fn replacement_mount_identity_for_path(path: &Path) -> Option<ReplacementMountIdentity> {
-    use rustix::fs::{AtFlags, CWD, Mode, OFlags, open};
-    statx_replacement_mount_identity(CWD, path, AtFlags::empty()).or_else(|| {
-        let directory = std::fs::File::from(open(path, OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).ok()?);
+    replacement_mount_identity_at(rustix::fs::CWD, path, rustix::fs::AtFlags::empty())
+}
+
+#[cfg(target_os = "linux")]
+fn replacement_mount_identity_at(
+    dir: impl std::os::fd::AsFd,
+    path: &Path,
+    flags: rustix::fs::AtFlags,
+) -> Option<ReplacementMountIdentity> {
+    use rustix::fs::{AtFlags, Mode, OFlags, openat};
+    statx_replacement_mount_identity(&dir, path, flags).or_else(|| {
+        let mut open_flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        if flags.contains(AtFlags::SYMLINK_NOFOLLOW) {
+            open_flags |= OFlags::NOFOLLOW;
+        }
+        let directory = std::fs::File::from(openat(dir, path, open_flags, Mode::empty()).ok()?);
         replacement_mount_identity_from_fdinfo(&directory)
     })
 }
@@ -8732,24 +8793,9 @@ impl LocalDisk {
             let configured_path = self.endpoint.get_file_path();
             let configured_path = Path::new(&configured_path);
             let canonical_path = std::fs::canonicalize(&self.io_root).ok()?;
-            let expected = _mount_roots
-                .iter()
-                .filter(|root| root.is_absolute() && (configured_path.starts_with(root) || canonical_path.starts_with(root)))
-                .max_by_key(|root| root.components().count())
-                .unwrap_or(&canonical_path);
-            // The expected root must be its own mount boundary. If it is
-            // unmounted, the exposed directory and its parent share a mount ID.
-            if !canonical_path.starts_with(expected) {
-                return None;
-            }
-            // When the configured endpoint is the expected mount root, this
-            // live observation also supplies the mount ID for the boundary.
-            let identity = self.current_replacement_mount_identity(configured_path)?;
-            if (expected != configured_path && replacement_mount_identity_for_path(expected)?.mount_id != identity.mount_id)
-                || replacement_mount_identity_for_path(expected.parent()?)?.mount_id == identity.mount_id
-            {
-                return None;
-            }
+            let expected =
+                configured_mount_root(configured_path, &canonical_path, _mount_roots.iter()).unwrap_or(&canonical_path);
+            let identity = mount_identity_at_boundary(configured_path, &canonical_path, expected, self.mount_lease_identity)?;
             Some(super::ReplacementMount {
                 canonical_path,
                 physical_device_ids: rustfs_utils::os::get_physical_device_ids(self.io_root.to_str()?).ok()?,
@@ -8821,6 +8867,18 @@ impl LocalDisk {
         );
         #[cfg(not(target_os = "linux"))]
         let io_root = Self::open_mount_lease(&root)?;
+
+        #[cfg(target_os = "linux")]
+        if let Some(roots) = std::env::var_os(rustfs_config::ENV_HEAL_REPLACEMENT_MOUNT_ROOTS) {
+            let configured_path = Path::new(&endpoint_path);
+            if let Some(expected) = configured_mount_root(configured_path, &root, std::env::split_paths(&roots))
+                && mount_identity_at_boundary(configured_path, &root, &expected, mount_lease_identity).is_none()
+            {
+                let err = DiskError::VolumeNotFound;
+                log_startup_disk_error("configured_mount_unavailable", &root, &err);
+                return Err(err);
+            }
+        }
 
         // A persisted reserve can also make a full disk writable after restart.
         let reserve_root = io_root.clone();
@@ -42163,6 +42221,35 @@ mod test {
         .expect_err("contended conditional update must retry");
 
         assert!(matches!(err, DiskError::Io(ref err) if err.kind() == ErrorKind::WouldBlock));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn configured_mount_root_rejects_unmounted_fallback_before_writes()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let mount = temp.path().join("drive");
+        let data = mount.join("data");
+        std::fs::create_dir_all(&data)?;
+        let unrelated = temp.path().join("unlisted");
+        std::fs::create_dir(&unrelated)?;
+        let unrelated_endpoint = Endpoint::try_from(unrelated.to_str().expect("temp path should be UTF-8"))?;
+        let endpoint = Endpoint::try_from(data.to_str().expect("temp path should be UTF-8"))?;
+
+        temp_env::async_with_vars([(rustfs_config::ENV_HEAL_REPLACEMENT_MOUNT_ROOTS, Some(mount.as_os_str()))], async {
+            assert!(matches!(LocalDisk::new(&endpoint, true).await, Err(DiskError::VolumeNotFound)));
+            assert!(std::fs::read_dir(&data)?.next().is_none(), "startup must leave the fallback untouched");
+
+            let alias = mount.join("alias");
+            std::os::unix::fs::symlink(&unrelated, &alias)?;
+            let alias_endpoint = Endpoint::try_from(alias.to_str().expect("temp path should be UTF-8"))?;
+            assert!(matches!(LocalDisk::new(&alias_endpoint, true).await, Err(DiskError::VolumeNotFound)));
+            assert!(std::fs::read_dir(&unrelated)?.next().is_none(), "an escaping alias must never be written");
+
+            LocalDisk::new(&unrelated_endpoint, false).await?;
+            Ok(())
+        })
+        .await
     }
 
     #[cfg(target_os = "linux")]
