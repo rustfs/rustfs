@@ -961,6 +961,10 @@ fn is_object_zip_download_token_path(method: &Method, uri: &Uri) -> bool {
 }
 
 impl<T> S3Router<T> {
+    pub(crate) fn console_enabled(&self) -> bool {
+        self.console_enabled
+    }
+
     pub fn new(console_enabled: bool) -> Self {
         #[cfg(test)]
         let console_router = if console_enabled {

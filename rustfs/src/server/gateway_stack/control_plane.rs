@@ -394,7 +394,6 @@ pub(super) fn assemble(
     let host = Arc::new(Host {
         router: Arc::clone(&router),
         server_ctx: Arc::clone(&assembly.server_ctx),
-        console_origin: assembly.console_origin,
     });
     let (builder, _settings) =
         GatewayStack::configured_builder(&assembly, Arc::clone(&iam), Arc::clone(&root), gate, authenticator)?
@@ -544,7 +543,6 @@ impl Authorizer for Admission {
 struct Host {
     router: Arc<S3Router<AdminOperation>>,
     server_ctx: Arc<ServerContextSlot>,
-    console_origin: bool,
 }
 
 /// The request body an operation's codec decoded, as the admin handlers read it.
@@ -586,7 +584,7 @@ where
         // `Admission` ran `S3Router::admit` on this request before its body was read.
         let body = request.into_input().into_admin_body();
         let object_lambda = object_lambda_target(envelope.method(), envelope.uri());
-        let protect_lambda = self.console_origin && object_lambda.is_some();
+        let protect_lambda = router.console_enabled() && object_lambda.is_some();
         let response = match object_lambda {
             Some((bucket, object)) => serve_object_lambda(envelope, &bucket, &object).await,
             None => dispatch(router, envelope, body).await,

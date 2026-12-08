@@ -264,11 +264,6 @@ impl GatewayStack {
             .dialect(&listings)
             .dialect(&config_deletes)
             .dialect(&engine_operations);
-        let builder = if assembly.console_origin {
-            builder.stage_filter(rustfs_gateway::response_filter(super::console_response::filter_s3))
-        } else {
-            builder
-        };
         let backend = Arc::new(GatewayBackend::new(Arc::clone(&assembly.server_ctx)));
         let builder = register(OPERATIONS, builder, &backend);
         let builder = bucket_config_delete::register(builder, &backend);
@@ -290,7 +285,13 @@ impl GatewayStack {
         authorizer: impl Authorizer,
         authenticator: impl FnOnce(SigV4Authenticator) -> SigV4Authenticator,
     ) -> Result<ServiceBuilder, GatewayAssemblyError> {
-        Self::configured_builder_on(ServiceBuilder::new(), assembly, iam, root, authorizer, authenticator)
+        let builder = ServiceBuilder::new();
+        let builder = if assembly.console_origin {
+            builder.stage_filter(rustfs_gateway::response_filter(super::console_response::filter_s3))
+        } else {
+            builder
+        };
+        Self::configured_builder_on(builder, assembly, iam, root, authorizer, authenticator)
     }
 
     fn configured_builder_on(
