@@ -1309,6 +1309,31 @@
       "alert_contract": "scheduled-validation"
     },
     {
+      "workflow": ".github/workflows/nightly-sanitizers-miri.yml",
+      "name": "Nightly Miri and Sanitizers",
+      "roles": [
+        "periodic",
+        "manual"
+      ],
+      "events": [
+        "schedule",
+        "workflow_dispatch"
+      ],
+      "cadence": "nightly",
+      "timezone": "UTC",
+      "schedule": [
+        "13 7 * * *"
+      ],
+      "owner": "@overtrue",
+      "policy": "active",
+      "monitor": "workflow",
+      "max_age_hours": 36,
+      "result_owner": "nightly-sanitizers-miri.yml",
+      "disposition": "nightly Miri undefined-behavior checks plus AddressSanitizer and ThreadSanitizer memory and data-race verification on ubuntu-latest",
+      "failure_owner": "watchdog",
+      "origin": "added"
+    },
+    {
       "workflow": ".github/workflows/nix-flake-update.yml",
       "name": "Update Nix Flake",
       "roles": [
