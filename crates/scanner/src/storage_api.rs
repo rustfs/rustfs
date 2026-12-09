@@ -503,6 +503,9 @@ pub(crate) trait ScannerStorage:
     + storage_contracts::NamespaceLocking<Error = EcstoreErrorType, NamespaceLock = NamespaceLockWrapper>
 {
     fn scanner_topology_digest(&self) -> [u8; 32];
+    fn scanner_store_id(&self) -> uuid::Uuid {
+        uuid::Uuid::nil()
+    }
     fn scanner_topology_retired(&self) -> bool {
         false
     }
@@ -567,6 +570,10 @@ impl ScannerStorage for EcstoreStore {
 
     fn scanner_topology_digest(&self) -> [u8; 32] {
         crate::scanner::scanner_topology_digest(self)
+    }
+
+    fn scanner_store_id(&self) -> uuid::Uuid {
+        self.id
     }
 
     fn scanner_topology_retired(&self) -> bool {
