@@ -1258,25 +1258,23 @@ impl SetDisks {
         let condition_stopped = metadata_read.condition_stopped;
         let verified_inline_body = metadata_read.verified_inline_body.take();
         let (mut parts_metadata, mut errs, metadata_fanout_diagnostics) = metadata_read.into_legacy();
-        // If metadata quorum would fail while one or more remote disks were speculatively
-        // bypassed (`Offline`/`Returning` or host-timeout `PeerHealthState::is_degraded`),
-        // run one bounded on-demand recovery probe and retry only those bypassed slots before
-        // returning 503 (`ErasureReadQuorum`).
-        if parts_metadata.len() > 1 {
-            let parities = Self::list_object_parities(&parts_metadata, &errs);
-            if Self::common_parity(&parities, self.default_parity_count as i32) < 0 {
-                self.rescue_bypassed_metadata_quorum_slots(
-                    &disks,
-                    &mut parts_metadata,
-                    &mut errs,
-                    bucket,
-                    object,
-                    vid,
-                    opts,
-                    read_data,
-                )
-                .await;
-            }
+        // If metadata reduction would actually fail with `ErasureReadQuorum` (503) —
+        // NOT when a healthy quorum already proved `FileNotFound` / 404 — and one or more
+        // remote disks were speculatively bypassed (`Offline`/`Returning` or host-timeout
+        // `PeerHealthState::is_degraded`), run one bounded on-demand recovery probe and
+        // retry only those bypassed slots before returning 503.
+        if Self::metadata_would_fail_read_quorum(&parts_metadata, &errs, self.default_parity_count) {
+            self.rescue_bypassed_metadata_quorum_slots(
+                &disks,
+                &mut parts_metadata,
+                &mut errs,
+                bucket,
+                object,
+                vid,
+                opts,
+                read_data,
+            )
+            .await;
         }
         let check_local_absence = |error| check_absence(error, metadata_fanout_complete.then_some(errs.as_slice()));
         metadata_fanout_diagnostics.record(metadata_metrics_path);
@@ -1511,6 +1509,36 @@ impl SetDisks {
         }
         snapshot.condition_stopped = condition_stopped;
         Ok(snapshot)
+    }
+
+    /// Whether `object_quorum_from_meta` would fail with `DiskError::ErasureReadQuorum`
+    /// rather than succeeding or returning a definite non-quorum outcome (such as
+    /// `FileNotFound` / `FileVersionNotFound` / `VolumeNotFound` when healthy drives
+    /// already established absence quorum).
+    fn metadata_would_fail_read_quorum(
+        parts_metadata: &[FileInfo],
+        errs: &[Option<DiskError>],
+        default_parity_count: usize,
+    ) -> bool {
+        if parts_metadata.len() <= 1 || Self::all_not_found_metadata(errs) {
+            return false;
+        }
+        let expected_rquorum = if default_parity_count == 0 {
+            parts_metadata.len()
+        } else {
+            parts_metadata.len() / 2
+        };
+        match reduce_read_quorum_errs(errs, OBJECT_OP_IGNORED_ERRS, expected_rquorum) {
+            Some(DiskError::ErasureReadQuorum) => true,
+            Some(_) => false,
+            None => {
+                if default_parity_count == 0 {
+                    return false;
+                }
+                let parities = Self::list_object_parities(parts_metadata, errs);
+                Self::common_parity(&parities, default_parity_count as i32) < 0
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -13373,5 +13401,116 @@ mod dangling_read_tests {
         remove_object_from(&dirs, RUSTFS_META_BUCKET, object, &[3, 4, 5]).await;
 
         assert_get_and_head_keep_read_quorum_error(&set, RUSTFS_META_BUCKET, object, "meta bucket").await;
+    }
+
+    #[test]
+    fn metadata_quorum_rescue_gate_skips_404_and_healthy_quorums_across_topologies() {
+        // 1. 4x4 (16 drives, EC:4): 1 node down (4 FaultyDisk) + 12 FileNotFound => definite 404, MUST NOT probe.
+        let parts_4x4 = vec![FileInfo::default(); 16];
+        let mut errs_4x4_404 = vec![Some(DiskError::FileNotFound); 16];
+        for slot in &mut errs_4x4_404[12..16] {
+            *slot = Some(DiskError::FaultyDisk);
+        }
+        assert!(
+            !SetDisks::metadata_would_fail_read_quorum(&parts_4x4, &errs_4x4_404, 4),
+            "4x4 single-node-down 404 must not trigger on-demand recovery probe"
+        );
+
+        // 2. 4x2 (8 drives, EC:4): 2 nodes down (4 FaultyDisk) + 4 FileNotFound => definite 404, MUST NOT probe.
+        let parts_4x2 = vec![FileInfo::default(); 8];
+        let errs_4x2_404 = vec![
+            Some(DiskError::FileNotFound),
+            Some(DiskError::FileNotFound),
+            Some(DiskError::FileNotFound),
+            Some(DiskError::FileNotFound),
+            Some(DiskError::FaultyDisk),
+            Some(DiskError::FaultyDisk),
+            Some(DiskError::FaultyDisk),
+            Some(DiskError::FaultyDisk),
+        ];
+        assert!(
+            !SetDisks::metadata_would_fail_read_quorum(&parts_4x2, &errs_4x2_404, 4),
+            "4x2 404 with absence quorum must not trigger on-demand recovery probe"
+        );
+
+        // 3. 3x3 (9 drives, EC:3): 1 node down (3 Timeout) + 6 FileNotFound => definite 404, MUST NOT probe.
+        let parts_3x3_empty = vec![FileInfo::default(); 9];
+        let errs_3x3_404 = vec![
+            Some(DiskError::FileNotFound),
+            Some(DiskError::Timeout),
+            Some(DiskError::FileNotFound),
+            Some(DiskError::FileNotFound),
+            Some(DiskError::Timeout),
+            Some(DiskError::FileNotFound),
+            Some(DiskError::FileNotFound),
+            Some(DiskError::Timeout),
+            Some(DiskError::FileNotFound),
+        ];
+        assert!(
+            !SetDisks::metadata_would_fail_read_quorum(&parts_3x3_empty, &errs_3x3_404, 3),
+            "3x3 single-node-down 404 must not trigger on-demand recovery probe"
+        );
+
+        // 4. 3x3 (9 drives, EC:3): 6 healthy + 3 Timeout => healthy read quorum, MUST NOT probe.
+        let mut valid_3x3 = handwritten_version("b", "k", 6, 3);
+        valid_3x3.erasure.block_size = 1024 * 1024;
+        valid_3x3.erasure.index = 1;
+        valid_3x3.erasure.distribution = (1..=9).collect();
+        assert!(
+            valid_3x3.has_valid_metadata_shape(),
+            "test fixture must have valid erasure metadata shape"
+        );
+        let mut parts_3x3_ok = vec![valid_3x3.clone(); 9];
+        let errs_3x3_ok = vec![
+            None,
+            Some(DiskError::Timeout),
+            None,
+            None,
+            Some(DiskError::Timeout),
+            None,
+            None,
+            Some(DiskError::Timeout),
+            None,
+        ];
+        for (i, err) in errs_3x3_ok.iter().enumerate() {
+            if err.is_some() {
+                parts_3x3_ok[i] = FileInfo::default();
+            }
+        }
+        assert!(
+            !SetDisks::metadata_would_fail_read_quorum(&parts_3x3_ok, &errs_3x3_ok, 3),
+            "3x3 healthy read quorum (6/9) must not trigger on-demand recovery probe"
+        );
+
+        // 5. Issue #9887 signature: 3x3 EC:3 with 5 healthy + 1 FileNotFound + 3 Timeout => MUST rescue.
+        let mut parts_3x3_9887 = parts_3x3_ok.clone();
+        let mut errs_3x3_9887 = errs_3x3_ok.clone();
+        parts_3x3_9887[0] = FileInfo::default();
+        errs_3x3_9887[0] = Some(DiskError::FileNotFound);
+        assert!(
+            SetDisks::metadata_would_fail_read_quorum(&parts_3x3_9887, &errs_3x3_9887, 3),
+            "3x3 EC:3 sub-quorum (5 healthy + 1 FileNotFound + 3 Timeout) must trigger quorum rescue"
+        );
+
+        // 6. Sub-half-quorum ErasureReadQuorum (3 healthy + 1 FileNotFound + 5 FaultyDisk) => MUST rescue.
+        let mut parts_sub = vec![FileInfo::default(); 9];
+        for slot in &mut parts_sub[0..3] {
+            *slot = valid_3x3.clone();
+        }
+        let errs_sub = vec![
+            None,
+            None,
+            None,
+            Some(DiskError::FileNotFound),
+            Some(DiskError::FaultyDisk),
+            Some(DiskError::FaultyDisk),
+            Some(DiskError::FaultyDisk),
+            Some(DiskError::FaultyDisk),
+            Some(DiskError::FaultyDisk),
+        ];
+        assert!(
+            SetDisks::metadata_would_fail_read_quorum(&parts_sub, &errs_sub, 3),
+            "sub-half-quorum ErasureReadQuorum with bypassed disks must trigger quorum rescue"
+        );
     }
 }

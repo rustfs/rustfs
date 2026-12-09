@@ -1679,6 +1679,24 @@ struct PeerTimeoutInner {
     degraded_until: Option<tokio::time::Instant>,
     last_probe_allowed: Option<tokio::time::Instant>,
     last_restarted_boot_epoch: Option<Uuid>,
+    quorum_probe_in_flight: std::collections::HashSet<String>,
+    quorum_probe_failed_until: Option<tokio::time::Instant>,
+}
+
+struct QuorumProbeFlightGuard<'a> {
+    peer_health: &'a PeerHealthState,
+    endpoint: String,
+    succeeded: bool,
+}
+
+impl Drop for QuorumProbeFlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.peer_health.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.quorum_probe_in_flight.remove(&self.endpoint);
+        if self.succeeded {
+            inner.quorum_probe_failed_until = None;
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1724,6 +1742,7 @@ impl PeerHealthState {
             inner.timed_out_endpoints.clear();
             inner.degraded_until = None;
             inner.last_probe_allowed = None;
+            inner.quorum_probe_failed_until = None;
             self.degraded_flag.store(false, Ordering::Release);
         }
         self.notify_recovery_probe();
@@ -1748,7 +1767,36 @@ impl PeerHealthState {
         inner.timed_out_endpoints.clear();
         inner.degraded_until = None;
         inner.last_probe_allowed = None;
+        inner.quorum_probe_failed_until = None;
         self.degraded_flag.store(false, Ordering::Release);
+    }
+
+    /// Admit at most one in-flight on-demand quorum recovery probe per endpoint,
+    /// and suppress repeated probes against a peer whose recovery probe recently
+    /// failed (`QUORUM_RECOVERY_PROBE_FAIL_COOLDOWN`). Prevents probe storms and
+    /// 1s tail pileups under concurrent requests when a peer is genuinely black-holed.
+    fn try_begin_quorum_recovery_probe(&self, endpoint: &str) -> Option<QuorumProbeFlightGuard<'_>> {
+        let now = tokio::time::Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inner.quorum_probe_failed_until.is_some_and(|until| now < until) {
+            return None;
+        }
+        if inner.quorum_probe_in_flight.contains(endpoint) {
+            return None;
+        }
+        let endpoint = endpoint.to_owned();
+        inner.quorum_probe_in_flight.insert(endpoint.clone());
+        Some(QuorumProbeFlightGuard {
+            peer_health: self,
+            endpoint,
+            succeeded: false,
+        })
+    }
+
+    fn record_quorum_recovery_probe_failure(&self) {
+        let now = tokio::time::Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.quorum_probe_failed_until = Some(now + QUORUM_RECOVERY_PROBE_FAIL_COOLDOWN);
     }
 
     /// Record a timed-out endpoint only if this peer has made zero RPC progress since
@@ -1794,6 +1842,7 @@ impl PeerHealthState {
         inner.timed_out_endpoints.clear();
         inner.degraded_until = None;
         inner.last_probe_allowed = None;
+        inner.quorum_probe_failed_until = None;
         self.degraded_flag.store(false, Ordering::Release);
     }
 
@@ -1850,6 +1899,7 @@ const HOST_TIMEOUT_CORRELATION_WINDOW: Duration = Duration::from_secs(15);
 const HOST_TIMEOUT_DEGRADATION_TTL: Duration = Duration::from_secs(5);
 const HOST_TIMEOUT_REPROBE_INTERVAL: Duration = Duration::from_secs(2);
 const HOST_TIMEOUT_MIN_DISTINCT_DISKS: usize = 2;
+const QUORUM_RECOVERY_PROBE_FAIL_COOLDOWN: Duration = Duration::from_secs(2);
 
 type PeerHealthRegistry = StdMutex<HashMap<String, Weak<PeerHealthState>>>;
 
@@ -3161,14 +3211,21 @@ impl RemoteDisk {
         if !was_faulty && !was_degraded {
             return false;
         }
+        let endpoint_key = self.endpoint.to_string();
+        let Some(mut flight_guard) = self.peer_health.try_begin_quorum_recovery_probe(&endpoint_key) else {
+            return false;
+        };
         let Ok(Ok(())) = timeout(
             Duration::from_millis(1000),
             Self::perform_recovery_probe(&self.addr, &self.endpoint, &self.peer_health),
         )
         .await
         else {
+            self.peer_health.record_quorum_recovery_probe_failure();
             return false;
         };
+        flight_guard.succeeded = true;
+        drop(flight_guard);
         clear_host_slow_read(&self.addr);
         rustfs_io_metrics::internode_metrics::record_peer_reachable(&self.addr);
         if was_faulty {
@@ -17491,5 +17548,55 @@ mod tests {
         rustfs_protos::evict_failed_connection(&addr).await;
         clear_host_timeout_degradation(&addr);
         peer.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quorum_recovery_probe_deduplicates_in_flight_and_applies_failure_cooldown() {
+        let peer_health = PeerHealthState::default();
+        let ep0 = "http://127.0.0.1:59831/data0";
+        let ep1 = "http://127.0.0.1:59831/data1";
+
+        // 1. Concurrent probe on the same endpoint is deduplicated while another is in flight,
+        // while a sibling endpoint on the same peer can still probe during rolling-restart recovery.
+        let guard0 = peer_health
+            .try_begin_quorum_recovery_probe(ep0)
+            .expect("first probe on ep0 must be admitted");
+        assert!(
+            peer_health.try_begin_quorum_recovery_probe(ep0).is_none(),
+            "duplicate concurrent probe on the same endpoint must be suppressed"
+        );
+        let guard1 = peer_health
+            .try_begin_quorum_recovery_probe(ep1)
+            .expect("sibling endpoint probe must be admitted concurrently when peer is not in failure cooldown");
+        drop(guard0);
+        drop(guard1);
+
+        // 2. A failed recovery probe puts the whole peer in cooldown for QUORUM_RECOVERY_PROBE_FAIL_COOLDOWN.
+        peer_health.record_quorum_recovery_probe_failure();
+        assert!(
+            peer_health.try_begin_quorum_recovery_probe(ep0).is_none(),
+            "failed probe must suppress repeat probes on ep0 during cooldown"
+        );
+        assert!(
+            peer_health.try_begin_quorum_recovery_probe(ep1).is_none(),
+            "failed probe must suppress repeat probes on sibling endpoints during cooldown"
+        );
+
+        // 3. Cooldown expires cleanly after QUORUM_RECOVERY_PROBE_FAIL_COOLDOWN.
+        tokio::time::advance(QUORUM_RECOVERY_PROBE_FAIL_COOLDOWN + Duration::from_millis(10)).await;
+        let mut recovered = peer_health
+            .try_begin_quorum_recovery_probe(ep0)
+            .expect("probe must be admitted again after cooldown expires");
+        recovered.succeeded = true;
+        drop(recovered);
+
+        // 4. Any normal peer success clears an active failure cooldown immediately.
+        peer_health.record_quorum_recovery_probe_failure();
+        assert!(peer_health.try_begin_quorum_recovery_probe(ep0).is_none());
+        peer_health.record_success();
+        assert!(
+            peer_health.try_begin_quorum_recovery_probe(ep0).is_some(),
+            "normal RPC progress must clear quorum recovery probe failure cooldown immediately"
+        );
     }
 }
