@@ -66,10 +66,11 @@ mod tests {
         let mut n = 2usize;
         while current.len() >= 2 {
             let len = current.len();
-            let chunk_size = len.div_ceil(n);
+            let parts = n;
+            let chunk_size = len.div_ceil(parts);
             let mut reduced = false;
 
-            for i in 0..n {
+            for i in 0..parts {
                 let start = i * chunk_size;
                 if start >= len {
                     break;
@@ -80,7 +81,7 @@ mod tests {
                 complement.extend_from_slice(&current[end..]);
                 if !complement.is_empty() && fails(complement.clone()).await {
                     current = complement;
-                    n = (n - 1).max(2);
+                    n = (parts - 1).max(2);
                     reduced = true;
                     break;
                 }

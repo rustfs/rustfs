@@ -173,9 +173,10 @@ mod tests {
         let mut n = 2usize;
         while current.len() >= 2 {
             let len = current.len();
-            let chunk = len.div_ceil(n);
+            let parts = n;
+            let chunk = len.div_ceil(parts);
             let mut reduced = false;
-            for idx in 0..n {
+            for idx in 0..parts {
                 let s = idx * chunk;
                 if s >= len {
                     break;
@@ -186,7 +187,7 @@ mod tests {
                 candidate.extend_from_slice(&current[e..]);
                 if !candidate.is_empty() && fails(&candidate) {
                     current = candidate;
-                    n = (n - 1).max(2);
+                    n = (parts - 1).max(2);
                     reduced = true;
                     break;
                 }
@@ -223,7 +224,7 @@ mod tests {
                         let res = s3.get_object().bucket(bucket).key(key).send().await;
                         assert!(res.is_err(), "step {step_idx}: expected NoSuchKey for {key}");
                     }
-                    Some(expected) if expected.is_empty() => {
+                    Some([]) => {
                         // Suffix range on 0-byte object must return 416 InvalidRange.
                         let res = s3.get_object().bucket(bucket).key(key).range("bytes=-8").send().await;
                         let err = res.expect_err("0-byte suffix range must fail with 416");
@@ -289,10 +290,10 @@ mod tests {
                             }
                         }
                         for cp in page.common_prefixes() {
-                            if let Some(p) = cp.prefix() {
-                                if !all_prefixes.contains(&p.to_string()) {
-                                    all_prefixes.push(p.to_string());
-                                }
+                            if let Some(p) = cp.prefix()
+                                && !all_prefixes.contains(&p.to_string())
+                            {
+                                all_prefixes.push(p.to_string());
                             }
                         }
                         if page.is_truncated() == Some(true) {
