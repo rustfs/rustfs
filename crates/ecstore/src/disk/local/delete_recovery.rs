@@ -3834,6 +3834,7 @@ impl LocalDisk {
                     None
                 };
                 let buf = match read_child_regular_bytes(file_path_dir.as_deref(), STORAGE_FORMAT_FILE, &xl_path) {
+                    Ok(buf) if buf.is_empty() => return Ok(Ok(None)),
                     Ok(buf) => buf,
                     Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Ok(None)),
                     Err(err) => return Err(err),
@@ -3856,7 +3857,13 @@ impl LocalDisk {
                             .iter()
                             .map(|v| generation(v.into_fileinfo(&volume_str, &object_str, true)?))
                             .collect::<Result<_>>()?;
-                        let old_dir = meta.delete_version(&fi_clone)?;
+                        let old_dir = match meta.delete_version(&fi_clone) {
+                            Ok(dir) => dir,
+                            Err(rustfs_filemeta::Error::FileNotFound | rustfs_filemeta::Error::FileVersionNotFound) => {
+                                return Ok(None);
+                            }
+                            Err(err) => return Err(err.into()),
+                        };
                         if old_dir.is_some_and(|dir| dir == transaction || dir.is_nil()) {
                             return Err(DiskError::FileCorrupt);
                         }
@@ -3947,36 +3954,7 @@ impl LocalDisk {
                         Ok(None) => return Ok(Ok(None)),
                         Err(err) => return Ok(Err(err)),
                     };
-                let logged = match &delete_log {
-                    Some(log) => match (bucket_path.strip_prefix(&log_root), file_path.strip_prefix(&log_root)) {
-                        (Ok(bucket_dir), Ok(object_dir)) => {
-                            let intent = delete_log::Intent {
-                                transaction,
-                                bucket_dir,
-                                object_dir,
-                                data_dir: old_dir,
-                                prepared: &journal_raw,
-                                original: &buf,
-                                target: target.as_deref(),
-                            };
-                            // Durable before the key's first mutation; a failure
-                            // leaves the key untouched (and the log failed).
-                            match log.log_intent(&intent, &log_lock)? {
-                                Some(lsn) => {
-                                    log.wait(lsn)?;
-                                    true
-                                }
-                                None => false,
-                            }
-                        }
-                        _ => false,
-                    },
-                    None => false,
-                };
-                // With the INTENT durable, replay restores every state these
-                // barriers protect; COMMIT then stands in for the receipt's.
-                let barrier = sync && !logged;
-                let (staged, rollback_dir_fd) = reserve.retry_after_enospc(|| {
+                let (staged, rollback_dir_fd, pending_sync) = reserve.retry_after_enospc(|| {
                     let staged = match tempfile::Builder::new().prefix("delete-prep-").tempdir_in(&staging_root) {
                         Ok(dir) => dir,
                         Err(err) if err.kind() == ErrorKind::NotFound => {
@@ -3990,6 +3968,7 @@ impl LocalDisk {
                     let rollback_dir_fd = open_dir_fd(&staged_dir).ok().map(Arc::new);
                     #[cfg(not(unix))]
                     let rollback_dir_fd: Option<Arc<std::fs::File>> = None;
+                    let mut pending_sync = Vec::with_capacity(2);
                     if link_child_files_in_dirs(
                         file_path_dir.as_deref(),
                         STORAGE_FORMAT_FILE,
@@ -4006,31 +3985,66 @@ impl LocalDisk {
                             &staged_dir,
                             &buf,
                         )?;
-                        if barrier && !buf.is_empty() {
-                            file.sync_data()?;
+                        if sync {
+                            pending_sync.push(file);
                         }
                     }
-                    let mut written_files = Vec::with_capacity(2);
                     for (name, bytes) in [(TARGET, target.as_deref()), (PREPARED, Some(journal_raw.as_slice()))] {
                         let Some(bytes) = bytes else {
                             continue;
                         };
                         let file = create_and_write_child_file_in_dir(rollback_dir_fd.as_deref(), name, &staged_dir, bytes)?;
-                        if (barrier || (logged && name == TARGET)) && !bytes.is_empty() {
-                            written_files.push(file);
+                        if sync && !bytes.is_empty() {
+                            if name == TARGET {
+                                // The surviving head must be durable before publication in either protocol.
+                                file.sync_data()?;
+                            } else {
+                                pending_sync.push(file);
+                            }
                         }
-                    }
-                    for file in written_files {
-                        file.sync_data()?;
-                    }
-                    if barrier {
-                        os::fsync_directory_handle_std(&staged_dir, rollback_dir_fd.as_deref())?;
                     }
                     #[cfg(test)]
                     preparation_io_fault::run(&destination)?;
-                    Ok((staged, rollback_dir_fd))
+                    Ok((staged, rollback_dir_fd, pending_sync))
                 })?;
                 let tx_name = transaction.to_string();
+                // Occupied or unscanned transaction directories use the legacy protocol.
+                // Writes to private staging do not publish a transaction.
+                let logged = match delete_log.as_ref().filter(|_| destination_missing) {
+                    Some(log) => match (bucket_path.strip_prefix(&log_root), file_path.strip_prefix(&log_root)) {
+                        (Ok(bucket_dir), Ok(object_dir)) => {
+                            let intent = delete_log::Intent {
+                                transaction,
+                                bucket_dir,
+                                object_dir,
+                                data_dir: old_dir,
+                                prepared: &journal_raw,
+                                original: &buf,
+                                target: target.as_deref(),
+                            };
+                            match log.log_intent(&intent, &log_lock)? {
+                                Some(lsn) => {
+                                    log.wait(lsn)?;
+                                    Some((log, object_dir))
+                                }
+                                None => None,
+                            }
+                        }
+                        _ => None,
+                    },
+                    None => None,
+                };
+                let barrier = sync && logged.is_none();
+                if barrier {
+                    reserve.retry_after_enospc(|| {
+                        for file in &pending_sync {
+                            file.sync_data()?;
+                        }
+                        os::fsync_directory_handle_std(staged.path(), rollback_dir_fd.as_deref())
+                    })?;
+                }
+                drop(pending_sync);
+
                 if !destination_missing {
                     match std::fs::symlink_metadata(&destination) {
                         Ok(metadata) if metadata.is_dir() => {
@@ -4047,102 +4061,152 @@ impl LocalDisk {
                     }
                 }
                 let staged_dir = staged.keep();
-                os::record_native_publication(&destination);
-                if let Err(err) = reserve
-                    .retry_after_enospc(|| rename_into_dir_fd(&staged_dir, file_path_dir.as_deref(), &tx_name, &destination))
-                {
-                    let _ = std::fs::remove_dir_all(&staged_dir);
-                    return Err(err);
-                }
-                let old_data_path = old_dir
-                    .map(|uuid| (uuid.to_string(), file_path.join(uuid.to_string())))
-                    .filter(|(_, p)| old_data_dir_state.unwrap_or_else(|| p.is_dir()));
-                if barrier && let Err(err) = os::fsync_directory_handle_std(&file_path, file_path_dir.as_deref()) {
-                    let _ = std::fs::remove_dir_all(&destination);
-                    return Err(err);
-                }
-                #[cfg(all(test, unix))]
-                fused_prepare_checkpoint::run(&file_path);
-                let mut reserved_data_path = None;
-                if let Some((old_dir_name, old_path)) = old_data_path {
-                    let reserved_name = format!("{RESERVED_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
-                    let old_dir_file = open_child_dir_fd(file_path_dir.as_deref(), &old_dir_name, &old_path);
-                    let reserve_res = reserve.retry_after_enospc(|| -> std::io::Result<()> {
-                        #[cfg(test)]
-                        preparation_io_fault::run(&old_path.join(&reserved_name))?;
-                        let marker = create_and_write_child_file_in_dir(old_dir_file.as_ref(), &reserved_name, &old_path, &[])?;
-                        if barrier {
-                            marker.sync_all()?;
-                            os::fsync_directory_handle_std(&old_path, old_dir_file.as_ref())?;
-                        }
-                        Ok(())
-                    });
-                    if let Err(err) = reserve_res {
-                        let _ = unlink_child_file(old_dir_file.as_ref(), &reserved_name, &old_path.join(&reserved_name));
+                let publication = (|| -> std::io::Result<bool> {
+                    os::record_native_publication(&destination);
+                    if let Err(err) = reserve
+                        .retry_after_enospc(|| rename_into_dir_fd(&staged_dir, file_path_dir.as_deref(), &tx_name, &destination))
+                    {
+                        let _ = std::fs::remove_dir_all(&staged_dir);
+                        return Err(err);
+                    }
+                    let old_data_path = old_dir
+                        .map(|uuid| (uuid.to_string(), file_path.join(uuid.to_string())))
+                        .filter(|(_, p)| old_data_dir_state.unwrap_or_else(|| p.is_dir()));
+                    if barrier && let Err(err) = os::fsync_directory_handle_std(&file_path, file_path_dir.as_deref()) {
                         let _ = std::fs::remove_dir_all(&destination);
                         return Err(err);
                     }
-                    reserved_data_path = Some((old_path, reserved_name, old_dir_file));
-                }
-                if let Some(ref target_bytes) = target {
-                    // A provisional head must stay outside the published recovery transaction.
-                    let target_in_rollback = destination.join(TARGET);
-                    let linked_xl = staging_root.join(format!("delete-xl-{}", Uuid::new_v4()));
-                    os::record_native_publication(&xl_path);
-                    let linked = match link_from_dir_fd(rollback_dir_fd.as_deref(), TARGET, &target_in_rollback, &linked_xl) {
-                        Ok(()) => true,
-                        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-                            let _ = std::fs::remove_file(&linked_xl);
-                            link_from_dir_fd(rollback_dir_fd.as_deref(), TARGET, &target_in_rollback, &linked_xl).is_ok()
-                        }
-                        Err(_) => false,
-                    };
-                    let write_res = if linked {
-                        let rename_res = reserve.retry_after_enospc(|| {
-                            rename_into_dir_fd(&linked_xl, file_path_dir.as_deref(), STORAGE_FORMAT_FILE, &xl_path)
+                    #[cfg(all(test, unix))]
+                    fused_prepare_checkpoint::run(&file_path);
+                    let mut reserved_data_path = None;
+                    if let Some((old_dir_name, old_path)) = old_data_path {
+                        let reserved_name = format!("{RESERVED_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
+                        let old_dir_file = open_child_dir_fd(file_path_dir.as_deref(), &old_dir_name, &old_path);
+                        let reserve_res = reserve.retry_after_enospc(|| -> std::io::Result<()> {
+                            #[cfg(test)]
+                            preparation_io_fault::run(&old_path.join(&reserved_name))?;
+                            let marker =
+                                create_and_write_child_file_in_dir(old_dir_file.as_ref(), &reserved_name, &old_path, &[])?;
+                            if barrier {
+                                marker.sync_all()?;
+                                os::fsync_directory_handle_std(&old_path, old_dir_file.as_ref())?;
+                            }
+                            Ok(())
                         });
-                        if rename_res.is_err() {
-                            let _ = std::fs::remove_file(&linked_xl);
+                        if let Err(err) = reserve_res {
+                            if logged.is_none() {
+                                let _ = unlink_child_file(old_dir_file.as_ref(), &reserved_name, &old_path.join(&reserved_name));
+                                let _ = std::fs::remove_dir_all(&destination);
+                            }
+                            return Err(err);
                         }
-                        rename_res
-                    } else {
-                        (|| -> std::io::Result<()> {
-                            let staged_xl =
-                                reserve.retry_after_enospc(|| stage_recovery_file(&staging_root, target_bytes, sync))?;
-                            reserve.retry_after_enospc(|| {
-                                rename_into_dir_fd(staged_xl.path(), file_path_dir.as_deref(), STORAGE_FORMAT_FILE, &xl_path)
-                            })
-                        })()
-                    };
-                    if let Err(err) = write_res {
-                        if let Some((old_path, reserved_name, old_dir_file)) = &reserved_data_path {
-                            let _ = unlink_child_file(old_dir_file.as_ref(), reserved_name, &old_path.join(reserved_name));
+                        reserved_data_path = Some((old_path, reserved_name, old_dir_file));
+                    }
+                    if let Some(ref target_bytes) = target {
+                        // A provisional head must stay outside the published recovery transaction.
+                        let target_in_rollback = destination.join(TARGET);
+                        let linked_xl = staging_root.join(format!("delete-xl-{}", Uuid::new_v4()));
+                        os::record_native_publication(&xl_path);
+                        let linked = match link_from_dir_fd(rollback_dir_fd.as_deref(), TARGET, &target_in_rollback, &linked_xl) {
+                            Ok(()) => true,
+                            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                                let _ = std::fs::remove_file(&linked_xl);
+                                link_from_dir_fd(rollback_dir_fd.as_deref(), TARGET, &target_in_rollback, &linked_xl).is_ok()
+                            }
+                            Err(_) => false,
+                        };
+                        let write_res = if linked {
+                            let rename_res = reserve.retry_after_enospc(|| {
+                                rename_into_dir_fd(&linked_xl, file_path_dir.as_deref(), STORAGE_FORMAT_FILE, &xl_path)
+                            });
+                            if rename_res.is_err() {
+                                let _ = std::fs::remove_file(&linked_xl);
+                            }
+                            rename_res
+                        } else {
+                            (|| -> std::io::Result<()> {
+                                let staged_xl =
+                                    reserve.retry_after_enospc(|| stage_recovery_file(&staging_root, target_bytes, sync))?;
+                                reserve.retry_after_enospc(|| {
+                                    rename_into_dir_fd(staged_xl.path(), file_path_dir.as_deref(), STORAGE_FORMAT_FILE, &xl_path)
+                                })
+                            })()
+                        };
+                        if let Err(err) = write_res {
+                            if logged.is_none() {
+                                if let Some((old_path, reserved_name, old_dir_file)) = &reserved_data_path {
+                                    let _ =
+                                        unlink_child_file(old_dir_file.as_ref(), reserved_name, &old_path.join(reserved_name));
+                                }
+                                let _ = std::fs::remove_dir_all(&destination);
+                            }
+                            return Err(err);
                         }
-                        let _ = std::fs::remove_dir_all(&destination);
+                    } else if let Err(err) = unlink_child_file(file_path_dir.as_deref(), STORAGE_FORMAT_FILE, &xl_path)
+                        && err.kind() != ErrorKind::NotFound
+                    {
+                        if logged.is_none() {
+                            if let Some((old_path, reserved_name, old_dir_file)) = &reserved_data_path {
+                                let _ = unlink_child_file(old_dir_file.as_ref(), reserved_name, &old_path.join(reserved_name));
+                            }
+                            let _ = std::fs::remove_dir_all(&destination);
+                        }
                         return Err(err);
                     }
-                } else if let Err(err) = unlink_child_file(file_path_dir.as_deref(), STORAGE_FORMAT_FILE, &xl_path)
-                    && err.kind() != ErrorKind::NotFound
-                {
-                    if let Some((old_path, reserved_name, old_dir_file)) = &reserved_data_path {
-                        let _ = unlink_child_file(old_dir_file.as_ref(), reserved_name, &old_path.join(reserved_name));
+                    if barrier {
+                        os::fsync_directory_handle_std(&file_path, file_path_dir.as_deref())?;
                     }
-                    let _ = std::fs::remove_dir_all(&destination);
-                    return Err(err);
-                }
-                if barrier {
-                    os::fsync_directory_handle_std(&file_path, file_path_dir.as_deref())?;
-                }
-                let had_old_data_dir = reserved_data_path.is_some();
-                if let Some((old_path, reserved_name, old_dir_file)) = reserved_data_path {
-                    let recovery_name = format!("{RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
-                    match rename_in_same_dir_fd_in_dir(old_dir_file.as_ref(), &reserved_name, &recovery_name, &old_path) {
-                        Ok(()) if barrier => os::fsync_directory_handle_std(&old_path, old_dir_file.as_ref())?,
-                        Ok(()) => {}
-                        Err(err) if err.kind() == ErrorKind::NotFound => {}
-                        Err(err) => return Err(err),
+                    let had_old_data_dir = reserved_data_path.is_some();
+                    if let Some((old_path, reserved_name, old_dir_file)) = reserved_data_path {
+                        let recovery_name = format!("{RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
+                        match rename_in_same_dir_fd_in_dir(old_dir_file.as_ref(), &reserved_name, &recovery_name, &old_path) {
+                            Ok(()) if barrier => os::fsync_directory_handle_std(&old_path, old_dir_file.as_ref())?,
+                            Ok(()) => {}
+                            Err(err) if err.kind() == ErrorKind::NotFound => {}
+                            Err(err) => return Err(err),
+                        }
                     }
-                }
+                    Ok(had_old_data_dir)
+                })();
+                let had_old_data_dir = match publication {
+                    Ok(had_old_data_dir) => had_old_data_dir,
+                    Err(err) => {
+                        if let Some((log, relative)) = logged {
+                            // An owned PREPARED record is sufficient for legacy recovery.
+                            // An unpublished, unchanged key can be handed over with no journal.
+                            let can_handover = match std::fs::symlink_metadata(&destination) {
+                                Ok(metadata) if metadata.is_dir() => {
+                                    let published_dir = open_child_dir_fd(file_path_dir.as_deref(), &tx_name, &destination);
+                                    let transaction_file_matches = |name: &str, expected: &[u8]| {
+                                        read_child_regular_bytes(published_dir.as_ref(), name, &destination.join(name))
+                                            .is_ok_and(|bytes| bytes == expected)
+                                    };
+                                    transaction_file_matches(PREPARED, &journal_raw)
+                                        && transaction_file_matches(STORAGE_FORMAT_FILE_BACKUP, &buf)
+                                        && match target.as_deref() {
+                                            Some(expected) => transaction_file_matches(TARGET, expected),
+                                            None => matches!(
+                                                read_child_regular_bytes(published_dir.as_ref(), TARGET, &destination.join(TARGET)),
+                                                Err(error) if error.kind() == ErrorKind::NotFound
+                                            ),
+                                        }
+                                }
+                                Err(ref error) if error.kind() == ErrorKind::NotFound => {
+                                    read_child_regular_bytes(file_path_dir.as_deref(), STORAGE_FORMAT_FILE, &xl_path)
+                                        .is_ok_and(|current| current == buf)
+                                }
+                                _ => false,
+                            };
+                            if can_handover {
+                                log.handover(transaction, relative).inspect_err(|error| log.fail(error))?;
+                            } else {
+                                // Preserve the INTENT when a write failure leaves ownership uncertain.
+                                log.fail(&err);
+                            }
+                        }
+                        return Err(err);
+                    }
+                };
                 Ok(Ok(Some((
                     old_dir.filter(|_| had_old_data_dir),
                     destination,
@@ -10690,6 +10754,50 @@ mod tests {
 
         assert!(!root.exists(), "physical cleanup finished");
         assert_eq!(log.state(transaction, relative), None, "finished delete must be eligible for checkpoint");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_log_prepare_failure_leaves_only_owned_recovery_evidence() {
+        let _mode = durability_mode_override::set(DurabilityMode::Strict);
+        for fail_after_publication in [false, true] {
+            let (temp, disk, info, root, data_dir, original) = logged_delete_fixture(true).await;
+            let transaction = Uuid::new_v4();
+            let opts = DeleteOptions {
+                recoverable_delete: true,
+                ..Default::default()
+            };
+            let object = disk.io_get_object_path("recovery", "object").expect("object path");
+            let fault_path = if fail_after_publication {
+                object
+                    .join(data_dir.expect("shard directory").to_string())
+                    .join(format!("{RESERVED_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}"))
+            } else {
+                object.join(transaction.to_string())
+            };
+            let _fault = preparation_io_fault::install(&fault_path, || Err(std::io::Error::from(ErrorKind::PermissionDenied)));
+            assert!(
+                disk.try_fused_recoverable_delete_version("recovery", "object", &info, &opts, transaction, None)
+                    .await
+                    .is_err()
+            );
+            let log = disk.delete_log.as_ref().expect("log enabled");
+            assert_eq!(log.state(transaction, Path::new("recovery/object")), None);
+            assert_eq!(std::fs::read(root.join(STORAGE_FORMAT_FILE)).expect("original metadata"), original);
+            let rollback = root.join(transaction.to_string());
+            assert_eq!(rollback.join(PREPARED).exists(), fail_after_publication);
+
+            let disk = reopen_after_crash(&temp, disk).await;
+            assert_eq!(std::fs::read(root.join(STORAGE_FORMAT_FILE)).expect("metadata after replay"), original);
+            assert_eq!(rollback.exists(), fail_after_publication);
+            if fail_after_publication {
+                let inspected = disk
+                    .inspect_delete_transaction("recovery", "object", transaction)
+                    .await
+                    .expect("prepared evidence");
+                assert_eq!(inspected.state, DeleteRecoveryState::NewPrepared);
+            }
+        }
     }
 
     #[cfg(unix)]

@@ -1060,7 +1060,7 @@ impl DeleteLog {
         });
     }
 
-    fn fail(&self, err: &io::Error) {
+    pub(super) fn fail(&self, err: &io::Error) {
         let mut append = self.append.lock();
         if append.failed.is_none() {
             error!(event = EVENT_DELETE_LOG, component = LOG_COMPONENT_ECSTORE, subsystem = LOG_SUBSYSTEM_DELETE_LOG, root = ?self.io_root, error = ?err, "delete log failed; no further delete is acknowledged through it");

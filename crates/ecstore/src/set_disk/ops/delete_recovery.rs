@@ -6961,6 +6961,60 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_log_batch_prepare_preserves_missing_version_and_empty_metadata_semantics() {
+        use crate::disk::FileInfoVersions;
+        use crate::disk::local::{DurabilityMode, durability_mode_override, force_delete_log_for_test};
+
+        let _durability = durability_mode_override::set(DurabilityMode::Strict);
+        let bucket = "delete-log-batch-missing-version";
+        force_delete_log_for_test(true);
+        let (dirs, store, disks) = fixture(bucket).await;
+        force_delete_log_for_test(false);
+
+        let contents = vec![17; 4096];
+        let present = put(&store, bucket, &contents, true).await.expect("retained version");
+        let missing = Uuid::new_v4();
+        let request = FileInfo {
+            version_id: Some(missing),
+            ..Default::default()
+        };
+        let disk = &disks[0];
+        let empty_dir = dirs[0].path().join(bucket).join("empty");
+        std::fs::create_dir(&empty_dir).expect("create empty metadata fixture");
+        std::fs::write(empty_dir.join(STORAGE_FORMAT_FILE), []).expect("write zero-byte metadata");
+
+        let opts = DeleteOptions {
+            old_data_dir: Some(Uuid::new_v4()),
+            recoverable_delete: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            disk.delete_version(bucket, "object", request.clone(), false, opts.clone())
+                .await,
+            Err(DiskError::FileVersionNotFound),
+            "single-object storage deletion retains its missing-version result"
+        );
+        let results = disk
+            .delete_versions_recoverable_with_namespace_owner(
+                bucket,
+                ["object", "empty"]
+                    .into_iter()
+                    .map(|key| FileInfoVersions {
+                        name: key.to_owned(),
+                        versions: vec![request.clone()],
+                        ..Default::default()
+                    })
+                    .collect(),
+                opts,
+                None,
+            )
+            .await;
+        assert_eq!(results, vec![None, Some(DiskError::FileNotFound)]);
+        assert_eq!(body(&store, bucket, Some(present)).await, contents);
+    }
+
     #[tokio::test]
     async fn publish_delete_commits_batch_defers_cleanup_when_budget_is_exhausted_without_failing() {
         let bucket = "batch-commit-budget-zero";
