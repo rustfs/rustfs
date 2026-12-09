@@ -190,20 +190,22 @@ jobs:
         id: run-mcdc
         run: |
           set -euo pipefail
-          help_line="$(rustc +nightly -Z help | grep -E 'coverage-options=' || true)"
+          probe_dir="$(mktemp -d)"
+          trap 'rm -rf "$probe_dir"' EXIT
+          probe_src='pub fn probe(a: bool, b: bool) -> bool { a && b }'
           cov_flags=()
           extra_rustflags=""
-          if printf '%s\n' "$help_line" | grep -qw 'mcdc'; then
+          if rustc +nightly -C instrument-coverage -Z coverage-options=mcdc --crate-name coverage_probe --crate-type lib --emit=obj --out-dir "$probe_dir" - <<< "$probe_src" 2>/dev/null; then
             cov_mode="mcdc"
             cov_flags=(--mcdc)
-          elif printf '%s\n' "$help_line" | grep -qw 'condition'; then
+          elif rustc +nightly -C instrument-coverage -Z coverage-options=condition --crate-name coverage_probe --crate-type lib --emit=obj --out-dir "$probe_dir" - <<< "$probe_src" 2>/dev/null; then
             cov_mode="condition"
             extra_rustflags="-Z coverage-options=condition"
           else
             cov_mode="branch"
             cov_flags=(--branch)
           fi
-          echo "Selected nightly coverage instrumentation mode: ${cov_mode} (${help_line:-no coverage-options help})"
+          echo "Selected nightly coverage instrumentation mode: ${cov_mode}"
           echo "mode=${cov_mode}" >> "$GITHUB_OUTPUT"
           echo "extra_rustflags=${extra_rustflags}" >> "$GITHUB_OUTPUT"
 
