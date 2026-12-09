@@ -1315,10 +1315,18 @@ impl ECStore {
     }
 
     /// The object commit path acquires this sentinel before bucket metadata and
-    /// exact-object namespace locks.
+    /// exact-object namespace locks. Its cache-fence proof lets an
+    /// authoritative bucket metadata read be reused while no bucket creation
+    /// or deletion took the write lock (see `BucketAuthorityFence`).
     pub(crate) async fn acquire_bucket_lifecycle_read_lock(&self, bucket: &str) -> Result<rustfs_lock::NamespaceLockGuard> {
         let lock = self.new_ns_lock(bucket, BUCKET_LIFECYCLE_LOCK_OBJECT).await?;
-        lock.get_read_lock(get_lock_acquire_timeout()).await.map_err(|err| match err {
+        let timeout = get_lock_acquire_timeout();
+        let result = if metadata_sys::bucket_metadata_distributed_cache_enabled() {
+            lock.get_read_lock_with_cache_fence(timeout).await
+        } else {
+            lock.get_read_lock(timeout).await
+        };
+        result.map_err(|err| match err {
             rustfs_lock::error::LockError::QuorumNotReached { required, achieved } => {
                 StorageError::NamespaceLockQuorumUnavailable {
                     mode: "bucket_lifecycle_read",
@@ -2940,6 +2948,7 @@ impl ECStore {
                     &self.ctx,
                     bucket,
                     Some(ns_guard.as_deref().unwrap_or(guard)),
+                    None,
                 )
                 .await?;
             match state {
