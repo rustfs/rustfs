@@ -1311,7 +1311,9 @@ mod tests {
             .await
             .expect("exclusive source scope");
         let destination = disk.get_object_path("bucket", "object").expect("destination metadata scope");
-        let _destination_owner = os::acquire_metadata_mutation_lease(&destination, None).await;
+        let _destination_owner = os::acquire_metadata_mutation_lease(&destination, None)
+            .await
+            .expect("metadata lease");
         for (volume, path) in aliases {
             let expect_rejected = |result: crate::disk::error::Result<()>| {
                 assert!(

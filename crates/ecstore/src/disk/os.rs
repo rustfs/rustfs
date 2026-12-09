@@ -3598,7 +3598,7 @@ pub(crate) struct MetadataMutationLease {
 pub(crate) async fn acquire_metadata_mutation_lease(
     object: &Path,
     owner: Option<Arc<dyn Send + Sync>>,
-) -> Arc<MetadataMutationLease> {
+) -> io::Result<Arc<MetadataMutationLease>> {
     let lock = lookup_metadata_mutation_lock(object);
     acquire_metadata_mutation_lease_with_lock(&lock, owner).await
 }
@@ -3606,18 +3606,19 @@ pub(crate) async fn acquire_metadata_mutation_lease(
 pub(crate) async fn acquire_metadata_mutation_lease_with_lock(
     lock: &MetadataMutationLockHandle,
     owner: Option<Arc<dyn Send + Sync>>,
-) -> Arc<MetadataMutationLease> {
+) -> io::Result<Arc<MetadataMutationLease>> {
     acquire_metadata_mutation_lease_allowing(lock, owner, None).await
 }
 
 /// Like `acquire_metadata_mutation_lease_with_lock`, but the logged delete
 /// `allowed` (the caller's own) keeps depending on the delete log. Any other
 /// logged delete of the object is handed over before the lease is returned.
+/// A failed handover leaves its tag in place and prevents this mutation.
 pub(crate) async fn acquire_metadata_mutation_lease_allowing(
     lock: &MetadataMutationLockHandle,
     owner: Option<Arc<dyn Send + Sync>>,
     allowed: Option<uuid::Uuid>,
-) -> Arc<MetadataMutationLease> {
+) -> io::Result<Arc<MetadataMutationLease>> {
     let lease = Arc::new(MetadataMutationLease {
         _guard: Arc::clone(&lock.0.gate).lock_owned().await,
         _lock: lock.clone(),
@@ -3625,50 +3626,44 @@ pub(crate) async fn acquire_metadata_mutation_lease_allowing(
     });
     let pending = logged_deletes(lock, allowed);
     let Some(first) = pending.first() else {
-        return lease;
+        return Ok(lease);
     };
     let queue = disk_blocking_queue_for_path(first.path());
-    let transaction = first.transaction();
     let handover_lease = Arc::clone(&lease);
     let lock = lock.clone();
     // Keep the metadata lock and its parent owner in the queued job even if
     // the async waiter disappears. A tag is removed only after its handover.
-    if let Err(error) = queue
+    queue
         .run_fsync_cancellable(move |_| {
             let _lease = handover_lease;
             for delete in pending {
                 let transaction = delete.transaction();
-                if let Err(error) = delete.handover() {
-                    abort_delete_log_handover(transaction, &error);
-                }
+                delete
+                    .handover()
+                    .inspect_err(|error| log_failed_delete_handover(transaction, error))?;
                 unregister_logged_delete(&lock, transaction);
             }
             Ok(())
         })
-        .await
-    {
-        abort_delete_log_handover(transaction, &error);
-    }
-    lease
+        .await?;
+    Ok(lease)
 }
 
 const EVENT_DELETE_LOG_HANDOVER: &str = "delete_log_handover";
 const LOG_COMPONENT_ECSTORE: &str = "ecstore";
 const LOG_SUBSYSTEM_DISK_OS: &str = "disk_os";
 
-fn abort_delete_log_handover(transaction: uuid::Uuid, error: &io::Error) -> ! {
+fn log_failed_delete_handover(transaction: uuid::Uuid, error: &io::Error) {
     tracing::error!(
         event = EVENT_DELETE_LOG_HANDOVER,
         component = LOG_COMPONENT_ECSTORE,
         subsystem = LOG_SUBSYSTEM_DISK_OS,
-        result = "aborting",
+        result = "failed",
         %transaction,
         error_kind = ?error.kind(),
         raw_os_error = ?error.raw_os_error(),
         "Delete log handover failed"
     );
-    // Replay on restart restores a state the legacy protocol can settle.
-    std::process::abort();
 }
 
 /// A delete whose durability still depends on its disk's delete log.
@@ -10137,7 +10132,11 @@ mod tests {
             completed: AtomicUsize::new(0),
         });
         register_logged_delete(&lock, first.clone());
-        drop(acquire_metadata_mutation_lease_allowing(&lock, None, Some(first.transaction)).await);
+        drop(
+            acquire_metadata_mutation_lease_allowing(&lock, None, Some(first.transaction))
+                .await
+                .expect("the delete can acquire its own lease"),
+        );
         assert_eq!(first.completed.load(Ordering::Acquire), 0, "the delete can continue its own transaction");
         let second = Arc::new(Handover {
             path,
@@ -10166,7 +10165,8 @@ mod tests {
         release_tx.send(()).expect("release handover");
         let next = tokio::time::timeout(Duration::from_secs(10), acquire_metadata_mutation_lease_with_lock(&lock, None))
             .await
-            .expect("the next mutation can acquire the lease after both handovers");
+            .expect("the next mutation can acquire the lease after both handovers")
+            .expect("both handovers succeeded");
         assert_eq!(first.completed.load(Ordering::Acquire), 1);
         assert_eq!(second.completed.load(Ordering::Acquire), 1);
         assert!(logged_deletes(&lock, None).is_empty());
@@ -10177,6 +10177,49 @@ mod tests {
             "an active lease keeps the same entry in the weak registry"
         );
         drop((next, queue));
+    }
+
+    #[tokio::test]
+    async fn failed_metadata_handover_retains_tag_and_blocks_later_mutations() {
+        struct FailingHandover {
+            path: PathBuf,
+            transaction: uuid::Uuid,
+        }
+
+        impl LoggedDeleteHandover for FailingHandover {
+            fn path(&self) -> &Path {
+                &self.path
+            }
+
+            fn transaction(&self) -> uuid::Uuid {
+                self.transaction
+            }
+
+            fn handover(&self) -> io::Result<()> {
+                Err(io::Error::from(io::ErrorKind::StorageFull))
+            }
+        }
+
+        let root = tempdir().expect("drive");
+        let path = root.path().join("bucket/key");
+        let lock = lookup_metadata_mutation_lock(&path);
+        let transaction = uuid::Uuid::new_v4();
+        register_logged_delete(
+            &lock,
+            Arc::new(FailingHandover {
+                path: path.clone(),
+                transaction,
+            }),
+        );
+
+        for _ in 0..2 {
+            let result = acquire_metadata_mutation_lease(&path, None).await;
+            assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::StorageFull));
+            assert_eq!(logged_deletes(&lock, None).len(), 1, "handover tag must survive failure");
+        }
+
+        let other = root.path().join("bucket/other");
+        assert!(acquire_metadata_mutation_lease(&other, None).await.is_ok());
     }
 
     #[tokio::test]

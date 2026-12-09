@@ -397,7 +397,7 @@ impl LocalDisk {
                     }
                 }
                 let target = self.get_object_path(&publication.lineage.bucket, &publication.lineage.object)?;
-                let target_owner = os::acquire_metadata_mutation_lease(&target, store.owner.clone()).await;
+                let target_owner = os::acquire_metadata_mutation_lease(&target, store.owner.clone()).await?;
                 if !resuming {
                     let raw = store
                         .read_target(&publication)
@@ -611,7 +611,7 @@ impl LocalDisk {
                 return Err(DiskError::ConditionalDeleteConflict);
             }
             let target = self.get_object_path(&publication.lineage.bucket, &publication.lineage.object)?;
-            let _target_owner = os::acquire_metadata_mutation_lease(&target, store.owner.clone()).await;
+            let _target_owner = os::acquire_metadata_mutation_lease(&target, store.owner.clone()).await?;
             // The private target-DD anchor proves this actual participant's
             // source validation and drained Init. Common target FI cannot.
             return Ok(MultipartSourceResponse::TerminalConfirmed(
@@ -637,7 +637,7 @@ impl LocalDisk {
             return Err(DiskError::ConditionalDeleteConflict);
         }
         let target = self.get_object_path(&publication.lineage.bucket, &publication.lineage.object)?;
-        let _target_owner = os::acquire_metadata_mutation_lease(&target, store.owner.clone()).await;
+        let _target_owner = os::acquire_metadata_mutation_lease(&target, store.owner.clone()).await?;
         if require_target {
             let expected_publication = publication.clone();
             let physical_slot = store.physical_slot;
@@ -2213,7 +2213,9 @@ mod tests {
             let logical = fixture.disks[0]
                 .get_object_path("bucket", "object")
                 .expect("configured target ownership key");
-            let owner = os::acquire_metadata_mutation_lease(&logical, store.owner.clone()).await;
+            let owner = os::acquire_metadata_mutation_lease(&logical, store.owner.clone())
+                .await
+                .expect("metadata lease");
             assert!(
                 store.restore_exact_target(&failed_state, Some(owner.clone())).await.is_err(),
                 "a historical failed context cannot restore its prior target over a new publication"
@@ -2577,7 +2579,8 @@ mod tests {
                 &disk.get_object_path("bucket", "object").expect("configured metadata key"),
                 None,
             )
-            .await;
+            .await
+            .expect("metadata lease");
             let lease =
                 os::acquire_rename_data_mutation_lease_with_owner(&disk.root, "bucket", &target_object, None, Some(metadata))
                     .await;
@@ -2605,7 +2608,8 @@ mod tests {
                 &disk.get_object_path("bucket", "object").expect("configured metadata key"),
                 None,
             )
-            .await;
+            .await
+            .expect("metadata lease");
             let lease =
                 os::acquire_rename_data_mutation_lease_with_owner(&disk.root, "bucket", &target_object, None, Some(metadata))
                     .await;

@@ -788,7 +788,9 @@ async fn guarded_delete_queued_before_replacement_rejects_stale_generation() {
         .await
         .expect("write original metadata");
     let transaction = Uuid::new_v4();
-    let owner = os::acquire_metadata_mutation_lease(&disk.get_object_path("bucket", object).expect("object path"), None).await;
+    let owner = os::acquire_metadata_mutation_lease(&disk.get_object_path("bucket", object).expect("object path"), None)
+        .await
+        .expect("metadata lease");
     let mut deletion = Box::pin(disk.delete_versions_guarded_recoverable(
         "bucket",
         vec![guarded_delete_group(original.clone(), expected)],
@@ -9763,7 +9765,9 @@ async fn retired_marker_condition_preserves_replacements_and_other_versions() {
         );
     }
     disk.write_metadata("", bucket, object, old.clone()).await.unwrap();
-    let lease = os::acquire_metadata_mutation_lease(&disk.get_object_path(bucket, object).unwrap(), None).await;
+    let lease = os::acquire_metadata_mutation_lease(&disk.get_object_path(bucket, object).unwrap(), None)
+        .await
+        .expect("metadata lease");
     let pending = tokio::spawn({
         let disk = disk.clone();
         let request = request.clone();

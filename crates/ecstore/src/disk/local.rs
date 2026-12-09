@@ -10938,7 +10938,7 @@ impl LocalDisk {
         // Lock ordering: metadata_lock -> volume_lock -> namespace_lock.
         let metadata_lock = os::lookup_metadata_mutation_lock(&object_path);
         let mut namespace_owner: Option<Arc<dyn Send + Sync>> =
-            Some(os::acquire_metadata_mutation_lease_with_lock(&metadata_lock, namespace_owner).await);
+            Some(os::acquire_metadata_mutation_lease_with_lock(&metadata_lock, namespace_owner).await?);
         let mut volume_lock_opt = None;
         if opts.recoverable_delete || (opts.undo_write && opts.undo_delete) || opts.expected_overwrite.is_some() {
             let volume_lock = os::disk_volume_mutation_lock(&self.root, volume);
@@ -11835,7 +11835,7 @@ impl LocalDisk {
         {
             if opt.old_data_dir == Some(transaction_id) {
                 let object_path = self.get_object_path(volume, object)?;
-                namespace_owner = Some(os::acquire_metadata_mutation_lease(&object_path, namespace_owner).await);
+                namespace_owner = Some(os::acquire_metadata_mutation_lease(&object_path, namespace_owner).await?);
                 let handled = self
                     .finish_delete_transaction_with_namespace_owner(
                         volume,
@@ -12046,7 +12046,7 @@ impl LocalDisk {
             // A snapshot may postpone this mutation until after the caller's
             // object lock is released. Recheck metadata and recovery obligations
             // under the same metadata -> namespace order as normal publication.
-            let owner = os::acquire_metadata_mutation_lease(&self.get_object_path(volume, object)?, namespace_owner).await;
+            let owner = os::acquire_metadata_mutation_lease(&self.get_object_path(volume, object)?, namespace_owner).await?;
             if self.has_delete_transaction_evidence(volume, object).await? {
                 return Err(DiskError::DiskOngoingReq);
             }
@@ -12924,7 +12924,7 @@ impl LocalDisk {
         pool_meta_native::reject_noncanonical_object(&self.root, volume, path)?;
         let object_path = self.get_object_path(volume, path)?;
         let mut namespace_owner: Option<Arc<dyn Send + Sync>> =
-            Some(os::acquire_metadata_mutation_lease(&object_path, namespace_owner).await);
+            Some(os::acquire_metadata_mutation_lease(&object_path, namespace_owner).await?);
         if opts.recoverable_delete || (opts.undo_write && opts.undo_delete) {
             let volume_guard = os::disk_volume_mutation_lock(&self.root, volume).read_owned().await;
             namespace_owner = Some(Arc::new((namespace_owner, volume_guard)));
@@ -19113,7 +19113,7 @@ impl DiskAPI for LocalDisk {
                 )
                 .await?;
             let owner = self.usage_watch_binding.owner(volume, Some(authority.clone()));
-            let owner: Option<Arc<dyn Send + Sync>> = Some(os::acquire_metadata_mutation_lease(&object_path, owner).await);
+            let owner: Option<Arc<dyn Send + Sync>> = Some(os::acquire_metadata_mutation_lease(&object_path, owner).await?);
             return self
                 .reconcile_transition_state_metadata(volume, path, fi.version_id, condition, owner, authority)
                 .await;
@@ -19127,7 +19127,7 @@ impl DiskAPI for LocalDisk {
             self.usage_watch_binding.owner(volume, source_owner)
         };
         let namespace_owner: Option<Arc<dyn Send + Sync>> =
-            Some(os::acquire_metadata_mutation_lease(&object_path, source_owner).await);
+            Some(os::acquire_metadata_mutation_lease(&object_path, source_owner).await?);
         if !fi.metadata.is_empty() || opts.audited_replica_patch.is_some() {
             let file_path = self.io_get_object_path(volume, path)?;
 
@@ -19284,7 +19284,7 @@ impl DiskAPI for LocalDisk {
         let object_path = self.get_object_path(volume, path)?;
         let source_owner = self.multipart_source_owner(volume, path, false, true, None).await?;
         let namespace_owner: Option<Arc<dyn Send + Sync>> =
-            Some(os::acquire_metadata_mutation_lease(&object_path, source_owner).await);
+            Some(os::acquire_metadata_mutation_lease(&object_path, source_owner).await?);
         self.write_metadata_with_namespace_owner(volume, path, fi, namespace_owner)
             .await
     }

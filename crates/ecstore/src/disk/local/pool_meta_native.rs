@@ -363,7 +363,7 @@ impl LocalDisk {
         }
         let object_key = self.get_object_path(RUSTFS_META_BUCKET, OBJECT)?;
         let object_dir = self.io_get_object_path(RUSTFS_META_BUCKET, OBJECT)?;
-        let owner = os::acquire_metadata_mutation_lease(&object_key, owner).await;
+        let owner = os::acquire_metadata_mutation_lease(&object_key, owner).await?;
         let current = read_optional(&object_dir.join(STORAGE_FORMAT_FILE), &self.publication_root)
             .await?
             .ok_or(DiskError::ConditionalDeleteConflict)?;
@@ -529,7 +529,7 @@ impl LocalDisk {
         if matches!(request, PoolMetaNativeRecoveryRequest::InspectIdentity { .. }) {
             let identity_key = self.get_object_path(RUSTFS_META_BUCKET, "pool.bin.identity")?;
             let identity_dir = self.io_get_object_path(RUSTFS_META_BUCKET, "pool.bin.identity")?;
-            let metadata = os::acquire_metadata_mutation_lease(&identity_key, None).await;
+            let metadata = os::acquire_metadata_mutation_lease(&identity_key, None).await?;
             let owner: Arc<dyn Send + Sync> = Arc::new(metadata);
             let _identity_owner = os::acquire_namespace_mutation_lease_with_owner(&identity_dir, Some(owner)).await;
             let disk_id = self.get_disk_id().await?.ok_or(DiskError::UnformattedDisk)?;
@@ -545,8 +545,8 @@ impl LocalDisk {
         // the final rename and directory sync, including cancelled RPCs.
         let identity_key = self.get_object_path(RUSTFS_META_BUCKET, "pool.bin.identity")?;
         let identity_dir = self.io_get_object_path(RUSTFS_META_BUCKET, "pool.bin.identity")?;
-        let identity_metadata = os::acquire_metadata_mutation_lease(&identity_key, None).await;
-        let metadata = os::acquire_metadata_mutation_lease(&object_key, None).await;
+        let identity_metadata = os::acquire_metadata_mutation_lease(&identity_key, None).await?;
+        let metadata = os::acquire_metadata_mutation_lease(&object_key, None).await?;
         #[cfg(unix)]
         if matches!(request, PoolMetaNativeRecoveryRequest::Apply { .. }) {
             self.pool_meta_durable_head.lock().take();
@@ -1047,7 +1047,7 @@ mod tests {
     async fn pool_meta_native_receipt_late_cancellation_guard_discards_a_seeded_candidate() {
         let (_dir, disk, _, _, _) = replacement().await;
         let key = disk.get_object_path(RUSTFS_META_BUCKET, OBJECT).expect("head key");
-        let owner = os::acquire_metadata_mutation_lease(&key, None).await;
+        let owner = os::acquire_metadata_mutation_lease(&key, None).await.expect("metadata lease");
         {
             let _cancelled = ReceiptMutationGuard::new(&disk.pool_meta_durable_head, owner.clone());
             assert!(disk.pool_meta_durable_head.lock().is_some());
@@ -1055,7 +1055,7 @@ mod tests {
         assert!(disk.pool_meta_durable_head.lock().is_none());
         drop(owner);
         advance_receipt_fixture(&disk, 12, false, false).await;
-        let owner = os::acquire_metadata_mutation_lease(&key, None).await;
+        let owner = os::acquire_metadata_mutation_lease(&key, None).await.expect("metadata lease");
         {
             let mut completed = ReceiptMutationGuard::new(&disk.pool_meta_durable_head, owner);
             completed.complete();

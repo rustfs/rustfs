@@ -21323,7 +21323,9 @@ async fn bulk_delete_releases_completed_keys_while_an_unrelated_disk_transaction
     let held_path = disk.join("z-held");
     let done_meta = disk.join("a-done/xl.meta");
     assert!(done_meta.is_file() && held_path.join("xl.meta").is_file());
-    let held = crate::disk::os::acquire_metadata_mutation_lease(&held_path, None).await;
+    let held = crate::disk::os::acquire_metadata_mutation_lease(&held_path, None)
+        .await
+        .expect("metadata lease");
     let keys: Vec<_> = std::iter::once("a-done".to_owned())
         .chain((0..32).map(|i| format!("middle-{i:02}")))
         .chain(std::iter::once("z-held".to_owned()))

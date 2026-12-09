@@ -2587,7 +2587,7 @@ impl LocalDisk {
             return Err(DiskError::InvalidPath);
         }
         let root = self.get_object_path(volume, object)?;
-        let owner = os::acquire_metadata_mutation_lease(&root, None).await;
+        let owner = os::acquire_metadata_mutation_lease(&root, None).await?;
         let lease = os::acquire_namespace_mutation_lease_with_owner(&root, Some(owner)).await;
         let volume = volume.to_owned();
         let object = object.to_owned();
@@ -2619,7 +2619,7 @@ impl LocalDisk {
             return Err(DiskError::InvalidPath);
         }
         let object_path = self.get_object_path(volume, object)?;
-        let owner: Option<Arc<dyn Send + Sync>> = Some(os::acquire_metadata_mutation_lease(&object_path, None).await);
+        let owner: Option<Arc<dyn Send + Sync>> = Some(os::acquire_metadata_mutation_lease(&object_path, None).await?);
         self.delete_recovery_inspect_owned(volume, object, transaction, owner).await
     }
 
@@ -2950,7 +2950,7 @@ impl LocalDisk {
             return Err(DiskError::InvalidPath);
         }
         let object_path = self.get_object_path(volume, object)?;
-        let metadata_owner = os::acquire_metadata_mutation_lease(&object_path, namespace_owner).await;
+        let metadata_owner = os::acquire_metadata_mutation_lease(&object_path, namespace_owner).await?;
         let volume_guard = os::disk_volume_mutation_lock(&self.root, volume).read_owned().await;
         let owner: Option<Arc<dyn Send + Sync>> = Some(Arc::new((metadata_owner, volume_guard)));
         self.delete_recovery_settle_owned(volume, object, transaction, expected_fingerprint, action, owner)
@@ -4074,6 +4074,7 @@ impl LocalDisk {
                     }
                 }
                 let staged_dir = staged.keep();
+                let mut directory_published = false;
                 let publication = (|| -> std::io::Result<bool> {
                     os::record_native_publication(&destination);
                     if let Err(err) = reserve
@@ -4082,6 +4083,7 @@ impl LocalDisk {
                         let _ = std::fs::remove_dir_all(&staged_dir);
                         return Err(err);
                     }
+                    directory_published = true;
                     let old_data_path = old_dir
                         .map(|uuid| (uuid.to_string(), file_path.join(uuid.to_string())))
                         .filter(|(_, p)| old_data_dir_state.unwrap_or_else(|| p.is_dir()));
@@ -4187,14 +4189,14 @@ impl LocalDisk {
                         if let Some((log, relative)) = logged {
                             // An owned PREPARED record is sufficient for legacy recovery.
                             // An unpublished, unchanged key can be handed over with no journal.
-                            let can_handover = match std::fs::symlink_metadata(&destination) {
+                            let (can_handover, cancelled) = match std::fs::symlink_metadata(&destination) {
                                 Ok(metadata) if metadata.is_dir() => {
                                     let published_dir = open_child_dir_fd(file_path_dir.as_deref(), &tx_name, &destination);
                                     let transaction_file_matches = |name: &str, expected: &[u8]| {
                                         read_child_regular_bytes(published_dir.as_ref(), name, &destination.join(name))
                                             .is_ok_and(|bytes| bytes == expected)
                                     };
-                                    transaction_file_matches(PREPARED, &journal_raw)
+                                    let owns_transaction = transaction_file_matches(PREPARED, &journal_raw)
                                         && transaction_file_matches(STORAGE_FORMAT_FILE_BACKUP, &buf)
                                         && match target.as_deref() {
                                             Some(expected) => transaction_file_matches(TARGET, expected),
@@ -4202,15 +4204,21 @@ impl LocalDisk {
                                                 read_child_regular_bytes(published_dir.as_ref(), TARGET, &destination.join(TARGET)),
                                                 Err(error) if error.kind() == ErrorKind::NotFound
                                             ),
-                                        }
+                                        };
+                                    (owns_transaction, false)
                                 }
                                 Err(ref error) if error.kind() == ErrorKind::NotFound => {
-                                    read_child_regular_bytes(file_path_dir.as_deref(), STORAGE_FORMAT_FILE, &xl_path)
-                                        .is_ok_and(|current| current == buf)
+                                    let unchanged = read_child_regular_bytes(file_path_dir.as_deref(), STORAGE_FORMAT_FILE, &xl_path)
+                                        .is_ok_and(|current| current == buf);
+                                    // ENOSPC from the initial rename leaves the key untouched.
+                                    // Other rename failures may have an indeterminate outcome.
+                                    (unchanged, unchanged && !directory_published && err.kind() == ErrorKind::StorageFull)
                                 }
-                                _ => false,
+                                _ => (false, false),
                             };
-                            if can_handover {
+                            if cancelled {
+                                log.cancel_unpublished(transaction, relative).inspect_err(|error| log.fail(error))?;
+                            } else if can_handover {
                                 log.handover(transaction, relative).inspect_err(|error| log.fail(error))?;
                             } else {
                                 // Preserve the INTENT when a write failure leaves ownership uncertain.
@@ -4331,7 +4339,7 @@ impl LocalDisk {
             namespace_owner,
             cached_receipt.is_some().then_some(transaction),
         )
-        .await;
+        .await?;
         let volume_guard = volume_lock.clone().read_owned().await;
         let owner: Option<Arc<dyn Send + Sync>> = Some(Arc::new((metadata_owner, volume_guard)));
         let rollback = root.join(transaction.to_string());
@@ -4659,7 +4667,7 @@ impl LocalDisk {
         let fast_entry = cached_journal_raw.is_some();
         let metadata_owner =
             os::acquire_metadata_mutation_lease_allowing(&metadata_lock, namespace_owner, fast_entry.then_some(transaction))
-                .await;
+                .await?;
         let volume_guard = volume_lock.read_owned().await;
         let owner: Option<Arc<dyn Send + Sync>> = Some(Arc::new((metadata_owner, volume_guard)));
         let rollback = root.join(transaction.to_string());
@@ -5562,7 +5570,9 @@ mod tests {
             .await
             .expect("corrupt source");
         let object_path = disk.get_object_path("recovery", "object").expect("object mutation path");
-        let held = os::acquire_metadata_mutation_lease(&object_path, None).await;
+        let held = os::acquire_metadata_mutation_lease(&object_path, None)
+            .await
+            .expect("metadata lease");
         let groups = ["object", "corrupt", "healthy"]
             .into_iter()
             .map(|name| super::super::FileInfoVersions {
