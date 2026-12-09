@@ -14,6 +14,7 @@
 
 //! HeadObject path.
 
+use super::get_response::if_range_matches;
 use super::veeam_sosapi;
 use super::*;
 
@@ -534,7 +535,7 @@ impl DefaultObjectUsecase {
                 // Parse part number from Option<i32> to Option<usize> with validation
                 let part_number: Option<usize> = parse_part_number_i32_to_usize(raw_part_number, "HEAD")?;
 
-                let rs = range.map(byte_range_to_http_range_spec).transpose()?;
+                let mut rs = range.map(byte_range_to_http_range_spec).transpose()?;
 
                 if rs.is_some() && part_number.is_some() {
                     return Err(s3_error!(InvalidArgument, "range and part_number invalid"));
@@ -699,6 +700,15 @@ impl DefaultObjectUsecase {
                 // with: it is the only one a client has seen for this object.
                 let response_etag =
                     crate::storage::sse::read_response_etag(&bucket, &key, &info.user_defined, info.etag.as_deref()).await;
+                // A stale If-Range validator drops the range exactly as on GET: the response
+                // must describe the representation the validator names, so a client never
+                // splices a partial body from a different object.
+                if rs.is_some()
+                    && let Some(value) = req.headers().get(http::header::IF_RANGE)
+                    && !if_range_matches(value.to_str().unwrap_or_default(), response_etag.as_deref(), info.mod_time)
+                {
+                    rs = None;
+                }
                 let conditions = check_preconditions_with_etag(req.headers(), &info, response_etag.as_deref());
                 if conditions.is_err() && !replication_check {
                     let principal = SseKmsPrincipal::from_request(&req);
@@ -721,10 +731,19 @@ impl DefaultObjectUsecase {
                 let content_type = info.content_type.clone();
                 let last_modified = info.mod_time.map(timestamp);
 
-                let content_length = info.get_actual_size().map_err(|e| {
+                let mut content_length = info.get_actual_size().map_err(|e| {
                     error!(error = %e, "Failed to resolve actual object size");
                     ApiError::from(e)
                 })?;
+                let content_range = if let Some(rs) = &rs {
+                    let total_size = content_length;
+                    let (start, length) = rs.get_offset_length(total_size).map_err(ApiError::from)?;
+                    content_length = length;
+                    let start = start as i64;
+                    Some(format!("bytes {}-{}/{}", start, start + length - 1, total_size))
+                } else {
+                    None
+                };
 
                 let metadata_map = &info.user_defined;
                 let HeadSseResponseFields {
@@ -816,6 +835,14 @@ impl DefaultObjectUsecase {
                 // CORS layer instead. In case both are applicable, this bucket-level CORS logic
                 // takes precedence for these read operations.
                 let mut response = read_answer(&bucket, req.method(), req.headers(), output).await;
+                if let Some(content_range) = content_range {
+                    response.headers.insert(
+                        http::header::CONTENT_RANGE,
+                        HeaderValue::from_str(&content_range)
+                            .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "invalid content range"))?,
+                    );
+                    response.status = Some(StatusCode::PARTIAL_CONTENT);
+                }
 
                 // Emit additional-checksum headers (XXHash3/64/128, SHA-512) that s3s cannot
                 // carry on the typed HeadObjectOutput (#1257).
