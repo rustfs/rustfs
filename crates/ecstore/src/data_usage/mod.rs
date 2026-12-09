@@ -514,19 +514,48 @@ pub fn live_bucket_usage_computations() -> u64 {
 }
 
 /// Deferred persist thresholds for compression totals: persist after this many
-/// operations recorded, but no more often than the min interval.
+/// operations recorded, but no more often than the min interval when a prior
+/// persist is already in flight or recently completed.
 const COMPRESSION_PERSIST_BATCH_SIZE: u64 = 100;
 const COMPRESSION_PERSIST_MIN_INTERVAL: Duration = Duration::from_secs(30);
+/// Serializes background and shutdown compression total flushes using an owned
+/// RAII guard so cancellation or panic can never leave persistence permanently wedged,
+/// and graceful shutdown awaits any in-flight spawned flush before exiting.
+///
+/// Lock order: `COMPRESSION_PERSIST_SERIALIZER` -> `COMPRESSION_TOTAL_MEMORY_CACHE`.
+/// Background hot-path callers only use non-blocking `try_lock_owned`.
+static COMPRESSION_PERSIST_SERIALIZER: LazyLock<Arc<tokio::sync::Mutex<()>>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Mutex::new(())));
 
-/// In-memory compression accumulator with debounced persistence state.
+fn compression_info_is_zero(info: &CompressionTotalInfo) -> bool {
+    info.original_bytes_total == 0 && info.compressed_bytes_total == 0 && info.compression_operations_total == 0
+}
+
+fn merge_compression_info(base: &CompressionTotalInfo, delta: &CompressionTotalInfo) -> CompressionTotalInfo {
+    CompressionTotalInfo {
+        original_bytes_total: base.original_bytes_total.saturating_add(delta.original_bytes_total),
+        compressed_bytes_total: base.compressed_bytes_total.saturating_add(delta.compressed_bytes_total),
+        compression_operations_total: base
+            .compression_operations_total
+            .saturating_add(delta.compression_operations_total),
+    }
+}
+
+/// In-memory compression accumulator with debounced, delta-merged persistence state.
 #[derive(Debug, Clone)]
 struct CompressionTotalState {
     info: CompressionTotalInfo,
+    /// Unpersisted local delta accumulated by this node since initialization or last flush.
+    pending_delta: CompressionTotalInfo,
+    /// True only when this node has unpersisted compression increments to write.
+    dirty: bool,
+    /// True once at least one automatic/manual persist has fired in this process.
+    has_persisted_once: bool,
     /// Operations recorded since the last persist attempt.
     ops_since_persist: u64,
     /// When the last persist was attempted (used for min-interval gating).
     last_persist: tokio::time::Instant,
-    /// When `true`, recording is skipped (embedded mode without observability).
+    /// When `false`, recording is skipped (embedded mode without observability).
     inited: bool,
 }
 
@@ -534,6 +563,9 @@ impl Default for CompressionTotalState {
     fn default() -> Self {
         Self {
             info: CompressionTotalInfo::default(),
+            pending_delta: CompressionTotalInfo::default(),
+            dirty: false,
+            has_persisted_once: false,
             ops_since_persist: 0,
             last_persist: tokio::time::Instant::now(),
             inited: false,
@@ -3440,25 +3472,114 @@ where
     })
 }
 
-/// Persist the current in-memory compression total to the backend.
-/// Resets the debounce counter so the next auto-persist won't fire
-/// immediately after this manual flush (intended for shutdown paths).
-/// Storage will not be triggered when uninitialized.
+/// Persist any dirty in-memory compression delta to the backend.
+///
+/// Awaits and serializes with any in-flight background flush first so graceful
+/// shutdown neither races a background write nor drops its restored delta.
+/// Nodes that recorded zero compression operations since initialization or
+/// their last flush exit immediately with zero distributed lock or storage I/O,
+/// avoiding multi-node shutdown stampedes on `.rustfs.sys/buckets/.compression.json`.
 pub fn store_compression_total_in_backend() -> BoxFuture<'static, ()> {
     Box::pin(async move {
-        let snapshot = {
-            let mut guard = COMPRESSION_TOTAL_MEMORY_CACHE.write().await;
-            let Some(state) = guard.as_mut() else {
-                return;
-            };
-            if !state.inited {
-                return;
-            }
-            state.ops_since_persist = 0;
-            state.last_persist = tokio::time::Instant::now();
-            state.info.clone()
+        let _persist_guard = COMPRESSION_PERSIST_SERIALIZER.lock().await;
+        let Some(delta) = take_pending_compression_delta_for_flush(true).await else {
+            return;
         };
-        try_flush_compression_total(&snapshot).await;
+        flush_compression_delta(&delta, true).await;
+    })
+}
+
+async fn take_pending_compression_delta_for_flush(force: bool) -> Option<CompressionTotalInfo> {
+    let mut guard = COMPRESSION_TOTAL_MEMORY_CACHE.write().await;
+    let state = guard.as_mut()?;
+    if !state.inited || !state.dirty || compression_info_is_zero(&state.pending_delta) {
+        state.dirty = false;
+        return None;
+    }
+    if !force {
+        let elapsed = state.last_persist.elapsed();
+        let first_full_batch = !state.has_persisted_once && state.ops_since_persist >= COMPRESSION_PERSIST_BATCH_SIZE;
+        let interval_ready = elapsed >= COMPRESSION_PERSIST_MIN_INTERVAL;
+        if !(first_full_batch || interval_ready) {
+            return None;
+        }
+    }
+    let delta = std::mem::take(&mut state.pending_delta);
+    state.dirty = false;
+    state.has_persisted_once = true;
+    state.ops_since_persist = 0;
+    state.last_persist = tokio::time::Instant::now();
+    Some(delta)
+}
+
+async fn restore_unflushed_compression_delta(delta: &CompressionTotalInfo) {
+    if compression_info_is_zero(delta) {
+        return;
+    }
+    let mut guard = COMPRESSION_TOTAL_MEMORY_CACHE.write().await;
+    if let Some(state) = guard.as_mut()
+        && state.inited
+    {
+        state.pending_delta = merge_compression_info(&state.pending_delta, delta);
+        state.dirty = true;
+    }
+}
+
+/// Atomically read-modify-write `delta` into `.rustfs.sys/buckets/.compression.json`
+/// under a single held distributed exclusive write lock so concurrent writers
+/// across a multi-node cluster accumulate rather than clobbering one another's totals.
+pub fn flush_compression_delta_to_store(
+    store: Arc<ECStore>,
+    delta: &CompressionTotalInfo,
+) -> BoxFuture<'_, Result<CompressionTotalInfo, Error>> {
+    Box::pin(async move {
+        let delta_copy = delta.clone();
+        let store_for_lock = store.clone();
+        let merged = crate::config::com::with_config_object_write_lock(
+            store,
+            DATA_COMPRESSION_TOTAL_NAME_PATH.to_string(),
+            move |write_guard| async move {
+                let existing = match crate::config::com::read_config_no_lock(
+                    store_for_lock.clone(),
+                    &DATA_COMPRESSION_TOTAL_NAME_PATH,
+                )
+                .await
+                {
+                    Ok(data) => serde_json::from_slice::<CompressionTotalInfo>(&data)
+                        .map_err(|e| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?,
+                    Err(Error::ConfigNotFound) => CompressionTotalInfo::default(),
+                    Err(e) => return Err(e),
+                };
+                let merged = merge_compression_info(&existing, &delta_copy);
+                let data = serde_json::to_vec(&merged)
+                    .map_err(|e| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
+                let mut opts = ObjectOptions {
+                    max_parity: true,
+                    write_completion: crate::object_api::WriteCompletion::TailDrained,
+                    ..Default::default()
+                };
+                opts.add_write_commit_guard(&write_guard);
+                crate::config::com::save_config_with_opts_quiet(store_for_lock, &DATA_COMPRESSION_TOTAL_NAME_PATH, data, &opts)
+                    .await?;
+                Ok::<CompressionTotalInfo, Error>(merged)
+            },
+        )
+        .await??;
+
+        let mut guard = COMPRESSION_TOTAL_MEMORY_CACHE.write().await;
+        if let Some(state) = guard.as_mut()
+            && state.inited
+        {
+            // Bring our local view up to at least the durable backend total plus any newer in-memory delta.
+            let with_pending = merge_compression_info(&merged, &state.pending_delta);
+            state.info.original_bytes_total = state.info.original_bytes_total.max(with_pending.original_bytes_total);
+            state.info.compressed_bytes_total = state.info.compressed_bytes_total.max(with_pending.compressed_bytes_total);
+            state.info.compression_operations_total = state
+                .info
+                .compression_operations_total
+                .max(with_pending.compression_operations_total);
+        }
+        Ok(merged)
     })
 }
 
@@ -3507,55 +3628,98 @@ pub fn load_compression_total_from_memory() -> BoxFuture<'static, Option<Compres
 }
 
 /// Record a compression operation. Accumulates totals in memory and triggers a
-/// background persist to backend after every `COMPRESSION_PERSIST_BATCH_SIZE`
-/// operations, gated by a minimum interval to avoid excessive IO under high
-/// throughput.
+/// single-flight background delta persist to backend after `COMPRESSION_PERSIST_BATCH_SIZE`
+/// operations, gated by `COMPRESSION_PERSIST_MIN_INTERVAL` after the initial flush
+/// to avoid excessive distributed lock IO under high throughput.
 pub fn record_compression_total_memory(original_size: u64, compressed_size: u64) -> BoxFuture<'static, ()> {
     Box::pin(async move {
-        let mut guard = COMPRESSION_TOTAL_MEMORY_CACHE.write().await;
-        let Some(state) = guard.as_mut() else {
-            error!("compression total memory cache not initialized, discarding record");
-            return;
+        let flush_work = {
+            let mut guard = COMPRESSION_TOTAL_MEMORY_CACHE.write().await;
+            let Some(state) = guard.as_mut() else {
+                error!("compression total memory cache not initialized, discarding record");
+                return;
+            };
+            // Compression totals are only recorded while this cache is initialized.
+            if !state.inited {
+                return;
+            }
+            state.info.original_bytes_total = state.info.original_bytes_total.saturating_add(original_size);
+            state.info.compressed_bytes_total = state.info.compressed_bytes_total.saturating_add(compressed_size);
+            state.info.compression_operations_total = state.info.compression_operations_total.saturating_add(1);
+            state.pending_delta.original_bytes_total = state.pending_delta.original_bytes_total.saturating_add(original_size);
+            state.pending_delta.compressed_bytes_total =
+                state.pending_delta.compressed_bytes_total.saturating_add(compressed_size);
+            state.pending_delta.compression_operations_total = state.pending_delta.compression_operations_total.saturating_add(1);
+            state.dirty = true;
+            state.ops_since_persist = state.ops_since_persist.saturating_add(1);
+
+            let first_full_batch = !state.has_persisted_once && state.ops_since_persist >= COMPRESSION_PERSIST_BATCH_SIZE;
+            let interval_ready = state.last_persist.elapsed() >= COMPRESSION_PERSIST_MIN_INTERVAL;
+            if first_full_batch || interval_ready {
+                if let Ok(persist_guard) = Arc::clone(&COMPRESSION_PERSIST_SERIALIZER).try_lock_owned() {
+                    let delta = std::mem::take(&mut state.pending_delta);
+                    state.dirty = false;
+                    state.has_persisted_once = true;
+                    state.ops_since_persist = 0;
+                    state.last_persist = tokio::time::Instant::now();
+                    Some((delta, persist_guard))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         };
-        // Compression totals are only recorded while this cache is initialized.
-        if !state.inited {
-            return;
-        }
-        state.info.original_bytes_total = state.info.original_bytes_total.saturating_add(original_size);
-        state.info.compressed_bytes_total = state.info.compressed_bytes_total.saturating_add(compressed_size);
-        state.info.compression_operations_total = state.info.compression_operations_total.saturating_add(1);
-        state.ops_since_persist = state.ops_since_persist.saturating_add(1);
-        if state.ops_since_persist >= COMPRESSION_PERSIST_BATCH_SIZE
-            || state.last_persist.elapsed() >= COMPRESSION_PERSIST_MIN_INTERVAL
-        {
-            state.ops_since_persist = 0;
-            state.last_persist = tokio::time::Instant::now();
-            // Fire-and-forget: hold no lock during IO
-            let info = state.info.clone();
-            drop(guard);
+
+        if let Some((delta, persist_guard)) = flush_work {
             tokio::spawn(async move {
-                try_flush_compression_total(&info).await;
+                let _persist_guard = persist_guard;
+                flush_compression_delta(&delta, false).await;
             });
         }
     })
 }
 
-/// Persist the given `CompressionTotalInfo` snapshot to backend storage.
-/// Used by both the debounce path and the manual flush path.
-fn try_flush_compression_total(info: &CompressionTotalInfo) -> BoxFuture<'_, ()> {
+fn is_retryable_shutdown_lock_error(err: &Error) -> bool {
+    matches!(err, Error::Lock(_))
+}
+
+/// Persist `delta` into backend storage, folding `delta` back into memory on transient errors.
+///
+/// During graceful shutdown, transient lock-contention errors are retried with bounded
+/// backoff so concurrent shutdowns converge instead of dropping dirty deltas.
+fn flush_compression_delta(delta: &CompressionTotalInfo, is_shutdown: bool) -> BoxFuture<'_, ()> {
     Box::pin(async move {
+        if compression_info_is_zero(delta) {
+            return;
+        }
         let Some(store) = runtime_sources::object_store_handle() else {
-            error!("object store not initialized, skipping compression total persist");
+            restore_unflushed_compression_delta(delta).await;
+            debug!("object store not initialized, deferring compression total persist");
             return;
         };
-        match serde_json::to_vec(info) {
-            Ok(data) => {
-                if let Err(e) = crate::config::com::save_config(store.clone(), &DATA_COMPRESSION_TOTAL_NAME_PATH, data).await {
-                    error!("Failed to persist compression total to backend: {}", e);
+        let max_attempts: usize = if is_shutdown { 3 } else { 1 };
+        let mut last_err: Option<Error> = None;
+        for attempt in 0..max_attempts {
+            match flush_compression_delta_to_store(store.clone(), delta).await {
+                Ok(_) => return,
+                Err(e) => {
+                    let retryable = is_shutdown && attempt + 1 < max_attempts && is_retryable_shutdown_lock_error(&e);
+                    last_err = Some(e);
+                    if retryable {
+                        tokio::time::sleep(Duration::from_millis(50 * (attempt as u64 + 1))).await;
+                        continue;
+                    }
+                    break;
                 }
             }
-            Err(e) => {
-                error!("Failed to serialize compression total info: {}", e);
+        }
+        if let Some(e) = last_err {
+            restore_unflushed_compression_delta(delta).await;
+            if is_shutdown {
+                tracing::warn!("Skipping compression total persist during cluster shutdown contention: {}", e);
+            } else {
+                error!("Failed to persist compression total to backend: {}", e);
             }
         }
     })
@@ -3579,6 +3743,9 @@ pub fn init_compression_total_memory_from_backend(store: Arc<ECStore>) -> BoxFut
             };
             *COMPRESSION_TOTAL_MEMORY_CACHE.write().await = Some(CompressionTotalState {
                 info,
+                pending_delta: CompressionTotalInfo::default(),
+                dirty: false,
+                has_persisted_once: false,
                 ops_since_persist: 0,
                 last_persist: tokio::time::Instant::now(),
                 inited: true,
@@ -8935,6 +9102,7 @@ mod tests {
             ops_since_persist: 0,
             last_persist: tokio::time::Instant::now(),
             inited: true,
+            ..CompressionTotalState::default()
         };
 
         reset_compression_cache(state).await;
@@ -8946,15 +9114,21 @@ mod tests {
         let guard = COMPRESSION_TOTAL_MEMORY_CACHE.read().await;
         let state = guard.as_ref().expect("cache should contain a state");
         assert!(state.inited);
+        assert!(state.dirty);
         assert_eq!(state.info.original_bytes_total, 300);
         assert_eq!(state.info.compressed_bytes_total, 150);
         assert_eq!(state.info.compression_operations_total, 3);
+        assert_eq!(state.pending_delta.original_bytes_total, 300);
+        assert_eq!(state.pending_delta.compressed_bytes_total, 150);
+        assert_eq!(state.pending_delta.compression_operations_total, 3);
         assert_eq!(state.ops_since_persist, 3);
     }
 
     #[tokio::test]
     #[serial]
     async fn record_compression_triggers_persist_on_batch_full() {
+        let _drain = COMPRESSION_PERSIST_SERIALIZER.lock().await;
+        drop(_drain);
         // Simulate 99 previous records, so the next (100th) hits the batch threshold.
         let state = CompressionTotalState {
             info: CompressionTotalInfo {
@@ -8962,6 +9136,13 @@ mod tests {
                 compressed_bytes_total: 4950,
                 compression_operations_total: 99,
             },
+            pending_delta: CompressionTotalInfo {
+                original_bytes_total: 9900,
+                compressed_bytes_total: 4950,
+                compression_operations_total: 99,
+            },
+            dirty: true,
+            has_persisted_once: false,
             ops_since_persist: 99,
             last_persist: tokio::time::Instant::now(),
             inited: true,
@@ -8988,11 +9169,107 @@ mod tests {
             state.last_persist.elapsed() < Duration::from_secs(3),
             "last_persist should have been refreshed to now"
         );
+    }
 
-        // try_flush_compression_total is spawned asynchronously here.
-        // In a unit test, runtime_sources::object_store_handle() returns None,
-        // so the spawned task will hit the "object store not initialized" error
-        // path and return gracefully. The state mutation (counter reset + totals
-        // accumulation) is the critical behaviour verified above.
+    #[tokio::test]
+    #[serial]
+    async fn clean_shutdown_skips_compression_persist_and_second_burst_is_interval_gated() {
+        let _drain = COMPRESSION_PERSIST_SERIALIZER.lock().await;
+        drop(_drain);
+        let initial_last = tokio::time::Instant::now() - Duration::from_secs(5);
+        let clean_state = CompressionTotalState {
+            info: CompressionTotalInfo {
+                original_bytes_total: 500,
+                compressed_bytes_total: 250,
+                compression_operations_total: 5,
+            },
+            pending_delta: CompressionTotalInfo::default(),
+            dirty: false,
+            has_persisted_once: false,
+            ops_since_persist: 0,
+            last_persist: initial_last,
+            inited: true,
+        };
+        reset_compression_cache(clean_state).await;
+
+        // Clean state (e.g. OTLP metrics enabled on 128 nodes with 0 local compression writes)
+        // must take the zero-IO fast path without touching last_persist or backend locks.
+        assert!(take_pending_compression_delta_for_flush(true).await.is_none());
+        store_compression_total_in_backend().await;
+        {
+            let guard = COMPRESSION_TOTAL_MEMORY_CACHE.read().await;
+            let state = guard.as_ref().expect("cache state");
+            assert!(!state.dirty);
+            assert_eq!(state.last_persist, initial_last);
+        }
+
+        // After has_persisted_once = true, another 100 ops within < 30s must stay buffered in memory
+        // rather than hammering `.compression.json` every 100 PUTs.
+        reset_compression_cache(CompressionTotalState {
+            info: CompressionTotalInfo::default(),
+            pending_delta: CompressionTotalInfo::default(),
+            dirty: false,
+            has_persisted_once: true,
+            ops_since_persist: 99,
+            last_persist: tokio::time::Instant::now(),
+            inited: true,
+        })
+        .await;
+        record_compression_total_memory(200, 100).await;
+        let guard = COMPRESSION_TOTAL_MEMORY_CACHE.read().await;
+        let state = guard.as_ref().expect("cache state");
+        assert!(state.dirty, "within min interval, second burst must remain buffered");
+        assert_eq!(state.ops_since_persist, 100);
+        assert_eq!(state.pending_delta.original_bytes_total, 200);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn compression_persist_raii_guard_releases_on_panic_and_shutdown_awaits_in_flight() {
+        // 1. A panicked in-flight flush must automatically release the serializer lock via RAII Drop.
+        let panic_task = tokio::spawn(async {
+            let _guard = Arc::clone(&COMPRESSION_PERSIST_SERIALIZER)
+                .try_lock_owned()
+                .expect("serializer should be unlocked");
+            panic!("simulated panic during background compression flush");
+        });
+        assert!(panic_task.await.is_err(), "simulated flush task must panic");
+        assert!(
+            Arc::clone(&COMPRESSION_PERSIST_SERIALIZER).try_lock_owned().is_ok(),
+            "RAII guard must release serializer on panic"
+        );
+
+        // 2. Shutdown (`store_compression_total_in_backend`) must wait for an in-flight flush guard
+        // before observing cache state and exiting.
+        reset_compression_cache(CompressionTotalState {
+            info: CompressionTotalInfo::default(),
+            pending_delta: CompressionTotalInfo::default(),
+            dirty: false,
+            has_persisted_once: false,
+            ops_since_persist: 0,
+            last_persist: tokio::time::Instant::now(),
+            inited: true,
+        })
+        .await;
+        let in_flight_guard = Arc::clone(&COMPRESSION_PERSIST_SERIALIZER)
+            .try_lock_owned()
+            .expect("serializer should be free before shutdown test");
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let finished_flag = Arc::clone(&finished);
+        let shutdown_task = tokio::spawn(async move {
+            store_compression_total_in_backend().await;
+            finished_flag.store(true, std::sync::atomic::Ordering::Release);
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !finished.load(std::sync::atomic::Ordering::Acquire),
+            "shutdown must await in-flight compression flush guard"
+        );
+        drop(in_flight_guard);
+        tokio::time::timeout(Duration::from_secs(2), shutdown_task)
+            .await
+            .expect("shutdown should complete once in-flight guard drops")
+            .expect("shutdown task must not panic");
+        assert!(finished.load(std::sync::atomic::Ordering::Acquire));
     }
 }
