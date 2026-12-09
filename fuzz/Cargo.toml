@@ -35,6 +35,9 @@ s3-select = ["dep:rustfs-s3select-api", "dep:rustfs-s3select-query"]
 arbitrary = { version = "1", features = ["derive"] }
 bytes = "1.12.2"
 http = "1.6.0"
+http-body-util = "0.1"
+hyper = { version = "=1.12.0", features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
 jiff = { version = "1.0.2", features = ["serde"] }
 libfuzzer-sys = "0.4"
 quick-xml = { version = "0.42.0", features = ["serialize", "serde-types", "encoding"] }
@@ -300,6 +303,13 @@ bench = false
 name = "fuzz_multipart_read_ranges"
 path = "fuzz_targets/fuzz_multipart_read_ranges.rs"
 required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_http1_etag"
+path = "fuzz_targets/fuzz_http1_etag.rs"
 test = false
 doc = false
 bench = false

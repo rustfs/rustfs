@@ -499,7 +499,7 @@ strip = "none"
 # Pin upstream fixes until compatible crates.io releases are available.
 [patch.crates-io]
 metrics = { path = "crates/metrics-compat" }
-# Remove after Hyper releases HTTP/2 Expect support (hyperium/hyper#4217).
+# See vendor/hyper/RUSTFS-PATCH.md for the HTTP/2 Expect and HTTP/1 ETag patches.
 hyper = { path = "vendor/hyper" }
 # Remove once lance-namespace-reqwest-client drops reqwest 0.12 / ring (only models::* are used).
 lance-namespace-reqwest-client = { path = "vendor/lance-namespace-reqwest-client" }

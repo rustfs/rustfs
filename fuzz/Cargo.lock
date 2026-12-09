@@ -6036,6 +6036,9 @@ dependencies = [
  "arbitrary",
  "bytes",
  "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "jiff",
  "libfuzzer-sys",
  "quick-xml 0.42.0",
@@ -6184,6 +6187,7 @@ version = "1.1.0"
 dependencies = [
  "metrics",
  "num_cpus",
+ "pin-project-lite",
  "rustfs-s3-ops",
  "sysinfo",
  "thiserror",

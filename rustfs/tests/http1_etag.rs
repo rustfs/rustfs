@@ -1,0 +1,63 @@
+// Copyright 2026 RustFS Team
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::{convert::Infallible, time::Duration};
+
+use bytes::Bytes;
+use http::{Response, header};
+use http_body_util::Full;
+use hyper::{server::conn::http1, service::service_fn};
+use hyper_util::rt::TokioIo;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[tokio::test]
+async fn http1_server_preserves_canonical_etag() {
+    for version in ["HTTP/1.0", "HTTP/1.1"] {
+        let (mut client, server) = tokio::io::duplex(4096);
+        let service = service_fn(|_| async {
+            Ok::<_, Infallible>(
+                Response::builder()
+                    .header(header::ETAG, "\"part-tag\"")
+                    .header("x-test-marker", "etag: unchanged")
+                    .body(Full::new(Bytes::from_static(b"test")))
+                    .expect("valid fixture response"),
+            )
+        });
+        let request = format!("GET / {version}\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        let read = async {
+            client.write_all(request.as_bytes()).await.expect("send request");
+            let mut wire = String::new();
+            client.read_to_string(&mut wire).await.expect("read response");
+            wire
+        };
+        let serve = http1::Builder::new().serve_connection(TokioIo::new(server), service);
+        let (wire, served) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(read, serve) })
+            .await
+            .expect("HTTP/1 exchange completed");
+        served.expect("serve response");
+
+        let (head, body) = wire.split_once("\r\n\r\n").expect("response header boundary");
+        assert!(head.starts_with(&format!("{version} 200 ")), "{head}");
+        let tags: Vec<_> = head
+            .split("\r\n")
+            .filter(|line| {
+                line.split_once(':')
+                    .is_some_and(|(name, _)| name.eq_ignore_ascii_case("etag"))
+            })
+            .collect();
+        assert_eq!(tags, ["ETag: \"part-tag\""], "{version}");
+        assert!(head.split("\r\n").any(|line| line == "x-test-marker: etag: unchanged"));
+        assert_eq!(body, "test");
+    }
+}
