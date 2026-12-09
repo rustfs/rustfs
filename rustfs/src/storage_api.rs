@@ -373,7 +373,7 @@ pub(crate) mod site_replication {
 
     pub(crate) use crate::storage::storage_api::ecstore_bucket::replication::OperatorRuleContract;
     pub(crate) use crate::storage::storage_api::ecstore_bucket::target::{
-        BucketTarget, BucketTargetType, BucketTargets, Credentials,
+        BucketTarget, BucketTargetType, BucketTargets, Credentials, LatencyStat,
     };
     pub(crate) use crate::storage::storage_api::ecstore_bucket::versioning::VersioningApi;
     #[cfg(test)]

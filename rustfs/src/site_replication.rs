@@ -32,9 +32,9 @@ use crate::runtime_sources::{
 use crate::storage_api::site_replication::save_config as save_admin_config;
 use crate::storage_api::site_replication::{
     BUCKET_REPLICATION_CONFIG, BUCKET_TARGETS_FILE, BUCKET_VERSIONING_CONFIG, BucketMetadata, BucketOperations, BucketOptions,
-    BucketTarget, BucketTargetSys, BucketTargetType, BucketTargets, Credentials, ECStore, EndpointServerPools, NamespaceLocking,
-    OperatorRuleContract, RUSTFS_META_BUCKET, StorageError, VersioningApi as _, WriteCommitGuard, delete_config_no_lock,
-    get_lock_acquire_timeout, is_err_bucket_not_found, lock_bucket_targets_metadata, metadata_sys,
+    BucketTarget, BucketTargetSys, BucketTargetType, BucketTargets, Credentials, ECStore, EndpointServerPools, LatencyStat,
+    NamespaceLocking, OperatorRuleContract, RUSTFS_META_BUCKET, StorageError, VersioningApi as _, WriteCommitGuard,
+    delete_config_no_lock, get_lock_acquire_timeout, is_err_bucket_not_found, lock_bucket_targets_metadata, metadata_sys,
     read_config as read_admin_config, read_config_no_lock, save_config_no_lock, with_config_object_read_lock,
     with_config_object_write_lock,
 };
@@ -84,7 +84,7 @@ pub(crate) use rustfs_site_replication::{
     decode_bucket_meta_wire_option, decode_bucket_meta_wire_value, encode_service_account_replication_policy,
     finish_site_removal, iam_deletion_mark, iam_group_deletion_mark_entity, iam_group_member_deletion_mark_entity,
     iam_item_deletion_mark_entities, iam_policy_deletion_mark_entity, iam_policy_mapping_deletion_mark_entity,
-    iam_user_deletion_mark_entity, is_derived_site_replication_rule, legacy_site_replicator_state_secret,
+    iam_user_deletion_mark_entity, infer_site_name, is_derived_site_replication_rule, legacy_site_replicator_state_secret,
     lifecycle_rule_has_expiry, next_peer_edit_generation, next_site_removal_timestamp, normalize_peer_info,
     normalize_peer_map_by_identity, parse_endpoint_refresh_status, peer_capability_response_supported, peer_edit_path_with_fence,
     pending_endpoint_refresh, plan_site_removal, record_iam_deletion_marks, required_removal_peers,
@@ -831,7 +831,7 @@ fn site_to_bucket_target(target: SiteBucketTarget) -> BucketTarget {
         offline_count,
     } = target;
 
-    let mut out = BucketTarget {
+    BucketTarget {
         source_bucket,
         endpoint,
         credentials: credentials.map(|cred| {
@@ -867,16 +867,16 @@ fn site_to_bucket_target(target: SiteBucketTarget) -> BucketTarget {
         total_downtime,
         last_online,
         online,
+        latency: LatencyStat {
+            curr: latency.curr,
+            avg: latency.avg,
+            max: latency.max,
+        },
         deployment_id,
         edge,
         edge_sync_before_expiry,
         offline_count,
-        ..Default::default()
-    };
-    out.latency.curr = latency.curr;
-    out.latency.avg = latency.avg;
-    out.latency.max = latency.max;
-    out
+    }
 }
 
 fn bucket_targets_to_site(targets: BucketTargets) -> SiteBucketTargets {

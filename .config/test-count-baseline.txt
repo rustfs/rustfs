@@ -12,7 +12,7 @@
 # Regenerate with:
 #   scripts/check_test_count_ratchet.sh --update
 e2e_test	1026	20
-rustfs	6932	64
+rustfs	6922	64
 rustfs-audit	70	0
 rustfs-cgroup-resources	31	0
 rustfs-checksums	28	1
