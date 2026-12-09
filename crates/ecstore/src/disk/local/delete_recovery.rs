@@ -3954,7 +3954,7 @@ impl LocalDisk {
                         Ok(None) => return Ok(Ok(None)),
                         Err(err) => return Ok(Err(err)),
                     };
-                let (staged, rollback_dir_fd, pending_sync) = reserve.retry_after_enospc(|| {
+                let create_private_stage = || {
                     let staged = match tempfile::Builder::new().prefix("delete-prep-").tempdir_in(&staging_root) {
                         Ok(dir) => dir,
                         Err(err) if err.kind() == ErrorKind::NotFound => {
@@ -4006,7 +4006,8 @@ impl LocalDisk {
                     #[cfg(test)]
                     preparation_io_fault::run(&destination)?;
                     Ok((staged, rollback_dir_fd, pending_sync))
-                })?;
+                };
+                let private_stage = reserve.retry_after_enospc(&create_private_stage)?;
                 let tx_name = transaction.to_string();
                 // Occupied or unscanned transaction directories use the legacy protocol.
                 // Writes to private staging do not publish a transaction.
@@ -4035,15 +4036,27 @@ impl LocalDisk {
                     None => None,
                 };
                 let barrier = sync && logged.is_none();
-                if barrier {
+                let (staged, rollback_dir_fd) = if barrier {
+                    let mut first_stage = Some(private_stage);
                     reserve.retry_after_enospc(|| {
-                        for file in &pending_sync {
+                        // A retry needs new files and fresh writes. A second sync
+                        // on a file with failed writeback cannot repair lost data.
+                        let (staged, dir, files) = match first_stage.take() {
+                            Some(stage) => stage,
+                            None => create_private_stage()?,
+                        };
+                        #[cfg(test)]
+                        preparation_io_fault::run(&destination.join(PREPARED))?;
+                        for file in files {
                             file.sync_data()?;
                         }
-                        os::fsync_directory_handle_std(staged.path(), rollback_dir_fd.as_deref())
-                    })?;
-                }
-                drop(pending_sync);
+                        os::fsync_directory_handle_std(staged.path(), dir.as_deref())?;
+                        Ok((staged, dir))
+                    })?
+                } else {
+                    let (staged, dir, _) = private_stage;
+                    (staged, dir)
+                };
 
                 if !destination_missing {
                     match std::fs::symlink_metadata(&destination) {
@@ -10669,6 +10682,48 @@ mod tests {
         let log_dir = disk.io_root().join(RUSTFS_META_BUCKET).join("delete-log");
         assert_eq!(std::fs::read_dir(log_dir).expect("log dir").count(), 0, "replay empties the log");
         disk
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_log_legacy_sync_retry_rebuilds_the_private_stage() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let _mode = durability_mode_override::set(DurabilityMode::Strict);
+        let (_temp, disk, info, _) = fixture().await;
+        let transaction = Uuid::new_v4();
+        let destination = disk
+            .io_get_object_path("recovery", "object")
+            .expect("object directory")
+            .join(transaction.to_string());
+        let staging = disk.io_get_bucket_path(RUSTFS_META_TMP_BUCKET).expect("staging root");
+        let first = Arc::new(std::sync::Mutex::new(None));
+        let old_directory = Arc::clone(&first);
+        let _fault = preparation_io_fault::install(&destination.join(PREPARED), move || {
+            let first_stage = std::fs::read_dir(&staging)?
+                .filter_map(std::result::Result::ok)
+                .find(|entry| entry.file_name().to_string_lossy().starts_with("delete-prep-"))
+                .expect("one private preparation");
+            *old_directory.lock().expect("stage handle") = Some(std::fs::File::open(first_stage.path())?);
+            Err(std::io::Error::from(ErrorKind::StorageFull))
+        });
+        let opts = DeleteOptions {
+            recoverable_delete: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            disk.try_fused_recoverable_delete_version("recovery", "object", &info, &opts, transaction, None)
+                .await
+                .expect("retry from a rewritten private stage"),
+            Some(())
+        );
+        let guard = first.lock().expect("stage handle");
+        let discarded = guard.as_ref().expect("first sync encountered the error");
+        assert_ne!(
+            discarded.metadata().expect("discarded stage metadata").ino(),
+            std::fs::metadata(destination).expect("published directory").ino(),
+            "the sync retry must publish a different, newly written stage"
+        );
     }
 
     #[cfg(unix)]
