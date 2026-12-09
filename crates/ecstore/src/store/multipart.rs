@@ -387,11 +387,15 @@ async fn list_pool_multipart_uploads_for_incarnation(
         source_truncated |= page.is_truncated;
     }
 
+    // Each set page is already filtered by the request markers; re-applying them
+    // here would compare a timestamp-less marker's upload ID against pages ordered
+    // by creation time and drop uploads made after the marker. The aggregate only
+    // re-orders and re-caps the union.
     let page = paginate_multipart_listing(
         uploads,
         common_prefixes.into_iter().collect(),
-        request.key_marker.as_deref(),
-        request.key_marker.as_ref().and(request.upload_id_marker.as_deref()),
+        None,
+        None,
         request.max_uploads,
         source_truncated,
     );
@@ -1602,12 +1606,12 @@ impl ECStore {
 /// Merges per-pool `ListMultipartUploads` pages into a single globally paginated
 /// page.
 ///
-/// Each pool independently applies the `max_uploads` cap, so the concatenated
-/// input can hold up to `pools * max_uploads` entries and is unordered across
-/// pools. This re-sorts the union by `(key, upload_id)` — the order S3 clients
-/// page through — caps it to `max_uploads`, and derives the truncation markers
-/// from the first overflow element (used only as a probe, never returned) so a
-/// bucket whose uploads span pools can be paged without loss or duplication.
+/// Each pool independently applies the `max_uploads` cap and the request markers,
+/// so the concatenated input can hold up to `pools * max_uploads` entries and is
+/// unordered across pools. This re-sorts the union by `(key, creation time,
+/// upload_id)` — the order S3 clients page through — caps it to `max_uploads`, and
+/// derives the truncation markers from the last returned entry so a bucket whose
+/// uploads span pools can be paged without loss or duplication.
 fn merge_multipart_upload_pages(
     uploads: Vec<MultipartInfo>,
     common_prefixes: Vec<String>,

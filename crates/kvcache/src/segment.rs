@@ -46,15 +46,21 @@ pub struct WriterOptions {
 }
 
 fn open_options(direct_io: bool) -> OpenOptions {
-    let mut options = OpenOptions::new();
     #[cfg(target_os = "linux")]
-    if direct_io {
+    {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_DIRECT);
+
+        let mut options = OpenOptions::new();
+        if direct_io {
+            options.custom_flags(libc::O_DIRECT);
+        }
+        options
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = direct_io;
-    options
+    {
+        let _ = direct_io;
+        OpenOptions::new()
+    }
 }
 
 fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {

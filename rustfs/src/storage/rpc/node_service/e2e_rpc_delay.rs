@@ -214,7 +214,7 @@ impl ExitObservation {
             {
                 hook_error(directory, "exited_write").await;
             }
-            self.path = None;
+            self.path.take();
         })
     }
 }

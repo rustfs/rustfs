@@ -294,8 +294,7 @@ pub(crate) mod options_consumer {
         extract_metadata_from_mime, extract_metadata_from_mime_with_object_name, filter_object_metadata,
         get_complete_multipart_upload_opts_with_replication_authorization, get_content_sha256_with_query, get_opts,
         has_replication_retention_update, namespace_reserved_user_metadata, normalize_content_encoding_for_storage,
-        parse_copy_source_range, preserve_unclassified_user_metadata, put_opts_with_replication_authorization,
-        validate_archive_content_encoding,
+        preserve_unclassified_user_metadata, put_opts_with_replication_authorization, validate_archive_content_encoding,
     };
     pub(crate) use rustfs_ecstore::api::rio::validate_compression_scheme;
 
@@ -455,7 +454,8 @@ pub(crate) mod s3_api_consumer {
 
     pub(crate) mod multipart {
         pub(crate) use super::super::super::s3_api::multipart::{
-            ListMultipartUploadsParams, parse_list_multipart_uploads_params, parse_list_parts_params, parse_upload_part_number,
+            ListMultipartUploadsParams, parse_list_multipart_uploads_params, parse_list_parts_params,
+            parse_list_parts_params_with_aws_bounds, parse_upload_part_number,
         };
 
         pub(crate) mod contract {

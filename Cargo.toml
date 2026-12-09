@@ -242,7 +242,7 @@ prost = "0.14.6"
 quick-xml = "0.42.0"
 rmp = { version = "0.8.15" }
 rmp-serde = { version = "1.3.1" }
-serde = { version = "1.0.229" }
+serde = { version = "1.0.230" }
 serde-value = "0.7.0"
 serde_ignored = { version = "0.1" }
 serde_with = { version = "3", default-features = false, features = ["macros", "std"] }
@@ -499,7 +499,7 @@ strip = "none"
 # Pin upstream fixes until compatible crates.io releases are available.
 [patch.crates-io]
 metrics = { path = "crates/metrics-compat" }
-# Remove after Hyper releases HTTP/2 Expect support (hyperium/hyper#4217).
+# See vendor/hyper/RUSTFS-PATCH.md for the HTTP/2 Expect and HTTP/1 ETag patches.
 hyper = { path = "vendor/hyper" }
 # Remove once lance-namespace-reqwest-client drops reqwest 0.12 / ring (only models::* are used).
 lance-namespace-reqwest-client = { path = "vendor/lance-namespace-reqwest-client" }
