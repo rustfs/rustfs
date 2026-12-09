@@ -1,0 +1,99 @@
+# Copyright 2024 RustFS Team
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+[package]
+name = "rustfs-connect"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+homepage.workspace = true
+description = "RustFS Connect device identity, registration, heartbeat, inventory, licensing, offline enrollment, and diagnostics."
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+fips = ["rustls/fips", "rustfs-signer/fips", "rustfs-utils/fips"]
+# Shortens Connect credentials only in debug E2E builds.
+connect-e2e-short-credentials = []
+# Builds with an optional build-time public enrollment root for E2E testing.
+offline-enrollment-e2e-root = []
+pyroscope = ["dep:pyroscope", "dep:object", "dep:symbolic-demangle"]
+# Test seams for dependents (never enabled in normal or release builds).
+test-util = []
+
+[dependencies]
+rustfs-build-info = { workspace = true }
+rustfs-common = { workspace = true }
+rustfs-config = { workspace = true, features = ["constants", "observability"] }
+rustfs-filemeta = { workspace = true }
+rustfs-io-metrics = { workspace = true }
+rustfs-lock = { workspace = true }
+rustfs-s3-ops = { workspace = true }
+rustfs-signer = { workspace = true }
+rustfs-utils = { workspace = true, features = ["hash"] }
+
+base64-simd = { workspace = true }
+bytes = { workspace = true, features = ["serde"] }
+chrono = { workspace = true, features = ["serde"] }
+ed25519-dalek = { workspace = true }
+faster-hex = { workspace = true }
+futures = { workspace = true }
+hex-simd = { workspace = true }
+http = { workspace = true }
+libc = { workspace = true }
+opentelemetry-proto = { workspace = true, features = ["trace"] }
+p256 = { workspace = true }
+prost = { workspace = true }
+quick-xml = { workspace = true, features = ["serialize"] }
+rand = { workspace = true, features = ["serde"] }
+rcgen = { workspace = true }
+regex = { workspace = true }
+reqwest = { workspace = true, features = ["rustls", "http2", "system-proxy", "charset", "json", "stream"] }
+rustfs-mimalloc = { workspace = true }
+rustix = { workspace = true, features = ["param", "fs", "process", "time"] }
+rustls = { workspace = true, default-features = false, features = ["aws-lc-rs", "logging", "tls12", "prefer-post-quantum", "std"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2 = { workspace = true }
+sysinfo = { workspace = true, features = ["system", "disk", "network", "multithread"] }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true, features = ["parsing", "formatting", "serde", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "process", "io-util", "fs"] }
+tokio-util = { workspace = true, features = ["io", "compat", "time", "rt"] }
+tracing = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true, features = ["v4", "v5", "v7", "fast-rng", "macro-diagnostics"] }
+x509-parser = { workspace = true }
+zeroize = { workspace = true }
+zip = { workspace = true }
+
+[target.'cfg(any(all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64")), all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64"))))'.dependencies]
+pyroscope = { workspace = true, optional = true, features = ["backend-pprof-rs"] }
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+object = { workspace = true, optional = true, features = ["read", "std", "elf"] }
+symbolic-demangle = { version = "=13.9.0", default-features = false, features = ["rust"], optional = true }
+
+[dev-dependencies]
+serial_test = { workspace = true }
+tokio = { workspace = true, features = ["test-util", "fs", "rt-multi-thread"] }
+
+[lib]
+doctest = false
