@@ -2181,7 +2181,7 @@ impl LocalDisk {
         let root = self.io_get_object_path(volume, object)?;
         let volume = volume.to_owned();
         let object = object.to_owned();
-        let lease = os::acquire_namespace_mutation_lease_with_owner(&root, owner).await;
+        let lease = os::acquire_namespace_observation_lease(&root, owner).await;
         let recovery_scope = recovery_operation_scope();
         os::run_blocking_namespace_operation(lease, move || {
             Ok((|| {
@@ -2245,7 +2245,7 @@ impl LocalDisk {
             return Err(DiskError::InvalidPath);
         }
         let path = build_local_disk_bucket_path(self.io_root(), volume);
-        Ok(os::acquire_namespace_mutation_lease_with_owner(&path, None).await)
+        Ok(os::acquire_namespace_observation_lease(&path, None).await)
     }
 
     pub(in crate::disk) fn advance_background_delete_discovery(
@@ -2425,7 +2425,7 @@ impl LocalDisk {
         session: DiscoverySession,
         limit: u32,
     ) -> Result<(Vec<DeleteTransactionId>, Option<DiscoverySession>)> {
-        let lease = os::acquire_namespace_mutation_lease_with_owner(path, None).await;
+        let lease = os::acquire_namespace_observation_lease(path, None).await;
         self.validate_delete_discovery_owner(&session)?;
         // A discovery page can lstat thousands of entries on a cold tree. The
         // one-worker foreground lane also serves GET metadata reads, so a page
@@ -2457,7 +2457,7 @@ impl LocalDisk {
         }
         let path = self.delete_discovery_path(volume, Some(object))?;
         let session = self.new_delete_discovery_session(volume, Some(object), &path)?;
-        let lease = os::acquire_namespace_mutation_lease_with_owner(&path, None).await;
+        let lease = os::acquire_namespace_observation_lease(&path, None).await;
         self.validate_delete_discovery_owner(&session)?;
         // The blocking owner drops every directory handle even if the RPC waiter disappears.
         // A partial inventory is never evidence of absence and never enters DISCOVERY_SESSIONS.
@@ -2580,33 +2580,17 @@ impl LocalDisk {
         transaction: Uuid,
         max_entries: u32,
     ) -> Result<super::super::BoundedDeleteRecoveryInspection> {
-        if !safe_path(object, false)
-            || transaction.is_nil()
-            || !(1..=super::super::DELETE_RECOVERY_MAX_INSPECTION_ENTRIES).contains(&max_entries)
-        {
+        if !(1..=super::super::DELETE_RECOVERY_MAX_INSPECTION_ENTRIES).contains(&max_entries) {
             return Err(DiskError::InvalidPath);
         }
-        let root = self.get_object_path(volume, object)?;
-        let owner = os::acquire_metadata_mutation_lease(&root, None).await?;
-        let lease = os::acquire_namespace_mutation_lease_with_owner(&root, Some(owner)).await;
-        let volume = volume.to_owned();
-        let object = object.to_owned();
-        // Same lane as the unbounded inspection: a bulk delete inspects one
-        // transaction per key on every drive, and the one-worker foreground
-        // namespace lane would serialize those behind every other mutation.
-        os::run_blocking_namespace_operation_with_sync(lease, true, move || {
-            let budget = crate::object_api::DeleteRecoveryWorkBudget::new(max_entries);
-            Ok(
-                inspection_with_markers_bounded(&root, &volume, &object, transaction, Some(&budget)).map(|(inspection, _)| {
-                    super::super::BoundedDeleteRecoveryInspection {
-                        inspection,
-                        visited: max_entries - budget.remaining(),
-                    }
-                }),
-            )
+        let budget = Arc::new(crate::object_api::DeleteRecoveryWorkBudget::new(max_entries));
+        let inspection = self
+            .observe_delete_recovery(volume, object, transaction, Some(Arc::clone(&budget)))
+            .await?;
+        Ok(super::super::BoundedDeleteRecoveryInspection {
+            inspection,
+            visited: max_entries - budget.remaining(),
         })
-        .await
-        .map_err(to_file_error)?
     }
 
     pub(super) async fn delete_recovery_inspect(
@@ -2615,12 +2599,30 @@ impl LocalDisk {
         object: &str,
         transaction: Uuid,
     ) -> Result<DeleteRecoveryInspection> {
+        self.observe_delete_recovery(volume, object, transaction, None).await
+    }
+
+    async fn observe_delete_recovery(
+        &self,
+        volume: &str,
+        object: &str,
+        transaction: Uuid,
+        budget: Option<Arc<crate::object_api::DeleteRecoveryWorkBudget>>,
+    ) -> Result<DeleteRecoveryInspection> {
         if !safe_path(object, false) || transaction.is_nil() {
             return Err(DiskError::InvalidPath);
         }
         let object_path = self.get_object_path(volume, object)?;
-        let owner: Option<Arc<dyn Send + Sync>> = Some(os::acquire_metadata_mutation_lease(&object_path, None).await?);
-        self.delete_recovery_inspect_owned(volume, object, transaction, owner).await
+        let metadata = os::acquire_metadata_observation_lease(&object_path).await;
+        let (inspection, _) = self
+            .delete_recovery_inspect_owned_with_markers(volume, object, transaction, Some(metadata.clone()), budget)
+            .await?;
+        let committed = matches!(
+            inspection.state,
+            DeleteRecoveryState::QuorumCommitted | DeleteRecoveryState::CommitFinished
+        );
+        metadata.validate_delete_observation(transaction, committed)?;
+        Ok(inspection)
     }
 
     pub(super) async fn delete_recovery_inspect_owned(
@@ -2631,7 +2633,7 @@ impl LocalDisk {
         owner: Option<Arc<dyn Send + Sync>>,
     ) -> Result<DeleteRecoveryInspection> {
         Ok(self
-            .delete_recovery_inspect_owned_with_markers(volume, object, transaction, owner)
+            .delete_recovery_inspect_owned_with_markers(volume, object, transaction, owner, None)
             .await?
             .0)
     }
@@ -2642,25 +2644,17 @@ impl LocalDisk {
         object: &str,
         transaction: Uuid,
         owner: Option<Arc<dyn Send + Sync>>,
+        budget: Option<Arc<crate::object_api::DeleteRecoveryWorkBudget>>,
     ) -> Result<(DeleteRecoveryInspection, bool)> {
         let root = self.io_get_object_path(volume, object)?;
         self.io_get_object_path(volume, &format!("{object}/{transaction}"))?;
         let volume = volume.to_owned();
         let object = object.to_owned();
-        let lease = os::acquire_namespace_mutation_lease_with_owner(&root, owner).await;
-        let scope = recovery_operation_scope();
-        // Journal inspections ride the durable-mutation lane (the fused delete
-        // prepare already does): a bulk delete publishes one transaction per
-        // key, and the one-worker foreground namespace lane would serialize
-        // those per-drive publishes behind every other mutation.
+        let lease = os::acquire_namespace_observation_lease(&root, owner).await;
+        let budget = budget.or_else(|| recovery_operation_scope().map(|scope| Arc::clone(&scope.budget)));
+        // Bulk recovery snapshots share the fsync lane with discovery.
         os::run_blocking_namespace_operation_with_sync(lease, true, move || {
-            Ok(inspection_with_markers_bounded(
-                &root,
-                &volume,
-                &object,
-                transaction,
-                scope.as_ref().map(|scope| scope.budget.as_ref()),
-            ))
+            Ok(inspection_with_markers_bounded(&root, &volume, &object, transaction, budget.as_deref()))
         })
         .await
         .map_err(to_file_error)?
@@ -2994,7 +2988,7 @@ impl LocalDisk {
         }
 
         let (mut observed, mut has_data_dir_work) = self
-            .delete_recovery_inspect_owned_with_markers(volume, object, transaction, owner.clone())
+            .delete_recovery_inspect_owned_with_markers(volume, object, transaction, owner.clone(), None)
             .await?;
         if observed.fingerprint != expected_fingerprint {
             return Err(DiskError::OutdatedXLMeta);
@@ -3207,7 +3201,7 @@ impl LocalDisk {
                 )
                 .await?;
                 (observed, has_data_dir_work) = self
-                    .delete_recovery_inspect_owned_with_markers(volume, object, transaction, owner.clone())
+                    .delete_recovery_inspect_owned_with_markers(volume, object, transaction, owner.clone(), None)
                     .await?;
             } else {
                 return Ok(observed);
@@ -9324,6 +9318,8 @@ mod tests {
     async fn delete_recovery_evidence_probes_do_not_register_public_cursors() {
         let (_temp, disk, _, _) = fixture().await;
         apply(&disk, Uuid::new_v4()).await;
+        let root_slot = crate::disk::dir_listing_cache::directory_slot(disk.io_root()).expect("registered disk root");
+        let before = crate::disk::dir_listing_cache::observe(root_slot);
         for _ in 0..256 {
             assert!(
                 disk.delete_recovery_has_evidence("recovery", "object")
@@ -9339,6 +9335,11 @@ mod tests {
                 .flatten()
                 .all(|session| session.disk_root != disk.io_root()),
             "early positive probes must not consume any public cursor slots"
+        );
+        assert_eq!(
+            crate::disk::dir_listing_cache::observe(root_slot),
+            before,
+            "evidence probes must not invalidate ancestor listings"
         );
     }
 
@@ -10791,6 +10792,14 @@ mod tests {
         let log = disk.delete_log.clone().expect("log");
         let relative = Path::new("recovery/object");
         assert_eq!(log.state(transaction, relative), Some(true));
+        let syncs = log.syncs_for_test();
+        let committed = disk
+            .inspect_delete_transaction("recovery", "object", transaction)
+            .await
+            .expect("observe a durable COMMIT");
+        assert_eq!(committed.state, DeleteRecoveryState::QuorumCommitted);
+        assert_eq!(log.state(transaction, relative), Some(true));
+        assert_eq!(log.syncs_for_test(), syncs);
         let rollback = disk
             .io_get_object_path("recovery", &format!("object/{transaction}"))
             .expect("rollback");
@@ -10819,6 +10828,50 @@ mod tests {
 
         assert!(!root.exists(), "physical cleanup finished");
         assert_eq!(log.state(transaction, relative), None, "finished delete must be eligible for checkpoint");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_log_inspection_rejects_a_visible_receipt_after_commit_sync_failure() {
+        let _mode = durability_mode_override::set(DurabilityMode::Strict);
+        let (_temp, disk, info, root, _, _) = logged_delete_fixture(false).await;
+        let transaction = Uuid::new_v4();
+        let opts = DeleteOptions {
+            recoverable_delete: true,
+            ..Default::default()
+        };
+        let fused = disk
+            .try_fused_recoverable_delete_version("recovery", "object", &info, &opts, transaction, None)
+            .await;
+        assert_eq!(fused.expect("logged fused delete"), Some(()));
+
+        let log = disk.delete_log.as_ref().expect("log");
+        log.fail_next_sync_for_test();
+        assert!(
+            disk.try_publish_prepared_delete_local("recovery", "object", transaction, None)
+                .await
+                .is_err()
+        );
+        assert!(
+            root.join(transaction.to_string())
+                .join(DELETE_QUORUM_COMMITTED_FILE)
+                .is_file()
+        );
+
+        let syncs = log.syncs_for_test();
+        assert!(
+            disk.inspect_delete_transaction("recovery", "object", transaction)
+                .await
+                .is_err(),
+            "a receipt alone cannot certify an unsuccessful WAL commit"
+        );
+        assert!(
+            disk.inspect_delete_transaction_bounded("recovery", "object", Uuid::new_v4(), 256)
+                .await
+                .is_err(),
+            "a different transaction cannot infer clean absence from the same key"
+        );
+        assert_eq!(log.syncs_for_test(), syncs);
     }
 
     #[cfg(unix)]
@@ -11075,12 +11128,29 @@ mod tests {
         assert_eq!(fused, Some(()));
         let log = disk.delete_log.clone().expect("log");
         assert_eq!(log.state(transaction, Path::new("recovery/object")), Some(false));
-        // Legacy recovery takes the object's metadata lease: the delete is
-        // made durable the legacy way first and leaves the log.
+        let syncs = log.syncs_for_test();
+        let root_slot = crate::disk::dir_listing_cache::directory_slot(disk.io_root()).expect("registered disk root");
+        let before = crate::disk::dir_listing_cache::observe(root_slot);
         let inspected = disk
             .inspect_delete_transaction("recovery", "object", transaction)
             .await
-            .expect("inspect");
+            .expect("inspect prepared delete");
+        assert_eq!(inspected.state, DeleteRecoveryState::NewPrepared);
+        let bounded = disk
+            .inspect_delete_transaction_bounded("recovery", "object", transaction, 256)
+            .await
+            .expect("bounded inspection of prepared delete");
+        assert_eq!(bounded.inspection, inspected);
+        assert_eq!(log.state(transaction, Path::new("recovery/object")), Some(false));
+        assert_eq!(log.syncs_for_test(), syncs, "inspection must not hand the transaction over");
+        assert_eq!(
+            crate::disk::dir_listing_cache::observe(root_slot),
+            before,
+            "read-only recovery must not invalidate ancestor listings"
+        );
+
+        // Settlement takes the mutating lease and persists the handover
+        // before acting on the same inspection fingerprint.
         disk.delete_recovery_settle(
             "recovery",
             "object",
@@ -11091,6 +11161,11 @@ mod tests {
         )
         .await
         .expect("rollback");
+        assert_ne!(
+            crate::disk::dir_listing_cache::observe(root_slot).0,
+            before.0,
+            "settlement must invalidate affected ancestor listings"
+        );
         assert_eq!(log.state(transaction, Path::new("recovery/object")), None, "handed over");
         assert_eq!(std::fs::read(root.join(STORAGE_FORMAT_FILE)).expect("restored"), original);
         drop(log);

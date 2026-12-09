@@ -501,6 +501,8 @@ pub mod disk {
     pub use crate::disk::disk_store::get_object_disk_read_timeout;
     #[cfg(feature = "test-util")]
     pub use crate::disk::disk_store::wait_for_multipart_index_bootstrap;
+    #[cfg(all(feature = "test-util", unix))]
+    pub use crate::disk::local::committed_paths_for_test as delete_log_committed_paths_for_test;
     pub use crate::disk::local::{ReplacementExecutionLease, ScanGuard};
     #[cfg(feature = "test-util")]
     pub use crate::disk::local::{local_durability_modes, set_local_rename_data_fail_after_metadata_commit};

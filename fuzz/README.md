@@ -52,7 +52,7 @@ Crash reproducers are written under `fuzz/artifacts/<target>/`.
 - `notify_xml`
   - Exercises `NotificationConfiguration::from_reader` and `NotificationConfiguration::validate` on raw XML bytes and bounded `Arbitrary` XML variants, asserting deterministic rejection of duplicate queues, invalid filters, and unsupported topic/lambda configurations.
 - `fuzz_delete_log_record`
-  - Exercises the persisted per-drive delete log frame decoder with checksummed segments, damaged frames, stale generations, and truncated tails.
+  - Exercises the per-drive delete log decoder and replay index with damaged frames and truncated extents. Checks that a HANDOVER affects only its object when a batch shares a transaction ID, and that a torn HANDOVER falls back to the previous extent.
 - `fuzz_filemeta_decode`
   - Exercises `FileMeta` load/marshal round-trip, `InlineData`, and `sorts_before` total order.
 - `fuzz_bitrot_framing`

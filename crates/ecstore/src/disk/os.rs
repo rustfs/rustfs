@@ -343,6 +343,11 @@ mod dir_fsync_failures {
     }
 }
 
+#[cfg(all(test, unix))]
+pub(in crate::disk) fn fail_next_dir_fsync_for_test(path: &Path, kind: io::ErrorKind) {
+    dir_fsync_failures::set(path, kind);
+}
+
 /// Inject one error at the real directory-fsync boundary for a local path.
 #[cfg(all(feature = "test-util", unix))]
 pub fn set_local_dir_fsync_failure(disk: &crate::disk::Disk, volume: &str, path: &str, kind: io::ErrorKind) -> Result<()> {
@@ -3595,6 +3600,29 @@ pub(crate) struct MetadataMutationLease {
     _owner: Option<Arc<dyn Send + Sync>>,
 }
 
+impl MetadataMutationLease {
+    pub(in crate::disk) fn validate_delete_observation(&self, transaction: uuid::Uuid, committed: bool) -> io::Result<()> {
+        for delete in logged_deletes(&self._lock, None) {
+            delete.validate_observation(committed && delete.transaction() == transaction)?;
+        }
+        Ok(())
+    }
+}
+
+/// Hold the metadata gate for a read-only recovery snapshot. The reader must
+/// validate logged evidence before treating the snapshot as durable.
+pub(in crate::disk) async fn acquire_metadata_observation_lease(object: &Path) -> Arc<MetadataMutationLease> {
+    lock_metadata(&lookup_metadata_mutation_lock(object), None).await
+}
+
+async fn lock_metadata(lock: &MetadataMutationLockHandle, owner: Option<Arc<dyn Send + Sync>>) -> Arc<MetadataMutationLease> {
+    Arc::new(MetadataMutationLease {
+        _guard: Arc::clone(&lock.0.gate).lock_owned().await,
+        _lock: lock.clone(),
+        _owner: owner,
+    })
+}
+
 pub(crate) async fn acquire_metadata_mutation_lease(
     object: &Path,
     owner: Option<Arc<dyn Send + Sync>>,
@@ -3619,11 +3647,7 @@ pub(crate) async fn acquire_metadata_mutation_lease_allowing(
     owner: Option<Arc<dyn Send + Sync>>,
     allowed: Option<uuid::Uuid>,
 ) -> io::Result<Arc<MetadataMutationLease>> {
-    let lease = Arc::new(MetadataMutationLease {
-        _guard: Arc::clone(&lock.0.gate).lock_owned().await,
-        _lock: lock.clone(),
-        _owner: owner,
-    });
+    let lease = lock_metadata(lock, owner).await;
     let pending = logged_deletes(lock, allowed);
     let Some(first) = pending.first() else {
         return Ok(lease);
@@ -3670,6 +3694,8 @@ fn log_failed_delete_handover(transaction: uuid::Uuid, error: &io::Error) {
 pub(crate) trait LoggedDeleteHandover: Send + Sync {
     fn path(&self) -> &Path;
     fn transaction(&self) -> uuid::Uuid;
+    /// Verify that the state visible under the metadata gate is WAL-backed.
+    fn validate_observation(&self, observed_commit: bool) -> io::Result<()>;
     /// Make its state durable without the log (blocking).
     fn handover(&self) -> io::Result<()>;
 }
@@ -3700,7 +3726,7 @@ fn logged_deletes(lock: &MetadataMutationLockHandle, allowed: Option<uuid::Uuid>
 pub(crate) struct NamespaceMutationLease {
     // Marks the leased paths as changing for directory listings until the
     // lease, and with it the last blocking call that holds it, is gone.
-    _dir_ticket: super::dir_listing_cache::DirMutationTicket,
+    _dir_ticket: Option<super::dir_listing_cache::DirMutationTicket>,
     _namespace_guard: OwnedMutexGuard<()>,
     _staging_guard: Option<OwnedMutexGuard<()>>,
     _volume_guard: Option<OwnedRwLockReadGuard<()>>,
@@ -3747,9 +3773,27 @@ pub(in crate::disk) async fn acquire_namespace_mutation_lease_with_lock_and_queu
     blocking_queue: Arc<DiskBlockingQueue>,
     namespace_owner: Option<Arc<dyn Send + Sync>>,
 ) -> Arc<NamespaceMutationLease> {
+    acquire_namespace_lease(lock, blocking_queue, namespace_owner, true).await
+}
+
+/// Serialize an inspection with namespace writers without invalidating listings.
+pub(in crate::disk) async fn acquire_namespace_observation_lease(
+    path: &Path,
+    owner: Option<Arc<dyn Send + Sync>>,
+) -> Arc<NamespaceMutationLease> {
+    let lock = lookup_namespace_mutation_lock(path);
+    acquire_namespace_lease(&lock, disk_blocking_queue_for_path(path), owner, false).await
+}
+
+async fn acquire_namespace_lease(
+    lock: &NamespaceMutationLockHandle,
+    blocking_queue: Arc<DiskBlockingQueue>,
+    namespace_owner: Option<Arc<dyn Send + Sync>>,
+    mutating: bool,
+) -> Arc<NamespaceMutationLease> {
     let namespace_guard = lock.0.clone().lock_owned().await;
     Arc::new(NamespaceMutationLease {
-        _dir_ticket: super::dir_listing_cache::DirMutationTicket::begin([lock.1.as_path()]),
+        _dir_ticket: mutating.then(|| super::dir_listing_cache::DirMutationTicket::begin([lock.1.as_path()])),
         _namespace_guard: namespace_guard,
         _staging_guard: None,
         _volume_guard: None,
@@ -3821,9 +3865,9 @@ pub(crate) async fn acquire_rename_data_mutation_lease_with_owner(
     let volume_guard = disk_volume_mutation_lock(root, volume).read_owned().await;
     let blocking_queue = disk_blocking_queue_for_root(root);
     Arc::new(NamespaceMutationLease {
-        _dir_ticket: super::dir_listing_cache::DirMutationTicket::begin(
+        _dir_ticket: Some(super::dir_listing_cache::DirMutationTicket::begin(
             std::iter::once(destination_object).chain(staging_prefix),
-        ),
+        )),
         _namespace_guard: namespace_guard,
         _staging_guard: staging_guard,
         _volume_guard: Some(volume_guard),
@@ -10109,6 +10153,10 @@ mod tests {
                 self.transaction
             }
 
+            fn validate_observation(&self, _: bool) -> io::Result<()> {
+                Ok(())
+            }
+
             fn handover(&self) -> io::Result<()> {
                 if let Some((entered, release)) = self.gate.lock().expect("handover gate").take() {
                     let _ = entered.send(());
@@ -10193,6 +10241,10 @@ mod tests {
 
             fn transaction(&self) -> uuid::Uuid {
                 self.transaction
+            }
+
+            fn validate_observation(&self, _: bool) -> io::Result<()> {
+                Ok(())
             }
 
             fn handover(&self) -> io::Result<()> {

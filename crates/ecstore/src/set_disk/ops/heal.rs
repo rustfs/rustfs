@@ -1291,24 +1291,14 @@ impl SetDisks {
     }
 
     async fn probe_delete_recovery_state_for_shared_heal(&self, bucket: &str, object: &str) -> SharedHealDeleteRecoveryProbe {
-        const DISCOVERY_PAGE_SIZE: u32 = 256;
         let disks = self.disk_inventory().await;
         let complete_inventory = disks.len() == self.set_drive_count && disks.iter().all(Option::is_some);
-        let results: Vec<disk::error::Result<bool>> = join_all(disks.iter().flatten().map(|disk| async {
-            let mut cursor = None;
-            loop {
-                let page = disk
-                    .discover_delete_transactions(bucket, Some(object), cursor, DISCOVERY_PAGE_SIZE)
-                    .await?;
-                if !page.transactions.is_empty() {
-                    return Ok(true);
-                }
-                cursor = page.next;
-                if cursor.is_none() {
-                    return Ok(false);
-                }
-            }
-        }))
+        let results = join_all(
+            disks
+                .iter()
+                .flatten()
+                .map(|disk| disk.has_delete_transaction_evidence(bucket, object)),
+        )
         .await;
 
         let mut found_transactions = false;

@@ -5108,6 +5108,14 @@ fn lifecycle_expiry_target_version_id(
     Ok(None)
 }
 
+fn expiry_needs_current_identity(event: &lifecycle::Event) -> bool {
+    event.action == IlmAction::DeleteAction
+        || event
+            .expiry_policy
+            .as_ref()
+            .is_some_and(|policy| policy.hourly_revision().is_some())
+}
+
 pub async fn expire_transitioned_object(
     api: Arc<ECStore>,
     oi: &ObjectInfo,
@@ -5142,11 +5150,7 @@ async fn expire_transitioned_object_with_lock_lost_signal(
                 .ok_or_else(|| std::io::Error::other("lifecycle expiration is missing its policy snapshot"))?,
         );
     }
-    if lc_event
-        .expiry_policy
-        .as_ref()
-        .is_some_and(|policy| policy.hourly_revision().is_some())
-    {
+    if expiry_needs_current_identity(lc_event) {
         opts.hourly_expiry_target = Some(Arc::new(oi.into()));
     }
     opts.add_namespace_lock_guard(&publication_guard);
@@ -6073,11 +6077,7 @@ async fn apply_expiry_on_non_transitioned_objects_with_lock_lost_signal(
         expected_bucket_incarnation_id: Some(bucket_incarnation_id),
         ..Default::default()
     };
-    if lc_event
-        .expiry_policy
-        .as_ref()
-        .is_some_and(|policy| policy.hourly_revision().is_some())
-    {
+    if expiry_needs_current_identity(lc_event) {
         opts.hourly_expiry_target = Some(Arc::new(oi.into()));
     }
     opts.add_namespace_lock_guard(&publication_guard);
@@ -14810,6 +14810,98 @@ mod tests {
         let _ = STALE_MULTIPART_TEST_ENV.set((disk_paths.clone(), ecstore.clone()));
 
         (disk_paths, ecstore)
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn scanner_queued_expiry_cannot_delete_batch_replacement() {
+        let (_, store) = setup_test_env().await;
+        let bucket = format!("scanner-expiry-{}", Uuid::new_v4().simple());
+        create_test_bucket(&store, &bucket).await;
+        let old_opts = ObjectOptions {
+            mod_time: Some(OffsetDateTime::now_utc() - time::Duration::days(3)),
+            ..Default::default()
+        };
+        for key in ["recreated", "batch-peer", "still-due"] {
+            store
+                .put_object(&bucket, key, &mut PutObjReader::from_vec(b"old payload".to_vec()), &old_opts)
+                .await
+                .expect("seed old object");
+        }
+        metadata_sys::update_in(
+            &store.ctx,
+            &bucket,
+            BUCKET_LIFECYCLE_CONFIG,
+            crate::bucket::utils::serialize(&latest_expiration_lifecycle()).expect("encode expiration policy"),
+        )
+        .await
+        .expect("install standard expiration policy");
+        let configs = get_expiry_configs(&store, &bucket).await.expect("load expiration policy");
+        let lifecycle = configs.lifecycle.expect("standard lifecycle configuration");
+        let old = store
+            .get_object_info(&bucket, "recreated", &ObjectOptions::default())
+            .await
+            .expect("read old object");
+        let still_due = store
+            .get_object_info(&bucket, "still-due", &ObjectOptions::default())
+            .await
+            .expect("read unchanged object");
+        let old_event = eval_action_from_lifecycle(&lifecycle, None, &old).await;
+        let unchanged_event = eval_action_from_lifecycle(&lifecycle, None, &still_due).await;
+        assert_eq!(old_event.action, IlmAction::DeleteAction);
+        assert_eq!(unchanged_event.action, IlmAction::DeleteAction);
+
+        let targets = ["recreated", "batch-peer"]
+            .into_iter()
+            .map(|name| crate::storage_api_contracts::object::ObjectToDelete {
+                object_name: name.to_owned(),
+                ..Default::default()
+            })
+            .collect();
+        let (_, errors) = store.delete_objects(&bucket, targets, ObjectOptions::default()).await;
+        assert!(errors.iter().all(Option::is_none), "batch delete failed: {errors:?}");
+        let replacement = store
+            .put_object(
+                &bucket,
+                "recreated",
+                &mut PutObjReader::from_vec(b"fresh payload".to_vec()),
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("recreate the same key");
+
+        assert!(
+            !super::apply_expiry_on_non_transitioned_objects(
+                store.clone(),
+                &old,
+                &old_event,
+                &LcEventSrc::Scanner,
+                configs.bucket_incarnation_id,
+            )
+            .await,
+            "queued expiry must reject the replacement"
+        );
+        let current = store
+            .get_object_info(&bucket, "recreated", &ObjectOptions::default())
+            .await
+            .expect("replacement remains readable");
+        assert_eq!(current.etag, replacement.etag);
+        assert!(
+            super::apply_expiry_on_non_transitioned_objects(
+                store.clone(),
+                &still_due,
+                &unchanged_event,
+                &LcEventSrc::Scanner,
+                configs.bucket_incarnation_id,
+            )
+            .await,
+            "an unchanged object must still expire"
+        );
+        let error = store
+            .get_object_info(&bucket, "still-due", &ObjectOptions::default())
+            .await
+            .expect_err("the unchanged due object must be absent");
+        assert!(is_lifecycle_expiry_already_gone(&error), "{error}");
     }
 
     #[tokio::test]

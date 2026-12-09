@@ -21,8 +21,8 @@ use self::commit::lock_rename_commit_directories;
 
 mod commit;
 mod delete_log;
-#[cfg(all(test, unix))]
-pub(crate) use delete_log::committed_paths_for_test;
+#[cfg(all(unix, any(test, feature = "test-util")))]
+pub use delete_log::committed_paths_for_test;
 #[cfg(feature = "fuzzing")]
 pub(crate) use delete_log::fuzz_decode as fuzz_decode_delete_log;
 pub(super) mod delete_recovery;
