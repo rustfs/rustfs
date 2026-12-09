@@ -5328,6 +5328,21 @@ pub fn is_pool_activation_lock_timeout(mut err: &Error) -> bool {
     )
 }
 
+pub fn is_retryable_pool_activation_error(mut err: &Error) -> bool {
+    while let Some(source) = crate::data_movement::data_movement_stage_source(err) {
+        err = source;
+    }
+    matches!(
+        err,
+        Error::SlowDown
+            | Error::Lock(
+                rustfs_lock::LockError::Timeout { .. }
+                    | rustfs_lock::LockError::AlreadyLocked { .. }
+                    | rustfs_lock::LockError::QueueFull { .. }
+            )
+    )
+}
+
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PoolActivationStartKind {
@@ -16544,8 +16559,9 @@ impl ECStore {
         indices: &[usize],
         decom_buckets: Vec<DecomBucketInfo>,
     ) -> Result<(PoolMeta, PoolMeta)> {
-        let mut save_guard = self.pool_meta_save_gate.write().await;
-        save_guard.ensure_write_safe("decommission start failed")?;
+        const DECOMMISSION_ACTIVATION_LOCK_MAX_ATTEMPTS: usize = 3;
+        const DECOMMISSION_ACTIVATION_LOCK_RETRY_BASE_MS: u64 = 150;
+
         let rebalance_pool = self
             .pools
             .first()
@@ -16553,8 +16569,39 @@ impl ECStore {
             .ok_or_else(|| Error::other("decommission start rebalance metadata load failed: no storage pools available"))?;
         #[cfg(test)]
         observe_pool_activation_start_attempt(PoolActivationStartKind::Decommission);
-        let fleet_proof = acquire_pool_activation_fleet_proof(&self.ctx).await?;
-        let mut activation_fence = acquire_pool_rebalance_activation_locks(rebalance_pool.clone(), fleet_proof).await?;
+
+        let (mut save_guard, mut activation_fence) = {
+            let mut attempt = 0usize;
+            loop {
+                attempt += 1;
+                let fleet_proof = acquire_pool_activation_fleet_proof(&self.ctx).await?;
+                let save_guard = self.pool_meta_save_gate.write().await;
+                save_guard.ensure_write_safe("decommission start failed")?;
+                match acquire_pool_rebalance_activation_locks(rebalance_pool.clone(), fleet_proof).await {
+                    Ok(fence) => break (save_guard, fence),
+                    Err(err) if is_pool_activation_lock_timeout(&err) && attempt < DECOMMISSION_ACTIVATION_LOCK_MAX_ATTEMPTS => {
+                        drop(save_guard);
+                        let backoff = std::time::Duration::from_millis(
+                            DECOMMISSION_ACTIVATION_LOCK_RETRY_BASE_MS.saturating_mul(1u64 << (attempt - 1)),
+                        );
+                        warn!(
+                            event = EVENT_DECOMMISSION_STATE,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_POOLS,
+                            pool_indices = ?indices,
+                            attempt,
+                            max_attempts = DECOMMISSION_ACTIVATION_LOCK_MAX_ATTEMPTS,
+                            retry_delay_ms = backoff.as_millis() as u64,
+                            state = "activation_lock_retry",
+                            error = %err,
+                            "Decommission activation lock timed out; releasing save gate and retrying"
+                        );
+                        tokio::time::sleep(backoff).await;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        };
 
         let mut rebalance_meta = RebalanceMeta::new();
         match rebalance_meta
@@ -24319,6 +24366,45 @@ mod tests {
 
         assert!(!is_pool_activation_lock_timeout(&Error::other("disk read failed")));
         assert!(!is_pool_activation_lock_timeout(&Error::ConfigNotFound));
+
+        let wrapped_slowdown =
+            crate::data_movement::data_movement_context_error("peer pool activation lock timed out".to_string(), Error::SlowDown);
+        assert!(is_retryable_pool_activation_error(&wrapped_slowdown));
+        assert!(is_retryable_pool_activation_error(&Error::SlowDown));
+        assert!(is_retryable_pool_activation_error(&rebalance_timeout));
+        assert!(!is_retryable_pool_activation_error(&Error::other("disk read failed")));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn save_decommission_start_activation_retries_transient_pool_meta_lock_timeout() {
+        use crate::storage_api_contracts::namespace::NamespaceLocking as _;
+
+        run_decommission_start_test("save_decommission_start_activation_retries_transient_pool_meta_lock_timeout", || async {
+            temp_env::async_with_vars([(rustfs_config::ENV_OBJECT_LOCK_ACQUIRE_TIMEOUT, Some("1"))], async {
+                let (_temp_dirs, store, _other_store) = startable_decommission_store().await;
+                let pool_lock = store.pools[0]
+                    .new_ns_lock(RUSTFS_META_BUCKET, POOL_META_NAME)
+                    .await
+                    .expect("pool metadata lock should be created");
+                let shared_holder = pool_lock
+                    .get_read_lock(std::time::Duration::from_secs(5))
+                    .await
+                    .expect("shared holder should acquire pool.bin read lock");
+
+                let releaser = tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                    drop(shared_holder);
+                });
+
+                store
+                    .save_decommission_start_activation(&[0], Vec::new())
+                    .await
+                    .expect("decommission activation should retry after transient pool.bin shared lock timeout");
+                releaser.await.expect("shared lock releaser should complete");
+            })
+            .await;
+        });
     }
 
     #[tokio::test]

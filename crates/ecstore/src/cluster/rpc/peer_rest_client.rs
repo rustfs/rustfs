@@ -173,6 +173,12 @@ fn control_plane_failure(op: &str, bucket: Option<&str>, error_code: Option<i32>
             error_info.unwrap_or_else(|| format!("{op}: peer rejected invalid argument without details")),
         );
     }
+    if error_code
+        == Some(rustfs_protos::proto_gen::node_service::ControlPlaneErrorCode::ControlPlaneErrorServiceUnavailable as i32)
+    {
+        let reason = error_info.unwrap_or_else(|| format!("{op}: peer is temporarily unavailable"));
+        return crate::data_movement::data_movement_context_error(reason, Error::SlowDown);
+    }
     match error_info {
         Some(msg) => Error::other(msg),
         None => peer_failure_without_details(op, bucket),
@@ -3671,6 +3677,7 @@ mod tests {
         assert_eq!(ControlPlaneErrorCode::ControlPlaneErrorUnspecified as i32, 0);
         assert_eq!(ControlPlaneErrorCode::ControlPlaneErrorNotInitialized as i32, 1);
         assert_eq!(ControlPlaneErrorCode::ControlPlaneErrorInvalidArgument as i32, 2);
+        assert_eq!(ControlPlaneErrorCode::ControlPlaneErrorServiceUnavailable as i32, 3);
     }
 
     #[test]
@@ -3693,6 +3700,25 @@ mod tests {
             ),
             "forwarded validation failures must remain typed and actionable"
         );
+    }
+
+    #[test]
+    fn control_plane_failure_preserves_typed_service_unavailable_reason() {
+        use rustfs_protos::proto_gen::node_service::ControlPlaneErrorCode;
+
+        let reason = "failed to acquire pool activation lock on .rustfs.sys/pool.bin: Lock acquisition timeout";
+        let err = control_plane_failure(
+            "start_decommission",
+            None,
+            Some(ControlPlaneErrorCode::ControlPlaneErrorServiceUnavailable as i32),
+            Some(reason.to_string()),
+        );
+
+        assert!(
+            crate::core::pools::is_retryable_pool_activation_error(&err),
+            "forwarded transient contention must classify as retryable: {err:?}"
+        );
+        assert!(err.to_string().contains(reason), "diagnostic reason should survive: {err}");
     }
 
     #[test]

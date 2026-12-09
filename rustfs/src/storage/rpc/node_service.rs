@@ -171,6 +171,11 @@ fn start_decommission_failure_response(err: Error) -> StartDecommissionResponse 
             error_info: Some(reason),
             error_code: Some(ControlPlaneErrorCode::ControlPlaneErrorInvalidArgument as i32),
         },
+        err if crate::storage_api::capacity::is_retryable_pool_activation_error(&err) => StartDecommissionResponse {
+            success: false,
+            error_info: Some(err.to_string()),
+            error_code: Some(ControlPlaneErrorCode::ControlPlaneErrorServiceUnavailable as i32),
+        },
         err => StartDecommissionResponse {
             success: false,
             error_info: Some(err.to_string()),
@@ -3923,6 +3928,35 @@ mod tests {
         assert!(!response.success);
         assert_eq!(response.error_info.as_deref(), Some(reason));
         assert_eq!(response.error_code, Some(ControlPlaneErrorCode::ControlPlaneErrorInvalidArgument as i32));
+    }
+
+    #[test]
+    fn start_decommission_failure_response_preserves_service_unavailable_for_transient_contention() {
+        let lock_err = Error::Lock(rustfs_lock::LockError::timeout(
+            ".rustfs.sys/pool.bin@latest",
+            std::time::Duration::from_secs(5),
+        ));
+        let response = start_decommission_failure_response(lock_err);
+        assert!(!response.success);
+        assert_eq!(
+            response.error_code,
+            Some(ControlPlaneErrorCode::ControlPlaneErrorServiceUnavailable as i32)
+        );
+        assert!(
+            response
+                .error_info
+                .as_deref()
+                .is_some_and(|msg| msg.contains(".rustfs.sys/pool.bin@latest")),
+            "{:?}",
+            response.error_info
+        );
+
+        let slowdown_response = start_decommission_failure_response(Error::SlowDown);
+        assert!(!slowdown_response.success);
+        assert_eq!(
+            slowdown_response.error_code,
+            Some(ControlPlaneErrorCode::ControlPlaneErrorServiceUnavailable as i32)
+        );
     }
 
     struct HealControlMockStorage;
