@@ -924,6 +924,16 @@ impl ECStore {
                         retry_delay_secs = interval,
                         "Retrying storage format load"
                     );
+                    // Spread retries across peers on large clusters so followers do not hammer
+                    // the elected bootstrap creator in lockstep waves.
+                    let jitter_ms = if disks.len() >= 256 {
+                        let seed = u64::from(std::process::id())
+                            .wrapping_mul(6364136223846793005)
+                            .wrapping_add(u64::from(times).wrapping_mul(1442695040888963407));
+                        (seed >> 33) % 2500
+                    } else {
+                        0
+                    };
                     select! {
                         _ = ctx.cancelled() => {
                             return Err(Error::other(std::io::Error::new(
@@ -941,7 +951,7 @@ impl ECStore {
                             );
                             exit(0);
                         }
-                        _ = sleep(Duration::from_secs(interval)) => {
+                        _ = sleep(Duration::from_secs(interval) + Duration::from_millis(jitter_ms)) => {
                         }
                     }
                     // After waiting for peers, clear transient faulty marks so the next attempt can open RPCs again
@@ -1175,6 +1185,17 @@ impl ECStore {
                             && err
                                 .pool_metadata_failure()
                                 .is_some_and(|failure| failure.kind == crate::error::PoolMetadataFailure::ReadUnavailable) => {}
+                    Err(err)
+                        if !should_persist_pool_meta
+                            && startup_write_state.is_non_elected_bootstrap_pending_read_unavailable()
+                            && err
+                                .pool_metadata_failure()
+                                .is_some_and(|failure| failure.kind == crate::error::PoolMetadataFailure::ReadUnavailable) =>
+                    {
+                        return Err(Error::other(format!(
+                            "pool metadata bootstrap pending: waiting for elected writer to initialize pool.bin ({err})"
+                        )));
+                    }
                     Err(err) => return Err(err),
                 }
                 drop(reader);

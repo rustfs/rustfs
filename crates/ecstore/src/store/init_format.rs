@@ -14,7 +14,7 @@
 
 #[cfg(test)]
 use super::format_bootstrap::{FORMAT_BOOTSTRAP_FILE, retire_format_bootstrap_authority};
-use super::format_bootstrap::{project_format_slots, resume_format_bootstrap, write_format_bootstrap_intents};
+use super::format_bootstrap::{resume_format_bootstrap, write_format_bootstrap_intents_from_reference};
 use crate::cluster::rpc::client::is_network_like_disk_error;
 use crate::config::storageclass;
 use crate::core::pools::PoolMetaBootstrapAuthority;
@@ -33,7 +33,7 @@ use crate::{
     },
     layout::endpoints::Endpoints,
 };
-use futures::{future::join_all, stream, stream::StreamExt};
+use futures::{stream, stream::StreamExt};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -43,6 +43,8 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 const LEGACY_FORMAT_READ_CONCURRENCY: usize = 16;
+const FORMAT_DISK_IO_CONCURRENCY: usize = 64;
+const LARGE_CLUSTER_FOLLOWER_PROBE_MIN_DISKS: usize = 256;
 const LEGACY_FORMAT_BASE_MAX_BYTES: usize = 16 * 1024;
 const LEGACY_FORMAT_MAX_BYTES_PER_DISK: usize = 64;
 
@@ -53,11 +55,12 @@ pub fn init_disks<'a>(
     opt: &'a DiskOption,
 ) -> futures::future::BoxFuture<'a, (Vec<Option<DiskStore>>, Vec<Option<DiskError>>)> {
     Box::pin(async move {
-        let mut futures = Vec::with_capacity(eps.as_ref().len());
+        let count = eps.as_ref().len();
         let local_disk_map = instance_ctx.local_disk_map();
         let local_disks = local_disk_map.read().await;
 
-        for ep in eps.as_ref().iter() {
+        let mut tasks = Vec::with_capacity(count);
+        for (index, ep) in eps.as_ref().iter().enumerate() {
             // Foundation disks may already serve RPC writes. Opening them again
             // with startup cleanup can move live staging out from under a writer.
             let registered = if ep.is_local {
@@ -65,29 +68,29 @@ pub fn init_disks<'a>(
             } else {
                 None
             };
-            futures.push(async move {
-                match registered {
-                    Some(disk) if disk.endpoint() == *ep => Ok(disk),
-                    Some(_) => Err(DiskError::InconsistentDisk),
-                    None => crate::disk::new_disk_for_instance(instance_ctx, ep, opt).await,
-                }
-            });
+            tasks.push((index, ep.clone(), registered));
         }
         drop(local_disks);
 
-        let mut res = Vec::with_capacity(eps.as_ref().len());
-        let mut errors = Vec::with_capacity(eps.as_ref().len());
+        let mut res = vec![None; count];
+        let mut errors = vec![None; count];
 
-        let results = join_all(futures).await;
-        for result in results {
+        let mut results = stream::iter(tasks.into_iter().map(|(index, ep, registered)| async move {
+            let outcome = match registered {
+                Some(disk) if disk.endpoint() == ep => Ok(disk),
+                Some(_) => Err(DiskError::InconsistentDisk),
+                None => crate::disk::new_disk_for_instance(instance_ctx, &ep, opt).await,
+            };
+            (index, outcome)
+        }))
+        .buffer_unordered(FORMAT_DISK_IO_CONCURRENCY);
+        while let Some((index, result)) = results.next().await {
             match result {
                 Ok(s) => {
-                    res.push(Some(s));
-                    errors.push(None);
+                    res[index] = Some(s);
                 }
                 Err(e) => {
-                    res.push(None);
-                    errors.push(Some(e));
+                    errors[index] = Some(e);
                 }
             }
         }
@@ -104,40 +107,43 @@ pub(crate) async fn init_disks_with_staged_locals(
     opt: &DiskOption,
     staged_locals: &std::collections::HashMap<String, Option<DiskStore>>,
 ) -> (Vec<Option<DiskStore>>, Vec<Option<DiskError>>) {
-    let mut futures = Vec::with_capacity(eps.as_ref().len());
+    let count = eps.as_ref().len();
+    let mut res = vec![None; count];
+    let mut errors = vec![None; count];
 
-    for ep in eps.as_ref().iter() {
-        let staged = if ep.is_local {
-            staged_locals.get(&ep.to_string()).cloned()
-        } else {
-            None
-        };
-        futures.push(async move {
-            if ep.is_local {
-                match staged {
-                    Some(Some(disk)) => Ok(disk),
-                    Some(None) => Err(DiskError::VolumeNotFound),
-                    None => Err(DiskError::DiskNotFound),
-                }
+    let staged_tasks: Vec<(usize, crate::layout::endpoint::Endpoint, Option<Option<DiskStore>>)> = eps
+        .as_ref()
+        .iter()
+        .enumerate()
+        .map(|(index, ep)| {
+            let staged = if ep.is_local {
+                staged_locals.get(&ep.to_string()).cloned()
             } else {
-                crate::disk::new_disk_for_instance(instance_ctx, ep, opt).await
+                None
+            };
+            (index, ep.clone(), staged)
+        })
+        .collect();
+    let mut results = stream::iter(staged_tasks.into_iter().map(|(index, ep, staged)| async move {
+        let outcome = if ep.is_local {
+            match staged {
+                Some(Some(disk)) => Ok(disk),
+                Some(None) => Err(DiskError::VolumeNotFound),
+                None => Err(DiskError::DiskNotFound),
             }
-        });
-    }
-
-    let mut res = Vec::with_capacity(eps.as_ref().len());
-    let mut errors = Vec::with_capacity(eps.as_ref().len());
-
-    let results = join_all(futures).await;
-    for result in results {
+        } else {
+            crate::disk::new_disk_for_instance(instance_ctx, &ep, opt).await
+        };
+        (index, outcome)
+    }))
+    .buffer_unordered(FORMAT_DISK_IO_CONCURRENCY);
+    while let Some((index, result)) = results.next().await {
         match result {
             Ok(s) => {
-                res.push(Some(s));
-                errors.push(None);
+                res[index] = Some(s);
             }
             Err(e) => {
-                res.push(None);
-                errors.push(Some(e));
+                errors[index] = Some(e);
             }
         }
     }
@@ -195,6 +201,38 @@ async fn connect_load_init_formats_inner(
     deployment_id: Option<Uuid>,
     staged_mode: bool,
 ) -> Result<LoadedFormat> {
+    // Large-cluster cold-boot fast-path (BUG-NEW-12):
+    // When a non-first node (`!first_disk`) in a >=256-drive cluster has all local drives
+    // unformatted AND the first disk (`disks[0]`) is reachable and still `UnformattedDisk`,
+    // avoid issuing an O(N*D) 1M-RPC storm while the elected creator (`first_disk`) is still
+    // formatting the cluster. As soon as `disks[0]` publishes `format.json` (or is unreachable),
+    // we fall through to the full bounded-concurrency quorum load below.
+    if !first_disk && disks.len() >= LARGE_CLUSTER_FOLLOWER_PROBE_MIN_DISKS {
+        let local_disks: Vec<&DiskStore> = disks.iter().flatten().filter(|d| d.is_local()).collect();
+        if !local_disks.is_empty() {
+            let mut all_local_unformatted = true;
+            for local in local_disks {
+                let mut route = false;
+                if !matches!(
+                    load_format_erasure_observing_bootstrap_route(local, false, &mut route).await,
+                    Err(DiskError::UnformattedDisk)
+                ) {
+                    all_local_unformatted = false;
+                    break;
+                }
+            }
+            if all_local_unformatted && let Some(first_slot) = disks.first().and_then(Option::as_ref) {
+                let mut route = false;
+                if matches!(
+                    load_format_erasure_observing_bootstrap_route(first_slot, false, &mut route).await,
+                    Err(DiskError::UnformattedDisk)
+                ) {
+                    return Err(Error::NotFirstDisk);
+                }
+            }
+        }
+    }
+
     let (formats, errs, unformatted_bootstrap_routes) = load_format_erasure_all_observing_bootstrap_routes(disks, false).await;
 
     check_disk_fatal_errs(&errs)?;
@@ -585,15 +623,36 @@ async fn init_format_erasure_with_mode(
     if let Some(id) = deployment_id {
         fm.id = id;
     }
-    let fms = project_format_slots(&fm);
 
-    write_format_bootstrap_intents(disks, &fms).await?;
-    write_format_file_all(disks, &fms).await?;
-    let format = get_format_erasure_in_quorum(&fms, 0)?;
+    let is_large_cluster = disks.len() >= LARGE_CLUSTER_FOLLOWER_PROBE_MIN_DISKS;
+    if let Err(err) = write_format_bootstrap_intents_from_reference(disks, &fm).await {
+        if is_large_cluster && is_transient_format_bootstrap_error(&err) {
+            warn!(error = %err, disks = disks.len(), "transient network error writing format bootstrap intents; retrying");
+            return Err(Error::FirstDiskWait);
+        }
+        return Err(err);
+    }
+    if let Err(err) = write_format_file_all_from_reference(disks, &fm).await {
+        if is_large_cluster && is_network_like_disk_error(&err) {
+            warn!(error = %err, disks = disks.len(), "transient network error writing format.json; retrying");
+            return Err(Error::FirstDiskWait);
+        }
+        return Err(err.into());
+    }
+    let mut format = fm;
+    format.erasure.this = Uuid::nil();
+    format.disk_info = None;
     let quorum_members = vec![true; disks.len()];
     retain_format_quorum_members_with_mode(instance_ctx, disks, &format, &quorum_members, None, set_drive_count, staged_mode)
         .await?;
     Ok(format)
+}
+
+fn is_transient_format_bootstrap_error(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::Io(_) | Error::FaultyRemoteDisk | Error::FaultyDisk | Error::Timeout | Error::DiskNotFound
+    )
 }
 
 /// Outcome of attempting to migrate an on-disk MinIO `format.json`.
@@ -757,20 +816,30 @@ async fn try_migrate_format(
         }
     }
 
-    let writes = disks
-        .iter()
-        .zip(&formats_to_write)
-        .zip(rustfs_formats)
-        .filter_map(|((disk, format), existing)| {
-            if existing.is_some() {
-                return None;
-            }
-            Some(write_format_file(disk.as_ref()?, format.as_ref()?))
-        });
     let mut write_error = None;
-    for result in join_all(writes).await {
-        if let Err(error) = result {
-            write_error.get_or_insert(error);
+    {
+        let pending_writes: Vec<(DiskStore, FormatV3)> = disks
+            .iter()
+            .zip(&formats_to_write)
+            .zip(rustfs_formats)
+            .filter_map(|((disk, format), existing)| {
+                if existing.is_some() {
+                    return None;
+                }
+                Some((disk.clone()?, format.clone()?))
+            })
+            .collect();
+        let writes = stream::iter(
+            pending_writes
+                .into_iter()
+                .map(|(disk, format)| async move { write_format_file(&disk, &format).await }),
+        )
+        .buffer_unordered(FORMAT_DISK_IO_CONCURRENCY);
+        tokio::pin!(writes);
+        while let Some(result) = writes.next().await {
+            if let Err(error) = result {
+                write_error.get_or_insert(error);
+            }
         }
     }
     let (persisted_formats, persisted_errors) = load_format_erasure_all(disks, false).await;
@@ -1084,34 +1153,30 @@ async fn load_format_erasure_all_observing_bootstrap_routes(
     disks: &[Option<DiskStore>],
     heal: bool,
 ) -> (Vec<Option<FormatV3>>, Vec<Option<DiskError>>, Vec<bool>) {
-    let mut futures = Vec::with_capacity(disks.len());
-    let mut datas = Vec::with_capacity(disks.len());
-    let mut errors = Vec::with_capacity(disks.len());
+    let count = disks.len();
+    let mut datas = vec![None; count];
+    let mut errors = vec![None; count];
+    let mut unformatted_bootstrap_routes = vec![false; count];
 
-    for disk in disks.iter() {
-        futures.push(async move {
-            let mut unformatted_bootstrap_route = false;
-            let result = if let Some(disk) = disk {
-                load_format_erasure_observing_bootstrap_route(disk, heal, &mut unformatted_bootstrap_route).await
-            } else {
-                Err(DiskError::DiskNotFound)
-            };
-            (result, unformatted_bootstrap_route)
-        });
-    }
+    let mut results = stream::iter(disks.iter().cloned().enumerate().map(|(index, disk)| async move {
+        let mut unformatted_bootstrap_route = false;
+        let result = if let Some(disk) = disk.as_ref() {
+            load_format_erasure_observing_bootstrap_route(disk, heal, &mut unformatted_bootstrap_route).await
+        } else {
+            Err(DiskError::DiskNotFound)
+        };
+        (index, result, unformatted_bootstrap_route)
+    }))
+    .buffer_unordered(FORMAT_DISK_IO_CONCURRENCY);
 
-    let results = join_all(futures).await;
-    let mut unformatted_bootstrap_routes = Vec::with_capacity(disks.len());
-    for (result, unformatted_bootstrap_route) in results {
-        unformatted_bootstrap_routes.push(unformatted_bootstrap_route);
+    while let Some((index, result, unformatted_bootstrap_route)) = results.next().await {
+        unformatted_bootstrap_routes[index] = unformatted_bootstrap_route;
         match result {
             Ok(s) => {
-                datas.push(Some(s));
-                errors.push(None);
+                datas[index] = Some(s);
             }
             Err(e) => {
-                datas.push(None);
-                errors.push(Some(e));
+                errors[index] = Some(e);
             }
         }
     }
@@ -1182,23 +1247,64 @@ async fn load_format_erasure_observing_bootstrap_route(
     Ok(fm)
 }
 
+#[allow(dead_code)]
 async fn write_format_file_all(disks: &[Option<DiskStore>], formats: &[Option<FormatV3>]) -> disk::error::Result<()> {
-    let futures = disks.iter().zip(formats).map(|(disk, format)| async move {
-        let disk = disk.as_ref().ok_or(DiskError::DiskNotFound)?;
-        let format = format.as_ref().ok_or_else(|| DiskError::other("format is none"))?;
-        write_format_file(disk, format).await
-    });
-    let mut errors = Vec::with_capacity(disks.len());
+    let mut errors = vec![None; disks.len()];
+    let mut results = stream::iter((0..disks.len()).map(|index| {
+        let disk = disks[index].clone();
+        let format = formats[index].clone();
+        async move {
+            let outcome = async {
+                let disk = disk.as_ref().ok_or(DiskError::DiskNotFound)?;
+                let format = format.as_ref().ok_or_else(|| DiskError::other("format is none"))?;
+                write_format_file(disk, format).await
+            }
+            .await;
+            (index, outcome)
+        }
+    }))
+    .buffer_unordered(FORMAT_DISK_IO_CONCURRENCY);
 
-    let results = join_all(futures).await;
-    for result in results {
-        match result {
-            Ok(_) => {
-                errors.push(None);
+    while let Some((index, result)) = results.next().await {
+        if let Err(e) = result {
+            errors[index] = Some(e);
+        }
+    }
+
+    if let Some(e) = reduce_write_quorum_errs(&errors, &[], disks.len()) {
+        return Err(e);
+    }
+
+    Ok(())
+}
+
+async fn write_format_file_all_from_reference(disks: &[Option<DiskStore>], reference: &FormatV3) -> disk::error::Result<()> {
+    let slot_ids: Vec<Uuid> = reference.erasure.sets.iter().flatten().copied().collect();
+    if disks.len() != slot_ids.len() {
+        return Err(DiskError::CorruptedFormat);
+    }
+    let shared_ref = Arc::new(reference.clone());
+    let mut errors = vec![None; disks.len()];
+    let mut results = stream::iter((0..disks.len()).map(|index| {
+        let disk = disks[index].clone();
+        let slot_id = slot_ids[index];
+        let shared_ref = Arc::clone(&shared_ref);
+        async move {
+            let outcome = async {
+                let disk = disk.as_ref().ok_or(DiskError::DiskNotFound)?;
+                let mut slot_format = (*shared_ref).clone();
+                slot_format.erasure.this = slot_id;
+                write_format_file(disk, &slot_format).await
             }
-            Err(e) => {
-                errors.push(Some(e));
-            }
+            .await;
+            (index, outcome)
+        }
+    }))
+    .buffer_unordered(FORMAT_DISK_IO_CONCURRENCY);
+
+    while let Some((index, result)) = results.next().await {
+        if let Err(e) = result {
+            errors[index] = Some(e);
         }
     }
 

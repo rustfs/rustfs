@@ -7056,6 +7056,10 @@ impl PoolMetaWriteState {
         self.elected_bootstrap_writer == Some(false)
     }
 
+    pub(crate) fn is_non_elected_bootstrap_pending_read_unavailable(&self) -> bool {
+        self.is_non_elected_bootstrap_observer() && self.identity_initialized != Some(true)
+    }
+
     pub(crate) fn identity_is_pending(&self) -> bool {
         self.identity_initialized == Some(false)
     }
