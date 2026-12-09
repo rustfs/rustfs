@@ -19218,7 +19218,11 @@ impl ECStore {
             })
             .flat_map(|(pool_index, pool)| {
                 let writable = snapshot.scanner_pause_backlog_pool_writable(pool_index);
-                pool.disk_set.iter().map(move |set| (Arc::clone(set), writable))
+                let mut selected = ECStore::select_scanner_pause_backlog_pool_sets(&pool.disk_set);
+                if pool_index == idx && !selected.iter().any(|candidate| candidate.set_index == set.set_index) {
+                    selected.push(Arc::clone(&set));
+                }
+                selected.into_iter().map(move |set| (set, writable))
             })
             .collect();
         let mut replicas = read_scanner_pause_backlog_retirement_replicas(idx, set.set_index, sets.clone()).await?;
