@@ -1398,13 +1398,13 @@ impl SetDisks {
                     let mut states = Vec::with_capacity(round2_candidates.len());
                     if let Ok(outcome) = pub_res {
                         for &(pos, idx) in &round2_candidates {
-                            if let Some(Some((journal, _, _, state))) = outcome.results.get_mut(pos) {
+                            if let Some((journal, _, _, state)) = outcome.results.get_mut(pos).and_then(Option::take) {
                                 finish_items.push(crate::disk::FinishPreparedDeleteBatchItem {
                                     object: groups[idx].object.clone(),
                                     transaction,
-                                    journal: journal.clone(),
+                                    journal,
                                 });
-                                states.push(state.take());
+                                states.push(state);
                             }
                         }
                     }
@@ -6897,6 +6897,122 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_log_records_commits_for_single_and_batch_keys() {
+        use crate::disk::local::{DurabilityMode, durability_mode_override};
+
+        let _durability = durability_mode_override::set(DurabilityMode::Strict);
+        let bucket = "delete-log-erasure";
+        crate::disk::local::force_delete_log_for_test(true);
+        let (dirs, store, disks) = fixture(bucket).await;
+        crate::disk::local::force_delete_log_for_test(false);
+
+        let keys = ["single", "batch-0", "batch-1", "batch-2"];
+        for key in keys {
+            store
+                .put_object(
+                    bucket,
+                    key,
+                    &mut PutObjReader::from_vec(vec![7; 4 * 1024 * 1024]),
+                    &ObjectOptions {
+                        write_completion: crate::object_api::WriteCompletion::TailDrained,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("seed object with a data directory");
+        }
+        store
+            .delete_object(bucket, keys[0], ObjectOptions::default())
+            .await
+            .expect("single delete");
+
+        let objects = keys[1..]
+            .iter()
+            .map(|key| crate::storage_api_contracts::object::ObjectToDelete {
+                object_name: (*key).to_owned(),
+                ..Default::default()
+            })
+            .collect();
+        let (_, errors) = store.delete_objects(bucket, objects, ObjectOptions::default()).await;
+        assert!(errors.iter().all(Option::is_none), "batch delete: {errors:?}");
+
+        for (dir, disk) in dirs.iter().zip(&disks) {
+            let commits = crate::disk::local::committed_paths_for_test(dir.path()).expect("read durable delete log");
+            for key in keys {
+                let path = std::path::Path::new(bucket).join(key);
+                assert!(commits.contains(&path), "{key} must have its own durable commit");
+                assert!(
+                    matches!(
+                        disk.read_version("", bucket, key, "", &ReadOptions::default()).await,
+                        Err(DiskError::FileNotFound | DiskError::FileVersionNotFound)
+                    ),
+                    "{key} must have no visible metadata"
+                );
+                let discovery = disk
+                    .discover_delete_transactions(bucket, Some(key), None, 128)
+                    .await
+                    .expect("discover after cleanup");
+                assert!(discovery.transactions.is_empty(), "{key} must have finished cleanup");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_log_batch_prepare_preserves_missing_version_and_empty_metadata_semantics() {
+        use crate::disk::FileInfoVersions;
+        use crate::disk::local::{DurabilityMode, durability_mode_override, force_delete_log_for_test};
+
+        let _durability = durability_mode_override::set(DurabilityMode::Strict);
+        let bucket = "delete-log-batch-missing-version";
+        force_delete_log_for_test(true);
+        let (dirs, store, disks) = fixture(bucket).await;
+        force_delete_log_for_test(false);
+
+        let contents = vec![17; 4096];
+        let present = put(&store, bucket, &contents, true).await.expect("retained version");
+        let missing = Uuid::new_v4();
+        let request = FileInfo {
+            version_id: Some(missing),
+            ..Default::default()
+        };
+        let disk = &disks[0];
+        let empty_dir = dirs[0].path().join(bucket).join("empty");
+        std::fs::create_dir(&empty_dir).expect("create empty metadata fixture");
+        std::fs::write(empty_dir.join(STORAGE_FORMAT_FILE), []).expect("write zero-byte metadata");
+
+        let opts = DeleteOptions {
+            old_data_dir: Some(Uuid::new_v4()),
+            recoverable_delete: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            disk.delete_version(bucket, "object", request.clone(), false, opts.clone())
+                .await,
+            Err(DiskError::FileVersionNotFound),
+            "single-object storage deletion retains its missing-version result"
+        );
+        let results = disk
+            .delete_versions_recoverable_with_namespace_owner(
+                bucket,
+                ["object", "empty"]
+                    .into_iter()
+                    .map(|key| FileInfoVersions {
+                        name: key.to_owned(),
+                        versions: vec![request.clone()],
+                        ..Default::default()
+                    })
+                    .collect(),
+                opts,
+                None,
+            )
+            .await;
+        assert_eq!(results, vec![None, Some(DiskError::FileNotFound)]);
+        assert_eq!(body(&store, bucket, Some(present)).await, contents);
     }
 
     #[tokio::test]

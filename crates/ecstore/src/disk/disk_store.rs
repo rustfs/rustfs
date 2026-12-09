@@ -6773,7 +6773,9 @@ mod tests {
         wrapper.make_volume("bucket").await.expect("volume should be created");
         let object_path = disk.get_object_path("bucket", "object").expect("object path");
         // Holding the object's metadata lease parks the disk call before it mutates anything.
-        let metadata_lease = crate::disk::os::acquire_metadata_mutation_lease(&object_path, None).await;
+        let metadata_lease = crate::disk::os::acquire_metadata_mutation_lease(&object_path, None)
+            .await
+            .expect("metadata lease");
 
         let mut delete = Box::pin(wrapper.delete_versions(
             "bucket",

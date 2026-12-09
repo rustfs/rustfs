@@ -56,6 +56,11 @@ fn smoke_fuzz_compression_stream() {
 }
 
 #[test]
+fn smoke_fuzz_delete_log_record() {
+    replay_checked_in_corpus("fuzz_delete_log_record", rustfs_fuzz::fuzz_delete_log_record);
+}
+
+#[test]
 fn smoke_fuzz_extract_quota() {
     replay_checked_in_corpus("fuzz_extract_quota", rustfs_fuzz::fuzz_extract_quota);
 }

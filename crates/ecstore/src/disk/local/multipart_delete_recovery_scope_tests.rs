@@ -29,7 +29,11 @@ async fn generic_delete_recovery_cannot_restore_or_prepare_any_physical_multipar
     let logical = disk
         .get_object_path(RUSTFS_META_MULTIPART_BUCKET, &object)
         .expect("configured metadata key");
-    let owner: Option<Arc<dyn Send + Sync>> = Some(os::acquire_metadata_mutation_lease(&logical, None).await);
+    let owner: Option<Arc<dyn Send + Sync>> = Some(
+        os::acquire_metadata_mutation_lease(&logical, None)
+            .await
+            .expect("metadata lease"),
+    );
     let transaction = Uuid::new_v4();
     let aliases = [
         (RUSTFS_META_MULTIPART_BUCKET.to_owned(), object.clone()),

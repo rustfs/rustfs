@@ -696,7 +696,7 @@ impl LocalDisk {
                         .await?
                         .ok_or(DiskError::ConditionalDeleteConflict)?;
                     let target = self.get_object_path(&publication.lineage.bucket, &publication.lineage.object)?;
-                    let _owner = os::acquire_metadata_mutation_lease(&target, Some(store.lease.clone())).await;
+                    let _owner = os::acquire_metadata_mutation_lease(&target, Some(store.lease.clone())).await?;
                     store.validate_cleanup_target(&publication).await?;
                     store
                         .abort_proof(
@@ -884,7 +884,7 @@ impl LocalDisk {
                         .await?
                         .ok_or(DiskError::ConditionalDeleteConflict)?;
                     let target = self.get_object_path(&publication.lineage.bucket, &publication.lineage.object)?;
-                    let _owner = os::acquire_metadata_mutation_lease(&target, Some(store.lease.clone())).await;
+                    let _owner = os::acquire_metadata_mutation_lease(&target, Some(store.lease.clone())).await?;
                     store.validate_cleanup_target(&publication).await?;
                     store
                         .abort_v2_proof(

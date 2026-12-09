@@ -1902,7 +1902,7 @@ impl LocalDisk {
         }
         // Snapshot admission precedes fresh metadata -> DD namespace ownership.
         // The private proof retains the pinned root, never the old upload lock.
-        let metadata_owner = os::acquire_metadata_mutation_lease(&self.get_object_path(&volume, &object)?, owner).await;
+        let metadata_owner = os::acquire_metadata_mutation_lease(&self.get_object_path(&volume, &object)?, owner).await?;
         if self.has_delete_transaction_evidence(&volume, &object).await? {
             return Err(DiskError::DiskOngoingReq);
         }
