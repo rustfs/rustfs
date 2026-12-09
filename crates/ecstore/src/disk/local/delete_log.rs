@@ -53,13 +53,12 @@
 use super::delete_recovery::{PREPARED, TARGET, digest, receipt_matches_logged_intent};
 use super::*;
 use sha2::{Digest, Sha256};
-use std::io::Read as _;
 #[cfg(unix)]
 use std::sync::atomic::AtomicBool;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::File,
-    io,
+    io::{self, Read},
     sync::Weak,
     time::{Duration, Instant},
 };
@@ -379,7 +378,7 @@ struct DecodedSegment {
 /// Only the most recent checksummed extent is replayable. The next slot can
 /// contain a torn update after a crash, so it cannot invalidate the previous
 /// extent. An intact extent always requires intact frames, including its tail.
-fn read_segment(bytes: &[u8], seq: u64) -> io::Result<DecodedSegment> {
+fn read_segment_extent(bytes: &[u8], file_len: u64, seq: u64) -> io::Result<(usize, bool)> {
     if bytes.len() < 28 || &bytes[..8] != SEGMENT_MAGIC {
         return Err(io::Error::new(ErrorKind::InvalidData, "delete log segment without header"));
     }
@@ -409,10 +408,14 @@ fn read_segment(bytes: &[u8], seq: u64) -> io::Result<DecodedSegment> {
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "delete log has no valid durable extent"))?;
     let end = usize::try_from(end)
         .ok()
-        .filter(|end| (HEADER_LEN as usize..=bytes.len()).contains(end))
+        .filter(|end| (HEADER_LEN..=file_len).contains(&(*end as u64)))
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "invalid durable delete log extent"))?;
+    Ok((end, sealed))
+}
+
+fn decode_segment_records(mut tail: &[u8], seq: u64, sealed: bool) -> io::Result<DecodedSegment> {
+    let occupied = sealed || !tail.is_empty();
     let mut records = Vec::new();
-    let mut tail = &bytes[HEADER_LEN as usize..end];
     while !tail.is_empty() {
         let payload = record_payload(tail, seq)
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "damaged record inside durable delete log extent"))?;
@@ -424,8 +427,14 @@ fn read_segment(bytes: &[u8], seq: u64) -> io::Result<DecodedSegment> {
     Ok(DecodedSegment {
         records,
         sealed,
-        occupied: sealed || end > HEADER_LEN as usize,
+        occupied,
     })
+}
+
+#[cfg(any(all(test, unix), feature = "fuzzing"))]
+fn read_segment(bytes: &[u8], seq: u64) -> io::Result<DecodedSegment> {
+    let (end, sealed) = read_segment_extent(bytes, bytes.len() as u64, seq)?;
+    decode_segment_records(&bytes[HEADER_LEN as usize..end], seq, sealed)
 }
 
 #[cfg(feature = "fuzzing")]
@@ -1429,10 +1438,20 @@ struct ReplayTx {
     handed_over: bool,
 }
 
-fn read_segment_file(directory: &File, _dir: &Path, seq: u64) -> io::Result<Vec<u8>> {
+fn read_segment_contents(reader: &mut impl Read, file_len: u64, seq: u64) -> io::Result<DecodedSegment> {
+    let mut header = [0; HEADER_LEN as usize];
+    reader.read_exact(&mut header)?;
+    let (end, sealed) = read_segment_extent(&header, file_len, seq)?;
+    // The durable extent bounds record reads, including empty spare segments.
+    let mut records = vec![0; end - header.len()];
+    reader.read_exact(&mut records)?;
+    decode_segment_records(&records, seq, sealed)
+}
+
+fn read_segment_file(directory: &File, _dir: &Path, seq: u64) -> io::Result<DecodedSegment> {
     let name = segment_name(seq);
     #[cfg(unix)]
-    let file = {
+    let mut file = {
         use rustix::fs::{Mode, OFlags, openat};
         File::from(openat(
             directory,
@@ -1442,7 +1461,7 @@ fn read_segment_file(directory: &File, _dir: &Path, seq: u64) -> io::Result<Vec<
         )?)
     };
     #[cfg(not(unix))]
-    let file = {
+    let mut file = {
         let _ = directory;
         File::open(_dir.join(name))?
     };
@@ -1451,12 +1470,11 @@ fn read_segment_file(directory: &File, _dir: &Path, seq: u64) -> io::Result<Vec<
     if !metadata.is_file() || !(HEADER_LEN..=maximum).contains(&metadata.len()) {
         return Err(io::Error::new(ErrorKind::InvalidData, "invalid delete log segment file"));
     }
-    let mut bytes = Vec::new();
-    file.take(metadata.len() + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 != metadata.len() {
+    let segment = read_segment_contents(&mut file, metadata.len(), seq)?;
+    if file.metadata()?.len() != metadata.len() {
         return Err(io::Error::new(ErrorKind::InvalidData, "delete log segment length changed during replay"));
     }
-    Ok(bytes)
+    Ok(segment)
 }
 
 /// Persist removal of the oldest segment before removing its successors.
@@ -1481,9 +1499,8 @@ pub(crate) fn committed_paths_for_test(io_root: &Path) -> io::Result<Vec<PathBuf
             .and_then(|name| name.strip_prefix(SEGMENT_PREFIX))
             .and_then(|hex| u64::from_str_radix(hex, 16).ok())
         {
-            let bytes = read_segment_file(&directory, &dir, seq)?;
             paths.extend(
-                read_segment(&bytes, seq)?
+                read_segment_file(&directory, &dir, seq)?
                     .records
                     .into_iter()
                     .filter_map(|record| match record {
@@ -1524,8 +1541,7 @@ fn replay(io_root: &Path, dir: &Path) -> io::Result<u64> {
     let mut unsealed_prefix = false;
     let segment_directory = File::open(dir)?;
     for seq in &segments {
-        let bytes = read_segment_file(&segment_directory, dir, *seq)?;
-        let segment = read_segment(&bytes, *seq)?;
+        let segment = read_segment_file(&segment_directory, dir, *seq)?;
         if unsealed_prefix && segment.occupied {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
@@ -1965,6 +1981,29 @@ mod tests {
         assert!(read_segment(&bytes, 7).is_err(), "the active extent includes the damaged final frame");
         bytes[second_slot + EXTENT_LEN - 1] ^= 1;
         assert_eq!(read_segment(&bytes, 7).expect("interrupted extent update").records.len(), 1);
+    }
+
+    #[test]
+    fn delete_log_replay_reads_only_the_durable_prefix() {
+        let temp = tempfile::tempdir().expect("log directory");
+        let seq = 1;
+        let len = 1 << 20;
+        create_segment(temp.path(), seq, len).expect("create a preallocated segment");
+        let mut bytes = std::fs::read(temp.path().join(segment_name(seq))).expect("read segment fixture");
+        assert_eq!(bytes.len() as u64, len);
+        let mut empty = std::io::Cursor::new(bytes.as_slice());
+        let decoded = read_segment_contents(&mut empty, len, seq).expect("decode empty reserve");
+        assert!(!decoded.occupied);
+        assert_eq!(empty.position(), HEADER_LEN);
+
+        let record = frame(seq, encode_marker(KIND_COMMIT, Uuid::new_v4(), Path::new("bucket/key")));
+        let end = HEADER_LEN as usize + record.len();
+        bytes[HEADER_LEN as usize..end].copy_from_slice(&record);
+        bytes[EXTENT_OFFSETS[0]..EXTENT_OFFSETS[0] + EXTENT_LEN].copy_from_slice(&segment_extent(seq, end as u64, false));
+        let mut written = std::io::Cursor::new(bytes);
+        let decoded = read_segment_contents(&mut written, len, seq).expect("decode durable record");
+        assert_eq!(decoded.records.len(), 1);
+        assert_eq!(written.position(), end as u64);
     }
 
     #[test]
