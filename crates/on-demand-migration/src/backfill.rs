@@ -45,18 +45,13 @@
 
 use super::pull::{EnqueueOutcome, PullReason, QueuedPullOutcome};
 use super::source_client::{SourceError, SourcePage};
-use super::storage_api::{
-    BUCKET_META_PREFIX, DynamicECStoreHandle, ECStore, HTTPPreconditions, NamespaceLocking as _, ObjectOperations as _,
-    ObjectOptions, RUSTFS_META_BUCKET, StorageError, WriteCompletion, get_lock_acquire_timeout,
-    get_on_demand_migration_config_in, local_node_name, read_config_with_metadata, save_config_with_opts,
-};
 use super::sys::{BucketOdmState, OnDemandMigrationSys};
+use crate::host::{BackfillLeaseGuard, BackfillStorage, FencedCheckpointAccess, OdmStorageError, RawCheckpointBytes};
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use parking_lot::Mutex;
-use rustfs_utils::http::metadata_compat::{SUFFIX_ODM_SOURCE_ETAG, has_internal_suffix};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -353,7 +348,7 @@ pub enum BackfillError {
     #[error("backfill runner is not installed")]
     RunnerNotInstalled,
     #[error(transparent)]
-    Storage(#[from] StorageError),
+    Storage(#[from] OdmStorageError),
 }
 
 /// Current local version of a key as the skip policy sees it.
@@ -378,7 +373,7 @@ pub trait BackfillContext: Send + Sync {
     /// Whether the breaker admits source traffic right now.
     fn source_available(&self) -> bool;
     /// Current local version of `key`; `None` when absent or a delete marker.
-    async fn local_object(&self, key: &str) -> Result<Option<LocalBackfillObject>, StorageError>;
+    async fn local_object(&self, key: &str) -> Result<Option<LocalBackfillObject>, OdmStorageError>;
     /// Queue a backfill pull of `key`.
     fn enqueue(&self, key: &str) -> (EnqueueOutcome, PullReport);
     /// Backfill pulls in flight or queued before the job waits for a report.
@@ -390,7 +385,7 @@ pub trait BackfillContext: Send + Sync {
     /// Fires when the bucket's ODM state is replaced or removed.
     fn cancel_token(&self) -> CancellationToken;
     /// `updated_at` of the bucket's ODM config; `None` when unconfigured.
-    async fn config_updated_at(&self) -> Result<Option<OffsetDateTime>, StorageError>;
+    async fn config_updated_at(&self) -> Result<Option<OffsetDateTime>, OdmStorageError>;
 }
 
 /// Resolves the buckets a runner may run jobs for.
@@ -402,20 +397,13 @@ pub trait BackfillContextFactory: Send + Sync {
 
 /// [`BackfillContext`] over a live [`BucketOdmState`].
 pub struct BucketBackfillContext {
-    api: DynamicECStoreHandle,
+    storage: Arc<dyn BackfillStorage>,
     state: Arc<BucketOdmState>,
 }
 
 impl BucketBackfillContext {
-    pub fn new(api: Arc<ECStore>, state: Arc<BucketOdmState>) -> Self {
-        Self {
-            api: api.dynamic_handle(),
-            state,
-        }
-    }
-
-    fn from_dynamic(api: DynamicECStoreHandle, state: Arc<BucketOdmState>) -> Self {
-        Self { api, state }
+    pub fn new(storage: Arc<dyn BackfillStorage>, state: Arc<BucketOdmState>) -> Self {
+        Self { storage, state }
     }
 }
 
@@ -442,31 +430,8 @@ impl BackfillContext for BucketBackfillContext {
         self.state.breaker().allow_request()
     }
 
-    async fn local_object(&self, key: &str) -> Result<Option<LocalBackfillObject>, StorageError> {
-        let info = match self
-            .api
-            .current()
-            .get_object_info(self.state.bucket(), key, &ObjectOptions::default())
-            .await
-        {
-            Ok(info) => info,
-            Err(err) if err.is_not_found() => return Ok(None),
-            Err(err) => return Err(err),
-        };
-        if info.delete_marker {
-            return Ok(None);
-        }
-        let source_etag = info
-            .user_defined
-            .iter()
-            .find(|(name, _)| has_internal_suffix(name, SUFFIX_ODM_SOURCE_ETAG))
-            .map(|(_, value)| value.clone())
-            .filter(|value| !value.is_empty())
-            .or_else(|| info.etag.clone());
-        Ok(Some(LocalBackfillObject {
-            size: u64::try_from(info.size).unwrap_or(0),
-            source_etag,
-        }))
+    async fn local_object(&self, key: &str) -> Result<Option<LocalBackfillObject>, OdmStorageError> {
+        self.storage.local_object(self.state.bucket(), key).await
     }
 
     fn enqueue(&self, key: &str) -> (EnqueueOutcome, PullReport) {
@@ -484,27 +449,22 @@ impl BackfillContext for BucketBackfillContext {
         self.state.cancel_token()
     }
 
-    async fn config_updated_at(&self) -> Result<Option<OffsetDateTime>, StorageError> {
-        let live_api = self.api.current();
-        Ok(
-            super::config::decode_stored_config(get_on_demand_migration_config_in(&live_api, self.state.bucket()).await?)?
-                .map(|(_, updated_at)| updated_at),
-        )
+    async fn config_updated_at(&self) -> Result<Option<OffsetDateTime>, OdmStorageError> {
+        Ok(super::config::decode_stored_config(self.storage.config_bytes(self.state.bucket()).await?)
+            .map_err(OdmStorageError::other)?
+            .map(|(_, updated_at)| updated_at))
     }
 }
 
 /// Factory over the process-wide [`OnDemandMigrationSys`].
 pub struct SysBackfillContexts {
-    api: DynamicECStoreHandle,
+    storage: Arc<dyn BackfillStorage>,
     sys: &'static OnDemandMigrationSys,
 }
 
 impl SysBackfillContexts {
-    pub fn new(api: Arc<ECStore>, sys: &'static OnDemandMigrationSys) -> Self {
-        Self {
-            api: api.dynamic_handle(),
-            sys,
-        }
+    pub fn new(storage: Arc<dyn BackfillStorage>, sys: &'static OnDemandMigrationSys) -> Self {
+        Self { storage, sys }
     }
 }
 
@@ -512,7 +472,7 @@ impl BackfillContextFactory for SysBackfillContexts {
     fn context(&self, bucket: &str) -> Option<Arc<dyn BackfillContext>> {
         let state = self.sys.state(bucket)?;
         state.client().ok()?;
-        Some(Arc::new(BucketBackfillContext::from_dynamic(self.api.clone(), state)))
+        Some(Arc::new(BucketBackfillContext::new(Arc::clone(&self.storage), state)))
     }
 
     fn buckets(&self) -> Vec<String> {
@@ -646,14 +606,6 @@ impl PriorityPullPermits {
     }
 }
 
-fn checkpoint_path(bucket: &str) -> String {
-    format!("{BUCKET_META_PREFIX}/{bucket}/{BACKFILL_CHECKPOINT_FILE}")
-}
-
-fn lease_lock_key(bucket: &str) -> String {
-    format!("{BACKFILL_LEASE_LOCK_PREFIX}{bucket}")
-}
-
 /// A checkpoint together with the ETag the next save must match.
 #[derive(Clone, Debug)]
 pub struct StoredCheckpoint {
@@ -661,88 +613,81 @@ pub struct StoredCheckpoint {
     pub etag: String,
 }
 
+fn decode_checkpoint_raw(raw: Option<RawCheckpointBytes>) -> Result<Option<StoredCheckpoint>, BackfillError> {
+    let Some((data, etag)) = raw else {
+        return Ok(None);
+    };
+    let etag = etag.ok_or_else(|| BackfillError::Malformed("checkpoint has no entity tag".to_string()))?;
+    Ok(Some(StoredCheckpoint {
+        checkpoint: BackfillCheckpoint::from_json(&data)?,
+        etag,
+    }))
+}
+
 pub fn read_checkpoint<'a>(
-    api: &'a Arc<ECStore>,
+    storage: &'a dyn BackfillStorage,
     bucket: &'a str,
 ) -> BoxFuture<'a, Result<Option<StoredCheckpoint>, BackfillError>> {
-    Box::pin(async move {
-        match read_config_with_metadata(Arc::clone(api), &checkpoint_path(bucket), &ObjectOptions::default()).await {
-            Ok((data, info)) => {
-                let etag = info
-                    .etag
-                    .ok_or_else(|| BackfillError::Malformed("checkpoint has no entity tag".to_string()))?;
-                Ok(Some(StoredCheckpoint {
-                    checkpoint: BackfillCheckpoint::from_json(&data)?,
-                    etag,
-                }))
-            }
-            Err(StorageError::ConfigNotFound) | Err(StorageError::FileNotFound) => Ok(None),
-            Err(err) => Err(err.into()),
-        }
-    })
+    Box::pin(async move { decode_checkpoint_raw(storage.read_checkpoint_raw(bucket).await?) })
+}
+
+/// Test-seam helper exposing the fenced checkpoint write path to crate-external
+/// integration tests (such as ECStore commit-barrier and incarnation tests).
+#[cfg(any(test, feature = "test-util"))]
+pub fn write_checkpoint_for_test<'a>(
+    storage: &'a Arc<dyn BackfillStorage>,
+    bucket: &'a str,
+    incarnation_id: Uuid,
+    checkpoint: &'a BackfillCheckpoint,
+    expected_etag: Option<&'a str>,
+) -> BoxFuture<'a, Result<String, BackfillError>> {
+    write_checkpoint(storage, bucket, incarnation_id, checkpoint, expected_etag)
 }
 
 /// Compare-and-set save: `expected_etag` `None` requires the file to be
 /// absent. Returns the ETag of the saved document.
 fn write_checkpoint<'a>(
-    api: &'a Arc<ECStore>,
+    storage: &'a Arc<dyn BackfillStorage>,
     bucket: &'a str,
     incarnation_id: Uuid,
     checkpoint: &'a BackfillCheckpoint,
     expected_etag: Option<&'a str>,
 ) -> BoxFuture<'a, Result<String, BackfillError>> {
     Box::pin(async move {
-        let api = Arc::clone(api);
+        let storage = Arc::clone(storage);
         let bucket = bucket.to_string();
         let checkpoint = checkpoint.clone();
         let expected_etag = expected_etag.map(str::to_string);
         // The storage commit owns detached work. Keep its user-bucket fence alive
         // even when a caller aborts its waiter before the erasure tail has drained.
         tokio::spawn(async move {
-            let fence = api.acquire_bucket_incarnation_fence(&bucket, incarnation_id).await?;
-            let mut opts = ObjectOptions::default();
-            fence.attach_to_object_options(&mut opts);
-            let result = write_checkpoint_while_fenced(&api, &bucket, &checkpoint, expected_etag.as_deref(), opts).await;
+            let fence = storage.acquire_bucket_incarnation_fence(&bucket, incarnation_id).await?;
+            let result = write_checkpoint_while_fenced(fence.as_ref(), &bucket, &checkpoint, expected_etag.as_deref()).await;
             drop(fence);
             result
         })
         .await
-        .map_err(|err| StorageError::other(format!("backfill checkpoint task failed: {err}")))?
+        .map_err(|err| OdmStorageError::other(format!("backfill checkpoint task failed: {err}")))?
     })
 }
 
 /// The caller holds the destination bucket's lifecycle fence through the CAS
 /// write and its read-back, including the drained erasure write tail.
 fn write_checkpoint_while_fenced<'a>(
-    api: &'a Arc<ECStore>,
+    fence: &'a dyn FencedCheckpointAccess,
     bucket: &'a str,
     checkpoint: &'a BackfillCheckpoint,
     expected_etag: Option<&'a str>,
-    mut opts: ObjectOptions,
 ) -> BoxFuture<'a, Result<String, BackfillError>> {
     Box::pin(async move {
         let data = checkpoint.to_json()?;
-        let preconditions = match expected_etag {
-            Some(etag) => HTTPPreconditions {
-                if_match: Some(etag.to_string()),
-                ..Default::default()
-            },
-            None => HTTPPreconditions {
-                if_none_match: Some("*".to_string()),
-                ..Default::default()
-            },
-        };
-        opts.max_parity = true;
-        opts.write_completion = WriteCompletion::TailDrained;
-        opts.http_preconditions = Some(preconditions);
-        match save_config_with_opts(Arc::clone(api), &checkpoint_path(bucket), data, &opts).await {
+        match fence.write_cas(data, expected_etag).await {
             Ok(()) => {}
-            Err(StorageError::PreconditionFailed) => return Err(BackfillError::Conflict(bucket.to_string())),
+            Err(OdmStorageError::PreconditionFailed) => return Err(BackfillError::Conflict(bucket.to_string())),
             Err(err) => return Err(err.into()),
         }
-        let stored = read_checkpoint(api, bucket)
-            .await?
-            .ok_or_else(|| BackfillError::Conflict(bucket.to_string()))?;
+        let stored =
+            decode_checkpoint_raw(fence.read_raw().await?)?.ok_or_else(|| BackfillError::Conflict(bucket.to_string()))?;
         if stored.checkpoint.job_id != checkpoint.job_id || stored.checkpoint.updated_at != checkpoint.updated_at {
             return Err(BackfillError::Conflict(bucket.to_string()));
         }
@@ -773,7 +718,7 @@ impl JobHandle {
 
 /// Per-node backfill coordinator: starts, cancels, reports and recovers jobs.
 pub struct BackfillRunner {
-    api: DynamicECStoreHandle,
+    storage: Arc<dyn BackfillStorage>,
     node: String,
     contexts: Arc<dyn BackfillContextFactory>,
     jobs: Mutex<HashMap<String, Arc<JobHandle>>>,
@@ -810,9 +755,13 @@ pub struct BackfillRecoveryStats {
 }
 
 impl BackfillRunner {
-    pub fn new(api: Arc<ECStore>, node: impl Into<String>, contexts: Arc<dyn BackfillContextFactory>) -> Arc<Self> {
+    pub fn new(
+        storage: Arc<dyn BackfillStorage>,
+        node: impl Into<String>,
+        contexts: Arc<dyn BackfillContextFactory>,
+    ) -> Arc<Self> {
         Arc::new(Self {
-            api: api.dynamic_handle(),
+            storage,
             node: node.into(),
             contexts,
             jobs: Mutex::new(HashMap::new()),
@@ -820,10 +769,13 @@ impl BackfillRunner {
     }
 
     /// Runner named after this node's endpoint.
-    pub fn for_local_node(api: Arc<ECStore>, contexts: Arc<dyn BackfillContextFactory>) -> BoxFuture<'static, Arc<Self>> {
+    pub fn for_local_node(
+        storage: Arc<dyn BackfillStorage>,
+        contexts: Arc<dyn BackfillContextFactory>,
+    ) -> BoxFuture<'static, Arc<Self>> {
         Box::pin(async move {
-            let node = local_node_name().await;
-            Self::new(api, node, contexts)
+            let node = storage.local_node_name().await;
+            Self::new(storage, node, contexts)
         })
     }
 
@@ -876,18 +828,9 @@ impl BackfillRunner {
     fn lease_lock<'a>(
         &'a self,
         bucket: &'a str,
-        timeout: Duration,
-    ) -> BoxFuture<'a, Result<rustfs_lock::NamespaceLockGuard, BackfillError>> {
-        Box::pin(async move {
-            let lock = self
-                .api
-                .current()
-                .new_ns_lock(RUSTFS_META_BUCKET, &lease_lock_key(bucket))
-                .await?;
-            lock.get_write_lock_quiet(timeout)
-                .await
-                .map_err(|_| BackfillError::LeaseBusy(bucket.to_string()))
-        })
+        timeout: Option<Duration>,
+    ) -> BoxFuture<'a, Result<BackfillLeaseGuard, BackfillError>> {
+        self.storage.acquire_lease_lock(bucket, timeout)
     }
 
     /// Starts a job for `bucket`; `AlreadyRunning` while one holds a lease.
@@ -906,7 +849,7 @@ impl BackfillRunner {
                 .await?
                 .ok_or_else(|| BackfillError::NotConfigured(bucket.to_string()))?;
 
-            let _lock = self.lease_lock(bucket, get_lock_acquire_timeout()).await?;
+            let _lock = self.lease_lock(bucket, None).await?;
             let now = OffsetDateTime::now_utc();
             if let Some(handle) = self.live_job(bucket) {
                 return Err(BackfillError::AlreadyRunning {
@@ -915,8 +858,7 @@ impl BackfillRunner {
                     owner: self.node.clone(),
                 });
             }
-            let live_api = self.api.current();
-            let stored = read_checkpoint(&live_api, bucket).await?;
+            let stored = read_checkpoint(self.storage.as_ref(), bucket).await?;
             if let Some(stored) = &stored
                 && stored.checkpoint.state.is_active()
                 && stored.checkpoint.lease_valid_at(now)
@@ -929,7 +871,7 @@ impl BackfillRunner {
             }
             let checkpoint = BackfillCheckpoint::new(&request, config_updated_at, &self.node, now);
             let etag = write_checkpoint(
-                &live_api,
+                &self.storage,
                 bucket,
                 context.incarnation_id(),
                 &checkpoint,
@@ -967,24 +909,19 @@ impl BackfillRunner {
             if let Some(handle) = self.live_job(bucket) {
                 handle.cancel.cancel();
                 let _ = tokio::time::timeout(CANCEL_SETTLE_TIMEOUT, handle.wait_done()).await;
-                let live_api = self.api.current();
-                if let Some(stored) = read_checkpoint(&live_api, bucket).await? {
+                if let Some(stored) = read_checkpoint(self.storage.as_ref(), bucket).await? {
                     return Ok(stored.checkpoint);
                 }
                 return Ok(handle.snapshot.lock().clone());
             }
-            let live_api = self.api.current();
-            let incarnation_id = live_api.bucket_incarnation_id_from_disk(bucket).await?;
-            let lock = self.lease_lock(bucket, get_lock_acquire_timeout()).await?;
-            let api_handle = self.api.clone();
+            let incarnation_id = self.storage.bucket_incarnation_id_from_disk(bucket).await?;
+            let lock = self.lease_lock(bucket, None).await?;
+            let storage = Arc::clone(&self.storage);
             let bucket = bucket.to_string();
             tokio::spawn(async move {
                 let _lock = lock;
-                let api = api_handle.current();
-                let fence = api.acquire_bucket_incarnation_fence(&bucket, incarnation_id).await?;
-                let mut opts = ObjectOptions::default();
-                fence.attach_to_object_options(&mut opts);
-                let Some(stored) = read_checkpoint(&api, &bucket).await? else {
+                let fence = storage.acquire_bucket_incarnation_fence(&bucket, incarnation_id).await?;
+                let Some(stored) = decode_checkpoint_raw(fence.read_raw().await?)? else {
                     return Err(BackfillError::NotFound(bucket.to_string()));
                 };
                 if !stored.checkpoint.state.is_active() {
@@ -994,7 +931,7 @@ impl BackfillRunner {
                 let now = OffsetDateTime::now_utc();
                 checkpoint.state = BackfillState::Cancelled;
                 checkpoint.updated_at = now;
-                write_checkpoint_while_fenced(&api, &bucket, &checkpoint, Some(&stored.etag), opts).await?;
+                write_checkpoint_while_fenced(fence.as_ref(), &bucket, &checkpoint, Some(&stored.etag)).await?;
                 info!(
                     event = EVENT_ODM_BACKFILL_STATE,
                     component = LOG_COMPONENT_ECSTORE,
@@ -1010,7 +947,7 @@ impl BackfillRunner {
                 Ok(checkpoint)
             })
             .await
-            .map_err(|err| StorageError::other(format!("backfill cancellation task failed: {err}")))?
+            .map_err(|err| OdmStorageError::other(format!("backfill cancellation task failed: {err}")))?
         })
     }
 
@@ -1021,8 +958,9 @@ impl BackfillRunner {
             if let Some(handle) = self.live_job(bucket) {
                 return Ok(Some(handle.snapshot.lock().clone()));
             }
-            let live_api = self.api.current();
-            Ok(read_checkpoint(&live_api, bucket).await?.map(|stored| stored.checkpoint))
+            Ok(read_checkpoint(self.storage.as_ref(), bucket)
+                .await?
+                .map(|stored| stored.checkpoint))
         })
     }
 
@@ -1081,8 +1019,7 @@ impl BackfillRunner {
     fn try_take_over<'a>(&'a self, bucket: &'a str) -> BoxFuture<'a, Result<TakeoverOutcome, BackfillError>> {
         Box::pin(async move {
             let now = OffsetDateTime::now_utc();
-            let live_api = self.api.current();
-            let Some(stored) = read_checkpoint(&live_api, bucket).await? else {
+            let Some(stored) = read_checkpoint(self.storage.as_ref(), bucket).await? else {
                 return Ok(TakeoverOutcome::NotNeeded);
             };
             if !self.takeover_due(&stored.checkpoint, now) {
@@ -1091,15 +1028,14 @@ impl BackfillRunner {
             let Some(context) = self.contexts.context(bucket) else {
                 return Ok(TakeoverOutcome::Deferred);
             };
-            let _lock = match self.lease_lock(bucket, TAKEOVER_LOCK_TIMEOUT).await {
+            let _lock = match self.lease_lock(bucket, Some(TAKEOVER_LOCK_TIMEOUT)).await {
                 Ok(lock) => lock,
                 Err(BackfillError::LeaseBusy(_)) => return Ok(TakeoverOutcome::Deferred),
                 Err(err) => return Err(err),
             };
             // Re-read under the lock: another node may have taken over meanwhile.
             let now = OffsetDateTime::now_utc();
-            let live_api = self.api.current();
-            let Some(stored) = read_checkpoint(&live_api, bucket).await? else {
+            let Some(stored) = read_checkpoint(self.storage.as_ref(), bucket).await? else {
                 return Ok(TakeoverOutcome::NotNeeded);
             };
             if !self.takeover_due(&stored.checkpoint, now) || self.is_running_locally(bucket) {
@@ -1113,7 +1049,7 @@ impl BackfillRunner {
                 checkpoint.state = BackfillState::Cancelled;
                 checkpoint.updated_at = now;
                 checkpoint.record_failure("config_changed", None, now);
-                write_checkpoint(&live_api, bucket, context.incarnation_id(), &checkpoint, Some(&stored.etag)).await?;
+                write_checkpoint(&self.storage, bucket, context.incarnation_id(), &checkpoint, Some(&stored.etag)).await?;
                 info!(
                     event = EVENT_ODM_BACKFILL_STATE,
                     component = LOG_COMPONENT_ECSTORE,
@@ -1132,7 +1068,7 @@ impl BackfillRunner {
                 node: self.node.clone(),
                 lease_until: now + BACKFILL_LEASE,
             });
-            let etag = write_checkpoint(&live_api, bucket, context.incarnation_id(), &checkpoint, Some(&stored.etag)).await?;
+            let etag = write_checkpoint(&self.storage, bucket, context.incarnation_id(), &checkpoint, Some(&stored.etag)).await?;
             warn!(
                 event = EVENT_ODM_BACKFILL_LEASE_TAKEOVER,
                 component = LOG_COMPONENT_ECSTORE,
@@ -1157,12 +1093,12 @@ impl BackfillRunner {
             done: watch::channel(false).0,
         });
         self.jobs.lock().insert(bucket.to_string(), Arc::clone(&handle));
-        let api = self.api.clone();
+        let storage = Arc::clone(&self.storage);
         let node = self.node.clone();
         let bucket = bucket.to_string();
         tokio::spawn(async move {
             let mut job = Job {
-                api,
+                storage,
                 bucket,
                 node,
                 context,
@@ -1201,7 +1137,7 @@ enum Stop {
 type OutstandingPull = Pin<Box<dyn Future<Output = (String, Result<QueuedPullOutcome, oneshot::error::RecvError>)> + Send>>;
 
 struct Job {
-    api: DynamicECStoreHandle,
+    storage: Arc<dyn BackfillStorage>,
     bucket: String,
     node: String,
     context: Arc<dyn BackfillContext>,
@@ -1566,8 +1502,9 @@ impl Job {
     /// still ours and running, else stop.
     fn reconcile_conflict(&mut self) -> BoxFuture<'_, Result<(), Stop>> {
         Box::pin(async move {
-            let live_api = self.api.current();
-            let stored = read_checkpoint(&live_api, &self.bucket).await.map_err(|_| Stop::Lost)?;
+            let stored = read_checkpoint(self.storage.as_ref(), &self.bucket)
+                .await
+                .map_err(|_| Stop::Lost)?;
             let Some(stored) = stored else {
                 return Err(Stop::Lost);
             };
@@ -1592,10 +1529,14 @@ impl Job {
                     lease_until: now + BACKFILL_LEASE,
                 });
             }
-            let live_api = self.api.current();
-            let etag =
-                write_checkpoint(&live_api, &self.bucket, self.context.incarnation_id(), &self.checkpoint, Some(&self.etag))
-                    .await?;
+            let etag = write_checkpoint(
+                &self.storage,
+                &self.bucket,
+                self.context.incarnation_id(),
+                &self.checkpoint,
+                Some(&self.etag),
+            )
+            .await?;
             self.etag = etag;
             self.keys_since_save = 0;
             self.last_save = Instant::now();
@@ -1608,7 +1549,7 @@ impl Job {
 /// Spawns [`run_backfill_recovery_loop`] on the store's shutdown token;
 /// `false` (nothing spawned) when the store has no background token.
 pub fn spawn_backfill_recovery_loop(runner: Arc<BackfillRunner>) -> bool {
-    let Some(cancel) = runner.api.current().background_cancel_token() else {
+    let Some(cancel) = runner.storage.background_cancel_token() else {
         return false;
     };
     tokio::spawn(run_backfill_recovery_loop(runner, cancel));
@@ -1638,15 +1579,12 @@ pub fn run_backfill_recovery_loop(runner: Arc<BackfillRunner>, cancel: Cancellat
 
 #[cfg(test)]
 mod tests {
-    use super::super::storage_api::test_support::{
-        BUCKET_LIFECYCLE_LOCK_OBJECT, BucketOperations as _, PutObjectCommitBarrier, PutObjectCommitPause,
-        isolated_store_over_temp_disks,
-    };
     use super::*;
-    use crate::on_demand_migration::source_client::SourceObject;
-    use crate::on_demand_migration::sys::PullError;
+    use crate::host::StoredConfigBytes;
+    use crate::source_client::SourceObject;
+    use crate::sys::PullError;
     use std::collections::{BTreeSet, HashSet};
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
 
     const GOLDEN: &str = r#"{"format_version":1,"job_id":"11111111-1111-4111-8111-111111111111","state":"running","config_updated_at":"2026-09-02T10:00:00Z","prefix":"photos/","skip_existing":"always","dry_run":false,"continuation_token":"cGhvdG9zLzEwMDA=","listed":2000,"enqueued":1500,"pulled":1400,"skipped_existing":500,"failed":3,"bytes":73400320,"last_key":"photos/2024/02.jpg","last_error":{"class":"source_timeout","key_hash":"9f2c3b0a1d4e5f60","at":"2026-09-02T10:05:00Z"},"failed_keys":["9f2c3b0a1d4e5f60"],"started_at":"2026-09-02T10:00:30Z","updated_at":"2026-09-02T10:05:10Z","owner":{"node":"node-a:9000","lease_until":"2026-09-02T10:06:10Z"}}"#;
 
@@ -1869,7 +1807,7 @@ mod tests {
             true
         }
 
-        async fn local_object(&self, key: &str) -> Result<Option<LocalBackfillObject>, StorageError> {
+        async fn local_object(&self, key: &str) -> Result<Option<LocalBackfillObject>, OdmStorageError> {
             Ok(self.local.lock().get(key).cloned())
         }
 
@@ -1901,7 +1839,7 @@ mod tests {
             self.cancel.clone()
         }
 
-        async fn config_updated_at(&self) -> Result<Option<OffsetDateTime>, StorageError> {
+        async fn config_updated_at(&self) -> Result<Option<OffsetDateTime>, OdmStorageError> {
             Ok(*self.config_updated_at.lock())
         }
     }
@@ -1921,153 +1859,185 @@ mod tests {
         }
     }
 
+    /// In-memory [`BackfillStorage`] with compare-and-set checkpoints,
+    /// incarnation checks, and async lease locks.
+    struct MockBackfillState {
+        incarnations: Mutex<HashMap<String, Uuid>>,
+        checkpoints: Mutex<HashMap<String, (Vec<u8>, String)>>,
+        lease_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+        etag_seq: AtomicU64,
+    }
+
+    struct MockBackfillStorage {
+        state: Arc<MockBackfillState>,
+    }
+
+    impl MockBackfillStorage {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                state: Arc::new(MockBackfillState {
+                    incarnations: Mutex::new(HashMap::new()),
+                    checkpoints: Mutex::new(HashMap::new()),
+                    lease_locks: Mutex::new(HashMap::new()),
+                    etag_seq: AtomicU64::new(0),
+                }),
+            })
+        }
+
+        fn create_bucket(&self, bucket: &str) -> Uuid {
+            let id = Uuid::new_v4();
+            self.state.incarnations.lock().insert(bucket.to_string(), id);
+            self.state.checkpoints.lock().remove(bucket);
+            id
+        }
+    }
+
+    struct MockFencedCheckpoint {
+        state: Arc<MockBackfillState>,
+        bucket: String,
+        incarnation_id: Uuid,
+    }
+
+    impl FencedCheckpointAccess for MockFencedCheckpoint {
+        fn read_raw(&self) -> BoxFuture<'_, Result<Option<RawCheckpointBytes>, OdmStorageError>> {
+            Box::pin(async move {
+                let current = self.state.incarnations.lock().get(&self.bucket).copied();
+                if current != Some(self.incarnation_id) {
+                    return Err(OdmStorageError::BucketNotFound(self.bucket.clone()));
+                }
+                Ok(self
+                    .state
+                    .checkpoints
+                    .lock()
+                    .get(&self.bucket)
+                    .map(|(data, etag)| (data.clone(), Some(etag.clone()))))
+            })
+        }
+
+        fn write_cas(&self, data: Vec<u8>, expected_etag: Option<&str>) -> BoxFuture<'_, Result<(), OdmStorageError>> {
+            let expected = expected_etag.map(str::to_string);
+            Box::pin(async move {
+                let current = self.state.incarnations.lock().get(&self.bucket).copied();
+                if current != Some(self.incarnation_id) {
+                    return Err(OdmStorageError::BucketNotFound(self.bucket.clone()));
+                }
+                let mut checkpoints = self.state.checkpoints.lock();
+                match (expected.as_deref(), checkpoints.get(&self.bucket)) {
+                    (Some(want), Some((_, actual))) if want == actual => {}
+                    (Some(_), _) => return Err(OdmStorageError::PreconditionFailed),
+                    (None, None) => {}
+                    (None, Some(_)) => return Err(OdmStorageError::PreconditionFailed),
+                }
+                let seq = self.state.etag_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                checkpoints.insert(self.bucket.clone(), (data, format!("etag-{seq:016x}")));
+                Ok(())
+            })
+        }
+    }
+
+    impl BackfillStorage for MockBackfillStorage {
+        fn local_object<'a>(
+            &'a self,
+            _bucket: &'a str,
+            _key: &'a str,
+        ) -> BoxFuture<'a, Result<Option<LocalBackfillObject>, OdmStorageError>> {
+            Box::pin(async move { Ok(None) })
+        }
+
+        fn config_bytes<'a>(&'a self, _bucket: &'a str) -> BoxFuture<'a, Result<Option<StoredConfigBytes>, OdmStorageError>> {
+            Box::pin(async move { Ok(None) })
+        }
+
+        fn read_checkpoint_raw<'a>(
+            &'a self,
+            bucket: &'a str,
+        ) -> BoxFuture<'a, Result<Option<RawCheckpointBytes>, OdmStorageError>> {
+            Box::pin(async move {
+                Ok(self
+                    .state
+                    .checkpoints
+                    .lock()
+                    .get(bucket)
+                    .map(|(data, etag)| (data.clone(), Some(etag.clone()))))
+            })
+        }
+
+        fn acquire_lease_lock<'a>(
+            &'a self,
+            bucket: &'a str,
+            timeout: Option<Duration>,
+        ) -> BoxFuture<'a, Result<BackfillLeaseGuard, BackfillError>> {
+            Box::pin(async move {
+                let lock = {
+                    let mut locks = self.state.lease_locks.lock();
+                    Arc::clone(
+                        locks
+                            .entry(bucket.to_string())
+                            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+                    )
+                };
+                let timeout = timeout.unwrap_or(Duration::from_secs(5));
+                let guard = tokio::time::timeout(timeout, lock.lock_owned())
+                    .await
+                    .map_err(|_| BackfillError::LeaseBusy(bucket.to_string()))?;
+                Ok(BackfillLeaseGuard::new(guard))
+            })
+        }
+
+        fn bucket_incarnation_id_from_disk<'a>(&'a self, bucket: &'a str) -> BoxFuture<'a, Result<Uuid, OdmStorageError>> {
+            Box::pin(async move {
+                self.state
+                    .incarnations
+                    .lock()
+                    .get(bucket)
+                    .copied()
+                    .ok_or_else(|| OdmStorageError::BucketNotFound(bucket.to_string()))
+            })
+        }
+
+        fn acquire_bucket_incarnation_fence<'a>(
+            &'a self,
+            bucket: &'a str,
+            incarnation_id: Uuid,
+        ) -> BoxFuture<'a, Result<Box<dyn FencedCheckpointAccess>, OdmStorageError>> {
+            Box::pin(async move {
+                let current = self.state.incarnations.lock().get(bucket).copied();
+                if current != Some(incarnation_id) {
+                    return Err(OdmStorageError::BucketNotFound(bucket.to_string()));
+                }
+                Ok(Box::new(MockFencedCheckpoint {
+                    state: Arc::clone(&self.state),
+                    bucket: bucket.to_string(),
+                    incarnation_id,
+                }) as Box<dyn FencedCheckpointAccess>)
+            })
+        }
+
+        fn background_cancel_token(&self) -> Option<CancellationToken> {
+            None
+        }
+
+        fn local_node_name(&self) -> BoxFuture<'static, String> {
+            Box::pin(async move { "test-node".to_string() })
+        }
+    }
+
     async fn runner_with(
         node: &str,
         bucket: &str,
         context: Arc<MockContext>,
-    ) -> (Vec<tempfile::TempDir>, Arc<ECStore>, Arc<BackfillRunner>) {
-        let (dirs, store) = isolated_store_over_temp_disks().await;
-        super::super::storage_api::test_support::init_bucket_metadata_sys(Arc::clone(&store), Vec::new()).await;
-        store
-            .make_bucket(bucket, &Default::default())
-            .await
-            .expect("create test bucket");
-        *context.incarnation_id.lock() = Some(
-            store
-                .bucket_incarnation_id_from_disk(bucket)
-                .await
-                .expect("test bucket identity"),
-        );
+    ) -> ((), Arc<dyn BackfillStorage>, Arc<BackfillRunner>) {
+        let store = MockBackfillStorage::new();
+        let incarnation = store.create_bucket(bucket);
+        *context.incarnation_id.lock() = Some(incarnation);
+        let store: Arc<dyn BackfillStorage> = store;
         let runner = runner_on(node, bucket, context, Arc::clone(&store));
-        (dirs, store, runner)
+        ((), store, runner)
     }
 
-    fn runner_on(node: &str, bucket: &str, context: Arc<MockContext>, store: Arc<ECStore>) -> Arc<BackfillRunner> {
+    fn runner_on(node: &str, bucket: &str, context: Arc<MockContext>, store: Arc<dyn BackfillStorage>) -> Arc<BackfillRunner> {
         let contexts = MockContexts(Mutex::new(HashMap::from([(bucket.to_string(), context)])));
         BackfillRunner::new(store, node, Arc::new(contexts))
-    }
-
-    #[tokio::test]
-    async fn cancelled_checkpoint_waiter_keeps_bucket_fenced_until_commit_finishes() {
-        for (suffix, pause) in [
-            ("before", PutObjectCommitPause::BeforeQuotaRename),
-            ("after", PutObjectCommitPause::AfterRenameQuorum),
-        ] {
-            let bucket = format!("backfill-cancel-tail-{suffix}");
-            let context = MockContext::new(0, 1);
-            let (_dirs, store, _runner) = runner_with("node-a", &bucket, Arc::clone(&context)).await;
-            let original_incarnation = context.incarnation_id();
-            let checkpoint = BackfillCheckpoint::new(&BackfillRequest::default(), ts(1_700_000_000), "node-a", ts(1_700_000_001));
-            let barrier = PutObjectCommitBarrier::install(RUSTFS_META_BUCKET, &checkpoint_path(&bucket), pause);
-            let writer_api = Arc::clone(&store);
-            let writer_bucket = bucket.clone();
-            let waiter = tokio::spawn(async move {
-                write_checkpoint(&writer_api, &writer_bucket, original_incarnation, &checkpoint, None).await
-            });
-            barrier.wait_until_paused().await;
-            waiter.abort();
-            assert!(waiter.await.expect_err("caller aborted").is_cancelled());
-
-            let lifecycle_lock = store
-                .new_ns_lock(&bucket, BUCKET_LIFECYCLE_LOCK_OBJECT)
-                .await
-                .expect("lifecycle lock");
-            {
-                let mut probe = Box::pin(lifecycle_lock.get_write_lock(Duration::from_secs(1)));
-                assert!(
-                    futures::poll!(probe.as_mut()).is_pending(),
-                    "lifecycle writer must first try to acquire the lock"
-                );
-                assert!(
-                    tokio::time::timeout(Duration::from_millis(100), probe.as_mut())
-                        .await
-                        .is_err(),
-                    "the checkpoint owner must retain the user bucket lifecycle read lock after caller cancellation"
-                );
-            }
-
-            let delete_api = Arc::clone(&store);
-            let delete_bucket = bucket.clone();
-            let mut deletion = tokio::spawn(async move { delete_api.delete_bucket(&delete_bucket, &Default::default()).await });
-            assert!(
-                tokio::time::timeout(Duration::from_millis(100), &mut deletion).await.is_err(),
-                "DeleteBucket must wait for the checkpoint owner after its caller aborts"
-            );
-            barrier.release();
-            tokio::time::timeout(Duration::from_secs(10), deletion)
-                .await
-                .expect("commit must drain and release its lifecycle guard")
-                .expect("delete task")
-                .expect("delete original bucket");
-            store
-                .make_bucket(&bucket, &Default::default())
-                .await
-                .expect("recreate bucket");
-            assert_ne!(
-                original_incarnation,
-                store.bucket_incarnation_id_from_disk(&bucket).await.expect("new identity")
-            );
-            assert!(
-                read_checkpoint(&store, &bucket)
-                    .await
-                    .expect("read recreated bucket")
-                    .is_none(),
-                "no old checkpoint may outlive bucket deletion"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn stale_checkpoint_writer_cannot_resurrect_or_overwrite_a_recreated_bucket() {
-        let bucket = "backfill-incarnation";
-        let context = MockContext::new(0, 1);
-        let (_dirs, store, _runner) = runner_with("node-a", bucket, Arc::clone(&context)).await;
-        let old_incarnation = context.incarnation_id();
-        let old = BackfillCheckpoint::new(&BackfillRequest::default(), ts(1_700_000_000), "node-a", ts(1_700_000_001));
-        let old_etag = write_checkpoint(&store, bucket, old_incarnation, &old, None)
-            .await
-            .expect("old checkpoint");
-
-        store
-            .delete_bucket(bucket, &Default::default())
-            .await
-            .expect("delete original bucket");
-        store.make_bucket(bucket, &Default::default()).await.expect("recreate bucket");
-        let current_incarnation = store.bucket_incarnation_id_from_disk(bucket).await.expect("new identity");
-        assert_ne!(old_incarnation, current_incarnation);
-        assert!(
-            read_checkpoint(&store, bucket)
-                .await
-                .expect("read after recreation")
-                .is_none()
-        );
-        for expected_etag in [None, Some(old_etag.as_str())] {
-            let error = write_checkpoint(&store, bucket, old_incarnation, &old, expected_etag)
-                .await
-                .expect_err("stale writer rejected");
-            assert!(matches!(error, BackfillError::Storage(StorageError::BucketNotFound(_))));
-        }
-        assert!(
-            read_checkpoint(&store, bucket)
-                .await
-                .expect("stale writer left no checkpoint")
-                .is_none()
-        );
-
-        let current = BackfillCheckpoint::new(&BackfillRequest::default(), ts(1_700_000_000), "node-b", ts(1_700_000_002));
-        let current_etag = write_checkpoint(&store, bucket, current_incarnation, &current, None)
-            .await
-            .expect("current checkpoint");
-        let error = write_checkpoint(&store, bucket, old_incarnation, &old, Some(&current_etag))
-            .await
-            .expect_err("old identity cannot overwrite a matching ETag");
-        assert!(matches!(error, BackfillError::Storage(StorageError::BucketNotFound(_))));
-        let stored = read_checkpoint(&store, bucket)
-            .await
-            .expect("read current checkpoint")
-            .expect("current checkpoint remains");
-        assert_eq!(stored.etag, current_etag);
-        assert_eq!(stored.checkpoint, current);
     }
 
     #[tokio::test]
@@ -2080,7 +2050,10 @@ mod tests {
         assert_eq!(started.state, BackfillState::Running);
         runner.wait_until_idle(bucket).await;
 
-        let stored = read_checkpoint(&store, bucket).await.expect("read").expect("checkpoint");
+        let stored = read_checkpoint(store.as_ref(), bucket)
+            .await
+            .expect("read")
+            .expect("checkpoint");
         let cp = stored.checkpoint;
         assert_eq!(cp.state, BackfillState::Completed);
         assert_eq!((cp.listed, cp.enqueued, cp.pulled, cp.failed), (2500, 2500, 2500, 0));
@@ -2111,7 +2084,7 @@ mod tests {
             .await
             .expect("start");
         runner.wait_until_idle(bucket).await;
-        let cp = read_checkpoint(&store, bucket)
+        let cp = read_checkpoint(store.as_ref(), bucket)
             .await
             .expect("read")
             .expect("checkpoint")
@@ -2152,7 +2125,7 @@ mod tests {
 
         runner.start(bucket, BackfillRequest::default()).await.expect("start");
         runner.wait_until_idle(bucket).await;
-        let cp = read_checkpoint(&store, bucket)
+        let cp = read_checkpoint(store.as_ref(), bucket)
             .await
             .expect("read")
             .expect("checkpoint")
@@ -2172,7 +2145,7 @@ mod tests {
             .await
             .expect("second start after completion");
         runner.wait_until_idle(bucket).await;
-        let cp = read_checkpoint(&store, bucket)
+        let cp = read_checkpoint(store.as_ref(), bucket)
             .await
             .expect("read")
             .expect("checkpoint")
@@ -2196,7 +2169,7 @@ mod tests {
         let (_dirs, store, runner) = runner_with("node-a", bucket, Arc::clone(&context)).await;
         runner.start(bucket, BackfillRequest::default()).await.expect("start");
         runner.wait_until_idle(bucket).await;
-        let cp = read_checkpoint(&store, bucket)
+        let cp = read_checkpoint(store.as_ref(), bucket)
             .await
             .expect("read")
             .expect("checkpoint")
@@ -2230,7 +2203,7 @@ mod tests {
         .await
         .expect("job enqueued");
         assert!(runner.is_running_locally(bucket), "coalescing is not completion");
-        let cp = read_checkpoint(&store, bucket)
+        let cp = read_checkpoint(store.as_ref(), bucket)
             .await
             .expect("read")
             .expect("checkpoint")
@@ -2239,7 +2212,7 @@ mod tests {
         assert!(cp.continuation_token.is_none());
         context.complete_pending();
         runner.wait_until_idle(bucket).await;
-        let cp = read_checkpoint(&store, bucket)
+        let cp = read_checkpoint(store.as_ref(), bucket)
             .await
             .expect("read")
             .expect("checkpoint")
@@ -2257,7 +2230,7 @@ mod tests {
         let (_dirs, store, runner) = runner_with("node-a", bucket, Arc::clone(&context)).await;
         runner.start(bucket, BackfillRequest::default()).await.expect("start");
         runner.wait_until_idle(bucket).await;
-        let cp = read_checkpoint(&store, bucket)
+        let cp = read_checkpoint(store.as_ref(), bucket)
             .await
             .expect("read")
             .expect("checkpoint")
@@ -2286,7 +2259,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
         runner.wait_until_idle(bucket).await;
-        let cp = read_checkpoint(&store, bucket)
+        let cp = read_checkpoint(store.as_ref(), bucket)
             .await
             .expect("read")
             .expect("checkpoint")
@@ -2325,7 +2298,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(context.enqueued_keys().len(), enqueued_at_cancel, "nothing is queued after cancel");
         assert!(!runner.is_running_locally(bucket));
-        let cp = read_checkpoint(&store, bucket)
+        let cp = read_checkpoint(store.as_ref(), bucket)
             .await
             .expect("read")
             .expect("checkpoint")
@@ -2353,7 +2326,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         context.cancel.cancel();
         runner.wait_until_idle(bucket).await;
-        let cp = read_checkpoint(&store, bucket)
+        let cp = read_checkpoint(store.as_ref(), bucket)
             .await
             .expect("read")
             .expect("checkpoint")
@@ -2444,7 +2417,7 @@ mod tests {
         assert_eq!(stats.taken_over, 1);
         runner.wait_until_idle(bucket).await;
 
-        let cp = read_checkpoint(&store, bucket)
+        let cp = read_checkpoint(store.as_ref(), bucket)
             .await
             .expect("read")
             .expect("checkpoint")
@@ -2496,7 +2469,7 @@ mod tests {
                 context.pending.lock().iter().map(|(key, _)| key.clone()).collect::<Vec<_>>(),
                 vec![format!("k/{page_start:05}"), format!("k/{:05}", page_start + 1)]
             );
-            let cp = read_checkpoint(&store, bucket)
+            let cp = read_checkpoint(store.as_ref(), bucket)
                 .await
                 .expect("read persisted page boundary")
                 .expect("checkpoint")
@@ -2508,7 +2481,7 @@ mod tests {
             context.complete_pending();
         }
         runner.wait_until_idle(bucket).await;
-        let cp = read_checkpoint(&store, bucket)
+        let cp = read_checkpoint(store.as_ref(), bucket)
             .await
             .expect("read completed checkpoint")
             .expect("checkpoint")
@@ -2537,7 +2510,7 @@ mod tests {
             .expect("seed");
         assert_eq!(runner.recover_once().await.taken_over, 1, "own-node running job is reclaimed at once");
         runner.wait_until_idle(bucket).await;
-        let cp = read_checkpoint(&store, bucket)
+        let cp = read_checkpoint(store.as_ref(), bucket)
             .await
             .expect("read")
             .expect("checkpoint")
@@ -2546,7 +2519,10 @@ mod tests {
         let _ = etag;
 
         // Config changed since the (expired) job started: cancelled, not resumed.
-        let stored = read_checkpoint(&store, bucket).await.expect("read").expect("checkpoint");
+        let stored = read_checkpoint(store.as_ref(), bucket)
+            .await
+            .expect("read")
+            .expect("checkpoint");
         let mut stale = BackfillCheckpoint::new(&BackfillRequest::default(), ts(1_600_000_000), "node-z", now);
         stale.owner = Some(BackfillOwner {
             node: "node-z".to_string(),
@@ -2557,7 +2533,7 @@ mod tests {
             .expect("seed stale");
         let stats = runner.recover_once().await;
         assert_eq!((stats.taken_over, stats.cancelled), (0, 1));
-        let cp = read_checkpoint(&store, bucket)
+        let cp = read_checkpoint(store.as_ref(), bucket)
             .await
             .expect("read")
             .expect("checkpoint")
@@ -2592,7 +2568,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         owner.wait_until_idle(bucket).await;
-        let cp = read_checkpoint(&store, bucket)
+        let cp = read_checkpoint(store.as_ref(), bucket)
             .await
             .expect("read")
             .expect("checkpoint")

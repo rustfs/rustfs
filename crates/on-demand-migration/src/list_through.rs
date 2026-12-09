@@ -672,8 +672,8 @@ impl Default for SourceListRateLimiter {
 // Frozen framed-only codec from e1608fbd9ca934d157b5de46c80b4393f2dd3dd6.
 // Keep its own DTO and constants: current-reader round trips cannot establish
 // whether a deployed framed-only reader accepts the bytes we issue.
-#[cfg(test)]
-pub(crate) mod e160_framed_reader {
+#[cfg(any(test, feature = "test-util"))]
+pub mod e160_framed_reader {
     use serde::{Deserialize, Serialize};
 
     /// The continuation-token version used by ordinary progressing pages.
@@ -1113,9 +1113,8 @@ mod tests {
 
     #[test]
     fn list_through_static_namespace_boundary_matrix() {
-        let corpus: Vec<String> =
-            serde_json::from_str(include_str!("../../../crates/ecstore/tests/fixtures/list_namespace_keys.json"))
-                .expect("shared LIST namespace corpus should decode");
+        let corpus: Vec<String> = serde_json::from_str(include_str!("../fixtures/list_namespace_keys.json"))
+            .expect("shared LIST namespace corpus should decode");
         for count in [0, 1, 3, 4, corpus.len()] {
             let keys = corpus[..count].to_vec();
             for placement in 0..3 {
