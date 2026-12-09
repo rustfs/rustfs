@@ -62,6 +62,7 @@ async fn retired_remote_watch_cancels_only_its_exact_deleted_generation() {
     let result = scan_and_persist_local_bucket_with_store(
         disk.clone(),
         ctx.clone(),
+        ctx.clone(),
         ScannerCycleBudget::new(&ctx, ScannerCycleBudgetConfig::default()),
         Arc::new(AtomicU8::new(RemoteScannerPhase::Scanning as u8)),
         Arc::new(Notify::new()),
@@ -80,6 +81,7 @@ async fn retired_remote_watch_cancels_only_its_exact_deleted_generation() {
     let ctx = CancellationToken::new();
     let error = scan_and_persist_local_bucket_with_store(
         disk,
+        ctx.clone(),
         ctx.clone(),
         ScannerCycleBudget::new(&ctx, ScannerCycleBudgetConfig::default()),
         Arc::new(AtomicU8::new(RemoteScannerPhase::Scanning as u8)),

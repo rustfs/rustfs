@@ -36,6 +36,7 @@ async fn preflight_refuses_the_frozen_generation_before_acquiring_the_bucket_cac
         Duration::from_secs(10),
         scan_and_persist_local_bucket_with_store(
             disk,
+            ctx.clone(),
             ctx,
             budget.clone(),
             phase.clone(),
