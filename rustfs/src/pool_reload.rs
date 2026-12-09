@@ -81,11 +81,11 @@ const PEER_OP_ROLLBACK_CONFIG: &str = "rollback_config";
 const PEER_OP_COMMIT: &str = "commit";
 const PEER_OP_ROLLING_WAKEUP: &str = "rolling_wakeup";
 
-const PEER_RPC_TIMEOUT: Duration = Duration::from_secs(15);
-const JOINING_PEER_STANDBY_WAIT: Duration = Duration::from_secs(45);
-const PEER_COMMIT_TIMEOUT: Duration = Duration::from_secs(60);
-const ELECTED_WRITER_COMMIT_TIMEOUT: Duration = Duration::from_secs(120);
-const PEER_FANOUT_CONCURRENCY: usize = 16;
+const PEER_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const JOINING_PEER_STANDBY_WAIT: Duration = Duration::from_secs(180);
+const PEER_COMMIT_TIMEOUT: Duration = Duration::from_secs(210);
+const ELECTED_WRITER_COMMIT_TIMEOUT: Duration = Duration::from_secs(360);
+const PEER_FANOUT_CONCURRENCY: usize = 64;
 
 const MAX_CONFIG_FILE_BYTES: u64 = 256 * 1024;
 const MAX_RELOAD_ENDPOINTS: usize = 4_096;
@@ -8007,5 +8007,15 @@ RUSTFS_REGION="us-west-2"
         assert!(runtime.startup_peer_drift_error.read().is_none());
 
         unregister_runtime(&slot);
+    }
+
+    #[test]
+    fn test_pool_reload_256node_fanout_and_timeout_hierarchy() {
+        assert!(PEER_FANOUT_CONCURRENCY >= 64);
+        assert!(MAX_RELOAD_UNIQUE_HOSTS / PEER_FANOUT_CONCURRENCY <= 16);
+        assert!(PEER_RPC_TIMEOUT >= Duration::from_secs(30));
+        assert!(JOINING_PEER_STANDBY_WAIT >= Duration::from_secs(180));
+        assert!(PEER_COMMIT_TIMEOUT > JOINING_PEER_STANDBY_WAIT);
+        assert!(ELECTED_WRITER_COMMIT_TIMEOUT > PEER_COMMIT_TIMEOUT + PEER_RPC_TIMEOUT);
     }
 }
