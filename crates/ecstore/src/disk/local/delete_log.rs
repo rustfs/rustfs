@@ -369,6 +369,7 @@ fn record_payload(bytes: &[u8], seq: u64) -> Option<&[u8]> {
     (header[16..] == checksum(&[&header[4..8], &header[8..16], payload])).then_some(payload)
 }
 
+#[cfg(any(all(test, unix), feature = "fuzzing"))]
 #[derive(Debug)]
 struct DecodedSegment {
     records: Vec<Record>,
@@ -414,28 +415,32 @@ fn read_segment_extent(bytes: &[u8], file_len: u64, seq: u64) -> io::Result<(usi
     Ok((end, sealed))
 }
 
-fn decode_segment_records(mut tail: &[u8], seq: u64, sealed: bool) -> io::Result<DecodedSegment> {
-    let occupied = sealed || !tail.is_empty();
-    let mut records = Vec::new();
+fn visit_segment_records(mut tail: &[u8], seq: u64, mut visit: impl FnMut(Record) -> io::Result<()>) -> io::Result<()> {
     while !tail.is_empty() {
         let payload = record_payload(tail, seq)
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "damaged record inside durable delete log extent"))?;
         let record = decode_record(payload)
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "invalid checksummed delete log record"))?;
-        records.push(record);
+        visit(record)?;
         tail = &tail[RECORD_HEADER_LEN + payload.len()..];
     }
-    Ok(DecodedSegment {
-        records,
-        sealed,
-        occupied,
-    })
+    Ok(())
 }
 
 #[cfg(any(all(test, unix), feature = "fuzzing"))]
 fn read_segment(bytes: &[u8], seq: u64) -> io::Result<DecodedSegment> {
     let (end, sealed) = read_segment_extent(bytes, bytes.len() as u64, seq)?;
-    decode_segment_records(&bytes[HEADER_LEN as usize..end], seq, sealed)
+    let frames = &bytes[HEADER_LEN as usize..end];
+    let mut records = Vec::new();
+    visit_segment_records(frames, seq, |record| {
+        records.push(record);
+        Ok(())
+    })?;
+    Ok(DecodedSegment {
+        records,
+        sealed,
+        occupied: sealed || !frames.is_empty(),
+    })
 }
 
 #[cfg(feature = "fuzzing")]
@@ -1478,24 +1483,100 @@ fn create_segment(dir: &Path, seq: u64, len: u64) -> io::Result<Arc<Segment>> {
     }))
 }
 
-#[derive(Default)]
-struct ReplayTx {
-    intent: Option<OwnedIntent>,
-    committed: bool,
-    handed_over: bool,
+enum ReplayTx {
+    Live { intent: OwnedIntent, committed: bool },
+    Superseded,
+    HandedOver,
 }
 
-fn read_segment_contents(reader: &mut impl Read, file_len: u64, seq: u64) -> io::Result<DecodedSegment> {
+#[derive(Default)]
+struct ReplayIndex {
+    txs: HashMap<TxKey, ReplayTx>,
+    latest: HashMap<PathBuf, Uuid>,
+    order: Vec<TxKey>,
+}
+
+impl ReplayIndex {
+    fn apply(&mut self, record: Record) -> io::Result<()> {
+        use std::collections::hash_map::Entry;
+
+        match record {
+            Record::Intent(intent) => {
+                let key = (intent.transaction, intent.object_dir.clone());
+                let entry = self.txs.entry(key.clone());
+                if matches!(&entry, Entry::Occupied(entry) if !matches!(entry.get(), ReplayTx::HandedOver)) {
+                    return Err(io::Error::new(ErrorKind::InvalidData, "duplicate live delete log intent"));
+                }
+                let previous = self
+                    .latest
+                    .insert(intent.object_dir.clone(), intent.transaction)
+                    .filter(|previous| *previous != intent.transaction)
+                    .map(|previous| (previous, intent.object_dir.clone()));
+                let current = ReplayTx::Live {
+                    intent,
+                    committed: false,
+                };
+                match entry {
+                    Entry::Vacant(entry) => {
+                        self.order.push(key);
+                        entry.insert(current);
+                    }
+                    Entry::Occupied(mut entry) => {
+                        entry.insert(current);
+                    }
+                }
+                // Keep the identity until HANDOVER so a duplicate INTENT is
+                // rejected, while dropping the superseded metadata immediately.
+                if let Some(previous) = previous
+                    && let Some(state @ ReplayTx::Live { .. }) = self.txs.get_mut(&previous)
+                {
+                    *state = ReplayTx::Superseded;
+                }
+            }
+            // Terminal markers may outlive their retired INTENT segment.
+            Record::Commit(tx) => {
+                if let Some(ReplayTx::Live { committed, .. }) = self.txs.get_mut(&tx) {
+                    *committed = true;
+                }
+            }
+            Record::Handover(tx) => {
+                if let Some(state) = self.txs.get_mut(&tx) {
+                    if matches!(state, ReplayTx::Live { .. }) {
+                        self.latest.remove(&tx.1);
+                    }
+                    *state = ReplayTx::HandedOver;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn into_live(self) -> impl Iterator<Item = (OwnedIntent, bool)> {
+        let Self { mut txs, order, .. } = self;
+        order.into_iter().filter_map(move |key| match txs.remove(&key) {
+            Some(ReplayTx::Live { intent, committed }) => Some((intent, committed)),
+            _ => None,
+        })
+    }
+}
+
+#[derive(Debug)]
+struct SegmentContents {
+    frames: Vec<u8>,
+    sealed: bool,
+}
+
+fn read_segment_contents(reader: &mut impl Read, file_len: u64, seq: u64) -> io::Result<SegmentContents> {
     let mut header = [0; HEADER_LEN as usize];
     reader.read_exact(&mut header)?;
     let (end, sealed) = read_segment_extent(&header, file_len, seq)?;
     // The durable extent bounds record reads, including empty spare segments.
-    let mut records = vec![0; end - header.len()];
-    reader.read_exact(&mut records)?;
-    decode_segment_records(&records, seq, sealed)
+    let mut frames = vec![0; end - header.len()];
+    reader.read_exact(&mut frames)?;
+    Ok(SegmentContents { frames, sealed })
 }
 
-fn read_segment_file(directory: &File, _dir: &Path, seq: u64) -> io::Result<DecodedSegment> {
+fn read_segment_file(directory: &File, _dir: &Path, seq: u64) -> io::Result<SegmentContents> {
     let name = segment_name(seq);
     #[cfg(unix)]
     let mut file = {
@@ -1546,15 +1627,13 @@ pub(crate) fn committed_paths_for_test(io_root: &Path) -> io::Result<Vec<PathBuf
             .and_then(|name| name.strip_prefix(SEGMENT_PREFIX))
             .and_then(|hex| u64::from_str_radix(hex, 16).ok())
         {
-            paths.extend(
-                read_segment_file(&directory, &dir, seq)?
-                    .records
-                    .into_iter()
-                    .filter_map(|record| match record {
-                        Record::Commit((_, path)) => Some(path),
-                        _ => None,
-                    }),
-            );
+            let segment = read_segment_file(&directory, &dir, seq)?;
+            visit_segment_records(&segment.frames, seq, |record| {
+                if let Record::Commit((_, path)) = record {
+                    paths.push(path);
+                }
+                Ok(())
+            })?;
         }
     }
     Ok(paths)
@@ -1582,54 +1661,25 @@ fn replay(io_root: &Path, dir: &Path) -> io::Result<u64> {
         }
     }
     segments.sort_unstable();
-    let mut txs: HashMap<TxKey, ReplayTx> = HashMap::new();
-    let mut order: Vec<TxKey> = Vec::new();
-    let mut last_for_key: HashMap<PathBuf, Uuid> = HashMap::new();
+    let mut index = ReplayIndex::default();
     let mut unsealed_prefix = false;
     let segment_directory = File::open(dir)?;
     for seq in &segments {
         let segment = read_segment_file(&segment_directory, dir, *seq)?;
-        if unsealed_prefix && segment.occupied {
+        let occupied = segment.sealed || !segment.frames.is_empty();
+        if unsealed_prefix && occupied {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
                 "occupied delete log segment follows an unsealed segment",
             ));
         }
-        unsealed_prefix |= segment.occupied && !segment.sealed;
-        for record in segment.records {
-            match record {
-                Record::Intent(intent) => {
-                    let key = (intent.transaction, intent.object_dir.clone());
-                    last_for_key.insert(intent.object_dir.clone(), intent.transaction);
-                    let entry = txs.entry(key.clone()).or_default();
-                    if entry.intent.is_some() && !entry.handed_over {
-                        return Err(io::Error::new(ErrorKind::InvalidData, "duplicate live delete log intent"));
-                    }
-                    if entry.intent.is_none() {
-                        order.push(key);
-                    }
-                    *entry = ReplayTx {
-                        intent: Some(intent),
-                        ..ReplayTx::default()
-                    };
-                }
-                Record::Commit(tx) => txs.entry(tx).or_default().committed = true,
-                Record::Handover(tx) => txs.entry(tx).or_default().handed_over = true,
-            }
-        }
+        unsealed_prefix |= occupied && !segment.sealed;
+        visit_segment_records(&segment.frames, *seq, |record| index.apply(record))?;
     }
     let mut touched = BTreeSet::new();
     let (mut committed, mut prepared) = (0usize, 0usize);
-    for key in order {
-        let transaction = key.0;
-        let tx = &txs[&key];
-        let Some(intent) = tx.intent.as_ref() else {
-            continue;
-        };
-        if tx.handed_over || last_for_key.get(&intent.object_dir) != Some(&transaction) {
-            continue;
-        }
-        match rebuild_transaction(io_root, dir, intent, tx.committed, &mut touched)? {
+    for (intent, commit_recorded) in index.into_live() {
+        match rebuild_transaction(io_root, dir, &intent, commit_recorded, &mut touched)? {
             Some(true) => committed += 1,
             Some(false) => prepared += 1,
             None => {}
@@ -2039,8 +2089,9 @@ mod tests {
         let mut bytes = std::fs::read(temp.path().join(segment_name(seq))).expect("read segment fixture");
         assert_eq!(bytes.len() as u64, len);
         let mut empty = std::io::Cursor::new(bytes.as_slice());
-        let decoded = read_segment_contents(&mut empty, len, seq).expect("decode empty reserve");
-        assert!(!decoded.occupied);
+        let segment = read_segment_contents(&mut empty, len, seq).expect("read empty reserve");
+        assert!(segment.frames.is_empty());
+        assert!(!segment.sealed);
         assert_eq!(empty.position(), HEADER_LEN);
 
         let record = frame(seq, encode_marker(KIND_COMMIT, Uuid::new_v4(), Path::new("bucket/key")));
@@ -2048,9 +2099,56 @@ mod tests {
         bytes[HEADER_LEN as usize..end].copy_from_slice(&record);
         bytes[EXTENT_OFFSETS[0]..EXTENT_OFFSETS[0] + EXTENT_LEN].copy_from_slice(&segment_extent(seq, end as u64, false));
         let mut written = std::io::Cursor::new(bytes);
-        let decoded = read_segment_contents(&mut written, len, seq).expect("decode durable record");
-        assert_eq!(decoded.records.len(), 1);
+        let segment = read_segment_contents(&mut written, len, seq).expect("read durable record");
+        assert_eq!(segment.frames, record);
         assert_eq!(written.position(), end as u64);
+    }
+
+    #[test]
+    fn delete_log_replay_discards_superseded_and_handed_over_intents() {
+        let mut index = ReplayIndex::default();
+        let object = Path::new("bucket/key");
+        let sibling = Path::new("bucket/sibling");
+        let older = (Uuid::new_v4(), object.to_path_buf());
+        let newer = (Uuid::new_v4(), object.to_path_buf());
+        let other = (Uuid::new_v4(), sibling.to_path_buf());
+        let record = |key: &TxKey| {
+            Record::Intent(OwnedIntent {
+                transaction: key.0,
+                bucket_dir: PathBuf::from("bucket"),
+                object_dir: key.1.clone(),
+                data_dir: None,
+                prepared: b"prepared".to_vec(),
+                original: b"original".to_vec(),
+                target: None,
+            })
+        };
+
+        // A COMMIT can remain after its INTENT segment was retired.
+        index.apply(Record::Commit(older.clone())).expect("orphan marker");
+        assert!(index.txs.is_empty());
+        index.apply(record(&older)).expect("older intent");
+        index.apply(record(&other)).expect("unrelated intent");
+        index.apply(Record::Commit(other.clone())).expect("unrelated commit");
+        index.apply(record(&newer)).expect("newer intent");
+        assert!(matches!(index.txs.get(&older), Some(ReplayTx::Superseded)));
+        assert_eq!(
+            index.apply(record(&older)).expect_err("still live on disk").kind(),
+            ErrorKind::InvalidData
+        );
+
+        index.apply(Record::Handover(newer.clone())).expect("handover newest intent");
+        assert!(matches!(index.txs.get(&newer), Some(ReplayTx::HandedOver)));
+        assert!(!index.latest.contains_key(object));
+        assert!(matches!(index.txs.get(&older), Some(ReplayTx::Superseded)));
+        index.apply(record(&newer)).expect("transaction reused after handover");
+        assert_eq!(
+            index
+                .into_live()
+                .map(|(intent, committed)| (intent.transaction, committed))
+                .collect::<Vec<_>>(),
+            vec![(other.0, true), (newer.0, false)]
+        );
     }
 
     #[test]
