@@ -12,13 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Per-disk delete log: one group-committed `fdatasync` replaces the
+//! Per-disk delete log: group-committed data and extent syncs replace the
 //! per-object directory barriers of the recoverable delete fast path.
 //!
 //! The fast path keeps every namespace mutation of the legacy protocol (the
 //! `<object>/<tx>/` journal, the data-dir marker, the `xl.meta` unlink, the
-//! receipt link and the cleanup) but issues them without `fsync`. Durability
-//! comes from append-only records in `.rustfs.sys/delete-log/`:
+//! receipt link and the cleanup). The log replaces the transaction barriers;
+//! any surviving versioned target is still synced before publication. The
+//! log records are stored in `.rustfs.sys/delete-log/`:
 //!
 //! * `INTENT` carries the exact journal (`PREPARED`), the original `xl.meta`
 //!   bytes (instance identity and rollback evidence), the optional `TARGET`
@@ -195,32 +196,59 @@ fn bytes_path(bytes: &[u8]) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
 }
 
-fn encode_intent(intent: &Intent<'_>) -> Vec<u8> {
-    let mut out =
-        Vec::with_capacity(64 + intent.prepared.len() + intent.original.len() + intent.target.map_or(0, <[u8]>::len) + 256);
+struct RecordFrame(Vec<u8>);
+
+impl RecordFrame {
+    fn with_payload_capacity(len: usize) -> Self {
+        let mut bytes = Vec::with_capacity(RECORD_HEADER_LEN + len);
+        bytes.resize(RECORD_HEADER_LEN, 0);
+        Self(bytes)
+    }
+
+    fn payload(&self) -> &[u8] {
+        &self.0[RECORD_HEADER_LEN..]
+    }
+}
+
+fn encode_intent(intent: &Intent<'_>, max_payload: usize) -> Option<RecordFrame> {
+    let fields = [
+        path_bytes(intent.bucket_dir),
+        path_bytes(intent.object_dir),
+        intent.prepared,
+        intent.original,
+    ];
+    // Kind, transaction UUID, flags, and optional data directory UUID.
+    let prefix = 18 + if intent.data_dir.is_some() { 16 } else { 0 };
+    let payload_len = fields
+        .iter()
+        .copied()
+        .chain(intent.target)
+        .try_fold(prefix, |len: usize, field| len.checked_add(4)?.checked_add(field.len()))?;
+    if payload_len > max_payload {
+        return None;
+    }
+    let mut record = RecordFrame::with_payload_capacity(payload_len);
+    let out = &mut record.0;
     out.push(KIND_INTENT);
     out.extend_from_slice(intent.transaction.as_bytes());
     out.push(u8::from(intent.data_dir.is_some()) | (u8::from(intent.target.is_some()) << 1));
     if let Some(data_dir) = intent.data_dir {
         out.extend_from_slice(data_dir.as_bytes());
     }
-    put_bytes(&mut out, path_bytes(intent.bucket_dir));
-    put_bytes(&mut out, path_bytes(intent.object_dir));
-    put_bytes(&mut out, intent.prepared);
-    put_bytes(&mut out, intent.original);
-    if let Some(target) = intent.target {
-        put_bytes(&mut out, target);
+    for field in fields.into_iter().chain(intent.target) {
+        put_bytes(out, field);
     }
-    out
+    Some(record)
 }
 
-fn encode_marker(kind: u8, transaction: Uuid, object_dir: &Path) -> Vec<u8> {
+fn encode_marker(kind: u8, transaction: Uuid, object_dir: &Path) -> RecordFrame {
     let object_dir = path_bytes(object_dir);
-    let mut out = Vec::with_capacity(21 + object_dir.len());
+    let mut record = RecordFrame::with_payload_capacity(21 + object_dir.len());
+    let out = &mut record.0;
     out.push(kind);
     out.extend_from_slice(transaction.as_bytes());
-    put_bytes(&mut out, object_dir);
-    out
+    put_bytes(out, object_dir);
+    record
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -295,22 +323,15 @@ fn decode_marker_path(reader: &mut Reader<'_>) -> Option<PathBuf> {
     (safe_relative(&path) && path.components().take(2).count() == 2).then_some(path)
 }
 
-fn append_frame(out: &mut Vec<u8>, seq: u64, payload: &[u8]) {
-    let len = (payload.len() as u32).to_le_bytes();
+fn frame(seq: u64, mut record: RecordFrame) -> Vec<u8> {
+    let len = (record.payload().len() as u32).to_le_bytes();
     let seq = seq.to_le_bytes();
-    out.reserve(RECORD_HEADER_LEN + payload.len());
-    out.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
-    out.extend_from_slice(&len);
-    out.extend_from_slice(&seq);
-    out.extend_from_slice(&checksum(&[&len, &seq, payload]));
-    out.extend_from_slice(payload);
-}
-
-#[cfg(any(all(test, unix), feature = "fuzzing"))]
-fn frame(seq: u64, payload: &[u8]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(RECORD_HEADER_LEN + payload.len());
-    append_frame(&mut bytes, seq, payload);
-    bytes
+    let digest = checksum(&[&len, &seq, record.payload()]);
+    record.0[..4].copy_from_slice(&RECORD_MAGIC.to_le_bytes());
+    record.0[4..8].copy_from_slice(&len);
+    record.0[8..16].copy_from_slice(&seq);
+    record.0[16..RECORD_HEADER_LEN].copy_from_slice(&digest);
+    record.0
 }
 
 #[cfg(any(unix, feature = "fuzzing"))]
@@ -431,8 +452,8 @@ pub(crate) fn fuzz_decode(data: &[u8]) {
         target: (mode & 2 != 0).then_some(b"target"),
     };
 
-    let first = frame(seq, &encode_intent(&intent));
-    let second = frame(seq, &encode_marker(KIND_COMMIT, transaction, object));
+    let first = frame(seq, encode_intent(&intent, MAX_RECORD_PAYLOAD).expect("bounded intent"));
+    let second = frame(seq, encode_marker(KIND_COMMIT, transaction, object));
     let mut segment = vec![0; HEADER_LEN as usize];
     segment[..28].copy_from_slice(&segment_header(seq));
     segment.extend_from_slice(&first);
@@ -470,7 +491,7 @@ pub(crate) fn fuzz_decode(data: &[u8]) {
         data_dir: Some(transaction),
         ..intent
     };
-    assert!(decode_record(&encode_intent(&aliased)).is_none());
+    assert!(decode_record(encode_intent(&aliased, MAX_RECORD_PAYLOAD).expect("bounded intent").payload()).is_none());
 
     let unsafe_path = Path::new(match mode % 4 {
         0 => "../outside",
@@ -478,12 +499,12 @@ pub(crate) fn fuzz_decode(data: &[u8]) {
         2 => "bucket",
         _ => "/absolute/path",
     });
-    assert!(decode_record(&encode_marker(KIND_COMMIT, transaction, unsafe_path)).is_none());
+    assert!(decode_record(encode_marker(KIND_COMMIT, transaction, unsafe_path).payload()).is_none());
     let intent = Intent {
         object_dir: unsafe_path,
         ..intent
     };
-    assert!(decode_record(&encode_intent(&intent)).is_none());
+    assert!(decode_record(encode_intent(&intent, MAX_RECORD_PAYLOAD).expect("bounded intent").payload()).is_none());
 }
 
 fn segment_name(seq: u64) -> String {
@@ -870,10 +891,10 @@ impl DeleteLog {
         {
             return Ok(None);
         }
-        let payload = encode_intent(intent);
-        if payload.len() > MAX_RECORD_PAYLOAD {
+        let max_payload = MAX_RECORD_PAYLOAD.min((self.segment_len - HEADER_LEN) as usize - RECORD_HEADER_LEN);
+        let Some(record) = encode_intent(intent, max_payload) else {
             return Ok(None);
-        }
+        };
         let mut registry = self.registry.lock();
         let live = registry.open_segments.values().sum::<usize>();
         let std::collections::hash_map::Entry::Vacant(entry) =
@@ -890,11 +911,11 @@ impl DeleteLog {
         if live >= MAX_LIVE_LOGGED_TRANSACTIONS
             || append.sealed.len() >= MAX_RETAINED_SEALED_SEGMENTS
             || append.pending_bytes >= GROUP_MAX_BYTES
-            || (append.spare.is_none() && append.active_end + (RECORD_HEADER_LEN + payload.len()) as u64 > self.segment_len)
+            || (append.spare.is_none() && append.active_end + record.0.len() as u64 > self.segment_len)
         {
             return Ok(None);
         }
-        let (lsn, segment) = match self.push(&mut append, &payload) {
+        let (lsn, segment) = match self.push(&mut append, record) {
             Ok(placed) => placed,
             Err(err) => {
                 warn!(event = EVENT_DELETE_LOG, component = LOG_COMPONENT_ECSTORE, subsystem = LOG_SUBSYSTEM_DELETE_LOG, root = ?self.io_root, error = ?err, "delete log could not take a record; using fsync barriers");
@@ -950,7 +971,7 @@ impl DeleteLog {
         if let Some(failure) = &append.failed {
             return Err(failure.error());
         }
-        let (lsn, _) = self.push(&mut append, &encode_marker(KIND_COMMIT, transaction, object_dir))?;
+        let (lsn, _) = self.push(&mut append, encode_marker(KIND_COMMIT, transaction, object_dir))?;
         tx.status = TxStatus::Committed;
         Ok(Some(lsn))
     }
@@ -1000,7 +1021,7 @@ impl DeleteLog {
             if let Some(failure) = &append.failed {
                 return Err(failure.error());
             }
-            self.push(&mut append, &encode_marker(KIND_HANDOVER, transaction, object_dir))?
+            self.push(&mut append, encode_marker(KIND_HANDOVER, transaction, object_dir))?
                 .0
         };
         self.wait(lsn)?;
@@ -1038,7 +1059,7 @@ impl DeleteLog {
             for key in &keys {
                 if registry.txs.contains_key(key) {
                     let (transaction, object_dir) = key;
-                    let (lsn, _) = self.push(&mut append, &encode_marker(KIND_HANDOVER, *transaction, object_dir))?;
+                    let (lsn, _) = self.push(&mut append, encode_marker(KIND_HANDOVER, *transaction, object_dir))?;
                     last_lsn = Some(lsn);
                 }
             }
@@ -1079,8 +1100,8 @@ impl DeleteLog {
     }
 
     /// Places one record in the active segment (rotating if needed).
-    fn push(&self, append: &mut AppendState, payload: &[u8]) -> io::Result<(u64, u64)> {
-        let len = (RECORD_HEADER_LEN + payload.len()) as u64;
+    fn push(&self, append: &mut AppendState, record: RecordFrame) -> io::Result<(u64, u64)> {
+        let len = record.0.len() as u64;
         if HEADER_LEN + len > self.segment_len {
             return Err(io::Error::new(ErrorKind::InvalidInput, "delete log record larger than a segment"));
         }
@@ -1108,24 +1129,19 @@ impl DeleteLog {
             append.sealed.push((sealed_seq, append.next_lsn));
             append.active_end = HEADER_LEN;
         }
+        let bytes = frame(append.active.seq, record);
         #[cfg(unix)]
         let offset = append.active_end;
         append.active_end += len;
         match append.pending.last_mut() {
-            Some(chunk) if Arc::ptr_eq(&chunk.segment, &append.active) => {
-                append_frame(&mut chunk.bytes, append.active.seq, payload);
-            }
-            _ => {
-                let mut bytes = Vec::with_capacity(len as usize);
-                append_frame(&mut bytes, append.active.seq, payload);
-                append.pending.push(Chunk {
-                    segment: Arc::clone(&append.active),
-                    #[cfg(unix)]
-                    offset,
-                    bytes,
-                    sealed: false,
-                });
-            }
+            Some(last) if Arc::ptr_eq(&last.segment, &append.active) => last.bytes.extend_from_slice(&bytes),
+            _ => append.pending.push(Chunk {
+                segment: Arc::clone(&append.active),
+                #[cfg(unix)]
+                offset,
+                bytes,
+                sealed: false,
+            }),
         }
         append.next_lsn += len;
         append.pending_records += 1;
@@ -1761,12 +1777,12 @@ mod tests {
         };
         let mut segment = vec![0u8; HEADER_LEN as usize];
         segment[..28].copy_from_slice(&segment_header(7));
-        segment.extend_from_slice(&frame(7, &encode_intent(&intent)));
-        segment.extend_from_slice(&frame(7, &encode_marker(KIND_COMMIT, intent.transaction, intent.object_dir)));
+        segment.extend_from_slice(&frame(7, encode_intent(&intent, MAX_RECORD_PAYLOAD).expect("bounded intent")));
+        segment.extend_from_slice(&frame(7, encode_marker(KIND_COMMIT, intent.transaction, intent.object_dir)));
         let intact = segment.len();
         let slot = EXTENT_OFFSETS[0];
         segment[slot..slot + EXTENT_LEN].copy_from_slice(&segment_extent(7, intact as u64, false));
-        segment.extend_from_slice(&frame(7, &encode_marker(KIND_HANDOVER, intent.transaction, intent.object_dir)));
+        segment.extend_from_slice(&frame(7, encode_marker(KIND_HANDOVER, intent.transaction, intent.object_dir)));
         let records = read_segment(&segment, 7).expect("segment").records;
         assert_eq!(records.len(), 2);
         assert_eq!(
@@ -1785,7 +1801,7 @@ mod tests {
         segment[intact + RECORD_HEADER_LEN] ^= 1;
         assert_eq!(read_segment(&segment, 7).expect("segment").records.len(), 2);
         let mut stale = segment[..intact].to_vec();
-        stale.extend_from_slice(&frame(6, &encode_marker(KIND_HANDOVER, intent.transaction, intent.object_dir)));
+        stale.extend_from_slice(&frame(6, encode_marker(KIND_HANDOVER, intent.transaction, intent.object_dir)));
         assert_eq!(read_segment(&stale, 7).expect("segment").records.len(), 2);
         // A future format is refused rather than ignored.
         let mut future = segment.clone();
@@ -1905,7 +1921,7 @@ mod tests {
         let slot = usize::from(segment.next_extent_slot.load(std::sync::atomic::Ordering::Relaxed));
         let tx = Uuid::new_v4();
         let route = Path::new("bucket/a");
-        let record = frame(seq, &encode_marker(KIND_COMMIT, tx, route));
+        let record = frame(seq, encode_marker(KIND_COMMIT, tx, route));
         let end = HEADER_LEN as usize + record.len();
         bytes[HEADER_LEN as usize..end].copy_from_slice(&record);
 
@@ -1933,8 +1949,8 @@ mod tests {
         let tx = Uuid::new_v4();
         let route = Path::new("bucket/a");
         let start = HEADER_LEN as usize;
-        let first = frame(7, &encode_marker(KIND_COMMIT, tx, route));
-        let second = frame(7, &encode_marker(KIND_HANDOVER, tx, route));
+        let first = frame(7, encode_marker(KIND_COMMIT, tx, route));
+        let second = frame(7, encode_marker(KIND_HANDOVER, tx, route));
         let mut bytes = vec![0; start];
         bytes[..28].copy_from_slice(&segment_header(7));
         bytes.extend_from_slice(&first);
@@ -1949,6 +1965,31 @@ mod tests {
         assert!(read_segment(&bytes, 7).is_err(), "the active extent includes the damaged final frame");
         bytes[second_slot + EXTENT_LEN - 1] ^= 1;
         assert_eq!(read_segment(&bytes, 7).expect("interrupted extent update").records.len(), 1);
+    }
+
+    #[test]
+    fn delete_log_intent_must_fit_an_empty_segment() {
+        let temp = tempfile::tempdir().expect("root");
+        let segment_len = HEADER_LEN + 512;
+        let log = DeleteLog::open_with(temp.path(), true, segment_len, Duration::ZERO)
+            .expect("open")
+            .expect("enabled");
+        let object = Path::new("bucket/a");
+        let lock = os::lookup_metadata_mutation_lock(&temp.path().join(object));
+        let transaction = Uuid::new_v4();
+
+        // This fixture has 49 bytes of intent fields plus a 24-byte frame header.
+        let original = [7; 440];
+        let oversized = intent_for(transaction, object, b"p", &original);
+        assert!(log.log_intent(&oversized, &lock).expect("legacy fallback").is_none());
+        assert_eq!(log.state(transaction, object), None);
+        assert_eq!(log.append.lock().active_end, HEADER_LEN);
+        assert_eq!(log.syncs_for_test(), 0);
+
+        let exact = intent_for(transaction, object, b"p", &original[..439]);
+        let lsn = log.log_intent(&exact, &lock).expect("append").expect("exact fit");
+        assert_eq!(log.append.lock().active_end, segment_len);
+        log.wait(lsn).expect("the admitted record becomes durable");
     }
 
     #[test]

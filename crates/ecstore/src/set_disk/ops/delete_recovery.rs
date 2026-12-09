@@ -1398,13 +1398,13 @@ impl SetDisks {
                     let mut states = Vec::with_capacity(round2_candidates.len());
                     if let Ok(outcome) = pub_res {
                         for &(pos, idx) in &round2_candidates {
-                            if let Some(Some((journal, _, _, state))) = outcome.results.get_mut(pos) {
+                            if let Some((journal, _, _, state)) = outcome.results.get_mut(pos).and_then(Option::take) {
                                 finish_items.push(crate::disk::FinishPreparedDeleteBatchItem {
                                     object: groups[idx].object.clone(),
                                     transaction,
-                                    journal: journal.clone(),
+                                    journal,
                                 });
-                                states.push(state.take());
+                                states.push(state);
                             }
                         }
                     }
