@@ -65,7 +65,8 @@ use crate::disk::RUSTFS_META_MULTIPART_BUCKET;
 use crate::disk::disk_store::{get_drive_walkdir_stall_timeout, get_object_disk_read_timeout};
 use crate::disk::io_admission::ResourceIoUnit;
 use crate::disk::io_admission::{
-    DiskIoPermit, current_resource_unit, spawn_blocking_with_disk_io_permit, spawn_blocking_with_resource_ownership,
+    DiskIoClass, DiskIoPermit, current_disk_io_context, current_resource_unit, spawn_blocking_with_disk_io_permit,
+    spawn_blocking_with_resource_ownership,
 };
 use crate::disk::{
     BUCKET_META_PREFIX, CHECK_PART_FILE_CORRUPT, CHECK_PART_FILE_NOT_FOUND, CHECK_PART_SUCCESS, CHECK_PART_UNKNOWN,
@@ -311,6 +312,44 @@ struct ListingMetadataBatch {
     volume_dir: PathBuf,
     rx: tokio::sync::mpsc::UnboundedReceiver<ListingMetadataItem>,
     remaining: usize,
+}
+
+/// Batches a walk keeps reading beyond the one it consumes, each on its own
+/// blocking thread. One batch reads its objects one after the other while the
+/// walk waits for each of them, so a single listing is bound to one core.
+const LISTING_READ_AHEAD_BATCHES: usize = 3;
+
+/// Objects per batch while a walk reads ahead: a 1,000-key page is spread over
+/// all the batches in flight, which together read no further ahead than one
+/// batch of [`WALK_DIR_BATCH_SIZE`] does.
+#[cfg(not(test))]
+const LISTING_READ_AHEAD_BATCH_SIZE: usize = 64;
+#[cfg(test)]
+const LISTING_READ_AHEAD_BATCH_SIZE: usize = 8;
+
+#[cfg(test)]
+thread_local! {
+    /// Batches this thread's walks started ahead of the one they consumed.
+    static LISTING_READ_AHEAD_STARTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The right of one walk on a disk to read ahead, released on drop. Only one
+/// walk per disk reads ahead at a time: concurrent listings already keep every
+/// core busy, and extra threads would only add handoffs.
+struct ListingReadAhead<'a>(&'a AtomicBool);
+
+impl<'a> ListingReadAhead<'a> {
+    fn try_start(slot: &'a AtomicBool) -> Option<Self> {
+        slot.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self(slot))
+    }
+}
+
+impl Drop for ListingReadAhead<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 const LISTING_META_INITIAL_READ_BYTES: usize = 4 << 10;
@@ -8790,6 +8829,8 @@ pub struct LocalDisk {
     endpoint_pool_idx: std::sync::atomic::AtomicI32,
     pub disk_info_cache: Arc<Cache<DiskInfo>>,
     pub scanning: Arc<AtomicU32>,
+    /// Held by the walk reading listing metadata ahead (see [`ListingReadAhead`]).
+    listing_read_ahead: AtomicBool,
     pub rotational: bool,
     pub fstype: String,
     pub major: u64,
@@ -9655,6 +9696,7 @@ impl LocalDisk {
             format_control_key,
             disk_info_cache: Arc::new(cache),
             scanning: Arc::new(AtomicU32::new(0)),
+            listing_read_ahead: AtomicBool::new(false),
             rotational: Default::default(),
             fstype: Default::default(),
             minor: Default::default(),
@@ -14018,6 +14060,8 @@ impl LocalDisk {
             dir_stack: Vec<PendingDirectory>,
             remaining_hidden: usize,
             prefetched_batch: Option<ListingMetadataBatch>,
+            /// Batches read ahead, each with the index in `entries` of its first object.
+            read_ahead: std::collections::VecDeque<(usize, ListingMetadataBatch)>,
             adaptive_batch_cap: usize,
             cached_tail: Option<CachedDirTail>,
         }
@@ -14056,6 +14100,8 @@ impl LocalDisk {
         let bounded_probe =
             !opts.recursive && !opts.incl_deleted && !opts.skip_hidden_prefix_check && opts.hidden_entry_budget > 0;
         let stall = opts.stall_timeout_duration();
+        let may_read_ahead = !current_disk_io_context().is_some_and(|context| context.class == DiskIoClass::Background);
+        let mut read_ahead_slot = None;
         let mut initial_prefix = prefix.as_str();
         let mut next_dir = Some((current, skip_current_dir_object, multipart_dir_to_skip));
         let mut ancestors = Vec::new();
@@ -14318,6 +14364,7 @@ impl LocalDisk {
                     dir_stack: Vec::new(),
                     remaining_hidden: opts.hidden_entry_budget,
                     prefetched_batch: None,
+                    read_ahead: std::collections::VecDeque::new(),
                     adaptive_batch_cap: WALK_DIR_BATCH_SIZE,
                     cached_tail,
                 }
@@ -14336,6 +14383,7 @@ impl LocalDisk {
                     dir_stack,
                     remaining_hidden,
                     prefetched_batch,
+                    read_ahead,
                     adaptive_batch_cap,
                     cached_tail,
                 } = &mut frame;
@@ -14345,6 +14393,7 @@ impl LocalDisk {
                     && tail.fill(entries)
                 {
                     *entry_idx = 0;
+                    read_ahead.clear();
                 }
 
                 let entry = entries.get(*entry_idx);
@@ -14456,28 +14505,77 @@ impl LocalDisk {
                                 }
                             }
                             spawned = true;
-                            let batch_limit = if opts.limit > 0 {
-                                usize::try_from(opts.limit - *objs_returned)
-                                    .unwrap_or(1)
-                                    .min(*adaptive_batch_cap)
+                            let limit_left = if opts.limit > 0 {
+                                usize::try_from(opts.limit - *objs_returned).unwrap_or(1)
                             } else {
-                                *adaptive_batch_cap
+                                usize::MAX
                             };
-                            let batch_names = if opts.identifier_tree_leaf.is_none()
+                            let batch_limit = limit_left.min(*adaptive_batch_cap);
+                            let batchable = opts.identifier_tree_leaf.is_none()
                                 && batch_limit > 1
                                 && dir_objes.is_empty()
-                                && dir_stack.iter().all(|(_, _, _, scan_required, _)| !*scan_required)
-                            {
-                                entries[batch_start..]
+                                && dir_stack.iter().all(|(_, _, _, scan_required, _)| !*scan_required);
+                            if !batchable {
+                                read_ahead.clear();
+                                *prefetched_batch = Some(
+                                    self.spawn_listing_metadata_batch(&opts.bucket, vec![meta.name.clone()], stall)
+                                        .await?,
+                                );
+                                continue;
+                            }
+                            if read_ahead_slot.is_none() && may_read_ahead {
+                                read_ahead_slot = ListingReadAhead::try_start(&self.listing_read_ahead);
+                            }
+                            let batch_size = if read_ahead_slot.is_some() {
+                                batch_limit.min(LISTING_READ_AHEAD_BATCH_SIZE)
+                            } else {
+                                batch_limit
+                            };
+                            // A batch read ahead serves this entry only if it starts here.
+                            if read_ahead.front().is_some_and(|(first, _)| *first == batch_start) {
+                                *prefetched_batch = read_ahead.pop_front().map(|(_, batch)| batch);
+                            } else {
+                                read_ahead.clear();
+                                let batch_names: Vec<String> = entries[batch_start..]
                                     .iter()
                                     .take_while(|c| !c.is_empty())
-                                    .take(batch_limit)
+                                    .take(batch_size)
                                     .map(|c| path_join_buf(&[current.as_str(), c.as_str()]))
-                                    .collect()
-                            } else {
-                                vec![meta.name.clone()]
-                            };
-                            *prefetched_batch = Some(self.spawn_listing_metadata_batch(&opts.bucket, batch_names, stall).await?);
+                                    .collect();
+                                *prefetched_batch =
+                                    Some(self.spawn_listing_metadata_batch(&opts.bucket, batch_names, stall).await?);
+                            }
+                            if read_ahead_slot.is_some() {
+                                // Read the next entries ahead, never more than this
+                                // page can still count, as the batch itself.
+                                let mut next = read_ahead.back().map_or_else(
+                                    || batch_start + prefetched_batch.as_ref().map_or(0, |batch| batch.remaining),
+                                    |(first, batch)| first + batch.remaining,
+                                );
+                                let mut budget = limit_left.saturating_sub(next - batch_start);
+                                while read_ahead.len() < LISTING_READ_AHEAD_BATCHES && budget > 0 {
+                                    let batch_names: Vec<String> = entries
+                                        .get(next..)
+                                        .unwrap_or_default()
+                                        .iter()
+                                        .take_while(|c| !c.is_empty())
+                                        .take(budget.min(LISTING_READ_AHEAD_BATCH_SIZE))
+                                        .map(|c| path_join_buf(&[current.as_str(), c.as_str()]))
+                                        .collect();
+                                    if batch_names.is_empty() {
+                                        break;
+                                    }
+                                    let len = batch_names.len();
+                                    read_ahead.push_back((
+                                        next,
+                                        self.spawn_listing_metadata_batch(&opts.bucket, batch_names, stall).await?,
+                                    ));
+                                    #[cfg(test)]
+                                    LISTING_READ_AHEAD_STARTED.with(|started| started.set(started.get() + 1));
+                                    next += len;
+                                    budget -= len;
+                                }
+                            }
                         };
                         match raw_res {
                             Ok(read) => Ok(read),

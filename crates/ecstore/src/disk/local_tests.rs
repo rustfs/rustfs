@@ -14161,6 +14161,102 @@ async fn scan_dir_cached_listing_pages_like_a_fresh_read() {
     assert!(dir_listing_cache::is_cached(&listing_dir), "reads must not evict a valid listing");
 }
 
+async fn scan_entries_with(
+    disk: &LocalDisk,
+    bucket: &str,
+    forward_to: Option<&str>,
+    limit: i32,
+    recursive: bool,
+) -> Vec<(String, Vec<u8>)> {
+    use rustfs_filemeta::MetacacheReader;
+    let (reader, mut writer) = tokio::io::duplex(1 << 20);
+    let mut out = MetacacheWriter::new(&mut writer);
+    let opts = WalkDirOptions {
+        bucket: bucket.to_string(),
+        base_dir: "".to_string(),
+        recursive,
+        forward_to: forward_to.map(str::to_string),
+        limit,
+        ..Default::default()
+    };
+    let mut objs_returned = 0;
+    disk.scan_dir("".to_string(), "".to_string(), &opts, &mut out, &mut objs_returned, false, None)
+        .await
+        .expect("scan");
+    out.close().await.expect("close");
+    drop(out);
+    drop(writer);
+    MetacacheReader::new(reader)
+        .read_all()
+        .await
+        .expect("read")
+        .into_iter()
+        .map(|entry| (entry.name, entry.metadata))
+        .collect()
+}
+
+/// Reading listing metadata ahead on several threads streams exactly what one
+/// batch at a time streams: the same entries with the same metadata, in the
+/// same order, stopping at the same limit, from a fresh directory read and
+/// from the sorted listing, recursive or not, with plain objects, objects
+/// with children, directory markers, prefixes and directories that are not
+/// objects.
+#[tokio::test]
+async fn scan_dir_read_ahead_streams_exactly_what_one_batch_at_a_time_streams() {
+    for (bucket, bulk) in [("read-ahead-fresh", 300), ("read-ahead-cached", 1100)] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bucket_dir = dir.path().join(bucket);
+        let mut names: Vec<String> = (0..bulk).map(|i| format!("o-{i:05}")).collect();
+        names.extend(["s", "s/child", "s/child-2", "t/u/v", "m/x"].map(String::from));
+        names.push(format!("m{GLOBAL_DIR_SUFFIX}"));
+        for name in &names {
+            let object_dir = bucket_dir.join(name);
+            std::fs::create_dir_all(&object_dir).expect("object dir");
+            // Metadata unique to each object: an entry paired with another's shows.
+            std::fs::write(object_dir.join(STORAGE_FORMAT_FILE), format!("meta of {name}")).expect("object metadata");
+        }
+        // Directories that are not objects, between and after the objects.
+        std::fs::create_dir_all(bucket_dir.join("o-00100-empty")).expect("empty dir");
+        std::fs::create_dir_all(bucket_dir.join("zz-empty")).expect("empty dir");
+        let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
+        let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+        settle_directory().await;
+
+        let markers = [
+            None,
+            Some("o-00000"),
+            Some("o-00007"),
+            Some("o-00099"),
+            Some("o-00100"),
+            Some("o-00150x"),
+            Some("o-00299"),
+            Some("m"),
+            Some("s"),
+            Some("s/child"),
+            Some("t/u"),
+            Some("zzz"),
+        ];
+        let mut started = 0;
+        for recursive in [true, false] {
+            for marker in markers {
+                for limit in [0, 1, 2, 7, 33, 100, 1000] {
+                    LISTING_READ_AHEAD_STARTED.with(|count| count.set(0));
+                    let ahead = scan_entries_with(&disk, bucket, marker, limit, recursive).await;
+                    started += LISTING_READ_AHEAD_STARTED.with(std::cell::Cell::get);
+                    // With the disk's slot held the walk reads one batch at a time.
+                    let slot = ListingReadAhead::try_start(&disk.listing_read_ahead).expect("slot is free between walks");
+                    LISTING_READ_AHEAD_STARTED.with(|count| count.set(0));
+                    let one_at_a_time = scan_entries_with(&disk, bucket, marker, limit, recursive).await;
+                    assert_eq!(LISTING_READ_AHEAD_STARTED.with(std::cell::Cell::get), 0);
+                    drop(slot);
+                    assert_eq!(ahead, one_at_a_time, "{bucket}: marker {marker:?}, limit {limit}, recursive {recursive}");
+                }
+            }
+        }
+        assert!(started > 0, "{bucket}: the walks must have read ahead");
+    }
+}
+
 #[tokio::test]
 async fn scan_dir_cached_listing_sees_put_and_delete_between_pages() {
     let dir = tempfile::tempdir().expect("tempdir");
