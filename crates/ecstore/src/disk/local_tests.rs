@@ -14034,7 +14034,7 @@ async fn test_scan_dir_marker_with_children_emits_sorted_stream() {
     );
 }
 
-async fn scan_cached_stream(disk: &LocalDisk, bucket: &str, forward_to: Option<&str>, limit: i32) -> Vec<(String, bool)> {
+async fn scan_cached_entries(disk: &LocalDisk, bucket: &str, forward_to: Option<&str>, limit: i32) -> Vec<MetaCacheEntry> {
     use rustfs_filemeta::MetacacheReader;
     let (reader, mut writer) = tokio::io::duplex(1 << 20);
     let mut out = MetacacheWriter::new(&mut writer);
@@ -14053,10 +14053,12 @@ async fn scan_cached_stream(disk: &LocalDisk, bucket: &str, forward_to: Option<&
     out.close().await.expect("close");
     drop(out);
     drop(writer);
-    MetacacheReader::new(reader)
-        .read_all()
+    MetacacheReader::new(reader).read_all().await.expect("read")
+}
+
+async fn scan_cached_stream(disk: &LocalDisk, bucket: &str, forward_to: Option<&str>, limit: i32) -> Vec<(String, bool)> {
+    scan_cached_entries(disk, bucket, forward_to, limit)
         .await
-        .expect("read")
         .into_iter()
         .map(|entry| (entry.name, !entry.metadata.is_empty()))
         .collect()
@@ -14639,6 +14641,265 @@ async fn scan_dir_cached_listing_at_production_thresholds_and_tail_chunks() {
         dir_listing_cache::STATS.hits.load(std::sync::atomic::Ordering::Relaxed) > hits_before,
         "the pages must be served from the sorted listing"
     );
+}
+
+/// One null version of `name` with `size` inline bytes, whose ETag carries `seq`.
+fn listed_object_version(name: &str, seq: u64, size: usize, mod_time: OffsetDateTime) -> FileInfo {
+    let mut fi = test_file_info(name, Uuid::nil(), None, Some(Bytes::from(vec![b'x'; size])));
+    fi.version_id = None;
+    fi.fresh = true;
+    fi.mod_time = Some(mod_time);
+    fi.metadata.insert("etag".to_string(), format!("etag-{seq:06}"));
+    fi
+}
+
+/// Overwrites `name` through the RustFS metadata path, which takes namespace leases.
+async fn put_listed_object(disk: &LocalDisk, bucket: &str, name: &str, seq: u64, size: usize) {
+    disk.write_metadata("", bucket, name, listed_object_version(name, seq, size, OffsetDateTime::now_utc()))
+        .await
+        .expect("write metadata");
+}
+
+/// `xl.meta` contents an external writer could put in place.
+fn listed_object_bytes(name: &str, seq: u64, size: usize, mod_time: OffsetDateTime) -> Vec<u8> {
+    let mut meta = FileMeta::new();
+    meta.add_version(listed_object_version(name, seq, size, mod_time))
+        .expect("add version");
+    meta.marshal_msg().expect("marshal")
+}
+
+/// ETag, size and modification time the listing shows for `name`.
+fn listed_object_info(bucket: &str, entries: &[MetaCacheEntry], name: &str) -> (String, i64, Option<OffsetDateTime>) {
+    let entry = entries
+        .iter()
+        .find(|entry| entry.name == name)
+        .unwrap_or_else(|| panic!("{name} must be listed"));
+    let fi = entry.to_fileinfo(bucket).expect("listed metadata decodes");
+    (fi.metadata.get("etag").cloned().unwrap_or_default(), fi.size, fi.mod_time)
+}
+
+fn listed_pairs(entries: &[MetaCacheEntry]) -> Vec<(&str, &[u8])> {
+    entries
+        .iter()
+        .map(|entry| (entry.name.as_str(), entry.metadata.as_slice()))
+        .collect()
+}
+
+#[tokio::test]
+async fn scan_dir_object_cache_lists_every_overwrite_like_a_fresh_read() {
+    use std::fs::{FileTimes, OpenOptions};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bucket = "cached-objects";
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    ensure_test_volume(&disk, bucket).await;
+    let names: Vec<String> = (0..40).map(|i| format!("o-{i:03}")).collect();
+    for name in &names {
+        put_listed_object(&disk, bucket, name, 1, 8).await;
+    }
+    let object_dir = |name: &str| build_local_disk_object_path(disk.io_root(), bucket, name).1;
+    let xl_meta = |name: &str| dir.path().join(bucket).join(name).join(STORAGE_FORMAT_FILE);
+    let fresh = || dir_listing_cache::bypassed(scan_cached_entries(&disk, bucket, None, 0));
+    settle_directory().await;
+
+    let first = scan_cached_entries(&disk, bucket, None, 0).await;
+    // A recursive walk also emits each object's directory as an empty prefix entry.
+    assert_eq!(first.iter().filter(|entry| !entry.metadata.is_empty()).count(), names.len());
+    assert!(
+        names
+            .iter()
+            .all(|name| dir_listing_cache::is_object_cached(&object_dir(name))),
+        "quiet objects must be cached after one listing"
+    );
+    let hits = dir_listing_cache::OBJECT_STATS.hits.load(Ordering::Relaxed);
+    let second = scan_cached_entries(&disk, bucket, None, 0).await;
+    assert!(
+        dir_listing_cache::OBJECT_STATS.hits.load(Ordering::Relaxed) >= hits + names.len() as u64,
+        "the second listing must be served from memory"
+    );
+    assert_eq!(listed_pairs(&second), listed_pairs(&fresh().await));
+
+    // A RustFS overwrite: new ETag, size and modification time in the very next listing.
+    let (_, _, before) = listed_object_info(bucket, &second, "o-005");
+    put_listed_object(&disk, bucket, "o-005", 2, 16).await;
+    let after = scan_cached_entries(&disk, bucket, None, 0).await;
+    let (etag, size, mod_time) = listed_object_info(bucket, &after, "o-005");
+    assert_eq!((etag.as_str(), size), ("etag-000002", 16));
+    assert!(mod_time > before, "the listing must show the new modification time");
+    assert!(
+        !dir_listing_cache::is_object_cached(&object_dir("o-005")),
+        "an object written inside the racy window must not be cached"
+    );
+    assert_eq!(listed_pairs(&after), listed_pairs(&fresh().await));
+
+    // An external rename over xl.meta, without a ticket: only the kernel stamp can tell.
+    settle_directory().await;
+    let _ = scan_cached_entries(&disk, bucket, None, 0).await;
+    assert!(dir_listing_cache::is_object_cached(&object_dir("o-010")));
+    let staged = dir.path().join("staged-xl.meta");
+    std::fs::write(&staged, listed_object_bytes("o-010", 3, 24, OffsetDateTime::now_utc())).expect("stage");
+    std::fs::rename(&staged, xl_meta("o-010")).expect("rename over xl.meta");
+    let after = scan_cached_entries(&disk, bucket, None, 0).await;
+    let (etag, size, _) = listed_object_info(bucket, &after, "o-010");
+    assert_eq!((etag.as_str(), size), ("etag-000003", 24));
+    assert_eq!(listed_pairs(&after), listed_pairs(&fresh().await));
+
+    // An external in-place rewrite with the same size that puts the old mtime back:
+    // only the ctime tells.
+    settle_directory().await;
+    let _ = scan_cached_entries(&disk, bucket, None, 0).await;
+    assert!(dir_listing_cache::is_object_cached(&object_dir("o-020")));
+    let (_, _, listed_time) = listed_object_info(bucket, &after, "o-020");
+    let path = xl_meta("o-020");
+    let old = std::fs::metadata(&path).expect("stat");
+    let replacement = listed_object_bytes("o-020", 4, 8, listed_time.expect("mod time"));
+    assert_eq!(replacement.len() as u64, old.len(), "same size, so only the times differ");
+    let mut file = OpenOptions::new().write(true).truncate(true).open(&path).expect("open");
+    file.write_all(&replacement).expect("rewrite");
+    file.set_times(FileTimes::new().set_modified(old.modified().expect("mtime")))
+        .expect("restore mtime");
+    drop(file);
+    assert_eq!(std::fs::metadata(&path).expect("stat").modified().ok(), old.modified().ok());
+    let after = scan_cached_entries(&disk, bucket, None, 0).await;
+    assert_eq!(listed_object_info(bucket, &after, "o-020").0, "etag-000004");
+    assert_eq!(listed_pairs(&after), listed_pairs(&fresh().await));
+
+    // A RustFS mutation that leaves both stamps untouched still invalidates.
+    settle_directory().await;
+    let _ = scan_cached_entries(&disk, bucket, None, 0).await;
+    assert!(dir_listing_cache::is_object_cached(&object_dir("o-030")));
+    drop(dir_listing_cache::DirMutationTicket::begin([object_dir("o-030")
+        .join(STORAGE_FORMAT_FILE)
+        .as_path()]));
+    assert!(!dir_listing_cache::is_object_cached(&object_dir("o-030")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scan_dir_object_cache_never_lists_a_version_older_than_an_acknowledged_overwrite() {
+    use std::collections::HashMap;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bucket = "cached-overwrites";
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
+    let disk = Arc::new(LocalDisk::new(&endpoint, false).await.expect("disk"));
+    ensure_test_volume(&disk, bucket).await;
+    let names: Arc<Vec<String>> = Arc::new((0..60).map(|i| format!("w-{i:03}")).collect());
+    let acked: Arc<parking_lot::Mutex<HashMap<String, u64>>> = Arc::default();
+    for name in names.iter() {
+        put_listed_object(&disk, bucket, name, 0, 8).await;
+        acked.lock().insert(name.clone(), 0);
+    }
+    let staging = dir.path().join("staging");
+    std::fs::create_dir_all(&staging).expect("staging");
+    settle_directory().await;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let (disk, names, acked, stop) = (disk.clone(), names.clone(), acked.clone(), stop.clone());
+        let bucket_dir = dir.path().join(bucket);
+        tokio::spawn(async move {
+            let mut seq = 0u64;
+            while !stop.load(Ordering::SeqCst) {
+                // Bursts separated by quiet gaps, so objects get cached in between.
+                for _ in 0..8 {
+                    seq += 1;
+                    let name = names[usize::try_from(seq * 37).expect("index") % names.len()].clone();
+                    if seq.is_multiple_of(2) {
+                        put_listed_object(&disk, bucket, &name, seq, 8 + usize::try_from(seq % 5).expect("size")).await;
+                    } else {
+                        // An external writer: an atomic rename over xl.meta, without a ticket.
+                        let staged = staging.join(seq.to_string());
+                        let target = bucket_dir.join(&name).join(STORAGE_FORMAT_FILE);
+                        let bytes = listed_object_bytes(&name, seq, 8, OffsetDateTime::now_utc());
+                        tokio::task::spawn_blocking(move || {
+                            std::fs::write(&staged, bytes)?;
+                            std::fs::rename(&staged, &target)
+                        })
+                        .await
+                        .expect("join")
+                        .expect("external overwrite");
+                    }
+                    acked.lock().insert(name, seq);
+                }
+                tokio::time::sleep(Duration::from_millis(if seq.is_multiple_of(3) { 0 } else { 150 })).await;
+            }
+        })
+    };
+
+    let hits = dir_listing_cache::OBJECT_STATS.hits.load(Ordering::Relaxed);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut pages = 0usize;
+    while Instant::now() < deadline {
+        let mut marker: Option<String> = None;
+        loop {
+            let before = acked.lock().clone();
+            let entries = scan_cached_entries(&disk, bucket, marker.as_deref(), 25).await;
+            pages += 1;
+            let page: Vec<&MetaCacheEntry> = entries
+                .iter()
+                .filter(|entry| !entry.metadata.is_empty() && marker.as_ref().is_none_or(|m| &entry.name > m))
+                .collect();
+            for entry in &page {
+                let (etag, _, _) = listed_object_info(bucket, &entries, &entry.name);
+                let seq: u64 = etag
+                    .strip_prefix("etag-")
+                    .and_then(|seq| seq.parse().ok())
+                    .expect("listed ETag");
+                assert!(
+                    seq >= before[&entry.name],
+                    "{} listed version {seq} although version {} was acknowledged before the page",
+                    entry.name,
+                    before[&entry.name]
+                );
+            }
+            // The limit counts the marker, which the filter drops.
+            let full_page = page.len() + usize::from(marker.is_some()) == 25;
+            match page.last() {
+                Some(last) if full_page => marker = Some(last.name.clone()),
+                _ => break,
+            }
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+    writer.await.expect("writer");
+    assert!(pages > 20, "the lister must have run many pages, ran {pages}");
+    assert!(
+        dir_listing_cache::OBJECT_STATS.hits.load(Ordering::Relaxed) > hits,
+        "pages must have been served from memory between the bursts"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn listing_stamper_reopens_a_parent_that_rustfs_moved_away() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bucket = "stamped-parent";
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    ensure_test_volume(&disk, bucket).await;
+    let bucket_dir = dir.path().join(bucket);
+    put_raw_object(&bucket_dir, "p/obj");
+    let object_dir = build_local_disk_object_path(disk.io_root(), bucket, "p/obj").1;
+
+    let mut stamper = ListingStamper::default();
+    let before = stamper.stamps(&disk.publication_root, &object_dir).expect("stamps");
+    // A prefix delete moves the directory away; a new object then takes its path.
+    let moved = dir.path().join("trash-p");
+    dir_listing_cache::with_namespace_change([bucket_dir.join("p").as_path(), moved.as_path()], || {
+        std::fs::rename(bucket_dir.join("p"), &moved)
+    })
+    .expect("move the prefix away");
+    put_raw_object(&bucket_dir, "p/obj");
+
+    let after = stamper.stamps(&disk.publication_root, &object_dir).expect("stamps");
+    let fresh = ListingStamper::default()
+        .stamps(&disk.publication_root, &object_dir)
+        .expect("fresh stamps");
+    assert_eq!(after, fresh, "stamps must describe the object the path leads to now");
+    assert_ne!(after, before, "the new object is another inode");
 }
 
 #[tokio::test]
