@@ -920,10 +920,11 @@ impl IamKeyLookup for ServerIam {
 
     fn check_key<'a>(&'a self, access_key: &'a str) -> BoxFuture<'a, Result<(Option<UserIdentity>, bool), IamError>> {
         Box::pin(async move {
-            let Some(iam) = self.ready() else {
+            let Some(context) = self.server_ctx.app_context().filter(|context| context.iam().is_ready()) else {
                 return Err(IamError::IamSysNotInitialized);
             };
-            iam.check_key(access_key).await
+            let iam = context.iam().handle();
+            rustfs_iam::sys::with_scoped_root_credentials(context.action_credentials().get(), iam.check_key(access_key)).await
         })
     }
 }

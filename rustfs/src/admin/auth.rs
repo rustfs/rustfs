@@ -601,21 +601,27 @@ pub(crate) fn authorize_admin_envelope_with_context_and_scope<'a>(
         let Some(input_cred) = req.credentials() else {
             return Err(s3_error!(InvalidRequest, "get cred failed"));
         };
-
-        let (cred, owner) = authenticate_envelope_credentials_with_context(input_cred, req).await?;
-        // Policy conditions see the verified proxy client, never the raw peer.
-        validate_admin_request_with_bucket_object(
-            req.headers(),
-            &cred,
-            owner,
-            false,
-            actions,
-            AdminRequestOrigin::with_server_context(req),
-            resource,
-        )
-        .await?;
-
-        Ok(cred)
+        let context = scoped_app_context_for_auth(req)?;
+        let authorize = async {
+            let (cred, owner) = authenticate_envelope_credentials_with_context(input_cred, req).await?;
+            // Policy conditions see the verified proxy client, never the raw peer.
+            validate_admin_request_with_bucket_object(
+                req.headers(),
+                &cred,
+                owner,
+                false,
+                actions,
+                AdminRequestOrigin::with_server_context(req),
+                resource,
+            )
+            .await?;
+            Ok(cred)
+        };
+        if let Some(context) = context {
+            rustfs_iam::sys::with_scoped_root_credentials(context.action_credentials().get(), authorize).await
+        } else {
+            authorize.await
+        }
     }
     .boxed()
 }
