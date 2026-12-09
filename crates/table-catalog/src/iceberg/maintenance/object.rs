@@ -21,8 +21,253 @@ use crate::store::object::{
 use crate::*;
 use futures::future::BoxFuture;
 
-impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
-    pub fn plan_table_snapshot_expiration<'a>(
+pub trait IcebergTableMaintenanceExt<B: TableCatalogObjectBackend> {
+    fn plan_table_snapshot_expiration<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        config: TableSnapshotExpirationConfig,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableSnapshotExpirationReport>>;
+
+    fn plan_table_snapshot_expiration_with_backend<'a, P>(
+        &'a self,
+        metadata_backend: &'a P,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        config: TableSnapshotExpirationConfig,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableSnapshotExpirationReport>>
+    where
+        P: TableCatalogObjectBackend,;
+
+    fn plan_table_snapshot_expiration_for_entry_with_backend<'a, P>(
+        &'a self,
+        metadata_backend: &'a P,
+        entry: &'a TableEntry,
+        config: TableSnapshotExpirationConfig,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableSnapshotExpirationReport>>
+    where
+        P: TableCatalogObjectBackend,;
+
+    fn plan_table_compaction<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        config: TableCompactionPlanningConfig,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableCompactionPlanningReport>>;
+
+    fn plan_table_compaction_for_entry<'a>(
+        &'a self,
+        entry: &'a TableEntry,
+        config: TableCompactionPlanningConfig,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableCompactionPlanningReport>>;
+
+    fn export_table_catalog_entry<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableCatalogExport>>;
+
+    fn table_catalog_export_with_recovery<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<(TableCatalogExport, TableCommitRecoveryReport)>>;
+
+    fn diagnose_table_catalog<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        retain_recent_metadata_files: usize,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableCatalogDiagnosticsReport>>;
+
+    fn ensure_exclusive_maintenance_roots<'a>(
+        &'a self,
+        entry: &'a TableEntry,
+        locked_table_entry: Option<&'a str>,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<()>>;
+
+    fn plan_table_metadata_maintenance<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        retain_recent_metadata_files: usize,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>>;
+
+    fn ensure_exclusive_metadata_cleanup_scope<'a>(
+        &'a self,
+        entry: &'a TableEntry,
+        publication_fenced: bool,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<()>>;
+
+    fn plan_table_metadata_maintenance_for_entry<'a>(
+        &'a self,
+        entry: &'a TableEntry,
+        retain_recent_metadata_files: usize,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>>;
+
+    fn delete_table_metadata_maintenance_candidates<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        retain_recent_metadata_files: usize,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>>;
+
+    fn run_table_metadata_maintenance<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        delete: bool,
+        worker_id: Option<String>,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>>;
+
+    fn run_table_metadata_maintenance_with_retention<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        delete: bool,
+        worker_id: Option<String>,
+        retain_recent_metadata_files: usize,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>>;
+
+    fn run_table_metadata_maintenance_with_config<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        delete: bool,
+        worker_id: Option<String>,
+        effective: TableMaintenanceEffectiveConfig,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>>;
+
+    fn finish_table_metadata_maintenance_run<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        publication: &'a TableCommitLockPublication<'a, B>,
+        effective: &'a TableMaintenanceEffectiveConfig,
+        report: TableMetadataMaintenanceReport,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>>;
+
+    fn finish_table_metadata_maintenance_run_for_entry_with_optional_publication<'a>(
+        &'a self,
+        entry: &'a TableEntry,
+        delete: bool,
+        effective: &'a TableMaintenanceEffectiveConfig,
+        report: TableMetadataMaintenanceReport,
+        publication: Option<&'a (dyn TableCommitPublication + Sync)>,
+        preserve_candidates: bool,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>>;
+
+    fn delete_table_metadata_maintenance_report<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        report: TableMetadataMaintenanceReport,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>>;
+
+    fn delete_table_metadata_maintenance_report_with_bucket_permit<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        report: TableMetadataMaintenanceReport,
+        publication: &'a TableCommitLockPublication<'a, B>,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>>;
+
+    fn delete_table_metadata_maintenance_report_for_entry_with_publication<'a>(
+        &'a self,
+        entry: &'a TableEntry,
+        report: TableMetadataMaintenanceReport,
+        publication: Option<&'a (dyn TableCommitPublication + Sync)>,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>>;
+
+    fn run_table_maintenance_scheduler_once<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        scheduler_id: String,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMaintenanceSchedulerRunResult>>;
+
+    fn run_table_maintenance_scheduler_once_at<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        scheduler_id: String,
+        now: OffsetDateTime,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMaintenanceSchedulerRunResult>>;
+
+    fn run_table_maintenance_scheduler_once_with_guard_at<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        scheduler_id: String,
+        now: OffsetDateTime,
+        periodic_guard: Option<&'a PeriodicTableMaintenanceQueueGuard<'a>>,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMaintenanceSchedulerRunResult>>;
+
+    fn run_table_metadata_maintenance_worker_once_conditionally<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        worker_id: String,
+        condition: &'a TableMaintenanceWorkerCondition,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>>;
+
+    fn run_table_metadata_maintenance_worker_once_conditionally_with_clock<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        worker_id: String,
+        condition: &'a TableMaintenanceWorkerCondition,
+        clock: impl FnOnce() -> OffsetDateTime + Send + 'a,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>>;
+
+    fn run_conditional_table_maintenance_worker_for_entry<'a>(
+        &'a self,
+        entry: &'a TableEntry,
+        worker_id: String,
+        condition: &'a TableMaintenanceWorkerCondition,
+        clock: impl FnOnce() -> OffsetDateTime + Send + 'a,
+        publication: &'a (dyn TableCommitPublication + Sync),
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>>;
+
+    fn run_table_metadata_maintenance_worker_once<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        worker_id: String,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>>;
+
+    fn run_table_metadata_maintenance_worker_once_at<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        worker_id: String,
+        now: OffsetDateTime,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>>;
+}
+
+impl<B: TableCatalogObjectBackend> IcebergTableMaintenanceExt<B> for ObjectTableCatalogStore<B> {
+    fn plan_table_snapshot_expiration<'a>(
         &'a self,
         table_bucket: &'a str,
         namespace: &'a str,
@@ -32,7 +277,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         self.plan_table_snapshot_expiration_with_backend(&self.backend, table_bucket, namespace, table, config)
     }
 
-    pub fn plan_table_snapshot_expiration_with_backend<'a, P>(
+    fn plan_table_snapshot_expiration_with_backend<'a, P>(
         &'a self,
         metadata_backend: &'a P,
         table_bucket: &'a str,
@@ -69,7 +314,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         })
     }
 
-    pub(crate) fn plan_table_snapshot_expiration_for_entry_with_backend<'a, P>(
+    fn plan_table_snapshot_expiration_for_entry_with_backend<'a, P>(
         &'a self,
         metadata_backend: &'a P,
         entry: &'a TableEntry,
@@ -109,7 +354,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         })
     }
 
-    pub fn plan_table_compaction<'a>(
+    fn plan_table_compaction<'a>(
         &'a self,
         table_bucket: &'a str,
         namespace: &'a str,
@@ -141,7 +386,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         })
     }
 
-    pub(crate) fn plan_table_compaction_for_entry<'a>(
+    fn plan_table_compaction_for_entry<'a>(
         &'a self,
         entry: &'a TableEntry,
         config: TableCompactionPlanningConfig,
@@ -178,7 +423,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         })
     }
 
-    pub fn export_table_catalog_entry<'a>(
+    fn export_table_catalog_entry<'a>(
         &'a self,
         table_bucket: &'a str,
         namespace: &'a str,
@@ -194,7 +439,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         })
     }
 
-    pub(crate) fn table_catalog_export_with_recovery<'a>(
+    fn table_catalog_export_with_recovery<'a>(
         &'a self,
         table_bucket: &'a str,
         namespace: &'a str,
@@ -248,7 +493,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         })
     }
 
-    pub fn diagnose_table_catalog<'a>(
+    fn diagnose_table_catalog<'a>(
         &'a self,
         table_bucket: &'a str,
         namespace: &'a str,
@@ -266,7 +511,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         })
     }
 
-    pub(crate) fn ensure_exclusive_maintenance_roots<'a>(
+    fn ensure_exclusive_maintenance_roots<'a>(
         &'a self,
         entry: &'a TableEntry,
         locked_table_entry: Option<&'a str>,
@@ -302,7 +547,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         })
     }
 
-    pub fn plan_table_metadata_maintenance<'a>(
+    fn plan_table_metadata_maintenance<'a>(
         &'a self,
         table_bucket: &'a str,
         namespace: &'a str,
@@ -328,7 +573,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         })
     }
 
-    pub(crate) fn ensure_exclusive_metadata_cleanup_scope<'a>(
+    fn ensure_exclusive_metadata_cleanup_scope<'a>(
         &'a self,
         entry: &'a TableEntry,
         publication_fenced: bool,
@@ -387,7 +632,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         })
     }
 
-    pub(crate) fn plan_table_metadata_maintenance_for_entry<'a>(
+    fn plan_table_metadata_maintenance_for_entry<'a>(
         &'a self,
         entry: &'a TableEntry,
         retain_recent_metadata_files: usize,
@@ -605,11 +850,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         })
     }
 
-    #[allow(
-        dead_code,
-        reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
-    )]
-    pub fn delete_table_metadata_maintenance_candidates<'a>(
+    fn delete_table_metadata_maintenance_candidates<'a>(
         &'a self,
         table_bucket: &'a str,
         namespace: &'a str,
@@ -625,11 +866,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         })
     }
 
-    #[allow(
-        dead_code,
-        reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
-    )]
-    pub fn run_table_metadata_maintenance<'a>(
+    fn run_table_metadata_maintenance<'a>(
         &'a self,
         table_bucket: &'a str,
         namespace: &'a str,
@@ -646,7 +883,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         })
     }
 
-    pub fn run_table_metadata_maintenance_with_retention<'a>(
+    fn run_table_metadata_maintenance_with_retention<'a>(
         &'a self,
         table_bucket: &'a str,
         namespace: &'a str,
@@ -665,7 +902,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         })
     }
 
-    pub(crate) fn run_table_metadata_maintenance_with_config<'a>(
+    fn run_table_metadata_maintenance_with_config<'a>(
         &'a self,
         table_bucket: &'a str,
         namespace: &'a str,
@@ -718,7 +955,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         })
     }
 
-    pub(crate) fn finish_table_metadata_maintenance_run<'a>(
+    fn finish_table_metadata_maintenance_run<'a>(
         &'a self,
         table_bucket: &'a str,
         namespace: &'a str,
@@ -827,7 +1064,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         })
     }
 
-    pub(crate) fn finish_table_metadata_maintenance_run_for_entry_with_optional_publication<'a>(
+    fn finish_table_metadata_maintenance_run_for_entry_with_optional_publication<'a>(
         &'a self,
         entry: &'a TableEntry,
         delete: bool,
@@ -939,11 +1176,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         })
     }
 
-    #[allow(
-        dead_code,
-        reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
-    )]
-    pub(crate) fn delete_table_metadata_maintenance_report<'a>(
+    fn delete_table_metadata_maintenance_report<'a>(
         &'a self,
         table_bucket: &'a str,
         namespace: &'a str,
@@ -958,7 +1191,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         })
     }
 
-    pub(crate) fn delete_table_metadata_maintenance_report_with_bucket_permit<'a>(
+    fn delete_table_metadata_maintenance_report_with_bucket_permit<'a>(
         &'a self,
         table_bucket: &'a str,
         namespace: &'a str,
@@ -989,7 +1222,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         })
     }
 
-    pub(crate) fn delete_table_metadata_maintenance_report_for_entry_with_publication<'a>(
+    fn delete_table_metadata_maintenance_report_for_entry_with_publication<'a>(
         &'a self,
         entry: &'a TableEntry,
         report: TableMetadataMaintenanceReport,
@@ -1231,6 +1464,712 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 compaction: report.compaction,
                 audit_events: report.audit_events,
             }))
+        })
+    }
+
+    fn run_table_maintenance_scheduler_once<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        scheduler_id: String,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMaintenanceSchedulerRunResult>> {
+        Box::pin(async move {
+            self.run_table_maintenance_scheduler_once_at(table_bucket, namespace, table, scheduler_id, OffsetDateTime::now_utc())
+                .await
+        })
+    }
+
+    fn run_table_maintenance_scheduler_once_at<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        scheduler_id: String,
+        now: OffsetDateTime,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMaintenanceSchedulerRunResult>> {
+        Box::pin(async move {
+            self.run_table_maintenance_scheduler_once_with_guard_at(table_bucket, namespace, table, scheduler_id, now, None)
+                .await
+        })
+    }
+
+    fn run_table_maintenance_scheduler_once_with_guard_at<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        scheduler_id: String,
+        now: OffsetDateTime,
+        periodic_guard: Option<&'a PeriodicTableMaintenanceQueueGuard<'a>>,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMaintenanceSchedulerRunResult>> {
+        Box::pin(async move {
+            let namespace = parse_namespace_for_store(namespace)?;
+            let table = parse_table_for_store(table)?;
+            let _migration_guard = self.acquire_object_backed_catalog_write_permit(table_bucket).await?;
+            let _publication_guard = self.acquire_table_maintenance_publication_permit(table_bucket).await?;
+            let table_path = self.paths.table_entry_path(table_bucket, &namespace, &table);
+            let namespace_name = namespace.public_name();
+            let table_name = table.as_str().to_string();
+
+            let preflight = {
+                let _guard = self.backend.acquire_write_lock(self.catalog_bucket(), &table_path).await?;
+                let Some((entry, _)) = self.read_table_with_etag_unlocked(table_bucket, &namespace, &table).await? else {
+                    return Err(TableCatalogStoreError::NotFound(format!(
+                        "table {}/{}/{}",
+                        table_bucket, namespace_name, table_name
+                    )));
+                };
+                let effective = self
+                    .get_effective_table_maintenance_config_for_entry_unlocked(table_bucket, &namespace, &table, &entry)
+                    .await?;
+                if let Some(periodic_guard) = periodic_guard {
+                    self.validate_periodic_table_maintenance_queue_guard(
+                        TableMaintenancePreflightContext {
+                            table_bucket,
+                            namespace: &namespace,
+                            table: &table,
+                            entry: &entry,
+                        },
+                        &effective,
+                        periodic_guard,
+                    )
+                    .await?;
+                }
+                self.table_metadata_maintenance_scheduler_preflight(
+                    TableMaintenancePreflightContext {
+                        table_bucket,
+                        namespace: &namespace,
+                        table: &table,
+                        entry: &entry,
+                    },
+                    &scheduler_id,
+                    now,
+                    effective,
+                )
+                .await?
+            };
+            let effective = match preflight {
+                TableMaintenanceSchedulerPreflight::Ready(effective) => effective,
+                TableMaintenanceSchedulerPreflight::Complete(report) => {
+                    let scheduler = self
+                        .get_table_maintenance_scheduler_report_at(table_bucket, &namespace_name, &table_name, now)
+                        .await?;
+                    return Ok(TableMaintenanceSchedulerRunResult {
+                        report: *report,
+                        scheduler,
+                    });
+                }
+            };
+
+            let mut report = self
+                .plan_table_metadata_maintenance(
+                    table_bucket,
+                    &namespace_name,
+                    &table_name,
+                    effective.config.retain_recent_metadata_files,
+                )
+                .await?;
+
+            let report = {
+                let _guard = self.backend.acquire_write_lock(self.catalog_bucket(), &table_path).await?;
+                let Some((entry, _)) = self.read_table_with_etag_unlocked(table_bucket, &namespace, &table).await? else {
+                    return Err(TableCatalogStoreError::NotFound(format!(
+                        "table {}/{}/{}",
+                        table_bucket, namespace_name, table_name
+                    )));
+                };
+                let effective = self
+                    .get_effective_table_maintenance_config_for_entry_unlocked(table_bucket, &namespace, &table, &entry)
+                    .await?;
+                if let Some(periodic_guard) = periodic_guard {
+                    self.validate_periodic_table_maintenance_queue_guard(
+                        TableMaintenancePreflightContext {
+                            table_bucket,
+                            namespace: &namespace,
+                            table: &table,
+                            entry: &entry,
+                        },
+                        &effective,
+                        periodic_guard,
+                    )
+                    .await?;
+                }
+                match self
+                    .table_metadata_maintenance_scheduler_preflight(
+                        TableMaintenancePreflightContext {
+                            table_bucket,
+                            namespace: &namespace,
+                            table: &table,
+                            entry: &entry,
+                        },
+                        &scheduler_id,
+                        now,
+                        effective,
+                    )
+                    .await?
+                {
+                    TableMaintenanceSchedulerPreflight::Ready(effective) => {
+                        if report.job.retain_recent_metadata_files != effective.config.retain_recent_metadata_files {
+                            return Err(TableCatalogStoreError::Conflict(
+                                "maintenance config changed before scheduler claim".to_string(),
+                            ));
+                        }
+                        if entry.metadata_location != report.current_metadata_location {
+                            return Err(TableCatalogStoreError::Conflict(
+                                "current metadata location changed before maintenance scheduler claim".to_string(),
+                            ));
+                        }
+
+                        let before_status = Some(report.job.status.clone());
+                        let before_quarantined_object_count = Some(report.job.quarantined_object_count);
+                        let scheduled_at = maintenance_timestamp(now);
+                        report.job.operation = if effective.config.delete_enabled {
+                            TableMetadataMaintenanceOperation::Delete
+                        } else {
+                            TableMetadataMaintenanceOperation::DryRun
+                        };
+                        report.job.status = TableMetadataMaintenanceJobStatus::Queued;
+                        report.job.failure_reason = None;
+                        report.job.config_source = effective.source;
+                        report.job.scheduler_id = Some(scheduler_id);
+                        report.job.scheduler_lease_id = Uuid::new_v4().to_string();
+                        report.job.scheduled_at = Some(scheduled_at);
+                        report.job.worker_id = None;
+                        report.job.lease_id = String::new();
+                        report.job.attempt = 0;
+                        report.job.max_retry_attempts = effective.config.max_retry_attempts;
+                        report.job.next_retry_after = None;
+                        report.job.quarantine_enabled = effective.config.quarantine_enabled;
+                        report.job.quarantine_retention_seconds = effective.config.quarantine_retention_seconds;
+                        report.job.heartbeat_at = None;
+                        report.job.started_at = None;
+                        report.job.finished_at = None;
+                        refresh_table_maintenance_report_recommended_actions(&mut report);
+                        push_table_maintenance_audit_event(
+                            &mut report,
+                            now,
+                            TableMaintenanceAuditActor::Scheduler,
+                            TableMaintenanceAuditAction::SchedulerQueued,
+                            None,
+                            before_status,
+                            before_quarantined_object_count,
+                        );
+                        self.put_table_metadata_maintenance_report_for_entry(&report, &entry).await?;
+                        report
+                    }
+                    TableMaintenanceSchedulerPreflight::Complete(report) => *report,
+                }
+            };
+
+            let scheduler = self
+                .get_table_maintenance_scheduler_report_at(table_bucket, &namespace_name, &table_name, now)
+                .await?;
+            Ok(TableMaintenanceSchedulerRunResult { report, scheduler })
+        })
+    }
+
+
+    fn run_table_metadata_maintenance_worker_once_conditionally<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        worker_id: String,
+        condition: &'a TableMaintenanceWorkerCondition,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>> {
+        Box::pin(async move {
+            self.run_table_metadata_maintenance_worker_once_conditionally_with_clock(
+                table_bucket,
+                namespace,
+                table,
+                worker_id,
+                condition,
+                OffsetDateTime::now_utc,
+            )
+            .await
+        })
+    }
+
+    fn run_table_metadata_maintenance_worker_once_conditionally_with_clock<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        worker_id: String,
+        condition: &'a TableMaintenanceWorkerCondition,
+        clock: impl FnOnce() -> OffsetDateTime + Send + 'a,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>> {
+        Box::pin(async move {
+            validate_table_maintenance_worker_condition(&worker_id, condition)?;
+            let namespace = parse_namespace_for_store(namespace)?;
+            let table = parse_table_for_store(table)?;
+            let publication = TableCommitLockPublication::new(&self.backend, &self.paths);
+            publication
+                .attach_catalog_migration_read_guard(self.acquire_object_backed_catalog_write_permit(table_bucket).await?)?;
+            publication.begin_table_bucket(table_bucket).await?;
+            let _publication_completion = TableCommitPublicationCompletion::new(&publication);
+            self.ensure_no_active_table_rename(table_bucket).await?;
+            let table_path = self.paths.table_entry_path(table_bucket, &namespace, &table);
+            let guard = self.backend.acquire_write_lock(self.catalog_bucket(), &table_path).await?;
+            publication.attach_catalog_write_guard(guard)?;
+            publication
+                .prepare(table_bucket, &namespace.public_name(), table.as_str())
+                .await?;
+            let Some((entry, _)) = self.read_table_with_etag_unlocked(table_bucket, &namespace, &table).await? else {
+                return Err(TableCatalogStoreError::NotFound(format!(
+                    "table {}/{}/{}",
+                    table_bucket,
+                    namespace.public_name(),
+                    table.as_str()
+                )));
+            };
+            self.ensure_exclusive_maintenance_roots(&entry, Some(&table_path)).await?;
+            self.run_conditional_table_maintenance_worker_for_entry(&entry, worker_id, condition, clock, &publication)
+                .await
+        })
+    }
+
+    fn run_conditional_table_maintenance_worker_for_entry<'a>(
+        &'a self,
+        entry: &'a TableEntry,
+        worker_id: String,
+        condition: &'a TableMaintenanceWorkerCondition,
+        clock: impl FnOnce() -> OffsetDateTime + Send + 'a,
+        publication: &'a (dyn TableCommitPublication + Sync),
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>> {
+        Box::pin(async move {
+            validate_table_maintenance_worker_condition(&worker_id, condition)?;
+            ensure_table_maintenance_publication_held(Some(publication), entry, "before conditional worker claim")?;
+            if entry.state != TableCatalogEntryState::Active {
+                return Err(TableCatalogStoreError::Conflict(
+                    "conditional maintenance requires an active table".to_string(),
+                ));
+            }
+            let namespace = parse_namespace_for_store(&entry.namespace)?;
+            let table = parse_table_for_store(&entry.table)?;
+            let effective = self
+                .get_effective_table_maintenance_config_for_entry_unlocked(&entry.table_bucket, &namespace, &table, entry)
+                .await?;
+            let mut reports = Vec::with_capacity(3);
+            for job_id in [
+                condition.expected_job_id.as_str(),
+                MAINTENANCE_JOB_ALIAS_LATEST,
+                MAINTENANCE_JOB_ALIAS_CURRENT,
+            ] {
+                let report = self.get_table_metadata_maintenance_report_for_entry_unlocked(
+                    &entry.table_bucket, &namespace, &table, &entry.table_id, job_id,
+                ).await?.ok_or_else(|| TableCatalogStoreError::Conflict(
+                    "conditional maintenance requires fully published named, latest, and current reports; inspect the persisted job".to_string(),
+                ))?;
+                reports.push(report);
+            }
+            let mut report = reports.remove(0);
+            // Lock acquisition and report reads can outlast the queued job's lease.
+            // Sample the claim time only after those waits have completed.
+            let now = clock();
+            let replay = validate_conditional_table_maintenance_claim(&report, entry, &effective, &worker_id, condition, now)?;
+            if reports.iter().any(|alias| alias != &report) {
+                // A complete terminal receipt can finish publishing aliases after a
+                // lost response. Never resume a partial Running claim or rerun deletes.
+                if !replay
+                    || !matches!(
+                        report.job.status,
+                        TableMetadataMaintenanceJobStatus::Successful | TableMetadataMaintenanceJobStatus::Failed
+                    )
+                    || reports
+                        .iter()
+                        .any(|alias| alias != &report && !maintenance_terminal_report_continues_running(&report, alias))
+                {
+                    return Err(TableCatalogStoreError::Conflict(
+                        "maintenance report publication is incomplete; inspect the named job and recover before another claim"
+                            .to_string(),
+                    ));
+                }
+                self.put_table_metadata_maintenance_report_for_entry_with_publication(&report, entry, Some(publication))
+                    .await?;
+                return Ok(report);
+            }
+            if replay {
+                return Ok(report);
+            }
+
+            // Backoff delays follow the validated current policy; its attempt limit
+            // must never replace the budget persisted when this job was scheduled.
+            let mut retry_effective = effective;
+            retry_effective.config.max_retry_attempts = report.job.max_retry_attempts;
+            validate_table_maintenance_config(&retry_effective.config)?;
+            let before_status = Some(report.job.status.clone());
+            let before_quarantined_object_count = Some(report.job.quarantined_object_count);
+            let started_at = maintenance_timestamp(now);
+            report.job.attempt =
+                report.job.attempt.checked_add(1).ok_or_else(|| {
+                    TableCatalogStoreError::Invalid("maintenance attempt exceeds its supported range".to_string())
+                })?;
+            report.job.status = TableMetadataMaintenanceJobStatus::Running;
+            report.job.failure_reason = None;
+            report.job.worker_id = Some(worker_id);
+            report.job.lease_id = Uuid::new_v4().to_string();
+            report.job.next_retry_after = None;
+            report.job.heartbeat_at = Some(started_at.clone());
+            report.job.started_at = Some(started_at);
+            report.job.finished_at = None;
+            refresh_table_maintenance_report_recommended_actions(&mut report);
+            push_table_maintenance_audit_event(
+                &mut report,
+                now,
+                TableMaintenanceAuditActor::Worker,
+                TableMaintenanceAuditAction::WorkerStarted,
+                None,
+                before_status,
+                before_quarantined_object_count,
+            );
+            self.put_table_metadata_maintenance_report_for_entry_with_publication(&report, entry, Some(publication))
+                .await?;
+
+            let delete = matches!(report.job.operation, TableMetadataMaintenanceOperation::Delete);
+            self.finish_table_metadata_maintenance_run_for_entry_with_optional_publication(
+                entry,
+                delete,
+                &retry_effective,
+                report,
+                Some(publication),
+                true,
+            )
+            .await
+        })
+    }
+
+    fn run_table_metadata_maintenance_worker_once<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        worker_id: String,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>> {
+        Box::pin(async move {
+            self.run_table_metadata_maintenance_worker_once_at(
+                table_bucket,
+                namespace,
+                table,
+                worker_id,
+                OffsetDateTime::now_utc(),
+            )
+            .await
+        })
+    }
+
+    fn run_table_metadata_maintenance_worker_once_at<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        worker_id: String,
+        now: OffsetDateTime,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>> {
+        Box::pin(async move {
+            let namespace = parse_namespace_for_store(namespace)?;
+            let table = parse_table_for_store(table)?;
+            let publication = self.metadata_maintenance_publication(table_bucket).await?;
+            let _completion = TableCommitPublicationCompletion::new(&publication);
+            let table_path = self.paths.table_entry_path(table_bucket, &namespace, &table);
+            let namespace_name = namespace.public_name();
+            let table_name = table.as_str().to_string();
+
+            let (effective, queued) = {
+                let _guard = self.backend.acquire_write_lock(self.catalog_bucket(), &table_path).await?;
+                let Some((entry, _)) = self.read_table_with_etag_unlocked(table_bucket, &namespace, &table).await? else {
+                    return Err(TableCatalogStoreError::NotFound(format!(
+                        "table {}/{}/{}",
+                        table_bucket, namespace_name, table_name
+                    )));
+                };
+                let effective = self
+                    .get_effective_table_maintenance_config_for_entry_unlocked(table_bucket, &namespace, &table, &entry)
+                    .await?;
+                match self
+                    .table_metadata_maintenance_worker_preflight(
+                        TableMaintenancePreflightContext {
+                            table_bucket,
+                            namespace: &namespace,
+                            table: &table,
+                            entry: &entry,
+                        },
+                        &worker_id,
+                        now,
+                        effective,
+                    )
+                    .await?
+                {
+                    TableMaintenanceWorkerPreflight::Ready { effective, queued } => (effective, queued),
+                    TableMaintenanceWorkerPreflight::Complete(report) => return Ok(*report),
+                }
+            };
+
+            let mut report = if let Some(queued) = queued {
+                *queued
+            } else {
+                self.plan_table_metadata_maintenance(
+                    table_bucket,
+                    &namespace_name,
+                    &table_name,
+                    effective.config.retain_recent_metadata_files,
+                )
+                .await?
+            };
+
+            let (report, effective) = {
+                let _guard = self.backend.acquire_write_lock(self.catalog_bucket(), &table_path).await?;
+                let Some((entry, _)) = self.read_table_with_etag_unlocked(table_bucket, &namespace, &table).await? else {
+                    return Err(TableCatalogStoreError::NotFound(format!(
+                        "table {}/{}/{}",
+                        table_bucket, namespace_name, table_name
+                    )));
+                };
+                let effective = self
+                    .get_effective_table_maintenance_config_for_entry_unlocked(table_bucket, &namespace, &table, &entry)
+                    .await?;
+                let (effective, queued) = match self
+                    .table_metadata_maintenance_worker_preflight(
+                        TableMaintenancePreflightContext {
+                            table_bucket,
+                            namespace: &namespace,
+                            table: &table,
+                            entry: &entry,
+                        },
+                        &worker_id,
+                        now,
+                        effective,
+                    )
+                    .await?
+                {
+                    TableMaintenanceWorkerPreflight::Ready { effective, queued } => (effective, queued),
+                    TableMaintenanceWorkerPreflight::Complete(report) => return Ok(*report),
+                };
+                if let Some(queued) = queued {
+                    if queued.job.job_id != report.job.job_id {
+                        return Err(TableCatalogStoreError::Conflict(
+                            "queued maintenance job changed before worker claim".to_string(),
+                        ));
+                    }
+                    report = *queued;
+                }
+
+                if report.job.retain_recent_metadata_files != effective.config.retain_recent_metadata_files {
+                    return Err(TableCatalogStoreError::Conflict(
+                        "maintenance config changed before worker claim".to_string(),
+                    ));
+                }
+                if entry.metadata_location != report.current_metadata_location {
+                    return Err(TableCatalogStoreError::Conflict(
+                        "current metadata location changed before maintenance worker claim".to_string(),
+                    ));
+                }
+
+                let was_queued_claim = matches!(report.job.status, TableMetadataMaintenanceJobStatus::Queued);
+                let before_status = Some(report.job.status.clone());
+                let before_quarantined_object_count = Some(report.job.quarantined_object_count);
+                let started_at = maintenance_timestamp(now);
+                if !was_queued_claim {
+                    report.job.operation = if effective.config.delete_enabled {
+                        TableMetadataMaintenanceOperation::Delete
+                    } else {
+                        TableMetadataMaintenanceOperation::DryRun
+                    };
+                }
+                report.job.status = TableMetadataMaintenanceJobStatus::Running;
+                report.job.failure_reason = None;
+                report.job.config_source = effective.source;
+                report.job.worker_id = Some(worker_id);
+                report.job.lease_id = Uuid::new_v4().to_string();
+                report.job.attempt = 1;
+                report.job.max_retry_attempts = effective.config.max_retry_attempts;
+                report.job.next_retry_after = None;
+                report.job.quarantine_enabled = effective.config.quarantine_enabled;
+                report.job.quarantine_retention_seconds = effective.config.quarantine_retention_seconds;
+                report.job.heartbeat_at = Some(started_at.clone());
+                report.job.started_at = Some(started_at);
+                report.job.finished_at = None;
+                refresh_table_maintenance_report_recommended_actions(&mut report);
+                push_table_maintenance_audit_event(
+                    &mut report,
+                    now,
+                    TableMaintenanceAuditActor::Worker,
+                    TableMaintenanceAuditAction::WorkerStarted,
+                    None,
+                    before_status,
+                    before_quarantined_object_count,
+                );
+                self.put_table_metadata_maintenance_report_for_entry(&report, &entry).await?;
+
+                (report, effective)
+            };
+
+            self.finish_table_metadata_maintenance_run(
+                table_bucket,
+                &namespace_name,
+                &table_name,
+                &publication,
+                &effective,
+                report,
+            )
+            .await
+        })
+    }
+
+}
+
+pub trait IcebergConfiguredTableMaintenanceExt<B: TableCatalogObjectBackend> {
+    fn run_table_maintenance_scheduler_once<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        scheduler_id: String,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMaintenanceSchedulerRunResult>>;
+
+    fn queue_periodic_table_maintenance<'a>(
+        &'a self,
+        entry: &'a TableEntry,
+        scheduler_id: String,
+        expected_job: Option<&'a TableMaintenanceSchedulerJobSummary>,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMaintenanceSchedulerRunResult>>;
+
+    fn run_table_metadata_maintenance_worker_once<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        worker_id: String,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>>;
+
+    fn run_table_metadata_maintenance_worker_once_conditionally<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        worker_id: String,
+        condition: &'a TableMaintenanceWorkerCondition,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>>;
+
+    fn export_table_catalog_entry<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableCatalogExport>>;
+
+    fn diagnose_table_catalog<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        retain_recent_metadata_files: usize,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableCatalogDiagnosticsReport>>;
+}
+
+impl<B: TableCatalogObjectBackend> IcebergConfiguredTableMaintenanceExt<B> for ConfiguredTableCatalogStore<B> {
+    fn run_table_maintenance_scheduler_once<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        scheduler_id: String,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMaintenanceSchedulerRunResult>> {
+        match self {
+            Self::ObjectBacked(store) => store.run_table_maintenance_scheduler_once(table_bucket, namespace, table, scheduler_id),
+        }
+    }
+
+    fn queue_periodic_table_maintenance<'a>(
+        &'a self,
+        entry: &'a TableEntry,
+        scheduler_id: String,
+        expected_job: Option<&'a TableMaintenanceSchedulerJobSummary>,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMaintenanceSchedulerRunResult>> {
+        Box::pin(async move {
+            let guard = PeriodicTableMaintenanceQueueGuard {
+                table_id: &entry.table_id,
+                current_job: expected_job,
+            };
+            match self {
+                Self::ObjectBacked(store) => {
+                    store
+                        .run_table_maintenance_scheduler_once_with_guard_at(
+                            &entry.table_bucket,
+                            &entry.namespace,
+                            &entry.table,
+                            scheduler_id,
+                            OffsetDateTime::now_utc(),
+                            Some(&guard),
+                        )
+                        .await
+                }
+            }
+        })
+    }
+
+    fn run_table_metadata_maintenance_worker_once<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        worker_id: String,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>> {
+        match self {
+            Self::ObjectBacked(store) => {
+                store.run_table_metadata_maintenance_worker_once(table_bucket, namespace, table, worker_id)
+            }
+        }
+    }
+
+    fn run_table_metadata_maintenance_worker_once_conditionally<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        worker_id: String,
+        condition: &'a TableMaintenanceWorkerCondition,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>> {
+        match self {
+            Self::ObjectBacked(store) => store.run_table_metadata_maintenance_worker_once_conditionally(
+                table_bucket,
+                namespace,
+                table,
+                worker_id,
+                condition,
+            ),
+        }
+    }
+
+    fn export_table_catalog_entry<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableCatalogExport>> {
+        Box::pin(async move {
+            match self {
+                Self::ObjectBacked(store) => store.export_table_catalog_entry(table_bucket, namespace, table).await,
+            }
+        })
+    }
+
+    fn diagnose_table_catalog<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        retain_recent_metadata_files: usize,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableCatalogDiagnosticsReport>> {
+        Box::pin(async move {
+            match self {
+                Self::ObjectBacked(store) => {
+                    store
+                        .diagnose_table_catalog(table_bucket, namespace, table, retain_recent_metadata_files)
+                        .await
+                }
+            }
         })
     }
 }

@@ -24,21 +24,20 @@ type BackupReferenceKindMap = BTreeMap<(String, String), ObjectCatalogBackupRefe
 
 const BACKUP_PREPARATION_MAX_HISTORY_SCOPES: usize = 1024;
 
-impl ObjectCatalogBackupReferenceKind {
-    fn from_maintenance_kind(kind: &TableMetadataMaintenanceObjectKind) -> Self {
-        match kind {
-            TableMetadataMaintenanceObjectKind::MetadataFile => Self::TableMetadata,
-            TableMetadataMaintenanceObjectKind::ManifestList => Self::ManifestList,
-            TableMetadataMaintenanceObjectKind::ManifestFile => Self::ManifestFile,
-            TableMetadataMaintenanceObjectKind::DataFile => Self::DataFile,
-            TableMetadataMaintenanceObjectKind::DeleteFile => Self::DeleteFile,
-        }
+fn backup_reference_kind_from_maintenance(kind: &TableMetadataMaintenanceObjectKind) -> ObjectCatalogBackupReferenceKind {
+    match kind {
+        TableMetadataMaintenanceObjectKind::MetadataFile => ObjectCatalogBackupReferenceKind::TableMetadata,
+        TableMetadataMaintenanceObjectKind::ManifestList => ObjectCatalogBackupReferenceKind::ManifestList,
+        TableMetadataMaintenanceObjectKind::ManifestFile => ObjectCatalogBackupReferenceKind::ManifestFile,
+        TableMetadataMaintenanceObjectKind::DataFile => ObjectCatalogBackupReferenceKind::DataFile,
+        TableMetadataMaintenanceObjectKind::DeleteFile => ObjectCatalogBackupReferenceKind::DeleteFile,
     }
-    fn from_statistics_kind(kind: IcebergStatisticsFileKind) -> Self {
-        match kind {
-            IcebergStatisticsFileKind::Table => Self::TableStatistics,
-            IcebergStatisticsFileKind::Partition => Self::PartitionStatistics,
-        }
+}
+
+fn backup_reference_kind_from_statistics(kind: IcebergStatisticsFileKind) -> ObjectCatalogBackupReferenceKind {
+    match kind {
+        IcebergStatisticsFileKind::Table => ObjectCatalogBackupReferenceKind::TableStatistics,
+        IcebergStatisticsFileKind::Partition => ObjectCatalogBackupReferenceKind::PartitionStatistics,
     }
 }
 
@@ -217,11 +216,75 @@ fn validate_preparation_warehouse_owner(
     Ok(())
 }
 
-impl<B> ObjectTableCatalogStore<B>
+pub trait IcebergCatalogBackupGraphExt {
+    fn validate_catalog_backup_metadata_identities(
+        &self,
+        table_bucket: &str,
+        objects: &[ObjectCatalogBackupObject],
+    ) -> TableCatalogStoreResult<Vec<TableEntry>>;
+
+    fn validated_backup_table_metadata(
+        &self,
+        table_bucket: &str,
+        objects: &[ObjectCatalogBackupObject],
+    ) -> TableCatalogStoreResult<Vec<(TableEntry, serde_json::Value)>>;
+
+    fn validate_catalog_backup_snapshot_graph<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        objects: &'a [ObjectCatalogBackupObject],
+    ) -> BoxFuture<'a, TableCatalogStoreResult<()>>;
+
+    fn collect_object_catalog_backup_reference_keys<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        objects: &'a [ObjectCatalogBackupObject],
+    ) -> BoxFuture<'a, TableCatalogStoreResult<BackupReferenceKindMap>>;
+
+    fn validate_backup_object_preparation_scope<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        backup: &'a ObjectCatalogBackup,
+        references: &'a [ObjectCatalogBackupReference],
+        reference: &'a ObjectCatalogBackupReference,
+        data: &'a [u8],
+        fence: &'a TableCatalogObjectMutationFence,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<()>>;
+
+    fn capture_object_catalog_backup_objects<'a>(
+        &'a self,
+        table_bucket: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<Vec<ObjectCatalogBackupObject>>>;
+
+    fn validate_catalog_backup_reference_graph<'a>(
+        &'a self,
+        backup: &'a ObjectCatalogBackup,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<()>>;
+}
+
+pub(crate) fn validate_backup_object_format(
+    kind: ObjectCatalogBackupReferenceKind,
+    data: &[u8],
+) -> BoxFuture<'_, TableCatalogStoreResult<()>> {
+    Box::pin(async move {
+        match kind {
+            ObjectCatalogBackupReferenceKind::ManifestList => {
+                decode_manifest_list_avro_async(data.to_vec()).await?;
+            }
+            ObjectCatalogBackupReferenceKind::ManifestFile => {
+                decode_manifest_avro_async(data.to_vec()).await?;
+            }
+            _ => {}
+        }
+        Ok(())
+    })
+}
+
+impl<B> IcebergCatalogBackupGraphExt for ObjectTableCatalogStore<B>
 where
     B: TableCatalogObjectBackend,
 {
-    pub(crate) fn validate_catalog_backup_metadata_identities(
+    fn validate_catalog_backup_metadata_identities(
         &self,
         table_bucket: &str,
         objects: &[ObjectCatalogBackupObject],
@@ -238,7 +301,7 @@ where
         let mut tables = Vec::new();
         for object in objects
             .iter()
-            .filter(|object| object.bucket == RUSTFS_META_BUCKET && object.object.ends_with(TABLE_ENTRY_FILE))
+            .filter(|object| object.bucket == CATALOG_META_BUCKET && object.object.ends_with(TABLE_ENTRY_FILE))
         {
             let entry: TableEntry = serde_json::from_slice(&object.data)
                 .map_err(|error| TableCatalogStoreError::Invalid(format!("table catalog entry is invalid: {error}")))?;
@@ -279,7 +342,7 @@ where
         Ok(tables)
     }
 
-    pub(crate) fn validate_catalog_backup_snapshot_graph<'a>(
+    fn validate_catalog_backup_snapshot_graph<'a>(
         &'a self,
         table_bucket: &'a str,
         objects: &'a [ObjectCatalogBackupObject],
@@ -293,7 +356,7 @@ where
         })
     }
 
-    pub(crate) fn collect_object_catalog_backup_reference_keys<'a>(
+    fn collect_object_catalog_backup_reference_keys<'a>(
         &'a self,
         table_bucket: &'a str,
         objects: &'a [ObjectCatalogBackupObject],
@@ -359,7 +422,7 @@ where
                             &mut keys,
                             table_bucket,
                             &statistics_object,
-                            ObjectCatalogBackupReferenceKind::from_statistics_kind(reference.kind),
+                            backup_reference_kind_from_statistics(reference.kind),
                         )?;
                     }
                     for (graph_object, kind) in graph {
@@ -367,7 +430,7 @@ where
                             &mut keys,
                             table_bucket,
                             &graph_object,
-                            ObjectCatalogBackupReferenceKind::from_maintenance_kind(&kind),
+                            backup_reference_kind_from_maintenance(&kind),
                         )?;
                     }
                 }
@@ -388,7 +451,7 @@ where
         })
     }
 
-    pub(crate) fn validate_backup_object_preparation_scope<'a>(
+    fn validate_backup_object_preparation_scope<'a>(
         &'a self,
         table_bucket: &'a str,
         backup: &'a ObjectCatalogBackup,
@@ -548,24 +611,8 @@ where
         })
     }
 
-    pub(crate) fn validate_backup_object_format(
-        kind: ObjectCatalogBackupReferenceKind,
-        data: &[u8],
-    ) -> BoxFuture<'_, TableCatalogStoreResult<()>> {
-        Box::pin(async move {
-            match kind {
-                ObjectCatalogBackupReferenceKind::ManifestList => {
-                    decode_manifest_list_avro_async(data.to_vec()).await?;
-                }
-                ObjectCatalogBackupReferenceKind::ManifestFile => {
-                    decode_manifest_avro_async(data.to_vec()).await?;
-                }
-                _ => {}
-            }
-            Ok(())
-        })
-    }
-    pub(crate) fn capture_object_catalog_backup_objects<'a>(
+
+    fn capture_object_catalog_backup_objects<'a>(
         &'a self,
         table_bucket: &'a str,
     ) -> BoxFuture<'a, TableCatalogStoreResult<Vec<ObjectCatalogBackupObject>>> {
@@ -641,7 +688,7 @@ where
         })
     }
 
-    pub(crate) fn validate_catalog_backup_reference_graph<'a>(
+    fn validate_catalog_backup_reference_graph<'a>(
         &'a self,
         backup: &'a ObjectCatalogBackup,
     ) -> BoxFuture<'a, TableCatalogStoreResult<()>> {

@@ -461,7 +461,7 @@ where
             rustfs_io_metrics::s3_http_metrics::current_s3_http_operation_context(),
             operation,
         );
-        crate::storage_api::table::spawn_traced_join(operation)
+        tokio::spawn(tracing::Instrument::instrument(operation, tracing::Span::current()))
             .await
             .map_err(|_| TableCatalogStoreError::Internal("compaction output worker failed".to_owned()))?
     })
@@ -476,12 +476,34 @@ struct WorkerBarrier {
 #[cfg(any(test, feature = "test-support"))]
 tokio::task_local! { static COMPACTION_WORKER_BARRIER: Arc<WorkerBarrier>; }
 
-impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
+pub trait IcebergTableCompactionExt {
+    fn commit_table_compaction<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        config: TableCompactionPlanningConfig,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableCompactionPlanningReport>>;
+
+    fn commit_table_compaction_with_publication<'a, P>(
+        &'a self,
+        object_backend: &'a P,
+        publication: &'a (dyn TableCommitPublication + Sync),
+        table_bucket: &'a str,
+        namespace: &'a str,
+        table: &'a str,
+        config: TableCompactionPlanningConfig,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableCompactionPlanningReport>>
+    where
+        P: TableCatalogObjectBackend;
+}
+
+impl<B: TableCatalogObjectBackend> IcebergTableCompactionExt for ObjectTableCatalogStore<B> {
     #[allow(
         dead_code,
         reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
     )]
-    pub fn commit_table_compaction<'a>(
+    fn commit_table_compaction<'a>(
         &'a self,
         table_bucket: &'a str,
         namespace: &'a str,
@@ -494,7 +516,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 .await
         })
     }
-    pub fn commit_table_compaction_with_publication<'a, P>(
+    fn commit_table_compaction_with_publication<'a, P>(
         &'a self,
         object_backend: &'a P,
         publication: &'a (dyn TableCommitPublication + Sync),

@@ -28,8 +28,10 @@ use crate::auth::get_session_token;
 use crate::error::ApiError;
 use crate::server::{TABLE_CATALOG_COMPAT_PREFIX, TABLE_CATALOG_PREFIX};
 use crate::table_catalog::{
-    CatalogBodyRevision, CatalogContentSha256, DEFAULT_WAREHOUSE_ID, IcebergGraphObjectIdentity, IcebergGraphObjectObservation,
-    IcebergGraphObserverId, IcebergGraphPublication, IcebergGraphReadSet, TableCatalogStore,
+    CatalogBodyRevision, CatalogContentSha256, DEFAULT_WAREHOUSE_ID, IcebergConfiguredCatalogBackupExt,
+    IcebergConfiguredTableMaintenanceExt, IcebergGraphObjectIdentity, IcebergGraphObjectObservation, IcebergGraphObserverId,
+    IcebergGraphPublication, IcebergGraphReadSet, IcebergTableCleanupExt, IcebergTableCompactionExt, IcebergTableMaintenanceExt,
+    TableCatalogStore,
 };
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, future::BoxFuture, stream};

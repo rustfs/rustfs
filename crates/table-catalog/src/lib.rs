@@ -60,6 +60,7 @@ mod background;
 mod commit;
 mod error;
 mod iceberg;
+pub mod idempotency;
 mod identifier;
 mod maintenance;
 mod model;
@@ -68,6 +69,7 @@ pub(crate) mod storage_api;
 mod store;
 mod vector_bucket_retirement_model;
 mod vector_maintenance_model;
+pub mod warehouse;
 
 pub use background::{CatalogBackgroundTask, CatalogBackgroundTaskError};
 pub use storage_api::{CatalogServerContext, ManagedBucketStorage, UninstalledCatalogServerContext};
@@ -77,14 +79,16 @@ pub use error::CatalogIoErrorKind;
 pub use error::{CatalogIdentifierError, TableObjectMutationError};
 pub use error::{TableCatalogStoreError, TableCatalogStoreResult};
 pub use iceberg::*;
+pub use idempotency::*;
 #[cfg(test)]
 use identifier::metadata_location_from_metadata_file_path;
 pub use identifier::{
     CatalogName, default_table_bucket_publication_lock_path, default_table_data_dir_path, default_table_delete_dir_path,
     default_table_metadata_dir_path, default_table_metadata_file_path, default_table_publication_lock_path,
-    default_view_metadata_file_path, is_valid_table_metadata_location, is_valid_table_metadata_location_for_entry,
-    is_valid_view_metadata_location, table_catalog_object_key_from_location, table_identity_from_metadata_object_key,
-    table_metadata_dir_path_for_entry, table_metadata_file_path_for_entry, validate_bucket_object_mutation,
+    default_view_metadata_file_path, is_valid_table_metadata_file_name, is_valid_table_metadata_location,
+    is_valid_table_metadata_location_for_entry, is_valid_view_metadata_location, table_catalog_object_key_from_location,
+    table_identity_from_metadata_object_key, table_metadata_dir_path_for_entry, table_metadata_file_path_for_entry,
+    validate_bucket_object_mutation,
 };
 pub use identifier::{IdentifierSegment, Namespace, is_reserved_table_object_key};
 pub use maintenance::*;
@@ -93,7 +97,11 @@ pub use rename_recovery::spawn_table_rename_recovery;
 pub use store::*;
 pub use vector_bucket_retirement_model::*;
 pub use vector_maintenance_model::*;
+pub use warehouse::*;
 
+pub const CATALOG_META_BUCKET: &str = RUSTFS_META_BUCKET;
+pub const TABLE_METADATA_FILE_NAME_MAX_LEN: usize = 128;
+pub const TABLE_METADATA_JSON_MAX_SIZE: usize = 50 * 1024 * 1024;
 pub const TABLE_BUCKET_MARKER_CONFIG: &str = BUCKET_TABLE_CONFIG;
 pub const RESERVED_CATALOG_OBJECT_MESSAGE: &str = "Object key is reserved for the table catalog";
 pub const TABLE_BUCKET_CATALOG_TYPE: &str = "iceberg-rest";
@@ -157,45 +165,45 @@ const CURRENT_POINTER_FILE: &str = "current.json";
     reason = "exercised by table_catalog/tests.rs; the lib target cannot see test-only consumers (backlog#1823)"
 )]
 const LIFECYCLE_FILE: &str = "lifecycle.json";
-const METADATA_DIR: &str = "metadata";
-const DATA_DIR: &str = "data";
-const DELETE_DIR: &str = "delete";
-const TABLE_BUCKET_ENTRY_FILE: &str = "table-bucket.json";
-const NAMESPACE_ENTRY_FILE: &str = "namespace-entry.json";
-const TABLE_ENTRY_FILE: &str = "table-entry.json";
-const VIEW_ENTRY_FILE: &str = "view-entry.json";
+pub const METADATA_DIR: &str = "metadata";
+pub const DATA_DIR: &str = "data";
+pub const DELETE_DIR: &str = "delete";
+pub const TABLE_BUCKET_ENTRY_FILE: &str = "table-bucket.json";
+pub const NAMESPACE_ENTRY_FILE: &str = "namespace-entry.json";
+pub const TABLE_ENTRY_FILE: &str = "table-entry.json";
+pub const VIEW_ENTRY_FILE: &str = "view-entry.json";
 const INTERNAL_CATALOG_ROOT: &str = BUCKET_TABLE_CATALOG_META_PREFIX;
 const TABLE_BUCKET_ROOT: &str = BUCKET_TABLE_CATALOG_TABLE_BUCKETS_PREFIX;
-const COMMIT_LOG_ROOT: &str = "commits";
-const COMMIT_IDEMPOTENCY_ROOT: &str = "commit-idempotency";
+pub const COMMIT_LOG_ROOT: &str = "commits";
+pub const COMMIT_IDEMPOTENCY_ROOT: &str = "commit-idempotency";
 const REST_IDEMPOTENCY_ROOT: &str = "rest-idempotency";
 const WAREHOUSE_INDEX_ROOT: &str = "warehouse-index";
 const WAREHOUSE_INDEX_STATE_FILE: &str = "state.json";
 const TABLE_RENAME_ROOT: &str = "renames";
-const WAREHOUSE_INDEX_MAX_PREFIX_DEPTH: usize = 64;
-const TABLE_DATA_PLANE_INDEX_MISS_SCAN_MAX_CATALOG_OBJECTS: usize = 4096;
+pub const WAREHOUSE_INDEX_MAX_PREFIX_DEPTH: usize = 64;
+pub const TABLE_DATA_PLANE_INDEX_MISS_SCAN_MAX_CATALOG_OBJECTS: usize = 4096;
 const EXTERNAL_CATALOG_ROOT: &str = "external-catalog";
 const EXTERNAL_CATALOG_BRIDGE_FILE: &str = "bridge.json";
 const MAINTENANCE_ROOT: &str = "maintenance";
-const MAINTENANCE_CONFIG_FILE: &str = "config.json";
+pub const MAINTENANCE_CONFIG_FILE: &str = "config.json";
 const MAINTENANCE_JOB_ROOT: &str = "jobs";
 const MAINTENANCE_LATEST_JOB_FILE: &str = "latest.json";
 const MAINTENANCE_CURRENT_JOB_FILE: &str = "current.json";
-const MAINTENANCE_JOB_ALIAS_LATEST: &str = "latest";
-const MAINTENANCE_JOB_ALIAS_CURRENT: &str = "current";
-const TABLE_CATALOG_LIST_MAX_KEYS: usize = 1000;
+pub const MAINTENANCE_JOB_ALIAS_LATEST: &str = "latest";
+pub const MAINTENANCE_JOB_ALIAS_CURRENT: &str = "current";
+pub const TABLE_CATALOG_LIST_MAX_KEYS: usize = 1000;
 const OBJECT_CATALOG_LIST_CURSOR_PREFIX: &str = "object:";
-const TABLE_METADATA_CLEANUP_SAFETY_WINDOW_SECONDS: i64 = 15 * 60;
+pub const TABLE_METADATA_CLEANUP_SAFETY_WINDOW_SECONDS: i64 = 15 * 60;
 const TABLE_MAINTENANCE_RETRY_BACKOFF_MAX_SECONDS: u64 = 24 * 60 * 60;
 const TABLE_MAINTENANCE_WORKER_LEASE_TIMEOUT_DEFAULT_SECONDS: u64 = 15 * 60;
 const TABLE_MAINTENANCE_WORKER_LEASE_TIMEOUT_MAX_SECONDS: u64 = 24 * 60 * 60;
 const TABLE_MAINTENANCE_SCHEDULER_AUDIT_LIMIT: usize = 10;
-const TABLE_MAINTENANCE_DELETE_DISABLED_REASON: &str = "metadata delete is disabled by maintenance config";
+pub const TABLE_MAINTENANCE_DELETE_DISABLED_REASON: &str = "metadata delete is disabled by maintenance config";
 const TABLE_COMMIT_SLOW_LOG_THRESHOLD: StdDuration = StdDuration::from_secs(2);
 const TABLE_CATALOG_BACKUP_ROOT: &str = "backups";
-const TABLE_CATALOG_BACKUP_MAX_SIZE: usize = 64 * 1024 * 1024;
-const TABLE_CATALOG_BACKUP_MAX_MAINTENANCE_OBJECT_SIZE: usize = 4 * 1024 * 1024;
-const TABLE_CATALOG_BACKUP_MAX_MAINTENANCE_BYTES: usize = 32 * 1024 * 1024;
+pub const TABLE_CATALOG_BACKUP_MAX_SIZE: usize = 64 * 1024 * 1024;
+pub const TABLE_CATALOG_BACKUP_MAX_MAINTENANCE_OBJECT_SIZE: usize = 4 * 1024 * 1024;
+pub const TABLE_CATALOG_BACKUP_MAX_MAINTENANCE_BYTES: usize = 32 * 1024 * 1024;
 
 type CatalogListObjectsV2Info = StorageListObjectsV2Info<ObjectInfo>;
 type CatalogListObjectVersionsInfo = StorageListObjectVersionsInfo<ObjectInfo>;
@@ -348,12 +356,17 @@ fn catalog_list_cursor<'a>(cursor: Option<&'a str>, prefix: &str) -> TableCatalo
         .transpose()
 }
 
-fn parse_namespace_for_store(namespace: &str) -> TableCatalogStoreResult<Namespace> {
+pub fn parse_namespace_for_store(namespace: &str) -> TableCatalogStoreResult<Namespace> {
     Namespace::parse(namespace).map_err(|err| TableCatalogStoreError::Invalid(format!("invalid namespace: {err}")))
 }
 
-fn parse_table_for_store(table: &str) -> TableCatalogStoreResult<IdentifierSegment> {
+pub fn parse_table_for_store(table: &str) -> TableCatalogStoreResult<IdentifierSegment> {
     IdentifierSegment::parse(table).map_err(|err| TableCatalogStoreError::Invalid(format!("invalid table name: {err}")))
+}
+
+pub fn validate_catalog_bucket_name(bucket: &str) -> TableCatalogStoreResult<()> {
+    crate::storage_api::table::check_valid_bucket_name_strict(bucket)
+        .map_err(|err| TableCatalogStoreError::Invalid(format!("invalid bucket name: {err}")))
 }
 
 fn http_preconditions_for_catalog_put(precondition: TableCatalogPutPrecondition) -> Option<HTTPPreconditions> {

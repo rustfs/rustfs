@@ -2368,9 +2368,9 @@ impl VectorCommitBindingV1 {
 
 /// An opaque JSON array used only to preserve an existing record's JSON field shape.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct CatalogJsonArray(Vec<serde_json::Value>);
+pub struct CatalogJsonArray(Vec<serde_json::Value>);
 impl CatalogJsonArray {
-    pub(crate) fn from_canonical_bytes(bytes: &[u8]) -> TableCatalogStoreResult<Self> {
+    pub fn from_canonical_bytes(bytes: &[u8]) -> TableCatalogStoreResult<Self> {
         if bytes.len() > 1024 * 1024 {
             return Err(TableCatalogStoreError::Invalid(
                 "catalog compatibility JSON exceeds its size limit".to_string(),
@@ -2386,15 +2386,15 @@ impl CatalogJsonArray {
         }
         Ok(Self(values))
     }
-    pub(crate) fn into_values(self) -> Vec<serde_json::Value> {
+    pub fn into_values(self) -> Vec<serde_json::Value> {
         self.0
     }
-    pub(crate) fn matches_values(&self, values: &[serde_json::Value]) -> bool {
+    pub fn matches_values(&self, values: &[serde_json::Value]) -> bool {
         self.0 == values
     }
 }
 impl PreparedCatalogCommit {
-    pub(crate) fn compatibility_json_array(&self) -> TableCatalogStoreResult<CatalogJsonArray> {
+    pub fn compatibility_json_array(&self) -> TableCatalogStoreResult<CatalogJsonArray> {
         if self.resource_identity().format() == CatalogFormat::Lance && self.legacy_requirements.is_empty() {
             return Ok(CatalogJsonArray(Vec::new()));
         }

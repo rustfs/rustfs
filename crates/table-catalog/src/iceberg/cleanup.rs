@@ -19,11 +19,19 @@ use crate::store::object::{
 use crate::*;
 use futures::future::BoxFuture;
 
-impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
-    fn prepare_empty_table_bucket_cleanup<'a>(
+pub trait IcebergTableCleanupExt {
+    fn prepare_empty_table_bucket_cleanup<'a, P: TableCatalogObjectBackend>(
         &'a self,
         entry: TableBucketEntry,
-        publication: &'a impl TableCatalogObjectBackend,
+        publication: &'a P,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<EmptyTableBucketCleanup>>;
+}
+
+impl<B: TableCatalogObjectBackend> IcebergTableCleanupExt for ObjectTableCatalogStore<B> {
+    fn prepare_empty_table_bucket_cleanup<'a, P: TableCatalogObjectBackend>(
+        &'a self,
+        entry: TableBucketEntry,
+        publication: &'a P,
     ) -> BoxFuture<'a, TableCatalogStoreResult<EmptyTableBucketCleanup>> {
         Box::pin(async move {
             if !publication.holds_table_bucket(&entry.table_bucket) {
@@ -152,11 +160,11 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
     }
 }
 
-impl<B: TableCatalogObjectBackend> ConfiguredTableCatalogStore<B> {
-    pub fn prepare_empty_table_bucket_cleanup<'a>(
+impl<B: TableCatalogObjectBackend> IcebergTableCleanupExt for ConfiguredTableCatalogStore<B> {
+    fn prepare_empty_table_bucket_cleanup<'a, P: TableCatalogObjectBackend>(
         &'a self,
         entry: TableBucketEntry,
-        publication: &'a impl TableCatalogObjectBackend,
+        publication: &'a P,
     ) -> BoxFuture<'a, TableCatalogStoreResult<EmptyTableBucketCleanup>> {
         let Self::ObjectBacked(store) = self;
         store.prepare_empty_table_bucket_cleanup(entry, publication)

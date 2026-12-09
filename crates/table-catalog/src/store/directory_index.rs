@@ -517,7 +517,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         })
     }
 
-    pub(crate) fn directory_candidate_target<'a>(
+    pub fn directory_candidate_target<'a>(
         &'a self,
         table_bucket: &'a str,
         candidate: &'a str,

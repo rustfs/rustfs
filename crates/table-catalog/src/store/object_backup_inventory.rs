@@ -15,23 +15,23 @@
 use super::*;
 use futures::future::BoxFuture;
 
-pub(crate) const OBJECT_CATALOG_BACKUP_REFERENCE_MAX_OBJECTS: usize = 1_000_000;
-pub(crate) const OBJECT_CATALOG_BACKUP_REFERENCE_HASH_MAX_SIZE: u64 = 16 * 1024 * 1024;
+pub const OBJECT_CATALOG_BACKUP_REFERENCE_MAX_OBJECTS: usize = 1_000_000;
+pub const OBJECT_CATALOG_BACKUP_REFERENCE_HASH_MAX_SIZE: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ObjectCatalogBackupReference {
-    pub(crate) bucket: String,
-    pub(crate) object: String,
-    pub(crate) kind: ObjectCatalogBackupReferenceKind,
-    pub(crate) size_bytes: u64,
-    pub(crate) etag: Option<String>,
-    pub(crate) sha256: Option<String>,
+pub struct ObjectCatalogBackupReference {
+    pub bucket: String,
+    pub object: String,
+    pub kind: ObjectCatalogBackupReferenceKind,
+    pub size_bytes: u64,
+    pub etag: Option<String>,
+    pub sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub(crate) enum ObjectCatalogBackupReferenceKind {
+pub enum ObjectCatalogBackupReferenceKind {
     TableMetadata,
     ViewMetadata,
     ManifestList,
@@ -42,7 +42,7 @@ pub(crate) enum ObjectCatalogBackupReferenceKind {
     PartitionStatistics,
 }
 
-pub(crate) fn validate_object_catalog_backup_reference_shape(
+pub fn validate_object_catalog_backup_reference_shape(
     table_bucket: &str,
     references: &[ObjectCatalogBackupReference],
 ) -> TableCatalogStoreResult<()> {
@@ -89,7 +89,7 @@ impl<B> ObjectTableCatalogStore<B>
 where
     B: TableCatalogObjectBackend,
 {
-    pub(crate) fn backup_reference_view_entries(
+    pub fn backup_reference_view_entries(
         &self,
         table_bucket: &str,
         objects: &[ObjectCatalogBackupObject],
@@ -138,7 +138,7 @@ where
         Ok(views)
     }
 
-    pub(crate) fn object_catalog_backup_reference_fingerprint<'a>(
+    pub fn object_catalog_backup_reference_fingerprint<'a>(
         &'a self,
         bucket: &'a str,
         object: &'a str,

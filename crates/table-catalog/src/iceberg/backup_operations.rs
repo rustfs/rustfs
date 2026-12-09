@@ -22,8 +22,81 @@ use std::collections::{BTreeMap, BTreeSet};
 
 type RestorePreflightPlan = (Vec<ObjectCatalogRestoreWrite>, Vec<ObjectCatalogRestoreDelete>);
 
-impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
-    pub fn create_object_catalog_backup<'a>(
+pub trait IcebergCatalogBackupExt: super::backup::IcebergCatalogBackupGraphExt {
+    fn create_object_catalog_backup<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        expected_catalog_etag: Option<&'a str>,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableCatalogBackupReport>>;
+
+    fn current_object_catalog_fingerprint<'a>(
+        &'a self,
+        table_bucket: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<Option<String>>>;
+
+    fn preflight_object_catalog_restore<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        backup: &'a ObjectCatalogBackup,
+        allow_replace: bool,
+        fence: &'a TableCatalogObjectMutationFence,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<RestorePreflightPlan>>;
+
+    fn restore_object_catalog_backup<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        backup_id: &'a str,
+        expected_catalog_etag: Option<&'a str>,
+        allow_replace: bool,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableCatalogRestoreReport>>;
+
+    fn restore_object_catalog_backup_with_id<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        backup_id: &'a str,
+        expected_catalog_etag: Option<&'a str>,
+        allow_replace: bool,
+        restore_id: Option<&'a str>,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableCatalogRestoreReport>>;
+
+    fn verify_restored_catalog<'a>(&'a self, backup: &'a ObjectCatalogBackup) -> BoxFuture<'a, TableCatalogStoreResult<()>>;
+
+    fn capture_object_catalog_backup_references<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        objects: &'a [ObjectCatalogBackupObject],
+    ) -> BoxFuture<'a, TableCatalogStoreResult<Vec<ObjectCatalogBackupReference>>>;
+
+    fn validate_object_catalog_backup_references<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        objects: &'a [ObjectCatalogBackupObject],
+        references: &'a [ObjectCatalogBackupReference],
+    ) -> BoxFuture<'a, TableCatalogStoreResult<()>>;
+
+    fn prepare_object_catalog_backup_object<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        backup_id: &'a str,
+        object: &'a str,
+        data: Vec<u8>,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableCatalogBackupObjectPreparationReport>>;
+
+    fn export_object_catalog_backup<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        backup_id: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<Vec<u8>>>;
+
+    fn import_object_catalog_backup<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        data: Vec<u8>,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableCatalogBackupReport>>;
+}
+
+impl<B: TableCatalogObjectBackend> IcebergCatalogBackupExt for ObjectTableCatalogStore<B> {
+    fn create_object_catalog_backup<'a>(
         &'a self,
         table_bucket: &'a str,
         expected_catalog_etag: Option<&'a str>,
@@ -71,14 +144,14 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             let path = self.paths.catalog_backup_path(table_bucket, &backup_id);
             let status = match self
                 .backend
-                .put_object_fenced(RUSTFS_META_BUCKET, &path, encoded, TableCatalogPutPrecondition::IfAbsent, &mutation_fence)
+                .put_object_fenced(CATALOG_META_BUCKET, &path, encoded, TableCatalogPutPrecondition::IfAbsent, &mutation_fence)
                 .await
             {
                 Ok(()) => TableCatalogBackupStatus::Created,
                 Err(TableCatalogStoreError::Conflict(_)) => {
                     let existing = self
                         .backend
-                        .read_object_limited(RUSTFS_META_BUCKET, &path, OBJECT_CATALOG_BACKUP_MAX_SIZE)
+                        .read_object_limited(CATALOG_META_BUCKET, &path, OBJECT_CATALOG_BACKUP_MAX_SIZE)
                         .await?
                         .ok_or_else(|| {
                             TableCatalogStoreError::Conflict("catalog backup disappeared after conflict".to_string())
@@ -221,20 +294,21 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         })
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub async fn restore_object_catalog_backup(
-        &self,
-        table_bucket: &str,
-        backup_id: &str,
-        expected_catalog_etag: Option<&str>,
+    fn restore_object_catalog_backup<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        backup_id: &'a str,
+        expected_catalog_etag: Option<&'a str>,
         allow_replace: bool,
-    ) -> TableCatalogStoreResult<TableCatalogRestoreReport> {
-        self.require_table_scope()?;
-        self.restore_object_catalog_backup_with_id(table_bucket, backup_id, expected_catalog_etag, allow_replace, None)
-            .await
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableCatalogRestoreReport>> {
+        Box::pin(async move {
+            self.require_table_scope()?;
+            self.restore_object_catalog_backup_with_id(table_bucket, backup_id, expected_catalog_etag, allow_replace, None)
+                .await
+        })
     }
 
-    pub fn restore_object_catalog_backup_with_id<'a>(
+    fn restore_object_catalog_backup_with_id<'a>(
         &'a self,
         table_bucket: &'a str,
         backup_id: &'a str,
@@ -507,7 +581,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
     /// The caller retains its publication and restore fences throughout capture. The inventory includes current
     /// metadata, its direct metadata-log history, each corresponding snapshot graph and statistics, and current view
     /// metadata. It contains watermarks, not payload copies. Cancellation makes no storage changes.
-    pub(crate) fn capture_object_catalog_backup_references<'a>(
+    fn capture_object_catalog_backup_references<'a>(
         &'a self,
         table_bucket: &'a str,
         objects: &'a [ObjectCatalogBackupObject],
@@ -554,7 +628,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
     /// individual reads still require stable target ETags. An absent current metadata object may be supplied by its
     /// validated inline restore payload; existing different bytes are never accepted. All external objects must
     /// already be prepared. Large objects retain the recorded size and ETag. Invalid references fail closed.
-    pub(crate) fn validate_object_catalog_backup_references<'a>(
+    fn validate_object_catalog_backup_references<'a>(
         &'a self,
         table_bucket: &'a str,
         objects: &'a [ObjectCatalogBackupObject],
@@ -618,7 +692,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
     /// Only an absent key is written. Exact-byte retries keep the target ETag; different existing bytes are never
     /// replaced. An ambiguous put is confirmed by a stable read of the original bytes. Cancellation may leave that
     /// immutable object prepared; retrying the same input confirms it. Pending restore controls are never changed.
-    pub fn prepare_object_catalog_backup_object<'a>(
+    fn prepare_object_catalog_backup_object<'a>(
         &'a self,
         table_bucket: &'a str,
         backup_id: &'a str,
@@ -686,7 +760,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             let gate = self.backup_object_preparation_restore_gate(table_bucket, &backup).await?;
             self.validate_backup_object_preparation_scope(table_bucket, &backup, references, reference, &data, &fence)
                 .await?;
-            Self::validate_backup_object_format(reference.kind, &data).await?;
+            super::backup::validate_backup_object_format(reference.kind, &data).await?;
             fence.ensure_held()?;
             self.finish_backup_object_preparation_gate(table_bucket, &gate).await?;
             let (status, stored) = if let Some(stored) = self.read_stable_preparation_object(table_bucket, object).await? {
@@ -750,7 +824,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
     ///
     /// This does not export external manifest/data/delete files. Pending restore
     /// or legacy control state is rejected; cancellation leaves catalog state unchanged.
-    pub fn export_object_catalog_backup<'a>(
+    fn export_object_catalog_backup<'a>(
         &'a self,
         table_bucket: &'a str,
         backup_id: &'a str,
@@ -785,7 +859,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
     /// ETag and original creation timestamp; conflicting content is never replaced.
     /// A response lost after storage can be retried to confirm the saved artifact.
     /// Referenced objects must be prepared and validated separately before restore.
-    pub fn import_object_catalog_backup<'a>(
+    fn import_object_catalog_backup<'a>(
         &'a self,
         table_bucket: &'a str,
         data: Vec<u8>,
@@ -862,8 +936,45 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
     }
 }
 
-impl<B: TableCatalogObjectBackend> ConfiguredTableCatalogStore<B> {
-    pub fn create_catalog_backup<'a>(
+pub trait IcebergConfiguredCatalogBackupExt {
+    fn create_catalog_backup<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        expected_snapshot_etag: Option<&'a str>,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableCatalogBackupReport>>;
+
+    fn export_catalog_backup<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        backup_id: &'a str,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<Vec<u8>>>;
+
+    fn import_catalog_backup<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        data: Vec<u8>,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableCatalogBackupReport>>;
+
+    fn prepare_catalog_backup_object<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        backup_id: &'a str,
+        object: &'a str,
+        data: Vec<u8>,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableCatalogBackupObjectPreparationReport>>;
+
+    fn restore_catalog_backup_with_id<'a>(
+        &'a self,
+        table_bucket: &'a str,
+        backup_id: &'a str,
+        expected_snapshot_etag: Option<&'a str>,
+        allow_replace: bool,
+        restore_id: Option<&'a str>,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableCatalogRestoreReport>>;
+}
+
+impl<B: TableCatalogObjectBackend> IcebergConfiguredCatalogBackupExt for ConfiguredTableCatalogStore<B> {
+    fn create_catalog_backup<'a>(
         &'a self,
         table_bucket: &'a str,
         expected_snapshot_etag: Option<&'a str>,
@@ -873,7 +984,7 @@ impl<B: TableCatalogObjectBackend> ConfiguredTableCatalogStore<B> {
         }
     }
 
-    pub fn export_catalog_backup<'a>(
+    fn export_catalog_backup<'a>(
         &'a self,
         table_bucket: &'a str,
         backup_id: &'a str,
@@ -883,7 +994,7 @@ impl<B: TableCatalogObjectBackend> ConfiguredTableCatalogStore<B> {
         }
     }
 
-    pub fn import_catalog_backup<'a>(
+    fn import_catalog_backup<'a>(
         &'a self,
         table_bucket: &'a str,
         data: Vec<u8>,
@@ -893,7 +1004,7 @@ impl<B: TableCatalogObjectBackend> ConfiguredTableCatalogStore<B> {
         }
     }
 
-    pub fn prepare_catalog_backup_object<'a>(
+    fn prepare_catalog_backup_object<'a>(
         &'a self,
         table_bucket: &'a str,
         backup_id: &'a str,
@@ -905,7 +1016,7 @@ impl<B: TableCatalogObjectBackend> ConfiguredTableCatalogStore<B> {
         }
     }
 
-    pub fn restore_catalog_backup_with_id<'a>(
+    fn restore_catalog_backup_with_id<'a>(
         &'a self,
         table_bucket: &'a str,
         backup_id: &'a str,

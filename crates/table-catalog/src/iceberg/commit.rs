@@ -208,7 +208,7 @@ fn prepare_iceberg_commit<'a, B: TableCatalogObjectBackend>(
             resource_identity: CatalogResourceIdentity::try_table(
                 current.table_bucket.clone(),
                 bucket_incarnation,
-                crate::storage_api::table::managed::ManagedTableId::try_new(current.table_id.clone())
+                rustfs_storage_api::bucket::ManagedTableId::try_new(current.table_id.clone())
                     .map_err(|err| TableCatalogStoreError::Invalid(err.to_string()))?,
             )?,
             namespace: parse_namespace_for_store(&request.namespace)?,
@@ -322,7 +322,7 @@ impl<B: TableCatalogObjectBackend> IcebergCatalogCommit for ObjectTableCatalogSt
         request: TableCommitRequest,
         publication: &(dyn TableCommitPublication + Sync),
     ) -> TableCatalogStoreResult<TableCommitResult> {
-        self.commit_iceberg_with_graph(request, publication, None).await
+        commit_iceberg_with_graph(self, request, publication, None).await
     }
 
     async fn commit_table_with_validated_graph(
@@ -331,7 +331,7 @@ impl<B: TableCatalogObjectBackend> IcebergCatalogCommit for ObjectTableCatalogSt
         graph: ValidatedIcebergSnapshotGraph,
         publication: &(dyn IcebergGraphPublication + Sync),
     ) -> TableCatalogStoreResult<TableCommitResult> {
-        self.commit_iceberg_with_graph(request, publication, Some((&graph, publication)))
+        commit_iceberg_with_graph(self, request, publication, Some((&graph, publication)))
             .await
     }
 
@@ -464,12 +464,12 @@ impl<B: TableCatalogObjectBackend> IcebergCatalogCommit for ObjectTableCatalogSt
             ));
         }
         let write_result = self
-            .write_entry_unlocked(
+            .write_entry_unlocked_with_lock_guard(
                 self.catalog_bucket(),
                 &view_path,
                 &next,
                 TableCatalogPutPrecondition::IfMatch(current_etag),
-                _guard.write_commit_guards(),
+                &_guard,
             )
             .await;
         if let Err(err) = write_result {
@@ -495,36 +495,36 @@ impl<B: TableCatalogObjectBackend> IcebergCatalogCommit for ObjectTableCatalogSt
     }
 }
 
-impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
-    fn commit_iceberg_with_graph<'a>(
-        &'a self,
-        request: TableCommitRequest,
-        publication: &'a (dyn TableCommitPublication + Sync),
-        graph: Option<IcebergGraphPublicationRef<'a>>,
-    ) -> BoxFuture<'a, TableCatalogStoreResult<TableCommitResult>> {
-        Box::pin(async move {
-            let compatibility =
-                CatalogJsonArray::from_canonical_bytes(&serde_json::to_vec(&request.requirements).map_err(|err| {
-                    TableCatalogStoreError::Invalid(format!("failed to encode Iceberg compatibility requirements: {err}"))
-                })?)?;
-            let fields = CatalogCommitFields {
-                table_bucket: request.table_bucket.clone(),
-                namespace: request.namespace.clone(),
-                table: request.table.clone(),
-                commit_id: request.commit_id.clone(),
-                idempotency_key: request.idempotency_key.clone(),
-                operation: request.operation.clone(),
-                expected_version_token: request.expected_version_token.clone(),
-                expected_metadata_location: request.expected_metadata_location.clone(),
-                new_metadata_location: request.new_metadata_location.clone(),
-                writer: request.writer.clone(),
-            };
-            let preparation = IcebergCommitPreparation {
-                backend: &self.backend,
-                request,
-                graph,
-            };
-            self.commit_catalog_with_preparation(
+fn commit_iceberg_with_graph<'a, B: TableCatalogObjectBackend>(
+    store: &'a ObjectTableCatalogStore<B>,
+    request: TableCommitRequest,
+    publication: &'a (dyn TableCommitPublication + Sync),
+    graph: Option<IcebergGraphPublicationRef<'a>>,
+) -> BoxFuture<'a, TableCatalogStoreResult<TableCommitResult>> {
+    Box::pin(async move {
+        let compatibility =
+            CatalogJsonArray::from_canonical_bytes(&serde_json::to_vec(&request.requirements).map_err(|err| {
+                TableCatalogStoreError::Invalid(format!("failed to encode Iceberg compatibility requirements: {err}"))
+            })?)?;
+        let fields = CatalogCommitFields {
+            table_bucket: request.table_bucket.clone(),
+            namespace: request.namespace.clone(),
+            table: request.table.clone(),
+            commit_id: request.commit_id.clone(),
+            idempotency_key: request.idempotency_key.clone(),
+            operation: request.operation.clone(),
+            expected_version_token: request.expected_version_token.clone(),
+            expected_metadata_location: request.expected_metadata_location.clone(),
+            new_metadata_location: request.new_metadata_location.clone(),
+            writer: request.writer.clone(),
+        };
+        let preparation = IcebergCommitPreparation {
+            backend: &store.backend,
+            request,
+            graph,
+        };
+        store
+            .commit_catalog_with_preparation(
                 CatalogCommitInput::Pending {
                     fields: Box::new(fields),
                     compatibility,
@@ -533,8 +533,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 publication,
             )
             .await
-        })
-    }
+    })
 }
 
 #[async_trait::async_trait]
@@ -587,8 +586,13 @@ impl<B: TableCatalogObjectBackend> IcebergCatalogCommit for ConfiguredTableCatal
 }
 
 #[cfg(any(test, feature = "test-support"))]
-impl PreparedCatalogCommit {
-    pub(crate) fn legacy_request(&self) -> TableCatalogStoreResult<TableCommitRequest> {
+pub trait IcebergPreparedCommitExt {
+    fn legacy_request(&self) -> TableCatalogStoreResult<TableCommitRequest>;
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl IcebergPreparedCommitExt for PreparedCatalogCommit {
+    fn legacy_request(&self) -> TableCatalogStoreResult<TableCommitRequest> {
         let fields = CatalogCommitFields::from_prepared(self);
         Ok(TableCommitRequest {
             table_bucket: fields.table_bucket,

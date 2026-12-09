@@ -10,7 +10,7 @@ use crate::admin::operation::test_support::TestRequest;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::{AppContext, IamInterface, KmsInterface, ServerContextSlot};
 use crate::storage::storage_api::contract::bucket::{BucketOperations as _, MakeBucketOptions};
-use crate::table_catalog::{IcebergCatalogCommit, TableCatalogObjectBackend, TableCatalogStore};
+use crate::table_catalog::{IcebergCatalogBackupExt, IcebergCatalogCommit, TableCatalogObjectBackend, TableCatalogStore};
 use datafusion::{
     arrow::{
         array::Int32Array,
@@ -23,7 +23,8 @@ use rustfs_s3_types::Body;
 use std::sync::Arc;
 
 use crate::table_catalog::test_support::{
-    TestCatalogObjectBackend as TestTableCatalogObjectBackend, TestCatalogObjectRecord, TestCatalogPublishPause,
+    IcebergTestCatalogObjectBackendExt as _, TestCatalogObjectBackend as TestTableCatalogObjectBackend, TestCatalogObjectRecord,
+    TestCatalogPublishPause,
     TestTableCatalogStore, manifest_avro_bytes as test_manifest_avro_bytes,
     manifest_avro_bytes_with_nullable_sequences as test_manifest_avro_bytes_with_nullable_sequences,
     manifest_list_avro_bytes as test_manifest_list_avro_bytes, manifest_list_avro_entries as test_manifest_list_avro_entries,

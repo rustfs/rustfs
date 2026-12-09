@@ -18,23 +18,24 @@ mod cleanup;
 mod cleanup_metadata;
 mod commit;
 mod graph_proof;
-mod idempotency;
 mod maintenance;
 mod manifest;
 mod metadata;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 mod validation;
 
+pub use backup::*;
+pub use backup_operations::*;
+pub use cleanup::*;
 pub use commit::*;
 pub use graph_proof::*;
-pub use idempotency::*;
 pub use maintenance::*;
 pub use manifest::*;
 pub use metadata::*;
 pub use validation::*;
 
 pub const TABLE_METADATA_DIGEST_REQUIREMENT_TYPE: &str = "assert-rustfs-metadata-sha256";
-pub const TABLE_METADATA_FILE_NAME_MAX_LEN: usize = 128;
-pub const TABLE_METADATA_JSON_MAX_SIZE: usize = 50 * 1024 * 1024;
 pub const TABLE_MANIFEST_AVRO_MAX_SIZE: usize = 128 * 1024 * 1024;
 pub const TABLE_MANIFEST_AVRO_MAX_DECODED_SIZE: usize = 128 * 1024 * 1024;
 pub const TABLE_MANIFEST_AVRO_MAX_RECORDS: usize = 1_000_000;

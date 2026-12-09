@@ -27,9 +27,9 @@ pub use periodic::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use periodic::{VectorMaintenancePassReport, VectorMaintenanceQueuedTarget, VectorMaintenanceScheduler};
-pub use periodic_runtime::{PeriodicMaintenanceConfig, PeriodicMaintenanceRuntime, spawn_vector_maintenance};
+pub use periodic_runtime::{finish_owned_catalog_pass, spawn_vector_maintenance, tick_delay, wait_for_tick};
 #[cfg(any(test, feature = "test-support"))]
-pub use periodic_runtime::{finish_owned_catalog_pass, finish_owned_pass, run_vector};
+pub use periodic_runtime::run_vector;
 pub use worker::*;
 
 #[cfg(any(test, feature = "test-support"))]

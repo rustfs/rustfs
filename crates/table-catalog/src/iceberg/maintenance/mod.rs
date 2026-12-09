@@ -16,9 +16,17 @@ use crate::*;
 
 mod compaction;
 mod object;
+mod periodic;
+mod periodic_runtime;
 mod planner;
 mod recovery;
 
+pub use compaction::*;
+pub use object::*;
+pub use periodic::PeriodicMaintenanceScheduler;
+pub use periodic_runtime::{
+    IcebergPeriodicMaintenanceRuntimeExt, PeriodicMaintenanceConfig, PeriodicMaintenanceRuntime, finish_owned_pass,
+};
 pub use planner::*;
 pub use recovery::*;
 
