@@ -14,7 +14,7 @@
 
 //! GetObject read path: cold fill, resume, stream tuning.
 
-use super::get_response::{GetObjectBody, GetObjectFields, GetObjectOutputFacts};
+use super::get_response::{GetObjectBody, GetObjectFields, GetObjectOutputFacts, if_range_matches};
 use super::head::ResponseEtag;
 use super::veeam_sosapi;
 use crate::app::dto_values::timestamp;
@@ -2755,6 +2755,29 @@ impl DefaultObjectUsecase {
         Ok(())
     }
 
+    /// Whether the request's `If-Range` validator still describes `info`.
+    ///
+    /// The response ETag is resolved because it is the one the client saw for this object; the
+    /// caller must have authorized the object's KMS key before this runs, because a sealed
+    /// response ETag may open the stored data key.
+    async fn if_range_permits(envelope: &RequestEnvelope, bucket: &str, key: &str, info: &ObjectInfo) -> bool {
+        let Some(value) = envelope.headers().get(http::header::IF_RANGE) else {
+            return true;
+        };
+        // A present but unreadable value is malformed, not absent: it cannot describe the
+        // representation and therefore drops the range like any other invalid validator.
+        let value = value.to_str().unwrap_or_default();
+        let trimmed = value.trim();
+        let etag = if trimmed.starts_with('"') || trimmed.starts_with("W/\"") {
+            crate::storage::sse::read_response_etag(bucket, key, &info.user_defined, info.etag.as_deref())
+                .await
+                .or_else(|| info.etag.clone())
+        } else {
+            info.etag.clone()
+        };
+        if_range_matches(value, etag.as_deref(), info.mod_time)
+    }
+
     async fn validate_get_object_before_body(
         envelope: &RequestEnvelope,
         input: &GetObjectFields,
@@ -3110,7 +3133,7 @@ impl DefaultObjectUsecase {
                 key,
             )
             .await?;
-            let prepared = track_object_read_setup(
+            let mut prepared = track_object_read_setup(
                 object_traffic_health.as_deref(),
                 Self::with_get_object_conditions(
                     envelope,
@@ -3125,6 +3148,24 @@ impl DefaultObjectUsecase {
             // entering `into_reader()`, which unwraps the stored DEK inside
             // ecstore without a request principal (rustfs/backlog#2702).
             authorize_sse_kms_object_read(read_principal.as_ref(), &prepared.object_info().user_defined).await?;
+            let mut rs = rs;
+            if rs.is_some() && !Self::if_range_permits(envelope, bucket, key, prepared.object_info()).await {
+                // A stale validator drops the range: serving bytes from the representation the
+                // client did not hold is the spliced download If-Range exists to prevent.
+                rs = None;
+                prepared = track_object_read_setup(
+                    object_traffic_health.as_deref(),
+                    Self::with_get_object_conditions(
+                        envelope,
+                        input,
+                        part_number,
+                        store.prepare_get_object_reader(bucket, key, None, HeaderMap::new(), opts),
+                    ),
+                )
+                .await
+                .map_err(map_get_object_reader_error)?;
+                authorize_sse_kms_object_read(read_principal.as_ref(), &prepared.object_info().user_defined).await?;
+            }
             if conditional {
                 Self::validate_get_object_before_body(envelope, input, bucket, key, part_number, prepared.object_info()).await?;
             }
@@ -3180,7 +3221,7 @@ impl DefaultObjectUsecase {
             )
             .await?,
         );
-        let initial_metadata = track_object_read_setup(
+        let mut initial_metadata = track_object_read_setup(
             object_traffic_health.as_deref(),
             store.prepare_get_object_reader(bucket, key, rs.clone(), HeaderMap::new(), opts),
         )
@@ -3189,6 +3230,19 @@ impl DefaultObjectUsecase {
         // Authorize `kms:Decrypt` before conditional checks, cache hits, cold
         // fills, or `into_reader()` DEK unwrapping (rustfs/backlog#2702).
         authorize_sse_kms_object_read(read_principal.as_ref(), &initial_metadata.object_info().user_defined).await?;
+        let mut rs = rs;
+        if rs.is_some() && !Self::if_range_permits(envelope, bucket, key, initial_metadata.object_info()).await {
+            // A stale validator drops the range: serving bytes from the representation the client
+            // did not hold is the spliced download If-Range exists to prevent.
+            rs = None;
+            initial_metadata = track_object_read_setup(
+                object_traffic_health.as_deref(),
+                store.prepare_get_object_reader(bucket, key, None, HeaderMap::new(), opts),
+            )
+            .await
+            .map_err(map_get_object_reader_error)?;
+            authorize_sse_kms_object_read(read_principal.as_ref(), &initial_metadata.object_info().user_defined).await?;
+        }
         let mut cache_fill_allowed = true;
         let mut legacy_hook_missed = false;
         if conditional {
