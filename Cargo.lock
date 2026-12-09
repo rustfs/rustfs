@@ -12033,6 +12033,7 @@ version = "1.1.0"
 dependencies = [
  "aes-gcm",
  "arc-swap",
+ "aws-lc-rs",
  "axum",
  "base64-simd",
  "bytes",

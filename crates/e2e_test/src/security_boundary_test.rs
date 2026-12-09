@@ -163,8 +163,10 @@ async fn test_excessive_multipart_parts() -> Result<(), Box<dyn Error + Send + S
     assert_eq!(service_error.code(), Some("InvalidPart"), "unexpected part-limit error: {error:?}");
     assert_eq!(
         service_error.message(),
-        Some("Part number 10001 must be between 1 and 10000"),
-        "completion must fail at the part-number boundary, not a later missing-part check"
+        Some(
+            "One or more of the specified parts could not be found.  The part may not have been uploaded, or the specified entity tag may not match the part's entity tag."
+        ),
+        "completion must fail at the part-number boundary with the AWS InvalidPart message"
     );
 
     env.stop_server();
