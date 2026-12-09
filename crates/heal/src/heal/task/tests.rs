@@ -1002,7 +1002,7 @@ async fn retry_request_carries_remaining_timeout_budget() {
     let mut request = HealRequest::bucket("bucket".to_string());
     request.options.timeout = Some(Duration::from_secs(100));
     let task = HealTask::from_request(request, storage.clone());
-    *task.task_start_instant.write().await = Some(Instant::now() - Duration::from_secs(40));
+    *task.task_start_instant.write().await = Some(task.runtime().now_instant() - Duration::from_secs(40));
 
     let retry = task
         .retry_request_with_remaining_timeout()
@@ -1013,7 +1013,7 @@ async fn retry_request_carries_remaining_timeout_budget() {
     assert!(first_remaining > Duration::from_secs(59));
 
     let retry_task = HealTask::from_request(retry, storage);
-    *retry_task.task_start_instant.write().await = Some(Instant::now() - Duration::from_secs(20));
+    *retry_task.task_start_instant.write().await = Some(retry_task.runtime().now_instant() - Duration::from_secs(20));
     let second_retry = retry_task
         .retry_request_with_remaining_timeout()
         .await
@@ -3674,7 +3674,7 @@ async fn read_repair_object_heal_is_not_failed_by_flat_task_timeout() {
     assert!(futures::poll!(&mut execution).is_pending());
     assert!(storage.object_heal_opts.lock().expect("heal options")[0].read_repair);
 
-    *task.task_start_instant.write().await = Some(Instant::now() - Duration::from_millis(2));
+    *task.task_start_instant.write().await = Some(task.runtime().now_instant() - Duration::from_millis(2));
     assert!(matches!(task.remaining_timeout().await, Err(Error::TaskTimeout)));
     tokio::time::advance(Duration::from_millis(20)).await;
     assert!(
@@ -3707,7 +3707,7 @@ async fn read_repair_preflight_still_rejects_an_expired_task_budget() {
     request.source = HealRequestSource::ReadRepair;
     request.options.timeout = Some(Duration::from_millis(1));
     let task = HealTask::from_request(request, storage.clone());
-    *task.task_start_instant.write().await = Some(Instant::now() - Duration::from_millis(2));
+    *task.task_start_instant.write().await = Some(task.runtime().now_instant() - Duration::from_millis(2));
 
     assert!(matches!(task.heal_object("bucket", "object", None).await, Err(Error::TaskTimeout)));
     assert!(storage.object_heal_opts.lock().expect("heal options").is_empty());

@@ -150,7 +150,7 @@ async fn unknown_source_deleted_bucket_probes_preserve_errors_and_bound_retries(
             .expect("retained obligation")
             .next_attempt = Instant::now();
         let calls = storage.calls.load(Ordering::Relaxed);
-        let start = Instant::now();
+        let start = tokio::time::Instant::now();
         assert!(
             !runtime
                 .partial_writes
@@ -1101,7 +1101,7 @@ async fn durable_dispatch_completes_slow_reads_and_leaves_unexamined_work_due() 
     }
     writes.mark_persisted();
     let later_due = writes.entries[&later_key].next_attempt;
-    let start = Instant::now();
+    let start = tokio::time::Instant::now();
     assert!(
         !tokio::time::timeout(Duration::from_secs(4), writes.dispatch_collecting_lifecycle_change(&manager, &config))
             .await

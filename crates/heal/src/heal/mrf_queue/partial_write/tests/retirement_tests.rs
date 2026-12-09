@@ -420,7 +420,7 @@ async fn held_absence_probe_rotates_due_keys_and_rejects_a_superseded_lease() {
             since_ms: 0,
         };
     }
-    let now = tokio::time::Instant::now();
+    let now = Instant::now();
     let backlog = writes.held_absence_backlog(now);
     assert_eq!(backlog.due, 2, "both persisted held entries are due");
     assert_eq!(
@@ -432,14 +432,14 @@ async fn held_absence_probe_rotates_due_keys_and_rejects_a_superseded_lease() {
     let old = writes.plan_maintenance(false, true).1.expect("oldest due hold");
     assert_eq!(old.object.as_ref(), "first");
     assert_eq!(
-        writes.held_absence_backlog(tokio::time::Instant::now()).due,
+        writes.held_absence_backlog(Instant::now()).due,
         1,
         "the selected key is rechecked after the one-minute delay"
     );
     let next = writes.plan_maintenance(false, true).1.expect("second due hold");
     assert_eq!(next.object.as_ref(), "second");
     assert!(writes.plan_maintenance(false, true).1.is_none());
-    assert_eq!(writes.held_absence_backlog(tokio::time::Instant::now()).due, 0);
+    assert_eq!(writes.held_absence_backlog(Instant::now()).due, 0);
 
     let mut replacement = writes.entries[&first].intent.clone();
     replacement.lease = None;

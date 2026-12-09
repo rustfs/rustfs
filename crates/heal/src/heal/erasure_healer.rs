@@ -24,6 +24,7 @@ use crate::heal::{
     storage::{HealStorageAPI, next_heal_listing_token},
     task::{demote_to_debug_when, is_missing_object_dir_heal_result, take_failure_log_sample},
 };
+use crate::sys::{HealClock as _, HealRuntime};
 use crate::{Error, Result};
 use futures::{StreamExt, stream::FuturesUnordered};
 use metrics::{counter, gauge};
@@ -33,7 +34,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 use tokio::sync::{RwLock, Semaphore};
 use tracing::{debug, error, warn};
 
@@ -131,6 +132,7 @@ pub struct ErasureSetHealer {
     replacement_execution: Option<Arc<super::storage::ReplacementExecution>>,
     work_parent: Option<super::manager::HealWork>,
     mainline_pacer: Option<super::pacing::ForegroundPacing>,
+    runtime: HealRuntime,
 }
 
 async fn acquire_page_permit(
@@ -386,11 +388,17 @@ impl ErasureSetHealer {
             replacement_execution: None,
             work_parent: None,
             mainline_pacer: None,
+            runtime: HealRuntime::default(),
         }
     }
 
     pub(crate) fn with_mainline_pacer(mut self, pacer: Option<super::pacing::ForegroundPacing>) -> Self {
         self.mainline_pacer = pacer;
+        self
+    }
+
+    pub(crate) fn with_runtime(mut self, runtime: HealRuntime) -> Self {
+        self.runtime = runtime;
         self
     }
 
@@ -730,7 +738,7 @@ impl ErasureSetHealer {
         let state = resume_manager.get_state().await;
         if self.replacement_task_id.is_some()
             && let Some(retry_not_before) = state.dangling_delete_retry_not_before
-            && retry_not_before > SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+            && retry_not_before > self.runtime.now_unix_secs()
         {
             if !state.can_retry() {
                 return Err(Error::ReplacementRetryBudgetExhausted);
@@ -739,7 +747,11 @@ impl ErasureSetHealer {
         }
         // One rate controller for the whole pass: SlowDown cool-down and page
         // fan-out persist across buckets instead of resetting at each one.
-        let page_rate = Arc::new(HealPageRate::new(self.pass_page_concurrency_limit(), self.mainline_pacer.clone()));
+        let page_rate = Arc::new(HealPageRate::with_runtime(
+            self.pass_page_concurrency_limit(),
+            self.mainline_pacer.clone(),
+            self.runtime.clone(),
+        ));
         let (current_bucket_index, current_object_index) = checkpoint_manager.resume_position().await;
 
         debug!(
@@ -1732,6 +1744,7 @@ impl ErasureSetHealer {
                 let replacement_commit_evidence_required = self.replacement_task_id.is_some();
                 let retry_replacement = replacement_commit_evidence_required && self.source == HealRequestSource::AutoHeal;
                 let page_rate = page_rate.clone();
+                let runtime = self.runtime.clone();
 
                 let admin_identity = self.admin_identity(bucket, &object_name, version_id.as_deref(), incarnation);
                 let admin_task_id = self.admin_task.as_ref().map(|task| task.id.clone());
@@ -1757,8 +1770,15 @@ impl ErasureSetHealer {
                         let in_flight_guard = PageConcurrencyGuard::new(in_flight.clone(), set_label.clone());
 
                         if let (Some(identity), Some(task_id)) = (admin_identity.take(), admin_task_id.take()) {
-                            let (result, canonical) =
-                                admin::heal_object(storage.as_ref(), &heal_opts, identity, &task_id, &cancel_token).await;
+                            let (result, canonical) = admin::heal_object_with_runtime(
+                                storage.as_ref(),
+                                &heal_opts,
+                                identity,
+                                &task_id,
+                                &cancel_token,
+                                &runtime,
+                            )
+                            .await;
                             let saw_slow_down = saw_slow_down || matches!(&result.1, Err(err) if err.is_slow_down());
                             return (dedup_key, object_name, version_id, (result.0, result.1, saw_slow_down), canonical);
                         }
@@ -1898,7 +1918,7 @@ impl ErasureSetHealer {
                                 _ = cancel_token.cancelled() => {
                                     return (dedup_key, object_name, version_id, (0, Err(Error::TaskCancelled), saw_slow_down), None);
                                 }
-                                _ = tokio::time::sleep(Duration::from_millis(250 * u64::from(retries))) => {}
+                                _ = runtime.sleep(Duration::from_millis(250 * u64::from(retries))) => {}
                             }
                             continue;
                         }

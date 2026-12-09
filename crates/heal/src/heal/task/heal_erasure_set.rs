@@ -602,6 +602,7 @@ impl HealTask {
         .with_replacement_execution(replacement_execution)
         .with_work_parent(parent.cloned())
         .with_mainline_pacer(self.mainline_pacer.clone())
+        .with_runtime(self.runtime.clone())
         .with_admin_task((self.source == HealRequestSource::Admin).then(|| self.clone()));
 
         {

@@ -270,7 +270,7 @@ impl CompletedHealStatus {
             outcome: Some(Arc::new(outcome)),
             retained_bytes: std::sync::OnceLock::new(),
             result_items_truncated: task.result_items_truncated(),
-            completed_at: SystemTime::now(),
+            completed_at: task.runtime().now_system(),
             seqed_items,
             next_seq,
             min_seq,

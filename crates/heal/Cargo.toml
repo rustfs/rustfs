@@ -32,6 +32,9 @@ workspace = true
 [features]
 default = []
 test-util = []
+# Deterministic Simulation Testing runtime (SimClock + SimRng).
+# Disabled by default so production builds carry zero extra dependencies or overhead.
+dst = ["dep:rustfs-dst-runtime", "dep:rustfs-dst-faults"]
 hotpath = [
     "hotpath/hotpath",
     "hotpath/tokio",
@@ -99,6 +102,8 @@ base64-simd = { workspace = true }
 bytes = { workspace = true }
 crc-fast = { workspace = true }
 sha2 = { workspace = true }
+rustfs-dst-runtime = { workspace = true, optional = true }
+rustfs-dst-faults = { workspace = true, optional = true }
 
 [dev-dependencies]
 tonic = { workspace = true, features = ["codegen"] }

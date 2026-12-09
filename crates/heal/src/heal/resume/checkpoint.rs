@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::sys::HealRuntime;
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -31,7 +32,8 @@ use super::super::storage_api::owner::{EcstoreConditionalFileUpdate, EcstoreDisk
 use super::super::{BUCKET_META_PREFIX, DiskStore, HealDiskExt, RUSTFS_META_BUCKET};
 use super::{
     LOG_COMPONENT_HEAL, LOG_SUBSYSTEM_RESUME, PersistThrottle, RESUME_CHECKPOINT_BLOCKED_FILE, RESUME_CHECKPOINT_FILE,
-    dangling_delete_deadline_is_representable, delete_resume_file, path_to_str, validate_resume_task_id,
+    dangling_delete_deadline_is_representable, dangling_delete_deadline_is_representable_with_runtime, delete_resume_file,
+    path_to_str, validate_resume_task_id,
 };
 
 const EVENT_HEAL_CHECKPOINT_STATE: &str = "heal_checkpoint_state";
@@ -364,6 +366,7 @@ pub struct CheckpointManager {
     throttle: Mutex<PersistThrottle>,
     save_lock: AsyncMutex<()>,
     last_saved: Mutex<Option<EcstoreDiskBytes>>,
+    runtime: HealRuntime,
 }
 
 impl CheckpointManager {
@@ -625,6 +628,7 @@ impl CheckpointManager {
             throttle: Mutex::new(PersistThrottle::new()),
             save_lock: AsyncMutex::new(()),
             last_saved: Mutex::new(None),
+            runtime: HealRuntime::prod(),
         };
 
         // save initial checkpoint
@@ -728,7 +732,15 @@ impl CheckpointManager {
             throttle: Mutex::new(PersistThrottle::new()),
             save_lock: AsyncMutex::new(()),
             last_saved: Mutex::new(Some(EcstoreDiskBytes::from(checkpoint_data))),
+            runtime: HealRuntime::prod(),
         })
+    }
+
+    /// Bind an explicit runtime facade for virtual-clock throttling and deadline checks.
+    pub fn with_runtime(mut self, runtime: HealRuntime) -> Self {
+        self.throttle = Mutex::new(PersistThrottle::with_runtime(runtime.clone()));
+        self.runtime = runtime;
+        self
     }
 
     /// check if checkpoint exists
@@ -965,7 +977,7 @@ impl CheckpointManager {
             CheckpointObjectOutcome::Failed => checkpoint.add_failed_object(object),
             CheckpointObjectOutcome::Skipped => checkpoint.add_skipped_object(object),
             CheckpointObjectOutcome::DeferredDanglingDelete { retry_not_before } => {
-                if !dangling_delete_deadline_is_representable(retry_not_before) {
+                if !dangling_delete_deadline_is_representable_with_runtime(&self.runtime, retry_not_before) {
                     return Err(Error::InvalidCheckpoint("Unrepresentable dangling-delete grace deadline".to_string()));
                 }
                 if checkpoint.skipped_objects.insert(object) {

@@ -49,6 +49,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::heal::task::{HealOptions, HealPriority, HealRequest, HealType};
+use crate::sys::{HealClock as _, HealInstant, HealRuntime};
 
 pub mod management;
 mod partial_write;
@@ -1304,7 +1305,16 @@ fn warn_mrf_journal_write(err: &super::DiskError) {
 /// Translate an intent into the prioritized heal request the issue specifies:
 /// decode failures go Urgent ECDecode, metadata corruption goes High
 /// Metadata, partial writes go Normal-priority object heal with Deep verification.
+#[cfg(test)]
 pub(crate) fn build_heal_request(intent: &MrfIntent, durable_anchor: Option<&MrfDurableRepairAnchor>) -> HealRequest {
+    build_heal_request_with_runtime(intent, durable_anchor, &HealRuntime::prod())
+}
+
+pub(crate) fn build_heal_request_with_runtime(
+    intent: &MrfIntent,
+    durable_anchor: Option<&MrfDurableRepairAnchor>,
+    runtime: &HealRuntime,
+) -> HealRequest {
     let bucket = intent.bucket.to_string();
     let object = intent.object.to_string();
     let version_id = intent
@@ -1354,7 +1364,7 @@ pub(crate) fn build_heal_request(intent: &MrfIntent, durable_anchor: Option<&Mrf
         options.pool_index = usize::try_from(scope.pool_index).ok();
         options.set_index = usize::try_from(scope.set_index).ok();
     }
-    let mut request = HealRequest::new(heal_type, options, priority);
+    let mut request = HealRequest::new_with_runtime(heal_type, options, priority, runtime);
     request.source = rustfs_heal_contracts::heal_channel::HealRequestSource::Mrf;
     request.expected_mrf_bucket_incarnation_id = durable_anchor.map(|anchor| anchor.bucket_incarnation_id);
     request
@@ -1367,7 +1377,7 @@ async fn submit_mrf_heal_request(
 ) -> crate::Result<HealAdmissionResult> {
     let receipt = manager
         .submit_mrf_heal_request_with_receipt_and_identity(
-            build_heal_request(intent, durable_anchor.as_ref()),
+            build_heal_request_with_runtime(intent, durable_anchor.as_ref(), manager.runtime()),
             MrfRepairNoticeTarget {
                 bucket: intent.bucket.clone(),
                 object: intent.object.clone(),
@@ -1448,10 +1458,14 @@ struct MrfRuntime {
     /// Last committed checkpoint published by this runtime flush path.
     runtime_checkpoint: Option<(Uuid, u64)>,
     /// Earliest instant a full-admission retry may proceed.
-    backoff_until: Option<tokio::time::Instant>,
+    backoff_until: Option<HealInstant>,
 }
 
 impl MrfRuntime {
+    #[inline(always)]
+    fn clock(&self) -> &HealRuntime {
+        &self.partial_writes.runtime
+    }
     fn admit_best_effort(&mut self, intent: MrfIntent) {
         if intent.kind.is_durable() {
             if self.admit_partial_write(intent.clone(), None).is_err() {
@@ -1910,10 +1924,10 @@ impl MrfRuntime {
         if !self.replay_readable {
             return false;
         }
+        let now = self.clock().now_instant();
         let Some(pending) = self.partial_writes.pending_lifecycle_transition.as_mut() else {
             return false;
         };
-        let now = tokio::time::Instant::now();
         if now < pending.next_attempt {
             return false;
         }
@@ -2119,7 +2133,7 @@ impl MrfRuntime {
             return;
         }
         if let Some(until) = self.backoff_until {
-            if tokio::time::Instant::now() < until {
+            if self.clock().now_instant() < until {
                 return;
             }
             self.backoff_until = None;
@@ -2155,7 +2169,7 @@ impl MrfRuntime {
                         continue;
                     }
                     self.queue.push_back(intent);
-                    self.backoff_until = Some(tokio::time::Instant::now() + self.config.admission_backoff);
+                    self.backoff_until = Some(self.clock().now_instant() + self.config.admission_backoff);
                     break;
                 }
                 Ok(HealAdmissionResult::Dropped(_)) => {
@@ -2170,7 +2184,7 @@ impl MrfRuntime {
                         continue;
                     }
                     self.queue.push_back(intent);
-                    self.backoff_until = Some(tokio::time::Instant::now() + self.config.admission_backoff);
+                    self.backoff_until = Some(self.clock().now_instant() + self.config.admission_backoff);
                     break;
                 }
             }
@@ -2268,10 +2282,7 @@ impl MrfRuntime {
         gauge!("rustfs_heal_mrf_bucket_incarnation_changed").set(metric_f64(lifecycle.bucket_incarnation_changed_count));
         gauge!("rustfs_heal_mrf_operator_accepted_unverified").set(metric_f64(lifecycle.operator_accepted_count));
         management::publish_summary(self, &lifecycle);
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
-            .unwrap_or_default();
+        let now_ms = self.clock().now_unix_millis();
         let oldest_age_seconds = lifecycle
             .oldest_unverified_legacy_enqueued_at_ms
             .map(|held_since_ms| now_ms.saturating_sub(held_since_ms) / 1_000)
@@ -2365,16 +2376,16 @@ fn spawn_mrf_consumer_with_stop(
 pub async fn replay_journal_once(manager: &Arc<HealManager>) -> usize {
     let config = MrfConsumerConfig::default();
     let mut queue = MrfQueue::new(config.queue_capacity, config.journal_max_bytes);
-    let mut backoff_until: Option<tokio::time::Instant> = None;
+    let mut backoff_until: Option<HealInstant> = None;
     let replay = replay_into(manager, &mut queue, &mut backoff_until).await;
     if replay.partial_writes.is_empty() {
         return replay.replayed;
     }
     let mut runtime = MrfRuntime {
-        partial_writes: PartialWrites::default(),
+        partial_writes: PartialWrites::with_runtime(manager.runtime().clone()),
         queue,
         config,
-        checkpoint_owner: Uuid::new_v4(),
+        checkpoint_owner: manager.runtime().gen_uuid_v4(),
         next_checkpoint_sequence: replay.next_checkpoint_sequence,
         lifecycle_format_version: replay.lifecycle_format_version,
         new_since_flush: 0,
@@ -2524,11 +2535,7 @@ async fn delete_replay_source(cleanup: ReplayCleanup, max_bytes: usize) -> bool 
 /// Shared replay core: read + decode + re-arm, then drain what fits. The
 /// startup journal is removed only after every replayed record has either
 /// reached the manager or been proven redundant inside the in-memory queue.
-async fn replay_into(
-    manager: &Arc<HealManager>,
-    queue: &mut MrfQueue,
-    backoff_until: &mut Option<tokio::time::Instant>,
-) -> ReplayOutcome {
+async fn replay_into(manager: &Arc<HealManager>, queue: &mut MrfQueue, backoff_until: &mut Option<HealInstant>) -> ReplayOutcome {
     let source = match read_replay_source(queue.byte_budget, queue.byte_budget.saturating_mul(4)).await {
         Ok(Some(source)) => source,
         Ok(None) => {
@@ -2633,7 +2640,7 @@ async fn replay_into(
             ) {
                 queue.push_back(intent);
                 rearm_incomplete = true;
-                *backoff_until = Some(tokio::time::Instant::now());
+                *backoff_until = Some(manager.runtime().now_instant());
                 break;
             }
             if intent.kind.is_durable() {
@@ -2659,7 +2666,7 @@ async fn replay_into(
                     intent.attempts = intent.attempts.saturating_add(1);
                     if intent.attempts < MRF_MAX_ATTEMPTS {
                         queue.push_back(intent);
-                        *backoff_until = Some(tokio::time::Instant::now());
+                        *backoff_until = Some(manager.runtime().now_instant());
                     } else {
                         rearm_incomplete = true;
                         counter!("rustfs_heal_mrf_dropped_total", "reason" => "attempts_exhausted").increment(1);
@@ -2674,7 +2681,7 @@ async fn replay_into(
                     intent.attempts = intent.attempts.saturating_add(1);
                     if intent.attempts < MRF_MAX_ATTEMPTS {
                         queue.push_back(intent);
-                        *backoff_until = Some(tokio::time::Instant::now());
+                        *backoff_until = Some(manager.runtime().now_instant());
                     } else {
                         rearm_incomplete = true;
                         counter!("rustfs_heal_mrf_dropped_total", "reason" => "attempts_exhausted").increment(1);
@@ -2729,11 +2736,12 @@ async fn run_mrf_consumer_with_stop(
     stop: Option<tokio_util::sync::CancellationToken>,
 ) {
     let config = MrfConsumerConfig::default();
+    let heal_runtime = manager.runtime().clone();
     let mut runtime = MrfRuntime {
-        partial_writes: PartialWrites::default(),
+        partial_writes: PartialWrites::with_runtime(heal_runtime.clone()),
         queue: MrfQueue::new(config.queue_capacity, config.journal_max_bytes),
         config: config.clone(),
-        checkpoint_owner: Uuid::new_v4(),
+        checkpoint_owner: heal_runtime.gen_uuid_v4(),
         next_checkpoint_sequence: 1,
         lifecycle_format_version: MRF_LIFECYCLE_FORMAT_VERSION,
         new_since_flush: 0,
@@ -2772,29 +2780,32 @@ async fn run_mrf_consumer_with_stop(
     }
     runtime.publish_metrics();
 
-    let mut flush_tick = tokio::time::interval(runtime.config.flush_interval);
-    flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut flush_tick = heal_runtime.interval_delay(runtime.config.flush_interval);
     let mut batch: Vec<MrfIntent> = Vec::with_capacity(runtime.config.replay_batch);
     let mut durable_batch = Vec::with_capacity(runtime.config.replay_batch);
     let mut observed_online_drives: HashMap<(u32, u32), usize> = HashMap::new();
     let mut held_probe = tokio::task::JoinSet::new();
     let mut retirement_probe = tokio::task::JoinSet::new();
-    let mut next_held_probe = tokio::time::Instant::now();
+    let mut next_held_probe = heal_runtime.now_instant();
     let peer_recovery_notify = Arc::new(tokio::sync::Notify::new());
-    {
-        let notify = Arc::clone(&peer_recovery_notify);
-        rustfs_common::mrf_channel::register_mrf_peer_recovery_waker(Arc::new(move || {
-            notify.notify_one();
-        }));
-    }
     let durable_discharge_notify = Arc::new(tokio::sync::Notify::new());
-    {
-        let mut slot = MRF_DURABLE_DISCHARGE_WAKER
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *slot = Some(Arc::clone(&durable_discharge_notify));
-    }
-    let _clear_durable_discharge_waker = ClearDurableDischargeWaker(Arc::clone(&durable_discharge_notify));
+    let _clear_durable_discharge_waker = if !heal_runtime.is_dst() {
+        {
+            let notify = Arc::clone(&peer_recovery_notify);
+            rustfs_common::mrf_channel::register_mrf_peer_recovery_waker(Arc::new(move || {
+                notify.notify_one();
+            }));
+        }
+        {
+            let mut slot = MRF_DURABLE_DISCHARGE_WAKER
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *slot = Some(Arc::clone(&durable_discharge_notify));
+        }
+        Some(ClearDurableDischargeWaker(Arc::clone(&durable_discharge_notify)))
+    } else {
+        None
+    };
 
     loop {
         if stop.as_ref().is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
@@ -2995,7 +3006,7 @@ async fn run_mrf_consumer_with_stop(
                         observed_online_drives.insert(scope, online_count);
                     }
                 }
-                let now = tokio::time::Instant::now();
+                let now = heal_runtime.now_instant();
                 let can_probe = runtime.replay_readable && held_probe.is_empty() && now >= next_held_probe;
                 let (retirement, held) = runtime.partial_writes.plan_maintenance(
                     runtime.replay_readable && retirement_probe.is_empty(),
@@ -3010,22 +3021,28 @@ async fn run_mrf_consumer_with_stop(
                 gauge!("rustfs_heal_mrf_unverified_legacy_oldest_due_seconds").set(metric_f64(oldest_due_seconds));
                 if let Some(generation) = retirement {
                     let manager = manager.clone();
+                    let probe_runtime = heal_runtime.clone();
                     retirement_probe.spawn(async move {
-                        let outcome = tokio::time::timeout(
-                            MRF_BUCKET_RETIREMENT_PROBE_TIMEOUT,
-                            manager.mrf_bucket_incarnation_retired(&generation.0, generation.1),
-                        ).await;
+                        let outcome = probe_runtime
+                            .timeout(
+                                MRF_BUCKET_RETIREMENT_PROBE_TIMEOUT,
+                                manager.mrf_bucket_incarnation_retired(&generation.0, generation.1),
+                            )
+                            .await;
                         (generation, outcome)
                     });
                 }
                 if let Some(anchor) = held {
-                    next_held_probe = tokio::time::Instant::now() + MRF_HELD_ABSENCE_PROBE_INTERVAL;
+                    next_held_probe = heal_runtime.now_instant() + MRF_HELD_ABSENCE_PROBE_INTERVAL;
                     let manager = manager.clone();
+                    let probe_runtime = heal_runtime.clone();
                     held_probe.spawn(async move {
-                        let outcome = tokio::time::timeout(
-                            MRF_HELD_ABSENCE_PROBE_TIMEOUT,
-                            manager.probe_mrf_unversioned_absence(&anchor),
-                        ).await;
+                        let outcome = probe_runtime
+                            .timeout(
+                                MRF_HELD_ABSENCE_PROBE_TIMEOUT,
+                                manager.probe_mrf_unversioned_absence(&anchor),
+                            )
+                            .await;
                         (anchor, outcome)
                     });
                 }
@@ -3114,7 +3131,7 @@ async fn finalize_mrf_consumer(
         });
     }
     if !persisted {
-        let mut retry = tokio::time::interval(runtime.config.flush_interval);
+        let mut retry = runtime.clock().interval(runtime.config.flush_interval);
         retry.tick().await;
         loop {
             retry.tick().await;
@@ -3124,6 +3141,119 @@ async fn finalize_mrf_consumer(
         }
     }
     runtime.publish_metrics();
+}
+
+/// Configuration for running an isolated in-memory MRF consumer loop under DST.
+#[cfg(feature = "dst")]
+#[derive(Debug, Clone)]
+pub struct DstMrfConsumerConfig {
+    /// Maximum intents buffered in the MRF queue.
+    pub queue_capacity: usize,
+    /// Maximum byte budget for buffered MRF intents.
+    pub journal_max_bytes: usize,
+    /// Batch size drained per channel receive.
+    pub replay_batch: usize,
+    /// Periodic dispatch tick interval in virtual time.
+    pub flush_interval: Duration,
+    /// Virtual-time backoff applied after `HealAdmissionResult::Full`.
+    pub admission_backoff: Duration,
+}
+
+#[cfg(feature = "dst")]
+impl Default for DstMrfConsumerConfig {
+    fn default() -> Self {
+        Self {
+            queue_capacity: 1024,
+            journal_max_bytes: 4 * 1024 * 1024,
+            replay_batch: 64,
+            flush_interval: Duration::from_millis(500),
+            admission_backoff: Duration::from_secs(5),
+        }
+    }
+}
+
+/// Summary returned when an isolated DST MRF consumer stops.
+#[cfg(feature = "dst")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DstMrfConsumerReport {
+    /// Number of intents received from the channel.
+    pub intents_received: usize,
+    /// Pending intents still in the queue at shutdown.
+    pub pending_depth: usize,
+    /// Whether admission backoff was still armed at shutdown.
+    pub backoff_armed: bool,
+}
+
+/// Run an isolated MRF consumer backed strictly by `manager.runtime()` without
+/// touching process-global wakers or host disk journals.
+#[cfg(feature = "dst")]
+pub async fn run_dst_mrf_consumer(
+    manager: Arc<HealManager>,
+    mut receiver: mpsc::Receiver<MrfIntent>,
+    config: DstMrfConsumerConfig,
+    stop: tokio_util::sync::CancellationToken,
+) -> DstMrfConsumerReport {
+    let heal_runtime = manager.runtime().clone();
+    let consumer_config = MrfConsumerConfig {
+        queue_capacity: config.queue_capacity,
+        journal_max_bytes: config.journal_max_bytes,
+        replay_batch: config.replay_batch,
+        flush_interval: config.flush_interval,
+        flush_threshold: usize::MAX,
+        admission_backoff: config.admission_backoff,
+        lifecycle_v2_writer_enabled: false,
+    };
+    let mut runtime = MrfRuntime {
+        partial_writes: PartialWrites::with_runtime(heal_runtime.clone()),
+        queue: MrfQueue::new(consumer_config.queue_capacity, consumer_config.journal_max_bytes),
+        config: consumer_config,
+        checkpoint_owner: heal_runtime.gen_uuid_v4(),
+        next_checkpoint_sequence: 1,
+        lifecycle_format_version: MRF_LIFECYCLE_FORMAT_VERSION,
+        new_since_flush: 0,
+        dirty: false,
+        journal_on_disk: false,
+        retain_replay_journal: false,
+        replay_readable: true,
+        durable_replay_anchors: Vec::new(),
+        replay_cleanup: None,
+        runtime_checkpoint: None,
+        backoff_until: None,
+    };
+
+    let mut flush_tick = heal_runtime.interval_delay(runtime.config.flush_interval);
+    let mut batch: Vec<MrfIntent> = Vec::with_capacity(runtime.config.replay_batch);
+    let mut intents_received = 0usize;
+
+    loop {
+        if stop.is_cancelled() {
+            break;
+        }
+        tokio::select! {
+            _ = stop.cancelled() => break,
+            received = receiver.recv_many(&mut batch, runtime.config.replay_batch) => {
+                if received == 0 {
+                    break;
+                }
+                intents_received = intents_received.saturating_add(received);
+                for intent in batch.drain(..) {
+                    runtime.admit_best_effort(intent);
+                }
+                runtime.dispatch(manager.as_ref()).await;
+            }
+            _ = flush_tick.tick() => {
+                if runtime.queue.depth() > 0 || runtime.partial_writes.depth() > 0 {
+                    runtime.dispatch(manager.as_ref()).await;
+                }
+            }
+        }
+    }
+
+    DstMrfConsumerReport {
+        intents_received,
+        pending_depth: runtime.queue.depth() + runtime.partial_writes.depth(),
+        backoff_armed: runtime.backoff_until.is_some(),
+    }
 }
 
 /// What the periodic tick should do, as a pure function of the runtime state

@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::sys::{ScannerClock as _, ScannerInstant, ScannerRuntime};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
-use std::time::Instant;
 
 use rustfs_config::{
     DEFAULT_SCANNER_IDLE_MODE, DEFAULT_SCANNER_YIELD_EVERY_N_OBJECTS, ENV_SCANNER_DISK_IO_BUDGET_BYTES_PER_SEC,
@@ -146,11 +146,35 @@ pub static SCANNER_SLEEPER: LazyLock<DynamicSleeper> = LazyLock::new(|| {
 pub struct DynamicSleeper {
     inner: Arc<SleeperParams>,
     disk_io_budget: Option<Arc<ScannerDiskIoBudget>>,
+    runtime: ScannerRuntime,
+}
+
+#[cfg(feature = "dst")]
+struct DstSleeperIsolation {
+    idle_mode: AtomicBool,
+    budget_config: RwLock<ScannerDiskIoBudgetConfig>,
+    disk_budgets: std::sync::Mutex<std::collections::BTreeMap<String, Arc<ScannerDiskIoBudget>>>,
+}
+
+#[cfg(feature = "dst")]
+impl DstSleeperIsolation {
+    fn new(speed: ScannerSpeed, idle_mode: bool) -> Self {
+        Self {
+            idle_mode: AtomicBool::new(idle_mode),
+            budget_config: RwLock::new(ScannerDiskIoBudgetConfig {
+                speed,
+                ..ScannerDiskIoBudgetConfig::DEFAULT
+            }),
+            disk_budgets: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+        }
+    }
 }
 
 struct SleeperParams {
     config: RwLock<PacingConfig>,
     changed: tokio::sync::Notify,
+    #[cfg(feature = "dst")]
+    dst_isolation: Option<DstSleeperIsolation>,
 }
 
 #[derive(Clone, Copy)]
@@ -162,6 +186,19 @@ struct PacingConfig {
 
 impl DynamicSleeper {
     pub fn new(speed: ScannerSpeed) -> Self {
+        Self::with_runtime(speed, ScannerRuntime::prod())
+    }
+
+    /// Create a sleeper bound to an explicit [`ScannerRuntime`].
+    ///
+    /// When `runtime.is_dst()` is `true`, idle mode and per-disk I/O budgets are
+    /// isolated to this sleeper family so simulated nodes never cross-talk
+    /// through process-global `SCANNER_IDLE_MODE` or `DISK_IO_BUDGETS`.
+    pub fn with_runtime(speed: ScannerSpeed, runtime: ScannerRuntime) -> Self {
+        #[cfg(feature = "dst")]
+        let dst_isolation = runtime
+            .is_dst()
+            .then(|| DstSleeperIsolation::new(speed, DEFAULT_SCANNER_IDLE_MODE));
         Self {
             inner: Arc::new(SleeperParams {
                 config: RwLock::new(PacingConfig {
@@ -170,18 +207,109 @@ impl DynamicSleeper {
                     reset_generation: 0,
                 }),
                 changed: tokio::sync::Notify::new(),
+                #[cfg(feature = "dst")]
+                dst_isolation,
             }),
             disk_io_budget: None,
+            runtime,
         }
+    }
+
+    /// Create a DST-isolated sleeper with an explicit initial idle-mode flag.
+    #[cfg(feature = "dst")]
+    pub fn with_runtime_and_idle(speed: ScannerSpeed, runtime: ScannerRuntime, idle_mode: bool) -> Self {
+        let sleeper = Self::with_runtime(speed, runtime);
+        sleeper.set_idle_mode(idle_mode);
+        sleeper
+    }
+
+    /// Access the clock/timer runtime bound to this sleeper.
+    #[inline(always)]
+    pub fn runtime(&self) -> &ScannerRuntime {
+        &self.runtime
+    }
+
+    /// Update idle-mode gating for this sleeper (isolated per DST node when
+    /// running under `ScannerRuntime::Dst`, or updating `SCANNER_IDLE_MODE` in
+    /// production).
+    pub fn set_idle_mode(&self, enabled: bool) {
+        let (factor, max_sleep) = self.read_params();
+        self.configure_pacing(factor, max_sleep, Some(enabled));
+    }
+
+    /// Read the effective idle-mode gating for this sleeper.
+    pub fn idle_mode(&self) -> bool {
+        self.should_sleep()
     }
 
     /// Bind this sleeper to the background I/O budget of one local disk.
     /// Walkers that share a disk path share its buckets.
     pub fn for_disk(&self, disk_path: &Path) -> Self {
+        #[cfg(feature = "dst")]
+        if let Some(iso) = self.inner.dst_isolation.as_ref() {
+            let key = disk_path.to_string_lossy().into_owned();
+            let mut registry = iso.disk_budgets.lock().unwrap_or_else(|p| p.into_inner());
+            let budget = registry
+                .entry(key.clone())
+                .or_insert_with(|| {
+                    let config = *iso.budget_config.read().unwrap_or_else(|p| p.into_inner());
+                    let limits = resolve_disk_io_budget(config, ScannerDiskMedia::Unknown);
+                    Arc::new(ScannerDiskIoBudget::new_with_runtime(
+                        key,
+                        ScannerDiskMedia::Unknown,
+                        limits,
+                        self.runtime.clone(),
+                    ))
+                })
+                .clone();
+            return Self {
+                inner: self.inner.clone(),
+                disk_io_budget: Some(budget),
+                runtime: self.runtime.clone(),
+            };
+        }
         Self {
             inner: self.inner.clone(),
             disk_io_budget: Some(io_budget::disk_io_budget_for(disk_path)),
+            runtime: self.runtime.clone(),
         }
+    }
+
+    /// Bind this sleeper to a disk with explicit media and I/O limits, backed
+    /// by this sleeper's runtime (never touching host `/sys/block` or global
+    /// budget registries under DST).
+    #[cfg(feature = "dst")]
+    pub fn for_disk_with_limits(&self, disk_path: &Path, media: ScannerDiskMedia, limits: ScannerDiskIoBudgetLimits) -> Self {
+        let key = disk_path.to_string_lossy().into_owned();
+        if let Some(iso) = self.inner.dst_isolation.as_ref() {
+            let mut registry = iso.disk_budgets.lock().unwrap_or_else(|p| p.into_inner());
+            let budget = registry
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(ScannerDiskIoBudget::new_with_runtime(key, media, limits, self.runtime.clone())))
+                .clone();
+            budget.reconfigure(limits);
+            return Self {
+                inner: self.inner.clone(),
+                disk_io_budget: Some(budget),
+                runtime: self.runtime.clone(),
+            };
+        }
+        let budget = Arc::new(ScannerDiskIoBudget::new_with_runtime(key, media, limits, self.runtime.clone()));
+        Self {
+            inner: self.inner.clone(),
+            disk_io_budget: Some(budget),
+            runtime: self.runtime.clone(),
+        }
+    }
+
+    /// Return the per-disk I/O budget statuses scoped to this sleeper.
+    #[cfg(feature = "dst")]
+    pub fn disk_io_budget_status(&self) -> Vec<ScannerDiskIoBudgetStatus> {
+        if let Some(iso) = self.inner.dst_isolation.as_ref() {
+            let registry = iso.disk_budgets.lock().unwrap_or_else(|p| p.into_inner());
+            return registry.values().map(|budget| budget.status()).collect();
+        }
+        scanner_disk_io_budget_status()
     }
 
     #[cfg(test)]
@@ -210,6 +338,15 @@ impl DynamicSleeper {
     }
 
     pub(crate) fn update_disk_io_budget(&self, config: ScannerDiskIoBudgetConfig) {
+        #[cfg(feature = "dst")]
+        if let Some(iso) = self.inner.dst_isolation.as_ref() {
+            *iso.budget_config.write().unwrap_or_else(|p| p.into_inner()) = config;
+            let registry = iso.disk_budgets.lock().unwrap_or_else(|p| p.into_inner());
+            for budget in registry.values() {
+                budget.reconfigure(resolve_disk_io_budget(config, budget.media()));
+            }
+            return;
+        }
         io_budget::update_disk_io_budget_config(config);
     }
 
@@ -226,7 +363,12 @@ impl DynamicSleeper {
         });
     }
 
-    fn should_sleep() -> bool {
+    #[inline(always)]
+    fn should_sleep(&self) -> bool {
+        #[cfg(feature = "dst")]
+        if let Some(iso) = self.inner.dst_isolation.as_ref() {
+            return iso.idle_mode.load(Ordering::Relaxed);
+        }
         SCANNER_IDLE_MODE.load(Ordering::Relaxed)
     }
 
@@ -234,7 +376,7 @@ impl DynamicSleeper {
         // Local walkers already use disk-priority admission and a shared I/O
         // budget. A global per-operation floor duplicates that control and
         // throttles idle disks because unrelated foreground work is active.
-        if self.disk_io_budget.is_some() {
+        if self.disk_io_budget.is_some() || self.runtime.is_dst() {
             Duration::ZERO
         } else {
             foreground_workload_backoff_duration(crate::workload_admission::foreground_workload_activity())
@@ -258,14 +400,14 @@ impl DynamicSleeper {
     }
 
     pub(crate) async fn sleep_folder_preset(&self) {
-        if !Self::should_sleep() {
+        if !self.should_sleep() {
             return;
         }
         let (factor, max_sleep) = self.read_params();
         if factor == 0.0 || max_sleep.is_zero() {
             let foreground_sleep = self.foreground_backoff();
             if !foreground_sleep.is_zero() {
-                tokio::time::sleep(foreground_sleep).await;
+                self.runtime.sleep(foreground_sleep).await;
                 global_metrics().record_scanner_throttle_sleep(foreground_sleep);
             }
             return;
@@ -275,7 +417,7 @@ impl DynamicSleeper {
             .min(max_sleep)
             .max(foreground_sleep);
         if !sleep_dur.is_zero() {
-            tokio::time::sleep(sleep_dur).await;
+            self.runtime.sleep(sleep_dur).await;
             global_metrics().record_scanner_throttle_sleep(sleep_dur);
         }
     }
@@ -285,7 +427,7 @@ impl DynamicSleeper {
     /// dynamic duration.
     pub fn timer(&self) -> SleepTimer {
         SleepTimer {
-            start: Instant::now(),
+            start: self.runtime.now_instant(),
             sleeper: self.clone(),
         }
     }
@@ -298,6 +440,13 @@ impl DynamicSleeper {
         {
             let mut config = self.inner.config.write().unwrap_or_else(|e| e.into_inner());
             if let Some(idle_mode) = idle_mode {
+                #[cfg(feature = "dst")]
+                if let Some(iso) = self.inner.dst_isolation.as_ref() {
+                    iso.idle_mode.store(idle_mode, Ordering::Relaxed);
+                } else {
+                    SCANNER_IDLE_MODE.store(idle_mode, Ordering::Relaxed);
+                }
+                #[cfg(not(feature = "dst"))]
                 SCANNER_IDLE_MODE.store(idle_mode, Ordering::Relaxed);
             }
             if factor == 0.0 || max_sleep.is_zero() || idle_mode == Some(false) {
@@ -339,12 +488,7 @@ impl DynamicSleeper {
 
     fn record_throttle_config_with_yield(&self, yield_every_n_objects: u64) {
         let (factor, max_sleep) = self.read_params();
-        global_metrics().record_scanner_throttle_config(
-            SCANNER_IDLE_MODE.load(Ordering::Relaxed),
-            factor,
-            max_sleep,
-            yield_every_n_objects,
-        );
+        global_metrics().record_scanner_throttle_config(self.should_sleep(), factor, max_sleep, yield_every_n_objects);
     }
 }
 
@@ -352,33 +496,33 @@ impl DynamicSleeper {
 /// was created so that [`sleep`](Self::sleep) can compute a proportional
 /// backoff from the elapsed work time.
 pub struct SleepTimer {
-    start: Instant,
+    start: ScannerInstant,
     sleeper: DynamicSleeper,
 }
 
 impl SleepTimer {
     /// Sleep proportional to the elapsed time since this timer was created.
     pub async fn sleep(self) {
-        if !DynamicSleeper::should_sleep() {
+        if !self.sleeper.should_sleep() {
             return;
         }
         let (factor, max_sleep) = self.sleeper.read_params();
         if factor == 0.0 || max_sleep.is_zero() {
             let foreground_sleep = self.sleeper.foreground_backoff();
             if !foreground_sleep.is_zero() {
-                tokio::time::sleep(foreground_sleep).await;
+                self.sleeper.runtime.sleep(foreground_sleep).await;
                 global_metrics().record_scanner_throttle_sleep(foreground_sleep);
             }
             return;
         }
-        let elapsed = self.start.elapsed();
+        let elapsed = self.sleeper.runtime.elapsed(self.start);
         let foreground_sleep = self.sleeper.foreground_backoff();
         let sleep_dur = Duration::from_secs_f64(elapsed.as_secs_f64() * factor)
             .max(MIN_SLEEP)
             .min(max_sleep)
             .max(foreground_sleep);
         if !sleep_dur.is_zero() {
-            tokio::time::sleep(sleep_dur).await;
+            self.sleeper.runtime.sleep(sleep_dur).await;
             global_metrics().record_scanner_throttle_sleep(sleep_dur);
         }
     }

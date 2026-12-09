@@ -31,6 +31,7 @@ workspace = true
 
 [features]
 default = []
+dst = ["dep:rustfs-dst-runtime", "dep:rustfs-dst-faults", "rustfs-ecstore/dst"]
 diagnostic-prefix-attribution = []
 e2e-test-hooks = []
 diagnostic-read-version-caller = ["rustfs-ecstore/diagnostic-read-version-caller"]
@@ -99,6 +100,8 @@ rustfs-filemeta = { workspace = true }
 rustfs-lock.workspace = true
 tokio-util = { workspace = true, features = ["io", "compat", "rt"] }
 rustfs-ecstore = { workspace = true }
+rustfs-dst-runtime = { workspace = true, optional = true }
+rustfs-dst-faults = { workspace = true, optional = true }
 rustfs-storage-api = { workspace = true }
 http = { workspace = true }
 rand = { workspace = true, features = ["serde"] }

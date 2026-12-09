@@ -391,7 +391,7 @@ async fn build_test_scanner() -> (FolderScanner, std::path::PathBuf) {
         #[cfg(feature = "diagnostic-prefix-attribution")]
         prefix_attribution: None,
         last_checkpoint_objects: 0,
-        last_checkpoint_at: Instant::now(),
+        last_checkpoint_at: crate::sys::ScannerRuntime::prod().now_instant(),
         last_checkpoint_build_time: Duration::ZERO,
         update_current_path,
         budget: ScannerCycleBudget::new(&CancellationToken::new(), Default::default()),
@@ -460,7 +460,10 @@ async fn periodic_checkpoint_emits_at_object_threshold_without_wall_clock_wait()
     let (checkpoint_tx, mut checkpoint_rx) = mpsc::channel(1);
     scanner.checkpoint_tx = Some(checkpoint_tx);
     scanner.checkpoint_objects = SCANNER_CHECKPOINT_OBJECT_INTERVAL;
-    scanner.last_checkpoint_at = Instant::now()
+    scanner.last_checkpoint_at = scanner
+        .sleeper
+        .runtime()
+        .now_instant()
         .checked_sub(SCANNER_CHECKPOINT_MIN_INTERVAL)
         .expect("test instant subtraction");
     let checkpoint_folder = CachedFolder {
@@ -475,7 +478,10 @@ async fn periodic_checkpoint_emits_at_object_threshold_without_wall_clock_wait()
 
     let build_time = scanner.last_checkpoint_build_time;
     scanner.checkpoint_objects = SCANNER_CHECKPOINT_OBJECT_INTERVAL * 2;
-    scanner.last_checkpoint_at = Instant::now()
+    scanner.last_checkpoint_at = scanner
+        .sleeper
+        .runtime()
+        .now_instant()
         .checked_sub(SCANNER_CHECKPOINT_MIN_INTERVAL)
         .expect("test instant subtraction");
     scanner.maybe_send_checkpoint(&checkpoint_folder, &checkpoint_hash, &checkpoint_entry);
@@ -548,7 +554,10 @@ async fn periodic_checkpoint_build_cost_backoff_preserves_deadline_and_validatio
     let mut entry = scanner.new_cache.root().expect("checkpoint fixture root");
     scanner.checkpoint_objects = SCANNER_CHECKPOINT_OBJECT_INTERVAL;
     scanner.last_checkpoint_build_time = Duration::from_secs(3);
-    scanner.last_checkpoint_at = Instant::now()
+    scanner.last_checkpoint_at = scanner
+        .sleeper
+        .runtime()
+        .now_instant()
         .checked_sub(Duration::from_secs(10))
         .expect("backdate checkpoint attempt");
     scanner.maybe_send_checkpoint(&folder, &hash, &entry);
@@ -559,7 +568,10 @@ async fn periodic_checkpoint_build_cost_backoff_preserves_deadline_and_validatio
     assert_eq!(scanner.last_checkpoint_objects, 0, "a deferred checkpoint must not consume progress");
     assert_eq!(scanner.last_checkpoint_build_time, Duration::from_secs(3));
 
-    scanner.last_checkpoint_at = Instant::now()
+    scanner.last_checkpoint_at = scanner
+        .sleeper
+        .runtime()
+        .now_instant()
         .checked_sub(Duration::from_secs(30))
         .expect("reach cost-adjusted interval");
     scanner.maybe_send_checkpoint(&folder, &hash, &entry);
@@ -570,12 +582,15 @@ async fn periodic_checkpoint_build_cost_backoff_preserves_deadline_and_validatio
     assert!(snapshot.checked_flatten_complete_scope("bucket").is_some());
     assert!(!snapshot.info.snapshot_complete);
     assert!(
-        scanner.last_checkpoint_build_time <= scanner.last_checkpoint_at.elapsed(),
+        scanner.last_checkpoint_build_time <= scanner.sleeper.runtime().elapsed(scanner.last_checkpoint_at),
         "record actual construction time"
     );
 
     scanner.last_checkpoint_build_time = Duration::MAX;
-    scanner.last_checkpoint_at = Instant::now()
+    scanner.last_checkpoint_at = scanner
+        .sleeper
+        .runtime()
+        .now_instant()
         .checked_sub(SCANNER_CHECKPOINT_INTERVAL)
         .expect("reach periodic deadline without another object batch");
     scanner.maybe_send_checkpoint(&folder, &hash, &entry);
@@ -587,13 +602,16 @@ async fn periodic_checkpoint_build_cost_backoff_preserves_deadline_and_validatio
     scanner.new_cache.cache.get_mut("bucket/a").expect("fixture child").size = usize::MAX;
     entry.size = 1;
     scanner.last_checkpoint_build_time = Duration::from_secs(3);
-    scanner.last_checkpoint_at = Instant::now()
+    scanner.last_checkpoint_at = scanner
+        .sleeper
+        .runtime()
+        .now_instant()
         .checked_sub(SCANNER_CHECKPOINT_INTERVAL)
         .expect("reach periodic overflow check");
     scanner.maybe_send_checkpoint(&folder, &hash, &entry);
     assert!(checkpoint_rx.try_recv().is_err(), "backoff must not bypass overflow validation");
     assert!(
-        scanner.last_checkpoint_build_time <= scanner.last_checkpoint_at.elapsed(),
+        scanner.last_checkpoint_build_time <= scanner.sleeper.runtime().elapsed(scanner.last_checkpoint_at),
         "failed construction must also update the cost estimate"
     );
 }

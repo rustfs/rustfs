@@ -22,6 +22,7 @@ use crate::heal::{
     storage::{HealStorageAPI, run_local_metadata},
     task::{HealOptions, HealPriority, HealRequest, HealTask, HealTaskStatus, HealType, demote_to_debug_when},
 };
+use crate::sys::{HealClock as _, HealInstant, HealRuntime};
 use crate::{Error, Result};
 use futures::{
     FutureExt,
@@ -40,15 +41,14 @@ use std::future::Future;
 #[cfg(test)]
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::time::Instant;
 use std::{
     collections::{BTreeSet, BinaryHeap, HashMap, HashSet},
     sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard},
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, SystemTime},
 };
-use tokio::{
-    sync::{Mutex, Notify, RwLock},
-    time::{interval, sleep},
-};
+use tokio::sync::{Mutex, Notify, RwLock};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
 use tracing::{debug, error, info, warn};
@@ -430,9 +430,18 @@ fn lock_admission_telemetry(registry: &StdMutex<HealAdmissionTelemetry>) -> StdM
     }
 }
 
+#[cfg(test)]
 fn record_displaced_terminal(
     registry: &StdMutex<HashMap<String, Arc<CompletedHealStatus>>>,
     request: &HealRequest,
+) -> Arc<CompletedHealStatus> {
+    record_displaced_terminal_at(registry, request, SystemTime::now())
+}
+
+fn record_displaced_terminal_at(
+    registry: &StdMutex<HashMap<String, Arc<CompletedHealStatus>>>,
+    request: &HealRequest,
+    now: SystemTime,
 ) -> Arc<CompletedHealStatus> {
     let terminal = Arc::new(CompletedHealStatus {
         task_id: request.id.clone(),
@@ -446,23 +455,34 @@ fn record_displaced_terminal(
             error: format!("heal task displaced by a higher-priority request ({DISPLACED_HEAL_REASON})"),
         },
         result_items_truncated: false,
-        completed_at: SystemTime::now(),
+        completed_at: now,
         seqed_items: Vec::new(),
         next_seq: 0,
         min_seq: 0,
     });
     let mut terminals = lock_displaced_terminals(registry);
-    prune_completed_heal_statuses(&mut terminals);
+    prune_completed_heal_statuses_at(&mut terminals, now);
     terminals.insert(request.id.clone(), Arc::clone(&terminal));
-    prune_completed_heal_statuses(&mut terminals);
+    prune_completed_heal_statuses_at(&mut terminals, now);
     terminal
 }
 
+#[cfg(test)]
 async fn remove_displaced_task_aliases(
     aliases: &Arc<Mutex<HashMap<String, HealTaskAlias>>>,
     terminals: &StdMutex<HashMap<String, Arc<CompletedHealStatus>>>,
     task_id: &str,
     terminal: &Arc<CompletedHealStatus>,
+) {
+    remove_displaced_task_aliases_at(aliases, terminals, task_id, terminal, SystemTime::now()).await;
+}
+
+async fn remove_displaced_task_aliases_at(
+    aliases: &Arc<Mutex<HashMap<String, HealTaskAlias>>>,
+    terminals: &StdMutex<HashMap<String, Arc<CompletedHealStatus>>>,
+    task_id: &str,
+    terminal: &Arc<CompletedHealStatus>,
+    now: SystemTime,
 ) {
     let mut aliases = aliases.lock().await;
     let alias_ids = aliases
@@ -470,7 +490,7 @@ async fn remove_displaced_task_aliases(
         .filter_map(|(alias_id, alias)| (alias.task_id == task_id).then_some(alias_id.clone()))
         .collect::<Vec<_>>();
     let mut displaced_terminals = lock_displaced_terminals(terminals);
-    prune_completed_heal_statuses(&mut displaced_terminals);
+    prune_completed_heal_statuses_at(&mut displaced_terminals, now);
     if displaced_terminals
         .get(task_id)
         .is_some_and(|current| Arc::ptr_eq(current, terminal))
@@ -479,7 +499,7 @@ async fn remove_displaced_task_aliases(
             displaced_terminals.insert(alias_id, Arc::clone(terminal));
         }
     }
-    prune_completed_heal_statuses(&mut displaced_terminals);
+    prune_completed_heal_statuses_at(&mut displaced_terminals, now);
     aliases.retain(|alias_id, alias| alias_id != task_id && alias.task_id != task_id);
 }
 
@@ -494,12 +514,24 @@ async fn remove_task_aliases_for_task(registry: &Arc<Mutex<HashMap<String, HealT
 // retrying (when needed) -> aliases -> completed; queries release aliases
 // before looking up active state. Publishing aliases before removing their
 // mapping keeps both an already-resolved token and a new lookup valid.
+#[cfg(test)]
 async fn publish_completed_heal(
     completed_heals: &Mutex<HashMap<String, Arc<CompletedHealStatus>>>,
     task_aliases: &Mutex<HashMap<String, HealTaskAlias>>,
     task_id: &str,
     completed: CompletedHealStatus,
     terminal: bool,
+) {
+    publish_completed_heal_at(completed_heals, task_aliases, task_id, completed, terminal, SystemTime::now()).await;
+}
+
+async fn publish_completed_heal_at(
+    completed_heals: &Mutex<HashMap<String, Arc<CompletedHealStatus>>>,
+    task_aliases: &Mutex<HashMap<String, HealTaskAlias>>,
+    task_id: &str,
+    completed: CompletedHealStatus,
+    terminal: bool,
+    now: SystemTime,
 ) {
     let completed = Arc::new(completed);
     completed.retained_bytes();
@@ -517,7 +549,7 @@ async fn publish_completed_heal(
         }
         aliases.retain(|alias_id, alias| alias_id != task_id && alias.task_id != task_id);
     }
-    prune_completed_heal_statuses(&mut retained);
+    prune_completed_heal_statuses_at(&mut retained, now);
     drop(retained);
     drop(aliases);
     if terminal && rustfs_heal_contracts::completion::has_heal_completion_observers() {
@@ -732,8 +764,14 @@ struct HealAdmissionLockTiming {
 impl HealAdmissionLockTiming {
     // Called after the last outer admission guard is released. forceStart's
     // cancellation gap stays in phase, outside the accumulated guard intervals.
-    fn finish(phase_started: Instant, acquired: Instant, wait: Duration, previous_hold: Duration) -> Self {
-        let released = Instant::now();
+    fn finish(
+        runtime: &HealRuntime,
+        phase_started: HealInstant,
+        acquired: HealInstant,
+        wait: Duration,
+        previous_hold: Duration,
+    ) -> Self {
+        let released = runtime.now_instant();
         Self {
             phase: released.duration_since(phase_started),
             wait,
@@ -876,14 +914,11 @@ fn retry_budget_for_result(task: &HealTask, result: &Result<()>, retryable_batch
     if let Some(retry_not_before) = automatic_replacement_grace_deadline(task, result) {
         // This typed result is emitted only while the durable generation has
         // retry budget. A storage grace period is waiting, not a failed attempt.
-        let now = SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let now = task.runtime().now_unix_secs();
         let delay = Duration::from_secs(retry_not_before.saturating_sub(now));
-        // Persisted deadlines are untrusted. Reject a duration that Tokio's
+        // Persisted deadlines are untrusted. Reject a duration that the
         // monotonic timer cannot represent instead of panicking in sleep.
-        tokio::time::Instant::now().checked_add(delay)?;
+        task.runtime().now_instant().checked_add(delay)?;
         return Some((delay, err.to_string()));
     }
     let max_retries = if err.is_slow_down() {
@@ -1378,6 +1413,8 @@ pub struct HealManager {
     /// Node-local memory of terminal per-object verdicts, consulted before
     /// queue admission (backlog#2900). Not a receipt; empty after a restart.
     disposition_cache: Arc<StdMutex<HealDispositionCache>>,
+    /// Zero-overhead clock, timer, and randomness runtime (0 bytes in production).
+    runtime: HealRuntime,
 }
 
 /// Where a task-id lookup resolved. The variants carry the resolved state
@@ -1412,6 +1449,7 @@ struct HealQueueContext<'a> {
     cancel_token: &'a CancellationToken,
     workload_provider: &'a Option<WorkloadSnapshotProviderRef>,
     disposition_cache: &'a Arc<StdMutex<HealDispositionCache>>,
+    runtime: &'a HealRuntime,
 }
 
 impl HealManager {
@@ -1503,6 +1541,7 @@ impl HealManager {
         delay: Duration,
         parent: Option<&HealWork>,
         cancel: CancellationToken,
+        runtime: HealRuntime,
     ) {
         if delay.is_zero() {
             notify.notify_one();
@@ -1512,7 +1551,7 @@ impl HealManager {
         spawn_heal_work(parent, move |_parent| async move {
             tokio::select! {
                 _ = cancel.cancelled() => {},
-                _ = sleep(delay) => notify.notify_one(),
+                _ = runtime.sleep(delay) => notify.notify_one(),
             }
         });
     }
@@ -1932,9 +1971,10 @@ impl HealManager {
     async fn start_resume_gc(&self) -> Result<()> {
         let cancel = self.cancel_token.clone();
         let admission = self.storage.background_node_admission();
+        let runtime = self.runtime.clone();
         self.workers.spawn_fixed(2, move |_parent| async move {
             let mut gc_by_disk = HashMap::<String, ResumeGc>::new();
-            let mut ticker = interval(RESUME_GC_INTERVAL);
+            let mut ticker = runtime.interval(RESUME_GC_INTERVAL);
             loop {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
@@ -1945,7 +1985,9 @@ impl HealManager {
                         };
                         for disk in disks {
                             let disk_key = disk.endpoint().to_string();
-                            let gc = gc_by_disk.entry(disk_key).or_default();
+                            let gc = gc_by_disk
+                                .entry(disk_key)
+                                .or_insert_with(|| ResumeGc::with_runtime(runtime.clone()));
                             tokio::select! {
                                 _ = cancel.cancelled() => return,
                                 result = inspect_resume_disk(gc, &disk, admission.as_ref(), &cancel) => {
@@ -1974,13 +2016,14 @@ impl HealManager {
     async fn start_root_recovery_terminal_gc(&self) -> Result<()> {
         let cancel = self.cancel_token.clone();
         let root_recovery = self.root_recovery.clone();
+        let runtime = self.runtime.clone();
         self.workers.spawn_fixed(3, move |_parent| async move {
-            let mut ticker = interval(RESUME_GC_INTERVAL);
+            let mut ticker = runtime.interval(RESUME_GC_INTERVAL);
             loop {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
                     _ = ticker.tick() => {
-                        match root_recovery.gc_terminal_receipts_once(SystemTime::now()).await {
+                        match root_recovery.gc_terminal_receipts_once(runtime.now_system()).await {
                             Ok(report) => {
                                 if report.pending_removed > 0 || report.terminals_removed > 0 || report.budget_exhausted {
                                     debug!(
@@ -2022,13 +2065,58 @@ impl HealManager {
         Self::new_with_workload_provider(storage, config, None)
     }
 
+    /// Create new HealManager with an explicit runtime facade.
+    pub fn with_runtime(storage: Arc<dyn HealStorageAPI>, config: Option<HealConfig>, runtime: HealRuntime) -> Self {
+        Self::new_with_workload_provider_and_runtime(storage, config, None, runtime)
+    }
+
     /// Create new HealManager with an optional workload admission snapshot provider.
     pub fn new_with_workload_provider(
         storage: Arc<dyn HealStorageAPI>,
         config: Option<HealConfig>,
         workload_provider: Option<WorkloadSnapshotProviderRef>,
     ) -> Self {
-        Self::new_with_root_recovery(storage, config, workload_provider, Arc::new(root_recovery::RootHealRecovery::default()))
+        Self::new_with_workload_provider_and_runtime(storage, config, workload_provider, HealRuntime::prod())
+    }
+
+    /// Create new HealManager with an optional workload provider and explicit runtime facade.
+    pub fn new_with_workload_provider_and_runtime(
+        storage: Arc<dyn HealStorageAPI>,
+        config: Option<HealConfig>,
+        workload_provider: Option<WorkloadSnapshotProviderRef>,
+        runtime: HealRuntime,
+    ) -> Self {
+        Self::new_with_root_recovery(
+            storage,
+            config,
+            workload_provider,
+            Arc::new(root_recovery::RootHealRecovery::default()),
+            runtime,
+        )
+    }
+
+    /// Create a DST-isolated HealManager whose root recovery is disabled so
+    /// multi-node simulations never probe process-global local disk maps.
+    #[cfg(feature = "dst")]
+    pub fn new_for_dst(
+        storage: Arc<dyn HealStorageAPI>,
+        config: Option<HealConfig>,
+        workload_provider: Option<WorkloadSnapshotProviderRef>,
+        runtime: HealRuntime,
+    ) -> Self {
+        Self::new_with_root_recovery(
+            storage,
+            config,
+            workload_provider,
+            Arc::new(root_recovery::RootHealRecovery::disabled_for_tests()),
+            runtime,
+        )
+    }
+
+    /// Access the clock/timer runtime bound to this manager.
+    #[inline(always)]
+    pub fn runtime(&self) -> &HealRuntime {
+        &self.runtime
     }
 
     fn new_with_root_recovery(
@@ -2036,6 +2124,7 @@ impl HealManager {
         config: Option<HealConfig>,
         workload_provider: Option<WorkloadSnapshotProviderRef>,
         root_recovery: Arc<root_recovery::RootHealRecovery>,
+        runtime: HealRuntime,
     ) -> Self {
         let config = config.unwrap_or_default();
         Self {
@@ -2062,13 +2151,20 @@ impl HealManager {
             workload_provider,
             admission_telemetry: Arc::new(StdMutex::new(HealAdmissionTelemetry::default())),
             disposition_cache: Arc::new(StdMutex::new(HealDispositionCache::default())),
+            runtime,
         }
     }
 
     #[cfg(any(test, feature = "test-util"))]
     #[doc(hidden)]
     pub fn new_without_root_recovery_for_test(storage: Arc<dyn HealStorageAPI>, config: Option<HealConfig>) -> Self {
-        Self::new_with_root_recovery(storage, config, None, Arc::new(root_recovery::RootHealRecovery::disabled_for_tests()))
+        Self::new_with_root_recovery(
+            storage,
+            config,
+            None,
+            Arc::new(root_recovery::RootHealRecovery::disabled_for_tests()),
+            HealRuntime::prod(),
+        )
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -2083,6 +2179,7 @@ impl HealManager {
             config,
             workload_provider,
             Arc::new(root_recovery::RootHealRecovery::disabled_for_tests()),
+            HealRuntime::prod(),
         )
     }
 
@@ -2430,9 +2527,9 @@ impl HealManager {
         accept_same_request_id_replay: bool,
         mrf_notice_target: Option<MrfRepairNoticeTarget>,
     ) -> Result<HealAdmissionReceipt> {
-        let admission_start = Instant::now();
+        let admission_start = self.runtime.now_instant();
         if request.id.is_empty() {
-            request.id = uuid::Uuid::new_v4().to_string();
+            request.id = self.runtime.gen_uuid_v4().to_string();
         }
         let source = request.source;
         let force_start = request.force_start;
@@ -2479,9 +2576,9 @@ impl HealManager {
         // Match the scheduler's active -> queue order and keep retry ownership
         // in the same atomic view. Otherwise queue -> active and
         // active -> retrying transitions can slip between duplicate checks.
-        let lock_phase_start = Instant::now();
+        let lock_phase_start = self.runtime.now_instant();
         let mut active_heals = self.active_heals.lock().await;
-        let mut active_lock_acquired = Instant::now();
+        let mut active_lock_acquired = self.runtime.now_instant();
         let mut active_lock_wait = active_lock_acquired.duration_since(lock_phase_start);
         let mut active_lock_hold = Duration::ZERO;
         if self.cancel_token.is_cancelled() {
@@ -2533,8 +2630,13 @@ impl HealManager {
             drop(retrying_heals);
             drop(queue);
             drop(active_heals);
-            let lock_timing =
-                HealAdmissionLockTiming::finish(lock_phase_start, active_lock_acquired, active_lock_wait, active_lock_hold);
+            let lock_timing = HealAdmissionLockTiming::finish(
+                &self.runtime,
+                lock_phase_start,
+                active_lock_acquired,
+                active_lock_wait,
+                active_lock_hold,
+            );
             Self::record_admission_metric(request.source, admission, "duplicate");
             self.record_admission_observation(HealAdmissionObservation {
                 source,
@@ -2542,7 +2644,7 @@ impl HealManager {
                 context: "duplicate",
                 force_start,
                 displaced: false,
-                start_duration: admission_start.elapsed(),
+                start_duration: self.runtime.elapsed(admission_start),
                 lock_timing,
             });
             debug!(
@@ -2584,7 +2686,7 @@ impl HealManager {
             drop(retrying_heals);
             drop(queue);
             drop(active_heals);
-            active_lock_hold += active_lock_acquired.elapsed();
+            active_lock_hold += self.runtime.elapsed(active_lock_acquired);
             for task_id in &overlapping {
                 match self.cancel_task(task_id).await {
                     Ok(_) => info!(
@@ -2602,9 +2704,9 @@ impl HealManager {
                 }
             }
             durable_owners.retain(|owner| !overlapping.contains(&owner.id));
-            let reacquire_start = Instant::now();
+            let reacquire_start = self.runtime.now_instant();
             active_heals = self.active_heals.lock().await;
-            active_lock_acquired = Instant::now();
+            active_lock_acquired = self.runtime.now_instant();
             active_lock_wait += active_lock_acquired.duration_since(reacquire_start);
             queue = self.heal_queue.lock().await;
             retrying_heals = self.retrying_heals.lock().await;
@@ -2809,8 +2911,13 @@ impl HealManager {
             drop(retrying_heals);
             drop(queue);
             drop(active_heals);
-            let lock_timing =
-                HealAdmissionLockTiming::finish(lock_phase_start, active_lock_acquired, active_lock_wait, active_lock_hold);
+            let lock_timing = HealAdmissionLockTiming::finish(
+                &self.runtime,
+                lock_phase_start,
+                active_lock_acquired,
+                active_lock_wait,
+                active_lock_hold,
+            );
             if let Some(promoted_id) = promoted_retrying_task_id {
                 let mut completed = self.completed_heals.lock().await;
                 if completed
@@ -2831,7 +2938,7 @@ impl HealManager {
                 context: "duplicate",
                 force_start,
                 displaced: false,
-                start_duration: admission_start.elapsed(),
+                start_duration: self.runtime.elapsed(admission_start),
                 lock_timing,
             });
 
@@ -2879,8 +2986,13 @@ impl HealManager {
             drop(retrying_heals);
             drop(queue);
             drop(active_heals);
-            let lock_timing =
-                HealAdmissionLockTiming::finish(lock_phase_start, active_lock_acquired, active_lock_wait, active_lock_hold);
+            let lock_timing = HealAdmissionLockTiming::finish(
+                &self.runtime,
+                lock_phase_start,
+                active_lock_acquired,
+                active_lock_wait,
+                active_lock_hold,
+            );
             Self::record_admission_metric(request.source, HealAdmissionResult::Dropped(reason), "overlap_rejected");
             self.record_admission_observation(HealAdmissionObservation {
                 source,
@@ -2888,7 +3000,7 @@ impl HealManager {
                 context: "overlap_rejected",
                 force_start,
                 displaced: false,
-                start_duration: admission_start.elapsed(),
+                start_duration: self.runtime.elapsed(admission_start),
                 lock_timing,
             });
             warn!(
@@ -2912,14 +3024,19 @@ impl HealManager {
         // terminal verdict is answered from the node-local disposition memory
         // before it can occupy the queue again (backlog#2900).
         if let Some(key) = Self::disposition_gate(&request, mrf_notice_target.as_ref()) {
-            let verdict = lock_disposition_cache(&self.disposition_cache).consult(&key, tokio::time::Instant::now());
+            let verdict = lock_disposition_cache(&self.disposition_cache).consult(&key, self.runtime.now_instant());
             if let Some((disposition, recorded_task_id, hits, retry_after)) = verdict.rejection() {
                 let recorded_task_id = recorded_task_id.to_owned();
                 drop(retrying_heals);
                 drop(queue);
                 drop(active_heals);
-                let lock_timing =
-                    HealAdmissionLockTiming::finish(lock_phase_start, active_lock_acquired, active_lock_wait, active_lock_hold);
+                let lock_timing = HealAdmissionLockTiming::finish(
+                    &self.runtime,
+                    lock_phase_start,
+                    active_lock_acquired,
+                    active_lock_wait,
+                    active_lock_hold,
+                );
                 let admission = HealAdmissionResult::Dropped(HealAdmissionDropReason::PolicyDropped);
                 Self::record_admission_metric(source, admission, "disposition_cache");
                 self.record_admission_observation(HealAdmissionObservation {
@@ -2928,7 +3045,7 @@ impl HealManager {
                     context: "disposition_cache",
                     force_start,
                     displaced: false,
-                    start_duration: admission_start.elapsed(),
+                    start_duration: self.runtime.elapsed(admission_start),
                     lock_timing,
                 });
                 debug!(
@@ -2994,7 +3111,9 @@ impl HealManager {
             .as_ref()
             .filter(|request| !self.queued_pool_metadata.defer_displaced(request, &mut retrying_heals));
         let displaced_task_id = displaced_request.map(|request| request.id.clone());
-        let displaced_terminal = displaced_request.map(|request| record_displaced_terminal(&self.displaced_terminals, request));
+        let displaced_now = self.runtime.now_system();
+        let displaced_terminal =
+            displaced_request.map(|request| record_displaced_terminal_at(&self.displaced_terminals, request, displaced_now));
         if matches!(admission, HealAdmissionResult::Accepted | HealAdmissionResult::Merged)
             && let Some(target) = mrf_notice_target
         {
@@ -3007,16 +3126,27 @@ impl HealManager {
         drop(retrying_heals);
         drop(queue);
         drop(active_heals);
-        let lock_timing =
-            HealAdmissionLockTiming::finish(lock_phase_start, active_lock_acquired, active_lock_wait, active_lock_hold);
+        let lock_timing = HealAdmissionLockTiming::finish(
+            &self.runtime,
+            lock_phase_start,
+            active_lock_acquired,
+            active_lock_wait,
+            active_lock_hold,
+        );
         let displaced = displaced_terminal.is_some();
 
         if let (Some(displaced_task_id), Some(displaced_terminal)) = (displaced_task_id, displaced_terminal) {
             // The queue has already removed the displaced request, so the
             // synchronous terminal sidecar was published before aliases and
             // MRF ownership are cleaned up.
-            remove_displaced_task_aliases(&self.task_aliases, &self.displaced_terminals, &displaced_task_id, &displaced_terminal)
-                .await;
+            remove_displaced_task_aliases_at(
+                &self.task_aliases,
+                &self.displaced_terminals,
+                &displaced_task_id,
+                &displaced_terminal,
+                displaced_now,
+            )
+            .await;
         }
 
         if should_notify {
@@ -3029,7 +3159,7 @@ impl HealManager {
             context: "submit",
             force_start,
             displaced,
-            start_duration: admission_start.elapsed(),
+            start_duration: self.runtime.elapsed(admission_start),
             lock_timing,
         });
 
@@ -3099,9 +3229,10 @@ impl HealManager {
         // returns immediately; a terminal completion is held back until the
         // queue has been checked, so queued work outranks it.
         let mut terminal_completed: Option<Arc<CompletedHealStatus>> = None;
+        let now = self.runtime.now_system();
         {
             let mut completed_heals = self.completed_heals.lock().await;
-            prune_completed_heal_statuses(&mut completed_heals);
+            prune_completed_heal_statuses_at(&mut completed_heals, now);
             if let Some(completed) = completed_heals.get(canonical_task_id).filter(|c| matches_path(&c.heal_type)) {
                 if completed_status_is_retrying(&completed.status) {
                     return TaskStateLookup::Completed(Arc::clone(completed));
@@ -3119,7 +3250,7 @@ impl HealManager {
 
         if terminal_completed.is_none() {
             let mut displaced_terminals = lock_displaced_terminals(&self.displaced_terminals);
-            prune_completed_heal_statuses(&mut displaced_terminals);
+            prune_completed_heal_statuses_at(&mut displaced_terminals, now);
             terminal_completed = displaced_terminals
                 .get(canonical_task_id)
                 .filter(|terminal| matches_path(&terminal.heal_type))
@@ -3162,7 +3293,7 @@ impl HealManager {
             options: options.clone(),
             status: HealTaskStatus::Cancelled,
             result_items_truncated: false,
-            completed_at: SystemTime::now(),
+            completed_at: self.runtime.now_system(),
             seqed_items: Vec::new(),
             next_seq: 0,
             min_seq: 0,
@@ -3342,8 +3473,9 @@ impl HealManager {
             }
         }
 
+        let now = self.runtime.now_system();
         let mut completed_heals = self.completed_heals.lock().await;
-        prune_completed_heal_statuses(&mut completed_heals);
+        prune_completed_heal_statuses_at(&mut completed_heals, now);
         if completed_heals
             .values()
             .any(|completed| heal_type_matches_path(&completed.heal_type, heal_path))
@@ -3354,7 +3486,7 @@ impl HealManager {
 
         {
             let mut displaced_terminals = lock_displaced_terminals(&self.displaced_terminals);
-            prune_completed_heal_statuses(&mut displaced_terminals);
+            prune_completed_heal_statuses_at(&mut displaced_terminals, now);
             if displaced_terminals
                 .values()
                 .any(|terminal| heal_type_matches_path(&terminal.heal_type, heal_path))
@@ -3400,7 +3532,15 @@ impl HealManager {
                     .await?;
                 self.root_recovery.remove(&task.id, &task.heal_type, task.source).await?;
                 task.cancel().await?;
-                publish_completed_heal(&self.completed_heals, &self.task_aliases, &canonical_task_id, completed, true).await;
+                publish_completed_heal_at(
+                    &self.completed_heals,
+                    &self.task_aliases,
+                    &canonical_task_id,
+                    completed,
+                    true,
+                    self.runtime.now_system(),
+                )
+                .await;
                 active_heals.remove(&canonical_task_id);
                 publish_active_heal_count(&active_heals);
                 info!(
@@ -3513,7 +3653,15 @@ impl HealManager {
                         .await?;
                     self.root_recovery.remove(&task.id, &task.heal_type, task.source).await?;
                     task.cancel().await?;
-                    publish_completed_heal(&self.completed_heals, &self.task_aliases, task_id, completed, true).await;
+                    publish_completed_heal_at(
+                        &self.completed_heals,
+                        &self.task_aliases,
+                        task_id,
+                        completed,
+                        true,
+                        self.runtime.now_system(),
+                    )
+                    .await;
                 }
                 active_heals.remove(task_id);
                 cancelled += 1;

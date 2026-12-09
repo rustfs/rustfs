@@ -435,7 +435,7 @@ mod tests {
             #[cfg(feature = "diagnostic-prefix-attribution")]
             prefix_attribution: None,
             last_checkpoint_objects: 0,
-            last_checkpoint_at: Instant::now(),
+            last_checkpoint_at: crate::sys::ScannerRuntime::prod().now_instant(),
             last_checkpoint_build_time: Duration::ZERO,
             update_current_path,
             budget: ScannerCycleBudget::new(&CancellationToken::new(), Default::default()),
@@ -675,7 +675,7 @@ mod tests {
             #[cfg(feature = "diagnostic-prefix-attribution")]
             prefix_attribution: None,
             last_checkpoint_objects: 0,
-            last_checkpoint_at: Instant::now(),
+            last_checkpoint_at: crate::sys::ScannerRuntime::prod().now_instant(),
             last_checkpoint_build_time: Duration::ZERO,
             update_current_path,
             budget: ScannerCycleBudget::new(&CancellationToken::new(), Default::default()),

@@ -39,6 +39,7 @@ use crate::scanner_io::{
     scanner_maintenance_generation,
 };
 use crate::sleeper::{SCANNER_SLEEPER, set_scanner_default_speed};
+use crate::sys::{ScannerClock as _, ScannerRuntime};
 use crate::{DataUsageInfo, ScannerActivityGuard, ScannerError, ScannerRuntimeGuard};
 use crate::{ScannerConfigObjectDelete, ScannerObjectIO, ScannerObjectOptions};
 use bytes::Bytes;
@@ -502,9 +503,15 @@ fn randomized_cycle_delay() -> Duration {
 }
 
 fn randomized_cycle_delay_for(interval: Duration) -> Duration {
+    randomized_cycle_delay_with_runtime(interval, &ScannerRuntime::prod())
+}
+
+/// Compute a randomized inter-cycle sleep (`interval ± 10%`, clamped to
+/// `[1s, MAX_SCANNER_SCHEDULE_DELAY]`) using the provided [`ScannerRuntime`].
+pub fn randomized_cycle_delay_with_runtime(interval: Duration, runtime: &ScannerRuntime) -> Duration {
     let interval = interval.max(Duration::from_secs(1)).min(MAX_SCANNER_SCHEDULE_DELAY);
     // Uniform in [-0.1, 0.1), keeping actual delay within 10% of interval.
-    let jitter_factor = (rand::random::<f64>() * 0.2) - 0.1;
+    let jitter_factor = (runtime.next_f64() * 0.2) - 0.1;
     let delay = interval.mul_f64(1.0 + jitter_factor);
     delay.max(Duration::from_secs(1)).min(MAX_SCANNER_SCHEDULE_DELAY)
 }

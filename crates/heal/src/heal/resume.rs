@@ -12,13 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::sys::{HealClock as _, HealInstant, HealRuntime};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use std::collections::HashMap;
 use std::path::{Component, Path};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 use tracing::{debug, warn};
 use uuid::Uuid;
@@ -84,11 +85,15 @@ const REPLACEMENT_RECOVERY_CORRUPTION_PREFIX: &str = "replacement recovery corru
 const CURRENT_RESUME_SCHEMA: u32 = 7;
 
 fn dangling_delete_deadline_is_representable(deadline: u64) -> bool {
+    dangling_delete_deadline_is_representable_with_runtime(&HealRuntime::prod(), deadline)
+}
+
+pub(super) fn dangling_delete_deadline_is_representable_with_runtime(runtime: &HealRuntime, deadline: u64) -> bool {
     let Some(not_before) = UNIX_EPOCH.checked_add(Duration::from_secs(deadline)) else {
         return false;
     };
-    let remaining = not_before.duration_since(SystemTime::now()).unwrap_or_default();
-    Instant::now().checked_add(remaining).is_some()
+    let remaining = not_before.duration_since(runtime.now_system()).unwrap_or_default();
+    runtime.now_instant().checked_add(remaining).is_some()
 }
 
 /// Persistence throttle for per-object bookkeeping: flush after this many
@@ -101,26 +106,33 @@ const PERSIST_INTERVAL: Duration = Duration::from_secs(5);
 #[derive(Debug)]
 struct PersistThrottle {
     pending: usize,
-    last_save: Instant,
+    last_save: HealInstant,
+    runtime: HealRuntime,
 }
 
 impl PersistThrottle {
     fn new() -> Self {
+        Self::with_runtime(HealRuntime::prod())
+    }
+
+    fn with_runtime(runtime: HealRuntime) -> Self {
+        let last_save = runtime.now_instant();
         Self {
             pending: 0,
-            last_save: Instant::now(),
+            last_save,
+            runtime,
         }
     }
 
     /// Record one mutation; returns true when the batch should be flushed.
     fn record(&mut self) -> bool {
         self.pending += 1;
-        self.pending >= PERSIST_EVERY_MUTATIONS || self.last_save.elapsed() >= PERSIST_INTERVAL
+        self.pending >= PERSIST_EVERY_MUTATIONS || self.runtime.elapsed(self.last_save) >= PERSIST_INTERVAL
     }
 
     fn mark_saved(&mut self) {
         self.pending = 0;
-        self.last_save = Instant::now();
+        self.last_save = self.runtime.now_instant();
     }
 }
 
@@ -696,6 +708,7 @@ pub struct ResumeManager {
     throttle: Mutex<PersistThrottle>,
     persistence_lock: tokio::sync::Mutex<()>,
     state_file: ResumeStateFile,
+    runtime: HealRuntime,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -748,11 +761,19 @@ impl ResumeManager {
             throttle: Mutex::new(PersistThrottle::new()),
             persistence_lock: tokio::sync::Mutex::new(()),
             state_file: ResumeStateFile::Ordinary,
+            runtime: HealRuntime::prod(),
         };
 
         // save initial state
         manager.save_state().await?;
         Ok(manager)
+    }
+
+    /// Bind an explicit runtime facade for virtual-clock throttling and deadline checks.
+    pub fn with_runtime(mut self, runtime: HealRuntime) -> Self {
+        self.throttle = Mutex::new(PersistThrottle::with_runtime(runtime.clone()));
+        self.runtime = runtime;
+        self
     }
 
     /// Persist the automatic replacement intent before the target is formatted.
@@ -844,6 +865,7 @@ impl ResumeManager {
             throttle: Mutex::new(PersistThrottle::new()),
             persistence_lock: tokio::sync::Mutex::new(()),
             state_file: ResumeStateFile::ReplacementIntent,
+            runtime: HealRuntime::prod(),
         };
         manager.publish_new_replacement_intent(recovery_expected).await?;
         manager.ensure_replacement_intent_seal().await?;
@@ -913,6 +935,7 @@ impl ResumeManager {
             throttle: Mutex::new(PersistThrottle::new()),
             persistence_lock: tokio::sync::Mutex::new(()),
             state_file: ResumeStateFile::ReplacementIntent,
+            runtime: legacy.runtime.clone(),
         };
         migrated.publish_new_replacement_intent(None).await?;
         migrated.ensure_replacement_intent_seal().await?;
@@ -1055,6 +1078,7 @@ impl ResumeManager {
             throttle: Mutex::new(PersistThrottle::new()),
             persistence_lock: tokio::sync::Mutex::new(()),
             state_file,
+            runtime: HealRuntime::prod(),
         })
     }
 
@@ -1280,7 +1304,7 @@ impl ResumeManager {
     /// Rewind a pure grace-wait pass without spending a failure retry. The
     /// durable deadline also fences checkpoint reset recovery after a crash.
     pub(crate) async fn defer_retry_until_dangling_delete_ready(&self, retry_not_before: u64) -> Result<()> {
-        if !dangling_delete_deadline_is_representable(retry_not_before) {
+        if !dangling_delete_deadline_is_representable_with_runtime(&self.runtime, retry_not_before) {
             return Err(Error::TaskExecutionFailed {
                 message: "Cannot defer to an unrepresentable dangling-delete grace deadline".to_string(),
             });

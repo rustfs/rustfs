@@ -28,20 +28,25 @@ struct DeferredObject {
     version_id: Option<String>,
     attempt: u32,
     page: u64,
-    first_failure: Option<tokio::time::Instant>,
-    due: tokio::time::Instant,
+    first_failure: Option<HealInstant>,
+    due: HealInstant,
     rate_limited: bool,
 }
 
 impl DeferredObject {
+    #[cfg(test)]
     fn new(item: HealListItem, page: u64) -> Self {
+        Self::new_at(item, page, HealRuntime::default().now_instant())
+    }
+
+    fn new_at(item: HealListItem, page: u64, now: HealInstant) -> Self {
         Self {
             name: item.name,
             version_id: item.version_id,
             attempt: 0,
             page,
             first_failure: None,
-            due: tokio::time::Instant::now(),
+            due: now,
             rate_limited: false,
         }
     }
@@ -52,12 +57,22 @@ impl DeferredObject {
             .saturating_add(self.version_id.as_ref().map_or(0, String::capacity))
     }
 
+    #[cfg(test)]
     fn expired(&self) -> bool {
-        self.first_failure.is_some_and(|first| first.elapsed() >= MAX_DEFERRED_AGE)
+        self.expired_at(HealRuntime::default().now_instant())
     }
 
+    fn expired_at(&self, now: HealInstant) -> bool {
+        self.first_failure
+            .is_some_and(|first| now.saturating_duration_since(first) >= MAX_DEFERRED_AGE)
+    }
+
+    #[cfg(test)]
     fn defer(&mut self, delay: Duration) {
-        let now = tokio::time::Instant::now();
+        self.defer_at(delay, HealRuntime::default().now_instant());
+    }
+
+    fn defer_at(&mut self, delay: Duration, now: HealInstant) {
         let first = *self.first_failure.get_or_insert(now);
         self.attempt += 1;
         self.due = (now + delay).min(first + MAX_DEFERRED_AGE);
@@ -92,15 +107,19 @@ impl DeferredWindow {
         Ok(())
     }
 
+    #[cfg(test)]
     fn pop_due(&mut self) -> Option<DeferredObject> {
-        let now = tokio::time::Instant::now();
+        self.pop_due_at(HealRuntime::default().now_instant())
+    }
+
+    fn pop_due_at(&mut self, now: HealInstant) -> Option<DeferredObject> {
         let index = self.objects.iter().position(|item| item.due <= now)?;
         let item = self.objects.remove(index)?;
         self.bytes -= item.payload_bytes();
         Some(item)
     }
 
-    fn next_due(&self) -> Option<tokio::time::Instant> {
+    fn next_due(&self) -> Option<HealInstant> {
         self.objects.iter().map(|item| item.due).min()
     }
 
@@ -419,7 +438,9 @@ impl HealTask {
                         if err.is_recoverable_heal() && retry_attempt < MAX_BUCKET_OBJECT_HEAL_RETRIES {
                             retry_attempt = retry_attempt.saturating_add(1);
                             self.await_with_control(async {
-                                tokio::time::sleep(Self::bucket_object_retry_delay(&self.id, retry_attempt)).await;
+                                self.runtime
+                                    .sleep(Self::bucket_object_retry_delay(&self.id, retry_attempt))
+                                    .await;
                                 Ok(())
                             })
                             .await?;
@@ -653,7 +674,7 @@ impl HealTask {
             let mut pending = Vec::<HealListItem>::new().into_iter();
             let mut listing_finished = false;
             let mut listing_attempt = 0;
-            let mut listing_due = tokio::time::Instant::now();
+            let mut listing_due = self.runtime.now_instant();
             let scope_result: Result<()> = async {
                 loop {
                     self.check_control_flags().await?;
@@ -664,14 +685,12 @@ impl HealTask {
                     self.pace_mainline().await?;
                     // Listing and object retries share this safe boundary. A
                     // failed listing never hides an already-due object retry.
-                    let item = deferred.pop_due().or_else(|| {
-                        if inline_retry
-                            .as_ref()
-                            .is_some_and(|item| item.due <= tokio::time::Instant::now())
-                        {
+                    let now = self.runtime.now_instant();
+                    let item = deferred.pop_due_at(now).or_else(|| {
+                        if inline_retry.as_ref().is_some_and(|item| item.due <= now) {
                             inline_retry.take()
                         } else if inline_retry.is_none() && deferred.can_admit_object() {
-                            pending.next().map(|item| DeferredObject::new(item, page_number))
+                            pending.next().map(|item| DeferredObject::new_at(item, page_number, now))
                         } else {
                             None
                         }
@@ -681,7 +700,7 @@ impl HealTask {
                             && pending.as_slice().is_empty()
                             && inline_retry.is_none()
                             && deferred.can_advance(page_number);
-                        if can_list && listing_due <= tokio::time::Instant::now() {
+                        if can_list && listing_due <= self.runtime.now_instant() {
                             let page = if let Some(set_disk_id) = set_disk_id.as_deref() {
                                 self.await_with_control(self.storage.list_versions_for_heal_page_disk_walk(
                                     set_disk_id,
@@ -706,7 +725,7 @@ impl HealTask {
                                     continuation_token = next_heal_listing_token(bucket, prefix, next_token, is_truncated)?;
                                     listing_finished = continuation_token.is_none();
                                     listing_attempt = 0;
-                                    listing_due = tokio::time::Instant::now();
+                                    listing_due = self.runtime.now_instant();
                                     pending = objects.into_iter();
                                 }
                                 Err(error @ (Error::TaskCancelled | Error::TaskTimeout)) => return Err(error),
@@ -714,7 +733,7 @@ impl HealTask {
                                     self.outcome.write().await.attempt_failed();
                                     if error.is_recoverable_heal() && listing_attempt < MAX_BUCKET_OBJECT_HEAL_RETRIES {
                                         listing_attempt += 1;
-                                        listing_due = tokio::time::Instant::now()
+                                        listing_due = self.runtime.now_instant()
                                             + Self::bucket_object_retry_delay(&self.id, listing_attempt);
                                         continue;
                                     }
@@ -735,7 +754,7 @@ impl HealTask {
                                 .min();
                             if let Some(due) = due {
                                 self.await_with_control(async {
-                                    tokio::time::sleep_until(due).await;
+                                    self.runtime.sleep_until(due).await;
                                     Ok(())
                                 })
                                 .await?;
@@ -762,7 +781,7 @@ impl HealTask {
                     }
 
                     let mut terminal_outcome = true;
-                    let age_exhausted = item.expired();
+                    let age_exhausted = item.expired_at(self.runtime.now_instant());
                     let error = if age_exhausted {
                         Some(Error::other("heal object retry age exhausted"))
                     } else {
@@ -929,7 +948,10 @@ impl HealTask {
                                 result = "object_retry_scheduled",
                                 "Heal bucket object retry scheduled"
                             );
-                            item.defer(Self::bucket_object_retry_delay(&self.id, retry_attempt + 1));
+                            item.defer_at(
+                                Self::bucket_object_retry_delay(&self.id, retry_attempt + 1),
+                                self.runtime.now_instant(),
+                            );
                             item.rate_limited |= err.is_slow_down();
                             if let Err(item) = deferred.push(item) {
                                 inline_retry = Some(item);
