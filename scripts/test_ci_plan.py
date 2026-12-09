@@ -53,8 +53,39 @@ class Repository:
 class PlannerTests(unittest.TestCase):
     def test_runtime_package_install_uses_ipv4_and_propagates_errors(self):
         root = Path(gate.__file__).resolve().parent.parent
-        action = gate.workflow_document((root / '.github/actions/test-runtime/action.yml').read_text())
-        body = next(step['run'] for step in action['runs']['steps'] if step.get('name') == 'Install runtime tools')
+        expected_flags = (
+            '-o Acquire::ForceIPv4=true '
+            '-o Acquire::Retries=5 '
+            '-o Acquire::http::No-Cache=true '
+            '-o Acquire::BrokenProxy=true '
+            '-o Acquire::http::Pipeline-Depth=0'
+        )
+        actions = (
+            (
+                '.github/actions/test-runtime/action.yml',
+                'Install runtime tools',
+                True,
+                'install -y libssl-dev ripgrep',
+            ),
+            (
+                '.github/actions/setup/action.yml',
+                'Install system dependencies (Ubuntu)',
+                True,
+                'install -y build-essential pkg-config libssl-dev ripgrep python3 gh',
+            ),
+            (
+                '.github/actions/setup/action.yml',
+                'Install packaging and cross-linking dependencies (Ubuntu)',
+                False,
+                'install -y musl-tools zip unzip',
+            ),
+            (
+                '.github/actions/setup/action.yml',
+                'Install fast linker (lld) and configure RUSTFLAGS (Ubuntu)',
+                False,
+                'install -y lld',
+            ),
+        )
         with tempfile.TemporaryDirectory() as directory:
             commands = Path(directory)
             sudo = commands / 'sudo'
@@ -63,24 +94,59 @@ class PlannerTests(unittest.TestCase):
             apt = commands / 'apt-get'
             apt.write_text('''#!/bin/sh
 printf '%s\\n' "$*" >> "$APT_CALLS"
-[ "$1" = -o ] && [ "$2" = Acquire::ForceIPv4=true ] || exit 100
-shift 2
-[ "$1" != "$APT_FAIL_STEP" ] || exit 37
+while [ "$1" = -o ]; do
+  shift 2
+done
+step="$1"
+if [ "$step" = "$APT_FAIL_STEP" ]; then
+  count=0
+  [ -f "$APT_COUNT_FILE" ] && count=$(cat "$APT_COUNT_FILE")
+  count=$((count + 1))
+  printf '%s\\n' "$count" > "$APT_COUNT_FILE"
+  if [ "$APT_FAIL_UNTIL" = 0 ] || [ "$count" -le "$APT_FAIL_UNTIL" ]; then
+    exit 37
+  fi
+fi
 ''')
             apt.chmod(0o755)
             calls = commands / 'calls'
-            for fail_step, status in (('', 0), ('update', 37), ('install', 37)):
-                calls.write_text('')
-                environment = dict(os.environ, PATH=f"{commands}{os.pathsep}{os.environ['PATH']}",
-                                   APT_CALLS=str(calls), APT_FAIL_STEP=fail_step)
-                result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', body],
-                                        env=environment, capture_output=True, text=True)
-                with self.subTest(fail_step=fail_step):
-                    self.assertEqual(result.returncode, status, result.stderr)
-                    expected = ['-o Acquire::ForceIPv4=true update']
-                    if fail_step != 'update':
-                        expected.append('-o Acquire::ForceIPv4=true install -y libssl-dev ripgrep')
-                    self.assertEqual(calls.read_text().splitlines(), expected)
+            count_file = commands / 'count'
+            github_env = commands / 'github_env'
+            for rel_path, step_name, runs_update, install_args in actions:
+                action = gate.workflow_document((root / rel_path).read_text())
+                body = next(step['run'] for step in action['runs']['steps'] if step.get('name') == step_name)
+                prefix = [f'{expected_flags} update'] if runs_update else []
+                scenarios = [
+                    ('', 0, 0, prefix + [f'{expected_flags} {install_args}']),
+                    # Transient mirror sync skew recovers within the retry budget.
+                    ('install', 1, 0, prefix + [f'{expected_flags} {install_args}'] * 2),
+                    # Persistent failures exhaust retries and propagate the exact exit code.
+                    ('install', 0, 37, prefix + [f'{expected_flags} {install_args}'] * 4),
+                ]
+                if runs_update:
+                    scenarios.extend([
+                        ('update', 2, 0, [f'{expected_flags} update'] * 3 + [f'{expected_flags} {install_args}']),
+                        ('update', 0, 37, [f'{expected_flags} update'] * 4),
+                    ])
+                for fail_step, fail_until, status, expected in scenarios:
+                    calls.write_text('')
+                    github_env.write_text('')
+                    count_file.unlink(missing_ok=True)
+                    environment = dict(
+                        os.environ,
+                        PATH=f"{commands}{os.pathsep}{os.environ['PATH']}",
+                        APT_CALLS=str(calls),
+                        APT_COUNT_FILE=str(count_file),
+                        APT_FAIL_STEP=fail_step,
+                        APT_FAIL_UNTIL=str(fail_until),
+                        APT_RETRY_DELAY_SECS='0',
+                        GITHUB_ENV=str(github_env),
+                    )
+                    result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', body],
+                                            env=environment, capture_output=True, text=True)
+                    with self.subTest(action=rel_path, step=step_name, fail_step=fail_step, fail_until=fail_until):
+                        self.assertEqual(result.returncode, status, result.stderr)
+                        self.assertEqual(calls.read_text().splitlines(), expected)
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
