@@ -3600,7 +3600,21 @@ impl DistributedLock {
                 break;
             }
             let remaining = deadline.saturating_duration_since(now);
-            let scaled_follower_wait = CANONICAL_FOLLOWER_ACQUIRE_TIMEOUT
+            let base_follower_timeout = if peer_count >= 128 {
+                Duration::from_millis(350)
+            } else if peer_count >= 32 {
+                Duration::from_millis(160)
+            } else {
+                CANONICAL_FOLLOWER_ACQUIRE_TIMEOUT
+            };
+            let delivery_slack = if peer_count >= 128 {
+                Duration::from_millis(150)
+            } else if peer_count >= 32 {
+                Duration::from_millis(80)
+            } else {
+                CANONICAL_FOLLOWER_DELIVERY_SLACK
+            };
+            let scaled_follower_wait = base_follower_timeout
                 .saturating_mul(1u32.checked_shl(phase2_contentions.min(4)).unwrap_or(16))
                 .min(CANONICAL_FOLLOWER_ACQUIRE_TIMEOUT_MAX);
             let follower_wait = remaining.min(scaled_follower_wait);
@@ -3609,7 +3623,7 @@ impl DistributedLock {
             let follower_started = self.runtime.now_instant();
             let follower_valid_until = follower_started.checked_add(request.ttl).unwrap_or(follower_started);
             let phase2_deadline = follower_started
-                .checked_add(follower_wait.saturating_add(CANONICAL_FOLLOWER_DELIVERY_SLACK))
+                .checked_add(follower_wait.saturating_add(delivery_slack))
                 .unwrap_or(deadline)
                 .min(deadline);
             for (idx, &failed) in failed_peers.iter().enumerate() {

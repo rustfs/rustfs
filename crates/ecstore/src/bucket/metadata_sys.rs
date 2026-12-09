@@ -404,6 +404,22 @@ pub fn reload_bucket_metadata(api: Arc<ECStore>, bucket: &str) -> BoxFuture<'_, 
         if is_meta_bucketname(bucket) {
             return Err(Error::other("errInvalidArgument"));
         }
+        // On large clusters (>= 16 nodes), avoid an O(N^2) distributed lock + O(N*D)
+        // all-set stat_volume storm when peers that have never cached `bucket` receive
+        // a broadcast reload (e.g. CreateBucket): clear negative/validation caches so
+        // the peer lazily loads authoritative metadata on its first request for `bucket`.
+        if api.endpoints().get_nodes().len() >= 16 {
+            let sys = bucket_metadata_sys_of(&api.ctx)?;
+            let sys = sys.read().await.clone();
+            let is_cached = sys.metadata_map.read().await.contains_key(bucket);
+            if !is_cached {
+                sys.revoke_pending_bucket_creation(bucket).await;
+                sys.missing_buckets.invalidate(bucket).await;
+                sys.fabricated_metadata.write().await.remove(bucket);
+                api.ctx.bucket_validation_caches.invalidate(bucket);
+                return Ok(());
+            }
+        }
         let namespace_lock = api.new_ns_lock(bucket, bucket).await?;
         let namespace_guard = namespace_lock
             .get_read_lock(crate::set_disk::get_lock_acquire_timeout())

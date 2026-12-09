@@ -3985,7 +3985,7 @@ fn complete_pending_rebuild_on_cache_hit(dial_addr: &str, cache_key: &str) -> bo
 }
 
 // Limits transport response futures; client RPC metrics separately cover unary body decoding.
-pub const INTERNODE_CONTROL_RPC_CONCURRENCY_LIMIT: usize = 256;
+pub const INTERNODE_CONTROL_RPC_CONCURRENCY_LIMIT: usize = 1024;
 
 // Quorum reads cancel surplus metadata RPCs in bursts. Keep bounded reset state
 // for their in-flight replies through the HTTP/2 grace period without spending

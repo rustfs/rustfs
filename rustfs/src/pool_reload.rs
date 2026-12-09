@@ -88,8 +88,8 @@ const ELECTED_WRITER_COMMIT_TIMEOUT: Duration = Duration::from_secs(360);
 const PEER_FANOUT_CONCURRENCY: usize = 64;
 
 const MAX_CONFIG_FILE_BYTES: u64 = 256 * 1024;
-const MAX_RELOAD_ENDPOINTS: usize = 4_096;
-const MAX_RELOAD_UNIQUE_HOSTS: usize = 512;
+const MAX_RELOAD_ENDPOINTS: usize = 16_384;
+const MAX_RELOAD_UNIQUE_HOSTS: usize = 1_024;
 
 const CLOCK_SKEW_WARN_MS: i64 = 3_000;
 const CLOCK_SKEW_FAIL_MS: i64 = 15_000;

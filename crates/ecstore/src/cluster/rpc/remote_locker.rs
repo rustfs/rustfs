@@ -154,7 +154,7 @@ impl<T: Send + 'static> Drop for InFlightRpc<'_, T> {
 /// The liveness window is this many RPC deadlines: a peer that completed a
 /// lock RPC within it is slow, not gone, and keeps its channel on a timeout.
 const LOCK_RPC_LIVENESS_WINDOW_DEADLINES: u32 = 2;
-const LOCK_RPC_REQUEST_BACKOFF_THRESHOLD: u32 = 3;
+const LOCK_RPC_REQUEST_BACKOFF_THRESHOLD: u32 = 8;
 const LOCK_RPC_REQUEST_BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// Grace window to wait for a detached lock RPC to finish naturally before
 /// starting speculative `late_failure` cleanup on a fresh channel.
