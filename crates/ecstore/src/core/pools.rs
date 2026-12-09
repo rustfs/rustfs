@@ -5000,9 +5000,10 @@ fn activation_rebalance_meta_lock_error(err: rustfs_lock::LockError) -> Error {
             required,
             achieved,
         },
-        other => Error::other(format!(
-            "failed to acquire rebalance activation lock on {RUSTFS_META_BUCKET}/{REBAL_META_NAME}: {other}"
-        )),
+        other => crate::data_movement::data_movement_context_error(
+            format!("failed to acquire rebalance activation lock on {RUSTFS_META_BUCKET}/{REBAL_META_NAME}: {other}"),
+            Error::Lock(other),
+        ),
     }
 }
 
@@ -5015,9 +5016,10 @@ fn activation_pool_meta_lock_error(err: rustfs_lock::LockError) -> Error {
             required,
             achieved,
         },
-        other => Error::other(format!(
-            "failed to acquire pool activation lock on {RUSTFS_META_BUCKET}/{POOL_META_NAME}: {other}"
-        )),
+        other => crate::data_movement::data_movement_context_error(
+            format!("failed to acquire pool activation lock on {RUSTFS_META_BUCKET}/{POOL_META_NAME}: {other}"),
+            Error::Lock(other),
+        ),
     }
 }
 
@@ -5282,6 +5284,20 @@ pub fn is_pool_activation_fleet_proof_error(err: &Error) -> bool {
         let message = io_error.to_string();
         message.contains(POOL_ACTIVATION_FLEET_PROOF_REQUIRED) || message.contains(POOL_ACTIVATION_FLEET_PROOF_EXPIRED)
     })
+}
+
+pub fn is_pool_activation_lock_timeout(mut err: &Error) -> bool {
+    while let Some(source) = crate::data_movement::data_movement_stage_source(err) {
+        err = source;
+    }
+    matches!(
+        err,
+        Error::Lock(
+            rustfs_lock::LockError::Timeout { .. }
+                | rustfs_lock::LockError::AlreadyLocked { .. }
+                | rustfs_lock::LockError::QueueFull { .. }
+        )
+    )
 }
 
 #[cfg(test)]
@@ -23128,6 +23144,125 @@ mod tests {
         let wrapped = format!("rebalance meta save failed during start_rebalance: {POOL_ACTIVATION_FLEET_PROOF_EXPIRED}");
         assert!(is_pool_activation_fleet_proof_error(&Error::other(wrapped)));
         assert!(!is_pool_activation_fleet_proof_error(&Error::ConfigNotFound));
+    }
+
+    #[test]
+    fn pool_activation_lock_timeout_classifier_unwraps_activation_and_stage_errors() {
+        let pool_timeout = activation_pool_meta_lock_error(rustfs_lock::LockError::timeout(
+            ".rustfs.sys/pool.bin@latest",
+            std::time::Duration::from_secs(5),
+        ));
+        assert!(is_pool_activation_lock_timeout(&pool_timeout));
+
+        let wrapped_stage = crate::data_movement::data_movement_context_error(
+            format!("rebalance meta save failed during init_rebalance_meta: {pool_timeout}"),
+            pool_timeout,
+        );
+        assert!(is_pool_activation_lock_timeout(&wrapped_stage));
+
+        let rebalance_timeout = activation_rebalance_meta_lock_error(rustfs_lock::LockError::timeout(
+            ".rustfs.sys/rebalance.bin@latest",
+            std::time::Duration::from_secs(5),
+        ));
+        assert!(is_pool_activation_lock_timeout(&rebalance_timeout));
+
+        assert!(!is_pool_activation_lock_timeout(&Error::other("disk read failed")));
+        assert!(!is_pool_activation_lock_timeout(&Error::ConfigNotFound));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn multipool_replication_status_writeback_does_not_self_deadlock_or_starve_pool_meta() {
+        use crate::object_api::{ReplicationStatusWritebackCondition, ReplicationStatusWritebackMode};
+        use crate::storage_api_contracts::bucket::{BucketOperations, MakeBucketOptions};
+        use crate::storage_api_contracts::namespace::NamespaceLocking as _;
+        use crate::storage_api_contracts::object::ObjectOperations;
+
+        let (_temp_dirs, store, _other_store) = Box::pin(crate::services::rebalance::test_two_pool_stores(None)).await;
+        let bucket = "multipool-repl-writeback";
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("multi-pool bucket should be created");
+
+        for (pool_idx, object) in [(0usize, "pool0-live.bin"), (1usize, "pool1-live.bin")] {
+            let mut reader = crate::object_api::PutObjReader::from_vec(format!("payload-{pool_idx}").into_bytes());
+            let mut init_meta = HashMap::new();
+            rustfs_utils::http::insert_str(
+                &mut init_meta,
+                rustfs_utils::http::SUFFIX_REPLICATION_TIMESTAMP,
+                "2026-12-09T06:44:00Z".to_string(),
+            );
+            rustfs_utils::http::insert_str(
+                &mut init_meta,
+                rustfs_utils::http::SUFFIX_REPLICATION_STATUS,
+                "arn:test=PENDING;".to_string(),
+            );
+            store.pools[pool_idx]
+                .put_object(
+                    bucket,
+                    object,
+                    &mut reader,
+                    &ObjectOptions {
+                        user_defined: init_meta,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("object should be written to target pool");
+
+            let info = store
+                .get_object_info(bucket, object, &ObjectOptions::default())
+                .await
+                .expect("seeded object should be readable");
+            let expected_generation = info.replication_generation_snapshot();
+
+            let mut eval_metadata = HashMap::new();
+            rustfs_utils::http::insert_str(
+                &mut eval_metadata,
+                rustfs_utils::http::SUFFIX_REPLICATION_STATUS,
+                "arn:test=COMPLETED;".to_string(),
+            );
+            let update_opts = ObjectOptions {
+                eval_metadata: Some(eval_metadata),
+                replication_status_writeback: Some(Box::new(ReplicationStatusWritebackCondition {
+                    expected_generation: expected_generation.clone(),
+                    mode: ReplicationStatusWritebackMode::Update,
+                })),
+                ..Default::default()
+            };
+            let updated =
+                tokio::time::timeout(std::time::Duration::from_secs(2), store.put_object_metadata(bucket, object, &update_opts))
+                    .await
+                    .expect("multi-pool replication status writeback must not self-deadlock on the target write lock")
+                    .expect("multi-pool replication status writeback should persist status");
+            assert_eq!(updated.replication_status_internal.as_deref(), Some("arn:test=COMPLETED;"));
+
+            let validate_opts = ObjectOptions {
+                replication_status_writeback: Some(Box::new(ReplicationStatusWritebackCondition {
+                    expected_generation,
+                    mode: ReplicationStatusWritebackMode::ValidateOnly,
+                })),
+                ..Default::default()
+            };
+            let validated = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                store.put_object_metadata(bucket, object, &validate_opts),
+            )
+            .await
+            .expect("multi-pool validate-only replication writeback must not self-deadlock")
+            .expect("multi-pool validate-only replication writeback should succeed");
+            assert_eq!(validated.replication_status_internal.as_deref(), Some("arn:test=COMPLETED;"));
+        }
+
+        let pool_lock = store.pools[0]
+            .new_ns_lock(RUSTFS_META_BUCKET, POOL_META_NAME)
+            .await
+            .expect("pool metadata lock should be created");
+        let _pool_guard = pool_lock
+            .get_write_lock(std::time::Duration::from_secs(1))
+            .await
+            .expect("pool.bin exclusive lock must remain uncontended after replication writeback");
     }
 
     #[tokio::test]

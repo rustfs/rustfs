@@ -327,6 +327,7 @@ fn contextualize_admin_pool_api_error(
 /// the lock instead of folding it into a generic internal error.
 fn is_lock_timeout(err: &crate::storage_api::error::StorageError) -> bool {
     matches!(err, crate::storage_api::error::StorageError::Lock(rustfs_lock::LockError::Timeout { .. }))
+        || crate::storage_api::capacity::is_pool_activation_lock_timeout(err)
 }
 
 fn decommission_start_api_error(err: crate::storage_api::error::StorageError) -> ApiError {

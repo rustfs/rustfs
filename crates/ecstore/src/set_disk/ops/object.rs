@@ -14028,10 +14028,21 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             self.invalidate_get_object_metadata_cache(bucket, object).await;
         }
 
-        // Guard lock for metadata update
+        // Guard lock for metadata update. Multi-pool callers acquire the fixed
+        // and target object write locks before entering pool capacity admission
+        // and attach them to `opts.write_lock_context`; re-acquiring the target
+        // write lock here when `replication_status_writeback` is set self-deadlocks
+        // the caller while it holds `.rustfs.sys/pool.bin` in shared mode.
         #[cfg(any(test, feature = "test-util"))]
         pause_put_object_commit(bucket, object, PutObjectCommitPause::BeforeMetadata).await;
-        let _lock_guard = if !opts.no_lock || opts.replication_status_writeback.is_some() {
+        let borrowed_replication_write_lock = if opts.no_lock && opts.replication_status_writeback.is_some() {
+            let target_lock =
+                crate::storage_api_contracts::namespace::NamespaceLocking::new_ns_lock(self, bucket, object).await?;
+            opts.borrows_target_write_lock(bucket, object, &target_lock)?
+        } else {
+            false
+        };
+        let _lock_guard = if !opts.no_lock || (opts.replication_status_writeback.is_some() && !borrowed_replication_write_lock) {
             Some(self.acquire_write_lock_diag("put_object_metadata", bucket, object).await?)
         } else {
             None
@@ -14125,6 +14136,11 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 .await?;
         }
         if _lock_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
+            || (borrowed_replication_write_lock
+                && opts
+                    .borrowed_write_guards(bucket, object)
+                    .iter()
+                    .any(|guard| guard.is_lock_lost() || guard.is_released()))
             || opts
                 .namespace_lock_fence
                 .as_ref()
@@ -19293,6 +19309,79 @@ mod metadata_mutation_generation_tests {
             .expect_err("validate-only must not report success after its namespace fence is lost");
         assert!(matches!(lost_fence_error, StorageError::NamespaceLockQuorumUnavailable { .. }));
         assert_eq!(invalidations.count(), 0, "a fenced validate-only path must remain side-effect free");
+    }
+
+    #[tokio::test]
+    async fn replication_status_writeback_reuses_matching_borrowed_write_guard_and_rejects_lost_guard() {
+        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
+        let bucket = "replication-status-borrowed-guard";
+        let object = "live.bin";
+        for disk in &disk_stores {
+            disk.make_volume(bucket).await.expect("bucket volume should be created");
+        }
+
+        let mut reader = PutObjReader::from_vec(b"live payload".to_vec());
+        set_disks
+            .put_object(bucket, object, &mut reader, &ObjectOptions::default())
+            .await
+            .expect("source object should be written");
+        let snapshot = set_disks
+            .get_object_info(bucket, object, &ObjectOptions::default())
+            .await
+            .expect("source object should be readable")
+            .replication_generation_snapshot();
+
+        let ns_lock = set_disks
+            .new_ns_lock(bucket, object)
+            .await
+            .expect("object lock should be created");
+        let borrowed_guard = crate::object_api::WriteCommitGuard::acquire(&ns_lock, get_lock_acquire_timeout())
+            .await
+            .expect("outer write guard should be acquired");
+        let mut opts = ObjectOptions {
+            eval_metadata: Some(replication_metadata(None, None, "arn:test=COMPLETED;")),
+            replication_status_writeback: Some(Box::new(ReplicationStatusWritebackCondition {
+                expected_generation: snapshot.clone(),
+                mode: ReplicationStatusWritebackMode::Update,
+            })),
+            ..Default::default()
+        };
+        opts.add_write_commit_guard(&borrowed_guard);
+
+        let updated =
+            tokio::time::timeout(std::time::Duration::from_secs(2), set_disks.put_object_metadata(bucket, object, &opts))
+                .await
+                .expect("borrowed write guard must prevent self-deadlock on replication status writeback")
+                .expect("replication status writeback should succeed under borrowed write guard");
+        assert_eq!(updated.replication_status_internal.as_deref(), Some("arn:test=COMPLETED;"));
+
+        ns_lock
+            .get_write_lock_quiet(std::time::Duration::from_millis(50))
+            .await
+            .expect_err("outer guard must still be held during borrowed writeback");
+        drop(opts);
+        drop(borrowed_guard);
+
+        let mut raw_guard = ns_lock
+            .get_write_lock(get_lock_acquire_timeout())
+            .await
+            .expect("write lock should be free after outer guard drop");
+        raw_guard.release();
+        let raw_guard = Arc::new(raw_guard);
+        let mut released_opts = ObjectOptions {
+            eval_metadata: Some(replication_metadata(None, None, "arn:test=FAILED;")),
+            replication_status_writeback: Some(Box::new(ReplicationStatusWritebackCondition {
+                expected_generation: snapshot,
+                mode: ReplicationStatusWritebackMode::Update,
+            })),
+            ..Default::default()
+        };
+        released_opts.add_owned_write_lock(raw_guard, bucket, object);
+        let err = set_disks
+            .put_object_metadata(bucket, object, &released_opts)
+            .await
+            .expect_err("released borrowed write guard must be rejected before commit");
+        assert!(matches!(err, StorageError::NamespaceLockQuorumUnavailable { .. }));
     }
 
     #[tokio::test]
