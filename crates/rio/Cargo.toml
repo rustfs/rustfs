@@ -67,7 +67,7 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-th
 rand = { workspace = true, features = ["serde"] }
 http.workspace = true
 hyper.workspace = true
-aes-gcm = { workspace = true, features = ["rand_core"] }
+aws-lc-rs = { workspace = true, features = ["aws-lc-sys"] }
 crc-fast = { workspace = true }
 pin-project-lite.workspace = true
 serde = { workspace = true, features = ["derive"] }
@@ -95,6 +95,8 @@ hex-simd.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+# Builds frames with an independent AES-GCM implementation in tests.
+aes-gcm = { workspace = true }
 md-5 = { workspace = true }
 faster-hex.workspace = true
 rcgen.workspace = true
