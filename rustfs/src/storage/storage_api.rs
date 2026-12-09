@@ -381,7 +381,9 @@ pub(crate) mod rpc_consumer {
     pub(crate) mod node_service {
         pub(crate) use super::super::ecstore_rpc::decode_heal_bucket_rpc_options;
         pub(crate) use super::super::ecstore_rpc::{
-            PEER_REST_POOL_RELOAD_OP, PEER_REST_POOL_RELOAD_PAYLOAD, POOL_RELOAD_SIGNAL_SUBSYSTEM,
+            PEER_REST_POOL_RELOAD_OP, PEER_REST_POOL_RELOAD_PAYLOAD, PEER_REST_SCANNER_RESET_YIELD_OP,
+            PEER_REST_SCANNER_RESET_YIELD_STORE_ID, PEER_REST_SCANNER_RESET_YIELD_TOKEN, PEER_REST_SCANNER_RESET_YIELD_TTL_MS,
+            POOL_RELOAD_SIGNAL_SUBSYSTEM, SCANNER_RESET_YIELD_SIGNAL_SUBSYSTEM,
         };
         pub(crate) use super::super::storage_contracts::{
             SCANNER_ACTIVITY_LEGACY_PROTOCOL_VERSION, SCANNER_ACTIVITY_PREVIOUS_PROTOCOL_VERSION,
@@ -740,8 +742,10 @@ pub(crate) mod ecstore_rpc {
     };
     pub(crate) use rustfs_ecstore::api::rpc::{
         CanonicalSha256Sink, KMS_SIGNAL_SUBSYSTEM, LocalPeerS3Client, MAX_NETWORK_PROBE_BYTES, MAX_NETWORK_PROBE_DURATION,
-        NetworkPeerProbeClient, NetworkPeerProbeError, PEER_REST_POOL_RELOAD_OP, PEER_REST_POOL_RELOAD_PAYLOAD, PEER_RESTDRY_RUN,
-        PEER_RESTSIGNAL, PEER_RESTSUB_SYS, POOL_RELOAD_SIGNAL_SUBSYSTEM, PeerDriveAdmissionView, PeerRestClient, PeerS3Client,
+        NetworkPeerProbeClient, NetworkPeerProbeError, PEER_REST_POOL_RELOAD_OP, PEER_REST_POOL_RELOAD_PAYLOAD,
+        PEER_REST_SCANNER_RESET_YIELD_OP, PEER_REST_SCANNER_RESET_YIELD_STORE_ID, PEER_REST_SCANNER_RESET_YIELD_TOKEN,
+        PEER_REST_SCANNER_RESET_YIELD_TTL_MS, PEER_RESTDRY_RUN, PEER_RESTSIGNAL, PEER_RESTSUB_SYS, POOL_RELOAD_SIGNAL_SUBSYSTEM,
+        PeerDriveAdmissionView, PeerRestClient, PeerS3Client, SCANNER_RESET_YIELD_SIGNAL_SUBSYSTEM,
         SERVICE_SIGNAL_REFRESH_CONFIG, SERVICE_SIGNAL_RELOAD_DYNAMIC, StreamAuthMacTemplate, StreamAuthVersion,
         StreamResponseAuthDomain, TONIC_RPC_PREFIX, check_and_record_signed_rpc_nonce_for_peer, decode_heal_bucket_rpc_options,
         hash_canonical_body, normalize_tonic_rpc_audience, rpc_auth_is_resource_exhausted, rpc_background_admission,

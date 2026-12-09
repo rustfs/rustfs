@@ -911,3 +911,14 @@ fn smoke_fuzz_list_objects_v1_marker_issue_10053() {
         rustfs_fuzz::fuzz_list_objects_v1_marker(input);
     }
 }
+
+#[test]
+fn smoke_fuzz_delete_legacy_ambiguous_issue_9669() {
+    let committed = committed_corpus("fuzz_delete_legacy_ambiguous");
+    for (_, input) in &committed {
+        rustfs_fuzz::fuzz_delete_legacy_ambiguous(input);
+    }
+    for input in synthetic_corpus(0x9669_DEAD_BEEF, 96) {
+        rustfs_fuzz::fuzz_delete_legacy_ambiguous(&input);
+    }
+}

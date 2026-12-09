@@ -24,11 +24,12 @@ use crate::storage::storage_api::rpc_consumer::node_service::STORAGE_CLASS_SUB_S
 use crate::storage::storage_api::rpc_consumer::node_service::{CollectMetricsOpts, MetricType, find_local_disk_by_ref};
 use crate::storage::storage_api::rpc_consumer::node_service::{
     DiskStore, ECStore, Error, KMS_SIGNAL_SUBSYSTEM, LocalPeerS3Client, PEER_REST_POOL_RELOAD_OP, PEER_REST_POOL_RELOAD_PAYLOAD,
-    PEER_RESTDRY_RUN, PEER_RESTSIGNAL, PEER_RESTSUB_SYS, POOL_RELOAD_SIGNAL_SUBSYSTEM, RemoteBackgroundIo,
-    SCANNER_ACTIVITY_LEGACY_PROTOCOL_VERSION, SCANNER_ACTIVITY_PREVIOUS_PROTOCOL_VERSION, SCANNER_ACTIVITY_V6_PROTOCOL_VERSION,
-    SCANNER_ACTIVITY_V7_PROTOCOL_VERSION, SCANNER_PUBLICATION_LEASE_TTL_MS, SERVICE_SIGNAL_REFRESH_CONFIG,
-    SERVICE_SIGNAL_RELOAD_DYNAMIC, StorageDiskRpcExt as _, StorageResult, all_local_disk_path, find_local_disk_by_ref_for_rpc,
-    reload_transition_tier_config, with_remote_background_io,
+    PEER_REST_SCANNER_RESET_YIELD_OP, PEER_REST_SCANNER_RESET_YIELD_STORE_ID, PEER_REST_SCANNER_RESET_YIELD_TOKEN,
+    PEER_REST_SCANNER_RESET_YIELD_TTL_MS, PEER_RESTDRY_RUN, PEER_RESTSIGNAL, PEER_RESTSUB_SYS, POOL_RELOAD_SIGNAL_SUBSYSTEM,
+    RemoteBackgroundIo, SCANNER_ACTIVITY_LEGACY_PROTOCOL_VERSION, SCANNER_ACTIVITY_PREVIOUS_PROTOCOL_VERSION,
+    SCANNER_ACTIVITY_V6_PROTOCOL_VERSION, SCANNER_ACTIVITY_V7_PROTOCOL_VERSION, SCANNER_PUBLICATION_LEASE_TTL_MS,
+    SCANNER_RESET_YIELD_SIGNAL_SUBSYSTEM, SERVICE_SIGNAL_REFRESH_CONFIG, SERVICE_SIGNAL_RELOAD_DYNAMIC, StorageDiskRpcExt as _,
+    StorageResult, all_local_disk_path, find_local_disk_by_ref_for_rpc, reload_transition_tier_config, with_remote_background_io,
 };
 use crate::storage::storage_api::runtime_sources_consumer::{
     EndpointServerPools, HealTopologyFingerprintCache, ServerContextSlot, runtime_sources,
@@ -2835,6 +2836,73 @@ impl Node for NodeService {
                         dry_run,
                     )
                     .await);
+                }
+                if sub_system == SCANNER_RESET_YIELD_SIGNAL_SUBSYSTEM {
+                    let op = vars
+                        .get(PEER_REST_SCANNER_RESET_YIELD_OP)
+                        .map(String::as_str)
+                        .unwrap_or_default();
+                    let Ok(token) = vars
+                        .get(PEER_REST_SCANNER_RESET_YIELD_TOKEN)
+                        .map(String::as_str)
+                        .unwrap_or_default()
+                        .parse::<Uuid>()
+                    else {
+                        return Ok(signal_service_response(false, Some("invalid scanner reset yield token".to_string())));
+                    };
+                    if token.is_nil() {
+                        return Ok(signal_service_response(
+                            false,
+                            Some("scanner reset yield token must not be nil".to_string()),
+                        ));
+                    }
+                    let store_id = match vars.get(PEER_REST_SCANNER_RESET_YIELD_STORE_ID).map(String::as_str) {
+                        None | Some("") => Uuid::nil(),
+                        Some(raw) => match raw.parse::<Uuid>() {
+                            Ok(id) => id,
+                            Err(_) => {
+                                return Ok(signal_service_response(
+                                    false,
+                                    Some("invalid scanner reset yield store id".to_string()),
+                                ));
+                            }
+                        },
+                    };
+                    if !store_id.is_nil()
+                        && let Some(store) = self.resolve_object_store()
+                        && !store.id.is_nil()
+                        && store.id != store_id
+                    {
+                        return Ok(signal_service_response(false, Some("scanner reset yield store id mismatch".to_string())));
+                    }
+                    if dry_run {
+                        return Ok(signal_service_response(true, None));
+                    }
+                    return match op {
+                        "acquire" => {
+                            let ttl_ms = match vars
+                                .get(PEER_REST_SCANNER_RESET_YIELD_TTL_MS)
+                                .map(String::as_str)
+                                .unwrap_or_default()
+                                .parse::<u64>()
+                            {
+                                Ok(ms) if ms > 0 => ms,
+                                _ => {
+                                    return Ok(signal_service_response(
+                                        false,
+                                        Some("invalid scanner reset yield ttl".to_string()),
+                                    ));
+                                }
+                            };
+                            rustfs_scanner::scanner::acquire_scanner_reset_yield(store_id, token, Duration::from_millis(ttl_ms));
+                            Ok(signal_service_response(true, None))
+                        }
+                        "release" => {
+                            rustfs_scanner::scanner::release_scanner_reset_yield(store_id, token);
+                            Ok(signal_service_response(true, None))
+                        }
+                        _ => Ok(signal_service_response(false, Some(format!("unsupported scanner reset yield op: {op}")))),
+                    };
                 }
                 let supported = sub_system == MODULE_SWITCHES_SIGNAL_SUBSYSTEM || supports_dynamic_config_rpc(sub_system);
                 if !supported {
@@ -12599,6 +12667,58 @@ mod tests {
             .into_inner();
         assert!(!response.success);
         assert_eq!(response.error_info.as_deref(), Some("unsupported service signal: 99"));
+    }
+
+    #[tokio::test]
+    async fn signal_service_scanner_reset_yield_validates_and_toggles_lease() {
+        let service = create_test_node_service();
+        let token = Uuid::new_v4();
+        let store_id = Uuid::new_v4();
+        let send_yield = |op: &str, tok: &str, ttl: &str| {
+            let mut vars = HashMap::new();
+            vars.insert(PEER_RESTSIGNAL.to_string(), SERVICE_SIGNAL_RELOAD_DYNAMIC.to_string());
+            vars.insert(PEER_RESTSUB_SYS.to_string(), super::SCANNER_RESET_YIELD_SIGNAL_SUBSYSTEM.to_string());
+            vars.insert(PEER_RESTDRY_RUN.to_string(), "false".to_string());
+            vars.insert(super::PEER_REST_SCANNER_RESET_YIELD_OP.to_string(), op.to_string());
+            vars.insert(super::PEER_REST_SCANNER_RESET_YIELD_TOKEN.to_string(), tok.to_string());
+            vars.insert(super::PEER_REST_SCANNER_RESET_YIELD_TTL_MS.to_string(), ttl.to_string());
+            vars.insert(super::PEER_REST_SCANNER_RESET_YIELD_STORE_ID.to_string(), store_id.to_string());
+            let mut req = Request::new(SignalServiceRequest {
+                vars: Some(Mss { value: vars }),
+            });
+            let body = req.get_ref().canonical_body().expect("signal request should encode");
+            set_tonic_canonical_body_digest(&mut req, &body).expect("digest metadata should encode");
+            mark_v2_authenticated(&mut req);
+            req
+        };
+
+        let bad_token = service
+            .signal_service(send_yield("acquire", "not-a-uuid", "5000"))
+            .await
+            .expect("invalid token should return application error")
+            .into_inner();
+        assert!(!bad_token.success);
+
+        let bad_ttl = service
+            .signal_service(send_yield("acquire", &token.to_string(), "0"))
+            .await
+            .expect("zero ttl should return application error")
+            .into_inner();
+        assert!(!bad_ttl.success);
+
+        let acquired = service
+            .signal_service(send_yield("acquire", &token.to_string(), "5000"))
+            .await
+            .expect("valid acquire should succeed")
+            .into_inner();
+        assert!(acquired.success, "acquire failed: {:?}", acquired.error_info);
+
+        let released = service
+            .signal_service(send_yield("release", &token.to_string(), "0"))
+            .await
+            .expect("valid release should succeed")
+            .into_inner();
+        assert!(released.success, "release failed: {:?}", released.error_info);
     }
 
     #[tokio::test]

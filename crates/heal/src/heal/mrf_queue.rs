@@ -28,7 +28,7 @@
 use super::{DiskStore, HealDiskExt as _, local_disk_map_read};
 use crate::heal::manager::{HealManager, MrfRepairNoticeTarget};
 use crate::heal::storage_api::{
-    EcstoreMrfLifecycleWriterFleetProofToken, ecstore_acquire_mrf_lifecycle_writer_fleet_proof,
+    EcstoreMrfLifecycleWriterFleetProofToken, ecstore_acquire_mrf_lifecycle_writer_fleet_proof, ecstore_is_meta_bucketname,
     ecstore_mrf_lifecycle_writer_fleet_proof_current, ecstore_mrf_lifecycle_writer_fleet_proof_matches,
     ecstore_with_mrf_lifecycle_writer_fleet_proof,
 };
@@ -225,6 +225,9 @@ enum MrfLifecycleCommand {
         anchor: MrfDurableRepairAnchor,
         transaction: Uuid,
     },
+    BlockDeleteLegacyAmbiguous {
+        anchor: MrfDurableRepairAnchor,
+    },
     Get {
         id: Uuid,
         _permit: tokio::sync::OwnedSemaphorePermit,
@@ -259,6 +262,13 @@ pub(super) fn note_delete_generation_conflict(anchor: &MrfDurableRepairAnchor, t
             anchor: anchor.clone(),
             transaction,
         });
+    }
+}
+
+pub(super) fn note_delete_legacy_ambiguous(anchor: &MrfDurableRepairAnchor) {
+    if let Some(sender) = GLOBAL_MRF_LIFECYCLE_SENDER.get() {
+        // A busy controller still owns the active responsibility and will retry it.
+        let _ = sender.try_send(MrfLifecycleCommand::BlockDeleteLegacyAmbiguous { anchor: anchor.clone() });
     }
 }
 
@@ -1453,6 +1463,10 @@ struct MrfRuntime {
 
 impl MrfRuntime {
     fn admit_best_effort(&mut self, intent: MrfIntent) {
+        if ecstore_is_meta_bucketname(intent.bucket.as_ref()) {
+            rustfs_common::mrf_channel::release_mrf_intent(&intent);
+            return;
+        }
         if intent.kind.is_durable() {
             if self.admit_partial_write(intent.clone(), None).is_err() {
                 rustfs_common::mrf_channel::release_mrf_intent(&intent);
@@ -1520,6 +1534,10 @@ impl MrfRuntime {
         intent: MrfIntent,
         source_bucket_incarnation_id: Option<Uuid>,
     ) -> Result<(), MrfDurableAdmissionError> {
+        if ecstore_is_meta_bucketname(intent.bucket.as_ref()) {
+            rustfs_common::mrf_channel::release_mrf_intent(&intent);
+            return Err(MrfDurableAdmissionError::InvalidIdentity);
+        }
         if !self.replay_readable || self.partial_writes.pending_lifecycle_transition.is_some() {
             return Err(MrfDurableAdmissionError::Persistence);
         }
@@ -1548,7 +1566,9 @@ impl MrfRuntime {
             node_local: true,
             checkpoint_owner: self.runtime_checkpoint.map(|(owner, _)| owner),
             checkpoint_sequence: self.runtime_checkpoint.map(|(_, sequence)| sequence),
-            held_count: lifecycle.held_count + lifecycle.blocked_delete_generation_count,
+            held_count: lifecycle.held_count
+                + lifecycle.blocked_delete_generation_count
+                + lifecycle.blocked_delete_legacy_ambiguous_count,
             legacy_generation_unknown_count: lifecycle.legacy_generation_unknown_count,
             bucket_incarnation_changed_count: lifecycle.bucket_incarnation_changed_count,
             operator_accepted_count: lifecycle.operator_accepted_count,
@@ -1735,6 +1755,9 @@ impl MrfRuntime {
         match command {
             MrfLifecycleCommand::BlockDeleteGenerationConflict { anchor, transaction } => {
                 self.partial_writes.park_delete_generation_conflict(&anchor, transaction);
+            }
+            MrfLifecycleCommand::BlockDeleteLegacyAmbiguous { anchor } => {
+                self.partial_writes.park_delete_legacy_ambiguous(&anchor);
             }
             MrfLifecycleCommand::List {
                 after,
@@ -2596,7 +2619,20 @@ async fn replay_into(
     let mut accepted_without_durable_anchor = false;
     let mut durable_replay_anchors = Vec::new();
     let mut partial_writes = Vec::new();
+    let mut retired_system_metadata = 0usize;
     for mut intent in intents {
+        if ecstore_is_meta_bucketname(intent.bucket.as_ref()) {
+            // System metadata buckets (`.rustfs.sys` / `.minio.sys`) have no
+            // user-bucket incarnation and cannot be discharged by user-bucket
+            // MRF proofs. Retire pre-existing replay entries cleanly so they do
+            // not persist forever as `legacy_generation_unknown`.
+            if intent.kind.is_durable() {
+                let _ = intent_digest(&intent).and_then(|digest| take_lifecycle_record(&mut lifecycle, digest));
+            }
+            rustfs_common::mrf_channel::release_mrf_intent(&intent);
+            retired_system_metadata = retired_system_metadata.saturating_add(1);
+            continue;
+        }
         if intent.kind.is_durable() {
             if !matches!(
                 rustfs_common::mrf_channel::try_rearm_mrf_replay_intent(&mut intent),
@@ -2622,6 +2658,15 @@ async fn replay_into(
                 rustfs_common::mrf_channel::release_mrf_intent(&intent);
             }
         }
+    }
+    if retired_system_metadata > 0 {
+        tracing::info!(
+            target: "rustfs::heal::mrf",
+            retired_system_metadata,
+            "Retired pre-existing system-metadata MRF responsibilities during startup replay"
+        );
+        counter!("rustfs_heal_mrf_retired_system_metadata_total")
+            .increment(u64::try_from(retired_system_metadata).unwrap_or(u64::MAX));
     }
     if lifecycle.values().any(|records| !records.is_empty()) {
         rearm_incomplete = true;
@@ -3082,7 +3127,8 @@ async fn finalize_mrf_consumer(
     while let Some(command) = lifecycle_receiver.recv().await {
         match command {
             // Replay re-inspects the durable receipts after restart.
-            MrfLifecycleCommand::BlockDeleteGenerationConflict { .. } => {}
+            MrfLifecycleCommand::BlockDeleteGenerationConflict { .. }
+            | MrfLifecycleCommand::BlockDeleteLegacyAmbiguous { .. } => {}
             MrfLifecycleCommand::Get { response, .. } => {
                 let _ = response.send(Err(MrfLifecycleControlError::Unavailable));
             }

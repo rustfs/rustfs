@@ -3605,6 +3605,10 @@ impl BucketMetadataSys {
     }
 
     pub async fn get_config(&self, bucket: &str) -> Result<(Arc<BucketMetadata>, bool)> {
+        if is_meta_bucketname(bucket) {
+            return Err(Error::ConfigNotFound);
+        }
+
         let has_bm = {
             let map = self.metadata_map.read().await;
             map.get(bucket).cloned()
@@ -3877,6 +3881,10 @@ impl BucketMetadataSys {
     }
 
     async fn get_bucket_incarnation_id(&self, bucket: &str) -> Result<Uuid> {
+        if is_meta_bucketname(bucket) {
+            return Err(Error::BucketNotFound(bucket.to_string()));
+        }
+
         let authority = self.get_metadata_authority(bucket).await?;
         if let BucketMetadataAuthority::Authoritative(metadata) = &authority
             && metadata.bucket_incarnation_sidecar
@@ -3904,12 +3912,18 @@ impl BucketMetadataSys {
     }
 
     async fn get_bucket_incarnation_id_from_disk(&self, bucket: &str) -> Result<Uuid> {
+        if is_meta_bucketname(bucket) {
+            return Err(Error::BucketNotFound(bucket.to_string()));
+        }
         let incarnation_id = self.find_bucket_incarnation_id_from_disk(bucket).await?;
         Self::require_bucket_incarnation_id(bucket, incarnation_id)
     }
 
     fn find_bucket_incarnation_id_from_disk<'a>(&'a self, bucket: &'a str) -> BoxFuture<'a, Result<Option<Uuid>>> {
         Box::pin(async move {
+            if is_meta_bucketname(bucket) {
+                return Ok(None);
+            }
             let _transaction_guard = acquire_metadata_transaction_guard(
                 self.object_store(),
                 bucket,
@@ -4008,6 +4022,10 @@ impl BucketMetadataSys {
     }
 
     async fn get_metadata_authority(&self, bucket: &str) -> Result<BucketMetadataAuthority> {
+        if is_meta_bucketname(bucket) {
+            return Ok(BucketMetadataAuthority::MissingBucket);
+        }
+
         // Bind before matching: holding the map guard across the migration would
         // deadlock on the publish write.
         let cached = self.metadata_map.read().await.get(bucket).cloned();
@@ -4117,6 +4135,9 @@ impl BucketMetadataSys {
 
     fn migrate_legacy_metadata<'a>(&'a self, bucket: &'a str) -> BoxFuture<'a, Result<BucketMetadataAuthority>> {
         Box::pin(async move {
+            if is_meta_bucketname(bucket) {
+                return Ok(BucketMetadataAuthority::MissingBucket);
+            }
             let _transaction_guard = acquire_metadata_transaction_guard(
                 self.object_store(),
                 bucket,
@@ -8676,5 +8697,52 @@ mod tests {
 
         let levels = captured.lock().expect("capture lock");
         assert_eq!(*levels, vec![Level::WARN, Level::WARN, Level::ERROR]);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn issue_9629_meta_bucket_incarnation_lookup_does_not_fabricate_sidecar() {
+        let (dirs, ecstore) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(ecstore.clone(), Vec::new()).await;
+        let sys_lock = bucket_metadata_sys_of(&ecstore.ctx).expect("initialized bucket_metadata_sys");
+        let sys = sys_lock.read().await.clone();
+
+        for meta_bucket in [RUSTFS_META_BUCKET, crate::disk::MIGRATING_META_BUCKET] {
+            assert!(
+                matches!(sys.get_config(meta_bucket).await, Err(Error::ConfigNotFound)),
+                "meta bucket {meta_bucket} must not load or fabricate user bucket config"
+            );
+            assert!(
+                matches!(sys.get_metadata_authority(meta_bucket).await, Ok(BucketMetadataAuthority::MissingBucket)),
+                "meta bucket {meta_bucket} must not be classified as Fabricated user bucket metadata"
+            );
+            assert!(
+                matches!(sys.get_bucket_incarnation_id(meta_bucket).await, Err(Error::BucketNotFound(_))),
+                "meta bucket {meta_bucket} must never mint a user bucket incarnation id"
+            );
+            assert!(
+                matches!(sys.get_bucket_incarnation_id_from_disk(meta_bucket).await, Err(Error::BucketNotFound(_))),
+                "meta bucket {meta_bucket} disk incarnation lookup must fail closed"
+            );
+            assert_eq!(
+                sys.find_bucket_incarnation_id_from_disk(meta_bucket)
+                    .await
+                    .expect("meta bucket disk probe should return Ok(None)"),
+                None,
+                "meta bucket {meta_bucket} must have no user bucket incarnation on disk"
+            );
+            assert!(
+                matches!(sys.migrate_legacy_metadata(meta_bucket).await, Ok(BucketMetadataAuthority::MissingBucket)),
+                "meta bucket {meta_bucket} must never undergo legacy user-bucket metadata migration"
+            );
+            for dir in &dirs {
+                let meta_self_dir = dir.path().join(RUSTFS_META_BUCKET).join("buckets").join(meta_bucket);
+                assert!(
+                    !meta_self_dir.exists(),
+                    "meta bucket lookup must not persist bogus sidecar metadata at {}",
+                    meta_self_dir.display()
+                );
+            }
+        }
     }
 }

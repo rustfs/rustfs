@@ -478,6 +478,23 @@ impl HealManager {
                                 "Committed delete conflicts with the live object generation"
                             );
                         }
+                        Err(e @ Error::Storage(crate::heal::StorageError::DeleteRecoveryLegacyAmbiguous)) => {
+                            let (bucket, object, version_id) = task.heal_type.failure_identity();
+                            demote_to_debug_when!(!task.should_log_failure(e), error, target: "rustfs::heal::manager", {
+                                event = EVENT_HEAL_SCHEDULER_STATE,
+                                component = LOG_COMPONENT_HEAL,
+                                subsystem = LOG_SUBSYSTEM_MANAGER,
+                                state = "blocked_delete_legacy_ambiguous",
+                                task_id,
+                                heal_type = %task_type_label,
+                                set = %task_set_label,
+                                bucket,
+                                object,
+                                version_id = ?version_id,
+                                error = %e,
+                                "Delete recovery found an ambiguous legacy residue; operator inspection is required"
+                            });
+                        }
                         Err(e @ Error::LegacyMrfUnverified { .. }) => {
                             warn!(
                                 target: "rustfs::heal::manager",
@@ -725,6 +742,20 @@ impl HealManager {
                                     && Some(anchor.bucket_incarnation_id) == task.expected_mrf_bucket_incarnation_id
                                 {
                                     crate::heal::mrf_queue::note_delete_generation_conflict(anchor, *transaction);
+                                }
+                            }
+                        }
+                        if matches!(completed_status, HealTaskStatus::Failed { .. })
+                            && matches!(&result, Err(Error::Storage(crate::heal::StorageError::DeleteRecoveryLegacyAmbiguous)))
+                        {
+                            let (bucket, object, _) = task.heal_type.failure_identity();
+                            for anchor in notice_targets.iter().filter_map(|target| target.durable_anchor.as_ref()) {
+                                if anchor.kind == rustfs_common::mrf_channel::MrfKind::PartialWrite
+                                    && anchor.bucket.as_ref() == bucket
+                                    && anchor.object.as_ref() == object
+                                    && Some(anchor.bucket_incarnation_id) == task.expected_mrf_bucket_incarnation_id
+                                {
+                                    crate::heal::mrf_queue::note_delete_legacy_ambiguous(anchor);
                                 }
                             }
                         }

@@ -81,6 +81,14 @@ pub(super) enum ResponsibilityState {
         transaction: Uuid,
         since_ms: u64,
     },
+    // Ambiguous legacy delete residue is preserved on disk for operator
+    // inspection. Replay the active obligation and re-inspect on restart,
+    // including when rolling back to a V1 reader.
+    #[serde(skip)]
+    BlockedDeleteLegacyAmbiguous {
+        bucket_incarnation_id: Uuid,
+        since_ms: u64,
+    },
     SourceAndCurrentGenerationUnknown {
         since_ms: u64,
         next_probe_at_ms: u64,
@@ -118,7 +126,7 @@ impl ResponsibilityState {
 
     fn estimated_bytes(&self) -> usize {
         match self {
-            Self::Active {} | Self::BlockedDeleteGenerationConflict { .. } => 0,
+            Self::Active {} | Self::BlockedDeleteGenerationConflict { .. } | Self::BlockedDeleteLegacyAmbiguous { .. } => 0,
             Self::SourceAndCurrentGenerationUnknown { .. } => 2 * std::mem::size_of::<u64>() + std::mem::size_of::<u32>(),
             Self::HeldUnverifiedLegacy { .. } => std::mem::size_of::<Uuid>() + std::mem::size_of::<u64>(),
             Self::LegacyGenerationUnknown { .. } => std::mem::size_of::<Uuid>() + std::mem::size_of::<u64>(),
@@ -136,6 +144,9 @@ impl ResponsibilityState {
         match self {
             Self::Active {} | Self::SourceAndCurrentGenerationUnknown { .. } => None,
             Self::BlockedDeleteGenerationConflict {
+                bucket_incarnation_id, ..
+            }
+            | Self::BlockedDeleteLegacyAmbiguous {
                 bucket_incarnation_id, ..
             }
             | Self::HeldUnverifiedLegacy {
@@ -179,7 +190,8 @@ impl ResponsibilityCheckpoint {
         }
         match &self.state {
             ResponsibilityState::Active {} => true,
-            ResponsibilityState::BlockedDeleteGenerationConflict { .. } => false,
+            ResponsibilityState::BlockedDeleteGenerationConflict { .. }
+            | ResponsibilityState::BlockedDeleteLegacyAmbiguous { .. } => false,
             ResponsibilityState::SourceAndCurrentGenerationUnknown { .. } => self.source_bucket_incarnation_id.is_none(),
             ResponsibilityState::HeldUnverifiedLegacy {
                 bucket_incarnation_id, ..
@@ -306,6 +318,7 @@ fn retirement_source(entry: &Responsibility) -> Option<Uuid> {
 pub(super) struct PartialWriteLifecycleSummary {
     pub held_count: usize,
     pub blocked_delete_generation_count: usize,
+    pub blocked_delete_legacy_ambiguous_count: usize,
     pub legacy_generation_unknown_count: usize,
     pub bucket_incarnation_changed_count: usize,
     pub operator_accepted_count: usize,
@@ -596,6 +609,16 @@ impl PartialWrites {
         )
     }
 
+    pub(super) fn park_delete_legacy_ambiguous(&mut self, anchor: &MrfDurableRepairAnchor) -> bool {
+        self.park(
+            anchor,
+            ResponsibilityState::BlockedDeleteLegacyAmbiguous {
+                bucket_incarnation_id: anchor.bucket_incarnation_id,
+                since_ms: unix_now_ms(),
+            },
+        )
+    }
+
     fn park(&mut self, anchor: &MrfDurableRepairAnchor, state: ResponsibilityState) -> bool {
         let key = PartialWriteKey::from_anchor(anchor);
         let Some(entry) = self.entries.get_mut(&key) else {
@@ -624,6 +647,7 @@ impl PartialWrites {
                     }
                 }
                 ResponsibilityState::BlockedDeleteGenerationConflict { .. } => summary.blocked_delete_generation_count += 1,
+                ResponsibilityState::BlockedDeleteLegacyAmbiguous { .. } => summary.blocked_delete_legacy_ambiguous_count += 1,
                 ResponsibilityState::HeldUnverifiedLegacy { since_ms, .. } => {
                     summary.held_count += 1;
                     summary.oldest_unverified_legacy_enqueued_at_ms = Some(
@@ -661,7 +685,8 @@ impl PartialWrites {
                     source_bucket_incarnation_id: entry.source_bucket_incarnation_id,
                     last_operator_acceptance: entry.last_operator_acceptance.clone(),
                     state: match entry.state {
-                        ResponsibilityState::BlockedDeleteGenerationConflict { .. } => ResponsibilityState::Active {},
+                        ResponsibilityState::BlockedDeleteGenerationConflict { .. }
+                        | ResponsibilityState::BlockedDeleteLegacyAmbiguous { .. } => ResponsibilityState::Active {},
                         _ => entry.state.clone(),
                     },
                 })
@@ -786,6 +811,9 @@ impl PartialWrites {
             ResponsibilityState::Active {} => return Err("responsibility is not held as unverified legacy"),
             ResponsibilityState::BlockedDeleteGenerationConflict { .. } => {
                 return Err("delete generation conflict requires recheck");
+            }
+            ResponsibilityState::BlockedDeleteLegacyAmbiguous { .. } => {
+                return Err("ambiguous delete residue requires inspection and recheck");
             }
             ResponsibilityState::SourceAndCurrentGenerationUnknown { .. } => {
                 return Err("current bucket incarnation is unresolved");
@@ -1029,6 +1057,10 @@ impl PartialWrites {
                 since_ms,
                 ..
             } => ("blocked_delete_generation_conflict", Some(*bucket_incarnation_id), Some(*since_ms)),
+            ResponsibilityState::BlockedDeleteLegacyAmbiguous {
+                bucket_incarnation_id,
+                since_ms,
+            } => ("blocked_delete_legacy_ambiguous", Some(*bucket_incarnation_id), Some(*since_ms)),
             ResponsibilityState::SourceAndCurrentGenerationUnknown { since_ms, .. } => {
                 ("source_and_current_generation_unknown", None, Some(*since_ms))
             }
@@ -1740,6 +1772,7 @@ mod tests {
         let expected = PartialWriteLifecycleSummary {
             held_count: 2,
             blocked_delete_generation_count: 0,
+            blocked_delete_legacy_ambiguous_count: 0,
             legacy_generation_unknown_count: 3,
             bucket_incarnation_changed_count: 1,
             operator_accepted_count: 2,
@@ -2238,6 +2271,66 @@ mod tests {
             .expect("inspect blocked responsibility");
         assert_eq!(row.status, "blocked_delete_generation_conflict");
         assert_eq!(row.delete_transaction_id, Some(transaction));
+
+        let mut replay = PartialWrites::default();
+        replay
+            .admit_with_source_incarnation(original.clone(), Some(source), 1, 8192)
+            .expect("replay durable intent");
+        assert!(replay.restore_state(&original, record));
+        replay.mark_persisted();
+        assert_eq!(replay.ready_keys(Instant::now(), 1), [PartialWriteKey::from_anchor(&anchor)]);
+    }
+
+    #[test]
+    fn delete_legacy_ambiguous_stops_dispatch_and_rechecks_the_same_responsibility_on_replay() {
+        let original = intent("delete-legacy-ambiguous");
+        let source = Uuid::new_v4();
+        let anchor = MrfDurableRepairAnchor::from_intent(&original, source).expect("source-bound responsibility");
+        let mut writes = PartialWrites::default();
+        writes
+            .admit_with_source_incarnation(original.clone(), Some(source), 1, 8192)
+            .expect("admit responsibility");
+        writes.mark_persisted();
+        writes
+            .entries
+            .get_mut(&PartialWriteKey::from_anchor(&anchor))
+            .expect("admitted entry")
+            .anchor = Some(anchor.clone());
+        let before = writes.checkpoint_records(super::super::intent_digest);
+        let stale = MrfDurableRepairAnchor::from_intent(&intent("delete-legacy-ambiguous"), source).expect("another lease");
+        assert!(!writes.park_delete_legacy_ambiguous(&stale));
+        assert!(writes.park_delete_legacy_ambiguous(&anchor));
+        assert!(writes.ready_keys(Instant::now() + Duration::from_secs(3600), 1).is_empty());
+        let summary = writes.lifecycle_summary();
+        assert_eq!(summary.blocked_delete_legacy_ambiguous_count, 1);
+        let checkpoint = writes.checkpoint_records(super::super::intent_digest);
+        assert_eq!(checkpoint, before, "the original obligation remains readable by older peers");
+        let record = checkpoint.first().expect("retained responsibility");
+        let row = writes
+            .responsibility(record.responsibility_id)
+            .expect("inspect blocked responsibility");
+        assert_eq!(row.status, "blocked_delete_legacy_ambiguous");
+        assert_eq!(row.bucket_incarnation_id, Some(source));
+        assert!(row.held_since_ms.is_some());
+        assert_eq!(row.delete_transaction_id, None);
+        assert!(
+            writes
+                .record_operator_acceptance(
+                    8192,
+                    MrfLegacyRiskAcceptanceRequest {
+                        responsibility_id: record.responsibility_id,
+                        expected_bucket_incarnation_id: source,
+                        acknowledge_unknown_source_incarnation: false,
+                        acknowledge_incarnation_mismatch: false,
+                        actor: "operator".to_owned(),
+                        reason: "attempt acceptance".to_owned(),
+                        reference: "TICKET-9669".to_owned(),
+                        request_id: Uuid::new_v4(),
+                    },
+                )
+                .is_err(),
+            "ambiguous delete residue must require inspection and recheck instead of risk acceptance"
+        );
 
         let mut replay = PartialWrites::default();
         replay

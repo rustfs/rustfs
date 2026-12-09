@@ -20,6 +20,8 @@ mod core;
 mod http1_etag;
 pub use http1_etag::fuzz_http1_etag;
 #[cfg(feature = "core")]
+mod delete_legacy_ambiguous;
+#[cfg(feature = "core")]
 mod extract_quota;
 #[cfg(feature = "core")]
 mod filemeta_version_history;
@@ -41,6 +43,8 @@ pub use core::{
     fuzz_delete_options_and_bulk_paths, fuzz_filemeta_decode, fuzz_filemeta_version_and_null_marker, fuzz_iam_policy_eval,
     fuzz_kms_envelope, fuzz_s3_sigv4_and_xml, validate_xml_envelope_bounds,
 };
+#[cfg(feature = "core")]
+pub use delete_legacy_ambiguous::fuzz_delete_legacy_ambiguous;
 #[cfg(feature = "core")]
 pub use extract_quota::fuzz_extract_quota;
 #[cfg(feature = "core")]
