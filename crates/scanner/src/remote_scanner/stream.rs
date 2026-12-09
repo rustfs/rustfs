@@ -769,8 +769,15 @@ where
     let ctx = budget.token();
     let phase = Arc::new(AtomicU8::new(RemoteScannerPhase::Scanning as u8));
     let phase_changed = Arc::new(Notify::new());
-    let scan = scan_and_persist_local_bucket(disk, ctx, budget.clone(), phase.clone(), phase_changed.clone(), request);
-    tokio::pin!(scan);
+    let mut scan = Box::pin(scan_and_persist_local_bucket(
+        disk,
+        ctx,
+        parent.clone(),
+        budget.clone(),
+        phase.clone(),
+        phase_changed.clone(),
+        request,
+    ));
 
     let mut heartbeat = tokio::time::interval_at(Instant::now() + heartbeat_interval, heartbeat_interval);
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -920,9 +927,18 @@ async fn remote_disk_belongs_to_set(disk: &Disk, set: &crate::SetDisks) -> bool 
     }
 }
 
+struct LocalScanCancellation {
+    /// Cancels on either parent abort/disconnect or scan budget exhaustion.
+    scan: CancellationToken,
+    /// Cancels only on parent abort/disconnect so budget-exhausted partial
+    /// checkpoints still persist while server shutdown aborts promptly.
+    abort: CancellationToken,
+}
+
 async fn scan_and_persist_local_bucket(
     disk: Arc<Disk>,
     ctx: CancellationToken,
+    abort: CancellationToken,
     budget: Arc<ScannerCycleBudget>,
     phase: Arc<AtomicU8>,
     phase_changed: Arc<Notify>,
@@ -930,18 +946,20 @@ async fn scan_and_persist_local_bucket(
 ) -> std::result::Result<RemoteScannerFrameResult, RemoteScannerServerError> {
     let store = resolve_scanner_object_store_handle()
         .ok_or_else(|| RemoteScannerServerError::worker("remote namespace scanner object layer is unavailable"))?;
-    scan_and_persist_local_bucket_with_store(disk, ctx, budget, phase, phase_changed, request, store).await
+    let cancel = LocalScanCancellation { scan: ctx, abort };
+    scan_and_persist_local_bucket_with_store(disk, cancel, budget, phase, phase_changed, request, store).await
 }
 
 async fn scan_and_persist_local_bucket_with_store(
     disk: Arc<Disk>,
-    ctx: CancellationToken,
+    cancel: LocalScanCancellation,
     budget: Arc<ScannerCycleBudget>,
     phase: Arc<AtomicU8>,
     phase_changed: Arc<Notify>,
     request: RemoteScannerRequestWire,
     store: Arc<crate::ECStore>,
 ) -> std::result::Result<RemoteScannerFrameResult, RemoteScannerServerError> {
+    let LocalScanCancellation { scan: ctx, abort } = cancel;
     let RemoteScannerRequestWire {
         bucket,
         next_cycle,
@@ -1329,6 +1347,11 @@ async fn scan_and_persist_local_bucket_with_store(
             }
         }
     };
+    if abort.is_cancelled() {
+        return Err(RemoteScannerServerError::retry_bucket(
+            "remote namespace scanner cancelled before persistence",
+        ));
+    }
     let (cache, partial_result) = classify_remote_usage_watch_outcome(
         &store,
         outcome,
@@ -1373,15 +1396,41 @@ async fn scan_and_persist_local_bucket_with_store(
         .map_err(|err| {
             RemoteScannerServerError::worker(format!("remote namespace scanner leader fence verification failed: {err}"))
         })?;
+    if abort.is_cancelled() {
+        return Err(RemoteScannerServerError::retry_bucket(
+            "remote namespace scanner cancelled before cache save",
+        ));
+    }
     RemoteScannerServerError::check_scan_source(&disk)?;
     let done_save = Metrics::time(Metric::SaveUsage);
     // Each physical main/backup PUT must still prove the epoch captured before
     // the scan. A movement transition that starts and ends during the scan
     // therefore cannot admit the stale cache under the new epoch.
-    let save_result = cache
-        .save_with_revisions_for_epoch(set.clone(), &cache_name, &revisions, expected_publication_epoch, CancellationToken::new())
-        .await;
+    // Pass `abort` (parent disconnect/shutdown token, distinct from the
+    // budget-exhaustion `ctx` token) so budget-exhausted partial scans can
+    // still persist checkpoints while disconnect or server shutdown aborts
+    // persistence immediately instead of stalling graceful HTTP drain.
+    let save_future = Box::pin(cache.save_with_revisions_for_epoch(
+        set.clone(),
+        &cache_name,
+        &revisions,
+        expected_publication_epoch,
+        abort.clone(),
+    ));
+    let save_result = tokio::select! {
+        biased;
+        _ = abort.cancelled() => Err(StorageError::Io(IoError::new(
+            ErrorKind::Interrupted,
+            "remote namespace scanner cancelled during cache persistence",
+        ))),
+        result = save_future => result,
+    };
     done_save();
+    if abort.is_cancelled() {
+        return Err(RemoteScannerServerError::retry_bucket(
+            "remote namespace scanner cancelled during cache persistence",
+        ));
+    }
     if let Err(err) = save_result {
         if crate::scanner_io::scanner_bucket_generation_is_retired(
             &set,

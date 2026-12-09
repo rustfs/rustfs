@@ -829,6 +829,16 @@ pub fn refresh_local_disks_for_topology_reload(
     Box::pin(async move { runtime_sources::refresh_local_disk_maps_for_reload(instance_ctx, endpoint_pools).await })
 }
 
+/// Narrow active `local_disk_set_drives` to `prefix_pools` during staged rolling
+/// multi-pool expansion while keeping appended-pool local drives open in
+/// `local_disk_map` for internode format RPCs.
+pub async fn stage_prefix_local_disks_preserving_rpc_map(
+    instance_ctx: &Arc<InstanceContext>,
+    prefix_pools: EndpointServerPools,
+) -> Result<()> {
+    runtime_sources::stage_prefix_local_disks_preserving_rpc_map(instance_ctx, prefix_pools).await
+}
+
 fn build_lock_clients_map(endpoint_pools: &EndpointServerPools) -> HashMap<String, Arc<dyn LockClient>> {
     let mut unique_endpoints: HashMap<String, &Endpoint> = HashMap::new();
 

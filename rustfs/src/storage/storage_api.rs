@@ -824,7 +824,8 @@ pub(crate) mod ecstore_storage {
         PoolGeometrySummary, SCANNER_PUBLICATION_LEASE_TTL_MS, ScannerDataMovementPauseStatus, TopologyDiff, TopologyReloadMode,
         TopologyTransitionKind, all_local_disk, all_local_disk_path, analyze_topology_transition, find_local_disk_by_ref,
         find_local_disk_by_ref_for_rpc, find_local_disk_by_ref_for_scanner_rpc, init_local_disks_with_instance_ctx,
-        init_lock_clients, prewarm_local_disk_id_map_with_instance_ctx, summarize_endpoint_pools,
+        init_lock_clients, prewarm_local_disk_id_map_with_instance_ctx, refresh_lock_clients,
+        stage_prefix_local_disks_preserving_rpc_map, summarize_endpoint_pools,
     };
 }
 
@@ -1556,6 +1557,17 @@ fn configure_object_encryption_resolver(context: &InstanceContext) {
 
 pub(crate) fn init_lock_clients(endpoint_pools: EndpointServerPools) {
     ecstore_storage::init_lock_clients(endpoint_pools);
+}
+
+pub(crate) fn refresh_lock_clients(endpoint_pools: EndpointServerPools) {
+    ecstore_storage::refresh_lock_clients(endpoint_pools);
+}
+
+pub(crate) async fn stage_prefix_local_disks_preserving_rpc_map(
+    instance_ctx: &Arc<InstanceContext>,
+    prefix_pools: EndpointServerPools,
+) -> Result<()> {
+    ecstore_storage::stage_prefix_local_disks_preserving_rpc_map(instance_ctx, prefix_pools).await
 }
 
 pub(crate) fn new_global_notification_sys(endpoint_pools: EndpointServerPools) -> BoxFuture<'static, Result<()>> {

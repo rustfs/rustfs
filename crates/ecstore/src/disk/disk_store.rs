@@ -596,6 +596,15 @@ impl DiskStoreRenameDataExt for LocalDiskWrapper {
 }
 
 impl LocalDiskWrapper {
+    pub(crate) async fn read_all_control_metadata(&self, volume: &str, path: &str) -> Result<Bytes> {
+        self.track_disk_health_with_op(
+            "read_all",
+            || async { self.disk.read_all(volume, path).await },
+            get_drive_metadata_timeout(),
+        )
+        .await
+    }
+
     pub(in crate::disk) async fn delete_version_with_namespace_owner(
         &self,
         volume: &str,
@@ -908,6 +917,10 @@ pub struct DiskHealthTracker {
     /// Number of active local `monitor_disk_status` tasks managing recovery hysteresis.
     recovery_monitors_active: AtomicU32,
     transition_lock: std::sync::Mutex<()>,
+    /// Cancellation token cancelled whenever this disk enters `DISK_HEALTH_FAULTY`,
+    /// replaced with a fresh token once the drive recovers. Allows streaming writers
+    /// to wake immediately when a single disk faults (including `Nx1` topologies).
+    faulty_token: std::sync::Mutex<tokio_util::sync::CancellationToken>,
     /// Last authenticated peer boot epoch observed while this drive was Online.
     last_online_boot_epoch: std::sync::Mutex<Option<Uuid>>,
     #[cfg(test)]
@@ -1464,6 +1477,7 @@ impl DiskHealthTracker {
             online_recovery_epoch: AtomicU64::new(0),
             recovery_monitors_active: AtomicU32::new(0),
             transition_lock: std::sync::Mutex::new(()),
+            faulty_token: std::sync::Mutex::new(tokio_util::sync::CancellationToken::new()),
             last_online_boot_epoch: std::sync::Mutex::new(None),
             #[cfg(test)]
             test_forced_offline: AtomicBool::new(false),
@@ -1542,6 +1556,16 @@ impl DiskHealthTracker {
         unpack_health_state(self.state_snapshot.load(Ordering::Acquire)).1 == DISK_HEALTH_FAULTY
     }
 
+    /// Returns a cancellation token cancelled as soon as this disk transitions into
+    /// `DISK_HEALTH_FAULTY` (and already cancelled if currently faulty). A fresh
+    /// uncancelled token is issued once the drive recovers.
+    pub(crate) fn faulty_token(&self) -> tokio_util::sync::CancellationToken {
+        self.faulty_token
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     pub(crate) fn is_recovery_monitor_active(&self) -> bool {
         self.recovery_monitors_active.load(Ordering::Acquire) > 0
     }
@@ -1554,6 +1578,14 @@ impl DiskHealthTracker {
         .0;
         self.runtime_state.store(runtime_state as u32, Ordering::Release);
         self.status.store(status, Ordering::Release);
+        {
+            let mut token = self.faulty_token.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if status == DISK_HEALTH_FAULTY {
+                token.cancel();
+            } else if token.is_cancelled() {
+                *token = tokio_util::sync::CancellationToken::new();
+            }
+        }
         if prev_state != RuntimeDriveHealthState::Online && runtime_state == RuntimeDriveHealthState::Online {
             self.online_recovery_epoch.fetch_add(1, Ordering::AcqRel);
         }
@@ -4428,7 +4460,7 @@ impl DiskAPI for LocalDiskWrapper {
             "rename_part",
             DiskMetricMutation::Write,
             || async { self.disk.rename_part(src_volume, src_path, dst_volume, dst_path, meta).await },
-            get_max_timeout_duration(),
+            get_drive_metadata_timeout(),
         )
         .await
     }
@@ -4463,7 +4495,7 @@ impl DiskAPI for LocalDiskWrapper {
                     .prepare_part_transaction(src_volume, src_path, dst_volume, dst_path, meta)
                     .await
             },
-            get_max_timeout_duration(),
+            get_drive_metadata_timeout(),
         )
         .await
     }
@@ -4473,7 +4505,7 @@ impl DiskAPI for LocalDiskWrapper {
             "settle_part_transaction",
             DiskMetricMutation::Write,
             || async { self.disk.settle_part_transaction(volume, path, action).await },
-            get_max_timeout_duration(),
+            get_drive_metadata_timeout(),
         )
         .await
     }

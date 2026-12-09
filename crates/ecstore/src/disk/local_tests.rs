@@ -3244,6 +3244,82 @@ async fn test_check_parts_classifies_part_and_volume_failures() {
 }
 
 #[tokio::test]
+async fn test_check_parts_propagates_eio_mount_and_timeout_io_errors() {
+    use crate::disk::CHECK_PART_UNKNOWN;
+    use tempfile::tempdir;
+
+    let dir = tempdir().expect("temp dir should be created");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("temp dir should be utf8")).expect("endpoint should parse");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("local disk should be created");
+
+    let bucket = "bucket";
+    let object = "dir/object";
+    let data_dir = Uuid::parse_str("02020202-0202-0202-0202-020202020202").expect("data dir should parse");
+    let fi = test_check_parts_file_info(data_dir);
+    ensure_test_volume(&disk, bucket).await;
+
+    // Timeout io::ErrorKind must propagate as DiskError::Timeout rather than CHECK_PART_UNKNOWN.
+    let timeout_err = disk
+        .check_parts_with_stat(bucket, object, &fi, |_| async {
+            Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "lstat timed out"))
+        })
+        .await
+        .expect_err("timeout lstat error must propagate from check_parts");
+    assert_eq!(timeout_err, DiskError::Timeout);
+
+    // Mount/transport io::ErrorKind faults must propagate as DiskError::FaultyDisk.
+    for kind in [
+        std::io::ErrorKind::NotConnected,
+        std::io::ErrorKind::ReadOnlyFilesystem,
+        std::io::ErrorKind::StaleNetworkFileHandle,
+    ] {
+        let mount_err = disk
+            .check_parts_with_stat(
+                bucket,
+                object,
+                &fi,
+                |_| async move { Err(std::io::Error::new(kind, "injected mount fault")) },
+            )
+            .await
+            .expect_err("mount fault lstat error must propagate from check_parts");
+        assert_eq!(mount_err, DiskError::FaultyDisk, "unexpected mapping for {kind:?}");
+    }
+
+    #[cfg(unix)]
+    {
+        for raw_os_err in [
+            libc::EIO,
+            libc::ENOTCONN,
+            libc::ESTALE,
+            libc::ENODEV,
+            libc::ENXIO,
+            libc::EROFS,
+        ] {
+            let hw_err = disk
+                .check_parts_with_stat(bucket, object, &fi, |_| async move { Err(std::io::Error::from_raw_os_error(raw_os_err)) })
+                .await
+                .expect_err("unix hardware/mount errno must propagate from check_parts");
+            assert_eq!(hw_err, DiskError::FaultyDisk, "unexpected mapping for errno {raw_os_err}");
+        }
+
+        let unix_timeout_err = disk
+            .check_parts_with_stat(bucket, object, &fi, |_| async { Err(std::io::Error::from_raw_os_error(libc::ETIMEDOUT)) })
+            .await
+            .expect_err("unix ETIMEDOUT must propagate from check_parts");
+        assert_eq!(unix_timeout_err, DiskError::Timeout);
+    }
+
+    // Non-hardware errors (e.g. PermissionDenied) must continue mapping to CHECK_PART_UNKNOWN per part.
+    let perm_resp = disk
+        .check_parts_with_stat(bucket, object, &fi, |_| async {
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "access denied"))
+        })
+        .await
+        .expect("permission denied should remain per-part CHECK_PART_UNKNOWN");
+    assert_eq!(perm_resp.results, vec![CHECK_PART_UNKNOWN; fi.parts.len()]);
+}
+
+#[tokio::test]
 async fn test_read_parts_preserves_order_across_concurrency_windows() {
     let dir = tempfile::tempdir().expect("temporary disk");
     let endpoint = Endpoint::try_from(dir.path().to_str().expect("UTF-8 path")).expect("endpoint");

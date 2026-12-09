@@ -2196,7 +2196,7 @@ fn run_server<'a>(
             },
         );
 
-        if let Err(err) = crate::pool_reload::verify_startup_peer_topology_agreement_pre_store(
+        let startup_plan = match crate::pool_reload::verify_startup_peer_topology_agreement_pre_store(
             &server_ctx,
             &endpoint_pools,
             &instance_ctx,
@@ -2204,16 +2204,43 @@ fn run_server<'a>(
         )
         .await
         {
-            crate::pool_reload::unregister_runtime(&server_ctx);
-            return Err(err);
-        }
+            Ok(plan) => plan,
+            Err(err) => {
+                crate::pool_reload::unregister_runtime(&server_ctx);
+                return Err(err);
+            }
+        };
+
+        let (active_endpoint_pools, staged_rolling_prefix) = match startup_plan {
+            crate::pool_reload::StartupTopologyPlan::Full => (endpoint_pools.clone(), false),
+            crate::pool_reload::StartupTopologyPlan::StagedRollingPrefix { prefix_pool_count } => {
+                let prefix_pools = crate::storage_api::startup::storage::EndpointServerPools::from(
+                    endpoint_pools.as_ref()[..prefix_pool_count].to_vec(),
+                );
+                let prefix_volumes: Vec<String> = prefix_pools.as_ref().iter().map(|p| p.cmd_line.clone()).collect();
+                instance_ctx.replace_endpoints(prefix_pools.clone());
+                if let Err(err) = crate::storage_api::startup::storage::stage_prefix_local_disks_preserving_rpc_map(
+                    &instance_ctx,
+                    prefix_pools.clone(),
+                )
+                .await
+                {
+                    crate::pool_reload::unregister_runtime(&server_ctx);
+                    return Err(Error::other(err));
+                }
+                crate::storage_api::startup::storage::prewarm_local_disk_id_map_with_instance_ctx(&instance_ctx).await;
+                crate::storage_api::startup::storage::refresh_lock_clients(prefix_pools.clone());
+                crate::pool_reload::stage_rolling_expansion_prefix_volumes(&server_ctx, prefix_volumes);
+                (prefix_pools, true)
+            }
+        };
 
         let StartupStorageRuntime {
             store,
             shutdown_token: ctx,
         } = match init_startup_storage_runtime(
             server_addr,
-            &endpoint_pools,
+            &active_endpoint_pools,
             readiness.clone(),
             instance_ctx,
             storage_shutdown_token,
@@ -2227,7 +2254,11 @@ fn run_server<'a>(
             }
         };
 
+        crate::pool_reload::clear_startup_peer_drift_error(&server_ctx);
         crate::pool_reload::reconcile_startup_maintenance_state(&server_ctx, &store).await;
+        if !staged_rolling_prefix {
+            crate::pool_reload::notify_peers_rolling_expansion_committed(&server_ctx, &active_endpoint_pools).await;
+        }
 
         #[cfg(feature = "e2e-test-hooks")]
         if let Ok(nonce) = std::env::var("RUSTFS_E2E_STARTUP_CAS_NONCE") {
@@ -2262,7 +2293,7 @@ fn run_server<'a>(
         let catalog_worker_context = server_ctx.clone();
         let service_runtime = match init_startup_runtime_services(
             &config,
-            endpoint_pools,
+            active_endpoint_pools,
             store.clone(),
             ctx.clone(),
             readiness.clone(),
@@ -2277,6 +2308,16 @@ fn run_server<'a>(
                 return Err(err);
             }
         };
+
+        if staged_rolling_prefix {
+            crate::pool_reload::spawn_staged_rolling_expansion_watcher(&server_ctx);
+        } else {
+            let wakeup_ctx = server_ctx.clone();
+            let wakeup_eps = endpoint_pools;
+            tokio::spawn(async move {
+                crate::pool_reload::notify_peers_rolling_expansion_committed(&wakeup_ctx, &wakeup_eps).await;
+            });
+        }
 
         #[cfg(all(test, unix))]
         let _catalog_worker = catalog_worker::start_if_configured(store.clone(), catalog_worker_context, ctx.clone()).await?;

@@ -376,6 +376,41 @@ impl Disk {
         }
     }
 
+    /// Read a small control/transaction metadata file through the control transport
+    /// using the metadata timeout instead of the bulk-channel drive timeout.
+    pub(crate) async fn read_all_control_metadata(&self, volume: &str, path: &str) -> Result<Bytes> {
+        match self {
+            Self::Local(disk) => disk.read_all_control_metadata(volume, path).await,
+            Self::Remote(disk) => disk.read_all_control_metadata(volume, path).await,
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => disk.read_all(volume, path).await,
+        }
+    }
+
+    /// Read a shard-integrity index header with metadata timeout and remote peer health accounting.
+    pub(crate) async fn read_part_integrity_header(&self, volume: &str, path: &str, length: usize) -> Result<Vec<u8>> {
+        match self {
+            Self::Remote(disk) => disk.read_part_integrity_header(volume, path, length).await,
+            Self::Local(_) => {
+                let mut reader = self.read_file_stream(volume, path, 0, length).await?;
+                let mut header = vec![0u8; length];
+                tokio::io::AsyncReadExt::read_exact(&mut reader, &mut header)
+                    .await
+                    .map_err(DiskError::from)?;
+                Ok(header)
+            }
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => {
+                let mut reader = self.read_file_stream(volume, path, 0, length).await?;
+                let mut header = vec![0u8; length];
+                tokio::io::AsyncReadExt::read_exact(&mut reader, &mut header)
+                    .await
+                    .map_err(DiskError::from)?;
+                Ok(header)
+            }
+        }
+    }
+
     /// Physical ownership belongs to the node hosting the local attachment.
     pub fn physical_admission(&self) -> Option<Arc<PhysicalDiskBinding>> {
         match self {
@@ -3835,6 +3870,11 @@ pub fn conv_part_err_to_int(err: &Option<Error>) -> usize {
             | DiskError::DiskOngoingReq
             | DiskError::RemoteClientUnavailable(_),
         ) => CHECK_PART_DISK_NOT_FOUND,
+        Some(DiskError::Io(io_err))
+            if error_conv::is_hardware_or_mount_io_error(io_err) || error_conv::is_timeout_io_error(io_err) =>
+        {
+            CHECK_PART_DISK_NOT_FOUND
+        }
         None => CHECK_PART_SUCCESS,
         _ => {
             tracing::warn!(
@@ -4289,6 +4329,18 @@ mod tests {
             CHECK_PART_FILE_NOT_FOUND
         );
         assert_eq!(conv_part_err_to_int(&Some(Error::from(DiskError::FileCorrupt))), CHECK_PART_FILE_CORRUPT);
+        #[cfg(unix)]
+        assert_eq!(
+            conv_part_err_to_int(&Some(Error::from(DiskError::Io(std::io::Error::from_raw_os_error(libc::EIO))))),
+            CHECK_PART_DISK_NOT_FOUND
+        );
+        assert_eq!(
+            conv_part_err_to_int(&Some(Error::from(DiskError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "disk timeout"
+            ))))),
+            CHECK_PART_DISK_NOT_FOUND
+        );
         assert_eq!(conv_part_err_to_int(&Some(Error::from(DiskError::Unexpected))), CHECK_PART_UNKNOWN);
     }
 

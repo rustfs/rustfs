@@ -884,6 +884,57 @@ pub(crate) async fn refresh_local_disk_maps_for_reload(
     Ok(())
 }
 
+/// Narrow `local_disk_set_drives` and multipart proof topology to `prefix_pools`
+/// during staged rolling multi-pool expansion while keeping any local drives
+/// belonging to appended pools registered in `local_disk_map`.
+///
+/// On shared-host multi-pool expansions (where a single node owns local drives
+/// in both Pool 0 and Pool 1), retiring Pool-1 local handles before the elected
+/// writer formats Pool 1 would cause remote format RPCs to fail with
+/// `DiskNotFound` and deadlock rollout convergence.
+pub(crate) async fn stage_prefix_local_disks_preserving_rpc_map(
+    instance_ctx: &Arc<InstanceContext>,
+    prefix_pools: EndpointServerPools,
+) -> Result<()> {
+    let staged = prepare_staged_local_disks_for_reload(instance_ctx, prefix_pools).await?;
+    let multipart_authority = instance_ctx.replace_multipart_proof_topology(&staged.endpoint_pools)?;
+    for (disk, new_pool_idx) in &staged.pool_index_updates {
+        if let crate::disk::Disk::Local(wrapper) = disk.as_ref() {
+            wrapper.get_disk().set_pool_index(*new_pool_idx);
+        }
+    }
+
+    let mut active_disk_ids: HashMap<Uuid, String> = HashMap::new();
+    for (ep_key, maybe_disk) in &staged.local_disk_map {
+        let Some(disk) = maybe_disk else { continue };
+        if let crate::disk::Disk::Local(wrapper) = disk.as_ref() {
+            wrapper.get_disk().usage_watch_binding.bind(&instance_ctx.usage_watches);
+            wrapper.get_disk().replace_multipart_proof_authority(&multipart_authority)?;
+        }
+        if let Ok(Some(disk_id)) = disk.get_disk_id().await {
+            active_disk_ids.insert(disk_id, ep_key.clone());
+        }
+    }
+
+    let set_drives = instance_ctx.local_disk_set_drives();
+    let map = instance_ctx.local_disk_map();
+    let id_map = instance_ctx.local_disk_id_map();
+    let mut global_set_drives = set_drives.write().await;
+    let mut global_local_disk_map = map.write().await;
+    let mut global_id_map = id_map.write().await;
+    *global_set_drives = staged.set_drives;
+    // Merge prefix disks into `local_disk_map` without evicting local drives
+    // belonging to yet-to-be-activated expansion pools so the elected writer can
+    // still format them over internode RPC prior to cutover.
+    for (ep_key, maybe_disk) in staged.local_disk_map {
+        global_local_disk_map.insert(ep_key, maybe_disk);
+    }
+    for (disk_id, ep_key) in active_disk_ids {
+        global_id_map.insert(disk_id, ep_key);
+    }
+    Ok(())
+}
+
 pub(crate) async fn init_tier_config_mgr(store: Arc<ECStore>) -> Result<()> {
     init_tier_config_mgr_handle(get_global_tier_config_mgr(), store).await
 }
@@ -1304,5 +1355,60 @@ mod tests {
         let drives = drives.read().await;
         assert_eq!((drives.len(), drives[0].len(), drives[0][0].len()), (1, 1, 1));
         assert_eq!(drives[0][0][0].as_ref().unwrap().endpoint(), valid.0[0].endpoints.as_ref()[0]);
+    }
+
+    #[tokio::test]
+    async fn stage_prefix_local_disks_preserves_appended_pool_drives_in_rpc_map() {
+        use crate::disk::DiskOption;
+        use crate::layout::endpoints::{EndpointServerPools, PoolEndpoints};
+
+        let directory = tempfile::tempdir().expect("create tempdir");
+        let make_pool = |pool_index: usize| {
+            let path = directory.path().join(format!("pool{pool_index}-disk0"));
+            std::fs::create_dir_all(&path).expect("create disk dir");
+            let mut endpoint = Endpoint::try_from(path.to_str().expect("utf8 path")).expect("local endpoint");
+            endpoint.set_pool_index(pool_index);
+            endpoint.set_set_index(0);
+            endpoint.set_disk_index(0);
+            PoolEndpoints {
+                legacy: false,
+                set_count: 1,
+                drives_per_set: 1,
+                endpoints: vec![endpoint].into(),
+                cmd_line: format!("pool-{pool_index}"),
+                platform: "test".into(),
+            }
+        };
+
+        let pool0 = make_pool(0);
+        let pool1 = make_pool(1);
+        let pool1_key = pool1.endpoints.as_ref()[0].to_string();
+        let full_pools = EndpointServerPools(vec![pool0.clone(), pool1]);
+        let prefix_pools = EndpointServerPools(vec![pool0]);
+
+        let ctx = Arc::new(crate::runtime::instance::InstanceContext::new());
+        let options = DiskOption {
+            cleanup: false,
+            health_check: false,
+        };
+        super::initialize_local_disk_maps(&ctx, full_pools.clone(), &options)
+            .await
+            .expect("full pools init");
+
+        super::stage_prefix_local_disks_preserving_rpc_map(&ctx, prefix_pools)
+            .await
+            .expect("stage prefix preserving rpc map");
+
+        // Active set drives must narrow to Pool 0 only.
+        let set_drives = ctx.local_disk_set_drives();
+        assert_eq!(set_drives.read().await.len(), 1, "active set_drives must contain only Pool 0");
+
+        // Local disk RPC map must still keep Pool 1's local drive open so the elected writer can format it.
+        let rpc_map = ctx.local_disk_map();
+        let rpc_map_guard = rpc_map.read().await;
+        assert!(
+            rpc_map_guard.get(&pool1_key).and_then(Option::as_ref).is_some(),
+            "Pool-1 local drive must remain registered in local_disk_map for internode format RPCs"
+        );
     }
 }

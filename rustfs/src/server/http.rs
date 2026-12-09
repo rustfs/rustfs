@@ -2763,6 +2763,7 @@ async fn start_http_server_inner(
         };
         let graceful = GracefulShutdown::new();
         let tls_handshake_stop = tokio_util::sync::CancellationToken::new();
+        let internode_rpc_shutdown = tokio_util::sync::CancellationToken::new();
         debug!(
             event = EVENT_HTTP_ACCEPT_LOOP_STATE,
             component = LOG_COMPONENT_SERVER,
@@ -2906,6 +2907,7 @@ async fn start_http_server_inner(
                 server_ctx: Arc::clone(&server_ctx),
                 tls_handshake_timeout: Duration::from_secs(http1_header_read_timeout),
                 tls_handshake_stop: tls_handshake_stop.clone(),
+                internode_rpc_shutdown: internode_rpc_shutdown.clone(),
                 request_body_idle_timeout: http_request_body_read_timeout,
             };
 
@@ -2948,6 +2950,10 @@ async fn start_http_server_inner(
         // already hold a watcher. Retire only that pre-request phase immediately.
         tls_handshake_stop.cancel();
         peer_refresh_stop.cancel();
+        // Cancel long-lived background streaming internode RPCs (ns_scanner and
+        // background walk_dir) so they unwind cooperatively inside the HTTP drain
+        // window instead of pinning HTTP/2 connections past the 10s deadline.
+        internode_rpc_shutdown.cancel();
         drop(http_server);
         drop(internode_http_server);
         #[cfg(feature = "http3")]
@@ -3072,6 +3078,7 @@ struct ConnectionContext {
     /// other transport parameters to avoid a per-connection env read.
     tls_handshake_timeout: Duration,
     tls_handshake_stop: tokio_util::sync::CancellationToken,
+    internode_rpc_shutdown: tokio_util::sync::CancellationToken,
     /// Inter-chunk timeout used while discarding a raw HTTP/1 request body
     /// after an S3 operation has already produced its response.
     request_body_idle_timeout: Duration,
@@ -3333,6 +3340,7 @@ fn process_connection(
                 server_ctx,
                 tls_handshake_timeout,
                 tls_handshake_stop,
+                internode_rpc_shutdown,
                 request_body_idle_timeout,
             } = context;
 
@@ -3391,12 +3399,13 @@ fn process_connection(
             let http_service =
                 EarlyResponseBodyService::new(s3_service, request_body_idle_timeout).with_task_owner(task_owner.clone());
             #[cfg(not(feature = "internode-transport"))]
-            let http_service = InternodeRpcService::new(http_service);
+            let http_service = InternodeRpcService::new(http_service).with_shutdown(internode_rpc_shutdown);
             #[cfg(feature = "internode-transport")]
             let http_service = InternodeRpcService::with_external_control(
                 http_service,
                 if is_console { None } else { server_ctx.peer_control() },
-            );
+            )
+            .with_shutdown(internode_rpc_shutdown);
 
             let core_service = TcpCoreService::new(hybrid(http_service, rpc_service));
 
