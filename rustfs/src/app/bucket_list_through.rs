@@ -1341,6 +1341,7 @@ mod tests {
                         .expect("seed a second local object");
 
                     for delimiter in [None, Some("/".to_string())] {
+                        let has_delimiter = delimiter.is_some();
                         let mut input = ListObjectsInput {
                             bucket: source_input.bucket.clone(),
                             max_keys: Some(1),
@@ -1362,7 +1363,7 @@ mod tests {
                             assert_eq!(contents[0].key.as_str(), expected_key);
                             assert_eq!(output.marker, request_marker);
                             assert_eq!(output.is_truncated, index == 0);
-                            assert_eq!(output.next_marker.as_deref(), (index == 0).then_some(expected_key));
+                            assert_eq!(output.next_marker.as_deref(), (index == 0 && has_delimiter).then_some(expected_key));
 
                             let ResponseBody::Complete(xml) = encode_listing::<ListObjects>(output.clone(), "/bucket").body
                             else {
@@ -1377,7 +1378,11 @@ mod tests {
                                     break;
                                 }
                             }
-                            input.marker = output.next_marker;
+                            // Without a delimiter AWS omits NextMarker; continue from the last Key.
+                            input.marker = output
+                                .next_marker
+                                .clone()
+                                .or_else(|| output.contents.last().map(|entry| entry.key.as_str().to_owned()));
                         }
                     }
                     stop.cancel();
