@@ -975,3 +975,93 @@ pub(crate) fn reconcile_headers<'a>(
     }
     Some(prefer_self.unwrap_or(true))
 }
+
+#[cfg(any(test, kani))]
+mod codec_verification {
+    use super::*;
+
+    pub(super) fn assert_xl2_header_and_bytes_frame_invariants(buf: &[u8]) {
+        match FileMeta::check_xl2_v1(buf) {
+            Ok((rest, major, minor)) => {
+                assert!(buf.len() >= 8);
+                assert_eq!(&buf[0..4], &XL_FILE_HEADER);
+                assert!(major <= XL_FILE_VERSION_MAJOR);
+                assert_eq!(rest.len(), buf.len() - 8);
+                assert_eq!(minor, u16::from_le_bytes([buf[6], buf[7]]));
+            }
+            Err(err) => {
+                if buf.len() < 8 || buf[0..4] != XL_FILE_HEADER {
+                    assert!(matches!(err, Error::FileCorrupt));
+                } else {
+                    let major = u16::from_le_bytes([buf[4], buf[5]]);
+                    assert!(major > XL_FILE_VERSION_MAJOR);
+                }
+            }
+        }
+
+        match FileMeta::read_bytes_header(buf) {
+            Ok((bin_len, remaining)) => {
+                assert!(buf.len() >= 5);
+                assert_eq!(remaining.len(), buf.len() - 5);
+                match buf[0] {
+                    0xc4 => assert_eq!(bin_len, u32::from(buf[1])),
+                    0xc5 => assert_eq!(bin_len, u32::from(u16::from_be_bytes([buf[1], buf[2]]))),
+                    0xc6 => assert_eq!(bin_len, u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]])),
+                    _ => panic!("read_bytes_header must reject non-bin msgpack markers"),
+                }
+            }
+            Err(err) => {
+                assert!(matches!(err, Error::FileCorrupt));
+                if buf.len() >= 5 {
+                    assert!(!matches!(buf[0], 0xc4..=0xc6));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod kani_paired_tests {
+    use super::codec_verification;
+    use proptest::prelude::*;
+
+    #[test]
+    fn xl2_header_and_bytes_frame_invariants_cover_boundaries() {
+        let cases: &[&[u8]] = &[
+            b"",
+            b"XL2",
+            b"XL2 \x01\x00\x03",
+            b"XL2 \x01\x00\x03\x00",
+            b"XL2 \x02\x00\x03\x00extra",
+            b"BAD!\x01\x00\x03\x00",
+            &[0xc4, 0x07, 0x00, 0x00, 0x00, 0xaa],
+            &[0xc5, 0x01, 0x02, 0x00, 0x00, 0xbb],
+            &[0xc6, 0x00, 0x00, 0x04, 0x00, 0xcc],
+            &[0x00, 0x01, 0x02, 0x03, 0x04],
+        ];
+        for case in cases {
+            codec_verification::assert_xl2_header_and_bytes_frame_invariants(case);
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn prop_xl2_header_and_bytes_frame_invariants(buf in prop::collection::vec(any::<u8>(), 0..=24)) {
+            codec_verification::assert_xl2_header_and_bytes_frame_invariants(&buf);
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::codec_verification;
+
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn verify_xl2_v1_header_and_bytes_header_no_panic() {
+        let buf: [u8; 16] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        codec_verification::assert_xl2_header_and_bytes_frame_invariants(&buf[..len]);
+    }
+}
