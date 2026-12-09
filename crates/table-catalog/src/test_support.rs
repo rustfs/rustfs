@@ -1279,4 +1279,59 @@ impl TestCatalogPublishPause {
 }
 
 
-pub use crate::iceberg::test_support::*;
+pub fn test_bucket_entry(bucket: &str) -> TableBucketEntry {
+    TableBucketEntry {
+        vector_bucket_binding: None,
+        version: TABLE_CATALOG_ENTRY_VERSION,
+        table_bucket: bucket.to_string(),
+        catalog_type: TABLE_BUCKET_CATALOG_TYPE.to_string(),
+        warehouse_root: format!("s3://{bucket}/"),
+        state: TableCatalogEntryState::Active,
+        properties: BTreeMap::new(),
+        active_rename_id: None,
+        created_at: None,
+        updated_at: None,
+    }
+}
+
+pub fn test_namespace_entry(bucket: &str, namespace: &Namespace) -> NamespaceEntry {
+    NamespaceEntry {
+        version: TABLE_CATALOG_ENTRY_VERSION,
+        table_bucket: bucket.to_string(),
+        namespace: namespace.public_name(),
+        namespace_id: namespace.storage_id(),
+        state: TableCatalogEntryState::Active,
+        properties: BTreeMap::new(),
+        created_at: None,
+        updated_at: None,
+    }
+}
+
+pub fn test_table_entry(
+    bucket: &str,
+    namespace: &Namespace,
+    table: &IdentifierSegment,
+    metadata_location: String,
+) -> TableEntry {
+    TableEntry {
+        vector_maintenance_binding: None,
+        vector_index_definition: None,
+        vector_head_binding: None,
+        version: TABLE_CATALOG_ENTRY_VERSION,
+        table_bucket: bucket.to_string(),
+        namespace: namespace.public_name(),
+        table: table.as_str().to_string(),
+        table_id: "table-id".to_string(),
+        table_uuid: "table-uuid".to_string(),
+        format: "ICEBERG".to_string(),
+        format_version: 2,
+        warehouse_location: format!("s3://{bucket}/tables/table-id"),
+        metadata_location,
+        version_token: "token-v1".to_string(),
+        generation: 1,
+        state: TableCatalogEntryState::Active,
+        properties: BTreeMap::new(),
+        created_at: None,
+        updated_at: None,
+    }
+}

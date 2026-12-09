@@ -193,6 +193,3 @@ where
     }
 }
 
-#[cfg(test)]
-#[path = "object_backup_inventory_tests.rs"]
-mod tests;

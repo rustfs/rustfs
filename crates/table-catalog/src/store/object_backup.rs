@@ -76,9 +76,9 @@ where
 pub struct ObjectCatalogBackupObject {
     pub bucket: String,
     pub object: String,
-    size_bytes: u64,
-    etag: Option<String>,
-    sha256: String,
+    pub size_bytes: u64,
+    pub etag: Option<String>,
+    pub sha256: String,
     pub data: Vec<u8>,
 }
 
@@ -247,10 +247,6 @@ pub fn restore_request_fingerprint(
         .map_err(|error| TableCatalogStoreError::Internal(format!("failed to encode catalog restore request: {error}")))?;
     Ok(backup_sha256(&encoded))
 }
-
-#[cfg(test)]
-#[path = "object_backup_version_tests.rs"]
-mod version_tests;
 
 impl<B> ObjectTableCatalogStore<B>
 where

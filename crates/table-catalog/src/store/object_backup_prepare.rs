@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[cfg(test)]
-use super::super::backup_types::TableCatalogBackupObjectPreparationStatus;
 use super::*;
 use futures::future::BoxFuture;
 
@@ -153,6 +151,3 @@ where
     }
 }
 
-#[cfg(test)]
-#[path = "object_backup_prepare_tests.rs"]
-mod tests;

@@ -13,6 +13,13 @@
 // limitations under the License.
 
 pub(crate) use rustfs_table_catalog::*;
+pub(crate) use rustfs_table_iceberg::*;
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    pub(crate) use rustfs_table_catalog::test_support::*;
+    pub(crate) use rustfs_table_iceberg::test_support::*;
+}
 
 #[cfg(test)]
 #[path = "table_catalog/vector_retirement_app_tests.rs"]

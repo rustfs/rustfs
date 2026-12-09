@@ -1737,7 +1737,7 @@ where
         })
     }
 
-    pub(crate) fn write_entry<'a, T>(
+    pub fn write_entry<'a, T>(
         &'a self,
         bucket: &'a str,
         object: &'a str,
@@ -2558,7 +2558,7 @@ where
         })
     }
 
-    pub(crate) fn warehouse_index_ready<'a>(&'a self, table_bucket: &'a str) -> BoxFuture<'a, TableCatalogStoreResult<bool>> {
+    pub fn warehouse_index_ready<'a>(&'a self, table_bucket: &'a str) -> BoxFuture<'a, TableCatalogStoreResult<bool>> {
         Box::pin(async move {
             self.with_catalog_restore_read(table_bucket, async {
                 let Some((state, _)) = self
@@ -2974,7 +2974,7 @@ where
         })
     }
 
-    pub(crate) fn delete_table_warehouse_index<'a>(
+    pub fn delete_table_warehouse_index<'a>(
         &'a self,
         entry: &'a TableEntry,
     ) -> BoxFuture<'a, TableCatalogStoreResult<()>> {
@@ -3272,8 +3272,8 @@ where
         })
     }
 
-    #[cfg(test)]
-    pub(crate) async fn backfill_active_table_warehouse_index(
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn backfill_active_table_warehouse_index(
         &self,
         table_bucket: &str,
         namespace: &str,
@@ -5195,7 +5195,7 @@ where
         })
     }
 
-    pub(crate) fn heartbeat_table_metadata_maintenance_job_at<'a>(
+    pub fn heartbeat_table_metadata_maintenance_job_at<'a>(
         &'a self,
         heartbeat: TableMaintenanceHeartbeatRef<'a>,
         now: OffsetDateTime,

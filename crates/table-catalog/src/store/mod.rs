@@ -29,7 +29,7 @@ pub use object_backup::{
     OBJECT_CATALOG_RESTORE_STATE_VERSION, ObjectCatalogBackup, ObjectCatalogBackupObject, ObjectCatalogBackupReference,
     ObjectCatalogBackupReferenceKind, ObjectCatalogRestoreDelete, ObjectCatalogRestoreIntent, ObjectCatalogRestoreState,
     ObjectCatalogRestoreStateKind, ObjectCatalogRestoreWrite, append_backup_object, backup_sha256, catalog_backup_fingerprint,
-    catalog_backup_inventory_identity, catalog_backup_verification_totals, safe_object_key,
+    catalog_backup_inventory_identity, catalog_backup_verification_totals, restore_request_fingerprint, safe_object_key,
     validate_object_catalog_backup_reference_shape,
 };
 mod publication_deadline;
@@ -499,7 +499,7 @@ pub trait TableCatalogStore: Send + Sync {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum RestIdempotencyWritePrecondition {
+pub enum RestIdempotencyWritePrecondition {
     IfAbsent,
     Overwrite { etag: Option<String> },
 }
@@ -509,8 +509,8 @@ pub struct RestIdempotencyLease {
     pub principal_scope: String,
     pub idempotency_key: String,
     pub existing_receipt: Option<RestMutationIdempotencyReceipt>,
-    pub(crate) write_precondition: RestIdempotencyWritePrecondition,
-    pub(crate) lock_guard: TableCatalogLockGuard,
+    pub write_precondition: RestIdempotencyWritePrecondition,
+    pub lock_guard: TableCatalogLockGuard,
 }
 
 impl RestIdempotencyLease {

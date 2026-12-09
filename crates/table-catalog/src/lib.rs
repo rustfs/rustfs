@@ -41,7 +41,6 @@ use crate::storage_api::table::{
     BUCKET_TABLE_RESERVED_PREFIX, Error as EcstoreError, RUSTFS_META_BUCKET, StorageError, get_bucket_metadata,
     get_lock_acquire_timeout, table_catalog_path_hash,
 };
-use bytes::Bytes;
 use http::HeaderMap;
 use metrics::{counter, histogram};
 use rustfs_filemeta::FileInfo;
@@ -59,14 +58,13 @@ use crate::storage_api::table::{
 mod background;
 mod commit;
 mod error;
-mod iceberg;
 pub mod idempotency;
-mod identifier;
+pub mod identifier;
 mod maintenance;
 mod model;
-mod rename_recovery;
+pub mod rename_recovery;
 pub(crate) mod storage_api;
-mod store;
+pub mod store;
 mod vector_bucket_retirement_model;
 mod vector_maintenance_model;
 pub mod warehouse;
@@ -78,10 +76,8 @@ pub use commit::*;
 pub use error::CatalogIoErrorKind;
 pub use error::{CatalogIdentifierError, TableObjectMutationError};
 pub use error::{TableCatalogStoreError, TableCatalogStoreResult};
-pub use iceberg::*;
 pub use idempotency::*;
-#[cfg(test)]
-use identifier::metadata_location_from_metadata_file_path;
+pub use identifier::metadata_location_from_metadata_file_path;
 pub use identifier::{
     CatalogName, default_table_bucket_publication_lock_path, default_table_data_dir_path, default_table_delete_dir_path,
     default_table_metadata_dir_path, default_table_metadata_file_path, default_table_publication_lock_path,
@@ -192,9 +188,9 @@ const MAINTENANCE_CURRENT_JOB_FILE: &str = "current.json";
 pub const MAINTENANCE_JOB_ALIAS_LATEST: &str = "latest";
 pub const MAINTENANCE_JOB_ALIAS_CURRENT: &str = "current";
 pub const TABLE_CATALOG_LIST_MAX_KEYS: usize = 1000;
-const OBJECT_CATALOG_LIST_CURSOR_PREFIX: &str = "object:";
+pub const OBJECT_CATALOG_LIST_CURSOR_PREFIX: &str = "object:";
 pub const TABLE_METADATA_CLEANUP_SAFETY_WINDOW_SECONDS: i64 = 15 * 60;
-const TABLE_MAINTENANCE_RETRY_BACKOFF_MAX_SECONDS: u64 = 24 * 60 * 60;
+pub const TABLE_MAINTENANCE_RETRY_BACKOFF_MAX_SECONDS: u64 = 24 * 60 * 60;
 const TABLE_MAINTENANCE_WORKER_LEASE_TIMEOUT_DEFAULT_SECONDS: u64 = 15 * 60;
 const TABLE_MAINTENANCE_WORKER_LEASE_TIMEOUT_MAX_SECONDS: u64 = 24 * 60 * 60;
 const TABLE_MAINTENANCE_SCHEDULER_AUDIT_LIMIT: usize = 10;
@@ -288,7 +284,7 @@ impl TableCatalogBackingMode {
         }
     }
 
-    fn parse(value: &str) -> TableCatalogStoreResult<Self> {
+    pub fn parse(value: &str) -> TableCatalogStoreResult<Self> {
         match value.trim() {
             "" | TABLE_CATALOG_BACKING_OBJECT => Ok(Self::ObjectBacked),
             value => Err(TableCatalogStoreError::Invalid(format!(

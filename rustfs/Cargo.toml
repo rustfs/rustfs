@@ -154,6 +154,7 @@ hotpath = [
     "rustfs-signer/hotpath",
     "rustfs-storage-api/hotpath",
     "rustfs-table-catalog/hotpath",
+    "rustfs-table-iceberg/hotpath",
     "rustfs-targets/hotpath",
     "rustfs-tls-runtime/hotpath",
     "rustfs-trusted-proxies/hotpath",
@@ -199,6 +200,7 @@ hotpath-alloc = [
     "rustfs-signer/hotpath-alloc",
     "rustfs-storage-api/hotpath-alloc",
     "rustfs-table-catalog/hotpath-alloc",
+    "rustfs-table-iceberg/hotpath-alloc",
     "rustfs-targets/hotpath-alloc",
     "rustfs-tls-runtime/hotpath-alloc",
     "rustfs-trusted-proxies/hotpath-alloc",
@@ -244,6 +246,7 @@ hotpath-cpu = [
     "rustfs-signer/hotpath-cpu",
     "rustfs-storage-api/hotpath-cpu",
     "rustfs-table-catalog/hotpath-cpu",
+    "rustfs-table-iceberg/hotpath-cpu",
     "rustfs-targets/hotpath-cpu",
     "rustfs-tls-runtime/hotpath-cpu",
     "rustfs-trusted-proxies/hotpath-cpu",
@@ -308,6 +311,7 @@ rustfs-extension-schema = { workspace = true }
 rustfs-targets = { workspace = true }
 rustfs-storage-api = { workspace = true }
 rustfs-table-catalog = { workspace = true }
+rustfs-table-iceberg = { workspace = true }
 rustfs-tls-runtime = { workspace = true }
 rustfs-trusted-proxies = { workspace = true }
 rustfs-utils = { workspace = true, features = ["compress", "crypto", "egress", "hash", "http", "io", "net", "obj", "os", "path", "string"] }
@@ -438,6 +442,7 @@ aws-smithy-http-client = { workspace = true, features = ["default-client", "rt-t
 aws-smithy-runtime-api = { workspace = true, features = ["http-1x"] }
 rustfs-targets = { workspace = true, features = ["test-support"] }
 rustfs-table-catalog = { workspace = true, features = ["test-support"] }
+rustfs-table-iceberg = { workspace = true, features = ["test-support"] }
 uuid = { workspace = true, features = ["v4", "v5", "fast-rng", "macro-diagnostics"] }
 rustfs-iam = { workspace = true, features = ["test-util"] }
 rustfs-on-demand-migration = { workspace = true, features = ["test-util"] }

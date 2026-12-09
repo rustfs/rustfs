@@ -151,6 +151,3 @@ fn backup_commit_recovery_required(reason: &str) -> TableCatalogStoreError {
     ))
 }
 
-#[cfg(test)]
-#[path = "object_backup_commit_recovery_tests.rs"]
-mod tests;
