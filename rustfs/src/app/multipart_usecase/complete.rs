@@ -2066,7 +2066,7 @@ mod tests {
         let input = completion_input(&bucket, object, &upload.upload_id, vec![]);
         let rejected = Box::pin(usecase.execute_complete_multipart_upload(owned_envelope(Method::POST), input)).await;
         let err = rejected.expect_err("empty parts list must be rejected");
-        assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+        assert_eq!(err.code(), &S3ErrorCode::MalformedXML);
 
         let current_info = store
             .get_object_info(&bucket, object, &ObjectOptions::default())
