@@ -1594,7 +1594,6 @@ impl SetDisks {
             incl_free_versions: opts.incl_free_versions,
             read_data,
             healing: false,
-            ..Default::default()
         };
         let mut retries = FuturesUnordered::new();
         for &idx in &candidate_indices {
