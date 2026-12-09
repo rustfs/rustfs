@@ -30,6 +30,9 @@ workspace = true
 
 [features]
 default = []
+# Deterministic Simulation Testing backend (`DstLockClock` + `DstSimRemoteLockClient`).
+# Off by default so production builds carry zero extra dependencies or branches.
+dst = ["dep:rustfs-dst-runtime", "dep:rustfs-dst-faults"]
 hotpath = [
     "hotpath/hotpath",
     "hotpath/tokio",
@@ -43,6 +46,8 @@ hotpath-cpu = ["hotpath", "hotpath/hotpath-cpu", "rustfs-io-metrics/hotpath-cpu"
 
 [dependencies]
 hotpath.workspace = true
+rustfs-dst-runtime = { workspace = true, optional = true }
+rustfs-dst-faults = { workspace = true, optional = true }
 rustfs-io-metrics = { workspace = true }
 rustfs-utils = { workspace = true }
 rustfs-common = { workspace = true }

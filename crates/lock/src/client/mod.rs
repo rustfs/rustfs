@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(feature = "dst")]
+pub mod dst_sim;
 pub mod local;
 // pub mod remote;
 
@@ -24,12 +26,12 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::time::Instant;
 
-/// Format a best-effort local lock holder snapshot for timeout diagnostic logs.
-pub(crate) fn format_lock_holder_diagnostic(info: Option<&ObjectLockInfo>) -> String {
+/// Format a best-effort local lock holder snapshot relative to `now`.
+pub(crate) fn format_lock_holder_diagnostic_at(info: Option<&ObjectLockInfo>, now: SystemTime) -> String {
     let Some(info) = info else {
         return "none".to_string();
     };
-    let held_ms = SystemTime::now()
+    let held_ms = now
         .duration_since(info.acquired_at)
         .map_or(0, |duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX));
     format!("mode={:?} owner={} held_ms={}", info.mode, info.owner, held_ms)
@@ -135,6 +137,43 @@ pub trait LockClient: Send + Sync + std::fmt::Debug {
                     cleanup_owned_by_client: false,
                 })
                 .collect(),
+        }
+    }
+
+    /// Acquire a batch within a caller's absolute [`crate::sys::LockInstant`] deadline.
+    ///
+    /// Additive DST extension preserving the production [`Self::acquire_locks_batch_until`]
+    /// signature unchanged for downstream crates (including `rustfs-ecstore`).
+    #[cfg(feature = "dst")]
+    async fn acquire_locks_batch_until_sim(
+        &self,
+        requests: &[LockRequest],
+        deadline: crate::sys::LockInstant,
+    ) -> Vec<BatchAcquireOutcome> {
+        match deadline {
+            crate::sys::LockInstant::Prod(inst) => self.acquire_locks_batch_until(requests, inst).await,
+            crate::sys::LockInstant::Sim(_) => match self.acquire_locks_batch(requests).await {
+                Ok(responses) => {
+                    let mut responses = responses.into_iter();
+                    requests
+                        .iter()
+                        .map(|_| match responses.next() {
+                            Some(response) => BatchAcquireOutcome::from_legacy_response(response),
+                            None => BatchAcquireOutcome::Ambiguous {
+                                error: LockError::internal("Legacy peer returned an incomplete batch response"),
+                                cleanup_owned_by_client: false,
+                            },
+                        })
+                        .collect()
+                }
+                Err(error) => requests
+                    .iter()
+                    .map(|_| BatchAcquireOutcome::Ambiguous {
+                        error: error.clone(),
+                        cleanup_owned_by_client: false,
+                    })
+                    .collect(),
+            },
         }
     }
 

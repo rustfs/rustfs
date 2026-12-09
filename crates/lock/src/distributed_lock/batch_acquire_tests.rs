@@ -249,6 +249,7 @@ async fn cancelled_batch_round_drains_ready_unjoined_replies_with_original_ids()
             grants: vec![Vec::new()],
             clients,
             span: tracing::Span::current(),
+            runtime: crate::sys::LockRuntime::default(),
         };
         let mut tasks = Vec::new();
         for (peer_index, client) in round.clients.iter().enumerate() {
@@ -264,7 +265,7 @@ async fn cancelled_batch_round_drains_ready_unjoined_replies_with_original_ids()
                     key_indices: vec![0],
                     requests,
                     outcomes,
-                    started,
+                    started: crate::sys::LockRuntime::from_tokio_instant(started),
                     elapsed: Duration::ZERO,
                 }
             }));
