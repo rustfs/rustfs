@@ -1284,11 +1284,11 @@ def check_fuzz_targets(root: Path) -> list[str]:
         nightly = jobs["nightly-fuzz-corpus"]
         if build["strategy"]["matrix"] != "${{ fromJSON(needs.select-targets.outputs.build_matrix) }}":
             errors.append(f"{workflow_path}: fuzz-build must consume the selected build matrix")
-        if smoke["strategy"]["matrix"]["target"] != "${{ fromJSON(needs.select-targets.outputs.targets_json) }}":
+        selected_matrix = "${{ fromJSON(needs.select-targets.outputs.targets_json) }}"
+        if smoke["strategy"]["matrix"]["target"] != selected_matrix:
             errors.append(f"{workflow_path}: pr-fuzz-smoke must consume the selected target matrix")
-        nightly_targets = nightly["strategy"]["matrix"]["target"]
-        if not isinstance(nightly_targets, list) or sorted(nightly_targets) != sorted(expected):
-            errors.append(f"{workflow_path}: nightly matrix {nightly_targets!r} must match manifest {sorted(expected)}")
+        if nightly["strategy"]["matrix"]["target"] != selected_matrix:
+            errors.append(f"{workflow_path}: nightly-fuzz-corpus must consume the selected target matrix")
 
         runner = ["./scripts/fuzz/run.sh"]
         for job_id, command, target in (
@@ -1304,13 +1304,17 @@ def check_fuzz_targets(root: Path) -> list[str]:
             if bindings != [f"${{{{ {target} }}}}"]:
                 errors.append(f"{workflow_path}: {job_id} must pass {target} to FUZZ_TARGET on its fuzz runner step")
 
-        staged_lists = [
-            match.split()
-            for step in build["steps"]
-            for match in re.findall(r"^\s*for target in ([^;]+); do", step.get("run", ""), re.MULTILINE)
-        ]
-        if len(staged_lists) != 1 or sorted(staged_lists[0]) != sorted(expected):
-            errors.append(f"{workflow_path}: staged binaries {staged_lists!r} must match manifest {sorted(expected)}")
+        staging_steps = [step for step in build["steps"] if step.get("name") == "Stage prebuilt fuzz binaries"]
+        stage = staging_steps[0] if len(staging_steps) == 1 else {}
+        stage_lines = {line.strip() for line in stage.get("run", "").splitlines()}
+        required_lines = {
+            'if ! [[ "$SELECTED_TARGETS_CSV" =~ ^[a-z0-9_]+(,[a-z0-9_]+)*$ ]]; then',
+            'IFS=, read -r -a targets <<< "$SELECTED_TARGETS_CSV"',
+            'for target in "${targets[@]}"; do',
+            'install -Dm755 "fuzz/target/${CARGO_BUILD_TARGET}/release/${target}" "${binary_root}/${target}"',
+        }
+        if stage.get("env", {}).get("SELECTED_TARGETS_CSV") != "${{ matrix.targets_csv }}" or not required_lines <= stage_lines:
+            errors.append(f"{workflow_path}: stage prebuilt binaries from the validated build target selection")
     except (AttributeError, KeyError, OSError, TypeError, ValueError) as error:
         return [*errors, f"{workflow_path}: invalid fuzz workflow contract: {error}"]
 
@@ -6718,9 +6722,16 @@ class SelfTests(unittest.TestCase):
                       - env:
                           FUZZ_TARGET: ${{ matrix.targets_csv }}
                         run: BUILD_ONLY=1 ./scripts/fuzz/run.sh
-                      - run: |
-                          for target in one two; do
-                            echo "$target"
+                      - name: Stage prebuilt fuzz binaries
+                        env:
+                          SELECTED_TARGETS_CSV: ${{ matrix.targets_csv }}
+                        run: |
+                          if ! [[ "$SELECTED_TARGETS_CSV" =~ ^[a-z0-9_]+(,[a-z0-9_]+)*$ ]]; then
+                            exit 1
+                          fi
+                          IFS=, read -r -a targets <<< "$SELECTED_TARGETS_CSV"
+                          for target in "${targets[@]}"; do
+                            install -Dm755 "fuzz/target/${CARGO_BUILD_TARGET}/release/${target}" "${binary_root}/${target}"
                           done
                   pr-fuzz-smoke:
                     strategy:
@@ -6733,7 +6744,7 @@ class SelfTests(unittest.TestCase):
                   nightly-fuzz-corpus:
                     strategy:
                       matrix:
-                        target: [one, two]
+                        target: ${{ fromJSON(needs.select-targets.outputs.targets_json) }}
                     steps:
                       - env:
                           FUZZ_TARGET: ${{ matrix.target }}
@@ -6758,11 +6769,12 @@ class SelfTests(unittest.TestCase):
             self.assertEqual(len(errors), 1, errors)
             self.assertIn("nightly-fuzz-corpus must pass matrix.target", errors[0])
 
-            workflow_path.write_text(workflow.replace("[one, two]", "[one]").replace("for target in one two;", "for target in one;"))
+            hardcoded_nightly = workflow.rsplit("${{ fromJSON(needs.select-targets.outputs.targets_json) }}", 1)
+            workflow_path.write_text("[one]".join(hardcoded_nightly).replace('for target in "${targets[@]}";', "for target in one;"))
             errors = check_fuzz_targets(root)
             self.assertEqual(len(errors), 2, errors)
-            self.assertIn("nightly matrix", errors[0])
-            self.assertIn("staged binaries", errors[1])
+            self.assertIn("nightly-fuzz-corpus must consume the selected target matrix", errors[0])
+            self.assertIn("stage prebuilt binaries from the validated build target selection", errors[1])
 
     def test_s3_runner_rejects_unbounded_failure_locals(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

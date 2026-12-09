@@ -12,13 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::convert::Infallible;
+use std::{convert::Infallible, future};
 
 use bytes::Bytes;
 use http::{HeaderValue, Response, header};
 use http_body_util::Empty;
-use hyper::{server::conn::http1, service::service_fn};
-use hyper_util::rt::TokioIo;
+use hyper::service::service_fn;
+use hyper_util::{
+    rt::{TokioExecutor, TokioIo},
+    server::conn::auto::Builder,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Exercise the default HTTP/1 encoder with zero, one, or two ETag fields.
@@ -34,7 +37,7 @@ pub fn fuzz_http1_etag(input: &[u8]) {
 
     super::shared_runtime().block_on(async {
         let (mut client, server) = tokio::io::duplex(4096);
-        let service = service_fn(|_| async {
+        let service = service_fn(|_| {
             let mut response = Response::new(Empty::<Bytes>::new());
             response
                 .headers_mut()
@@ -44,7 +47,7 @@ pub fn fuzz_http1_etag(input: &[u8]) {
                     .headers_mut()
                     .append(header::ETAG, HeaderValue::from_str(value).expect("visible ASCII"));
             }
-            Ok::<_, Infallible>(response)
+            future::ready(Ok::<_, Infallible>(response))
         });
         let request = format!("GET / {version}\r\nHost: localhost\r\nConnection: close\r\n\r\n");
         let read = async {
@@ -53,7 +56,8 @@ pub fn fuzz_http1_etag(input: &[u8]) {
             client.read_to_string(&mut wire).await.expect("read response");
             wire
         };
-        let serve = http1::Builder::new().serve_connection(TokioIo::new(server), service);
+        let builder = Builder::new(TokioExecutor::new());
+        let serve = builder.serve_connection(TokioIo::new(server), service);
         let (wire, served) = tokio::join!(read, serve);
         served.expect("serve response");
 

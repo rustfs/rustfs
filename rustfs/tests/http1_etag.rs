@@ -17,8 +17,11 @@ use std::{convert::Infallible, time::Duration};
 use bytes::Bytes;
 use http::{Response, header};
 use http_body_util::Full;
-use hyper::{server::conn::http1, service::service_fn};
-use hyper_util::rt::TokioIo;
+use hyper::service::service_fn;
+use hyper_util::{
+    rt::{TokioExecutor, TokioIo},
+    server::conn::auto::Builder,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[tokio::test]
@@ -41,7 +44,8 @@ async fn http1_server_preserves_canonical_etag() {
             client.read_to_string(&mut wire).await.expect("read response");
             wire
         };
-        let serve = http1::Builder::new().serve_connection(TokioIo::new(server), service);
+        let builder = Builder::new(TokioExecutor::new());
+        let serve = builder.serve_connection(TokioIo::new(server), service);
         let (wire, served) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(read, serve) })
             .await
             .expect("HTTP/1 exchange completed");
