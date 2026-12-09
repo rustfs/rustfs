@@ -112,7 +112,21 @@ pub async fn open_file(path: impl AsRef<Path>, mode: FileMode) -> io::Result<Fil
                 &path,
             );
         }
-        options.open(path).map(File::from_std)
+        if mode & O_CREATE == 0 {
+            return options.open(path).map(File::from_std);
+        }
+        // Creating an entry is a namespace mutation. The ticket lives in this
+        // closure, so it lasts until the open returns even if the caller is
+        // cancelled while the open is queued or running.
+        with_namespace_change([path.as_path()], || {
+            #[cfg(all(test, not(windows)))]
+            super::os::prepared_publication_test_hooks::run(
+                super::os::prepared_publication_test_hooks::Stage::NativeCreateOpen,
+                &path,
+            );
+            options.open(&path)
+        })
+        .map(File::from_std)
     })
     .await
 }

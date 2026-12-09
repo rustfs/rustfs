@@ -87,10 +87,7 @@ use crate::disk::{
     error::{DiskError, Error, FileAccessDeniedWithContext, Result},
     error_conv::{to_access_error, to_file_error, to_unformatted_disk_error, to_volume_error},
     format::FormatV3,
-    fs::{
-        O_APPEND, O_CREATE, O_RDONLY, O_TRUNC, O_WRONLY, access, cached_access, invalidate_bucket_cache, lstat, lstat_std,
-        remove_all_std, remove_std, rename,
-    },
+    fs::{O_RDONLY, access, cached_access, invalidate_bucket_cache, lstat, lstat_std, remove_all_std, remove_std, rename},
     is_quota_mutation_fence_path, os,
     os::{check_path_length, is_dir_not_empty_error, is_empty_dir, is_root_disk, rename_all_ignore_missing_source},
     quota_mutation_fence_path,
@@ -6152,26 +6149,6 @@ impl StdBackend {
         )
     }
 
-    async fn open_file(&self, path: impl AsRef<Path>, mode: usize, skip_parent: impl AsRef<Path>) -> Result<File> {
-        if mode == O_CREATE | O_WRONLY | O_TRUNC {
-            os::record_native_publication(path.as_ref());
-        }
-        let mut skip_parent = skip_parent.as_ref();
-        if skip_parent.as_os_str().is_empty() {
-            skip_parent = self.io_root();
-        }
-
-        if let Some(parent) = path.as_ref().parent()
-            && parent != skip_parent
-        {
-            os::make_dir_all(parent, skip_parent).await?;
-        }
-
-        let f = super::fs::open_file(path.as_ref(), mode).await.map_err(to_file_error)?;
-
-        Ok(f)
-    }
-
     async fn open_resource_reader(
         &self,
         path: PathBuf,
@@ -6823,7 +6800,7 @@ impl LocalIoBackend for StdBackend {
                 record_mmap_copy_stage(metrics, metrics.metadata_validate_stage, metadata_validate_start);
             }
 
-            let mut f = self.open_file(file_path, O_RDONLY, volume_dir).await?;
+            let mut f = self.open_file_read_only(file_path).await?;
 
             if offset > 0 {
                 f.seek(SeekFrom::Start(offset as u64)).await?;
@@ -7002,20 +6979,35 @@ impl LocalIoBackend for StdBackend {
                 check_path_length(file_path.to_string_lossy().as_ref())?;
                 let listing_ticket = write_ticket(&file_path);
 
+                if let Some(parent) = file_path.parent()
+                    && parent != volume_dir
+                {
+                    os::make_dir_all(parent, &volume_dir).await?;
+                }
                 if let Some(resources) = current_resource_unit() {
-                    if let Some(parent) = file_path.parent()
-                        && parent != volume_dir
-                    {
-                        os::make_dir_all(parent, &volume_dir).await?;
-                    }
                     return self.open_resource_writer(file_path, mode, resources, listing_ticket).await;
                 }
 
-                let file = self
-                    .open_file(&file_path, O_CREATE | O_APPEND | O_WRONLY, &volume_dir)
-                    .await?
-                    .into_std()
-                    .await;
+                // The open task holds the ticket, so a caller cancelled while
+                // the open is queued or running cannot end the mutation first.
+                os::record_native_publication(&file_path);
+                let open_ticket = Arc::clone(&listing_ticket);
+                let open_path = file_path.clone();
+                let file = super::io_admission::spawn_blocking_with_resource_ownership(move || {
+                    let _listing_ticket = open_ticket;
+                    #[cfg(all(test, not(windows)))]
+                    os::prepared_publication_test_hooks::run(
+                        os::prepared_publication_test_hooks::Stage::NativeCreateOpen,
+                        &open_path,
+                    );
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&open_path)
+                        .map_err(to_file_error)
+                })
+                .await
+                .map_err(DiskError::from)??;
                 Ok(Box::new(LazyLocalFileWriter::opened(file, file_path, volume_dir, listing_ticket)))
             }
         }

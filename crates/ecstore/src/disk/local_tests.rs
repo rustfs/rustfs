@@ -14358,18 +14358,25 @@ async fn scan_dir_lists_an_object_created_in_the_same_tick_as_the_read() {
     for i in 0..1100 {
         put_raw_object(&bucket_dir, &format!("r-{i:04}"));
     }
+    let mut changed = std::time::Instant::now();
     let listing_dir = disk.get_bucket_path_for_io(bucket).expect("bucket path");
 
     // The directory changed just now: the read lands in the racy window, so a
     // later change in the same timestamp tick could leave the stamp identical.
     for round in 0..20 {
         let before = scan_cached_page(&disk, bucket, None, 0).await;
-        assert!(
-            !dir_listing_cache::is_cached(&listing_dir),
-            "a directory read inside the racy window must not be cached"
-        );
+        // Only a read that began well inside the 100 ms margin (timestamps lag
+        // the clock by up to a tick) is sure to land in it; a loaded machine
+        // can take longer, and then caching the quiet directory is correct.
+        if changed.elapsed() < Duration::from_millis(50) {
+            assert!(
+                !dir_listing_cache::is_cached(&listing_dir),
+                "a directory read inside the racy window must not be cached"
+            );
+        }
         let name = format!("r-{:04}", 1100 + round);
         put_raw_object(&bucket_dir, &name);
+        changed = std::time::Instant::now();
         let after = scan_cached_page(&disk, bucket, None, 0).await;
         assert_eq!(after.len(), before.len() + 1);
         assert!(after.contains(&name), "{name} was created before the list started");
@@ -15365,6 +15372,93 @@ async fn file_writers_are_listing_mutations_until_dropped() {
         assert_eq!(std::fs::read(&file).expect("written part"), expected, "{route}");
     }
     assert!(missed.is_empty(), "writers outside a listing mutation: {missed:?}");
+}
+
+/// `create_file` or `append_file` is cancelled while its open is paused in
+/// the blocking task: the mutation must stay in flight until the open
+/// returns, and end with a generation bump after it. Covers every open the
+/// call makes itself; the plain `create_file` writer opens later, in its own
+/// tasks.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cancelled_file_opens_stay_listing_mutations_until_the_open_returns() {
+    use crate::disk::io_admission::{test_resource_units, with_optional_resource_unit};
+    use crate::disk::os::prepared_publication_test_hooks as hooks;
+    use std::sync::mpsc;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bucket = "cancelled-opens";
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
+    let disk = Arc::new(LocalDisk::new(&endpoint, false).await.expect("disk"));
+    ensure_test_volume(&disk, bucket).await;
+    let mut missed = Vec::new();
+    for (i, (route, append, direct, resources)) in [
+        ("create_file with a resource unit", false, false, true),
+        ("create_file with O_DIRECT", false, true, false),
+        ("append_file", true, false, false),
+        ("append_file with a resource unit", true, false, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let object = format!("o-{i}");
+        let path = format!("{object}/data/part.1");
+        let io_file = disk.io_get_object_path(bucket, &path).expect("I/O path");
+        let slot = dir_listing_cache::directory_slot(&build_local_disk_object_path(disk.io_root(), bucket, &object).1)
+            .expect("object slot");
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let pause = move || {
+            entered_tx.send(()).expect("signal the paused open");
+            let _ = release_rx.recv();
+        };
+        let _hook = if append && !resources {
+            Some(hooks::install_at(hooks::Stage::NativeCreateOpen, &io_file, pause))
+        } else {
+            set_owned_file_before_open(&io_file, pause);
+            None
+        };
+        let run = async {
+            let open = {
+                let (disk, path) = (Arc::clone(&disk), path.clone());
+                let unit = resources.then(|| test_resource_units(1).0);
+                tokio::spawn(with_optional_resource_unit(unit, async move {
+                    if append {
+                        disk.append_file(bucket, &path).await.map(drop)
+                    } else {
+                        disk.create_file("", bucket, &path, 4).await.map(drop)
+                    }
+                }))
+            };
+            let entered = tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(30)))
+                .await
+                .expect("join");
+            assert!(entered.is_ok(), "{route}: the open must reach its pause");
+            open.abort();
+            assert!(open.await.expect_err("cancelled").is_cancelled(), "{route}: the caller must be cancelled");
+        };
+        if direct {
+            temp_env::async_with_vars([(ENV_RUSTFS_OBJECT_DIRECT_IO_WRITE_ENABLE, Some("true"))], run).await;
+        } else {
+            run.await;
+        }
+        if dir_listing_cache::observe(slot).1 == 0 {
+            missed.push(format!("{route}: nothing in flight once the caller was cancelled"));
+        }
+        let generation = dir_listing_cache::observe(slot).0;
+        release_tx.send(()).expect("release the open");
+        timeout(Duration::from_secs(30), async {
+            while !io_file.exists() || dir_listing_cache::observe(slot).1 > 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{route}: the open must finish and end its mutation"));
+        if dir_listing_cache::observe(slot).0 == generation {
+            missed.push(format!("{route}: no generation bump after the open returned"));
+        }
+    }
+    assert!(missed.is_empty(), "cancelled opens outside a listing mutation: {missed:?}");
 }
 
 /// Neither listing cache trusts stamps on a filesystem outside the allowlist,
