@@ -231,6 +231,47 @@ impl ObjectOptions {
         Ok(borrowed)
     }
 
+    /// Returns whether `self` already carries a live borrowed write lock covering
+    /// `lock`'s write backend for `(bucket, object)`.
+    ///
+    /// Guards attached via [`Self::add_owned_write_lock`] have no explicit backend
+    /// because only internal multi-pool commit admission constructs them after
+    /// locking the fixed and target namespaces. External `WriteCommitGuard`s carry
+    /// their backend and must match `lock`.
+    pub(crate) fn borrows_target_write_lock(
+        &self,
+        bucket: &str,
+        object: &str,
+        lock: &rustfs_lock::NamespaceLockWrapper,
+    ) -> Result<bool> {
+        let Some(WriteLockContext {
+            mode: WriteLockMode::Borrowed(guards),
+        }) = self.write_lock_context.as_ref()
+        else {
+            return Ok(false);
+        };
+        for guard in guards.iter().filter(|guard| guard.matches(bucket, object)) {
+            let covers_lock = match &guard.backend {
+                Some(BorrowedWriteBackend::Object(held)) => held.matches(lock),
+                Some(BorrowedWriteBackend::Version) => false,
+                None => true,
+            };
+            if covers_lock {
+                if guard.is_lock_lost() {
+                    return Err(Error::NamespaceLockQuorumUnavailable {
+                        mode: "put_object_metadata_commit",
+                        bucket: bucket.to_owned(),
+                        object: object.to_owned(),
+                        required: 1,
+                        achieved: 0,
+                    });
+                }
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub fn add_write_commit_guard(&mut self, guard: &WriteCommitGuard) {
         self.add_namespace_lock_guard(&guard.guard);
         let mut guards = match self.write_lock_context.as_ref() {
