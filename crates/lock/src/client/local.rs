@@ -19,11 +19,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 use tokio::sync::Notify;
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::time::Instant;
 
+use crate::sys::{LockClock as _, LockInstant, LockRuntime};
 use crate::{
     CACHE_FENCE_SHARD_COUNT, CacheFenceStamp, FastLockGuard, GlobalLockManager, LockClient, LockId, LockInfo, LockManager,
-    LockMetadata, LockPriority, LockRequest, LockResponse, LockStats, LockStatus, LockType, ObjectKey, ObjectLockInfo, Result,
+    LockPriority, LockRequest, LockResponse, LockStats, LockStatus, LockType, ObjectKey, ObjectLockInfo, Result,
     types::cache_fence_shard_index,
 };
 
@@ -81,20 +82,20 @@ type GuardStorage = Arc<Vec<GuardShard>>;
 /// drops the oldest entry in O(1).
 #[derive(Debug, Default)]
 struct TombstoneCache {
-    deadlines: HashMap<LockId, Instant>,
-    order: VecDeque<(LockId, Instant)>,
+    deadlines: HashMap<LockId, LockInstant>,
+    order: VecDeque<(LockId, LockInstant)>,
 }
 
 impl TombstoneCache {
-    fn contains_live(&self, lock_id: &LockId, now: Instant) -> bool {
+    fn contains_live(&self, lock_id: &LockId, now: LockInstant) -> bool {
         self.deadlines.get(lock_id).is_some_and(|&expires_at| expires_at > now)
     }
 
-    fn sweep_due(&self, now: Instant) -> bool {
+    fn sweep_due(&self, now: LockInstant) -> bool {
         self.order.front().is_some_and(|(_, expires_at)| *expires_at <= now)
     }
 
-    fn prune_expired(&mut self, now: Instant) {
+    fn prune_expired(&mut self, now: LockInstant) {
         while let Some((_, expires_at)) = self.order.front() {
             if *expires_at > now {
                 break;
@@ -107,7 +108,7 @@ impl TombstoneCache {
         }
     }
 
-    fn insert(&mut self, lock_id: LockId, now: Instant, ttl: Duration, max_capacity: usize) {
+    fn insert(&mut self, lock_id: LockId, now: LockInstant, ttl: Duration, max_capacity: usize) {
         if max_capacity == 0 {
             return;
         }
@@ -150,7 +151,7 @@ struct GuardRegistryState {
     entries: HashMap<LockId, LocalGuardEntry>,
     // A lower bound on every registered lease deadline. Removal and refresh
     // may leave it early, so a due sweep recomputes it from the surviving leases.
-    next_expiry: Option<Instant>,
+    next_expiry: Option<LockInstant>,
     // Tombstones for `LockId`s explicitly released while absent (e.g. speculative
     // cleanup arriving before a delayed/retransmitted `Lock` RPC).
     cancelled_absent_tombstones: TombstoneCache,
@@ -186,7 +187,7 @@ impl GuardRegistryState {
         entry
     }
 
-    fn record_cancelled_absent_tombstone(&mut self, lock_id: LockId, now: Instant) {
+    fn record_cancelled_absent_tombstone(&mut self, lock_id: LockId, now: LockInstant) {
         self.cancelled_absent_tombstones.insert(
             lock_id,
             now,
@@ -195,38 +196,47 @@ impl GuardRegistryState {
         );
     }
 
-    fn record_released_tombstone(&mut self, lock_id: LockId, now: Instant) {
+    fn record_released_tombstone(&mut self, lock_id: LockId, now: LockInstant) {
         self.released_tombstones
             .insert(lock_id, now, CANCELLED_LOCK_TOMBSTONE_TTL, MAX_RELEASED_TOMBSTONES_PER_SHARD);
     }
 
-    fn is_lock_id_tombstoned(&self, lock_id: &LockId, now: Instant) -> bool {
+    fn is_lock_id_tombstoned(&self, lock_id: &LockId, now: LockInstant) -> bool {
         self.cancelled_absent_tombstones.contains_live(lock_id, now) || self.released_tombstones.contains_live(lock_id, now)
     }
 
+    #[cfg(test)]
     fn tombstone_sweep_due(&self) -> bool {
-        let now = Instant::now();
+        self.tombstone_sweep_due_at(LockRuntime::default().now_instant())
+    }
+
+    fn tombstone_sweep_due_at(&self, now: LockInstant) -> bool {
         self.cancelled_absent_tombstones.sweep_due(now) || self.released_tombstones.sweep_due(now)
     }
 
-    fn prune_expired_tombstones(&mut self) {
-        let now = Instant::now();
+    fn prune_expired_tombstones_at(&mut self, now: LockInstant) {
         self.cancelled_absent_tombstones.prune_expired(now);
         self.released_tombstones.prune_expired(now);
     }
 
-    fn refresh(&mut self, lock_id: &LockId) -> bool {
+    fn refresh(
+        &mut self,
+        lock_id: &LockId,
+        now_sys: SystemTime,
+        now_inst: LockInstant,
+        is_retired: impl FnOnce(&str, uuid::Uuid) -> bool,
+    ) -> bool {
         let Some(entry) = self.entries.get_mut(lock_id) else {
             return false;
         };
-        if entry.is_expired()
+        if entry.is_expired(now_inst)
             || entry
                 .owner_incarnation
-                .is_some_and(|incarnation| is_owner_incarnation_retired(entry.guard.owner().as_ref(), incarnation))
+                .is_some_and(|incarnation| is_retired(entry.guard.owner().as_ref(), incarnation))
         {
             return false;
         }
-        entry.refresh();
+        entry.refresh(now_sys, now_inst);
         self.next_expiry = Some(
             self.next_expiry
                 .map_or(entry.deadline, |deadline| deadline.min(entry.deadline)),
@@ -234,20 +244,19 @@ impl GuardRegistryState {
         true
     }
 
-    fn sweep_due(&self) -> bool {
-        self.next_expiry.is_some_and(|deadline| deadline <= Instant::now())
+    fn sweep_due(&self, now: LockInstant) -> bool {
+        self.next_expiry.is_some_and(|deadline| deadline <= now)
     }
 
-    fn extract_expired(&mut self) -> Vec<LocalGuardEntry> {
-        if !self.sweep_due() {
+    fn extract_expired(&mut self, now: LockInstant) -> Vec<LocalGuardEntry> {
+        if !self.sweep_due(now) {
             return Vec::new();
         }
         #[cfg(test)]
         {
             self.expiry_scans += 1;
         }
-        let now = Instant::now();
-        let mut next_expiry: Option<Instant> = None;
+        let mut next_expiry: Option<LockInstant> = None;
         let expired = self
             .entries
             .extract_if(|_, entry| {
@@ -268,7 +277,7 @@ impl GuardRegistryState {
         if self.entries.is_empty() {
             return Vec::new();
         }
-        let mut next_expiry: Option<Instant> = None;
+        let mut next_expiry: Option<LockInstant> = None;
         let matching = self
             .entries
             .extract_if(|_, entry| {
@@ -289,7 +298,7 @@ impl GuardRegistryState {
         if self.entries.is_empty() {
             return Vec::new();
         }
-        let mut next_expiry: Option<Instant> = None;
+        let mut next_expiry: Option<LockInstant> = None;
         let matching = self
             .entries
             .extract_if(|_, entry| {
@@ -333,7 +342,7 @@ impl GuardRegistryState {
         if self.entries.is_empty() || retired_incarnations.is_empty() {
             return Vec::new();
         }
-        let mut next_expiry: Option<Instant> = None;
+        let mut next_expiry: Option<LockInstant> = None;
         let matching = self
             .entries
             .extract_if(|_, entry| {
@@ -942,6 +951,11 @@ pub struct LocalClient {
     shard_mask: usize,
     /// Optional lock manager (if None, uses global singleton)
     manager: Option<Arc<GlobalLockManager>>,
+    /// Clock and RNG runtime (zero-sized in production builds).
+    runtime: LockRuntime,
+    /// Node-isolated incarnation state table used only under DST mode.
+    #[cfg(feature = "dst")]
+    owner_incarnations: Option<Arc<RwLock<HashMap<String, OwnerIncarnationState>>>>,
     reaper_started: AtomicBool,
     reaper_interval: Duration,
     cache_fence_boot_id: uuid::Uuid,
@@ -960,7 +974,7 @@ struct LocalGuardEntry {
     acquired_at: SystemTime,
     last_refreshed: SystemTime,
     expires_at: SystemTime,
-    deadline: Instant,
+    deadline: LockInstant,
     ttl: Duration,
 }
 
@@ -1012,9 +1026,13 @@ impl LocalAcquireFailure {
 }
 
 impl LocalGuardEntry {
-    fn new(guard: FastLockGuard, ttl: Duration, owner_incarnation: Option<uuid::Uuid>) -> Self {
-        let acquired_at = SystemTime::now();
-        let monotonic_now = Instant::now();
+    fn new(
+        guard: FastLockGuard,
+        ttl: Duration,
+        owner_incarnation: Option<uuid::Uuid>,
+        acquired_at: SystemTime,
+        monotonic_now: LockInstant,
+    ) -> Self {
         Self {
             guard,
             owner_incarnation,
@@ -1026,13 +1044,11 @@ impl LocalGuardEntry {
         }
     }
 
-    fn is_expired(&self) -> bool {
-        self.deadline <= Instant::now()
+    fn is_expired(&self, now: LockInstant) -> bool {
+        self.deadline <= now
     }
 
-    fn refresh(&mut self) {
-        let now = SystemTime::now();
-        let monotonic_now = Instant::now();
+    fn refresh(&mut self, now: SystemTime, monotonic_now: LockInstant) {
         self.expires_at = now.checked_add(self.ttl).unwrap_or(now);
         self.last_refreshed = now;
         self.deadline = monotonic_now.checked_add(self.ttl).unwrap_or(monotonic_now);
@@ -1040,12 +1056,65 @@ impl LocalGuardEntry {
 }
 
 impl LocalClient {
-    fn log_local_timeout_with_holder(&self, request: &LockRequest, started: Instant) {
+    fn is_owner_incarnation_retired_in(&self, owner: &str, incarnation: uuid::Uuid) -> bool {
+        #[cfg(feature = "dst")]
+        if let Some(states) = &self.owner_incarnations {
+            let key = normalize_incarnation_owner(owner);
+            if key.is_empty() {
+                return false;
+            }
+            return states
+                .read()
+                .get(&key)
+                .is_some_and(|state| state.retired.contains(&incarnation));
+        }
+        is_owner_incarnation_retired(owner, incarnation)
+    }
+
+    fn check_owner_incarnation_for_lock_admission_in(&self, owner: &str, incarnation: uuid::Uuid) -> InboundLockIncarnationCheck {
+        #[cfg(feature = "dst")]
+        if let Some(states) = &self.owner_incarnations {
+            if incarnation.is_nil() {
+                return InboundLockIncarnationCheck::Allowed {
+                    retired_to_reclaim: Vec::new(),
+                };
+            }
+            let key = normalize_incarnation_owner(owner);
+            if key.is_empty() {
+                return InboundLockIncarnationCheck::Allowed {
+                    retired_to_reclaim: Vec::new(),
+                };
+            }
+            let states = states.read();
+            let Some(state) = states.get(&key) else {
+                return InboundLockIncarnationCheck::Allowed {
+                    retired_to_reclaim: Vec::new(),
+                };
+            };
+            if state.retired.contains(&incarnation) {
+                return InboundLockIncarnationCheck::RejectedRetired;
+            }
+            if state.active.is_some_and(|(active_id, _)| active_id != incarnation) {
+                return InboundLockIncarnationCheck::Allowed {
+                    retired_to_reclaim: Vec::new(),
+                };
+            }
+            return InboundLockIncarnationCheck::Allowed {
+                retired_to_reclaim: state.retired.clone(),
+            };
+        }
+        check_owner_incarnation_for_lock_admission(owner, incarnation)
+    }
+
+    fn log_local_timeout_with_holder(&self, request: &LockRequest, started: LockInstant) {
         if request.suppress_contention_logs || request.acquire_timeout < Duration::from_secs(1) {
             return;
         }
         let lock_manager = self.get_lock_manager();
-        let holder = crate::client::format_lock_holder_diagnostic(lock_manager.get_lock_info(&request.resource).as_ref());
+        let holder = crate::client::format_lock_holder_diagnostic_at(
+            lock_manager.get_lock_info(&request.resource).as_ref(),
+            self.runtime.now_system(),
+        );
         tracing::warn!(
             event = EVENT_NAMESPACE_LOCK_ACQUIRE,
             component = LOG_COMPONENT_LOCK,
@@ -1055,7 +1124,7 @@ impl LocalClient {
             mode = ?request.lock_type,
             owner = %request.owner,
             timeout_ms = u64::try_from(request.acquire_timeout.as_millis()).unwrap_or(u64::MAX),
-            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            elapsed_ms = u64::try_from(self.runtime.elapsed(started).as_millis()).unwrap_or(u64::MAX),
             local_holder = %holder,
             "Local lock voter timed out waiting for lock holder"
         );
@@ -1064,9 +1133,9 @@ impl LocalClient {
     async fn acquire_lock_until(
         &self,
         request: &LockRequest,
-        acquire_deadline: Instant,
+        acquire_deadline: LockInstant,
     ) -> std::result::Result<LocalGrant, LocalAcquireFailure> {
-        let started = Instant::now();
+        let started = self.runtime.now_instant();
         let result = self.acquire_lock_until_inner(request, acquire_deadline, started).await;
         if matches!(result, Err(LocalAcquireFailure::Timeout)) {
             self.log_local_timeout_with_holder(request, started);
@@ -1077,15 +1146,15 @@ impl LocalClient {
     async fn acquire_lock_until_inner(
         &self,
         request: &LockRequest,
-        acquire_deadline: Instant,
-        started: Instant,
+        acquire_deadline: LockInstant,
+        started: LockInstant,
     ) -> std::result::Result<LocalGrant, LocalAcquireFailure> {
         self.ensure_reaper();
         if request.lock_id.resource != request.resource {
             return Err(LocalAcquireFailure::InvalidResource);
         }
         let retired_to_reclaim = match request.owner_incarnation {
-            Some(incarnation) => match check_owner_incarnation_for_lock_admission(&request.owner, incarnation) {
+            Some(incarnation) => match self.check_owner_incarnation_for_lock_admission_in(&request.owner, incarnation) {
                 InboundLockIncarnationCheck::Allowed { retired_to_reclaim } => retired_to_reclaim,
                 InboundLockIncarnationCheck::RejectedRetired => return Err(LocalAcquireFailure::StaleIncarnation),
             },
@@ -1103,7 +1172,7 @@ impl LocalClient {
             }
             Err(failure) => return Err(failure),
         };
-        let reclaim_elapsed = started.elapsed();
+        let reclaim_elapsed = self.runtime.elapsed(started);
 
         let owner_arc: Arc<str> = Arc::from(request.owner.as_str());
         let build_lock_request = |acquire_timeout| match request.lock_type {
@@ -1115,37 +1184,47 @@ impl LocalClient {
 
         let mut retried_after_reclaim = reclaimed_before_acquire > 0;
         loop {
-            let remaining = acquire_deadline.saturating_duration_since(Instant::now());
+            let remaining = acquire_deadline.saturating_duration_since(self.runtime.now_instant());
             if remaining.is_zero() {
                 return Err(LocalAcquireFailure::Timeout);
             }
-            let manager_started = Instant::now();
+            let manager_started = self.runtime.now_instant();
             // The backend uses its own relative wait; enforce the caller's
             // absolute budget across that entire future as well. Dropping an
             // uncompleted manager acquisition releases its publication ticket.
-            let acquired = match timeout_at(acquire_deadline, lock_manager.acquire_lock_fast(build_lock_request(remaining))).await
+            let acquired = match self
+                .runtime
+                .timeout_at(acquire_deadline, lock_manager.acquire_lock_fast(build_lock_request(remaining)))
+                .await
             {
                 Ok(acquired) => acquired,
-                Err(_) => return Err(LocalAcquireFailure::Timeout),
+                Err(()) => return Err(LocalAcquireFailure::Timeout),
             };
             match acquired {
                 Ok(guard) => {
-                    let manager_elapsed = manager_started.elapsed();
-                    let registration_started = Instant::now();
+                    let manager_elapsed = self.runtime.elapsed(manager_started);
+                    let registration_started = self.runtime.now_instant();
                     let physical_guard_id = guard.guard_id();
                     let lock_id = request.lock_id.clone();
-                    let entry = LocalGuardEntry::new(guard, request.ttl, request.owner_incarnation);
+                    let entry = LocalGuardEntry::new(
+                        guard,
+                        request.ttl,
+                        request.owner_incarnation,
+                        self.runtime.now_system(),
+                        self.runtime.now_instant(),
+                    );
                     let acquired_at = entry.acquired_at;
                     let expires_at = entry.expires_at;
 
                     let (replaced_entry, registration_wait, registration_mutation, registry_entries, registry_capacity) = {
                         let shard = self.get_shard(&lock_id);
-                        let Ok(mut guards) = timeout_at(acquire_deadline, shard.write()).await else {
+                        let Ok(mut guards) = self.runtime.timeout_at(acquire_deadline, shard.write()).await else {
                             return Err(LocalAcquireFailure::Timeout);
                         };
+                        let now_reg = self.runtime.now_instant();
                         // A ready table cannot publish a grant after the peer
                         // budget expired while its acquisition task was idle.
-                        if Instant::now() >= acquire_deadline {
+                        if now_reg >= acquire_deadline {
                             drop(guards);
                             return Err(LocalAcquireFailure::Timeout);
                         }
@@ -1153,7 +1232,7 @@ impl LocalClient {
                         // concurrent peer restart cannot admit a stale grant
                         // after `retire_local_owner_incarnation` returns.
                         if let Some(incarnation) = request.owner_incarnation
-                            && is_owner_incarnation_retired(&request.owner, incarnation)
+                            && self.is_owner_incarnation_retired_in(&request.owner, incarnation)
                         {
                             drop(guards);
                             drop(entry);
@@ -1163,19 +1242,19 @@ impl LocalClient {
                         // shard write lock used by `release()` so a concurrent
                         // cancel/unlock and late-arriving lock request for the
                         // exact same LockId are strictly serialized.
-                        if guards.is_lock_id_tombstoned(&lock_id, Instant::now()) {
+                        if guards.is_lock_id_tombstoned(&lock_id, now_reg) {
                             drop(guards);
                             drop(entry);
                             Self::log_cancelled_lock_rejected(request, "registration");
                             return Err(LocalAcquireFailure::Cancelled);
                         }
-                        let registration_wait = registration_started.elapsed();
-                        let mutation_started = Instant::now();
+                        let registration_wait = self.runtime.elapsed(registration_started);
+                        let mutation_started = self.runtime.now_instant();
                         let replaced_entry = guards.insert(lock_id.clone(), entry);
                         (
                             replaced_entry,
                             registration_wait,
-                            mutation_started.elapsed(),
+                            self.runtime.elapsed(mutation_started),
                             guards.entries.len(),
                             guards.entries.capacity(),
                         )
@@ -1184,8 +1263,9 @@ impl LocalClient {
                     // its physical guard must not reenter locks under the table.
                     drop(replaced_entry);
 
-                    let registration_elapsed = registration_started.elapsed();
-                    if started.elapsed() >= Duration::from_millis(100) {
+                    let registration_elapsed = self.runtime.elapsed(registration_started);
+                    let total_elapsed = self.runtime.elapsed(started);
+                    if total_elapsed >= Duration::from_millis(100) {
                         tracing::trace!(
                             target: "rustfs_lock::namespace_owner",
                             event = EVENT_NAMESPACE_LOCK_ACQUIRE,
@@ -1203,7 +1283,7 @@ impl LocalClient {
                             registration_mutation_ms = registration_mutation.as_millis(),
                             registry_entries,
                             registry_capacity,
-                            acquire_ms = started.elapsed().as_millis(),
+                            acquire_ms = total_elapsed.as_millis(),
                             "Namespace local lock acquisition completed slowly"
                         );
                     }
@@ -1232,10 +1312,12 @@ impl LocalClient {
                 }
                 Err(crate::fast_lock::LockResult::Timeout) => {
                     if !retried_after_reclaim {
-                        let remaining = acquire_deadline.saturating_duration_since(Instant::now());
+                        let remaining = acquire_deadline.saturating_duration_since(self.runtime.now_instant());
                         if !remaining.is_zero()
-                            && let Ok(Err(failure)) =
-                                timeout(remaining, self.reclaim_expired_and_retired_guards_for_request(request)).await
+                            && let Ok(Err(failure)) = self
+                                .runtime
+                                .timeout(remaining, self.reclaim_expired_and_retired_guards_for_request(request))
+                                .await
                         {
                             return Err(failure);
                         }
@@ -1249,10 +1331,12 @@ impl LocalClient {
                     current_mode,
                 }) => {
                     if !retried_after_reclaim {
-                        let remaining = acquire_deadline.saturating_duration_since(Instant::now());
+                        let remaining = acquire_deadline.saturating_duration_since(self.runtime.now_instant());
                         if !remaining.is_zero()
-                            && let Ok(Err(failure)) =
-                                timeout(remaining, self.reclaim_expired_and_retired_guards_for_request(request)).await
+                            && let Ok(Err(failure)) = self
+                                .runtime
+                                .timeout(remaining, self.reclaim_expired_and_retired_guards_for_request(request))
+                                .await
                         {
                             return Err(failure);
                         }
@@ -1283,24 +1367,61 @@ impl LocalClient {
 
         let guard_storage: Vec<GuardShard> = (0..shard_count).map(|_| Arc::new(GuardRegistry::default())).collect();
 
-        Self::with_storage(Arc::new(guard_storage), None, DEFAULT_LEASE_REAPER_INTERVAL)
+        Self::with_storage(Arc::new(guard_storage), None, DEFAULT_LEASE_REAPER_INTERVAL, LockRuntime::default())
     }
 
-    fn with_storage(guard_storage: GuardStorage, manager: Option<Arc<GlobalLockManager>>, reaper_interval: Duration) -> Self {
+    /// Create a local lock client bound to an isolated deterministic simulation clock.
+    #[cfg(feature = "dst")]
+    pub fn with_dst_clock(clock: crate::sys::DstLockClock) -> Self {
+        let manager = Arc::new(GlobalLockManager::with_dst_clock(clock.clone()));
+        Self::with_manager_and_dst_clock(manager, clock)
+    }
+
+    /// Create a local lock client backed by `manager` and bound to `clock`.
+    #[cfg(feature = "dst")]
+    pub fn with_manager_and_dst_clock(manager: Arc<GlobalLockManager>, clock: crate::sys::DstLockClock) -> Self {
+        Self::with_manager_reaper_and_dst_clock(manager, DEFAULT_LEASE_REAPER_INTERVAL, clock)
+    }
+
+    /// Create a local lock client with custom reaper cadence and deterministic clock.
+    #[cfg(feature = "dst")]
+    pub fn with_manager_reaper_and_dst_clock(
+        manager: Arc<GlobalLockManager>,
+        reaper_interval: Duration,
+        clock: crate::sys::DstLockClock,
+    ) -> Self {
+        let guard_storage = (0..DEFAULT_GUARD_SHARD_COUNT)
+            .map(|_| Arc::new(GuardRegistry::default()))
+            .collect();
+        Self::with_storage(Arc::new(guard_storage), Some(manager), reaper_interval, LockRuntime::from_dst(clock))
+    }
+
+    fn with_storage(
+        guard_storage: GuardStorage,
+        manager: Option<Arc<GlobalLockManager>>,
+        reaper_interval: Duration,
+        runtime: LockRuntime,
+    ) -> Self {
         let shard_count = guard_storage.len();
         debug_assert!(shard_count.is_power_of_two());
-        {
+        if !runtime.is_dst() {
             let mut list = LIVE_GUARD_STORAGES.lock();
             list.retain(|weak| weak.strong_count() > 0);
             list.push(Arc::downgrade(&guard_storage));
         }
+        let cache_fence_boot_id = runtime.gen_uuid_v4();
+        #[cfg(feature = "dst")]
+        let owner_incarnations = runtime.is_dst().then(|| Arc::new(RwLock::new(HashMap::new())));
         Self {
             guard_storage,
             shard_mask: shard_count - 1,
             manager,
+            runtime,
+            #[cfg(feature = "dst")]
+            owner_incarnations,
             reaper_started: AtomicBool::new(false),
             reaper_interval,
-            cache_fence_boot_id: uuid::Uuid::new_v4(),
+            cache_fence_boot_id,
             cache_fence_generations: (0..CACHE_FENCE_SHARD_COUNT)
                 .map(|_| AtomicU64::new(0))
                 .collect::<Vec<_>>()
@@ -1308,8 +1429,27 @@ impl LocalClient {
         }
     }
 
+    /// Return the runtime handle bound to this local lock client.
+    #[cfg(feature = "dst")]
+    pub(crate) fn runtime(&self) -> &LockRuntime {
+        &self.runtime
+    }
+
     /// Reclaim all guards held by `(owner, old_incarnation)` on this `LocalClient`.
     pub async fn reclaim_guards_for_owner_incarnation(&self, owner: &str, old_incarnation: uuid::Uuid) -> usize {
+        #[cfg(feature = "dst")]
+        if let Some(states) = &self.owner_incarnations {
+            let key = normalize_incarnation_owner(owner);
+            if !key.is_empty() {
+                let mut states = states.write();
+                let state = states.entry(key).or_default();
+                state.push_retired(old_incarnation);
+                if state.active.is_some_and(|(active_id, _)| active_id == old_incarnation) {
+                    state.active = None;
+                }
+            }
+            return Self::reclaim_storage_guards_for_owner_incarnation(&self.guard_storage, owner, old_incarnation).await;
+        }
         retire_local_owner_incarnation(owner, old_incarnation);
         Self::reclaim_storage_guards_for_owner_incarnation(&self.guard_storage, owner, old_incarnation).await
     }
@@ -1414,18 +1554,20 @@ impl LocalClient {
     /// Create new local client with a specific lock manager
     /// This allows simulating multi-node environments where each node has its own lock backend
     pub fn with_manager(manager: Arc<GlobalLockManager>) -> Self {
+        let runtime = manager.runtime();
         let guard_storage = (0..DEFAULT_GUARD_SHARD_COUNT)
             .map(|_| Arc::new(GuardRegistry::default()))
             .collect();
-        Self::with_storage(Arc::new(guard_storage), Some(manager), DEFAULT_LEASE_REAPER_INTERVAL)
+        Self::with_storage(Arc::new(guard_storage), Some(manager), DEFAULT_LEASE_REAPER_INTERVAL, runtime)
     }
 
     #[cfg(test)]
     pub(crate) fn with_manager_and_reaper_interval(manager: Arc<GlobalLockManager>, reaper_interval: Duration) -> Self {
+        let runtime = manager.runtime();
         let guard_storage = (0..DEFAULT_GUARD_SHARD_COUNT)
             .map(|_| Arc::new(GuardRegistry::default()))
             .collect();
-        Self::with_storage(Arc::new(guard_storage), Some(manager), reaper_interval)
+        Self::with_storage(Arc::new(guard_storage), Some(manager), reaper_interval, runtime)
     }
 
     /// Get the lock manager (injected manager if available, otherwise global singleton)
@@ -1465,21 +1607,22 @@ impl LocalClient {
         lock_id: &LockId,
         owner: &str,
         retired_incarnations: &[uuid::Uuid],
-        acquire_deadline: Instant,
+        acquire_deadline: LockInstant,
     ) -> std::result::Result<usize, LocalAcquireFailure> {
-        if acquire_deadline <= Instant::now() {
+        if acquire_deadline <= self.runtime.now_instant() {
             return Err(LocalAcquireFailure::Timeout);
         }
         let shard = self.get_shard(lock_id);
         let (sweep_due, retired_due) = {
-            let Ok(guards) = timeout_at(acquire_deadline, shard.read()).await else {
+            let Ok(guards) = self.runtime.timeout_at(acquire_deadline, shard.read()).await else {
                 return Err(LocalAcquireFailure::Timeout);
             };
-            if guards.is_lock_id_tombstoned(lock_id, Instant::now()) {
+            let now = self.runtime.now_instant();
+            if guards.is_lock_id_tombstoned(lock_id, now) {
                 return Err(LocalAcquireFailure::Cancelled);
             }
             (
-                guards.sweep_due(),
+                guards.sweep_due(now),
                 guards.has_retired_owner_guard_for_resource(&lock_id.resource, owner, retired_incarnations),
             )
         };
@@ -1487,14 +1630,15 @@ impl LocalClient {
             return Ok(0);
         }
         let reclaimed_entries = {
-            let Ok(mut guards) = timeout_at(acquire_deadline, shard.write()).await else {
+            let Ok(mut guards) = self.runtime.timeout_at(acquire_deadline, shard.write()).await else {
                 return Err(LocalAcquireFailure::Timeout);
             };
-            if guards.is_lock_id_tombstoned(lock_id, Instant::now()) {
+            let now = self.runtime.now_instant();
+            if guards.is_lock_id_tombstoned(lock_id, now) {
                 return Err(LocalAcquireFailure::Cancelled);
             }
-            let mut entries = if guards.sweep_due() {
-                guards.extract_expired()
+            let mut entries = if guards.sweep_due(now) {
+                guards.extract_expired(now)
             } else {
                 Vec::new()
             };
@@ -1516,7 +1660,7 @@ impl LocalClient {
         request: &LockRequest,
     ) -> std::result::Result<usize, LocalAcquireFailure> {
         let retired_incarnations = match request.owner_incarnation {
-            Some(incarnation) => match check_owner_incarnation_for_lock_admission(&request.owner, incarnation) {
+            Some(incarnation) => match self.check_owner_incarnation_for_lock_admission_in(&request.owner, incarnation) {
                 InboundLockIncarnationCheck::Allowed { retired_to_reclaim } => retired_to_reclaim,
                 InboundLockIncarnationCheck::RejectedRetired => return Err(LocalAcquireFailure::StaleIncarnation),
             },
@@ -1525,8 +1669,9 @@ impl LocalClient {
         let shard = &self.guard_storage[self.get_resource_shard_index(&request.resource)];
         let (sweep_due, retired_due) = {
             let guards = shard.read().await;
+            let now = self.runtime.now_instant();
             (
-                guards.sweep_due(),
+                guards.sweep_due(now),
                 guards.has_retired_owner_guard_for_resource(&request.resource, &request.owner, &retired_incarnations),
             )
         };
@@ -1536,8 +1681,9 @@ impl LocalClient {
 
         let reclaimed_entries = {
             let mut guards = shard.write().await;
-            let mut entries = if guards.sweep_due() {
-                guards.extract_expired()
+            let now = self.runtime.now_instant();
+            let mut entries = if guards.sweep_due(now) {
+                guards.extract_expired(now)
             } else {
                 Vec::new()
             };
@@ -1561,38 +1707,49 @@ impl LocalClient {
     #[cfg(test)]
     async fn reclaim_expired_guards_for_resource(&self, resource: &crate::ObjectKey) -> usize {
         let shard = &self.guard_storage[self.get_resource_shard_index(resource)];
-        if !shard.read().await.sweep_due() {
+        if !shard.read().await.sweep_due(self.runtime.now_instant()) {
             return 0;
         }
 
         let expired_entries = {
             let mut guards = shard.write().await;
-            guards.extract_expired()
+            guards.extract_expired(self.runtime.now_instant())
         };
         let reclaimed_for_resource = expired_entries.iter().filter(|entry| entry.guard.key() == resource).count();
         Self::release_reclaimed_guards(expired_entries);
         reclaimed_for_resource
     }
 
+    /// Reclaim all expired guards stored in this `LocalClient` according to its bound clock.
+    pub async fn reclaim_expired(&self) -> usize {
+        Self::reclaim_expired_guards_with_runtime(&self.guard_storage, &self.runtime).await
+    }
+
     async fn reclaim_expired_guards(storage: &GuardStorage) -> usize {
+        Self::reclaim_expired_guards_with_runtime(storage, &LockRuntime::default()).await
+    }
+
+    async fn reclaim_expired_guards_with_runtime(storage: &GuardStorage, runtime: &LockRuntime) -> usize {
         let mut total_reclaimed = 0;
         for shard in storage.iter() {
             let (leases_due, tombstones_due) = {
                 let guards = shard.read().await;
-                (guards.sweep_due(), guards.tombstone_sweep_due())
+                let now = runtime.now_instant();
+                (guards.sweep_due(now), guards.tombstone_sweep_due_at(now))
             };
             if !leases_due && !tombstones_due {
                 continue;
             }
             let expired_entries = {
                 let mut guards = shard.write().await;
-                let expired = if guards.sweep_due() {
-                    guards.extract_expired()
+                let now = runtime.now_instant();
+                let expired = if guards.sweep_due(now) {
+                    guards.extract_expired(now)
                 } else {
                     Vec::new()
                 };
-                if guards.tombstone_sweep_due() {
-                    guards.prune_expired_tombstones();
+                if guards.tombstone_sweep_due_at(now) {
+                    guards.prune_expired_tombstones_at(now);
                 }
                 expired
             };
@@ -1639,43 +1796,26 @@ impl LocalClient {
         }
         let storage = Arc::downgrade(&self.guard_storage);
         let interval = self.reaper_interval;
+        let runtime = self.runtime.clone();
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut ticker = runtime.interval_skip(interval);
             loop {
                 ticker.tick().await;
                 let Some(storage) = storage.upgrade() else {
                     break;
                 };
-                Self::reclaim_expired_guards(&storage).await;
+                Self::reclaim_expired_guards_with_runtime(&storage, &runtime).await;
             }
         });
     }
-}
 
-impl Default for LocalClient {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[async_trait::async_trait]
-impl LockClient for LocalClient {
-    async fn acquire_lock(&self, request: &LockRequest) -> Result<LockResponse> {
-        let started = Instant::now();
-        let deadline = started.checked_add(request.acquire_timeout).unwrap_or(started);
-        Ok(match self.acquire_lock_until(request, deadline).await {
-            Ok(grant) => match grant.cache_fence_stamp {
-                Some(stamp) => LockResponse::success_with_cache_fence_stamp(grant.info, Duration::ZERO, stamp),
-                None => LockResponse::success(grant.info, Duration::ZERO),
-            },
-            Err(failure) => failure.into_response(request),
-        })
-    }
-
-    async fn acquire_locks_batch_until(&self, requests: &[LockRequest], deadline: Instant) -> Vec<super::BatchAcquireOutcome> {
+    async fn acquire_locks_batch_until_internal(
+        &self,
+        requests: &[LockRequest],
+        deadline: LockInstant,
+    ) -> Vec<super::BatchAcquireOutcome> {
         // Every item shares the entry time, including items first polled later.
-        let started = Instant::now();
+        let started = self.runtime.now_instant();
         futures::future::join_all(requests.iter().map(|request| {
             let item_deadline = deadline.min(started.checked_add(request.acquire_timeout).unwrap_or(started));
             async move {
@@ -1691,13 +1831,57 @@ impl LockClient for LocalClient {
         }))
         .await
     }
+}
+
+impl Default for LocalClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait::async_trait]
+impl LockClient for LocalClient {
+    async fn acquire_lock(&self, request: &LockRequest) -> Result<LockResponse> {
+        let started = self.runtime.now_instant();
+        let deadline = started.checked_add(request.acquire_timeout).unwrap_or(started);
+        Ok(match self.acquire_lock_until(request, deadline).await {
+            Ok(grant) => match grant.cache_fence_stamp {
+                Some(stamp) => LockResponse::success_with_cache_fence_stamp(grant.info, Duration::ZERO, stamp),
+                None => LockResponse::success(grant.info, Duration::ZERO),
+            },
+            Err(failure) => failure.into_response(request),
+        })
+    }
+
+    async fn acquire_locks_batch_until(&self, requests: &[LockRequest], deadline: Instant) -> Vec<super::BatchAcquireOutcome> {
+        #[cfg(not(feature = "dst"))]
+        let lock_deadline = deadline;
+        #[cfg(feature = "dst")]
+        let lock_deadline = if self.runtime.is_dst() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let now = self.runtime.now_instant();
+            now.checked_add(remaining).unwrap_or(now)
+        } else {
+            LockInstant::from_tokio(deadline)
+        };
+        self.acquire_locks_batch_until_internal(requests, lock_deadline).await
+    }
+
+    #[cfg(feature = "dst")]
+    async fn acquire_locks_batch_until_sim(
+        &self,
+        requests: &[LockRequest],
+        deadline: LockInstant,
+    ) -> Vec<super::BatchAcquireOutcome> {
+        self.acquire_locks_batch_until_internal(requests, deadline).await
+    }
 
     async fn release(&self, lock_id: &LockId) -> Result<bool> {
         self.ensure_reaper();
         let shard = self.get_shard(lock_id);
         let guard = {
             let mut guards = shard.write().await;
-            let now = Instant::now();
+            let now = self.runtime.now_instant();
             if let Some((owned_lock_id, entry)) = guards.remove_entry(lock_id) {
                 guards.record_released_tombstone(owned_lock_id, now);
                 Some(entry)
@@ -1745,7 +1929,11 @@ impl LockClient for LocalClient {
         let shard = self.get_shard(lock_id);
         let expired_entry = {
             let mut guards = shard.write().await;
-            if guards.refresh(lock_id) {
+            let now_sys = self.runtime.now_system();
+            let now_inst = self.runtime.now_instant();
+            if guards.refresh(lock_id, now_sys, now_inst, |owner, incarnation| {
+                self.is_owner_incarnation_retired_in(owner, incarnation)
+            }) {
                 None
             } else if let Some(entry) = guards.remove(lock_id) {
                 Some(entry)
@@ -1775,7 +1963,7 @@ impl LockClient for LocalClient {
                 crate::LockMode::Shared => LockType::Shared,
                 crate::LockMode::Exclusive => LockType::Exclusive,
             };
-            let status = if entry.is_expired() {
+            let status = if entry.is_expired(self.runtime.now_instant()) {
                 LockStatus::Expired
             } else {
                 LockStatus::Acquired
@@ -1789,7 +1977,7 @@ impl LockClient for LocalClient {
                 acquired_at: entry.acquired_at,
                 expires_at: entry.expires_at,
                 last_refreshed: entry.last_refreshed,
-                metadata: LockMetadata::default(),
+                metadata: self.runtime.default_lock_metadata(),
                 priority: LockPriority::Normal,
                 wait_start_time: None,
             }))
@@ -1799,6 +1987,7 @@ impl LockClient for LocalClient {
     }
 
     async fn list_lock_leases(&self) -> Vec<crate::LockLeaseInfo> {
+        let now = self.runtime.now_instant();
         let mut leases = Vec::new();
         for shard in self.guard_storage.iter() {
             let guards = shard.read().await;
@@ -1811,7 +2000,7 @@ impl LockClient for LocalClient {
                 },
                 owner: entry.guard.owner().to_string(),
                 acquired_at: entry.acquired_at,
-                remaining_ttl: entry.deadline.saturating_duration_since(Instant::now()),
+                remaining_ttl: entry.deadline.saturating_duration_since(now),
                 guard_id: (!entry.guard.is_disabled()).then(|| entry.guard.guard_id()),
             }));
         }
@@ -1819,7 +2008,7 @@ impl LockClient for LocalClient {
     }
 
     async fn get_stats(&self) -> Result<LockStats> {
-        Ok(LockStats::default())
+        Ok(self.runtime.default_lock_stats())
     }
 
     async fn close(&self) -> Result<()> {
@@ -1845,6 +2034,7 @@ mod tests {
     use crate::{GlobalLockManager, LockClient, LockManager, LockRequest, LockType};
     use futures::FutureExt;
     use std::task::Poll;
+    use tokio::time::{timeout, timeout_at};
 
     #[tokio::test(start_paused = true)]
     async fn typed_batch_preserves_free_key_grants_beside_a_contended_key() {
@@ -4124,7 +4314,7 @@ mod tests {
                 .with_acquire_timeout(Duration::from_secs(2))
                 .with_ttl(Duration::from_secs(30));
             let res = tracing::instrument::WithSubscriber::with_subscriber(
-                client.acquire_lock_until(&waiter, Instant::now()),
+                client.acquire_lock_until(&waiter, LockRuntime::from_tokio_instant(Instant::now())),
                 subscriber,
             )
             .await;

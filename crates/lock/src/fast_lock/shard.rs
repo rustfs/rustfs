@@ -15,8 +15,9 @@
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
-use tokio::time::timeout;
+#[cfg(feature = "dst")]
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use crate::fast_lock::{
     metrics::ShardMetrics,
@@ -25,6 +26,7 @@ use crate::fast_lock::{
     state::ObjectLockState,
     types::{LockMode, LockResult, ObjectKey, ObjectLockRequest},
 };
+use crate::sys::{LockClock as _, LockInstant, LockRuntime};
 
 #[derive(Debug)]
 struct ActiveGuardInfo {
@@ -83,6 +85,11 @@ pub struct LockShard {
     _shard_id: usize,
     /// Active guard IDs to prevent cleanup of locks with live guards
     active_guards: parking_lot::Mutex<HashMap<u64, Option<ActiveGuardInfo>>>,
+    /// Clock and RNG runtime (zero-sized in production builds).
+    runtime: LockRuntime,
+    /// Deterministic per-shard guard ID counter used only under DST mode.
+    #[cfg(feature = "dst")]
+    dst_guard_id_counter: AtomicU64,
 }
 
 /// Keep a sleeping reader visible until its wait completes or is cancelled.
@@ -113,13 +120,34 @@ impl Drop for WaitingReader<'_> {
 
 impl LockShard {
     pub fn new(shard_id: usize) -> Self {
+        Self::with_runtime(shard_id, LockRuntime::default())
+    }
+
+    pub(crate) fn with_runtime(shard_id: usize, runtime: LockRuntime) -> Self {
+        let object_pool = ObjectStatePool::with_runtime(runtime.clone());
         Self {
             objects: RwLock::new(HashMap::new()),
-            object_pool: ObjectStatePool::new(),
+            object_pool,
             metrics: ShardMetrics::new(),
             _shard_id: shard_id,
             active_guards: parking_lot::Mutex::new(HashMap::new()),
+            runtime,
+            #[cfg(feature = "dst")]
+            dst_guard_id_counter: AtomicU64::new(1),
         }
+    }
+
+    /// Create a shard bound to an explicit deterministic simulation clock.
+    #[cfg(feature = "dst")]
+    pub fn with_dst_clock(shard_id: usize, clock: crate::sys::DstLockClock) -> Self {
+        Self::with_runtime(shard_id, LockRuntime::from_dst(clock))
+    }
+
+    #[cfg(feature = "dst")]
+    pub(crate) fn next_dst_guard_id(&self) -> Option<u64> {
+        self.runtime
+            .is_dst()
+            .then(|| self.dst_guard_id_counter.fetch_add(1, Ordering::Relaxed))
     }
 
     /// Acquire lock with fast path optimization
@@ -130,7 +158,9 @@ impl LockShard {
     /// Acquire lock and report whether acquisition waited behind contention.
     pub(crate) async fn acquire_lock_with_contended(&self, request: &ObjectLockRequest) -> Result<bool, LockResult> {
         if publication::applies(&request.key) {
-            return self.acquire_queued(request, Instant::now(), request.acquire_timeout).await;
+            return self
+                .acquire_queued(request, self.runtime.now_instant(), request.acquire_timeout)
+                .await;
         }
 
         // Try fast path first without sampling Instant::now()
@@ -139,7 +169,7 @@ impl LockShard {
             return Ok(false);
         }
 
-        let started = Instant::now();
+        let started = self.runtime.now_instant();
         let budget = self.calculate_adaptive_timeout(request);
         match request.mode {
             LockMode::Exclusive => self.acquire_queued(request, started, budget).await,
@@ -162,7 +192,12 @@ impl LockShard {
         ticket
     }
 
-    async fn acquire_queued(&self, request: &ObjectLockRequest, started: Instant, budget: Duration) -> Result<bool, LockResult> {
+    async fn acquire_queued(
+        &self,
+        request: &ObjectLockRequest,
+        started: LockInstant,
+        budget: Duration,
+    ) -> Result<bool, LockResult> {
         let Some(ticket) = self.admission_ticket(request) else {
             return Err(LockResult::Timeout);
         };
@@ -171,7 +206,7 @@ impl LockShard {
             // Register before checking so a release/cancellation cannot be lost
             // between the eligibility check and the notification wait.
             let notified = ticket.queue.changed.notified();
-            let remaining = budget.saturating_sub(started.elapsed());
+            let remaining = budget.saturating_sub(self.runtime.elapsed(started));
             if !first_attempt && remaining.is_zero() {
                 self.metrics.record_timeout();
                 return Err(LockResult::Timeout);
@@ -181,7 +216,7 @@ impl LockShard {
                 return Ok(!first_attempt);
             }
             first_attempt = false;
-            if remaining.is_zero() || timeout(remaining, notified).await.is_err() {
+            if remaining.is_zero() || self.runtime.timeout(remaining, notified).await.is_err() {
                 self.metrics.record_timeout();
                 return Err(LockResult::Timeout);
             }
@@ -276,10 +311,10 @@ impl LockShard {
     async fn acquire_read_slow_path(
         &self,
         request: &ObjectLockRequest,
-        started: Instant,
+        started: LockInstant,
         budget: Duration,
     ) -> Result<(), LockResult> {
-        let deadline = started + budget;
+        let deadline = started.checked_add(budget).unwrap_or(started);
 
         let mut retry_count = 0u32;
         const MAX_RETRIES: u32 = 10;
@@ -321,13 +356,14 @@ impl LockShard {
             }
 
             // Check timeout
-            if Instant::now() >= deadline {
+            let now = self.runtime.now_instant();
+            if now >= deadline {
                 self.metrics.record_timeout();
                 return Err(LockResult::Timeout);
             }
 
             // Use intelligent wait strategy: mix of notification wait and exponential backoff
-            let remaining = deadline - Instant::now();
+            let remaining = deadline.saturating_duration_since(now);
 
             if retry_count < MAX_RETRIES && remaining > Duration::from_millis(10) {
                 // Wait for a release during early backoff, with a cap in case
@@ -337,14 +373,16 @@ impl LockShard {
 
                 if backoff_duration < remaining {
                     let _reader = WaitingReader::new(&state);
-                    if timeout(
-                        backoff_duration,
-                        state
-                            .optimized_notify
-                            .wait_for_read_unless(|| self.try_fast_path(request).is_some()),
-                    )
-                    .await
-                    .unwrap_or(false)
+                    if self
+                        .runtime
+                        .timeout(
+                            backoff_duration,
+                            state
+                                .optimized_notify
+                                .wait_for_read_unless(|| self.try_fast_path(request).is_some()),
+                        )
+                        .await
+                        .unwrap_or(false)
                     {
                         self.metrics.record_slow_path_success();
                         return Ok(());
@@ -360,14 +398,16 @@ impl LockShard {
             let wait = remaining.min(NOTIFY_WAIT_CAP);
             let _reader = WaitingReader::new(&state);
             // A capped wait only re-polls. The request deadline above decides timeout.
-            if timeout(
-                wait,
-                state
-                    .optimized_notify
-                    .wait_for_read_unless(|| self.try_fast_path(request).is_some()),
-            )
-            .await
-            .unwrap_or(false)
+            if self
+                .runtime
+                .timeout(
+                    wait,
+                    state
+                        .optimized_notify
+                        .wait_for_read_unless(|| self.try_fast_path(request).is_some()),
+                )
+                .await
+                .unwrap_or(false)
             {
                 self.metrics.record_slow_path_success();
                 return Ok(());
@@ -877,10 +917,14 @@ impl LockShard {
     /// Cleanup expired and unused locks with millisecond precision
     pub fn cleanup_expired_millis(&self, max_idle_millis: u64) -> usize {
         let mut cleaned = 0;
-        let now_millis = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or(Duration::ZERO)
-            .as_millis() as u64;
+        let now_millis = u64::try_from(
+            self.runtime
+                .now_system()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or(Duration::ZERO)
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX);
 
         let mut objects = self.objects.write();
         objects.retain(|_key, state| {
@@ -920,10 +964,14 @@ impl LockShard {
     /// Batch cleanup with limited processing to avoid blocking
     fn cleanup_expired_batch(&self, max_batch_size: usize, cleanup_threshold_millis: u64) -> usize {
         let mut cleaned = 0;
-        let now_millis = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or(Duration::ZERO)
-            .as_millis() as u64;
+        let now_millis = u64::try_from(
+            self.runtime
+                .now_system()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or(Duration::ZERO)
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX);
 
         let mut objects = self.objects.write();
         let mut processed = 0;
@@ -1003,6 +1051,7 @@ mod tests {
     use super::*;
     use crate::fast_lock::types::{LockPriority, ObjectKey};
     use crate::fast_lock::{FastLockGuard, FastObjectLockManager};
+    use std::time::Instant;
 
     fn install_pause(point: TestPausePoint, key: &ObjectKey) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();

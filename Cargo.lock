@@ -11579,6 +11579,8 @@ dependencies = [
  "parking_lot 0.13.0",
  "rand 0.10.4",
  "rustfs-common",
+ "rustfs-dst-faults",
+ "rustfs-dst-runtime",
  "rustfs-io-metrics",
  "rustfs-utils",
  "serde",

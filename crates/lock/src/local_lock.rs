@@ -110,7 +110,11 @@ impl LocalLock {
     }
 
     fn log_timeout_with_holder(&self, resource: &ObjectKey, mode: LockType, owner: &str, timeout: Duration, err: &LockResult) {
-        let local_holder = crate::client::format_lock_holder_diagnostic(self.manager.get_lock_info(resource).as_ref());
+        use crate::sys::LockClock as _;
+        let local_holder = crate::client::format_lock_holder_diagnostic_at(
+            self.manager.get_lock_info(resource).as_ref(),
+            self.manager.runtime().now_system(),
+        );
         warn!(
             event = EVENT_NAMESPACE_LOCK_ACQUIRE,
             component = LOG_COMPONENT_LOCK,

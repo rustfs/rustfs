@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::sys::LockRuntime;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -33,6 +34,10 @@ pub struct OptimizedNotify {
     pub writer_waiters: AtomicU32,
     /// Index into the global notify pool
     pub notify_pool_index: AtomicUsize,
+    /// Isolated per-object notifiers used under DST to prevent cross-node or
+    /// cross-test wakeup leakage through the process-global notify pools.
+    #[cfg(feature = "dst")]
+    isolated_notifiers: Option<(Arc<Notify>, Arc<Notify>)>,
 }
 
 /// Cancellation-safe waiter-count ticket for [`OptimizedNotify`].
@@ -67,30 +72,70 @@ impl OptimizedNotify {
             reader_waiters: AtomicU32::new(0),
             writer_waiters: AtomicU32::new(0),
             notify_pool_index: AtomicUsize::new(pool_index),
+            #[cfg(feature = "dst")]
+            isolated_notifiers: None,
         }
+    }
+
+    pub(crate) fn new_for_runtime(runtime: &LockRuntime) -> Self {
+        #[cfg(not(feature = "dst"))]
+        {
+            let _ = runtime;
+            Self::new()
+        }
+        #[cfg(feature = "dst")]
+        {
+            if runtime.is_dst() {
+                Self {
+                    reader_waiters: AtomicU32::new(0),
+                    writer_waiters: AtomicU32::new(0),
+                    notify_pool_index: AtomicUsize::new(0),
+                    isolated_notifiers: Some((Arc::new(Notify::new()), Arc::new(Notify::new()))),
+                }
+            } else {
+                Self::new()
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn reader_notify(&self) -> &Notify {
+        #[cfg(feature = "dst")]
+        if let Some((reader, _)) = &self.isolated_notifiers {
+            return reader.as_ref();
+        }
+        let pool_index = self.notify_pool_index.load(Ordering::Relaxed) % READER_NOTIFY_POOL.len();
+        READER_NOTIFY_POOL[pool_index].as_ref()
+    }
+
+    #[inline(always)]
+    fn writer_notify(&self) -> &Notify {
+        #[cfg(feature = "dst")]
+        if let Some((_, writer)) = &self.isolated_notifiers {
+            return writer.as_ref();
+        }
+        let pool_index = self.notify_pool_index.load(Ordering::Relaxed) % WRITER_NOTIFY_POOL.len();
+        WRITER_NOTIFY_POOL[pool_index].as_ref()
     }
 
     /// Notify waiting readers
     pub fn notify_readers(&self) {
         if self.reader_waiters.load(Ordering::Acquire) > 0 {
-            let pool_index = self.notify_pool_index.load(Ordering::Relaxed) % READER_NOTIFY_POOL.len();
-            READER_NOTIFY_POOL[pool_index].notify_waiters();
+            self.reader_notify().notify_waiters();
         }
     }
 
     /// Notify one waiting writer
     pub fn notify_writer(&self) {
         if self.writer_waiters.load(Ordering::Acquire) > 0 {
-            let pool_index = self.notify_pool_index.load(Ordering::Relaxed) % WRITER_NOTIFY_POOL.len();
-            WRITER_NOTIFY_POOL[pool_index].notify_one();
+            self.writer_notify().notify_one();
         }
     }
 
     /// Register and wait for reader notification, re-checking `already_acquired` after registration
     /// so an unlock between the fast check and listener registration cannot be lost.
     pub async fn wait_for_read_unless(&self, mut try_acquire: impl FnMut() -> bool) -> bool {
-        let pool_index = self.notify_pool_index.load(Ordering::Relaxed) % READER_NOTIFY_POOL.len();
-        let notified = READER_NOTIFY_POOL[pool_index].notified();
+        let notified = self.reader_notify().notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
         let _guard = WaiterCountGuard::new(&self.reader_waiters);
@@ -104,8 +149,7 @@ impl OptimizedNotify {
     /// Register and wait for writer notification, re-checking `try_acquire` after registration
     /// so an unlock between the fast check and listener registration cannot be lost.
     pub async fn wait_for_write_unless(&self, mut try_acquire: impl FnMut() -> bool) -> bool {
-        let pool_index = self.notify_pool_index.load(Ordering::Relaxed) % WRITER_NOTIFY_POOL.len();
-        let notified = WRITER_NOTIFY_POOL[pool_index].notified();
+        let notified = self.writer_notify().notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
         let _guard = WaiterCountGuard::new(&self.writer_waiters);
