@@ -66,6 +66,7 @@ where
 /// subsequent callers get the same `Arc<ECStore>`. Safe to call from
 /// `#[serial]` tests that share the process bootstrap context.
 pub(crate) async fn shared_gating_ecstore() -> Arc<ECStore> {
+    crate::on_demand_migration::ensure_host_installed();
     if let Some((_paths, store, _)) = SHARED_GATING_ENV.get() {
         return store.clone();
     }

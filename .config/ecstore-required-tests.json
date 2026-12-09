@@ -43,18 +43,18 @@
     },
     {
       "invariant": "odm-source-contract-s3",
-      "suite": "rustfs",
-      "name": "on_demand_migration::source_client::tests::s3_backend_satisfies_the_shared_backend_contract"
+      "suite": "rustfs-on-demand-migration",
+      "name": "source_client::tests::s3_backend_satisfies_the_shared_backend_contract"
     },
     {
       "invariant": "odm-source-contract-azure",
-      "suite": "rustfs",
-      "name": "on_demand_migration::azure::tests::azure_backend_satisfies_the_shared_backend_contract"
+      "suite": "rustfs-on-demand-migration",
+      "name": "azure::tests::azure_backend_satisfies_the_shared_backend_contract"
     },
     {
       "invariant": "odm-source-contract-gcs",
-      "suite": "rustfs",
-      "name": "on_demand_migration::gcs::tests::gcs_native_backend_satisfies_the_shared_backend_contract"
+      "suite": "rustfs-on-demand-migration",
+      "name": "gcs::tests::gcs_native_backend_satisfies_the_shared_backend_contract"
     },
     {
       "invariant": "rollback-inspection",

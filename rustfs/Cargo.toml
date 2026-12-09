@@ -64,8 +64,8 @@ path = "tests/embedded_gateway_stack_test/main.rs"
 [features]
 internode-transport = ["rustfs-ecstore/internode-transport", "rustfs-rio/internode-transport"]
 default = ["ftps", "webdav", "gcs"]
-fips = ["rustls/fips", "tokio-rustls/fips", "rustfs-tls-runtime/fips", "rustfs-ecstore/fips", "rustfs-protocols/fips", "rustfs-s3-client/fips", "rustfs-targets/fips", "rustfs-utils/fips", "rustfs-gateway-adapter/fips", "rustfs-gateway/fips", "rustfs-gateway-http/fips"]
-gcs = ["rustfs-ecstore/gcs", "dep:google-cloud-auth"]
+fips = ["rustls/fips", "tokio-rustls/fips", "rustfs-tls-runtime/fips", "rustfs-ecstore/fips", "rustfs-on-demand-migration/fips", "rustfs-protocols/fips", "rustfs-s3-client/fips", "rustfs-targets/fips", "rustfs-utils/fips", "rustfs-gateway-adapter/fips", "rustfs-gateway/fips", "rustfs-gateway-http/fips"]
+gcs = ["rustfs-ecstore/gcs", "rustfs-on-demand-migration/gcs"]
 metrics-gpu = ["rustfs-obs/gpu"]
 ftps = ["rustfs-protocols/ftps"]
 swift = ["rustfs-protocols/swift"]
@@ -315,6 +315,7 @@ rustfs-io-core = { workspace = true }
 rustfs-io-metrics = { workspace = true }
 rustfs-object-capacity = { workspace = true }
 rustfs-object-data-cache = { workspace = true, features = ["cache"] }
+rustfs-on-demand-migration = { workspace = true }
 rustfs-concurrency = { workspace = true }
 rustfs-scanner = { workspace = true }
 tempfile = { workspace = true }
@@ -339,9 +340,7 @@ reqwest = { workspace = true, features = ["rustls", "http2", "system-proxy", "ch
 socket2 = { workspace = true, features = ["all"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "process", "io-util", "fs"] }
 tokio-rustls = { workspace = true, default-features = false, features = ["logging", "tls12", "aws-lc-rs"] }
-aws-smithy-runtime-api = { workspace = true, features = ["http-1x"] }
 aws-smithy-types = { workspace = true }
-google-cloud-auth = { workspace = true, optional = true }
 moka = { workspace = true, features = ["future", "sync"] }
 xxhash-rust = { workspace = true, features = ["xxh3"] }
 aws-sdk-s3 = { workspace = true, default-features = false, features = ["sigv4a", "default-https-client", "rt-tokio"] }
@@ -440,10 +439,12 @@ h2.workspace = true
 aws-sdk-s3vectors = { workspace = true, features = ["rt-tokio"] }
 aws-sdk-s3tables = { workspace = true, features = ["rt-tokio"] }
 aws-smithy-http-client = { workspace = true, features = ["default-client", "rt-tokio"] }
+aws-smithy-runtime-api = { workspace = true, features = ["http-1x"] }
 rustfs-targets = { workspace = true, features = ["test-support"] }
 rustfs-table-catalog = { workspace = true, features = ["test-support"] }
 uuid = { workspace = true, features = ["v4", "v5", "fast-rng", "macro-diagnostics"] }
 rustfs-iam = { workspace = true, features = ["test-util"] }
+rustfs-on-demand-migration = { workspace = true, features = ["test-util"] }
 rustfs-sse = { workspace = true, features = ["test-util"] }
 rustfs-s3-types = { workspace = true, features = ["http-response"] }
 s3s = { git = "https://github.com/s3s-project/s3s", rev = "5761ddfe4c509fcac87e3b99fd5bd9e176b442c0", features = ["minio"] }

@@ -107,11 +107,7 @@ need, including atomic commits, lifecycle locks and on-disk metadata. A service
 may use these primitives without moving its provider clients or scheduling
 policy into the engine.
 
-`rustfs/src/on_demand_migration/` owns source clients, pull scheduling, list
-merging, runtime state and backfill orchestration. Its `storage_api.rs` is the
-only ECStore facade boundary. Object write-back still enters the application's
-internal PUT and multipart use cases, including the atomic create-only commit,
-delete-marker protection, encryption, quota and notification rules.
+`crates/on-demand-migration/` owns source clients, pull scheduling, list merging, runtime state and backfill orchestration without depending on `rustfs-ecstore`, `rustfs-obs` or `s3s`. `rustfs/src/on_demand_migration.rs` implements its host and backfill storage ports over `rustfs/src/storage/storage_api.rs` (`crate::storage_api::on_demand_migration`), the only ECStore facade boundary. Object write-back still enters the application's internal PUT and multipart use cases, including the atomic create-only commit, delete-marker protection, encryption, quota and notification rules.
 
 ECStore stores the existing ODM bytes and update timestamp without interpreting
 the JSON. Every metadata cache install or removal publishes those bytes to the

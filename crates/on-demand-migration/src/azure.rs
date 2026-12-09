@@ -40,8 +40,7 @@ use super::source_client::{
     AzureAuth, AzureSourceSpec, SourceBackend, SourceError, SourceGet, SourceHead, SourceListRequest, SourceObject, SourcePage,
     SourceTimeouts, range_header_value,
 };
-use super::storage_api::HTTPRangeSpec;
-use super::storage_api::remote_s3_client::RemoteS3ClientError;
+use crate::remote_client::RemoteS3ClientError;
 use futures::future::BoxFuture;
 #[cfg(test)]
 use hmac::{Hmac, Mac, digest::KeyInit};
@@ -49,6 +48,7 @@ use http::{HeaderMap, HeaderValue, Method};
 use percent_encoding::percent_decode_str;
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
+use rustfs_storage_api::HTTPRangeSpec;
 #[cfg(test)]
 use sha2::Sha256;
 use std::collections::HashMap;
@@ -608,9 +608,9 @@ fn leaf_text(reader: &mut Reader<&[u8]>, end: quick_xml::name::QName<'_>) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::on_demand_migration::backend_contract::{BackendCapabilities, assert_backend_contract};
-    use crate::on_demand_migration::source_client::SourceError;
-    use crate::on_demand_migration::test_http_fixture::{ScriptedResponse, assert_requests, scripted_server};
+    use crate::backend_contract::{BackendCapabilities, assert_backend_contract};
+    use crate::source_client::SourceError;
+    use crate::test_http_fixture::{ScriptedResponse, assert_requests, scripted_server};
 
     const LIST_PAGE: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <EnumerationResults ServiceEndpoint="https://acct.blob.core.windows.net/" ContainerName="legacy">

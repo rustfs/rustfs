@@ -72,7 +72,4 @@ Lifecycle, replication, and `SetDisks` split blockers, extracted contracts, and 
 
 ### On-Demand Migration
 
-`rustfs/src/on_demand_migration/storage_api.rs` owns the service's storage facade
-imports: opaque bucket configuration, shared remote S3 client construction,
-namespace locking, object options and metadata-object persistence. ODM types
-are owned by the application and are no longer exported through ECStore.
+`rustfs/src/on_demand_migration.rs` implements the storage and outbound-client ports of `crates/on-demand-migration` over `rustfs/src/storage/storage_api.rs` (`crate::storage_api::on_demand_migration`): opaque bucket configuration, shared remote S3 client construction, namespace locking, object options and metadata-object persistence. ODM types live in `crates/on-demand-migration`, which does not depend on ECStore.

@@ -26,9 +26,8 @@
 //! the log line and the admin response.
 
 use super::source_client::{SourceError, SourceHead, SourceTimeouts, USER_AGENT_SUFFIX, classify_status, is_multipart_etag};
-use super::storage_api::remote_s3_client::{
-    RemoteS3ClientError, build_remote_endpoint_dns_resolver, validate_remote_endpoint, validate_target_ca_pem,
-};
+use crate::host::{build_remote_endpoint_dns_resolver, validate_remote_endpoint, validate_target_ca_pem};
+use crate::remote_client::RemoteS3ClientError;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_smithy_types::body::SdkBody;
 use futures::StreamExt;

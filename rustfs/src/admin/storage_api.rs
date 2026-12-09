@@ -31,8 +31,8 @@ use time::OffsetDateTime;
 
 mod ecstore_bucket {
     pub(crate) use crate::storage::storage_api::ecstore_bucket::{
-        bandwidth, bucket_target_sys, durability, etag, lifecycle, metadata, metadata_sys, object_lock, quota, remote_s3_client,
-        replication, target, utils, versioning, versioning_sys,
+        bandwidth, bucket_target_sys, durability, etag, lifecycle, metadata, metadata_sys, object_lock, quota, replication,
+        target, utils, versioning, versioning_sys,
     };
 }
 
@@ -329,13 +329,6 @@ pub(crate) mod durability {
 
 pub(crate) mod etag {
     pub(crate) type BucketEtagConfig = super::ecstore_bucket::etag::BucketEtagConfig;
-}
-
-pub(crate) mod remote_s3_client {
-    pub(crate) type PathStyle = super::ecstore_bucket::remote_s3_client::PathStyle;
-    pub(crate) type RemoteCredentials = super::ecstore_bucket::remote_s3_client::RemoteCredentials;
-    pub(crate) type RemoteS3ClientError = super::ecstore_bucket::remote_s3_client::RemoteS3ClientError;
-    pub(crate) type RemoteS3RetryPolicy = super::ecstore_bucket::remote_s3_client::RemoteS3RetryPolicy;
 }
 
 pub(crate) mod metadata_sys {
@@ -1068,7 +1061,6 @@ pub(crate) mod bucket {
     pub(crate) use super::metadata;
     pub(crate) use super::metadata_sys;
     pub(crate) use super::quota;
-    pub(crate) use super::remote_s3_client;
     pub(crate) use super::replication;
     pub(crate) use super::target;
     pub(crate) use super::versioning_sys;
