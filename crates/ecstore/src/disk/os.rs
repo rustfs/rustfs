@@ -343,6 +343,11 @@ mod dir_fsync_failures {
     }
 }
 
+#[cfg(all(test, unix))]
+pub(in crate::disk) fn fail_next_dir_fsync_for_test(path: &Path, kind: io::ErrorKind) {
+    dir_fsync_failures::set(path, kind);
+}
+
 /// Inject one error at the real directory-fsync boundary for a local path.
 #[cfg(all(feature = "test-util", unix))]
 pub fn set_local_dir_fsync_failure(disk: &crate::disk::Disk, volume: &str, path: &str, kind: io::ErrorKind) -> Result<()> {
@@ -3721,7 +3726,7 @@ fn logged_deletes(lock: &MetadataMutationLockHandle, allowed: Option<uuid::Uuid>
 pub(crate) struct NamespaceMutationLease {
     // Marks the leased paths as changing for directory listings until the
     // lease, and with it the last blocking call that holds it, is gone.
-    _dir_ticket: super::dir_listing_cache::DirMutationTicket,
+    _dir_ticket: Option<super::dir_listing_cache::DirMutationTicket>,
     _namespace_guard: OwnedMutexGuard<()>,
     _staging_guard: Option<OwnedMutexGuard<()>>,
     _volume_guard: Option<OwnedRwLockReadGuard<()>>,
@@ -3768,9 +3773,27 @@ pub(in crate::disk) async fn acquire_namespace_mutation_lease_with_lock_and_queu
     blocking_queue: Arc<DiskBlockingQueue>,
     namespace_owner: Option<Arc<dyn Send + Sync>>,
 ) -> Arc<NamespaceMutationLease> {
+    acquire_namespace_lease(lock, blocking_queue, namespace_owner, true).await
+}
+
+/// Serialize an inspection with namespace writers without invalidating listings.
+pub(in crate::disk) async fn acquire_namespace_observation_lease(
+    path: &Path,
+    owner: Option<Arc<dyn Send + Sync>>,
+) -> Arc<NamespaceMutationLease> {
+    let lock = lookup_namespace_mutation_lock(path);
+    acquire_namespace_lease(&lock, disk_blocking_queue_for_path(path), owner, false).await
+}
+
+async fn acquire_namespace_lease(
+    lock: &NamespaceMutationLockHandle,
+    blocking_queue: Arc<DiskBlockingQueue>,
+    namespace_owner: Option<Arc<dyn Send + Sync>>,
+    mutating: bool,
+) -> Arc<NamespaceMutationLease> {
     let namespace_guard = lock.0.clone().lock_owned().await;
     Arc::new(NamespaceMutationLease {
-        _dir_ticket: super::dir_listing_cache::DirMutationTicket::begin([lock.1.as_path()]),
+        _dir_ticket: mutating.then(|| super::dir_listing_cache::DirMutationTicket::begin([lock.1.as_path()])),
         _namespace_guard: namespace_guard,
         _staging_guard: None,
         _volume_guard: None,
@@ -3842,9 +3865,9 @@ pub(crate) async fn acquire_rename_data_mutation_lease_with_owner(
     let volume_guard = disk_volume_mutation_lock(root, volume).read_owned().await;
     let blocking_queue = disk_blocking_queue_for_root(root);
     Arc::new(NamespaceMutationLease {
-        _dir_ticket: super::dir_listing_cache::DirMutationTicket::begin(
+        _dir_ticket: Some(super::dir_listing_cache::DirMutationTicket::begin(
             std::iter::once(destination_object).chain(staging_prefix),
-        ),
+        )),
         _namespace_guard: namespace_guard,
         _staging_guard: staging_guard,
         _volume_guard: Some(volume_guard),

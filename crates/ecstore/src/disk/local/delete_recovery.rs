@@ -2181,7 +2181,7 @@ impl LocalDisk {
         let root = self.io_get_object_path(volume, object)?;
         let volume = volume.to_owned();
         let object = object.to_owned();
-        let lease = os::acquire_namespace_mutation_lease_with_owner(&root, owner).await;
+        let lease = os::acquire_namespace_observation_lease(&root, owner).await;
         let recovery_scope = recovery_operation_scope();
         os::run_blocking_namespace_operation(lease, move || {
             Ok((|| {
@@ -2245,7 +2245,7 @@ impl LocalDisk {
             return Err(DiskError::InvalidPath);
         }
         let path = build_local_disk_bucket_path(self.io_root(), volume);
-        Ok(os::acquire_namespace_mutation_lease_with_owner(&path, None).await)
+        Ok(os::acquire_namespace_observation_lease(&path, None).await)
     }
 
     pub(in crate::disk) fn advance_background_delete_discovery(
@@ -2425,7 +2425,7 @@ impl LocalDisk {
         session: DiscoverySession,
         limit: u32,
     ) -> Result<(Vec<DeleteTransactionId>, Option<DiscoverySession>)> {
-        let lease = os::acquire_namespace_mutation_lease_with_owner(path, None).await;
+        let lease = os::acquire_namespace_observation_lease(path, None).await;
         self.validate_delete_discovery_owner(&session)?;
         // A discovery page can lstat thousands of entries on a cold tree. The
         // one-worker foreground lane also serves GET metadata reads, so a page
@@ -2457,7 +2457,7 @@ impl LocalDisk {
         }
         let path = self.delete_discovery_path(volume, Some(object))?;
         let session = self.new_delete_discovery_session(volume, Some(object), &path)?;
-        let lease = os::acquire_namespace_mutation_lease_with_owner(&path, None).await;
+        let lease = os::acquire_namespace_observation_lease(&path, None).await;
         self.validate_delete_discovery_owner(&session)?;
         // The blocking owner drops every directory handle even if the RPC waiter disappears.
         // A partial inventory is never evidence of absence and never enters DISCOVERY_SESSIONS.
@@ -2650,10 +2650,9 @@ impl LocalDisk {
         self.io_get_object_path(volume, &format!("{object}/{transaction}"))?;
         let volume = volume.to_owned();
         let object = object.to_owned();
-        let lease = os::acquire_namespace_mutation_lease_with_owner(&root, owner).await;
+        let lease = os::acquire_namespace_observation_lease(&root, owner).await;
         let budget = budget.or_else(|| recovery_operation_scope().map(|scope| Arc::clone(&scope.budget)));
-        // Use the fsync lane for bulk-deletion inspection throughput. The
-        // recovery snapshot itself only reads existing records.
+        // Bulk recovery snapshots share the fsync lane with discovery.
         os::run_blocking_namespace_operation_with_sync(lease, true, move || {
             Ok(inspection_with_markers_bounded(&root, &volume, &object, transaction, budget.as_deref()))
         })
@@ -9319,6 +9318,8 @@ mod tests {
     async fn delete_recovery_evidence_probes_do_not_register_public_cursors() {
         let (_temp, disk, _, _) = fixture().await;
         apply(&disk, Uuid::new_v4()).await;
+        let root_slot = crate::disk::dir_listing_cache::directory_slot(disk.io_root()).expect("registered disk root");
+        let before = crate::disk::dir_listing_cache::observe(root_slot);
         for _ in 0..256 {
             assert!(
                 disk.delete_recovery_has_evidence("recovery", "object")
@@ -9334,6 +9335,11 @@ mod tests {
                 .flatten()
                 .all(|session| session.disk_root != disk.io_root()),
             "early positive probes must not consume any public cursor slots"
+        );
+        assert_eq!(
+            crate::disk::dir_listing_cache::observe(root_slot),
+            before,
+            "evidence probes must not invalidate ancestor listings"
         );
     }
 
@@ -11123,6 +11129,8 @@ mod tests {
         let log = disk.delete_log.clone().expect("log");
         assert_eq!(log.state(transaction, Path::new("recovery/object")), Some(false));
         let syncs = log.syncs_for_test();
+        let root_slot = crate::disk::dir_listing_cache::directory_slot(disk.io_root()).expect("registered disk root");
+        let before = crate::disk::dir_listing_cache::observe(root_slot);
         let inspected = disk
             .inspect_delete_transaction("recovery", "object", transaction)
             .await
@@ -11135,6 +11143,11 @@ mod tests {
         assert_eq!(bounded.inspection, inspected);
         assert_eq!(log.state(transaction, Path::new("recovery/object")), Some(false));
         assert_eq!(log.syncs_for_test(), syncs, "inspection must not hand the transaction over");
+        assert_eq!(
+            crate::disk::dir_listing_cache::observe(root_slot),
+            before,
+            "read-only recovery must not invalidate ancestor listings"
+        );
 
         // Settlement takes the mutating lease and persists the handover
         // before acting on the same inspection fingerprint.
@@ -11148,6 +11161,11 @@ mod tests {
         )
         .await
         .expect("rollback");
+        assert_ne!(
+            crate::disk::dir_listing_cache::observe(root_slot).0,
+            before.0,
+            "settlement must invalidate affected ancestor listings"
+        );
         assert_eq!(log.state(transaction, Path::new("recovery/object")), None, "handed over");
         assert_eq!(std::fs::read(root.join(STORAGE_FORMAT_FILE)).expect("restored"), original);
         drop(log);

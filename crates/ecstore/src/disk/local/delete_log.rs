@@ -467,25 +467,46 @@ pub(crate) fn fuzz_decode(data: &[u8]) {
         target: (mode & 2 != 0).then_some(b"target"),
     };
 
-    let first = frame(seq, encode_intent(&intent, MAX_RECORD_PAYLOAD).expect("bounded intent"));
-    let second = frame(seq, encode_marker(KIND_COMMIT, transaction, object));
+    let peer = Path::new("bucket/peer");
+    let peer_committed = mode & 4 != 0;
     let mut segment = vec![0; HEADER_LEN as usize];
     segment[..28].copy_from_slice(&segment_header(seq));
-    segment.extend_from_slice(&first);
-    segment.extend_from_slice(&second);
+    for intent in [
+        &intent,
+        &Intent {
+            object_dir: peer,
+            ..intent
+        },
+    ] {
+        segment.extend(frame(seq, encode_intent(intent, MAX_RECORD_PAYLOAD).expect("bounded intent")));
+    }
+    segment.extend(frame(seq, encode_marker(KIND_COMMIT, transaction, object)));
+    if peer_committed {
+        segment.extend(frame(seq, encode_marker(KIND_COMMIT, transaction, peer)));
+    }
+    let old_end = segment.len();
+    let handover = frame(seq, encode_marker(KIND_HANDOVER, transaction, object));
+    segment.extend_from_slice(&handover);
+    // A late terminal record for the handed-over key cannot revive it.
+    segment.extend(frame(seq, encode_marker(KIND_COMMIT, transaction, object)));
     let end = segment.len();
-    let first_offset = EXTENT_OFFSETS[0];
-    let second_offset = EXTENT_OFFSETS[1];
-    segment[first_offset..first_offset + EXTENT_LEN].copy_from_slice(&segment_extent(
-        seq,
-        (HEADER_LEN as usize + first.len()) as u64,
-        false,
-    ));
-    segment[second_offset..second_offset + EXTENT_LEN].copy_from_slice(&segment_extent(seq, end as u64, false));
-    let decoded = read_segment(&segment, seq).expect("well-formed active segment");
-    assert!(!decoded.sealed && decoded.occupied);
-    assert_eq!(decoded.records.len(), 2);
-    assert_eq!(decoded.records[1], Record::Commit((transaction, object.to_owned())));
+    let [old_slot, new_slot] = EXTENT_OFFSETS;
+    segment[old_slot..old_slot + EXTENT_LEN].copy_from_slice(&segment_extent(seq, old_end as u64, false));
+    segment[new_slot..new_slot + EXTENT_LEN].copy_from_slice(&segment_extent(seq, end as u64, false));
+
+    let replay_batch = |bytes: &[u8]| {
+        let decoded = read_segment(bytes, seq).expect("well-formed durable prefix");
+        assert!(!decoded.sealed && decoded.occupied);
+        let mut replay = ReplayIndex::default();
+        for record in decoded.records {
+            replay.apply(record).expect("valid batch replay");
+        }
+        replay
+            .into_live()
+            .map(|(intent, committed)| (intent.object_dir, committed))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(replay_batch(&segment), [(peer.to_owned(), peer_committed)]);
 
     let record_offset = HEADER_LEN as usize;
     let changed_byte = raw_payload
@@ -496,11 +517,13 @@ pub(crate) fn fuzz_decode(data: &[u8]) {
     segment[changed_byte] ^= 1;
     assert!(read_segment(&segment, seq).is_err());
     segment[changed_byte] ^= 1;
-    segment[second_offset + EXTENT_LEN - 1] ^= 1;
-    segment.truncate(record_offset + first.len() + second.len() / 2);
-    let decoded = read_segment(&segment, seq).expect("interrupted publication keeps the older extent");
-    assert!(!decoded.sealed && decoded.occupied);
-    assert_eq!(decoded.records.len(), 1);
+    segment[new_slot + EXTENT_LEN - 1] ^= 1;
+    segment.truncate(old_end + handover.len() / 2);
+    assert_eq!(
+        replay_batch(&segment),
+        [(object.to_owned(), true), (peer.to_owned(), peer_committed)],
+        "a torn HANDOVER must leave both keys at the older durable frontier"
+    );
 
     let aliased = Intent {
         data_dir: Some(transaction),
@@ -613,7 +636,6 @@ struct AppendState {
     pending_bytes: usize,
     next_lsn: u64,
     durable_lsn: u64,
-    next_seq: u64,
     leader: bool,
     leader_collecting: bool,
     failed: Option<Failure>,
@@ -853,8 +875,11 @@ impl DeleteLog {
         // log's private proc alias. All publication still uses pinned handles.
         let queue_root = Arc::new(io_root.canonicalize()?);
         // Two zero-filled segments up front: rotation never waits for one.
-        let active = create_segment(&dir_path, last_seq + 1, segment_len)?;
-        let spare = create_segment(&dir_path, last_seq + 2, segment_len)?;
+        let spare_seq = last_seq
+            .checked_add(2)
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "delete log segment sequence exhausted"))?;
+        let active = create_segment(&dir_path, spare_seq - 1, segment_len)?;
+        let spare = create_segment(&dir_path, spare_seq, segment_len)?;
         let (spare_needed, spare_request) = mpsc::sync_channel(1);
         let log = Arc::new(Self {
             io_root,
@@ -874,7 +899,6 @@ impl DeleteLog {
                 pending_bytes: 0,
                 next_lsn: 0,
                 durable_lsn: 0,
-                next_seq: last_seq + 3,
                 leader: false,
                 leader_collecting: false,
                 failed: None,
@@ -1379,29 +1403,27 @@ impl DeleteLog {
     }
 
     fn prepare_spare(&self) {
-        let wanted = {
-            let mut append = self.append.lock();
-            (append.spare.is_none() && append.failed.is_none()).then(|| {
-                let seq = append.next_seq;
-                append.next_seq += 1;
-                seq
-            })
+        let seq = {
+            let append = self.append.lock();
+            if append.spare.is_some() || append.failed.is_some() {
+                return;
+            }
+            append.active.seq.checked_add(1)
         };
-        let Some(seq) = wanted else {
+        // Keep retrying the same empty successor. Its rename can succeed
+        // before the directory sync fails, but rotation has not seen it yet.
+        let Some(seq) = seq else {
             return;
         };
         let prepared = create_segment(&self.dir_path, seq, self.segment_len);
         match prepared {
             Ok(segment) => {
                 let mut append = self.append.lock();
-                if append.spare.is_none() && segment.seq > append.active.seq {
-                    append.spare = Some(segment);
-                    #[cfg(test)]
-                    self.spare_ready.notify_all();
-                } else {
-                    drop(append);
-                    let _ = std::fs::remove_file(self.dir_path.join(segment_name(seq)));
-                }
+                // Only the maintenance worker publishes a spare.
+                debug_assert!(append.spare.is_none());
+                append.spare = Some(segment);
+                #[cfg(test)]
+                self.spare_ready.notify_all();
             }
             Err(err) => {
                 warn!(event = EVENT_DELETE_LOG, component = LOG_COMPONENT_ECSTORE, subsystem = LOG_SUBSYSTEM_DELETE_LOG, root = ?self.io_root, error = ?err, "delete log could not prepare a segment")
@@ -1528,7 +1550,7 @@ fn create_segment(dir: &Path, seq: u64, len: u64) -> io::Result<Arc<Segment>> {
         }
         file.sync_all()?;
         std::fs::rename(&tmp, dir.join(&name))?;
-        fsync_dir(dir)
+        os::fsync_dir_std(dir)
     })();
     if let Err(err) = filled {
         let _ = std::fs::remove_file(&tmp);
@@ -2388,6 +2410,35 @@ mod tests {
         let commit = log.log_commit(first, object).expect("commit").expect("admitted commit");
         log.wait(commit).expect("durable commit");
         assert_eq!(log.state(first, object), Some(true));
+    }
+
+    #[test]
+    fn delete_log_retries_the_same_spare_after_directory_sync_failure() {
+        let temp = tempfile::tempdir().expect("root");
+        let log = DeleteLog::open_with(temp.path(), true, HEADER_LEN + 4096, Duration::ZERO, None)
+            .expect("open")
+            .expect("enabled");
+        let object = Path::new("bucket/a");
+        let lock = os::lookup_metadata_mutation_lock(&temp.path().join(object));
+        for _ in 0..2 {
+            let transaction = Uuid::new_v4();
+            let lsn = log
+                .log_intent(&intent_for(transaction, object, &[7; 2200], b"original"), &lock)
+                .expect("append")
+                .expect("admitted");
+            log.wait(lsn).expect("durable intent");
+        }
+        assert_eq!(log.append.lock().active.seq, 2);
+
+        for _ in 0..3 {
+            os::fail_next_dir_fsync_for_test(&log.dir_path, ErrorKind::Other);
+            log.prepare_spare();
+            assert!(log.append.lock().spare.is_none(), "rotation cannot see a spare before directory sync");
+            assert_eq!(log.segments_for_test(), [1, 2, 3]);
+        }
+        log.prepare_spare();
+        assert_eq!(log.append.lock().spare.as_ref().map(|spare| spare.seq), Some(3));
+        assert_eq!(log.segments_for_test(), [1, 2, 3]);
     }
 
     #[test]

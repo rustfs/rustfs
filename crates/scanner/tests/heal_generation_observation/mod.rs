@@ -29,7 +29,6 @@ use rustfs_heal_contracts::{
 use rustfs_scanner::{
     ScannerObjectOptions, ScannerPutObjReader, SizeSummary, scanner_folder::ScannerItem, scanner_heal_observation_status,
 };
-use rustfs_storage_api::ObjectToDelete;
 use rustfs_test_utils::TestECStoreEnv;
 use std::{
     collections::HashMap,
@@ -40,7 +39,7 @@ use time::OffsetDateTime;
 use tokio::io::AsyncReadExt as _;
 
 use super::storage_api::lifecycle::{
-    NamespaceLocking, ObjectIO, ObjectOperations, STORAGE_FORMAT_FILE, ShardIntegrityWriteMode, WriteCommitGuard,
+    NamespaceLocking, ObjectIO, ObjectOperations, ObjectToDelete, STORAGE_FORMAT_FILE, ShardIntegrityWriteMode, WriteCommitGuard,
     WriteCompletion, is_err_object_not_found,
 };
 
@@ -184,7 +183,7 @@ async fn run_unversioned_generation_observation(batch_delete: bool) {
         #[cfg(target_os = "linux")]
         for disk in &env.disk_paths {
             let committed =
-                rustfs_ecstore::api::disk::delete_log_committed_paths_for_test(disk).expect("decode durable delete-log records");
+                super::storage_api::delete_log_committed_paths_for_test(disk).expect("decode durable delete-log records");
             for name in [object, deleted_object] {
                 assert!(
                     committed.contains(&std::path::Path::new(bucket).join(name)),
