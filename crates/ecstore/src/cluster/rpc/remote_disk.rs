@@ -1683,6 +1683,7 @@ struct PeerTimeoutInner {
     quorum_probe_in_flight: std::collections::HashSet<String>,
     quorum_probe_failed_until: std::collections::HashMap<String, tokio::time::Instant>,
     degraded_token: CancellationToken,
+    last_tcp_probe_ok: Option<tokio::time::Instant>,
 }
 
 struct QuorumProbeFlightGuard<'a> {
@@ -1740,6 +1741,18 @@ impl PeerHealthState {
 
     pub(crate) fn subscribe_recovery_probe(&self) -> tokio::sync::watch::Receiver<u64> {
         self.recovery_probe_tx.subscribe()
+    }
+
+    pub(crate) fn has_recent_tcp_probe_ok(&self, window: Duration) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner
+            .last_tcp_probe_ok
+            .is_some_and(|at| tokio::time::Instant::now().saturating_duration_since(at) < window)
+    }
+
+    pub(crate) fn record_tcp_probe_ok(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.last_tcp_probe_ok = Some(tokio::time::Instant::now());
     }
 
     pub(crate) fn record_authenticated_restart(&self, new_epoch: Uuid) {
@@ -3157,6 +3170,7 @@ impl RemoteDisk {
             return;
         }
         let health = Arc::clone(&self.health);
+        let peer_health = Arc::clone(&self.peer_health);
         let cancel_token = self.cancel_token.clone();
         let addr = self.addr.clone();
         let endpoint = self.endpoint.clone();
@@ -3174,6 +3188,7 @@ impl RemoteDisk {
                 endpoint,
                 handle_id,
                 health,
+                peer_health,
                 cancel_token,
                 recovery_monitor_active,
                 #[cfg(test)]
@@ -3189,6 +3204,7 @@ impl RemoteDisk {
         endpoint: Endpoint,
         handle_id: Uuid,
         health: Arc<DiskHealthTracker>,
+        peer_health: Arc<PeerHealthState>,
         cancel_token: CancellationToken,
         recovery_monitor_active: Arc<AtomicBool>,
         #[cfg(test)] recovery_test_state: RecoveryMonitorTestState,
@@ -3226,7 +3242,15 @@ impl RemoteDisk {
             }
 
             let completed_before = health.completed_ops();
-            if Self::perform_connectivity_check(&addr).await.is_ok() {
+            let probe_ok = if !initial && peer_health.has_recent_tcp_probe_ok(SKIP_IF_SUCCESS_BEFORE) {
+                true
+            } else if Self::perform_connectivity_check(&addr).await.is_ok() {
+                peer_health.record_tcp_probe_ok();
+                true
+            } else {
+                false
+            };
+            if probe_ok {
                 // TCP reachability can throttle connectivity probes. A DiskInfo
                 // reply owns the recovery decision and the drive's I/O timestamp.
                 next_tcp_probe = time::Instant::now() + SKIP_IF_SUCCESS_BEFORE;
