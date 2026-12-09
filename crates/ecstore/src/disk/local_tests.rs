@@ -15378,7 +15378,9 @@ async fn file_writers_are_listing_mutations_until_dropped() {
 /// the blocking task: the mutation must stay in flight until the open
 /// returns, and end with a generation bump after it. Covers every open the
 /// call makes itself; the plain `create_file` writer opens later, in its own
-/// tasks.
+/// tasks. Where the filesystem refuses `O_DIRECT | O_CREAT` with `EINVAL`
+/// (ramfs, tmpfs on older kernels) the O_DIRECT open falls back at once and
+/// may leave no file: the file is not waited for, the mutation still is.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn cancelled_file_opens_stay_listing_mutations_until_the_open_returns() {
@@ -15391,6 +15393,21 @@ async fn cancelled_file_opens_stay_listing_mutations_until_the_open_returns() {
     let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
     let disk = Arc::new(LocalDisk::new(&endpoint, false).await.expect("disk"));
     ensure_test_volume(&disk, bucket).await;
+    let direct_create_supported = {
+        use std::os::unix::fs::OpenOptionsExt;
+        let probe = dir.path().join("o-direct-probe");
+        let opened = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&probe);
+        let _ = std::fs::remove_file(&probe);
+        match opened {
+            Ok(_) => true,
+            Err(err) if is_direct_io_unsupported(&err) => false,
+            Err(err) => panic!("O_DIRECT probe: {err}"),
+        }
+    };
     let mut missed = Vec::new();
     for (i, (route, append, direct, resources)) in [
         ("create_file with a resource unit", false, false, true),
@@ -15446,14 +15463,24 @@ async fn cancelled_file_opens_stay_listing_mutations_until_the_open_returns() {
             missed.push(format!("{route}: nothing in flight once the caller was cancelled"));
         }
         let generation = dir_listing_cache::observe(slot).0;
+        // A refused O_DIRECT open returns at once, possibly without a file.
+        let expect_file = !direct || direct_create_supported;
         release_tx.send(()).expect("release the open");
-        timeout(Duration::from_secs(30), async {
-            while !io_file.exists() || dir_listing_cache::observe(slot).1 > 0 {
+        let finished = timeout(Duration::from_secs(10), async {
+            while dir_listing_cache::observe(slot).1 > 0 || (expect_file && !io_file.exists()) {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
-        .await
-        .unwrap_or_else(|_| panic!("{route}: the open must finish and end its mutation"));
+        .await;
+        assert!(
+            finished.is_ok(),
+            "{route}: 10 s after the release the open has not finished: mutations in flight {}, file created {} (expected {expect_file})",
+            dir_listing_cache::observe(slot).1,
+            io_file.exists(),
+        );
+        if !expect_file {
+            eprintln!("{route}: O_DIRECT | O_CREAT is refused here; the file is not applicable, the mutation is checked");
+        }
         if dir_listing_cache::observe(slot).0 == generation {
             missed.push(format!("{route}: no generation bump after the open returned"));
         }
