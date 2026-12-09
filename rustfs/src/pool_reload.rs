@@ -79,6 +79,7 @@ const PEER_OP_SYNC_MAINTENANCE: &str = "sync_maintenance";
 const PEER_OP_PREPARE_CONFIG: &str = "prepare_config";
 const PEER_OP_ROLLBACK_CONFIG: &str = "rollback_config";
 const PEER_OP_COMMIT: &str = "commit";
+const PEER_OP_ROLLING_WAKEUP: &str = "rolling_wakeup";
 
 const PEER_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const JOINING_PEER_STANDBY_WAIT: Duration = Duration::from_secs(45);
@@ -688,6 +689,8 @@ struct PeerProbeResponse {
     #[serde(default)]
     formats_ready: bool,
     #[serde(default)]
+    store_ready: bool,
+    #[serde(default)]
     configured_volumes: Vec<String>,
     #[serde(default)]
     config_file_writable: bool,
@@ -865,6 +868,27 @@ impl Drop for MaintenanceConfigFileLock {
     }
 }
 
+#[derive(Debug, Clone)]
+struct StagedRollingExpansion {
+    target_volumes: Vec<String>,
+    target_endpoints: EndpointServerPools,
+    target_setup_type: SetupType,
+    target_topologies: Vec<PeerPoolTopologyFingerprint>,
+}
+
+/// Startup topology initialization plan chosen by pre-store peer agreement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartupTopologyPlan {
+    /// Start `ECStore` directly with the full configured `endpoint_pools`.
+    Full,
+    /// Rolling / Kubernetes StatefulSet pool expansion detected: existing live peers
+    /// are serving a strict prefix (`prefix_pool_count` pools) without hot-reload
+    /// maintenance while this non-elected existing-pool node is rolling forward.
+    /// Boot on the active prefix to remain Ready without split-brain, then hot-reload
+    /// to the full configured topology once the elected writer commits `pool.bin`.
+    StagedRollingPrefix { prefix_pool_count: usize },
+}
+
 /// Per-server runtime state supporting live pool hot-reload.
 pub(crate) struct PoolReloadRuntime {
     server_ctx: Arc<ServerContextSlot>,
@@ -883,6 +907,8 @@ pub(crate) struct PoolReloadRuntime {
     cutover_fence_notify: tokio::sync::Notify,
     startup_peer_drift_error: SyncRwLock<Option<String>>,
     bootstrap_endpoints: SyncRwLock<Option<EndpointServerPools>>,
+    staged_rolling_expansion: SyncRwLock<Option<StagedRollingExpansion>>,
+    rolling_activate_notify: tokio::sync::Notify,
 }
 
 const CUTOVER_WRITE_FENCE_WAIT: Duration = Duration::from_secs(3);
@@ -2060,6 +2086,8 @@ pub(crate) fn register_runtime(
         cutover_fence_notify: tokio::sync::Notify::new(),
         startup_peer_drift_error: SyncRwLock::new(None),
         bootstrap_endpoints: SyncRwLock::new(None),
+        staged_rolling_expansion: SyncRwLock::new(None),
+        rolling_activate_notify: tokio::sync::Notify::new(),
     });
 
     let mut reg = RUNTIME_REGISTRY.write();
@@ -2452,6 +2480,7 @@ fn local_probe_response(runtime: &PoolReloadRuntime) -> BoxFuture<'_, PeerProbeR
             rlimit_nofile_soft: rlimit_soft,
             rlimit_nofile_hard: rlimit_hard,
             formats_ready,
+            store_ready: store_opt.is_some(),
             configured_volumes,
             config_file_writable,
             erasure_set_drive_count: effective_sdc,
@@ -5820,6 +5849,7 @@ pub(crate) fn handle_peer_pool_reload_signal<'a>(
                 // a drifted peer that exits quickly cannot go unobserved.
                 if resolve_store(&runtime).is_err()
                     && !resp.maintenance_active
+                    && runtime.staged_rolling_expansion.read().is_none()
                     && (probe_req.sender_effective_standard_parity.is_some()
                         || probe_req.sender_effective_rrs_parity.is_some()
                         || probe_req.sender_erasure_set_drive_count.is_some()
@@ -5837,6 +5867,7 @@ pub(crate) fn handle_peer_pool_reload_signal<'a>(
                         probe_req.sender_effective_standard_parity,
                         probe_req.sender_effective_rrs_parity,
                         probe_req.sender_erasure_set_drive_count,
+                        false,
                         false,
                     );
                     if !drift.is_empty() {
@@ -6101,6 +6132,16 @@ pub(crate) fn handle_peer_pool_reload_signal<'a>(
                     Err(err) => err_resp(err.to_string()),
                 }
             }
+            PEER_OP_ROLLING_WAKEUP => {
+                // Wake both `pool_join_standby` joiners (new pool pods) and staged
+                // rolling-prefix existing-pool pods without accepting any untrusted
+                // topology payload from the caller.
+                if let Some(target) = runtime.server_ctx.bootstrap_target() {
+                    target.notify_pool_join_wakeup();
+                }
+                runtime.rolling_activate_notify.notify_one();
+                ok_resp(None)
+            }
             other => err_resp(format!("unsupported pool reload signal operation: `{other}`")),
         }
     })
@@ -6159,6 +6200,7 @@ fn compare_startup_peer_topology(
     peer_rrs: Option<usize>,
     peer_sdc: Option<usize>,
     peer_maintenance_active: bool,
+    peer_store_ready: bool,
 ) -> Vec<String> {
     let mut drift_errors = Vec::new();
     if let (Some(exp_std), Some(p_std)) = (local_std, peer_std)
@@ -6193,19 +6235,241 @@ fn compare_startup_peer_topology(
         ));
     }
     if !peer_topologies.is_empty() && !local_topologies.is_empty() && peer_topologies != local_topologies {
-        // During a live hot-reload expansion cutover, an existing peer may momentarily
-        // still be serving a strict prefix while maintenance is active (before receiving
-        // its own `PEER_OP_COMMIT`); allow only an exact prefix (or single-node bare-path
-        // Pool 0 promotion to a single-host URL pool) with identical W and EC parity M.
+        // Allow exact strict-prefix expansion (identical stripe width W, EC parity M,
+        // and Pool 0..K-1 set members/order) in two safe cases:
+        // 1. Live hot-reload expansion (`peer_maintenance_active == true`), including
+        //    single-node bare-path Pool 0 promotion to a single-host URL pool.
+        // 2. Live rolling / Kubernetes StatefulSet expansion (`peer_store_ready == true`)
+        //    where an already-initialized cluster is serving a strict prefix while pods
+        //    roll forward to the expanded pool list.
+        // Cold-boot drift (`!peer_maintenance_active && !peer_store_ready`), shrunk/stale
+        // configs (`peer_topologies.len() >= local_topologies.len()`), reordered pools,
+        // and mutated set members remain hard fatal errors.
+        let is_exact_strict_prefix =
+            peer_topologies.len() < local_topologies.len() && local_topologies.starts_with(peer_topologies);
         let is_valid_hot_expand_prefix = peer_maintenance_active
             && peer_topologies.len() < local_topologies.len()
             && (local_topologies.starts_with(peer_topologies)
                 || (peer_topologies.len() == 1 && is_bare_local_promotion_pool_match(&peer_topologies[0], &local_topologies[0])));
-        if !is_valid_hot_expand_prefix {
+        let is_valid_rolling_expand_prefix = peer_store_ready && is_exact_strict_prefix;
+        if !is_valid_hot_expand_prefix && !is_valid_rolling_expand_prefix {
             drift_errors.push(format!("peer `{peer_host}` pool order/set-members/width/EC differs from local topology"));
         }
     }
     drift_errors
+}
+
+fn classify_startup_topology_plan(
+    endpoint_pools: &EndpointServerPools,
+    local_topologies: &[PeerPoolTopologyFingerprint],
+    reached_responses: &HashMap<String, PeerProbeResponse>,
+    existing_maint_pool_count: Option<usize>,
+) -> StartupTopologyPlan {
+    if existing_maint_pool_count.is_some() || local_topologies.len() <= 1 {
+        return StartupTopologyPlan::Full;
+    }
+
+    // The elected bootstrap writer (pool 0, endpoint 0) must always boot the full
+    // configured topology so it can durably commit the expanded `pool.bin`.
+    let local_is_elected_writer = endpoint_pools
+        .as_ref()
+        .first()
+        .and_then(|pool| pool.endpoints.as_ref().first())
+        .is_some_and(|ep| ep.is_local);
+    if local_is_elected_writer {
+        return StartupTopologyPlan::Full;
+    }
+
+    // If any live peer is already serving the full expanded topology, `pool.bin` has
+    // already been committed and this node should boot the full topology directly.
+    let any_peer_serving_full = reached_responses
+        .values()
+        .any(|resp| resp.store_ready && !resp.maintenance_active && resp.active_pool_topologies == local_topologies);
+    if any_peer_serving_full {
+        return StartupTopologyPlan::Full;
+    }
+
+    let running_prefix_pool_count = reached_responses
+        .values()
+        .filter(|resp| {
+            resp.store_ready
+                && !resp.maintenance_active
+                && !resp.active_pool_topologies.is_empty()
+                && resp.active_pool_topologies.len() < local_topologies.len()
+                && local_topologies.starts_with(&resp.active_pool_topologies)
+        })
+        .map(|resp| resp.active_pool_topologies.len())
+        .max();
+
+    let Some(prefix_pool_count) = running_prefix_pool_count else {
+        return StartupTopologyPlan::Full;
+    };
+
+    // Only existing-pool nodes (not strictly new-pool joiners) stage on the active prefix;
+    // strictly new-pool nodes boot Full so they format their new pool and park in `pool_join_standby`.
+    let local_is_in_existing_prefix = endpoint_pools
+        .as_ref()
+        .iter()
+        .take(prefix_pool_count)
+        .any(|pool| pool.endpoints.as_ref().iter().any(|ep| ep.is_local));
+    if local_is_in_existing_prefix {
+        StartupTopologyPlan::StagedRollingPrefix { prefix_pool_count }
+    } else {
+        StartupTopologyPlan::Full
+    }
+}
+
+/// Update `active_volumes` to reflect the staged rolling-expansion prefix while
+/// preserving the full target topology inside `staged_rolling_expansion`.
+pub(crate) fn stage_rolling_expansion_prefix_volumes(slot: &Arc<ServerContextSlot>, prefix_volumes: Vec<String>) {
+    if let Ok(runtime) = resolve_runtime(Some(slot)) {
+        *runtime.active_volumes.write() = prefix_volumes;
+    }
+}
+
+/// Spawn a cancel-safe watcher on a non-elected existing-pool node that booted in
+/// `StartupTopologyPlan::StagedRollingPrefix` mode. Once the elected writer rolls
+/// forward and commits the expanded `pool.bin` (observed via any live peer serving
+/// the exact target topology), this node atomically hot-reloads in place from the
+/// active prefix to the full configured topology with zero downtime.
+pub(crate) fn spawn_staged_rolling_expansion_watcher(slot: &Arc<ServerContextSlot>) {
+    let Ok(runtime) = resolve_runtime(Some(slot)) else {
+        return;
+    };
+    if runtime.staged_rolling_expansion.read().is_none() {
+        return;
+    }
+    let shutdown_token = runtime.shutdown_token.clone();
+    tokio::spawn(async move {
+        const WATCH_POLL_INTERVAL: Duration = Duration::from_secs(2);
+        const WATCH_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+        info!(
+            component = LOG_COMPONENT_POOL_RELOAD,
+            subsystem = LOG_SUBSYSTEM_MAINTENANCE,
+            "Started staged rolling pool expansion watcher; awaiting elected writer commit"
+        );
+
+        loop {
+            if shutdown_token.is_cancelled() {
+                break;
+            }
+            if !runtime.maintenance.read().active {
+                let staged = runtime.staged_rolling_expansion.read().clone();
+                let Some(staged) = staged else {
+                    break;
+                };
+                if let Ok(store) = resolve_store(&runtime) {
+                    if store.pools.len() >= staged.target_endpoints.as_ref().len() {
+                        *runtime.staged_rolling_expansion.write() = None;
+                        break;
+                    }
+                    let notification_sys = current_notification_system().or_else(get_global_notification_sys);
+                    let peers = build_peer_clients_for_endpoints(&staged.target_endpoints, notification_sys.as_ref());
+                    let futs = peers.into_iter().map(|(host, _grid_host, client)| async move {
+                        let res = send_pool_reload_signal(&client, PEER_OP_PROBE, "{}", true, WATCH_PROBE_TIMEOUT).await;
+                        (host, res)
+                    });
+                    let results: Vec<_> = stream::iter(futs).buffer_unordered(PEER_FANOUT_CONCURRENCY).collect().await;
+                    let target_committed_peer = results.into_iter().find_map(|(host, res)| {
+                        let Ok(Ok(Some(raw))) = res else {
+                            return None;
+                        };
+                        let Ok(resp) = serde_json::from_str::<PeerProbeResponse>(&raw) else {
+                            return None;
+                        };
+                        (resp.store_ready && !resp.maintenance_active && resp.active_pool_topologies == staged.target_topologies)
+                            .then_some(host)
+                    });
+
+                    if let Some(peer_host) = target_committed_peer {
+                        info!(
+                            component = LOG_COMPONENT_POOL_RELOAD,
+                            subsystem = LOG_SUBSYSTEM_MAINTENANCE,
+                            committed_peer = %peer_host,
+                            current_pools = store.pools.len(),
+                            target_pools = staged.target_endpoints.as_ref().len(),
+                            "Observed committed expanded topology on peer; activating staged rolling expansion"
+                        );
+                        match apply_local_topology_cutover_with_barrier(
+                            &runtime,
+                            &store,
+                            staged.target_endpoints.clone(),
+                            staged.target_setup_type.clone(),
+                            TopologyReloadMode::Expand,
+                            staged.target_volumes.clone(),
+                            Vec::new(),
+                            None,
+                            None,
+                        )
+                        .await
+                        {
+                            Ok((_, new_gen, prev_pools, new_pools, _)) => {
+                                *runtime.staged_rolling_expansion.write() = None;
+                                info!(
+                                    event = EVENT_POOL_HOT_RELOAD,
+                                    component = LOG_COMPONENT_POOL_RELOAD,
+                                    subsystem = LOG_SUBSYSTEM_MAINTENANCE,
+                                    previous_pool_count = prev_pools,
+                                    new_pool_count = new_pools,
+                                    new_generation = new_gen,
+                                    "Staged rolling pool expansion cutover completed cleanly"
+                                );
+                                break;
+                            }
+                            Err(err) => {
+                                warn!(
+                                    component = LOG_COMPONENT_POOL_RELOAD,
+                                    subsystem = LOG_SUBSYSTEM_MAINTENANCE,
+                                    error = %err,
+                                    "Staged rolling pool expansion cutover deferred; retrying"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            tokio::select! {
+                _ = shutdown_token.cancelled() => break,
+                _ = runtime.rolling_activate_notify.notified() => {}
+                _ = tokio::time::sleep(WATCH_POLL_INTERVAL) => {}
+            }
+        }
+    });
+}
+
+/// Best-effort wakeup broadcast from the elected bootstrap writer after committing
+/// a multi-pool topology on startup so standby new-pool joiners and staged
+/// rolling-prefix peers converge immediately.
+pub(crate) async fn notify_peers_rolling_expansion_committed(
+    slot: &Arc<ServerContextSlot>,
+    endpoint_pools: &EndpointServerPools,
+) {
+    if endpoint_pools.as_ref().len() <= 1 {
+        return;
+    }
+    let is_elected_writer = endpoint_pools
+        .as_ref()
+        .first()
+        .and_then(|pool| pool.endpoints.as_ref().first())
+        .is_some_and(|ep| ep.is_local);
+    if !is_elected_writer {
+        return;
+    }
+    if resolve_runtime(Some(slot)).is_err() {
+        return;
+    }
+    let notification_sys = current_notification_system().or_else(get_global_notification_sys);
+    let peers = build_peer_clients_for_endpoints(endpoint_pools, notification_sys.as_ref());
+    if peers.is_empty() {
+        return;
+    }
+    const WAKEUP_RPC_TIMEOUT: Duration = Duration::from_secs(2);
+    let futs = peers.into_iter().map(|(_host, _grid_host, client)| async move {
+        let _ = send_pool_reload_signal(&client, PEER_OP_ROLLING_WAKEUP, "{}", false, WAKEUP_RPC_TIMEOUT).await;
+    });
+    let _: Vec<_> = stream::iter(futs).buffer_unordered(PEER_FANOUT_CONCURRENCY).collect().await;
 }
 
 /// Reconcile persisted pool maintenance metadata after `ECStore` initialization.
@@ -6241,15 +6505,15 @@ pub(crate) fn verify_startup_peer_topology_agreement_pre_store<'a>(
     endpoint_pools: &'a EndpointServerPools,
     _instance_ctx: &'a Arc<InstanceContext>,
     shutdown_token: &'a CancellationToken,
-) -> BoxFuture<'a, std::io::Result<()>> {
+) -> BoxFuture<'a, std::io::Result<StartupTopologyPlan>> {
     Box::pin(async move {
         let Ok(runtime) = resolve_runtime(Some(slot)) else {
-            return Ok(());
+            return Ok(StartupTopologyPlan::Full);
         };
         *runtime.bootstrap_endpoints.write() = Some(endpoint_pools.clone());
         let remote_peers = build_peer_clients_for_endpoints(endpoint_pools, None);
         if remote_peers.is_empty() {
-            return Ok(());
+            return Ok(StartupTopologyPlan::Full);
         }
 
         let local_topologies = build_pool_topology_fingerprints(endpoint_pools, None, None).map_err(std::io::Error::other)?;
@@ -6353,6 +6617,7 @@ pub(crate) fn verify_startup_peer_topology_agreement_pre_store<'a>(
                     resp.effective_rrs_parity,
                     resp.erasure_set_drive_count,
                     peer_maint_effective,
+                    resp.store_ready,
                 ));
                 if !local_is_strictly_new_pool && let Some(ref peer_drift) = resp.startup_drift_detected {
                     drift_errors.push(format!("peer `{host}` reported startup drift: {peer_drift}"));
@@ -6384,7 +6649,7 @@ pub(crate) fn verify_startup_peer_topology_agreement_pre_store<'a>(
                     }
                 }
                 if reached_responses.len() == remote_peers.len() || tokio::time::Instant::now() >= deadline {
-                    return Ok(());
+                    return Ok(StartupTopologyPlan::Full);
                 }
             } else {
                 if !drift_errors.is_empty() {
@@ -6419,7 +6684,34 @@ pub(crate) fn verify_startup_peer_topology_agreement_pre_store<'a>(
                     return Err(std::io::Error::other(format!("startup peer configuration drift detected: {summary}")));
                 }
                 if reached_responses.len() == remote_peers.len() || tokio::time::Instant::now() >= deadline {
-                    return Ok(());
+                    let plan = classify_startup_topology_plan(
+                        endpoint_pools,
+                        &local_topologies,
+                        &reached_responses,
+                        existing_maint_pool_count,
+                    );
+                    if let StartupTopologyPlan::StagedRollingPrefix { prefix_pool_count } = plan {
+                        let target_volumes = runtime.active_volumes.read().clone();
+                        let target_setup_type = if endpoint_pools.get_nodes().len() > 1 {
+                            SetupType::DistErasure
+                        } else {
+                            SetupType::Erasure
+                        };
+                        *runtime.staged_rolling_expansion.write() = Some(StagedRollingExpansion {
+                            target_volumes,
+                            target_endpoints: endpoint_pools.clone(),
+                            target_setup_type,
+                            target_topologies: local_topologies,
+                        });
+                        info!(
+                            component = LOG_COMPONENT_POOL_RELOAD,
+                            subsystem = LOG_SUBSYSTEM_MAINTENANCE,
+                            prefix_pool_count,
+                            target_pool_count = endpoint_pools.as_ref().len(),
+                            "Detected live rolling pool expansion; staging startup on active prefix pools until elected writer commits"
+                        );
+                    }
+                    return Ok(plan);
                 }
             }
 
@@ -6528,6 +6820,8 @@ RUSTFS_REGION="us-west-2"
             cutover_fence_notify: tokio::sync::Notify::new(),
             startup_peer_drift_error: SyncRwLock::new(None),
             bootstrap_endpoints: SyncRwLock::new(None),
+            staged_rolling_expansion: SyncRwLock::new(None),
+            rolling_activate_notify: tokio::sync::Notify::new(),
         };
 
         assert!(validate_caller_config_file_path(&runtime, None).is_ok());
@@ -6712,6 +7006,8 @@ RUSTFS_REGION="us-west-2"
             cutover_fence_notify: tokio::sync::Notify::new(),
             startup_peer_drift_error: SyncRwLock::new(None),
             bootstrap_endpoints: SyncRwLock::new(None),
+            staged_rolling_expansion: SyncRwLock::new(None),
+            rolling_activate_notify: tokio::sync::Notify::new(),
         });
         {
             let mut reg = RUNTIME_REGISTRY.write();
@@ -7217,6 +7513,8 @@ RUSTFS_REGION="us-west-2"
                     cutover_fence_notify: tokio::sync::Notify::new(),
                     startup_peer_drift_error: SyncRwLock::new(None),
                     bootstrap_endpoints: SyncRwLock::new(None),
+                    staged_rolling_expansion: SyncRwLock::new(None),
+                    rolling_activate_notify: tokio::sync::Notify::new(),
                 });
                 {
                     let mut reg = RUNTIME_REGISTRY.write();
@@ -7336,5 +7634,254 @@ RUSTFS_REGION="us-west-2"
             },
         )
         .await;
+    }
+
+    fn sample_pool_fingerprint(
+        pool_index: usize,
+        drives_per_set: usize,
+        standard_parity: usize,
+        host_prefix: &str,
+    ) -> PeerPoolTopologyFingerprint {
+        let sets = vec![
+            (0..drives_per_set)
+                .map(|idx| format!("http://{host_prefix}-{}:9000/data/rustfs{}", idx / 2, idx % 2))
+                .collect(),
+        ];
+        PeerPoolTopologyFingerprint {
+            pool_index,
+            cmd_line: format!("http://{host_prefix}-{{0...2}}:9000/data/rustfs{{0...1}}"),
+            set_count: 1,
+            drives_per_set,
+            standard_parity,
+            rrs_parity: 2.min(standard_parity),
+            sets,
+        }
+    }
+
+    fn sample_probe_response(
+        topologies: Vec<PeerPoolTopologyFingerprint>,
+        store_ready: bool,
+        maintenance_active: bool,
+    ) -> PeerProbeResponse {
+        PeerProbeResponse {
+            version: "test".to_string(),
+            unix_time_ms: 0,
+            maintenance_active,
+            topology_generation: 1,
+            config_file_path: None,
+            config_sha256: None,
+            candidate_volumes: Vec::new(),
+            rlimit_nofile_soft: None,
+            rlimit_nofile_hard: None,
+            formats_ready: store_ready,
+            store_ready,
+            configured_volumes: Vec::new(),
+            config_file_writable: false,
+            erasure_set_drive_count: None,
+            storage_class_standard: None,
+            storage_class_rrs: None,
+            effective_standard_parity: topologies.first().map(|p| p.standard_parity),
+            effective_rrs_parity: topologies.first().map(|p| p.rrs_parity),
+            candidate_pool_topologies: Vec::new(),
+            active_pool_topologies: topologies,
+            config_parse_error: None,
+            startup_drift_detected: None,
+        }
+    }
+
+    #[test]
+    fn compare_startup_peer_topology_allows_live_rolling_prefix_and_rejects_cold_or_mutated_drift() {
+        let pool0 = sample_pool_fingerprint(0, 6, 3, "pool-0");
+        let pool1 = sample_pool_fingerprint(1, 6, 3, "pool-1");
+        let expanded = vec![pool0.clone(), pool1.clone()];
+        let prefix = vec![pool0.clone()];
+
+        // 1. Live running cluster serving exact strict prefix -> allowed for rolling/K8s expansion.
+        let errs = compare_startup_peer_topology(
+            "pool-0-0:9000",
+            &expanded,
+            Some(3),
+            Some(2),
+            Some(6),
+            None,
+            &prefix,
+            Some(3),
+            Some(2),
+            None,
+            false,
+            true,
+        );
+        assert!(errs.is_empty(), "live strict prefix expansion must be accepted, got {errs:?}");
+
+        // 2. Cold boot drift (`peer_store_ready == false`, `maintenance_active == false`) -> rejected.
+        let errs = compare_startup_peer_topology(
+            "pool-0-0:9000",
+            &expanded,
+            Some(3),
+            Some(2),
+            Some(6),
+            None,
+            &prefix,
+            Some(3),
+            Some(2),
+            None,
+            false,
+            false,
+        );
+        assert!(!errs.is_empty(), "cold-boot pool-count mismatch must remain fatal");
+
+        // 3. EC parity mismatch even when peer is live -> rejected.
+        let errs = compare_startup_peer_topology(
+            "pool-0-0:9000",
+            &expanded,
+            Some(3),
+            Some(2),
+            Some(6),
+            None,
+            &prefix,
+            Some(2),
+            Some(2),
+            None,
+            false,
+            true,
+        );
+        assert!(!errs.is_empty(), "EC parity mismatch must remain fatal");
+
+        // 4. Mutated Pool 0 set membership even when peer is live -> rejected.
+        let mutated_pool0 = sample_pool_fingerprint(0, 6, 3, "mutated-pool-0");
+        let errs = compare_startup_peer_topology(
+            "pool-0-0:9000",
+            &expanded,
+            Some(3),
+            Some(2),
+            Some(6),
+            None,
+            &[mutated_pool0],
+            Some(3),
+            Some(2),
+            None,
+            false,
+            true,
+        );
+        assert!(!errs.is_empty(), "mutated Pool 0 membership must remain fatal");
+
+        // 5. Shrunk stale node (`local = [pool0]`, `peer = [pool0, pool1]`) -> rejected.
+        let errs = compare_startup_peer_topology(
+            "pool-0-0:9000",
+            &prefix,
+            Some(3),
+            Some(2),
+            Some(6),
+            None,
+            &expanded,
+            Some(3),
+            Some(2),
+            None,
+            false,
+            true,
+        );
+        assert!(!errs.is_empty(), "stale shrunk local topology must remain fatal");
+    }
+
+    #[test]
+    fn classify_startup_topology_plan_stages_non_elected_existing_peers_only() {
+        use crate::storage_api::site_replication::{Endpoint, Endpoints, PoolEndpoints};
+
+        let make_pool = |pool_idx: i32, host_prefix: &str, local_host: &str| -> PoolEndpoints {
+            let mut eps = Vec::new();
+            for h in 0..3 {
+                let host = format!("{host_prefix}-{h}");
+                for d in 0..2 {
+                    let mut ep =
+                        Endpoint::try_from(format!("http://{host}:9000/data/rustfs{d}").as_str()).expect("valid test endpoint");
+                    ep.is_local = host == local_host;
+                    ep.pool_idx = pool_idx;
+                    ep.set_idx = 0;
+                    ep.disk_idx = (h * 2 + d) as i32;
+                    eps.push(ep);
+                }
+            }
+            PoolEndpoints {
+                legacy: false,
+                set_count: 1,
+                cmd_line: format!("http://{host_prefix}-{{0...2}}:9000/data/rustfs{{0...1}}"),
+                drives_per_set: 6,
+                endpoints: Endpoints::from(eps),
+                platform: String::new(),
+            }
+        };
+
+        let pool0_fp = sample_pool_fingerprint(0, 6, 3, "pool-0");
+        let pool1_fp = sample_pool_fingerprint(1, 6, 3, "pool-1");
+        let expanded_fp = vec![pool0_fp.clone(), pool1_fp.clone()];
+        let prefix_fp = vec![pool0_fp];
+
+        let mut running_prefix_peers = HashMap::new();
+        running_prefix_peers.insert("pool-0-0:9000".to_string(), sample_probe_response(prefix_fp.clone(), true, false));
+
+        // 1. Non-elected existing Pool 0 pod (`pool-0-2`) stages on `[pool-0]`.
+        let eps_p0_2 = EndpointServerPools::from(vec![make_pool(0, "pool-0", "pool-0-2"), make_pool(1, "pool-1", "pool-0-2")]);
+        assert_eq!(
+            classify_startup_topology_plan(&eps_p0_2, &expanded_fp, &running_prefix_peers, None),
+            StartupTopologyPlan::StagedRollingPrefix { prefix_pool_count: 1 }
+        );
+
+        // 2. Elected writer (`pool-0-0`) ALWAYS boots Full so it commits `pool.bin`.
+        let eps_p0_0 = EndpointServerPools::from(vec![make_pool(0, "pool-0", "pool-0-0"), make_pool(1, "pool-1", "pool-0-0")]);
+        assert_eq!(
+            classify_startup_topology_plan(&eps_p0_0, &expanded_fp, &running_prefix_peers, None),
+            StartupTopologyPlan::Full
+        );
+
+        // 3. Strictly new-pool joiner (`pool-1-0`) ALWAYS boots Full (formats Pool 1 + `pool_join_standby`).
+        let eps_p1_0 = EndpointServerPools::from(vec![make_pool(0, "pool-0", "pool-1-0"), make_pool(1, "pool-1", "pool-1-0")]);
+        assert_eq!(
+            classify_startup_topology_plan(&eps_p1_0, &expanded_fp, &running_prefix_peers, None),
+            StartupTopologyPlan::Full
+        );
+
+        // 4. Once any live peer serves the full expanded topology, non-elected pods boot Full directly.
+        let mut mixed_committed_peers = running_prefix_peers.clone();
+        mixed_committed_peers.insert("pool-0-0:9000".to_string(), sample_probe_response(expanded_fp.clone(), true, false));
+        assert_eq!(
+            classify_startup_topology_plan(&eps_p0_2, &expanded_fp, &mixed_committed_peers, None),
+            StartupTopologyPlan::Full
+        );
+
+        // 5. Explicit hot-reload maintenance active -> never auto-stage rolling prefix.
+        assert_eq!(
+            classify_startup_topology_plan(&eps_p0_2, &expanded_fp, &running_prefix_peers, Some(1)),
+            StartupTopologyPlan::Full
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_rolling_wakeup_signal_wakes_staged_notify_without_mutating_topology() {
+        let slot = ServerContextSlot::new();
+        register_runtime(
+            slot.clone(),
+            "127.0.0.1:9000".parse().expect("valid addr"),
+            "127.0.0.1:9000".to_string(),
+            vec!["http://pool-0-{0...2}:9000/data/rustfs{0...1}".to_string()],
+            CancellationToken::new(),
+            PoolReloadHooks::default(),
+        );
+        let runtime = resolve_runtime(Some(&slot)).expect("runtime registered");
+
+        let resp = handle_peer_pool_reload_signal(Some(&slot), PEER_OP_ROLLING_WAKEUP, "{}", false)
+            .await
+            .into_inner();
+        assert!(resp.success, "rolling_wakeup must succeed: {:?}", resp.error_info);
+
+        tokio::time::timeout(Duration::from_secs(1), runtime.rolling_activate_notify.notified())
+            .await
+            .expect("rolling_wakeup must release rolling_activate_notify immediately");
+        assert_eq!(
+            *runtime.active_volumes.read(),
+            vec!["http://pool-0-{0...2}:9000/data/rustfs{0...1}".to_string()],
+            "rolling_wakeup must never mutate active_volumes directly"
+        );
+
+        unregister_runtime(&slot);
     }
 }

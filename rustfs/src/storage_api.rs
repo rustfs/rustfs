@@ -540,7 +540,7 @@ pub(crate) mod startup {
             ECStore, EndpointServerPools, InstanceContext, bootstrap_instance_ctx, global_config_init_error_is_deterministic,
             init_background_replication, init_compression_total_memory_from_backend, init_ecstore_config, init_global_config_sys,
             init_local_disks_with_instance_ctx, init_lock_clients, new_instance_ctx, prewarm_local_disk_id_map_with_instance_ctx,
-            try_migrate_server_config,
+            refresh_local_disks_for_topology_reload, refresh_lock_clients, try_migrate_server_config,
         };
     }
 }
