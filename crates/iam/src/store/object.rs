@@ -591,9 +591,7 @@ impl ObjectStore {
     async fn list_all_iamconfig_items(&self) -> Result<HashMap<String, Vec<String>>> {
         let mut res = HashMap::new();
         let ctx = CancellationToken::new();
-        // Walk only cache partitions. Other children of config/iam (notably
-        // plugin delegations) have independent lifetimes and cardinalities.
-        for key in [
+        const IAM_PARTITIONS: [&str; 8] = [
             USERS_LIST_KEY,
             GROUPS_LIST_KEY,
             POLICIES_LIST_KEY,
@@ -602,7 +600,68 @@ impl ObjectStore {
             POLICY_DB_USERS_LIST_KEY,
             POLICY_DB_GROUPS_LIST_KEY,
             POLICY_DB_STS_USERS_LIST_KEY,
-        ] {
+        ];
+
+        // Preflight the immediate subdirectories under `config/iam/` with a single
+        // non-recursive delimiter listing so empty partitions (and fresh boots with
+        // 0 IAM entities) do not trigger 8 separate full-cluster walks across every
+        // erasure set. Falls back to walking all 8 partitions if truncated.
+        let iam_root_prefix = format!("{}/", *IAM_CONFIG_PREFIX);
+        let present_top_dirs: Option<std::collections::HashSet<String>> = match self
+            .api()
+            .list_objects_v2(
+                Self::BUCKET_NAME,
+                &iam_root_prefix,
+                None,
+                Some(SLASH_SEPARATOR.to_owned()),
+                1000,
+                false,
+                None,
+                false,
+            )
+            .await
+        {
+            Ok(listed) if !listed.is_truncated => {
+                let mut dirs = std::collections::HashSet::with_capacity(listed.prefixes.len());
+                for prefix in listed.prefixes {
+                    let normalized = prefix.replace('\\', "/");
+                    let trimmed = normalized
+                        .strip_prefix(&iam_root_prefix)
+                        .unwrap_or(&normalized)
+                        .trim_matches('/');
+                    if let Some(top) = trimmed.split('/').next()
+                        && !top.is_empty()
+                    {
+                        dirs.insert(top.to_owned());
+                    }
+                }
+                Some(dirs)
+            }
+            Ok(_) => None,
+            Err(err) => {
+                let reason = classify_iam_system_path_failure_reason(&err);
+                record_system_path_failure("iam_config", "list_prefixes", reason);
+                warn!(
+                    path_kind = "iam_config",
+                    operation = "list_prefixes",
+                    reason,
+                    error = %err,
+                    "IAM prefix preflight failed"
+                );
+                return Err(err.into());
+            }
+        };
+
+        // Walk only cache partitions whose top-level directory exists. Other children
+        // of config/iam (notably plugin delegations) have independent lifetimes and
+        // cardinalities.
+        for key in IAM_PARTITIONS {
+            if let Some(present) = present_top_dirs.as_ref() {
+                let top_dir = key.split('/').next().unwrap_or(key);
+                if !present.contains(top_dir) {
+                    continue;
+                }
+            }
             let (tx, mut rx) = mpsc::channel::<StringOrErr>(100);
             self.list_iam_config_items(&format!("{}/{key}", *IAM_CONFIG_PREFIX), ctx.clone(), tx)
                 .await;
@@ -1493,6 +1552,12 @@ impl Store for ObjectStore {
     ) -> Result<()> {
         self.load_mapped_policy_with(name, user_type, is_group, m, LoadMode::BootstrapNoLock)
             .await
+    }
+
+    fn total_cluster_drives(&self) -> usize {
+        let store = self.api();
+        let endpoints = store.instance_endpoints().unwrap_or_else(|| store.endpoints());
+        endpoints.as_ref().iter().map(|pool| pool.endpoints.as_ref().len()).sum()
     }
 
     async fn load_all(&self, cache: &Cache) -> Result<()> {
