@@ -65,13 +65,31 @@ pub(crate) fn register_site_replication_retry_drainer(drain: ReconcileHook) {
 ///
 /// Later passes are no-ops once the wiring matches — the bucket pass compares the serialized
 /// targets and rule set before writing — so a healthy deployment reads and writes nothing.
+#[allow(dead_code)]
 pub(crate) fn spawn_site_replication_reconcile_task(ctx: CancellationToken) {
+    spawn_site_replication_reconcile_task_with_immediate(ctx, true);
+}
+
+pub(crate) fn spawn_site_replication_reconcile_task_for_endpoints(
+    ctx: CancellationToken,
+    endpoint_pools: &crate::storage_api::cluster::EndpointServerPools,
+) {
+    let total_drives: usize = endpoint_pools.as_ref().iter().map(|p| p.endpoints.as_ref().len()).sum();
+    let run_immediately = total_drives < 256
+        || endpoint_pools
+            .as_ref()
+            .first()
+            .is_some_and(|p| p.endpoints.as_ref().first().is_some_and(|e| e.is_local));
+    spawn_site_replication_reconcile_task_with_immediate(ctx, run_immediately);
+}
+
+fn spawn_site_replication_reconcile_task_with_immediate(ctx: CancellationToken, run_immediately: bool) {
     if RECONCILER.get().is_none() {
         warn!("site replication reconciler is not registered; periodic reconcile disabled");
         return;
     }
 
-    spawn_reconcile_loop(ctx.clone(), RECONCILE_INTERVAL, &RECONCILER, true);
+    spawn_reconcile_loop(ctx.clone(), RECONCILE_INTERVAL, &RECONCILER, run_immediately);
 
     if RETRY_DRAINER.get().is_none() {
         warn!("site replication retry drainer is not registered; periodic retry drain disabled");
