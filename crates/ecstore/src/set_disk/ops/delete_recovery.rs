@@ -1289,6 +1289,7 @@ impl SetDisks {
     /// Read-only probe returning `true` iff at least one online disk in this set
     /// currently reports a pending delete-recovery transaction for `bucket` (or
     /// `bucket/object`). Never acquires namespace locks or mutates scanner counters.
+    #[cfg(test)]
     pub(crate) async fn has_pending_delete_recovery_transactions(&self, bucket: &str, object: Option<&str>) -> bool {
         let disks = self.disk_inventory().await;
         if disks.len() != self.set_drive_count || disks.iter().any(Option::is_none) {
@@ -1296,16 +1297,6 @@ impl SetDisks {
         }
         discover_on_disks(disks, bucket, object)
             .any(|result| std::future::ready(matches!(result, Ok(ids) if !ids.is_empty())))
-            .await
-    }
-
-    pub(crate) async fn recover_delete_bucket_with_bucket_ns_lock(
-        &self,
-        bucket: &str,
-        bucket_ns_guard: Option<&Arc<rustfs_lock::NamespaceLockGuard>>,
-        context: DeleteRecoveryContext<'_>,
-    ) -> Result<DeleteRecoverySummary> {
-        self.recover_scoped_delete_transactions(bucket, "", bucket_ns_guard, context)
             .await
     }
 

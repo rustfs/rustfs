@@ -272,7 +272,7 @@ async fn checkpoint_retry_requeues_without_hard_failure_case() {
     let registered = RegisteredProbe(bucket.to_string());
     let _forced = super::checkpoint_retry::force(bucket, 1);
 
-    let (result, _) = run_full_cycle(&store, 1).await;
+    let (result, _) = run_full_cycle_with_usage(&store, 1).await;
     assert_eq!(result.status, ScannerCycleStatus::Complete, "{result:?}");
     assert!(
         !result.failed_dirty_usage,
@@ -350,7 +350,7 @@ async fn checkpoint_retry_exhaustion_records_a_hard_failure_case() {
     let max_attempts = super::super::io_cache::MAX_CHECKPOINT_RELOAD_ATTEMPTS as usize;
     let _forced = super::checkpoint_retry::force(bucket, max_attempts + 1);
 
-    let (result, _) = run_full_cycle(&store, 1).await;
+    let (result, _) = run_full_cycle_with_usage(&store, 1).await;
     assert_eq!(
         probe.attempts.load(Ordering::SeqCst),
         max_attempts + 1,

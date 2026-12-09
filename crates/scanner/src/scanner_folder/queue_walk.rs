@@ -335,6 +335,7 @@ mod tests {
     use super::*;
     use crate::data_usage_define::{DataUsageScanIdentity, DataUsageScanPlanDigest};
     use crate::{DiskOption, Endpoint, SCANNER_SLEEPER, new_disk};
+    use std::sync::atomic::AtomicBool;
 
     #[tokio::test]
     async fn compacted_directory_work_scopes_object_failure_debt_without_bucket_coverage_gap() {
@@ -387,6 +388,7 @@ mod tests {
             prefix_scan_scope: None,
             failed_object_ttl_secs: u64::MAX,
             failed_objects_max: usize::MAX,
+            failed_by_age: None,
             failed_object_paths_seen: HashSet::new(),
             resolved_failed_object_paths: HashSet::new(),
             sleeper: SCANNER_SLEEPER.clone(),
@@ -418,6 +420,7 @@ mod tests {
             },
             pending_heals_changed: false,
             coverage_frontier: None,
+            circular_root: false,
             resume_frontier: None,
             resume_failed_paths: Vec::new(),
             coverage_gap: false,

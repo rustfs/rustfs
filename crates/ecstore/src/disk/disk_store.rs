@@ -4697,19 +4697,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn raw_delete_recovery_deadline_includes_waiting_for_drive_slot() {
+    async fn raw_delete_recovery_deadline_includes_waiting_for_background_admission() {
         let root = tempfile::tempdir().expect("disk root");
         let endpoint = Endpoint::try_from(root.path().to_str().expect("UTF-8 path")).expect("endpoint");
         let disk = Arc::new(LocalDisk::new(&endpoint, false).await.expect("local disk"));
         let wrapper = LocalDiskWrapper::new(disk, false);
         wrapper.make_volume("bucket").await.expect("create bucket");
 
-        let disk_slots = wrapper
-            .in_flight_ops_gate
-            .clone()
-            .acquire_many_owned(u32::try_from(LOCAL_DISK_MAX_IN_FLIGHT_OPS).expect("drive slot count"))
-            .await
-            .expect("hold every drive operation slot");
         let background = crate::disk::with_background_disk_io(CancellationToken::new(), wrapper.acquire_disk_io_permit())
             .await
             .expect("hold background admission");
@@ -4721,18 +4715,18 @@ mod tests {
         let start = time::Instant::now();
         let discover = wrapper.discover_delete_transactions("bucket", None, None, 1);
         tokio::pin!(discover);
-        assert!(futures::poll!(&mut discover).is_pending(), "discovery is waiting for a drive slot");
+        assert!(futures::poll!(&mut discover).is_pending(), "the background permit is still held");
         time::advance(Duration::from_millis(300)).await;
-        drop(disk_slots);
         assert!(futures::poll!(&mut discover).is_pending(), "the background permit is still held");
         assert!(matches!(discover.await, Err(DiskError::Timeout)));
         assert!(
             (budget..budget + Duration::from_millis(20)).contains(&start.elapsed()),
-            "waiting for a drive slot must spend the same deadline: {:?}",
+            "waiting for background admission must spend the same deadline: {:?}",
             start.elapsed()
         );
         assert_eq!(wrapper.metrics_snapshot().total_errors_timeout, 1);
         assert!(!wrapper.is_faulty(), "a raw discovery admission timeout does not mark the drive faulty");
+        drop(background);
     }
 
     #[tokio::test]
