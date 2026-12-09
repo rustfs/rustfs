@@ -60,6 +60,7 @@ members = [
     "crates/s3-client", # S3 client for engine-side consumption of remote S3 endpoints (tiering, transition targets)
     "crates/s3-types", # S3 event and error type definitions
     "crates/s3-ops", # S3 operation definitions and mapping
+    "crates/s3tables-protocol", # Stateless S3 Tables gateway dialect and Apache Iceberg REST protocol contracts
     "crates/s3select-api", # S3 Select API interface
     "crates/s3select-query", # S3 Select query engine
     "crates/s3vectors-protocol", # S3 Vectors stateless wire protocol, gateway dialect, and pagination codec
@@ -164,6 +165,7 @@ rustfs-rio-v2 = { path = "crates/rio-v2", version = "1.1.0" }
 rustfs-s3-client = { path = "crates/s3-client", version = "1.1.0" }
 rustfs-s3-types = { path = "crates/s3-types", version = "1.1.0" }
 rustfs-s3-ops = { path = "crates/s3-ops", version = "1.1.0" }
+rustfs-s3tables-protocol = { path = "crates/s3tables-protocol", version = "1.1.0" }
 rustfs-s3select-api = { path = "crates/s3select-api", version = "1.1.0", default-features = false }
 rustfs-s3select-query = { path = "crates/s3select-query", version = "1.1.0" }
 rustfs-s3vectors-protocol = { path = "crates/s3vectors-protocol", version = "1.1.0" }

@@ -64,7 +64,7 @@ path = "tests/embedded_gateway_stack_test/main.rs"
 [features]
 internode-transport = ["rustfs-ecstore/internode-transport", "rustfs-rio/internode-transport"]
 default = ["ftps", "webdav", "gcs"]
-fips = ["rustls/fips", "tokio-rustls/fips", "rustfs-tls-runtime/fips", "rustfs-ecstore/fips", "rustfs-on-demand-migration/fips", "rustfs-protocols/fips", "rustfs-s3-client/fips", "rustfs-site-replication/fips", "rustfs-targets/fips", "rustfs-utils/fips", "rustfs-gateway-adapter/fips", "rustfs-gateway/fips", "rustfs-gateway-http/fips", "rustfs-connect/fips", "rustfs-s3vectors-protocol/fips"]
+fips = ["rustls/fips", "tokio-rustls/fips", "rustfs-tls-runtime/fips", "rustfs-ecstore/fips", "rustfs-on-demand-migration/fips", "rustfs-protocols/fips", "rustfs-s3-client/fips", "rustfs-site-replication/fips", "rustfs-targets/fips", "rustfs-utils/fips", "rustfs-gateway-adapter/fips", "rustfs-gateway/fips", "rustfs-gateway-http/fips", "rustfs-connect/fips", "rustfs-s3vectors-protocol/fips", "rustfs-s3tables-protocol/fips"]
 gcs = ["rustfs-ecstore/gcs", "rustfs-on-demand-migration/gcs"]
 metrics-gpu = ["rustfs-obs/gpu"]
 ftps = ["rustfs-protocols/ftps"]
@@ -147,6 +147,7 @@ hotpath = [
     "rustfs-rio/hotpath",
     "rustfs-s3-ops/hotpath",
     "rustfs-s3-types/hotpath",
+    "rustfs-s3tables-protocol/hotpath",
     "rustfs-s3select-api/hotpath",
     "rustfs-s3select-query/hotpath",
     "rustfs-s3vectors-protocol/hotpath",
@@ -194,6 +195,7 @@ hotpath-alloc = [
     "rustfs-rio/hotpath-alloc",
     "rustfs-s3-ops/hotpath-alloc",
     "rustfs-s3-types/hotpath-alloc",
+    "rustfs-s3tables-protocol/hotpath-alloc",
     "rustfs-s3select-api/hotpath-alloc",
     "rustfs-s3select-query/hotpath-alloc",
     "rustfs-s3vectors-protocol/hotpath-alloc",
@@ -241,6 +243,7 @@ hotpath-cpu = [
     "rustfs-rio/hotpath-cpu",
     "rustfs-s3-ops/hotpath-cpu",
     "rustfs-s3-types/hotpath-cpu",
+    "rustfs-s3tables-protocol/hotpath-cpu",
     "rustfs-s3select-api/hotpath-cpu",
     "rustfs-s3select-query/hotpath-cpu",
     "rustfs-s3vectors-protocol/hotpath-cpu",
@@ -302,6 +305,7 @@ rustfs-rio = { workspace = true }
 rustfs-s3-client = { workspace = true }
 rustfs-s3-types = { workspace = true }
 rustfs-s3-ops = { workspace = true }
+rustfs-s3tables-protocol = { workspace = true }
 rustfs-site-replication = { workspace = true }
 rustfs-sse = { workspace = true }
 rustfs-security-governance = { workspace = true }
