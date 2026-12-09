@@ -835,7 +835,9 @@ async fn upload_part_copy_contract(server: super::RustFSServer) {
         }
     }
     for (range, condition, code, status) in [
-        (Some("bytes=99-100"), None, "InvalidRange", 416),
+        (Some("bytes=99-100"), None, "InvalidRequest", 400),
+        (Some("bytes=0-9"), None, "InvalidArgument", 400),
+        (Some("bytes=-10"), None, "InvalidArgument", 400),
         (None, Some("\"wrong-etag\""), "PreconditionFailed", 412),
     ] {
         let error = root
