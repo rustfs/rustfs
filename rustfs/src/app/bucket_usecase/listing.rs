@@ -744,7 +744,7 @@ impl DefaultBucketUsecase {
                             prefix: &params.prefix,
                             continuation_token: params.decoded_continuation_token.as_deref(),
                             delimiter: params.delimiter.as_deref(),
-                            max_keys: params.max_keys,
+                            max_keys: params.page_size,
                             start_after: params.start_after_for_query.as_deref(),
                             incl_deleted,
                             opaque_cursor_supported: true,
@@ -758,7 +758,7 @@ impl DefaultBucketUsecase {
                         &params.prefix,
                         params.decoded_continuation_token.clone(),
                         params.delimiter.clone(),
-                        params.max_keys,
+                        params.page_size,
                         fetch_owner.unwrap_or_default(),
                         params.start_after_for_query.clone(),
                         incl_deleted,
@@ -814,7 +814,7 @@ impl DefaultBucketUsecase {
                             key_marker: params.key_marker.as_deref(),
                             version_id_marker: params.version_id_marker.as_deref(),
                             delimiter: params.delimiter.as_deref(),
-                            max_keys: params.max_keys,
+                            max_keys: params.page_size,
                         },
                     )
                     .await?
@@ -826,7 +826,7 @@ impl DefaultBucketUsecase {
                         params.key_marker.clone(),
                         params.version_id_marker.clone(),
                         params.delimiter.clone(),
-                        params.max_keys,
+                        params.page_size,
                     )
                     .await
                     .map_err(ApiError::from)?,
@@ -1119,6 +1119,7 @@ mod tests {
             &ListObjectsV2Params {
                 prefix: String::new(),
                 max_keys: 1000,
+                page_size: 1000,
                 delimiter: None,
                 response_start_after: None,
                 start_after_for_query: None,
@@ -1146,6 +1147,7 @@ mod tests {
             &ListObjectVersionsParams {
                 prefix: String::new(),
                 max_keys: 1000,
+                page_size: 1000,
                 delimiter: None,
                 key_marker: None,
                 version_id_marker: None,
@@ -1239,6 +1241,7 @@ mod tests {
             &ListObjectsV2Params {
                 prefix: String::new(),
                 max_keys: 1000,
+                page_size: 1000,
                 delimiter: None,
                 response_start_after: None,
                 start_after_for_query: None,
@@ -1274,6 +1277,7 @@ mod tests {
             &ListObjectVersionsParams {
                 prefix: String::new(),
                 max_keys: 1000,
+                page_size: 1000,
                 delimiter: None,
                 key_marker: None,
                 version_id_marker: None,
@@ -1349,6 +1353,7 @@ mod tests {
             key_marker: Some("start marker".to_string()),
             version_id_marker: Some("vid-1".to_string()),
             max_keys: 1000,
+            page_size: 1000,
         };
         let output = build_list_object_versions_metadata_output(
             object_infos,
@@ -1418,6 +1423,7 @@ mod tests {
             key_marker: None,
             version_id_marker: None,
             max_keys: 1000,
+            page_size: 1000,
         };
 
         let output = build_list_object_versions_metadata_output(object_infos, "demo-bucket", &params, None, &HashMap::new());
@@ -1458,6 +1464,7 @@ mod tests {
             key_marker: Some("marker value".to_string()),
             version_id_marker: None,
             max_keys: 25,
+            page_size: 25,
         };
 
         let output = build_list_object_versions_metadata_output(
@@ -1544,6 +1551,7 @@ mod tests {
         let params = ListObjectsV2Params {
             prefix: "logs/".to_string(),
             max_keys: 1000,
+            page_size: 1000,
             delimiter: Some("/".to_string()),
             response_start_after: Some("logs/start after".to_string()),
             start_after_for_query: None,
@@ -1612,6 +1620,7 @@ mod tests {
         let params = ListObjectsV2Params {
             prefix: "logs/".to_string(),
             max_keys: 1000,
+            page_size: 1000,
             delimiter: None,
             response_start_after: None,
             start_after_for_query: None,
@@ -1684,6 +1693,7 @@ mod tests {
         let params = ListObjectsV2Params {
             prefix: "logs/".to_string(),
             max_keys: 1000,
+            page_size: 1000,
             delimiter: None,
             response_start_after: None,
             start_after_for_query: None,
@@ -1737,6 +1747,7 @@ mod tests {
         let params = ListObjectsV2Params {
             prefix: "logs and more/".to_string(),
             max_keys: 25,
+            page_size: 25,
             delimiter: Some("/".to_string()),
             response_start_after: Some("logs and more/start after".to_string()),
             start_after_for_query: Some("decoded start after".to_string()),
@@ -1914,6 +1925,7 @@ mod tests {
             key_marker: None,
             version_id_marker: None,
             max_keys: 1000,
+            page_size: 1000,
         };
 
         let output = build_list_object_versions_metadata_output(object_infos, "demo-bucket", &params, None, &permissions);
@@ -2143,6 +2155,7 @@ mod tests {
                 key_marker: None,
                 version_id_marker: None,
                 max_keys: 1000,
+                page_size: 1000,
             };
             async move {
                 let mut extensions = Extensions::new();

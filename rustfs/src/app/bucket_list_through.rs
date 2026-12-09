@@ -101,7 +101,7 @@ pub(crate) async fn list_through_state<R: AuthorizationRequest + ?Sized>(
     let Some(state) = sys.state(bucket).filter(|state| state.config().policy.list_through) else {
         return Ok(None);
     };
-    if params.max_keys == 0
+    if params.page_size == 0
         || matches!(
             source_list_plan(&params.prefix, state.config().filter.prefix.as_deref(), params.delimiter.as_deref()),
             SourceListPlan::Skip,
@@ -209,7 +209,7 @@ pub(crate) async fn merged_list_objects_v2(
     incl_deleted: bool,
     token: Option<&ListThroughToken>,
 ) -> S3Result<ListThroughOutcome> {
-    let max_keys = usize::try_from(params.max_keys).unwrap_or(0);
+    let max_keys = usize::try_from(params.page_size).unwrap_or(0);
     let mut merger = ListThroughMerger::new(max_keys, token);
     let mut buffers: [Vec<Option<SideEntry>>; 2] = [Vec::new(), Vec::new()];
     let mut degraded = false;
@@ -241,7 +241,7 @@ pub(crate) async fn merged_list_objects_v2(
                         &params.prefix,
                         fetch.token.clone(),
                         params.delimiter.clone(),
-                        params.max_keys,
+                        params.page_size,
                         fetch_owner,
                         params.start_after_for_query.clone(),
                         incl_deleted,
@@ -388,7 +388,7 @@ async fn fetch_source_page(
             // the client's own start-after only applies to the first page.
             start_after: token.is_none().then_some(params.start_after_for_query.as_deref()).flatten(),
             continuation_token: token,
-            max_keys: params.max_keys,
+            max_keys: params.page_size,
         },
         // Everything under `filter.prefix` rolls into one common prefix. An
         // empty truncated probe must still follow its cursor before declaring
