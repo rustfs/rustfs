@@ -19,6 +19,7 @@ import zipfile
 
 import candidate as c
 import release_gate
+import verify_cert_verdict
 
 sys.path.insert(0, str(c.ROOT / "scripts"))
 import ci_merge_group_proof as proof
@@ -251,11 +252,81 @@ def check_acceptance(url):
               "acceptance must link to a RustFS backlog report")
 
 
-def complete_prepare(run_id, expected, report, directory):
+def verify_cert(
+    verdict,
+    *,
+    verdict_sha256=None,
+    directory=None,
+    inputs_path=None,
+    linux_manifest_path=None,
+    candidate_manifest_path=None,
+    version=None,
+    source_sha=None,
+    package_sha256=None,
+    target=verify_cert_verdict.DEFAULT_LINUX_TARGET,
+    profile="rc-full",
+    require_gates=(),
+    max_age_hours=verify_cert_verdict.DEFAULT_MAX_AGE_HOURS,
+    require_provenance=None,
+    receipt_path=None,
+    now_utc=None,
+):
+    if directory is not None:
+        directory = Path(directory)
+        if inputs_path is None:
+            inputs_path = directory / "inputs.json"
+        if linux_manifest_path is None:
+            linux_manifest_path = directory / "linux-manifest.json"
+    receipt = verify_cert_verdict.verify_verdict(
+        Path(verdict),
+        expected_sha256=verdict_sha256,
+        profile=profile,
+        require_gates=require_gates,
+        inputs_path=inputs_path,
+        linux_manifest_path=linux_manifest_path,
+        candidate_manifest_path=candidate_manifest_path,
+        version=version,
+        source_sha=source_sha,
+        package_sha256=package_sha256,
+        target=target,
+        max_age_hours=max_age_hours,
+        require_provenance=require_provenance,
+        now_utc=now_utc,
+    )
+    if receipt_path is not None:
+        verify_cert_verdict.write_receipt(Path(receipt_path), receipt)
+    c.require(receipt["verified"], "external certification verdict rejected: " + json.dumps(receipt["findings"]))
+    return receipt
+
+
+def complete_prepare(
+    run_id,
+    expected,
+    report,
+    directory,
+    *,
+    cert_verdict=None,
+    cert_verdict_sha256=None,
+    cert_profile="rc-full",
+    cert_max_age_hours=verify_cert_verdict.DEFAULT_MAX_AGE_HOURS,
+    cert_receipt=None,
+):
     current_run("release-complete.yml")
     check_acceptance(report)
+    if cert_verdict is None:
+        c.require(cert_verdict_sha256 is None, "--cert-verdict-sha256 requires --cert-verdict")
     inputs, run = load_linux(run_id, expected, directory)
     certify(inputs, directory, {run["id"]: run}, "linux")
+    if cert_verdict is not None:
+        verify_cert(
+            cert_verdict,
+            verdict_sha256=cert_verdict_sha256,
+            directory=directory,
+            profile=cert_profile,
+            max_age_hours=cert_max_age_hours,
+            require_provenance=True,
+            receipt_path=cert_receipt,
+        )
     output_inputs(inputs)
 
 
@@ -351,7 +422,7 @@ def verify_deliveries(inputs, directory):
         c.require(record.get("smoke") == "pass" and record.get("scan") == "completed", "image verification did not finish")
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="mode", required=True)
     p = sub.add_parser("prepare")
@@ -362,21 +433,71 @@ def main():
     p.add_argument("--target", choices=c.TARGETS, required=True)
     p = sub.add_parser("linux-seal")
     p.add_argument("--directory", type=Path, required=True)
+    p = sub.add_parser("verify-cert")
+    p.add_argument("--verdict", type=Path, required=True)
+    p.add_argument("--sha256", dest="verdict_sha256")
+    p.add_argument("--directory", type=Path)
+    p.add_argument("--inputs", type=Path)
+    p.add_argument("--linux-manifest", type=Path)
+    p.add_argument("--candidate-manifest", type=Path)
+    p.add_argument("--version")
+    p.add_argument("--source-sha")
+    p.add_argument("--package-sha256")
+    p.add_argument("--target", choices=verify_cert_verdict.LINUX_TARGETS, default=verify_cert_verdict.DEFAULT_LINUX_TARGET)
+    p.add_argument("--profile", choices=tuple(verify_cert_verdict.PROFILES.keys()), default="rc-full")
+    p.add_argument("--require-gate", action="append", default=[])
+    p.add_argument("--max-age-hours", type=float, default=verify_cert_verdict.DEFAULT_MAX_AGE_HOURS)
+    p.add_argument("--require-provenance", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument("--receipt", type=Path)
     for name in ("complete-prepare", "complete-seal"):
         p = sub.add_parser(name)
         p.add_argument("--run-id", type=int, required=True)
         p.add_argument("--digest", required=True)
         p.add_argument("--report", required=True)
         p.add_argument("--directory", type=Path, required=True)
-    args = parser.parse_args()
+        if name == "complete-prepare":
+            p.add_argument("--cert-verdict", type=Path)
+            p.add_argument("--cert-verdict-sha256")
+            p.add_argument("--cert-profile", choices=("rc-full", "spot-cert", "nightly", "weekly"), default="rc-full")
+            p.add_argument("--cert-max-age-hours", type=float, default=verify_cert_verdict.DEFAULT_MAX_AGE_HOURS)
+            p.add_argument("--cert-receipt", type=Path)
+    args = parser.parse_args(argv)
     if args.mode == "prepare":
         prepare(args.version, args.source, args.directory)
     elif args.mode == "reuse-platform":
         reuse_platform(args.target)
     elif args.mode == "linux-seal":
         linux_seal(args.directory)
+    elif args.mode == "verify-cert":
+        verify_cert(
+            args.verdict,
+            verdict_sha256=args.verdict_sha256,
+            directory=args.directory,
+            inputs_path=args.inputs,
+            linux_manifest_path=args.linux_manifest,
+            candidate_manifest_path=args.candidate_manifest,
+            version=args.version,
+            source_sha=args.source_sha,
+            package_sha256=args.package_sha256,
+            target=args.target,
+            profile=args.profile,
+            require_gates=args.require_gate,
+            max_age_hours=args.max_age_hours,
+            require_provenance=args.require_provenance,
+            receipt_path=args.receipt,
+        )
     elif args.mode == "complete-prepare":
-        complete_prepare(args.run_id, args.digest, args.report, args.directory)
+        complete_prepare(
+            args.run_id,
+            args.digest,
+            args.report,
+            args.directory,
+            cert_verdict=args.cert_verdict,
+            cert_verdict_sha256=args.cert_verdict_sha256,
+            cert_profile=args.cert_profile,
+            cert_max_age_hours=args.cert_max_age_hours,
+            cert_receipt=args.cert_receipt,
+        )
     else:
         complete_seal(args.run_id, args.digest, args.report, args.directory)
 
