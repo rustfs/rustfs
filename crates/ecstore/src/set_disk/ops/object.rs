@@ -10831,6 +10831,7 @@ impl SetDisks {
         // An explicit purge can carry deleted=true for the existing marker.
         // It must not create a repair intent that could reintroduce that marker.
         if quorum_result.is_ok()
+            && !is_meta_bucketname(bucket)
             && fi.deleted
             && (fi.mark_deleted || force_del_marker)
             && !fi.tier_free_version()
@@ -14539,11 +14540,12 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
 
     #[tracing::instrument(level = "trace", skip(self))]
     async fn add_partial(&self, bucket: &str, object: &str, version_id: &str) -> Result<()> {
-        let source_bucket_incarnation_id = if is_meta_bucketname(bucket) {
-            None
-        } else {
-            self.bucket_incarnation_id_from_disk(bucket).await.ok()
-        };
+        if is_meta_bucketname(bucket) {
+            // System metadata repair remains with its writer and deployment fence;
+            // user-bucket durable MRF cannot authorize or discharge it.
+            return Ok(());
+        }
+        let source_bucket_incarnation_id = self.bucket_incarnation_id_from_disk(bucket).await.ok();
         self.add_partial_with_source_incarnation(bucket, object, version_id, source_bucket_incarnation_id)
             .await
     }
@@ -28739,6 +28741,22 @@ mod put_object_tmp_cleanup_tests {
             }
         })
         .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(capacity_dirty_scope)]
+    async fn issue_9629_add_partial_and_persist_skip_system_metadata_buckets() {
+        let (_dirs, _disks, set) = hermetic_set_disks(4).await;
+        for meta_bucket in [RUSTFS_META_BUCKET, crate::disk::MIGRATING_META_BUCKET] {
+            assert!(
+                !set.persist_partial_write(meta_bucket, "buckets/.bloomcycle.bin", None, None)
+                    .await,
+                "persist_partial_write must never durably admit {meta_bucket} objects into MRF"
+            );
+            set.add_partial(meta_bucket, "buckets/.bloomcycle.bin", "")
+                .await
+                .expect("add_partial on meta bucket should return Ok without enqueuing MRF");
+        }
     }
 
     #[tokio::test]

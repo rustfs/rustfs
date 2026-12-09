@@ -1460,7 +1460,7 @@ impl SetDisks {
                     set_index: self.set_index,
                     part_number: None,
                     reason: "metadata_read_error",
-                    mrf_intent: has_metadata_corruption
+                    mrf_intent: (has_metadata_corruption && !crate::bucket::utils::is_meta_bucketname(&fi.volume))
                         .then_some((rustfs_common::mrf_channel::MrfKind::MetadataCorruption, None)),
                 },
                 send_read_repair_heal_request,
@@ -3915,7 +3915,8 @@ impl DecodeReadRepairContext {
                 set_index,
                 part_number: Some(part_number),
                 reason: "decode_error",
-                mrf_intent: Some((rustfs_common::mrf_channel::MrfKind::DecodeFailure, version_id)),
+                mrf_intent: (!crate::bucket::utils::is_meta_bucketname(&bucket))
+                    .then_some((rustfs_common::mrf_channel::MrfKind::DecodeFailure, version_id)),
             },
             submitter,
         )

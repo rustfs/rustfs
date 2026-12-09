@@ -349,6 +349,10 @@ impl ScannerCycleBudget {
         self.max_duration
     }
 
+    pub(crate) fn elapsed(&self) -> Duration {
+        self.started_at.elapsed()
+    }
+
     pub(crate) fn cancel_for_runtime(&self) {
         self.cancel_for(ScannerCycleBudgetReason::Runtime);
     }

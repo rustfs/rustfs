@@ -102,6 +102,16 @@ pub const POOL_RELOAD_SIGNAL_SUBSYSTEM: &str = "pool_reload";
 pub const PEER_REST_POOL_RELOAD_OP: &str = "pool-reload-op";
 /// Signal variable key carrying the JSON request payload for pool reload coordination.
 pub const PEER_REST_POOL_RELOAD_PAYLOAD: &str = "pool-reload-payload";
+/// Dynamic signal subsystem for cooperative scanner leader yield during admin reset coordination.
+pub const SCANNER_RESET_YIELD_SIGNAL_SUBSYSTEM: &str = "scanner_reset_yield";
+/// Signal variable key identifying the scanner reset yield operation (`acquire` or `release`).
+pub const PEER_REST_SCANNER_RESET_YIELD_OP: &str = "scanner-reset-yield-op";
+/// Signal variable key carrying the UUID token for a scanner reset yield lease.
+pub const PEER_REST_SCANNER_RESET_YIELD_TOKEN: &str = "scanner-reset-yield-token";
+/// Signal variable key carrying the bounded lease TTL in milliseconds.
+pub const PEER_REST_SCANNER_RESET_YIELD_TTL_MS: &str = "scanner-reset-yield-ttl-ms";
+/// Signal variable key carrying the target storage instance UUID (or nil for process-wide fallback).
+pub const PEER_REST_SCANNER_RESET_YIELD_STORE_ID: &str = "scanner-reset-yield-store-id";
 const BACKGROUND_HEAL_STATUS_MAX_MESSAGE_SIZE: usize = 64 * 1024;
 const REPLACEMENT_RECOVERY_STATUS_MAX_MESSAGE_SIZE: usize = 64 * 1024;
 const PEER_DRIVE_ADMISSION_MAX_MESSAGE_SIZE: usize = 256 * 1024;
@@ -197,7 +207,11 @@ fn validate_signal_service_protocol(sig: u64, sub_sys: &str, protocol_version: u
     if sig == SERVICE_SIGNAL_RELOAD_DYNAMIC
         && matches!(
             sub_sys,
-            SCANNER_SUB_SYS | HEAL_SUB_SYS | KMS_SIGNAL_SUBSYSTEM | POOL_RELOAD_SIGNAL_SUBSYSTEM
+            SCANNER_SUB_SYS
+                | HEAL_SUB_SYS
+                | KMS_SIGNAL_SUBSYSTEM
+                | POOL_RELOAD_SIGNAL_SUBSYSTEM
+                | SCANNER_RESET_YIELD_SIGNAL_SUBSYSTEM
         )
         && protocol_version < rustfs_protos::DYNAMIC_CONFIG_PROTOCOL_VERSION
     {
@@ -2653,6 +2667,32 @@ impl PeerRestClient {
         })
     }
 
+    /// Send an authenticated, body-bound cooperative scanner leader yield signal
+    /// (`acquire` or `release`) to this peer during an admin scanner reset.
+    pub fn scanner_reset_yield_signal<'a>(
+        &'a self,
+        op: &'a str,
+        token: Uuid,
+        ttl_ms: u64,
+        store_id: Uuid,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let mut extra_vars = HashMap::new();
+            extra_vars.insert(PEER_REST_SCANNER_RESET_YIELD_OP.to_string(), op.to_string());
+            extra_vars.insert(PEER_REST_SCANNER_RESET_YIELD_TOKEN.to_string(), token.to_string());
+            extra_vars.insert(PEER_REST_SCANNER_RESET_YIELD_TTL_MS.to_string(), ttl_ms.to_string());
+            extra_vars.insert(PEER_REST_SCANNER_RESET_YIELD_STORE_ID.to_string(), store_id.to_string());
+            super::http_auth::with_v2_only_rpc_signing(self.signal_service_checked_with_vars(
+                SERVICE_SIGNAL_RELOAD_DYNAMIC,
+                SCANNER_RESET_YIELD_SIGNAL_SUBSYSTEM,
+                false,
+                extra_vars,
+            ))
+            .await
+            .map(|_| ())
+        })
+    }
+
     fn signal_service_checked<'a>(
         &'a self,
         sig: u64,
@@ -4678,15 +4718,17 @@ mod tests {
 
     #[test]
     fn dynamic_kms_config_requires_versioned_peer_acknowledgement() {
-        let err = validate_signal_service_protocol(SERVICE_SIGNAL_RELOAD_DYNAMIC, KMS_SIGNAL_SUBSYSTEM, 0)
-            .expect_err("an unversioned peer must not claim KMS config convergence");
-        assert!(err.to_string().contains("does not support dynamic"));
-        validate_signal_service_protocol(
-            SERVICE_SIGNAL_RELOAD_DYNAMIC,
-            KMS_SIGNAL_SUBSYSTEM,
-            rustfs_protos::DYNAMIC_CONFIG_PROTOCOL_VERSION,
-        )
-        .expect("a current peer should support dynamic KMS config");
+        for sub_system in [KMS_SIGNAL_SUBSYSTEM, SCANNER_RESET_YIELD_SIGNAL_SUBSYSTEM] {
+            let err = validate_signal_service_protocol(SERVICE_SIGNAL_RELOAD_DYNAMIC, sub_system, 0)
+                .expect_err("an unversioned peer must not claim convergence");
+            assert!(err.to_string().contains("does not support dynamic"));
+            validate_signal_service_protocol(
+                SERVICE_SIGNAL_RELOAD_DYNAMIC,
+                sub_system,
+                rustfs_protos::DYNAMIC_CONFIG_PROTOCOL_VERSION,
+            )
+            .expect("a current peer should support the dynamic signal subsystem");
+        }
     }
 
     #[test]

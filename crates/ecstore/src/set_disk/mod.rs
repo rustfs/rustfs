@@ -5651,7 +5651,7 @@ impl SetDisks {
         version_id: Option<&str>,
         source_bucket_incarnation_id: Option<Uuid>,
     ) -> std::result::Result<MrfDurableAdmissionReceipt, MrfDurableAdmissionError> {
-        if !mrf_delivery_enabled() {
+        if crate::bucket::utils::is_meta_bucketname(bucket) || !mrf_delivery_enabled() {
             return Err(MrfDurableAdmissionError::Disabled);
         }
         let version = version_id
@@ -5718,6 +5718,9 @@ impl SetDisks {
         version_id: Option<&str>,
         source_bucket_incarnation_id: Option<Uuid>,
     ) -> bool {
+        if crate::bucket::utils::is_meta_bucketname(bucket) {
+            return false;
+        }
         Self::await_partial_write_admission(
             self.enqueue_partial_write(bucket, object, version_id, source_bucket_incarnation_id),
             bucket,

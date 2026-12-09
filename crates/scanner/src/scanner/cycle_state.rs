@@ -2028,7 +2028,38 @@ pub(super) async fn reset_scanner_cycle_recovery_for_intent(
     ctx: CancellationToken,
     storeapi: Arc<ECStore>,
     expected_cleanup_revision: Option<DataUsageCacheRevision>,
+    observation: Option<&mut Option<u64>>,
+) -> Result<(), ScannerError> {
+    let yield_guard = if expected_cleanup_revision.is_none() {
+        Some(Box::pin(super::coordinate_scanner_reset_yield(&storeapi)).await)
+    } else {
+        None
+    };
+    let lock_timeout = if yield_guard.is_some() {
+        super::SCANNER_RESET_LEADER_LOCK_TIMEOUT
+    } else {
+        Duration::from_secs(5)
+    };
+    let result = Box::pin(reset_scanner_cycle_recovery_for_intent_locked(
+        ctx,
+        storeapi,
+        expected_cleanup_revision,
+        observation,
+        lock_timeout,
+    ))
+    .await;
+    if let Some(yield_guard) = yield_guard {
+        yield_guard.release().await;
+    }
+    result
+}
+
+async fn reset_scanner_cycle_recovery_for_intent_locked(
+    ctx: CancellationToken,
+    storeapi: Arc<ECStore>,
+    expected_cleanup_revision: Option<DataUsageCacheRevision>,
     mut observation: Option<&mut Option<u64>>,
+    lock_timeout: Duration,
 ) -> Result<(), ScannerError> {
     #[cfg(test)]
     let resume_only = expected_cleanup_revision.is_some();
@@ -2048,7 +2079,7 @@ pub(super) async fn reset_scanner_cycle_recovery_for_intent(
         .await
         .map_err(|err| ScannerError::Other(format!("failed to acquire scanner leader lock: {err}")))?;
     let guard = lock
-        .get_write_lock_quiet(Duration::from_secs(5))
+        .get_write_lock_quiet(lock_timeout)
         .await
         .map_err(|err| ScannerError::Other(format!("scanner leader lock is busy: {err}")))?;
     let owns_reset = || !guard.is_lock_lost() && !ctx.is_cancelled();
@@ -3333,12 +3364,22 @@ pub async fn reset_scanner_usage_state_for_full_rebuild(
     ctx: CancellationToken,
     storeapi: Arc<ECStore>,
 ) -> Result<ScannerUsageStateResetResult, ScannerError> {
+    let yield_guard = Box::pin(super::coordinate_scanner_reset_yield(&storeapi)).await;
+    let result = Box::pin(reset_scanner_usage_state_for_full_rebuild_locked(ctx, storeapi)).await;
+    yield_guard.release().await;
+    result
+}
+
+async fn reset_scanner_usage_state_for_full_rebuild_locked(
+    ctx: CancellationToken,
+    storeapi: Arc<ECStore>,
+) -> Result<ScannerUsageStateResetResult, ScannerError> {
     let lock = storeapi
         .new_ns_lock(RUSTFS_META_BUCKET, "leader.lock")
         .await
         .map_err(|err| ScannerError::Other(format!("failed to acquire scanner leader lock: {err}")))?;
     let guard = lock
-        .get_write_lock_quiet(Duration::from_secs(5))
+        .get_write_lock_quiet(super::SCANNER_RESET_LEADER_LOCK_TIMEOUT)
         .await
         .map_err(|err| ScannerError::Other(format!("scanner leader lock is busy: {err}")))?;
     if guard.is_lock_lost() {

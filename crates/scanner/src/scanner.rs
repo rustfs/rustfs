@@ -291,6 +291,259 @@ static SCANNER_CYCLE_STATE_PERSIST_TEST_HOOK: LazyLock<StdMutex<Option<ScannerCy
 
 static SCANNER_CYCLE_RECOVERY_WAKE: LazyLock<Notify> = LazyLock::new(Notify::new);
 
+const SCANNER_RESET_YIELD_LEASE_TTL: Duration = Duration::from_secs(30);
+const MAX_SCANNER_RESET_YIELD_TTL: Duration = Duration::from_secs(60);
+pub(super) const SCANNER_RESET_LEADER_LOCK_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Default)]
+struct ScannerResetYieldState {
+    next_leader_id: u64,
+    /// `(store_id, token) -> expiry`. A `Uuid::nil()` store_id matches any store in this process.
+    leases: std::collections::HashMap<(uuid::Uuid, uuid::Uuid), Instant>,
+    /// Active local scanner leader cancellation tokens keyed by monotonic leader id.
+    leaders: Vec<(u64, uuid::Uuid, CancellationToken)>,
+}
+
+impl ScannerResetYieldState {
+    fn store_matches(lease_store_id: uuid::Uuid, target_store_id: uuid::Uuid) -> bool {
+        lease_store_id.is_nil() || target_store_id.is_nil() || lease_store_id == target_store_id
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        self.leases.retain(|_, expiry| *expiry > now);
+    }
+
+    fn remaining_for_store(&mut self, store_id: uuid::Uuid, now: Instant) -> Option<Duration> {
+        self.prune_expired(now);
+        self.leases
+            .iter()
+            .filter(|((lease_store_id, _), _)| Self::store_matches(*lease_store_id, store_id))
+            .map(|(_, expiry)| expiry.saturating_duration_since(now))
+            .max()
+    }
+}
+
+struct ScannerResetYieldGate {
+    state: StdMutex<ScannerResetYieldState>,
+    changed: Notify,
+}
+
+impl ScannerResetYieldGate {
+    fn new() -> Self {
+        Self {
+            state: StdMutex::new(ScannerResetYieldState::default()),
+            changed: Notify::new(),
+        }
+    }
+
+    fn acquire(&self, store_id: uuid::Uuid, token: uuid::Uuid, ttl: Duration) {
+        let bounded_ttl = ttl.clamp(Duration::from_millis(100), MAX_SCANNER_RESET_YIELD_TTL);
+        let now = Instant::now();
+        let expiry = now + bounded_ttl;
+        let to_cancel: Vec<CancellationToken> = {
+            let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.prune_expired(now);
+            state.leases.insert((store_id, token), expiry);
+            state
+                .leaders
+                .iter()
+                .filter(|(_, leader_store_id, _)| ScannerResetYieldState::store_matches(store_id, *leader_store_id))
+                .map(|(_, _, cancel)| cancel.clone())
+                .collect()
+        };
+        for cancel in to_cancel {
+            cancel.cancel();
+        }
+        self.changed.notify_waiters();
+    }
+
+    fn release(&self, store_id: uuid::Uuid, token: uuid::Uuid) {
+        let now = Instant::now();
+        let now_empty = {
+            let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.leases.remove(&(store_id, token));
+            state.prune_expired(now);
+            state.remaining_for_store(store_id, now).is_none()
+        };
+        self.changed.notify_waiters();
+        if now_empty {
+            notify_scanner_cycle_recovery_wake();
+        }
+    }
+
+    fn remaining(&self, store_id: uuid::Uuid) -> Option<Duration> {
+        let now = Instant::now();
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.remaining_for_store(store_id, now)
+    }
+
+    fn register_leader(
+        &self,
+        store_id: uuid::Uuid,
+        parent_ctx: &CancellationToken,
+    ) -> (CancellationToken, ScannerLeaderYieldGuard) {
+        let leader_ctx = parent_ctx.child_token();
+        let now = Instant::now();
+        let leader_id = {
+            let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let yield_active = state.remaining_for_store(store_id, now).is_some();
+            if yield_active {
+                leader_ctx.cancel();
+                0
+            } else {
+                state.next_leader_id = state.next_leader_id.wrapping_add(1).max(1);
+                let id = state.next_leader_id;
+                state.leaders.push((id, store_id, leader_ctx.clone()));
+                id
+            }
+        };
+        (leader_ctx, ScannerLeaderYieldGuard { leader_id })
+    }
+
+    fn unregister_leader(&self, leader_id: u64) {
+        if leader_id == 0 {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.leaders.retain(|(id, _, _)| *id != leader_id);
+    }
+}
+
+static SCANNER_RESET_YIELD_GATE: LazyLock<ScannerResetYieldGate> = LazyLock::new(ScannerResetYieldGate::new);
+
+struct ScannerLeaderYieldGuard {
+    leader_id: u64,
+}
+
+impl Drop for ScannerLeaderYieldGuard {
+    fn drop(&mut self) {
+        SCANNER_RESET_YIELD_GATE.unregister_leader(self.leader_id);
+    }
+}
+
+/// Request a bounded cooperative yield of local scanner leadership and leader-lock
+/// acquisition for `store_id`. Used both by local admin resets and by peer RPCs
+/// received over `SignalService` (`scanner_reset_yield`).
+pub fn acquire_scanner_reset_yield(store_id: uuid::Uuid, token: uuid::Uuid, ttl: Duration) {
+    SCANNER_RESET_YIELD_GATE.acquire(store_id, token, ttl);
+}
+
+/// Release a previously acquired cooperative scanner reset yield lease.
+pub fn release_scanner_reset_yield(store_id: uuid::Uuid, token: uuid::Uuid) {
+    SCANNER_RESET_YIELD_GATE.release(store_id, token);
+}
+
+fn scanner_reset_yield_remaining(store_id: uuid::Uuid) -> Option<Duration> {
+    SCANNER_RESET_YIELD_GATE.remaining(store_id)
+}
+
+fn register_scanner_leader_yield(
+    store_id: uuid::Uuid,
+    parent_ctx: &CancellationToken,
+) -> (CancellationToken, ScannerLeaderYieldGuard) {
+    SCANNER_RESET_YIELD_GATE.register_leader(store_id, parent_ctx)
+}
+
+async fn wait_for_scanner_reset_yield_release(ctx: &CancellationToken, store_id: uuid::Uuid) {
+    while let Some(remaining) = scanner_reset_yield_remaining(store_id) {
+        let notified = SCANNER_RESET_YIELD_GATE.changed.notified();
+        // Re-check after registering the waiter so a release racing registration cannot be missed.
+        if scanner_reset_yield_remaining(store_id).is_none() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            _ = ctx.cancelled() => break,
+            _ = notified => {},
+            _ = tokio::time::sleep(remaining) => {},
+        }
+    }
+}
+
+pub(super) struct ScannerResetYieldLeaseGuard {
+    store_id: uuid::Uuid,
+    token: uuid::Uuid,
+    notification_system: Option<Arc<crate::storage_api::ScannerNotificationSys>>,
+    released: bool,
+}
+
+impl ScannerResetYieldLeaseGuard {
+    pub(super) async fn release(mut self) {
+        self.released = true;
+        release_scanner_reset_yield(self.store_id, self.token);
+        if let Some(notification_system) = self.notification_system.take() {
+            let errs = notification_system
+                .signal_scanner_reset_yield("release", self.token, 0, self.store_id)
+                .await;
+            for peer_err in errs {
+                if let Some(err) = peer_err.err {
+                    debug!(
+                        target: "rustfs::scanner",
+                        event = EVENT_SCANNER_LOCK_STATE,
+                        component = LOG_COMPONENT_SCANNER,
+                        subsystem = LOG_SUBSYSTEM_RUNTIME,
+                        host = %peer_err.host,
+                        error = %err,
+                        "Peer scanner reset yield release returned non-fatal error"
+                    );
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ScannerResetYieldLeaseGuard {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        release_scanner_reset_yield(self.store_id, self.token);
+        if let Some(notification_system) = self.notification_system.take() {
+            let token = self.token;
+            let store_id = self.store_id;
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = notification_system
+                        .signal_scanner_reset_yield("release", token, 0, store_id)
+                        .await;
+                });
+            }
+        }
+    }
+}
+
+pub(super) async fn coordinate_scanner_reset_yield(storeapi: &Arc<ECStore>) -> ScannerResetYieldLeaseGuard {
+    let token = uuid::Uuid::new_v4();
+    let store_id = storeapi.id;
+    let ttl = SCANNER_RESET_YIELD_LEASE_TTL;
+    acquire_scanner_reset_yield(store_id, token, ttl);
+    let notification_system = storeapi.scanner_notification_system();
+    if let Some(ns) = notification_system.as_ref() {
+        let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+        let errs = ns.signal_scanner_reset_yield("acquire", token, ttl_ms, store_id).await;
+        for peer_err in errs {
+            if let Some(err) = peer_err.err {
+                debug!(
+                    target: "rustfs::scanner",
+                    event = EVENT_SCANNER_LOCK_STATE,
+                    component = LOG_COMPONENT_SCANNER,
+                    subsystem = LOG_SUBSYSTEM_RUNTIME,
+                    host = %peer_err.host,
+                    error = %err,
+                    "Peer scanner reset yield acquire returned non-fatal error"
+                );
+            }
+        }
+    }
+    ScannerResetYieldLeaseGuard {
+        store_id,
+        token,
+        notification_system,
+        released: false,
+    }
+}
+
 fn remote_publication_lease_fence_targets_are_required(target_count: usize, grants_present: bool, fence_present: bool) -> bool {
     target_count > 0 && (!grants_present || !fence_present)
 }
@@ -1367,6 +1620,11 @@ where
             }
 
             let (cycle_store, topology_generation) = store_provider();
+            let store_id = cycle_store.scanner_store_id();
+            if scanner_reset_yield_remaining(store_id).is_some() {
+                wait_for_scanner_reset_yield_release(&ctx_clone, store_id).await;
+                continue;
+            }
             if topology_generation != last_topology_generation {
                 last_topology_generation = topology_generation;
                 service_continuation = None;
@@ -1386,6 +1644,10 @@ where
                 Some(topology_generation),
             )
             .await;
+            if scanner_reset_yield_remaining(store_id).is_some() {
+                wait_for_scanner_reset_yield_release(&ctx_clone, store_id).await;
+                continue;
+            }
             let (_, post_run_topology_generation) = store_provider();
             if post_run_topology_generation != topology_generation {
                 last_topology_generation = post_run_topology_generation;
@@ -2063,6 +2325,15 @@ where
         "Scanner cycle deadline expired; durable cursor/generation fencing completed when possible"
     );
     global_metrics().record_scanner_cycle_timeout(recovery_required, state.cycle_budget.progress_age());
+    if !worker_stopped {
+        let partial = emit_scan_cycle_partial_with_stage(
+            state.cycle_budget.elapsed(),
+            ScanCyclePartialReason::Runtime,
+            None,
+            Some("runtime_budget"),
+        );
+        partial.observe_state_write(cycle_state_persisted);
+    }
     // Stop renewing before releasing the lease. A new leader can then claim the
     // higher persisted generation instead of inheriting the expired worker.
     let may_resume = !recovery_required && !guard.is_lock_lost() && !ctx.is_cancelled();
@@ -2173,7 +2444,13 @@ async fn await_observed_scanner_cycle(
         outcome
     };
     let wait = await_scanner_cycle_with_budget_fence(ctx, budget, worker, lock_lost).await;
-    let partial = || ("partial", budget.reason().map(|reason| scan_cycle_partial_reason(Some(reason)).as_str()));
+    let partial = || {
+        let reason = budget
+            .reason()
+            .map(|reason| scan_cycle_partial_reason(Some(reason)).as_str())
+            .or_else(|| metrics.last_cycle_partial_reason_if_partial());
+        ("partial", reason)
+    };
     let (result, partial_reason) = match (&wait, completed.as_ref()) {
         (ScannerCycleWaitOutcome::Completed(outcome), _) | (_, Some(outcome)) => match outcome {
             ScannerCycleOutcome::Completed | ScannerCycleOutcome::CompletedWithPendingMaintenance => ("success", None),
@@ -2810,8 +3087,8 @@ where
             );
             let partial = emit_scan_cycle_partial_with_stage(
                 cycle_start.elapsed(),
-                ScanCyclePartialReason::Unknown,
-                None,
+                ScanCyclePartialReason::CacheCycleAhead,
+                Some(ScannerWorkSource::Usage),
                 Some("cache_cycle_ahead"),
             );
             let persisted = persist_required_scanner_cycle_floor_for_epoch(
@@ -3080,12 +3357,15 @@ where
                     "Scanner cycle could not certify complete usage"
                 );
             }
-            let partial = emit_scan_cycle_partial_with_stage(
-                cycle_start.elapsed(),
-                ScanCyclePartialReason::Unknown,
-                None,
-                Some(partial_stage),
-            );
+            let (partial_reason, partial_source) = if owner_cancelled {
+                (ScanCyclePartialReason::Cancelled, None)
+            } else if partial_cause == "activity_unverified_observation" {
+                (ScanCyclePartialReason::ActivityUnverified, Some(ScannerWorkSource::Usage))
+            } else {
+                (ScanCyclePartialReason::IncompleteCoverage, Some(ScannerWorkSource::Usage))
+            };
+            let partial =
+                emit_scan_cycle_partial_with_stage(cycle_start.elapsed(), partial_reason, partial_source, Some(partial_stage));
             let persisted = finalize_partial_scan_cycle_for_epoch(
                 ctx,
                 storeapi.clone(),
@@ -3410,6 +3690,32 @@ where
 async fn run_data_scanner_with_maintenance_state_for_generation<S>(
     ctx: CancellationToken,
     storeapi: Arc<S>,
+    maintenance_features: ScannerMaintenanceFeatures,
+    maintenance_generation_seen: Option<u64>,
+    startup: ScannerStartupToken,
+    continuation: &mut Option<ScannerServiceContinuation>,
+    expected_topology_generation: Option<u64>,
+) -> Result<(), ScannerError>
+where
+    S: ScannerStorage,
+{
+    box_scanner_cycle_future(|| {
+        run_data_scanner_with_maintenance_state_for_generation_inner(
+            ctx,
+            storeapi,
+            maintenance_features,
+            maintenance_generation_seen,
+            startup,
+            continuation,
+            expected_topology_generation,
+        )
+    })
+    .await
+}
+
+async fn run_data_scanner_with_maintenance_state_for_generation_inner<S>(
+    ctx: CancellationToken,
+    storeapi: Arc<S>,
     mut maintenance_features: ScannerMaintenanceFeatures,
     mut maintenance_generation_seen: Option<u64>,
     startup: ScannerStartupToken,
@@ -3451,6 +3757,10 @@ where
     };
 
     let previous = continuation.take();
+    let store_id = storeapi.scanner_store_id();
+    if scanner_reset_yield_remaining(store_id).is_some() {
+        return Ok(());
+    }
     reset_scanner_cycle_schedule();
     // Normal scanner entry is an attempt, not evidence of leadership, coverage, or publication.
     global_metrics().startup().record_attempt(startup);
@@ -3529,6 +3839,13 @@ where
     };
     if ctx.is_cancelled() {
         global_metrics().set_cycle(None).await;
+        return Ok(());
+    }
+    let (ctx, _reset_yield_guard) = register_scanner_leader_yield(store_id, &ctx);
+    if ctx.is_cancelled() {
+        drop(guard);
+        global_metrics().set_cycle(None).await;
+        finish_scanner_leader_iteration(false, "yielded", String::new()).await;
         return Ok(());
     }
     let pause_backlog_now = scanner_pause_backlog_now();
@@ -3650,9 +3967,11 @@ where
             "Scanner usage floor is unreadable after recovery; attempting rebuild"
         );
         record_scanner_usage_floor_failure(error);
-        if rebuild_unreadable_usage_floor(storeapi.clone(), leader_epoch, || !ctx.is_cancelled() && !guard.is_lock_lost())
-            .await
-            .is_ok()
+        if Box::pin(rebuild_unreadable_usage_floor(storeapi.clone(), leader_epoch, || {
+            !ctx.is_cancelled() && !guard.is_lock_lost()
+        }))
+        .await
+        .is_ok()
         {
             rebuilt_unreadable_usage_floor = true;
             usage_floor_result = persisted_usage_floor_for_startup(storeapi.clone(), true).await;

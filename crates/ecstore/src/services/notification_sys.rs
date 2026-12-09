@@ -2642,6 +2642,51 @@ impl NotificationSys {
         Box::pin(async move { self.reload_dynamic_config(crate::cluster::rpc::KMS_SIGNAL_SUBSYSTEM).await })
     }
 
+    /// Coordinate cooperative scanner leader yield (`acquire` or `release`) across
+    /// all cluster peers so an admin scanner reset does not race `.rustfs.sys/leader.lock`.
+    ///
+    /// Best-effort by contract: peers on older builds reject the unknown subsystem
+    /// cleanly, while unreachable peers time out within a bounded window so local
+    /// and reachable-peer yield still proceeds.
+    pub async fn signal_scanner_reset_yield(
+        &self,
+        op: &str,
+        token: uuid::Uuid,
+        ttl_ms: u64,
+        store_id: uuid::Uuid,
+    ) -> Vec<NotificationPeerErr> {
+        let mut futures = Vec::with_capacity(self.peer_clients.len());
+        for client in self.peer_clients.iter() {
+            let op = op.to_string();
+            futures.push(async move {
+                if let Some(client) = client {
+                    let result =
+                        timeout(Duration::from_secs(3), client.scanner_reset_yield_signal(&op, token, ttl_ms, store_id)).await;
+                    match result {
+                        Ok(Ok(())) => NotificationPeerErr {
+                            host: client.host.to_string(),
+                            err: None,
+                        },
+                        Ok(Err(e)) => NotificationPeerErr {
+                            host: client.host.to_string(),
+                            err: Some(e),
+                        },
+                        Err(_) => NotificationPeerErr {
+                            host: client.host.to_string(),
+                            err: Some(Error::other("scanner reset yield signal timed out")),
+                        },
+                    }
+                } else {
+                    NotificationPeerErr {
+                        host: "".to_string(),
+                        err: Some(Error::other("peer is not reachable")),
+                    }
+                }
+            });
+        }
+        join_all(futures).await
+    }
+
     /// Collect the KMS configuration fingerprint each peer is running.
     ///
     /// A peer whose build predates the KMS subsystem rejects the probe, so it

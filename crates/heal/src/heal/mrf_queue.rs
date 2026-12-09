@@ -28,7 +28,7 @@
 use super::{DiskStore, HealDiskExt as _, local_disk_map_read};
 use crate::heal::manager::{HealManager, MrfRepairNoticeTarget};
 use crate::heal::storage_api::{
-    EcstoreMrfLifecycleWriterFleetProofToken, ecstore_acquire_mrf_lifecycle_writer_fleet_proof,
+    EcstoreMrfLifecycleWriterFleetProofToken, ecstore_acquire_mrf_lifecycle_writer_fleet_proof, ecstore_is_meta_bucketname,
     ecstore_mrf_lifecycle_writer_fleet_proof_current, ecstore_mrf_lifecycle_writer_fleet_proof_matches,
     ecstore_with_mrf_lifecycle_writer_fleet_proof,
 };
@@ -1453,6 +1453,10 @@ struct MrfRuntime {
 
 impl MrfRuntime {
     fn admit_best_effort(&mut self, intent: MrfIntent) {
+        if ecstore_is_meta_bucketname(intent.bucket.as_ref()) {
+            rustfs_common::mrf_channel::release_mrf_intent(&intent);
+            return;
+        }
         if intent.kind.is_durable() {
             if self.admit_partial_write(intent.clone(), None).is_err() {
                 rustfs_common::mrf_channel::release_mrf_intent(&intent);
@@ -1520,6 +1524,10 @@ impl MrfRuntime {
         intent: MrfIntent,
         source_bucket_incarnation_id: Option<Uuid>,
     ) -> Result<(), MrfDurableAdmissionError> {
+        if ecstore_is_meta_bucketname(intent.bucket.as_ref()) {
+            rustfs_common::mrf_channel::release_mrf_intent(&intent);
+            return Err(MrfDurableAdmissionError::InvalidIdentity);
+        }
         if !self.replay_readable || self.partial_writes.pending_lifecycle_transition.is_some() {
             return Err(MrfDurableAdmissionError::Persistence);
         }
@@ -2592,7 +2600,20 @@ async fn replay_into(
     let mut accepted_without_durable_anchor = false;
     let mut durable_replay_anchors = Vec::new();
     let mut partial_writes = Vec::new();
+    let mut retired_system_metadata = 0usize;
     for mut intent in intents {
+        if ecstore_is_meta_bucketname(intent.bucket.as_ref()) {
+            // System metadata buckets (`.rustfs.sys` / `.minio.sys`) have no
+            // user-bucket incarnation and cannot be discharged by user-bucket
+            // MRF proofs. Retire pre-existing replay entries cleanly so they do
+            // not persist forever as `legacy_generation_unknown`.
+            if intent.kind.is_durable() {
+                let _ = intent_digest(&intent).and_then(|digest| take_lifecycle_record(&mut lifecycle, digest));
+            }
+            rustfs_common::mrf_channel::release_mrf_intent(&intent);
+            retired_system_metadata = retired_system_metadata.saturating_add(1);
+            continue;
+        }
         if intent.kind.is_durable() {
             if !matches!(
                 rustfs_common::mrf_channel::try_rearm_mrf_replay_intent(&mut intent),
@@ -2618,6 +2639,15 @@ async fn replay_into(
                 rustfs_common::mrf_channel::release_mrf_intent(&intent);
             }
         }
+    }
+    if retired_system_metadata > 0 {
+        tracing::info!(
+            target: "rustfs::heal::mrf",
+            retired_system_metadata,
+            "Retired pre-existing system-metadata MRF responsibilities during startup replay"
+        );
+        counter!("rustfs_heal_mrf_retired_system_metadata_total")
+            .increment(u64::try_from(retired_system_metadata).unwrap_or(u64::MAX));
     }
     if lifecycle.values().any(|records| !records.is_empty()) {
         rearm_incomplete = true;
