@@ -3968,8 +3968,7 @@ impl LocalDisk {
                     let rollback_dir_fd = open_dir_fd(&staged_dir).ok().map(Arc::new);
                     #[cfg(not(unix))]
                     let rollback_dir_fd: Option<Arc<std::fs::File>> = None;
-                    let mut pending_sync = Vec::with_capacity(2);
-                    if link_child_files_in_dirs(
+                    let backup_to_sync = if link_child_files_in_dirs(
                         file_path_dir.as_deref(),
                         STORAGE_FORMAT_FILE,
                         &file_path,
@@ -3985,10 +3984,11 @@ impl LocalDisk {
                             &staged_dir,
                             &buf,
                         )?;
-                        if sync {
-                            pending_sync.push(file);
-                        }
-                    }
+                        sync.then_some(file)
+                    } else {
+                        None
+                    };
+                    let mut prepared_to_sync = None;
                     for (name, bytes) in [(TARGET, target.as_deref()), (PREPARED, Some(journal_raw.as_slice()))] {
                         let Some(bytes) = bytes else {
                             continue;
@@ -3999,13 +3999,13 @@ impl LocalDisk {
                                 // The surviving head must be durable before publication in either protocol.
                                 file.sync_data()?;
                             } else {
-                                pending_sync.push(file);
+                                prepared_to_sync = Some(file);
                             }
                         }
                     }
                     #[cfg(test)]
                     preparation_io_fault::run(&destination)?;
-                    Ok((staged, rollback_dir_fd, pending_sync))
+                    Ok((staged, rollback_dir_fd, [backup_to_sync, prepared_to_sync]))
                 };
                 let private_stage = reserve.retry_after_enospc(&create_private_stage)?;
                 let tx_name = transaction.to_string();
@@ -4047,7 +4047,7 @@ impl LocalDisk {
                         };
                         #[cfg(test)]
                         preparation_io_fault::run(&destination.join(PREPARED))?;
-                        for file in files {
+                        for file in files.into_iter().flatten() {
                             file.sync_data()?;
                         }
                         os::fsync_directory_handle_std(staged.path(), dir.as_deref())?;

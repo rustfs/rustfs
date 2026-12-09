@@ -295,16 +295,22 @@ fn decode_marker_path(reader: &mut Reader<'_>) -> Option<PathBuf> {
     (safe_relative(&path) && path.components().take(2).count() == 2).then_some(path)
 }
 
-fn frame(seq: u64, payload: &[u8]) -> Vec<u8> {
+fn append_frame(out: &mut Vec<u8>, seq: u64, payload: &[u8]) {
     let len = (payload.len() as u32).to_le_bytes();
     let seq = seq.to_le_bytes();
-    let mut out = Vec::with_capacity(RECORD_HEADER_LEN + payload.len());
+    out.reserve(RECORD_HEADER_LEN + payload.len());
     out.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
     out.extend_from_slice(&len);
     out.extend_from_slice(&seq);
     out.extend_from_slice(&checksum(&[&len, &seq, payload]));
     out.extend_from_slice(payload);
-    out
+}
+
+#[cfg(any(all(test, unix), feature = "fuzzing"))]
+fn frame(seq: u64, payload: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(RECORD_HEADER_LEN + payload.len());
+    append_frame(&mut bytes, seq, payload);
+    bytes
 }
 
 #[cfg(any(unix, feature = "fuzzing"))]
@@ -1102,19 +1108,24 @@ impl DeleteLog {
             append.sealed.push((sealed_seq, append.next_lsn));
             append.active_end = HEADER_LEN;
         }
-        let bytes = frame(append.active.seq, payload);
         #[cfg(unix)]
         let offset = append.active_end;
         append.active_end += len;
         match append.pending.last_mut() {
-            Some(last) if Arc::ptr_eq(&last.segment, &append.active) => last.bytes.extend_from_slice(&bytes),
-            _ => append.pending.push(Chunk {
-                segment: Arc::clone(&append.active),
-                #[cfg(unix)]
-                offset,
-                bytes,
-                sealed: false,
-            }),
+            Some(chunk) if Arc::ptr_eq(&chunk.segment, &append.active) => {
+                append_frame(&mut chunk.bytes, append.active.seq, payload);
+            }
+            _ => {
+                let mut bytes = Vec::with_capacity(len as usize);
+                append_frame(&mut bytes, append.active.seq, payload);
+                append.pending.push(Chunk {
+                    segment: Arc::clone(&append.active),
+                    #[cfg(unix)]
+                    offset,
+                    bytes,
+                    sealed: false,
+                });
+            }
         }
         append.next_lsn += len;
         append.pending_records += 1;
