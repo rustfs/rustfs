@@ -556,7 +556,36 @@ async fn issue_9669_finished_delete_and_separate_legacy_backup_inner() {
     use tracing::instrument::WithSubscriber;
 
     #[derive(Clone, Default)]
-    struct TargetErrorCapture(Arc<std::sync::Mutex<Vec<(tracing::Level, String)>>>);
+    struct CapturedEvent {
+        level: Option<tracing::Level>,
+        target: String,
+        event: Option<String>,
+        operation: Option<String>,
+        bucket: Option<String>,
+        object: Option<String>,
+        result: Option<String>,
+    }
+
+    impl tracing::field::Visit for CapturedEvent {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            match field.name() {
+                "event" => self.event = Some(value.to_owned()),
+                "operation" => self.operation = Some(value.to_owned()),
+                "bucket" => self.bucket = Some(value.to_owned()),
+                "object" => self.object = Some(value.to_owned()),
+                "result" => self.result = Some(value.to_owned()),
+                _ => {}
+            }
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            let formatted = format!("{value:?}").trim_matches('"').to_owned();
+            self.record_str(field, &formatted);
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct TargetErrorCapture(Arc<std::sync::Mutex<Vec<CapturedEvent>>>);
 
     impl TargetErrorCapture {
         fn count(&self, level: tracing::Level, target: &str) -> usize {
@@ -564,7 +593,24 @@ async fn issue_9669_finished_delete_and_separate_legacy_backup_inner() {
                 .lock()
                 .expect("capture")
                 .iter()
-                .filter(|(lvl, tgt)| *lvl == level && tgt == target)
+                .filter(|ev| ev.level == Some(level) && ev.target == target)
+                .count()
+        }
+
+        fn count_repair_op(&self, level: tracing::Level, operation: &str, bucket: &str, object: &str) -> usize {
+            self.0
+                .lock()
+                .expect("capture")
+                .iter()
+                .filter(|ev| {
+                    ev.level == Some(level)
+                        && ev.target == "rustfs::heal::storage"
+                        && ev.event.as_deref() == Some("heal_storage_repair_op")
+                        && ev.operation.as_deref() == Some(operation)
+                        && ev.bucket.as_deref() == Some(bucket)
+                        && ev.object.as_deref() == Some(object)
+                        && ev.result.as_deref() == Some("failed")
+                })
                 .count()
         }
     }
@@ -579,10 +625,13 @@ async fn issue_9669_finished_delete_and_separate_legacy_backup_inner() {
         fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
         fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
         fn event(&self, event: &tracing::Event<'_>) {
-            self.0
-                .lock()
-                .expect("capture")
-                .push((*event.metadata().level(), event.metadata().target().to_owned()));
+            let mut captured = CapturedEvent {
+                level: Some(*event.metadata().level()),
+                target: event.metadata().target().to_owned(),
+                ..Default::default()
+            };
+            event.record(&mut captured);
+            self.0.lock().expect("capture").push(captured);
         }
         fn enter(&self, _span: &tracing::span::Id) {}
         fn exit(&self, _span: &tracing::span::Id) {}
@@ -770,9 +819,44 @@ async fn issue_9669_finished_delete_and_separate_legacy_backup_inner() {
                 ));
             }
             assert_eq!(
-                ordinary_capture.count(tracing::Level::ERROR, "rustfs::heal::storage"),
+                ordinary_capture.count_repair_op(tracing::Level::ERROR, "heal_object_at_incarnation", bucket, object),
                 1,
                 "heal_object_at_incarnation must emit 1 keyed heal_storage_repair_op ERROR and suppress repeats"
+            );
+
+            // Also verify ordinary HealType::Object receipt entry (ECStoreHealStorage::heal_object_with_receipt)
+            // emits the documented keyed heal_storage_repair_op ERROR once and suppresses repeats.
+            let receipt_capture = TargetErrorCapture::default();
+            let receipt_opts = HealOpts {
+                pool: Some(0),
+                set: None,
+                ..Default::default()
+            };
+            for _ in 0..2 {
+                let receipt_outcome = storage
+                    .heal_object_with_receipt(bucket, object, None, &receipt_opts)
+                    .with_subscriber(receipt_capture.clone())
+                    .await;
+                let receipt_err = match receipt_outcome {
+                    Err(err) => err,
+                    Ok(res) => res
+                        .error
+                        .expect("heal_object_with_receipt must report DeleteRecoveryLegacyAmbiguous"),
+                };
+                assert!(matches!(
+                    receipt_err,
+                    rustfs_heal::Error::Storage(EcstoreStorageError::DeleteRecoveryLegacyAmbiguous)
+                ));
+            }
+            assert_eq!(
+                receipt_capture.count_repair_op(tracing::Level::ERROR, "heal_object_with_receipt", bucket, object),
+                1,
+                "heal_object_with_receipt must emit 1 keyed heal_storage_repair_op ERROR and suppress repeats"
+            );
+            assert_eq!(
+                receipt_capture.count_repair_op(tracing::Level::DEBUG, "heal_object_with_receipt", bucket, object),
+                1,
+                "heal_object_with_receipt repeat must demote to DEBUG within suppression window"
             );
 
             // Probe 3: durable MRF partial-write responsibility must be parked (not loop forever with climbing failed_tasks)

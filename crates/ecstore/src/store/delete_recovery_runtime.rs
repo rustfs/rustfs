@@ -991,10 +991,7 @@ async fn recover_hint(
         Some(Err(crate::error::StorageError::BucketNotFound(_))) => {}
         // The receipts remain discoverable by the inventory sweep. A new foreground
         // ticket can also recheck them after the operator changes the evidence.
-        Some(Err(
-            crate::error::StorageError::DeleteRecoveryGenerationConflict { .. }
-            | crate::error::StorageError::DeleteRecoveryLegacyAmbiguous,
-        )) => failures.blocked = 1,
+        Some(Err(crate::error::StorageError::DeleteRecoveryGenerationConflict { .. })) => failures.blocked = 1,
         Some(Err(error)) => {
             let (count, reason) = match error {
                 crate::error::StorageError::ErasureReadQuorum => {
@@ -1010,7 +1007,9 @@ async fn recover_hint(
                     }
                     (&mut failures.pending, FailureReason::MissingQuorum)
                 }
-                crate::error::StorageError::SlowDown => (&mut failures.blocked, FailureReason::Blocked),
+                crate::error::StorageError::SlowDown | crate::error::StorageError::DeleteRecoveryLegacyAmbiguous => {
+                    (&mut failures.blocked, FailureReason::Blocked)
+                }
                 crate::error::StorageError::FileCorrupt => (&mut failures.corrupt, FailureReason::Corrupt),
                 _ => {
                     tracing::warn!(
@@ -2755,7 +2754,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_recovery_legacy_ambiguous_stops_requeue_and_preserves_evidence() {
+    async fn delete_recovery_legacy_ambiguous_backs_off_without_delaying_other_keys_and_preserves_evidence() {
         use crate::disk::DeleteRecoveryState;
         let bucket = "runtime-legacy-ambiguous-9669";
         let (dirs, store, disks) = fixture(bucket).await;
@@ -2790,14 +2789,29 @@ mod tests {
         register(&store, bucket).await;
         let hints = store.ctx.delete_recovery_hints();
         assert_eq!(hints.pending_len(), 1);
-        let failures = recover_hints(&store, &CancellationToken::new()).await;
+        let cancel = CancellationToken::new();
+        let failures = recover_hints(&store, &cancel).await;
         assert_eq!(failures.blocked, 1, "ambiguous legacy residue must report blocked");
         assert_eq!(failures.failed, 0);
         assert_eq!(failures.pending, 0);
+        let healthy = DeleteRecoveryKey {
+            object: "absent-key".to_owned(),
+            bucket: bucket.to_owned(),
+            incarnation: Some(store.bucket_incarnation_id_from_disk(bucket).await.expect("bucket identity")),
+            ..key("absent-key")
+        };
+        assert!(hints.register_discovered(healthy.clone()));
+        let second_pass = recover_hints(&store, &cancel).await;
+        assert_eq!(
+            second_pass.blocked, 0,
+            "DeleteRecoveryLegacyAmbiguous must back off cleanly instead of re-inspecting immediately"
+        );
+        assert_eq!(second_pass.failed, 0);
+        assert!(!hints.is_pending(&healthy), "independent keys must still settle promptly");
         assert_eq!(
             hints.pending_len(),
-            0,
-            "DeleteRecoveryLegacyAmbiguous must stop requeuing hints indefinitely"
+            1,
+            "the blocked key remains eligible for a later retry once the operator resolves the evidence"
         );
         assert_eq!(std::fs::read(&tx_b_backup).expect("ambiguous backup must remain preserved"), backup_bytes);
         for disk in &disks {
