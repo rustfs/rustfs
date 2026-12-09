@@ -3951,12 +3951,25 @@ mod tests {
             response.error_info
         );
 
-        let slowdown_response = start_decommission_failure_response(Error::SlowDown);
-        assert!(!slowdown_response.success);
-        assert_eq!(
-            slowdown_response.error_code,
-            Some(ControlPlaneErrorCode::ControlPlaneErrorServiceUnavailable as i32)
-        );
+        for retryable_err in [
+            Error::SlowDown,
+            Error::Timeout,
+            Error::TooManyOpenFiles,
+            Error::NamespaceLockQuorumUnavailable {
+                mode: "write",
+                bucket: ".rustfs.sys".to_string(),
+                object: "pool.bin".to_string(),
+                required: 3,
+                achieved: 1,
+            },
+        ] {
+            let response = start_decommission_failure_response(retryable_err);
+            assert!(!response.success);
+            assert_eq!(
+                response.error_code,
+                Some(ControlPlaneErrorCode::ControlPlaneErrorServiceUnavailable as i32)
+            );
+        }
     }
 
     struct HealControlMockStorage;

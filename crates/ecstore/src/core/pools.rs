@@ -128,6 +128,7 @@ const DECOMMISSION_TARGET_FLEET_PROOF_EXPIRED: &str =
 const DECOMMISSION_START_GATE_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 pub(crate) const DECOMMISSION_ACTIVATION_START_GATE: &str = "start gate (decommission activation)";
 pub(crate) const DECOMMISSION_ACTIVATION_MOVEMENT_GATE: &str = "data movement gate (decommission activation)";
+pub(crate) const DECOMMISSION_ACTIVATION_SAVE_GATE: &str = "pool metadata save gate (decommission activation)";
 const DECOMMISSION_STAGE_MIGRATE_OBJECT: &str = "migrate_object";
 const DECOMMISSION_STAGE_CLEANUP_PREFLIGHT: &str = "cleanup_preflight";
 const DECOMMISSION_STAGE_SOURCE_CLEANUP: &str = "source_cleanup";
@@ -5210,19 +5211,35 @@ where
             NamespaceLock = rustfs_lock::NamespaceLockWrapper,
         >,
 {
+    acquire_pool_rebalance_activation_locks_with_timeout(pool, fleet_proof, get_lock_acquire_timeout()).await
+}
+
+pub(crate) async fn acquire_pool_rebalance_activation_locks_with_timeout<S>(
+    pool: Arc<S>,
+    fleet_proof: Option<crate::services::notification_sys::CrossPoolFenceFleetProofToken>,
+    lock_timeout: std::time::Duration,
+) -> Result<PoolRebalanceActivationFence>
+where
+    S: crate::storage_api_contracts::namespace::NamespaceLocking<
+            Error = Error,
+            NamespaceLock = rustfs_lock::NamespaceLockWrapper,
+        >,
+{
     // Match entry admission: rebalance.bin -> pool.bin. An entry retains its
     // run read fence while target mutations acquire the pool metadata fence;
     // activation must not hold pool.bin while waiting for that entry to drain.
+    let deadline = tokio::time::Instant::now() + lock_timeout;
     let rebalance_meta_lock = pool.new_ns_lock(RUSTFS_META_BUCKET, REBAL_META_NAME).await?;
     #[cfg(test)]
     let _ = REBALANCE_ACTIVATION_LOCK_ATTEMPT.try_with(|attempted| attempted.notify_one());
     let rebalance_meta_guard = rebalance_meta_lock
-        .get_write_lock(get_lock_acquire_timeout())
+        .get_write_lock(lock_timeout)
         .await
         .map_err(activation_rebalance_meta_lock_error)?;
     let pool_meta_lock = pool.new_ns_lock(RUSTFS_META_BUCKET, POOL_META_NAME).await?;
+    let pool_timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
     let pool_meta_guard = pool_meta_lock
-        .get_write_lock(get_lock_acquire_timeout())
+        .get_write_lock(pool_timeout)
         .await
         .map_err(activation_pool_meta_lock_error)?;
 
@@ -5280,6 +5297,21 @@ impl GateWaitBudget {
         std::time::Duration::from_nanos(self.waited_nanos.load(std::sync::atomic::Ordering::Acquire))
     }
 
+    pub(crate) fn remaining(&self) -> std::time::Duration {
+        self.budget.saturating_sub(self.waited())
+    }
+
+    pub(crate) async fn sleep(&self, delay: std::time::Duration) -> bool {
+        let remaining = self.remaining();
+        if remaining <= delay {
+            return false;
+        }
+        let started = tokio::time::Instant::now();
+        tokio::time::sleep(delay).await;
+        let _ = self.record_wait(started.elapsed());
+        !self.remaining().is_zero()
+    }
+
     fn record_wait(&self, elapsed: std::time::Duration) -> std::time::Duration {
         let elapsed = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
         let previous = self
@@ -5335,6 +5367,9 @@ pub fn is_retryable_pool_activation_error(mut err: &Error) -> bool {
     matches!(
         err,
         Error::SlowDown
+            | Error::Timeout
+            | Error::TooManyOpenFiles
+            | Error::NamespaceLockQuorumUnavailable { .. }
             | Error::Lock(
                 rustfs_lock::LockError::Timeout { .. }
                     | rustfs_lock::LockError::AlreadyLocked { .. }
@@ -16547,17 +16582,23 @@ impl ECStore {
         indices: &[usize],
         decom_buckets: Vec<DecomBucketInfo>,
     ) -> Result<PoolMeta> {
-        self.save_decommission_start_activation(indices, decom_buckets)
+        let budget = self.decommission_start_gate_budget();
+        self.save_decommission_start_activation(indices, decom_buckets, &budget)
             .await
             .map(|(previous_pool_meta, _)| previous_pool_meta)
     }
 
     /// Persists a decommission start and returns the pool metadata before it
     /// with the committed activation, which identifies the start to its rollback.
+    ///
+    /// Every save-gate wait, activation-lock acquire, and retry backoff draws
+    /// from `budget` so a forwarded start cannot outrun the internode RPC
+    /// timeout or stall `data_movement_operation_gate` readers indefinitely.
     async fn save_decommission_start_activation(
         &self,
         indices: &[usize],
         decom_buckets: Vec<DecomBucketInfo>,
+        budget: &GateWaitBudget,
     ) -> Result<(PoolMeta, PoolMeta)> {
         const DECOMMISSION_ACTIVATION_LOCK_MAX_ATTEMPTS: usize = 3;
         const DECOMMISSION_ACTIVATION_LOCK_RETRY_BASE_MS: u64 = 150;
@@ -16575,15 +16616,25 @@ impl ECStore {
             loop {
                 attempt += 1;
                 let fleet_proof = acquire_pool_activation_fleet_proof(&self.ctx).await?;
-                let save_guard = self.pool_meta_save_gate.write().await;
+                let save_guard = budget
+                    .acquire(DECOMMISSION_ACTIVATION_SAVE_GATE, self.pool_meta_save_gate.write())
+                    .await?;
                 save_guard.ensure_write_safe("decommission start failed")?;
-                match acquire_pool_rebalance_activation_locks(rebalance_pool.clone(), fleet_proof).await {
+                let lock_timeout = get_lock_acquire_timeout().min(budget.remaining());
+                let lock_started = tokio::time::Instant::now();
+                let lock_result =
+                    acquire_pool_rebalance_activation_locks_with_timeout(rebalance_pool.clone(), fleet_proof, lock_timeout).await;
+                let _ = budget.record_wait(lock_started.elapsed());
+                match lock_result {
                     Ok(fence) => break (save_guard, fence),
                     Err(err) if is_pool_activation_lock_timeout(&err) && attempt < DECOMMISSION_ACTIVATION_LOCK_MAX_ATTEMPTS => {
                         drop(save_guard);
                         let backoff = std::time::Duration::from_millis(
                             DECOMMISSION_ACTIVATION_LOCK_RETRY_BASE_MS.saturating_mul(1u64 << (attempt - 1)),
                         );
+                        if budget.remaining() <= backoff {
+                            return Err(err);
+                        }
                         warn!(
                             event = EVENT_DECOMMISSION_STATE,
                             component = LOG_COMPONENT_ECSTORE,
@@ -16592,11 +16643,14 @@ impl ECStore {
                             attempt,
                             max_attempts = DECOMMISSION_ACTIVATION_LOCK_MAX_ATTEMPTS,
                             retry_delay_ms = backoff.as_millis() as u64,
+                            remaining_budget_ms = budget.remaining().as_millis() as u64,
                             state = "activation_lock_retry",
                             error = %err,
-                            "Decommission activation lock timed out; releasing save gate and retrying"
+                            "Decommission activation lock timed out; releasing save gate and retrying within budget"
                         );
-                        tokio::time::sleep(backoff).await;
+                        if !budget.sleep(backoff).await {
+                            return Err(err);
+                        }
                     }
                     Err(err) => return Err(err),
                 }
@@ -21883,7 +21937,9 @@ impl ECStore {
                 Vec::new()
             };
 
-            let (previous_pool_meta, activation) = self.save_decommission_start_activation(&indices, decom_buckets).await?;
+            let (previous_pool_meta, activation) = self
+                .save_decommission_start_activation(&indices, decom_buckets, budget)
+                .await?;
             self.ctx.advance_data_movement_operation_epoch();
             // The local durable transition is now fenced. Release the writer
             // before any peer RPC; remote reload must not block scanner admission.
@@ -24371,6 +24427,15 @@ mod tests {
             crate::data_movement::data_movement_context_error("peer pool activation lock timed out".to_string(), Error::SlowDown);
         assert!(is_retryable_pool_activation_error(&wrapped_slowdown));
         assert!(is_retryable_pool_activation_error(&Error::SlowDown));
+        assert!(is_retryable_pool_activation_error(&Error::Timeout));
+        assert!(is_retryable_pool_activation_error(&Error::TooManyOpenFiles));
+        assert!(is_retryable_pool_activation_error(&Error::NamespaceLockQuorumUnavailable {
+            mode: "write",
+            bucket: RUSTFS_META_BUCKET.to_string(),
+            object: POOL_META_NAME.to_string(),
+            required: 3,
+            achieved: 1,
+        }));
         assert!(is_retryable_pool_activation_error(&rebalance_timeout));
         assert!(!is_retryable_pool_activation_error(&Error::other("disk read failed")));
     }
@@ -24397,14 +24462,56 @@ mod tests {
                     drop(shared_holder);
                 });
 
+                let budget = GateWaitBudget::new(std::time::Duration::from_secs(10));
                 store
-                    .save_decommission_start_activation(&[0], Vec::new())
+                    .save_decommission_start_activation(&[0], Vec::new(), &budget)
                     .await
                     .expect("decommission activation should retry after transient pool.bin shared lock timeout");
                 releaser.await.expect("shared lock releaser should complete");
             })
             .await;
         });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn save_decommission_start_activation_bounds_lock_retries_to_remaining_gate_budget() {
+        use crate::storage_api_contracts::namespace::NamespaceLocking as _;
+
+        run_decommission_start_test(
+            "save_decommission_start_activation_bounds_lock_retries_to_remaining_gate_budget",
+            || async {
+                temp_env::async_with_vars([(rustfs_config::ENV_OBJECT_LOCK_ACQUIRE_TIMEOUT, Some("5"))], async {
+                    let (_temp_dirs, store, _other_store) = startable_decommission_store().await;
+                    let pool_lock = store.pools[0]
+                        .new_ns_lock(RUSTFS_META_BUCKET, POOL_META_NAME)
+                        .await
+                        .expect("pool metadata lock should be created");
+                    let _shared_holder = pool_lock
+                        .get_read_lock(std::time::Duration::from_secs(5))
+                        .await
+                        .expect("shared holder should hold pool.bin read lock");
+
+                    let budget = GateWaitBudget::new(std::time::Duration::from_millis(250));
+                    let started = tokio::time::Instant::now();
+                    let err = store
+                        .save_decommission_start_activation(&[0], Vec::new(), &budget)
+                        .await
+                        .expect_err("held lock should fail within remaining gate budget");
+                    let elapsed = started.elapsed();
+
+                    assert!(
+                        is_pool_activation_lock_timeout(&err),
+                        "budget-bounded lock wait must preserve lock timeout error: {err:?}"
+                    );
+                    assert!(
+                        elapsed < std::time::Duration::from_secs(2),
+                        "retries must stay bounded by remaining gate budget instead of running 3x5s (elapsed={elapsed:?})"
+                    );
+                })
+                .await;
+            },
+        );
     }
 
     #[tokio::test]

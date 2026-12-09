@@ -1749,19 +1749,32 @@ mod pools_handler_tests {
 
     #[test]
     fn test_decommission_start_api_error_maps_forwarded_service_unavailable_as_retryable_503() {
-        let api_err = decommission_start_api_error(crate::storage_api::error::StorageError::SlowDown);
-        assert_eq!(api_err.code, S3ErrorCode::ServiceUnavailable);
-        let s3_err =
-            rustfs_s3_types::S3Error::from(contextualize_admin_pool_api_error(api_err, "start decommission", "pools [1]"));
-        assert_eq!(s3_err.status_code(), Some(http::StatusCode::SERVICE_UNAVAILABLE));
-        assert_eq!(s3_err.code(), &S3ErrorCode::ServiceUnavailable);
-        assert!(
-            s3_err
-                .message()
-                .is_some_and(|message| message.starts_with("admin start decommission failed for pools [1]:")),
-            "{:?}",
-            s3_err.message()
-        );
+        for err in [
+            crate::storage_api::error::StorageError::SlowDown,
+            crate::storage_api::error::StorageError::Timeout,
+            crate::storage_api::error::StorageError::TooManyOpenFiles,
+            crate::storage_api::error::StorageError::NamespaceLockQuorumUnavailable {
+                mode: "write",
+                bucket: ".rustfs.sys".to_string(),
+                object: "pool.bin".to_string(),
+                required: 3,
+                achieved: 1,
+            },
+        ] {
+            let api_err = decommission_start_api_error(err);
+            assert_eq!(api_err.code, S3ErrorCode::ServiceUnavailable);
+            let s3_err =
+                rustfs_s3_types::S3Error::from(contextualize_admin_pool_api_error(api_err, "start decommission", "pools [1]"));
+            assert_eq!(s3_err.status_code(), Some(http::StatusCode::SERVICE_UNAVAILABLE));
+            assert_eq!(s3_err.code(), &S3ErrorCode::ServiceUnavailable);
+            assert!(
+                s3_err
+                    .message()
+                    .is_some_and(|message| message.starts_with("admin start decommission failed for pools [1]:")),
+                "{:?}",
+                s3_err.message()
+            );
+        }
     }
 
     #[test]
