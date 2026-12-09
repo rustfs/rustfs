@@ -2497,7 +2497,7 @@ mod tests {
             "default writes must keep the historical envelope shape"
         );
 
-        let bound = temp_env::async_with_vars([(crate::config::ENV_KMS_ENVELOPE_AAD, Some("true"))], async {
+        let bound = crate::encryption::dek::with_envelope_aad_write_enabled(true, async {
             client
                 .generate_data_key(
                     &GenerateKeyRequest {
