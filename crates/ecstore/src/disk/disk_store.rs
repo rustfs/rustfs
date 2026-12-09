@@ -596,6 +596,15 @@ impl DiskStoreRenameDataExt for LocalDiskWrapper {
 }
 
 impl LocalDiskWrapper {
+    pub(crate) async fn read_all_control_metadata(&self, volume: &str, path: &str) -> Result<Bytes> {
+        self.track_disk_health_with_op(
+            "read_all",
+            || async { self.disk.read_all(volume, path).await },
+            get_drive_metadata_timeout(),
+        )
+        .await
+    }
+
     pub(in crate::disk) async fn delete_version_with_namespace_owner(
         &self,
         volume: &str,
@@ -4451,7 +4460,7 @@ impl DiskAPI for LocalDiskWrapper {
             "rename_part",
             DiskMetricMutation::Write,
             || async { self.disk.rename_part(src_volume, src_path, dst_volume, dst_path, meta).await },
-            get_max_timeout_duration(),
+            get_drive_metadata_timeout(),
         )
         .await
     }
@@ -4486,7 +4495,7 @@ impl DiskAPI for LocalDiskWrapper {
                     .prepare_part_transaction(src_volume, src_path, dst_volume, dst_path, meta)
                     .await
             },
-            get_max_timeout_duration(),
+            get_drive_metadata_timeout(),
         )
         .await
     }
@@ -4496,7 +4505,7 @@ impl DiskAPI for LocalDiskWrapper {
             "settle_part_transaction",
             DiskMetricMutation::Write,
             || async { self.disk.settle_part_transaction(volume, path, action).await },
-            get_max_timeout_duration(),
+            get_drive_metadata_timeout(),
         )
         .await
     }

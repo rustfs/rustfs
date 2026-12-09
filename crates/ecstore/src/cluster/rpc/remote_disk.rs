@@ -4057,6 +4057,88 @@ impl RemoteDisk {
             .map_err(|err| Error::RemoteClientUnavailable(err.to_string()))
     }
 
+    /// Read a small control/transaction metadata file through the control channel
+    /// using the metadata timeout and full `RemoteDisk` timeout/grey-failure accounting,
+    /// avoiding bulk-channel queuing and 30s bulk timeouts on small multipart metadata probes.
+    pub(crate) async fn read_all_control_metadata(&self, volume: &str, path: &str) -> Result<Bytes> {
+        trace!(
+            event = EVENT_REMOTE_DISK_RPC,
+            component = LOG_COMPONENT_ECSTORE,
+            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
+            endpoint = %self.endpoint,
+            volume,
+            path,
+            op = "read_all_control_metadata",
+            state = "started",
+            "Remote disk RPC started"
+        );
+        self.execute_read_with_retry(
+            "read_all_control_metadata",
+            || async {
+                let disk = self.disk_ref().await;
+                let mut client = self.get_client().await.inspect_err(|_| {
+                    crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_all_error();
+                })?;
+                let request = Request::new(ReadAllRequest {
+                    disk,
+                    volume: volume.to_string(),
+                    path: path.to_string(),
+                });
+
+                crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_all_request();
+                let response = match measure_client_rpc(INTERNODE_OPERATION_GRPC_READ_ALL, client.read_all(request)).await {
+                    Ok(response) => response.into_inner(),
+                    Err(err) => {
+                        crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_all_error();
+                        return Err(err.into());
+                    }
+                };
+
+                if !response.success {
+                    crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_all_error();
+                    return Err(self.rejected_peer_read(response.error));
+                }
+
+                crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_all_recv_bytes(response.data.len());
+                Ok(response.data)
+            },
+            get_drive_metadata_timeout(),
+        )
+        .await
+    }
+
+    /// Read a small prefix (such as a shard-integrity index header) using the
+    /// metadata timeout and full `RemoteDisk` timeout/grey-failure accounting
+    /// (including `PeerHealthState` fast-fail).
+    pub(crate) async fn read_part_integrity_header(&self, volume: &str, path: &str, length: usize) -> Result<Vec<u8>> {
+        trace!(
+            event = EVENT_REMOTE_DISK_RPC,
+            component = LOG_COMPONENT_ECSTORE,
+            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
+            endpoint = %self.endpoint,
+            volume,
+            path,
+            op = "read_part_integrity_header",
+            state = "started",
+            "Remote disk RPC started"
+        );
+        self.execute_with_timeout_for_op(
+            "read_part_integrity_header",
+            || async {
+                let mut reader = self
+                    .open_file_range(self.data_transport.clone(), volume, path, 0, length)
+                    .await?;
+                let mut header = vec![0u8; length];
+                tokio::io::AsyncReadExt::read_exact(&mut reader, &mut header)
+                    .await
+                    .map_err(DiskError::from)?;
+                Ok(header)
+            },
+            get_drive_metadata_timeout(),
+        )
+        .await
+    }
+
     pub(crate) async fn verify_staged_part(&self, directory: &str, fi: &FileInfo, encoded_size: usize) -> Result<CheckPartsResp> {
         // The reply arrives after the complete disk scan. A fixed control-RPC
         // deadline would reject healthy large shards even while reads progress.
@@ -6738,7 +6820,8 @@ impl DiskAPI for RemoteDisk {
             "Remote disk RPC started"
         );
 
-        self.execute_with_timeout(
+        self.execute_with_timeout_for_op(
+            "rename_part",
             || async {
                 let mut client = self.get_client().await?;
                 let mut request = Request::new(RenamePartRequest {
@@ -6760,7 +6843,7 @@ impl DiskAPI for RemoteDisk {
 
                 Ok(())
             },
-            get_max_timeout_duration(),
+            get_drive_metadata_timeout(),
         )
         .await
     }
@@ -6774,7 +6857,21 @@ impl DiskAPI for RemoteDisk {
         dst_path: &str,
         meta: Bytes,
     ) -> Result<()> {
-        self.execute_with_timeout(
+        trace!(
+            event = EVENT_REMOTE_DISK_RPC,
+            component = LOG_COMPONENT_ECSTORE,
+            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
+            endpoint = %self.endpoint,
+            src_volume,
+            src_path,
+            dst_volume,
+            dst_path,
+            op = "prepare_part_transaction",
+            state = "started",
+            "Remote disk RPC started"
+        );
+        self.execute_with_timeout_for_op(
+            "prepare_part_transaction",
             || async {
                 let mut client = self.get_client().await?;
                 let mut request = Request::new(PreparePartTransactionRequest {
@@ -6794,7 +6891,7 @@ impl DiskAPI for RemoteDisk {
                 }
                 Ok(())
             },
-            get_max_timeout_duration(),
+            get_drive_metadata_timeout(),
         )
         .await
     }
@@ -7038,7 +7135,19 @@ impl DiskAPI for RemoteDisk {
     }
 
     async fn settle_part_transaction(&self, volume: &str, path: &str, action: PartTransactionAction) -> Result<()> {
-        self.execute_with_timeout(
+        trace!(
+            event = EVENT_REMOTE_DISK_RPC,
+            component = LOG_COMPONENT_ECSTORE,
+            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
+            endpoint = %self.endpoint,
+            volume,
+            path,
+            op = "settle_part_transaction",
+            state = "started",
+            "Remote disk RPC started"
+        );
+        self.execute_with_timeout_for_op(
+            "settle_part_transaction",
             || async {
                 let mut client = self.get_client().await?;
                 let mut request = Request::new(SettlePartTransactionRequest {
@@ -7056,7 +7165,7 @@ impl DiskAPI for RemoteDisk {
                 }
                 Ok(())
             },
-            get_max_timeout_duration(),
+            get_drive_metadata_timeout(),
         )
         .await
     }
@@ -15328,6 +15437,67 @@ mod tests {
             remote_disk.cancel_token.cancel();
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn part_txn_control_metadata_fast_fails_on_faulty_disk_and_degraded_host() {
+        let remote_disk = new_remote_disk_with_transport(Arc::new(RecordingInternodeDataTransport::default())).await;
+
+        remote_disk.peer_health.record_unconditional_timeout("disk-a");
+        remote_disk.peer_health.record_unconditional_timeout("disk-b");
+        assert!(matches!(
+            remote_disk
+                .read_all_control_metadata(".rustfs.sys/multipart", "u/part.1.meta")
+                .await,
+            Err(DiskError::Timeout)
+        ));
+        assert!(matches!(
+            remote_disk
+                .prepare_part_transaction(".rustfs.sys/tmp", "t/part.1", ".rustfs.sys/multipart", "u/part.1", Bytes::new())
+                .await,
+            Err(DiskError::Timeout)
+        ));
+        assert!(matches!(
+            remote_disk
+                .rename_part(".rustfs.sys/tmp", "t/part.1", ".rustfs.sys/multipart", "u/part.1", Bytes::new())
+                .await,
+            Err(DiskError::Timeout)
+        ));
+        assert!(matches!(
+            remote_disk
+                .settle_part_transaction(".rustfs.sys/multipart", "u/part.1", PartTransactionAction::Commit)
+                .await,
+            Err(DiskError::Timeout)
+        ));
+        assert!(matches!(
+            remote_disk
+                .read_part_integrity_header(".rustfs.sys/multipart", "u/part.1.idx", 32)
+                .await,
+            Err(DiskError::Timeout)
+        ));
+
+        remote_disk.peer_health.clear_degradation();
+        remote_disk.health.set_faulty();
+        assert!(matches!(
+            remote_disk
+                .read_all_control_metadata(".rustfs.sys/multipart", "u/part.1.meta")
+                .await,
+            Err(DiskError::FaultyDisk)
+        ));
+        assert!(matches!(
+            remote_disk
+                .settle_part_transaction(".rustfs.sys/multipart", "u/part.1", PartTransactionAction::Rollback)
+                .await,
+            Err(DiskError::FaultyDisk)
+        ));
+        assert!(matches!(
+            remote_disk
+                .read_part_integrity_header(".rustfs.sys/multipart", "u/part.1.idx", 32)
+                .await,
+            Err(DiskError::FaultyDisk)
+        ));
+
+        remote_disk.cancel_token.cancel();
     }
 
     #[tokio::test(start_paused = true)]

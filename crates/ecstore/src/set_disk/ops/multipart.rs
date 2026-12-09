@@ -2269,7 +2269,7 @@ impl SetDisks {
             let record_path = record_path.clone();
             let upload_id_path = upload_id_path.to_owned();
             async move {
-                match disk.read_all(RUSTFS_META_BUCKET, &record_path).await {
+                match disk.read_all_control_metadata(RUSTFS_META_BUCKET, &record_path).await {
                     Ok(bytes) => {
                         parse_multipart_aborted_record(bytes.as_ref(), &upload_id_path, total_disks, write_quorum, required_slots)
                     }
