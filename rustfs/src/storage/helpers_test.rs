@@ -836,6 +836,10 @@ mod tests {
         use time::{format_description::FormatItem, macros::format_description};
         const RFC1123: &[FormatItem<'_>] =
             format_description!("[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT");
+        const RFC850: &[FormatItem<'_>] =
+            format_description!("[weekday], [day]-[month repr:short]-[year repr:last_two] [hour]:[minute]:[second] GMT");
+        const ASCTIME: &[FormatItem<'_>] =
+            format_description!("[weekday repr:short] [month repr:short] [day padding:space] [hour]:[minute]:[second] [year]");
         let valid_mod_time = OffsetDateTime::from_unix_timestamp(1700000000).unwrap();
         let valid_etag = "\"d41d8cd98f00b204e9800998ecf8427e\"";
         let wrong_etag = "\"wrong-etag-123456\"";
@@ -988,6 +992,71 @@ mod tests {
             ..Default::default()
         };
         assert!(check_preconditions(&headers14b, &info14b).is_ok());
+
+        // [14c] If-Modified-Since in an obsolete RFC 850 HTTP-date is evaluated → NotModified
+        let mut headers14c = HeaderMap::new();
+        headers14c.insert(
+            "if-modified-since",
+            HeaderValue::from_str(&valid_mod_time.format(&RFC850).unwrap()).unwrap(),
+        );
+        assert_eq!(
+            check_preconditions(&headers14c, &info14b)
+                .expect_err("an equal RFC 850 date is not modified")
+                .code(),
+            &S3ErrorCode::NotModified
+        );
+
+        // [14d] If-Modified-Since in an obsolete asctime HTTP-date is evaluated → NotModified
+        let mut headers14d = HeaderMap::new();
+        headers14d.insert(
+            "if-modified-since",
+            HeaderValue::from_str(&valid_mod_time.format(&ASCTIME).unwrap()).unwrap(),
+        );
+        assert_eq!(
+            check_preconditions(&headers14d, &info14b)
+                .expect_err("an equal asctime date is not modified")
+                .code(),
+            &S3ErrorCode::NotModified
+        );
+
+        // [14e] If-Unmodified-Since in an obsolete RFC 850 date before mod_time → PreconditionFailed
+        let mut headers14e = HeaderMap::new();
+        headers14e.insert(
+            "if-unmodified-since",
+            HeaderValue::from_str(&earlier_time.format(&RFC850).unwrap()).unwrap(),
+        );
+        assert_eq!(
+            check_preconditions(&headers14e, &info14b)
+                .expect_err("an earlier RFC 850 date fails the condition")
+                .code(),
+            &S3ErrorCode::PreconditionFailed
+        );
+
+        // [14f] If-Unmodified-Since in an obsolete asctime date before mod_time → PreconditionFailed
+        let mut headers14f = HeaderMap::new();
+        headers14f.insert(
+            "if-unmodified-since",
+            HeaderValue::from_str(&earlier_time.format(&ASCTIME).unwrap()).unwrap(),
+        );
+        assert_eq!(
+            check_preconditions(&headers14f, &info14b)
+                .expect_err("an earlier asctime date fails the condition")
+                .code(),
+            &S3ErrorCode::PreconditionFailed
+        );
+
+        // [14g] A future RFC 850 If-Modified-Since is still ignored → Ok
+        let mut headers14g = HeaderMap::new();
+        headers14g.insert(
+            "if-modified-since",
+            HeaderValue::from_str(&(OffsetDateTime::now_utc() + time::Duration::days(1)).format(&RFC850).unwrap()).unwrap(),
+        );
+        assert!(check_preconditions(&headers14g, &info14b).is_ok());
+
+        // [14h] A malformed date is ignored → Ok
+        let mut headers14h = HeaderMap::new();
+        headers14h.insert("if-modified-since", HeaderValue::from_static("not-a-date"));
+        assert!(check_preconditions(&headers14h, &info14b).is_ok());
 
         // [15] If-Match with no ETag → PreconditionFailed
         let mut headers15 = HeaderMap::new();
