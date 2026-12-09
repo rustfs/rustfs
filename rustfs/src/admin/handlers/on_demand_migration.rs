@@ -574,6 +574,7 @@ fn replication_target_endpoints(bucket: &str) -> BoxFuture<'_, S3Result<Vec<(Str
 
 fn validate_config<'a>(bucket: &'a str, config: &'a OnDemandMigrationConfig) -> BoxFuture<'a, S3Result<()>> {
     Box::pin(async move {
+        crate::on_demand_migration::ensure_host_installed();
         let deployment_id = current_deployment_id().unwrap_or_default();
         let local_endpoints = local_endpoints();
         let replication_targets = replication_target_endpoints(bucket).await?;
@@ -672,6 +673,7 @@ pub(crate) fn probe_error(err: &SourceError) -> S3Error {
 
 fn probe_source<'a>(bucket: &'a str, config: &'a OnDemandMigrationConfig) -> BoxFuture<'a, S3Result<ProbeSummary>> {
     Box::pin(async move {
+        crate::on_demand_migration::ensure_host_installed();
         let spec = source_client_spec(config);
         let client = SourceClient::new(&spec).await.map_err(client_build_error)?;
         match client.probe().await {
