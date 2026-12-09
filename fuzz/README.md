@@ -65,6 +65,8 @@ Crash reproducers are written under `fuzz/artifacts/<target>/`.
   - Exercises `DefaultParser` versus `ExtParser`, the 256 KiB / 1024-column DoS guards, CSV normalization, and DataFusion execution.
 - `fuzz_compression_stream`
   - Exercises concatenated compressed multipart streams, short reads, backpressure, and a persistent read error after the last frame is truncated.
+- `fuzz_delete_legacy_ambiguous`
+  - Exercises ambiguous delete-recovery residue (`DeleteRecoveryJournal` / `FileMeta`), backup preservation, `blocked_delete_legacy_ambiguous` MRF parking, restart re-inspection, and keyed `heal_storage_repair_op` deduplication (`rustfs/rustfs#9669`).
 - `fuzz_erasure_range_decode`
   - Exercises erasure-coded range reads, fail-closed quorum loss, and the verified prefix emitted before a late bitrot error.
 - `fuzz_extract_quota`

@@ -225,6 +225,9 @@ enum MrfLifecycleCommand {
         anchor: MrfDurableRepairAnchor,
         transaction: Uuid,
     },
+    BlockDeleteLegacyAmbiguous {
+        anchor: MrfDurableRepairAnchor,
+    },
     Get {
         id: Uuid,
         _permit: tokio::sync::OwnedSemaphorePermit,
@@ -259,6 +262,13 @@ pub(super) fn note_delete_generation_conflict(anchor: &MrfDurableRepairAnchor, t
             anchor: anchor.clone(),
             transaction,
         });
+    }
+}
+
+pub(super) fn note_delete_legacy_ambiguous(anchor: &MrfDurableRepairAnchor) {
+    if let Some(sender) = GLOBAL_MRF_LIFECYCLE_SENDER.get() {
+        // A busy controller still owns the active responsibility and will retry it.
+        let _ = sender.try_send(MrfLifecycleCommand::BlockDeleteLegacyAmbiguous { anchor: anchor.clone() });
     }
 }
 
@@ -1548,7 +1558,9 @@ impl MrfRuntime {
             node_local: true,
             checkpoint_owner: self.runtime_checkpoint.map(|(owner, _)| owner),
             checkpoint_sequence: self.runtime_checkpoint.map(|(_, sequence)| sequence),
-            held_count: lifecycle.held_count + lifecycle.blocked_delete_generation_count,
+            held_count: lifecycle.held_count
+                + lifecycle.blocked_delete_generation_count
+                + lifecycle.blocked_delete_legacy_ambiguous_count,
             legacy_generation_unknown_count: lifecycle.legacy_generation_unknown_count,
             bucket_incarnation_changed_count: lifecycle.bucket_incarnation_changed_count,
             operator_accepted_count: lifecycle.operator_accepted_count,
@@ -1735,6 +1747,9 @@ impl MrfRuntime {
         match command {
             MrfLifecycleCommand::BlockDeleteGenerationConflict { anchor, transaction } => {
                 self.partial_writes.park_delete_generation_conflict(&anchor, transaction);
+            }
+            MrfLifecycleCommand::BlockDeleteLegacyAmbiguous { anchor } => {
+                self.partial_writes.park_delete_legacy_ambiguous(&anchor);
             }
             MrfLifecycleCommand::List {
                 after,
@@ -3082,7 +3097,8 @@ async fn finalize_mrf_consumer(
     while let Some(command) = lifecycle_receiver.recv().await {
         match command {
             // Replay re-inspects the durable receipts after restart.
-            MrfLifecycleCommand::BlockDeleteGenerationConflict { .. } => {}
+            MrfLifecycleCommand::BlockDeleteGenerationConflict { .. }
+            | MrfLifecycleCommand::BlockDeleteLegacyAmbiguous { .. } => {}
             MrfLifecycleCommand::Get { response, .. } => {
                 let _ = response.send(Err(MrfLifecycleControlError::Unavailable));
             }

@@ -641,8 +641,11 @@ impl ECStore {
             if object.is_some() && summary.pending > 0 {
                 return Err(StorageError::ErasureReadQuorum);
             }
-            if let Some(object) = &object && !opts.dry_run && summary.blocked > 0 {
-                return Err(summary.generation_conflict_error(&bucket, object).unwrap_or(StorageError::SlowDown));
+            if let Some(object) = &object
+                && !opts.dry_run
+                && summary.blocked > 0
+            {
+                return Err(summary.unresolved_heal_error(&bucket, object).unwrap_or(StorageError::SlowDown));
             }
             let delete_recovery = rustfs_madmin::heal_commands::DeleteRecoveryStatus {
                 pending: summary.pending,

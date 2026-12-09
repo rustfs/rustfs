@@ -1108,6 +1108,59 @@ impl ECStoreHealStorage {
         .await
     }
 
+    fn log_object_heal_storage_failure(
+        operation: &'static str,
+        bucket: &str,
+        object: &str,
+        version_id: Option<&str>,
+        opts: &HealOpts,
+        error: &Error,
+    ) {
+        crate::heal::task::demote_to_debug_when!(
+            matches!(error, Error::Storage(StorageError::DeleteRecoveryLegacyAmbiguous))
+                && !crate::heal::failure_logging::log_legacy_ambiguity(bucket, object, version_id, opts.pool, opts.set),
+            error, target: "rustfs::heal::storage", {
+            event = EVENT_HEAL_STORAGE_REPAIR_OP,
+            component = LOG_COMPONENT_HEAL,
+            subsystem = LOG_SUBSYSTEM_STORAGE,
+            result = "failed",
+            operation,
+            bucket,
+            object,
+            version_id = ?version_id,
+            error = %error,
+            "Heal storage repair failed"
+        });
+    }
+
+    async fn adapt_object_heal_result_with_receipt(
+        &self,
+        operation: &'static str,
+        target: (&str, &str, Option<&str>),
+        expected: Option<Uuid>,
+        opts: &HealOpts,
+        backend_result: Result<EcstoreHealObjectStorageResult>,
+    ) -> Result<HealStorageObjectResult> {
+        let (bucket, object, version_id) = target;
+        match backend_result {
+            Ok(result) => {
+                let adapted = self
+                    .object_result_with_receipt(bucket, object, version_id, opts, result, expected)
+                    .await;
+                if let Some(err @ Error::Storage(StorageError::DeleteRecoveryLegacyAmbiguous)) = &adapted.error {
+                    Self::log_object_heal_storage_failure(operation, bucket, object, version_id, opts, err);
+                }
+                Ok(adapted)
+            }
+            Err(err) => {
+                if !matches!(&err, Error::StaleBucketIncarnation { .. }) {
+                    Self::log_object_heal_storage_failure(operation, bucket, object, version_id, opts, &err);
+                }
+                Err(err)
+            }
+        }
+    }
+
     fn adapt_object_heal_result(
         bucket: &str,
         object: &str,
@@ -1118,6 +1171,9 @@ impl ECStoreHealStorage {
         match backend_result {
             Ok((result, ecstore_error)) => {
                 let error = ecstore_error.map(Error::Storage);
+                if let Some(err @ Error::Storage(StorageError::DeleteRecoveryLegacyAmbiguous)) = &error {
+                    Self::log_object_heal_storage_failure("heal_object", bucket, object, version_id, opts, err);
+                }
                 debug!(
                     target: "rustfs::heal::storage",
                     event = EVENT_HEAL_STORAGE_REPAIR_OP,
@@ -1135,22 +1191,9 @@ impl ECStoreHealStorage {
                 Ok((result, error))
             }
             Err(e) => {
-                crate::heal::task::demote_to_debug_when!(
-                    matches!(&e, StorageError::DeleteRecoveryLegacyAmbiguous)
-                        && !crate::heal::failure_logging::log_legacy_ambiguity(bucket, object, version_id, opts.pool, opts.set),
-                    error, target: "rustfs::heal::storage", {
-                    event = EVENT_HEAL_STORAGE_REPAIR_OP,
-                    component = LOG_COMPONENT_HEAL,
-                    subsystem = LOG_SUBSYSTEM_STORAGE,
-                    result = "failed",
-                    operation = "heal_object",
-                    bucket,
-                    object,
-                    version_id = ?version_id,
-                    error = %e,
-                    "Heal storage repair failed"
-                });
-                Err(Error::Storage(e))
+                let err = Error::Storage(e);
+                Self::log_object_heal_storage_failure("heal_object", bucket, object, version_id, opts, &err);
+                Err(err)
             }
         }
     }
@@ -1404,14 +1447,19 @@ impl HealStorageAPI for ECStoreHealStorage {
             opts,
             |result: &HealStorageObjectResult| result.error.is_none(),
             boxed_object_operation(|| async {
-                let result = self
+                let backend = self
                     .live_ecstore()
                     .heal_object_at_incarnation(bucket, object, version_id.unwrap_or_default(), expected, opts)
                     .await
-                    .map_err(|error| incarnation_storage_error(bucket, expected, error))?;
-                Ok(self
-                    .object_result_with_receipt(bucket, object, version_id, opts, result, Some(expected))
-                    .await)
+                    .map_err(|error| incarnation_storage_error(bucket, expected, error));
+                self.adapt_object_heal_result_with_receipt(
+                    "heal_object_at_incarnation",
+                    (bucket, object, version_id),
+                    Some(expected),
+                    opts,
+                    backend,
+                )
+                .await
             }),
         )
         .await
@@ -1433,14 +1481,19 @@ impl HealStorageAPI for ECStoreHealStorage {
             Some(task_cancel),
             |result: &HealStorageObjectResult| result.error.is_none(),
             boxed_object_operation(|| async {
-                let result = self
+                let backend = self
                     .live_ecstore()
                     .heal_object_at_incarnation(bucket, object, version_id.unwrap_or_default(), expected, opts)
                     .await
-                    .map_err(|error| incarnation_storage_error(bucket, expected, error))?;
-                Ok(self
-                    .object_result_with_receipt(bucket, object, version_id, opts, result, Some(expected))
-                    .await)
+                    .map_err(|error| incarnation_storage_error(bucket, expected, error));
+                self.adapt_object_heal_result_with_receipt(
+                    "heal_replacement_object_at_incarnation",
+                    (bucket, object, version_id),
+                    Some(expected),
+                    opts,
+                    backend,
+                )
+                .await
             }),
         )
         .await
@@ -1460,14 +1513,19 @@ impl HealStorageAPI for ECStoreHealStorage {
             opts,
             |result: &HealStorageObjectResult| result.error.is_none(),
             boxed_object_operation(|| async {
-                let result = self
+                let backend = self
                     .live_ecstore()
                     .heal_mrf_object_at_incarnation(bucket, object, version_id.unwrap_or_default(), expected, opts)
                     .await
-                    .map_err(|error| incarnation_storage_error(bucket, expected, error))?;
-                Ok(self
-                    .object_result_with_receipt(bucket, object, version_id, opts, result, Some(expected))
-                    .await)
+                    .map_err(|error| incarnation_storage_error(bucket, expected, error));
+                self.adapt_object_heal_result_with_receipt(
+                    "heal_mrf_object_at_incarnation",
+                    (bucket, object, version_id),
+                    Some(expected),
+                    opts,
+                    backend,
+                )
+                .await
             }),
         )
         .await
@@ -1950,14 +2008,19 @@ impl HealStorageAPI for ECStoreHealStorage {
             opts,
             |result: &HealStorageObjectResult| result.error.is_none(),
             boxed_object_operation(|| async {
-                let result = self
+                let backend = self
                     .live_ecstore()
                     .heal_object_with_proof(bucket, object, version_id.unwrap_or(""), opts)
                     .await
-                    .map_err(Error::Storage)?;
-                Ok(self
-                    .object_result_with_receipt(bucket, object, version_id, opts, result, None)
-                    .await)
+                    .map_err(Error::Storage);
+                self.adapt_object_heal_result_with_receipt(
+                    "heal_object_with_receipt",
+                    (bucket, object, version_id),
+                    None,
+                    opts,
+                    backend,
+                )
+                .await
             }),
         )
         .await
@@ -1973,9 +2036,15 @@ impl HealStorageAPI for ECStoreHealStorage {
         self.live_ecstore()
             .recover_delete_transactions_at_incarnation(bucket, object, expected, opts)
             .await
-            .map_err(|error| match expected {
-                Some(expected) => incarnation_storage_error(bucket, expected, error),
-                None => Error::Storage(error),
+            .map_err(|error| {
+                let err = match expected {
+                    Some(expected) => incarnation_storage_error(bucket, expected, error),
+                    None => Error::Storage(error),
+                };
+                if let (Some(object), Error::Storage(StorageError::DeleteRecoveryLegacyAmbiguous)) = (object, &err) {
+                    Self::log_object_heal_storage_failure("recover_delete_transactions", bucket, object, None, opts, &err);
+                }
+                err
             })
     }
 
@@ -2907,6 +2976,102 @@ mod tests {
         assert_eq!(item.object_size, 42);
         assert!(matches!(error, Some(Error::Storage(StorageError::SlowDown))));
         assert_eq!(capture.count(tracing::Level::ERROR, Some("rustfs::heal::storage")), 3);
+        let inner_object = format!("adapter-inner-ambiguity-{}", uuid::Uuid::new_v4());
+        for _ in 0..3 {
+            let (_item, error) = ECStoreHealStorage::adapt_object_heal_result(
+                "bucket",
+                &inner_object,
+                None,
+                &opts,
+                Ok((super::HealResultItem::default(), Some(StorageError::DeleteRecoveryLegacyAmbiguous))),
+            )
+            .expect("inner legacy ambiguity keeps item and error");
+            assert!(matches!(error, Some(Error::Storage(StorageError::DeleteRecoveryLegacyAmbiguous))));
+        }
+        assert_eq!(
+            capture.count(tracing::Level::ERROR, Some("rustfs::heal::storage")),
+            4,
+            "inner DeleteRecoveryLegacyAmbiguous emits one keyed storage ERROR and suppresses repeats"
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_ambiguity_receipt_adapter_logs_ordinary_and_dry_run_object_heals() {
+        use super::{ECStoreHealStorage, EcstoreHealObjectStorageResult, Error, HealOpts};
+        use crate::heal::failure_logging::test_support::FailureLogCapture;
+        use tracing::instrument::WithSubscriber;
+
+        let root = tempfile::tempdir().expect("owned storage fixture");
+        let env = rustfs_test_utils::TestECStoreEnv::builder()
+            .base_dir(root.path())
+            .build()
+            .await;
+        let storage = ECStoreHealStorage::new(env.ecstore.clone());
+
+        for dry_run in [false, true] {
+            let capture = FailureLogCapture::default();
+            let opts = HealOpts {
+                dry_run,
+                pool: Some(0),
+                set: Some(0),
+                ..Default::default()
+            };
+            let outer_object = format!("receipt-outer-ambiguity-{dry_run}-{}", uuid::Uuid::new_v4());
+            for _ in 0..3 {
+                let err = storage
+                    .adapt_object_heal_result_with_receipt(
+                        "heal_object_with_receipt",
+                        ("bucket", &outer_object, None),
+                        None,
+                        &opts,
+                        Err(Error::Storage(StorageError::DeleteRecoveryLegacyAmbiguous)),
+                    )
+                    .with_subscriber(capture.clone())
+                    .await
+                    .expect_err("outer legacy ambiguity must stay typed");
+                assert!(matches!(err, Error::Storage(StorageError::DeleteRecoveryLegacyAmbiguous)));
+            }
+            assert_eq!(
+                capture.count(tracing::Level::ERROR, Some("rustfs::heal::storage")),
+                1,
+                "outer DeleteRecoveryLegacyAmbiguous (dry_run={dry_run}) must emit 1 keyed storage ERROR"
+            );
+            assert_eq!(
+                capture.count(tracing::Level::DEBUG, Some("rustfs::heal::storage")),
+                2,
+                "repeats within suppression window must demote to DEBUG (dry_run={dry_run})"
+            );
+
+            let inner_object = format!("receipt-inner-ambiguity-{dry_run}-{}", uuid::Uuid::new_v4());
+            for _ in 0..3 {
+                let adapted = storage
+                    .adapt_object_heal_result_with_receipt(
+                        "heal_object_with_receipt",
+                        ("bucket", &inner_object, None),
+                        None,
+                        &opts,
+                        Ok(EcstoreHealObjectStorageResult {
+                            item: super::HealResultItem::default(),
+                            error: Some(StorageError::DeleteRecoveryLegacyAmbiguous),
+                            absence: None,
+                        }),
+                    )
+                    .with_subscriber(capture.clone())
+                    .await
+                    .expect("inner legacy ambiguity must preserve item and error");
+                assert!(matches!(adapted.error, Some(Error::Storage(StorageError::DeleteRecoveryLegacyAmbiguous))));
+            }
+            assert_eq!(
+                capture.count(tracing::Level::ERROR, Some("rustfs::heal::storage")),
+                2,
+                "inner DeleteRecoveryLegacyAmbiguous (dry_run={dry_run}) must emit 1 keyed storage ERROR"
+            );
+            assert_eq!(
+                capture.count(tracing::Level::DEBUG, Some("rustfs::heal::storage")),
+                4,
+                "inner repeats must demote to DEBUG (dry_run={dry_run})"
+            );
+        }
     }
 
     #[test]
