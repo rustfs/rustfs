@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use super::*;
-use crate::vector::protocol::gateway::{Backend, VectorGatewayService, register};
-use crate::vector::protocol::{ErrorCode, Request, Response};
+use crate::gateway::{Backend, VectorGatewayService, register};
+use crate::{ErrorCode, Request, Response};
 use bytes::Bytes;
 use http::{Method, Request as HttpRequest, StatusCode};
 use http_body_util::BodyExt;

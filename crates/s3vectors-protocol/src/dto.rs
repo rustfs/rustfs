@@ -20,13 +20,13 @@ use std::collections::BTreeMap;
 // Each modeled structure enters through deserialize_map. The derived field parser
 // retains required fields, duplicate detection, and unknown-member compatibility.
 macro_rules! json_object {
-    (pub(crate) struct $name:ident {
-        $($(#[$attribute:meta])* pub(crate) $field:ident: $ty:ty,)*
+    (pub struct $name:ident {
+        $($(#[$attribute:meta])* pub $field:ident: $ty:ty,)*
     }) => {
         #[derive(Debug, Clone, PartialEq, Serialize)]
         #[serde(rename_all = "camelCase")]
-        pub(crate) struct $name {
-            $($(#[$attribute])* pub(crate) $field: $ty,)*
+        pub struct $name {
+            $($(#[$attribute])* pub $field: $ty,)*
         }
 
         impl<'de> Deserialize<'de> for $name {
@@ -63,111 +63,111 @@ string_enum!(IndexMode { "CLASSIC" => Classic, "ENHANCED" => Enhanced });
 string_enum!(SseType { "AES256" => Aes256, "aws:kms" => AwsKms });
 
 json_object! {
-    pub(crate) struct CreateIndexInput {
+    pub struct CreateIndexInput {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) vector_bucket_name: Option<String>,
+        pub vector_bucket_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) vector_bucket_arn: Option<String>,
-        pub(crate) index_name: String,
-        pub(crate) data_type: DataType,
-        pub(crate) dimension: i32,
-        pub(crate) distance_metric: DistanceMetric,
+        pub vector_bucket_arn: Option<String>,
+        pub index_name: String,
+        pub data_type: DataType,
+        pub dimension: i32,
+        pub distance_metric: DistanceMetric,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) metadata_configuration: Option<MetadataConfiguration>,
+        pub metadata_configuration: Option<MetadataConfiguration>,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_present")]
-        pub(crate) encryption_configuration: Option<EncryptionConfiguration>,
+        pub encryption_configuration: Option<EncryptionConfiguration>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) tags: Option<BTreeMap<String, String>>,
+        pub tags: Option<BTreeMap<String, String>>,
     }
 }
 
 json_object! {
-    pub(crate) struct CreateIndexOutput {
-        pub(crate) index_arn: String,
+    pub struct CreateIndexOutput {
+        pub index_arn: String,
     }
 }
 
 json_object! {
-    pub(crate) struct CreateVectorBucketInput {
-        pub(crate) vector_bucket_name: String,
+    pub struct CreateVectorBucketInput {
+        pub vector_bucket_name: String,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_present")]
-        pub(crate) encryption_configuration: Option<EncryptionConfiguration>,
+        pub encryption_configuration: Option<EncryptionConfiguration>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) tags: Option<BTreeMap<String, String>>,
+        pub tags: Option<BTreeMap<String, String>>,
     }
 }
 
 json_object! {
-    pub(crate) struct CreateVectorBucketOutput {
-        pub(crate) vector_bucket_arn: String,
+    pub struct CreateVectorBucketOutput {
+        pub vector_bucket_arn: String,
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub(crate) enum DataType {
+pub enum DataType {
     #[serde(rename = "float32")]
     Float32,
 }
 
 json_object! {
-    pub(crate) struct DeleteIndexInput {
+    pub struct DeleteIndexInput {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) vector_bucket_name: Option<String>,
+        pub vector_bucket_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) index_name: Option<String>,
+        pub index_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) index_arn: Option<String>,
+        pub index_arn: Option<String>,
     }
 }
 
 json_object! {
-    pub(crate) struct DeleteIndexOutput {}
+    pub struct DeleteIndexOutput {}
 }
 
 json_object! {
-    pub(crate) struct DeleteVectorBucketInput {
+    pub struct DeleteVectorBucketInput {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) vector_bucket_name: Option<String>,
+        pub vector_bucket_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) vector_bucket_arn: Option<String>,
+        pub vector_bucket_arn: Option<String>,
     }
 }
 
 json_object! {
-    pub(crate) struct DeleteVectorBucketOutput {}
+    pub struct DeleteVectorBucketOutput {}
 }
 
 json_object! {
-    pub(crate) struct DeleteVectorBucketPolicyInput {
+    pub struct DeleteVectorBucketPolicyInput {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) vector_bucket_name: Option<String>,
+        pub vector_bucket_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) vector_bucket_arn: Option<String>,
+        pub vector_bucket_arn: Option<String>,
     }
 }
 
 json_object! {
-    pub(crate) struct DeleteVectorBucketPolicyOutput {}
+    pub struct DeleteVectorBucketPolicyOutput {}
 }
 
 json_object! {
-    pub(crate) struct DeleteVectorsInput {
+    pub struct DeleteVectorsInput {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) vector_bucket_name: Option<String>,
+        pub vector_bucket_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) index_name: Option<String>,
+        pub index_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) index_arn: Option<String>,
-        pub(crate) keys: Vec<String>,
+        pub index_arn: Option<String>,
+        pub keys: Vec<String>,
     }
 }
 
 json_object! {
-    pub(crate) struct DeleteVectorsOutput {}
+    pub struct DeleteVectorsOutput {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub(crate) enum DistanceMetric {
+pub enum DistanceMetric {
     #[serde(rename = "euclidean")]
     Euclidean,
     #[serde(rename = "cosine")]
@@ -175,115 +175,115 @@ pub(crate) enum DistanceMetric {
 }
 
 json_object! {
-    pub(crate) struct EncryptionConfiguration {
+    pub struct EncryptionConfiguration {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) sse_type: Option<SseType>,
+        pub sse_type: Option<SseType>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) kms_key_arn: Option<String>,
+        pub kms_key_arn: Option<String>,
     }
 }
 
 json_object! {
-    pub(crate) struct GetIndexInput {
+    pub struct GetIndexInput {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) vector_bucket_name: Option<String>,
+        pub vector_bucket_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) index_name: Option<String>,
+        pub index_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) index_arn: Option<String>,
+        pub index_arn: Option<String>,
     }
 }
 
 json_object! {
-    pub(crate) struct GetIndexOutput {
-        pub(crate) index: Index,
+    pub struct GetIndexOutput {
+        pub index: Index,
     }
 }
 
 json_object! {
-    pub(crate) struct GetOutputVector {
-        pub(crate) key: String,
+    pub struct GetOutputVector {
+        pub key: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) data: Option<VectorData>,
+        pub data: Option<VectorData>,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_document")]
-        pub(crate) metadata: Option<serde_json::Value>,
+        pub metadata: Option<serde_json::Value>,
     }
 }
 
 json_object! {
-    pub(crate) struct GetVectorBucketInput {
+    pub struct GetVectorBucketInput {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) vector_bucket_name: Option<String>,
+        pub vector_bucket_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) vector_bucket_arn: Option<String>,
+        pub vector_bucket_arn: Option<String>,
     }
 }
 
 json_object! {
-    pub(crate) struct GetVectorBucketOutput {
-        pub(crate) vector_bucket: VectorBucket,
+    pub struct GetVectorBucketOutput {
+        pub vector_bucket: VectorBucket,
     }
 }
 
 json_object! {
-    pub(crate) struct GetVectorBucketPolicyInput {
+    pub struct GetVectorBucketPolicyInput {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) vector_bucket_name: Option<String>,
+        pub vector_bucket_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) vector_bucket_arn: Option<String>,
+        pub vector_bucket_arn: Option<String>,
     }
 }
 
 json_object! {
-    pub(crate) struct GetVectorBucketPolicyOutput {
+    pub struct GetVectorBucketPolicyOutput {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) policy: Option<String>,
+        pub policy: Option<String>,
     }
 }
 
 json_object! {
-    pub(crate) struct GetVectorsInput {
+    pub struct GetVectorsInput {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) vector_bucket_name: Option<String>,
+        pub vector_bucket_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) index_name: Option<String>,
+        pub index_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) index_arn: Option<String>,
-        pub(crate) keys: Vec<String>,
+        pub index_arn: Option<String>,
+        pub keys: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) return_data: Option<bool>,
+        pub return_data: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) return_metadata: Option<bool>,
+        pub return_metadata: Option<bool>,
     }
 }
 
 json_object! {
-    pub(crate) struct GetVectorsOutput {
-        pub(crate) vectors: Vec<GetOutputVector>,
+    pub struct GetVectorsOutput {
+        pub vectors: Vec<GetOutputVector>,
     }
 }
 
 json_object! {
-    pub(crate) struct Index {
-        pub(crate) vector_bucket_name: String,
-        pub(crate) index_name: String,
-        pub(crate) index_arn: String,
+    pub struct Index {
+        pub vector_bucket_name: String,
+        pub index_name: String,
+        pub index_arn: String,
         #[serde(serialize_with = "serialize_timestamp")]
-        pub(crate) creation_time: f64,
-        pub(crate) data_type: DataType,
-        pub(crate) dimension: i32,
-        pub(crate) distance_metric: DistanceMetric,
+        pub creation_time: f64,
+        pub data_type: DataType,
+        pub dimension: i32,
+        pub distance_metric: DistanceMetric,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) metadata_configuration: Option<MetadataConfiguration>,
+        pub metadata_configuration: Option<MetadataConfiguration>,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_present")]
-        pub(crate) encryption_configuration: Option<EncryptionConfiguration>,
+        pub encryption_configuration: Option<EncryptionConfiguration>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) index_mode: Option<IndexMode>,
+        pub index_mode: Option<IndexMode>,
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub(crate) enum IndexMode {
+pub enum IndexMode {
     #[serde(rename = "CLASSIC")]
     Classic,
     #[serde(rename = "ENHANCED")]
@@ -291,217 +291,217 @@ pub(crate) enum IndexMode {
 }
 
 json_object! {
-    pub(crate) struct IndexSummary {
-        pub(crate) vector_bucket_name: String,
-        pub(crate) index_name: String,
-        pub(crate) index_arn: String,
+    pub struct IndexSummary {
+        pub vector_bucket_name: String,
+        pub index_name: String,
+        pub index_arn: String,
         #[serde(serialize_with = "serialize_timestamp")]
-        pub(crate) creation_time: f64,
+        pub creation_time: f64,
     }
 }
 
 json_object! {
-    pub(crate) struct ListIndexesInput {
+    pub struct ListIndexesInput {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) vector_bucket_name: Option<String>,
+        pub vector_bucket_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) vector_bucket_arn: Option<String>,
+        pub vector_bucket_arn: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) max_results: Option<i32>,
+        pub max_results: Option<i32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) next_token: Option<String>,
+        pub next_token: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) prefix: Option<String>,
+        pub prefix: Option<String>,
     }
 }
 
 json_object! {
-    pub(crate) struct ListIndexesOutput {
+    pub struct ListIndexesOutput {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) next_token: Option<String>,
-        pub(crate) indexes: Vec<IndexSummary>,
+        pub next_token: Option<String>,
+        pub indexes: Vec<IndexSummary>,
     }
 }
 
 json_object! {
-    pub(crate) struct ListOutputVector {
-        pub(crate) key: String,
+    pub struct ListOutputVector {
+        pub key: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) data: Option<VectorData>,
+        pub data: Option<VectorData>,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_document")]
-        pub(crate) metadata: Option<serde_json::Value>,
+        pub metadata: Option<serde_json::Value>,
     }
 }
 
 json_object! {
-    pub(crate) struct ListTagsForResourceInput {
-        pub(crate) resource_arn: String,
+    pub struct ListTagsForResourceInput {
+        pub resource_arn: String,
     }
 }
 
 json_object! {
-    pub(crate) struct ListTagsForResourceOutput {
-        pub(crate) tags: BTreeMap<String, String>,
+    pub struct ListTagsForResourceOutput {
+        pub tags: BTreeMap<String, String>,
     }
 }
 
 json_object! {
-    pub(crate) struct ListVectorBucketsInput {
+    pub struct ListVectorBucketsInput {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) max_results: Option<i32>,
+        pub max_results: Option<i32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) next_token: Option<String>,
+        pub next_token: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) prefix: Option<String>,
+        pub prefix: Option<String>,
     }
 }
 
 json_object! {
-    pub(crate) struct ListVectorBucketsOutput {
+    pub struct ListVectorBucketsOutput {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) next_token: Option<String>,
-        pub(crate) vector_buckets: Vec<VectorBucketSummary>,
+        pub next_token: Option<String>,
+        pub vector_buckets: Vec<VectorBucketSummary>,
     }
 }
 
 json_object! {
-    pub(crate) struct ListVectorsInput {
+    pub struct ListVectorsInput {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) vector_bucket_name: Option<String>,
+        pub vector_bucket_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) index_name: Option<String>,
+        pub index_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) index_arn: Option<String>,
+        pub index_arn: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) max_results: Option<i32>,
+        pub max_results: Option<i32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) next_token: Option<String>,
+        pub next_token: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) segment_count: Option<i32>,
+        pub segment_count: Option<i32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) segment_index: Option<i32>,
+        pub segment_index: Option<i32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) return_data: Option<bool>,
+        pub return_data: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) return_metadata: Option<bool>,
+        pub return_metadata: Option<bool>,
     }
 }
 
 json_object! {
-    pub(crate) struct ListVectorsOutput {
+    pub struct ListVectorsOutput {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) next_token: Option<String>,
-        pub(crate) vectors: Vec<ListOutputVector>,
+        pub next_token: Option<String>,
+        pub vectors: Vec<ListOutputVector>,
     }
 }
 
 json_object! {
-    pub(crate) struct MetadataConfiguration {
-        pub(crate) non_filterable_metadata_keys: Vec<String>,
+    pub struct MetadataConfiguration {
+        pub non_filterable_metadata_keys: Vec<String>,
     }
 }
 
 json_object! {
-    pub(crate) struct PutInputVector {
-        pub(crate) key: String,
-        pub(crate) data: VectorData,
+    pub struct PutInputVector {
+        pub key: String,
+        pub data: VectorData,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_document")]
-        pub(crate) metadata: Option<serde_json::Value>,
+        pub metadata: Option<serde_json::Value>,
     }
 }
 
 json_object! {
-    pub(crate) struct PutVectorBucketDefaultIndexModeInput {
+    pub struct PutVectorBucketDefaultIndexModeInput {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) vector_bucket_name: Option<String>,
+        pub vector_bucket_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) vector_bucket_arn: Option<String>,
-        pub(crate) default_index_mode: IndexMode,
+        pub vector_bucket_arn: Option<String>,
+        pub default_index_mode: IndexMode,
     }
 }
 
 json_object! {
-    pub(crate) struct PutVectorBucketDefaultIndexModeOutput {}
+    pub struct PutVectorBucketDefaultIndexModeOutput {}
 }
 
 json_object! {
-    pub(crate) struct PutVectorBucketPolicyInput {
+    pub struct PutVectorBucketPolicyInput {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) vector_bucket_name: Option<String>,
+        pub vector_bucket_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) vector_bucket_arn: Option<String>,
-        pub(crate) policy: String,
+        pub vector_bucket_arn: Option<String>,
+        pub policy: String,
     }
 }
 
 json_object! {
-    pub(crate) struct PutVectorBucketPolicyOutput {}
+    pub struct PutVectorBucketPolicyOutput {}
 }
 
 json_object! {
-    pub(crate) struct PutVectorsInput {
+    pub struct PutVectorsInput {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) vector_bucket_name: Option<String>,
+        pub vector_bucket_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) index_name: Option<String>,
+        pub index_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) index_arn: Option<String>,
-        pub(crate) vectors: Vec<PutInputVector>,
+        pub index_arn: Option<String>,
+        pub vectors: Vec<PutInputVector>,
     }
 }
 
 json_object! {
-    pub(crate) struct PutVectorsOutput {}
+    pub struct PutVectorsOutput {}
 }
 
 json_object! {
-    pub(crate) struct QueryOutputVector {
+    pub struct QueryOutputVector {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
             serialize_with = "serialize_optional_float"
         )]
-        pub(crate) distance: Option<f32>,
-        pub(crate) key: String,
+        pub distance: Option<f32>,
+        pub key: String,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_document")]
-        pub(crate) metadata: Option<serde_json::Value>,
+        pub metadata: Option<serde_json::Value>,
     }
 }
 
 json_object! {
-    pub(crate) struct QueryVectorsInput {
+    pub struct QueryVectorsInput {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) vector_bucket_name: Option<String>,
+        pub vector_bucket_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) index_name: Option<String>,
+        pub index_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) index_arn: Option<String>,
-        pub(crate) top_k: i32,
-        pub(crate) query_vector: VectorData,
+        pub index_arn: Option<String>,
+        pub top_k: i32,
+        pub query_vector: VectorData,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_document")]
-        pub(crate) filter: Option<serde_json::Value>,
+        pub filter: Option<serde_json::Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) query_mode: Option<IndexMode>,
+        pub query_mode: Option<IndexMode>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) return_metadata: Option<bool>,
+        pub return_metadata: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) return_distance: Option<bool>,
+        pub return_distance: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) next_token: Option<String>,
+        pub next_token: Option<String>,
     }
 }
 
 json_object! {
-    pub(crate) struct QueryVectorsOutput {
-        pub(crate) vectors: Vec<QueryOutputVector>,
-        pub(crate) distance_metric: DistanceMetric,
+    pub struct QueryVectorsOutput {
+        pub vectors: Vec<QueryOutputVector>,
+        pub distance_metric: DistanceMetric,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) next_token: Option<String>,
+        pub next_token: Option<String>,
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub(crate) enum SseType {
+pub enum SseType {
     #[serde(rename = "AES256")]
     Aes256,
     #[serde(rename = "aws:kms")]
@@ -509,77 +509,77 @@ pub(crate) enum SseType {
 }
 
 json_object! {
-    pub(crate) struct TagResourceInput {
-        pub(crate) resource_arn: String,
-        pub(crate) tags: BTreeMap<String, String>,
+    pub struct TagResourceInput {
+        pub resource_arn: String,
+        pub tags: BTreeMap<String, String>,
     }
 }
 
 json_object! {
-    pub(crate) struct TagResourceOutput {}
+    pub struct TagResourceOutput {}
 }
 
 json_object! {
-    pub(crate) struct UntagResourceInput {
-        pub(crate) resource_arn: String,
-        pub(crate) tag_keys: Vec<String>,
+    pub struct UntagResourceInput {
+        pub resource_arn: String,
+        pub tag_keys: Vec<String>,
     }
 }
 
 json_object! {
-    pub(crate) struct UntagResourceOutput {}
+    pub struct UntagResourceOutput {}
 }
 
 json_object! {
-    pub(crate) struct UpdateIndexModeInput {
+    pub struct UpdateIndexModeInput {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) vector_bucket_name: Option<String>,
+        pub vector_bucket_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) index_name: Option<String>,
+        pub index_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) index_arn: Option<String>,
-        pub(crate) index_mode: IndexMode,
+        pub index_arn: Option<String>,
+        pub index_mode: IndexMode,
     }
 }
 
 json_object! {
-    pub(crate) struct UpdateIndexModeOutput {}
+    pub struct UpdateIndexModeOutput {}
 }
 
 json_object! {
-    pub(crate) struct ValidationExceptionField {
-        pub(crate) path: String,
-        pub(crate) message: String,
+    pub struct ValidationExceptionField {
+        pub path: String,
+        pub message: String,
     }
 }
 
 json_object! {
-    pub(crate) struct VectorBucket {
-        pub(crate) vector_bucket_name: String,
-        pub(crate) vector_bucket_arn: String,
+    pub struct VectorBucket {
+        pub vector_bucket_name: String,
+        pub vector_bucket_arn: String,
         #[serde(serialize_with = "serialize_timestamp")]
-        pub(crate) creation_time: f64,
+        pub creation_time: f64,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_present")]
-        pub(crate) encryption_configuration: Option<EncryptionConfiguration>,
+        pub encryption_configuration: Option<EncryptionConfiguration>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub(crate) default_index_mode: Option<IndexMode>,
+        pub default_index_mode: Option<IndexMode>,
     }
 }
 
 json_object! {
-    pub(crate) struct VectorBucketSummary {
-        pub(crate) vector_bucket_name: String,
-        pub(crate) vector_bucket_arn: String,
+    pub struct VectorBucketSummary {
+        pub vector_bucket_name: String,
+        pub vector_bucket_arn: String,
         #[serde(serialize_with = "serialize_timestamp")]
-        pub(crate) creation_time: f64,
+        pub creation_time: f64,
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct VectorData {
+pub struct VectorData {
     #[serde(serialize_with = "serialize_vector")]
-    pub(crate) float32: Vec<f32>,
+    pub float32: Vec<f32>,
 }
 
 fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>

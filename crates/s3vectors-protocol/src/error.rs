@@ -18,7 +18,7 @@ use serde::Serialize;
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ErrorCode {
+pub enum ErrorCode {
     AccessDenied,
     Conflict,
     InternalServer,
@@ -35,7 +35,7 @@ pub(crate) enum ErrorCode {
 }
 
 impl ErrorCode {
-    pub(crate) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::AccessDenied => "AccessDeniedException",
             Self::Conflict => "ConflictException",
@@ -53,7 +53,7 @@ impl ErrorCode {
         }
     }
 
-    pub(crate) fn status_code(self) -> StatusCode {
+    pub fn status_code(self) -> StatusCode {
         match self {
             Self::AccessDenied => StatusCode::FORBIDDEN,
             Self::Conflict => StatusCode::CONFLICT,
@@ -71,14 +71,14 @@ impl ErrorCode {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ProtocolError {
+pub struct ProtocolError {
     code: ErrorCode,
     message: String,
     field_list: Vec<ValidationExceptionField>,
 }
 
 impl ProtocolError {
-    pub(crate) fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -86,7 +86,7 @@ impl ProtocolError {
         }
     }
 
-    pub(crate) fn validation(path: impl Into<String>, message: impl Into<String>) -> Self {
+    pub fn validation(path: impl Into<String>, message: impl Into<String>) -> Self {
         let message = message.into();
         Self {
             code: ErrorCode::Validation,
@@ -98,15 +98,15 @@ impl ProtocolError {
         }
     }
 
-    pub(crate) fn code(&self) -> ErrorCode {
+    pub fn code(&self) -> ErrorCode {
         self.code
     }
 
-    pub(crate) fn status_code(&self) -> StatusCode {
+    pub fn status_code(&self) -> StatusCode {
         self.code.status_code()
     }
 
-    pub(crate) fn body_bytes(&self) -> Vec<u8> {
+    pub fn body_bytes(&self) -> Vec<u8> {
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct ErrorBody<'a> {
@@ -125,7 +125,7 @@ impl ProtocolError {
         .expect("the error envelope contains JSON-compatible strings")
     }
 
-    pub(crate) fn into_response(self) -> Response<Vec<u8>> {
+    pub fn into_response(self) -> Response<Vec<u8>> {
         let mut response = Response::new(self.body_bytes());
         *response.status_mut() = self.status_code();
         response

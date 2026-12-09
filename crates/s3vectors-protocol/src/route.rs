@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 
 /// A modeled method/path match, without authentication or authorization.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Route {
+pub struct Route {
     operation: Operation,
     resource_label: Option<String>,
 }
@@ -30,7 +30,7 @@ pub(crate) struct Route {
 impl Route {
     /// The HTTP adapter must identify the signing service before claiming tags paths.
     /// Matching a route provides no evidence that a request is authenticated.
-    pub(crate) fn recognize(method: &Method, raw_path: &str) -> Option<Self> {
+    pub fn recognize(method: &Method, raw_path: &str) -> Option<Self> {
         if let Some(label) = raw_path.strip_prefix("/tags/") {
             if label.is_empty() || label.contains('/') {
                 return None;
@@ -62,13 +62,13 @@ impl Route {
         })
     }
 
-    pub(crate) fn operation(&self) -> Operation {
+    pub fn operation(&self) -> Operation {
         self.operation
     }
 
     /// Decode the authenticated bytes without changing the signed URI or payload.
     /// `region` is the deployment region supplied by the HTTP adapter.
-    pub(crate) fn parse(&self, raw_query: Option<&str>, body: &[u8], region: &str) -> Result<Request, ProtocolError> {
+    pub fn parse(&self, raw_query: Option<&str>, body: &[u8], region: &str) -> Result<Request, ProtocolError> {
         validate_body_length(body.len())?;
         let request = match self.operation {
             Operation::CreateIndex => Request::CreateIndex(deserialize_body(body)?),

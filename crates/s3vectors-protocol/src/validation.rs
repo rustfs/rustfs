@@ -18,7 +18,7 @@ use regex::Regex;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
-pub(crate) const MAX_REQUEST_BODY_BYTES: usize = 20 * 1024 * 1024;
+pub const MAX_REQUEST_BODY_BYTES: usize = 20 * 1024 * 1024;
 
 static TAG_CHARACTERS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\A[\p{L}\p{Z}\p{N}_.:/=+\-@]*\z").expect("the pinned tag character pattern is valid"));

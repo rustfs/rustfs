@@ -62,6 +62,7 @@ members = [
     "crates/s3-ops", # S3 operation definitions and mapping
     "crates/s3select-api", # S3 Select API interface
     "crates/s3select-query", # S3 Select query engine
+    "crates/s3vectors-protocol", # S3 Vectors stateless wire protocol, gateway dialect, and pagination codec
     "crates/scanner", # Scanner for data integrity checks and health monitoring
     "crates/scanner-metrics", # Scanner metrics and cycle telemetry
     "crates/security-governance", # Security governance contracts
@@ -165,6 +166,7 @@ rustfs-s3-types = { path = "crates/s3-types", version = "1.1.0" }
 rustfs-s3-ops = { path = "crates/s3-ops", version = "1.1.0" }
 rustfs-s3select-api = { path = "crates/s3select-api", version = "1.1.0", default-features = false }
 rustfs-s3select-query = { path = "crates/s3select-query", version = "1.1.0" }
+rustfs-s3vectors-protocol = { path = "crates/s3vectors-protocol", version = "1.1.0" }
 rustfs-scanner = { path = "crates/scanner", version = "1.1.0" }
 rustfs-security-governance = { path = "crates/security-governance", version = "1.1.0" }
 rustfs-bucket-engine = { path = "crates/bucket-engine", version = "1.1.0" }

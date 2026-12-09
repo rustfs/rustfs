@@ -10730,6 +10730,7 @@ dependencies = [
  "rustfs-s3-types",
  "rustfs-s3select-api",
  "rustfs-s3select-query",
+ "rustfs-s3vectors-protocol",
  "rustfs-scanner",
  "rustfs-scanner-metrics",
  "rustfs-security-governance",
@@ -12344,6 +12345,32 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "rustfs-s3vectors-protocol"
+version = "1.1.0"
+dependencies = [
+ "base64-simd",
+ "bytes",
+ "hex-simd",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "percent-encoding",
+ "rand 0.10.4",
+ "regex",
+ "rustfs-gateway",
+ "rustfs-gateway-core",
+ "rustfs-utils",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]

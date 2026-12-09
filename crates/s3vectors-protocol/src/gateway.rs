@@ -27,7 +27,7 @@ use rustfs_gateway_core::{ClaimedRoute, ClaimedRow, Dialect, DialectError, Diale
 use std::sync::Arc;
 
 // The protocol constant is a fixed 20 MiB limit and fits in u64.
-pub(crate) const MAX_BODY_BYTES: u64 = super::MAX_REQUEST_BODY_BYTES as u64;
+pub const MAX_BODY_BYTES: u64 = super::MAX_REQUEST_BODY_BYTES as u64;
 const SERVICE: SigService = SigService::S3Vectors;
 const EVIDENCE: &[&str] = &[
     "https://github.com/boto/botocore/blob/053554bf4606d7affaad0d40e9f3367b7a7ff771/botocore/data/s3vectors/2025-07-15/service-2.json",
@@ -36,7 +36,7 @@ const EVIDENCE: &[&str] = &[
 /// The application must implement both methods using its real IAM and Vector Service.
 /// Authorization must include current policies, resource policy, STS and additional actions.
 /// The authorization value binds the verified caller and this exact request's resource facts.
-pub(crate) trait VectorGatewayService: Send + Sync + 'static {
+pub trait VectorGatewayService: Send + Sync + 'static {
     type Authorization: Send;
     fn authorize<'a>(
         &'a self,
@@ -50,13 +50,13 @@ pub(crate) trait VectorGatewayService: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<Response, ProtocolError>>;
 }
 
-pub(crate) struct Backend<S> {
+pub struct Backend<S> {
     service: S,
     region: String,
 }
 
 impl<S> Backend<S> {
-    pub(crate) fn new(service: S, region: String) -> Self {
+    pub fn new(service: S, region: String) -> Self {
         Self { service, region }
     }
 }
@@ -96,7 +96,7 @@ const NAMES: [&str; 21] = [
 
 /// The independent service's early gate only admits operations this backend handles.
 /// Application IAM authorization still runs for every admitted request.
-pub(crate) fn serves(operation: &str) -> bool {
+pub fn serves(operation: &str) -> bool {
     NAMES.contains(&operation)
 }
 
@@ -222,7 +222,7 @@ fn access_denied() -> ProtocolError {
 
 /// Replace a classified error in place, retaining every transport extension and trace header.
 /// The caller owns classification; this function never infers an error type from HTTP status.
-pub(crate) fn replace_error_response(response: &mut HttpResponse<Body>, error: ProtocolError) {
+pub fn replace_error_response(response: &mut HttpResponse<Body>, error: ProtocolError) {
     let (parts, body) = error.into_response().into_parts();
     *response.status_mut() = parts.status;
     let body_len = body.len();
@@ -506,7 +506,7 @@ static OVERLAY: DialectOverlay = DialectOverlay {
     ],
 };
 
-pub(crate) fn dialect() -> Result<Dialect, Vec<DialectError>> {
+pub fn dialect() -> Result<Dialect, Vec<DialectError>> {
     Dialect::assemble_for_service(&OVERLAY, SERVICE)
         .declare::<Action<0>>(DialectRoute {
             precedence: 50,
@@ -637,7 +637,7 @@ pub(crate) fn dialect() -> Result<Dialect, Vec<DialectError>> {
         .build()
 }
 
-pub(crate) fn register<S: VectorGatewayService>(
+pub fn register<S: VectorGatewayService>(
     builder: ServiceBuilder,
     backend: Arc<Backend<S>>,
 ) -> Result<ServiceBuilder, Vec<DialectError>> {
